@@ -1,0 +1,346 @@
+"""Online adapter / LoRA hot-swapping: multi-LoRA, per-path strengths, meta, broadcast, quantized."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import torch
+
+from .checkpoint import FileSlice, QuantizedSpec, WeightSource
+from .host_store import HostStore
+
+AdapterStrength = float | Mapping[str, float]
+AdapterValue = WeightSource | QuantizedSpec
+
+_LORA_A_SUFFIX = ".lora_A.weight"
+_LORA_B_SUFFIX = ".lora_B.weight"
+_ALPHA_SUFFIX = ".alpha"
+
+
+@dataclass(frozen=True, slots=True)
+class LoRAPair:
+    lora_a: WeightSource
+    lora_b: WeightSource
+    scale: float
+
+
+@dataclass(frozen=True, slots=True)
+class TargetContribution:
+    lora: LoRAPair | None = None
+    dense: AdapterValue | None = None
+
+
+def _validate_strength_value(val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"Adapter strength must be a finite real number; got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Adapter strength must be finite; got {val!r}.")
+    return fval
+
+
+def _validate_strength_path(path: str) -> None:
+    if path == "":
+        return
+    segments = path.split(".")
+    if any(not seg or seg.strip() != seg for seg in segments):
+        raise ValueError(f"Invalid adapter strength path: {path!r}")
+
+
+def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float:
+    """Resolve effective strength for `param_name` via longest `.`-segment prefix match."""
+    if not isinstance(strength, Mapping):
+        return _validate_strength_value(strength)
+    best_len = -1
+    best_val = 0.0
+    for prefix, raw_val in strength.items():
+        _validate_strength_path(prefix)
+        fval = _validate_strength_value(raw_val)
+        if prefix == "":
+            if best_len < 0:
+                best_len = 0
+                best_val = fval
+        elif param_name == prefix or param_name.startswith(prefix + "."):
+            seg_len = len(prefix)
+            if seg_len > best_len:
+                best_len = seg_len
+                best_val = fval
+    return best_val
+
+
+def _read_scalar_float(src: WeightSource) -> float:
+    t = src.read_cpu() if isinstance(src, FileSlice) else src
+    if t.numel() != 1:
+        raise ValueError(f"LoRA .alpha must be a 1-element scalar; got shape {tuple(t.shape)}.")
+    return float(t.item())
+
+
+def _source_shape(src: WeightSource) -> tuple[int, ...]:
+    return src.shape if isinstance(src, FileSlice) else tuple(src.shape)
+
+
+class Adapter:
+    """Immutable reusable host adapter (LoRA pairs, full-rank deltas, or quantized `meta` weights)."""
+
+    def __init__(
+        self,
+        targets: Mapping[str, TargetContribution],
+        *,
+        allow_partial_targets: bool = False,
+        name: str = "",
+    ) -> None:
+        self.targets: dict[str, TargetContribution] = dict(targets)
+        self.allow_partial_targets = allow_partial_targets
+        self.name = name
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state_dict: Mapping[str, AdapterValue],
+        *,
+        allow_partial_targets: bool = False,
+        name: str = "",
+    ) -> Adapter:
+        """Parse and validate a remapped adapter state dict without reading file payloads."""
+        lora_a_map: dict[str, WeightSource] = {}
+        lora_b_map: dict[str, WeightSource] = {}
+        alpha_map: dict[str, WeightSource] = {}
+        dense_map: dict[str, AdapterValue] = {}
+
+        for key, val in state_dict.items():
+            if key.endswith(_LORA_A_SUFFIX):
+                if isinstance(val, QuantizedSpec):
+                    raise ValueError(f"LoRA factor {key!r} cannot be quantized.")
+                lora_a_map[key[: -len(_LORA_A_SUFFIX)] + ".weight"] = val
+            elif key.endswith(_LORA_B_SUFFIX):
+                if isinstance(val, QuantizedSpec):
+                    raise ValueError(f"LoRA factor {key!r} cannot be quantized.")
+                lora_b_map[key[: -len(_LORA_B_SUFFIX)] + ".weight"] = val
+            elif key.endswith(_ALPHA_SUFFIX):
+                if isinstance(val, QuantizedSpec):
+                    raise ValueError(f"LoRA alpha {key!r} cannot be quantized.")
+                alpha_map[key[: -len(_ALPHA_SUFFIX)] + ".weight"] = val
+            else:
+                dense_map[key] = val
+
+        all_lora_targets = set(lora_a_map) | set(lora_b_map) | set(alpha_map)
+        targets: dict[str, TargetContribution] = {}
+
+        for target_name in sorted(all_lora_targets | set(dense_map)):
+            lora_pair: LoRAPair | None = None
+            if target_name in all_lora_targets:
+                a = lora_a_map.get(target_name)
+                b = lora_b_map.get(target_name)
+                if a is None or b is None:
+                    raise ValueError(
+                        f"Incomplete LoRA pair for {target_name!r}: requires both lora_A and lora_B."
+                    )
+                sa = _source_shape(a)
+                sb = _source_shape(b)
+                if len(sa) != 2 or len(sb) != 2 or sa[0] != sb[1] or sa[0] == 0:
+                    raise ValueError(
+                        f"Incompatible LoRA shapes for {target_name!r}: A={sa}, B={sb}."
+                    )
+                rank = sa[0]
+                scale = (
+                    _read_scalar_float(alpha_map[target_name]) / rank
+                    if target_name in alpha_map
+                    else 1.0
+                )
+                lora_pair = LoRAPair(lora_a=a, lora_b=b, scale=scale)
+            targets[target_name] = TargetContribution(
+                lora=lora_pair,
+                dense=dense_map.get(target_name),
+            )
+        return cls(targets, allow_partial_targets=allow_partial_targets, name=name)
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedTerm:
+    strength: float
+    lora: LoRAPair | None
+    dense: AdapterValue | None
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterPlan:
+    """Resolved per-parameter adapter schedule with deterministic `adapter_epoch`."""
+
+    epoch: int
+    per_param: Mapping[str, tuple[PlannedTerm, ...]]
+
+    @property
+    def affected_params(self) -> frozenset[str]:
+        return frozenset(self.per_param.keys())
+
+
+def build_adapter_plan(
+    adapters: Sequence[Adapter],
+    strengths: Sequence[AdapterStrength] | None,
+    *,
+    known_params: frozenset[str],
+) -> AdapterPlan:
+    """Validate and resolve ordered adapter contributions into a deterministic :class:`AdapterPlan`."""
+    resolved_strengths: Sequence[AdapterStrength] = (
+        tuple(1.0 for _ in adapters) if strengths is None else strengths
+    )
+    if len(resolved_strengths) != len(adapters):
+        raise ValueError("strengths length must match adapters length.")
+
+    per_param: dict[str, list[PlannedTerm]] = {}
+    hasher = hashlib.blake2b(digest_size=8)
+
+    for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
+        hasher.update(f"a:{idx}:{id(adapter)}:".encode())
+        for param_name, contrib in sorted(adapter.targets.items()):
+            eff = resolve_path_strength(param_name, strength)
+            if eff == 0.0:
+                continue
+            if param_name not in known_params:
+                if adapter.allow_partial_targets:
+                    continue
+                raise KeyError(f"Adapter target {param_name!r} does not exist in model.")
+            per_param.setdefault(param_name, []).append(
+                PlannedTerm(strength=eff, lora=contrib.lora, dense=contrib.dense)
+            )
+            hasher.update(f"{param_name}={eff:.12g};".encode())
+
+    epoch = 0 if not per_param else (int.from_bytes(hasher.digest(), "little") or 1)
+    return AdapterPlan(
+        epoch=epoch,
+        per_param={k: tuple(v) for k, v in per_param.items()},
+    )
+
+
+def _load_source_to_device(
+    src: WeightSource,
+    device: torch.device,
+    dtype: torch.dtype,
+    host: HostStore | None = None,
+) -> torch.Tensor:
+    del host
+    cpu = src.read_cpu() if isinstance(src, FileSlice) else src.detach()
+    return cpu.to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
+
+
+def _check_broadcast_no_expand(update_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> None:
+    bcast = tuple(torch.broadcast_shapes(update_shape, target_shape))
+    if bcast != target_shape:
+        raise ValueError(
+            f"Adapter update shape {update_shape} would expand target shape {target_shape}."
+        )
+
+
+def apply_terms_in_place(
+    target: torch.Tensor,
+    terms: Sequence[PlannedTerm],
+    *,
+    is_meta_target: bool = False,
+    host: HostStore | None = None,
+) -> torch.Tensor:
+    """Apply ordered LoRA / dense / broadcast / quantized terms in place onto `target`.
+
+    Returns the resulting active tensor (may allocate a concrete tensor when
+    `is_meta_target=True` and a quantized or dense term populates the `meta` slot).
+    """
+    if not terms:
+        return target
+
+    # Quantized `piper_kernels.weights.QuantizedWeight` targets.
+    caps = getattr(target, "capabilities", None)
+    if caps is not None:
+        return _apply_quantized_terms(target, terms, caps=caps, host=host)
+
+    # Optional `meta` parameter materialization.
+    if is_meta_target or target.device.type == "meta":
+        return _materialize_meta_target(target, terms, host=host)
+
+    if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise ValueError(f"Plain float8 target ({target.dtype}) does not support additive merges.")
+
+    device = target.device
+    dtype = target.dtype
+    target_shape = tuple(target.shape)
+
+    with torch.inference_mode(False), torch.no_grad():
+        for term in terms:
+            if term.lora is not None:
+                a = _load_source_to_device(term.lora.lora_a, device, dtype, host)
+                b = _load_source_to_device(term.lora.lora_b, device, dtype, host)
+                scale = term.strength * term.lora.scale
+                update_shape = (b.shape[0], a.shape[1])
+                _check_broadcast_no_expand(update_shape, target_shape)
+                if update_shape == target_shape and target.ndim == 2:
+                    target.addmm_(b, a, alpha=scale)
+                else:
+                    delta = torch.mm(b, a).mul_(scale)
+                    target.add_(delta)
+            if term.dense is not None:
+                if isinstance(term.dense, QuantizedSpec):
+                    raise ValueError("Cannot add a quantized adapter entry onto a plain FP weight.")
+                d = _load_source_to_device(term.dense, device, dtype, host)
+                _check_broadcast_no_expand(tuple(d.shape), target_shape)
+                target.add_(d, alpha=term.strength)
+    return target
+
+
+def _apply_quantized_terms(
+    target: torch.Tensor,
+    terms: Sequence[PlannedTerm],
+    *,
+    caps: object,
+    host: HostStore | None,
+) -> torch.Tensor:
+    device = target.device
+    target_shape = tuple(target.shape)
+    with torch.inference_mode(False), torch.no_grad():
+        for term in terms:
+            if term.lora is not None:
+                if not getattr(caps, "lora_merge", False):
+                    raise ValueError(
+                        f"Quantized weight {type(target).__name__} does not support LoRA merge."
+                    )
+                a = _load_source_to_device(term.lora.lora_a, device, torch.bfloat16, host)
+                b = _load_source_to_device(term.lora.lora_b, device, torch.bfloat16, host)
+                if (b.shape[0], a.shape[1]) != target_shape:
+                    raise ValueError(
+                        f"Quantized LoRA shape {(b.shape[0], a.shape[1])} must exactly match {target_shape}."
+                    )
+                target.addmm_(b, a, alpha=term.strength * term.lora.scale)
+            if term.dense is not None:
+                if isinstance(term.dense, QuantizedSpec) or not getattr(caps, "dense_merge", False):
+                    raise ValueError(
+                        f"Quantized weight {type(target).__name__} does not support dense merge."
+                    )
+                d = _load_source_to_device(term.dense, device, torch.bfloat16, host)
+                if tuple(d.shape) != target_shape:
+                    raise ValueError(
+                        f"Quantized dense delta shape {tuple(d.shape)} must exactly match {target_shape}."
+                    )
+                target.add_(d, alpha=term.strength)
+    return target
+
+
+def _materialize_meta_target(
+    template: torch.Tensor,
+    terms: Sequence[PlannedTerm],
+    *,
+    host: HostStore | None,
+) -> torch.Tensor:
+    # Handle quantized adapter populating an optional meta parameter at strength == 1.0.
+    if len(terms) == 1 and terms[0].lora is None and isinstance(terms[0].dense, QuantizedSpec):
+        if terms[0].strength != 1.0:
+            raise ValueError("Quantized meta materialization requires strength == 1.0.")
+        spec = terms[0].dense
+        bufs = {
+            k: (v.read_cpu() if isinstance(v, FileSlice) else v.detach().clone())
+            for k, v in spec.storage.items()
+        }
+        return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out = torch.zeros(template.shape, dtype=template.dtype, device=device)
+    return apply_terms_in_place(out, terms, is_meta_target=False, host=host)

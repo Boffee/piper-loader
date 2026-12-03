@@ -1,0 +1,45 @@
+# Piper Loader
+
+End-to-end weight loading, multi-tier host/NVMe caching, GPU streaming, and
+online LoRA hot-swapping for **Piper Engine**.
+
+- **Rust core + thin Python wrapper** (`maturin` / `PyO3`), single wheel per OS
+  covering **Linux + Windows** and **NVIDIA (CUDA) + AMD (ROCm/HIP)** via
+  runtime dynamic loading of `cudart` / `amdhip64` (no build-time GPU SDK).
+- **Disk-native `.safetensors` ingestion** (single + sharded index, file-identity
+  fingerprinting, zero-copy dim-0 row slicing for SP/TP/EP sharding) plus
+  optional in-memory CPU tensor registration.
+- **Unified 3-tier `HostStore`** shared across models and 2–4 local GPUs:
+  - **Tier 2a:** Portable pre-pinned slab arena ranked by H2D transfer heat.
+  - **Tier 2b:** Private pageable slab arena using remaining system RAM
+    (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
+  - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
+    `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
+- **Three GPU managers on one deli-ticket event ring:**
+  - `ResidentStore` — one-shot all-resident load (zero per-layer overhead,
+    100% CUDA/HIP Graph safe).
+  - `BlockStreamer` + `UnitLoader` — explicit `use_unit(name, prefetch=next)` /
+    `install_all()` for DiTs and dense layers (no hidden `nn.Module` hooks).
+  - `ExpertPool` — full-VRAM static views (500+ TPS) and partial-offload
+    1-DMA packed expert slabs with live GPU `expert_to_slot`, compact miss-list
+    path, `waves()` fallback, 1-wave prefill scratch, and pluggable Rust
+    eviction policies (`s3_fifo`, `w_tinylfu`, `lru`).
+- **Format-agnostic quantized & online adapter bridge:** plugs into
+  `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
+  per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.
+
+## Development
+
+```bash
+# Run pure-Rust core tests (CPU, uses FakeGpuRuntime)
+cargo test --workspace
+
+# Build & install Python extension into local uv venv
+uv sync --dev
+uv run maturin develop
+
+# Run Python test suite, lint, and typecheck
+uv run pytest tests -q
+uv run ruff check .
+uv run pyright
+```
