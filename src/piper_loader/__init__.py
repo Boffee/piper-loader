@@ -2,6 +2,7 @@
 
 from .adapters import Adapter, AdapterPlan, AdapterStrength, build_adapter_plan
 from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
+from .collectives import CollectiveGroup, CollectiveTransportSelection
 from .experts import ExpertPool, ExpertWave, FieldSpec, ResidentExpertViews, SlotSchema
 from .host_store import (
     GpuRuntime,
@@ -22,6 +23,8 @@ __all__ = [
     "Adapter",
     "AdapterPlan",
     "AdapterStrength",
+    "CollectiveGroup",
+    "CollectiveTransportSelection",
     "ExpertPool",
     "ExpertWave",
     "FieldSpec",

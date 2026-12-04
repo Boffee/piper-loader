@@ -70,8 +70,20 @@ class GpuRuntime:
     def is_stream_capturing(self, stream: int) -> bool:
         return self._raw.is_stream_capturing(stream)
 
-    def set_device(self, device_id: int) -> None:
-        self._raw.set_device(device_id)
+    def stream_query(self, stream: int) -> bool:
+        return self._raw.stream_query(stream)
+
+    def device_synchronize(self, device_id: int) -> None:
+        self._raw.device_synchronize(device_id)
+
+    def device_can_access_peer(self, device_id: int, peer_device_id: int) -> bool:
+        return self._raw.device_can_access_peer(device_id, peer_device_id)
+
+    def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None:
+        self._raw.device_enable_peer_access(device_id, peer_device_id)
+
+    def alloc_mapped_host(self, size: int) -> _core.MappedHostBuffer:
+        return self._raw.alloc_mapped_host(size)
 
     def fake_stats(self) -> dict[str, int]:
         return self._raw.fake_stats()

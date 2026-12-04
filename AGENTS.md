@@ -1,19 +1,91 @@
-# Piper Loader — Engineering Rules
+# piper-loader
 
-- **Scope:** Built exclusively for Piper Engine on Linux + Windows with NVIDIA
-  (CUDA) and AMD (ROCm/HIP). No third-party `nn.Module` forward hooks, no GGUF,
-  no Apple MPS, no mid-forward VRAM budget resizing.
-- **Ownership boundary:** PyTorch owns VRAM allocations (`torch.empty`); Rust
-  owns checkpoint byte ranges, Tier 2a/2b/NVMe host memory, cache metadata,
-  H2D/D2D transfers, and deli-ticket GPU event synchronization. `piper-kernels`
-  owns quantized math, GPU transcoding, and in-place LoRA merge kernels.
-- **Safety invariants:**
-  - Never overwrite a GPU slot until its `last_reader_ticket` has completed on
-    the copy stream.
-  - Never release/evict a Tier 2a/2b host slab span while an async H2D DMA
-    referencing it is in flight.
-  - Clear host-synchronized ready tickets on full-VRAM load so CUDA/HIP Graph
-    capture streams never execute cross-stream waits.
-  - Restrict `resize()` and budget shrinks to step/request boundaries.
-- **Validation:** Run `cargo test --workspace`, `cargo clippy --workspace --all-targets`,
-  `uv run pytest tests -q`, `uv run ruff check .`, and `uv run pyright`.
+Piper Loader caches PyTorch model weights and adapters in a 3-tier host/NVMe
+store, moves weights onto NVIDIA (CUDA) and AMD (ROCm/HIP) GPUs via a Rust core
+with a thin Python facade, and manages multi-GPU collective mailboxes for Piper
+Engine.
+
+See [README.md](README.md) for the package overview and
+[Development](docs/development.md) for commands, subsystem layout, review
+criteria, and commit/release conventions. Docstrings own internal symbol
+contracts; keep guides concise and single-owner.
+
+## Containment tiers
+
+Match rigor to blast radius across three layers:
+
+- **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
+  (`crates/piper-loader-core/src/{safetensors,direct_io,gpu_ffi,host_memory,host_store,ticket_ring}.rs`,
+  `src/lib.rs`, `Cargo.toml`, `pyproject.toml`): enforce single-boundary
+  validation on untrusted checkpoints (header size, JSON depth, path/symlink
+  containment, `FileFingerprint` mutation checks), document exact safety
+  invariants on every `unsafe` block, release/unpin/free host memory only after
+  in-flight DMA or GPU access finishes, clean up deterministically on partial
+  failure, and cover failure paths with negative + red-first tests.
+- **Tier 2 — Rust Schedulers & Thin Python Facades**
+  (`crates/piper-loader-core/src/{resident,streamer,expert_pool,policy}.rs`,
+  `src/piper_loader/*.py`): keep interfaces narrow, explicit, and single-owner.
+  Validate once at the boundary; defer quantized math, kernel capability probes,
+  and tensor validation to `piper-kernels` and PyTorch rather than mirroring
+  GPU-arch tables or eligibility logic here.
+- **Tier 3 — Tests** (`tests/`): assert observable contracts using
+  `FakeGpuRuntime` for deterministic CPU CI and real GPU tests for live
+  CUDA/ROCm hardware; avoid whitebox coupling to private attributes.
+
+## Stop and ask before inventing machinery
+
+Pause and discuss tradeoffs with the user before:
+
+- re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
+  Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
+- widening `HostStore`, `UnitLoader`, `ExpertPool`, or `CollectiveGroup` to
+  accommodate one architecture's quirk,
+- adding dual runtime implementations or duplicating validation already owned by
+  `piper-kernels` or PyTorch,
+- reaching into private `piper_kernels` or PyTorch internals, or
+- folding an opportunistic cross-repo refactor into a focused task.
+
+## Scope and simplifications
+
+- Keep each change focused on one concern. Pre-1.0: do not add legacy shims,
+  compatibility wrappers, or migration paths for old callers.
+- Actively look for deletions and simplifications during final diff review. When
+  a cleaner design goes beyond the current task, present options in tiers
+  (**small local cleanup** vs. **deeper/breaking contract simplification**) with
+  their payoffs for the user to decide.
+
+## Non-obvious invariants
+
+- **Single wheel per OS, zero GPU SDK at build time:** Dynamically load
+  `cudart` / `amdhip64` at runtime on Linux and Windows; never link CUDA/ROCm
+  toolkits at compile time. Preserve Rust MSRV `1.88` (`edition = "2024"`).
+- **DMA & slot lifetimes:** Never overwrite a GPU slot until its
+  `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
+  free a Tier 2a/2b slab or `MappedHostBuffer` while any GPU kernel or async H2D
+  DMA referencing it may still be in flight.
+- **CUDA/HIP Graph safety:** Full-VRAM resident paths (`install_all()`,
+  `resident_views()`) must perform zero cross-stream event waits during forward.
+  Never call `stream_query` while a stream is capturing.
+- **Step-boundary mutations:** `ExpertPool.resize()`, `HostStore.set_budgets()`,
+  and `CollectiveGroup.reset()` are step-boundary operations that synchronize
+  in-flight GPU work before mutating backing buffers.
+- **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
+  under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
+  even when constructed inside `torch.inference_mode()`.
+
+## Bugs, tests, reviews, and validation
+
+- **Bugs:** Reproduce before editing, fix the root cause at its owner (prefer
+  subtracting or narrowing over adding guards), and prove the fix with a
+  red-first regression test.
+- **Reviews:** Run fresh-context review passes only when triggered by risk:
+  **Unsafe FFI & Memory Safety** when touching Tier-1 parsers, `unsafe` code,
+  raw pointers, or dependencies; **Concurrency, DMA & Lifecycle** when touching
+  locks, threads, streams/events, `TicketRing`, P2P/mapped buffers, or
+  reset/close lifecycles ([Reviews](docs/development.md#reviews)). Always finish
+  with a brief **Simplicity & Deletion** self-check.
+- **Validation:** Run Rust checks (`cargo fmt --all -- --check`,
+  `cargo test -p piper-loader-core`, `cargo clippy` with `-D warnings`), Python
+  checks (`uv run ruff check .`, `uv run pyright`, `uv run pytest tests -q`),
+  and live GPU tests when touching GPU/FFI paths. Report exact checks run and
+  any unexercised hardware/OS paths (CUDA, ROCm, Windows WDDM).

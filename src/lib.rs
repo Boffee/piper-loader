@@ -4,8 +4,9 @@ use std::sync::Arc;
 use piper_loader_core::{
     BlockStreamer, DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertPool, ExpertPoolConfig,
     FakeGpuRuntime, GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, LoaderError,
-    PackedField, PackedFieldSource, PolicyKind, ResidentStore, SafetensorsIndex, StreamHandle,
-    TensorSlice, TicketRing, UnitDef, UnitSlotDef, WeightBacking, WeightId, default_host_budgets,
+    MappedHostBuffer, PackedField, PackedFieldSource, PolicyKind, ResidentStore, SafetensorsIndex,
+    StreamHandle, TensorSlice, TicketRing, UnitDef, UnitSlotDef, WeightBacking, WeightId,
+    default_host_budgets,
 };
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -207,8 +208,33 @@ impl PyGpuRuntime {
             .map_err(to_py_err)
     }
 
-    fn set_device(&self, device_id: i32) -> PyResult<()> {
-        self.inner.set_device(device_id).map_err(to_py_err)
+    fn stream_query(&self, stream: usize) -> PyResult<bool> {
+        self.inner
+            .stream_query(StreamHandle(stream))
+            .map_err(to_py_err)
+    }
+
+    fn device_synchronize(&self, py: Python<'_>, device_id: i32) -> PyResult<()> {
+        let rt = self.inner.clone();
+        py.detach(move || rt.device_synchronize(device_id))
+            .map_err(to_py_err)
+    }
+
+    fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> PyResult<bool> {
+        self.inner
+            .device_can_access_peer(device_id, peer_device_id)
+            .map_err(to_py_err)
+    }
+
+    fn device_enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> PyResult<()> {
+        self.inner
+            .device_enable_peer_access(device_id, peer_device_id)
+            .map_err(to_py_err)
+    }
+
+    fn alloc_mapped_host(&self, size: usize) -> PyResult<PyMappedHostBuffer> {
+        let buf = MappedHostBuffer::alloc(self.inner.clone(), size).map_err(to_py_err)?;
+        Ok(PyMappedHostBuffer { inner: buf })
     }
 
     fn fake_set_auto_ready(&self, auto_ready: bool) -> PyResult<()> {
@@ -226,6 +252,38 @@ impl PyGpuRuntime {
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
         f.set_capturing(capturing);
+        Ok(())
+    }
+
+    fn fake_set_peer_access(
+        &self,
+        device_id: i32,
+        peer_device_id: i32,
+        can_access: bool,
+    ) -> PyResult<()> {
+        let f = self
+            .fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
+        f.set_peer_access(device_id, peer_device_id, can_access);
+        Ok(())
+    }
+
+    fn fake_set_fail_enable_peer(&self, fail: bool) -> PyResult<()> {
+        let f = self
+            .fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
+        f.set_fail_enable_peer(fail);
+        Ok(())
+    }
+
+    fn fake_set_fail_device_sync(&self, fail: bool) -> PyResult<()> {
+        let f = self
+            .fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
+        f.set_fail_device_sync(fail);
         Ok(())
     }
 
@@ -255,8 +313,49 @@ impl PyGpuRuntime {
         d.set_item("stream_waits", st.stream_waits)?;
         d.set_item("event_syncs", st.event_syncs)?;
         d.set_item("stream_syncs", st.stream_syncs)?;
+        d.set_item("stream_queries", st.stream_queries)?;
+        d.set_item("device_syncs", st.device_syncs)?;
         d.set_item("registered_regions", st.registered_regions)?;
+        d.set_item("mapped_allocs", st.mapped_allocs)?;
+        d.set_item("mapped_frees", st.mapped_frees)?;
+        d.set_item("live_mapped_allocs", st.live_mapped_allocs)?;
+        d.set_item("enabled_peer_pairs", st.enabled_peer_pairs)?;
         Ok(d)
+    }
+}
+
+#[pyclass(name = "MappedHostBuffer")]
+struct PyMappedHostBuffer {
+    inner: MappedHostBuffer,
+}
+
+#[pymethods]
+impl PyMappedHostBuffer {
+    #[getter]
+    fn size(&self) -> usize {
+        self.inner.size()
+    }
+
+    #[getter]
+    fn host_ptr(&self) -> usize {
+        self.inner.host_ptr()
+    }
+
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    fn device_pointer(&self, device_id: i32) -> PyResult<usize> {
+        self.inner.device_pointer(device_id).map_err(to_py_err)
+    }
+
+    fn zero(&self) -> PyResult<()> {
+        self.inner.zero().map_err(to_py_err)
+    }
+
+    fn close(&self) -> PyResult<()> {
+        self.inner.close().map_err(to_py_err)
     }
 }
 
@@ -962,6 +1061,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTensorSlice>()?;
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;
+    m.add_class::<PyMappedHostBuffer>()?;
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
     m.add_class::<PyResidentStore>()?;
