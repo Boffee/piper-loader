@@ -87,13 +87,15 @@ jobs:
         run: |
           uv python install 3.14
           uv venv --python 3.14 .wheel-test
-          uv pip install --python .wheel-test/bin/python --no-deps dist/*.whl
+          uv pip install --no-cache --python .wheel-test/bin/python dist/*.whl
           .wheel-test/bin/python - <<'PY'
           import importlib.metadata
           import os
+          import piper_loader
           from piper_loader import _core
 
           assert importlib.metadata.version("piper-loader") == os.environ["RELEASE_TAG"].removeprefix("v")
+          assert hasattr(piper_loader, "HostStore")
           rt = _core.GpuRuntime.fake()
           assert rt.backend == "fake"
           PY
@@ -142,8 +144,8 @@ jobs:
         run: |
           uv venv --python 3.14 .wheel-test
           $whl = (Get-Item dist\*.whl).FullName
-          uv pip install --python .wheel-test\Scripts\python.exe --no-deps $whl
-          .wheel-test\Scripts\python.exe -c "import importlib.metadata, os; from piper_loader import _core; assert importlib.metadata.version('piper-loader') == os.environ['RELEASE_TAG'].removeprefix('v'); assert _core.GpuRuntime.fake().backend == 'fake'"
+          uv pip install --no-cache --python .wheel-test\Scripts\python.exe $whl
+          .wheel-test\Scripts\python.exe -c "import importlib.metadata, os, piper_loader; from piper_loader import _core; assert importlib.metadata.version('piper-loader') == os.environ['RELEASE_TAG'].removeprefix('v'); assert hasattr(piper_loader, 'HostStore'); assert _core.GpuRuntime.fake().backend == 'fake'"
 
       - name: Upload Windows wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
