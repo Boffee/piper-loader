@@ -1,4 +1,4 @@
-"""1-DMA packed MoE `ExpertPool`: full-VRAM CUDA/HIP Graphs + 50/50 miss-list & wave streaming."""
+"""1-DMA packed MoE `ExpertPool`: unified full-VRAM & mapped-host CUDA/HIP Graphs + prefill scratch."""
 
 from __future__ import annotations
 
@@ -291,18 +291,22 @@ def _make_strided_views(slab_u8: torch.Tensor, schema: SlotSchema) -> MappingPro
 
 
 @dataclass(frozen=True, slots=True)
-class ResidentExpertViews:
-    """Stable full-VRAM slab views & `expert_to_slot` maps (0 per-layer calls, CUDA/HIP Graph safe)."""
+class ExpertViews:
+    """Stable VRAM and/or GPU-mapped pinned host views & slot maps (CUDA/HIP Graph safe)."""
 
-    views: Mapping[str, torch.Tensor]
-    expert_to_slot: Mapping[Hashable, torch.Tensor]
-    slab: torch.Tensor
+    vram_views: Mapping[str, torch.Tensor] | None
+    host_views: Mapping[str, torch.Tensor] | None
+    vram_slot_maps: Mapping[Hashable, torch.Tensor]
+    host_slot_maps: Mapping[Hashable, torch.Tensor]
+    hit_counts: Mapping[Hashable, torch.Tensor]
+    vram_slab: torch.Tensor | None
+    host_slab: torch.Tensor | None
     record_stride: int
 
 
 @dataclass(frozen=True, slots=True)
 class ExpertWave:
-    """One ready wave of resident or staged experts."""
+    """One ready wave of VRAM-resident or prefill-scratch experts."""
 
     index: int
     group_id: Hashable
@@ -315,29 +319,17 @@ class ExpertWave:
 
 
 class ExpertPool:
-    """Rust-backed 1-DMA packed MoE expert slab cache and zero-overhead resident store."""
+    """Exclusive VRAM + GPU-mapped pinned host MoE expert pool with prefill scratch streaming."""
 
     def __init__(
         self,
         host: HostStore,
         schema: SlotSchema,
-        max_slots: int = 0,
         *,
         device: torch.device | str = "cuda",
-        scratch_slots: int = 0,
         policy: str = "s3_fifo",
         tickets: TicketRing | None = None,
     ) -> None:
-        slots = _require_int(max_slots, "max_slots")
-        sc_slots = _require_int(scratch_slots, "scratch_slots")
-        if slots < 0:
-            raise ValueError("max_slots must be >= 0.")
-        if sc_slots < 0:
-            raise ValueError("scratch_slots must be >= 0.")
-        if slots == 0 and sc_slots > 0:
-            raise ValueError(
-                "scratch_slots requires max_slots > 0 (or pass scratch_slots to load())."
-            )
         self.host = host
         self.schema = schema
         self.device = resolve_device(device)
@@ -348,25 +340,29 @@ class ExpertPool:
         else:
             self._copy_stream_obj = None
 
-        self._slab: torch.Tensor | None = None
+        self._vram_slab: torch.Tensor | None = None
         self._scratch: torch.Tensor | None = None
-        self._views: MappingProxyType[str, torch.Tensor] | None = None
+        self._host_slab: torch.Tensor | None = None
+        self._vram_views: MappingProxyType[str, torch.Tensor] | None = None
         self._scratch_views: MappingProxyType[str, torch.Tensor] | None = None
+        self._host_views: MappingProxyType[str, torch.Tensor] | None = None
+        self._vram_maps_buf: torch.Tensor | None = None
+        self._host_maps_buf: torch.Tensor | None = None
+        self._hit_counts_buf: torch.Tensor | None = None
+        self._vram_slot_maps: dict[Hashable, torch.Tensor] = {}
+        self._host_slot_maps: dict[Hashable, torch.Tensor] = {}
+        self._hit_counts: dict[Hashable, torch.Tensor] = {}
+
         self._group_id_to_int: dict[Hashable, int] = {}
-        self._group_num_experts: dict[int, int] = {}
-        self._gpu_slot_maps: dict[Hashable, torch.Tensor] = {}
+        self._group_slices: dict[Hashable, tuple[int, int]] = {}
+        self._total_experts: int = 0
+
         self._raw = _core.ExpertPool(
             host._raw,
             self.tickets._raw,
             schema.record_stride,
-            0,
-            0,
-            0,
-            0,
             policy,
         )
-        if slots > 0:
-            self.load(max_slots=slots, scratch_slots=sc_slots)
 
     def _device_ctx(self) -> contextlib.AbstractContextManager[Any]:
         return (
@@ -377,11 +373,19 @@ class ExpertPool:
 
     @property
     def is_loaded(self) -> bool:
-        return self._slab is not None
+        return self._vram_slab is not None or self._host_slab is not None
+
+    @property
+    def is_all_vram(self) -> bool:
+        return self._vram_slab is not None and self._host_slab is None
 
     @property
     def max_slots(self) -> int:
-        return 0 if self._slab is None else int(self._slab.shape[0])
+        return 0 if self._vram_slab is None else int(self._vram_slab.shape[0])
+
+    @property
+    def host_slots(self) -> int:
+        return 0 if self._host_slab is None else int(self._host_slab.shape[0])
 
     @property
     def scratch_slots(self) -> int:
@@ -389,48 +393,75 @@ class ExpertPool:
 
     @property
     def total_registered_experts(self) -> int:
-        return sum(self._group_num_experts.values())
+        return self._total_experts
 
     @property
     def slot_map_bytes(self) -> int:
-        return self.total_registered_experts * 4
+        return self._total_experts * 4
 
     @property
     def vram_bytes(self) -> int:
         if not self.is_loaded:
             return 0
-        return (self.max_slots + self.scratch_slots) * self.schema.record_stride + self.slot_map_bytes
+        map_mult = 3 if (self.max_slots > 0 and self.host_slots > 0) else 1
+        return (
+            (self.max_slots + self.scratch_slots) * self.schema.record_stride
+            + map_mult * self.slot_map_bytes
+        )
 
     @property
-    def views(self) -> Mapping[str, torch.Tensor]:
-        if self._views is None:
-            raise RuntimeError("ExpertPool is not loaded; call load() first.")
-        return self._views
+    def mapped_host_bytes(self) -> int:
+        return self.host_slots * self.schema.record_stride
+
+    @property
+    def vram_views(self) -> Mapping[str, torch.Tensor] | None:
+        return self._vram_views
+
+    @property
+    def host_views(self) -> Mapping[str, torch.Tensor] | None:
+        return self._host_views
 
     @property
     def scratch_views(self) -> Mapping[str, torch.Tensor] | None:
         return self._scratch_views
 
     @property
-    def slab(self) -> torch.Tensor:
-        if self._slab is None:
-            raise RuntimeError("ExpertPool is not loaded; call load() first.")
-        return self._slab
+    def vram_slab(self) -> torch.Tensor | None:
+        return self._vram_slab
+
+    @property
+    def host_slab(self) -> torch.Tensor | None:
+        return self._host_slab
 
     @property
     def record_stride(self) -> int:
         return self.schema.record_stride
 
     @property
-    def gpu_slot_maps(self) -> Mapping[Hashable, torch.Tensor]:
-        """Live device `int32[num_experts]` tables updated automatically on every bind/evict."""
-        return MappingProxyType(self._gpu_slot_maps)
+    def vram_slot_maps(self) -> Mapping[Hashable, torch.Tensor]:
+        """Live device `int32[num_experts]` tables for VRAM slots (empty in 0-VRAM mode)."""
+        return MappingProxyType(self._vram_slot_maps)
+
+    @property
+    def host_slot_maps(self) -> Mapping[Hashable, torch.Tensor]:
+        """Live complementary device `int32[num_experts]` tables for mapped-host slots."""
+        return MappingProxyType(self._host_slot_maps)
+
+    @property
+    def hit_counts(self) -> Mapping[Hashable, torch.Tensor]:
+        """Live device `int32[num_experts]` hit counters consumed and zeroed by `promote()`."""
+        return MappingProxyType(self._hit_counts)
 
     def _copy_stream_handle(self) -> int:
         return int(self._copy_stream_obj.cuda_stream) if self._copy_stream_obj is not None else 2
 
     def _compute_stream_handle(self) -> int:
         return current_stream_handle(self.device) if self.device.type == "cuda" else 1
+
+    def _slice_flat(self, buf: torch.Tensor | None) -> dict[Hashable, torch.Tensor]:
+        if buf is None:
+            return {}
+        return {name: buf[off : off + cnt] for name, (off, cnt) in self._group_slices.items()}
 
     def slots_for_budget(
         self,
@@ -439,20 +470,53 @@ class ExpertPool:
         scratch_slots: int = 0,
         cap_to_registered: bool = True,
     ) -> int:
-        """Compute how many main slab slots fit in `vram_budget` (accounting for scratch and slot maps)."""
+        """Compute how many main VRAM slab slots fit in `vram_budget`."""
         budget = _require_int(vram_budget, "vram_budget")
         sc = _require_int(scratch_slots, "scratch_slots")
         if budget < 0:
             raise ValueError(f"vram_budget must be >= 0; got {budget}.")
         if sc < 0:
             raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
-        avail = budget - sc * self.schema.record_stride - self.slot_map_bytes
+        stride = self.schema.record_stride
+        total = self._total_experts
+        if total > 0 and budget >= (total + sc) * stride + self.slot_map_bytes:
+            if cap_to_registered:
+                return total
+            return (budget - sc * stride - self.slot_map_bytes) // stride
+        avail = budget - sc * stride - 3 * self.slot_map_bytes
         if avail <= 0:
             return 0
-        slots = avail // self.schema.record_stride
-        if cap_to_registered and self.total_registered_experts > 0:
-            slots = min(slots, self.total_registered_experts)
+        slots = avail // stride
+        if cap_to_registered and total > 0:
+            slots = min(slots, total)
         return slots
+
+    def _resolve_target_slots(
+        self,
+        *,
+        max_slots: int | None,
+        vram_budget: int | None,
+        sc: int,
+    ) -> int:
+        total = self._total_experts
+        if total <= 0:
+            raise ValueError("ExpertPool.load() requires at least one registered group.")
+        if max_slots is not None:
+            target = _require_int(max_slots, "max_slots")
+            if target < 0:
+                raise ValueError(f"max_slots must be >= 0; got {target}.")
+            return target
+        if vram_budget is not None:
+            budget = _require_int(vram_budget, "vram_budget")
+            target = self.slots_for_budget(budget, scratch_slots=sc)
+            map_mult = 3 if 0 < target < total else 1
+            min_bytes = (target + sc) * self.schema.record_stride + map_mult * self.slot_map_bytes
+            if budget < min_bytes:
+                raise ValueError(
+                    f"vram_budget={budget} cannot fit slot maps/scratch ({min_bytes}B required)."
+                )
+            return target
+        return total
 
     def load(
         self,
@@ -461,10 +525,14 @@ class ExpertPool:
         vram_budget: int | None = None,
         scratch_slots: int = 0,
     ) -> int:
-        """Allocate GPU slab, optional scratch slab, and live slot maps (unloading any old slab first).
+        """Allocate VRAM, optional scratch, and automatic mapped-host fallback slabs.
 
-        Returns the number of allocated main slab slots. Passing neither `max_slots`
-        nor `vram_budget` allocates full-VRAM slots for all registered experts.
+        Unloads any existing slabs first (zero 2x peak VRAM spike). Experts that
+        fit in VRAM are loaded directly into the VRAM slab; any remaining experts
+        are placed exclusively in a single GPU-mapped pinned host slab (`1.0x`
+        placement + 1 spare slot for zero-memcpy `promote()` swaps).
+
+        Returns the number of allocated main VRAM slab slots (`0` in 0-VRAM mode).
         """
         if max_slots is not None and vram_budget is not None:
             raise ValueError("Specify at most one of max_slots or vram_budget.")
@@ -472,82 +540,123 @@ class ExpertPool:
         if sc < 0:
             raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
 
-        if max_slots is not None:
-            target_slots = _require_int(max_slots, "max_slots")
-            if target_slots <= 0:
-                raise ValueError(f"max_slots must be > 0; got {target_slots}.")
-        elif vram_budget is not None:
-            target_slots = self.slots_for_budget(vram_budget, scratch_slots=sc)
-            if target_slots <= 0:
-                raise ValueError(
-                    f"vram_budget={vram_budget} cannot fit even 1 expert slot "
-                    f"(record_stride={self.schema.record_stride}, scratch_slots={sc}, "
-                    f"slot_map_bytes={self.slot_map_bytes})."
-                )
-        else:
-            target_slots = self.total_registered_experts
-            if target_slots <= 0:
-                raise ValueError(
-                    "ExpertPool.load() with no max_slots/vram_budget requires registered groups."
-                )
+        target_slots = self._resolve_target_slots(
+            max_slots=max_slots, vram_budget=vram_budget, sc=sc
+        )
+        cold = max(0, self._total_experts - target_slots)
+        is_hybrid = target_slots > 0 and cold > 0
+        host_slots = cold + 1 if is_hybrid else cold
 
-        if self.is_loaded:
+        if host_slots > 0:
+            if self.device.type == "cpu" and self.host.runtime.backend != "fake":
+                raise ValueError("Mapped host fallback on device='cpu' requires GpuRuntime.fake().")
+            if self.device.type == "cuda" and self.host.runtime.backend == "fake":
+                raise ValueError("Mapped host fallback on CUDA/HIP requires a real GpuRuntime.")
+
+        if self.is_loaded or bool(self._raw.stats()["poisoned"]):
             self.unload()
 
+        stride = self.schema.record_stride
+        dev_idx = 0 if self.device.type != "cuda" else int(self.device.index or 0)
+        host_buf = (
+            self.host.runtime.alloc_mapped_host(host_slots * stride) if host_slots > 0 else None
+        )
+
         with torch.inference_mode(False), self._device_ctx():
-            new_slab = torch.empty(
-                (target_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device
-            )
-            new_scratch = (
-                torch.empty((sc, self.schema.record_stride), dtype=torch.uint8, device=self.device)
-                if sc > 0
+            new_slab = (
+                torch.empty((target_slots, stride), dtype=torch.uint8, device=self.device)
+                if target_slots > 0
                 else None
             )
-            new_maps: dict[Hashable, torch.Tensor] = {
-                name: torch.full(
-                    (self._group_num_experts[gid],), -1, dtype=torch.int32, device=self.device
-                )
-                for name, gid in self._group_id_to_int.items()
-            }
-            new_views = _make_strided_views(new_slab, self.schema)
+            new_scratch = (
+                torch.empty((sc, stride), dtype=torch.uint8, device=self.device) if sc > 0 else None
+            )
+            new_host_slab = (
+                torch.from_dlpack(host_buf.as_dlpack(dev_idx)).view(host_slots, stride)
+                if host_buf is not None
+                else None
+            )
+            new_vram_views = None if new_slab is None else _make_strided_views(new_slab, self.schema)
             new_scratch_views = (
                 None if new_scratch is None else _make_strided_views(new_scratch, self.schema)
             )
+            new_host_views = (
+                None if new_host_slab is None else _make_strided_views(new_host_slab, self.schema)
+            )
+            new_vram_maps_buf = (
+                torch.full((self._total_experts,), -1, dtype=torch.int32, device=self.device)
+                if target_slots > 0
+                else None
+            )
+            new_host_maps_buf = (
+                torch.full((self._total_experts,), -1, dtype=torch.int32, device=self.device)
+                if host_slots > 0
+                else None
+            )
+            new_hit_counts_buf = (
+                torch.zeros((self._total_experts,), dtype=torch.int32, device=self.device)
+                if is_hybrid
+                else None
+            )
             if self._copy_stream_obj is not None:
                 self._copy_stream_obj.wait_stream(torch.cuda.current_stream(self.device))
+                if new_scratch is not None:
+                    new_scratch.record_stream(self._copy_stream_obj)
 
         self._raw.load(
-            int(new_slab.data_ptr()),
+            0 if new_slab is None else int(new_slab.data_ptr()),
             target_slots,
             0 if new_scratch is None else int(new_scratch.data_ptr()),
             sc,
-            [(gid, int(new_maps[name].data_ptr())) for name, gid in self._group_id_to_int.items()],
+            host_buf,
+            host_slots,
+            0 if new_vram_maps_buf is None else int(new_vram_maps_buf.data_ptr()),
+            0 if new_host_maps_buf is None else int(new_host_maps_buf.data_ptr()),
+            0 if new_hit_counts_buf is None else int(new_hit_counts_buf.data_ptr()),
+            self._copy_stream_handle(),
         )
-        self._slab = new_slab
+        self._vram_slab = new_slab
         self._scratch = new_scratch
-        self._views = new_views
+        self._host_slab = new_host_slab
+        self._vram_views = new_vram_views
         self._scratch_views = new_scratch_views
-        self._gpu_slot_maps = new_maps
+        self._host_views = new_host_views
+        self._vram_maps_buf = new_vram_maps_buf
+        self._host_maps_buf = new_host_maps_buf
+        self._hit_counts_buf = new_hit_counts_buf
+        self._vram_slot_maps = self._slice_flat(new_vram_maps_buf)
+        self._host_slot_maps = self._slice_flat(new_host_maps_buf)
+        self._hit_counts = self._slice_flat(new_hit_counts_buf)
         return target_slots
 
     def unload(self) -> None:
-        """Free GPU slab, scratch, and live slot maps while keeping `HostStore` RAM warm."""
-        if not self.is_loaded:
+        """Free GPU slabs, mapped host slab, and poisoned state while keeping groups registered."""
+        if not self.is_loaded and not bool(self._raw.stats()["poisoned"]):
             return
-        quiesce = [self._compute_stream_handle(), self._copy_stream_handle()]
-        self._raw.unload(quiesce)
-        self._slab = None
+        self._raw.unload([self._compute_stream_handle(), self._copy_stream_handle()])
+        self._vram_slab = None
         self._scratch = None
-        self._views = None
+        self._host_slab = None
+        self._vram_views = None
         self._scratch_views = None
-        self._gpu_slot_maps.clear()
+        self._host_views = None
+        self._vram_maps_buf = None
+        self._host_maps_buf = None
+        self._hit_counts_buf = None
+        self._vram_slot_maps.clear()
+        self._host_slot_maps.clear()
+        self._hit_counts.clear()
 
     def register_group(
         self,
         group_id: Hashable,
         experts: Sequence[Mapping[str, WeightSource]],
     ) -> None:
-        """Register one MoE layer's experts as 1-DMA packed records in `HostStore`."""
+        """Register one MoE layer's experts as 1-DMA packed records while unloaded."""
+        if self.is_loaded:
+            raise RuntimeError(
+                "cannot register_group while ExpertPool is loaded; call unload() first."
+            )
         if group_id in self._group_id_to_int:
             raise ValueError(f"Expert group {group_id!r} already registered.")
         if not experts:
@@ -574,89 +683,66 @@ class ExpertPool:
                 fields.append((spec.record_offset, src))
             weight_ids.append(self.host.register_packed_record(self.schema.record_stride, fields))
 
-        gpu_map: torch.Tensor | None = None
-        if self.is_loaded:
-            with torch.inference_mode(False), self._device_ctx():
-                gpu_map = torch.full((len(experts),), -1, dtype=torch.int32, device=self.device)
-                if self._copy_stream_obj is not None:
-                    self._copy_stream_obj.wait_stream(torch.cuda.current_stream(self.device))
-        self._raw.register_group(gid, weight_ids, 0 if gpu_map is None else int(gpu_map.data_ptr()))
+        self._raw.register_group(gid, weight_ids)
         self._group_id_to_int[group_id] = gid
-        self._group_num_experts[gid] = len(experts)
-        if gpu_map is not None:
-            self._gpu_slot_maps[group_id] = gpu_map
+        self._group_slices[group_id] = (self._total_experts, len(experts))
+        self._total_experts += len(experts)
 
-    def _resolve_gids(self, groups: Iterable[Hashable] | None) -> tuple[list[Hashable], list[int]]:
-        names = list(self._group_id_to_int.keys()) if groups is None else list(dict.fromkeys(groups))
-        gids = [self._group_id_to_int[g] for g in names]
-        return names, gids
-
-    def is_resident(self, groups: Iterable[Hashable] | None = None) -> bool:
-        _, gids = self._resolve_gids(groups)
-        return self._raw.is_all_resident(gids)
+    def _resolve_names(self, groups: Iterable[Hashable] | None) -> list[Hashable]:
+        if groups is None:
+            return list(self._group_id_to_int.keys())
+        names = list(dict.fromkeys(groups))
+        for g in names:
+            if g not in self._group_id_to_int:
+                raise KeyError(g)
+        return names
 
     @contextlib.contextmanager
-    def resident_views(
-        self,
-        groups: Iterable[Hashable] | None = None,
-        *,
-        cache_in_ram: bool = False,
-    ) -> Iterator[ResidentExpertViews]:
-        """Borrow full-VRAM stable slab views & `expert_to_slot` maps (0 per-layer calls)."""
-        names, gids = self._resolve_gids(groups)
-        copy_s = self._copy_stream_handle()
+    def views(self, groups: Iterable[Hashable] | None = None) -> Iterator[ExpertViews]:
+        """Borrow graph-safe VRAM and/or mapped-host views & complementary slot maps.
+
+        Performs zero GPU allocations, zero syncs, and zero per-layer Rust calls
+        during forward. Between graph replays, call :meth:`promote` to swap hot
+        mapped-host experts into VRAM in place without recapturing graphs.
+        """
+        names = self._resolve_names(groups)
         comp_s = self._compute_stream_handle()
-        self._raw.begin_resident_session(gids, copy_s, cache_in_ram)
-        assert self._views is not None
-        assert self._slab is not None
+        self._raw.begin_session()
         try:
-            yield ResidentExpertViews(
-                views=self._views,
-                expert_to_slot=MappingProxyType({g: self._gpu_slot_maps[g] for g in names}),
-                slab=self._slab,
+            yield ExpertViews(
+                vram_views=self._vram_views,
+                host_views=self._host_views,
+                vram_slot_maps=MappingProxyType(
+                    {g: self._vram_slot_maps[g] for g in names if g in self._vram_slot_maps}
+                ),
+                host_slot_maps=MappingProxyType(
+                    {g: self._host_slot_maps[g] for g in names if g in self._host_slot_maps}
+                ),
+                hit_counts=MappingProxyType(
+                    {g: self._hit_counts[g] for g in names if g in self._hit_counts}
+                ),
+                vram_slab=self._vram_slab,
+                host_slab=self._host_slab,
                 record_stride=self.schema.record_stride,
             )
         finally:
-            self._raw.end_resident_session(comp_s)
+            self._raw.end_session(comp_s)
 
-    def stage_misses(
-        self,
-        group_id: Hashable,
-        miss_expert_ids: Sequence[int] | torch.Tensor,
-        *,
-        bypass: bool = False,
-        record_stats: bool | None = None,
-    ) -> tuple[list[tuple[int, int]], bool, list[int]]:
-        """Zero-stall GPU miss-list entry point: stage missed experts and update live GPU slot map.
-
-        Returns `(staged_pairs, in_scratch, remaining_misses)`. Caller must call
-        `release_wave([sid for _, sid in staged_pairs], in_scratch=in_scratch)`
-        after enqueuing the miss kernel on the compute stream.
-        """
-        gid = self._group_id_to_int[group_id]
-        ids = _normalize_expert_ids(miss_expert_ids)
-        eff_stats = (not bypass) if record_stats is None else record_stats
-        pairs, in_scratch, _fast, remaining = self._raw.stage_misses(
-            gid, ids, self._copy_stream_handle(), self._compute_stream_handle(), bypass, eff_stats
-        )
-        return pairs, in_scratch, remaining
-
-    def release_wave(self, slot_ids: Sequence[int], *, in_scratch: bool = False) -> int:
-        """Stamp one shared deli-ticket releasing `slot_ids` after compute enqueue."""
-        return self._raw.release_wave(list(slot_ids), in_scratch, self._compute_stream_handle())
+    def promote(self, *, max_promotions: int = 8) -> int:
+        """Step-boundary adaptive promotion: consume GPU `hit_counts` and swap hot host experts into VRAM."""
+        limit = _require_int(max_promotions, "max_promotions")
+        if limit < 0:
+            raise ValueError(f"max_promotions must be >= 0; got {limit}.")
+        return self._raw.promote(limit, self._copy_stream_handle(), self._compute_stream_handle())
 
     @contextlib.contextmanager
     def waves(
         self,
         group_id: Hashable,
         expert_ids: Sequence[int] | torch.Tensor,
-        *,
-        bypass: bool = False,
-        record_stats: bool | None = None,
     ) -> Iterator[Iterator[ExpertWave]]:
-        """Hit-first wave iterator (simple fallback & prefill `bypass=True` streaming)."""
+        """Prefill wave iterator: executes VRAM hits first, then streams misses via scratch."""
         gid = self._group_id_to_int[group_id]
-        eff_stats = (not bypass) if record_stats is None else record_stats
         comp_s = self._compute_stream_handle()
         copy_s = self._copy_stream_handle()
 
@@ -664,64 +750,52 @@ class ExpertPool:
             ids = _normalize_expert_ids(expert_ids)
             if not ids:
                 return
-            hit_pairs, _in_sc, fast_path, remaining = self._raw.acquire_hits(
-                gid, ids, comp_s, eff_stats
-            )
-            assert self._views is not None
+            hit_pairs, remaining = self._raw.acquire_vram_hits(gid, ids)
             wave_idx = 0
-            if fast_path:
-                num_e = self._group_num_experts[gid]
-                yield ExpertWave(
-                    index=0,
-                    group_id=group_id,
-                    expert_ids=tuple(range(num_e)),
-                    slot_ids=(),
-                    expert_to_slot=self._gpu_slot_maps[group_id],
-                    views=self._views,
-                    is_hit_wave=True,
-                    in_scratch=False,
-                )
-                return
-
             if hit_pairs:
+                assert self._vram_views is not None
                 hit_sids = tuple(s for _, s in hit_pairs)
                 try:
+                    wave_map = (
+                        self._vram_slot_maps[group_id]
+                        if not remaining
+                        else self._build_wave_map(group_id, hit_pairs)
+                    )
                     yield ExpertWave(
                         index=wave_idx,
                         group_id=group_id,
                         expert_ids=tuple(e for e, _ in hit_pairs),
                         slot_ids=hit_sids,
-                        expert_to_slot=self._build_wave_map(gid, hit_pairs),
-                        views=self._views,
+                        expert_to_slot=wave_map,
+                        views=self._vram_views,
                         is_hit_wave=True,
                         in_scratch=False,
                     )
                 finally:
-                    self._raw.release_wave(list(hit_sids), False, comp_s)
+                    self._raw.end_session(comp_s)
                 wave_idx += 1
 
             while remaining:
-                pairs, in_scratch, _fp, remaining = self._raw.stage_misses(
-                    gid, remaining, copy_s, comp_s, bypass, eff_stats
-                )
+                pairs, remaining = self._raw.stage_scratch(gid, remaining, copy_s, comp_s)
                 if not pairs:
-                    raise RuntimeError(f"No available expert slots for group {group_id!r} misses {remaining}.")
+                    raise RuntimeError(
+                        f"No available scratch slots for group {group_id!r} experts {remaining}."
+                    )
+                assert self._scratch_views is not None
                 sids = tuple(s for _, s in pairs)
-                views = self._scratch_views if in_scratch else self._views
-                assert views is not None
                 try:
                     yield ExpertWave(
                         index=wave_idx,
                         group_id=group_id,
                         expert_ids=tuple(e for e, _ in pairs),
                         slot_ids=sids,
-                        expert_to_slot=self._build_wave_map(gid, pairs),
-                        views=views,
+                        expert_to_slot=self._build_wave_map(group_id, pairs),
+                        views=self._scratch_views,
                         is_hit_wave=False,
-                        in_scratch=in_scratch,
+                        in_scratch=True,
                     )
                 finally:
-                    self._raw.release_wave(list(sids), in_scratch, comp_s)
+                    self._raw.release_scratch(list(sids), comp_s)
                 wave_idx += 1
 
         gen = _gen()
@@ -730,17 +804,13 @@ class ExpertPool:
         finally:
             gen.close()
 
-    def _build_wave_map(self, gid: int, pairs: Sequence[tuple[int, int]]) -> torch.Tensor:
-        num_e = self._group_num_experts[gid]
+    def _build_wave_map(self, group_id: Hashable, pairs: Sequence[tuple[int, int]]) -> torch.Tensor:
+        _, num_e = self._group_slices[group_id]
         mapping = [-1] * num_e
         for eid, sid in pairs:
             mapping[eid] = sid
         with self._device_ctx():
             return torch.tensor(mapping, dtype=torch.int32, device=self.device)
-
-    def prefetch(self, group_id: Hashable, expert_ids: Sequence[int] | torch.Tensor) -> int:
-        gid = self._group_id_to_int[group_id]
-        return self._raw.prefetch(gid, _normalize_expert_ids(expert_ids), self._copy_stream_handle())
 
     def pin(self, group_id: Hashable, expert_ids: Sequence[int]) -> int:
         gid = self._group_id_to_int[group_id]

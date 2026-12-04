@@ -63,12 +63,17 @@ Pause and discuss tradeoffs with the user before:
   `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
   free a Tier 2a/2b slab or `MappedHostBuffer` while any GPU kernel or async H2D
   DMA referencing it may still be in flight.
-- **CUDA/HIP Graph safety:** Full-VRAM resident paths (`load(vram_budget=None)`,
-  `resident_views()`) must perform zero cross-stream event waits during forward.
-  Never call `stream_query` while a stream is capturing.
-- **Step-boundary mutations:** `ExpertPool.unload()` / `ExpertPool.load()`,
-  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` are step-boundary
-  operations that synchronize in-flight GPU work before mutating backing buffers.
+- **CUDA/HIP Graph safety:** `ExpertPool.views()` (full-VRAM, hybrid, and
+  0-VRAM) and full-VRAM `ModelLoader` paths must perform zero cross-stream
+  event waits during forward. Never call `stream_query` or drop
+  `MappedHostBuffer`/DLPack handles (`ExpertViews`, `ExpertPool`) while
+  a stream is capturing (`hipHostFree`/`cudaFreeHost` invalidates capture).
+- **Step-boundary mutations:** `ExpertPool.unload()` / `ExpertPool.load()` /
+  `ExpertPool.promote()`, `HostStore.set_budgets()`, and
+  `CollectiveGroup.reset()` are step-boundary operations that synchronize
+  in-flight GPU work before mutating backing buffers. If a mutating `promote()`
+  DMA or a session/scratch stamp fails, `ExpertPool` poisons itself until
+  `unload()` (which device-synchronizes before releasing slabs).
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.

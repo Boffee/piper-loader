@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertPool, ExpertPoolConfig, FakeGpuRuntime,
+    DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertLoadArgs, ExpertPool, FakeGpuRuntime,
     GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, LoaderError, MappedHostBuffer,
-    PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle,
-    TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
+    MappedHostLease, PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout,
+    StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -15,7 +16,7 @@ use pyo3::types::{PyBytes, PyDict};
 
 create_exception!(piper_loader._core, CheckpointError, PyRuntimeError);
 
-type PyWaveTuple = (Vec<(u32, u32)>, bool, bool, Vec<u32>);
+type PyWaveTuple = (Vec<(u32, u32)>, Vec<u32>);
 
 fn to_py_err(err: LoaderError) -> PyErr {
     match err {
@@ -318,7 +319,9 @@ impl PyGpuRuntime {
 
     fn alloc_mapped_host(&self, size: usize) -> PyResult<PyMappedHostBuffer> {
         let buf = MappedHostBuffer::alloc(self.inner.clone(), size).map_err(to_py_err)?;
-        Ok(PyMappedHostBuffer { inner: buf })
+        Ok(PyMappedHostBuffer {
+            inner: Arc::new(buf),
+        })
     }
 
     fn fake_set_auto_ready(&self, auto_ready: bool) -> PyResult<()> {
@@ -371,6 +374,15 @@ impl PyGpuRuntime {
         Ok(())
     }
 
+    fn fake_set_fail_h2d_on_call(&self, call_index: u64) -> PyResult<()> {
+        let f = self
+            .fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
+        f.set_fail_h2d_on_call(call_index);
+        Ok(())
+    }
+
     fn fake_complete_all_events(&self) -> PyResult<()> {
         let f = self
             .fake
@@ -408,9 +420,174 @@ impl PyGpuRuntime {
     }
 }
 
+// --- DLPack zero-copy export for MappedHostBuffer ---------------------------
+
+const DL_DEVICE_CPU: i32 = 1;
+const DL_DEVICE_CUDA: i32 = 2;
+const DL_DEVICE_ROCM: i32 = 10;
+const DL_DTYPE_UINT: u8 = 1;
+
+#[repr(C)]
+struct DLDevice {
+    device_type: i32,
+    device_id: i32,
+}
+
+#[repr(C)]
+struct DLDataType {
+    code: u8,
+    bits: u8,
+    lanes: u16,
+}
+
+#[repr(C)]
+struct DLTensor {
+    data: *mut c_void,
+    device: DLDevice,
+    ndim: i32,
+    dtype: DLDataType,
+    shape: *mut i64,
+    strides: *mut i64,
+    byte_offset: u64,
+}
+
+#[repr(C)]
+struct DLManagedTensor {
+    dl_tensor: DLTensor,
+    manager_ctx: *mut c_void,
+    deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
+}
+
+#[repr(C)]
+struct DlpackManaged {
+    managed: DLManagedTensor,
+    shape: i64,
+    _lease: MappedHostLease,
+}
+
+unsafe extern "C" fn dlpack_deleter(ptr: *mut DLManagedTensor) {
+    if !ptr.is_null() {
+        // SAFETY: `managed` is the first field of `#[repr(C)] struct DlpackManaged`, allocated
+        // via `Box::into_raw` in `PyDlpackView::__dlpack__`, and released at most once.
+        drop(unsafe { Box::from_raw(ptr.cast::<DlpackManaged>()) });
+    }
+}
+
+unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut pyo3::ffi::PyObject) {
+    // SAFETY: `capsule` is a valid Python capsule passed by CPython during finalization.
+    // `PyCapsule_IsValid` never sets a Python exception and returns 0 once consumed (`"used_dltensor"`).
+    if unsafe { pyo3::ffi::PyCapsule_IsValid(capsule, c"dltensor".as_ptr()) } == 0 {
+        return;
+    }
+    // SAFETY: Capsule was verified valid with name `"dltensor"`.
+    let ptr = unsafe { pyo3::ffi::PyCapsule_GetPointer(capsule, c"dltensor".as_ptr()) };
+    if ptr.is_null() {
+        // SAFETY: Defensive hygiene so `tp_dealloc` never exits with an active Python error.
+        unsafe { pyo3::ffi::PyErr_Clear() };
+        return;
+    }
+    let managed = ptr.cast::<DLManagedTensor>();
+    // SAFETY: Unconsumed `"dltensor"` capsule still owns `managed` and its deleter.
+    if let Some(deleter) = unsafe { (*managed).deleter } {
+        unsafe { deleter(managed) };
+    }
+}
+
+#[pyclass(name = "DlpackView")]
+struct PyDlpackView {
+    buf: Arc<MappedHostBuffer>,
+    device_type: i32,
+    device_id: i32,
+}
+
+#[pymethods]
+impl PyDlpackView {
+    fn __dlpack_device__(&self) -> (i32, i32) {
+        (self.device_type, self.device_id)
+    }
+
+    #[pyo3(signature = (stream = None, max_version = None, dl_device = None, copy = None))]
+    fn __dlpack__<'py>(
+        &self,
+        py: Python<'py>,
+        stream: Option<Bound<'py, PyAny>>,
+        max_version: Option<Bound<'py, PyAny>>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = (stream, max_version);
+        if copy == Some(true) {
+            return Err(PyValueError::new_err(
+                "MappedHostBuffer DLPack export is zero-copy only (copy=True unsupported)",
+            ));
+        }
+        if let Some(target) = dl_device
+            && target != (self.device_type, self.device_id)
+        {
+            return Err(PyValueError::new_err(format!(
+                "DLPack device mismatch: requested {target:?}, buffer exported on ({}, {})",
+                self.device_type, self.device_id
+            )));
+        }
+
+        let lease = self.buf.lease(Some(self.device_id)).map_err(to_py_err)?;
+        let data_ptr = lease.data_ptr();
+        let size = i64::try_from(lease.size())
+            .map_err(|_| PyValueError::new_err("DLPack buffer size exceeds i64::MAX"))?;
+
+        let raw = Box::into_raw(Box::new(DlpackManaged {
+            managed: DLManagedTensor {
+                dl_tensor: DLTensor {
+                    data: data_ptr as *mut c_void,
+                    device: DLDevice {
+                        device_type: self.device_type,
+                        device_id: self.device_id,
+                    },
+                    ndim: 1,
+                    dtype: DLDataType {
+                        code: DL_DTYPE_UINT,
+                        bits: 8,
+                        lanes: 1,
+                    },
+                    shape: std::ptr::null_mut(),
+                    strides: std::ptr::null_mut(),
+                    byte_offset: 0,
+                },
+                manager_ctx: std::ptr::null_mut(),
+                deleter: Some(dlpack_deleter),
+            },
+            shape: size,
+            _lease: lease,
+        }));
+        // SAFETY: `raw` is a fresh unique raw pointer from `Box::into_raw`; deriving
+        // `&raw mut (*raw).shape` from `raw` preserves full Stacked Borrows provenance.
+        unsafe {
+            (*raw).managed.dl_tensor.shape = &raw mut (*raw).shape;
+        }
+        let managed = raw.cast::<DLManagedTensor>();
+
+        // SAFETY: `managed` is owned by the capsule until consumed or finalized by
+        // `dlpack_capsule_destructor`.
+        let cap_ptr = unsafe {
+            pyo3::ffi::PyCapsule_New(
+                managed.cast::<c_void>(),
+                c"dltensor".as_ptr(),
+                Some(dlpack_capsule_destructor),
+            )
+        };
+        if cap_ptr.is_null() {
+            // SAFETY: Capsule creation failed, so reclaim `managed` and drop `_lease`.
+            unsafe { dlpack_deleter(managed) };
+            return Err(PyErr::fetch(py));
+        }
+        // SAFETY: `cap_ptr` is a newly created owned Python object reference.
+        Ok(unsafe { Bound::from_owned_ptr(py, cap_ptr) })
+    }
+}
+
 #[pyclass(name = "MappedHostBuffer")]
 struct PyMappedHostBuffer {
-    inner: MappedHostBuffer,
+    inner: Arc<MappedHostBuffer>,
 }
 
 #[pymethods]
@@ -430,8 +607,32 @@ impl PyMappedHostBuffer {
         self.inner.is_closed()
     }
 
+    #[getter]
+    fn lease_count(&self) -> usize {
+        self.inner.lease_count()
+    }
+
     fn device_pointer(&self, device_id: i32) -> PyResult<usize> {
         self.inner.device_pointer(device_id).map_err(to_py_err)
+    }
+
+    /// Export this mapped host buffer as a 1-D contiguous `uint8[size]` DLPack view.
+    fn as_dlpack(&self, device_id: i32) -> PyResult<PyDlpackView> {
+        if device_id < 0 {
+            return Err(PyValueError::new_err(format!(
+                "device_id must be >= 0, got {device_id}"
+            )));
+        }
+        let (device_type, resolved_dev) = match self.inner.backend() {
+            GpuBackendKind::Cuda => (DL_DEVICE_CUDA, device_id),
+            GpuBackendKind::Hip => (DL_DEVICE_ROCM, device_id),
+            GpuBackendKind::Fake => (DL_DEVICE_CPU, 0),
+        };
+        Ok(PyDlpackView {
+            buf: Arc::clone(&self.inner),
+            device_type,
+            device_id: resolved_dev,
+        })
     }
 
     fn zero(&self) -> PyResult<()> {
@@ -745,25 +946,11 @@ struct PyExpertPool {
 #[pymethods]
 impl PyExpertPool {
     #[new]
-    #[pyo3(signature = (
-        host,
-        tickets,
-        record_stride,
-        slab_ptr,
-        max_slots,
-        scratch_ptr = 0,
-        scratch_slots = 0,
-        policy = "s3_fifo"
-    ))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (host, tickets, record_stride, policy = "s3_fifo"))]
     fn new(
         host: &PyHostStore,
         tickets: &PyTicketRing,
         record_stride: usize,
-        slab_ptr: usize,
-        max_slots: usize,
-        scratch_ptr: usize,
-        scratch_slots: usize,
         policy: &str,
     ) -> PyResult<Self> {
         let pol = PolicyKind::parse(policy).ok_or_else(|| {
@@ -774,14 +961,8 @@ impl PyExpertPool {
         let inner = ExpertPool::new(
             host.inner.clone(),
             tickets.inner.clone(),
-            ExpertPoolConfig {
-                record_stride,
-                slab_ptr,
-                max_slots,
-                scratch_ptr,
-                scratch_slots,
-                policy: pol,
-            },
+            record_stride,
+            pol,
         )
         .map_err(to_py_err)?;
         Ok(Self {
@@ -789,42 +970,131 @@ impl PyExpertPool {
         })
     }
 
-    #[pyo3(signature = (group_id, expert_weights, gpu_slot_map_ptr = 0))]
-    fn register_group(
-        &self,
-        group_id: u32,
-        expert_weights: Vec<u64>,
-        gpu_slot_map_ptr: usize,
-    ) -> PyResult<()> {
+    fn register_group(&self, group_id: u32, expert_weights: Vec<u64>) -> PyResult<()> {
         let weights = expert_weights.into_iter().map(WeightId).collect();
         self.inner
-            .register_group(group_id, weights, gpu_slot_map_ptr)
+            .register_group(group_id, weights)
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (group_ids = Vec::new()))]
-    fn is_all_resident(&self, group_ids: Vec<u32>) -> bool {
-        self.inner.is_all_resident(&group_ids)
-    }
-
-    #[pyo3(signature = (group_ids, copy_stream, cache_in_ram = true))]
-    fn begin_resident_session(
+    #[pyo3(signature = (
+        slab_ptr,
+        max_slots,
+        scratch_ptr,
+        scratch_slots,
+        host_slab,
+        host_slots,
+        gpu_vram_maps_ptr,
+        gpu_host_maps_ptr,
+        gpu_hit_counts_ptr,
+        copy_stream
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn load(
         &self,
         py: Python<'_>,
-        group_ids: Vec<u32>,
+        slab_ptr: usize,
+        max_slots: usize,
+        scratch_ptr: usize,
+        scratch_slots: usize,
+        host_slab: Option<&PyMappedHostBuffer>,
+        host_slots: usize,
+        gpu_vram_maps_ptr: usize,
+        gpu_host_maps_ptr: usize,
+        gpu_hit_counts_ptr: usize,
         copy_stream: usize,
-        cache_in_ram: bool,
     ) -> PyResult<()> {
         let pool = self.inner.clone();
+        let host_buf = host_slab.map(|b| Arc::clone(&b.inner));
         py.detach(move || {
-            pool.begin_resident_session(&group_ids, StreamHandle(copy_stream), cache_in_ram)
+            pool.load(ExpertLoadArgs {
+                slab_ptr,
+                max_slots,
+                scratch_ptr,
+                scratch_slots,
+                host_slab: host_buf,
+                host_slots,
+                gpu_vram_maps_ptr,
+                gpu_host_maps_ptr,
+                gpu_hit_counts_ptr,
+                copy_stream: StreamHandle(copy_stream),
+            })
         })
         .map_err(to_py_err)
     }
 
-    fn end_resident_session(&self, compute_stream: usize) -> PyResult<u64> {
+    #[pyo3(signature = (quiesce_streams = Vec::new()))]
+    fn unload(&self, py: Python<'_>, quiesce_streams: Vec<usize>) -> PyResult<()> {
+        let pool = self.inner.clone();
+        let streams: Vec<StreamHandle> = quiesce_streams.into_iter().map(StreamHandle).collect();
+        py.detach(move || pool.unload(&streams)).map_err(to_py_err)
+    }
+
+    fn begin_session(&self) -> PyResult<()> {
+        self.inner.begin_session().map_err(to_py_err)
+    }
+
+    fn end_session(&self, compute_stream: usize) -> PyResult<u64> {
         self.inner
-            .end_resident_session(StreamHandle(compute_stream))
+            .end_session(StreamHandle(compute_stream))
+            .map_err(to_py_err)
+    }
+
+    fn promote(
+        &self,
+        py: Python<'_>,
+        max_promotions: usize,
+        copy_stream: usize,
+        compute_stream: usize,
+    ) -> PyResult<usize> {
+        let pool = self.inner.clone();
+        py.detach(move || {
+            pool.promote(
+                max_promotions,
+                StreamHandle(copy_stream),
+                StreamHandle(compute_stream),
+            )
+        })
+        .map_err(to_py_err)
+    }
+
+    fn acquire_vram_hits(
+        &self,
+        group_id: u32,
+        active_expert_ids: Vec<u32>,
+    ) -> PyResult<PyWaveTuple> {
+        let res = self
+            .inner
+            .acquire_vram_hits(group_id, &active_expert_ids)
+            .map_err(to_py_err)?;
+        Ok((res.pairs, res.remaining))
+    }
+
+    fn stage_scratch(
+        &self,
+        py: Python<'_>,
+        group_id: u32,
+        expert_ids: Vec<u32>,
+        copy_stream: usize,
+        compute_stream: usize,
+    ) -> PyResult<PyWaveTuple> {
+        let pool = self.inner.clone();
+        let res = py
+            .detach(move || {
+                pool.stage_scratch(
+                    group_id,
+                    &expert_ids,
+                    StreamHandle(copy_stream),
+                    StreamHandle(compute_stream),
+                )
+            })
+            .map_err(to_py_err)?;
+        Ok((res.pairs, res.remaining))
+    }
+
+    fn release_scratch(&self, slot_ids: Vec<u32>, compute_stream: usize) -> PyResult<u64> {
+        self.inner
+            .release_scratch(&slot_ids, StreamHandle(compute_stream))
             .map_err(to_py_err)
     }
 
@@ -840,133 +1110,28 @@ impl PyExpertPool {
             .map_err(to_py_err)
     }
 
+    fn vram_slot_map(&self, group_id: u32) -> PyResult<Vec<i32>> {
+        self.inner.vram_slot_map(group_id).map_err(to_py_err)
+    }
+
     fn host_slot_map(&self, group_id: u32) -> PyResult<Vec<i32>> {
         self.inner.host_slot_map(group_id).map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (group_id, active_expert_ids, compute_stream, record_stats = true))]
-    fn acquire_hits(
-        &self,
-        py: Python<'_>,
-        group_id: u32,
-        active_expert_ids: Vec<u32>,
-        compute_stream: usize,
-        record_stats: bool,
-    ) -> PyResult<PyWaveTuple> {
-        let pool = self.inner.clone();
-        let res = py
-            .detach(move || {
-                pool.acquire_hits(
-                    group_id,
-                    &active_expert_ids,
-                    StreamHandle(compute_stream),
-                    record_stats,
-                )
-            })
-            .map_err(to_py_err)?;
-        Ok((
-            res.pairs,
-            res.in_scratch,
-            res.all_resident_fast_path,
-            res.remaining_misses,
-        ))
-    }
-
-    #[pyo3(signature = (group_id, miss_expert_ids, copy_stream, compute_stream, bypass = false, record_stats = true))]
-    #[allow(clippy::too_many_arguments)]
-    fn stage_misses(
-        &self,
-        py: Python<'_>,
-        group_id: u32,
-        miss_expert_ids: Vec<u32>,
-        copy_stream: usize,
-        compute_stream: usize,
-        bypass: bool,
-        record_stats: bool,
-    ) -> PyResult<PyWaveTuple> {
-        let pool = self.inner.clone();
-        let res = py
-            .detach(move || {
-                pool.stage_misses(
-                    group_id,
-                    &miss_expert_ids,
-                    StreamHandle(copy_stream),
-                    StreamHandle(compute_stream),
-                    bypass,
-                    record_stats,
-                )
-            })
-            .map_err(to_py_err)?;
-        Ok((
-            res.pairs,
-            res.in_scratch,
-            res.all_resident_fast_path,
-            res.remaining_misses,
-        ))
-    }
-
-    fn release_wave(
-        &self,
-        slot_ids: Vec<u32>,
-        in_scratch: bool,
-        compute_stream: usize,
-    ) -> PyResult<u64> {
-        self.inner
-            .release_wave(&slot_ids, in_scratch, StreamHandle(compute_stream))
-            .map_err(to_py_err)
-    }
-
-    fn prefetch(
-        &self,
-        py: Python<'_>,
-        group_id: u32,
-        expert_ids: Vec<u32>,
-        copy_stream: usize,
-    ) -> PyResult<usize> {
-        let pool = self.inner.clone();
-        py.detach(move || pool.prefetch(group_id, &expert_ids, StreamHandle(copy_stream)))
-            .map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (quiesce_streams = Vec::new()))]
-    fn unload(&self, py: Python<'_>, quiesce_streams: Vec<usize>) -> PyResult<()> {
-        let pool = self.inner.clone();
-        let streams: Vec<StreamHandle> = quiesce_streams.into_iter().map(StreamHandle).collect();
-        py.detach(move || pool.unload(&streams)).map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (slab_ptr, max_slots, scratch_ptr = 0, scratch_slots = 0, gpu_slot_maps = Vec::new()))]
-    fn load(
-        &self,
-        slab_ptr: usize,
-        max_slots: usize,
-        scratch_ptr: usize,
-        scratch_slots: usize,
-        gpu_slot_maps: Vec<(u32, usize)>,
-    ) -> PyResult<()> {
-        self.inner
-            .load(
-                slab_ptr,
-                max_slots,
-                scratch_ptr,
-                scratch_slots,
-                &gpu_slot_maps,
-            )
-            .map_err(to_py_err)
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.inner.stats();
         let d = PyDict::new(py);
         d.set_item("max_slots", st.max_slots)?;
+        d.set_item("host_slots", st.host_slots)?;
         d.set_item("scratch_slots", st.scratch_slots)?;
         d.set_item("resident_slots", st.resident_slots)?;
         d.set_item("pinned_slots", st.pinned_slots)?;
-        d.set_item("resident_locked", st.resident_locked)?;
+        d.set_item("active_sessions", st.active_sessions)?;
+        d.set_item("poisoned", st.poisoned)?;
         d.set_item("hits", st.hits)?;
         d.set_item("misses", st.misses)?;
         d.set_item("evictions", st.evictions)?;
-        d.set_item("fast_path_waves", st.fast_path_waves)?;
+        d.set_item("promotions", st.promotions)?;
         d.set_item("scratch_waves", st.scratch_waves)?;
         Ok(d)
     }
@@ -980,6 +1145,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTensorSlice>()?;
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;
+    m.add_class::<PyDlpackView>()?;
     m.add_class::<PyMappedHostBuffer>()?;
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;

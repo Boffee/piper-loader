@@ -6,10 +6,10 @@ from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
 from .collectives import CollectiveGroup, CollectiveTransportSelection
 from .experts import (
     ExpertPool,
+    ExpertViews,
     ExpertWave,
     FieldSpec,
     MoESlotLayout,
-    ResidentExpertViews,
     SlotSchema,
 )
 from .host_store import (
@@ -35,6 +35,7 @@ __all__ = [
     "CollectiveGroup",
     "CollectiveTransportSelection",
     "ExpertPool",
+    "ExpertViews",
     "ExpertWave",
     "FieldSpec",
     "FileSlice",
@@ -45,7 +46,6 @@ __all__ = [
     "ModelLoader",
     "QuantizedSpec",
     "RegisteredQuantized",
-    "ResidentExpertViews",
     "SafetensorsIndex",
     "SlotSchema",
     "TicketRing",
