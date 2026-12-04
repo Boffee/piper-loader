@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 import torch
+from piper_kernels.ops import MoEActivation, MoEWeights
 
 from . import _core
 from .checkpoint import WeightSource
@@ -21,10 +22,25 @@ from .host_store import (
 )
 
 _FIELD_ALIGN = 64
+_GATED_MOE_ACTIVATIONS: frozenset[str] = frozenset({"swiglu", "swiglu_clamped"})
 
 
 def _align_up(n: int, align: int) -> int:
     return (n + align - 1) & ~(align - 1)
+
+
+def _require_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int; got {type(value).__name__}.")
+    return value
+
+
+def _moe_gate_up_out(intermediate_size: int, activation_fn: MoEActivation) -> int:
+    if activation_fn == "gelu_tanh":
+        return intermediate_size
+    if activation_fn in _GATED_MOE_ACTIVATIONS:
+        return 2 * intermediate_size
+    raise ValueError(f"Unsupported MoE activation_fn: {activation_fn!r}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +90,7 @@ class SlotSchema:
                     if d <= 0:
                         raise ValueError(f"Field {name!r} shape dims must be > 0; got {shape}.")
                     elems *= d
-                elem_size = int(torch.empty(0, dtype=dtype).element_size())
+                elem_size = dtype.itemsize
                 nbytes = elems * elem_size
                 spec = FieldSpec(
                     name=name,
@@ -92,13 +108,167 @@ class SlotSchema:
         self.record_stride: int = max(_FIELD_ALIGN, offset)
 
 
+def _trellis_proj_fields(
+    prefix: str,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    bytes_per_block: int | None,
+    slot_bytes: int | None,
+) -> dict[str, int | tuple[torch.dtype, Sequence[int]]]:
+    if block_size <= 0 or in_features % block_size != 0:
+        raise ValueError(
+            f"{prefix} in_features ({in_features}) must be divisible by positive block_size ({block_size})."
+        )
+    if (bytes_per_block is None) == (slot_bytes is None):
+        raise ValueError(
+            f"{prefix} requires exactly one of bytes_per_block (uniform) or slot_bytes (variable-row)."
+        )
+    blocks = in_features // block_size
+    fields: dict[str, int | tuple[torch.dtype, Sequence[int]]] = {}
+    if bytes_per_block is not None:
+        fields[f"{prefix}_qdata"] = (torch.uint8, (out_features, blocks, bytes_per_block))
+    else:
+        assert slot_bytes is not None
+        fields[f"{prefix}_qdata"] = slot_bytes
+    fields[f"{prefix}_block_scales"] = (torch.uint8, (out_features, blocks))
+    fields[f"{prefix}_scale"] = (torch.float32, (out_features,))
+    if slot_bytes is not None:
+        fields[f"{prefix}_row_offsets"] = (torch.int32, (out_features + 1,))
+    return fields
+
+
+@dataclass(frozen=True, slots=True)
+class MoESlotLayout:
+    """1-DMA :class:`SlotSchema` + zero-copy `piper_kernels.ops.MoEWeights` bridge."""
+
+    schema: SlotSchema
+    logical_dtype: torch.dtype
+    group_size: int = 0
+    activation_fn: MoEActivation = "swiglu"
+    up_first: bool = False
+    gate_up_block_size: int = 0
+    down_block_size: int = 0
+    gate_bound: float | None = None
+    up_bound: float | None = None
+
+    @classmethod
+    def convrot_int8(
+        cls,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        logical_dtype: torch.dtype = torch.bfloat16,
+        group_size: int = 64,
+        activation_fn: MoEActivation = "swiglu",
+        up_first: bool = False,
+        gate_bound: float | None = None,
+        up_bound: float | None = None,
+    ) -> MoESlotLayout:
+        """Build a 1-DMA packed `SlotSchema` for `convrot_int8` `MoEWeights`."""
+        gate_up_out = _moe_gate_up_out(intermediate_size, activation_fn)
+        schema = SlotSchema(
+            {
+                "gate_up_qdata": (torch.int8, (gate_up_out, hidden_size)),
+                "gate_up_scale": (torch.float32, (gate_up_out,)),
+                "down_qdata": (torch.int8, (hidden_size, intermediate_size)),
+                "down_scale": (torch.float32, (hidden_size,)),
+            }
+        )
+        return cls(
+            schema=schema,
+            logical_dtype=logical_dtype,
+            group_size=group_size,
+            activation_fn=activation_fn,
+            up_first=up_first,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+        )
+
+    @classmethod
+    def convrot_trellis(  # noqa: PLR0913 - mirrors MoEWeights Trellis layout params
+        cls,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        gate_up_block_size: int,
+        down_block_size: int,
+        gate_up_bytes_per_block: int | None = None,
+        down_bytes_per_block: int | None = None,
+        gate_up_slot_bytes: int | None = None,
+        down_slot_bytes: int | None = None,
+        logical_dtype: torch.dtype = torch.bfloat16,
+        group_size: int = 64,
+        activation_fn: MoEActivation = "swiglu",
+        up_first: bool = False,
+        gate_bound: float | None = None,
+        up_bound: float | None = None,
+    ) -> MoESlotLayout:
+        """Build a 1-DMA packed `SlotSchema` for uniform or 2-D variable-row Trellis `MoEWeights`."""
+        gate_up_out = _moe_gate_up_out(intermediate_size, activation_fn)
+        fields: dict[str, int | tuple[torch.dtype, Sequence[int]]] = {}
+        fields.update(
+            _trellis_proj_fields(
+                "gate_up",
+                out_features=gate_up_out,
+                in_features=hidden_size,
+                block_size=gate_up_block_size,
+                bytes_per_block=gate_up_bytes_per_block,
+                slot_bytes=gate_up_slot_bytes,
+            )
+        )
+        fields.update(
+            _trellis_proj_fields(
+                "down",
+                out_features=hidden_size,
+                in_features=intermediate_size,
+                block_size=down_block_size,
+                bytes_per_block=down_bytes_per_block,
+                slot_bytes=down_slot_bytes,
+            )
+        )
+        return cls(
+            schema=SlotSchema(fields),
+            logical_dtype=logical_dtype,
+            group_size=group_size,
+            activation_fn=activation_fn,
+            up_first=up_first,
+            gate_up_block_size=gate_up_block_size,
+            down_block_size=down_block_size,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+        )
+
+    def wrap_views(self, views: Mapping[str, torch.Tensor]) -> MoEWeights:
+        """Wrap an `ExpertPool` slab, scratch, resident, or wave view map as zero-copy `MoEWeights`."""
+        return MoEWeights.from_quantized(
+            gate_up_qdata=views["gate_up_qdata"],
+            gate_up_scale=views["gate_up_scale"],
+            down_qdata=views["down_qdata"],
+            down_scale=views["down_scale"],
+            logical_dtype=self.logical_dtype,
+            group_size=self.group_size,
+            activation_fn=self.activation_fn,
+            up_first=self.up_first,
+            gate_up_block_scales=views.get("gate_up_block_scales"),
+            down_block_scales=views.get("down_block_scales"),
+            gate_up_row_offsets=views.get("gate_up_row_offsets"),
+            down_row_offsets=views.get("down_row_offsets"),
+            gate_up_block_size=self.gate_up_block_size,
+            down_block_size=self.down_block_size,
+            gate_bound=self.gate_bound,
+            up_bound=self.up_bound,
+        )
+
+
 def _make_strided_views(slab_u8: torch.Tensor, schema: SlotSchema) -> MappingProxyType[str, torch.Tensor]:
     """Build zero-copy native-dtype `[slots, *field_shape]` strided views over `slab_u8`."""
     num_slots, stride_bytes = int(slab_u8.shape[0]), int(slab_u8.shape[1])
     flat = slab_u8.reshape(-1)
     views: dict[str, torch.Tensor] = {}
     for f in schema.fields:
-        elem_bytes = int(torch.empty(0, dtype=f.dtype).element_size())
+        elem_bytes = f.dtype.itemsize
         if f.record_offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
             raise ValueError(
                 f"Field {f.name!r} alignment incompatible with dtype {f.dtype} ({elem_bytes}B)."
@@ -151,55 +321,90 @@ class ExpertPool:
         self,
         host: HostStore,
         schema: SlotSchema,
-        max_slots: int,
+        max_slots: int = 0,
         *,
         device: torch.device | str = "cuda",
         scratch_slots: int = 0,
         policy: str = "s3_fifo",
         tickets: TicketRing | None = None,
     ) -> None:
-        if max_slots <= 0:
-            raise ValueError("max_slots must be > 0.")
-        if scratch_slots < 0:
+        slots = _require_int(max_slots, "max_slots")
+        sc_slots = _require_int(scratch_slots, "scratch_slots")
+        if slots < 0:
+            raise ValueError("max_slots must be >= 0.")
+        if sc_slots < 0:
             raise ValueError("scratch_slots must be >= 0.")
+        if slots == 0 and sc_slots > 0:
+            raise ValueError(
+                "scratch_slots requires max_slots > 0 (or pass scratch_slots to load())."
+            )
         self.host = host
         self.schema = schema
         self.device = resolve_device(device)
         self.tickets = resolve_ticket_ring(host, self.device, tickets)
-        self._copy_stream_obj: Any = (
-            torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
-        )
-        with torch.inference_mode(False):
-            self._slab = torch.empty(
-                (max_slots, schema.record_stride), dtype=torch.uint8, device=self.device
-            )
-            self._scratch: torch.Tensor | None = (
-                torch.empty(
-                    (scratch_slots, schema.record_stride), dtype=torch.uint8, device=self.device
-                )
-                if scratch_slots > 0
-                else None
-            )
-        self._views = _make_strided_views(self._slab, schema)
-        self._scratch_views = (
-            None if self._scratch is None else _make_strided_views(self._scratch, schema)
-        )
+        if self.device.type == "cuda":
+            with self._device_ctx():
+                self._copy_stream_obj: Any = torch.cuda.Stream(device=self.device)
+        else:
+            self._copy_stream_obj = None
+
+        self._slab: torch.Tensor | None = None
+        self._scratch: torch.Tensor | None = None
+        self._views: MappingProxyType[str, torch.Tensor] | None = None
+        self._scratch_views: MappingProxyType[str, torch.Tensor] | None = None
+        self._group_id_to_int: dict[Hashable, int] = {}
+        self._group_num_experts: dict[int, int] = {}
+        self._gpu_slot_maps: dict[Hashable, torch.Tensor] = {}
         self._raw = _core.ExpertPool(
             host._raw,
             self.tickets._raw,
             schema.record_stride,
-            int(self._slab.data_ptr()),
-            max_slots,
-            0 if self._scratch is None else int(self._scratch.data_ptr()),
-            scratch_slots,
+            0,
+            0,
+            0,
+            0,
             policy,
         )
-        self._group_id_to_int: dict[Hashable, int] = {}
-        self._group_num_experts: dict[int, int] = {}
-        self._gpu_slot_maps: dict[Hashable, torch.Tensor] = {}
+        if slots > 0:
+            self.load(max_slots=slots, scratch_slots=sc_slots)
+
+    def _device_ctx(self) -> contextlib.AbstractContextManager[Any]:
+        return (
+            torch.cuda.device(self.device)
+            if self.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._slab is not None
+
+    @property
+    def max_slots(self) -> int:
+        return 0 if self._slab is None else int(self._slab.shape[0])
+
+    @property
+    def scratch_slots(self) -> int:
+        return 0 if self._scratch is None else int(self._scratch.shape[0])
+
+    @property
+    def total_registered_experts(self) -> int:
+        return sum(self._group_num_experts.values())
+
+    @property
+    def slot_map_bytes(self) -> int:
+        return self.total_registered_experts * 4
+
+    @property
+    def vram_bytes(self) -> int:
+        if not self.is_loaded:
+            return 0
+        return (self.max_slots + self.scratch_slots) * self.schema.record_stride + self.slot_map_bytes
 
     @property
     def views(self) -> Mapping[str, torch.Tensor]:
+        if self._views is None:
+            raise RuntimeError("ExpertPool is not loaded; call load() first.")
         return self._views
 
     @property
@@ -208,6 +413,8 @@ class ExpertPool:
 
     @property
     def slab(self) -> torch.Tensor:
+        if self._slab is None:
+            raise RuntimeError("ExpertPool is not loaded; call load() first.")
         return self._slab
 
     @property
@@ -224,6 +431,116 @@ class ExpertPool:
 
     def _compute_stream_handle(self) -> int:
         return current_stream_handle(self.device) if self.device.type == "cuda" else 1
+
+    def slots_for_budget(
+        self,
+        vram_budget: int,
+        *,
+        scratch_slots: int = 0,
+        cap_to_registered: bool = True,
+    ) -> int:
+        """Compute how many main slab slots fit in `vram_budget` (accounting for scratch and slot maps)."""
+        budget = _require_int(vram_budget, "vram_budget")
+        sc = _require_int(scratch_slots, "scratch_slots")
+        if budget < 0:
+            raise ValueError(f"vram_budget must be >= 0; got {budget}.")
+        if sc < 0:
+            raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
+        avail = budget - sc * self.schema.record_stride - self.slot_map_bytes
+        if avail <= 0:
+            return 0
+        slots = avail // self.schema.record_stride
+        if cap_to_registered and self.total_registered_experts > 0:
+            slots = min(slots, self.total_registered_experts)
+        return slots
+
+    def load(
+        self,
+        *,
+        max_slots: int | None = None,
+        vram_budget: int | None = None,
+        scratch_slots: int = 0,
+    ) -> int:
+        """Allocate GPU slab, optional scratch slab, and live slot maps (unloading any old slab first).
+
+        Returns the number of allocated main slab slots. Passing neither `max_slots`
+        nor `vram_budget` allocates full-VRAM slots for all registered experts.
+        """
+        if max_slots is not None and vram_budget is not None:
+            raise ValueError("Specify at most one of max_slots or vram_budget.")
+        sc = _require_int(scratch_slots, "scratch_slots")
+        if sc < 0:
+            raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
+
+        if max_slots is not None:
+            target_slots = _require_int(max_slots, "max_slots")
+            if target_slots <= 0:
+                raise ValueError(f"max_slots must be > 0; got {target_slots}.")
+        elif vram_budget is not None:
+            target_slots = self.slots_for_budget(vram_budget, scratch_slots=sc)
+            if target_slots <= 0:
+                raise ValueError(
+                    f"vram_budget={vram_budget} cannot fit even 1 expert slot "
+                    f"(record_stride={self.schema.record_stride}, scratch_slots={sc}, "
+                    f"slot_map_bytes={self.slot_map_bytes})."
+                )
+        else:
+            target_slots = self.total_registered_experts
+            if target_slots <= 0:
+                raise ValueError(
+                    "ExpertPool.load() with no max_slots/vram_budget requires registered groups."
+                )
+
+        if self.is_loaded:
+            self.unload()
+
+        with torch.inference_mode(False), self._device_ctx():
+            new_slab = torch.empty(
+                (target_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device
+            )
+            new_scratch = (
+                torch.empty((sc, self.schema.record_stride), dtype=torch.uint8, device=self.device)
+                if sc > 0
+                else None
+            )
+            new_maps: dict[Hashable, torch.Tensor] = {
+                name: torch.full(
+                    (self._group_num_experts[gid],), -1, dtype=torch.int32, device=self.device
+                )
+                for name, gid in self._group_id_to_int.items()
+            }
+            new_views = _make_strided_views(new_slab, self.schema)
+            new_scratch_views = (
+                None if new_scratch is None else _make_strided_views(new_scratch, self.schema)
+            )
+            if self._copy_stream_obj is not None:
+                self._copy_stream_obj.wait_stream(torch.cuda.current_stream(self.device))
+
+        self._raw.load(
+            int(new_slab.data_ptr()),
+            target_slots,
+            0 if new_scratch is None else int(new_scratch.data_ptr()),
+            sc,
+            [(gid, int(new_maps[name].data_ptr())) for name, gid in self._group_id_to_int.items()],
+        )
+        self._slab = new_slab
+        self._scratch = new_scratch
+        self._views = new_views
+        self._scratch_views = new_scratch_views
+        self._gpu_slot_maps = new_maps
+        return target_slots
+
+    def unload(self) -> None:
+        """Free GPU slab, scratch, and live slot maps while keeping `HostStore` RAM warm."""
+        if not self.is_loaded:
+            return
+        quiesce = [self._compute_stream_handle(), self._copy_stream_handle()]
+        self._raw.unload(quiesce)
+        self._slab = None
+        self._scratch = None
+        self._views = None
+        self._scratch_views = None
+        self._gpu_slot_maps.clear()
 
     def register_group(
         self,
@@ -257,12 +574,17 @@ class ExpertPool:
                 fields.append((spec.record_offset, src))
             weight_ids.append(self.host.register_packed_record(self.schema.record_stride, fields))
 
-        with torch.inference_mode(False):
-            gpu_map = torch.full((len(experts),), -1, dtype=torch.int32, device=self.device)
-        self._raw.register_group(gid, weight_ids, int(gpu_map.data_ptr()))
+        gpu_map: torch.Tensor | None = None
+        if self.is_loaded:
+            with torch.inference_mode(False), self._device_ctx():
+                gpu_map = torch.full((len(experts),), -1, dtype=torch.int32, device=self.device)
+                if self._copy_stream_obj is not None:
+                    self._copy_stream_obj.wait_stream(torch.cuda.current_stream(self.device))
+        self._raw.register_group(gid, weight_ids, 0 if gpu_map is None else int(gpu_map.data_ptr()))
         self._group_id_to_int[group_id] = gid
         self._group_num_experts[gid] = len(experts)
-        self._gpu_slot_maps[group_id] = gpu_map
+        if gpu_map is not None:
+            self._gpu_slot_maps[group_id] = gpu_map
 
     def _resolve_gids(self, groups: Iterable[Hashable] | None) -> tuple[list[Hashable], list[int]]:
         names = list(self._group_id_to_int.keys()) if groups is None else list(dict.fromkeys(groups))
@@ -285,6 +607,8 @@ class ExpertPool:
         copy_s = self._copy_stream_handle()
         comp_s = self._compute_stream_handle()
         self._raw.begin_resident_session(gids, copy_s, cache_in_ram)
+        assert self._views is not None
+        assert self._slab is not None
         try:
             yield ResidentExpertViews(
                 views=self._views,
@@ -343,6 +667,7 @@ class ExpertPool:
             hit_pairs, _in_sc, fast_path, remaining = self._raw.acquire_hits(
                 gid, ids, comp_s, eff_stats
             )
+            assert self._views is not None
             wave_idx = 0
             if fast_path:
                 num_e = self._group_num_experts[gid]
@@ -410,7 +735,8 @@ class ExpertPool:
         mapping = [-1] * num_e
         for eid, sid in pairs:
             mapping[eid] = sid
-        return torch.tensor(mapping, dtype=torch.int32, device=self.device)
+        with self._device_ctx():
+            return torch.tensor(mapping, dtype=torch.int32, device=self.device)
 
     def prefetch(self, group_id: Hashable, expert_ids: Sequence[int] | torch.Tensor) -> int:
         gid = self._group_id_to_int[group_id]
@@ -423,40 +749,6 @@ class ExpertPool:
     def unpin(self, group_id: Hashable, expert_ids: Sequence[int]) -> int:
         gid = self._group_id_to_int[group_id]
         return self._raw.unpin_experts(gid, [int(e) for e in expert_ids])
-
-    def resize(self, new_max_slots: int, *, new_scratch_slots: int | None = None) -> None:
-        """Step-boundary dynamic resize preserving the hottest resident experts via D2D copy."""
-        if new_max_slots <= 0:
-            raise ValueError("new_max_slots must be > 0.")
-        eff_scratch = (
-            (0 if self._scratch is None else int(self._scratch.shape[0]))
-            if new_scratch_slots is None
-            else new_scratch_slots
-        )
-        with torch.inference_mode(False):
-            new_slab = torch.empty(
-                (new_max_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device
-            )
-            new_scratch = (
-                torch.empty(
-                    (eff_scratch, self.schema.record_stride), dtype=torch.uint8, device=self.device
-                )
-                if eff_scratch > 0
-                else None
-            )
-        self._raw.resize(
-            int(new_slab.data_ptr()),
-            new_max_slots,
-            0 if new_scratch is None else int(new_scratch.data_ptr()),
-            eff_scratch,
-            self._copy_stream_handle(),
-        )
-        self._slab = new_slab
-        self._scratch = new_scratch
-        self._views = _make_strided_views(new_slab, self.schema)
-        self._scratch_views = (
-            None if new_scratch is None else _make_strided_views(new_scratch, self.schema)
-        )
 
     def stats(self) -> dict[str, Any]:
         return self._raw.stats()

@@ -69,6 +69,7 @@ struct PoolInner {
     scratch_active: Vec<bool>,
 
     groups: HashMap<u32, GroupState>,
+    policy_kind: PolicyKind,
     policy: Box<dyn ExpertPolicy>,
 
     resident_locked: bool,
@@ -92,7 +93,7 @@ struct PoolInner {
 /// - **Simple wave mode (`acquire_hits` + `stage_misses`):**
 ///   Classic hit-first wave execution with pluggable Rust eviction (`s3_fifo`,
 ///   `w_tinylfu`, `lru`), 1-wave prefill scratch (`bypass=True`), engine-side
-///   `prefetch()` and `pin()`/`unpin()`, and step-boundary-only `resize()`.
+///   `prefetch()` and `pin()`/`unpin()`, and step-boundary `unload()` / `load()`.
 pub struct ExpertPool {
     host: Arc<HostStore>,
     tickets: Arc<TicketRing>,
@@ -124,9 +125,20 @@ impl ExpertPool {
             scratch_slots,
             policy,
         } = cfg;
-        if record_stride == 0 || max_slots == 0 {
+        if record_stride == 0 {
             return Err(LoaderError::InvalidArgument(
-                "record_stride and max_slots must be > 0".into(),
+                "record_stride must be > 0".into(),
+            ));
+        }
+        if max_slots == 0 {
+            if slab_ptr != 0 || scratch_slots != 0 || scratch_ptr != 0 {
+                return Err(LoaderError::InvalidArgument(
+                    "unloaded ExpertPool (max_slots == 0) requires slab_ptr == 0 and scratch_slots == 0".into(),
+                ));
+            }
+        } else if slab_ptr == 0 || (scratch_slots > 0) != (scratch_ptr != 0) {
+            return Err(LoaderError::InvalidArgument(
+                "loaded ExpertPool requires non-null slab_ptr and matching scratch_slots/scratch_ptr".into(),
             ));
         }
         Ok(Self {
@@ -148,6 +160,7 @@ impl ExpertPool {
                 scratch_reader_ticket: vec![0; scratch_slots],
                 scratch_active: vec![false; scratch_slots],
                 groups: HashMap::new(),
+                policy_kind: policy,
                 policy: make_policy(policy, max_slots),
                 resident_locked: false,
                 resident_lock_count: 0,
@@ -207,7 +220,7 @@ impl ExpertPool {
     #[must_use]
     pub fn is_all_resident(&self, group_ids: &[u32]) -> bool {
         let g = self.inner.lock();
-        if g.groups.is_empty() {
+        if g.max_slots == 0 || g.groups.is_empty() {
             return false;
         }
         if group_ids.is_empty() {
@@ -227,7 +240,7 @@ impl ExpertPool {
     ///
     /// Preloads all missing experts across `group_ids` (or all groups if empty),
     /// syncs live GPU `expert_to_slot` maps, host-synchronizes once so all slots
-    /// have `ready_ticket == 0`, and locks the pool against eviction/resize until
+    /// have `ready_ticket == 0`, and locks the pool against eviction/unload until
     /// `end_resident_session()` is called.
     pub fn begin_resident_session(
         &self,
@@ -237,6 +250,11 @@ impl ExpertPool {
     ) -> Result<()> {
         let (target_groups, to_stage, maps_to_upload) = {
             let mut g = self.inner.lock();
+            if g.max_slots == 0 || g.slab_ptr == 0 {
+                return Err(LoaderError::State(
+                    "ExpertPool is not loaded; call load() first".into(),
+                ));
+            }
             let target_groups: Vec<u32> = if group_ids.is_empty() {
                 let mut ids: Vec<u32> = g.groups.keys().copied().collect();
                 ids.sort_unstable();
@@ -462,6 +480,11 @@ impl ExpertPool {
     ) -> Result<ExpertWaveResult> {
         let (result, max_ready) = {
             let mut g = self.inner.lock();
+            if g.max_slots == 0 || g.slab_ptr == 0 {
+                return Err(LoaderError::State(
+                    "ExpertPool is not loaded; call load() first".into(),
+                ));
+            }
             let gr = g.groups.get(&group_id).ok_or_else(|| {
                 LoaderError::InvalidArgument(format!("unknown group_id {group_id}"))
             })?;
@@ -555,6 +578,11 @@ impl ExpertPool {
 
         let (plan, gpu_map_update, slab_ptr, stride) = {
             let mut g = self.inner.lock();
+            if g.max_slots == 0 || g.slab_ptr == 0 {
+                return Err(LoaderError::State(
+                    "ExpertPool is not loaded; call load() first".into(),
+                ));
+            }
             if g.resident_locked {
                 return Err(LoaderError::State(
                     "cannot stage evicting misses while resident session is active".into(),
@@ -694,6 +722,11 @@ impl ExpertPool {
     ) -> Result<ExpertWaveResult> {
         let (staged, remaining, scratch_ptr, stride) = {
             let mut g = self.inner.lock();
+            if g.max_slots == 0 || g.slab_ptr == 0 {
+                return Err(LoaderError::State(
+                    "ExpertPool is not loaded; call load() first".into(),
+                ));
+            }
             if g.scratch_slots == 0 || g.scratch_ptr == 0 {
                 return Err(LoaderError::Capacity(
                     "bypass=True requires scratch_slots > 0".into(),
@@ -797,6 +830,11 @@ impl ExpertPool {
     ) -> Result<usize> {
         let (staged, gpu_map_updates, slab_ptr, stride) = {
             let mut g = self.inner.lock();
+            if g.max_slots == 0 || g.slab_ptr == 0 {
+                return Err(LoaderError::State(
+                    "ExpertPool is not loaded; call load() first".into(),
+                ));
+            }
             if g.resident_locked {
                 return Ok(0);
             }
@@ -889,138 +927,109 @@ impl ExpertPool {
         Ok(staged.len())
     }
 
-    /// Step-boundary dynamic resize: rejects while resident-locked or any wave
-    /// is active, host-synchronizes pending tickets, D2D-copies the hottest
-    /// retained experts into the caller's newly allocated `new_slab_ptr`, and
-    /// refreshes all live GPU slot maps.
-    pub fn resize(
-        &self,
-        new_slab_ptr: usize,
-        new_max_slots: usize,
-        new_scratch_ptr: usize,
-        new_scratch_slots: usize,
-        copy_stream: StreamHandle,
-    ) -> Result<()> {
-        if new_max_slots == 0 {
-            return Err(LoaderError::InvalidArgument(
-                "new_max_slots must be > 0".into(),
-            ));
-        }
+    /// Release all GPU slab/scratch bindings and slot-map pointers at a step
+    /// boundary while keeping registered expert records warm in `HostStore`.
+    ///
+    /// Synchronizes all tracked `TicketRing` events plus any caller-supplied
+    /// `quiesce_streams` (e.g. compute and copy streams) before clearing device
+    /// pointers, so a synchronization error leaves pool state consistent.
+    pub fn unload(&self, quiesce_streams: &[StreamHandle]) -> Result<()> {
         {
             let g = self.inner.lock();
-            if g.resident_locked
-                || g.slot_active_readers.iter().any(|&c| c > 0)
-                || g.scratch_active.iter().any(|&a| a)
-            {
-                return Err(LoaderError::State(
-                    "cannot resize ExpertPool while resident session or wave is active".into(),
-                ));
+            ensure_idle(&g)?;
+            if g.max_slots == 0 && g.scratch_slots == 0 {
+                return Ok(());
             }
         }
-
-        // Clean step boundary: sync all GPU tickets before moving slab buffers.
         self.tickets.sync_all()?;
-
-        let (kept_copies, old_slab, stride, map_updates) = {
-            let mut g = self.inner.lock();
-            let old_slab = g.slab_ptr;
-            let stride = g.record_stride;
-
-            // Collect currently resident slots: keep pinned first, then policy-hottest up to new_max_slots.
-            let mut resident: Vec<(usize, ExpertKey, bool)> = (0..g.max_slots)
-                .filter_map(|sid| g.slot_key[sid].map(|k| (sid, k, g.slot_pinned[sid])))
-                .collect();
-
-            // Evict coldest unpinned slots until resident.len() <= new_max_slots.
-            while resident.len() > new_max_slots {
-                let unpinned: Vec<(usize, ExpertKey)> = resident
-                    .iter()
-                    .filter(|&&(_, _, pinned)| !pinned)
-                    .map(|&(sid, k, _)| (sid, k))
-                    .collect();
-                let vic_sid = g
-                    .policy
-                    .pick_victim(&unpinned)
-                    .or_else(|| resident.last().map(|&(sid, _, _)| sid))
-                    .expect("non-empty resident");
-                if let Some(pos) = resident.iter().position(|&(sid, _, _)| sid == vic_sid) {
-                    let (_, old_key, _) = resident.remove(pos);
-                    g.policy.on_evict(old_key);
-                    g.evictions += 1;
-                }
-            }
-
-            // Reset group slot maps and rebind retained experts to dense slots 0..kept.len().
-            for gr in g.groups.values_mut() {
-                gr.host_slot_map.fill(-1);
-                gr.resident_count = 0;
-            }
-            g.slab_ptr = new_slab_ptr;
-            g.max_slots = new_max_slots;
-            g.scratch_ptr = new_scratch_ptr;
-            g.scratch_slots = new_scratch_slots;
-            g.slot_key = vec![None; new_max_slots];
-            g.slot_ready_ticket = vec![0; new_max_slots];
-            g.slot_reader_ticket = vec![0; new_max_slots];
-            g.slot_active_readers = vec![0; new_max_slots];
-            g.slot_pinned = vec![false; new_max_slots];
-            g.free_slots = (resident.len()..new_max_slots).rev().collect();
-            g.clock_hand = 0;
-            g.scratch_reader_ticket = vec![0; new_scratch_slots];
-            g.scratch_active = vec![false; new_scratch_slots];
-
-            let mut copies: Vec<(usize, usize)> = Vec::with_capacity(resident.len());
-            for (dst_sid, (src_sid, key, pinned)) in resident.into_iter().enumerate() {
-                bind_slot(&mut g, dst_sid, key);
-                g.slot_pinned[dst_sid] = pinned;
-                copies.push((src_sid, dst_sid));
-            }
-            let maps: Vec<(usize, Vec<i32>)> = g
-                .groups
-                .values()
-                .filter_map(|gr| {
-                    if gr.gpu_slot_map_ptr != 0 {
-                        Some((gr.gpu_slot_map_ptr, gr.host_slot_map.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            (copies, old_slab, stride, maps)
-        };
-
-        let mut last_t = 0u64;
-        if !kept_copies.is_empty() {
-            let _dev = DeviceGuard::enter_optional(
-                self.tickets.runtime().as_ref(),
-                self.tickets.device_id(),
-            )?;
-            for (src_sid, dst_sid) in kept_copies {
-                let src = old_slab + src_sid * stride;
-                let dst = new_slab_ptr + dst_sid * stride;
-                unsafe {
-                    self.tickets
-                        .runtime()
-                        .memcpy_d2d_async(dst, src, stride, copy_stream)?;
-                }
-                last_t = self.tickets.stamp(copy_stream)?;
+        if !quiesce_streams.is_empty() {
+            let rt = self.tickets.runtime();
+            let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
+            for &stream in quiesce_streams {
+                rt.stream_synchronize(stream)?;
             }
         }
-        for (gpu_ptr, map) in &map_updates {
-            let src = unsafe {
-                std::slice::from_raw_parts(
-                    map.as_ptr().cast::<u8>(),
-                    map.len() * std::mem::size_of::<i32>(),
-                )
-            };
-            last_t = last_t.max(unsafe {
-                self.host
-                    .copy_slice_to_gpu(src, *gpu_ptr, copy_stream, &self.tickets)?
-            });
+        let mut g = self.inner.lock();
+        ensure_idle(&g)?;
+        g.slab_ptr = 0;
+        g.max_slots = 0;
+        g.scratch_ptr = 0;
+        g.scratch_slots = 0;
+        g.slot_key.clear();
+        g.slot_ready_ticket.clear();
+        g.slot_reader_ticket.clear();
+        g.slot_active_readers.clear();
+        g.slot_pinned.clear();
+        g.free_slots.clear();
+        g.clock_hand = 0;
+        g.scratch_reader_ticket.clear();
+        g.scratch_active.clear();
+        for gr in g.groups.values_mut() {
+            gr.host_slot_map.fill(-1);
+            gr.resident_count = 0;
+            gr.gpu_slot_map_ptr = 0;
         }
-        if last_t != 0 {
-            self.tickets.sync_host(last_t)?;
+        g.policy.reset();
+        Ok(())
+    }
+
+    /// Attach freshly allocated GPU slab, optional scratch slab, and `-1`-filled
+    /// per-group `gpu_slot_maps` pointers onto an unloaded `ExpertPool`.
+    pub fn load(
+        &self,
+        slab_ptr: usize,
+        max_slots: usize,
+        scratch_ptr: usize,
+        scratch_slots: usize,
+        gpu_slot_maps: &[(u32, usize)],
+    ) -> Result<()> {
+        if max_slots == 0 || slab_ptr == 0 {
+            return Err(LoaderError::InvalidArgument(
+                "load requires max_slots > 0 with non-null slab_ptr".into(),
+            ));
         }
+        if (scratch_slots > 0) != (scratch_ptr != 0) {
+            return Err(LoaderError::InvalidArgument(
+                "scratch_slots and scratch_ptr must either both be zero or both non-zero".into(),
+            ));
+        }
+        let mut g = self.inner.lock();
+        if g.max_slots != 0 || g.slab_ptr != 0 {
+            return Err(LoaderError::State(
+                "ExpertPool is already loaded; call unload() first".into(),
+            ));
+        }
+        for &(gid, _) in gpu_slot_maps {
+            if !g.groups.contains_key(&gid) {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "unknown group_id {gid} in gpu_slot_maps"
+                )));
+            }
+        }
+        for gr in g.groups.values_mut() {
+            gr.host_slot_map.fill(-1);
+            gr.resident_count = 0;
+            gr.gpu_slot_map_ptr = 0;
+        }
+        for &(gid, ptr) in gpu_slot_maps {
+            if let Some(gr) = g.groups.get_mut(&gid) {
+                gr.gpu_slot_map_ptr = ptr;
+            }
+        }
+        g.slab_ptr = slab_ptr;
+        g.max_slots = max_slots;
+        g.scratch_ptr = scratch_ptr;
+        g.scratch_slots = scratch_slots;
+        g.slot_key = vec![None; max_slots];
+        g.slot_ready_ticket = vec![0; max_slots];
+        g.slot_reader_ticket = vec![0; max_slots];
+        g.slot_active_readers = vec![0; max_slots];
+        g.slot_pinned = vec![false; max_slots];
+        g.free_slots = (0..max_slots).rev().collect();
+        g.clock_hand = 0;
+        g.scratch_reader_ticket = vec![0; scratch_slots];
+        g.scratch_active = vec![false; scratch_slots];
+        g.policy = make_policy(g.policy_kind, max_slots);
         Ok(())
     }
 
@@ -1040,6 +1049,18 @@ impl ExpertPool {
             scratch_waves: g.scratch_waves,
         }
     }
+}
+
+fn ensure_idle(g: &PoolInner) -> Result<()> {
+    if g.resident_locked
+        || g.slot_active_readers.iter().any(|&c| c > 0)
+        || g.scratch_active.iter().any(|&a| a)
+    {
+        return Err(LoaderError::State(
+            "cannot unload ExpertPool while resident session or wave is active".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn bind_slot(g: &mut PoolInner, slot_id: usize, key: ExpertKey) {
@@ -1147,7 +1168,7 @@ mod tests {
     use crate::host_store::{HostStoreConfig, WeightBacking};
 
     #[test]
-    fn full_vram_resident_session_and_live_miss_list_and_resize() {
+    fn full_vram_resident_session_and_unload_reload_lifecycle() {
         let gpu = Arc::new(FakeGpuRuntime::new());
         let ring = Arc::new(TicketRing::new(gpu.clone(), 64).unwrap());
         let host = Arc::new(
@@ -1203,11 +1224,10 @@ mod tests {
                 &[10 + eid as u8; 64]
             );
         }
-        // Resize rejected while resident session is open.
-        assert!(
-            pool.resize(slab.as_mut_ptr() as usize, 2, 0, 0, copy)
-                .is_err()
-        );
+        // Unload rejected while resident session is open (before synchronizing any streams).
+        let syncs_before = gpu.stats().stream_syncs;
+        assert!(pool.unload(&[comp, copy]).is_err());
+        assert_eq!(gpu.stats().stream_syncs, syncs_before);
 
         let ev_before = gpu.stats().events_recorded;
         pool.end_resident_session(comp).unwrap();
@@ -1221,22 +1241,48 @@ mod tests {
         let scratch_sids: Vec<u32> = bypass_res.pairs.iter().map(|&(_, s)| s).collect();
         pool.release_wave(&scratch_sids, true, comp).unwrap();
 
-        // Step-boundary shrink to 2 slots preserves 2 experts via D2D copy and updates gpu_map0!
+        // Unload quiesces streams & releases GPU slab bindings while keeping HostStore warm.
+        pool.unload(&[comp, copy]).unwrap();
+        assert_eq!(gpu.stats().stream_syncs, syncs_before + 2);
+        assert_eq!(pool.stats().max_slots, 0);
+        assert!(!pool.is_all_resident(&[0]));
+        assert!(matches!(
+            pool.stage_misses(0, &[0], copy, comp, false, false),
+            Err(LoaderError::State(_))
+        ));
+        assert!(matches!(
+            pool.stage_misses(0, &[0], copy, comp, true, false),
+            Err(LoaderError::State(_))
+        ));
+
+        // Reload into a smaller 2-slot slab without re-registering groups!
         let mut small_slab = vec![0u8; 2 * stride];
-        pool.resize(small_slab.as_mut_ptr() as usize, 2, 0, 0, copy)
-            .unwrap();
+        let mut reloaded_map = vec![-1i32; 4];
+        pool.load(
+            small_slab.as_mut_ptr() as usize,
+            2,
+            0,
+            0,
+            &[(0, reloaded_map.as_mut_ptr() as usize)],
+        )
+        .unwrap();
         assert_eq!(pool.stats().max_slots, 2);
-        assert_eq!(pool.stats().resident_slots, 2);
-        let live_count = gpu_map0.iter().filter(|&&s| s >= 0).count();
-        assert_eq!(live_count, 2);
-        for (eid, &sid) in gpu_map0.iter().enumerate() {
-            if sid >= 0 {
-                let s = sid as usize;
-                assert_eq!(
-                    &small_slab[s * stride..(s + 1) * stride],
-                    &[10 + eid as u8; 64]
-                );
-            }
+        let res = pool
+            .stage_misses(0, &[1, 3], copy, comp, false, true)
+            .unwrap();
+        assert_eq!(res.pairs.len(), 2);
+        for &(eid, sid) in &res.pairs {
+            assert_eq!(reloaded_map[eid as usize], sid as i32);
+            assert_eq!(
+                &small_slab[sid as usize * stride..(sid as usize + 1) * stride],
+                &[10 + eid as u8; 64]
+            );
         }
+        pool.release_wave(
+            &res.pairs.iter().map(|&(_, s)| s).collect::<Vec<_>>(),
+            false,
+            comp,
+        )
+        .unwrap();
     }
 }
