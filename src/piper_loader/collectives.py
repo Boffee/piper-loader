@@ -25,7 +25,6 @@ from piper_kernels.collectives import all_gather as _kernel_all_gather
 from piper_kernels.collectives import all_reduce as _kernel_all_reduce
 from piper_kernels.collectives import barrier as _kernel_barrier
 from piper_kernels.collectives import reduce_scatter as _kernel_reduce_scatter
-from torch._subclasses.fake_tensor import FakeTensor
 
 from . import _core
 from .host_store import GpuRuntime, current_stream_handle
@@ -149,13 +148,8 @@ def _resolve_transport(
     raise ValueError("No supported collective transport available across participating GPUs.")
 
 
-def _tensor_data_ptr(tensor: torch.Tensor) -> int:
-    if isinstance(tensor, FakeTensor) or tensor.device.type == "meta":
-        return 0
-    return int(tensor.data_ptr())
-
-
 def _allocate_vram_buffers(
+    runtime: GpuRuntime,
     devices: tuple[torch.device, ...],
     specs: CollectiveMailboxSpecs,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[list[int]], list[list[int]]]:
@@ -163,11 +157,12 @@ def _allocate_vram_buffers(
     flag_bufs: list[torch.Tensor] = []
     dptrs_all: list[int] = []
     fptrs_all: list[int] = []
+    is_fake = runtime.backend == "fake"
     for dev in devices:
         data_buf = torch.empty(specs.data_bytes_per_rank, dtype=torch.uint8, device=dev)
         flag_buf = torch.zeros(specs.flag_shape_per_rank, dtype=specs.flag_dtype, device=dev)
-        dptr = _tensor_data_ptr(data_buf)
-        fptr = _tensor_data_ptr(flag_buf)
+        dptr = 0 if is_fake else int(data_buf.data_ptr())
+        fptr = 0 if is_fake else int(flag_buf.data_ptr())
         if dptr % specs.alignment_bytes != 0:
             raise RuntimeError(f"VRAM data buffer on {dev} is not {specs.alignment_bytes}-byte aligned.")
         if fptr % specs.alignment_bytes != 0:
@@ -280,7 +275,7 @@ class CollectiveGroup:
                         self._vram_flag_bufs,
                         dptrs_per_rank,
                         fptrs_per_rank,
-                    ) = _allocate_vram_buffers(self._devices, self._specs)
+                    ) = _allocate_vram_buffers(self._runtime, self._devices, self._specs)
                 else:
                     dptrs_per_rank, fptrs_per_rank = _allocate_mapped_host_buffers(
                         self._runtime,
