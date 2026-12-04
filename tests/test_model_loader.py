@@ -265,16 +265,17 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
 
 
-def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path) -> None:
-    class _TiedModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.embed = nn.Linear(8, 8, bias=False)
-            self.block = nn.Linear(8, 8, bias=False)
-            self.lm_head = nn.Linear(8, 8, bias=False)
-            self.lm_head.weight = self.embed.weight  # tied!
-            self.requires_grad_(False)
+class _TiedModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed = nn.Linear(8, 8, bias=False)
+        self.block = nn.Linear(8, 8, bias=False)
+        self.lm_head = nn.Linear(8, 8, bias=False)
+        self.lm_head.weight = self.embed.weight  # tied!
+        self.requires_grad_(False)
 
+
+def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path) -> None:
     torch.manual_seed(303)
     w_emb = torch.randn(8, 8)
     w_blk = torch.randn(8, 8)
@@ -314,11 +315,15 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
             bad_shell, idx, host=host, device="cpu", offload=(bad_shell.lm_head,), tickets=ring
         )
 
-    # Full PyTorch state_dict() contains BOTH tied aliases pointing to the same storage:
-    # must coalesce into 1 slot, preserve tie, propagate adapters, and still reject boundary splits.
+
+def test_tied_state_dict_coalescing_and_alias_adapters() -> None:
+    torch.manual_seed(304)
+    _, ring, host = _fake_host()
     ref_tied = _TiedModel()
     sd = ref_tied.state_dict()
     assert "embed.weight" in sd and "lm_head.weight" in sd
+    w_emb = sd["embed.weight"]
+
     sd_shell = _TiedModel()
     sd_loader = ModelLoader(
         sd_shell, sd, host=host, device="cpu", offload=(sd_shell.block,), tickets=ring
@@ -326,10 +331,25 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
     assert sd_loader.resident_bytes == w_emb.nbytes
     sd_loader.load(vram_budget=None)
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
+
     delta = torch.ones_like(w_emb)
     sd_loader.set_adapters([Adapter.from_state_dict({"embed.weight": delta})], [0.5])
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
-    torch.testing.assert_close(sd_shell.lm_head.weight.data, sd["embed.weight"] + 0.5 * delta)
+    torch.testing.assert_close(sd_shell.lm_head.weight.data, w_emb + 0.5 * delta)
+
+    # Secondary tied alias (`lm_head.weight`) resolves under both strict & partial adapters.
+    sd_loader.set_adapters([Adapter.from_state_dict({"lm_head.weight": delta})], [0.75])
+    assert sd_shell.lm_head.weight is sd_shell.embed.weight
+    torch.testing.assert_close(sd_shell.embed.weight.data, w_emb + 0.75 * delta)
+
+    sd_loader.set_adapters(
+        [Adapter.from_state_dict({"lm_head.weight": delta}, allow_partial_targets=True)],
+        [{"lm_head": 0.25}],
+    )
+    assert sd_shell.lm_head.weight is sd_shell.embed.weight
+    torch.testing.assert_close(sd_shell.embed.weight.data, w_emb + 0.25 * delta)
+    sd_loader.set_adapters([])
+    torch.testing.assert_close(sd_shell.embed.weight.data, w_emb)
 
     bad_sd_shell = _TiedModel()
     with pytest.raises(ValueError, match="cannot cross an offload boundary"):
@@ -337,11 +357,10 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
             bad_sd_shell, sd, host=host, device="cpu", offload=(bad_sd_shell.lm_head,), tickets=ring
         )
 
-    # Distinct conflicting sources for tied endpoints must fail loudly instead of silently untying.
     conflict_sd = {
         "embed.weight": w_emb.clone(),
         "lm_head.weight": (w_emb + 1.0).clone(),
-        "block.weight": w_blk.clone(),
+        "block.weight": sd["block.weight"].clone(),
     }
     conflict_shell = _TiedModel()
     with pytest.raises(ValueError, match="distinct weight sources"):

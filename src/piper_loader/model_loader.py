@@ -299,6 +299,7 @@ def _collect_tied_targets(
     src: ModelWeightValue | None,
     weights: WeightMapping,
     consumed: set[tuple[int, str, bool]],
+    aliases: dict[str, str],
 ) -> tuple[_ParamTarget, ...]:
     mod, leaf, is_param, full_name, owner = primary
     ref_key = (id(mod), leaf, is_param)
@@ -320,6 +321,7 @@ def _collect_tied_targets(
             )
         targets.append((s_mod, s_leaf, s_param))
         consumed.add(sib_key)
+        aliases[s_name] = full_name
     return tuple(targets)
 
 
@@ -379,6 +381,7 @@ class ModelLoader:
         self._offload_units: list[_Unit] = []
         self._known_model_mods: frozenset[int] = frozenset()
         self._known_params: set[str] = set()
+        self._param_aliases: dict[str, str] = {}
 
         self._resident_slots: dict[int, tuple[_Unit, _Slot]] = {}
         self._slots_by_layout: dict[tuple[object, ...], list[_Slot]] = {}
@@ -430,6 +433,7 @@ class ModelLoader:
                 src,
                 weights,
                 consumed,
+                self._param_aliases,
             )
             self._known_params.add(full_name)
             prefix = "" if owner < 0 else expanded[owner][1] + "."
@@ -704,7 +708,12 @@ class ModelLoader:
         target_plan = (
             self._adapter_plan
             if adapters is None
-            else build_adapter_plan(adapters, strengths, known_params=frozenset(self._known_params))
+            else build_adapter_plan(
+                adapters,
+                strengths,
+                known_params=frozenset(self._known_params),
+                aliases=self._param_aliases,
+            )
         )
         if self._loaded:
             self._cleanup_gpu_state()
@@ -792,7 +801,10 @@ class ModelLoader:
         self._require_idle("set_adapters")
         old_affected = self._adapter_plan.affected_params
         new_plan = build_adapter_plan(
-            adapters, strengths, known_params=frozenset(self._known_params)
+            adapters,
+            strengths,
+            known_params=frozenset(self._known_params),
+            aliases=self._param_aliases,
         )
         if new_plan.epoch == self._adapter_plan.epoch and not self._dirty_resident_params:
             return

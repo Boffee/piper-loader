@@ -187,6 +187,7 @@ def build_adapter_plan(
     strengths: Sequence[AdapterStrength] | None,
     *,
     known_params: frozenset[str],
+    aliases: Mapping[str, str] | None = None,
 ) -> AdapterPlan:
     """Validate and resolve ordered adapter contributions into a deterministic :class:`AdapterPlan`."""
     resolved_strengths: Sequence[AdapterStrength] = (
@@ -204,14 +205,15 @@ def build_adapter_plan(
             eff = resolve_path_strength(param_name, strength)
             if eff == 0.0:
                 continue
-            if param_name not in known_params:
+            canonical = aliases.get(param_name, param_name) if aliases else param_name
+            if canonical not in known_params:
                 if adapter.allow_partial_targets:
                     continue
                 raise KeyError(f"Adapter target {param_name!r} does not exist in model.")
-            per_param.setdefault(param_name, []).append(
+            per_param.setdefault(canonical, []).append(
                 PlannedTerm(strength=eff, lora=contrib.lora, dense=contrib.dense)
             )
-            hasher.update(f"{param_name}={eff:.12g};".encode())
+            hasher.update(f"{param_name}->{canonical}={eff:.12g};".encode())
 
     epoch = 0 if not per_param else (int.from_bytes(hasher.digest(), "little") or 1)
     return AdapterPlan(
