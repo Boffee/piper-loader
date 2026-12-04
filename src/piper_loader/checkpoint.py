@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -88,6 +88,8 @@ class _SliceableQuantized(Protocol):
     def ndim(self) -> int: ...
     @property
     def shape(self) -> torch.Size: ...
+    @property
+    def dtype(self) -> torch.dtype: ...
     def row_slice_plan(
         self,
         start: int,
@@ -219,9 +221,18 @@ class FileSlice:
             FileSlice(index=self.index, _raw=s) for s in self._raw.split(resolved, norm_dim)
         )
 
-    def read_cpu(self) -> torch.Tensor:
+    def read_bytes(self, *, max_bytes: int | None = None) -> bytes:
+        """Read exact raw bytes from disk, optionally enforcing a ``max_bytes`` ceiling."""
+        limit = (
+            None
+            if max_bytes is None
+            else min(_require_nonneg_int(max_bytes, "max_bytes"), (1 << 64) - 1)
+        )
+        return self.index._raw.read_bytes(self._raw, limit)
+
+    def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
         """Read exact bytes from disk into a fresh resizable CPU tensor."""
-        raw = self.index._raw.read_bytes(self._raw)
+        raw = self.read_bytes(max_bytes=max_bytes)
         if not raw:
             return torch.empty(self.shape, dtype=self.dtype)
         buf = bytearray(raw)
@@ -251,8 +262,18 @@ class SafetensorsIndex:
     def keys(self) -> list[str]:
         return self._raw.keys()
 
+    def values(self) -> list[FileSlice]:
+        return [self[k] for k in self]
+
+    def items(self) -> list[tuple[str, FileSlice]]:
+        return [(k, self[k]) for k in self]
+
     def metadata(self) -> dict[str, str]:
         return self._raw.metadata()
+
+    def shard_metadata(self) -> dict[Path, dict[str, str]]:
+        """Return per-shard ``__metadata__`` keyed by each shard's :class:`Path` in shard order."""
+        return dict(self._raw.shard_metadata())
 
     def __getitem__(self, key: str) -> FileSlice:
         sl = self._raw.get(key)
@@ -276,6 +297,36 @@ class QuantizedSpec:
     storage: Mapping[str, WeightSource]
     metadata: Mapping[str, Any]
     active_type: type[Any] | None = None
+    _logical_meta: tuple[tuple[int, ...], torch.dtype] | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
+
+    def _resolve_logical_meta(self) -> tuple[tuple[int, ...], torch.dtype]:
+        cached = self._logical_meta
+        if cached is None:
+            shell = self._build_meta_shell()
+            cached = (tuple(int(d) for d in shell.shape), shell.dtype)
+            object.__setattr__(self, "_logical_meta", cached)
+        return cached
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Logical unpacked weight shape resolved without reading file payloads."""
+        return self._resolve_logical_meta()[0]
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Logical compute dtype resolved without reading file payloads."""
+        return self._resolve_logical_meta()[1]
+
+    @property
+    def ndim(self) -> int:
+        """Number of dimensions of the logical unpacked weight."""
+        return len(self.shape)
+
+    def numel(self) -> int:
+        """Total logical elements of the unpacked weight."""
+        return math.prod(self.shape)
 
     @property
     def resolved_active_type(self) -> type[Any]:

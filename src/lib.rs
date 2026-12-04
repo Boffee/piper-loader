@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use piper_loader_core::{
@@ -7,20 +8,23 @@ use piper_loader_core::{
     PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle,
     TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
+use pyo3::create_exception;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
+
+create_exception!(piper_loader._core, CheckpointError, PyRuntimeError);
 
 type PyWaveTuple = (Vec<(u32, u32)>, bool, bool, Vec<u32>);
 
 fn to_py_err(err: LoaderError) -> PyErr {
     match err {
-        LoaderError::Io(e) => PyOSError::new_err(e.to_string()),
+        LoaderError::Io(e) => PyErr::from(e),
         LoaderError::InvalidArgument(msg) => PyValueError::new_err(msg),
-        LoaderError::Checkpoint(msg)
-        | LoaderError::Gpu(msg)
-        | LoaderError::State(msg)
-        | LoaderError::Capacity(msg) => PyRuntimeError::new_err(msg),
+        LoaderError::Checkpoint(msg) => CheckpointError::new_err(msg),
+        LoaderError::Gpu(msg) | LoaderError::State(msg) | LoaderError::Capacity(msg) => {
+            PyRuntimeError::new_err(msg)
+        }
     }
 }
 
@@ -184,6 +188,15 @@ impl PySafetensorsIndex {
         self.inner.metadata().clone()
     }
 
+    fn shard_metadata(&self) -> Vec<(PathBuf, BTreeMap<String, String>)> {
+        self.inner
+            .files()
+            .iter()
+            .zip(self.inner.shard_metadata())
+            .map(|(fp, meta)| (fp.path.clone(), meta.clone()))
+            .collect()
+    }
+
     fn get(&self, name: &str) -> Option<PyTensorSlice> {
         self.inner
             .get(name)
@@ -201,15 +214,17 @@ impl PySafetensorsIndex {
         Ok((fp.identity_hi, fp.identity_lo, fp.len, fp.modified_ns))
     }
 
+    #[pyo3(signature = (slice, max_bytes = None))]
     fn read_bytes<'py>(
         &self,
         py: Python<'py>,
         slice: &PyTensorSlice,
+        max_bytes: Option<u64>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let idx = self.inner.clone();
         let sl = slice.inner.clone();
         let data = py
-            .detach(move || idx.read_slice_bytes(&sl))
+            .detach(move || idx.read_slice_bytes_bounded(&sl, max_bytes))
             .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &data))
     }
@@ -959,6 +974,7 @@ impl PyExpertPool {
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
     m.add_function(wrap_pyfunction!(py_default_host_budgets, m)?)?;
     m.add_class::<PySliceLayoutKey>()?;
     m.add_class::<PyTensorSlice>()?;

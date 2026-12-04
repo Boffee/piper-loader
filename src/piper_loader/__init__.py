@@ -1,5 +1,6 @@
 """Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, DiT streamer, and MoE slab pool."""
 
+from ._core import CheckpointError
 from .adapters import Adapter, AdapterPlan, AdapterStrength, build_adapter_plan
 from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
 from .collectives import CollectiveGroup, CollectiveTransportSelection
@@ -30,6 +31,7 @@ __all__ = [
     "Adapter",
     "AdapterPlan",
     "AdapterStrength",
+    "CheckpointError",
     "CollectiveGroup",
     "CollectiveTransportSelection",
     "ExpertPool",
