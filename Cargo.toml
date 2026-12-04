@@ -3,10 +3,12 @@ members = [".", "crates/piper-loader-core"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.85"
+description = "End-to-end Rust-backed weight loader, 3-tier host/NVMe cache, GPU streamer, and MoE slab pool for Piper Engine."
+repository = "https://github.com/Boffee/piper-loader"
 
 [package]
 name = "piper-loader"
@@ -14,6 +16,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description.workspace = true
+repository.workspace = true
 
 [lib]
 name = "_core"

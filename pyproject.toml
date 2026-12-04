@@ -4,16 +4,31 @@ build-backend = "maturin"
 
 [project]
 name = "piper-loader"
-version = "0.1.0"
+version = "0.1.0rc1"
 description = "End-to-end Rust-backed weight loader, 3-tier host/NVMe cache, GPU streamer, and MoE slab pool for Piper Engine."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.14"
+keywords = ["inference", "loader", "offloading", "pytorch", "moe", "safetensors", "cuda", "rocm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "torch>=2.15,<2.16",
     "piper-kernels>=0.9.0rc3,<0.10",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Boffee/piper-loader"
+Repository = "https://github.com/Boffee/piper-loader.git"
+Issues = "https://github.com/Boffee/piper-loader/issues"
+Changelog = "https://github.com/Boffee/piper-loader/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [
