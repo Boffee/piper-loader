@@ -110,6 +110,8 @@ pub struct TicketRing {
     id: u64,
     device_id: Option<i32>,
     runtime: Arc<dyn GpuRuntime>,
+    /// Lock-free mirror of `inner.completed_ticket` for fast already-complete checks.
+    completed_watermark: AtomicU64,
     inner: Mutex<RingInner>,
 }
 
@@ -147,6 +149,7 @@ impl TicketRing {
             id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             device_id,
             runtime,
+            completed_watermark: AtomicU64::new(0),
             inner: Mutex::new(RingInner {
                 entries,
                 next_ticket: 1,
@@ -170,6 +173,11 @@ impl TicketRing {
         &self.runtime
     }
 
+    fn publish_watermark(&self, completed: u64) {
+        self.completed_watermark
+            .fetch_max(completed, Ordering::Release);
+    }
+
     /// Record a GPU event on `stream` and return its monotonic ticket number.
     pub fn stamp(&self, stream: StreamHandle) -> Result<u64> {
         let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
@@ -187,6 +195,7 @@ impl TicketRing {
                 self.runtime.event_synchronize(ev.handle)?;
             }
             guard.mark_completed(prev_ticket);
+            self.publish_watermark(guard.completed_ticket);
         }
 
         // Reuse the cached event if no concurrent waiter holds a reference; otherwise
@@ -210,6 +219,9 @@ impl TicketRing {
 
     /// Order `stream` after `ticket` without blocking the host.
     pub fn wait_on_stream(&self, stream: StreamHandle, ticket: u64) -> Result<()> {
+        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut guard = self.inner.lock();
         let Some((_, entry_stream, ev)) = guard.lookup_pending(ticket) else {
             return Ok(());
@@ -220,6 +232,7 @@ impl TicketRing {
         let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
         if self.runtime.event_query(ev.handle)? {
             guard.mark_completed(ticket);
+            self.publish_watermark(guard.completed_ticket);
             return Ok(());
         }
         self.runtime.stream_wait_event(stream, ev.handle)
@@ -227,6 +240,9 @@ impl TicketRing {
 
     /// Block the host thread until `ticket` has finished on the GPU.
     pub fn sync_host(&self, ticket: u64) -> Result<()> {
+        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let ev = {
             let guard = self.inner.lock();
             match guard.lookup_pending(ticket) {
@@ -238,12 +254,17 @@ impl TicketRing {
         if !self.runtime.event_query(ev.handle)? {
             self.runtime.event_synchronize(ev.handle)?;
         }
-        self.inner.lock().mark_completed(ticket);
+        let mut guard = self.inner.lock();
+        guard.mark_completed(ticket);
+        self.publish_watermark(guard.completed_ticket);
         Ok(())
     }
 
     /// Non-blocking check whether `ticket` has finished on the GPU.
     pub fn is_complete(&self, ticket: u64) -> Result<bool> {
+        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let mut guard = self.inner.lock();
         let Some((_, _, ev)) = guard.lookup_pending(ticket) else {
             return Ok(true);
@@ -251,6 +272,7 @@ impl TicketRing {
         let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
         if self.runtime.event_query(ev.handle)? {
             guard.mark_completed(ticket);
+            self.publish_watermark(guard.completed_ticket);
             Ok(true)
         } else {
             Ok(false)
@@ -286,6 +308,7 @@ impl TicketRing {
                 }
             }
             guard.advance_completed_watermark();
+            self.publish_watermark(guard.completed_ticket);
         }
         Ok(())
     }
@@ -297,7 +320,7 @@ impl TicketRing {
 
     #[must_use]
     pub fn completed_ticket(&self) -> u64 {
-        self.inner.lock().completed_ticket
+        self.completed_watermark.load(Ordering::Acquire)
     }
 }
 

@@ -296,6 +296,14 @@ impl SlabArena {
 /// Enqueue an async H2D copy and stamp a completion ticket under the ring's
 /// `DeviceGuard`. If stamping fails after the copy was already enqueued,
 /// synchronize `stream` before returning `Err` so `src_host` is never UAF'd.
+///
+/// # Safety
+/// - `dst_gpu` must be a valid writable device buffer of at least `nbytes` bytes
+///   on `ticket_ring`'s bound GPU (or active GPU when `device_id` is `None`).
+/// - `src_host` must be readable for `nbytes` bytes and remain live and
+///   immutable until the returned ticket completes on `ticket_ring` (or until
+///   this function returns `Err`, in which case `stream` has been synchronized).
+/// - `stream` must belong to `ticket_ring`'s GPU device.
 unsafe fn h2d_and_stamp(
     runtime: &Arc<dyn GpuRuntime>,
     dst_gpu: usize,
@@ -305,6 +313,10 @@ unsafe fn h2d_and_stamp(
     ticket_ring: &Arc<TicketRing>,
 ) -> Result<u64> {
     let _dev = DeviceGuard::enter_optional(runtime.as_ref(), ticket_ring.device_id())?;
+    // SAFETY: Caller guarantees `dst_gpu` and `src_host` are valid for `nbytes`
+    // bytes on `ticket_ring`'s device, `DeviceGuard` activated that device, and
+    // either the returned ticket or the `Err`-path `stream_synchronize` bounds
+    // the asynchronous read lifetime of `src_host`.
     unsafe {
         runtime.memcpy_h2d_async(dst_gpu, src_host, nbytes, stream)?;
     }
@@ -319,6 +331,11 @@ unsafe fn h2d_and_stamp(
 
 /// Synchronously copy a pageable host slice to `dst_gpu` on `stream`, ensuring
 /// the GPU has finished reading `src` before returning even if event sync fails.
+///
+/// # Safety
+/// - `dst_gpu` must be a valid writable device buffer of at least `src.len()`
+///   bytes on `ticket_ring`'s bound GPU (or active GPU when `device_id` is `None`).
+/// - `stream` must belong to `ticket_ring`'s GPU device.
 unsafe fn h2d_pageable_and_sync(
     runtime: &Arc<dyn GpuRuntime>,
     dst_gpu: usize,
@@ -326,6 +343,9 @@ unsafe fn h2d_pageable_and_sync(
     stream: StreamHandle,
     ticket_ring: &Arc<TicketRing>,
 ) -> Result<u64> {
+    // SAFETY: `src` is a live readable slice for `src.len()` bytes, `dst_gpu` is
+    // valid per caller precondition, and `sync_host` / `stream_synchronize` below
+    // guarantees the GPU finishes reading `src` before this function returns.
     let ticket = unsafe {
         h2d_and_stamp(
             runtime,
@@ -453,6 +473,10 @@ impl BounceRing {
                 let buf = unsafe { std::slice::from_raw_parts_mut(ptr, chunk_len) };
                 fill_chunk(pos, buf)?;
 
+                // SAFETY: `ptr` points into this pinned bounce slot for `chunk_len`
+                // bytes; `*slot` records the returned `TicketLease` so the slot is
+                // neither reused nor dropped until the DMA completes, and `dst_gpu + pos`
+                // is valid for `chunk_len` bytes per `stream_all`'s caller contract.
                 let ticket = unsafe {
                     h2d_and_stamp(
                         ticket_ring.runtime(),
@@ -670,6 +694,8 @@ impl HostStoreInner {
         if let Some(priv_span) = demote_span {
             let src_ptr = self.tier2a.ptr(entry.span);
             let dst_ptr = self.tier2b.mut_ptr(priv_span);
+            // SAFETY: `entry.span` (in `tier2a`) and `priv_span` (in `tier2b`) are
+            // disjoint live allocations of at least `entry.nbytes` bytes.
             unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, entry.nbytes) };
             self.tier2a.free(entry.span);
             self.cached.insert(
@@ -730,6 +756,14 @@ impl HostStoreInner {
 
     /// Copy `src_ptr` into a freshly allocated Tier 2a `dst_span` and enqueue an
     /// async H2D DMA, freeing `dst_span` automatically if DMA/stamping fails.
+    ///
+    /// # Safety
+    /// - `src_ptr` must be valid for reads of `nbytes` bytes and must not overlap
+    ///   `dst_span` inside `self.tier2a`.
+    /// - `dst_span` must be a live span in `self.tier2a` with `alloc_len >= nbytes`.
+    /// - `dst_gpu` must be a valid writable GPU buffer of at least `nbytes` bytes
+    ///   on `ticket_ring`'s GPU, and the caller must record the returned ticket as
+    ///   a `TicketLease` on the owning Tier 2a entry before releasing `HostStore.inner`.
     unsafe fn stage_new_tier2a_and_dma(
         &mut self,
         src_ptr: *const u8,
@@ -740,7 +774,13 @@ impl HostStoreInner {
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
         let dst_ptr = self.tier2a.mut_ptr(dst_span);
+        // SAFETY: `src_ptr` is readable for `nbytes` and disjoint from `dst_span`,
+        // which is freshly allocated and exclusively owned inside `self.tier2a`.
         unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, nbytes) };
+        // SAFETY: `dst_ptr` points to pinned portable Tier 2a storage of at least
+        // `nbytes` bytes; on `Ok`, the caller records the returned ticket as an
+        // in-flight lease before unlocking; on `Err`, `h2d_and_stamp` has already
+        // synchronized `stream` so freeing `dst_span` immediately is safe.
         match unsafe {
             h2d_and_stamp(
                 ticket_ring.runtime(),
@@ -770,18 +810,38 @@ impl Drop for HostStoreInner {
     }
 }
 
-/// RAII pin keeping a Tier 2b `CachedWeight` span alive while streaming it
-/// through the bounce ring outside `HostStore.inner`.
-struct Tier2bReadPin<'a> {
+/// RAII pin keeping a cached Tier 2a or Tier 2b span alive while reading or
+/// submitting an H2D DMA outside `HostStore.inner`.
+struct EntryReadPin<'a> {
     store: &'a HostStore,
     id: WeightId,
+    released: bool,
 }
 
-impl Drop for Tier2bReadPin<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.store.inner.lock();
+impl<'a> EntryReadPin<'a> {
+    fn new(store: &'a HostStore, id: WeightId) -> Self {
+        Self {
+            store,
+            id,
+            released: false,
+        }
+    }
+
+    fn release_locked(mut self, guard: &mut HostStoreInner) {
         if let Some(entry) = guard.cached.get_mut(&self.id) {
             entry.active_readers = entry.active_readers.saturating_sub(1);
+        }
+        self.released = true;
+    }
+}
+
+impl Drop for EntryReadPin<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut guard = self.store.inner.lock();
+            if let Some(entry) = guard.cached.get_mut(&self.id) {
+                entry.active_readers = entry.active_readers.saturating_sub(1);
+            }
         }
     }
 }
@@ -868,6 +928,9 @@ impl HostStore {
                 Ok(())
             })
         } else {
+            // SAFETY: `dst_gpu` is valid for `src.len()` bytes on `ticket_ring`'s
+            // device per caller contract, and `h2d_pageable_and_sync` drains GPU
+            // completion before returning.
             unsafe { h2d_pageable_and_sync(&self.runtime, dst_gpu, src, stream, ticket_ring) }
         }
     }
@@ -1013,25 +1076,29 @@ impl HostStore {
         }
 
         // Fast paths: check Tier 2a pinned hit or Tier 2b private hit/promotion.
-        let tier2b_bounce: Option<(*const u8, Tier2bReadPin<'_>)> = {
+        // Both Tier 2a H2D submission and Tier 2b bounce streaming run outside
+        // `HostStore.inner` under `EntryReadPin` so 2–4 GPUs submit DMAs in parallel.
+        enum FastHit<'a> {
+            Tier2a(*const u8, EntryReadPin<'a>),
+            Tier2b(*const u8, EntryReadPin<'a>),
+        }
+
+        let fast_hit: Option<FastHit<'_>> = {
             let mut guard = self.inner.lock();
             if let Some(entry) = guard.cached.get(&id) {
                 match entry.tier {
                     HostTier::Tier2aPinned => {
                         let ptr = guard.tier2a.ptr(entry.span);
-                        let ticket = unsafe {
-                            h2d_and_stamp(&self.runtime, dst_gpu, ptr, nbytes, stream, ticket_ring)?
-                        };
+                        guard.tier2a_hits += 1;
                         let seq = guard.next_seq();
                         if let Some(e) = guard.cached.get_mut(&id) {
-                            e.record_lease(ticket_ring, stream, ticket);
+                            e.active_readers += 1;
                             if cache_in_ram {
                                 e.transfer_hits = e.transfer_hits.saturating_add(1);
                                 e.last_seq = seq;
                             }
                         }
-                        guard.tier2a_hits += 1;
-                        return Ok(ticket);
+                        Some(FastHit::Tier2a(ptr, EntryReadPin::new(self, id)))
                     }
                     HostTier::Tier2bPrivate => {
                         let src_span = entry.span;
@@ -1052,6 +1119,10 @@ impl HostStore {
                             )?
                         {
                             let src_ptr = guard.tier2b.ptr(src_span);
+                            // SAFETY: `src_span` is live in `tier2b` (`active_readers == 0`,
+                            // excluded from Tier 2b eviction), `dst_span` is newly allocated
+                            // in `tier2a`, and we record the returned ticket lease before
+                            // dropping `guard`.
                             let ticket = unsafe {
                                 guard.stage_new_tier2a_and_dma(
                                     src_ptr,
@@ -1076,7 +1147,7 @@ impl HostStore {
                         if let Some(e) = guard.cached.get_mut(&id) {
                             e.active_readers += 1;
                         }
-                        Some((src_ptr, Tier2bReadPin { store: self, id }))
+                        Some(FastHit::Tier2b(src_ptr, EntryReadPin::new(self, id)))
                     }
                 }
             } else {
@@ -1084,11 +1155,29 @@ impl HostStore {
             }
         };
 
-        if let Some((src_ptr, _pin)) = tier2b_bounce {
-            // SAFETY: `_pin` keeps `active_readers > 0`, protecting `src_ptr`
-            // until the CPU copy into BounceRing (or sync pageable H2D) finishes.
-            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
-            return self.stream_slice_via_bounce(src_slice, dst_gpu, stream, ticket_ring);
+        if let Some(hit) = fast_hit {
+            return match hit {
+                FastHit::Tier2a(ptr, pin) => {
+                    // SAFETY: `pin` holds `active_readers > 0`, preventing eviction,
+                    // demotion, trimming, or unregistration of `ptr`'s Tier 2a span
+                    // until `record_lease` runs under `inner` before `pin` releases.
+                    let ticket = unsafe {
+                        h2d_and_stamp(&self.runtime, dst_gpu, ptr, nbytes, stream, ticket_ring)?
+                    };
+                    let mut guard = self.inner.lock();
+                    if let Some(e) = guard.cached.get_mut(&id) {
+                        e.record_lease(ticket_ring, stream, ticket);
+                    }
+                    pin.release_locked(&mut guard);
+                    Ok(ticket)
+                }
+                FastHit::Tier2b(src_ptr, _pin) => {
+                    // SAFETY: `_pin` holds `active_readers > 0`, protecting `src_ptr`
+                    // until the CPU copy into BounceRing (or sync pageable H2D) finishes.
+                    let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+                    self.stream_slice_via_bounce(src_slice, dst_gpu, stream, ticket_ring)
+                }
+            };
         }
 
         // Cache miss: apply 2-hit scan resistance when both tiers are full.
@@ -1130,6 +1219,8 @@ impl HostStore {
                 match existing.tier {
                     HostTier::Tier2aPinned => {
                         let ptr = guard.tier2a.ptr(existing.span);
+                        // SAFETY: `guard` keeps `existing.span` pinned and live until
+                        // `record_lease` below attaches the returned ticket.
                         let ticket = unsafe {
                             h2d_and_stamp(&self.runtime, dst_gpu, ptr, nbytes, stream, ticket_ring)?
                         };
@@ -1143,6 +1234,8 @@ impl HostStore {
             } else if let Some(span) =
                 guard.alloc_with_eviction(HostTier::Tier2aPinned, nbytes, &self.runtime, None)?
             {
+                // SAFETY: `staging` is a live `nbytes`-byte buffer disjoint from
+                // freshly allocated `span`, and we record `ticket` before unlocking.
                 let ticket = unsafe {
                     guard.stage_new_tier2a_and_dma(
                         staging.as_ptr(),
@@ -1165,6 +1258,8 @@ impl HostStore {
                     None,
                 )? {
                     let dst_ptr = guard.tier2b.mut_ptr(span);
+                    // SAFETY: `staging` and freshly allocated `span` in `tier2b` are
+                    // disjoint and valid for `nbytes` bytes.
                     unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst_ptr, nbytes) };
                     guard.cached.insert(
                         id,
@@ -1778,5 +1873,66 @@ mod tests {
         assert_eq!(dst8, vec![0x99; 8192]);
         assert_eq!(store.stats().tier2a_entries, 1);
         assert_eq!(store.stats().pinned_used_bytes, 8192);
+    }
+
+    #[test]
+    fn tier2b_promotion_is_deferred_while_active_reader_holds_pin() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+        let store = HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 4096,
+                max_private_bytes: 4096,
+                slab_bytes: 4096,
+                bounce_slots: 1,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let wa = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xAA; 4096])));
+        let wb = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xBB; 4096])));
+        let mut dst = vec![0u8; 4096];
+        let s = StreamHandle(1);
+
+        // Put `wa` in Tier 2b by loading `wa`, then `wb` (demotes `wa` to Tier 2b).
+        unsafe {
+            store
+                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+            store
+                .transfer_to_gpu(wb, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        assert_eq!(store.stats().tier2b_entries, 1);
+
+        // Simulate an active Tier 2b bounce reader holding `EntryReadPin` outside `inner`.
+        let pin = {
+            let mut g = store.inner.lock();
+            g.cached.get_mut(&wa).unwrap().active_readers += 1;
+            EntryReadPin::new(&store, wa)
+        };
+        let promos_before = store.stats().promotions;
+        dst.fill(0);
+        unsafe {
+            store
+                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        // Must bounce-stream without promoting or freeing `wa`'s Tier 2b span!
+        assert_eq!(dst, vec![0xAA; 4096]);
+        assert_eq!(store.stats().promotions, promos_before);
+        assert_eq!(store.stats().tier2b_entries, 1);
+
+        // Once the active reader drops its pin, the next cached hit promotes cleanly.
+        drop(pin);
+        unsafe {
+            store
+                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        assert_eq!(store.stats().promotions, promos_before + 1);
     }
 }

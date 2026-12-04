@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import threading
 import weakref
 from pathlib import Path
 
@@ -312,6 +313,110 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
         ModelLoader(
             bad_shell, idx, host=host, device="cpu", offload=(bad_shell.lm_head,), tickets=ring
         )
+
+    # Full PyTorch state_dict() contains BOTH tied aliases pointing to the same storage:
+    # must coalesce into 1 slot, preserve tie, propagate adapters, and still reject boundary splits.
+    ref_tied = _TiedModel()
+    sd = ref_tied.state_dict()
+    assert "embed.weight" in sd and "lm_head.weight" in sd
+    sd_shell = _TiedModel()
+    sd_loader = ModelLoader(
+        sd_shell, sd, host=host, device="cpu", offload=(sd_shell.block,), tickets=ring
+    )
+    assert sd_loader.resident_bytes == w_emb.nbytes
+    sd_loader.load(vram_budget=None)
+    assert sd_shell.lm_head.weight is sd_shell.embed.weight
+    delta = torch.ones_like(w_emb)
+    sd_loader.set_adapters([Adapter.from_state_dict({"embed.weight": delta})], [0.5])
+    assert sd_shell.lm_head.weight is sd_shell.embed.weight
+    torch.testing.assert_close(sd_shell.lm_head.weight.data, sd["embed.weight"] + 0.5 * delta)
+
+    bad_sd_shell = _TiedModel()
+    with pytest.raises(ValueError, match="cannot cross an offload boundary"):
+        ModelLoader(
+            bad_sd_shell, sd, host=host, device="cpu", offload=(bad_sd_shell.lm_head,), tickets=ring
+        )
+
+    # Distinct conflicting sources for tied endpoints must fail loudly instead of silently untying.
+    conflict_sd = {
+        "embed.weight": w_emb.clone(),
+        "lm_head.weight": (w_emb + 1.0).clone(),
+        "block.weight": w_blk.clone(),
+    }
+    conflict_shell = _TiedModel()
+    with pytest.raises(ValueError, match="distinct weight sources"):
+        ModelLoader(
+            conflict_shell,
+            conflict_sd,
+            host=host,
+            device="cpu",
+            offload=(conflict_shell.block,),
+            tickets=ring,
+        )
+
+
+def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_path: Path) -> None:
+    torch.manual_seed(409)
+    ref = _HybridDit(dim=16, n_double=2, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "next_and_prefetch.safetensors")
+    _, ring, host = _fake_host()
+
+    loader = ModelLoader(
+        ref, idx, host=host, device="cpu", offload=(ref.double_blocks, ref.single_blocks), tickets=ring
+    )
+    loader.load(vram_budget=0, streaming_slots_per_layout=1)
+
+    # One-shot generator passed to `next=` must be rejected loudly without consuming block 0.
+    gen = (b for b in ref.single_blocks)
+    with pytest.raises(TypeError, match="one-shot iterators"):
+        list(stream(ref.double_blocks, loader, next=gen))  # type: ignore[arg-type]
+    assert list(gen) == list(ref.single_blocks)
+
+    # While a prefetch transfer is in flight (GIL released), another thread MUST NOT treat
+    # the staging slot as a cache hit or evict it, and unload() must reject as active.
+    started = threading.Event()
+    release = threading.Event()
+    orig_transfer_batch = host.transfer_batch
+
+    def blocking_transfer_batch(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return orig_transfer_batch(*args, **kwargs)
+
+    host.transfer_batch = blocking_transfer_batch  # type: ignore[method-assign]
+    prefetch_err: list[BaseException] = []
+
+    def run_prefetch() -> None:
+        try:
+            with use(ref.embed, loader, prefetch=ref.double_blocks[0]):
+                pass
+        except BaseException as exc:  # pragma: no cover - asserted empty
+            prefetch_err.append(exc)
+
+    t = threading.Thread(target=run_prefetch)
+    t.start()
+    try:
+        assert started.wait(timeout=5.0)
+        # Single slot is reserved mid-prefetch: entering block 0 must NOT hit ticket 0,
+        # entering block 1 must NOT evict it, and unload() must refuse.
+        with pytest.raises(RuntimeError, match="No idle GPU streaming slot"):
+            with use(ref.double_blocks[0], loader):
+                pass
+        with pytest.raises(RuntimeError, match="No idle GPU streaming slot"):
+            with use(ref.double_blocks[1], loader):
+                pass
+        with pytest.raises(RuntimeError, match="while a streamed block is active"):
+            loader.unload()
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+        host.transfer_batch = orig_transfer_batch  # type: ignore[method-assign]
+
+    assert not prefetch_err
+    # Once prefetch finishes, entering block 0 hits the completed slot cleanly!
+    with use(ref.double_blocks[0], loader):
+        pass
+    assert loader.streamer_stats()["hits"] == 1
 
 
 def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Path) -> None:

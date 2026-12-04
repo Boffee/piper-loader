@@ -253,6 +253,75 @@ def _expand_offload(
     return expanded, owner_map
 
 
+def _sources_equivalent(a: ModelWeightValue | None, b: ModelWeightValue | None) -> bool:
+    if a is b:
+        return True
+    if isinstance(a, FileSlice) and isinstance(b, FileSlice):
+        return (
+            a.index._raw.file_identity(a.file_id) == b.index._raw.file_identity(b.file_id)
+            and a.offset == b.offset
+            and a.nbytes == b.nbytes
+            and a.shape == b.shape
+            and a.dtype == b.dtype
+        )
+    if isinstance(a, QuantizedSpec) and isinstance(b, QuantizedSpec):
+        return (
+            a.wrapper_type is b.wrapper_type
+            and a.active_type is b.active_type
+            and dict(a.metadata) == dict(b.metadata)
+            and set(a.storage) == set(b.storage)
+            and all(_sources_equivalent(a.storage[k], b.storage[k]) for k in a.storage)
+        )
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and type(a) is type(b):
+        if hasattr(a, "as_storage"):
+            sa, ma = getattr(a, "as_storage")()  # noqa: B009
+            sb, mb = getattr(b, "as_storage")()  # noqa: B009
+            return (
+                dict(ma) == dict(mb)
+                and set(sa) == set(sb)
+                and all(_sources_equivalent(sa[k], sb[k]) for k in sa)
+            )
+        return (
+            a.device == b.device
+            and a.device.type != "meta"
+            and a.dtype == b.dtype
+            and tuple(a.shape) == tuple(b.shape)
+            and tuple(a.stride()) == tuple(b.stride())
+            and (a.numel() == 0 or int(a.data_ptr()) == int(b.data_ptr()))
+        )
+    return False
+
+
+def _collect_tied_targets(
+    primary: tuple[nn.Module, str, bool, str, int],
+    siblings: Sequence[tuple[nn.Module, str, bool, str, int]],
+    src: ModelWeightValue | None,
+    weights: WeightMapping,
+    consumed: set[tuple[int, str, bool]],
+) -> tuple[_ParamTarget, ...]:
+    mod, leaf, is_param, full_name, owner = primary
+    ref_key = (id(mod), leaf, is_param)
+    targets: list[_ParamTarget] = [(mod, leaf, is_param)]
+    for s_mod, s_leaf, s_param, s_name, s_owner in siblings:
+        sib_key = (id(s_mod), s_leaf, s_param)
+        if sib_key == ref_key:
+            continue
+        if s_owner != owner:
+            raise ValueError(
+                f"Tied parameter/buffer {full_name!r} and {s_name!r} "
+                "cannot cross an offload boundary."
+            )
+        if s_name in weights and not _sources_equivalent(src, weights[s_name]):
+            raise ValueError(
+                f"Tied parameter/buffer {full_name!r} and {s_name!r} received distinct "
+                "weight sources; untie them on the model before binding if distinct "
+                "weights are intended."
+            )
+        targets.append((s_mod, s_leaf, s_param))
+        consumed.add(sib_key)
+    return tuple(targets)
+
+
 def _pick_idle_slot(pool: Sequence[_Slot]) -> _Slot | None:
     best_lru: _Slot | None = None
     for s in pool:
@@ -349,19 +418,14 @@ class ModelLoader:
             ref_key = (id(mod), leaf, is_param)
             if ref_key in consumed or full_name not in weights:
                 continue
-            targets: list[_ParamTarget] = [(mod, leaf, is_param)]
-            for s_mod, s_leaf, s_param, s_name, s_owner in by_tid[id(tensor)]:
-                sib_key = (id(s_mod), s_leaf, s_param)
-                if sib_key == ref_key or s_name in weights:
-                    continue
-                if s_owner != owner:
-                    raise ValueError(
-                        f"Tied parameter/buffer {full_name!r} and {s_name!r} "
-                        "cannot cross an offload boundary."
-                    )
-                targets.append((s_mod, s_leaf, s_param))
-                consumed.add(sib_key)
-
+            src = weights[full_name]
+            targets = _collect_tied_targets(
+                (mod, leaf, is_param, full_name, owner),
+                by_tid[id(tensor)],
+                src,
+                weights,
+                consumed,
+            )
             self._known_params.add(full_name)
             prefix = "" if owner < 0 else expanded[owner][1] + "."
             rel_name = full_name.removeprefix(prefix) if prefix else full_name
@@ -369,9 +433,9 @@ class ModelLoader:
                 self.host,
                 full_name=full_name,
                 rel_name=rel_name,
-                targets=tuple(targets),
+                targets=targets,
                 cur_tensor=tensor,
-                src=weights[full_name],
+                src=src,
             )
             (resident_weights if owner < 0 else block_weights[owner]).append(bound)
 
@@ -460,7 +524,9 @@ class ModelLoader:
                 torch.cuda.current_stream(self.device).synchronize()
 
     def _require_idle(self, op: str) -> None:
-        if self._active_stream_depth > 0:
+        if self._active_stream_depth > 0 or any(
+            s.in_use for pool in self._slots_by_layout.values() for s in pool
+        ):
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
 
     def _choose_pinned_count(self, vram_budget: int | None, slots_per_layout: int) -> int:
@@ -786,12 +852,20 @@ class ModelLoader:
         cache_in_ram: bool,
         mark_in_use: bool,
     ) -> None:
-        # Order copy_s behind any previous compute_stream reader BEFORE mutating slot
-        # state so a wait_on_stream failure never clobbers the live reader_ticket.
-        if slot.reader_ticket != 0:
-            self.tickets.wait_on_stream(copy_s, slot.reader_ticket)
-        slot.in_use = mark_in_use
-        slot.resident = (unit.unit_id, self._adapter_plan.epoch)
+        # Reserve the slot (`in_use=True`) and order copy_s behind any previous
+        # compute_stream reader BEFORE clearing `resident` or releasing the GIL in
+        # `transfer_batch()`. `resident` and `ready_ticket` are published only after
+        # staging completes so no concurrent caller can hit or evict a half-staged slot.
+        slot.in_use = True
+        try:
+            if slot.reader_ticket != 0:
+                self.tickets.wait_on_stream(copy_s, slot.reader_ticket)
+        except BaseException:
+            slot.in_use = False
+            raise
+
+        slot.resident = None
+        slot.ready_ticket = 0
         try:
             self.host.transfer_batch(
                 unit.flat_weight_ids,
@@ -808,12 +882,14 @@ class ModelLoader:
             with contextlib.suppress(Exception):
                 slot.reader_ticket = self.tickets.stamp(copy_s)
             slot.ready_ticket = 0
-            slot.in_use = False
             slot.resident = None
+            slot.in_use = False
             raise
         self._stream_seq += 1
         slot.ready_ticket = ready
         slot.last_use = self._stream_seq
+        slot.resident = (unit.unit_id, self._adapter_plan.epoch)
+        slot.in_use = mark_in_use
 
     def _release_slot(self, slot: _Slot, comp_s: int) -> None:
         slot.reader_ticket = self.tickets.stamp(comp_s)
@@ -909,12 +985,21 @@ class ModelLoader:
         return dict(self._stats)
 
 
-def _resolve_next_target(nxt: nn.Module | Iterable[nn.Module] | None) -> nn.Module | None:
+def _resolve_next_target(
+    nxt: nn.Module | nn.ModuleList | Sequence[nn.Module] | None,
+) -> nn.Module | None:
     if nxt is None:
         return None
-    if isinstance(nxt, nn.Module) and not isinstance(nxt, nn.ModuleList):
+    if isinstance(nxt, nn.ModuleList):
+        return nxt[0] if len(nxt) > 0 else None
+    if isinstance(nxt, nn.Module):
         return nxt
-    return next(iter(nxt), None)
+    if isinstance(nxt, Sequence) and not isinstance(nxt, (str, bytes)):
+        return nxt[0] if len(nxt) > 0 else None
+    raise TypeError(
+        "stream(..., next=...) requires an nn.Module, nn.ModuleList, or Sequence[nn.Module] "
+        f"(got {type(nxt).__name__}); one-shot iterators are not allowed."
+    )
 
 
 @contextlib.contextmanager
@@ -937,10 +1022,11 @@ def stream[T: nn.Module](
     blocks: Iterable[T],
     loader: ModelLoader | None,
     *,
-    next: nn.Module | Iterable[nn.Module] | None = None,  # noqa: A002
+    next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None,  # noqa: A002
     cache_in_ram: bool = True,
 ) -> Iterator[T]:
     """Yield `blocks` in order, staging non-resident blocks and prefetching the next."""
+    tail_prefetch = _resolve_next_target(next)
     if loader is None:
         yield from blocks
         return
@@ -951,7 +1037,6 @@ def stream[T: nn.Module](
         return
 
     mod_list = list(blocks)
-    tail_prefetch = _resolve_next_target(next)
     last = len(mod_list) - 1
     for i, blk in enumerate(mod_list):
         prefetch_mod: nn.Module | None = mod_list[i + 1] if i < last else tail_prefetch
