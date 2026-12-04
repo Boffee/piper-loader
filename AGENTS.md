@@ -72,8 +72,8 @@ Pause and discuss tradeoffs with the user before:
   `ExpertPool.promote()`, `HostStore.set_budgets()`, and
   `CollectiveGroup.reset()` are step-boundary operations that synchronize
   in-flight GPU work before mutating backing buffers. If a mutating `promote()`
-  DMA fails, `ExpertPool` poisons itself until `unload()` so stale GPU slot
-  maps never execute silently.
+  DMA or a session/scratch stamp fails, `ExpertPool` poisons itself until
+  `unload()` (which device-synchronizes before releasing slabs).
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.

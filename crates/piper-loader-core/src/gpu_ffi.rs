@@ -954,6 +954,7 @@ pub struct FakeGpuRuntime {
     fail_host_register: AtomicBool,
     fail_enable_peer: AtomicBool,
     fail_device_sync: AtomicBool,
+    fail_event_record: AtomicBool,
     fail_h2d_countdown: AtomicU64,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
     last_h2d_device: AtomicI32,
@@ -996,6 +997,7 @@ impl FakeGpuRuntime {
             fail_host_register: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
             fail_device_sync: AtomicBool::new(false),
+            fail_event_record: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
             current_devices: Mutex::new(HashMap::new()),
             last_h2d_device: AtomicI32::new(-1),
@@ -1076,6 +1078,10 @@ impl FakeGpuRuntime {
 
     pub fn set_fail_device_sync(&self, fail: bool) {
         self.fail_device_sync.store(fail, Ordering::Release);
+    }
+
+    pub fn set_fail_event_record(&self, fail: bool) {
+        self.fail_event_record.store(fail, Ordering::Release);
     }
 
     /// Inject a one-shot failure on the `call_index`-th subsequent `memcpy_h2d_async`
@@ -1219,6 +1225,9 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
+        if self.fail_event_record.load(Ordering::Acquire) {
+            return Err(LoaderError::Gpu("injected event_record failure".into()));
+        }
         let cur = self.thread_device();
         let mut events = self.events.lock();
         let st = events

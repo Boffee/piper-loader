@@ -463,23 +463,32 @@ impl ExpertPool {
     /// Release all GPU slabs, mapped host lease, and poisoned state at a step
     /// boundary while keeping registered expert records intact.
     pub fn unload(&self, quiesce_streams: &[StreamHandle]) -> Result<()> {
-        {
+        let was_poisoned = {
             let mut g = self.inner.lock();
             ensure_idle(&g, "unload", true)?;
             if !g.is_loaded() && g.scratch_slots == 0 && !g.poisoned {
                 return Ok(());
             }
+            let poisoned = g.poisoned;
             g.mutating = true;
-        }
+            poisoned
+        };
         let _mut_guard = MutationGuard { inner: &self.inner };
 
         self.tickets.sync_all()?;
+        let rt = self.tickets.runtime();
         if !quiesce_streams.is_empty() {
-            let rt = self.tickets.runtime();
             let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
             for &stream in quiesce_streams {
                 rt.stream_synchronize(stream)?;
             }
+        }
+        if was_poisoned {
+            let dev = match self.tickets.device_id() {
+                Some(d) => d,
+                None => rt.get_device()?,
+            };
+            rt.device_synchronize(dev)?;
         }
 
         let mut g = self.inner.lock();
@@ -522,8 +531,11 @@ impl ExpertPool {
     }
 
     /// Exit a session (or VRAM hit wave), stamping **one** completion ticket on
-    /// `compute_stream` (skipped while capturing a CUDA/HIP Graph) and always
-    /// releasing the session lock even on error.
+    /// `compute_stream` (skipped while capturing a CUDA/HIP Graph).
+    ///
+    /// Always releases the session lock; if stamping fails, poisons the pool
+    /// until `unload()` drains the device so another stream cannot mutate slabs
+    /// while `compute_stream` is still reading them.
     pub fn end_session(&self, compute_stream: StreamHandle) -> Result<u64> {
         let rt = self.tickets.runtime();
         let stamp_res: Result<u64> = (|| {
@@ -538,6 +550,9 @@ impl ExpertPool {
             }
         })();
         let mut g = self.inner.lock();
+        if stamp_res.is_err() {
+            g.poisoned = true;
+        }
         g.active_sessions = g.active_sessions.saturating_sub(1);
         stamp_res
     }
@@ -1006,23 +1021,13 @@ impl ExpertPool {
 
     /// Release scratch slots after compute enqueue, stamping 1 completion ticket.
     ///
-    /// Always clears `scratch_active` even if stamping fails (falling back to
-    /// `stream_synchronize(compute_stream)`, and poisoning the pool if that also
-    /// fails so `unload()` can still recover cleanly).
+    /// Always clears `scratch_active`; if stamping fails, poisons the pool until
+    /// `unload()` drains the device so scratch slots cannot be overwritten early.
     pub fn release_scratch(&self, slot_ids: &[u32], compute_stream: StreamHandle) -> Result<u64> {
         if slot_ids.is_empty() {
             return Ok(0);
         }
         let stamp_res = self.tickets.stamp(compute_stream);
-        let mut fallback_sync_failed = false;
-        if stamp_res.is_err() {
-            let rt = self.tickets.runtime();
-            let sync_res = (|| {
-                let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
-                rt.stream_synchronize(compute_stream)
-            })();
-            fallback_sync_failed = sync_res.is_err();
-        }
         let ticket = stamp_res.as_ref().copied().unwrap_or(0);
         let mut g = self.inner.lock();
         for &sid in slot_ids {
@@ -1034,7 +1039,7 @@ impl ExpertPool {
                 g.scratch_active[s] = false;
             }
         }
-        if fallback_sync_failed {
+        if stamp_res.is_err() {
             g.poisoned = true;
         }
         stamp_res
@@ -1127,8 +1132,15 @@ impl ExpertPool {
 
 impl Drop for ExpertPool {
     fn drop(&mut self) {
-        if self.inner.get_mut().is_loaded() {
+        let inner = self.inner.get_mut();
+        if inner.is_loaded() || inner.poisoned {
             let _ = self.tickets.sync_all();
+            if inner.poisoned {
+                let rt = self.tickets.runtime();
+                if let Ok(dev) = self.tickets.device_id().map_or_else(|| rt.get_device(), Ok) {
+                    let _ = rt.device_synchronize(dev);
+                }
+            }
         }
     }
 }
@@ -1136,7 +1148,7 @@ impl Drop for ExpertPool {
 fn ensure_ready(g: &PoolInner) -> Result<()> {
     if g.poisoned {
         return Err(LoaderError::State(
-            "ExpertPool is poisoned after a failed promotion; call unload() and reload".into(),
+            "ExpertPool is poisoned after a failed GPU operation; call unload() and reload".into(),
         ));
     }
     if g.mutating {
@@ -1155,7 +1167,7 @@ fn ensure_ready(g: &PoolInner) -> Result<()> {
 fn ensure_idle(g: &PoolInner, op: &str, allow_poisoned: bool) -> Result<()> {
     if !allow_poisoned && g.poisoned {
         return Err(LoaderError::State(
-            "ExpertPool is poisoned after a failed promotion; call unload() and reload".into(),
+            "ExpertPool is poisoned after a failed GPU operation; call unload() and reload".into(),
         ));
     }
     if g.active_sessions > 0 || g.mutating || g.scratch_active.iter().any(|&a| a) {
@@ -1456,5 +1468,83 @@ mod tests {
         }
         assert!(gpu.stats().event_syncs >= 1);
         assert_eq!(gpu.stats().live_mapped_allocs, 0);
+    }
+
+    #[test]
+    fn failed_session_or_scratch_stamp_poisons_and_unload_device_syncs() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+        let store = make_store(&gpu);
+
+        let stride = 64usize;
+        let wids: Vec<WeightId> = (0u8..4)
+            .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![50 + i; stride]))))
+            .collect();
+        let pool = ExpertPool::new(store, ring, stride, PolicyKind::S3Fifo).unwrap();
+        pool.register_group(0, wids).unwrap();
+
+        let mut vram_slab = vec![0u8; 2 * stride];
+        let mut scratch_slab = vec![0u8; stride];
+        let host_slab = Arc::new(MappedHostBuffer::alloc(gpu.clone(), 3 * stride).unwrap());
+        let mut gpu_vmap = vec![-1i32; 4];
+        let mut gpu_hmap = vec![-1i32; 4];
+        let mut gpu_counts = vec![0i32; 4];
+        let copy = StreamHandle(2);
+        let stream_a = StreamHandle(10);
+        let stream_b = StreamHandle(11);
+
+        let mut load_args = || ExpertLoadArgs {
+            slab_ptr: vram_slab.as_mut_ptr() as usize,
+            max_slots: 2,
+            scratch_ptr: scratch_slab.as_mut_ptr() as usize,
+            scratch_slots: 1,
+            host_slab: Some(Arc::clone(&host_slab)),
+            host_slots: 3,
+            gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
+            gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
+            gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
+            copy_stream: copy,
+        };
+
+        // 1. Failed `end_session()` stamp on stream_a releases session lock & poisons pool.
+        pool.load(load_args()).unwrap();
+        pool.begin_session().unwrap();
+        gpu.set_fail_event_record(true);
+        assert!(pool.end_session(stream_a).is_err());
+        gpu.set_fail_event_record(false);
+        assert_eq!(pool.stats().active_sessions, 0);
+        assert!(pool.stats().poisoned);
+        assert!(matches!(
+            pool.promote(1, copy, stream_b),
+            Err(LoaderError::State(_))
+        ));
+        assert!(matches!(pool.begin_session(), Err(LoaderError::State(_))));
+
+        // Unload on poisoned pool requires device_synchronize; failure keeps state intact!
+        gpu.set_fail_device_sync(true);
+        assert!(pool.unload(&[stream_b, copy]).is_err());
+        assert!(pool.stats().poisoned && pool.stats().max_slots == 2);
+        gpu.set_fail_device_sync(false);
+
+        let dev_syncs_before = gpu.stats().device_syncs;
+        pool.unload(&[stream_b, copy]).unwrap();
+        assert_eq!(gpu.stats().device_syncs, dev_syncs_before + 1);
+        assert!(!pool.stats().poisoned && pool.stats().max_slots == 0);
+
+        // 2. Failed `release_scratch()` stamp clears scratch_active & poisons until unload().
+        pool.load(load_args()).unwrap();
+        let sc = pool.stage_scratch(0, &[2], copy, stream_a).unwrap();
+        gpu.set_fail_event_record(true);
+        assert!(pool.release_scratch(&[sc.pairs[0].1], stream_a).is_err());
+        gpu.set_fail_event_record(false);
+        assert!(pool.stats().poisoned);
+        assert!(matches!(
+            pool.stage_scratch(0, &[3], copy, stream_b),
+            Err(LoaderError::State(_))
+        ));
+        let dev_syncs_before = gpu.stats().device_syncs;
+        pool.unload(&[stream_b, copy]).unwrap();
+        assert_eq!(gpu.stats().device_syncs, dev_syncs_before + 1);
+        assert!(!pool.stats().poisoned);
     }
 }
