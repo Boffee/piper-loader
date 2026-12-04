@@ -73,6 +73,9 @@ class GpuRuntime:
     def stream_query(self, stream: int) -> bool:
         return self._raw.stream_query(stream)
 
+    def device_synchronize(self, device_id: int) -> None:
+        self._raw.device_synchronize(device_id)
+
     def device_can_access_peer(self, device_id: int, peer_device_id: int) -> bool:
         return self._raw.device_can_access_peer(device_id, peer_device_id)
 

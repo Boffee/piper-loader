@@ -95,6 +95,8 @@ pub trait GpuRuntime: Send + Sync {
     fn is_stream_capturing(&self, stream: StreamHandle) -> Result<bool>;
     fn get_device(&self) -> Result<i32>;
     fn set_device(&self, device_id: i32) -> Result<()>;
+    /// Synchronize all queued work on `device_id` and restore the calling thread's active device.
+    fn device_synchronize(&self, device_id: i32) -> Result<()>;
 
     /// Query whether `device_id` can directly access peer VRAM on `peer_device_id`.
     fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool>;
@@ -150,17 +152,23 @@ impl MappedHostBuffer {
                 isize::MAX
             )));
         }
+        // SAFETY: `size` is in `1..=isize::MAX`; the runtime allocates an owned mapped host
+        // buffer of at least `size` bytes or returns an error.
         let raw = unsafe { runtime.host_alloc_mapped(size)? };
         if raw.is_null() {
             return Err(LoaderError::Gpu("host_alloc_mapped returned null".into()));
         }
         if ((raw as usize) & (MAPPED_HOST_ALIGNMENT - 1)) != 0 {
+            // SAFETY: `raw` was just returned by `runtime.host_alloc_mapped(size)` and has never
+            // been exposed to any GPU stream, so freeing it immediately is exclusive and leak-free.
             let _ = unsafe { runtime.host_free_mapped(raw, size) };
             return Err(LoaderError::Gpu(format!(
                 "host_alloc_mapped pointer {:#x} is not {}-byte aligned",
                 raw as usize, MAPPED_HOST_ALIGNMENT
             )));
         }
+        // SAFETY: `raw` is non-null, 128-byte aligned, exclusively owned by this constructor
+        // prior to returning `Self`, and valid for writes of `size <= isize::MAX` bytes.
         unsafe { std::ptr::write_bytes(raw, 0, size) };
         Ok(Self {
             runtime,
@@ -191,6 +199,8 @@ impl MappedHostBuffer {
         if host == 0 {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
         }
+        // SAFETY: `self.ptr` mutex is held across the FFI lookup, preventing concurrent `close()`,
+        // so `host != 0` remains a live allocation returned by `self.runtime.host_alloc_mapped`.
         let dev_ptr = unsafe {
             self.runtime
                 .host_get_device_pointer(host as *mut u8, device_id)?
@@ -218,6 +228,9 @@ impl MappedHostBuffer {
         if host == 0 {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
         }
+        // SAFETY: Holding `self.ptr` serializes against concurrent `zero()` and `close()`,
+        // `host != 0` is valid and writable for `self.size <= isize::MAX` bytes, and the
+        // caller guarantees all GPU streams referencing this buffer have been synchronized.
         unsafe { std::ptr::write_bytes(host as *mut u8, 0, self.size) };
         Ok(())
     }
@@ -232,6 +245,9 @@ impl MappedHostBuffer {
             return Ok(());
         }
         *guard = 0;
+        // SAFETY: Holding `self.ptr` while clearing `*guard = 0` guarantees `host` (allocated by
+        // `self.runtime.host_alloc_mapped(self.size)`) is freed at most once after no concurrent
+        // `zero()` or `device_pointer()` can access it; caller guarantees GPU quiescence.
         unsafe { self.runtime.host_free_mapped(host as *mut u8, self.size) }
     }
 }
@@ -275,6 +291,7 @@ type FnStreamQuery = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnStreamIsCapturing = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
 type FnGetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
 type FnSetDevice = unsafe extern "C" fn(c_int) -> c_int;
+type FnDeviceSynchronize = unsafe extern "C" fn() -> c_int;
 type FnDeviceCanAccessPeer = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 type FnDeviceEnablePeerAccess = unsafe extern "C" fn(c_int, c_uint) -> c_int;
 type FnGetLastError = unsafe extern "C" fn() -> c_int;
@@ -298,6 +315,7 @@ struct GpuSymbols {
     stream_is_capturing: Option<FnStreamIsCapturing>,
     get_device: FnGetDevice,
     set_device: FnSetDevice,
+    device_synchronize: FnDeviceSynchronize,
     device_can_access_peer: FnDeviceCanAccessPeer,
     device_enable_peer_access: FnDeviceEnablePeerAccess,
     get_last_error: FnGetLastError,
@@ -470,6 +488,9 @@ unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> 
             ));
         }
     };
+    // SAFETY: Each `load_sym` binds an `extern "C"` function pointer matching the official
+    // CUDA Runtime API (`cuda*`) / ROCm HIP Runtime API (`hip*`) C ABI; `lib` stays loaded
+    // inside `DynamicGpuRuntime._library` for the full lifetime of `GpuSymbols`.
     Ok(GpuSymbols {
         host_register: unsafe { load_sym(lib, prefix, "HostRegister")? },
         host_unregister: unsafe { load_sym(lib, prefix, "HostUnregister")? },
@@ -488,6 +509,7 @@ unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> 
         stream_is_capturing: unsafe { load_sym(lib, prefix, "StreamIsCapturing").ok() },
         get_device: unsafe { load_sym(lib, prefix, "GetDevice")? },
         set_device: unsafe { load_sym(lib, prefix, "SetDevice")? },
+        device_synchronize: unsafe { load_sym(lib, prefix, "DeviceSynchronize")? },
         device_can_access_peer: unsafe { load_sym(lib, prefix, "DeviceCanAccessPeer")? },
         device_enable_peer_access: unsafe { load_sym(lib, prefix, "DeviceEnablePeerAccess")? },
         get_last_error: unsafe { load_sym(lib, prefix, "GetLastError")? },
@@ -535,7 +557,8 @@ impl GpuRuntime for DynamicGpuRuntime {
             (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
         };
         if code != 0 {
-            // Clear sticky thread-local runtime error so Tier 2b fallback does not poison later calls.
+            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
+            // just produced by `HostRegister` so Tier 2b fallback does not poison later calls.
             let _ = unsafe { (self.syms.get_last_error)() };
         }
         self.check(code, "HostRegister")
@@ -660,6 +683,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     }
 
     fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
+        // SAFETY: `stream` is either `0` (default stream) or an opaque live CUDA/HIP stream handle.
         let code = unsafe { (self.syms.stream_query)(stream.0 as *mut c_void) };
         if code == 0 {
             Ok(true)
@@ -676,6 +700,7 @@ impl GpuRuntime for DynamicGpuRuntime {
             return Ok(false);
         };
         let mut status: c_int = STREAM_CAPTURE_STATUS_NONE;
+        // SAFETY: `&mut status` is a valid stack out-pointer; `stream` is a valid opaque handle.
         let code = unsafe { func(stream.0 as *mut c_void, &mut status) };
         self.check(code, "StreamIsCapturing")?;
         Ok(status != STREAM_CAPTURE_STATUS_NONE)
@@ -683,14 +708,24 @@ impl GpuRuntime for DynamicGpuRuntime {
 
     fn get_device(&self) -> Result<i32> {
         let mut dev: c_int = 0;
+        // SAFETY: `&mut dev` is a valid aligned stack out-pointer for `{cuda,hip}GetDevice`.
         let code = unsafe { (self.syms.get_device)(&mut dev) };
         self.check(code, "GetDevice")?;
         Ok(dev)
     }
 
     fn set_device(&self, device_id: i32) -> Result<()> {
+        // SAFETY: `{cuda,hip}SetDevice` validates `device_id` and returns an error code if invalid.
         let code = unsafe { (self.syms.set_device)(device_id as c_int) };
         self.check(code, "SetDevice")
+    }
+
+    fn device_synchronize(&self, device_id: i32) -> Result<()> {
+        let _guard = DeviceGuard::enter(self, device_id)?;
+        // SAFETY: `DeviceGuard` activated `device_id` on this thread and restores the previous
+        // device on drop; `{cuda,hip}DeviceSynchronize` takes no pointers.
+        let code = unsafe { (self.syms.device_synchronize)() };
+        self.check(code, "DeviceSynchronize")
     }
 
     fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
@@ -698,6 +733,7 @@ impl GpuRuntime for DynamicGpuRuntime {
             return Ok(false);
         }
         let mut can_access: c_int = 0;
+        // SAFETY: `&mut can_access` is a valid aligned stack out-pointer; runtime validates device IDs.
         let code = unsafe {
             (self.syms.device_can_access_peer)(
                 &mut can_access,
@@ -716,12 +752,15 @@ impl GpuRuntime for DynamicGpuRuntime {
             ));
         }
         let _guard = DeviceGuard::enter(self, device_id)?;
+        // SAFETY: `DeviceGuard` activated `device_id` and restores the previous device on exit;
+        // flags is `0` per CUDA/HIP ABI.
         let code = unsafe { (self.syms.device_enable_peer_access)(peer_device_id as c_int, 0) };
         if code == 0 {
             return Ok(());
         }
-        // Always clear the sticky thread-local runtime error (both for idempotent 704 and for
-        // non-704 failures where callers fall back from P2P to host_mapped).
+        // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only the current thread's
+        // sticky error just produced by `device_enable_peer_access` (preventing stale errors from
+        // poisoning subsequent PyTorch calls on 704 or host_mapped fallback).
         let _ = unsafe { (self.syms.get_last_error)() };
         if code == ERROR_PEER_ACCESS_ALREADY_ENABLED {
             return Ok(());
@@ -738,12 +777,16 @@ impl GpuRuntime for DynamicGpuRuntime {
             GpuBackendKind::Fake => unreachable!(),
         };
         let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `&mut raw` is a valid stack out-pointer; runtime allocates `size` bytes of
+        // portable device-mapped pinned host memory (coherent on HIP) or returns a non-zero error.
         let code = unsafe { (self.syms.host_alloc)(&mut raw, size, flags) };
         self.check(code, "HostAlloc(Mapped)")?;
         Ok(raw.cast::<u8>())
     }
 
     unsafe fn host_free_mapped(&self, ptr: *mut u8, _size: usize) -> Result<()> {
+        // SAFETY: Caller guarantees `ptr` was returned by `host_alloc_mapped` on this runtime,
+        // has not already been freed, and has no in-flight GPU reads or writes.
         let code = unsafe { (self.syms.host_free)(ptr.cast::<c_void>()) };
         self.check(code, "HostFree(Mapped)")
     }
@@ -751,6 +794,8 @@ impl GpuRuntime for DynamicGpuRuntime {
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
         let _guard = DeviceGuard::enter(self, device_id)?;
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `DeviceGuard` activated `device_id`, `&mut dev_ptr` is a valid stack out-pointer,
+        // and caller guarantees `host_ptr` is a live `host_alloc_mapped` allocation.
         let code = unsafe {
             (self.syms.host_get_device_pointer)(&mut dev_ptr, host_ptr.cast::<c_void>(), 0)
         };
@@ -774,6 +819,7 @@ pub struct FakeGpuStats {
     pub event_syncs: u64,
     pub stream_syncs: u64,
     pub stream_queries: u64,
+    pub device_syncs: u64,
     pub registered_regions: usize,
     pub mapped_allocs: u64,
     pub mapped_frees: u64,
@@ -795,6 +841,7 @@ pub struct FakeGpuRuntime {
     capturing: AtomicBool,
     fail_host_register: AtomicBool,
     fail_enable_peer: AtomicBool,
+    fail_device_sync: AtomicBool,
     current_device: Mutex<i32>,
     next_event_id: AtomicUsize,
     h2d_calls: AtomicU64,
@@ -808,6 +855,7 @@ pub struct FakeGpuRuntime {
     event_syncs: AtomicU64,
     stream_syncs: AtomicU64,
     stream_queries: AtomicU64,
+    device_syncs: AtomicU64,
     mapped_allocs: AtomicU64,
     mapped_frees: AtomicU64,
     events: Mutex<HashMap<EventHandle, FakeEventState>>,
@@ -831,6 +879,7 @@ impl FakeGpuRuntime {
             capturing: AtomicBool::new(false),
             fail_host_register: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
+            fail_device_sync: AtomicBool::new(false),
             current_device: Mutex::new(0),
             next_event_id: AtomicUsize::new(1),
             h2d_calls: AtomicU64::new(0),
@@ -844,6 +893,7 @@ impl FakeGpuRuntime {
             event_syncs: AtomicU64::new(0),
             stream_syncs: AtomicU64::new(0),
             stream_queries: AtomicU64::new(0),
+            device_syncs: AtomicU64::new(0),
             mapped_allocs: AtomicU64::new(0),
             mapped_frees: AtomicU64::new(0),
             events: Mutex::new(HashMap::new()),
@@ -881,6 +931,10 @@ impl FakeGpuRuntime {
         self.fail_enable_peer.store(fail, Ordering::Release);
     }
 
+    pub fn set_fail_device_sync(&self, fail: bool) {
+        self.fail_device_sync.store(fail, Ordering::Release);
+    }
+
     pub fn complete_all_events(&self) {
         let mut events = self.events.lock();
         for ev in events.values_mut() {
@@ -902,6 +956,7 @@ impl FakeGpuRuntime {
             event_syncs: self.event_syncs.load(Ordering::Relaxed),
             stream_syncs: self.stream_syncs.load(Ordering::Relaxed),
             stream_queries: self.stream_queries.load(Ordering::Relaxed),
+            device_syncs: self.device_syncs.load(Ordering::Relaxed),
             registered_regions: self.registered.lock().len(),
             mapped_allocs: self.mapped_allocs.load(Ordering::Relaxed),
             mapped_frees: self.mapped_frees.load(Ordering::Relaxed),
@@ -1064,6 +1119,17 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
+    fn device_synchronize(&self, _device_id: i32) -> Result<()> {
+        self.device_syncs.fetch_add(1, Ordering::Relaxed);
+        if self.fail_device_sync.load(Ordering::Acquire) {
+            return Err(LoaderError::Gpu(
+                "injected device_synchronize failure".into(),
+            ));
+        }
+        self.complete_all_events();
+        Ok(())
+    }
+
     fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
         if device_id == peer_device_id {
             return Ok(false);
@@ -1104,6 +1170,8 @@ impl GpuRuntime for FakeGpuRuntime {
         let layout = Layout::from_size_align(size, MAPPED_HOST_ALIGNMENT).map_err(|e| {
             LoaderError::InvalidArgument(format!("invalid mapped host layout: {e}"))
         })?;
+        // SAFETY: `layout` has non-zero size (validated by caller / Layout) and valid power-of-two
+        // alignment `MAPPED_HOST_ALIGNMENT`; returned pointer is checked for null before tracking.
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err(LoaderError::Capacity(format!(
@@ -1127,6 +1195,8 @@ impl GpuRuntime for FakeGpuRuntime {
             Layout::from_size_align(recorded_size, MAPPED_HOST_ALIGNMENT).map_err(|e| {
                 LoaderError::InvalidArgument(format!("invalid mapped host layout: {e}"))
             })?;
+        // SAFETY: `ptr` was removed from `self.mapped_live`, proving it was allocated by
+        // `alloc_zeroed(layout)` above and is deallocated exactly once with the identical layout.
         unsafe { dealloc(ptr, layout) };
         self.mapped_frees.fetch_add(1, Ordering::Relaxed);
         Ok(())

@@ -36,6 +36,10 @@ NormGateType = Literal["silu", "sigmoid"]
 _I64_SIGN_BIT = 1 << 63
 _U64_MODULUS = 1 << 64
 
+# Allocations whose owning CollectiveGroup was garbage-collected after device synchronization
+# failed. Keeping them alive avoids GPU use-after-free when quiescence could not be proven.
+_RETAINED_UNSAFE_BUFFERS: list[object] = []
+
 
 def _u64_to_i64(ptr: int) -> int:
     """Pack an unsigned 64-bit pointer into signed int64 without losing bit 63."""
@@ -324,9 +328,24 @@ class CollectiveGroup:
             raise
 
     def __del__(self) -> None:
-        if not getattr(self, "_closed", True):
-            with suppress(Exception):
-                self.close()
+        if getattr(self, "_closed", True):
+            return
+        try:
+            self.close()
+        except Exception:
+            # GPU quiescence could not be established during GC; retain backing buffers alive
+            # rather than letting MappedHostBuffer::drop or PyTorch recycle active GPU memory.
+            _RETAINED_UNSAFE_BUFFERS.extend(self._host_data_bufs)
+            _RETAINED_UNSAFE_BUFFERS.extend(self._host_flag_bufs)
+            _RETAINED_UNSAFE_BUFFERS.extend(self._vram_data_bufs)
+            _RETAINED_UNSAFE_BUFFERS.extend(self._vram_flag_bufs)
+            self._host_data_bufs.clear()
+            self._host_flag_bufs.clear()
+            self._vram_data_bufs.clear()
+            self._vram_flag_bufs.clear()
+            self._states.clear()
+            self._mailboxes = ()
+            self._closed = True
 
     @property
     def devices(self) -> tuple[torch.device, ...]:
@@ -382,12 +401,10 @@ class CollectiveGroup:
             raise RuntimeError("CollectiveGroup has been closed.")
 
     def _synchronize_all_devices(self) -> None:
-        if self._runtime.backend == "fake" or not torch.cuda.is_available():
-            return
         first_error: BaseException | None = None
-        for dev in self._devices:
+        for dev_id in self._device_ids:
             try:
-                torch.cuda.synchronize(dev)
+                self._runtime.device_synchronize(dev_id)
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
@@ -548,16 +565,16 @@ class CollectiveGroup:
         """Synchronize every participating GPU and release all mailbox buffers (idempotent).
 
         Step-boundary operation: callers must stop submitting new collectives on worker threads
-        before calling `close()`.
+        before calling `close()`. If device synchronization fails (for example, when called
+        during CUDA/HIP Graph capture), ownership of all backing buffers is retained and the
+        group remains open so the caller can retry `close()` once GPU work has quiesced.
         """
         if self._closed:
             return
+        self._synchronize_all_devices()
         self._closed = True
-        try:
-            self._synchronize_all_devices()
-        finally:
-            self._release_host_buffers()
-            self._vram_data_bufs.clear()
-            self._vram_flag_bufs.clear()
-            self._states.clear()
-            self._mailboxes = ()
+        self._release_host_buffers()
+        self._vram_data_bufs.clear()
+        self._vram_flag_bufs.clear()
+        self._states.clear()
+        self._mailboxes = ()

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import gc
+import sys
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import pytest
 import torch
-from piper_kernels.collectives import CollectiveCapabilities, collective_capabilities
+from piper_kernels.collectives import collective_capabilities
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import piper_loader.collectives as collectives_mod
@@ -32,31 +34,17 @@ REQUIRES_MULTI_GPU = pytest.mark.skipif(
 )
 
 
-def _mock_capabilities(
+def _stub_cuda_platform(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    supported: bool = True,
-    default_enabled: bool = True,
-    transports: tuple[str, ...] = ("p2p_push", "host_mapped"),
-    max_world_size: int = 4,
-    requires_host_stream_flush: bool = False,
-    reason: str | None = None,
+    platform: str = "linux",
+    capability: tuple[int, int] = (12, 0),
 ) -> None:
-    cap = CollectiveCapabilities(
-        supported=supported,
-        default_enabled=default_enabled,
-        supported_transports=transports,  # type: ignore[arg-type]
-        supported_reduce_dtypes=(torch.float16, torch.bfloat16, torch.float32),
-        max_world_size=max_world_size,
-        default_timeout_ns=2_000_000_000,
-        requires_host_stream_flush=requires_host_stream_flush,
-        reason=reason,
-    )
-    monkeypatch.setattr(collectives_mod, "collective_capabilities", lambda _dev: cap)
-    monkeypatch.setattr(
-        "piper_kernels.collectives._mailbox.collective_capabilities",
-        lambda _dev: cap,
-    )
+    """Stub only public Python/PyTorch hardware probes so upstream capability checks run unmodified."""
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
 
 
 def _run_parallel(worker: Callable[[int], None], world_size: int) -> None:
@@ -123,7 +111,7 @@ def test_collective_group_validation_and_transport_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rt = GpuRuntime.fake()
-    _mock_capabilities(monkeypatch)
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
 
     # Input device validation.
     with pytest.raises(ValueError, match="at least 2"):
@@ -139,18 +127,18 @@ def test_collective_group_validation_and_transport_selection(
     with pytest.raises(ValueError, match="world_size"):
         CollectiveGroup([0, 1, 2, 3, 4], runtime=rt)
 
-    # Unvalidated target gate.
-    _mock_capabilities(monkeypatch, default_enabled=False, reason="needs opt-in")
+    # Unvalidated target gate (real Windows WDDM capability report requires allow_unvalidated=True).
+    _stub_cuda_platform(monkeypatch, platform="win32", capability=(12, 0))
     with pytest.raises(ValueError, match="allow_unvalidated=True"):
         CollectiveGroup([0, 1], runtime=rt)
 
-    # Unsupported target.
-    _mock_capabilities(monkeypatch, supported=False, default_enabled=False, reason="no ISA")
+    # Unsupported target (NVIDIA SM61 < SM75).
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(6, 1))
     with pytest.raises(ValueError, match="unsupported"):
         CollectiveGroup([0, 1], allow_unvalidated=True, runtime=rt)
 
-    # Restore full support for transport selection checks under FakeTensorMode.
-    _mock_capabilities(monkeypatch)
+    # Restore supported Linux SM120 for transport selection checks under FakeTensorMode.
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
     with FakeTensorMode():
         # Auto without P2P selects host_mapped.
         with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
@@ -189,7 +177,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rt = GpuRuntime.fake()
-    _mock_capabilities(monkeypatch, requires_host_stream_flush=False)
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
 
     # Unsigned 64-bit pointer packing preserves bit-63 addresses cleanly in torch.int64.
     high_ptr = (1 << 63) + 0x180
@@ -202,11 +190,15 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
     with FakeTensorMode():
         # Invalid rank must raise IndexError even when requires_host_stream_flush is False.
         with CollectiveGroup([0, 1], transport="host_mapped", runtime=rt) as group_linux:
+            assert group_linux.requires_host_stream_flush is False
             with pytest.raises(IndexError):
                 group_linux.flush_stream(99)
 
-        _mock_capabilities(monkeypatch, requires_host_stream_flush=True)
-        with CollectiveGroup([0, 1], transport="host_mapped", runtime=rt) as group:
+        # Windows WDDM reports requires_host_stream_flush=True via real upstream capabilities.
+        _stub_cuda_platform(monkeypatch, platform="win32", capability=(12, 0))
+        with CollectiveGroup(
+            [0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt
+        ) as group:
             assert group.requires_host_stream_flush is True
             before = rt.fake_stats()["stream_queries"]
             group.flush_stream(0, stream=1234)
@@ -219,7 +211,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
             rt._raw.fake_set_capturing(False)
 
         # Defensive __del__ releases buffers if caller drops group without close().
-        leaked = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
+        leaked = CollectiveGroup([0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt)
         assert rt.fake_stats()["live_mapped_allocs"] == 4
         del leaked
         gc.collect()
@@ -228,7 +220,59 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
         # Public invalid timeout_ns=-1 triggers CollectiveMailbox validation failure after
         # mapped host buffers are allocated, verifying deterministic rollback with zero leaks.
         with pytest.raises(ValueError, match="timeout_ns"):
-            CollectiveGroup([0, 1], transport="host_mapped", timeout_ns=-1, runtime=rt)
+            CollectiveGroup(
+                [0, 1],
+                transport="host_mapped",
+                timeout_ns=-1,
+                allow_unvalidated=True,
+                runtime=rt,
+            )
+        assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+
+def test_collective_group_close_retains_buffers_on_sync_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = GpuRuntime.fake()
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
+
+    with FakeTensorMode():
+        group = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
+        assert rt.fake_stats()["live_mapped_allocs"] == 4
+        assert rt.fake_stats()["device_syncs"] == 2  # initial sync on 2 ranks
+
+        # If device_synchronize fails (e.g. active graph capture), close() must raise, keep the
+        # group open/retryable, and retain all mapped host buffers rather than risking GPU UAF.
+        rt._raw.fake_set_fail_device_sync(True)
+        with pytest.raises(RuntimeError, match="injected device_synchronize failure"):
+            group.close()
+        assert not group.is_closed
+        assert rt.fake_stats()["live_mapped_allocs"] == 4
+        assert group[0].rank == 0
+
+        # Once synchronization succeeds, retrying close() cleanly releases every buffer.
+        rt._raw.fake_set_fail_device_sync(False)
+        group.close()
+        assert group.is_closed
+        assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+        # If synchronization still fails during GC __del__(), buffers are retained alive in
+        # _RETAINED_UNSAFE_BUFFERS rather than freed while GPU kernels may still reference them.
+        retained_before = len(collectives_mod._RETAINED_UNSAFE_BUFFERS)
+        group2 = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
+        assert rt.fake_stats()["live_mapped_allocs"] == 4
+        rt._raw.fake_set_fail_device_sync(True)
+        try:
+            del group2
+            gc.collect()
+            assert rt.fake_stats()["live_mapped_allocs"] == 4
+            assert len(collectives_mod._RETAINED_UNSAFE_BUFFERS) == retained_before + 4
+        finally:
+            rt._raw.fake_set_fail_device_sync(False)
+            for buf in collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]:
+                if hasattr(buf, "close"):
+                    buf.close()
+            del collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]
         assert rt.fake_stats()["live_mapped_allocs"] == 0
 
 

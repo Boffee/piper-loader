@@ -214,6 +214,12 @@ impl PyGpuRuntime {
             .map_err(to_py_err)
     }
 
+    fn device_synchronize(&self, py: Python<'_>, device_id: i32) -> PyResult<()> {
+        let rt = self.inner.clone();
+        py.detach(move || rt.device_synchronize(device_id))
+            .map_err(to_py_err)
+    }
+
     fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> PyResult<bool> {
         self.inner
             .device_can_access_peer(device_id, peer_device_id)
@@ -272,6 +278,15 @@ impl PyGpuRuntime {
         Ok(())
     }
 
+    fn fake_set_fail_device_sync(&self, fail: bool) -> PyResult<()> {
+        let f = self
+            .fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
+        f.set_fail_device_sync(fail);
+        Ok(())
+    }
+
     fn fake_complete_all_events(&self) -> PyResult<()> {
         let f = self
             .fake
@@ -299,6 +314,7 @@ impl PyGpuRuntime {
         d.set_item("event_syncs", st.event_syncs)?;
         d.set_item("stream_syncs", st.stream_syncs)?;
         d.set_item("stream_queries", st.stream_queries)?;
+        d.set_item("device_syncs", st.device_syncs)?;
         d.set_item("registered_regions", st.registered_regions)?;
         d.set_item("mapped_allocs", st.mapped_allocs)?;
         d.set_item("mapped_frees", st.mapped_frees)?;
