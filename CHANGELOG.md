@@ -4,6 +4,16 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Synced `MoESlotLayout.convrot_trellis()` and `MoESlotLayout.wrap_views()` to
+  `piper-kernels`'s 4-byte-aligned 1-D variable-row Trellis contract: removed
+  uniform `*_bytes_per_block` parameters, required 4-byte-aligned
+  `gate_up_slot_bytes` / `down_slot_bytes` with `row_offsets`, and wrapped
+  `ExpertPool` slabs zero-copy via `slab.view(-1)` plus precomputed static
+  `int64[num_slots]` `slot_offsets` (CUDA/HIP Graph safe, zero per-step
+  allocations).
+
 ## [0.1.0] - 2026-12-04
 
 ### Added

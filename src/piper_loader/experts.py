@@ -114,29 +114,22 @@ def _trellis_proj_fields(
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int | None,
-    slot_bytes: int | None,
+    slot_bytes: int,
 ) -> dict[str, int | tuple[torch.dtype, Sequence[int]]]:
     if block_size <= 0 or in_features % block_size != 0:
         raise ValueError(
             f"{prefix} in_features ({in_features}) must be divisible by positive block_size ({block_size})."
         )
-    if (bytes_per_block is None) == (slot_bytes is None):
-        raise ValueError(
-            f"{prefix} requires exactly one of bytes_per_block (uniform) or slot_bytes (variable-row)."
-        )
+    sb = _require_int(slot_bytes, f"{prefix}_slot_bytes")
+    if sb <= 0 or sb % 4 != 0:
+        raise ValueError(f"{prefix}_slot_bytes must be a positive multiple of 4; got {sb}.")
     blocks = in_features // block_size
-    fields: dict[str, int | tuple[torch.dtype, Sequence[int]]] = {}
-    if bytes_per_block is not None:
-        fields[f"{prefix}_qdata"] = (torch.uint8, (out_features, blocks, bytes_per_block))
-    else:
-        assert slot_bytes is not None
-        fields[f"{prefix}_qdata"] = slot_bytes
-    fields[f"{prefix}_block_scales"] = (torch.uint8, (out_features, blocks))
-    fields[f"{prefix}_scale"] = (torch.float32, (out_features,))
-    if slot_bytes is not None:
-        fields[f"{prefix}_row_offsets"] = (torch.int32, (out_features + 1,))
-    return fields
+    return {
+        f"{prefix}_qdata": sb,
+        f"{prefix}_block_scales": (torch.uint8, (out_features, blocks)),
+        f"{prefix}_scale": (torch.float32, (out_features,)),
+        f"{prefix}_row_offsets": (torch.int32, (out_features + 1,)),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,10 +187,8 @@ class MoESlotLayout:
         intermediate_size: int,
         gate_up_block_size: int,
         down_block_size: int,
-        gate_up_bytes_per_block: int | None = None,
-        down_bytes_per_block: int | None = None,
-        gate_up_slot_bytes: int | None = None,
-        down_slot_bytes: int | None = None,
+        gate_up_slot_bytes: int,
+        down_slot_bytes: int,
         logical_dtype: torch.dtype = torch.bfloat16,
         group_size: int = 64,
         activation_fn: MoEActivation = "swiglu",
@@ -205,7 +196,7 @@ class MoESlotLayout:
         gate_bound: float | None = None,
         up_bound: float | None = None,
     ) -> MoESlotLayout:
-        """Build a 1-DMA packed `SlotSchema` for uniform or 2-D variable-row Trellis `MoEWeights`."""
+        """Build a 1-DMA packed `SlotSchema` for 4-byte-aligned 1-D variable-row Trellis `MoEWeights`."""
         gate_up_out = _moe_gate_up_out(intermediate_size, activation_fn)
         fields: dict[str, int | tuple[torch.dtype, Sequence[int]]] = {}
         fields.update(
@@ -214,7 +205,6 @@ class MoESlotLayout:
                 out_features=gate_up_out,
                 in_features=hidden_size,
                 block_size=gate_up_block_size,
-                bytes_per_block=gate_up_bytes_per_block,
                 slot_bytes=gate_up_slot_bytes,
             )
         )
@@ -224,7 +214,6 @@ class MoESlotLayout:
                 out_features=hidden_size,
                 in_features=intermediate_size,
                 block_size=down_block_size,
-                bytes_per_block=down_bytes_per_block,
                 slot_bytes=down_slot_bytes,
             )
         )
@@ -242,10 +231,21 @@ class MoESlotLayout:
 
     def wrap_views(self, views: Mapping[str, torch.Tensor]) -> MoEWeights:
         """Wrap an `ExpertPool` slab, scratch, resident, or wave view map as zero-copy `MoEWeights`."""
+        is_trellis = self.gate_up_block_size > 0 or self.down_block_size > 0
+        if is_trellis and isinstance(views, _SlabViews):
+            gate_up_qdata = views.flat_slab
+            down_qdata = views.flat_slab
+            gate_up_slot_offsets = views.slot_offsets.get("gate_up_qdata")
+            down_slot_offsets = views.slot_offsets.get("down_qdata")
+        else:
+            gate_up_qdata = views["gate_up_qdata"]
+            down_qdata = views["down_qdata"]
+            gate_up_slot_offsets = views.get("gate_up_slot_offsets")
+            down_slot_offsets = views.get("down_slot_offsets")
         return MoEWeights.from_quantized(
-            gate_up_qdata=views["gate_up_qdata"],
+            gate_up_qdata=gate_up_qdata,
             gate_up_scale=views["gate_up_scale"],
-            down_qdata=views["down_qdata"],
+            down_qdata=down_qdata,
             down_scale=views["down_scale"],
             logical_dtype=self.logical_dtype,
             group_size=self.group_size,
@@ -255,6 +255,8 @@ class MoESlotLayout:
             down_block_scales=views.get("down_block_scales"),
             gate_up_row_offsets=views.get("gate_up_row_offsets"),
             down_row_offsets=views.get("down_row_offsets"),
+            gate_up_slot_offsets=gate_up_slot_offsets,
+            down_slot_offsets=down_slot_offsets,
             gate_up_block_size=self.gate_up_block_size,
             down_block_size=self.down_block_size,
             gate_bound=self.gate_bound,
@@ -262,11 +264,41 @@ class MoESlotLayout:
         )
 
 
-def _make_strided_views(slab_u8: torch.Tensor, schema: SlotSchema) -> MappingProxyType[str, torch.Tensor]:
-    """Build zero-copy native-dtype `[slots, *field_shape]` strided views over `slab_u8`."""
+class _SlabViews(Mapping[str, torch.Tensor]):
+    """Zero-copy per-field strided views over one slab plus static 1-D `slot_offsets`."""
+
+    __slots__ = ("_fields", "flat_slab", "slot_offsets")
+
+    def __init__(
+        self,
+        fields: Mapping[str, torch.Tensor],
+        flat_slab: torch.Tensor,
+        slot_offsets: Mapping[str, torch.Tensor],
+    ) -> None:
+        self._fields = MappingProxyType(dict(fields))
+        self.flat_slab = flat_slab
+        self.slot_offsets = MappingProxyType(dict(slot_offsets))
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        return self._fields[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._fields)
+
+    def __len__(self) -> int:
+        return len(self._fields)
+
+    def __repr__(self) -> str:
+        return repr(self._fields)
+
+
+def _make_strided_views(slab_u8: torch.Tensor, schema: SlotSchema) -> _SlabViews:
+    """Build zero-copy native-dtype `[slots, *field_shape]` views + static `slot_offsets` over `slab_u8`."""
     num_slots, stride_bytes = int(slab_u8.shape[0]), int(slab_u8.shape[1])
-    flat = slab_u8.reshape(-1)
+    flat = slab_u8.view(-1)
     views: dict[str, torch.Tensor] = {}
+    slot_offsets: dict[str, torch.Tensor] = {}
+    slot_bases: torch.Tensor | None = None
     for f in schema.fields:
         elem_bytes = f.dtype.itemsize
         if f.record_offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
@@ -287,7 +319,13 @@ def _make_strided_views(slab_u8: torch.Tensor, schema: SlotSchema) -> MappingPro
             stride=(slot_stride_elem, *inner_strides),
             storage_offset=start_elem,
         )
-    return MappingProxyType(views)
+        if f.variable_bytes:
+            if slot_bases is None:
+                slot_bases = (
+                    torch.arange(num_slots, dtype=torch.int64, device=slab_u8.device) * stride_bytes
+                )
+            slot_offsets[f.name] = slot_bases if f.record_offset == 0 else slot_bases + f.record_offset
+    return _SlabViews(views, flat, slot_offsets)
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,9 +381,9 @@ class ExpertPool:
         self._vram_slab: torch.Tensor | None = None
         self._scratch: torch.Tensor | None = None
         self._host_slab: torch.Tensor | None = None
-        self._vram_views: MappingProxyType[str, torch.Tensor] | None = None
-        self._scratch_views: MappingProxyType[str, torch.Tensor] | None = None
-        self._host_views: MappingProxyType[str, torch.Tensor] | None = None
+        self._vram_views: _SlabViews | None = None
+        self._scratch_views: _SlabViews | None = None
+        self._host_views: _SlabViews | None = None
         self._vram_maps_buf: torch.Tensor | None = None
         self._host_maps_buf: torch.Tensor | None = None
         self._hit_counts_buf: torch.Tensor | None = None
@@ -400,14 +438,25 @@ class ExpertPool:
         return self._total_experts * 4
 
     @property
+    def _slot_offset_bytes_per_slot(self) -> int:
+        return 8 * sum(1 for f in self.schema.fields if f.variable_bytes)
+
+    def _vram_bytes_for(self, target_slots: int, scratch_slots: int) -> int:
+        cold = max(0, self._total_experts - target_slots)
+        is_hybrid = target_slots > 0 and cold > 0
+        host_slots = cold + 1 if is_hybrid else cold
+        map_mult = 3 if is_hybrid else 1
+        return (
+            (target_slots + scratch_slots) * self.schema.record_stride
+            + map_mult * self.slot_map_bytes
+            + (target_slots + scratch_slots + host_slots) * self._slot_offset_bytes_per_slot
+        )
+
+    @property
     def vram_bytes(self) -> int:
         if not self.is_loaded:
             return 0
-        map_mult = 3 if (self.max_slots > 0 and self.host_slots > 0) else 1
-        return (
-            (self.max_slots + self.scratch_slots) * self.schema.record_stride
-            + map_mult * self.slot_map_bytes
-        )
+        return self._vram_bytes_for(self.max_slots, self.scratch_slots)
 
     @property
     def mapped_host_bytes(self) -> int:
@@ -478,18 +527,20 @@ class ExpertPool:
         if sc < 0:
             raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
         stride = self.schema.record_stride
+        off = self._slot_offset_bytes_per_slot
+        slot_unit = stride + off
         total = self._total_experts
-        if total > 0 and budget >= (total + sc) * stride + self.slot_map_bytes:
+        if total > 0 and budget >= self._vram_bytes_for(total, sc):
             if cap_to_registered:
                 return total
-            return (budget - sc * stride - self.slot_map_bytes) // stride
-        avail = budget - sc * stride - 3 * self.slot_map_bytes
+            return (budget - sc * slot_unit - self.slot_map_bytes) // slot_unit
+        if total == 0:
+            avail = budget - sc * slot_unit
+            return 0 if avail <= 0 else avail // slot_unit
+        avail = budget - sc * slot_unit - 3 * self.slot_map_bytes - (total + 1) * off
         if avail <= 0:
             return 0
-        slots = avail // stride
-        if cap_to_registered and total > 0:
-            slots = min(slots, total)
-        return slots
+        return avail // stride
 
     def _resolve_target_slots(
         self,
@@ -509,8 +560,7 @@ class ExpertPool:
         if vram_budget is not None:
             budget = _require_int(vram_budget, "vram_budget")
             target = self.slots_for_budget(budget, scratch_slots=sc)
-            map_mult = 3 if 0 < target < total else 1
-            min_bytes = (target + sc) * self.schema.record_stride + map_mult * self.slot_map_bytes
+            min_bytes = self._vram_bytes_for(target, sc)
             if budget < min_bytes:
                 raise ValueError(
                     f"vram_budget={budget} cannot fit slot maps/scratch ({min_bytes}B required)."
