@@ -1,0 +1,119 @@
+# Development
+
+Reference for Piper Loader's build/validation commands, subsystem layout,
+documentation ownership, risk-triggered reviews, and commit/release conventions.
+Start with [AGENTS.md](../AGENTS.md) for containment tiers and safety rules.
+
+## Setup and validation
+
+```bash
+# Rust core checks (CPU, uses FakeGpuRuntime)
+cargo fmt --all -- --check
+cargo test -p piper-loader-core
+cargo clippy -p piper-loader-core --all-targets -- -D warnings
+cargo clippy --lib -- -D warnings
+
+# Build Python extension and run CPU checks
+uv sync --dev
+uv run maturin develop --release
+uv run ruff check .
+uv run pyright
+uv run pytest tests -q
+
+# Optional: run full live GPU suite in a ROCm/CUDA venv (e.g. 2x AMD RX 9070 XT)
+VIRTUAL_ENV=.venv-rocm .venv-rocm/bin/maturin develop --release
+HIP_VISIBLE_DEVICES=0,1 .venv-rocm/bin/pytest tests -v
+
+# Optional: verify release wheel + sdist metadata locally
+uv run maturin build --release --locked --out /tmp/piper-loader-dist
+uv run maturin sdist --out /tmp/piper-loader-dist
+uvx --from twine==7.0.0 twine check --strict /tmp/piper-loader-dist/*
+```
+
+- **Inner loop vs. outer gate:** iterate on targeted `cargo test` / `pytest`
+  cases, then run the full Rust + Python suite once before finishing (skip
+  runtime suites for doc-only changes; verify links, paths, and anchors instead).
+- **Hardware coverage:** report every affected hardware/OS path that could not
+  be exercised locally (e.g. NVIDIA CUDA, AMD ROCm/HIP, Windows WDDM).
+- **Lockfiles & CI:** commit `Cargo.lock` and `uv.lock` whenever versions or
+  dependencies change. [ci.yml](../.github/workflows/ci.yml) runs Rust and
+  Python checks on `ubuntu-latest` and `windows-latest`;
+  [release.yml](../.github/workflows/release.yml) builds `manylinux_2_28_x86_64`
+  and `win_amd64` wheels + `sdist` with `--locked`, smoke-tests with runtime
+  deps, runs `twine check --strict`, publishes to PyPI via Trusted Publishing,
+  and creates the GitHub Release.
+
+## Architecture
+
+| Subsystem | Tier | Owns | Main source |
+|---|---|---|---|
+| Checkpoint indexing | 1 | Handle-free `.safetensors` single/sharded parsing, depth/path bounds, `FileFingerprint`, dim-0 `narrow`/`split` | `crates/piper-loader-core/src/safetensors.rs`, `src/piper_loader/checkpoint.py` |
+| Direct I/O & host memory | 1 | `O_DIRECT`/`FILE_FLAG_NO_BUFFERING` reads, aligned Tier 2a/2b slabs, OS/cgroup/WDDM budget probing | `crates/piper-loader-core/src/{direct_io,host_memory}.rs` |
+| GPU FFI & sync | 1 | Dynamic `cudart`/`amdhip64` loader, `TicketRing`, P2P enablement, RAII `MappedHostBuffer`, `FakeGpuRuntime` | `crates/piper-loader-core/src/{gpu_ffi,ticket_ring}.rs` |
+| Unified 3-tier cache | 1 | Shared Tier 2a/2b/NVMe `HostStore`, sticky Bounce Ring, 2-hit scan resistance, packed 1-DMA records | `crates/piper-loader-core/src/host_store.rs`, `src/piper_loader/host_store.py` |
+| PyO3 extension | 1 | GIL-released Rust↔Python boundary (`_core`) and type stubs | `src/lib.rs`, `src/piper_loader/_core.pyi` |
+| DiT & dense loader | 2 | `ResidentStore`, `BlockStreamer`, `UnitLoader` (`install_all`, `use_unit`, `set_adapters`) | `crates/piper-loader-core/src/{resident,streamer}.rs`, `src/piper_loader/units.py` |
+| MoE slab pool | 2 | `ExpertPool`, resident graph views, miss staging, `waves()`, scratch isolation, eviction policies (`s3_fifo`, `w_tinylfu`, `lru`) | `crates/piper-loader-core/src/{expert_pool,policy}.rs`, `src/piper_loader/experts.py` |
+| Quantized & adapters | 2 | `piper-kernels` `QuantizedWeight` transcoding bridge and online multi-LoRA/dense merge | `src/piper_loader/{quantized,adapters}.py` |
+| Multi-GPU collectives | 2 | `CollectiveGroup` P2P/`host_mapped` allocation, warmup, WDDM flush, poison/reset lifecycle | `src/piper_loader/collectives.py` |
+| Tests | 3 | Deterministic CPU (`FakeGpuRuntime`) and live CUDA/ROCm GPU contract suites | `tests/test_*.py` |
+
+## Documentation ownership
+
+Edit in place with one owner per explanation; keep implementation plans and
+review logs out of repo docs.
+
+| Document | Owns |
+|---|---|
+| [README.md](../README.md) | Package overview, capabilities, quick dev commands |
+| [AGENTS.md](../AGENTS.md) | Containment tiers, stop-and-ask tripwires, non-obvious invariants, review/validation policy |
+| `docs/development.md` | Setup/validation commands, subsystem table, review criteria, commit/release rules |
+| [CHANGELOG.md](../CHANGELOG.md) | Caller-observable changes under `## [Unreleased]` and tagged releases |
+| Rust & Python docstrings | Internal symbol contracts, safety preconditions, lock/lifetime rules |
+
+## Writing tests
+
+- **Test contracts, not private plumbing:** assert observable outputs, byte
+  equivalence, error contracts, and resource cleanup (`live_mapped_allocs == 0`,
+  `registered_regions == 0`) rather than monkeypatching private globals.
+- **Deterministic CPU coverage:** exercise every Tier-1 safety invariant, error
+  rollback, and lifecycle transition on `FakeGpuRuntime` so GitHub Actions CPU
+  runners on Linux and Windows catch regressions without physical GPUs.
+- **Live GPU coverage:** verify real `cudart`/`amdhip64` symbol loading, async
+  transfers, CUDA/HIP Graph capture & multi-replay, quantized transcode/merge,
+  and 2-GPU collectives/SP fan-out on hardware when available.
+- **No `time.sleep` polling:** synchronize worker threads with `threading.Event`,
+  barriers, or stream/device syncs.
+
+## Reviews
+
+Run fresh-context review passes only when triggered by the diff; verify every
+claim against code before changing anything:
+
+1. **Security & `unsafe` FFI / Memory Safety (Tier-1 / `unsafe` / dependency changes only):**
+   untrusted header/path/symlink bounds, integer overflows on offsets/strides,
+   `unsafe` pointer validity and alignment, symbol ABI parity across CUDA and
+   HIP on Linux and Windows, MSRV `1.88` compliance, and zero resource leaks on
+   error paths.
+2. **Concurrency, DMA & Lifecycles (locks, threads, streams/events, P2P/mapped buffers, or reset/close changes only):**
+   data races, device-context save/restore across threads, cross-stream
+   visibility after init/reset, in-flight DMA/kernel access vs. buffer free or
+   eviction, CUDA/HIP Graph capture hazards (no host sync or `stream_query`
+   during capture), and poison/timeout recovery invariants.
+3. **Simplicity & Deletion (always — lightweight self-check):**
+   flag duplicated upstream validation (already enforced by `piper-kernels` or
+   PyTorch), dead code, unnecessary wrapper indirection, and quirks pushed into
+   shared layers. Present broader cleanups in tiers (**small local cleanup** vs.
+   **deeper/breaking contract simplification**) with payoffs for the user.
+
+## Commits, pull requests, and releases
+
+- **Commits:** imperative subject `<= 72` chars with **no type prefix** (`feat:`,
+  `fix:`, `chore:` belong in `CHANGELOG.md`); blank line + body wrapped at 72
+  chars explaining *why*.
+- **Pull requests:** state **Problem**, **Change**, **Safety / Lifetimes** (for
+  Tier-1/concurrency changes), and **Validation** (exact commands, pass counts,
+  and unexercised GPU/OS paths).
+- **Releases:** bump `pyproject.toml` (PEP 440, e.g. `0.1.0rc2`), `Cargo.toml`
+  (SemVer, e.g. `0.1.0-rc.2`), and `CHANGELOG.md` (`## [0.1.0rc2]`), refresh
+  `Cargo.lock` + `uv.lock`, push `main`, then push annotated tag `v<version>`.
