@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
 use crate::host_memory::{AlignedRegion, align_up};
-use crate::safetensors::{FileFingerprint, SliceLayout};
+use crate::safetensors::{FileFingerprint, SliceLayout, open_regular_file};
 
 const DIRECT_ALIGNMENT: usize = 4096;
 const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
@@ -453,7 +453,7 @@ impl DirectFileReader {
     }
 
     fn open_buffered_fallback(&self, fp: &FileFingerprint) -> Result<Arc<CachedHandle>> {
-        let file = File::open(&fp.path)?;
+        let file = open_regular_file(&fp.path)?;
         fp.verify_open_file(&file)?;
         let handle = Arc::new(CachedHandle {
             fp: fp.clone(),
@@ -484,17 +484,17 @@ fn open_file_maybe_direct(path: &std::path::Path, enable_direct: bool) -> Result
     if enable_direct
         && let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECT)
+            .custom_flags(libc::O_DIRECT | libc::O_NONBLOCK)
             .open(path)
     {
         return Ok((f, true));
     }
-    Ok((File::open(path)?, false))
+    Ok((open_regular_file(path)?, false))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn open_file_maybe_direct(path: &std::path::Path, _enable_direct: bool) -> Result<(File, bool)> {
-    Ok((File::open(path)?, false))
+    Ok((open_regular_file(path)?, false))
 }
 
 #[cfg(windows)]
@@ -509,7 +509,7 @@ fn open_file_maybe_direct(path: &std::path::Path, enable_direct: bool) -> Result
     {
         return Ok((f, true));
     }
-    Ok((File::open(path)?, false))
+    Ok((open_regular_file(path)?, false))
 }
 
 #[cfg(unix)]

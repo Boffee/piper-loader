@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gc
+import threading
 from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
 
+import piper_loader
 from piper_loader import (
     Adapter,
     ExpertPool,
@@ -19,6 +22,8 @@ from piper_loader import (
     SafetensorsIndex,
     SlotSchema,
     TicketRing,
+    resolve_device,
+    resolve_path_strength,
 )
 from tests.test_loader_e2e import save_file
 
@@ -188,6 +193,49 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
         torch.testing.assert_close(out, w)
     assert host.stats.disk_reads == 1
     assert host.stats.tier2a_hits == 4
+
+
+def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    ckpt = tmp_path / "shared.safetensors"
+    save_file({"w": torch.randn(32, 32)}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    fslice = idx["w"]
+    cpu_t = torch.randn(16, 16)
+
+    _, _, host = _fake_stack()
+
+    # 8 threads racing on the same FileSlice and CPU tensor must register only 1 weight_id each.
+    for src in (fslice, cpu_t):
+        bar = threading.Barrier(8)
+
+        def _reg(s: object = src, b: threading.Barrier = bar) -> int:
+            b.wait()
+            return host.register_cached(s)  # type: ignore[arg-type]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            wids = list(ex.map(lambda _: _reg(), range(8)))
+        assert len(set(wids)) == 1
+
+    # Concurrent register_cached + unregister + GC finalizers must never raise dict-mutation errors.
+    def _churn(tid: int) -> None:
+        for i in range(40):
+            t = torch.full((8, 8), float(tid * 100 + i))
+            wid = host.register_cached(t)
+            if i % 2 == 0:
+                host.unregister(wid)
+            del t
+            if i % 10 == 0:
+                gc.collect()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(_churn, range(4)))
+
+    # Re-exported downstream ergonomics helpers are in __all__ and behave as expected.
+    assert "resolve_device" in piper_loader.__all__
+    assert "resolve_path_strength" in piper_loader.__all__
+    assert resolve_device("cpu") == torch.device("cpu")
+    assert resolve_path_strength("blocks.0.attn.q", {"blocks": 0.5, "blocks.0.attn": 1.25}) == 1.25
 
 
 def test_expert_pool_multi_wave_overflow_and_ticket_wraparound() -> None:

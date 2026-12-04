@@ -18,6 +18,8 @@ All notable changes to Piper Loader are documented here.
 - Zero-copy 1-D `Arc`-backed DLPack export (`MappedHostBuffer.as_dlpack()`)
   with unified RAII `MappedHostLease` counting blocking `close()` and `zero()`
   while PyTorch tensors or Rust schedulers reference mapped pinned host memory.
+- Re-exported `resolve_device` and `resolve_path_strength` in
+  `piper_loader.__all__` for direct downstream reuse.
 
 ### Changed
 
@@ -26,6 +28,23 @@ All notable changes to Piper Loader are documented here.
   `resident_views()` / `ResidentExpertViews`, eager per-layer decode eviction
   (`stage_misses()`, `release_wave()`, `prefetch()`), and eager slab allocation
   in `ExpertPool.__init__()` (register groups, then call `load()`).
+
+### Fixed
+
+- Hardened untrusted `.safetensors` and sharded `.index.json` loading against
+  Unix FIFO hangs (`O_NONBLOCK` before `fstat`/`is_file()` checks across
+  `safetensors.rs` and `direct_io.rs`), duplicate JSON keys in headers /
+  `__metadata__` / `weight_map`, overlapping or incomplete tensor `data_offsets`
+  not covering `[0, payload_len)`, extreme tensor shapes (`ndim > 64` or
+  `dim > i64::MAX`), and uppercase `.index.json` / `.safetensors` suffixes.
+- Bounded metadata-only CPU reads in `QuantizedSpec._read_cpu_slots()`,
+  `validate_cpu_slots_if_required()` (`16 MiB` ceiling), and
+  `Adapter.from_state_dict()` `.alpha` parsing (reject non-scalar shapes before
+  reading disk, `8 B` cap, and finite-value check).
+- Guarded `HostStore._source_cache` (`register_cached()`, `unregister()`, and
+  `weakref.finalize` eviction) with a reentrant `threading.RLock`, removing
+  cache entries before Rust `unregister_weight()` to prevent concurrent
+  duplicate/orphan registrations or stale-ID handoffs.
 
 ## [0.1.0rc3] - 2026-12-04
 
