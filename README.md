@@ -27,8 +27,17 @@ online LoRA hot-swapping for **Piper Engine**.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
   per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.
+- **Single-process multi-GPU `CollectiveGroup`:** bridges dynamic `cudart` /
+  `amdhip64` FFI (full-mesh P2P enablement, RAII mapped coherent pinned host
+  buffers, and Windows WDDM stream flushes) with `piper_kernels.collectives`
+  for CUDA/HIP Graph-safe 2–4 GPU `all_reduce` (including fused epilogues),
+  `reduce_scatter`, `all_gather`, and `barrier`.
 
 ## Development
+
+See [AGENTS.md](AGENTS.md) for engineering rules and
+[docs/development.md](docs/development.md) for full setup, review, and release
+instructions.
 
 ```bash
 # Run pure-Rust core tests (CPU, uses FakeGpuRuntime)

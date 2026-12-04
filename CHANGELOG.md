@@ -4,6 +4,13 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Multi-GPU `CollectiveGroup` lifecycle manager (`piper_loader.CollectiveGroup`)
+  bridging runtime-loaded `cudart`/`amdhip64` FFI (P2P probe/enablement, RAII
+  `MappedHostBuffer` with portable/mapped/coherent flags, and WDDM
+  `stream_query` flushes) with `piper_kernels.collectives` for 2–4 local GPUs.
+
 ## [0.1.0rc1] - 2026-12-03
 
 ### Added

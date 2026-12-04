@@ -1,0 +1,454 @@
+"""Unit and live multi-GPU tests for `piper_loader.collectives.CollectiveGroup`."""
+
+from __future__ import annotations
+
+import gc
+import threading
+from collections.abc import Callable
+
+import pytest
+import torch
+from piper_kernels.collectives import CollectiveCapabilities, collective_capabilities
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+import piper_loader.collectives as collectives_mod
+from piper_loader import CollectiveGroup, GpuRuntime
+
+
+def _supported_gpu_indices() -> list[int]:
+    if not torch.cuda.is_available():
+        return []
+    return [
+        idx
+        for idx in range(torch.cuda.device_count())
+        if collective_capabilities(idx).supported and collective_capabilities(idx).default_enabled
+    ]
+
+
+SUPPORTED_GPUS = _supported_gpu_indices()
+REQUIRES_MULTI_GPU = pytest.mark.skipif(
+    len(SUPPORTED_GPUS) < 2,
+    reason="requires at least 2 physical GPUs supported by piper_kernels.collectives",
+)
+
+
+def _mock_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    supported: bool = True,
+    default_enabled: bool = True,
+    transports: tuple[str, ...] = ("p2p_push", "host_mapped"),
+    max_world_size: int = 4,
+    requires_host_stream_flush: bool = False,
+    reason: str | None = None,
+) -> None:
+    cap = CollectiveCapabilities(
+        supported=supported,
+        default_enabled=default_enabled,
+        supported_transports=transports,  # type: ignore[arg-type]
+        supported_reduce_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        max_world_size=max_world_size,
+        default_timeout_ns=2_000_000_000,
+        requires_host_stream_flush=requires_host_stream_flush,
+        reason=reason,
+    )
+    monkeypatch.setattr(collectives_mod, "collective_capabilities", lambda _dev: cap)
+    monkeypatch.setattr(
+        "piper_kernels.collectives._mailbox.collective_capabilities",
+        lambda _dev: cap,
+    )
+
+
+def _run_parallel(worker: Callable[[int], None], world_size: int) -> None:
+    errors: list[BaseException] = []
+
+    def _wrapped(rank: int) -> None:
+        try:
+            worker(rank)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_wrapped, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+
+# ---------------------------------------------------------------------------
+# CPU / FakeGpuRuntime unit tests (run in GPU-free CI on Linux & Windows)
+# ---------------------------------------------------------------------------
+
+
+def test_fake_runtime_mapped_host_buffer_and_peer_ffi() -> None:
+    rt = GpuRuntime.fake()
+    buf = rt.alloc_mapped_host(4096)
+    assert buf.size == 4096
+    assert buf.host_ptr % 128 == 0
+    assert buf.device_pointer(0) == buf.host_ptr
+    assert buf.device_pointer(1) == buf.host_ptr
+    assert not buf.is_closed
+    assert rt.fake_stats()["live_mapped_allocs"] == 1
+
+    buf.zero()
+    buf.close()
+    buf.close()  # idempotent
+    assert buf.is_closed
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        buf.device_pointer(0)
+    with pytest.raises(RuntimeError, match="closed"):
+        buf.zero()
+
+    # RAII drop without explicit close frees automatically.
+    buf2 = rt.alloc_mapped_host(1024)
+    assert rt.fake_stats()["live_mapped_allocs"] == 1
+    del buf2
+    gc.collect()
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
+    assert rt.fake_stats()["mapped_frees"] == 2
+
+    # Peer access + stream_query telemetry.
+    assert not rt.device_can_access_peer(0, 1)
+    rt._raw.fake_set_peer_access(0, 1, True)
+    assert rt.device_can_access_peer(0, 1)
+    rt.device_enable_peer_access(0, 1)
+    assert rt.fake_stats()["enabled_peer_pairs"] == 1
+    assert rt.stream_query(0) is True
+    assert rt.fake_stats()["stream_queries"] == 1
+
+
+def test_collective_group_validation_and_transport_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = GpuRuntime.fake()
+    _mock_capabilities(monkeypatch)
+
+    # Input device validation.
+    with pytest.raises(ValueError, match="at least 2"):
+        CollectiveGroup([0], runtime=rt)
+    with pytest.raises(ValueError, match="Duplicate"):
+        CollectiveGroup([0, 0], runtime=rt)
+    with pytest.raises(ValueError, match="CUDA/HIP"):
+        CollectiveGroup(["cpu", "cpu"], runtime=rt)
+    with pytest.raises(ValueError, match="explicit device indices"):
+        CollectiveGroup(["cuda", "cuda:1"], runtime=rt)
+    with pytest.raises(ValueError, match="transport"):
+        CollectiveGroup([0, 1], transport="invalid", runtime=rt)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="world_size"):
+        CollectiveGroup([0, 1, 2, 3, 4], runtime=rt)
+
+    # Unvalidated target gate.
+    _mock_capabilities(monkeypatch, default_enabled=False, reason="needs opt-in")
+    with pytest.raises(ValueError, match="allow_unvalidated=True"):
+        CollectiveGroup([0, 1], runtime=rt)
+
+    # Unsupported target.
+    _mock_capabilities(monkeypatch, supported=False, default_enabled=False, reason="no ISA")
+    with pytest.raises(ValueError, match="unsupported"):
+        CollectiveGroup([0, 1], allow_unvalidated=True, runtime=rt)
+
+    # Restore full support for transport selection checks under FakeTensorMode.
+    _mock_capabilities(monkeypatch)
+    with FakeTensorMode():
+        # Auto without P2P selects host_mapped.
+        with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
+            assert group.transport == "host_mapped"
+            assert group.world_size == 2
+            assert len(group) == 2
+            assert rt.fake_stats()["live_mapped_allocs"] == 4  # 2 data + 2 flag
+            assert group[0].rank == 0
+            assert group[1].rank == 1
+        assert group.is_closed
+        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        with pytest.raises(RuntimeError, match="closed"):
+            _ = group[0]
+
+        # Explicit p2p_push raises when P2P is unavailable (no silent downgrade).
+        with pytest.raises(RuntimeError, match="p2p_push transport is unavailable"):
+            CollectiveGroup([0, 1], transport="p2p_push", runtime=rt)
+
+        # Auto falls back to host_mapped when can_access_peer is true but enable fails.
+        rt._raw.fake_set_peer_access(0, 1, True)
+        rt._raw.fake_set_peer_access(1, 0, True)
+        rt._raw.fake_set_fail_enable_peer(True)
+        with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
+            assert group.transport == "host_mapped"
+        assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+        # Auto picks p2p_push once symmetric P2P enables cleanly.
+        rt._raw.fake_set_fail_enable_peer(False)
+        with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
+            assert group.transport == "p2p_push"
+            assert rt.fake_stats()["enabled_peer_pairs"] == 2
+            assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+
+def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = GpuRuntime.fake()
+    _mock_capabilities(monkeypatch, requires_host_stream_flush=False)
+
+    # Unsigned 64-bit pointer packing preserves bit-63 addresses cleanly in torch.int64.
+    high_ptr = (1 << 63) + 0x180
+    packed = collectives_mod._u64_to_i64(high_ptr)
+    assert packed < 0
+    assert (packed & ((1 << 64) - 1)) == high_ptr
+    t_ptr = torch.tensor([packed], dtype=torch.int64)
+    assert int(t_ptr.item()) == packed
+
+    with FakeTensorMode():
+        # Invalid rank must raise IndexError even when requires_host_stream_flush is False.
+        with CollectiveGroup([0, 1], transport="host_mapped", runtime=rt) as group_linux:
+            with pytest.raises(IndexError):
+                group_linux.flush_stream(99)
+
+        _mock_capabilities(monkeypatch, requires_host_stream_flush=True)
+        with CollectiveGroup([0, 1], transport="host_mapped", runtime=rt) as group:
+            assert group.requires_host_stream_flush is True
+            before = rt.fake_stats()["stream_queries"]
+            group.flush_stream(0, stream=1234)
+            assert rt.fake_stats()["stream_queries"] == before + 1
+
+            # Must skip stream_query during CUDA/HIP Graph capture.
+            rt._raw.fake_set_capturing(True)
+            group.flush_stream(0, stream=1234)
+            assert rt.fake_stats()["stream_queries"] == before + 1
+            rt._raw.fake_set_capturing(False)
+
+        # Defensive __del__ releases buffers if caller drops group without close().
+        leaked = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
+        assert rt.fake_stats()["live_mapped_allocs"] == 4
+        del leaked
+        gc.collect()
+        assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+        # Public invalid timeout_ns=-1 triggers CollectiveMailbox validation failure after
+        # mapped host buffers are allocated, verifying deterministic rollback with zero leaks.
+        with pytest.raises(ValueError, match="timeout_ns"):
+            CollectiveGroup([0, 1], transport="host_mapped", timeout_ns=-1, runtime=rt)
+        assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Live multi-GPU tests (e.g. 2x AMD Radeon RX 9070 XT / 2x NVIDIA RTX)
+# ---------------------------------------------------------------------------
+
+
+@REQUIRES_MULTI_GPU
+@pytest.mark.parametrize("transport", ["host_mapped", "auto"])
+def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
+    devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
+    with (
+        torch.inference_mode(),
+        CollectiveGroup(devs, transport=transport, warmup=True) as group,  # type: ignore[arg-type]
+    ):
+        assert group.world_size == 2
+        if transport == "host_mapped":
+            assert group.transport == "host_mapped"
+        else:
+            assert group.transport in ("p2p_push", "host_mapped")
+
+        # 1. Small decode all_reduce (non-power-of-two hidden=2304, BF16) + large multi-chunk (FP32)
+        for shape, dtype, atol, rtol in [
+            ((1, 2304), torch.bfloat16, 2e-2, 2e-2),
+            ((1, 5120), torch.float16, 5e-3, 5e-3),
+            ((512, 1024), torch.float32, 1e-4, 1e-4),
+        ]:
+            torch.manual_seed(42)
+            xs_cpu = [torch.randn(shape, dtype=dtype) for _ in range(2)]
+            expected = (xs_cpu[0].float() + xs_cpu[1].float()).to(dtype)
+            xs_gpu = [xs_cpu[r].to(devs[r]) for r in range(2)]
+            outs: list[torch.Tensor | None] = [None, None]
+            streams = [torch.cuda.Stream(device=d) for d in devs]
+            for d in devs:
+                torch.cuda.synchronize(d)
+
+            def _ar_worker(
+                rank: int,
+                _xs: list[torch.Tensor] = xs_gpu,
+                _outs: list[torch.Tensor | None] = outs,
+                _streams: list[torch.cuda.Stream] = streams,
+            ) -> None:
+                with torch.cuda.device(devs[rank]), torch.cuda.stream(_streams[rank]):
+                    _outs[rank] = group.all_reduce(rank, _xs[rank])
+                _streams[rank].synchronize()
+
+            _run_parallel(_ar_worker, 2)
+            for r in range(2):
+                out_r = outs[r]
+                assert out_r is not None
+                torch.testing.assert_close(out_r.cpu(), expected, atol=atol, rtol=rtol)
+
+        # 2. Fused all_reduce + residual + RMSNorm epilogue
+        torch.manual_seed(7)
+        xs_cpu = [torch.randn((2, 2048), dtype=torch.bfloat16) for _ in range(2)]
+        res_cpu = torch.randn((2, 2048), dtype=torch.bfloat16)
+        w_cpu = torch.randn((2048,), dtype=torch.bfloat16)
+        summed = xs_cpu[0].float() + xs_cpu[1].float() + res_cpu.float()
+        rms = torch.rsqrt(summed.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        expected_norm = (summed * rms * w_cpu.float()).to(torch.bfloat16)
+
+        xs_gpu = [xs_cpu[r].to(devs[r]) for r in range(2)]
+        res_gpu = [res_cpu.to(devs[r]) for r in range(2)]
+        w_gpu = [w_cpu.to(devs[r]) for r in range(2)]
+        fused_outs: list[torch.Tensor | None] = [None, None]
+        streams = [torch.cuda.Stream(device=d) for d in devs]
+
+        for r in range(2):
+            with group.warmup_only(r):
+                _ = group.all_reduce(
+                    r, xs_gpu[r], residual=res_gpu[r], norm_weight=w_gpu[r], norm_eps=1e-6
+                )
+        for d in devs:
+            torch.cuda.synchronize(d)
+
+        def _fused_worker(rank: int) -> None:
+            with (
+                torch.inference_mode(),
+                torch.cuda.device(devs[rank]),
+                torch.cuda.stream(streams[rank]),
+            ):
+                fused_outs[rank] = group.all_reduce(
+                    rank,
+                    xs_gpu[rank],
+                    residual=res_gpu[rank],
+                    norm_weight=w_gpu[rank],
+                    norm_eps=1e-6,
+                )
+            streams[rank].synchronize()
+
+        _run_parallel(_fused_worker, 2)
+        for r in range(2):
+            out_r = fused_outs[r]
+            assert out_r is not None
+            torch.testing.assert_close(out_r.cpu(), expected_norm, atol=3e-2, rtol=3e-2)
+        assert group.poisoned_ranks() == ()
+
+
+@REQUIRES_MULTI_GPU
+@pytest.mark.parametrize("transport", ["host_mapped", "auto"])
+def test_live_2gpu_reduce_scatter_all_gather_and_barrier(transport: str) -> None:
+    devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
+    with (
+        torch.inference_mode(),
+        CollectiveGroup(devs, transport=transport, warmup=True) as group,  # type: ignore[arg-type]
+    ):
+        torch.manual_seed(99)
+        rs_cpu = [torch.randn((8, 512), dtype=torch.bfloat16) for _ in range(2)]
+        rs_sum = (rs_cpu[0].float() + rs_cpu[1].float()).to(torch.bfloat16)
+        rs_gpu = [rs_cpu[r].to(devs[r]) for r in range(2)]
+        rs_outs: list[torch.Tensor | None] = [None, None]
+        ag_outs: list[torch.Tensor | None] = [None, None]
+        streams = [torch.cuda.Stream(device=d) for d in devs]
+        for d in devs:
+            torch.cuda.synchronize(d)
+
+        def _rs_ag_worker(rank: int) -> None:
+            with torch.cuda.device(devs[rank]), torch.cuda.stream(streams[rank]):
+                shard = group.reduce_scatter(rank, rs_gpu[rank], dim=0)
+                rs_outs[rank] = shard
+                group.barrier(rank)
+                ag_outs[rank] = group.all_gather(rank, shard, dim=0)
+            streams[rank].synchronize()
+
+        _run_parallel(_rs_ag_worker, 2)
+        for r in range(2):
+            shard_r = rs_outs[r]
+            ag_r = ag_outs[r]
+            assert shard_r is not None and ag_r is not None
+            torch.testing.assert_close(shard_r.cpu(), rs_sum[r * 4 : (r + 1) * 4], atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(ag_r.cpu(), rs_sum, atol=2e-2, rtol=2e-2)
+        assert group.poisoned_ranks() == ()
+
+
+@REQUIRES_MULTI_GPU
+@pytest.mark.parametrize("transport", ["host_mapped", "auto"])
+def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) -> None:
+    devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
+    with (
+        torch.inference_mode(),
+        CollectiveGroup(devs, transport=transport, warmup=True) as group,  # type: ignore[arg-type]
+    ):
+        # 1. Capture a multi-op collective graph on each GPU and replay 10 times.
+        in_bufs = [torch.zeros((4, 1024), dtype=torch.bfloat16, device=d) for d in devs]
+        out_bufs = [torch.empty((4, 1024), dtype=torch.bfloat16, device=d) for d in devs]
+        graphs = [torch.cuda.CUDAGraph() for _ in devs]
+        streams = [torch.cuda.Stream(device=d) for d in devs]
+
+        # Warmup once on capture streams (required before graph capture).
+        for d in devs:
+            torch.cuda.synchronize(d)
+
+        def _warmup_stream(rank: int) -> None:
+            with (
+                torch.inference_mode(),
+                torch.cuda.device(devs[rank]),
+                torch.cuda.stream(streams[rank]),
+            ):
+                group.all_reduce(rank, in_bufs[rank], out=out_bufs[rank])
+                group.barrier(rank)
+            streams[rank].synchronize()
+
+        _run_parallel(_warmup_stream, 2)
+
+        # Capture independently on each rank (capture records kernel args without launching).
+        for r in range(2):
+            with torch.cuda.device(devs[r]), torch.cuda.graph(graphs[r], stream=streams[r]):
+                group.all_reduce(r, in_bufs[r], out=out_bufs[r])
+                group.barrier(r)
+
+        # Replay 10 times with fresh inputs every step.
+        for step in range(1, 11):
+            in_bufs[0].fill_(float(step))
+            in_bufs[1].fill_(float(step * 2))
+            for d in devs:
+                torch.cuda.synchronize(d)
+
+            def _replay(rank: int) -> None:
+                with torch.cuda.device(devs[rank]), torch.cuda.stream(streams[rank]):
+                    graphs[rank].replay()
+                streams[rank].synchronize()
+
+            _run_parallel(_replay, 2)
+            expected = torch.full((4, 1024), float(step * 3), dtype=torch.bfloat16)
+            for r in range(2):
+                torch.testing.assert_close(out_bufs[r].cpu(), expected, atol=1e-2, rtol=1e-2)
+
+        assert group.poisoned_ranks() == ()
+
+        # 2. Trigger a short timeout on rank 0 only, verify poison detection, reset inside
+        # torch.inference_mode(), and confirm live collective recovery on both transports.
+        with torch.cuda.device(devs[0]):
+            group.barrier(0, timeout_ns=1_000_000)  # 1 ms timeout with idle peer -> poisons rank 0
+        assert group.poisoned_ranks() == (0,)
+
+        group.reset()
+        assert group.poisoned_ranks() == ()
+
+        # Confirm healthy live collective after reset.
+        x0 = torch.full((2, 512), 1.5, dtype=torch.bfloat16, device=devs[0])
+        x1 = torch.full((2, 512), 2.5, dtype=torch.bfloat16, device=devs[1])
+        xs = [x0, x1]
+        recovered: list[torch.Tensor | None] = [None, None]
+        for d in devs:
+            torch.cuda.synchronize(d)
+
+        def _after_reset(rank: int) -> None:
+            with (
+                torch.inference_mode(),
+                torch.cuda.device(devs[rank]),
+                torch.cuda.stream(streams[rank]),
+            ):
+                recovered[rank] = group.all_reduce(rank, xs[rank])
+            streams[rank].synchronize()
+
+        _run_parallel(_after_reset, 2)
+        expected_rec = torch.full((2, 512), 4.0, dtype=torch.bfloat16)
+        for r in range(2):
+            rec_r = recovered[r]
+            assert rec_r is not None
+            torch.testing.assert_close(rec_r.cpu(), expected_rec, atol=1e-2, rtol=1e-2)
+        assert group.poisoned_ranks() == ()
