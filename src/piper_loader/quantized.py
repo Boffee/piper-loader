@@ -21,6 +21,8 @@ class RegisteredQuantized:
     slot_weight_ids: tuple[int, ...]
     slot_shapes: tuple[tuple[int, ...], ...]
     slot_dtypes: tuple[torch.dtype, ...]
+    resolved_active_type: type[Any]
+    gpu_bytes: int
 
     @property
     def total_storage_bytes(self) -> int:
@@ -43,6 +45,40 @@ def _source_meta(src: WeightSource) -> tuple[tuple[int, ...], torch.dtype]:
     return tuple(src.shape), src.dtype
 
 
+def _probe_active_target(
+    spec: QuantizedSpec,
+    slot_names: tuple[str, ...],
+    slot_shapes: tuple[tuple[int, ...], ...],
+    slot_dtypes: tuple[torch.dtype, ...],
+    raw_bytes: int,
+) -> tuple[type[Any], int]:
+    """Resolve true active type and GPU slot bytes using a zero-VRAM `meta` shell.
+
+    Handles formats whose `default_active_type` is an instance `@property` on
+    `QuantizedWeight` rather than a class attribute.
+    """
+    if spec.active_type is spec.wrapper_type:
+        return spec.wrapper_type, raw_bytes
+    try:
+        meta_bufs = {
+            name: torch.empty(shape, dtype=dtype, device="meta")
+            for name, shape, dtype in zip(slot_names, slot_shapes, slot_dtypes, strict=True)
+        }
+        shell = spec.wrapper_type.from_storage(meta_bufs, dict(spec.metadata))
+        target_type = _resolve_target_type(spec, shell)
+        if target_type is type(shell):
+            return target_type, raw_bytes
+        active = shell.empty_active(target_type, device="meta")
+        if hasattr(active, "as_storage"):
+            storage_map, _ = getattr(active, "as_storage")()  # noqa: B009
+            active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
+        else:
+            active_bytes = int(active.numel() * active.element_size())
+        return target_type, raw_bytes + active_bytes
+    except (NotImplementedError, RuntimeError, TypeError, ValueError):
+        return spec.resolved_active_type, raw_bytes
+
+
 def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuantized:
     """Register every storage slot of a :class:`QuantizedSpec` in `host`."""
     names = tuple(spec.storage.keys())
@@ -52,15 +88,25 @@ def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuanti
     for name in names:
         src = spec.storage[name]
         sh, dt = _source_meta(src)
-        wids.append(host.register(src))
+        wid = host.register_cached(src) if isinstance(src, FileSlice) else host.register(src)
+        wids.append(wid)
         shapes.append(sh)
         dtypes.append(dt)
+    shapes_t = tuple(shapes)
+    dtypes_t = tuple(dtypes)
+    raw_bytes = sum(
+        int(torch.empty(0, dtype=dt).element_size()) * _prod(sh)
+        for dt, sh in zip(dtypes_t, shapes_t, strict=True)
+    )
+    resolved_active, gpu_bytes = _probe_active_target(spec, names, shapes_t, dtypes_t, raw_bytes)
     return RegisteredQuantized(
         spec=spec,
         slot_names=names,
         slot_weight_ids=tuple(wids),
-        slot_shapes=tuple(shapes),
-        slot_dtypes=tuple(dtypes),
+        slot_shapes=shapes_t,
+        slot_dtypes=dtypes_t,
+        resolved_active_type=resolved_active,
+        gpu_bytes=gpu_bytes,
     )
 
 
@@ -87,6 +133,11 @@ def _resolve_target_type(spec: QuantizedSpec, wrapper: torch.Tensor) -> type[Any
         or getattr(wrapper, "default_active_type", None)
         or type(wrapper)
     )
+
+
+def estimate_quantized_gpu_bytes(reg: RegisteredQuantized) -> int:
+    """Return total GPU bytes needed for one slot of `reg` without allocating GPU VRAM."""
+    return reg.gpu_bytes
 
 
 def allocate_quantized_buffers(

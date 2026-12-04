@@ -226,8 +226,13 @@ impl BlockStreamer {
             copy_stream,
             cache_in_ram,
         ) {
+            let drain_ticket = self.tickets.stamp(copy_stream).unwrap_or(0);
             let mut g = self.inner.lock();
             if let Some(s) = g.slots.get_mut(&sid) {
+                if drain_ticket != 0 {
+                    s.last_reader_ticket = drain_ticket;
+                }
+                s.ready_ticket = 0;
                 s.in_use = false;
                 s.staging = false;
                 s.resident = None;
@@ -298,8 +303,13 @@ impl BlockStreamer {
             copy_stream,
             cache_in_ram,
         ) {
+            let drain_ticket = self.tickets.stamp(copy_stream).unwrap_or(0);
             let mut g = self.inner.lock();
             if let Some(s) = g.slots.get_mut(&sid) {
+                if drain_ticket != 0 {
+                    s.last_reader_ticket = drain_ticket;
+                }
+                s.ready_ticket = 0;
                 s.staging = false;
                 s.resident = None;
             }
@@ -340,6 +350,40 @@ impl BlockStreamer {
         Ok(ticket)
     }
 
+    /// Roll back a slot whose post-copy staging (e.g. GPU transcode or LoRA
+    /// merge) failed before `finish_staging()` could complete, leaving the slot
+    /// empty and reusable without wedging `reset_slots()`.
+    pub fn abort_staging(&self, slot_id: u32, copy_stream: StreamHandle) -> Result<()> {
+        {
+            let g = self.inner.lock();
+            let slot = g.slots.get(&slot_id).ok_or_else(|| {
+                LoaderError::InvalidArgument(format!("unknown slot_id {slot_id}"))
+            })?;
+            if !slot.staging {
+                return Err(LoaderError::State(format!(
+                    "cannot abort staging on slot {slot_id}: slot is not staging"
+                )));
+            }
+        }
+        let ticket = self.tickets.stamp(copy_stream)?;
+        let mut g = self.inner.lock();
+        let slot = g
+            .slots
+            .get_mut(&slot_id)
+            .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown slot_id {slot_id}")))?;
+        if !slot.staging {
+            return Err(LoaderError::State(format!(
+                "cannot abort staging on slot {slot_id}: slot is not staging"
+            )));
+        }
+        slot.last_reader_ticket = ticket;
+        slot.ready_ticket = 0;
+        slot.in_use = false;
+        slot.staging = false;
+        slot.resident = None;
+        Ok(())
+    }
+
     /// Release `slot_id` after execution on `compute_stream` has been enqueued.
     pub fn exit_unit(&self, slot_id: u32, compute_stream: StreamHandle) -> Result<u64> {
         let ticket = self.tickets.stamp(compute_stream)?;
@@ -367,6 +411,11 @@ impl BlockStreamer {
         }
         self.tickets.sync_all()?;
         let mut g = self.inner.lock();
+        if g.slots.values().any(|s| s.in_use || s.staging) {
+            return Err(LoaderError::State(
+                "cannot reset BlockStreamer slots while a unit is active or staging".into(),
+            ));
+        }
         g.slots.clear();
         Ok(())
     }

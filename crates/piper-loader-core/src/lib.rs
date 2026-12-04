@@ -14,8 +14,8 @@ pub use direct_io::DirectFileReader;
 pub use error::{LoaderError, Result};
 pub use expert_pool::{ExpertPool, ExpertPoolConfig, ExpertPoolStats, ExpertWaveResult};
 pub use gpu_ffi::{
-    DynamicGpuRuntime, EventHandle, FakeGpuRuntime, FakeGpuStats, GpuBackendKind, GpuRuntime,
-    MAPPED_HOST_ALIGNMENT, MappedHostBuffer, StreamHandle,
+    DeviceGuard, DynamicGpuRuntime, EventHandle, FakeGpuRuntime, FakeGpuStats, GpuBackendKind,
+    GpuRuntime, MAPPED_HOST_ALIGNMENT, MappedHostBuffer, StreamHandle,
 };
 pub use host_memory::{AlignedRegion, align_down, align_up, default_host_budgets, os_page_size};
 pub use host_store::{

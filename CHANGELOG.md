@@ -10,6 +10,34 @@ All notable changes to Piper Loader are documented here.
   bridging runtime-loaded `cudart`/`amdhip64` FFI (P2P probe/enablement, RAII
   `MappedHostBuffer` with portable/mapped/coherent flags, and WDDM
   `stream_query` flushes) with `piper_kernels.collectives` for 2–4 local GPUs.
+- Module-first `ModelLoader` with hybrid VRAM residency (`load(vram_budget=...)`,
+  `set_vram_budget()`, `unload()`, pre-load `resident_bytes` / `total_bytes` /
+  `min_vram_bytes` sizing, tied-weight preservation) and explicit zero-string
+  `stream(blocks, loader, next=...)` / `use(module, loader)` forward helpers
+  verified recompile-free under `torch.compile(fullgraph=True, dynamic=True)`.
+
+### Changed
+
+- Replaced string-keyed `UnitLoader` with `ModelLoader`, `stream()`, and `use()`.
+- Removed redundant `tickets` arguments from `HostStore.unregister()`,
+  `HostStore.set_budgets()`, and `HostStore.clear_idle()` now that `HostStore`
+  tracks per-ring/per-stream DMA leases internally.
+
+### Fixed
+
+- Scoped Rust `TicketRing` events and `HostStore`/`ExpertPool` async DMAs to
+  each ring's bound GPU via `DeviceGuard`, kept `completed_ticket` watermarks
+  contiguous across out-of-order streams, and tracked per-ring/per-stream
+  in-flight DMA leases on `HostStore` Tier 2a/2b slabs and the decoupled
+  `BounceRing` so single-process multi-GPU loaders sharing one `HostStore`
+  cannot cross-evict, self-evict on Tier 2b→2a promotion, or overwrite active
+  DMA buffers.
+- Added `BlockStreamer::abort_staging()` rollback so failed post-copy staging
+  (transcode or adapter merge) leaves slots reusable instead of wedging
+  subsequent streaming or `unload()`.
+- Eliminated Python `id()`-reuse cache collisions in `HostStore.register_cached`
+  (using OS `FileFingerprint` identity and `weakref.finalize`) and
+  `build_adapter_plan` (using monotonic `Adapter` IDs).
 
 ## [0.1.0rc1] - 2026-12-03
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +29,53 @@ def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     if contig.nbytes == 0:
         return b""
     return ctypes.string_at(int(contig.data_ptr()), int(contig.nbytes))
+
+
+def resolve_device(device: torch.device | str) -> torch.device:
+    """Resolve `device`, pinning unindexed `"cuda"` to the concrete current CUDA/HIP index."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+        return torch.device("cuda", idx)
+    return dev
+
+
+def resolve_cuda_device_index(device: torch.device | str | int | None) -> int | None:
+    """Resolve an optional device specification into a concrete CUDA/HIP device index."""
+    if device is None:
+        return None
+    if isinstance(device, bool):
+        raise TypeError("device must be a torch.device, str, int, or None; got bool.")
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"device index must be >= 0; got {device}.")
+        return device
+    dev = resolve_device(device)
+    if dev.type == "cuda":
+        assert dev.index is not None
+        return int(dev.index)
+    if dev.type == "cpu":
+        return None
+    raise ValueError(f"Unsupported device type for TicketRing: {dev}.")
+
+
+def resolve_ticket_ring(
+    host: HostStore,
+    device: torch.device,
+    tickets: TicketRing | None,
+) -> TicketRing:
+    """Create a device-bound :class:`TicketRing` or validate an explicit caller ring."""
+    if tickets is None:
+        return TicketRing(host.runtime, device=device)
+    if (
+        device.type == "cuda"
+        and tickets.device_id is not None
+        and tickets.device_id != device.index
+    ):
+        raise ValueError(
+            f"TicketRing is bound to cuda:{tickets.device_id}, but loader uses {device}."
+        )
+    return tickets
 
 
 def current_stream_handle(device: torch.device) -> int:
@@ -92,9 +140,20 @@ class GpuRuntime:
 class TicketRing:
     """Monotonic deli-ticket GPU event ring shared by one device's loaders."""
 
-    def __init__(self, runtime: GpuRuntime, *, capacity: int = 256) -> None:
+    def __init__(
+        self,
+        runtime: GpuRuntime,
+        *,
+        capacity: int = 256,
+        device: torch.device | str | int | None = None,
+    ) -> None:
         self.runtime = runtime
-        self._raw = _core.TicketRing(runtime._raw, capacity)
+        device_id = resolve_cuda_device_index(device)
+        self._raw = _core.TicketRing(runtime._raw, capacity, device_id)
+
+    @property
+    def device_id(self) -> int | None:
+        return self._raw.device_id
 
     def stamp(self, stream: int) -> int:
         return self._raw.stamp(stream)
@@ -173,16 +232,30 @@ class HostStore:
         return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
 
     def register_cached(self, source: WeightSource) -> int:
-        """Idempotently register `source` (reusing its `weight_id` across repeated adapter merges)."""
-        key: tuple[object, ...] = (
-            ("file", id(source.index), source.file_id, source.offset, source.nbytes)
-            if isinstance(source, FileSlice)
-            else ("mem", id(source), source.data_ptr(), source.nbytes)
+        """Idempotently register `source` (reusing its `weight_id` across shared loaders/adapters)."""
+        if isinstance(source, FileSlice):
+            file_ident = source.index._raw.file_identity(source.file_id)
+            key: tuple[object, ...] = ("file", file_ident, source.offset, source.nbytes)
+            wid = self._source_cache.get(key)
+            if wid is None:
+                wid = self.register(source)
+                self._source_cache[key] = wid
+            return wid
+
+        key = (
+            "mem",
+            id(source),
+            int(source.data_ptr()),
+            tuple(source.shape),
+            source.dtype,
+            tuple(source.stride()),
         )
         wid = self._source_cache.get(key)
         if wid is None:
             wid = self.register(source)
             self._source_cache[key] = wid
+            cache = self._source_cache
+            weakref.finalize(source, cache.pop, key, None)
         return wid
 
     def register_packed_record(
@@ -200,8 +273,11 @@ class HostStore:
                 mem_fields.append((offset, tensor_to_bytes(src)))
         return self._raw.register_packed_record(record_stride, file_fields, mem_fields)
 
-    def unregister(self, weight_id: int, tickets: TicketRing | None = None) -> None:
-        self._raw.unregister_weight(weight_id, None if tickets is None else tickets._raw)
+    def unregister(self, weight_id: int) -> None:
+        self._raw.unregister_weight(weight_id)
+        stale = [k for k, v in self._source_cache.items() if v == weight_id]
+        for k in stale:
+            self._source_cache.pop(k, None)
 
     def read_cpu_tensor(
         self,
@@ -236,12 +312,11 @@ class HostStore:
         self,
         max_pinned_bytes: int,
         max_private_bytes: int,
-        tickets: TicketRing,
     ) -> None:
-        self._raw.set_budgets(max_pinned_bytes, max_private_bytes, tickets._raw)
+        self._raw.set_budgets(max_pinned_bytes, max_private_bytes)
 
-    def clear_idle(self, tickets: TicketRing) -> None:
-        self._raw.clear_idle(tickets._raw)
+    def clear_idle(self) -> None:
+        self._raw.clear_idle()
 
     @property
     def stats(self) -> HostStoreStats:

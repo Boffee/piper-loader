@@ -132,6 +132,16 @@ impl PySafetensorsIndex {
             .map(|inner| PyTensorSlice { inner })
     }
 
+    /// Stable OS file identity tuple `(identity_hi, identity_lo, len, modified_ns)`
+    /// for deduplicating `FileSlice` registrations without relying on Python `id()`.
+    fn file_identity(&self, file_id: u32) -> PyResult<(u64, u64, u64, i128)> {
+        let fp = self
+            .inner
+            .file(file_id)
+            .ok_or_else(|| PyValueError::new_err("invalid file_id for SafetensorsIndex"))?;
+        Ok((fp.identity_hi, fp.identity_lo, fp.len, fp.modified_ns))
+    }
+
     fn read_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -368,12 +378,18 @@ struct PyTicketRing {
 #[pymethods]
 impl PyTicketRing {
     #[new]
-    #[pyo3(signature = (runtime, capacity = DEFAULT_RING_CAPACITY))]
-    fn new(runtime: &PyGpuRuntime, capacity: usize) -> PyResult<Self> {
-        let inner = TicketRing::new(runtime.inner.clone(), capacity).map_err(to_py_err)?;
+    #[pyo3(signature = (runtime, capacity = DEFAULT_RING_CAPACITY, device_id = None))]
+    fn new(runtime: &PyGpuRuntime, capacity: usize, device_id: Option<i32>) -> PyResult<Self> {
+        let inner = TicketRing::new_on_device(runtime.inner.clone(), capacity, device_id)
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    #[getter]
+    fn device_id(&self) -> Option<i32> {
+        self.inner.device_id()
     }
 
     fn stamp(&self, stream: usize) -> PyResult<u64> {
@@ -537,16 +553,9 @@ impl PyHostStore {
             .0)
     }
 
-    #[pyo3(signature = (weight_id, tickets = None))]
-    fn unregister_weight(
-        &self,
-        py: Python<'_>,
-        weight_id: u64,
-        tickets: Option<&PyTicketRing>,
-    ) -> PyResult<()> {
+    fn unregister_weight(&self, py: Python<'_>, weight_id: u64) -> PyResult<()> {
         let host = self.inner.clone();
-        let ring = tickets.map(|t| t.inner.clone());
-        py.detach(move || host.unregister_weight(WeightId(weight_id), ring.as_deref()))
+        py.detach(move || host.unregister_weight(WeightId(weight_id)))
             .map_err(to_py_err)
     }
 
@@ -591,18 +600,15 @@ impl PyHostStore {
         py: Python<'_>,
         max_pinned_bytes: usize,
         max_private_bytes: usize,
-        tickets: &PyTicketRing,
     ) -> PyResult<()> {
         let host = self.inner.clone();
-        let ring = tickets.inner.clone();
-        py.detach(move || host.set_budgets(max_pinned_bytes, max_private_bytes, &ring))
+        py.detach(move || host.set_budgets(max_pinned_bytes, max_private_bytes))
             .map_err(to_py_err)
     }
 
-    fn clear_idle(&self, py: Python<'_>, tickets: &PyTicketRing) -> PyResult<()> {
+    fn clear_idle(&self, py: Python<'_>) -> PyResult<()> {
         let host = self.inner.clone();
-        let ring = tickets.inner.clone();
-        py.detach(move || host.clear_idle(&ring)).map_err(to_py_err)
+        py.detach(move || host.clear_idle()).map_err(to_py_err)
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -798,6 +804,12 @@ impl PyBlockStreamer {
                 StreamHandle(copy_stream),
                 compute_stream.map(StreamHandle),
             )
+            .map_err(to_py_err)
+    }
+
+    fn abort_staging(&self, slot_id: u32, copy_stream: usize) -> PyResult<()> {
+        self.inner
+            .abort_staging(slot_id, StreamHandle(copy_stream))
             .map_err(to_py_err)
     }
 

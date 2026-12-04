@@ -1,0 +1,758 @@
+"""Contract tests for module-first `ModelLoader`, `stream()`, `use()`, compile, and multi-GPU."""
+
+from __future__ import annotations
+
+import gc
+import weakref
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+from piper_loader import (
+    Adapter,
+    GpuRuntime,
+    HostStore,
+    ModelLoader,
+    QuantizedSpec,
+    SafetensorsIndex,
+    TicketRing,
+    stream,
+    use,
+)
+from tests.test_loader_e2e import save_file
+
+GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
+MULTI_GPU = pytest.mark.skipif(
+    torch.cuda.device_count() < 2, reason="At least 2 GPUs required"
+)
+
+
+def _fake_host() -> tuple[GpuRuntime, TicketRing, HostStore]:
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt, capacity=128)
+    host = HostStore(
+        rt,
+        max_pinned_bytes=32 * 1024 * 1024,
+        max_private_bytes=32 * 1024 * 1024,
+        slab_bytes=64 * 1024,
+        bounce_slots=2,
+        bounce_slot_bytes=64 * 1024,
+    )
+    return rt, ring, host
+
+
+class _FeedForwardBlock(nn.Module):
+    def __init__(self, dim: int, hidden: int | None = None, *, opt_bias: bool = False) -> None:
+        super().__init__()
+        h = dim if hidden is None else hidden
+        self.fc1 = nn.Linear(dim, h, bias=False)
+        self.fc2 = nn.Linear(h, dim, bias=False)
+        if opt_bias:
+            self.extra_bias = nn.Parameter(torch.empty(dim, device="meta"), requires_grad=False)
+        else:
+            self.extra_bias = None
+        self.requires_grad_(False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.fc2(torch.relu(self.fc1(x)))
+        if self.extra_bias is not None and self.extra_bias.device.type != "meta":
+            out = out + self.extra_bias
+        return out
+
+
+class _HybridDit(nn.Module):
+    def __init__(self, dim: int = 16, n_double: int = 3, n_single: int = 3) -> None:
+        super().__init__()
+        self.embed = nn.Linear(dim, dim, bias=False)
+        self.double_blocks = nn.ModuleList(
+            [_FeedForwardBlock(dim, dim * 2) for _ in range(n_double)]
+        )
+        self.single_blocks = nn.ModuleList([_FeedForwardBlock(dim, dim) for _ in range(n_single)])
+        self.head = nn.Linear(dim, dim, bias=False)
+        # Unbound buffer (e.g. precomputed RoPE table) that ModelLoader must leave untouched.
+        self.register_buffer("rope_scale", torch.full((1, dim), 0.75))
+        self.requires_grad_(False)
+
+    def forward(self, x: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
+        with use(self.embed, loader):
+            h = self.embed(x) * self.rope_scale
+        for blk in stream(self.double_blocks, loader, next=self.single_blocks):
+            h = h + blk(h)
+        for blk in stream(self.single_blocks, loader, next=self.head):
+            h = h + blk(h)
+        with use(self.head, loader):
+            return self.head(h)
+
+
+def _save_model_weights(model: nn.Module, path: Path, extra: dict[str, torch.Tensor] | None = None) -> SafetensorsIndex:
+    sd = {k: v.detach().cpu() for k, v in model.state_dict().items() if k != "rope_scale"}
+    if extra:
+        sd.update(extra)
+    save_file(sd, path)
+    return SafetensorsIndex.open(path)
+
+
+def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Path) -> None:
+    torch.manual_seed(101)
+    ref = _HybridDit(dim=16, n_double=3, n_single=3)
+    # Include extra unrelated checkpoint keys (e.g. MoE experts managed by ExpertPool).
+    idx = _save_model_weights(ref, tmp_path / "hybrid.safetensors", {"moe.experts.0.w": torch.randn(4, 4)})
+    x = torch.randn(3, 16)
+    expected = ref(x, loader=None)
+
+    _, ring, host = _fake_host()
+    with torch.device("meta"):
+        shell = _HybridDit(dim=16, n_double=3, n_single=3)
+    # Restore non-weight runtime buffer (e.g. RoPE cache).
+    shell.rope_scale = ref.rope_scale.clone()
+
+    loader = ModelLoader(
+        shell,
+        idx,
+        host=host,
+        device="cpu",
+        offload=(shell.double_blocks, shell.single_blocks),
+        tickets=ring,
+    )
+
+    # Exact byte math:
+    # embed + head = 2 * (16*16*4) = 2048 B
+    # each double block = 2 * (16*32*4) = 4096 B (x3 = 12288 B)
+    # each single block = 2 * (16*16*4) = 2048 B (x3 = 6144 B)
+    assert loader.resident_bytes == 2048
+    assert loader.total_bytes == 2048 + 3 * 4096 + 3 * 2048
+    # min_vram_bytes = resident (2048) + 2*4096 (double ping-pong) + 2*2048 (single ping-pong)
+    assert loader.min_vram_bytes == 2048 + 2 * 4096 + 2 * 2048
+    assert not loader.is_loaded
+    assert "rope_scale" not in loader.bound_names
+    assert "moe.experts.0.w" not in loader.bound_names
+
+    # Unloaded forward fails loudly instead of hitting meta tensors.
+    with pytest.raises(RuntimeError, match="not loaded"):
+        shell(x, loader=loader)
+
+    # 1) Hybrid budget: pin 2 double blocks, stream remaining 1 double + 3 single blocks.
+    # Needed for K=2: resident(2048) + 2*double(8192) + 1*double_slot(4096) + 2*single_slots(4096) = 18432 B.
+    # K=3 needs: resident(2048) + 3*double(12288) + 2*single_slots(4096) = 18432 B (fits K=3!).
+    loader.load(vram_budget=18432)
+    assert loader.is_loaded and not loader.is_all_resident
+    assert loader.pinned_block_count == 3  # all 3 double_blocks pinned!
+    assert loader.streamed_block_count == 3  # all 3 single_blocks streamed!
+    assert shell.double_blocks[0].fc1.weight.device.type == "cpu"
+    assert shell.single_blocks[0].fc1.weight.device.type == "meta"
+    torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
+    # Cross-list boundary prefetch (double_blocks[2] -> single_blocks[0]) + intra-list prefetches!
+    assert loader.streamer_stats()["prefetches"] >= 3
+    assert loader.streamer_stats()["hits"] >= 3
+
+    # 2) Budget pinning exactly 1 double block:
+    # K=1 needs: 2048 + 4096 + 2*4096 (2 double overflow) + 2*2048 (3 single overflow) = 18432 -> wait:
+    # K=1 needs 2048 + 4096 + 8192 + 4096 = 18432 (same as K=3!), so budget < 18432 drops to K=0.
+    # Let's test K=4 (all 3 double + 1 single pinned, 2 single streamed):
+    # K=4 needs: 2048 + 12288 + 2048 + 2*2048 = 20480 B; K=6 (all) = 20480 B.
+    # Shrink budget to 0 -> streams all 6 blocks; embed & head stay resident!
+    loader.set_vram_budget(0)
+    assert loader.pinned_block_count == 0
+    assert loader.streamed_block_count == 6
+    assert shell.embed.weight.device.type == "cpu"
+    assert shell.head.weight.device.type == "cpu"
+    assert shell.double_blocks[0].fc1.weight.device.type == "meta"
+    torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
+
+    # 3) Grow back to all-resident from Tier 2a RAM with 0 additional disk reads!
+    reads_before = host.stats.disk_reads
+    loader.set_vram_budget(None)
+    assert loader.is_all_resident
+    assert loader.pinned_block_count == 6
+    assert loader.streamed_block_count == 0
+    assert host.stats.disk_reads == reads_before
+    torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> None:
+    torch.manual_seed(202)
+
+    class _FourBlockModel(nn.Module):
+        def __init__(self, dim: int = 16) -> None:
+            super().__init__()
+            self.embed = nn.Linear(dim, dim, bias=False)
+            self.blocks = nn.ModuleList(
+                [_FeedForwardBlock(dim, dim, opt_bias=True) for _ in range(4)]
+            )
+            self.requires_grad_(False)
+
+        def forward(self, x: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
+            h = self.embed(x)
+            for blk in stream(self.blocks, loader):
+                h = h + blk(h)
+            return h
+
+    ref = _FourBlockModel(dim=16)
+    save_file(
+        {k: v for k, v in ref.state_dict().items() if v.device.type != "meta"},
+        tmp_path / "four.safetensors",
+    )
+    idx = SafetensorsIndex.open(tmp_path / "four.safetensors")
+
+    weights: dict[str, object] = {k: idx[k] for k in idx}
+    for i in range(4):
+        weights[f"blocks.{i}.extra_bias"] = None
+
+    x = torch.randn(2, 16)
+    base_out = ref(x)
+
+    # Adapter modifies resident embed, pinned blocks.0, AND streamed blocks.3 (including meta extra_bias!).
+    lora_a = torch.randn(4, 16) * 0.1
+    lora_b = torch.randn(16, 4) * 0.1
+    bias0 = torch.randn(16) * 0.2
+    bias3 = torch.randn(16) * 0.3
+    adapter = Adapter.from_state_dict(
+        {
+            "embed.lora_A.weight": lora_a,
+            "embed.lora_B.weight": lora_b,
+            "blocks.0.fc1.lora_A.weight": lora_a,
+            "blocks.0.fc1.lora_B.weight": lora_b,
+            "blocks.0.extra_bias": bias0,
+            "blocks.3.fc2.lora_A.weight": lora_a,
+            "blocks.3.fc2.lora_B.weight": lora_b,
+            "blocks.3.extra_bias": bias3,
+        }
+    )
+
+    ref_lora = _FourBlockModel(dim=16)
+    ref_lora.load_state_dict(ref.state_dict())
+    ref_lora.embed.weight.addmm_(lora_b, lora_a)
+    ref_lora.blocks[0].fc1.weight.addmm_(lora_b, lora_a)
+    ref_lora.blocks[0].extra_bias = nn.Parameter(bias0.clone(), requires_grad=False)
+    ref_lora.blocks[3].fc2.weight.addmm_(lora_b, lora_a)
+    ref_lora.blocks[3].extra_bias = nn.Parameter(bias3.clone(), requires_grad=False)
+    lora_out = ref_lora(x)
+
+    _, ring, host = _fake_host()
+    shell = _FourBlockModel(dim=16)
+    loader = ModelLoader(
+        shell,
+        weights,  # type: ignore[arg-type]
+        host=host,
+        device="cpu",
+        offload=(shell.blocks,),
+        tickets=ring,
+    )
+    # embed = 1024B; each block = 2048B.
+    # K=1 pinned + 2 ping-pong slots (for blocks 1..3) = 1024 + 2048 + 4096 = 7168 B.
+    loader.load(vram_budget=7168)
+    assert loader.pinned_block_count == 1
+    assert loader.streamed_block_count == 3
+    torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
+
+    # Apply adapter in hybrid mode -> updates resident embed, pinned blocks.0, and streamed blocks.3.
+    loader.set_adapters([adapter], [1.0])
+    torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
+
+    # Grow budget while adapter is active -> newly pinned blocks keep merged adapter weights!
+    loader.set_vram_budget(None)
+    assert loader.is_all_resident
+    torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
+
+    # Shrink back to streaming and clear adapter -> streamed meta slot resets cleanly to meta!
+    loader.set_vram_budget(0)
+    loader.set_adapters([])
+    torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
+
+
+def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path) -> None:
+    class _TiedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 8, bias=False)
+            self.block = nn.Linear(8, 8, bias=False)
+            self.lm_head = nn.Linear(8, 8, bias=False)
+            self.lm_head.weight = self.embed.weight  # tied!
+            self.requires_grad_(False)
+
+    torch.manual_seed(303)
+    w_emb = torch.randn(8, 8)
+    w_blk = torch.randn(8, 8)
+    save_file({"embed.weight": w_emb, "block.weight": w_blk}, tmp_path / "tied.safetensors")
+    idx = SafetensorsIndex.open(tmp_path / "tied.safetensors")
+
+    _, ring, host = _fake_host()
+    shell = _TiedModel()
+    loader = ModelLoader(shell, idx, host=host, device="cpu", offload=(shell.block,), tickets=ring)
+    # Tied lm_head does not double-count resident_bytes.
+    assert loader.resident_bytes == w_emb.nbytes
+    loader.load(vram_budget=0)
+    assert shell.lm_head.weight is shell.embed.weight
+    torch.testing.assert_close(shell.lm_head.weight.data, w_emb)
+    # Warm the streamed block once so both weights are cached in HostStore Tier 2a.
+    with use(shell.block, loader):
+        torch.testing.assert_close(shell.block.weight.data, w_blk)
+
+    # Unload restores BOTH tied endpoints to meta and releases loaded weight tensor!
+    weight_ref = weakref.ref(shell.embed.weight)
+    loader.unload()
+    gc.collect()
+    assert weight_ref() is None
+    assert shell.embed.weight.device.type == "meta"
+    assert shell.lm_head.weight.device.type == "meta"
+
+    # Re-loading serves BOTH weights from warm HostStore RAM with 0 disk reads!
+    reads_before = host.stats.disk_reads
+    loader.load(vram_budget=None)
+    assert host.stats.disk_reads == reads_before
+    assert shell.lm_head.weight is shell.embed.weight
+
+    # Splitting tied weights across offload boundary must fail loudly.
+    bad_shell = _TiedModel()
+    with pytest.raises(ValueError, match="Tied parameter/buffer"):
+        ModelLoader(
+            bad_shell, idx, host=host, device="cpu", offload=(bad_shell.lm_head,), tickets=ring
+        )
+
+
+def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Path) -> None:
+    torch.manual_seed(404)
+    ref = _HybridDit(dim=16, n_double=2, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "neg.safetensors")
+    _, ring, host = _fake_host()
+
+    # Duplicate / overlapping / foreign offload entries rejected.
+    with pytest.raises(ValueError, match="Duplicate offload"):
+        ModelLoader(ref, idx, host=host, device="cpu", offload=(ref.double_blocks, ref.double_blocks))
+    with pytest.raises(ValueError, match="Overlapping offload"):
+        ModelLoader(
+            ref, idx, host=host, device="cpu", offload=(ref.double_blocks, ref.double_blocks[0])
+        )
+    unrelated = nn.Linear(16, 16, bias=False)
+    with pytest.raises(ValueError, match="not a registered submodule"):
+        ModelLoader(ref, idx, host=host, device="cpu", offload=(unrelated,))
+
+    loader = ModelLoader(
+        ref, idx, host=host, device="cpu", offload=(ref.double_blocks,), tickets=ring
+    )
+    with pytest.raises(ValueError, match="vram_budget"):
+        loader.load(vram_budget=-1)
+    with pytest.raises(TypeError, match="vram_budget"):
+        loader.load(vram_budget=True)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="not loaded"):
+        loader.set_vram_budget(0)
+
+    loader.load(vram_budget=0)
+
+    # Foreign module passed to use() rejected.
+    with pytest.raises(ValueError, match="does not belong"), use(unrelated, loader):
+        pass
+
+    # Mutating lifecycle mid-stream rejected, and early break releases the active slot cleanly!
+    for blk in stream(ref.double_blocks, loader):
+        with pytest.raises(RuntimeError, match="while a streamed block is active"):
+            loader.unload()
+        with pytest.raises(RuntimeError, match="while a streamed block is active"):
+            loader.set_vram_budget(None)
+        with pytest.raises(RuntimeError, match="while a streamed block is active"):
+            loader.set_adapters([])
+        _ = blk(torch.randn(1, 16))
+        break  # early exit must release slot via generator close!
+
+    # Slot was cleanly released -> subsequent forward & unload work!
+    x = torch.randn(2, 16)
+    _ = ref(x, loader=loader)
+
+    # Simulate failed post-copy staging (bad LoRA shape) -> abort_staging must NOT wedge streamer!
+    bad_adapter = Adapter.from_state_dict(
+        {
+            "double_blocks.0.fc1.lora_A.weight": torch.randn(4, 99),
+            "double_blocks.0.fc1.lora_B.weight": torch.randn(32, 4),
+        }
+    )
+    loader.set_adapters([bad_adapter], [1.0])
+    with pytest.raises((ValueError, RuntimeError), match=r"expand|broadcast|shapes"):
+        ref(x, loader=loader)
+
+    # Streamer is NOT wedged: clearing adapter and unloading / reloading both succeed!
+    loader.set_adapters([])
+    _ = ref(x, loader=loader)
+    loader.unload()
+    assert not loader.is_loaded
+
+
+def test_ticket_ring_device_mismatch_rejected() -> None:
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=1024 * 1024, max_private_bytes=0)
+    ring1 = TicketRing(rt, device=1)
+    mod = nn.Linear(4, 4, bias=False).requires_grad_(False)
+    with pytest.raises(ValueError, match="bound to cuda:1"):
+        ModelLoader(
+            mod,
+            {"weight": torch.randn(4, 4)},
+            host=host,
+            device=torch.device("cuda", 0),
+            tickets=ring1,
+        )
+
+
+def test_register_cached_distinguishes_reopened_and_distinct_files_and_gc_tensors(
+    tmp_path: Path,
+) -> None:
+    _, ring, host = _fake_host()
+    p1 = tmp_path / "a.safetensors"
+    p2 = tmp_path / "b.safetensors"
+    t1 = torch.full((4, 4), 1.0)
+    t2 = torch.full((4, 4), 2.0)
+    save_file({"w": t1}, p1)
+    save_file({"w": t2}, p2)
+
+    idx1a = SafetensorsIndex.open(p1)
+    idx1b = SafetensorsIndex.open(p1)
+    w1a = host.register_cached(idx1a["w"])
+    w1b = host.register_cached(idx1b["w"])
+    assert w1a == w1b  # Same OS file identity deduplicates even across separate opens!
+
+    del idx1a, idx1b
+    gc.collect()
+    idx2 = SafetensorsIndex.open(p2)
+    w2 = host.register_cached(idx2["w"])
+    assert w2 != w1a  # Distinct file at identical offset never collides on recycled Python id()!
+    dst = torch.empty_like(t2)
+    host.transfer_to_tensor(w2, dst, stream=1, tickets=ring)
+    torch.testing.assert_close(dst, t2)
+
+    # GC'd CPU tensor evicts its weakref-finalized cache entry automatically.
+    ephemeral = torch.full((4, 4), 3.0)
+    w_mem = host.register_cached(ephemeral)
+    assert len([k for k in host._source_cache if k[0] == "mem"]) == 1
+    del ephemeral
+    gc.collect()
+    assert len([k for k in host._source_cache if k[0] == "mem"]) == 0
+    assert w_mem > 0
+
+
+def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_adapter_rollback(
+    tmp_path: Path,
+) -> None:
+    """Verify Findings 2.2, 2.3, 2.4, and 2.5 on deterministic fake runtime."""
+
+    class _FakeActiveTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor) -> _FakeActiveTensor:
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
+            return {"dense": self.as_subclass(torch.Tensor)}, {}
+
+    class _FakeQuantWrapper(torch.Tensor):
+        @staticmethod
+        def __new__(
+            cls,
+            payload: torch.Tensor,
+            *,
+            meta: dict[str, object],
+        ) -> _FakeQuantWrapper:
+            obj = torch.Tensor._make_subclass(cls, payload, require_grad=False)
+            obj._meta = meta
+            return obj
+
+        @property
+        def default_active_type(self) -> type[torch.Tensor]:
+            # Instance @property (matching piper-kernels QuantizedWeight contract!).
+            return _FakeActiveTensor if self._meta.get("transcode") else _FakeQuantWrapper
+
+        @property
+        def capabilities(self) -> object:
+            return type("_Caps", (), {"direct_execution": True, "addmm_update": False, "add_update": False})()
+
+        @classmethod
+        def from_storage(
+            cls,
+            bufs: dict[str, torch.Tensor],
+            metadata: dict[str, object],
+        ) -> _FakeQuantWrapper:
+            return cls(bufs["packed"], meta=dict(metadata))
+
+        def empty_active(self, target_type: type[torch.Tensor], *, device: torch.device | str) -> torch.Tensor:
+            assert target_type is _FakeActiveTensor
+            return _FakeActiveTensor(torch.empty((8, 8), dtype=torch.float32, device=device))
+
+        def transcode_into(self, target: torch.Tensor) -> None:
+            target.as_subclass(torch.Tensor).fill_(float(self._meta.get("fill", 0.0)))
+
+    # 1) Instance @property `default_active_type` counted in total_bytes even when active_type=None,
+    #    AND two offloaded blocks with different compressed payload sizes get distinct layout_sigs!
+    class _TwoQBlocks(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False)])
+            self.opt = nn.Linear(8, 8, bias=False)
+            self.opt.weight = nn.Parameter(torch.empty(8, 8, device="meta"), requires_grad=False)
+            self.requires_grad_(False)
+
+    _, ring, host = _fake_host()
+    m = _TwoQBlocks()
+    spec0 = QuantizedSpec(
+        _FakeQuantWrapper,
+        {"packed": torch.zeros(16, dtype=torch.uint8)},
+        {"transcode": True, "fill": 1.0},
+    )
+    spec1 = QuantizedSpec(
+        _FakeQuantWrapper,
+        {"packed": torch.zeros(32, dtype=torch.uint8)},
+        {"transcode": True, "fill": 2.0},
+    )
+    loader = ModelLoader(
+        m,
+        {"blocks.0.weight": spec0, "blocks.1.weight": spec1, "opt.weight": None},
+        host=host,
+        device="cpu",
+        offload=(m.blocks,),
+        tickets=ring,
+    )
+    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B.
+    assert loader.total_bytes == (16 + 256) + (32 + 256)
+    loader.load(vram_budget=0)
+
+    # Streaming block 0 then block 1 must NOT overflow block 0's 16B slot with block 1's 32B payload!
+    with use(m.blocks[0], loader):
+        assert float(m.blocks[0].weight.as_subclass(torch.Tensor)[0, 0].item()) == 1.0
+    with use(m.blocks[1], loader):
+        assert float(m.blocks[1].weight.as_subclass(torch.Tensor)[0, 0].item()) == 2.0
+
+    # 2) Swapping a QuantizedSpec adapter on an is_meta slot to a second QuantizedSpec must cleanly
+    #    re-materialize instead of routing into _apply_quantized_terms!
+    qa = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 7, dtype=torch.uint8)}, {"transcode": False})
+    qb = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 9, dtype=torch.uint8)}, {"transcode": False})
+    loader.set_adapters([Adapter.from_state_dict({"opt.weight": qa})], [1.0])
+    assert int(m.opt.weight.as_subclass(torch.Tensor)[0].item()) == 7
+    loader.set_adapters([Adapter.from_state_dict({"opt.weight": qb})], [1.0])
+    assert int(m.opt.weight.as_subclass(torch.Tensor)[0].item()) == 9
+
+    # 3) Failed resident set_adapters must NOT commit the failed plan (retrying still raises, recovery works!).
+    bad = Adapter.from_state_dict({"opt.weight": torch.randn(3, 3)})
+    with pytest.raises((ValueError, RuntimeError)):
+        loader.set_adapters([bad], [1.0])
+    # Retrying the same bad adapter must still raise (not silently short-circuit on cached epoch!).
+    with pytest.raises((ValueError, RuntimeError)):
+        loader.set_adapters([bad], [1.0])
+    # Recovering to empty adapters restores meta cleanly!
+    loader.set_adapters([])
+    assert m.opt.weight.device.type == "meta"
+
+
+# --- Live GPU (`torch.compile` + VRAM release + 2-GPU scoping) Tests --------
+
+
+class _CompileDit(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
+        self.blocks = nn.ModuleList(
+            [_FeedForwardBlock(64, 64).to(torch.bfloat16) for _ in range(4)]
+        )
+        self.head = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
+        self.requires_grad_(False)
+
+    def forward(self, x: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
+        h = self.embed(x)
+        for blk in stream(self.blocks, loader):
+            h = h + blk(h)
+        return self.head(h)
+
+
+def _build_compile_checkpoint(
+    ref: _CompileDit, tmp_path: Path, *, quantized: bool
+) -> dict[str, object]:
+    if not quantized:
+        save_file(
+            {k: v.detach().cpu() for k, v in ref.state_dict().items()},
+            tmp_path / "compile.safetensors",
+        )
+        idx = SafetensorsIndex.open(tmp_path / "compile.safetensors")
+        return {k: idx[k] for k in idx}
+
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    flat: dict[str, torch.Tensor] = {
+        "embed.weight": ref.embed.weight.detach().cpu(),
+        "head.weight": ref.head.weight.detach().cpu(),
+    }
+    q_specs: dict[str, tuple[type[object], tuple[str, ...], dict[str, object]]] = {}
+    for i in range(4):
+        for proj in ("fc1", "fc2"):
+            lin: nn.Linear = getattr(ref.blocks[i], proj)
+            qw = ConvRotInt8Tensor.from_hp(lin.weight.detach().cpu(), group_size=64)
+            lin._parameters["weight"] = nn.Parameter(qw, requires_grad=False)
+            st, meta = qw.as_storage()
+            key = f"blocks.{i}.{proj}.weight"
+            for slot_name, tensor in st.items():
+                flat[f"{key}.{slot_name}"] = tensor.cpu()
+            q_specs[key] = (ConvRotInt8Tensor, tuple(st.keys()), dict(meta))
+    save_file(flat, tmp_path / "compile_q.safetensors")
+    idx = SafetensorsIndex.open(tmp_path / "compile_q.safetensors")
+    weights: dict[str, object] = {
+        "embed.weight": idx["embed.weight"],
+        "head.weight": idx["head.weight"],
+    }
+    for key, (wtype, slot_names, meta) in q_specs.items():
+        weights[key] = QuantizedSpec(wtype, {s: idx[f"{key}.{s}"] for s in slot_names}, meta)
+    return weights
+
+
+@GPU
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("wrap_style", ["in_place", "replace"])
+def test_gpu_torch_compile_fullgraph_dynamic_zero_recompiles_on_ping_pong(
+    tmp_path: Path,
+    quantized: bool,
+    wrap_style: str,
+) -> None:
+    """Prove `torch.compile(block, fullgraph=True, dynamic=True)` compiles ONCE per block across ping-pong swaps."""
+    import torch._inductor.compile_fx
+
+    torch._dynamo.reset()
+    torch.manual_seed(505)
+    device = torch.device("cuda")
+
+    ref = _CompileDit()
+    weights = _build_compile_checkpoint(ref, tmp_path, quantized=quantized)
+
+    # Reference outputs on GPU for three distinct dynamic batch sizes!
+    ref_gpu = ref.to(device)
+    inputs = [
+        torch.randn(2, 64, device=device, dtype=torch.bfloat16),
+        torch.randn(5, 64, device=device, dtype=torch.bfloat16),
+        torch.randn(3, 64, device=device, dtype=torch.bfloat16),
+    ]
+    with torch.inference_mode():
+        expected = [ref_gpu(inp) for inp in inputs]
+    del ref_gpu
+    torch.cuda.empty_cache()
+
+    rt = GpuRuntime.auto()
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    with torch.device("meta"):
+        shell = _CompileDit()
+
+    loader = ModelLoader(
+        shell,
+        weights,  # type: ignore[arg-type]
+        host=host,
+        device=device,
+        offload=(shell.blocks,),
+    )
+    loader.load(vram_budget=0)  # 2 ping-pong slots shared across 4 blocks!
+
+    compile_counts = [0] * 4
+
+    def _make_counting_backend(block_idx: int):
+        def _backend(gm, example_inputs):
+            compile_counts[block_idx] += 1
+            return torch._inductor.compile_fx.compile_fx(gm, example_inputs)
+
+        return _backend
+
+    for i in range(4):
+        backend = _make_counting_backend(i)
+        if wrap_style == "in_place":
+            shell.blocks[i].compile(backend=backend, fullgraph=True, dynamic=True)
+        else:
+            shell.blocks[i] = torch.compile(
+                shell.blocks[i], backend=backend, fullgraph=True, dynamic=True
+            )
+
+    with torch.inference_mode():
+        for step, (inp, exp) in enumerate(zip(inputs, expected, strict=True)):
+            out = shell(inp, loader=loader)
+            torch.testing.assert_close(out, exp, rtol=2e-2, atol=2e-2)
+            assert compile_counts == [1, 1, 1, 1], (
+                f"recompiled on step {step}: counts={compile_counts}"
+            )
+
+    torch.cuda.synchronize(device)
+    mem_loaded = torch.cuda.memory_allocated(device)
+    loader.unload()
+    gc.collect()
+    torch.cuda.synchronize(device)
+    assert torch.cuda.memory_allocated(device) < mem_loaded
+    assert shell.embed.weight.device.type == "meta"
+
+
+def _make_mgpu_reference(
+    tmp_path: Path,
+) -> tuple[_HybridDit, SafetensorsIndex, Adapter, torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(606)
+    ref = _HybridDit(dim=32, n_double=3, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "mgpu.safetensors")
+    x_cpu = torch.randn(4, 32)
+    expected = ref(x_cpu)
+
+    lora_a = torch.randn(4, 32) * 0.05
+    lora_b = torch.randn(32, 4) * 0.05
+    adapter = Adapter.from_state_dict(
+        {
+            "embed.lora_A.weight": lora_a,
+            "embed.lora_B.weight": lora_b,
+            "single_blocks.1.fc1.lora_A.weight": lora_a,
+            "single_blocks.1.fc1.lora_B.weight": lora_b,
+        }
+    )
+    ref_lora = _HybridDit(dim=32, n_double=3, n_single=2)
+    ref_lora.load_state_dict(ref.state_dict())
+    ref_lora.embed.weight.addmm_(lora_b, lora_a)
+    ref_lora.single_blocks[1].fc1.weight.addmm_(lora_b, lora_a)
+    return ref, idx, adapter, x_cpu, expected, ref_lora(x_cpu)
+
+
+@MULTI_GPU
+def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
+    tmp_path: Path,
+) -> None:
+    """Two ModelLoaders on cuda:0 & cuda:1 sharing one HostStore while active device stays cuda:0."""
+    ref, idx, adapter, x_cpu, expected, expected_lora = _make_mgpu_reference(tmp_path)
+    rt = GpuRuntime.auto()
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    d0, d1 = torch.device("cuda:0"), torch.device("cuda:1")
+
+    with torch.cuda.device(d0):
+        with torch.device("meta"):
+            m0 = _HybridDit(dim=32, n_double=3, n_single=2)
+            m1 = _HybridDit(dim=32, n_double=3, n_single=2)
+        m0.rope_scale = ref.rope_scale.to(d0)
+        m1.rope_scale = ref.rope_scale.to(d1)
+
+        loader0 = ModelLoader(
+            m0, idx, host=host, device=d0, offload=(m0.double_blocks, m0.single_blocks)
+        )
+        loader1 = ModelLoader(
+            m1, idx, host=host, device=d1, offload=(m1.double_blocks, m1.single_blocks)
+        )
+        loader0.load(vram_budget=None)
+        loader1.load(vram_budget=0)
+        assert torch.cuda.current_device() == 0
+        assert m0.embed.weight.device == d0 and m1.embed.weight.device == d1
+
+        x0, x1 = x_cpu.to(d0), x_cpu.to(d1)
+        with torch.inference_mode():
+            y0 = m0(x0, loader=loader0)
+            with torch.cuda.device(d1):
+                y1 = m1(x1, loader=loader1)
+        assert torch.cuda.current_device() == 0
+        torch.testing.assert_close(y0.cpu(), expected, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(y1.cpu(), expected, rtol=1e-4, atol=1e-4)
+        assert host.stats.disk_reads == len(loader0.bound_names)
+
+        loader0.set_adapters([adapter], [1.0])
+        loader1.set_adapters([adapter], [1.0])
+        assert torch.cuda.current_device() == 0
+        with torch.inference_mode():
+            y0_lora = m0(x0, loader=loader0)
+            with torch.cuda.device(d1):
+                y1_lora = m1(x1, loader=loader1)
+        torch.testing.assert_close(y0_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(y1_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
+
+        loader1.set_vram_budget(None)
+        assert loader1.is_all_resident and torch.cuda.current_device() == 0
+        loader0.unload()
+        loader1.unload()
+        assert torch.cuda.current_device() == 0

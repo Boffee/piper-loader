@@ -18,8 +18,10 @@ online LoRA hot-swapping for **Piper Engine**.
 - **Three GPU managers on one deli-ticket event ring:**
   - `ResidentStore` — one-shot all-resident load (zero per-layer overhead,
     100% CUDA/HIP Graph safe).
-  - `BlockStreamer` + `UnitLoader` — explicit `use_unit(name, prefetch=next)` /
-    `install_all()` for DiTs and dense layers (no hidden `nn.Module` hooks).
+  - `BlockStreamer` + `ModelLoader` — module-first hybrid residency
+    (`load(vram_budget=...)`, `set_vram_budget`, `unload`) with explicit
+    `stream(blocks, loader, next=...)` / `use(module, loader)` helpers for DiTs
+    and dense layers (no hidden `nn.Module` hooks).
   - `ExpertPool` — full-VRAM static views (500+ TPS) and partial-offload
     1-DMA packed expert slabs with live GPU `expert_to_slot`, compact miss-list
     path, `waves()` fallback, 1-wave prefill scratch, and pluggable Rust

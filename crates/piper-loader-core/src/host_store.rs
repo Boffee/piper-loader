@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
 use crate::direct_io::DirectFileReader;
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{GpuRuntime, StreamHandle};
+use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
 use crate::host_memory::{AlignedRegion, align_up, default_host_budgets};
 use crate::safetensors::FileFingerprint;
 use crate::ticket_ring::TicketRing;
@@ -294,13 +295,104 @@ impl SlabArena {
     }
 }
 
+// --- Cross-ring DMA completion lease & safe H2D helper ----------------------
+
+/// Enqueue an async H2D copy and stamp a completion ticket under the ring's
+/// `DeviceGuard`. If stamping fails after the copy was already enqueued,
+/// synchronize `stream` before returning `Err` so the caller can safely free
+/// or reuse `src_host`.
+///
+/// # Safety
+/// `dst_gpu` must be valid for `nbytes` bytes on `ticket_ring`'s device, and
+/// `src_host` must be valid for `nbytes` bytes until the returned ticket
+/// completes on `ticket_ring`.
+unsafe fn h2d_and_stamp(
+    runtime: &Arc<dyn GpuRuntime>,
+    dst_gpu: usize,
+    src_host: *const u8,
+    nbytes: usize,
+    stream: StreamHandle,
+    ticket_ring: &Arc<TicketRing>,
+) -> Result<u64> {
+    let _dev = DeviceGuard::enter_optional(runtime.as_ref(), ticket_ring.device_id())?;
+    unsafe {
+        runtime.memcpy_h2d_async(dst_gpu, src_host, nbytes, stream)?;
+    }
+    match ticket_ring.stamp(stream) {
+        Ok(ticket) => Ok(ticket),
+        Err(err) => {
+            let _ = runtime.stream_synchronize(stream);
+            Err(err)
+        }
+    }
+}
+
+/// Synchronously copy a pageable host slice to `dst_gpu` on `stream`, ensuring
+/// the GPU has finished reading `src` before returning even if event sync fails.
+///
+/// # Safety
+/// `dst_gpu` must be valid for `src.len()` bytes on `ticket_ring`'s device.
+unsafe fn h2d_pageable_and_sync(
+    runtime: &Arc<dyn GpuRuntime>,
+    dst_gpu: usize,
+    src: &[u8],
+    stream: StreamHandle,
+    ticket_ring: &Arc<TicketRing>,
+) -> Result<u64> {
+    let ticket = unsafe {
+        h2d_and_stamp(
+            runtime,
+            dst_gpu,
+            src.as_ptr(),
+            src.len(),
+            stream,
+            ticket_ring,
+        )?
+    };
+    if let Err(err) = ticket_ring.sync_host(ticket) {
+        let _dev = DeviceGuard::enter_optional(runtime.as_ref(), ticket_ring.device_id()).ok();
+        let _ = runtime.stream_synchronize(stream);
+        return Err(err);
+    }
+    Ok(ticket)
+}
+
+/// Pairs a stamped ticket with the [`TicketRing`] and stream that issued it so
+/// a shared `HostStore` never queries or synchronizes a ticket against the
+/// wrong GPU's ring or drops an older stream's lease when another stream on
+/// the same ring finishes earlier.
+#[derive(Clone)]
+struct TicketLease {
+    ring: Arc<TicketRing>,
+    stream: StreamHandle,
+    ticket: u64,
+}
+
+impl TicketLease {
+    fn new(ring: &Arc<TicketRing>, stream: StreamHandle, ticket: u64) -> Self {
+        Self {
+            ring: Arc::clone(ring),
+            stream,
+            ticket,
+        }
+    }
+
+    fn is_complete(&self) -> Result<bool> {
+        self.ring.is_complete(self.ticket)
+    }
+
+    fn sync_host(&self) -> Result<()> {
+        self.ring.sync_host(self.ticket)
+    }
+}
+
 // --- Sticky circular PinnedBounceRing ---------------------------------------
 
 struct BounceRing {
     region: AlignedRegion,
     slot_bytes: usize,
-    slot_tickets: Vec<u64>,
-    cursor: usize,
+    slots: Vec<Mutex<Option<TicketLease>>>,
+    cursor: AtomicUsize,
 }
 
 impl BounceRing {
@@ -318,11 +410,15 @@ impl BounceRing {
             Ok(r) => r,
             Err(_) => return Ok(None),
         };
+        let mut slots = Vec::with_capacity(num_slots);
+        for _ in 0..num_slots {
+            slots.push(Mutex::new(None));
+        }
         Ok(Some(Self {
             region,
             slot_bytes: aligned_slot,
-            slot_tickets: vec![0; num_slots],
-            cursor: 0,
+            slots,
+            cursor: AtomicUsize::new(0),
         }))
     }
 
@@ -330,41 +426,81 @@ impl BounceRing {
         self.region.len()
     }
 
-    /// Acquire the next bounce slot (waiting for its prior DMA ticket if still busy),
-    /// let `fill_fn` populate it, DMA to `dst_gpu`, and stamp its busy ticket.
+    fn is_idle(&self) -> Result<bool> {
+        let mut all_idle = true;
+        for slot_mtx in &self.slots {
+            let Some(mut slot) = slot_mtx.try_lock() else {
+                return Ok(false);
+            };
+            if let Some(lease) = slot.as_ref() {
+                if lease.is_complete()? {
+                    *slot = None;
+                } else {
+                    all_idle = false;
+                }
+            }
+        }
+        Ok(all_idle)
+    }
+
+    /// Acquire the next bounce slot (waiting for its prior owning ring's DMA
+    /// ticket if still busy), let `fill_fn` populate it, DMA to `dst_gpu`, and
+    /// stamp its busy lease. Runs completely outside `HostStore.inner`.
     fn stream_chunk<F>(
-        &mut self,
+        &self,
         dst_gpu: usize,
         chunk_len: usize,
         stream: StreamHandle,
-        ticket_ring: &TicketRing,
+        ticket_ring: &Arc<TicketRing>,
         fill_fn: F,
     ) -> Result<u64>
     where
         F: FnOnce(&mut [u8]) -> Result<()>,
     {
         debug_assert!(chunk_len <= self.slot_bytes);
-        let slot_idx = self.cursor;
-        self.cursor = (self.cursor + 1) % self.slot_tickets.len();
+        let slot_idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let mut slot = self.slots[slot_idx].lock();
 
-        let prev_ticket = self.slot_tickets[slot_idx];
-        if prev_ticket != 0 {
-            ticket_ring.sync_host(prev_ticket)?;
+        if let Some(prev_lease) = slot.as_ref() {
+            prev_lease.sync_host()?;
+            *slot = None;
         }
 
         let offset = slot_idx * self.slot_bytes;
-        let ptr = unsafe { self.region.as_mut_ptr().add(offset) };
+        // SAFETY: `self.slots[slot_idx]` exclusively guards the disjoint byte
+        // range `[offset, offset + self.slot_bytes)` inside `self.region`, and
+        // any prior DMA lease on this slot has completed above.
+        let ptr = unsafe { self.region.as_ptr().add(offset).cast_mut() };
         let buf = unsafe { std::slice::from_raw_parts_mut(ptr, chunk_len) };
         fill_fn(buf)?;
 
-        unsafe {
-            ticket_ring
-                .runtime()
-                .memcpy_h2d_async(dst_gpu, ptr, chunk_len, stream)?;
-        }
-        let ticket = ticket_ring.stamp(stream)?;
-        self.slot_tickets[slot_idx] = ticket;
+        // SAFETY: `ptr` points into this pinned bounce slot for `chunk_len` bytes
+        // and stays immutable until the stamped lease completes (or `stream` is
+        // synchronized inside `h2d_and_stamp` if stamping fails).
+        let ticket = unsafe {
+            h2d_and_stamp(
+                ticket_ring.runtime(),
+                dst_gpu,
+                ptr,
+                chunk_len,
+                stream,
+                ticket_ring,
+            )?
+        };
+        *slot = Some(TicketLease::new(ticket_ring, stream, ticket));
         Ok(ticket)
+    }
+}
+
+impl Drop for BounceRing {
+    fn drop(&mut self) {
+        // Ensure no GPU DMA is still reading the pinned bounce region before
+        // `AlignedRegion::drop` unregisters and frees it.
+        for slot_mtx in &mut self.slots {
+            if let Some(lease) = slot_mtx.get_mut().take() {
+                let _ = lease.sync_host();
+            }
+        }
     }
 }
 
@@ -380,9 +516,50 @@ struct CachedWeight {
     tier: HostTier,
     span: SlabSpan,
     nbytes: usize,
-    inflight_ticket: u64,
+    inflight: Vec<TicketLease>,
+    active_readers: u32,
     transfer_hits: u32,
     last_seq: u64,
+}
+
+impl CachedWeight {
+    fn record_lease(&mut self, ring: &Arc<TicketRing>, stream: StreamHandle, ticket: u64) {
+        if ticket == 0 {
+            return;
+        }
+        let rid = ring.id();
+        if let Some(existing) = self
+            .inflight
+            .iter_mut()
+            .find(|l| l.ring.id() == rid && l.stream == stream)
+        {
+            if ticket > existing.ticket {
+                existing.ticket = ticket;
+            }
+        } else {
+            self.inflight.push(TicketLease::new(ring, stream, ticket));
+        }
+        // Opportunistically drop completed leases from other rings/streams so
+        // dropped loaders' rings are released promptly.
+        self.inflight.retain(|l| {
+            (l.ring.id() == rid && l.stream == stream) || !l.is_complete().unwrap_or(false)
+        });
+    }
+
+    fn is_idle(&mut self) -> Result<bool> {
+        if self.active_readers > 0 {
+            return Ok(false);
+        }
+        let mut i = 0;
+        while i < self.inflight.len() {
+            if self.inflight[i].is_complete()? {
+                self.inflight.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(self.inflight.is_empty())
+    }
 }
 
 struct HostStoreInner {
@@ -393,14 +570,39 @@ struct HostStoreInner {
     seen_once: HashMap<WeightId, u64>, // 2-hit scan-resistance probation table
     tier2a: SlabArena,
     tier2b: SlabArena,
-    bounce: Option<BounceRing>,
-    bounce_slots_cfg: usize,
-    bounce_slot_bytes_cfg: usize,
     tier2a_hits: u64,
     tier2b_hits: u64,
     disk_reads: u64,
     promotions: u64,
     demotions: u64,
+}
+
+impl Drop for HostStoreInner {
+    fn drop(&mut self) {
+        // Quiesce any in-flight DMAs across all rings before `tier2a`/`tier2b`
+        // slabs unregister and deallocate their host memory.
+        for entry in self.cached.values_mut() {
+            for lease in entry.inflight.drain(..) {
+                let _ = lease.sync_host();
+            }
+        }
+    }
+}
+
+/// RAII pin keeping a Tier 2b `CachedWeight` span alive while streaming it
+/// through the bounce ring outside `HostStore.inner`.
+struct Tier2bReadPin<'a> {
+    store: &'a HostStore,
+    id: WeightId,
+}
+
+impl Drop for Tier2bReadPin<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.store.inner.lock();
+        if let Some(entry) = guard.cached.get_mut(&self.id) {
+            entry.active_readers = entry.active_readers.saturating_sub(1);
+        }
+    }
 }
 
 /// Unified 3-tier Host Weight Store shared across all models (DiTs, LLMs, MoEs,
@@ -415,6 +617,9 @@ struct HostStoreInner {
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
     reader: DirectFileReader,
+    bounce_slots_cfg: usize,
+    bounce_slot_bytes_cfg: usize,
+    bounce: Mutex<Option<Arc<BounceRing>>>,
     inner: Mutex<HostStoreInner>,
 }
 
@@ -424,6 +629,9 @@ impl HostStore {
         Ok(Self {
             runtime,
             reader,
+            bounce_slots_cfg: cfg.bounce_slots,
+            bounce_slot_bytes_cfg: cfg.bounce_slot_bytes,
+            bounce: Mutex::new(None),
             inner: Mutex::new(HostStoreInner {
                 next_id: 1,
                 seq: 1,
@@ -432,9 +640,6 @@ impl HostStore {
                 seen_once: HashMap::new(),
                 tier2a: SlabArena::new(true, cfg.max_pinned_bytes, cfg.slab_bytes),
                 tier2b: SlabArena::new(false, cfg.max_private_bytes, cfg.slab_bytes),
-                bounce: None,
-                bounce_slots_cfg: cfg.bounce_slots,
-                bounce_slot_bytes_cfg: cfg.bounce_slot_bytes,
                 tier2a_hits: 0,
                 tier2b_hits: 0,
                 disk_reads: 0,
@@ -442,6 +647,62 @@ impl HostStore {
                 demotions: 0,
             }),
         })
+    }
+
+    fn get_or_init_bounce(&self) -> Result<Option<Arc<BounceRing>>> {
+        let allow_pinned = self.inner.lock().tier2a.max_bytes > 0;
+        let mut bguard = self.bounce.lock();
+        if let Some(ref existing) = *bguard {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        if !allow_pinned {
+            return Ok(None);
+        }
+        let created = BounceRing::new(
+            self.bounce_slots_cfg,
+            self.bounce_slot_bytes_cfg,
+            self.runtime.clone(),
+        )?
+        .map(Arc::new);
+        *bguard = created.clone();
+        Ok(created)
+    }
+
+    fn try_release_idle_bounce(&self) -> Result<()> {
+        let mut bguard = self.bounce.lock();
+        if let Some(ref b) = *bguard
+            && Arc::strong_count(b) == 1
+            && b.is_idle()?
+        {
+            *bguard = None;
+        }
+        Ok(())
+    }
+
+    fn stream_slice_via_bounce(
+        &self,
+        src: &[u8],
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        if let Some(bounce) = self.get_or_init_bounce()? {
+            let chunk_cap = bounce.slot_bytes;
+            let mut pos = 0usize;
+            let mut last_ticket = 0u64;
+            while pos < src.len() {
+                let chunk = (src.len() - pos).min(chunk_cap);
+                last_ticket =
+                    bounce.stream_chunk(dst_gpu + pos, chunk, stream, ticket_ring, |buf| {
+                        buf.copy_from_slice(&src[pos..pos + chunk]);
+                        Ok(())
+                    })?;
+                pos += chunk;
+            }
+            Ok(last_ticket)
+        } else {
+            unsafe { h2d_pageable_and_sync(&self.runtime, dst_gpu, src, stream, ticket_ring) }
+        }
     }
 
     #[must_use]
@@ -458,32 +719,35 @@ impl HostStore {
         id
     }
 
-    /// Unregister a weight and release its cached Tier 2a/2b span (waiting for
-    /// any in-flight DMA ticket first).
-    pub fn unregister_weight(&self, id: WeightId, ticket_ring: Option<&TicketRing>) -> Result<()> {
-        let pending_ticket = {
-            let guard = self.inner.lock();
-            guard
-                .cached
-                .get(&id)
-                .map(|c| c.inflight_ticket)
-                .unwrap_or(0)
-        };
-        if pending_ticket != 0
-            && let Some(ring) = ticket_ring
+    /// Unregister a weight and release its cached Tier 2a/2b span after waiting
+    /// for every in-flight DMA lease across all GPU rings and active bounce readers.
+    pub fn unregister_weight(&self, id: WeightId) -> Result<()> {
         {
-            ring.sync_host(pending_ticket)?;
+            let mut guard = self.inner.lock();
+            guard.registry.remove(&id);
+            guard.seen_once.remove(&id);
         }
-        let mut guard = self.inner.lock();
-        guard.registry.remove(&id);
-        guard.seen_once.remove(&id);
-        if let Some(entry) = guard.cached.remove(&id) {
-            match entry.tier {
-                HostTier::Tier2aPinned => guard.tier2a.free(entry.span),
-                HostTier::Tier2bPrivate => guard.tier2b.free(entry.span),
+        loop {
+            let (pending_leases, has_readers) = {
+                let mut guard = self.inner.lock();
+                if let Some(entry) = guard.cached.get_mut(&id) {
+                    if !entry.is_idle()? {
+                        (entry.inflight.clone(), entry.active_readers > 0)
+                    } else {
+                        drop_cached_entry(&mut guard, id);
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+            };
+            for lease in pending_leases {
+                lease.sync_host()?;
+            }
+            if has_readers {
+                std::thread::yield_now();
             }
         }
-        Ok(())
     }
 
     /// Return byte size of a registered weight.
@@ -518,55 +782,57 @@ impl HostStore {
 
     /// Adjust Tier 2a pinned and Tier 2b private RAM ceilings, evicting idle
     /// entries immediately down to the new budgets.
-    pub fn set_budgets(
-        &self,
-        max_pinned_bytes: usize,
-        max_private_bytes: usize,
-        ticket_ring: &TicketRing,
-    ) -> Result<()> {
-        let mut guard = self.inner.lock();
-        guard.tier2a.max_bytes = max_pinned_bytes;
-        guard.tier2b.max_bytes = max_private_bytes;
+    pub fn set_budgets(&self, max_pinned_bytes: usize, max_private_bytes: usize) -> Result<()> {
+        {
+            let mut guard = self.inner.lock();
+            guard.tier2a.max_bytes = max_pinned_bytes;
+            guard.tier2b.max_bytes = max_private_bytes;
 
-        while guard.tier2a.used_bytes > max_pinned_bytes {
-            let Some(victim_id) =
-                pick_eviction_victim(&guard, HostTier::Tier2aPinned, ticket_ring)?
-            else {
-                break;
-            };
-            demote_or_drop_tier2a(&mut guard, victim_id, &self.runtime, ticket_ring)?;
+            while guard.tier2a.used_bytes > max_pinned_bytes {
+                let Some(victim_id) =
+                    pick_eviction_victim(&mut guard, HostTier::Tier2aPinned, None)?
+                else {
+                    break;
+                };
+                demote_or_drop_tier2a(&mut guard, victim_id, &self.runtime, None)?;
+            }
+            while guard.tier2b.used_bytes > max_private_bytes {
+                let Some(victim_id) =
+                    pick_eviction_victim(&mut guard, HostTier::Tier2bPrivate, None)?
+                else {
+                    break;
+                };
+                drop_cached_entry(&mut guard, victim_id);
+            }
+            guard.tier2a.trim_empty_slabs();
+            guard.tier2b.trim_empty_slabs();
         }
-        while guard.tier2b.used_bytes > max_private_bytes {
-            let Some(victim_id) =
-                pick_eviction_victim(&guard, HostTier::Tier2bPrivate, ticket_ring)?
-            else {
-                break;
-            };
-            drop_cached_entry(&mut guard, victim_id);
-        }
-        guard.tier2a.trim_empty_slabs();
-        guard.tier2b.trim_empty_slabs();
         if max_pinned_bytes == 0 {
-            guard.bounce = None;
+            self.try_release_idle_bounce()?;
         }
         Ok(())
     }
 
     /// Clear all idle Tier 2a/2b cached entries, trim empty slabs, and release the
-    /// bounce ring.
-    pub fn clear_idle(&self, ticket_ring: &TicketRing) -> Result<()> {
-        let mut guard = self.inner.lock();
-        let ids: Vec<WeightId> = guard.cached.keys().copied().collect();
-        for id in ids {
-            let ticket = guard.cached[&id].inflight_ticket;
-            if ticket_ring.is_complete(ticket)? {
-                drop_cached_entry(&mut guard, id);
+    /// bounce ring if idle.
+    pub fn clear_idle(&self) -> Result<()> {
+        {
+            let mut guard = self.inner.lock();
+            let ids: Vec<WeightId> = guard.cached.keys().copied().collect();
+            for id in ids {
+                let idle = guard
+                    .cached
+                    .get_mut(&id)
+                    .map_or(Ok(false), CachedWeight::is_idle)?;
+                if idle {
+                    drop_cached_entry(&mut guard, id);
+                }
             }
+            guard.seen_once.clear();
+            guard.tier2a.trim_empty_slabs();
+            guard.tier2b.trim_empty_slabs();
         }
-        guard.seen_once.clear();
-        guard.tier2a.trim_empty_slabs();
-        guard.tier2b.trim_empty_slabs();
-        guard.bounce = None;
+        self.try_release_idle_bounce()?;
         self.reader.clear_handles();
         Ok(())
     }
@@ -588,7 +854,7 @@ impl HostStore {
         id: WeightId,
         dst_gpu: usize,
         stream: StreamHandle,
-        ticket_ring: &TicketRing,
+        ticket_ring: &Arc<TicketRing>,
         cache_in_ram: bool,
     ) -> Result<u64> {
         let backing = self.get_backing(id)?;
@@ -604,15 +870,13 @@ impl HostStore {
                 && entry.tier == HostTier::Tier2aPinned
             {
                 let ptr = guard.tier2a.ptr(entry.span);
-                unsafe {
-                    self.runtime
-                        .memcpy_h2d_async(dst_gpu, ptr, nbytes, stream)?;
-                }
-                let ticket = ticket_ring.stamp(stream)?;
+                let ticket = unsafe {
+                    h2d_and_stamp(&self.runtime, dst_gpu, ptr, nbytes, stream, ticket_ring)?
+                };
                 guard.seq += 1;
                 let seq = guard.seq;
                 if let Some(e) = guard.cached.get_mut(&id) {
-                    e.inflight_ticket = ticket;
+                    e.record_lease(ticket_ring, stream, ticket);
                     if cache_in_ram {
                         e.transfer_hits = e.transfer_hits.saturating_add(1);
                         e.last_seq = seq;
@@ -624,7 +888,7 @@ impl HostStore {
         }
 
         // Fast path 2: cached in Tier 2b private RAM -> promote to Tier 2a if hot, else bounce-stream.
-        {
+        let tier2b_bounce_src: Option<(*const u8, Tier2bReadPin<'_>)> = {
             let mut guard = self.inner.lock();
             if let Some(entry) = guard.cached.get(&id)
                 && entry.tier == HostTier::Tier2bPrivate
@@ -640,45 +904,56 @@ impl HostStore {
                     e.last_seq = seq;
                 }
                 // Try promoting to Tier 2a pinned RAM when caching is requested and budget allows.
+                // Exclude `id` from Tier 2b eviction so promotion never evicts itself!
                 if cache_in_ram
                     && guard.tier2a.max_bytes >= align_up(nbytes, SPAN_ALIGNMENT)
                     && let Some(dst_span) =
-                        alloc_tier2a_with_demotion(&mut guard, nbytes, &self.runtime, ticket_ring)?
+                        alloc_tier2a_with_demotion(&mut guard, nbytes, &self.runtime, Some(id))?
                 {
                     let src_ptr = guard.tier2b.ptr(src_span);
                     let dst_ptr = guard.tier2a.mut_ptr(dst_span);
                     unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, nbytes) };
+                    let ticket = match unsafe {
+                        h2d_and_stamp(&self.runtime, dst_gpu, dst_ptr, nbytes, stream, ticket_ring)
+                    } {
+                        Ok(t) => t,
+                        Err(err) => {
+                            guard.tier2a.free(dst_span);
+                            return Err(err);
+                        }
+                    };
                     guard.tier2b.free(src_span);
-                    unsafe {
-                        self.runtime
-                            .memcpy_h2d_async(dst_gpu, dst_ptr, nbytes, stream)?;
-                    }
-                    let ticket = ticket_ring.stamp(stream)?;
                     if let Some(e) = guard.cached.get_mut(&id) {
                         e.tier = HostTier::Tier2aPinned;
                         e.span = dst_span;
-                        e.inflight_ticket = ticket;
+                        e.record_lease(ticket_ring, stream, ticket);
                     }
                     guard.promotions += 1;
                     return Ok(ticket);
                 }
 
-                // Stream Tier 2b -> Bounce Ring -> GPU without holding a separate copy.
+                // Pin the Tier 2b span while streaming through the bounce ring outside `inner`.
                 let src_ptr = guard.tier2b.ptr(src_span);
-                let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
-                let ticket = stream_slice_via_bounce(
-                    &mut guard,
-                    &self.runtime,
-                    src_slice,
-                    dst_gpu,
-                    stream,
-                    ticket_ring,
-                )?;
                 if let Some(e) = guard.cached.get_mut(&id) {
-                    e.inflight_ticket = ticket;
+                    e.active_readers += 1;
                 }
-                return Ok(ticket);
+                Some((src_ptr, Tier2bReadPin { store: self, id }))
+            } else {
+                None
             }
+        };
+
+        if let Some((src_ptr, _pin)) = tier2b_bounce_src {
+            // SAFETY: `_pin` holds `active_readers > 0`, preventing eviction,
+            // slab trimming, or `unregister_weight` from freeing `src_ptr` for
+            // `nbytes` bytes until `_pin` drops after bounce streaming finishes.
+            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+            let ticket = self.stream_slice_via_bounce(src_slice, dst_gpu, stream, ticket_ring)?;
+            let mut guard = self.inner.lock();
+            if let Some(e) = guard.cached.get_mut(&id) {
+                e.record_lease(ticket_ring, stream, ticket);
+            }
+            return Ok(ticket);
         }
 
         // Cache miss (NVMe or unregistered Memory):
@@ -713,86 +988,111 @@ impl HostStore {
             let mut staging = vec![0u8; nbytes];
             self.populate_buffer(&backing, &mut staging)?;
 
-            let mut guard = self.inner.lock();
-            guard.disk_reads += 1;
-            guard.seq += 1;
-            let seq = guard.seq;
-            // Re-check if another thread populated it concurrently.
-            if let Some(existing) = guard.cached.get(&id)
-                && existing.tier == HostTier::Tier2aPinned
-            {
-                let ptr = guard.tier2a.ptr(existing.span);
-                unsafe {
-                    self.runtime
-                        .memcpy_h2d_async(dst_gpu, ptr, nbytes, stream)?;
-                }
-                let ticket = ticket_ring.stamp(stream)?;
-                if let Some(e) = guard.cached.get_mut(&id) {
-                    e.inflight_ticket = ticket;
-                }
-                return Ok(ticket);
+            enum PostMissAction {
+                Done(u64),
+                BounceOnly,
+                BounceAndRecordTier2b,
             }
 
-            if let Some(span) =
-                alloc_tier2a_with_demotion(&mut guard, nbytes, &self.runtime, ticket_ring)?
-            {
-                let dst_ptr = guard.tier2a.mut_ptr(span);
-                unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst_ptr, nbytes) };
-                unsafe {
-                    self.runtime
-                        .memcpy_h2d_async(dst_gpu, dst_ptr, nbytes, stream)?;
-                }
-                let ticket = ticket_ring.stamp(stream)?;
-                guard.cached.insert(
-                    id,
-                    CachedWeight {
+            let action = {
+                let mut guard = self.inner.lock();
+                guard.disk_reads += 1;
+                guard.seq += 1;
+                let seq = guard.seq;
+                // If concurrently unregistered while reading disk, stream via bounce without caching.
+                if !guard.registry.contains_key(&id) {
+                    PostMissAction::BounceOnly
+                } else if let Some(existing) = guard.cached.get(&id) {
+                    // Another thread populated `id` concurrently during our disk read.
+                    match existing.tier {
+                        HostTier::Tier2aPinned => {
+                            let ptr = guard.tier2a.ptr(existing.span);
+                            let ticket = unsafe {
+                                h2d_and_stamp(
+                                    &self.runtime,
+                                    dst_gpu,
+                                    ptr,
+                                    nbytes,
+                                    stream,
+                                    ticket_ring,
+                                )?
+                            };
+                            if let Some(e) = guard.cached.get_mut(&id) {
+                                e.record_lease(ticket_ring, stream, ticket);
+                            }
+                            PostMissAction::Done(ticket)
+                        }
+                        HostTier::Tier2bPrivate => {
+                            // Reuse the already-allocated Tier 2b span; bounce-stream `&staging`
+                            // without leaking a duplicate span.
+                            PostMissAction::BounceAndRecordTier2b
+                        }
+                    }
+                } else if let Some(span) =
+                    alloc_tier2a_with_demotion(&mut guard, nbytes, &self.runtime, None)?
+                {
+                    let dst_ptr = guard.tier2a.mut_ptr(span);
+                    unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst_ptr, nbytes) };
+                    let ticket = match unsafe {
+                        h2d_and_stamp(&self.runtime, dst_gpu, dst_ptr, nbytes, stream, ticket_ring)
+                    } {
+                        Ok(t) => t,
+                        Err(err) => {
+                            guard.tier2a.free(span);
+                            return Err(err);
+                        }
+                    };
+                    let mut entry = CachedWeight {
                         tier: HostTier::Tier2aPinned,
                         span,
                         nbytes,
-                        inflight_ticket: ticket,
+                        inflight: Vec::new(),
+                        active_readers: 0,
                         transfer_hits: 1,
                         last_seq: seq,
-                    },
-                );
-                return Ok(ticket);
-            }
+                    };
+                    entry.record_lease(ticket_ring, stream, ticket);
+                    guard.cached.insert(id, entry);
+                    PostMissAction::Done(ticket)
+                } else if let Some(span) =
+                    alloc_tier2b_with_eviction(&mut guard, nbytes, &self.runtime, None)?
+                {
+                    let dst_ptr = guard.tier2b.mut_ptr(span);
+                    unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst_ptr, nbytes) };
+                    guard.cached.insert(
+                        id,
+                        CachedWeight {
+                            tier: HostTier::Tier2bPrivate,
+                            span,
+                            nbytes,
+                            inflight: Vec::new(),
+                            active_readers: 0,
+                            transfer_hits: 1,
+                            last_seq: seq,
+                        },
+                    );
+                    PostMissAction::BounceAndRecordTier2b
+                } else {
+                    // Fallback: RAM budgets too small for this tensor -> bounce directly.
+                    PostMissAction::BounceOnly
+                }
+            };
 
-            if let Some(span) =
-                alloc_tier2b_with_eviction(&mut guard, nbytes, &self.runtime, ticket_ring)?
-            {
-                let dst_ptr = guard.tier2b.mut_ptr(span);
-                unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst_ptr, nbytes) };
-                let ticket = stream_slice_via_bounce(
-                    &mut guard,
-                    &self.runtime,
-                    &staging,
-                    dst_gpu,
-                    stream,
-                    ticket_ring,
-                )?;
-                guard.cached.insert(
-                    id,
-                    CachedWeight {
-                        tier: HostTier::Tier2bPrivate,
-                        span,
-                        nbytes,
-                        inflight_ticket: ticket,
-                        transfer_hits: 1,
-                        last_seq: seq,
-                    },
-                );
-                return Ok(ticket);
-            }
-
-            // Fallback: RAM budgets too small for this tensor -> bounce directly.
-            return stream_slice_via_bounce(
-                &mut guard,
-                &self.runtime,
-                &staging,
-                dst_gpu,
-                stream,
-                ticket_ring,
-            );
+            return match action {
+                PostMissAction::Done(ticket) => Ok(ticket),
+                PostMissAction::BounceOnly => {
+                    self.stream_slice_via_bounce(&staging, dst_gpu, stream, ticket_ring)
+                }
+                PostMissAction::BounceAndRecordTier2b => {
+                    let ticket =
+                        self.stream_slice_via_bounce(&staging, dst_gpu, stream, ticket_ring)?;
+                    let mut guard = self.inner.lock();
+                    if let Some(e) = guard.cached.get_mut(&id) {
+                        e.record_lease(ticket_ring, stream, ticket);
+                    }
+                    Ok(ticket)
+                }
+            };
         }
 
         // Direct uncached streaming: NVMe/Memory -> Bounce Ring -> GPU (0 bytes retained in RAM).
@@ -804,14 +1104,14 @@ impl HostStore {
         backing: &WeightBacking,
         dst_gpu: usize,
         stream: StreamHandle,
-        ticket_ring: &TicketRing,
+        ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
-        let mut guard = self.inner.lock();
-        guard.disk_reads += 1;
-        ensure_bounce_ring(&mut guard, &self.runtime)?;
+        {
+            self.inner.lock().disk_reads += 1;
+        }
         match backing {
             WeightBacking::File { fp, offset, nbytes } => {
-                if let Some(ref mut bounce) = guard.bounce {
+                if let Some(bounce) = self.get_or_init_bounce()? {
                     let chunk_cap = bounce.slot_bytes;
                     let mut pos = 0usize;
                     let mut last_ticket = 0u64;
@@ -828,39 +1128,20 @@ impl HostStore {
                     }
                     Ok(last_ticket)
                 } else {
-                    drop(guard);
                     let mut tmp = vec![0u8; *nbytes];
                     self.reader.read_exact_at(fp, *offset, &mut tmp)?;
                     unsafe {
-                        self.runtime
-                            .memcpy_h2d_async(dst_gpu, tmp.as_ptr(), *nbytes, stream)?;
+                        h2d_pageable_and_sync(&self.runtime, dst_gpu, &tmp, stream, ticket_ring)
                     }
-                    let ticket = ticket_ring.stamp(stream)?;
-                    ticket_ring.sync_host(ticket)?;
-                    Ok(ticket)
                 }
             }
-            WeightBacking::Memory(bytes) => stream_slice_via_bounce(
-                &mut guard,
-                &self.runtime,
-                bytes,
-                dst_gpu,
-                stream,
-                ticket_ring,
-            ),
+            WeightBacking::Memory(bytes) => {
+                self.stream_slice_via_bounce(bytes, dst_gpu, stream, ticket_ring)
+            }
             WeightBacking::PackedRecord { .. } => {
-                drop(guard);
                 let mut tmp = vec![0u8; backing.nbytes()];
                 self.populate_buffer(backing, &mut tmp)?;
-                let mut guard = self.inner.lock();
-                stream_slice_via_bounce(
-                    &mut guard,
-                    &self.runtime,
-                    &tmp,
-                    dst_gpu,
-                    stream,
-                    ticket_ring,
-                )
+                self.stream_slice_via_bounce(&tmp, dst_gpu, stream, ticket_ring)
             }
         }
     }
@@ -919,18 +1200,18 @@ impl HostStore {
         src: &[u8],
         dst_gpu: usize,
         stream: StreamHandle,
-        ticket_ring: &TicketRing,
+        ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
         if src.is_empty() {
             return Ok(0);
         }
-        let mut guard = self.inner.lock();
-        stream_slice_via_bounce(&mut guard, &self.runtime, src, dst_gpu, stream, ticket_ring)
+        self.stream_slice_via_bounce(src, dst_gpu, stream, ticket_ring)
     }
 
     /// Return current memory accounting and hit/miss counters.
     #[must_use]
     pub fn stats(&self) -> HostStoreStats {
+        let bounce_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
         let g = self.inner.lock();
         let tier2a_entries = g
             .cached
@@ -947,7 +1228,7 @@ impl HostStore {
             pinned_reserved_bytes: g.tier2a.reserved_bytes,
             private_used_bytes: g.tier2b.used_bytes,
             private_reserved_bytes: g.tier2b.reserved_bytes,
-            bounce_bytes: g.bounce.as_ref().map_or(0, BounceRing::bytes),
+            bounce_bytes,
             max_pinned_bytes: g.tier2a.max_bytes,
             max_private_bytes: g.tier2b.max_bytes,
             tier2a_entries,
@@ -961,63 +1242,20 @@ impl HostStore {
     }
 }
 
-fn ensure_bounce_ring(guard: &mut HostStoreInner, runtime: &Arc<dyn GpuRuntime>) -> Result<()> {
-    if guard.bounce.is_none() && guard.tier2a.max_bytes > 0 {
-        guard.bounce = BounceRing::new(
-            guard.bounce_slots_cfg,
-            guard.bounce_slot_bytes_cfg,
-            runtime.clone(),
-        )?;
-    }
-    Ok(())
-}
-
-fn stream_slice_via_bounce(
-    guard: &mut HostStoreInner,
-    runtime: &Arc<dyn GpuRuntime>,
-    src: &[u8],
-    dst_gpu: usize,
-    stream: StreamHandle,
-    ticket_ring: &TicketRing,
-) -> Result<u64> {
-    ensure_bounce_ring(guard, runtime)?;
-    if let Some(ref mut bounce) = guard.bounce {
-        let chunk_cap = bounce.slot_bytes;
-        let mut pos = 0usize;
-        let mut last_ticket = 0u64;
-        while pos < src.len() {
-            let chunk = (src.len() - pos).min(chunk_cap);
-            last_ticket =
-                bounce.stream_chunk(dst_gpu + pos, chunk, stream, ticket_ring, |buf| {
-                    buf.copy_from_slice(&src[pos..pos + chunk]);
-                    Ok(())
-                })?;
-            pos += chunk;
-        }
-        Ok(last_ticket)
-    } else {
-        unsafe { runtime.memcpy_h2d_async(dst_gpu, src.as_ptr(), src.len(), stream)? };
-        let ticket = ticket_ring.stamp(stream)?;
-        // Pageable memory must remain valid until GPU finishes reading it.
-        ticket_ring.sync_host(ticket)?;
-        Ok(ticket)
-    }
-}
-
 fn pick_eviction_victim(
-    guard: &HostStoreInner,
+    guard: &mut HostStoreInner,
     tier: HostTier,
-    ticket_ring: &TicketRing,
+    exclude: Option<WeightId>,
 ) -> Result<Option<WeightId>> {
     // Bounded O(1) 32-entry sample over randomized HashMap order (Redis-style):
     // keeps Tier 2a/2b demotion/eviction constant-time even with 20k+ MoE experts.
     let mut best: Option<(WeightId, u32, u64)> = None;
     let mut checked = 0usize;
-    for (&id, entry) in &guard.cached {
-        if entry.tier != tier {
+    for (&id, entry) in &mut guard.cached {
+        if entry.tier != tier || exclude == Some(id) {
             continue;
         }
-        if !ticket_ring.is_complete(entry.inflight_ticket)? {
+        if !entry.is_idle()? {
             continue;
         }
         let cand = (entry.transfer_hits, entry.last_seq);
@@ -1045,7 +1283,7 @@ fn demote_or_drop_tier2a(
     guard: &mut HostStoreInner,
     id: WeightId,
     runtime: &Arc<dyn GpuRuntime>,
-    ticket_ring: &TicketRing,
+    exclude_tier2b: Option<WeightId>,
 ) -> Result<()> {
     let Some(entry) = guard.cached.remove(&id) else {
         return Ok(());
@@ -1056,7 +1294,7 @@ fn demote_or_drop_tier2a(
     }
     if guard.tier2b.max_bytes >= entry.span.alloc_len
         && let Some(priv_span) =
-            alloc_tier2b_with_eviction(guard, entry.nbytes, runtime, ticket_ring)?
+            alloc_tier2b_with_eviction(guard, entry.nbytes, runtime, exclude_tier2b)?
     {
         let src_ptr = guard.tier2a.ptr(entry.span);
         let dst_ptr = guard.tier2b.mut_ptr(priv_span);
@@ -1068,7 +1306,8 @@ fn demote_or_drop_tier2a(
                 tier: HostTier::Tier2bPrivate,
                 span: priv_span,
                 nbytes: entry.nbytes,
-                inflight_ticket: 0,
+                inflight: Vec::new(),
+                active_readers: 0,
                 transfer_hits: entry.transfer_hits,
                 last_seq: entry.last_seq,
             },
@@ -1084,7 +1323,7 @@ fn alloc_tier2a_with_demotion(
     guard: &mut HostStoreInner,
     nbytes: usize,
     runtime: &Arc<dyn GpuRuntime>,
-    ticket_ring: &TicketRing,
+    exclude_tier2b: Option<WeightId>,
 ) -> Result<Option<SlabSpan>> {
     let aligned = align_up(nbytes.max(1), SPAN_ALIGNMENT);
     if aligned > guard.tier2a.max_bytes {
@@ -1094,10 +1333,10 @@ fn alloc_tier2a_with_demotion(
         return Ok(Some(span));
     }
     loop {
-        let Some(victim) = pick_eviction_victim(guard, HostTier::Tier2aPinned, ticket_ring)? else {
+        let Some(victim) = pick_eviction_victim(guard, HostTier::Tier2aPinned, None)? else {
             return Ok(None);
         };
-        demote_or_drop_tier2a(guard, victim, runtime, ticket_ring)?;
+        demote_or_drop_tier2a(guard, victim, runtime, exclude_tier2b)?;
         if let Some(span) = guard.tier2a.try_alloc(nbytes, runtime)? {
             return Ok(Some(span));
         }
@@ -1108,7 +1347,7 @@ fn alloc_tier2b_with_eviction(
     guard: &mut HostStoreInner,
     nbytes: usize,
     runtime: &Arc<dyn GpuRuntime>,
-    ticket_ring: &TicketRing,
+    exclude: Option<WeightId>,
 ) -> Result<Option<SlabSpan>> {
     let aligned = align_up(nbytes.max(1), SPAN_ALIGNMENT);
     if aligned > guard.tier2b.max_bytes {
@@ -1118,8 +1357,7 @@ fn alloc_tier2b_with_eviction(
         return Ok(Some(span));
     }
     loop {
-        let Some(victim) = pick_eviction_victim(guard, HostTier::Tier2bPrivate, ticket_ring)?
-        else {
+        let Some(victim) = pick_eviction_victim(guard, HostTier::Tier2bPrivate, exclude)? else {
             return Ok(None);
         };
         drop_cached_entry(guard, victim);
@@ -1152,7 +1390,7 @@ mod tests {
         let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
 
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let ring = TicketRing::new(gpu.clone(), 16).unwrap();
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
         // Tier 2a holds 1 entry (4096B); Tier 2b holds 2 entries (8192B).
         let store = HostStore::new(
             gpu.clone(),
@@ -1240,7 +1478,7 @@ mod tests {
     #[test]
     fn packed_record_assembles_fields_into_single_dma() {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let ring = TicketRing::new(gpu.clone(), 8).unwrap();
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 8).unwrap());
         let store = HostStore::new(
             gpu.clone(),
             HostStoreConfig {
@@ -1287,5 +1525,192 @@ mod tests {
         assert_eq!(gpu.stats().h2d_calls - before, 1);
         assert_eq!(&dst[0..16], &[0xAA; 16]);
         assert_eq!(&dst[64..96], &[0xBB; 32]);
+    }
+
+    #[test]
+    fn shared_host_store_protects_inflight_tier2a_and_bounce_across_gpu_rings() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        gpu.set_auto_ready(false);
+        gpu.set_device(0).unwrap();
+
+        let ring0 = Arc::new(TicketRing::new_on_device(gpu.clone(), 8, Some(0)).unwrap());
+        let ring1 = Arc::new(TicketRing::new_on_device(gpu.clone(), 8, Some(1)).unwrap());
+
+        // Tier 2a holds exactly 1 entry (4096B); Tier 2b disabled; 1 bounce slot (4096B).
+        let store = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 4096,
+                max_private_bytes: 0,
+                slab_bytes: 4096,
+                bounce_slots: 1,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let wa = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x11; 4096])));
+        let wb = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x22; 4096])));
+        let wc = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x33; 4096])));
+
+        let mut dst0 = vec![0u8; 4096];
+        let mut dst1 = vec![0u8; 4096];
+
+        // GPU 0 caches `wa` in Tier 2a with an in-flight (incomplete) ticket on ring0.
+        let t0 = unsafe {
+            store
+                .transfer_to_gpu(
+                    wa,
+                    dst0.as_mut_ptr() as usize,
+                    StreamHandle(10),
+                    &ring0,
+                    true,
+                )
+                .unwrap()
+        };
+        assert!(!ring0.is_complete(t0).unwrap());
+        assert_eq!(store.stats().tier2a_entries, 1);
+
+        // GPU 1 loads `wb` twice (passing 2-hit scan resistance). Because `wa` is
+        // still in-flight on ring0, ring1 MUST NOT evict `wa` (falls back to bounce)!
+        // Active thread device is 0; ring1's H2D must run on device 1 and restore 0.
+        for _ in 0..2 {
+            unsafe {
+                store
+                    .transfer_to_gpu(
+                        wb,
+                        dst1.as_mut_ptr() as usize,
+                        StreamHandle(20),
+                        &ring1,
+                        true,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(gpu.last_h2d_device(), 1);
+            assert_eq!(gpu.get_device().unwrap(), 0);
+        }
+        assert_eq!(dst1, vec![0x22; 4096]);
+        // `wa` is still pinned & untouched in Tier 2a!
+        assert_eq!(store.stats().tier2a_entries, 1);
+        // Bounce slot 0 is now held by ring1's in-flight ticket; `clear_idle` must keep both!
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().tier2a_entries, 1);
+        assert!(store.stats().bounce_bytes > 0);
+
+        // Now GPU 0 uses the single bounce slot via uncached `wc`: it MUST sync ring1's
+        // prior bounce lease (not ring0's!) before reusing bounce slot 0.
+        let syncs_before = gpu.stats().event_syncs;
+        unsafe {
+            store
+                .transfer_to_gpu(
+                    wc,
+                    dst0.as_mut_ptr() as usize,
+                    StreamHandle(10),
+                    &ring0,
+                    false,
+                )
+                .unwrap();
+        }
+        assert!(gpu.stats().event_syncs > syncs_before);
+        assert_eq!(dst0, vec![0x33; 4096]);
+
+        // Unregistering `wa` must wait for ring0's in-flight DMA before freeing Tier 2a.
+        let syncs_before_unreg = gpu.stats().event_syncs;
+        store.unregister_weight(wa).unwrap();
+        assert!(gpu.stats().event_syncs > syncs_before_unreg);
+        assert!(ring0.is_complete(t0).unwrap());
+        assert_eq!(store.stats().tier2a_entries, 0);
+    }
+
+    #[test]
+    fn tier2b_promotion_under_full_tier2b_never_evicts_itself() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+        // Exactly 1 slot in Tier 2a AND 1 slot in Tier 2b!
+        let store = HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 4096,
+                max_private_bytes: 4096,
+                slab_bytes: 4096,
+                bounce_slots: 1,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let wa = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xAA; 4096])));
+        let wb = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xBB; 4096])));
+        let mut dst = vec![0u8; 4096];
+        let s = StreamHandle(1);
+
+        // Load A into Tier 2a; load B -> demotes A into Tier 2b (now Tier 2b is 100% full with A).
+        unsafe {
+            store
+                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+            store
+                .transfer_to_gpu(wb, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        assert_eq!(store.stats().tier2a_entries, 1);
+        assert_eq!(store.stats().tier2b_entries, 1);
+
+        // Promote A from Tier 2b -> Tier 2a: B drops cleanly, A must NOT evict itself!
+        dst.fill(0);
+        unsafe {
+            store
+                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        assert_eq!(dst, vec![0xAA; 4096]);
+        assert_eq!(store.stats().tier2a_entries, 1);
+        assert_eq!(store.stats().pinned_used_bytes, 4096);
+        assert_eq!(store.stats().private_used_bytes, 0);
+    }
+
+    #[test]
+    fn cached_weight_tracks_distinct_streams_on_same_ring() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        gpu.set_auto_ready(false);
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+        let store = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 4096,
+                max_private_bytes: 0,
+                slab_bytes: 4096,
+                bounce_slots: 1,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let wa = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x42; 4096])));
+        let mut dst1 = vec![0u8; 4096];
+        let mut dst2 = vec![0u8; 4096];
+        let s1 = StreamHandle(10);
+        let s2 = StreamHandle(20);
+
+        unsafe {
+            store
+                .transfer_to_gpu(wa, dst1.as_mut_ptr() as usize, s1, &ring, true)
+                .unwrap();
+            store
+                .transfer_to_gpu(wa, dst2.as_mut_ptr() as usize, s2, &ring, true)
+                .unwrap();
+        }
+        // Complete ONLY stream 2 (higher ticket): stream 1 is still active, so clear_idle MUST keep `wa`!
+        gpu.stream_synchronize(s2).unwrap();
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().tier2a_entries, 1);
+
+        // Once stream 1 completes too, clear_idle frees `wa`.
+        gpu.stream_synchronize(s1).unwrap();
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().tier2a_entries, 0);
     }
 }

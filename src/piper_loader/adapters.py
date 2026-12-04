@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from .quantized import allocate_quantized_buffers, register_quantized, transcode
 
 AdapterStrength = float | Mapping[str, float]
 AdapterValue = WeightSource | QuantizedSpec
+
+_ADAPTER_UID_COUNTER = itertools.count(1)
 
 _LORA_A_SUFFIX = ".lora_A.weight"
 _LORA_B_SUFFIX = ".lora_B.weight"
@@ -93,6 +96,7 @@ class Adapter:
         allow_partial_targets: bool = False,
         name: str = "",
     ) -> None:
+        self._uid: int = next(_ADAPTER_UID_COUNTER)
         self.targets: dict[str, TargetContribution] = dict(targets)
         self.allow_partial_targets = allow_partial_targets
         self.name = name
@@ -195,7 +199,7 @@ def build_adapter_plan(
     hasher = hashlib.blake2b(digest_size=8)
 
     for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
-        hasher.update(f"a:{idx}:{id(adapter)}:".encode())
+        hasher.update(f"a:{idx}:{adapter._uid}:".encode())
         for param_name, contrib in sorted(adapter.targets.items()):
             eff = resolve_path_strength(param_name, strength)
             if eff == 0.0:
@@ -264,14 +268,8 @@ def apply_terms_in_place(
     if not terms:
         return target
 
-    # Quantized `piper_kernels.weights.QuantizedWeight` targets.
-    caps = getattr(target, "capabilities", None)
-    if caps is not None:
-        return _apply_quantized_terms(
-            target, terms, caps=caps, host=host, tickets=tickets, stream=stream
-        )
-
-    # Optional `meta` parameter materialization.
+    # Optional `meta` parameter materialization must run before capability dispatch
+    # so previously-materialized quantized slots cleanly re-materialize from scratch.
     if is_meta_target or target.device.type == "meta":
         eff_dev = (
             device
@@ -280,6 +278,13 @@ def apply_terms_in_place(
         )
         return _materialize_meta_target(
             target, terms, device=eff_dev, host=host, tickets=tickets, stream=stream
+        )
+
+    # Quantized `piper_kernels.weights.QuantizedWeight` targets.
+    caps = getattr(target, "capabilities", None)
+    if caps is not None:
+        return _apply_quantized_terms(
+            target, terms, caps=caps, host=host, tickets=tickets, stream=stream
         )
 
     if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
