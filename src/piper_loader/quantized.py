@@ -81,6 +81,14 @@ def register_quantized_tensor(
     return register_quantized(host, spec)
 
 
+def _resolve_target_type(spec: QuantizedSpec, wrapper: torch.Tensor) -> type[Any]:
+    return (
+        spec.active_type
+        or getattr(wrapper, "default_active_type", None)
+        or type(wrapper)
+    )
+
+
 def allocate_quantized_buffers(
     reg: RegisteredQuantized,
     device: torch.device,
@@ -88,9 +96,8 @@ def allocate_quantized_buffers(
     """Allocate device storage buffers and reconstruct the active quantized wrapper.
 
     Returns `(raw_slot_buffers, active_wrapper_tensor)`. When transcoding is
-    needed (`spec.needs_transcode`), `raw_slot_buffers` holds the packed staging
-    tensors and `active_wrapper_tensor` is the pre-allocated target produced by
-    `empty_active()`.
+    needed, `raw_slot_buffers` holds the packed staging tensors and
+    `active_wrapper_tensor` is the pre-allocated target produced by `empty_active()`.
     """
     with torch.inference_mode(False):
         raw_bufs = {
@@ -100,8 +107,9 @@ def allocate_quantized_buffers(
             )
         }
         wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
-        if reg.spec.needs_transcode:
-            active = wrapper.empty_active(reg.spec.resolved_active_type, device=device)
+        target_type = _resolve_target_type(reg.spec, wrapper)
+        if target_type is not type(wrapper):
+            active = wrapper.empty_active(target_type, device=device)
             return raw_bufs, active
         return raw_bufs, wrapper
 
@@ -140,8 +148,8 @@ def transcode_staged_on_stream(
 ) -> None:
     """Run `piper-kernels` GPU transcode (`transcode_into`) on the active copy stream."""
     del tickets, stream
-    if not reg.spec.needs_transcode:
+    staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
+    if _resolve_target_type(reg.spec, staged_wrapper) is type(staged_wrapper):
         return
     validate_cpu_slots_if_required(host, reg)
-    staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
     staged_wrapper.transcode_into(active_target)

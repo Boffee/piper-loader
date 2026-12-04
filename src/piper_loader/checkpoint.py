@@ -145,7 +145,7 @@ class QuantizedSpec:
         if self.active_type is not None:
             return self.active_type
         default_active = getattr(self.wrapper_type, "default_active_type", None)
-        return self.wrapper_type if default_active is None else default_active
+        return default_active if isinstance(default_active, type) else self.wrapper_type
 
     @property
     def needs_transcode(self) -> bool:

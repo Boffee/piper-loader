@@ -168,6 +168,18 @@ impl DynamicGpuRuntime {
         ))
     }
 
+    /// Explicitly load NVIDIA CUDA (`cudart`) runtime.
+    pub fn load_cuda() -> Result<Self> {
+        Self::try_load_backend(GpuBackendKind::Cuda, true)
+            .or_else(|_| Self::try_load_backend(GpuBackendKind::Cuda, false))
+    }
+
+    /// Explicitly load AMD ROCm (`amdhip64`) runtime.
+    pub fn load_hip() -> Result<Self> {
+        Self::try_load_backend(GpuBackendKind::Hip, true)
+            .or_else(|_| Self::try_load_backend(GpuBackendKind::Hip, false))
+    }
+
     fn try_load_backend(kind: GpuBackendKind, loaded_only: bool) -> Result<Self> {
         let (prefix, candidates): (&str, &[&str]) = match kind {
             GpuBackendKind::Cuda => (
@@ -185,7 +197,12 @@ impl DynamicGpuRuntime {
             GpuBackendKind::Hip => (
                 "hip",
                 #[cfg(unix)]
-                &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"],
+                &[
+                    "libamdhip64.so.7",
+                    "libamdhip64.so.6",
+                    "libamdhip64.so",
+                    "/opt/rocm/lib/libamdhip64.so",
+                ],
                 #[cfg(windows)]
                 &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"],
             ),

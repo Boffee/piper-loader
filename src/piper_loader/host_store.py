@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -18,18 +19,15 @@ def default_host_budgets() -> tuple[int, int]:
 
 
 def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
-    """Extract contiguous raw bytes from a frozen CPU tensor."""
+    """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
     if tensor.device.type != "cpu":
         raise ValueError(f"Host tensor must live on CPU; got {tensor.device}.")
     if tensor.requires_grad:
         raise ValueError("Host tensor must be frozen (requires_grad=False).")
     contig = tensor.detach().contiguous()
-    if contig.numel() == 0:
+    if contig.nbytes == 0:
         return b""
-    return bytes(contig.view(torch.uint8).reshape(-1).numpy() if False else contig.untyped_storage()[
-        contig.storage_offset() * contig.element_size() :
-        contig.storage_offset() * contig.element_size() + contig.nbytes
-    ])
+    return ctypes.string_at(int(contig.data_ptr()), int(contig.nbytes))
 
 
 def current_stream_handle(device: torch.device) -> int:
@@ -47,7 +45,19 @@ class GpuRuntime:
 
     @classmethod
     def auto(cls) -> GpuRuntime:
+        if getattr(torch.version, "hip", None) is not None:
+            return cls(_core.GpuRuntime.hip())
+        if getattr(torch.version, "cuda", None) is not None:
+            return cls(_core.GpuRuntime.cuda())
         return cls(_core.GpuRuntime.auto())
+
+    @classmethod
+    def cuda(cls) -> GpuRuntime:
+        return cls(_core.GpuRuntime.cuda())
+
+    @classmethod
+    def hip(cls) -> GpuRuntime:
+        return cls(_core.GpuRuntime.hip())
 
     @classmethod
     def fake(cls) -> GpuRuntime:
@@ -137,12 +147,31 @@ class HostStore:
             bounce_slot_bytes,
             enable_direct_io,
         )
+        self._source_cache: dict[tuple[object, ...], int] = {}
 
     def register(self, source: WeightSource) -> int:
         """Register a :class:`FileSlice` or frozen CPU `torch.Tensor` and return its `weight_id`."""
         if isinstance(source, FileSlice):
             return self._raw.register_file_slice(source.index._raw, source._raw)
-        return self._raw.register_bytes(tensor_to_bytes(source))
+        if source.device.type != "cpu":
+            raise ValueError(f"Host tensor must live on CPU; got {source.device}.")
+        if source.requires_grad:
+            raise ValueError("Host tensor must be frozen (requires_grad=False).")
+        contig = source.detach().contiguous()
+        return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
+
+    def register_cached(self, source: WeightSource) -> int:
+        """Idempotently register `source` (reusing its `weight_id` across repeated adapter merges)."""
+        key: tuple[object, ...] = (
+            ("file", id(source.index), source.file_id, source.offset, source.nbytes)
+            if isinstance(source, FileSlice)
+            else ("mem", id(source), source.data_ptr(), source.nbytes)
+        )
+        wid = self._source_cache.get(key)
+        if wid is None:
+            wid = self.register(source)
+            self._source_cache[key] = wid
+        return wid
 
     def register_packed_record(
         self,

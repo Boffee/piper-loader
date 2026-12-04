@@ -166,6 +166,24 @@ impl PyGpuRuntime {
     }
 
     #[staticmethod]
+    fn cuda() -> PyResult<Self> {
+        let rt = DynamicGpuRuntime::load_cuda().map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(rt),
+            fake: None,
+        })
+    }
+
+    #[staticmethod]
+    fn hip() -> PyResult<Self> {
+        let rt = DynamicGpuRuntime::load_hip().map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(rt),
+            fake: None,
+        })
+    }
+
+    #[staticmethod]
     fn fake() -> Self {
         let f = Arc::new(FakeGpuRuntime::new());
         Self {
@@ -349,6 +367,19 @@ impl PyHostStore {
         self.inner
             .register_weight(WeightBacking::Memory(Arc::new(data.to_vec())))
             .0
+    }
+
+    fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, nbytes: usize) -> u64 {
+        let host = self.inner.clone();
+        py.detach(move || {
+            let data = if nbytes == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(ptr as *const u8, nbytes) }.to_vec()
+            };
+            host.register_weight(WeightBacking::Memory(Arc::new(data)))
+                .0
+        })
     }
 
     /// Register a 1-DMA packed expert record.

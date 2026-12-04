@@ -341,7 +341,13 @@ class UnitLoader:
                 terms = self._adapter_plan.per_param.get(b.full_name)
                 if terms:
                     merged = apply_terms_in_place(
-                        active, terms, is_meta_target=b.is_meta, host=self.host
+                        active,
+                        terms,
+                        is_meta_target=b.is_meta,
+                        host=self.host,
+                        tickets=self.tickets,
+                        stream=stream,
+                        device=self.device,
                     )
                     if merged is not active:
                         new_list = list(alloc.active_tensors)
@@ -409,7 +415,13 @@ class UnitLoader:
             terms = new_plan.per_param.get(b.full_name)
             if terms:
                 merged = apply_terms_in_place(
-                    active, terms, is_meta_target=b.is_meta, host=self.host
+                    active,
+                    terms,
+                    is_meta_target=b.is_meta,
+                    host=self.host,
+                    tickets=self.tickets,
+                    stream=stream,
+                    device=self.device,
                 )
                 if merged is not active:
                     lst = list(alloc.active_tensors)

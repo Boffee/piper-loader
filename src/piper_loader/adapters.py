@@ -10,7 +10,8 @@ from dataclasses import dataclass
 import torch
 
 from .checkpoint import FileSlice, QuantizedSpec, WeightSource
-from .host_store import HostStore
+from .host_store import HostStore, TicketRing
+from .quantized import allocate_quantized_buffers, register_quantized, transcode_staged_on_stream
 
 AdapterStrength = float | Mapping[str, float]
 AdapterValue = WeightSource | QuantizedSpec
@@ -219,9 +220,19 @@ def _load_source_to_device(
     src: WeightSource,
     device: torch.device,
     dtype: torch.dtype,
+    *,
     host: HostStore | None = None,
+    tickets: TicketRing | None = None,
+    stream: int = 0,
 ) -> torch.Tensor:
-    del host
+    if host is not None and tickets is not None:
+        shape = src.shape if isinstance(src, FileSlice) else tuple(src.shape)
+        src_dtype = src.dtype
+        wid = host.register_cached(src)
+        with torch.inference_mode(False):
+            buf = torch.empty(shape, dtype=src_dtype, device=device)
+        host.transfer_to_tensor(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
+        return buf if buf.dtype is dtype else buf.to(dtype=dtype)
     cpu = src.read_cpu() if isinstance(src, FileSlice) else src.detach()
     return cpu.to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
 
@@ -240,11 +251,15 @@ def apply_terms_in_place(
     *,
     is_meta_target: bool = False,
     host: HostStore | None = None,
+    tickets: TicketRing | None = None,
+    stream: int = 0,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
     """Apply ordered LoRA / dense / broadcast / quantized terms in place onto `target`.
 
-    Returns the resulting active tensor (may allocate a concrete tensor when
-    `is_meta_target=True` and a quantized or dense term populates the `meta` slot).
+    Routes adapter sources through `HostStore` Tier 2a pinned slabs whenever
+    `host` and `tickets` are supplied. Returns the resulting active tensor (may
+    allocate a concrete tensor when `is_meta_target=True`).
     """
     if not terms:
         return target
@@ -252,24 +267,37 @@ def apply_terms_in_place(
     # Quantized `piper_kernels.weights.QuantizedWeight` targets.
     caps = getattr(target, "capabilities", None)
     if caps is not None:
-        return _apply_quantized_terms(target, terms, caps=caps, host=host)
+        return _apply_quantized_terms(
+            target, terms, caps=caps, host=host, tickets=tickets, stream=stream
+        )
 
     # Optional `meta` parameter materialization.
     if is_meta_target or target.device.type == "meta":
-        return _materialize_meta_target(target, terms, host=host)
+        eff_dev = (
+            device
+            if device is not None
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        return _materialize_meta_target(
+            target, terms, device=eff_dev, host=host, tickets=tickets, stream=stream
+        )
 
     if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         raise ValueError(f"Plain float8 target ({target.dtype}) does not support additive merges.")
 
-    device = target.device
+    eff_device = target.device
     dtype = target.dtype
     target_shape = tuple(target.shape)
 
     with torch.inference_mode(False), torch.no_grad():
         for term in terms:
             if term.lora is not None:
-                a = _load_source_to_device(term.lora.lora_a, device, dtype, host)
-                b = _load_source_to_device(term.lora.lora_b, device, dtype, host)
+                a = _load_source_to_device(
+                    term.lora.lora_a, eff_device, dtype, host=host, tickets=tickets, stream=stream
+                )
+                b = _load_source_to_device(
+                    term.lora.lora_b, eff_device, dtype, host=host, tickets=tickets, stream=stream
+                )
                 scale = term.strength * term.lora.scale
                 update_shape = (b.shape[0], a.shape[1])
                 _check_broadcast_no_expand(update_shape, target_shape)
@@ -281,7 +309,9 @@ def apply_terms_in_place(
             if term.dense is not None:
                 if isinstance(term.dense, QuantizedSpec):
                     raise ValueError("Cannot add a quantized adapter entry onto a plain FP weight.")
-                d = _load_source_to_device(term.dense, device, dtype, host)
+                d = _load_source_to_device(
+                    term.dense, eff_device, dtype, host=host, tickets=tickets, stream=stream
+                )
                 _check_broadcast_no_expand(tuple(d.shape), target_shape)
                 target.add_(d, alpha=term.strength)
     return target
@@ -293,29 +323,52 @@ def _apply_quantized_terms(
     *,
     caps: object,
     host: HostStore | None,
+    tickets: TicketRing | None,
+    stream: int,
 ) -> torch.Tensor:
     device = target.device
     target_shape = tuple(target.shape)
     with torch.inference_mode(False), torch.no_grad():
         for term in terms:
             if term.lora is not None:
-                if not getattr(caps, "lora_merge", False):
+                if not getattr(caps, "addmm_update", False):
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support LoRA merge."
                     )
-                a = _load_source_to_device(term.lora.lora_a, device, torch.bfloat16, host)
-                b = _load_source_to_device(term.lora.lora_b, device, torch.bfloat16, host)
+                a = _load_source_to_device(
+                    term.lora.lora_a,
+                    device,
+                    torch.bfloat16,
+                    host=host,
+                    tickets=tickets,
+                    stream=stream,
+                )
+                b = _load_source_to_device(
+                    term.lora.lora_b,
+                    device,
+                    torch.bfloat16,
+                    host=host,
+                    tickets=tickets,
+                    stream=stream,
+                )
                 if (b.shape[0], a.shape[1]) != target_shape:
                     raise ValueError(
                         f"Quantized LoRA shape {(b.shape[0], a.shape[1])} must exactly match {target_shape}."
                     )
                 target.addmm_(b, a, alpha=term.strength * term.lora.scale)
             if term.dense is not None:
-                if isinstance(term.dense, QuantizedSpec) or not getattr(caps, "dense_merge", False):
+                if isinstance(term.dense, QuantizedSpec) or not getattr(caps, "add_update", False):
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support dense merge."
                     )
-                d = _load_source_to_device(term.dense, device, torch.bfloat16, host)
+                d = _load_source_to_device(
+                    term.dense,
+                    device,
+                    torch.bfloat16,
+                    host=host,
+                    tickets=tickets,
+                    stream=stream,
+                )
                 if tuple(d.shape) != target_shape:
                     raise ValueError(
                         f"Quantized dense delta shape {tuple(d.shape)} must exactly match {target_shape}."
@@ -328,19 +381,34 @@ def _materialize_meta_target(
     template: torch.Tensor,
     terms: Sequence[PlannedTerm],
     *,
+    device: torch.device,
     host: HostStore | None,
+    tickets: TicketRing | None,
+    stream: int,
 ) -> torch.Tensor:
     # Handle quantized adapter populating an optional meta parameter at strength == 1.0.
     if len(terms) == 1 and terms[0].lora is None and isinstance(terms[0].dense, QuantizedSpec):
         if terms[0].strength != 1.0:
             raise ValueError("Quantized meta materialization requires strength == 1.0.")
         spec = terms[0].dense
+        if host is not None and tickets is not None:
+            reg = register_quantized(host, spec)
+            raw_bufs, active = allocate_quantized_buffers(reg, device)
+            for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
+                host.transfer_to_tensor(
+                    wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
+                )
+            transcode_staged_on_stream(
+                reg, raw_bufs, active, host=host, tickets=tickets, stream=stream
+            )
+            return active
         bufs = {
-            k: (v.read_cpu() if isinstance(v, FileSlice) else v.detach().clone())
+            k: (v.read_cpu() if isinstance(v, FileSlice) else v.detach().clone()).to(device)
             for k, v in spec.storage.items()
         }
         return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out = torch.zeros(template.shape, dtype=template.dtype, device=device)
-    return apply_terms_in_place(out, terms, is_meta_target=False, host=host)
+    return apply_terms_in_place(
+        out, terms, is_meta_target=False, host=host, tickets=tickets, stream=stream, device=device
+    )
