@@ -333,12 +333,15 @@ class CollectiveGroup:
         try:
             self.close()
         except Exception:
-            # GPU quiescence could not be established during GC; retain backing buffers alive
-            # rather than letting MappedHostBuffer::drop or PyTorch recycle active GPU memory.
+            # GPU quiescence could not be established during GC; retain all backing buffers and
+            # mailbox control tensors (state, data_ptrs, flag_ptrs) alive rather than letting
+            # MappedHostBuffer::drop or PyTorch recycle active GPU memory.
             _RETAINED_UNSAFE_BUFFERS.extend(self._host_data_bufs)
             _RETAINED_UNSAFE_BUFFERS.extend(self._host_flag_bufs)
             _RETAINED_UNSAFE_BUFFERS.extend(self._vram_data_bufs)
             _RETAINED_UNSAFE_BUFFERS.extend(self._vram_flag_bufs)
+            _RETAINED_UNSAFE_BUFFERS.extend(self._states)
+            _RETAINED_UNSAFE_BUFFERS.extend(self._mailboxes)
             self._host_data_bufs.clear()
             self._host_flag_bufs.clear()
             self._vram_data_bufs.clear()

@@ -256,22 +256,29 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
         assert group.is_closed
         assert rt.fake_stats()["live_mapped_allocs"] == 0
 
-        # If synchronization still fails during GC __del__(), buffers are retained alive in
-        # _RETAINED_UNSAFE_BUFFERS rather than freed while GPU kernels may still reference them.
+        # If synchronization still fails during GC __del__(), both backing buffers and mailbox
+        # control tensors (states + CollectiveMailboxes holding data_ptrs/flag_ptrs) are retained
+        # alive in _RETAINED_UNSAFE_BUFFERS rather than freed while GPU kernels may touch them.
         retained_before = len(collectives_mod._RETAINED_UNSAFE_BUFFERS)
         group2 = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
+        expected_mailboxes = list(group2.mailboxes)
         assert rt.fake_stats()["live_mapped_allocs"] == 4
         rt._raw.fake_set_fail_device_sync(True)
         try:
             del group2
             gc.collect()
             assert rt.fake_stats()["live_mapped_allocs"] == 4
-            assert len(collectives_mod._RETAINED_UNSAFE_BUFFERS) == retained_before + 4
+            retained = collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]
+            # 4 MappedHostBuffers + 2 state tensors + 2 CollectiveMailbox handles.
+            assert len(retained) == 8
+            for mb in expected_mailboxes:
+                assert any(item is mb for item in retained)
+                assert any(item is mb.state for item in retained)
         finally:
             rt._raw.fake_set_fail_device_sync(False)
-            for buf in collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]:
-                if hasattr(buf, "close"):
-                    buf.close()
+            for item in collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]:
+                if hasattr(item, "close"):
+                    item.close()
             del collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]
         assert rt.fake_stats()["live_mapped_allocs"] == 0
 
