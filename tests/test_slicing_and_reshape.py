@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from piper_kernels.weights import (
 from torch import nn
 
 from piper_loader import (
+    Adapter,
     CheckpointError,
     FileSlice,
     GpuRuntime,
@@ -26,6 +28,7 @@ from piper_loader import (
     SafetensorsIndex,
     TicketRing,
 )
+from piper_loader.checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES
 from piper_loader.host_store import tensor_to_bytes
 
 _DTYPE_TO_ST: dict[torch.dtype, str] = {
@@ -401,9 +404,10 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     read_shapes: list[tuple[int, ...]] = []
     orig_read_cpu = FileSlice.read_cpu
 
-    def _spy_read_cpu(self: FileSlice) -> torch.Tensor:
+    def _spy_read_cpu(self: FileSlice, *, max_bytes: int | None = None) -> torch.Tensor:
+        assert max_bytes == MAX_CPU_VALIDATED_SLOT_BYTES
         read_shapes.append(self.shape)
-        return orig_read_cpu(self)
+        return orig_read_cpu(self, max_bytes=max_bytes)
 
     monkeypatch.setattr(FileSlice, "read_cpu", _spy_read_cpu)
 
@@ -770,3 +774,119 @@ def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
     assert col_tu.dtype is torch.bfloat16
     assert col_tu.ndim == 2
     assert col_tu.numel() == 32 * 256
+
+
+def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Path) -> None:
+    # 1. Duplicate JSON keys, overlapping/trailing offsets, rank > 64, and uppercase .INDEX.JSON.
+    def _write_raw(name: str, hdr: str, payload_len: int) -> Path:
+        p = tmp_path / name
+        hb = hdr.encode("utf-8")
+        with p.open("wb") as f:
+            f.write(struct.pack("<Q", len(hb)))
+            f.write(hb)
+            f.truncate(8 + len(hb) + payload_len)
+        return p
+
+    for fname, hdr, plen in (
+        (
+            "dup.safetensors",
+            '{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}',
+            4,
+        ),
+        (
+            "trail.safetensors",
+            '{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}',
+            8,
+        ),
+        (
+            "rank65.safetensors",
+            json.dumps({"w": {"dtype": "U8", "shape": [1] * 65, "data_offsets": [0, 1]}}),
+            1,
+        ),
+        (
+            "hugedim.safetensors",
+            f'{{"w":{{"dtype":"U8","shape":[0,{(1 << 63)}],"data_offsets":[0,0]}}}}',
+            0,
+        ),
+    ):
+        with pytest.raises(CheckpointError):
+            SafetensorsIndex.open(_write_raw(fname, hdr, plen))
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "hang.safetensors"
+        os.mkfifo(fifo)
+        with pytest.raises(CheckpointError, match="regular file"):
+            SafetensorsIndex.open(fifo)
+
+    # 2. QuantizedSpec._read_cpu_slots() caps oversized FileSlice reads before touching disk.
+    oversized_elems = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
+    oversized_bytes = oversized_elems * 4
+    big_st = _write_raw(
+        "big_offsets.safetensors",
+        json.dumps(
+            {
+                "row_offsets": {
+                    "dtype": "I32",
+                    "shape": [oversized_elems],
+                    "data_offsets": [0, oversized_bytes],
+                }
+            }
+        ),
+        oversized_bytes,
+    )
+    big_idx = SafetensorsIndex.open(big_st)
+    big_st.unlink()  # proves max_bytes triggers before touching disk!
+
+    class _StubQuant:
+        cpu_validated_slots = ("row_offsets",)
+
+    from piper_loader.quantized import RegisteredQuantized, validate_cpu_slots_if_required
+
+    spec = QuantizedSpec(_StubQuant, {"row_offsets": big_idx["row_offsets"]}, {})
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        spec._read_cpu_slots()
+
+    # Sibling path `validate_cpu_slots_if_required` must enforce the same 16 MiB cap before reading!
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
+    wid = host.register(big_idx["row_offsets"])
+    reg = RegisteredQuantized(
+        spec=spec,
+        slot_names=("row_offsets",),
+        slot_weight_ids=(wid,),
+        slot_shapes=((oversized_elems,),),
+        slot_dtypes=(torch.int32,),
+        resolved_active_type=_StubQuant,
+        gpu_bytes=oversized_bytes,
+    )
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        validate_cpu_slots_if_required(host, reg)
+
+    # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.
+    bad_alpha_ckpt = tmp_path / "bad_alpha.safetensors"
+    _write_safetensors(
+        bad_alpha_ckpt,
+        {
+            "m.lora_A.weight": torch.zeros(2, 4, dtype=torch.float32),
+            "m.lora_B.weight": torch.zeros(4, 2, dtype=torch.float32),
+            "m.alpha": torch.zeros(2, 2, dtype=torch.float32),
+        },
+    )
+    a_idx = SafetensorsIndex.open(bad_alpha_ckpt)
+    bad_alpha_ckpt.unlink()
+    with pytest.raises(ValueError, match="1-element scalar"):
+        Adapter.from_state_dict(
+            {
+                "m.lora_A.weight": a_idx["m.lora_A.weight"],
+                "m.lora_B.weight": a_idx["m.lora_B.weight"],
+                "m.alpha": a_idx["m.alpha"],
+            }
+        )
+    with pytest.raises(ValueError, match="finite"):
+        Adapter.from_state_dict(
+            {
+                "m.lora_A.weight": torch.zeros(2, 4, dtype=torch.float32),
+                "m.lora_B.weight": torch.zeros(4, 2, dtype=torch.float32),
+                "m.alpha": torch.tensor(float("nan"), dtype=torch.float32),
+            }
+        )

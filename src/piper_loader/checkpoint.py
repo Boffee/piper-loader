@@ -19,6 +19,10 @@ from piper_kernels.weights import (
 
 from . import _core
 
+# Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
+# Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
+MAX_CPU_VALIDATED_SLOT_BYTES: int = 16 * 1024 * 1024
+
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "bool": torch.bool,
     "uint8": torch.uint8,
@@ -363,7 +367,9 @@ class QuantizedSpec:
             if name in self.storage:
                 src = self.storage[name]
                 cpu_slots[name] = (
-                    src.read_cpu() if isinstance(src, FileSlice) else src.detach().to("cpu")
+                    src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
+                    if isinstance(src, FileSlice)
+                    else src.detach().to("cpu")
                 )
         return cpu_slots or None
 

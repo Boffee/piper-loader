@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -189,6 +190,17 @@ class HostStoreStats:
     demotions: int
 
 
+def _evict_cached_source(
+    lock: threading.RLock,
+    cache: dict[tuple[object, ...], int],
+    key: tuple[object, ...],
+    expected_wid: int,
+) -> None:
+    with lock:
+        if cache.get(key) == expected_wid:
+            cache.pop(key, None)
+
+
 class HostStore:
     """Unified Tier 2a (portable pinned) + Tier 2b (private) + NVMe Bounce store.
 
@@ -218,6 +230,7 @@ class HostStore:
             bounce_slot_bytes,
             enable_direct_io,
         )
+        self._source_cache_lock = threading.RLock()
         self._source_cache: dict[tuple[object, ...], int] = {}
 
     def register(self, source: WeightSource) -> int:
@@ -236,11 +249,12 @@ class HostStore:
         if isinstance(source, FileSlice):
             file_ident = source.index._raw.file_identity(source.file_id)
             key: tuple[object, ...] = ("file", file_ident, source._raw.layout_key())
-            wid = self._source_cache.get(key)
-            if wid is None:
-                wid = self.register(source)
-                self._source_cache[key] = wid
-            return wid
+            with self._source_cache_lock:
+                wid = self._source_cache.get(key)
+                if wid is None:
+                    wid = self.register(source)
+                    self._source_cache[key] = wid
+                return wid
 
         key = (
             "mem",
@@ -250,13 +264,20 @@ class HostStore:
             source.dtype,
             tuple(source.stride()),
         )
-        wid = self._source_cache.get(key)
-        if wid is None:
-            wid = self.register(source)
-            self._source_cache[key] = wid
-            cache = self._source_cache
-            weakref.finalize(source, cache.pop, key, None)
-        return wid
+        with self._source_cache_lock:
+            wid = self._source_cache.get(key)
+            if wid is None:
+                wid = self.register(source)
+                self._source_cache[key] = wid
+                weakref.finalize(
+                    source,
+                    _evict_cached_source,
+                    self._source_cache_lock,
+                    self._source_cache,
+                    key,
+                    wid,
+                )
+            return wid
 
     def register_packed_record(
         self,
@@ -274,10 +295,11 @@ class HostStore:
         return self._raw.register_packed_record(record_stride, file_fields, mem_fields)
 
     def unregister(self, weight_id: int) -> None:
+        with self._source_cache_lock:
+            stale = [k for k, v in self._source_cache.items() if v == weight_id]
+            for k in stale:
+                self._source_cache.pop(k, None)
         self._raw.unregister_weight(weight_id)
-        stale = [k for k, v in self._source_cache.items() if v == weight_id]
-        for k in stale:
-            self._source_cache.pop(k, None)
 
     def read_cpu_tensor(
         self,

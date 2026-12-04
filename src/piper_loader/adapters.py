@@ -75,11 +75,18 @@ def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float:
     return best_val
 
 
+_MAX_SCALAR_BYTES = 8
+
+
 def _read_scalar_float(src: WeightSource) -> float:
-    t = src.read_cpu() if isinstance(src, FileSlice) else src
-    if t.numel() != 1:
-        raise ValueError(f"LoRA .alpha must be a 1-element scalar; got shape {tuple(t.shape)}.")
-    return float(t.item())
+    shape = _source_shape(src)
+    if math.prod(shape) != 1:
+        raise ValueError(f"LoRA .alpha must be a 1-element scalar; got shape {shape}.")
+    t = src.read_cpu(max_bytes=_MAX_SCALAR_BYTES) if isinstance(src, FileSlice) else src
+    val = float(t.item())
+    if not math.isfinite(val):
+        raise ValueError(f"LoRA .alpha must be finite; got {val!r}.")
+    return val
 
 
 def _source_shape(src: WeightSource) -> tuple[int, ...]:

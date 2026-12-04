@@ -1,7 +1,13 @@
 """Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, DiT streamer, and MoE slab pool."""
 
 from ._core import CheckpointError
-from .adapters import Adapter, AdapterPlan, AdapterStrength, build_adapter_plan
+from .adapters import (
+    Adapter,
+    AdapterPlan,
+    AdapterStrength,
+    build_adapter_plan,
+    resolve_path_strength,
+)
 from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
 from .collectives import CollectiveGroup, CollectiveTransportSelection
 from .experts import (
@@ -18,6 +24,7 @@ from .host_store import (
     HostStoreStats,
     TicketRing,
     default_host_budgets,
+    resolve_device,
 )
 from .model_loader import ModelLoader, stream, use
 from .quantized import (
@@ -55,6 +62,8 @@ __all__ = [
     "default_host_budgets",
     "register_quantized",
     "register_quantized_tensor",
+    "resolve_device",
+    "resolve_path_strength",
     "stream",
     "use",
 ]

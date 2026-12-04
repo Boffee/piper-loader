@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from .checkpoint import FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
 
 
@@ -169,6 +169,12 @@ def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) ->
         reg.slot_names, reg.slot_weight_ids, reg.slot_shapes, reg.slot_dtypes, strict=True
     ):
         if name in req_slots:
+            nbytes = math.prod(shape) * dtype.itemsize
+            if nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
+                raise ValueError(
+                    f"Quantized metadata slot {name!r} byte size ({nbytes}) exceeds "
+                    f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
+                )
             cpu_slots[name] = host.read_cpu_tensor(wid, dtype=dtype, shape=shape)
     if cpu_slots:
         # Build lightweight all-`meta` shell (all storage slots must share one device)

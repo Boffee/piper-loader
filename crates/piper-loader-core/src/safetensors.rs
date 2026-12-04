@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -6,6 +7,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 
 use crate::direct_io::DirectFileReader;
 use crate::error::{LoaderError, Result};
@@ -15,6 +17,9 @@ pub const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Maximum permitted JSON nesting depth before delegating to `serde_json`.
 pub const MAX_JSON_DEPTH: usize = 32;
+
+/// Maximum permitted tensor rank (matches PyTorch ATen `MAX_DIMS`).
+pub const MAX_TENSOR_NDIM: usize = 64;
 
 /// Tensor element data types supported by `.safetensors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,11 +110,34 @@ pub struct FileFingerprint {
     pub identity_lo: u64,
 }
 
+/// Open `path` read-only without blocking on Unix FIFOs and verify via `fstat`
+/// that it refers to a regular file.
+pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+
+    if !file.metadata()?.is_file() {
+        return Err(LoaderError::Checkpoint(format!(
+            "checkpoint path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 impl FileFingerprint {
     /// Capture file metadata and OS identity for `path`.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path_ref = path.as_ref();
-        let file = File::open(path_ref)?;
+        let file = open_regular_file(path_ref)?;
         Self::from_open_file(path_ref.to_path_buf(), &file)
     }
 
@@ -701,7 +729,7 @@ impl SafetensorsIndex {
         };
 
         let name_str = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name_str.ends_with(".index.json") {
+        if name_str.to_ascii_lowercase().ends_with(".index.json") {
             Self::open_sharded(path, parent_dir, canonical_parent.as_deref())
         } else {
             if let Some(root) = canonical_parent.as_deref() {
@@ -728,14 +756,8 @@ impl SafetensorsIndex {
         if let Some(root) = canonical_root {
             check_within_dir(index_path, root)?;
         }
-        let file = File::open(index_path)?;
+        let file = open_regular_file(index_path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(LoaderError::Checkpoint(format!(
-                "sharded index is not a regular file: {}",
-                index_path.display()
-            )));
-        }
         if meta.len() > MAX_HEADER_BYTES {
             return Err(LoaderError::Checkpoint(
                 "sharded index JSON exceeds maximum permitted header size".into(),
@@ -751,7 +773,8 @@ impl SafetensorsIndex {
         check_json_depth(&raw, MAX_JSON_DEPTH)?;
         let parsed: ShardedIndexJson = serde_json::from_slice(&raw)
             .map_err(|e| LoaderError::Checkpoint(format!("invalid sharded index JSON: {e}")))?;
-        if parsed.weight_map.is_empty() {
+        let weight_map = parsed.weight_map.0;
+        if weight_map.is_empty() {
             return Err(LoaderError::Checkpoint(
                 "sharded index weight_map is empty".into(),
             ));
@@ -759,8 +782,8 @@ impl SafetensorsIndex {
 
         // Collect unique normalized shard paths sorted deterministically by shard path.
         let mut normalized_shards: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut key_to_shard: Vec<(String, PathBuf)> = Vec::with_capacity(parsed.weight_map.len());
-        for (key, shard) in parsed.weight_map {
+        let mut key_to_shard: Vec<(String, PathBuf)> = Vec::with_capacity(weight_map.len());
+        for (key, shard) in weight_map {
             let norm = validate_relative_shard_path(&shard)?;
             normalized_shards.insert(norm.clone());
             key_to_shard.push((key, norm));
@@ -903,16 +926,106 @@ impl SafetensorsIndex {
     }
 }
 
-#[derive(Deserialize)]
-struct ShardedIndexJson {
-    weight_map: BTreeMap<String, String>,
+/// JSON object deserializer that rejects duplicate keys instead of silently
+/// overwriting earlier entries.
+struct UniqueMap<V>(BTreeMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct UniqueMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMapVisitor<V> {
+            type Value = UniqueMap<V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with unique keys")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut access: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut map = BTreeMap::new();
+                while let Some((key, val)) = access.next_entry::<String, V>()? {
+                    if map.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate JSON key {key:?}")));
+                    }
+                    map.insert(key, val);
+                }
+                Ok(UniqueMap(map))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueMapVisitor(std::marker::PhantomData))
+    }
 }
 
 #[derive(Deserialize)]
+struct ShardedIndexJson {
+    weight_map: UniqueMap<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTensorHeader {
     dtype: String,
-    shape: Vec<usize>,
+    shape: Vec<u64>,
     data_offsets: [u64; 2],
+}
+
+struct ParsedSafetensorsHeader {
+    metadata: BTreeMap<String, String>,
+    tensors: BTreeMap<String, RawTensorHeader>,
+}
+
+impl<'de> Deserialize<'de> for ParsedSafetensorsHeader {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct HeaderVisitor;
+
+        impl<'de> Visitor<'de> for HeaderVisitor {
+            type Value = ParsedSafetensorsHeader;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a safetensors JSON header object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut access: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut metadata = BTreeMap::new();
+                let mut tensors = BTreeMap::new();
+                let mut seen_metadata = false;
+                while let Some(key) = access.next_key::<String>()? {
+                    if key == "__metadata__" {
+                        if seen_metadata {
+                            return Err(de::Error::custom("duplicate JSON key \"__metadata__\""));
+                        }
+                        seen_metadata = true;
+                        if let Some(UniqueMap(m)) = access
+                            .next_value::<Option<UniqueMap<String>>>()
+                            .map_err(|e| {
+                                de::Error::custom(format!("invalid safetensors __metadata__: {e}"))
+                            })?
+                        {
+                            metadata = m;
+                        }
+                    } else {
+                        if tensors.contains_key(&key) {
+                            return Err(de::Error::custom(format!("duplicate JSON key {key:?}")));
+                        }
+                        let raw = access.next_value::<RawTensorHeader>().map_err(|e| {
+                            de::Error::custom(format!("invalid tensor entry {key:?}: {e}"))
+                        })?;
+                        tensors.insert(key, raw);
+                    }
+                }
+                Ok(ParsedSafetensorsHeader { metadata, tensors })
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
+    }
 }
 
 fn check_within_dir(path: &Path, canonical_root: &Path) -> Result<()> {
@@ -929,7 +1042,7 @@ fn check_within_dir(path: &Path, canonical_root: &Path) -> Result<()> {
 
 fn validate_relative_shard_path(rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
-    if p.is_absolute() || !rel.ends_with(".safetensors") {
+    if p.is_absolute() || !rel.to_ascii_lowercase().ends_with(".safetensors") {
         return Err(LoaderError::Checkpoint(format!(
             "shard entry must be a relative .safetensors path: {rel:?}"
         )));
@@ -994,7 +1107,7 @@ fn parse_single_safetensors(
     out_tensors: &mut BTreeMap<String, TensorSlice>,
     out_metadata: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file(path)?;
     let fp = FileFingerprint::from_open_file(path.to_path_buf(), &file)?;
     if fp.len < 8 {
         return Err(LoaderError::Checkpoint(format!(
@@ -1018,34 +1131,50 @@ fn parse_single_safetensors(
     file.read_exact(&mut header_bytes)?;
     check_json_depth(&header_bytes, MAX_JSON_DEPTH)?;
 
-    let raw_map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
+    let parsed: ParsedSafetensorsHeader = serde_json::from_slice(&header_bytes)
         .map_err(|e| LoaderError::Checkpoint(format!("invalid safetensors header JSON: {e}")))?;
+    out_metadata.extend(parsed.metadata);
 
     let payload_len = fp.len - data_base;
-    for (name, val) in raw_map {
-        if name == "__metadata__" {
-            if val.is_null() {
-                continue;
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(parsed.tensors.len());
+    for (name, raw) in parsed.tensors {
+        if raw.shape.len() > MAX_TENSOR_NDIM {
+            return Err(LoaderError::Checkpoint(format!(
+                "tensor {name:?} rank {} exceeds limit ({MAX_TENSOR_NDIM})",
+                raw.shape.len()
+            )));
+        }
+        let mut shape = Vec::with_capacity(raw.shape.len());
+        let mut expected_elems = 1u64;
+        for &d in &raw.shape {
+            if d > i64::MAX as u64 {
+                return Err(LoaderError::Checkpoint(format!(
+                    "tensor {name:?} dimension {d} exceeds i64::MAX"
+                )));
             }
-            let obj = val.as_object().ok_or_else(|| {
+            let dim = usize::try_from(d).map_err(|_| {
                 LoaderError::Checkpoint(format!(
-                    "safetensors __metadata__ must be a JSON object or null in {}",
-                    path.display()
+                    "tensor {name:?} dimension {d} exceeds addressable memory"
                 ))
             })?;
-            for (mk, mv) in obj {
-                let s = mv.as_str().ok_or_else(|| {
-                    LoaderError::Checkpoint(format!(
-                        "safetensors __metadata__ entry {mk:?} must be a string in {}",
-                        path.display()
-                    ))
-                })?;
-                out_metadata.insert(mk.clone(), s.to_owned());
-            }
-            continue;
+            expected_elems = expected_elems.checked_mul(d).ok_or_else(|| {
+                LoaderError::Checkpoint(format!("tensor {name:?} shape product overflowed"))
+            })?;
+            shape.push(dim);
         }
-        let raw: RawTensorHeader = serde_json::from_value(val)
-            .map_err(|e| LoaderError::Checkpoint(format!("invalid tensor entry {name:?}: {e}")))?;
+        // Validate ATen contiguous stride accumulation over trailing dims even when an
+        // earlier dimension is 0 (e.g. `[0, 1<<62, 2]`), so PyTorch never overflows later.
+        let mut stride_prod = 1u64;
+        for &d in raw.shape.iter().skip(1).rev() {
+            stride_prod = stride_prod.checked_mul(d.max(1)).ok_or_else(|| {
+                LoaderError::Checkpoint(format!("tensor {name:?} contiguous stride overflowed"))
+            })?;
+            if stride_prod > i64::MAX as u64 {
+                return Err(LoaderError::Checkpoint(format!(
+                    "tensor {name:?} contiguous stride exceeds i64::MAX"
+                )));
+            }
+        }
         let dtype = DType::parse_safetensors(&raw.dtype)?;
         let [rel_start, rel_end] = raw.data_offsets;
         if rel_start > rel_end || rel_end > payload_len {
@@ -1053,13 +1182,6 @@ fn parse_single_safetensors(
                 "tensor {name:?} data_offsets [{rel_start}, {rel_end}] out of payload bounds ({payload_len})"
             )));
         }
-        let expected_elems: u64 = raw
-            .shape
-            .iter()
-            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
-            .ok_or_else(|| {
-                LoaderError::Checkpoint(format!("tensor {name:?} shape product overflowed"))
-            })?;
         let expected_bytes = expected_elems
             .checked_mul(dtype.elem_bytes() as u64)
             .ok_or_else(|| {
@@ -1071,6 +1193,7 @@ fn parse_single_safetensors(
                 "tensor {name:?} byte span {actual_bytes} != expected {expected_bytes}"
             )));
         }
+        spans.push((rel_start, rel_end));
         out_tensors.insert(
             name,
             TensorSlice {
@@ -1080,9 +1203,27 @@ fn parse_single_safetensors(
                 },
                 nbytes: actual_bytes,
                 dtype,
-                shape: raw.shape,
+                shape,
             },
         );
+    }
+
+    spans.sort_unstable();
+    let mut cursor = 0u64;
+    for (s, e) in spans {
+        if s != cursor {
+            return Err(LoaderError::Checkpoint(format!(
+                "safetensors data_offsets are not contiguous/disjoint at byte {cursor} (got [{s}, {e})) in {}",
+                path.display()
+            )));
+        }
+        cursor = e;
+    }
+    if cursor != payload_len {
+        return Err(LoaderError::Checkpoint(format!(
+            "safetensors data_offsets cover {cursor} bytes, expected full payload {payload_len} in {}",
+            path.display()
+        )));
     }
 
     files.push(fp);
@@ -1494,5 +1635,189 @@ mod tests {
             SafetensorsIndex::open(&bad_val, false),
             Err(LoaderError::Checkpoint(_))
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_invalid_offsets_extreme_shapes_and_supports_uppercase_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_raw = |name: &str, header_json: &str, payload: &[u8]| -> PathBuf {
+            let p = dir.path().join(name);
+            let hb = header_json.as_bytes();
+            let mut f = File::create(&p).unwrap();
+            f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(hb).unwrap();
+            f.write_all(payload).unwrap();
+            p
+        };
+
+        // Duplicate tensor key, duplicate __metadata__ key, and duplicate __metadata__ subkey.
+        for (fname, hdr) in [
+            (
+                "dup_tensor.safetensors",
+                r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+            ),
+            (
+                "dup_meta_top.safetensors",
+                r#"{"__metadata__":{"k":"1"},"__metadata__":{"k":"2"},"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+            ),
+            (
+                "dup_meta_sub.safetensors",
+                r#"{"__metadata__":{"k":"1","k":"2"},"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+            ),
+            // Overlapping spans, leading gap, interior gap, and trailing unclaimed bytes.
+            (
+                "overlap.safetensors",
+                r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[4],"data_offsets":[2,6]}}"#,
+            ),
+            (
+                "lead_gap.safetensors",
+                r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[2,6]}}"#,
+            ),
+            (
+                "mid_gap.safetensors",
+                r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[2],"data_offsets":[4,6]}}"#,
+            ),
+            (
+                "trailing.safetensors",
+                r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+            ),
+        ] {
+            let payload_len = if fname == "dup_tensor.safetensors"
+                || fname == "dup_meta_top.safetensors"
+                || fname == "dup_meta_sub.safetensors"
+            {
+                4
+            } else {
+                6
+            };
+            let p = write_raw(fname, hdr, &vec![0u8; payload_len]);
+            assert!(
+                matches!(
+                    SafetensorsIndex::open(&p, false),
+                    Err(LoaderError::Checkpoint(_))
+                ),
+                "expected Checkpoint error for {fname}"
+            );
+        }
+
+        // Duplicate key in sharded weight_map rejected.
+        let shard = dir.path().join("SHARD.SAFETENSORS");
+        write_test_safetensors(&shard, &[("w", "U8", &[4], &[1, 2, 3, 4])]);
+        let dup_idx = dir.path().join("dup.safetensors.index.json");
+        std::fs::write(
+            &dup_idx,
+            r#"{"weight_map":{"w":"SHARD.SAFETENSORS","w":"SHARD.SAFETENSORS"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            SafetensorsIndex::open(&dup_idx, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        // Case-folded .INDEX.JSON and .SAFETENSORS accepted.
+        let upper_idx = dir.path().join("MODEL.SAFETENSORS.INDEX.JSON");
+        std::fs::write(&upper_idx, r#"{"weight_map":{"w":"SHARD.SAFETENSORS"}}"#).unwrap();
+        let opened = SafetensorsIndex::open(&upper_idx, false).unwrap();
+        assert_eq!(
+            opened.read_slice_bytes(opened.get("w").unwrap()).unwrap(),
+            vec![1, 2, 3, 4]
+        );
+
+        // Extreme rank (> 64) and dim > i64::MAX fail closed with Checkpoint.
+        let ones = vec![1u64; MAX_TENSOR_NDIM + 1];
+        let rank_hdr = serde_json::json!({
+            "w": {"dtype": "U8", "shape": ones, "data_offsets": [0, 1]}
+        })
+        .to_string();
+        let rank_p = write_raw("rank65.safetensors", &rank_hdr, &[7]);
+        assert!(matches!(
+            SafetensorsIndex::open(&rank_p, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        let huge_dim = (i64::MAX as u64) + 1;
+        let dim_hdr =
+            format!(r#"{{"w":{{"dtype":"U8","shape":[0,{huge_dim}],"data_offsets":[0,0]}}}}"#);
+        let dim_p = write_raw("huge_dim.safetensors", &dim_hdr, &[]);
+        assert!(matches!(
+            SafetensorsIndex::open(&dim_p, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        // Leading-zero shape whose trailing stride product overflows i64::MAX must fail closed.
+        let stride_p = write_raw(
+            "zero_stride_overflow.safetensors",
+            r#"{"w":{"dtype":"U8","shape":[0,4611686018427387904,2],"data_offsets":[0,0]}}"#,
+            &[],
+        );
+        assert!(matches!(
+            SafetensorsIndex::open(&stride_p, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        // Unknown / duplicate unknown fields inside a tensor entry must fail closed.
+        let unk_p = write_raw(
+            "unknown_tensor_field.safetensors",
+            r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4],"extra":1}}"#,
+            &[0; 4],
+        );
+        assert!(matches!(
+            SafetensorsIndex::open(&unk_p, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        // Unordered keys + zero-byte tensor covering [0, payload_len) are valid.
+        let ok_hdr = r#"{"b":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"empty":{"dtype":"U8","shape":[0,4],"data_offsets":[0,0]}}"#;
+        let ok_p = write_raw("zero_and_unordered.safetensors", ok_hdr, &[9, 8, 7, 6]);
+        let ok_idx = SafetensorsIndex::open(&ok_p, false).unwrap();
+        assert_eq!(ok_idx.len(), 2);
+        assert_eq!(ok_idx.get("empty").unwrap().nbytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_paths_fail_immediately_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mkfifo = |p: &Path| {
+            let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed for {}", p.display());
+        };
+
+        let fifo_st = dir.path().join("pipe.safetensors");
+        let fifo_idx = dir.path().join("pipe.safetensors.index.json");
+        mkfifo(&fifo_st);
+        mkfifo(&fifo_idx);
+
+        assert!(matches!(
+            FileFingerprint::from_path(&fifo_st),
+            Err(LoaderError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            SafetensorsIndex::open(&fifo_st, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            SafetensorsIndex::open(&fifo_idx, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        // Replacing a previously fingerprinted regular file with a FIFO also fails without hanging.
+        let swapped = dir.path().join("swapped.safetensors");
+        write_test_safetensors(&swapped, &[("w", "U8", &[4], &[1, 2, 3, 4])]);
+        let fp = FileFingerprint::from_path(&swapped).unwrap();
+        std::fs::remove_file(&swapped).unwrap();
+        mkfifo(&swapped);
+        let mut dst = [0u8; 4];
+        for enable_direct in [true, false] {
+            let reader = DirectFileReader::new(enable_direct);
+            assert!(matches!(
+                reader.read_exact_at(&fp, 0, &mut dst),
+                Err(LoaderError::Checkpoint(_))
+            ));
+        }
     }
 }
