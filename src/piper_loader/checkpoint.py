@@ -83,11 +83,6 @@ def _resolve_split_sizes(sizes: int | Sequence[int], dim_size: int) -> list[int]
     raise TypeError(f"split sizes must be an int or sequence of ints; got {type(sizes).__name__}.")
 
 
-def _validate_span_shape(shape: Sequence[int]) -> tuple[int, ...]:
-    dims = tuple(_require_nonneg_int(d, "span shape dim") for d in shape)
-    return dims
-
-
 class _SliceableQuantized(Protocol):
     @property
     def ndim(self) -> int: ...
@@ -109,89 +104,48 @@ class _SliceableQuantized(Protocol):
     ) -> ColSlicePlan: ...
 
 
-def _apply_contiguous_span(src: WeightSource, span: SlotSpan) -> WeightSource:
-    if isinstance(src, FileSlice):
-        return src._slice_contiguous_elems(span.offset, span.shape)
-    shape = _validate_span_shape(span.shape)
+def _apply_tensor_span(
+    src: torch.Tensor,
+    span: SlotSpan | StridedSlotSpan | GatherSlotSpan,
+) -> torch.Tensor:
     flat = src.detach().contiguous().reshape(-1)
-    numel = math.prod(shape)
-    if span.offset < 0 or span.offset + numel > flat.numel():
-        raise ValueError(
-            f"SlotSpan [{span.offset}, {span.offset + numel}) exceeds tensor numel {flat.numel()}."
+    if isinstance(span, SlotSpan):
+        return flat[span.offset : span.offset + math.prod(span.shape)].reshape(span.shape).clone()
+    if isinstance(span, StridedSlotSpan):
+        if span.num_chunks == 0 or span.chunk == 0:
+            return flat.new_empty(span.shape)
+        view = torch.as_strided(
+            flat,
+            (span.num_chunks, span.chunk),
+            (span.stride, 1),
+            storage_offset=flat.storage_offset() + span.offset,
         )
-    return flat[span.offset : span.offset + numel].reshape(shape).clone()
-
-
-def _apply_strided_span(src: WeightSource, span: StridedSlotSpan) -> WeightSource:
-    if isinstance(src, FileSlice):
-        return src._slice_strided_elems(
-            span.offset, span.chunk, span.stride, span.num_chunks, span.shape
-        )
-    shape = _validate_span_shape(span.shape)
-    flat = src.detach().contiguous().reshape(-1)
-    numel = math.prod(shape)
-    if span.chunk * span.num_chunks != numel:
-        raise ValueError(
-            f"StridedSlotSpan elements ({span.chunk * span.num_chunks}) != shape {shape} ({numel})."
-        )
-    if span.offset < 0 or span.chunk < 0 or span.stride < 0 or span.num_chunks < 0:
-        raise ValueError("StridedSlotSpan parameters must be non-negative.")
-    if span.num_chunks == 0 or span.chunk == 0:
-        if span.offset > flat.numel():
-            raise ValueError(
-                f"StridedSlotSpan offset {span.offset} exceeds tensor numel {flat.numel()}."
-            )
-        return flat.new_empty(shape)
-    last_end = span.offset + (span.num_chunks - 1) * span.stride + span.chunk
-    if span.offset + span.chunk > flat.numel() or last_end > flat.numel():
-        raise ValueError(f"StridedSlotSpan exceeds tensor numel {flat.numel()}.")
-    view = torch.as_strided(
-        flat,
-        (span.num_chunks, span.chunk),
-        (span.stride, 1),
-        storage_offset=flat.storage_offset() + span.offset,
-    )
-    return view.clone(memory_format=torch.contiguous_format).reshape(shape)
-
-
-def _apply_gather_span(src: WeightSource, span: GatherSlotSpan) -> WeightSource:
-    offsets_cpu = span.offsets.detach().to(device="cpu", dtype=torch.int64)
-    lengths_cpu = span.lengths.detach().to(device="cpu", dtype=torch.int64)
-    if offsets_cpu.ndim != 1 or lengths_cpu.ndim != 1 or offsets_cpu.shape != lengths_cpu.shape:
-        raise ValueError("GatherSlotSpan offsets and lengths must be 1-D tensors of equal length.")
-    off_list: list[int] = offsets_cpu.tolist()
-    len_list: list[int] = lengths_cpu.tolist()
-    if isinstance(src, FileSlice):
-        return src._slice_gather_elems(off_list, len_list, span.shape)
-    shape = _validate_span_shape(span.shape)
-    flat = src.detach().contiguous().reshape(-1)
-    numel = math.prod(shape)
-    total = 0
-    for off, ln in zip(off_list, len_list, strict=True):
-        if off < 0 or ln < 0 or off + ln > flat.numel():
-            raise ValueError(
-                f"GatherSlotSpan [{off}, {off + ln}) out of bounds for numel {flat.numel()}."
-            )
-        total += ln
-    if total != numel:
-        raise ValueError(f"GatherSlotSpan total elements ({total}) != shape {shape} ({numel}).")
-    if numel == 0:
-        return flat.new_empty(shape)
-    pieces = [flat[off : off + ln] for off, ln in zip(off_list, len_list, strict=True) if ln > 0]
-    return torch.cat(pieces, dim=0).reshape(shape)
+        return view.clone(memory_format=torch.contiguous_format).reshape(span.shape)
+    offs: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
+    lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
+    pieces = [flat[o : o + ln] for o, ln in zip(offs, lens, strict=True) if ln > 0]
+    return (torch.cat(pieces, dim=0) if pieces else flat.new_empty((0,))).reshape(span.shape)
 
 
 def _apply_slot_span(src: WeightSource, span: object) -> WeightSource:
-    """Apply a `piper_kernels.weights` slice span (`None`, `SlotSpan`, `StridedSlotSpan`, `GatherSlotSpan`)."""
+    """Apply a `piper_kernels.weights` slice plan span to a `FileSlice` or CPU `Tensor`."""
     if span is None:
         return src
+    if not isinstance(span, (SlotSpan, StridedSlotSpan, GatherSlotSpan)):
+        raise TypeError(f"Unsupported slice span type: {type(span).__name__}.")
+    if not isinstance(src, FileSlice):
+        return _apply_tensor_span(src, span)
     if isinstance(span, SlotSpan):
-        return _apply_contiguous_span(src, span)
-    if isinstance(span, StridedSlotSpan):
-        return _apply_strided_span(src, span)
-    if isinstance(span, GatherSlotSpan):
-        return _apply_gather_span(src, span)
-    raise TypeError(f"Unsupported slice span type: {type(span).__name__}.")
+        raw = src._raw.slice_contiguous_elems(span.offset, list(span.shape))
+    elif isinstance(span, StridedSlotSpan):
+        raw = src._raw.slice_strided_elems(
+            span.offset, span.chunk, span.stride, span.num_chunks, list(span.shape)
+        )
+    else:
+        offs: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
+        lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
+        raw = src._raw.slice_gather_elems(offs, lens, list(span.shape))
+    return FileSlice(index=src.index, _raw=raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,39 +218,6 @@ class FileSlice:
         return tuple(
             FileSlice(index=self.index, _raw=s) for s in self._raw.split(resolved, norm_dim)
         )
-
-    def _slice_contiguous_elems(self, offset: int, shape: Sequence[int]) -> FileSlice:
-        off = _require_nonneg_int(offset, "offset")
-        dims = [_require_nonneg_int(d, "shape dim") for d in shape]
-        return FileSlice(index=self.index, _raw=self._raw.slice_contiguous_elems(off, dims))
-
-    def _slice_strided_elems(
-        self,
-        offset: int,
-        chunk: int,
-        stride: int,
-        num_chunks: int,
-        shape: Sequence[int],
-    ) -> FileSlice:
-        off = _require_nonneg_int(offset, "offset")
-        ch = _require_nonneg_int(chunk, "chunk")
-        st = _require_nonneg_int(stride, "stride")
-        nc = _require_nonneg_int(num_chunks, "num_chunks")
-        dims = [_require_nonneg_int(d, "shape dim") for d in shape]
-        return FileSlice(
-            index=self.index, _raw=self._raw.slice_strided_elems(off, ch, st, nc, dims)
-        )
-
-    def _slice_gather_elems(
-        self,
-        offsets: Sequence[int],
-        lengths: Sequence[int],
-        shape: Sequence[int],
-    ) -> FileSlice:
-        offs = [_require_int(o, "gather offset") for o in offsets]
-        lens = [_require_int(ln, "gather length") for ln in lengths]
-        dims = [_require_nonneg_int(d, "shape dim") for d in shape]
-        return FileSlice(index=self.index, _raw=self._raw.slice_gather_elems(offs, lens, dims))
 
     def read_cpu(self) -> torch.Tensor:
         """Read exact bytes from disk into a fresh resizable CPU tensor."""

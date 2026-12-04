@@ -11,7 +11,6 @@ use crate::safetensors::{FileFingerprint, SliceLayout};
 
 const DIRECT_ALIGNMENT: usize = 4096;
 const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
-const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GAP_BYTES: u64 = 256 * 1024;
 const MAX_CACHED_HANDLES: usize = 32;
@@ -121,7 +120,8 @@ impl DirectFileReader {
         }
 
         let mut handle = self.get_or_open(fp)?;
-        self.read_exact_with_handle(fp, &mut handle, offset, dst)
+        let mut stage = None;
+        self.read_exact_with_handle(fp, &mut handle, &mut stage, offset, dst)
     }
 
     /// Read a contiguous, 2-D strided, or gathered byte layout into `dst`.
@@ -214,6 +214,7 @@ impl DirectFileReader {
         &self,
         fp: &FileFingerprint,
         handle: &mut Arc<CachedHandle>,
+        stage: &mut Option<AlignedRegion>,
         offset: u64,
         dst: &mut [u8],
     ) -> Result<()> {
@@ -223,28 +224,79 @@ impl DirectFileReader {
 
         // Fast path: offset, destination pointer, and length are all 4 KiB-aligned.
         let mask = DIRECT_ALIGNMENT - 1;
-        let dst_aligned = ((dst.as_ptr() as usize) & mask) == 0;
-        let off_aligned = (offset & (DIRECT_ALIGNMENT_U64 - 1)) == 0;
-        let len_aligned = (dst.len() & mask) == 0;
-        if dst_aligned && off_aligned && len_aligned {
-            match pread_exact(&handle.file, offset, dst) {
-                Ok(()) => return Ok(()),
-                Err(_) => {
-                    // Fallback cleanly to buffered handle on filesystems rejecting direct read.
-                    *handle = self.open_buffered_fallback(fp)?;
-                    return pread_exact(&handle.file, offset, dst);
-                }
+        if ((dst.as_ptr() as usize) & mask) == 0
+            && (offset & (DIRECT_ALIGNMENT_U64 - 1)) == 0
+            && (dst.len() & mask) == 0
+        {
+            if pread_exact(&handle.file, offset, dst).is_ok() {
+                return Ok(());
             }
+            *handle = self.open_buffered_fallback(fp)?;
+            return pread_exact(&handle.file, offset, dst);
         }
 
-        // Unaligned direct read: stage through a 4 KiB-aligned region in <=4 MiB chunks.
-        match read_direct_staged(&handle.file, fp.len, offset, dst) {
-            Ok(()) => Ok(()),
-            Err(_) => {
+        // Unaligned direct read: stage in <= MAX_WINDOW_BYTES chunks via reused AlignedRegion.
+        let mut cur_off = offset;
+        for chunk in dst.chunks_mut(MAX_WINDOW_BYTES) {
+            let bytes = self.read_window_into_stage(fp, handle, stage, cur_off, chunk.len())?;
+            chunk.copy_from_slice(bytes);
+            cur_off += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Read `[offset, offset + len)` (`len <= MAX_WINDOW_BYTES`) into `stage` using
+    /// 4 KiB-aligned Direct I/O with automatic buffered fallback, returning `&stage[..len]`.
+    fn read_window_into_stage<'a>(
+        &self,
+        fp: &FileFingerprint,
+        handle: &mut Arc<CachedHandle>,
+        stage: &'a mut Option<AlignedRegion>,
+        offset: u64,
+        len: usize,
+    ) -> Result<&'a [u8]> {
+        let max_stage = align_up(MAX_WINDOW_BYTES + 2 * DIRECT_ALIGNMENT, DIRECT_ALIGNMENT);
+        let needed = align_up(len + 2 * DIRECT_ALIGNMENT, DIRECT_ALIGNMENT);
+        if stage.as_ref().is_none_or(|s| s.len() < needed) {
+            let cap = align_up(
+                needed.next_power_of_two().min(max_stage).max(needed),
+                DIRECT_ALIGNMENT,
+            );
+            *stage = Some(AlignedRegion::allocate(cap)?);
+        }
+        let region = stage.as_mut().expect("stage allocated");
+
+        let mut head_skip = None;
+        if handle.direct {
+            let aligned_start = align_down_u64(offset, DIRECT_ALIGNMENT_U64);
+            let skip = (offset - aligned_start) as usize;
+            let aligned_len = align_up(skip + len, DIRECT_ALIGNMENT);
+            debug_assert!(aligned_len <= region.len());
+            // SAFETY: `region` is an exclusively owned `AlignedRegion` with `len() >= aligned_len`.
+            let stage_slice =
+                unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr(), aligned_len) };
+            if let Ok(got) = pread_direct_some(&handle.file, fp.len, aligned_start, stage_slice) {
+                let valid_limit =
+                    usize::try_from(fp.len.saturating_sub(aligned_start)).unwrap_or(usize::MAX);
+                if got.min(valid_limit) >= skip + len {
+                    head_skip = Some(skip);
+                }
+            }
+            if head_skip.is_none() {
                 *handle = self.open_buffered_fallback(fp)?;
-                pread_exact(&handle.file, offset, dst)
             }
         }
+        let skip = match head_skip {
+            Some(s) => s,
+            None => {
+                // SAFETY: `region` is exclusively owned with `len() >= len`.
+                let buf = unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr(), len) };
+                pread_exact(&handle.file, offset, buf)?;
+                0
+            }
+        };
+        // SAFETY: `skip + len <= region.len()` and bytes `[skip..skip + len]` were populated above.
+        Ok(unsafe { std::slice::from_raw_parts(region.as_ptr().add(skip), len) })
     }
 
     fn read_spans_windowed<I>(&self, fp: &FileFingerprint, spans: I, dst: &mut [u8]) -> Result<()>
@@ -254,9 +306,43 @@ impl DirectFileReader {
         let mut handle = self.get_or_open(fp)?;
         let mut stage: Option<AlignedRegion> = None;
         let mut window: Vec<(u64, usize, usize)> = Vec::new();
-        let mut win_start = 0u64;
-        let mut win_end = 0u64;
-        let mut dst_pos = 0usize;
+        let (mut win_start, mut win_end, mut dst_pos) = (0u64, 0u64, 0usize);
+
+        let flush = |handle: &mut Arc<CachedHandle>,
+                     stage: &mut Option<AlignedRegion>,
+                     window: &mut Vec<(u64, usize, usize)>,
+                     win_start: u64,
+                     win_end: u64,
+                     dst: &mut [u8]|
+         -> Result<()> {
+            if window.is_empty() {
+                return Ok(());
+            }
+            if window.len() == 1 {
+                let (off, dpos, len) = window[0];
+                window.clear();
+                return self.read_exact_with_handle(
+                    fp,
+                    handle,
+                    stage,
+                    off,
+                    &mut dst[dpos..dpos + len],
+                );
+            }
+            let win_bytes = self.read_window_into_stage(
+                fp,
+                handle,
+                stage,
+                win_start,
+                (win_end - win_start) as usize,
+            )?;
+            for &(off, dpos, len) in window.iter() {
+                let rel = (off - win_start) as usize;
+                dst[dpos..dpos + len].copy_from_slice(&win_bytes[rel..rel + len]);
+            }
+            window.clear();
+            Ok(())
+        };
 
         for (off, len) in spans {
             if len == 0 {
@@ -265,8 +351,7 @@ impl DirectFileReader {
             let cur_dst = dst_pos;
             dst_pos += len;
             if len > MAX_WINDOW_BYTES {
-                self.flush_window(
-                    fp,
+                flush(
                     &mut handle,
                     &mut stage,
                     &mut window,
@@ -277,6 +362,7 @@ impl DirectFileReader {
                 self.read_exact_with_handle(
                     fp,
                     &mut handle,
+                    &mut stage,
                     off,
                     &mut dst[cur_dst..cur_dst + len],
                 )?;
@@ -284,8 +370,7 @@ impl DirectFileReader {
             }
             let end = off + len as u64;
             if !window.is_empty() && !can_coalesce_span(win_start, win_end, off, end) {
-                self.flush_window(
-                    fp,
+                flush(
                     &mut handle,
                     &mut stage,
                     &mut window,
@@ -303,8 +388,7 @@ impl DirectFileReader {
             window.push((off, cur_dst, len));
         }
 
-        self.flush_window(
-            fp,
+        flush(
             &mut handle,
             &mut stage,
             &mut window,
@@ -312,81 +396,6 @@ impl DirectFileReader {
             win_end,
             dst,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flush_window(
-        &self,
-        fp: &FileFingerprint,
-        handle: &mut Arc<CachedHandle>,
-        stage: &mut Option<AlignedRegion>,
-        window: &mut Vec<(u64, usize, usize)>,
-        win_start: u64,
-        win_end: u64,
-        dst: &mut [u8],
-    ) -> Result<()> {
-        if window.is_empty() {
-            return Ok(());
-        }
-        if window.len() == 1 {
-            let (off, dpos, len) = window[0];
-            window.clear();
-            return self.read_exact_with_handle(fp, handle, off, &mut dst[dpos..dpos + len]);
-        }
-
-        let win_len = (win_end - win_start) as usize;
-        let max_stage = align_up(MAX_WINDOW_BYTES + 2 * DIRECT_ALIGNMENT, DIRECT_ALIGNMENT);
-        let needed = align_up(win_len + 2 * DIRECT_ALIGNMENT, DIRECT_ALIGNMENT);
-        let need_alloc = stage.as_ref().is_none_or(|s| s.len() < needed);
-        if need_alloc {
-            let cap = align_up(
-                needed.next_power_of_two().min(max_stage).max(needed),
-                DIRECT_ALIGNMENT,
-            );
-            *stage = Some(AlignedRegion::allocate(cap)?);
-        }
-        let region = stage.as_mut().expect("stage allocated");
-
-        let mut head_skip = None;
-        if handle.direct {
-            let aligned_start = align_down_u64(win_start, DIRECT_ALIGNMENT_U64);
-            let skip = (win_start - aligned_start) as usize;
-            let aligned_len = align_up(skip + win_len, DIRECT_ALIGNMENT);
-            debug_assert!(aligned_len <= region.len());
-            // SAFETY: `region` is an exclusively owned `AlignedRegion` with `len() >= aligned_len`.
-            let stage_slice =
-                unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr(), aligned_len) };
-            if let Ok(got) = pread_direct_some(&handle.file, fp.len, aligned_start, stage_slice) {
-                let valid_limit =
-                    usize::try_from(fp.len.saturating_sub(aligned_start)).unwrap_or(usize::MAX);
-                if got.min(valid_limit) >= skip + win_len {
-                    head_skip = Some(skip);
-                }
-            }
-            if head_skip.is_none() {
-                *handle = self.open_buffered_fallback(fp)?;
-            }
-        }
-        let head_skip = match head_skip {
-            Some(skip) => skip,
-            None => {
-                // SAFETY: `region` is exclusively owned with `len() >= win_len`.
-                let buf = unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr(), win_len) };
-                pread_exact(&handle.file, win_start, buf)?;
-                0
-            }
-        };
-
-        // SAFETY: `head_skip + win_len <= region.len()` and bytes `[head_skip..head_skip + win_len]`
-        // were populated above.
-        let stage_bytes =
-            unsafe { std::slice::from_raw_parts(region.as_ptr(), head_skip + win_len) };
-        for &(off, dpos, len) in window.iter() {
-            let rel = head_skip + (off - win_start) as usize;
-            dst[dpos..dpos + len].copy_from_slice(&stage_bytes[rel..rel + len]);
-        }
-        window.clear();
-        Ok(())
     }
 
     fn open_buffered_fallback(&self, fp: &FileFingerprint) -> Result<Arc<CachedHandle>> {
@@ -409,54 +418,10 @@ const fn align_down_u64(value: u64, align: u64) -> u64 {
 }
 
 #[inline]
-const fn can_coalesce_span(win_start: u64, win_end: u64, off: u64, end: u64) -> bool {
-    if off < win_start {
-        return false;
-    }
-    if off > win_end.saturating_add(MAX_GAP_BYTES) {
-        return false;
-    }
-    let new_end = if end > win_end { end } else { win_end };
-    new_end - win_start <= MAX_WINDOW_BYTES as u64
-}
-
-fn read_direct_staged(file: &File, file_len: u64, offset: u64, dst: &mut [u8]) -> Result<()> {
-    let mut remaining = dst.len();
-    let mut dst_pos = 0usize;
-    let mut cur_off = offset;
-    let buf_size = align_up(
-        remaining.min(MAX_CHUNK_BYTES) + 2 * DIRECT_ALIGNMENT,
-        DIRECT_ALIGNMENT,
-    );
-    let mut stage = AlignedRegion::allocate(buf_size)?;
-
-    while remaining > 0 {
-        let aligned_start = align_down_u64(cur_off, DIRECT_ALIGNMENT_U64);
-        let head_skip = (cur_off - aligned_start) as usize;
-        let max_payload = (stage.len() - head_skip).min(remaining);
-        let raw_need = head_skip + max_payload;
-        let aligned_read_len = align_up(raw_need, DIRECT_ALIGNMENT).min(stage.len());
-
-        // SAFETY: `stage` is exclusively owned with `len() >= aligned_read_len`.
-        let stage_slice =
-            unsafe { std::slice::from_raw_parts_mut(stage.as_mut_ptr(), aligned_read_len) };
-        let got = pread_direct_some(file, file_len, aligned_start, stage_slice)?;
-        let valid_limit =
-            usize::try_from(file_len.saturating_sub(aligned_start)).unwrap_or(usize::MAX);
-        let usable = got.min(valid_limit);
-        if usable < head_skip + max_payload {
-            return Err(LoaderError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "short direct read",
-            )));
-        }
-        dst[dst_pos..dst_pos + max_payload]
-            .copy_from_slice(&stage_slice[head_skip..head_skip + max_payload]);
-        dst_pos += max_payload;
-        cur_off += max_payload as u64;
-        remaining -= max_payload;
-    }
-    Ok(())
+fn can_coalesce_span(win_start: u64, win_end: u64, off: u64, end: u64) -> bool {
+    off >= win_start
+        && off <= win_end.saturating_add(MAX_GAP_BYTES)
+        && end.max(win_end) - win_start <= MAX_WINDOW_BYTES as u64
 }
 
 #[cfg(target_os = "linux")]
