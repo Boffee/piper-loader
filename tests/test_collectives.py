@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import sys
 import threading
+import weakref
 from collections.abc import Callable
 from contextlib import nullcontext
 
@@ -238,6 +239,11 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
 
     with FakeTensorMode():
         group = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
+        group_control_refs = [
+            weakref.ref(t)
+            for mb in group.mailboxes
+            for t in (mb.state, mb.data_ptrs, mb.flag_ptrs)
+        ]
         assert rt.fake_stats()["live_mapped_allocs"] == 4
         assert rt.fake_stats()["device_syncs"] == 2  # initial sync on 2 ranks
 
@@ -250,37 +256,37 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
         assert rt.fake_stats()["live_mapped_allocs"] == 4
         assert group[0].rank == 0
 
-        # Once synchronization succeeds, retrying close() cleanly releases every buffer.
+        # Once synchronization succeeds, retrying close() releases both buffers and control tensors.
         rt._raw.fake_set_fail_device_sync(False)
         group.close()
+        gc.collect()
         assert group.is_closed
         assert rt.fake_stats()["live_mapped_allocs"] == 0
+        assert all(ref() is None for ref in group_control_refs)
 
-        # If synchronization still fails during GC __del__(), both backing buffers and mailbox
-        # control tensors (states + CollectiveMailboxes holding data_ptrs/flag_ptrs) are retained
-        # alive in _RETAINED_UNSAFE_BUFFERS rather than freed while GPU kernels may touch them.
-        retained_before = len(collectives_mod._RETAINED_UNSAFE_BUFFERS)
-        group2 = CollectiveGroup([0, 1], transport="host_mapped", runtime=rt)
-        expected_mailboxes = list(group2.mailboxes)
-        assert rt.fake_stats()["live_mapped_allocs"] == 4
-        rt._raw.fake_set_fail_device_sync(True)
-        try:
-            del group2
-            gc.collect()
-            assert rt.fake_stats()["live_mapped_allocs"] == 4
-            retained = collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]
-            # 4 MappedHostBuffers + 2 state tensors + 2 CollectiveMailbox handles.
-            assert len(retained) == 8
-            for mb in expected_mailboxes:
-                assert any(item is mb for item in retained)
-                assert any(item is mb.state for item in retained)
-        finally:
-            rt._raw.fake_set_fail_device_sync(False)
-            for item in collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]:
-                if hasattr(item, "close"):
-                    item.close()
-            del collectives_mod._RETAINED_UNSAFE_BUFFERS[retained_before:]
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        # If synchronization still fails during GC __del__(), both mapped buffers and mailbox
+        # control tensors (state, data_ptrs, flag_ptrs) must stay alive without any caller strong
+        # references rather than being recycled while GPU kernels may still access them.
+        rt2 = GpuRuntime.fake()
+        group2 = CollectiveGroup(
+            [0, 1],
+            transport="host_mapped",
+            slot_bytes=256,
+            num_slots=2,
+            max_blocks=1,
+            runtime=rt2,
+        )
+        control_refs = [
+            weakref.ref(t)
+            for mb in group2.mailboxes
+            for t in (mb.state, mb.data_ptrs, mb.flag_ptrs)
+        ]
+        assert rt2.fake_stats()["live_mapped_allocs"] == 4
+        rt2._raw.fake_set_fail_device_sync(True)
+        del group2
+        gc.collect()
+        assert rt2.fake_stats()["live_mapped_allocs"] == 4
+        assert all(ref() is not None for ref in control_refs)
 
 
 # ---------------------------------------------------------------------------
