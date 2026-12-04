@@ -8,7 +8,7 @@ use crate::direct_io::DirectFileReader;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
 use crate::host_memory::{AlignedRegion, align_up, default_host_budgets};
-use crate::safetensors::FileFingerprint;
+use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::TicketRing;
 
 const SPAN_ALIGNMENT: usize = 4096;
@@ -25,7 +25,7 @@ pub struct WeightId(pub u64);
 pub enum PackedFieldSource {
     File {
         fp: Arc<FileFingerprint>,
-        file_offset: u64,
+        layout: SliceLayout,
         nbytes: usize,
     },
     Memory(Arc<Vec<u8>>),
@@ -44,7 +44,7 @@ pub struct PackedField {
 pub enum WeightBacking {
     File {
         fp: Arc<FileFingerprint>,
-        offset: u64,
+        layout: SliceLayout,
         nbytes: usize,
     },
     Memory(Arc<Vec<u8>>),
@@ -1331,17 +1331,35 @@ impl HostStore {
     ) -> Result<u64> {
         self.inner.lock().disk_reads += 1;
         match backing {
-            WeightBacking::File { fp, offset, nbytes } => {
+            WeightBacking::File { fp, layout, nbytes } => {
                 if let Some(bounce) = self.get_or_init_bounce()? {
                     bounce.stream_all(*nbytes, dst_gpu, stream, ticket_ring, |pos, buf| {
-                        self.reader.read_exact_at(fp, *offset + pos as u64, buf)
+                        self.reader.read_layout_range(fp, layout, pos, buf)
                     })
                 } else {
-                    let mut tmp = vec![0u8; *nbytes];
-                    self.reader.read_exact_at(fp, *offset, &mut tmp)?;
-                    unsafe {
-                        h2d_pageable_and_sync(&self.runtime, dst_gpu, &tmp, stream, ticket_ring)
+                    let chunk_cap = self.bounce_slot_bytes_cfg.max(SPAN_ALIGNMENT).min(*nbytes);
+                    let mut tmp = vec![0u8; chunk_cap];
+                    let mut pos = 0usize;
+                    let mut last_ticket = 0u64;
+                    while pos < *nbytes {
+                        let len = (*nbytes - pos).min(chunk_cap);
+                        self.reader
+                            .read_layout_range(fp, layout, pos, &mut tmp[..len])?;
+                        // SAFETY: `dst_gpu + pos` is valid for `len` bytes on `ticket_ring`'s
+                        // device per caller contract, and `h2d_pageable_and_sync` drains GPU
+                        // completion before returning (including on error).
+                        last_ticket = unsafe {
+                            h2d_pageable_and_sync(
+                                &self.runtime,
+                                dst_gpu + pos,
+                                &tmp[..len],
+                                stream,
+                                ticket_ring,
+                            )?
+                        };
+                        pos += len;
                     }
+                    Ok(last_ticket)
                 }
             }
             WeightBacking::Memory(bytes) => {
@@ -1366,8 +1384,8 @@ impl HostStore {
 
     fn populate_buffer(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
         match backing {
-            WeightBacking::File { fp, offset, nbytes } => {
-                self.reader.read_exact_at(fp, *offset, &mut dst[..*nbytes])
+            WeightBacking::File { fp, layout, nbytes } => {
+                self.reader.read_layout(fp, layout, &mut dst[..*nbytes])
             }
             WeightBacking::Memory(src) => {
                 dst[..src.len()].copy_from_slice(src);
@@ -1381,13 +1399,9 @@ impl HostStore {
                 for f in fields {
                     let target = &mut dst[f.record_offset..f.record_offset + f.nbytes];
                     match &f.source {
-                        PackedFieldSource::File {
-                            fp,
-                            file_offset,
-                            nbytes,
-                        } => {
+                        PackedFieldSource::File { fp, layout, nbytes } => {
                             self.reader
-                                .read_exact_at(fp, *file_offset, &mut target[..*nbytes])?;
+                                .read_layout(fp, layout, &mut target[..*nbytes])?;
                         }
                         PackedFieldSource::Memory(src) => {
                             target[..src.len()].copy_from_slice(src);
@@ -1486,17 +1500,17 @@ mod tests {
 
         let wa = store.register_weight(WeightBacking::File {
             fp: fp.clone(),
-            offset: 0,
+            layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 4096,
         });
         let wb = store.register_weight(WeightBacking::File {
             fp: fp.clone(),
-            offset: 4096,
+            layout: SliceLayout::Contiguous { offset: 4096 },
             nbytes: 4096,
         });
         let wc = store.register_weight(WeightBacking::File {
             fp,
-            offset: 8192,
+            layout: SliceLayout::Contiguous { offset: 8192 },
             nbytes: 4096,
         });
 
@@ -1934,5 +1948,188 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.stats().promotions, promos_before + 1);
+    }
+
+    #[test]
+    fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("matrix.bin");
+        // 8 rows × 16 bytes (128 bytes total)
+        let data: Vec<u8> = (0u8..128).collect();
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
+
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+        let store = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 32768,
+                max_private_bytes: 0,
+                slab_bytes: 32768,
+                bounce_slots: 2,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: true,
+            },
+        )
+        .unwrap();
+
+        // Columns [4..12) across 8 rows (8 × 8 = 64B).
+        let strided_layout = SliceLayout::strided_2d(4, 8, 16, 8);
+        let w_strided = store.register_weight(WeightBacking::File {
+            fp: fp.clone(),
+            layout: strided_layout.clone(),
+            nbytes: 64,
+        });
+        let gather_layout = SliceLayout::gather(0, [(1, 5), (22, 7), (99, 4)]);
+        let w_gather = store.register_weight(WeightBacking::File {
+            fp: fp.clone(),
+            layout: gather_layout.clone(),
+            nbytes: 16,
+        });
+        let w_packed = store.register_weight(WeightBacking::PackedRecord {
+            record_stride: 128,
+            fields: vec![
+                PackedField {
+                    record_offset: 0,
+                    nbytes: 64,
+                    source: PackedFieldSource::File {
+                        fp: fp.clone(),
+                        layout: strided_layout,
+                        nbytes: 64,
+                    },
+                },
+                PackedField {
+                    record_offset: 64,
+                    nbytes: 16,
+                    source: PackedFieldSource::File {
+                        fp,
+                        layout: gather_layout,
+                        nbytes: 16,
+                    },
+                },
+            ],
+        });
+
+        let mut exp_strided = Vec::new();
+        for r in 0..8 {
+            exp_strided.extend_from_slice(&data[r * 16 + 4..r * 16 + 12]);
+        }
+        let mut exp_gather = Vec::new();
+        exp_gather.extend_from_slice(&data[1..6]);
+        exp_gather.extend_from_slice(&data[22..29]);
+        exp_gather.extend_from_slice(&data[99..103]);
+
+        let s = StreamHandle(1);
+
+        // Cached strided transfer -> compacted into Tier 2a, 1 contiguous H2D DMA.
+        let mut dst_s = vec![0u8; 64];
+        let h2d_before = gpu.stats().h2d_calls;
+        unsafe {
+            store
+                .transfer_to_gpu(w_strided, dst_s.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
+        assert_eq!(dst_s, exp_strided);
+
+        // Uncached bounce transfer on gather layout -> exact bytes, does not populate Tier 2a.
+        let mut dst_g = vec![0u8; 16];
+        unsafe {
+            store
+                .transfer_to_gpu(w_gather, dst_g.as_mut_ptr() as usize, s, &ring, false)
+                .unwrap();
+        }
+        assert_eq!(dst_g, exp_gather);
+        assert_eq!(store.stats().tier2a_entries, 1);
+
+        // PackedRecord combining strided + gather fields -> 1 contiguous H2D DMA.
+        let mut dst_p = vec![0u8; 128];
+        let h2d_before = gpu.stats().h2d_calls;
+        unsafe {
+            store
+                .transfer_to_gpu(w_packed, dst_p.as_mut_ptr() as usize, s, &ring, true)
+                .unwrap();
+        }
+        assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
+        assert_eq!(&dst_p[0..64], &exp_strided[..]);
+        assert_eq!(&dst_p[64..80], &exp_gather[..]);
+    }
+
+    #[test]
+    fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("multi_bounce.bin");
+        // 40 rows × 512B = 20,480B; strided slice of 250B/row = 10,000B (> 2 × 4096B bounce slots,
+        // cutting across row boundaries at byte 4096 and byte 8192!).
+        let data: Vec<u8> = (0..20_480usize)
+            .map(|i| (((i * 29) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
+
+        let strided = SliceLayout::strided_2d(100, 250, 512, 40);
+        let mut exp_strided = Vec::with_capacity(10_000);
+        for r in 0..40 {
+            exp_strided.extend_from_slice(&data[100 + r * 512..350 + r * 512]);
+        }
+
+        // Gather of 3 variable-length spans totaling 9,500B (> 2 × 4096B bounce slots).
+        let g_spans = [(50u64, 3000usize), (6000, 3500), (14_000, 3000)];
+        let gather = SliceLayout::gather(0, g_spans);
+        let mut exp_gather = Vec::with_capacity(9500);
+        for (off, len) in g_spans {
+            exp_gather.extend_from_slice(&data[off as usize..off as usize + len]);
+        }
+
+        for max_pinned in [8192usize, 0usize] {
+            let gpu = Arc::new(FakeGpuRuntime::new());
+            let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+            let store = HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: max_pinned,
+                    max_private_bytes: 0,
+                    slab_bytes: 4096,
+                    bounce_slots: 2,
+                    bounce_slot_bytes: 4096,
+                    enable_direct_io: true,
+                },
+            )
+            .unwrap();
+
+            let ws = store.register_weight(WeightBacking::File {
+                fp: fp.clone(),
+                layout: strided.clone(),
+                nbytes: 10_000,
+            });
+            let wg = store.register_weight(WeightBacking::File {
+                fp: fp.clone(),
+                layout: gather.clone(),
+                nbytes: 9500,
+            });
+            let s = StreamHandle(1);
+
+            let mut dst_s = vec![0u8; 10_000];
+            let before = gpu.stats().h2d_calls;
+            unsafe {
+                store
+                    .transfer_to_gpu(ws, dst_s.as_mut_ptr() as usize, s, &ring, false)
+                    .unwrap();
+            }
+            assert_eq!(dst_s, exp_strided);
+            assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(10000 / 4096) incremental chunks
+
+            let mut dst_g = vec![0u8; 9500];
+            let before = gpu.stats().h2d_calls;
+            unsafe {
+                store
+                    .transfer_to_gpu(wg, dst_g.as_mut_ptr() as usize, s, &ring, false)
+                    .unwrap();
+            }
+            assert_eq!(dst_g, exp_gather);
+            assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096) incremental chunks
+            assert_eq!(store.stats().tier2a_entries, 0);
+        }
     }
 }

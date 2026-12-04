@@ -21,5 +21,5 @@ pub use host_store::{
     WeightId,
 };
 pub use policy::{ExpertKey, ExpertPolicy, LruPolicy, PolicyKind, S3FifoPolicy, WTinyLfuPolicy};
-pub use safetensors::{DType, FileFingerprint, SafetensorsIndex, TensorSlice};
+pub use safetensors::{DType, FileFingerprint, SafetensorsIndex, SliceLayout, TensorSlice};
 pub use ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};

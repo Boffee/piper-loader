@@ -260,8 +260,7 @@ def _sources_equivalent(a: ModelWeightValue | None, b: ModelWeightValue | None) 
     if isinstance(a, FileSlice) and isinstance(b, FileSlice):
         return (
             a.index._raw.file_identity(a.file_id) == b.index._raw.file_identity(b.file_id)
-            and a.offset == b.offset
-            and a.nbytes == b.nbytes
+            and a._raw.layout_key() == b._raw.layout_key()
             and a.shape == b.shape
             and a.dtype == b.dtype
         )

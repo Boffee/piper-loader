@@ -6,6 +6,17 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Metadata-only `FileSlice.reshape()` (preserving exact physical byte layout with
+  zero disk I/O), `FileSlice.is_contiguous`, and `dim=1` (and negative-dim)
+  `narrow()`/`split()` backed by Rust `SliceLayout` (`Contiguous`, `Strided2D`,
+  `Gather`) and coalesced `<= 4 MiB` windowed `DirectFileReader::read_layout()`
+  reads so each TP rank caches only its own column shard and transfers in one
+  contiguous H2D DMA.
+- Format-agnostic `QuantizedSpec.narrow()` and `.split()` delegating row and
+  column shard planning to `piper-kernels>=0.9.0rc5` (`row_slice_plan` /
+  `col_slice_plan`), supporting `ConvRotInt8Tensor`, uniform
+  `ConvRotTrellisTensor`, and variable-row `ConvRotTrellisTensor` (reading only
+  `row_offsets` once per split).
 - Multi-GPU `CollectiveGroup` lifecycle manager (`piper_loader.CollectiveGroup`)
   bridging runtime-loaded `cudart`/`amdhip64` FFI (P2P probe/enablement, RAII
   `MappedHostBuffer` with portable/mapped/coherent flags, and WDDM
@@ -38,8 +49,12 @@ All notable changes to Piper Loader are documented here.
   copy-stream drain ticket and roll back the slot so subsequent streaming or
   `unload()` recovers cleanly.
 - Eliminated Python `id()`-reuse cache collisions in `HostStore.register_cached`
-  (using OS `FileFingerprint` identity and `weakref.finalize`) and
-  `build_adapter_plan` (using monotonic `Adapter` IDs).
+  (using OS `FileFingerprint` identity, canonical `SliceLayoutKey`, and
+  `weakref.finalize`) and `build_adapter_plan` (using monotonic `Adapter` IDs).
+- Fixed `validate_cpu_slots_if_required()` in `quantized.py` to build an
+  all-`meta` wrapper shell before passing host `cpu_slots` to
+  `validate_cpu_slots()`, fixing GPU transcoding of variable-row
+  `ConvRotTrellisTensor` weights.
 
 ## [0.1.0rc1] - 2026-12-03
 

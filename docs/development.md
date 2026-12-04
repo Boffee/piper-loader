@@ -47,8 +47,8 @@ uvx --from twine==7.0.0 twine check --strict /tmp/piper-loader-dist/*
 
 | Subsystem | Tier | Owns | Main source |
 |---|---|---|---|
-| Checkpoint indexing | 1 | Handle-free `.safetensors` single/sharded parsing, depth/path bounds, `FileFingerprint`, dim-0 `narrow`/`split` | `crates/piper-loader-core/src/safetensors.rs`, `src/piper_loader/checkpoint.py` |
-| Direct I/O & host memory | 1 | `O_DIRECT`/`FILE_FLAG_NO_BUFFERING` reads, aligned Tier 2a/2b slabs, OS/cgroup/WDDM budget probing | `crates/piper-loader-core/src/{direct_io,host_memory}.rs` |
+| Checkpoint indexing | 1 | Handle-free `.safetensors` single/sharded parsing, depth/path bounds, `FileFingerprint`, metadata-only `reshape`, `dim=0`/`dim=1` `narrow`/`split`, format-agnostic `QuantizedSpec` sharding | `crates/piper-loader-core/src/safetensors.rs`, `src/piper_loader/checkpoint.py` |
+| Direct I/O & host memory | 1 | `O_DIRECT`/`FILE_FLAG_NO_BUFFERING` contiguous and windowed strided/gather reads, aligned Tier 2a/2b slabs, OS/cgroup/WDDM budget probing | `crates/piper-loader-core/src/{direct_io,host_memory}.rs` |
 | GPU FFI & sync | 1 | Dynamic `cudart`/`amdhip64` loader, `TicketRing`, P2P enablement, RAII `MappedHostBuffer`, `FakeGpuRuntime` | `crates/piper-loader-core/src/{gpu_ffi,ticket_ring}.rs` |
 | Unified 3-tier cache | 1 | Shared Tier 2a/2b/NVMe `HostStore`, sticky Bounce Ring, 2-hit scan resistance, packed 1-DMA records | `crates/piper-loader-core/src/host_store.rs`, `src/piper_loader/host_store.py` |
 | PyO3 extension | 1 | GIL-released Rust↔Python boundary (`_core`) and type stubs | `src/lib.rs`, `src/piper_loader/_core.pyi` |
