@@ -11,7 +11,13 @@ from contextlib import nullcontext
 
 import pytest
 import torch
-from piper_kernels.collectives import collective_capabilities
+from piper_kernels.collectives import (
+    all_gather,
+    all_reduce,
+    barrier,
+    collective_capabilities,
+    reduce_scatter,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import piper_loader.collectives as collectives_mod
@@ -330,7 +336,8 @@ def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
                 _streams: list[torch.cuda.Stream] = streams,
             ) -> None:
                 with torch.cuda.device(devs[rank]), torch.cuda.stream(_streams[rank]):
-                    _outs[rank] = group.all_reduce(rank, _xs[rank])
+                    _outs[rank] = all_reduce(_xs[rank], group[rank])
+                    group.flush_stream(rank)
                 _streams[rank].synchronize()
 
             _run_parallel(_ar_worker, 2)
@@ -356,8 +363,8 @@ def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
 
         for r in range(2):
             with group.warmup_only(r):
-                _ = group.all_reduce(
-                    r, xs_gpu[r], residual=res_gpu[r], norm_weight=w_gpu[r], norm_eps=1e-6
+                _ = all_reduce(
+                    xs_gpu[r], group[r], residual=res_gpu[r], norm_weight=w_gpu[r], norm_eps=1e-6
                 )
         for d in devs:
             torch.cuda.synchronize(d)
@@ -368,13 +375,14 @@ def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
                 torch.cuda.device(devs[rank]),
                 torch.cuda.stream(streams[rank]),
             ):
-                fused_outs[rank] = group.all_reduce(
-                    rank,
+                fused_outs[rank] = all_reduce(
                     xs_gpu[rank],
+                    group[rank],
                     residual=res_gpu[rank],
                     norm_weight=w_gpu[rank],
                     norm_eps=1e-6,
                 )
+                group.flush_stream(rank)
             streams[rank].synchronize()
 
         _run_parallel(_fused_worker, 2)
@@ -405,10 +413,13 @@ def test_live_2gpu_reduce_scatter_all_gather_and_barrier(transport: str) -> None
 
         def _rs_ag_worker(rank: int) -> None:
             with torch.cuda.device(devs[rank]), torch.cuda.stream(streams[rank]):
-                shard = group.reduce_scatter(rank, rs_gpu[rank], dim=0)
+                shard = reduce_scatter(rs_gpu[rank], group[rank], dim=0)
+                group.flush_stream(rank)
                 rs_outs[rank] = shard
-                group.barrier(rank)
-                ag_outs[rank] = group.all_gather(rank, shard, dim=0)
+                barrier(group[rank])
+                group.flush_stream(rank)
+                ag_outs[rank] = all_gather(shard, group[rank], dim=0)
+                group.flush_stream(rank)
             streams[rank].synchronize()
 
         _run_parallel(_rs_ag_worker, 2)
@@ -445,8 +456,9 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
                 torch.cuda.device(devs[rank]),
                 torch.cuda.stream(streams[rank]),
             ):
-                group.all_reduce(rank, in_bufs[rank], out=out_bufs[rank])
-                group.barrier(rank)
+                all_reduce(in_bufs[rank], group[rank], out=out_bufs[rank])
+                barrier(group[rank])
+                group.flush_stream(rank)
             streams[rank].synchronize()
 
         _run_parallel(_warmup_stream, 2)
@@ -454,8 +466,9 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
         # Capture independently on each rank (capture records kernel args without launching).
         for r in range(2):
             with torch.cuda.device(devs[r]), torch.cuda.graph(graphs[r], stream=streams[r]):
-                group.all_reduce(r, in_bufs[r], out=out_bufs[r])
-                group.barrier(r)
+                all_reduce(in_bufs[r], group[r], out=out_bufs[r])
+                barrier(group[r])
+                group.flush_stream(r)
 
         # Replay 10 times with fresh inputs every step.
         for step in range(1, 11):
@@ -479,7 +492,7 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
         # 2. Trigger a short timeout on rank 0 only, verify poison detection, reset inside
         # torch.inference_mode(), and confirm live collective recovery on both transports.
         with torch.cuda.device(devs[0]):
-            group.barrier(0, timeout_ns=1_000_000)  # 1 ms timeout with idle peer -> poisons rank 0
+            barrier(group[0], timeout_ns=1_000_000)  # 1 ms timeout with idle peer -> poisons rank 0
         assert group.poisoned_ranks() == (0,)
 
         group.reset()
@@ -499,7 +512,8 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
                 torch.cuda.device(devs[rank]),
                 torch.cuda.stream(streams[rank]),
             ):
-                recovered[rank] = group.all_reduce(rank, xs[rank])
+                recovered[rank] = all_reduce(xs[rank], group[rank])
+                group.flush_stream(rank)
             streams[rank].synchronize()
 
         _run_parallel(_after_reset, 2)

@@ -21,16 +21,11 @@ from piper_kernels.collectives import (
     collective_capabilities,
     collective_mailbox_specs,
 )
-from piper_kernels.collectives import all_gather as _kernel_all_gather
-from piper_kernels.collectives import all_reduce as _kernel_all_reduce
-from piper_kernels.collectives import barrier as _kernel_barrier
-from piper_kernels.collectives import reduce_scatter as _kernel_reduce_scatter
 
 from . import _core
 from .host_store import GpuRuntime, current_stream_handle
 
 CollectiveTransportSelection = Literal["auto", "p2p_push", "host_mapped"]
-NormGateType = Literal["silu", "sigmoid"]
 
 _I64_SIGN_BIT = 1 << 63
 _U64_MODULUS = 1 << 64
@@ -211,10 +206,9 @@ class CollectiveGroup:
     warmup, timeout poison inspection/reset, Windows WDDM command-queue flushes,
     and synchronized teardown.
 
-    Callers may invoke the convenience methods on this group (`all_reduce`,
-    `reduce_scatter`, `all_gather`, `barrier`) or pass `group[rank]` directly to
-    `piper_kernels.collectives` and fused mailbox ops (`prepare_input`,
-    `linear_projections`).
+    Callers pass `group[rank]` directly to `piper_kernels.collectives.*` and fused
+    mailbox ops (`prepare_input`, `linear_projections`), followed by
+    `group.flush_stream(rank)` when submitting work on Windows WDDM.
 
     Lifecycle contract: `reset()` and `close()` are step-boundary operations.
     Callers must stop launching new collective work from worker threads before
@@ -458,81 +452,6 @@ class CollectiveGroup:
             handle = current_stream_handle(dev) if stream is None else int(stream)
             if not self._runtime.is_stream_capturing(handle):
                 self._runtime.stream_query(handle)
-
-    def all_reduce(
-        self,
-        rank: int,
-        tensor: torch.Tensor,
-        *,
-        out: torch.Tensor | None = None,
-        residual: torch.Tensor | None = None,
-        norm_weight: torch.Tensor | None = None,
-        norm_eps: float | None = None,
-        norm_weight_offset: float | None = None,
-        norm_gate: torch.Tensor | None = None,
-        norm_gate_type: NormGateType = "silu",
-        timeout_ns: int | None = None,
-    ) -> torch.Tensor:
-        """Run `piper_kernels.collectives.all_reduce` on `rank` and flush WDDM streams if needed."""
-        result = _kernel_all_reduce(
-            tensor,
-            self.mailbox(rank),
-            out=out,
-            residual=residual,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
-            norm_weight_offset=norm_weight_offset,
-            norm_gate=norm_gate,
-            norm_gate_type=norm_gate_type,
-            timeout_ns=timeout_ns,
-        )
-        self.flush_stream(rank)
-        return result
-
-    def reduce_scatter(
-        self,
-        rank: int,
-        tensor: torch.Tensor,
-        *,
-        dim: int = 0,
-        out: torch.Tensor | None = None,
-        timeout_ns: int | None = None,
-    ) -> torch.Tensor:
-        """Run `piper_kernels.collectives.reduce_scatter` on `rank` and flush WDDM streams if needed."""
-        result = _kernel_reduce_scatter(
-            tensor,
-            self.mailbox(rank),
-            dim=dim,
-            out=out,
-            timeout_ns=timeout_ns,
-        )
-        self.flush_stream(rank)
-        return result
-
-    def all_gather(
-        self,
-        rank: int,
-        tensor: torch.Tensor,
-        *,
-        dim: int = 0,
-        out: torch.Tensor | None = None,
-        timeout_ns: int | None = None,
-    ) -> torch.Tensor:
-        """Run `piper_kernels.collectives.all_gather` on `rank` and flush WDDM streams if needed."""
-        result = _kernel_all_gather(
-            tensor,
-            self.mailbox(rank),
-            dim=dim,
-            out=out,
-            timeout_ns=timeout_ns,
-        )
-        self.flush_stream(rank)
-        return result
-
-    def barrier(self, rank: int, *, timeout_ns: int | None = None) -> None:
-        """Run `piper_kernels.collectives.barrier` on `rank` and flush WDDM streams if needed."""
-        _kernel_barrier(self.mailbox(rank), timeout_ns=timeout_ns)
-        self.flush_stream(rank)
 
     def poisoned_ranks(self) -> tuple[int, ...]:
         """Synchronize all ranks and return indices whose timeout poison latch is nonzero."""
