@@ -12,7 +12,13 @@ import torch
 
 from . import _core
 from .checkpoint import WeightSource
-from .host_store import HostStore, TicketRing, current_stream_handle
+from .host_store import (
+    HostStore,
+    TicketRing,
+    current_stream_handle,
+    resolve_device,
+    resolve_ticket_ring,
+)
 
 _FIELD_ALIGN = 64
 
@@ -158,8 +164,8 @@ class ExpertPool:
             raise ValueError("scratch_slots must be >= 0.")
         self.host = host
         self.schema = schema
-        self.device = torch.device(device)
-        self.tickets = TicketRing(host.runtime) if tickets is None else tickets
+        self.device = resolve_device(device)
+        self.tickets = resolve_ticket_ring(host, self.device, tickets)
         self._copy_stream_obj: Any = (
             torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         )

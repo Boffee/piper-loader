@@ -11,13 +11,13 @@ from .host_store import (
     TicketRing,
     default_host_budgets,
 )
+from .model_loader import ModelLoader, stream, use
 from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
     register_quantized,
     register_quantized_tensor,
 )
-from .units import UnitLoader
 
 __all__ = [
     "Adapter",
@@ -32,17 +32,19 @@ __all__ = [
     "GpuRuntime",
     "HostStore",
     "HostStoreStats",
+    "ModelLoader",
     "QuantizedSpec",
     "RegisteredQuantized",
     "ResidentExpertViews",
     "SafetensorsIndex",
     "SlotSchema",
     "TicketRing",
-    "UnitLoader",
     "WeightSource",
     "allocate_quantized_buffers",
     "build_adapter_plan",
     "default_host_budgets",
     "register_quantized",
     "register_quantized_tensor",
+    "stream",
+    "use",
 ]

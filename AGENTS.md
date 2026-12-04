@@ -38,7 +38,7 @@ Pause and discuss tradeoffs with the user before:
 
 - re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
   Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
-- widening `HostStore`, `UnitLoader`, `ExpertPool`, or `CollectiveGroup` to
+- widening `HostStore`, `ModelLoader`, `ExpertPool`, or `CollectiveGroup` to
   accommodate one architecture's quirk,
 - adding dual runtime implementations or duplicating validation already owned by
   `piper-kernels` or PyTorch,
@@ -63,7 +63,7 @@ Pause and discuss tradeoffs with the user before:
   `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
   free a Tier 2a/2b slab or `MappedHostBuffer` while any GPU kernel or async H2D
   DMA referencing it may still be in flight.
-- **CUDA/HIP Graph safety:** Full-VRAM resident paths (`install_all()`,
+- **CUDA/HIP Graph safety:** Full-VRAM resident paths (`load(vram_budget=None)`,
   `resident_views()`) must perform zero cross-stream event waits during forward.
   Never call `stream_query` while a stream is capturing.
 - **Step-boundary mutations:** `ExpertPool.resize()`, `HostStore.set_budgets()`,

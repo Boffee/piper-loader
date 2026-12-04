@@ -4,7 +4,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::StreamHandle;
+use crate::gpu_ffi::{DeviceGuard, StreamHandle};
 use crate::host_store::{HostStore, WeightId};
 use crate::policy::{ExpertKey, ExpertPolicy, PolicyKind, make_policy};
 use crate::ticket_ring::TicketRing;
@@ -990,15 +990,21 @@ impl ExpertPool {
         };
 
         let mut last_t = 0u64;
-        for (src_sid, dst_sid) in kept_copies {
-            let src = old_slab + src_sid * stride;
-            let dst = new_slab_ptr + dst_sid * stride;
-            unsafe {
-                self.tickets
-                    .runtime()
-                    .memcpy_d2d_async(dst, src, stride, copy_stream)?;
+        if !kept_copies.is_empty() {
+            let _dev = DeviceGuard::enter_optional(
+                self.tickets.runtime().as_ref(),
+                self.tickets.device_id(),
+            )?;
+            for (src_sid, dst_sid) in kept_copies {
+                let src = old_slab + src_sid * stride;
+                let dst = new_slab_ptr + dst_sid * stride;
+                unsafe {
+                    self.tickets
+                        .runtime()
+                        .memcpy_d2d_async(dst, src, stride, copy_stream)?;
+                }
+                last_t = self.tickets.stamp(copy_stream)?;
             }
-            last_t = self.tickets.stamp(copy_stream)?;
         }
         for (gpu_ptr, map) in &map_updates {
             let src = unsafe {

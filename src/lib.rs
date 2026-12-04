@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use piper_loader_core::{
-    BlockStreamer, DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertPool, ExpertPoolConfig,
-    FakeGpuRuntime, GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, LoaderError,
-    MappedHostBuffer, PackedField, PackedFieldSource, PolicyKind, ResidentStore, SafetensorsIndex,
-    StreamHandle, TensorSlice, TicketRing, UnitDef, UnitSlotDef, WeightBacking, WeightId,
-    default_host_budgets,
+    DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertPool, ExpertPoolConfig, FakeGpuRuntime,
+    GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, LoaderError, MappedHostBuffer,
+    PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, StreamHandle, TensorSlice,
+    TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -130,6 +129,16 @@ impl PySafetensorsIndex {
             .get(name)
             .cloned()
             .map(|inner| PyTensorSlice { inner })
+    }
+
+    /// Stable OS file identity tuple `(identity_hi, identity_lo, len, modified_ns)`
+    /// for deduplicating `FileSlice` registrations without relying on Python `id()`.
+    fn file_identity(&self, file_id: u32) -> PyResult<(u64, u64, u64, i128)> {
+        let fp = self
+            .inner
+            .file(file_id)
+            .ok_or_else(|| PyValueError::new_err("invalid file_id for SafetensorsIndex"))?;
+        Ok((fp.identity_hi, fp.identity_lo, fp.len, fp.modified_ns))
     }
 
     fn read_bytes<'py>(
@@ -368,12 +377,18 @@ struct PyTicketRing {
 #[pymethods]
 impl PyTicketRing {
     #[new]
-    #[pyo3(signature = (runtime, capacity = DEFAULT_RING_CAPACITY))]
-    fn new(runtime: &PyGpuRuntime, capacity: usize) -> PyResult<Self> {
-        let inner = TicketRing::new(runtime.inner.clone(), capacity).map_err(to_py_err)?;
+    #[pyo3(signature = (runtime, capacity = DEFAULT_RING_CAPACITY, device_id = None))]
+    fn new(runtime: &PyGpuRuntime, capacity: usize, device_id: Option<i32>) -> PyResult<Self> {
+        let inner = TicketRing::new_on_device(runtime.inner.clone(), capacity, device_id)
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    #[getter]
+    fn device_id(&self) -> Option<i32> {
+        self.inner.device_id()
     }
 
     fn stamp(&self, stream: usize) -> PyResult<u64> {
@@ -537,16 +552,9 @@ impl PyHostStore {
             .0)
     }
 
-    #[pyo3(signature = (weight_id, tickets = None))]
-    fn unregister_weight(
-        &self,
-        py: Python<'_>,
-        weight_id: u64,
-        tickets: Option<&PyTicketRing>,
-    ) -> PyResult<()> {
+    fn unregister_weight(&self, py: Python<'_>, weight_id: u64) -> PyResult<()> {
         let host = self.inner.clone();
-        let ring = tickets.map(|t| t.inner.clone());
-        py.detach(move || host.unregister_weight(WeightId(weight_id), ring.as_deref()))
+        py.detach(move || host.unregister_weight(WeightId(weight_id)))
             .map_err(to_py_err)
     }
 
@@ -586,23 +594,39 @@ impl PyHostStore {
         .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (weight_ids, dst_ptrs, stream, tickets, cache_in_ram = true))]
+    fn transfer_batch(
+        &self,
+        py: Python<'_>,
+        weight_ids: Vec<u64>,
+        dst_ptrs: Vec<usize>,
+        stream: usize,
+        tickets: &PyTicketRing,
+        cache_in_ram: bool,
+    ) -> PyResult<u64> {
+        let host = self.inner.clone();
+        let ring = tickets.inner.clone();
+        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
+        py.detach(move || unsafe {
+            host.transfer_batch(&wids, &dst_ptrs, StreamHandle(stream), &ring, cache_in_ram)
+        })
+        .map_err(to_py_err)
+    }
+
     fn set_budgets(
         &self,
         py: Python<'_>,
         max_pinned_bytes: usize,
         max_private_bytes: usize,
-        tickets: &PyTicketRing,
     ) -> PyResult<()> {
         let host = self.inner.clone();
-        let ring = tickets.inner.clone();
-        py.detach(move || host.set_budgets(max_pinned_bytes, max_private_bytes, &ring))
+        py.detach(move || host.set_budgets(max_pinned_bytes, max_private_bytes))
             .map_err(to_py_err)
     }
 
-    fn clear_idle(&self, py: Python<'_>, tickets: &PyTicketRing) -> PyResult<()> {
+    fn clear_idle(&self, py: Python<'_>) -> PyResult<()> {
         let host = self.inner.clone();
-        let ring = tickets.inner.clone();
-        py.detach(move || host.clear_idle(&ring)).map_err(to_py_err)
+        py.detach(move || host.clear_idle()).map_err(to_py_err)
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -622,203 +646,6 @@ impl PyHostStore {
         d.set_item("disk_reads", st.disk_reads)?;
         d.set_item("promotions", st.promotions)?;
         d.set_item("demotions", st.demotions)?;
-        Ok(d)
-    }
-}
-
-// --- ResidentStore ----------------------------------------------------------
-
-#[pyclass(name = "ResidentStore")]
-struct PyResidentStore {
-    inner: Arc<ResidentStore>,
-}
-
-#[pymethods]
-impl PyResidentStore {
-    #[new]
-    fn new(host: &PyHostStore, tickets: &PyTicketRing) -> Self {
-        Self {
-            inner: Arc::new(ResidentStore::new(
-                host.inner.clone(),
-                tickets.inner.clone(),
-            )),
-        }
-    }
-
-    #[pyo3(signature = (items, stream, cache_in_ram = true))]
-    fn load_and_sync(
-        &self,
-        py: Python<'_>,
-        items: Vec<(u64, usize)>,
-        stream: usize,
-        cache_in_ram: bool,
-    ) -> PyResult<()> {
-        let store = self.inner.clone();
-        let pairs: Vec<(WeightId, usize)> =
-            items.into_iter().map(|(w, p)| (WeightId(w), p)).collect();
-        py.detach(move || unsafe {
-            store.load_and_sync(&pairs, StreamHandle(stream), cache_in_ram)
-        })
-        .map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (items, stream, cache_in_ram = true))]
-    fn load_async(
-        &self,
-        py: Python<'_>,
-        items: Vec<(u64, usize)>,
-        stream: usize,
-        cache_in_ram: bool,
-    ) -> PyResult<u64> {
-        let store = self.inner.clone();
-        let pairs: Vec<(WeightId, usize)> =
-            items.into_iter().map(|(w, p)| (WeightId(w), p)).collect();
-        py.detach(move || unsafe { store.load_async(&pairs, StreamHandle(stream), cache_in_ram) })
-            .map_err(to_py_err)
-    }
-
-    fn sync_ticket(&self, py: Python<'_>, ticket: u64) -> PyResult<()> {
-        let store = self.inner.clone();
-        py.detach(move || store.sync_ticket(ticket))
-            .map_err(to_py_err)
-    }
-}
-
-// --- BlockStreamer ----------------------------------------------------------
-
-#[pyclass(name = "BlockStreamer")]
-struct PyBlockStreamer {
-    inner: Arc<BlockStreamer>,
-}
-
-#[pymethods]
-impl PyBlockStreamer {
-    #[new]
-    fn new(host: &PyHostStore, tickets: &PyTicketRing) -> Self {
-        Self {
-            inner: Arc::new(BlockStreamer::new(
-                host.inner.clone(),
-                tickets.inner.clone(),
-            )),
-        }
-    }
-
-    fn register_unit(
-        &self,
-        unit_id: u32,
-        layout_sig: u64,
-        weights: Vec<u64>,
-        nbytes: usize,
-    ) -> PyResult<()> {
-        self.inner
-            .register_unit(UnitDef {
-                unit_id,
-                layout_sig,
-                weights: weights.into_iter().map(WeightId).collect(),
-                nbytes,
-            })
-            .map_err(to_py_err)
-    }
-
-    fn register_slot(
-        &self,
-        slot_id: u32,
-        layout_sig: u64,
-        dst_ptrs: Vec<usize>,
-        nbytes: usize,
-    ) -> PyResult<()> {
-        self.inner
-            .register_slot(UnitSlotDef {
-                slot_id,
-                layout_sig,
-                dst_ptrs,
-                nbytes,
-            })
-            .map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (unit_id, adapter_epoch, compute_stream, copy_stream, cache_in_ram = true))]
-    fn enter_unit(
-        &self,
-        py: Python<'_>,
-        unit_id: u32,
-        adapter_epoch: u64,
-        compute_stream: usize,
-        copy_stream: usize,
-        cache_in_ram: bool,
-    ) -> PyResult<(u32, bool, bool)> {
-        let s = self.inner.clone();
-        let acq = py
-            .detach(move || {
-                s.enter_unit(
-                    unit_id,
-                    adapter_epoch,
-                    StreamHandle(compute_stream),
-                    StreamHandle(copy_stream),
-                    cache_in_ram,
-                )
-            })
-            .map_err(to_py_err)?;
-        Ok((acq.slot_id, acq.cache_hit, acq.needs_finish_staging))
-    }
-
-    #[pyo3(signature = (unit_id, adapter_epoch, copy_stream, cache_in_ram = true))]
-    fn prefetch_unit(
-        &self,
-        py: Python<'_>,
-        unit_id: u32,
-        adapter_epoch: u64,
-        copy_stream: usize,
-        cache_in_ram: bool,
-    ) -> PyResult<Option<(u32, bool, bool)>> {
-        let s = self.inner.clone();
-        let res = py
-            .detach(move || {
-                s.prefetch_unit(
-                    unit_id,
-                    adapter_epoch,
-                    StreamHandle(copy_stream),
-                    cache_in_ram,
-                )
-            })
-            .map_err(to_py_err)?;
-        Ok(res.map(|a| (a.slot_id, a.cache_hit, a.needs_finish_staging)))
-    }
-
-    #[pyo3(signature = (slot_id, copy_stream, compute_stream = None))]
-    fn finish_staging(
-        &self,
-        slot_id: u32,
-        copy_stream: usize,
-        compute_stream: Option<usize>,
-    ) -> PyResult<u64> {
-        self.inner
-            .finish_staging(
-                slot_id,
-                StreamHandle(copy_stream),
-                compute_stream.map(StreamHandle),
-            )
-            .map_err(to_py_err)
-    }
-
-    fn exit_unit(&self, slot_id: u32, compute_stream: usize) -> PyResult<u64> {
-        self.inner
-            .exit_unit(slot_id, StreamHandle(compute_stream))
-            .map_err(to_py_err)
-    }
-
-    fn reset_slots(&self, py: Python<'_>) -> PyResult<()> {
-        let s = self.inner.clone();
-        py.detach(move || s.reset_slots()).map_err(to_py_err)
-    }
-
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let st = self.inner.stats();
-        let d = PyDict::new(py);
-        d.set_item("hits", st.hits)?;
-        d.set_item("misses", st.misses)?;
-        d.set_item("prefetches", st.prefetches)?;
-        d.set_item("evictions", st.evictions)?;
         Ok(d)
     }
 }
@@ -1064,8 +891,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMappedHostBuffer>()?;
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
-    m.add_class::<PyResidentStore>()?;
-    m.add_class::<PyBlockStreamer>()?;
     m.add_class::<PyExpertPool>()?;
     Ok(())
 }

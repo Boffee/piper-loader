@@ -1,4 +1,4 @@
-"""End-to-end tests for piper-loader (safetensors, HostStore, UnitLoader, adapters, ExpertPool)."""
+"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, ExpertPool)."""
 
 from __future__ import annotations
 
@@ -16,10 +16,12 @@ from piper_loader import (
     ExpertPool,
     GpuRuntime,
     HostStore,
+    ModelLoader,
     SafetensorsIndex,
     SlotSchema,
     TicketRing,
-    UnitLoader,
+    stream,
+    use,
 )
 from piper_loader.host_store import tensor_to_bytes
 
@@ -155,7 +157,7 @@ class _MiniDit(nn.Module):
         self.requires_grad_(False)
 
 
-def test_unit_loader_dit_streaming_install_all_and_lora_hotswap(tmp_path: Path) -> None:
+def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) -> None:
     torch.manual_seed(7)
     ref = _MiniDit(dim=16, num_blocks=4)
     ckpt = tmp_path / "mini_dit.safetensors"
@@ -164,13 +166,15 @@ def test_unit_loader_dit_streaming_install_all_and_lora_hotswap(tmp_path: Path) 
 
     x = torch.randn(2, 16)
 
-    def _run_ref(m: _MiniDit, inp: torch.Tensor) -> torch.Tensor:
-        h = m.embed(inp)
-        for blk in m.blocks:
+    def _run_model(m: _MiniDit, inp: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
+        with use(m.embed, loader):
+            h = m.embed(inp)
+        for blk in stream(m.blocks, loader, next=m.head):
             h = torch.relu(blk(h))
-        return m.head(h)
+        with use(m.head, loader):
+            return m.head(h)
 
-    base_out = _run_ref(ref, x)
+    base_out = _run_model(ref, x)
 
     # Build LoRA with per-path strength map + dense bias/delta + broadcast update.
     lora_a0 = torch.randn(4, 16) * 0.1
@@ -195,55 +199,47 @@ def test_unit_loader_dit_streaming_install_all_and_lora_hotswap(tmp_path: Path) 
     ref_lora.load_state_dict(ref.state_dict())
     ref_lora.blocks[0].weight.addmm_(lora_b0, lora_a0, alpha=0.5 * (8.0 / 4.0))
     ref_lora.head.weight.add_(row_bcast, alpha=1.0)
-    lora_out = _run_ref(ref_lora, x)
+    lora_out = _run_model(ref_lora, x)
 
-    # Bind shell model via UnitLoader.
+    # Bind shell model via module-first ModelLoader (embed & head stay resident; blocks stream).
     _, ring, host = _make_fake_host()
     shell = _MiniDit(dim=16, num_blocks=4)
-    loader = UnitLoader(host, device="cpu", tickets=ring)
-    loader.register_unit("embed", shell.embed, {"weight": idx["embed.weight"]})
-    for i in range(4):
-        loader.register_unit(
-            f"blocks.{i}",
-            shell.blocks[i],
-            {"weight": idx[f"blocks.{i}.weight"]},
-        )
-    loader.register_unit("head", shell.head, {"weight": idx["head.weight"]})
+    loader = ModelLoader(
+        shell,
+        idx,
+        host=host,
+        device="cpu",
+        offload=(shell.blocks,),
+        tickets=ring,
+    )
 
-    # 1) Streaming mode with explicit prefetch across embed -> blocks -> head.
-    loader.prepare_streaming(slots_per_layout=2)
+    # 1) Streaming mode (`vram_budget=0` pins embed+head resident, streams all 4 blocks).
+    loader.load(vram_budget=0)
+    assert not loader.is_all_resident
+    assert loader.pinned_block_count == 0
+    assert loader.streamed_block_count == 4
 
-    def _run_streamed(inp: torch.Tensor) -> torch.Tensor:
-        with loader.use_unit("embed", prefetch="blocks.0"):
-            h = shell.embed(inp)
-        for i in range(4):
-            nxt = f"blocks.{i + 1}" if i + 1 < 4 else "head"
-            with loader.use_unit(f"blocks.{i}", prefetch=nxt):
-                h = torch.relu(shell.blocks[i](h))
-        with loader.use_unit("head"):
-            return shell.head(h)
+    torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
+    assert loader.streamer_stats()["prefetches"] >= 3
+    assert loader.streamer_stats()["hits"] >= 3
 
-    torch.testing.assert_close(_run_streamed(x), base_out, rtol=1e-5, atol=1e-5)
-    assert loader.streamer_stats()["prefetches"] >= 4
-    assert loader.streamer_stats()["hits"] >= 4
-
-    # Hot-swap LoRA in streaming mode -> adapter_epoch bumps and re-merges automatically!
+    # Hot-swap LoRA in streaming mode -> updates resident head + invalidates streamed blocks!
     loader.set_adapters([adapter], [strengths])
-    torch.testing.assert_close(_run_streamed(x), lora_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(_run_model(shell, x, loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # 2) Full-VRAM all-resident mode + selective LoRA hot-swap (only dirty weights reload).
-    loader.install_all()
+    loader.load(vram_budget=None, adapters=[])
     assert loader.is_all_resident
-    torch.testing.assert_close(_run_ref(shell, x), base_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
     reads_before = host.stats.disk_reads
     loader.set_adapters([adapter], [strengths])
     assert host.stats.disk_reads == reads_before  # zero disk reloads — served from Tier 2a!
-    torch.testing.assert_close(_run_ref(shell, x), lora_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(_run_model(shell, x, loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Swap back to no adapter -> restores exact pristine base weights!
     loader.set_adapters([])
-    torch.testing.assert_close(_run_ref(shell, x), base_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
 
 def test_expert_pool_full_vram_miss_list_waves_policies_and_resize(tmp_path: Path) -> None:
@@ -342,23 +338,19 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    ring = TicketRing(rt)
+    ring = TicketRing(rt, device=device)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
 
     shell = _MiniDit(dim=32, num_blocks=3)
-    loader = UnitLoader(host, device=device, tickets=ring)
-    loader.register_unit("embed", shell.embed, {"weight": idx["embed.weight"]})
-    for i in range(3):
-        loader.register_unit(f"blocks.{i}", shell.blocks[i], {"weight": idx[f"blocks.{i}.weight"]})
-    loader.register_unit("head", shell.head, {"weight": idx["head.weight"]})
-    loader.install_all()
+    loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,), tickets=ring)
+    loader.load(vram_budget=None)
 
     x_buf = torch.randn(2, 32, device=device)
     out_buf = torch.empty_like(x_buf)
 
     def _step() -> None:
         h = shell.embed(x_buf)
-        for blk in shell.blocks:
+        for blk in stream(shell.blocks, loader):
             h = torch.relu(blk(h))
         out_buf.copy_(shell.head(h))
 

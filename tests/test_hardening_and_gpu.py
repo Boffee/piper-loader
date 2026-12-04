@@ -14,11 +14,11 @@ from piper_loader import (
     ExpertPool,
     GpuRuntime,
     HostStore,
+    ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
     SlotSchema,
     TicketRing,
-    UnitLoader,
 )
 from tests.test_loader_e2e import save_file
 
@@ -73,21 +73,26 @@ def test_adapter_routes_file_backed_lora_through_host_store_tier2a(tmp_path: Pat
     )
 
     _, ring, host = _fake_stack()
-    mod = nn.Linear(16, 16, bias=False).requires_grad_(False)
-    loader = UnitLoader(host, device="cpu", tickets=ring)
-    loader.register_unit("lin", mod, {"weight": base_idx["lin.weight"]})
-    loader.install_all(adapters=[adapter], strengths=[1.0])
+
+    class _LinWrap(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(16, 16, bias=False).requires_grad_(False)
+
+    mod = _LinWrap()
+    loader = ModelLoader(mod, base_idx, host=host, device="cpu", tickets=ring)
+    loader.load(adapters=[adapter], strengths=[1.0])
 
     expected = base_w + (lora_b @ lora_a)
-    torch.testing.assert_close(mod.weight.data, expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(mod.lin.weight.data, expected, rtol=1e-5, atol=1e-5)
     reads_after_first = host.stats.disk_reads
     assert reads_after_first == 3  # base + lora_A + lora_B read once into Tier 2a!
 
     # Repeated hot-swaps (1.0 -> 0.5 -> 1.0) hit Tier 2a with 0 additional disk reads!
     loader.set_adapters([adapter], [0.5])
-    torch.testing.assert_close(mod.weight.data, base_w + 0.5 * (lora_b @ lora_a), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(mod.lin.weight.data, base_w + 0.5 * (lora_b @ lora_a), rtol=1e-5, atol=1e-5)
     loader.set_adapters([adapter], [1.0])
-    torch.testing.assert_close(mod.weight.data, expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(mod.lin.weight.data, expected, rtol=1e-5, atol=1e-5)
     assert host.stats.disk_reads == reads_after_first
     assert host.stats.tier2a_hits >= 6
 
@@ -105,21 +110,31 @@ def test_optional_meta_parameter_materialization_and_clear(tmp_path: Path) -> No
             self.weight = nn.Parameter(torch.empty(8, 8), requires_grad=False)
             self.bias = nn.Parameter(torch.empty(8, device="meta"), requires_grad=False)
 
+    class _Wrap(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = _OptBiasLinear()
+
     _, ring, host = _fake_stack()
-    mod = _OptBiasLinear()
-    loader = UnitLoader(host, device="cpu", tickets=ring)
-    loader.register_unit("lin", mod, {"weight": idx["lin.weight"], "bias": None})
-    loader.install_all()
-    assert mod.bias.device.type == "meta"
+    mod = _Wrap()
+    loader = ModelLoader(
+        mod,
+        {"lin.weight": idx["lin.weight"], "lin.bias": None},
+        host=host,
+        device="cpu",
+        tickets=ring,
+    )
+    loader.load()
+    assert mod.lin.bias.device.type == "meta"
 
     adapter = Adapter.from_state_dict({"lin.bias": extra_bias})
     loader.set_adapters([adapter], [1.0])
-    assert mod.bias.device.type == "cpu"
-    torch.testing.assert_close(mod.bias.data, extra_bias)
+    assert mod.lin.bias.device.type == "cpu"
+    torch.testing.assert_close(mod.lin.bias.data, extra_bias)
 
     # Clearing adapters restores optional meta placeholder cleanly.
     loader.set_adapters([])
-    assert mod.bias.device.type == "meta"
+    assert mod.lin.bias.device.type == "meta"
 
 
 def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: Path) -> None:
@@ -141,7 +156,7 @@ def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: 
     torch.testing.assert_close(dst, big)
 
     # Shrink budgets to 0 -> demotes/evicts cleanly and subsequent read still succeeds via bounce/direct!
-    host.set_budgets(0, 0, ring)
+    host.set_budgets(0, 0)
     assert host.stats.tier2a_entries == 0 and host.stats.tier2b_entries == 0
     dst2 = torch.empty_like(big)
     host.transfer_to_tensor(wid, dst2, stream=1, tickets=ring, cache_in_ram=False)
@@ -247,7 +262,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     )
 
     rt = GpuRuntime.auto()
-    ring = TicketRing(rt)
+    ring = TicketRing(rt, device=device)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
 
     class _QuantModel(nn.Module):
@@ -258,10 +273,19 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
             self.requires_grad_(False)
 
     model = _QuantModel()
-    loader = UnitLoader(host, device=device, tickets=ring)
-    loader.register_unit("l0", model.l0, {"weight": i8_spec})
-    loader.register_unit("l1", model.l1, {"weight": tr_spec})
-    loader.install_all()
+    loader = ModelLoader(
+        model,
+        {"l0.weight": i8_spec, "l1.weight": tr_spec},
+        host=host,
+        device=device,
+        tickets=ring,
+    )
+    assert loader.total_bytes > loader.resident_bytes or loader.total_bytes == loader.resident_bytes
+    assert loader.resident_bytes == loader.total_bytes
+    # Transcoded Trellis->ConvRotInt8 accounts for both staging and active target bytes.
+    raw_sum = sum(v.nbytes for v in i8_storage.values()) + sum(v.nbytes for v in tr_storage.values())
+    assert loader.total_bytes > raw_sum
+    loader.load()
 
     assert isinstance(model.l0.weight, ConvRotInt8Tensor)
     assert isinstance(model.l1.weight, ConvRotInt8Tensor)  # transcoded from Trellis on GPU!
@@ -363,8 +387,8 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    ring0 = TicketRing(rt)
-    ring1 = TicketRing(rt)
+    ring0 = TicketRing(rt, device="cuda:0")
+    ring1 = TicketRing(rt, device="cuda:1")
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     wid = host.register(idx["block.w"])
 
@@ -375,10 +399,12 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     s0 = int(torch.cuda.current_stream(d0).cuda_stream)
     s1 = int(torch.cuda.current_stream(d1).cuda_stream)
 
+    # Deliberately keep thread current device pinned to cuda:0; ring1's Rust
+    # DeviceGuard must handle cuda:1 DMA + event recording transparently.
     with torch.cuda.device(d0):
         tk0 = host.transfer_to_tensor(wid, t0, stream=s0, tickets=ring0, cache_in_ram=True)
-    with torch.cuda.device(d1):
         tk1 = host.transfer_to_tensor(wid, t1, stream=s1, tickets=ring1, cache_in_ram=True)
+        assert torch.cuda.current_device() == 0
 
     ring0.sync_host(tk0)
     ring1.sync_host(tk1)

@@ -2,7 +2,8 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::thread::ThreadId;
 
 use libloading::Library;
 use parking_lot::Mutex;
@@ -517,13 +518,15 @@ unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> 
     })
 }
 
-struct DeviceGuard<'a> {
-    rt: &'a DynamicGpuRuntime,
+/// RAII guard that switches the calling thread's active GPU device and restores
+/// the previous device on drop.
+pub struct DeviceGuard<'a> {
+    rt: &'a dyn GpuRuntime,
     restore_to: Option<i32>,
 }
 
 impl<'a> DeviceGuard<'a> {
-    fn enter(rt: &'a DynamicGpuRuntime, target: i32) -> Result<Self> {
+    pub fn enter(rt: &'a dyn GpuRuntime, target: i32) -> Result<Self> {
         let prev = rt.get_device()?;
         if prev == target {
             return Ok(Self {
@@ -536,6 +539,16 @@ impl<'a> DeviceGuard<'a> {
             rt,
             restore_to: Some(prev),
         })
+    }
+
+    pub fn enter_optional(rt: &'a dyn GpuRuntime, target: Option<i32>) -> Result<Self> {
+        match target {
+            Some(dev) => Self::enter(rt, dev),
+            None => Ok(Self {
+                rt,
+                restore_to: None,
+            }),
+        }
     }
 }
 
@@ -830,6 +843,7 @@ pub struct FakeGpuStats {
 struct FakeEventState {
     ready: bool,
     stream: Option<StreamHandle>,
+    device_id: i32,
 }
 
 /// CPU-backed deterministic GPU runtime for testing without a physical GPU.
@@ -842,7 +856,10 @@ pub struct FakeGpuRuntime {
     fail_host_register: AtomicBool,
     fail_enable_peer: AtomicBool,
     fail_device_sync: AtomicBool,
-    current_device: Mutex<i32>,
+    current_devices: Mutex<HashMap<ThreadId, i32>>,
+    last_h2d_device: AtomicI32,
+    last_d2d_device: AtomicI32,
+    last_event_device: AtomicI32,
     next_event_id: AtomicUsize,
     h2d_calls: AtomicU64,
     h2d_bytes: AtomicU64,
@@ -880,7 +897,10 @@ impl FakeGpuRuntime {
             fail_host_register: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
             fail_device_sync: AtomicBool::new(false),
-            current_device: Mutex::new(0),
+            current_devices: Mutex::new(HashMap::new()),
+            last_h2d_device: AtomicI32::new(-1),
+            last_d2d_device: AtomicI32::new(-1),
+            last_event_device: AtomicI32::new(-1),
             next_event_id: AtomicUsize::new(1),
             h2d_calls: AtomicU64::new(0),
             h2d_bytes: AtomicU64::new(0),
@@ -902,6 +922,29 @@ impl FakeGpuRuntime {
             can_access_peer: Mutex::new(HashSet::new()),
             enabled_peers: Mutex::new(HashSet::new()),
         }
+    }
+
+    #[must_use]
+    pub fn last_h2d_device(&self) -> i32 {
+        self.last_h2d_device.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn last_d2d_device(&self) -> i32 {
+        self.last_d2d_device.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn last_event_device(&self) -> i32 {
+        self.last_event_device.load(Ordering::Acquire)
+    }
+
+    fn thread_device(&self) -> i32 {
+        *self
+            .current_devices
+            .lock()
+            .get(&std::thread::current().id())
+            .unwrap_or(&0)
     }
 
     /// Control whether newly recorded events report ready immediately (`true`)
@@ -991,6 +1034,8 @@ impl GpuRuntime for FakeGpuRuntime {
         size: usize,
         _stream: StreamHandle,
     ) -> Result<()> {
+        self.last_h2d_device
+            .store(self.thread_device(), Ordering::Release);
         if size > 0 {
             unsafe { std::ptr::copy_nonoverlapping(src_host, dst_gpu as *mut u8, size) };
         }
@@ -1006,6 +1051,8 @@ impl GpuRuntime for FakeGpuRuntime {
         size: usize,
         _stream: StreamHandle,
     ) -> Result<()> {
+        self.last_d2d_device
+            .store(self.thread_device(), Ordering::Release);
         if size > 0 {
             unsafe { std::ptr::copy(src_gpu as *const u8, dst_gpu as *mut u8, size) };
         }
@@ -1028,6 +1075,8 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn event_create_disable_timing(&self) -> Result<EventHandle> {
+        let dev = self.thread_device();
+        self.last_event_device.store(dev, Ordering::Release);
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
         let handle = EventHandle(id);
         self.events.lock().insert(
@@ -1035,6 +1084,7 @@ impl GpuRuntime for FakeGpuRuntime {
             FakeEventState {
                 ready: true,
                 stream: None,
+                device_id: dev,
             },
         );
         self.events_created.fetch_add(1, Ordering::Relaxed);
@@ -1048,10 +1098,18 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
+        let cur = self.thread_device();
         let mut events = self.events.lock();
         let st = events
             .get_mut(&event)
             .ok_or_else(|| LoaderError::Gpu("unknown fake event".into()))?;
+        if st.device_id != cur {
+            return Err(LoaderError::Gpu(format!(
+                "fake event created on device {} recorded while active device is {cur}",
+                st.device_id
+            )));
+        }
+        self.last_event_device.store(cur, Ordering::Release);
         st.ready = self.auto_ready.load(Ordering::Acquire);
         st.stream = Some(stream);
         self.events_recorded.fetch_add(1, Ordering::Relaxed);
@@ -1111,22 +1169,29 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn get_device(&self) -> Result<i32> {
-        Ok(*self.current_device.lock())
+        Ok(self.thread_device())
     }
 
     fn set_device(&self, device_id: i32) -> Result<()> {
-        *self.current_device.lock() = device_id;
+        self.current_devices
+            .lock()
+            .insert(std::thread::current().id(), device_id);
         Ok(())
     }
 
-    fn device_synchronize(&self, _device_id: i32) -> Result<()> {
+    fn device_synchronize(&self, device_id: i32) -> Result<()> {
         self.device_syncs.fetch_add(1, Ordering::Relaxed);
         if self.fail_device_sync.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu(
                 "injected device_synchronize failure".into(),
             ));
         }
-        self.complete_all_events();
+        let mut events = self.events.lock();
+        for ev in events.values_mut() {
+            if ev.device_id == device_id {
+                ev.ready = true;
+            }
+        }
         Ok(())
     }
 
