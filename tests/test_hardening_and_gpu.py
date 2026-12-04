@@ -193,12 +193,13 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
 def test_expert_pool_multi_wave_overflow_and_ticket_wraparound() -> None:
     torch.manual_seed(4)
     rt, ring, host = _fake_stack(ring_cap=4)
-    # Non-auto-ready events stress TicketRing wraparound & host backpressure.
-    rt._raw.fake_set_auto_ready(False)
     schema = SlotSchema({"w": (torch.float32, (8,))})
-    pool = ExpertPool(host, schema, max_slots=2, device="cpu", scratch_slots=2, tickets=ring)
+    pool = ExpertPool(host, schema, device="cpu", tickets=ring)
     experts = [{"w": torch.full((8,), float(i))} for i in range(6)]
     pool.register_group("L0", experts)
+    pool.load(max_slots=2, scratch_slots=2)
+    # Non-auto-ready events stress TicketRing wraparound & host backpressure across scratch waves.
+    rt._raw.fake_set_auto_ready(False)
 
     seen_eids: list[int] = []
     with pool.waves("L0", [0, 1, 2, 3, 4, 5]) as ws:
@@ -208,6 +209,8 @@ def test_expert_pool_multi_wave_overflow_and_ticket_wraparound() -> None:
                 seen_eids.append(eid)
     assert sorted(seen_eids) == [0, 1, 2, 3, 4, 5]
     assert rt.fake_stats()["event_syncs"] >= 1
+    rt._raw.fake_set_auto_ready(True)
+    pool.unload()
 
 
 # --- Real GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -333,23 +336,26 @@ def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> N
     rt = GpuRuntime.auto()
     ring = TicketRing(rt)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    pool = ExpertPool(host, schema, max_slots=8, device=device, scratch_slots=2, tickets=ring)
+    pool = ExpertPool(host, schema, device=device, tickets=ring)
     for layer in range(2):
         pool.register_group(
             f"L{layer}",
             [{"up": idx[f"L{layer}.e{eid}.up"], "scale": idx[f"L{layer}.e{eid}.scale"]} for eid in range(4)],
         )
+    pool.load(max_slots=8, scratch_slots=2)
 
-    # Full-VRAM CUDA/HIP Graph capture & replay over resident_views()!
-    with pool.resident_views() as res:
+    # Full-VRAM CUDA/HIP Graph capture & replay over views()!
+    with pool.views() as ev:
+        assert ev.vram_views is not None and ev.host_views is None
         idx_buf = torch.tensor([0, 3], dtype=torch.int64, device=device)
         out_buf = torch.empty((2, 8), dtype=torch.float32, device=device)
 
         def _step() -> None:
-            s0 = res.expert_to_slot["L0"].index_select(0, idx_buf).to(torch.int64)
-            s1 = res.expert_to_slot["L1"].index_select(0, idx_buf).to(torch.int64)
+            assert ev.vram_views is not None
+            s0 = ev.vram_slot_maps["L0"].index_select(0, idx_buf).to(torch.int64)
+            s1 = ev.vram_slot_maps["L1"].index_select(0, idx_buf).to(torch.int64)
             out_buf.copy_(
-                res.views["scale"].index_select(0, s0) + res.views["scale"].index_select(0, s1)
+                ev.vram_views["scale"].index_select(0, s0) + ev.vram_views["scale"].index_select(0, s1)
             )
 
         _step()
@@ -367,14 +373,17 @@ def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> N
             ).to(device)
             torch.testing.assert_close(out_buf, expected, rtol=1e-5, atol=1e-5)
 
-    # Step-boundary reload to 3 slots -> partial offload miss-list on real GPU!
+    # Step-boundary reload to 3 VRAM slots + mapped host + 2 scratch slots -> prefill waves on real GPU!
     pool.load(max_slots=3, scratch_slots=2)
-    pairs, in_sc, rem = pool.stage_misses("L0", [0, 1], bypass=False)
-    assert not in_sc and not rem and len(pairs) == 2
-    torch.cuda.synchronize(device)
-    for eid, sid in pairs:
-        torch.testing.assert_close(pool.views["scale"][sid].cpu(), raw[f"L0.e{eid}.scale"])
-    pool.release_wave([s for _, s in pairs], in_scratch=False)
+    with pool.waves("L1", [0, 1, 2, 3]) as ws:
+        seen = 0
+        for w in ws:
+            torch.cuda.synchronize(device)
+            for eid, sid in zip(w.expert_ids, w.slot_ids, strict=True):
+                torch.testing.assert_close(w.views["scale"][sid].cpu(), raw[f"L1.e{eid}.scale"])
+                seen += 1
+        assert seen == 4
+    pool.unload()
 
 
 @MULTI_GPU

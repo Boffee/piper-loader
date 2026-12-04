@@ -4,6 +4,29 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Exclusive VRAM + GPU-mapped pinned host hybrid offload for `ExpertPool`:
+  `load(vram_budget=... | max_slots=...)` automatically places experts that do
+  not fit in VRAM into a single GPU-mapped pinned `host_slab` (`1.0x` placement,
+  zero Tier 2a duplication, supporting full-VRAM, hybrid, and 0-VRAM modes).
+- Unified CUDA/HIP Graph-safe `ExpertPool.views()` -> `ExpertViews` and
+  step-boundary `ExpertPool.promote()` using 1 spare mapped-host slot for
+  zero-memcpy pipelined D2H/H2D swaps, coalesced flat GPU slot-map updates
+  without graph recapture, and poison-until-`unload()` recovery on post-mutation
+  DMA failure.
+- Zero-copy 1-D `Arc`-backed DLPack export (`MappedHostBuffer.as_dlpack()`)
+  with unified RAII `MappedHostLease` counting blocking `close()` and `zero()`
+  while PyTorch tensors or Rust schedulers reference mapped pinned host memory.
+
+### Changed
+
+- Simplified `ExpertPool` (pre-1.0) around the unified graph-safe `views()` +
+  `promote()` + prefill scratch `waves()` model: removed separate
+  `resident_views()` / `ResidentExpertViews`, eager per-layer decode eviction
+  (`stage_misses()`, `release_wave()`, `prefetch()`), and eager slab allocation
+  in `ExpertPool.__init__()` (register groups, then call `load()`).
+
 ## [0.1.0rc3] - 2026-12-04
 
 ### Added

@@ -100,19 +100,24 @@ def test_expert_pool_inference_mode_and_unloaded_guards() -> None:
     pool.register_group("L0", [{"w": torch.randn(8, dtype=torch.float32)} for _ in range(2)])
 
     with pytest.raises(RuntimeError, match="not loaded"):
-        pool.stage_misses("L0", [0])
+        with pool.views():
+            pass
     with pytest.raises(RuntimeError, match="not loaded"):
-        pool.stage_misses("L0", [0], bypass=True)
+        pool.promote()
+    with pytest.raises(RuntimeError, match="not loaded"):
+        with pool.waves("L0", [0]) as ws:
+            _ = list(ws)
 
     with torch.inference_mode():
         pool.load(max_slots=2, scratch_slots=1)
-    assert not pool.slab.is_inference()
-    assert not pool.views["w"].is_inference()
+    assert pool.vram_slab is not None and not pool.vram_slab.is_inference()
+    assert pool.vram_views is not None and not pool.vram_views["w"].is_inference()
     assert pool.scratch_views is not None and not pool.scratch_views["w"].is_inference()
-    assert not pool.gpu_slot_maps["L0"].is_inference()
+    assert not pool.vram_slot_maps["L0"].is_inference()
+    pool.unload()
 
 
-def test_expert_pool_lifecycle_budget_unload_and_warm_host_reuse(tmp_path: Path) -> None:
+def test_expert_pool_lifecycle_budget_unload_and_reload(tmp_path: Path) -> None:
     torch.manual_seed(5)
     schema = SlotSchema({"w": (torch.float32, (16,))})
     raw = {f"e{i}": torch.randn(16, dtype=torch.float32) for i in range(6)}
@@ -124,74 +129,88 @@ def test_expert_pool_lifecycle_budget_unload_and_warm_host_reuse(tmp_path: Path)
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
     pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
 
-    # Starts unloaded with 0 VRAM; groups can be registered before load().
-    assert not pool.is_loaded and pool.max_slots == 0 and pool.vram_bytes == 0 and pool.gpu_slot_maps == {}
-    with pytest.raises(RuntimeError, match="not loaded"):
-        _ = pool.views
-    with pytest.raises(RuntimeError, match="not loaded"):
-        _ = pool.slab
+    # Starts unloaded with 0 VRAM; groups are registered before load().
+    assert (
+        not pool.is_loaded
+        and pool.max_slots == 0
+        and pool.vram_bytes == 0
+        and pool.vram_slab is None
+        and pool.vram_views is None
+        and pool.vram_slot_maps == {}
+    )
 
     pool.register_group("L0", [{"w": idx[f"e{i}"]} for i in range(6)])
-    assert not pool.is_loaded and pool.vram_bytes == 0 and pool.gpu_slot_maps == {}
+    assert not pool.is_loaded and pool.vram_bytes == 0 and pool.vram_slot_maps == {}
 
-    # Budget math accounts for record_stride, scratch_slots, slot_map_bytes, and registered cap.
+    # Budget math accounts for record_stride, scratch_slots, 3x hybrid maps vs 1x full-VRAM map.
     stride, smap_b = pool.record_stride, pool.slot_map_bytes
     assert smap_b == 6 * 4 and pool.slots_for_budget(0) == 0
-    assert pool.slots_for_budget(3 * stride + smap_b, scratch_slots=1) == 2
+    assert pool.slots_for_budget(3 * stride + 3 * smap_b, scratch_slots=1) == 2
+    assert pool.slots_for_budget(6 * stride + smap_b) == 6
     assert pool.slots_for_budget(100 * stride + smap_b, cap_to_registered=True) == 6
     assert pool.slots_for_budget(100 * stride + smap_b, cap_to_registered=False) == 100
 
-    with pytest.raises(ValueError, match="cannot fit even 1"):
+    with pytest.raises(ValueError, match="cannot fit"):
         pool.load(vram_budget=stride, scratch_slots=1)
     with pytest.raises(ValueError, match="at most one"):
         pool.load(max_slots=2, vram_budget=10 * stride)
 
-    # Load from vram_budget -> stage experts (warms HostStore Tier 2a).
-    allocated = pool.load(vram_budget=4 * stride + smap_b, scratch_slots=1)
-    assert allocated == 3 and pool.is_loaded and pool.max_slots == 3 and pool.scratch_slots == 1
-    assert pool.vram_bytes == 4 * stride + smap_b
-    pairs, in_sc, rem = pool.stage_misses("L0", [0, 1, 2])
-    assert not in_sc and not rem and len(pairs) == 3
+    # Load from partial vram_budget -> exclusive 3 VRAM + 4 host (3 cold + 1 spare) + 1 scratch.
+    allocated = pool.load(vram_budget=4 * stride + 3 * smap_b, scratch_slots=1)
+    assert allocated == 3 and pool.is_loaded and not pool.is_all_vram
+    assert pool.max_slots == 3 and pool.host_slots == 4 and pool.scratch_slots == 1
+    assert pool.vram_bytes == 4 * stride + 3 * smap_b
+    assert host.stats.tier2a_entries == 0
 
-    # Cannot unload while wave holds active readers (and must not sync streams on rejection).
+    # Cannot unload while views() session is active (and must not sync streams on rejection).
     syncs_before = rt.fake_stats()["stream_syncs"]
-    with pytest.raises(RuntimeError, match="cannot unload"):
-        pool.unload()
-    assert rt.fake_stats()["stream_syncs"] == syncs_before
-    pool.release_wave([s for _, s in pairs])
+    with pool.views() as ev:
+        assert ev.vram_views is not None and ev.host_views is not None
+        with pytest.raises(RuntimeError, match="cannot unload"):
+            pool.unload()
+        assert rt.fake_stats()["stream_syncs"] == syncs_before
 
-    # Unload quiesces streams & releases GPU buffers while keeping HostStore Tier 2a warm!
-    disk_reads_before = host.stats.disk_reads
+    # Unload quiesces streams & releases GPU/host buffers cleanly (idempotent).
     pool.unload()
     assert rt.fake_stats()["stream_syncs"] == syncs_before + 2
-    assert not pool.is_loaded and pool.vram_bytes == 0 and pool.gpu_slot_maps == {}
-    pool.unload()  # idempotent
-    assert host.stats.tier2a_entries == 3
+    assert not pool.is_loaded and pool.vram_bytes == 0 and pool.vram_slot_maps == {}
+    pool.unload()
 
-    # Default load() allocates full-VRAM slots for all registered experts; cached ones hit Tier 2a!
-    assert pool.load() == 6 and pool.max_slots == 6 and pool.scratch_slots == 0
-    with pool.resident_views(cache_in_ram=True) as res:
+    # Default load() allocates full-VRAM slots for all registered experts with 1x map overhead!
+    assert pool.load() == 6 and pool.is_all_vram and pool.max_slots == 6 and pool.host_slots == 0
+    assert pool.vram_bytes == 6 * stride + smap_b
+    with pool.views() as ev_full:
+        assert ev_full.vram_views is not None and ev_full.host_views is None and not ev_full.hit_counts
         for i in range(6):
-            sid = int(res.expert_to_slot["L0"][i].item())
-            torch.testing.assert_close(res.views["w"][sid], raw[f"e{i}"])
-    assert host.stats.disk_reads == disk_reads_before + 3
+            sid = int(ev_full.vram_slot_maps["L0"][i].item())
+            torch.testing.assert_close(ev_full.vram_views["w"][sid], raw[f"e{i}"])
+    pool.unload()
 
 
 def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
 
+    def _dummy_experts(schema: SlotSchema, n: int) -> list[dict[str, torch.Tensor]]:
+        return [
+            {f.name: torch.zeros(f.shape, dtype=f.dtype) for f in schema.fields}
+            for _ in range(n)
+        ]
+
     # 1. ConvRot INT8 (gated swiglu + ungated gelu_tanh)
     for act in ("swiglu", "gelu_tanh"):
         layout = MoESlotLayout.convrot_int8(
             hidden_size=128, intermediate_size=64, activation_fn=act, group_size=64
         )
-        pool = ExpertPool(host, layout.schema, max_slots=2, scratch_slots=1, device="cpu", tickets=TicketRing(rt))
-        mw = layout.wrap_views(pool.views)
+        pool = ExpertPool(host, layout.schema, device="cpu", tickets=TicketRing(rt))
+        pool.register_group("L0", _dummy_experts(layout.schema, 2))
+        pool.load(max_slots=2, scratch_slots=1)
+        assert pool.vram_views is not None and pool.scratch_views is not None
+        mw = layout.wrap_views(pool.vram_views)
         assert mw.weight_format == "convrot_int8" and mw.num_slots == 2
-        assert mw.gate_up_qdata.data_ptr() == pool.views["gate_up_qdata"].data_ptr()
-        assert pool.scratch_views is not None
+        assert mw.gate_up_qdata.data_ptr() == pool.vram_views["gate_up_qdata"].data_ptr()
         assert layout.wrap_views(pool.scratch_views).num_slots == 1
+        pool.unload()
 
     # 2. Uniform ConvRot Trellis
     tu = MoESlotLayout.convrot_trellis(
@@ -202,10 +221,14 @@ def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
         gate_up_bytes_per_block=128,
         down_bytes_per_block=128,
     )
-    pool_u = ExpertPool(host, tu.schema, max_slots=2, device="cpu", tickets=TicketRing(rt))
-    mwu = tu.wrap_views(pool_u.views)
+    pool_u = ExpertPool(host, tu.schema, device="cpu", tickets=TicketRing(rt))
+    pool_u.register_group("L0", _dummy_experts(tu.schema, 2))
+    pool_u.load(max_slots=2)
+    assert pool_u.vram_views is not None
+    mwu = tu.wrap_views(pool_u.vram_views)
     assert mwu.weight_format == "convrot_trellis" and mwu.gate_up_row_offsets is None
-    assert mwu.gate_up_qdata.data_ptr() == pool_u.views["gate_up_qdata"].data_ptr()
+    assert mwu.gate_up_qdata.data_ptr() == pool_u.vram_views["gate_up_qdata"].data_ptr()
+    pool_u.unload()
 
     # 3. 2-D variable-row ConvRot Trellis
     tv = MoESlotLayout.convrot_trellis(
@@ -216,10 +239,14 @@ def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
         gate_up_slot_bytes=4096,
         down_slot_bytes=2048,
     )
-    pool_v = ExpertPool(host, tv.schema, max_slots=2, device="cpu", tickets=TicketRing(rt))
-    mwv = tv.wrap_views(pool_v.views)
+    pool_v = ExpertPool(host, tv.schema, device="cpu", tickets=TicketRing(rt))
+    pool_v.register_group("L0", _dummy_experts(tv.schema, 2))
+    pool_v.load(max_slots=2)
+    assert pool_v.vram_views is not None
+    mwv = tv.wrap_views(pool_v.vram_views)
     assert mwv.weight_format == "convrot_trellis" and mwv.gate_up_row_offsets is not None
-    assert mwv.gate_up_qdata.data_ptr() == pool_v.views["gate_up_qdata"].data_ptr()
+    assert mwv.gate_up_qdata.data_ptr() == pool_v.vram_views["gate_up_qdata"].data_ptr()
+    pool_v.unload()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
@@ -340,19 +367,20 @@ def test_gpu_moe_slot_layout_live_moe_ffn_parity_all_formats() -> None:
         pool.register_group("L0", experts)
         pool.load(max_slots=num_experts, scratch_slots=2)
 
-        # 1. Full-VRAM resident_views() -> zero-copy MoEWeights -> moe_ffn!
-        with pool.resident_views(cache_in_ram=True) as res:
-            mw = layout.wrap_views(res.views)
-            y_res = moe_ffn(x, mw, topk_ids, topk_w, expert_to_slot=res.expert_to_slot["L0"])
-        assert torch.equal(y_res, y_ref), f"{tag} resident_views moe_ffn mismatch"
+        # 1. Full-VRAM views() -> zero-copy MoEWeights -> moe_ffn!
+        with pool.views() as ev:
+            assert ev.vram_views is not None and ev.host_views is None
+            mw = layout.wrap_views(ev.vram_views)
+            y_res = moe_ffn(x, mw, topk_ids, topk_w, expert_to_slot=ev.vram_slot_maps["L0"])
+        assert torch.equal(y_res, y_ref), f"{tag} full-VRAM views moe_ffn mismatch"
 
-        # 2. Unload -> reload into 2 slots + 2 scratch slots -> bypass=True wave accumulation!
+        # 2. Unload -> reload into 2 VRAM slots + 2 scratch slots -> prefill waves() accumulation!
         pool.unload()
         assert not pool.is_loaded and pool.vram_bytes == 0
         pool.load(max_slots=2, scratch_slots=2)
         y_wave = torch.zeros_like(y_ref)
         y_wave_ref = torch.zeros_like(y_ref)
-        with pool.waves("L0", [0, 1, 2, 3], bypass=True) as ws:
+        with pool.waves("L0", [0, 1, 2, 3]) as ws:
             for wave in ws:
                 mw_w = layout.wrap_views(wave.views)
                 moe_ffn(
@@ -396,9 +424,12 @@ def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
     """Two ExpertPools on cuda:0 and cuda:1 stay strictly on their bound GPUs regardless of global device."""
     torch.manual_seed(41)
     hidden_size, inter_size = 256, 256
-    gu_hp = torch.randn((4, 2 * inter_size, hidden_size), dtype=torch.bfloat16)
-    dn_hp = torch.randn((4, hidden_size, inter_size), dtype=torch.bfloat16)
-    ref_int8 = MoEWeights.from_hp(gu_hp, dn_hp, weight_format="convrot_int8", group_size=64)
+    ref_int8 = MoEWeights.from_hp(
+        torch.randn((4, 2 * inter_size, hidden_size), dtype=torch.bfloat16),
+        torch.randn((4, hidden_size, inter_size), dtype=torch.bfloat16),
+        weight_format="convrot_int8",
+        group_size=64,
+    )
     experts = [
         {
             "gate_up_qdata": ref_int8.gate_up_qdata[e],
@@ -408,71 +439,72 @@ def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
         }
         for e in range(4)
     ]
-    layout = MoESlotLayout.convrot_int8(
-        hidden_size=hidden_size, intermediate_size=inter_size, group_size=64
-    )
+    layout = MoESlotLayout.convrot_int8(hidden_size=hidden_size, intermediate_size=inter_size, group_size=64)
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
 
-    # Deliberately set thread-global CUDA device to the OPPOSITE GPU on every call!
-    torch.cuda.set_device(1)
-    pool0 = ExpertPool(host, layout.schema, device="cuda:0")
-    pool0.register_group("L0", experts[:2])
-    pool0.load(max_slots=2, scratch_slots=1)
+    try:
+        # Deliberately set thread-global CUDA device to the OPPOSITE GPU on every call!
+        torch.cuda.set_device(1)
+        pool0 = ExpertPool(host, layout.schema, device="cuda:0")
+        pool0.register_group("L0", experts[:2])
+        pool0.load(max_slots=1, scratch_slots=1)
 
-    torch.cuda.set_device(0)
-    pool1 = ExpertPool(host, layout.schema, device="cuda:1")
-    pool1.register_group("L0", experts[2:])
-    pool1.load(max_slots=2, scratch_slots=1)
+        torch.cuda.set_device(0)
+        pool1 = ExpertPool(host, layout.schema, device="cuda:1")
+        pool1.register_group("L0", experts[2:])
+        pool1.load(max_slots=2, scratch_slots=1)
 
-    assert pool0.slab.device == torch.device("cuda:0") and pool0.gpu_slot_maps["L0"].device == torch.device("cuda:0")
-    assert pool1.slab.device == torch.device("cuda:1") and pool1.gpu_slot_maps["L0"].device == torch.device("cuda:1")
-
-    x = torch.randn((4, hidden_size), dtype=torch.bfloat16)
-    topk_ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int32)
-    topk_w = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
-    ref0, ref1 = _slice_int8_moe(ref_int8, slice(0, 2), "cuda:0"), _slice_int8_moe(ref_int8, slice(2, 4), "cuda:1")
-    y0_ref = moe_ffn(x.to("cuda:0"), ref0, topk_ids.to("cuda:0"), topk_w.to("cuda:0"))
-    y1_ref = moe_ffn(x.to("cuda:1"), ref1, topk_ids.to("cuda:1"), topk_w.to("cuda:1"))
-
-    torch.cuda.set_device(1)
-    y0_acc, y0_acc_ref = torch.zeros_like(y0_ref), torch.zeros_like(y0_ref)
-    with pool0.waves("L0", [0, 1], bypass=True) as ws0:
-        for w in ws0:
-            assert w.expert_to_slot.device == torch.device("cuda:0")
-            moe_ffn(
-                x.to("cuda:0"), layout.wrap_views(w.views), topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
-                expert_to_slot=w.expert_to_slot, out=y0_acc, accumulate=True,
-            )
-            rmap = torch.tensor([e if e in w.expert_ids else -1 for e in range(2)], dtype=torch.int32, device="cuda:0")
-            moe_ffn(
-                x.to("cuda:0"), ref0, topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
-                expert_to_slot=rmap, out=y0_acc_ref, accumulate=True,
-            )
-    assert y0_acc.device == torch.device("cuda:0") and torch.equal(y0_acc, y0_acc_ref)
-
-    torch.cuda.set_device(0)
-    with pool1.resident_views(cache_in_ram=True) as res1:
-        assert res1.slab.device == torch.device("cuda:1")
-        y1 = moe_ffn(
-            x.to("cuda:1"), layout.wrap_views(res1.views), topk_ids.to("cuda:1"), topk_w.to("cuda:1"),
-            expert_to_slot=res1.expert_to_slot["L0"],
+        assert pool0.vram_slab is not None and pool0.vram_slab.device == torch.device("cuda:0")
+        assert pool1.vram_slab is not None and pool1.vram_slab.device == torch.device("cuda:1")
+        assert (
+            pool0.vram_slot_maps["L0"].device == torch.device("cuda:0")
+            and pool1.vram_slot_maps["L0"].device == torch.device("cuda:1")
         )
-        assert y1.device == torch.device("cuda:1") and torch.equal(y1, y1_ref)
 
-    # Unload + reload under opposite global device & inference_mode still targets bound GPU.
-    torch.cuda.set_device(1)
-    pool0.unload()
-    with torch.inference_mode():
-        pool0.load(max_slots=2)
-    assert pool0.slab.device == torch.device("cuda:0") and pool0.gpu_slot_maps["L0"].device == torch.device("cuda:0")
-    assert not any(t.is_inference() for t in (pool0.slab, pool0.views["gate_up_qdata"], pool0.gpu_slot_maps["L0"]))
-    with pool0.resident_views(cache_in_ram=True) as res0:
-        y0_reloaded = moe_ffn(
-            x.to("cuda:0"), layout.wrap_views(res0.views), topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
-            expert_to_slot=res0.expert_to_slot["L0"],
-        )
-        assert y0_reloaded.device == torch.device("cuda:0") and torch.equal(y0_reloaded, y0_ref)
+        x = torch.randn((4, hidden_size), dtype=torch.bfloat16)
+        topk_ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int32)
+        topk_w = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
+        ref0, ref1 = _slice_int8_moe(ref_int8, slice(0, 2), "cuda:0"), _slice_int8_moe(ref_int8, slice(2, 4), "cuda:1")
+        y0_ref = moe_ffn(x.to("cuda:0"), ref0, topk_ids.to("cuda:0"), topk_w.to("cuda:0"))
+        y1_ref = moe_ffn(x.to("cuda:1"), ref1, topk_ids.to("cuda:1"), topk_w.to("cuda:1"))
 
-    pool0.unload()
-    pool1.unload()
-    torch.cuda.set_device(0)
+        torch.cuda.set_device(1)
+        y0_acc, y0_acc_ref = torch.zeros_like(y0_ref), torch.zeros_like(y0_ref)
+        with pool0.waves("L0", [0, 1]) as ws0:
+            for w in ws0:
+                assert w.expert_to_slot.device == torch.device("cuda:0")
+                moe_ffn(
+                    x.to("cuda:0"), layout.wrap_views(w.views), topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
+                    expert_to_slot=w.expert_to_slot, out=y0_acc, accumulate=True,
+                )
+                rmap = torch.tensor(
+                    [e if e in w.expert_ids else -1 for e in range(2)], dtype=torch.int32, device="cuda:0"
+                )
+                moe_ffn(
+                    x.to("cuda:0"), ref0, topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
+                    expert_to_slot=rmap, out=y0_acc_ref, accumulate=True,
+                )
+        assert y0_acc.device == torch.device("cuda:0") and torch.equal(y0_acc, y0_acc_ref)
+
+        for pool, dev_str, opp, y_ref in ((pool1, "cuda:1", 0, y1_ref), (pool0, "cuda:0", 1, y0_ref)):
+            torch.cuda.set_device(opp)
+            if pool is pool0:
+                pool.unload()
+                with torch.inference_mode():
+                    pool.load(max_slots=2)
+                assert pool.vram_slab is not None and pool.vram_views is not None
+                assert not any(
+                    t.is_inference()
+                    for t in (pool.vram_slab, pool.vram_views["gate_up_qdata"], pool.vram_slot_maps["L0"])
+                )
+            with pool.views() as ev:
+                assert ev.vram_slab is not None and ev.vram_slab.device == torch.device(dev_str)
+                assert ev.vram_views is not None
+                y = moe_ffn(
+                    x.to(dev_str), layout.wrap_views(ev.vram_views), topk_ids.to(dev_str), topk_w.to(dev_str),
+                    expert_to_slot=ev.vram_slot_maps["L0"],
+                )
+                assert y.device == torch.device(dev_str) and torch.equal(y, y_ref)
+            pool.unload()
+    finally:
+        torch.cuda.set_device(0)

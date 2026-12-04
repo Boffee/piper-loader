@@ -260,15 +260,7 @@ def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Pat
 
     for policy in ("s3_fifo", "w_tinylfu", "lru"):
         rt, ring, host = _make_fake_host()
-        pool = ExpertPool(
-            host,
-            schema,
-            max_slots=8,
-            device="cpu",
-            scratch_slots=2,
-            policy=policy,
-            tickets=ring,
-        )
+        pool = ExpertPool(host, schema, device="cpu", policy=policy, tickets=ring)
         for layer in range(2):
             pool.register_group(
                 f"L{layer}",
@@ -281,51 +273,52 @@ def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Pat
                 ],
             )
 
-        # Full-VRAM resident_views(): 0 per-layer calls, exact contents, 1 exit event!
-        with pool.resident_views() as res:
-            assert pool.is_resident()
+        # Full-VRAM views(): 0 per-layer calls, exact contents, 1 exit event!
+        pool.load(max_slots=8, scratch_slots=2)
+        with pool.views() as ev:
+            assert pool.is_all_vram and ev.vram_views is not None and ev.host_views is None
             for layer in range(2):
-                smap = res.expert_to_slot[f"L{layer}"]
+                smap = ev.vram_slot_maps[f"L{layer}"]
                 for eid in range(4):
                     sid = int(smap[eid].item())
                     assert sid >= 0
                     expected_up = raw_tensors[f"L{layer}.e{eid}.up"]
                     torch.testing.assert_close(
-                        res.views["up"][sid, : expected_up.nbytes], expected_up
+                        ev.vram_views["up"][sid, : expected_up.nbytes], expected_up
                     )
                     torch.testing.assert_close(
-                        res.views["scale"][sid], raw_tensors[f"L{layer}.e{eid}.scale"]
+                        ev.vram_views["scale"][sid], raw_tensors[f"L{layer}.e{eid}.scale"]
                     )
             with pytest.raises(RuntimeError, match="cannot unload"):
                 pool.unload()
             ev_before = rt.fake_stats()["events_recorded"]
         assert rt.fake_stats()["events_recorded"] - ev_before == 1
 
-        # Step-boundary reload to 3 slots (50/50 partial offload simulation, zero 2x VRAM spike!).
+        # Step-boundary reload to 3 VRAM slots + 6 host slots (5 cold + 1 spare) + 2 scratch!
         pool.load(max_slots=3, scratch_slots=2)
-        assert pool.stats()["max_slots"] == 3
-        assert pool.stats()["resident_slots"] == 0
+        assert pool.stats()["max_slots"] == 3 and pool.stats()["host_slots"] == 6
 
-        # Pin an expert, run prefill bypass in scratch, and run zero-stall miss-list path.
-        pool.prefetch("L0", [0, 1])
-        pinned = pool.pin("L0", [0])
-        assert pinned == 1
-        with pool.waves("L1", [0, 1, 2, 3], bypass=True) as ws:
-            waves = list(ws)
-            assert any(w.in_scratch for w in waves)
-        # Pinned L0 expert 0 survived prefill & eviction!
-        assert int(pool.gpu_slot_maps["L0"][0].item()) >= 0
+        # Pin L0[0], run prefill scratch waves(), then promote hot L1[2] into VRAM!
+        assert pool.pin("L0", [0]) == 1
+        saw_scratch = False
+        with pool.waves("L1", [0, 1, 2, 3]) as ws:
+            for w in ws:
+                saw_scratch = saw_scratch or w.in_scratch
+                for eid, sid in zip(w.expert_ids, w.slot_ids, strict=True):
+                    torch.testing.assert_close(
+                        w.views["scale"][sid], raw_tensors[f"L1.e{eid}.scale"]
+                    )
+        assert saw_scratch
+        assert int(pool.vram_slot_maps["L0"][0].item()) >= 0
 
-        # Zero-stall miss-list path updates live gpu_slot_maps automatically.
-        pairs, in_scratch, rem = pool.stage_misses("L1", [2, 3], bypass=False)
-        assert not in_scratch and pairs and not rem
-        for eid, sid in pairs:
-            assert int(pool.gpu_slot_maps["L1"][eid].item()) == sid
-            torch.testing.assert_close(
-                pool.views["scale"][sid], raw_tensors[f"L1.e{eid}.scale"]
-            )
-        pool.release_wave([s for _, s in pairs], in_scratch=False)
+        pool.hit_counts["L1"][2] = 16
+        assert pool.promote(max_promotions=1) == 1
+        sid = int(pool.vram_slot_maps["L1"][2].item())
+        assert sid >= 0 and pool.vram_views is not None
+        torch.testing.assert_close(pool.vram_views["scale"][sid], raw_tensors["L1.e2.scale"])
+        assert int(pool.vram_slot_maps["L0"][0].item()) >= 0  # pinned survived promote!
         pool.unpin("L0", [0])
+        pool.unload()
 
 
 @GPU

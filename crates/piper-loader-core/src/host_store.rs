@@ -1382,6 +1382,57 @@ impl HostStore {
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0)))
     }
 
+    /// Populate `dst` directly from a registered weight's backing source (or
+    /// existing Tier 2a/2b cache) without admitting a duplicate copy into Tier 2a/2b.
+    pub fn populate_weight_into(&self, id: WeightId, dst: &mut [u8]) -> Result<()> {
+        let (cached_hit, miss_backing) = {
+            let mut g = self.inner.lock();
+            let nbytes = g
+                .registry
+                .get(&id)
+                .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0)))?
+                .nbytes();
+            if dst.len() < nbytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination slice {}B smaller than weight {}B",
+                    dst.len(),
+                    nbytes
+                )));
+            }
+            let cached_loc = if let Some(entry) = g.cached.get_mut(&id) {
+                entry.active_readers += 1;
+                Some((entry.tier, entry.span))
+            } else {
+                None
+            };
+            if let Some((tier, span)) = cached_loc {
+                let ptr = match tier {
+                    HostTier::Tier2aPinned => g.tier2a.ptr(span),
+                    HostTier::Tier2bPrivate => g.tier2b.ptr(span),
+                };
+                (Some((ptr, nbytes, EntryReadPin::new(self, id))), None)
+            } else {
+                let backing = g.registry[&id].clone();
+                (None, Some(backing))
+            }
+        };
+
+        if let Some((src_ptr, nbytes, _pin)) = cached_hit {
+            // SAFETY: `_pin` keeps `entry.active_readers > 0`, protecting `src_ptr`
+            // from eviction/demotion/unregistration until this copy completes.
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+            dst[..nbytes].copy_from_slice(src);
+            return Ok(());
+        }
+
+        let backing = miss_backing.expect("miss_backing populated when not cached");
+        let nbytes = backing.nbytes();
+        dst[..nbytes].fill(0);
+        self.populate_buffer(&backing, &mut dst[..nbytes])?;
+        self.inner.lock().disk_reads += 1;
+        Ok(())
+    }
+
     fn populate_buffer(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
         match backing {
             WeightBacking::File { fp, layout, nbytes } => {
