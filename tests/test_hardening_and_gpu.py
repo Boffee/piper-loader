@@ -279,11 +279,12 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     device = torch.device("cuda")
     hp_w = torch.randn(64, 64, dtype=torch.bfloat16)
     q_int8 = ConvRotInt8Tensor.from_hp(hp_w, group_size=64)
-    # Build uniform 4-bpw ConvRotTrellisTensor storage directly (works on both NVIDIA & AMD).
+    # Build 4-byte-aligned 1-D ConvRotTrellisTensor storage directly (works on both NVIDIA & AMD).
     q_trellis = ConvRotTrellisTensor.from_quantized(
-        bitstreams=torch.randint(0, 255, (64, 4, 8), dtype=torch.uint8),
+        bitstreams=torch.randint(0, 255, (64 * 4 * 8,), dtype=torch.uint8),
         block_scales=torch.randint(1, 200, (64, 4), dtype=torch.uint8),
         scale=torch.ones((64, 1), dtype=torch.float32) * 0.5,
+        row_offsets=torch.arange(0, 65 * 8, 8, dtype=torch.int32),
         block_size=16,
         group_size=64,
     )

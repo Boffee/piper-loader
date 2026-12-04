@@ -297,7 +297,7 @@ def test_expert_pool_hybrid_policies_pinning_capture_and_full_vram_mode() -> Non
 def _make_hybrid_format_cases(
     hidden: int = 256, inter: int = 256
 ) -> list[tuple[str, MoESlotLayout, list[MoEWeights], list[list[dict[str, torch.Tensor]]]]]:
-    """Build 2 layers x 4 experts for convrot_int8, uniform convrot_trellis, and 2-D variable-row trellis."""
+    """Build 2 layers x 4 experts for convrot_int8 and 1-D variable-row convrot_trellis."""
     cases: list[tuple[str, MoESlotLayout, list[MoEWeights], list[list[dict[str, torch.Tensor]]]]] = []
     num_e = 4
 
@@ -323,50 +323,7 @@ def _make_hybrid_format_cases(
         )
     cases.append(("convrot_int8", layout_i8, refs_i8, layers_i8))
 
-    # 2. Uniform ConvRot Trellis (4-bpw)
-    gu_out, gu_b, dn_b = 2 * inter, hidden // 256, inter // 256
-    layout_tu = MoESlotLayout.convrot_trellis(
-        hidden_size=hidden,
-        intermediate_size=inter,
-        gate_up_block_size=256,
-        down_block_size=256,
-        gate_up_bytes_per_block=128,
-        down_bytes_per_block=128,
-        group_size=64,
-    )
-    refs_tu, layers_tu = [], []
-    for seed in (61, 62):
-        g = torch.Generator().manual_seed(seed)
-        rw = MoEWeights.from_quantized(
-            gate_up_qdata=torch.randint(0, 256, (num_e, gu_out, gu_b, 128), dtype=torch.uint8, generator=g),
-            gate_up_block_scales=torch.randint(1, 120, (num_e, gu_out, gu_b), dtype=torch.uint8, generator=g),
-            gate_up_scale=torch.rand((num_e, gu_out), dtype=torch.float32, generator=g) * 0.02 + 0.005,
-            down_qdata=torch.randint(0, 256, (num_e, hidden, dn_b, 128), dtype=torch.uint8, generator=g),
-            down_block_scales=torch.randint(1, 120, (num_e, hidden, dn_b), dtype=torch.uint8, generator=g),
-            down_scale=torch.rand((num_e, hidden), dtype=torch.float32, generator=g) * 0.02 + 0.005,
-            logical_dtype=torch.bfloat16,
-            group_size=64,
-            gate_up_block_size=256,
-            down_block_size=256,
-        )
-        assert rw.gate_up_block_scales is not None and rw.down_block_scales is not None
-        refs_tu.append(rw)
-        layers_tu.append(
-            [
-                {
-                    "gate_up_qdata": rw.gate_up_qdata[e],
-                    "gate_up_block_scales": rw.gate_up_block_scales[e],
-                    "gate_up_scale": rw.gate_up_scale[e],
-                    "down_qdata": rw.down_qdata[e],
-                    "down_block_scales": rw.down_block_scales[e],
-                    "down_scale": rw.down_scale[e],
-                }
-                for e in range(num_e)
-            ]
-        )
-    cases.append(("trellis_uniform", layout_tu, refs_tu, layers_tu))
-
-    # 3. 2-D Variable-Row ConvRot Trellis
+    # 2. 1-D Variable-Row ConvRot Trellis
     r0, e0, gu0, dn0 = _make_varrow_trellis_moe(num_e, hidden_size=hidden, intermediate_size=inter, seed=71)
     r1, e1, gu1, dn1 = _make_varrow_trellis_moe(num_e, hidden_size=hidden, intermediate_size=inter, seed=72)
     layout_tv = MoESlotLayout.convrot_trellis(
@@ -395,6 +352,8 @@ def _ref_to_device(rw: MoEWeights, device: torch.device) -> MoEWeights:
         down_block_scales=None if rw.down_block_scales is None else rw.down_block_scales.to(device),
         gate_up_row_offsets=None if rw.gate_up_row_offsets is None else rw.gate_up_row_offsets.to(device),
         down_row_offsets=None if rw.down_row_offsets is None else rw.down_row_offsets.to(device),
+        gate_up_slot_offsets=None if rw.gate_up_slot_offsets is None else rw.gate_up_slot_offsets.to(device),
+        down_slot_offsets=None if rw.down_slot_offsets is None else rw.down_slot_offsets.to(device),
         gate_up_block_size=rw.gate_up_block_size,
         down_block_size=rw.down_block_size,
     )
@@ -513,22 +472,23 @@ def test_gpu_hybrid_zero_vram_mapped_host_bit_exact() -> None:
     topk_w = torch.full((4, 2), 0.5, dtype=torch.bfloat16, device=device)
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_private_bytes=0)
 
-    _, layout_i8, refs_i8, layers_i8 = _make_hybrid_format_cases(hidden, inter)[0]
-    y_ref0 = moe_ffn(x, _ref_to_device(refs_i8[0], device), topk_ids, topk_w)
-    pool0 = ExpertPool(host, layout_i8.schema, device=device)
-    pool0.register_group("L0", layers_i8[0])
-    assert pool0.load(max_slots=0) == 0
-    with pool0.views() as h0:
-        assert h0.vram_views is None and h0.host_views is not None
-        y_host = moe_ffn(
-            x,
-            layout_i8.wrap_views(h0.host_views),
-            topk_ids,
-            topk_w,
-            expert_to_slot=h0.host_slot_maps["L0"],
-        )
-    assert torch.equal(y_host, y_ref0)
-    pool0.unload()
+    for tag, layout_case, refs_case, layers_case in _make_hybrid_format_cases(hidden, inter):
+        y_ref0 = moe_ffn(x, _ref_to_device(refs_case[0], device), topk_ids, topk_w)
+        pool0 = ExpertPool(host, layout_case.schema, device=device)
+        pool0.register_group("L0", layers_case[0])
+        assert pool0.load(max_slots=0) == 0
+        with pool0.views() as h0:
+            assert h0.vram_views is None and h0.host_views is not None
+            y_host = moe_ffn(
+                x,
+                layout_case.wrap_views(h0.host_views),
+                topk_ids,
+                topk_w,
+                expert_to_slot=h0.host_slot_maps["L0"],
+            )
+        assert torch.equal(y_host, y_ref0), f"{tag} 0-VRAM mapped-host mismatch"
+        pool0.unload()
+        gc.collect()
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")

@@ -28,16 +28,20 @@ def _make_varrow_trellis_moe(
     block_size: int = 256,
     seed: int = 17,
 ) -> tuple[MoEWeights, list[dict[str, torch.Tensor]], int, int]:
-    """Construct variable-row 2-D ConvRotTrellis MoEWeights + per-expert packed field dicts."""
+    """Construct 4-byte-aligned 1-D variable-row ConvRotTrellis MoEWeights + per-expert field dicts."""
     gen = torch.Generator().manual_seed(seed)
     gate_up_out = 2 * intermediate_size
     gu_blocks = hidden_size // block_size
     dn_blocks = intermediate_size // block_size
     widths_pattern = [64, 96, 128]
 
-    def _proj(out_f: int, blocks: int) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    def _proj(
+        out_f: int, blocks: int
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
         q_list: list[torch.Tensor] = []
         row_offs = torch.zeros((num_experts, out_f + 1), dtype=torch.int32)
+        slot_offs: list[int] = []
+        cursor = 0
         for e in range(num_experts):
             w = torch.tensor(
                 [widths_pattern[(r + e) % len(widths_pattern)] for r in range(out_f)],
@@ -46,37 +50,35 @@ def _make_varrow_trellis_moe(
             row_offs[e, 1:] = torch.cumsum(w, dim=0)
             nbytes = int(row_offs[e, -1].item()) * blocks
             q_list.append(torch.randint(0, 256, (nbytes,), dtype=torch.uint8, generator=gen))
+            slot_offs.append(cursor)
+            cursor += nbytes
         max_bytes = max(int(q.numel()) for q in q_list)
+        q1d = torch.cat(q_list)
         bscales = torch.randint(1, 200, (num_experts, out_f, blocks), dtype=torch.uint8, generator=gen)
         scales = torch.rand((num_experts, out_f), dtype=torch.float32, generator=gen) + 0.1
-        return q_list, bscales, scales, row_offs, max_bytes
+        return q_list, q1d, torch.tensor(slot_offs, dtype=torch.int64), bscales, scales, row_offs, max_bytes
 
-    gu_qs, gu_bs, gu_sc, gu_ro, gu_max = _proj(gate_up_out, gu_blocks)
-    dn_qs, dn_bs, dn_sc, dn_ro, dn_max = _proj(hidden_size, dn_blocks)
+    gu_qs, gu_q1d, gu_so, gu_bs, gu_sc, gu_ro, gu_max = _proj(gate_up_out, gu_blocks)
+    dn_qs, dn_q1d, dn_so, dn_bs, dn_sc, dn_ro, dn_max = _proj(hidden_size, dn_blocks)
 
-    gu_q2d = torch.zeros((num_experts, gu_max), dtype=torch.uint8)
-    dn_q2d = torch.zeros((num_experts, dn_max), dtype=torch.uint8)
-    experts: list[dict[str, torch.Tensor]] = []
-    for e in range(num_experts):
-        gu_q2d[e, : gu_qs[e].numel()] = gu_qs[e]
-        dn_q2d[e, : dn_qs[e].numel()] = dn_qs[e]
-        experts.append(
-            {
-                "gate_up_qdata": gu_qs[e],
-                "gate_up_block_scales": gu_bs[e],
-                "gate_up_scale": gu_sc[e],
-                "gate_up_row_offsets": gu_ro[e],
-                "down_qdata": dn_qs[e],
-                "down_block_scales": dn_bs[e],
-                "down_scale": dn_sc[e],
-                "down_row_offsets": dn_ro[e],
-            }
-        )
+    experts: list[dict[str, torch.Tensor]] = [
+        {
+            "gate_up_qdata": gu_qs[e],
+            "gate_up_block_scales": gu_bs[e],
+            "gate_up_scale": gu_sc[e],
+            "gate_up_row_offsets": gu_ro[e],
+            "down_qdata": dn_qs[e],
+            "down_block_scales": dn_bs[e],
+            "down_scale": dn_sc[e],
+            "down_row_offsets": dn_ro[e],
+        }
+        for e in range(num_experts)
+    ]
 
     ref = MoEWeights.from_quantized(
-        gate_up_qdata=gu_q2d,
+        gate_up_qdata=gu_q1d,
         gate_up_scale=gu_sc,
-        down_qdata=dn_q2d,
+        down_qdata=dn_q1d,
         down_scale=dn_sc,
         logical_dtype=torch.bfloat16,
         group_size=64,
@@ -85,6 +87,8 @@ def _make_varrow_trellis_moe(
         down_block_scales=dn_bs,
         gate_up_row_offsets=gu_ro,
         down_row_offsets=dn_ro,
+        gate_up_slot_offsets=gu_so,
+        down_slot_offsets=dn_so,
         gate_up_block_size=block_size,
         down_block_size=block_size,
     )
@@ -212,25 +216,18 @@ def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
         assert layout.wrap_views(pool.scratch_views).num_slots == 1
         pool.unload()
 
-    # 2. Uniform ConvRot Trellis
-    tu = MoESlotLayout.convrot_trellis(
-        hidden_size=256,
-        intermediate_size=256,
-        gate_up_block_size=256,
-        down_block_size=256,
-        gate_up_bytes_per_block=128,
-        down_bytes_per_block=128,
-    )
-    pool_u = ExpertPool(host, tu.schema, device="cpu", tickets=TicketRing(rt))
-    pool_u.register_group("L0", _dummy_experts(tu.schema, 2))
-    pool_u.load(max_slots=2)
-    assert pool_u.vram_views is not None
-    mwu = tu.wrap_views(pool_u.vram_views)
-    assert mwu.weight_format == "convrot_trellis" and mwu.gate_up_row_offsets is None
-    assert mwu.gate_up_qdata.data_ptr() == pool_u.vram_views["gate_up_qdata"].data_ptr()
-    pool_u.unload()
+    # 2. 1-D variable-row ConvRot Trellis (4-byte-aligned slot drawers + static slot_offsets)
+    for bad_bytes in (0, -4, 4098):
+        with pytest.raises(ValueError, match="multiple of 4"):
+            MoESlotLayout.convrot_trellis(
+                hidden_size=256,
+                intermediate_size=256,
+                gate_up_block_size=256,
+                down_block_size=256,
+                gate_up_slot_bytes=bad_bytes,
+                down_slot_bytes=2048,
+            )
 
-    # 3. 2-D variable-row ConvRot Trellis
     tv = MoESlotLayout.convrot_trellis(
         hidden_size=256,
         intermediate_size=256,
@@ -240,12 +237,41 @@ def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
         down_slot_bytes=2048,
     )
     pool_v = ExpertPool(host, tv.schema, device="cpu", tickets=TicketRing(rt))
-    pool_v.register_group("L0", _dummy_experts(tv.schema, 2))
-    pool_v.load(max_slots=2)
-    assert pool_v.vram_views is not None
-    mwv = tv.wrap_views(pool_v.vram_views)
-    assert mwv.weight_format == "convrot_trellis" and mwv.gate_up_row_offsets is not None
-    assert mwv.gate_up_qdata.data_ptr() == pool_v.vram_views["gate_up_qdata"].data_ptr()
+    pool_v.register_group("L0", _dummy_experts(tv.schema, 3))
+    with torch.inference_mode():
+        pool_v.load(max_slots=2, scratch_slots=1)
+    assert (
+        pool_v.vram_slab is not None
+        and pool_v.vram_views is not None
+        and pool_v.host_slab is not None
+        and pool_v.host_views is not None
+        and pool_v.scratch_views is not None
+    )
+    stride = tv.schema.record_stride
+    gu_off = tv.schema.field_by_name["gate_up_qdata"].record_offset
+    dn_off = tv.schema.field_by_name["down_qdata"].record_offset
+    for slab, views, nslots in (
+        (pool_v.vram_slab, pool_v.vram_views, 2),
+        (pool_v.host_slab, pool_v.host_views, 2),
+        (None, pool_v.scratch_views, 1),
+    ):
+        mwv = tv.wrap_views(views)
+        assert mwv.weight_format == "convrot_trellis" and mwv.num_slots == nslots
+        assert mwv.gate_up_qdata.ndim == 1 and mwv.down_qdata.ndim == 1
+        assert mwv.gate_up_qdata.data_ptr() == mwv.down_qdata.data_ptr()
+        if slab is not None:
+            assert mwv.gate_up_qdata.data_ptr() == slab.data_ptr()
+            assert mwv.gate_up_qdata.numel() == slab.numel()
+        assert mwv.gate_up_row_offsets is not None and mwv.down_row_offsets is not None
+        assert mwv.gate_up_slot_offsets is not None and mwv.down_slot_offsets is not None
+        assert not mwv.gate_up_slot_offsets.is_inference() and not mwv.down_slot_offsets.is_inference()
+        idx = torch.arange(nslots, dtype=torch.int64)
+        assert torch.equal(mwv.gate_up_slot_offsets, idx * stride + gu_off)
+        assert torch.equal(mwv.down_slot_offsets, idx * stride + dn_off)
+        # Repeated wrap_views() reuses the static precomputed slot_offsets (zero per-step allocations).
+        mwv2 = tv.wrap_views(views)
+        assert mwv2.gate_up_slot_offsets is mwv.gate_up_slot_offsets
+        assert mwv2.down_slot_offsets is mwv.down_slot_offsets
     pool_v.unload()
 
 
@@ -276,48 +302,6 @@ def test_gpu_moe_slot_layout_live_moe_ffn_parity_all_formats() -> None:
         hidden_size=hidden_size, intermediate_size=inter_size, group_size=64
     )
 
-    # Build uniform 4-bpw ConvRotTrellis storage directly (works on both AMD ROCm & NVIDIA CUDA).
-    gen = torch.Generator().manual_seed(37)
-    gu_out = 2 * inter_size
-    gu_blocks, dn_blocks = hidden_size // 256, inter_size // 256
-    ref_tru = MoEWeights.from_quantized(
-        gate_up_qdata=torch.randint(0, 256, (num_experts, gu_out, gu_blocks, 128), dtype=torch.uint8, generator=gen),
-        gate_up_block_scales=torch.randint(1, 200, (num_experts, gu_out, gu_blocks), dtype=torch.uint8, generator=gen),
-        gate_up_scale=torch.rand((num_experts, gu_out), dtype=torch.float32, generator=gen) + 0.1,
-        down_qdata=torch.randint(
-            0, 256, (num_experts, hidden_size, dn_blocks, 128), dtype=torch.uint8, generator=gen
-        ),
-        down_block_scales=torch.randint(
-            1, 200, (num_experts, hidden_size, dn_blocks), dtype=torch.uint8, generator=gen
-        ),
-        down_scale=torch.rand((num_experts, hidden_size), dtype=torch.float32, generator=gen) + 0.1,
-        logical_dtype=torch.bfloat16,
-        group_size=64,
-        gate_up_block_size=256,
-        down_block_size=256,
-    )
-    assert ref_tru.gate_up_block_scales is not None and ref_tru.down_block_scales is not None
-    exp_tru = [
-        {
-            "gate_up_qdata": ref_tru.gate_up_qdata[e],
-            "gate_up_block_scales": ref_tru.gate_up_block_scales[e],
-            "gate_up_scale": ref_tru.gate_up_scale[e],
-            "down_qdata": ref_tru.down_qdata[e],
-            "down_block_scales": ref_tru.down_block_scales[e],
-            "down_scale": ref_tru.down_scale[e],
-        }
-        for e in range(num_experts)
-    ]
-    layout_tru = MoESlotLayout.convrot_trellis(
-        hidden_size=hidden_size,
-        intermediate_size=inter_size,
-        gate_up_block_size=ref_tru.gate_up_block_size,
-        down_block_size=ref_tru.down_block_size,
-        gate_up_bytes_per_block=128,
-        down_bytes_per_block=128,
-        group_size=64,
-    )
-
     ref_trv, exp_trv, gu_max, dn_max = _make_varrow_trellis_moe(
         num_experts, hidden_size=hidden_size, intermediate_size=inter_size, block_size=256
     )
@@ -335,7 +319,6 @@ def test_gpu_moe_slot_layout_live_moe_ffn_parity_all_formats() -> None:
 
     for tag, layout, ref_cpu, experts in (
         ("int8", layout_int8, ref_int8, exp_int8),
-        ("trellis_uniform", layout_tru, ref_tru, exp_tru),
         ("trellis_varrow", layout_trv, ref_trv, exp_trv),
     ):
         ref_gpu = MoEWeights.from_quantized(
@@ -357,6 +340,12 @@ def test_gpu_moe_slot_layout_live_moe_ffn_parity_all_formats() -> None:
             ),
             down_row_offsets=(
                 None if ref_cpu.down_row_offsets is None else ref_cpu.down_row_offsets.to(device)
+            ),
+            gate_up_slot_offsets=(
+                None if ref_cpu.gate_up_slot_offsets is None else ref_cpu.gate_up_slot_offsets.to(device)
+            ),
+            down_slot_offsets=(
+                None if ref_cpu.down_slot_offsets is None else ref_cpu.down_slot_offsets.to(device)
             ),
             gate_up_block_size=ref_cpu.gate_up_block_size,
             down_block_size=ref_cpu.down_block_size,

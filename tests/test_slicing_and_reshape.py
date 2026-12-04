@@ -99,18 +99,6 @@ def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Te
     return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
 
 
-def _make_uniform_trellis(rows: int = 32, cols: int = 1024, seed: int = 1) -> ConvRotTrellisTensor:
-    gen = torch.Generator().manual_seed(seed)
-    blocks_per_row = cols // 256
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams=torch.randint(0, 256, (rows, blocks_per_row, 128), dtype=torch.uint8, generator=gen),
-        block_scales=torch.randint(1, 200, (rows, blocks_per_row), dtype=torch.uint8, generator=gen),
-        scale=torch.rand((rows, 1), dtype=torch.float32, generator=gen) + 0.1,
-        block_size=256,
-        group_size=64,
-    )
-
-
 def _make_varrow_trellis(rows: int = 32, cols: int = 1024, seed: int = 2) -> ConvRotTrellisTensor:
     gen = torch.Generator().manual_seed(seed)
     blocks_per_row = cols // 256
@@ -334,12 +322,11 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     torch.manual_seed(42)
     w_hp = torch.randn(32, 256, dtype=torch.bfloat16)
     q_int8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=64)
-    q_tru = _make_uniform_trellis(rows=32, cols=1024, seed=1)
     q_trv = _make_varrow_trellis(rows=32, cols=1024, seed=2)
 
     all_tensors: dict[str, torch.Tensor] = {}
     meta_map: dict[str, tuple[type[torch.Tensor], tuple[str, ...], dict[str, object], torch.Tensor]] = {}
-    for prefix, qw in (("int8", q_int8), ("tru", q_tru), ("trv", q_trv)):
+    for prefix, qw in (("int8", q_int8), ("trv", q_trv)):
         st, meta = qw.as_storage()
         for k, v in st.items():
             all_tensors[f"{prefix}.{k}"] = v
@@ -399,7 +386,7 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
             assert spec_kind in ("file", "cpu")
 
     # Verify I/O minimalism during planning:
-    # - INT8 and uniform Trellis perform ZERO disk reads.
+    # - INT8 performs ZERO disk reads.
     # - Variable-row Trellis split(2, dim=1) reads ONLY row_offsets ONCE (never bitstreams!).
     read_shapes: list[tuple[int, ...]] = []
     orig_read_cpu = FileSlice.read_cpu
@@ -412,7 +399,6 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     monkeypatch.setattr(FileSlice, "read_cpu", _spy_read_cpu)
 
     _spec_from_index(idx, "int8", *meta_map["int8"][:3]).split(128, dim=1)
-    _spec_from_index(idx, "tru", *meta_map["tru"][:3]).split(512, dim=1)
     assert read_shapes == []
 
     # Invalid dim or split sizes on variable-row Trellis must fail before reading row_offsets!
@@ -484,11 +470,10 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
     w_dense_bf16 = torch.randn(32, 256, dtype=torch.bfloat16)
     w_dense_fp16 = torch.randn(32, 256, dtype=torch.float16)
     q_int8 = ConvRotInt8Tensor.from_hp(torch.randn(32, 256, dtype=torch.bfloat16), group_size=64)
-    q_tru = _make_uniform_trellis(rows=32, cols=1024, seed=13)
     q_trv = _make_varrow_trellis(rows=32, cols=1024, seed=17)
 
     tensors: dict[str, torch.Tensor] = {"bf16": w_dense_bf16, "fp16": w_dense_fp16}
-    for prefix, qw in (("i8", q_int8), ("tru", q_tru), ("trv", q_trv)):
+    for prefix, qw in (("i8", q_int8), ("trv", q_trv)):
         st, _ = qw.as_storage()
         for k, v in st.items():
             tensors[f"{prefix}.{k}"] = v
@@ -511,8 +496,6 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
     # Quantized formats: direct load AND Trellis -> ConvRotInt8 transcode on GPU!
     cases: list[tuple[str, torch.Tensor, type[torch.Tensor] | None]] = [
         ("i8", q_int8, None),
-        ("tru", q_tru, ConvRotTrellisTensor),
-        ("tru", q_tru, ConvRotInt8Tensor),
         ("trv", q_trv, ConvRotTrellisTensor),
         ("trv", q_trv, ConvRotInt8Tensor),
     ]
@@ -727,7 +710,6 @@ def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
     q_int8_5d = ConvRotInt8Tensor.from_hp(
         torch.randn(16, 64, 3, 3, 3, dtype=torch.float16), group_size=64
     )
-    q_tr_unif = _make_uniform_trellis(rows=32, cols=512, seed=32)
     q_tr_var = _make_varrow_trellis(rows=32, cols=512, seed=33)
 
     tensors: dict[str, torch.Tensor] = {}
@@ -735,7 +717,6 @@ def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
     for prefix, qw in (
         ("i2d", q_int8_2d),
         ("i5d", q_int8_5d),
-        ("tu", q_tr_unif),
         ("tv", q_tr_var),
     ):
         st, meta = qw.as_storage()
@@ -751,6 +732,13 @@ def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
         for prefix, _, wtype, slot_names, meta in entries
     }
 
+    # Verify metadata after narrow() on variable-row Trellis while backing file exists.
+    col_tv = specs["tv"].narrow(1, 0, 256)
+    assert col_tv.shape == (32, 256)
+    assert col_tv.dtype is torch.bfloat16
+    assert col_tv.ndim == 2
+    assert col_tv.numel() == 32 * 256
+
     # Unlink backing file first to prove shape/dtype/ndim/numel perform zero disk I/O.
     ckpt.unlink()
     for prefix, qw, _, _, _ in entries:
@@ -762,18 +750,12 @@ def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
         # Repeated access hits cached logical metadata.
         assert spec.shape == tuple(qw.shape)
 
-    # Also verify metadata after narrow/split on int8 and uniform trellis (no cpu_validated_slots).
+    # Also verify metadata after narrow/split on int8 (no cpu_validated_slots).
     narrow_i2d = specs["i2d"].narrow(0, 8, 24)
     assert narrow_i2d.shape == (24, 128)
     assert narrow_i2d.dtype is torch.bfloat16
     assert narrow_i2d.ndim == 2
     assert narrow_i2d.numel() == 24 * 128
-
-    col_tu = specs["tu"].narrow(1, 0, 256)
-    assert col_tu.shape == (32, 256)
-    assert col_tu.dtype is torch.bfloat16
-    assert col_tu.ndim == 2
-    assert col_tu.numel() == 32 * 256
 
 
 def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Path) -> None:
