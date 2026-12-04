@@ -1783,6 +1783,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mkfifo = |p: &Path| {
             let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a live `CString`, so `c.as_ptr()` is a valid NUL-terminated
+            // pathname pointer for the duration of the `mkfifo` call.
             let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
             assert_eq!(rc, 0, "mkfifo failed for {}", p.display());
         };

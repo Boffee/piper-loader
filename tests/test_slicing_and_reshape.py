@@ -818,47 +818,39 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         with pytest.raises(CheckpointError, match="regular file"):
             SafetensorsIndex.open(fifo)
 
-    # 2. QuantizedSpec._read_cpu_slots() caps oversized FileSlice reads before touching disk.
-    oversized_elems = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
-    oversized_bytes = oversized_elems * 4
-    big_st = _write_raw(
-        "big_offsets.safetensors",
-        json.dumps(
-            {
-                "row_offsets": {
-                    "dtype": "I32",
-                    "shape": [oversized_elems],
-                    "data_offsets": [0, oversized_bytes],
-                }
-            }
-        ),
-        oversized_bytes,
-    )
+    # 2. Public QuantizedSpec.narrow()/split() and validate_cpu_slots_if_required() cap
+    # oversized `row_offsets` reads on a real ConvRotTrellisTensor before touching disk.
+    rows = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
+    slots_meta: list[tuple[str, str, list[int], int]] = [
+        ("bitstreams", "U8", [1], 1),
+        ("block_scales", "U8", [rows, 1], rows),
+        ("scale", "F32", [rows, 1], rows * 4),
+        ("row_offsets", "I32", [rows + 1], (rows + 1) * 4),
+    ]
+    hdr_obj: dict[str, object] = {}
+    off = 0
+    for sname, sdtype, sshape, snbytes in slots_meta:
+        hdr_obj[sname] = {"dtype": sdtype, "shape": sshape, "data_offsets": [off, off + snbytes]}
+        off += snbytes
+    big_st = _write_raw("big_trellis.safetensors", json.dumps(hdr_obj), off)
     big_idx = SafetensorsIndex.open(big_st)
     big_st.unlink()  # proves max_bytes triggers before touching disk!
 
-    class _StubQuant:
-        cpu_validated_slots = ("row_offsets",)
+    from piper_loader.quantized import register_quantized, validate_cpu_slots_if_required
 
-    from piper_loader.quantized import RegisteredQuantized, validate_cpu_slots_if_required
-
-    spec = QuantizedSpec(_StubQuant, {"row_offsets": big_idx["row_offsets"]}, {})
+    spec = QuantizedSpec(
+        ConvRotTrellisTensor,
+        {sname: big_idx[sname] for sname, _, _, _ in slots_meta},
+        {"block_size": 256, "group_size": 64, "dtype": torch.bfloat16},
+    )
     with pytest.raises(ValueError, match="exceeds max_bytes"):
-        spec._read_cpu_slots()
+        spec.narrow(0, 0, 1)
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        spec.split([1, rows - 1], dim=0)
 
-    # Sibling path `validate_cpu_slots_if_required` must enforce the same 16 MiB cap before reading!
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    wid = host.register(big_idx["row_offsets"])
-    reg = RegisteredQuantized(
-        spec=spec,
-        slot_names=("row_offsets",),
-        slot_weight_ids=(wid,),
-        slot_shapes=((oversized_elems,),),
-        slot_dtypes=(torch.int32,),
-        resolved_active_type=_StubQuant,
-        gpu_bytes=oversized_bytes,
-    )
+    reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
 
