@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.1.0rc2] - 2026-12-04
+
 ### Added
 
 - `ExpertPool` lifecycle & VRAM budgeting (`load(max_slots=... | vram_budget=...)`,
