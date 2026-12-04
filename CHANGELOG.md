@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.1.0rc3] - 2026-12-04
+
 ### Added
 
 - `SafetensorsIndex.shard_metadata()` (per-shard `__metadata__` keyed by shard

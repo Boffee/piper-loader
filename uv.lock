@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 resolution-markers = [
     "sys_platform == 'linux' or sys_platform == 'win32'",
@@ -432,7 +432,7 @@ wheels = [
 
 [[package]]
 name = "piper-loader"
-version = "0.1.0rc2"
+version = "0.1.0rc3"
 source = { editable = "." }
 dependencies = [
     { name = "piper-kernels" },
