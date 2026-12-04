@@ -438,14 +438,25 @@ class ExpertPool:
         return self._total_experts * 4
 
     @property
+    def _slot_offset_bytes_per_slot(self) -> int:
+        return 8 * sum(1 for f in self.schema.fields if f.variable_bytes)
+
+    def _vram_bytes_for(self, target_slots: int, scratch_slots: int) -> int:
+        cold = max(0, self._total_experts - target_slots)
+        is_hybrid = target_slots > 0 and cold > 0
+        host_slots = cold + 1 if is_hybrid else cold
+        map_mult = 3 if is_hybrid else 1
+        return (
+            (target_slots + scratch_slots) * self.schema.record_stride
+            + map_mult * self.slot_map_bytes
+            + (target_slots + scratch_slots + host_slots) * self._slot_offset_bytes_per_slot
+        )
+
+    @property
     def vram_bytes(self) -> int:
         if not self.is_loaded:
             return 0
-        map_mult = 3 if (self.max_slots > 0 and self.host_slots > 0) else 1
-        return (
-            (self.max_slots + self.scratch_slots) * self.schema.record_stride
-            + map_mult * self.slot_map_bytes
-        )
+        return self._vram_bytes_for(self.max_slots, self.scratch_slots)
 
     @property
     def mapped_host_bytes(self) -> int:
@@ -516,18 +527,20 @@ class ExpertPool:
         if sc < 0:
             raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
         stride = self.schema.record_stride
+        off = self._slot_offset_bytes_per_slot
+        slot_unit = stride + off
         total = self._total_experts
-        if total > 0 and budget >= (total + sc) * stride + self.slot_map_bytes:
+        if total > 0 and budget >= self._vram_bytes_for(total, sc):
             if cap_to_registered:
                 return total
-            return (budget - sc * stride - self.slot_map_bytes) // stride
-        avail = budget - sc * stride - 3 * self.slot_map_bytes
+            return (budget - sc * slot_unit - self.slot_map_bytes) // slot_unit
+        if total == 0:
+            avail = budget - sc * slot_unit
+            return 0 if avail <= 0 else avail // slot_unit
+        avail = budget - sc * slot_unit - 3 * self.slot_map_bytes - (total + 1) * off
         if avail <= 0:
             return 0
-        slots = avail // stride
-        if cap_to_registered and total > 0:
-            slots = min(slots, total)
-        return slots
+        return avail // stride
 
     def _resolve_target_slots(
         self,
@@ -547,8 +560,7 @@ class ExpertPool:
         if vram_budget is not None:
             budget = _require_int(vram_budget, "vram_budget")
             target = self.slots_for_budget(budget, scratch_slots=sc)
-            map_mult = 3 if 0 < target < total else 1
-            min_bytes = (target + sc) * self.schema.record_stride + map_mult * self.slot_map_bytes
+            min_bytes = self._vram_bytes_for(target, sc)
             if budget < min_bytes:
                 raise ValueError(
                     f"vram_budget={budget} cannot fit slot maps/scratch ({min_bytes}B required)."

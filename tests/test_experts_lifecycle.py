@@ -275,6 +275,76 @@ def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
     pool_v.unload()
 
 
+def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
+    """Variable-byte Trellis schemas include static int64 slot_offsets in vram_bytes and budgets."""
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
+    tv = MoESlotLayout.convrot_trellis(
+        hidden_size=256,
+        intermediate_size=256,
+        gate_up_block_size=256,
+        down_block_size=256,
+        gate_up_slot_bytes=4096,
+        down_slot_bytes=2048,
+    )
+    pool = ExpertPool(host, tv.schema, device="cpu", tickets=TicketRing(rt))
+    stride = tv.schema.record_stride
+    off = 16  # 2 variable_bytes fields (gate_up_qdata, down_qdata) * 8B int64 per slot
+    slot_unit = stride + off
+
+    # Before registering groups (total == 0), each slot costs stride + 16B.
+    assert pool.slots_for_budget(3 * slot_unit - 1, scratch_slots=1) == 1
+    assert pool.slots_for_budget(3 * slot_unit, scratch_slots=1) == 2
+
+    experts = [{f.name: torch.zeros(f.shape, dtype=f.dtype) for f in tv.schema.fields} for _ in range(4)]
+    pool.register_group("L0", experts)
+    smap_b = pool.slot_map_bytes
+    sc = 1
+
+    # 1. Exact 0-VRAM minimum budget (scratch + host slot_offsets + 1x slot map).
+    zero_min = sc * slot_unit + smap_b + 4 * off
+    with pytest.raises(ValueError, match="cannot fit"):
+        pool.load(vram_budget=zero_min - 1, scratch_slots=sc)
+    assert pool.load(vram_budget=zero_min, scratch_slots=sc) == 0
+    assert pool.vram_bytes == zero_min
+
+    # 2. Exact hybrid budget for 2 VRAM + 3 host (2 cold + 1 spare) + 1 scratch + 3x maps.
+    hybrid_2 = (2 + sc) * stride + 3 * smap_b + (4 + 1 + sc) * off
+    assert pool.slots_for_budget(hybrid_2 - 1, scratch_slots=sc) == 1
+    assert pool.slots_for_budget(hybrid_2, scratch_slots=sc) == 2
+    assert pool.load(vram_budget=hybrid_2, scratch_slots=sc) == 2
+    assert pool.host_slots == 3 and pool.vram_bytes == hybrid_2
+    assert pool.vram_views is not None and pool.host_views is not None and pool.scratch_views is not None
+    # Verify vram_bytes equals exact sum of device slabs, maps, hit_counts, and static slot_offsets.
+    actual_bytes = (
+        (pool.max_slots + pool.scratch_slots) * stride
+        + 3 * smap_b
+        + sum(
+            mw.gate_up_slot_offsets.nbytes + mw.down_slot_offsets.nbytes
+            for mw in (
+                tv.wrap_views(pool.vram_views),
+                tv.wrap_views(pool.host_views),
+                tv.wrap_views(pool.scratch_views),
+            )
+            if mw.gate_up_slot_offsets is not None and mw.down_slot_offsets is not None
+        )
+    )
+    assert pool.vram_bytes == actual_bytes
+
+    # 3. Exact full-VRAM budget (4 VRAM + 1 scratch + 1x map, 0 host).
+    full_min = (4 + sc) * slot_unit + smap_b
+    assert pool.slots_for_budget(full_min - 1, scratch_slots=sc) < 4
+    assert pool.slots_for_budget(full_min, scratch_slots=sc) == 4
+    assert pool.load(vram_budget=full_min, scratch_slots=sc) == 4
+    assert pool.is_all_vram and pool.vram_bytes == full_min
+
+    # 4. Uncapped full-VRAM slot calculation also accounts for per-slot offset bytes.
+    uncapped_6 = (6 + sc) * slot_unit + smap_b
+    assert pool.slots_for_budget(uncapped_6 - 1, scratch_slots=sc, cap_to_registered=False) == 5
+    assert pool.slots_for_budget(uncapped_6, scratch_slots=sc, cap_to_registered=False) == 6
+    pool.unload()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_gpu_moe_slot_layout_live_moe_ffn_parity_all_formats() -> None:
     """Zero-copy ExpertPool slab views -> MoEWeights -> live piper_kernels.ops.moe_ffn parity."""
