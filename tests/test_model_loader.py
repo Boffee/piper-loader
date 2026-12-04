@@ -419,6 +419,57 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     assert loader.streamer_stats()["hits"] == 1
 
 
+def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None:
+    torch.manual_seed(410)
+    ref = _HybridDit(dim=16, n_double=2, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "atomic_claim.safetensors")
+    _, ring, host = _fake_host()
+
+    loader = ModelLoader(
+        ref, idx, host=host, device="cpu", offload=(ref.double_blocks, ref.single_blocks), tickets=ring
+    )
+    loader.load(vram_budget=0, streaming_slots_per_layout=1)
+
+    expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
+    ctx_entered = threading.Event()
+    ctx_release = threading.Event()
+    orig_device_ctx = loader._device_ctx
+    block_prefetch_thread = threading.local()
+
+    def gating_device_ctx():
+        if getattr(block_prefetch_thread, "pause", False):
+            ctx_entered.set()
+            assert ctx_release.wait(timeout=5.0)
+        return orig_device_ctx()
+
+    loader._device_ctx = gating_device_ctx  # type: ignore[method-assign]
+    racer_err: list[BaseException] = []
+
+    def run_paused_prefetch() -> None:
+        block_prefetch_thread.pause = True
+        try:
+            with use(ref.embed, loader, prefetch=ref.double_blocks[1]):
+                pass
+        except BaseException as exc:  # pragma: no cover - asserted empty
+            racer_err.append(exc)
+
+    racer = threading.Thread(target=run_paused_prefetch)
+    racer.start()
+    try:
+        assert ctx_entered.wait(timeout=5.0)
+        with use(ref.double_blocks[0], loader):
+            ctx_release.set()
+            racer.join(timeout=5.0)
+            torch.testing.assert_close(ref.double_blocks[0].fc1.weight.data, expected_w0)
+            with pytest.raises(RuntimeError, match="while a streamed block is active"):
+                loader.unload()
+    finally:
+        ctx_release.set()
+        racer.join(timeout=5.0)
+        loader._device_ctx = orig_device_ctx  # type: ignore[method-assign]
+    assert not racer_err
+
+
 def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Path) -> None:
     torch.manual_seed(404)
     ref = _HybridDit(dim=16, n_double=2, n_single=2)

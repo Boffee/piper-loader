@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -349,6 +350,9 @@ class ModelLoader:
       per-block forward overhead (100% CUDA/HIP Graph safe).
     - `unload()` frees all GPU weight buffers and restores `meta` placeholders
       while keeping registered records warm in `HostStore` RAM.
+    - Each `ModelLoader` owns one `nn.Module` instance; for single-process
+      multi-GPU execution, create one `ModelLoader` per GPU replica sharing one
+      :class:`HostStore`.
     """
 
     def __init__(
@@ -386,6 +390,7 @@ class ModelLoader:
         self._loaded = False
         self._vram_budget: int | None = None
         self._streaming_slots_per_layout = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT
+        self._slot_lock = threading.Lock()
         self._active_stream_depth = 0
         self._stream_seq = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
@@ -524,9 +529,11 @@ class ModelLoader:
                 torch.cuda.current_stream(self.device).synchronize()
 
     def _require_idle(self, op: str) -> None:
-        if self._active_stream_depth > 0 or any(
-            s.in_use for pool in self._slots_by_layout.values() for s in pool
-        ):
+        with self._slot_lock:
+            active = self._active_stream_depth > 0 or any(
+                s.in_use for pool in self._slots_by_layout.values() for s in pool
+            )
+        if active:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
 
     def _choose_pinned_count(self, vram_budget: int | None, slots_per_layout: int) -> int:
@@ -842,30 +849,74 @@ class ModelLoader:
             )
         return None
 
+    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_Slot, bool, int]:
+        """Atomically claim a cache hit or reserve an idle slot for staging."""
+        with self._slot_lock:
+            pool = self._slots_by_layout[unit.layout_key]
+            hit = next((s for s in pool if not s.in_use and s.resident == key), None)
+            if hit is not None:
+                hit.in_use = True
+                self._stream_seq += 1
+                hit.last_use = self._stream_seq
+                self._stats["hits"] += 1
+                return hit, True, hit.ready_ticket
+            chosen = _pick_idle_slot(pool)
+            if chosen is None:
+                raise RuntimeError(
+                    f"No idle GPU streaming slot available for block {unit.unit_id}."
+                )
+            chosen.in_use = True
+            prev_reader = chosen.reader_ticket
+            self._stats["misses"] += 1
+            if chosen.resident is not None:
+                self._stats["evictions"] += 1
+            chosen.resident = None
+            chosen.ready_ticket = 0
+            return chosen, False, prev_reader
+
+    def _claim_slot_for_prefetch(
+        self, unit: _Unit, key: tuple[int, int]
+    ) -> tuple[_Slot, int] | None:
+        """Atomically reserve an idle slot for best-effort prefetch, or return `None`."""
+        with self._slot_lock:
+            pool = self._slots_by_layout[unit.layout_key]
+            if any(s.resident == key for s in pool):
+                return None
+            slot = _pick_idle_slot(pool)
+            if slot is None:
+                return None
+            slot.in_use = True
+            prev_reader = slot.reader_ticket
+            if slot.resident is not None:
+                self._stats["evictions"] += 1
+            self._stats["prefetches"] += 1
+            slot.resident = None
+            slot.ready_ticket = 0
+            return slot, prev_reader
+
     def _stage_slot(
         self,
         slot: _Slot,
         unit: _Unit,
+        key: tuple[int, int],
+        prev_reader: int,
         copy_s: int,
         comp_s: int | None,
         *,
         cache_in_ram: bool,
         mark_in_use: bool,
     ) -> None:
-        # Reserve the slot (`in_use=True`) and order copy_s behind any previous
-        # compute_stream reader BEFORE clearing `resident` or releasing the GIL in
-        # `transfer_batch()`. `resident` and `ready_ticket` are published only after
-        # staging completes so no concurrent caller can hit or evict a half-staged slot.
-        slot.in_use = True
+        # `slot` is already exclusively reserved (`in_use=True`, `resident=None`) by
+        # `_claim_slot_*`. Order `copy_s` behind `prev_reader` first so a wait error
+        # releases `in_use` without clobbering the live compute-stream `reader_ticket`.
         try:
-            if slot.reader_ticket != 0:
-                self.tickets.wait_on_stream(copy_s, slot.reader_ticket)
+            if prev_reader != 0:
+                self.tickets.wait_on_stream(copy_s, prev_reader)
         except BaseException:
-            slot.in_use = False
+            with self._slot_lock:
+                slot.in_use = False
             raise
 
-        slot.resident = None
-        slot.ready_ticket = 0
         try:
             self.host.transfer_batch(
                 unit.flat_weight_ids,
@@ -879,38 +930,42 @@ class ModelLoader:
             if comp_s is not None:
                 self.tickets.wait_on_stream(comp_s, ready)
         except BaseException:
+            drain = prev_reader
             with contextlib.suppress(Exception):
-                slot.reader_ticket = self.tickets.stamp(copy_s)
-            slot.ready_ticket = 0
-            slot.resident = None
-            slot.in_use = False
+                drain = self.tickets.stamp(copy_s)
+            with self._slot_lock:
+                slot.reader_ticket = drain
+                slot.ready_ticket = 0
+                slot.resident = None
+                slot.in_use = False
             raise
-        self._stream_seq += 1
-        slot.ready_ticket = ready
-        slot.last_use = self._stream_seq
-        slot.resident = (unit.unit_id, self._adapter_plan.epoch)
-        slot.in_use = mark_in_use
+        with self._slot_lock:
+            self._stream_seq += 1
+            slot.ready_ticket = ready
+            slot.last_use = self._stream_seq
+            slot.resident = key
+            slot.in_use = mark_in_use
 
     def _release_slot(self, slot: _Slot, comp_s: int) -> None:
-        slot.reader_ticket = self.tickets.stamp(comp_s)
-        slot.in_use = False
+        ticket = self.tickets.stamp(comp_s)
+        with self._slot_lock:
+            slot.reader_ticket = ticket
+            slot.in_use = False
 
     def _prefetch_unit(self, next_unit: _Unit, *, cache_in_ram: bool) -> None:
-        pool = self._slots_by_layout[next_unit.layout_key]
         key = (next_unit.unit_id, self._adapter_plan.epoch)
-        if any(s.resident == key for s in pool):
-            return
-        slot = _pick_idle_slot(pool)
-        if slot is None:
-            return
-        if slot.resident is not None:
-            self._stats["evictions"] += 1
-        self._stats["prefetches"] += 1
         with self._device_ctx():
+            copy_s = self._copy_stream()
+            claimed = self._claim_slot_for_prefetch(next_unit, key)
+            if claimed is None:
+                return
+            slot, prev_reader = claimed
             self._stage_slot(
                 slot,
                 next_unit,
-                self._copy_stream(),
+                key,
+                prev_reader,
+                copy_s,
                 None,
                 cache_in_ram=cache_in_ram,
                 mark_in_use=False,
@@ -938,31 +993,28 @@ class ModelLoader:
             yield
             return
 
-        pool = self._slots_by_layout[unit.layout_key]
         key = (unit.unit_id, self._adapter_plan.epoch)
         with self._device_ctx():
             comp_s = self._compute_stream()
             copy_s = self._copy_stream()
-            hit_slot = next((s for s in pool if not s.in_use and s.resident == key), None)
-            if hit_slot is not None:
-                self.tickets.wait_on_stream(comp_s, hit_slot.ready_ticket)
-                slot = hit_slot
-                slot.in_use = True
-                self._stream_seq += 1
-                slot.last_use = self._stream_seq
-                self._stats["hits"] += 1
+            slot, is_hit, ticket = self._claim_slot_for_enter(unit, key)
+            if is_hit:
+                try:
+                    self.tickets.wait_on_stream(comp_s, ticket)
+                except BaseException:
+                    with self._slot_lock:
+                        slot.in_use = False
+                    raise
             else:
-                chosen = _pick_idle_slot(pool)
-                if chosen is None:
-                    raise RuntimeError(
-                        f"No idle GPU streaming slot available for block {unit.unit_id}."
-                    )
-                slot = chosen
-                self._stats["misses"] += 1
-                if slot.resident is not None:
-                    self._stats["evictions"] += 1
                 self._stage_slot(
-                    slot, unit, copy_s, comp_s, cache_in_ram=cache_in_ram, mark_in_use=True
+                    slot,
+                    unit,
+                    key,
+                    ticket,
+                    copy_s,
+                    comp_s,
+                    cache_in_ram=cache_in_ram,
+                    mark_in_use=True,
                 )
 
             try:
@@ -973,16 +1025,19 @@ class ModelLoader:
                 self._release_slot(slot, comp_s)
                 raise
 
-        self._active_stream_depth += 1
+        with self._slot_lock:
+            self._active_stream_depth += 1
         try:
             yield
         finally:
-            self._active_stream_depth -= 1
+            with self._slot_lock:
+                self._active_stream_depth -= 1
             with self._device_ctx():
                 self._release_slot(slot, self._compute_stream())
 
     def streamer_stats(self) -> dict[str, int]:
-        return dict(self._stats)
+        with self._slot_lock:
+            return dict(self._stats)
 
 
 def _resolve_next_target(
