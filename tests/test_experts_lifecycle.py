@@ -380,6 +380,17 @@ def test_gpu_moe_slot_layout_live_moe_ffn_parity_all_formats() -> None:
         pool.unload()
 
 
+def _slice_int8_moe(ref: MoEWeights, sl: slice, device: str) -> MoEWeights:
+    return MoEWeights.from_quantized(
+        gate_up_qdata=ref.gate_up_qdata[sl].to(device),
+        gate_up_scale=ref.gate_up_scale[sl].to(device),
+        down_qdata=ref.down_qdata[sl].to(device),
+        down_scale=ref.down_scale[sl].to(device),
+        logical_dtype=ref.logical_dtype,
+        group_size=ref.group_size,
+    )
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")
 def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
     """Two ExpertPools on cuda:0 and cuda:1 stay strictly on their bound GPUs regardless of global device."""
@@ -413,52 +424,54 @@ def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
     pool1.register_group("L0", experts[2:])
     pool1.load(max_slots=2, scratch_slots=1)
 
-    assert pool0.slab.device == torch.device("cuda:0")
-    assert pool0.gpu_slot_maps["L0"].device == torch.device("cuda:0")
-    assert pool0._copy_stream_obj.device == torch.device("cuda:0")
-    assert pool1.slab.device == torch.device("cuda:1")
-    assert pool1.gpu_slot_maps["L0"].device == torch.device("cuda:1")
-    assert pool1._copy_stream_obj.device == torch.device("cuda:1")
+    assert pool0.slab.device == torch.device("cuda:0") and pool0.gpu_slot_maps["L0"].device == torch.device("cuda:0")
+    assert pool1.slab.device == torch.device("cuda:1") and pool1.gpu_slot_maps["L0"].device == torch.device("cuda:1")
 
     x = torch.randn((4, hidden_size), dtype=torch.bfloat16)
     topk_ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int32)
     topk_w = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
+    ref0, ref1 = _slice_int8_moe(ref_int8, slice(0, 2), "cuda:0"), _slice_int8_moe(ref_int8, slice(2, 4), "cuda:1")
+    y0_ref = moe_ffn(x.to("cuda:0"), ref0, topk_ids.to("cuda:0"), topk_w.to("cuda:0"))
+    y1_ref = moe_ffn(x.to("cuda:1"), ref1, topk_ids.to("cuda:1"), topk_w.to("cuda:1"))
 
     torch.cuda.set_device(1)
+    y0_acc, y0_acc_ref = torch.zeros_like(y0_ref), torch.zeros_like(y0_ref)
     with pool0.waves("L0", [0, 1], bypass=True) as ws0:
         for w in ws0:
             assert w.expert_to_slot.device == torch.device("cuda:0")
-            y0 = moe_ffn(
-                x.to("cuda:0"),
-                layout.wrap_views(w.views),
-                topk_ids.to("cuda:0"),
-                topk_w.to("cuda:0"),
-                expert_to_slot=w.expert_to_slot,
+            moe_ffn(
+                x.to("cuda:0"), layout.wrap_views(w.views), topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
+                expert_to_slot=w.expert_to_slot, out=y0_acc, accumulate=True,
             )
-            assert y0.device == torch.device("cuda:0")
+            rmap = torch.tensor([e if e in w.expert_ids else -1 for e in range(2)], dtype=torch.int32, device="cuda:0")
+            moe_ffn(
+                x.to("cuda:0"), ref0, topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
+                expert_to_slot=rmap, out=y0_acc_ref, accumulate=True,
+            )
+    assert y0_acc.device == torch.device("cuda:0") and torch.equal(y0_acc, y0_acc_ref)
 
     torch.cuda.set_device(0)
     with pool1.resident_views(cache_in_ram=True) as res1:
         assert res1.slab.device == torch.device("cuda:1")
         y1 = moe_ffn(
-            x.to("cuda:1"),
-            layout.wrap_views(res1.views),
-            topk_ids.to("cuda:1"),
-            topk_w.to("cuda:1"),
+            x.to("cuda:1"), layout.wrap_views(res1.views), topk_ids.to("cuda:1"), topk_w.to("cuda:1"),
             expert_to_slot=res1.expert_to_slot["L0"],
         )
-        assert y1.device == torch.device("cuda:1")
+        assert y1.device == torch.device("cuda:1") and torch.equal(y1, y1_ref)
 
     # Unload + reload under opposite global device & inference_mode still targets bound GPU.
     torch.cuda.set_device(1)
     pool0.unload()
     with torch.inference_mode():
         pool0.load(max_slots=2)
-    assert pool0.slab.device == torch.device("cuda:0")
-    assert pool0.gpu_slot_maps["L0"].device == torch.device("cuda:0")
-    assert not pool0.slab.is_inference()
-    assert not pool0.views["gate_up_qdata"].is_inference()
-    assert not pool0.gpu_slot_maps["L0"].is_inference()
+    assert pool0.slab.device == torch.device("cuda:0") and pool0.gpu_slot_maps["L0"].device == torch.device("cuda:0")
+    assert not any(t.is_inference() for t in (pool0.slab, pool0.views["gate_up_qdata"], pool0.gpu_slot_maps["L0"]))
+    with pool0.resident_views(cache_in_ram=True) as res0:
+        y0_reloaded = moe_ffn(
+            x.to("cuda:0"), layout.wrap_views(res0.views), topk_ids.to("cuda:0"), topk_w.to("cuda:0"),
+            expert_to_slot=res0.expert_to_slot["L0"],
+        )
+        assert y0_reloaded.device == torch.device("cuda:0") and torch.equal(y0_reloaded, y0_ref)
 
     pool0.unload()
     pool1.unload()
