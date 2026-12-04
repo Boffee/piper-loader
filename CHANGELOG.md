@@ -6,6 +6,12 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- `ExpertPool` lifecycle & VRAM budgeting (`load(max_slots=... | vram_budget=...)`,
+  `unload()`, `slots_for_budget()`, `is_loaded`, `vram_bytes`), strict per-device
+  scoping across streams, slabs, and `gpu_slot_maps` for single-process 2–4 GPU
+  EP/TP, and `MoESlotLayout` (`convrot_int8`, uniform & 2-D variable-row
+  `convrot_trellis`) zero-copy bridge to `piper_kernels.ops.MoEWeights`
+  (`piper-kernels>=0.9.0rc6`).
 - Metadata-only `FileSlice.reshape()` (preserving exact physical byte layout with
   zero disk I/O), `FileSlice.is_contiguous`, and `dim=1` (and negative-dim)
   `narrow()`/`split()` backed by Rust `SliceLayout` (`Contiguous`, `Strided2D`,
@@ -29,6 +35,10 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- Replaced `ExpertPool.resize()` (which required 2× peak VRAM for D2D slab
+  migration) with step-boundary `ExpertPool.unload()` + `ExpertPool.load()`
+  releasing GPU buffers before allocating the new slab while keeping
+  `HostStore` RAM warm.
 - Replaced string-keyed `UnitLoader` (and internal `ResidentStore` /
   `BlockStreamer` wrappers) with `ModelLoader`, `stream()`, `use()`, and
   `HostStore.transfer_batch()`.

@@ -242,7 +242,7 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
 
-def test_expert_pool_full_vram_miss_list_waves_policies_and_resize(tmp_path: Path) -> None:
+def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Path) -> None:
     torch.manual_seed(11)
     schema = SlotSchema({"up": 128, "scale": (torch.float32, (8,))})
 
@@ -296,15 +296,15 @@ def test_expert_pool_full_vram_miss_list_waves_policies_and_resize(tmp_path: Pat
                     torch.testing.assert_close(
                         res.views["scale"][sid], raw_tensors[f"L{layer}.e{eid}.scale"]
                     )
-            with pytest.raises(RuntimeError, match="cannot resize"):
-                pool.resize(4)
+            with pytest.raises(RuntimeError, match="cannot unload"):
+                pool.unload()
             ev_before = rt.fake_stats()["events_recorded"]
         assert rt.fake_stats()["events_recorded"] - ev_before == 1
 
-        # Step-boundary shrink to 3 slots (50/50 partial offload simulation!).
-        pool.resize(3, new_scratch_slots=2)
+        # Step-boundary reload to 3 slots (50/50 partial offload simulation, zero 2x VRAM spike!).
+        pool.load(max_slots=3, scratch_slots=2)
         assert pool.stats()["max_slots"] == 3
-        assert pool.stats()["resident_slots"] == 3
+        assert pool.stats()["resident_slots"] == 0
 
         # Pin an expert, run prefill bypass in scratch, and run zero-stall miss-list path.
         pool.prefetch("L0", [0, 1])

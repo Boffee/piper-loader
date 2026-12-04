@@ -3,7 +3,14 @@
 from .adapters import Adapter, AdapterPlan, AdapterStrength, build_adapter_plan
 from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
 from .collectives import CollectiveGroup, CollectiveTransportSelection
-from .experts import ExpertPool, ExpertWave, FieldSpec, ResidentExpertViews, SlotSchema
+from .experts import (
+    ExpertPool,
+    ExpertWave,
+    FieldSpec,
+    MoESlotLayout,
+    ResidentExpertViews,
+    SlotSchema,
+)
 from .host_store import (
     GpuRuntime,
     HostStore,
@@ -32,6 +39,7 @@ __all__ = [
     "GpuRuntime",
     "HostStore",
     "HostStoreStats",
+    "MoESlotLayout",
     "ModelLoader",
     "QuantizedSpec",
     "RegisteredQuantized",

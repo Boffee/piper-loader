@@ -209,12 +209,13 @@ class ExpertPool:
         expert_ids: Sequence[int],
         copy_stream: int,
     ) -> int: ...
-    def resize(
+    def unload(self, quiesce_streams: Sequence[int] = ...) -> None: ...
+    def load(
         self,
-        new_slab_ptr: int,
-        new_max_slots: int,
-        new_scratch_ptr: int,
-        new_scratch_slots: int,
-        copy_stream: int,
+        slab_ptr: int,
+        max_slots: int,
+        scratch_ptr: int = 0,
+        scratch_slots: int = 0,
+        gpu_slot_maps: Sequence[tuple[int, int]] = ...,
     ) -> None: ...
     def stats(self) -> dict[str, Any]: ...

@@ -367,8 +367,8 @@ def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> N
             ).to(device)
             torch.testing.assert_close(out_buf, expected, rtol=1e-5, atol=1e-5)
 
-    # Step-boundary shrink to 3 slots -> partial offload miss-list + D2D retention on real GPU!
-    pool.resize(3, new_scratch_slots=2)
+    # Step-boundary reload to 3 slots -> partial offload miss-list on real GPU!
+    pool.load(max_slots=3, scratch_slots=2)
     pairs, in_sc, rem = pool.stage_misses("L0", [0, 1], bypass=False)
     assert not in_sc and not rem and len(pairs) == 2
     torch.cuda.synchronize(device)

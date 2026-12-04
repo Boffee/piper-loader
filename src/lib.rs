@@ -913,26 +913,31 @@ impl PyExpertPool {
             .map_err(to_py_err)
     }
 
-    fn resize(
-        &self,
-        py: Python<'_>,
-        new_slab_ptr: usize,
-        new_max_slots: usize,
-        new_scratch_ptr: usize,
-        new_scratch_slots: usize,
-        copy_stream: usize,
-    ) -> PyResult<()> {
+    #[pyo3(signature = (quiesce_streams = Vec::new()))]
+    fn unload(&self, py: Python<'_>, quiesce_streams: Vec<usize>) -> PyResult<()> {
         let pool = self.inner.clone();
-        py.detach(move || {
-            pool.resize(
-                new_slab_ptr,
-                new_max_slots,
-                new_scratch_ptr,
-                new_scratch_slots,
-                StreamHandle(copy_stream),
+        let streams: Vec<StreamHandle> = quiesce_streams.into_iter().map(StreamHandle).collect();
+        py.detach(move || pool.unload(&streams)).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (slab_ptr, max_slots, scratch_ptr = 0, scratch_slots = 0, gpu_slot_maps = Vec::new()))]
+    fn load(
+        &self,
+        slab_ptr: usize,
+        max_slots: usize,
+        scratch_ptr: usize,
+        scratch_slots: usize,
+        gpu_slot_maps: Vec<(u32, usize)>,
+    ) -> PyResult<()> {
+        self.inner
+            .load(
+                slab_ptr,
+                max_slots,
+                scratch_ptr,
+                scratch_slots,
+                &gpu_slot_maps,
             )
-        })
-        .map_err(to_py_err)
+            .map_err(to_py_err)
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

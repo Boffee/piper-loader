@@ -66,9 +66,9 @@ Pause and discuss tradeoffs with the user before:
 - **CUDA/HIP Graph safety:** Full-VRAM resident paths (`load(vram_budget=None)`,
   `resident_views()`) must perform zero cross-stream event waits during forward.
   Never call `stream_query` while a stream is capturing.
-- **Step-boundary mutations:** `ExpertPool.resize()`, `HostStore.set_budgets()`,
-  and `CollectiveGroup.reset()` are step-boundary operations that synchronize
-  in-flight GPU work before mutating backing buffers.
+- **Step-boundary mutations:** `ExpertPool.unload()` / `ExpertPool.load()`,
+  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` are step-boundary
+  operations that synchronize in-flight GPU work before mutating backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.
