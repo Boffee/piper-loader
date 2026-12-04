@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-04
+
 ### Added
 
 - Exclusive VRAM + GPU-mapped pinned host hybrid offload for `ExpertPool`:
