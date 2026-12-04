@@ -135,36 +135,63 @@ impl DirectFileReader {
         layout: &SliceLayout,
         dst: &mut [u8],
     ) -> Result<()> {
+        self.read_layout_inner(fp, layout, 0, dst, true)
+    }
+
+    /// Read logical byte range `[start_byte, start_byte + dst.len())` of `layout`
+    /// into `dst`, enabling incremental bounce-slot streaming without allocating a
+    /// full-weight staging buffer.
+    pub fn read_layout_range(
+        &self,
+        fp: &FileFingerprint,
+        layout: &SliceLayout,
+        start_byte: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.read_layout_inner(fp, layout, start_byte, dst, false)
+    }
+
+    fn read_layout_inner(
+        &self,
+        fp: &FileFingerprint,
+        layout: &SliceLayout,
+        start_byte: usize,
+        dst: &mut [u8],
+        require_full: bool,
+    ) -> Result<()> {
+        let end_byte = start_byte.checked_add(dst.len()).ok_or_else(|| {
+            LoaderError::InvalidArgument("layout read range start + len overflowed".into())
+        })?;
         match layout {
-            SliceLayout::Contiguous { offset } => self.read_exact_at(fp, *offset, dst),
+            SliceLayout::Contiguous { offset } => {
+                let off = offset.checked_add(start_byte as u64).ok_or_else(|| {
+                    LoaderError::InvalidArgument("contiguous layout offset overflowed".into())
+                })?;
+                self.read_exact_at(fp, off, dst)
+            }
             SliceLayout::Strided2D {
                 offset,
                 chunk_bytes,
                 stride_bytes,
                 num_chunks,
             } => {
-                let expected = chunk_bytes.checked_mul(*num_chunks).ok_or_else(|| {
+                let total = chunk_bytes.checked_mul(*num_chunks).ok_or_else(|| {
                     LoaderError::InvalidArgument("strided layout byte size overflowed".into())
                 })?;
-                if expected != dst.len() {
+                if (require_full && dst.len() != total) || end_byte > total {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "strided layout size ({expected}) does not match destination buffer ({})",
-                        dst.len()
+                        "strided layout range [{start_byte}, {end_byte}) incompatible with size {total}"
                     )));
                 }
                 if dst.is_empty() {
                     return Ok(());
                 }
-                let last_delta = ((*num_chunks - 1) as u64)
-                    .checked_mul(*stride_bytes)
-                    .ok_or_else(|| {
-                        LoaderError::InvalidArgument("strided layout offset overflowed".into())
-                    })?;
                 let first_end = offset.checked_add(*chunk_bytes as u64).ok_or_else(|| {
                     LoaderError::InvalidArgument("strided layout range overflowed".into())
                 })?;
-                let last_end = offset
-                    .checked_add(last_delta)
+                let last_end = ((*num_chunks - 1) as u64)
+                    .checked_mul(*stride_bytes)
+                    .and_then(|d| offset.checked_add(d))
                     .and_then(|o| o.checked_add(*chunk_bytes as u64))
                     .ok_or_else(|| {
                         LoaderError::InvalidArgument("strided layout end overflowed".into())
@@ -176,8 +203,22 @@ impl DirectFileReader {
                         fp.len
                     )));
                 }
-                let spans =
-                    (0..*num_chunks).map(|i| (*offset + (i as u64) * *stride_bytes, *chunk_bytes));
+                let (mut rem, mut chunk_idx, mut in_chunk) = (
+                    dst.len(),
+                    start_byte / *chunk_bytes,
+                    start_byte % *chunk_bytes,
+                );
+                let spans = std::iter::from_fn(move || {
+                    if rem == 0 {
+                        return None;
+                    }
+                    let take = (*chunk_bytes - in_chunk).min(rem);
+                    let off = *offset + (chunk_idx as u64) * *stride_bytes + in_chunk as u64;
+                    rem -= take;
+                    chunk_idx += 1;
+                    in_chunk = 0;
+                    Some((off, take))
+                });
                 self.read_spans_windowed(fp, spans, dst)
             }
             SliceLayout::Gather { spans } => {
@@ -196,16 +237,29 @@ impl DirectFileReader {
                         )));
                     }
                 }
-                if total != dst.len() {
+                if (require_full && dst.len() != total) || end_byte > total {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "gather layout size ({total}) does not match destination buffer ({})",
-                        dst.len()
+                        "gather layout range [{start_byte}, {end_byte}) incompatible with size {total}"
                     )));
                 }
                 if dst.is_empty() {
                     return Ok(());
                 }
-                self.read_spans_windowed(fp, spans.iter().copied(), dst)
+                let mut pos = 0usize;
+                let mut sub_spans = Vec::new();
+                for &(off, len) in spans.iter() {
+                    let sp_end = pos + len;
+                    if sp_end > start_byte && pos < end_byte {
+                        let lo = start_byte.max(pos);
+                        let hi = end_byte.min(sp_end);
+                        sub_spans.push((off + (lo - pos) as u64, hi - lo));
+                    }
+                    pos = sp_end;
+                    if pos >= end_byte {
+                        break;
+                    }
+                }
+                self.read_spans_windowed(fp, sub_spans, dst)
             }
         }
     }
