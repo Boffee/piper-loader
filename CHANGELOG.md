@@ -18,7 +18,9 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
-- Replaced string-keyed `UnitLoader` with `ModelLoader`, `stream()`, and `use()`.
+- Replaced string-keyed `UnitLoader` (and internal `ResidentStore` /
+  `BlockStreamer` wrappers) with `ModelLoader`, `stream()`, `use()`, and
+  `HostStore.transfer_batch()`.
 - Removed redundant `tickets` arguments from `HostStore.unregister()`,
   `HostStore.set_budgets()`, and `HostStore.clear_idle()` now that `HostStore`
   tracks per-ring/per-stream DMA leases internally.
@@ -28,13 +30,13 @@ All notable changes to Piper Loader are documented here.
 - Scoped Rust `TicketRing` events and `HostStore`/`ExpertPool` async DMAs to
   each ring's bound GPU via `DeviceGuard`, kept `completed_ticket` watermarks
   contiguous across out-of-order streams, and tracked per-ring/per-stream
-  in-flight DMA leases on `HostStore` Tier 2a/2b slabs and the decoupled
+  in-flight DMA leases on `HostStore` Tier 2a slabs and the decoupled
   `BounceRing` so single-process multi-GPU loaders sharing one `HostStore`
-  cannot cross-evict, self-evict on Tier 2b→2a promotion, or overwrite active
-  DMA buffers.
-- Added `BlockStreamer::abort_staging()` rollback so failed post-copy staging
-  (transcode or adapter merge) leaves slots reusable instead of wedging
-  subsequent streaming or `unload()`.
+  cannot cross-evict, self-evict on Tier 2b→2a promotion, race active Tier 2b
+  bounce readers, or overwrite active DMA buffers.
+- Made failed post-copy streaming staging (transcode or adapter merge) stamp a
+  copy-stream drain ticket and roll back the slot so subsequent streaming or
+  `unload()` recovers cleanly.
 - Eliminated Python `id()`-reuse cache collisions in `HostStore.register_cached`
   (using OS `FileFingerprint` identity and `weakref.finalize`) and
   `build_adapter_plan` (using monotonic `Adapter` IDs).

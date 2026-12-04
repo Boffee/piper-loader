@@ -15,13 +15,12 @@ online LoRA hot-swapping for **Piper Engine**.
     (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
   - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
-- **Three GPU managers on one deli-ticket event ring:**
-  - `ResidentStore` — one-shot all-resident load (zero per-layer overhead,
-    100% CUDA/HIP Graph safe).
-  - `BlockStreamer` + `ModelLoader` — module-first hybrid residency
-    (`load(vram_budget=...)`, `set_vram_budget`, `unload`) with explicit
-    `stream(blocks, loader, next=...)` / `use(module, loader)` helpers for DiTs
-    and dense layers (no hidden `nn.Module` hooks).
+- **Two GPU loaders on one deli-ticket event ring:**
+  - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
+    module-first hybrid residency (`load(vram_budget=None)` for zero-overhead
+    CUDA/HIP Graph all-resident mode, `load(vram_budget=...)`, `set_vram_budget`,
+    `unload`, and overlapped ping-pong streaming backed by `HostStore.transfer_batch`,
+    with no hidden `nn.Module` hooks).
   - `ExpertPool` — full-VRAM static views (500+ TPS) and partial-offload
     1-DMA packed expert slabs with live GPU `expert_to_slot`, compact miss-list
     path, `waves()` fallback, 1-wave prefill scratch, and pluggable Rust

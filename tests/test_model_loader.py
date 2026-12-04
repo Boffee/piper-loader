@@ -248,8 +248,10 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
 
     # Apply adapter in hybrid mode -> updates resident embed, pinned blocks.0, and streamed blocks.3.
+    # Also verify streaming meta materialization succeeds inside torch.inference_mode().
     loader.set_adapters([adapter], [1.0])
-    torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
+    with torch.inference_mode():
+        torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Grow budget while adapter is active -> newly pinned blocks keep merged adapter weights!
     loader.set_vram_budget(None)

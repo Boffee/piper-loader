@@ -308,6 +308,24 @@ class HostStore:
             cache_in_ram,
         )
 
+    def transfer_batch(
+        self,
+        weight_ids: Sequence[int],
+        dst_ptrs: Sequence[int],
+        *,
+        stream: int,
+        tickets: TicketRing,
+        cache_in_ram: bool = True,
+    ) -> int:
+        """Asynchronously DMA all `(weight_id, dst_ptr)` pairs in one GIL-released batch."""
+        return self._raw.transfer_batch(
+            weight_ids,
+            dst_ptrs,
+            stream,
+            tickets._raw,
+            cache_in_ram,
+        )
+
     def set_budgets(
         self,
         max_pinned_bytes: int,

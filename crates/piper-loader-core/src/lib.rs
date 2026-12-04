@@ -5,9 +5,7 @@ pub mod gpu_ffi;
 pub mod host_memory;
 pub mod host_store;
 pub mod policy;
-pub mod resident;
 pub mod safetensors;
-pub mod streamer;
 pub mod ticket_ring;
 
 pub use direct_io::DirectFileReader;
@@ -23,7 +21,5 @@ pub use host_store::{
     WeightId,
 };
 pub use policy::{ExpertKey, ExpertPolicy, LruPolicy, PolicyKind, S3FifoPolicy, WTinyLfuPolicy};
-pub use resident::ResidentStore;
 pub use safetensors::{DType, FileFingerprint, SafetensorsIndex, TensorSlice};
-pub use streamer::{BlockStreamer, StreamerStats, UnitAcquire, UnitDef, UnitSlotDef};
 pub use ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};

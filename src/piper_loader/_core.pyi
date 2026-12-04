@@ -115,70 +115,20 @@ class HostStore:
         tickets: TicketRing,
         cache_in_ram: bool = True,
     ) -> int: ...
+    def transfer_batch(
+        self,
+        weight_ids: Sequence[int],
+        dst_ptrs: Sequence[int],
+        stream: int,
+        tickets: TicketRing,
+        cache_in_ram: bool = True,
+    ) -> int: ...
     def set_budgets(
         self,
         max_pinned_bytes: int,
         max_private_bytes: int,
     ) -> None: ...
     def clear_idle(self) -> None: ...
-    def stats(self) -> dict[str, int]: ...
-
-class ResidentStore:
-    def __init__(self, host: HostStore, tickets: TicketRing) -> None: ...
-    def load_and_sync(
-        self,
-        items: Sequence[tuple[int, int]],
-        stream: int,
-        cache_in_ram: bool = True,
-    ) -> None: ...
-    def load_async(
-        self,
-        items: Sequence[tuple[int, int]],
-        stream: int,
-        cache_in_ram: bool = True,
-    ) -> int: ...
-    def sync_ticket(self, ticket: int) -> None: ...
-
-class BlockStreamer:
-    def __init__(self, host: HostStore, tickets: TicketRing) -> None: ...
-    def register_unit(
-        self,
-        unit_id: int,
-        layout_sig: int,
-        weights: Sequence[int],
-        nbytes: int,
-    ) -> None: ...
-    def register_slot(
-        self,
-        slot_id: int,
-        layout_sig: int,
-        dst_ptrs: Sequence[int],
-        nbytes: int,
-    ) -> None: ...
-    def enter_unit(
-        self,
-        unit_id: int,
-        adapter_epoch: int,
-        compute_stream: int,
-        copy_stream: int,
-        cache_in_ram: bool = True,
-    ) -> tuple[int, bool, bool]: ...
-    def prefetch_unit(
-        self,
-        unit_id: int,
-        adapter_epoch: int,
-        copy_stream: int,
-        cache_in_ram: bool = True,
-    ) -> tuple[int, bool, bool] | None: ...
-    def finish_staging(
-        self,
-        slot_id: int,
-        copy_stream: int,
-        compute_stream: int | None = None,
-    ) -> int: ...
-    def abort_staging(self, slot_id: int, copy_stream: int) -> None: ...
-    def exit_unit(self, slot_id: int, compute_stream: int) -> int: ...
-    def reset_slots(self) -> None: ...
     def stats(self) -> dict[str, int]: ...
 
 class ExpertPool:

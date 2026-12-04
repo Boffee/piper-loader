@@ -413,7 +413,8 @@ def _materialize_meta_target(
         }
         return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
 
-    out = torch.zeros(template.shape, dtype=template.dtype, device=device)
-    return apply_terms_in_place(
-        out, terms, is_meta_target=False, host=host, tickets=tickets, stream=stream, device=device
-    )
+    with torch.inference_mode(False):
+        out = torch.zeros(template.shape, dtype=template.dtype, device=device)
+        return apply_terms_in_place(
+            out, terms, is_meta_target=False, host=host, tickets=tickets, stream=stream, device=device
+        )
