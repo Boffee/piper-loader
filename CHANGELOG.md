@@ -4,6 +4,23 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `SafetensorsIndex.shard_metadata()` (per-shard `__metadata__` keyed by shard
+  `Path` in deterministic shard order), `SafetensorsIndex.items()` / `.values()`,
+  and merged sharded `SafetensorsIndex.metadata()` (fixing sharded
+  `.safetensors.index.json` checkpoints dropping per-shard `__metadata__`,
+  normalizing/deduplicating shard paths, bounding `.index.json` reads before
+  allocation, and rejecting malformed non-object/non-string `__metadata__`).
+- `CheckpointError` (subclassing `RuntimeError`) exported from `piper_loader` for
+  malformed checkpoint headers, invalid sharded indices, and path-containment
+  violations, plus typed `OSError` subclasses (`FileNotFoundError`, etc.) from
+  Rust I/O errors.
+- Bounded `FileSlice.read_bytes(max_bytes=...)` and `FileSlice.read_cpu(max_bytes=...)`
+  rejecting slices above `max_bytes` before touching disk.
+- Zero-I/O cached logical metadata properties on `QuantizedSpec`: `.shape`,
+  `.dtype`, `.ndim`, and `.numel()`.
+
 ## [0.1.0rc2] - 2026-12-04
 
 ### Added

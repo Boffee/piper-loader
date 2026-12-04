@@ -17,6 +17,7 @@ from piper_kernels.weights import (
 from torch import nn
 
 from piper_loader import (
+    CheckpointError,
     FileSlice,
     GpuRuntime,
     HostStore,
@@ -39,8 +40,15 @@ _DTYPE_TO_ST: dict[torch.dtype, str] = {
 }
 
 
-def _write_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
+def _write_safetensors(
+    path: Path,
+    tensors: dict[str, torch.Tensor],
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
     header: dict[str, object] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
     chunks: list[bytes] = []
     offset = 0
     for name, tensor in tensors.items():
@@ -630,3 +638,135 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
 
     for ldr in loaders:
         ldr.unload()
+
+
+def test_safetensors_sharded_metadata_items_and_errors(tmp_path: Path) -> None:
+    # Single-file metadata, shard_metadata, items, values, and bounded reads.
+    single = tmp_path / "single.safetensors"
+    payload = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
+    _write_safetensors(single, {"a": payload}, metadata={"piper_quantization": "v2"})
+    idx_single = SafetensorsIndex.open(single)
+    assert idx_single.metadata() == {"piper_quantization": "v2"}
+    assert idx_single.shard_metadata() == {single: {"piper_quantization": "v2"}}
+    assert [k for k, _ in idx_single.items()] == ["a"]
+    assert len(idx_single.values()) == 1
+    assert idx_single["a"].read_bytes(max_bytes=4) == bytes([1, 2, 3, 4])
+    assert idx_single["a"].read_bytes(max_bytes=1 << 100) == bytes([1, 2, 3, 4])
+    assert torch.equal(idx_single["a"].read_cpu(max_bytes=4), payload)
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        idx_single["a"].read_bytes(max_bytes=3)
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        idx_single["a"].read_cpu(max_bytes=3)
+    with pytest.raises(ValueError, match="max_bytes must be >= 0"):
+        idx_single["a"].read_bytes(max_bytes=-1)
+    with pytest.raises(TypeError, match="max_bytes must be an int"):
+        idx_single["a"].read_bytes(max_bytes=True)
+
+    # Sharded index preserves per-shard __metadata__ and merged metadata().
+    s0 = tmp_path / "model-00001-of-00002.safetensors"
+    s1 = tmp_path / "model-00002-of-00002.safetensors"
+    _write_safetensors(
+        s0,
+        {"w0": torch.ones(4, dtype=torch.float32)},
+        metadata={"piper_quantization": "v2", "shard_tag": "0"},
+    )
+    _write_safetensors(
+        s1,
+        {"w1": torch.zeros(4, dtype=torch.float32)},
+        metadata={"piper_quantization": "v2", "shard_tag": "1", "extra": "yes"},
+    )
+    idx_path = tmp_path / "model.safetensors.index.json"
+    idx_path.write_text(
+        json.dumps({"weight_map": {"w0": s0.name, "w1": s1.name}}),
+        encoding="utf-8",
+    )
+    idx = SafetensorsIndex.open(idx_path)
+    assert idx.metadata() == {"piper_quantization": "v2", "shard_tag": "0", "extra": "yes"}
+    shard_meta = idx.shard_metadata()
+    assert list(shard_meta.keys()) == [s0, s1]
+    assert shard_meta[s0] == {"piper_quantization": "v2", "shard_tag": "0"}
+    assert shard_meta[s1] == {"piper_quantization": "v2", "shard_tag": "1", "extra": "yes"}
+    assert [k for k, _ in idx.items()] == ["w0", "w1"]
+    assert [v.shape for v in idx.values()] == [(4,), (4,)]
+
+    # Bounded over-limit check triggers before touching disk.
+    s0.unlink()
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        idx["w0"].read_bytes(max_bytes=8)
+
+
+def test_safetensors_checkpoint_error_taxonomy(tmp_path: Path) -> None:
+    # Error taxonomy: CheckpointError (subclass of RuntimeError) and FileNotFoundError.
+    assert issubclass(CheckpointError, RuntimeError)
+    with pytest.raises(FileNotFoundError):
+        SafetensorsIndex.open(tmp_path / "missing.safetensors")
+    bad_st = tmp_path / "bad.safetensors"
+    bad_st.write_bytes(b"tiny")
+    with pytest.raises(CheckpointError):
+        SafetensorsIndex.open(bad_st)
+    bad_idx = tmp_path / "bad.safetensors.index.json"
+    bad_idx.write_text('{"weight_map": {"a": "../escape.safetensors"}}', encoding="utf-8")
+    with pytest.raises(CheckpointError):
+        SafetensorsIndex.open(bad_idx)
+    bad_meta = tmp_path / "bad_meta.safetensors"
+    hb = json.dumps(
+        {"__metadata__": {"k": 42}, "w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}
+    ).encode("utf-8")
+    bad_meta.write_bytes(struct.pack("<Q", len(hb)) + hb + b"\x00\x00\x00\x00")
+    with pytest.raises(CheckpointError, match="__metadata__"):
+        SafetensorsIndex.open(bad_meta)
+
+
+def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
+    torch.manual_seed(31)
+    q_int8_2d = ConvRotInt8Tensor.from_hp(torch.randn(64, 128, dtype=torch.bfloat16), group_size=64)
+    q_int8_5d = ConvRotInt8Tensor.from_hp(
+        torch.randn(16, 64, 3, 3, 3, dtype=torch.float16), group_size=64
+    )
+    q_tr_unif = _make_uniform_trellis(rows=32, cols=512, seed=32)
+    q_tr_var = _make_varrow_trellis(rows=32, cols=512, seed=33)
+
+    tensors: dict[str, torch.Tensor] = {}
+    entries: list[tuple[str, torch.Tensor, type[torch.Tensor], tuple[str, ...], dict[str, object]]] = []
+    for prefix, qw in (
+        ("i2d", q_int8_2d),
+        ("i5d", q_int8_5d),
+        ("tu", q_tr_unif),
+        ("tv", q_tr_var),
+    ):
+        st, meta = qw.as_storage()
+        for k, v in st.items():
+            tensors[f"{prefix}.{k}"] = v
+        entries.append((prefix, qw, type(qw), tuple(st), dict(meta)))
+
+    ckpt = tmp_path / "quant_meta.safetensors"
+    _write_safetensors(ckpt, tensors)
+    idx = SafetensorsIndex.open(ckpt)
+    specs = {
+        prefix: _spec_from_index(idx, prefix, wtype, slot_names, meta)
+        for prefix, _, wtype, slot_names, meta in entries
+    }
+
+    # Unlink backing file first to prove shape/dtype/ndim/numel perform zero disk I/O.
+    ckpt.unlink()
+    for prefix, qw, _, _, _ in entries:
+        spec = specs[prefix]
+        assert spec.shape == tuple(qw.shape)
+        assert spec.dtype is qw.dtype
+        assert spec.ndim == qw.ndim
+        assert spec.numel() == qw.numel()
+        # Repeated access hits cached logical metadata.
+        assert spec.shape == tuple(qw.shape)
+
+    # Also verify metadata after narrow/split on int8 and uniform trellis (no cpu_validated_slots).
+    narrow_i2d = specs["i2d"].narrow(0, 8, 24)
+    assert narrow_i2d.shape == (24, 128)
+    assert narrow_i2d.dtype is torch.bfloat16
+    assert narrow_i2d.ndim == 2
+    assert narrow_i2d.numel() == 24 * 128
+
+    col_tu = specs["tu"].narrow(1, 0, 256)
+    assert col_tu.shape == (32, 256)
+    assert col_tu.dtype is torch.bfloat16
+    assert col_tu.ndim == 2
+    assert col_tu.numel() == 32 * 256

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -677,7 +677,9 @@ impl TensorSlice {
 pub struct SafetensorsIndex {
     files: Vec<FileFingerprint>,
     tensors: BTreeMap<String, TensorSlice>,
-    metadata: BTreeMap<String, String>,
+    shard_metadata: Vec<BTreeMap<String, String>>,
+    /// Merged `__metadata__` across shards (populated only when `shard_metadata.len() > 1`).
+    merged_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl SafetensorsIndex {
@@ -708,11 +710,12 @@ impl SafetensorsIndex {
             let mut files = Vec::with_capacity(1);
             let mut tensors = BTreeMap::new();
             let mut metadata = BTreeMap::new();
-            parse_single_safetensors(path, 0, &mut files, &mut tensors, Some(&mut metadata))?;
+            parse_single_safetensors(path, 0, &mut files, &mut tensors, &mut metadata)?;
             Ok(Self {
                 files,
                 tensors,
-                metadata,
+                shard_metadata: vec![metadata],
+                merged_metadata: None,
             })
         }
     }
@@ -725,7 +728,21 @@ impl SafetensorsIndex {
         if let Some(root) = canonical_root {
             check_within_dir(index_path, root)?;
         }
-        let raw = std::fs::read(index_path)?;
+        let file = File::open(index_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(LoaderError::Checkpoint(format!(
+                "sharded index is not a regular file: {}",
+                index_path.display()
+            )));
+        }
+        if meta.len() > MAX_HEADER_BYTES {
+            return Err(LoaderError::Checkpoint(
+                "sharded index JSON exceeds maximum permitted header size".into(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_HEADER_BYTES + 1).read_to_end(&mut raw)?;
         if raw.len() as u64 > MAX_HEADER_BYTES {
             return Err(LoaderError::Checkpoint(
                 "sharded index JSON exceeds maximum permitted header size".into(),
@@ -740,46 +757,74 @@ impl SafetensorsIndex {
             ));
         }
 
-        // Collect unique validated shard filenames in deterministic order.
-        let mut shard_names: Vec<String> = Vec::new();
-        let mut seen_shards: BTreeMap<String, usize> = BTreeMap::new();
-        for shard in parsed.weight_map.values() {
-            validate_relative_shard_path(shard)?;
-            if !seen_shards.contains_key(shard) {
-                let id = shard_names.len();
-                seen_shards.insert(shard.clone(), id);
-                shard_names.push(shard.clone());
-            }
+        // Collect unique normalized shard paths sorted deterministically by shard path.
+        let mut normalized_shards: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut key_to_shard: Vec<(String, PathBuf)> = Vec::with_capacity(parsed.weight_map.len());
+        for (key, shard) in parsed.weight_map {
+            let norm = validate_relative_shard_path(&shard)?;
+            normalized_shards.insert(norm.clone());
+            key_to_shard.push((key, norm));
         }
 
-        let mut files = Vec::with_capacity(shard_names.len());
+        let shard_paths: Vec<PathBuf> = normalized_shards.into_iter().collect();
+        let shard_to_idx: BTreeMap<PathBuf, usize> = shard_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), i))
+            .collect();
+
+        let mut files = Vec::with_capacity(shard_paths.len());
         let mut all_shard_tensors: Vec<BTreeMap<String, TensorSlice>> =
-            Vec::with_capacity(shard_names.len());
-        for (idx, shard_rel) in shard_names.iter().enumerate() {
+            Vec::with_capacity(shard_paths.len());
+        let mut shard_metadata: Vec<BTreeMap<String, String>> =
+            Vec::with_capacity(shard_paths.len());
+        for (idx, shard_rel) in shard_paths.iter().enumerate() {
             let shard_path = parent_dir.join(shard_rel);
             if let Some(root) = canonical_root {
                 check_within_dir(&shard_path, root)?;
             }
             let mut shard_map = BTreeMap::new();
-            parse_single_safetensors(&shard_path, idx as u32, &mut files, &mut shard_map, None)?;
+            let mut shard_meta = BTreeMap::new();
+            parse_single_safetensors(
+                &shard_path,
+                idx as u32,
+                &mut files,
+                &mut shard_map,
+                &mut shard_meta,
+            )?;
+            shard_metadata.push(shard_meta);
             all_shard_tensors.push(shard_map);
         }
 
+        let merged_metadata = if shard_metadata.len() > 1 {
+            let mut merged = BTreeMap::new();
+            for shard_meta in &shard_metadata {
+                for (k, v) in shard_meta {
+                    merged.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            Some(merged)
+        } else {
+            None
+        };
+
         let mut tensors = BTreeMap::new();
-        for (key, shard_rel) in &parsed.weight_map {
-            let shard_idx = seen_shards[shard_rel];
-            let slice = all_shard_tensors[shard_idx].get(key).ok_or_else(|| {
+        for (key, shard_rel) in key_to_shard {
+            let shard_idx = shard_to_idx[&shard_rel];
+            let slice = all_shard_tensors[shard_idx].get(&key).ok_or_else(|| {
                 LoaderError::Checkpoint(format!(
-                    "tensor {key:?} listed in index weight_map is missing from shard {shard_rel:?}"
+                    "tensor {key:?} listed in index weight_map is missing from shard {:?}",
+                    shard_rel.display()
                 ))
             })?;
-            tensors.insert(key.clone(), slice.clone());
+            tensors.insert(key, slice.clone());
         }
 
         Ok(Self {
             files,
             tensors,
-            metadata: BTreeMap::new(),
+            shard_metadata,
+            merged_metadata,
         })
     }
 
@@ -814,12 +859,38 @@ impl SafetensorsIndex {
 
     #[must_use]
     pub fn metadata(&self) -> &BTreeMap<String, String> {
-        &self.metadata
+        self.merged_metadata
+            .as_ref()
+            .unwrap_or(&self.shard_metadata[0])
+    }
+
+    /// Per-shard `__metadata__` tables aligned 1-to-1 with [`Self::files()`].
+    #[must_use]
+    pub fn shard_metadata(&self) -> &[BTreeMap<String, String>] {
+        &self.shard_metadata
     }
 
     /// Read a tensor slice's exact bytes into a new CPU buffer after verifying
     /// file identity.
     pub fn read_slice_bytes(&self, slice: &TensorSlice) -> Result<Vec<u8>> {
+        self.read_slice_bytes_bounded(slice, None)
+    }
+
+    /// Read a tensor slice's exact bytes, rejecting slices exceeding `max_bytes`
+    /// before touching disk or allocating the destination buffer.
+    pub fn read_slice_bytes_bounded(
+        &self,
+        slice: &TensorSlice,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        if let Some(limit) = max_bytes
+            && slice.nbytes > limit
+        {
+            return Err(LoaderError::InvalidArgument(format!(
+                "slice byte size ({}) exceeds max_bytes limit ({limit})",
+                slice.nbytes
+            )));
+        }
         let fp = self.file(slice.file_id).ok_or_else(|| {
             LoaderError::InvalidArgument(format!("unknown file_id {}", slice.file_id))
         })?;
@@ -856,16 +927,17 @@ fn check_within_dir(path: &Path, canonical_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_relative_shard_path(rel: &str) -> Result<()> {
+fn validate_relative_shard_path(rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
     if p.is_absolute() || !rel.ends_with(".safetensors") {
         return Err(LoaderError::Checkpoint(format!(
             "shard entry must be a relative .safetensors path: {rel:?}"
         )));
     }
+    let mut normalized = PathBuf::new();
     for comp in p.components() {
         match comp {
-            Component::Normal(_) => {}
+            Component::Normal(seg) => normalized.push(seg),
             _ => {
                 return Err(LoaderError::Checkpoint(format!(
                     "shard entry contains disallowed path component: {rel:?}"
@@ -873,7 +945,12 @@ fn validate_relative_shard_path(rel: &str) -> Result<()> {
             }
         }
     }
-    Ok(())
+    if normalized.as_os_str().is_empty() {
+        return Err(LoaderError::Checkpoint(format!(
+            "shard entry must not be empty: {rel:?}"
+        )));
+    }
+    Ok(normalized)
 }
 
 fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
@@ -915,7 +992,7 @@ fn parse_single_safetensors(
     file_id: u32,
     files: &mut Vec<FileFingerprint>,
     out_tensors: &mut BTreeMap<String, TensorSlice>,
-    mut out_metadata: Option<&mut BTreeMap<String, String>>,
+    out_metadata: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let mut file = File::open(path)?;
     let fp = FileFingerprint::from_open_file(path.to_path_buf(), &file)?;
@@ -947,14 +1024,23 @@ fn parse_single_safetensors(
     let payload_len = fp.len - data_base;
     for (name, val) in raw_map {
         if name == "__metadata__" {
-            if let Some(meta_out) = out_metadata.as_deref_mut()
-                && let Some(obj) = val.as_object()
-            {
-                for (mk, mv) in obj {
-                    if let Some(s) = mv.as_str() {
-                        meta_out.insert(mk.clone(), s.to_owned());
-                    }
-                }
+            if val.is_null() {
+                continue;
+            }
+            let obj = val.as_object().ok_or_else(|| {
+                LoaderError::Checkpoint(format!(
+                    "safetensors __metadata__ must be a JSON object or null in {}",
+                    path.display()
+                ))
+            })?;
+            for (mk, mv) in obj {
+                let s = mv.as_str().ok_or_else(|| {
+                    LoaderError::Checkpoint(format!(
+                        "safetensors __metadata__ entry {mk:?} must be a string in {}",
+                        path.display()
+                    ))
+                })?;
+                out_metadata.insert(mk.clone(), s.to_owned());
             }
             continue;
         }
@@ -1009,7 +1095,25 @@ mod tests {
     use std::io::Write;
 
     fn write_test_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+        write_test_safetensors_with_meta(path, tensors, &[]);
+    }
+
+    fn write_test_safetensors_with_meta(
+        path: &Path,
+        tensors: &[(&str, &str, &[usize], &[u8])],
+        metadata: &[(&str, &str)],
+    ) {
         let mut header = serde_json::Map::new();
+        if !metadata.is_empty() {
+            let meta_obj: serde_json::Map<String, serde_json::Value> = metadata
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), serde_json::Value::String(v.to_owned())))
+                .collect();
+            header.insert(
+                "__metadata__".to_owned(),
+                serde_json::Value::Object(meta_obj),
+            );
+        }
         let mut offset = 0u64;
         for &(name, dtype, shape, data) in tensors {
             let end = offset + data.len() as u64;
@@ -1232,5 +1336,163 @@ mod tests {
         // Truncate/mutate the file on disk -> read_slice_bytes must fail.
         std::fs::write(&p, b"short").unwrap();
         assert!(idx.read_slice_bytes(&slice).is_err());
+    }
+
+    #[test]
+    fn sharded_metadata_preserved_per_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let s0 = dir.path().join("shard-0.safetensors");
+        let s1 = dir.path().join("shard-1.safetensors");
+        write_test_safetensors_with_meta(
+            &s0,
+            &[("a", "U8", &[4], &[1, 2, 3, 4])],
+            &[("piper_quantization", "v2"), ("shard", "0")],
+        );
+        write_test_safetensors_with_meta(
+            &s1,
+            &[("b", "U8", &[4], &[5, 6, 7, 8])],
+            &[
+                ("piper_quantization", "v2"),
+                ("shard", "1"),
+                ("extra", "ok"),
+            ],
+        );
+        let idx_path = dir.path().join("model.safetensors.index.json");
+        std::fs::write(
+            &idx_path,
+            serde_json::json!({
+                "weight_map": {
+                    "a": "shard-0.safetensors",
+                    "b": "shard-1.safetensors"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let idx = SafetensorsIndex::open(&idx_path, false).unwrap();
+        assert_eq!(
+            idx.metadata().get("piper_quantization").map(String::as_str),
+            Some("v2")
+        );
+        assert_eq!(idx.metadata().get("extra").map(String::as_str), Some("ok"));
+        assert_eq!(idx.metadata().get("shard").map(String::as_str), Some("0"));
+        assert_eq!(idx.files().len(), 2);
+        assert_eq!(idx.shard_metadata().len(), 2);
+        assert_eq!(
+            idx.shard_metadata()[0].get("shard").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            idx.shard_metadata()[1].get("shard").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            idx.shard_metadata()[1].get("extra").map(String::as_str),
+            Some("ok")
+        );
+
+        let a = idx.get("a").unwrap();
+        assert_eq!(
+            idx.read_slice_bytes_bounded(a, Some(4)).unwrap(),
+            &[1, 2, 3, 4]
+        );
+        // Exceeding max_bytes rejects before touching disk (even after removing the file).
+        std::fs::remove_file(&s0).unwrap();
+        let err = idx.read_slice_bytes_bounded(a, Some(3)).unwrap_err();
+        assert!(matches!(err, LoaderError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn sharded_order_dedup_and_malformed_metadata_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let s0 = sub.join("shard-00001.safetensors");
+        let s1 = sub.join("shard-00002.safetensors");
+        // Tensor "z" is in shard-00001 and "a" is in shard-00002; shard order must
+        // follow normalized shard filenames (00001 before 00002), not tensor names!
+        write_test_safetensors_with_meta(
+            &s0,
+            &[("z", "U8", &[2], &[1, 2]), ("y", "U8", &[2], &[3, 4])],
+            &[("winner", "first")],
+        );
+        write_test_safetensors_with_meta(
+            &s1,
+            &[("a", "U8", &[2], &[5, 6])],
+            &[("winner", "second")],
+        );
+        let idx_path = dir.path().join("model.safetensors.index.json");
+        std::fs::write(
+            &idx_path,
+            serde_json::json!({
+                "weight_map": {
+                    "a": "sub/shard-00002.safetensors",
+                    "z": "sub/shard-00001.safetensors",
+                    "y": "sub//shard-00001.safetensors"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let idx = SafetensorsIndex::open(&idx_path, false).unwrap();
+        assert_eq!(idx.files().len(), 2);
+        assert_eq!(idx.shard_metadata().len(), 2);
+        assert!(idx.files()[0].path.ends_with("shard-00001.safetensors"));
+        assert!(idx.files()[1].path.ends_with("shard-00002.safetensors"));
+        assert_eq!(
+            idx.metadata().get("winner").map(String::as_str),
+            Some("first")
+        );
+
+        // Malformed __metadata__ (non-object and non-string value) must fail with Checkpoint.
+        let write_raw_header = |path: &Path, header: serde_json::Value| {
+            let hb = serde_json::to_vec(&header).unwrap();
+            let mut f = File::create(path).unwrap();
+            f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&hb).unwrap();
+            f.write_all(&[0u8; 4]).unwrap();
+        };
+        let null_meta = dir.path().join("null_meta.safetensors");
+        write_raw_header(
+            &null_meta,
+            serde_json::json!({
+                "__metadata__": null,
+                "w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}
+            }),
+        );
+        assert!(
+            SafetensorsIndex::open(&null_meta, false)
+                .unwrap()
+                .metadata()
+                .is_empty()
+        );
+
+        let bad_obj = dir.path().join("bad_obj.safetensors");
+        write_raw_header(
+            &bad_obj,
+            serde_json::json!({
+                "__metadata__": [1, 2],
+                "w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}
+            }),
+        );
+        assert!(matches!(
+            SafetensorsIndex::open(&bad_obj, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
+
+        let bad_val = dir.path().join("bad_val.safetensors");
+        write_raw_header(
+            &bad_val,
+            serde_json::json!({
+                "__metadata__": {"k": 123},
+                "w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}
+            }),
+        );
+        assert!(matches!(
+            SafetensorsIndex::open(&bad_val, false),
+            Err(LoaderError::Checkpoint(_))
+        ));
     }
 }
