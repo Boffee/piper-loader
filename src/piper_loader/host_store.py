@@ -235,7 +235,7 @@ class HostStore:
         """Idempotently register `source` (reusing its `weight_id` across shared loaders/adapters)."""
         if isinstance(source, FileSlice):
             file_ident = source.index._raw.file_identity(source.file_id)
-            key: tuple[object, ...] = ("file", file_ident, source.offset, source.nbytes)
+            key: tuple[object, ...] = ("file", file_ident, source._raw.layout_key())
             wid = self._source_cache.get(key)
             if wid is None:
                 wid = self.register(source)
@@ -287,6 +287,8 @@ class HostStore:
         shape: tuple[int, ...],
     ) -> torch.Tensor:
         raw = self._raw.read_cpu_bytes(weight_id)
+        if not raw:
+            return torch.empty(shape, dtype=dtype)
         buf = bytearray(raw)
         return torch.frombuffer(buf, dtype=torch.uint8).clone().view(dtype).reshape(shape)
 

@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
 
+use crate::direct_io::DirectFileReader;
 use crate::error::{LoaderError, Result};
 
 /// Maximum permitted `.safetensors` JSON header size (100 MiB).
@@ -175,85 +177,788 @@ fn os_file_identity(file: &File, _meta: &std::fs::Metadata) -> Result<(u64, u64)
     Ok((info.dwVolumeSerialNumber as u64, idx))
 }
 
-/// Handle-free byte-range descriptor pointing into an indexed checkpoint file.
+/// Physical byte-layout descriptor for reading a logical tensor slice from disk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SliceLayout {
+    /// Single contiguous byte range `[offset, offset + nbytes)`.
+    Contiguous { offset: u64 },
+    /// Regular 2-D strided range: `num_chunks` chunks of `chunk_bytes` each,
+    /// starting at `offset + i * stride_bytes`.
+    Strided2D {
+        offset: u64,
+        chunk_bytes: usize,
+        stride_bytes: u64,
+        num_chunks: usize,
+    },
+    /// Arbitrary ordered list of `(file_offset, byte_len)` spans concatenated in order.
+    Gather { spans: Arc<[(u64, usize)]> },
+}
+
+impl SliceLayout {
+    /// Construct a canonical `Strided2D` layout, collapsing empty, single-chunk,
+    /// or unit-stride layouts to `Contiguous`.
+    #[must_use]
+    pub fn strided_2d(
+        offset: u64,
+        chunk_bytes: usize,
+        stride_bytes: u64,
+        num_chunks: usize,
+    ) -> Self {
+        if num_chunks <= 1 || chunk_bytes == 0 || stride_bytes == chunk_bytes as u64 {
+            Self::Contiguous { offset }
+        } else {
+            Self::Strided2D {
+                offset,
+                chunk_bytes,
+                stride_bytes,
+                num_chunks,
+            }
+        }
+    }
+
+    /// Construct a canonical `Gather` layout, dropping empty spans, coalescing
+    /// adjacent contiguous spans, collapsing uniform-stride sequences to `Strided2D`,
+    /// and collapsing 0- or 1-span results to `Contiguous`.
+    #[must_use]
+    pub fn gather(fallback_offset: u64, spans: impl IntoIterator<Item = (u64, usize)>) -> Self {
+        let mut merged: Vec<(u64, usize)> = Vec::new();
+        for (off, len) in spans {
+            if len == 0 {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && last.0.checked_add(last.1 as u64) == Some(off)
+                && let Some(new_len) = last.1.checked_add(len)
+            {
+                last.1 = new_len;
+                continue;
+            }
+            merged.push((off, len));
+        }
+        match merged.as_slice() {
+            [] => Self::Contiguous {
+                offset: fallback_offset,
+            },
+            &[(offset, _)] => Self::Contiguous { offset },
+            &[(first_off, chunk), (second_off, _), ..] => {
+                if let Some(stride) = second_off.checked_sub(first_off)
+                    && merged.iter().enumerate().all(|(i, &(off, len))| {
+                        len == chunk
+                            && (i as u64)
+                                .checked_mul(stride)
+                                .and_then(|d| first_off.checked_add(d))
+                                == Some(off)
+                    })
+                {
+                    return Self::strided_2d(first_off, chunk, stride, merged.len());
+                }
+                Self::Gather {
+                    spans: Arc::from(merged),
+                }
+            }
+        }
+    }
+
+    /// Starting byte offset of the first span (or `0` for an empty gather).
+    #[must_use]
+    pub fn first_offset(&self) -> u64 {
+        match self {
+            Self::Contiguous { offset } | Self::Strided2D { offset, .. } => *offset,
+            Self::Gather { spans } => spans.first().map_or(0, |&(off, _)| off),
+        }
+    }
+
+    /// Whether this layout reads a single contiguous byte range on disk.
+    #[must_use]
+    pub const fn is_contiguous(&self) -> bool {
+        matches!(self, Self::Contiguous { .. })
+    }
+
+    /// Slice a logical contiguous byte range `[start_byte, start_byte + len_bytes)`
+    /// out of this layout. Caller guarantees `start_byte + len_bytes <= nbytes`.
+    fn slice_byte_range(&self, start_byte: u64, len_bytes: u64) -> Result<Self> {
+        match self {
+            Self::Contiguous { offset } => {
+                let new_off = offset.checked_add(start_byte).ok_or_else(|| {
+                    LoaderError::InvalidArgument("slice offset overflowed".into())
+                })?;
+                Ok(Self::Contiguous { offset: new_off })
+            }
+            Self::Strided2D {
+                offset,
+                chunk_bytes,
+                stride_bytes,
+                ..
+            } => {
+                if len_bytes == 0 {
+                    return Ok(Self::Contiguous { offset: *offset });
+                }
+                let cb_u64 = *chunk_bytes as u64;
+                if start_byte.is_multiple_of(cb_u64) && len_bytes.is_multiple_of(cb_u64) {
+                    let first_chunk = start_byte / cb_u64;
+                    let count = usize::try_from(len_bytes / cb_u64).map_err(|_| {
+                        LoaderError::InvalidArgument("slice chunk count overflowed".into())
+                    })?;
+                    let delta = first_chunk.checked_mul(*stride_bytes).ok_or_else(|| {
+                        LoaderError::InvalidArgument("strided offset overflowed".into())
+                    })?;
+                    let new_off = offset.checked_add(delta).ok_or_else(|| {
+                        LoaderError::InvalidArgument("strided offset overflowed".into())
+                    })?;
+                    return Ok(Self::strided_2d(
+                        new_off,
+                        *chunk_bytes,
+                        *stride_bytes,
+                        count,
+                    ));
+                }
+                let proj = LayoutProjector::new(self)?;
+                let mut out = Vec::new();
+                proj.project(start_byte, len_bytes, &mut out)?;
+                Ok(Self::gather(*offset, out))
+            }
+            Self::Gather { .. } => {
+                if len_bytes == 0 {
+                    return Ok(Self::Contiguous {
+                        offset: self.first_offset(),
+                    });
+                }
+                let proj = LayoutProjector::new(self)?;
+                let mut out = Vec::new();
+                proj.project(start_byte, len_bytes, &mut out)?;
+                Ok(Self::gather(self.first_offset(), out))
+            }
+        }
+    }
+}
+
+/// Helper for projecting logical byte ranges through any existing `SliceLayout`
+/// in O(1) for `Contiguous`/`Strided2D` and O(log N) per range for `Gather`.
+enum LayoutProjector<'a> {
+    Contiguous {
+        offset: u64,
+    },
+    Strided2D {
+        offset: u64,
+        chunk_bytes: u64,
+        stride_bytes: u64,
+    },
+    Gather {
+        spans: &'a [(u64, usize)],
+        prefix: Vec<u64>,
+    },
+}
+
+impl<'a> LayoutProjector<'a> {
+    fn new(layout: &'a SliceLayout) -> Result<Self> {
+        match layout {
+            SliceLayout::Contiguous { offset } => Ok(Self::Contiguous { offset: *offset }),
+            SliceLayout::Strided2D {
+                offset,
+                chunk_bytes,
+                stride_bytes,
+                ..
+            } => {
+                if *chunk_bytes == 0 {
+                    return Err(LoaderError::InvalidArgument(
+                        "invalid Strided2D layout with chunk_bytes == 0".into(),
+                    ));
+                }
+                Ok(Self::Strided2D {
+                    offset: *offset,
+                    chunk_bytes: *chunk_bytes as u64,
+                    stride_bytes: *stride_bytes,
+                })
+            }
+            SliceLayout::Gather { spans } => {
+                let mut prefix = Vec::with_capacity(spans.len() + 1);
+                let mut acc = 0u64;
+                prefix.push(0);
+                for &(_, len) in spans.iter() {
+                    acc = acc.checked_add(len as u64).ok_or_else(|| {
+                        LoaderError::InvalidArgument("gather span total overflowed".into())
+                    })?;
+                    prefix.push(acc);
+                }
+                Ok(Self::Gather { spans, prefix })
+            }
+        }
+    }
+
+    fn project(&self, start_byte: u64, len_bytes: u64, out: &mut Vec<(u64, usize)>) -> Result<()> {
+        if len_bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Contiguous { offset } => {
+                let file_off = offset.checked_add(start_byte).ok_or_else(|| {
+                    LoaderError::InvalidArgument("projected offset overflowed".into())
+                })?;
+                let len = usize::try_from(len_bytes).map_err(|_| {
+                    LoaderError::InvalidArgument("projected span length overflowed".into())
+                })?;
+                out.push((file_off, len));
+            }
+            Self::Strided2D {
+                offset,
+                chunk_bytes,
+                stride_bytes,
+            } => {
+                let mut cur = start_byte;
+                let end = start_byte.checked_add(len_bytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument("projected byte range overflowed".into())
+                })?;
+                while cur < end {
+                    let chunk_idx = cur / *chunk_bytes;
+                    let in_chunk = cur % *chunk_bytes;
+                    let avail = *chunk_bytes - in_chunk;
+                    let take = avail.min(end - cur);
+                    let file_off = offset
+                        .checked_add(chunk_idx.checked_mul(*stride_bytes).ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided chunk offset overflowed".into())
+                        })?)
+                        .and_then(|o| o.checked_add(in_chunk))
+                        .ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided file offset overflowed".into())
+                        })?;
+                    let take_usize = usize::try_from(take).map_err(|_| {
+                        LoaderError::InvalidArgument("strided span length overflowed".into())
+                    })?;
+                    out.push((file_off, take_usize));
+                    cur += take;
+                }
+            }
+            Self::Gather { spans, prefix } => {
+                let end = start_byte.checked_add(len_bytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument("projected gather range overflowed".into())
+                })?;
+                let mut idx = prefix
+                    .partition_point(|&p| p <= start_byte)
+                    .saturating_sub(1);
+                let mut cur = start_byte;
+                while cur < end {
+                    let &(span_off, span_len) = spans.get(idx).ok_or_else(|| {
+                        LoaderError::InvalidArgument("projected range exceeds gather spans".into())
+                    })?;
+                    let in_span = cur - prefix[idx];
+                    let avail = (span_len as u64).saturating_sub(in_span);
+                    let take = avail.min(end - cur);
+                    if take > 0 {
+                        let file_off = span_off.checked_add(in_span).ok_or_else(|| {
+                            LoaderError::InvalidArgument("gather file offset overflowed".into())
+                        })?;
+                        let take_usize = usize::try_from(take).map_err(|_| {
+                            LoaderError::InvalidArgument("gather span length overflowed".into())
+                        })?;
+                        out.push((file_off, take_usize));
+                        cur += take;
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn checked_prod_u64(dims: &[usize]) -> Result<u64> {
+    dims.iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+        .ok_or_else(|| LoaderError::InvalidArgument("shape element count overflowed".into()))
+}
+
+fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
+    if ndim == 0 {
+        return Err(LoaderError::InvalidArgument(
+            "cannot slice a 0-D scalar tensor".into(),
+        ));
+    }
+    let ndim_i = isize::try_from(ndim)
+        .map_err(|_| LoaderError::InvalidArgument("tensor rank overflowed".into()))?;
+    if dim < -ndim_i || dim >= ndim_i {
+        return Err(LoaderError::InvalidArgument(format!(
+            "dimension out of range (expected to be in range of [-{ndim}, {}], but got {dim})",
+            ndim - 1
+        )));
+    }
+    Ok(if dim < 0 {
+        (dim + ndim_i) as usize
+    } else {
+        dim as usize
+    })
+}
+
+/// Handle-free byte-layout descriptor pointing into an indexed checkpoint file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TensorSlice {
     pub file_id: u32,
-    pub offset: u64,
+    pub layout: SliceLayout,
     pub nbytes: u64,
     pub dtype: DType,
     pub shape: Vec<usize>,
 }
 
 impl TensorSlice {
+    /// Starting byte offset of this slice's first span.
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        self.layout.first_offset()
+    }
+
+    /// Whether this slice maps to a single contiguous byte range on disk.
+    #[must_use]
+    pub const fn is_contiguous(&self) -> bool {
+        self.layout.is_contiguous()
+    }
+
     /// Logical element count across all dimensions.
     #[must_use]
     pub fn numel(&self) -> usize {
         self.shape.iter().copied().product()
     }
 
-    /// Zero-copy contiguous dim-0 row slice (`[start .. start + len]`) for TP/EP sharding.
-    pub fn narrow_dim0(&self, start: usize, len: usize) -> Result<Self> {
-        let total_rows = *self.shape.first().ok_or_else(|| {
-            LoaderError::InvalidArgument("cannot narrow dim 0 of a 0-D scalar tensor".into())
-        })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            LoaderError::InvalidArgument("narrow_dim0 start + len overflowed".into())
-        })?;
-        if end > total_rows {
+    fn numel_u64(&self) -> Result<u64> {
+        checked_prod_u64(&self.shape)
+    }
+
+    /// Metadata-only reshape preserving the exact physical byte layout (zero disk I/O).
+    ///
+    /// Supports at most one `-1` inferred dimension, matching PyTorch `Tensor.reshape`.
+    pub fn reshape(&self, new_shape: &[isize]) -> Result<Self> {
+        let total = self.numel_u64()?;
+        let mut infer_idx: Option<usize> = None;
+        let mut known_prod: u64 = 1;
+        let mut resolved = Vec::with_capacity(new_shape.len());
+
+        for (idx, &d) in new_shape.iter().enumerate() {
+            if d < -1 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "invalid reshape dimension {d} at axis {idx}"
+                )));
+            }
+            if d == -1 {
+                if infer_idx.is_some() {
+                    return Err(LoaderError::InvalidArgument(
+                        "reshape allows at most one inferred (-1) dimension".into(),
+                    ));
+                }
+                infer_idx = Some(idx);
+                resolved.push(0);
+            } else {
+                let dim = usize::try_from(d).map_err(|_| {
+                    LoaderError::InvalidArgument("reshape dimension overflowed usize".into())
+                })?;
+                known_prod = known_prod.checked_mul(dim as u64).ok_or_else(|| {
+                    LoaderError::InvalidArgument("reshape element count overflowed".into())
+                })?;
+                resolved.push(dim);
+            }
+        }
+
+        if let Some(idx) = infer_idx {
+            if known_prod == 0 {
+                return Err(LoaderError::InvalidArgument(
+                    "cannot infer -1 reshape dimension when another dimension is 0".into(),
+                ));
+            }
+            if total % known_prod != 0 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "cannot reshape tensor of {total} elements into shape {new_shape:?}"
+                )));
+            }
+            resolved[idx] = usize::try_from(total / known_prod).map_err(|_| {
+                LoaderError::InvalidArgument("inferred reshape dimension overflowed usize".into())
+            })?;
+        } else if known_prod != total {
             return Err(LoaderError::InvalidArgument(format!(
-                "narrow_dim0({start}, {len}) out of bounds for dim 0 size {total_rows}"
+                "cannot reshape tensor of {total} elements into shape {new_shape:?}"
             )));
         }
-        let inner_elems: u64 = self.shape[1..]
-            .iter()
-            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
-            .ok_or_else(|| LoaderError::InvalidArgument("shape element count overflowed".into()))?;
-        let row_bytes = inner_elems
-            .checked_mul(self.dtype.elem_bytes() as u64)
-            .ok_or_else(|| LoaderError::InvalidArgument("row byte stride overflowed".into()))?;
-        let byte_delta = (start as u64)
-            .checked_mul(row_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("byte offset overflowed".into()))?;
-        let new_offset = self
-            .offset
-            .checked_add(byte_delta)
-            .ok_or_else(|| LoaderError::InvalidArgument("slice offset overflowed".into()))?;
-        let new_nbytes = (len as u64)
-            .checked_mul(row_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("slice nbytes overflowed".into()))?;
-        let mut new_shape = self.shape.clone();
-        new_shape[0] = len;
+
         Ok(Self {
             file_id: self.file_id,
-            offset: new_offset,
+            layout: self.layout.clone(),
+            nbytes: self.nbytes,
+            dtype: self.dtype,
+            shape: resolved,
+        })
+    }
+
+    /// Narrow along `dim` (`[start .. start + len]`, supporting negative dims)
+    /// without reading file payload bytes.
+    pub fn narrow(&self, dim: isize, start: usize, len: usize) -> Result<Self> {
+        let d = normalize_dim(dim, self.shape.len())?;
+        let dim_size = self.shape[d];
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| LoaderError::InvalidArgument("narrow start + len overflowed".into()))?;
+        if end > dim_size {
+            return Err(LoaderError::InvalidArgument(format!(
+                "narrow(dim={dim}, start={start}, length={len}) out of bounds for dim {d} size {dim_size}"
+            )));
+        }
+
+        let outer_elems = checked_prod_u64(&self.shape[..d])?;
+        let inner_elems = checked_prod_u64(&self.shape[d + 1..])?;
+        let eb = self.dtype.elem_bytes() as u64;
+        let inner_bytes = inner_elems
+            .checked_mul(eb)
+            .ok_or_else(|| LoaderError::InvalidArgument("inner byte stride overflowed".into()))?;
+        let new_nbytes = outer_elems
+            .checked_mul(len as u64)
+            .and_then(|v| v.checked_mul(inner_bytes))
+            .ok_or_else(|| LoaderError::InvalidArgument("slice nbytes overflowed".into()))?;
+        let mut new_shape = self.shape.clone();
+        new_shape[d] = len;
+
+        let new_layout = if start == 0 && len == dim_size && new_nbytes > 0 {
+            self.layout.clone()
+        } else if outer_elems == 1 {
+            let start_byte = (start as u64)
+                .checked_mul(inner_bytes)
+                .ok_or_else(|| LoaderError::InvalidArgument("byte offset overflowed".into()))?;
+            self.layout.slice_byte_range(start_byte, new_nbytes)?
+        } else if new_nbytes == 0 {
+            match &self.layout {
+                SliceLayout::Contiguous { offset } if outer_elems > 0 => {
+                    let delta = (start as u64).checked_mul(inner_bytes).ok_or_else(|| {
+                        LoaderError::InvalidArgument("byte offset overflowed".into())
+                    })?;
+                    SliceLayout::Contiguous {
+                        offset: offset.checked_add(delta).ok_or_else(|| {
+                            LoaderError::InvalidArgument("slice offset overflowed".into())
+                        })?,
+                    }
+                }
+                _ => SliceLayout::Contiguous {
+                    offset: self.layout.first_offset(),
+                },
+            }
+        } else {
+            match &self.layout {
+                SliceLayout::Contiguous { offset } => {
+                    let stride_bytes =
+                        (dim_size as u64).checked_mul(inner_bytes).ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided byte stride overflowed".into())
+                        })?;
+                    let chunk_bytes_u64 =
+                        (len as u64).checked_mul(inner_bytes).ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided chunk size overflowed".into())
+                        })?;
+                    let chunk_bytes = usize::try_from(chunk_bytes_u64).map_err(|_| {
+                        LoaderError::InvalidArgument("strided chunk size exceeds usize".into())
+                    })?;
+                    let num_chunks = usize::try_from(outer_elems).map_err(|_| {
+                        LoaderError::InvalidArgument("strided chunk count exceeds usize".into())
+                    })?;
+                    let delta = (start as u64).checked_mul(inner_bytes).ok_or_else(|| {
+                        LoaderError::InvalidArgument("byte offset overflowed".into())
+                    })?;
+                    let new_offset = offset.checked_add(delta).ok_or_else(|| {
+                        LoaderError::InvalidArgument("slice offset overflowed".into())
+                    })?;
+                    SliceLayout::strided_2d(new_offset, chunk_bytes, stride_bytes, num_chunks)
+                }
+                SliceLayout::Strided2D {
+                    offset,
+                    chunk_bytes,
+                    stride_bytes,
+                    num_chunks,
+                } => {
+                    let expected_chunk = (dim_size as u64).checked_mul(inner_bytes);
+                    if outer_elems != *num_chunks as u64
+                        || expected_chunk != Some(*chunk_bytes as u64)
+                    {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "cannot narrow dim {d} on non-contiguous strided slice whose shape {:?} does not align with its {num_chunks} x {chunk_bytes}B chunks",
+                            self.shape
+                        )));
+                    }
+                    let new_chunk_u64 = (len as u64).checked_mul(inner_bytes).ok_or_else(|| {
+                        LoaderError::InvalidArgument("strided chunk size overflowed".into())
+                    })?;
+                    let new_chunk = usize::try_from(new_chunk_u64).map_err(|_| {
+                        LoaderError::InvalidArgument("strided chunk size exceeds usize".into())
+                    })?;
+                    let delta = (start as u64).checked_mul(inner_bytes).ok_or_else(|| {
+                        LoaderError::InvalidArgument("byte offset overflowed".into())
+                    })?;
+                    let new_offset = offset.checked_add(delta).ok_or_else(|| {
+                        LoaderError::InvalidArgument("slice offset overflowed".into())
+                    })?;
+                    SliceLayout::strided_2d(new_offset, new_chunk, *stride_bytes, *num_chunks)
+                }
+                SliceLayout::Gather { .. } => {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "cannot narrow dim {d} on a gathered non-contiguous slice"
+                    )));
+                }
+            }
+        };
+
+        Ok(Self {
+            file_id: self.file_id,
+            layout: new_layout,
             nbytes: new_nbytes,
             dtype: self.dtype,
             shape: new_shape,
         })
     }
 
-    /// Split dim 0 into contiguous slices whose sizes sum to `shape[0]`.
-    pub fn split_dim0(&self, sizes: &[usize]) -> Result<Vec<Self>> {
-        let total_rows = *self.shape.first().ok_or_else(|| {
-            LoaderError::InvalidArgument("cannot split dim 0 of a 0-D scalar tensor".into())
-        })?;
+    /// Split along `dim` into slices whose sizes sum to `shape[dim]`.
+    pub fn split(&self, sizes: &[usize], dim: isize) -> Result<Vec<Self>> {
+        let d = normalize_dim(dim, self.shape.len())?;
+        let dim_size = self.shape[d];
         let sum: usize = sizes
             .iter()
             .try_fold(0usize, |acc, &s| acc.checked_add(s))
             .ok_or_else(|| LoaderError::InvalidArgument("split sizes overflowed".into()))?;
-        if sum != total_rows {
+        if sum != dim_size {
             return Err(LoaderError::InvalidArgument(format!(
-                "split sizes sum ({sum}) does not match dim 0 size ({total_rows})"
+                "split sizes sum ({sum}) does not match dim {d} size ({dim_size})"
             )));
         }
         let mut out = Vec::with_capacity(sizes.len());
         let mut cursor = 0usize;
         for &sz in sizes {
-            out.push(self.narrow_dim0(cursor, sz)?);
+            out.push(self.narrow(d as isize, cursor, sz)?);
             cursor += sz;
         }
         Ok(out)
+    }
+
+    /// Slice a contiguous element span `[offset_elems, offset_elems + prod(shape))`
+    /// in flattened C-order (matches `piper_kernels.weights.SlotSpan`).
+    pub fn slice_contiguous_elems(&self, offset_elems: usize, shape: Vec<usize>) -> Result<Self> {
+        let total = self.numel_u64()?;
+        let len_elems = checked_prod_u64(&shape)?;
+        let off_u64 = offset_elems as u64;
+        let end_elems = off_u64
+            .checked_add(len_elems)
+            .ok_or_else(|| LoaderError::InvalidArgument("element span overflowed".into()))?;
+        if end_elems > total {
+            return Err(LoaderError::InvalidArgument(format!(
+                "contiguous element span [{offset_elems}, {end_elems}) exceeds tensor numel {total}"
+            )));
+        }
+        let eb = self.dtype.elem_bytes() as u64;
+        let start_byte = off_u64.checked_mul(eb).ok_or_else(|| {
+            LoaderError::InvalidArgument("element offset bytes overflowed".into())
+        })?;
+        let new_nbytes = len_elems.checked_mul(eb).ok_or_else(|| {
+            LoaderError::InvalidArgument("element length bytes overflowed".into())
+        })?;
+        let new_layout = self.layout.slice_byte_range(start_byte, new_nbytes)?;
+        Ok(Self {
+            file_id: self.file_id,
+            layout: new_layout,
+            nbytes: new_nbytes,
+            dtype: self.dtype,
+            shape,
+        })
+    }
+
+    /// Slice a regular 2-D strided element span in flattened C-order
+    /// (matches `piper_kernels.weights.StridedSlotSpan`).
+    pub fn slice_strided_elems(
+        &self,
+        offset_elems: usize,
+        chunk_elems: usize,
+        stride_elems: usize,
+        num_chunks: usize,
+        shape: Vec<usize>,
+    ) -> Result<Self> {
+        let total = self.numel_u64()?;
+        let shape_elems = checked_prod_u64(&shape)?;
+        let span_elems = (chunk_elems as u64)
+            .checked_mul(num_chunks as u64)
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("strided element count overflowed".into())
+            })?;
+        if shape_elems != span_elems {
+            return Err(LoaderError::InvalidArgument(format!(
+                "strided span elements ({span_elems}) do not match shape {shape:?} ({shape_elems})"
+            )));
+        }
+        let off_u64 = offset_elems as u64;
+        if num_chunks > 0 && chunk_elems > 0 {
+            let last_end = off_u64
+                .checked_add(
+                    ((num_chunks - 1) as u64)
+                        .checked_mul(stride_elems as u64)
+                        .ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided element stride overflowed".into())
+                        })?,
+                )
+                .and_then(|v| v.checked_add(chunk_elems as u64))
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("strided element end overflowed".into())
+                })?;
+            let first_end = off_u64.checked_add(chunk_elems as u64).ok_or_else(|| {
+                LoaderError::InvalidArgument("strided element end overflowed".into())
+            })?;
+            if first_end > total || last_end > total {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "strided element span exceeds tensor numel {total}"
+                )));
+            }
+        } else if off_u64 > total {
+            return Err(LoaderError::InvalidArgument(format!(
+                "strided element offset {offset_elems} exceeds tensor numel {total}"
+            )));
+        }
+
+        let eb = self.dtype.elem_bytes() as u64;
+        let new_nbytes = span_elems
+            .checked_mul(eb)
+            .ok_or_else(|| LoaderError::InvalidArgument("strided byte size overflowed".into()))?;
+        if new_nbytes == 0 {
+            let off_byte = off_u64.checked_mul(eb).ok_or_else(|| {
+                LoaderError::InvalidArgument("strided offset bytes overflowed".into())
+            })?;
+            let new_layout = self.layout.slice_byte_range(off_byte, 0)?;
+            return Ok(Self {
+                file_id: self.file_id,
+                layout: new_layout,
+                nbytes: 0,
+                dtype: self.dtype,
+                shape,
+            });
+        }
+
+        let off_bytes = off_u64.checked_mul(eb).ok_or_else(|| {
+            LoaderError::InvalidArgument("strided offset bytes overflowed".into())
+        })?;
+        let chunk_bytes_u64 = (chunk_elems as u64)
+            .checked_mul(eb)
+            .ok_or_else(|| LoaderError::InvalidArgument("strided chunk bytes overflowed".into()))?;
+        let chunk_bytes = usize::try_from(chunk_bytes_u64)
+            .map_err(|_| LoaderError::InvalidArgument("strided chunk bytes exceed usize".into()))?;
+        let stride_bytes = (stride_elems as u64).checked_mul(eb).ok_or_else(|| {
+            LoaderError::InvalidArgument("strided stride bytes overflowed".into())
+        })?;
+
+        let new_layout = match &self.layout {
+            SliceLayout::Contiguous { offset } => {
+                let new_off = offset.checked_add(off_bytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument("strided file offset overflowed".into())
+                })?;
+                SliceLayout::strided_2d(new_off, chunk_bytes, stride_bytes, num_chunks)
+            }
+            SliceLayout::Strided2D {
+                offset: base_off,
+                chunk_bytes: base_chunk,
+                stride_bytes: base_stride,
+                num_chunks: base_num,
+            } if num_chunks == *base_num
+                && stride_bytes == *base_chunk as u64
+                && off_bytes
+                    .checked_add(chunk_bytes_u64)
+                    .is_some_and(|end| end <= *base_chunk as u64) =>
+            {
+                let new_off = base_off.checked_add(off_bytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument("nested strided file offset overflowed".into())
+                })?;
+                SliceLayout::strided_2d(new_off, chunk_bytes, *base_stride, num_chunks)
+            }
+            _ => {
+                let proj = LayoutProjector::new(&self.layout)?;
+                let mut spans = Vec::with_capacity(num_chunks);
+                for i in 0..num_chunks {
+                    let s = off_bytes
+                        .checked_add((i as u64).checked_mul(stride_bytes).ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided chunk start overflowed".into())
+                        })?)
+                        .ok_or_else(|| {
+                            LoaderError::InvalidArgument("strided chunk start overflowed".into())
+                        })?;
+                    proj.project(s, chunk_bytes_u64, &mut spans)?;
+                }
+                SliceLayout::gather(self.layout.first_offset(), spans)
+            }
+        };
+
+        Ok(Self {
+            file_id: self.file_id,
+            layout: new_layout,
+            nbytes: new_nbytes,
+            dtype: self.dtype,
+            shape,
+        })
+    }
+
+    /// Slice variable-length element spans in flattened C-order
+    /// (matches `piper_kernels.weights.GatherSlotSpan`).
+    pub fn slice_gather_elems(
+        &self,
+        offsets_elems: &[i64],
+        lengths_elems: &[i64],
+        shape: Vec<usize>,
+    ) -> Result<Self> {
+        if offsets_elems.len() != lengths_elems.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "gather offsets length ({}) != lengths length ({})",
+                offsets_elems.len(),
+                lengths_elems.len()
+            )));
+        }
+        let total = self.numel_u64()?;
+        let shape_elems = checked_prod_u64(&shape)?;
+        let eb = self.dtype.elem_bytes() as u64;
+
+        let mut sum_elems = 0u64;
+        for (&off, &len) in offsets_elems.iter().zip(lengths_elems) {
+            if off < 0 || len < 0 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "gather span must have non-negative offset and length; got ({off}, {len})"
+                )));
+            }
+            let off_u = off as u64;
+            let len_u = len as u64;
+            let end_u = off_u
+                .checked_add(len_u)
+                .ok_or_else(|| LoaderError::InvalidArgument("gather span end overflowed".into()))?;
+            if end_u > total {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "gather span [{off_u}, {end_u}) exceeds tensor numel {total}"
+                )));
+            }
+            sum_elems = sum_elems.checked_add(len_u).ok_or_else(|| {
+                LoaderError::InvalidArgument("gather total elements overflowed".into())
+            })?;
+        }
+        if sum_elems != shape_elems {
+            return Err(LoaderError::InvalidArgument(format!(
+                "gather total elements ({sum_elems}) do not match shape {shape:?} ({shape_elems})"
+            )));
+        }
+
+        let new_nbytes = sum_elems
+            .checked_mul(eb)
+            .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
+        let proj = LayoutProjector::new(&self.layout)?;
+        let mut raw_spans = Vec::with_capacity(offsets_elems.len());
+        for (&off, &len) in offsets_elems.iter().zip(lengths_elems) {
+            if len == 0 {
+                continue;
+            }
+            let start_b = (off as u64).checked_mul(eb).ok_or_else(|| {
+                LoaderError::InvalidArgument("gather offset bytes overflowed".into())
+            })?;
+            let len_b = (len as u64).checked_mul(eb).ok_or_else(|| {
+                LoaderError::InvalidArgument("gather length bytes overflowed".into())
+            })?;
+            proj.project(start_b, len_b, &mut raw_spans)?;
+        }
+        let new_layout = SliceLayout::gather(self.layout.first_offset(), raw_spans);
+
+        Ok(Self {
+            file_id: self.file_id,
+            layout: new_layout,
+            nbytes: new_nbytes,
+            dtype: self.dtype,
+            shape,
+        })
     }
 }
 
@@ -408,11 +1113,11 @@ impl SafetensorsIndex {
         let fp = self.file(slice.file_id).ok_or_else(|| {
             LoaderError::InvalidArgument(format!("unknown file_id {}", slice.file_id))
         })?;
-        let mut file = File::open(&fp.path)?;
-        fp.verify_open_file(&file)?;
-        file.seek(SeekFrom::Start(slice.offset))?;
-        let mut buf = vec![0u8; slice.nbytes as usize];
-        file.read_exact(&mut buf)?;
+        let nbytes = usize::try_from(slice.nbytes).map_err(|_| {
+            LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+        })?;
+        let mut buf = vec![0u8; nbytes];
+        DirectFileReader::new(false).read_layout(fp, &slice.layout, &mut buf)?;
         Ok(buf)
     }
 }
@@ -574,7 +1279,9 @@ fn parse_single_safetensors(
             name,
             TensorSlice {
                 file_id,
-                offset: data_base + rel_start,
+                layout: SliceLayout::Contiguous {
+                    offset: data_base + rel_start,
+                },
                 nbytes: actual_bytes,
                 dtype,
                 shape: raw.shape,
@@ -630,11 +1337,136 @@ mod tests {
         assert_eq!(w.nbytes, 48);
         assert_eq!(idx.read_slice_bytes(w).unwrap(), payload);
 
-        let parts = w.split_dim0(&[1, 3]).unwrap();
+        let parts = w.split(&[1, 3], 0).unwrap();
         assert_eq!(parts[0].shape, vec![1, 3]);
         assert_eq!(parts[1].shape, vec![3, 3]);
+        assert!(parts[0].is_contiguous());
+        assert!(parts[1].is_contiguous());
         assert_eq!(idx.read_slice_bytes(&parts[0]).unwrap(), payload[..12]);
         assert_eq!(idx.read_slice_bytes(&parts[1]).unwrap(), payload[12..]);
+    }
+
+    #[test]
+    fn reshape_and_dim1_slicing_and_chaining() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("model.safetensors");
+        // [4, 6] of U16 (48 bytes total, element value = r * 10 + c)
+        let mut payload = Vec::with_capacity(48);
+        for r in 0u16..4 {
+            for c in 0u16..6 {
+                payload.extend_from_slice(&(r * 10 + c).to_le_bytes());
+            }
+        }
+        write_test_safetensors(&p, &[("w", "U16", &[4, 6], &payload)]);
+        let idx = SafetensorsIndex::open(&p, false).unwrap();
+        let w = idx.get("w").unwrap();
+
+        // Metadata-only reshape (including -1 inference and error checks).
+        let r3d = w.reshape(&[2, -1, 3]).unwrap();
+        assert_eq!(r3d.shape, vec![2, 4, 3]);
+        assert_eq!(r3d.layout, w.layout);
+        assert_eq!(idx.read_slice_bytes(&r3d).unwrap(), payload);
+        assert!(w.reshape(&[5, 5]).is_err());
+        assert!(w.reshape(&[-1, -1]).is_err());
+        assert!(w.reshape(&[-2, 12]).is_err());
+        assert!(w.narrow(0, 0, 0).unwrap().reshape(&[-1, 0]).is_err());
+
+        // dim=1 split and narrow (including negative dim=-1).
+        let cols = w.split(&[2, 4], 1).unwrap();
+        assert_eq!(cols[0].shape, vec![4, 2]);
+        assert_eq!(cols[1].shape, vec![4, 4]);
+        assert!(!cols[0].is_contiguous());
+        assert!(!cols[1].is_contiguous());
+        // Full-width dim=1 narrow collapses back to Contiguous!
+        assert!(w.narrow(1, 0, 6).unwrap().is_contiguous());
+        // Layout for dim=0 [2, 6] and dim=1 [4, 3] share start offset & nbytes (24B)
+        // but MUST have distinct layouts!
+        let d0_half = w.narrow(0, 0, 2).unwrap();
+        let d1_half = w.narrow(-1, 0, 3).unwrap();
+        assert_eq!(d0_half.offset(), d1_half.offset());
+        assert_eq!(d0_half.nbytes, d1_half.nbytes);
+        assert_ne!(d0_half.layout, d1_half.layout);
+
+        let read_u16s = |sl: &TensorSlice| -> Vec<u16> {
+            idx.read_slice_bytes(sl)
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect()
+        };
+        assert_eq!(read_u16s(&cols[0]), vec![0, 1, 10, 11, 20, 21, 30, 31]);
+        assert_eq!(
+            read_u16s(&cols[1]),
+            vec![2, 3, 4, 5, 12, 13, 14, 15, 22, 23, 24, 25, 32, 33, 34, 35]
+        );
+
+        // Chaining dim=1 -> dim=0, dim=0 -> dim=1, and dim=1 -> dim=1!
+        let c_then_r = cols[1].narrow(0, 1, 2).unwrap();
+        let r_then_c = w.narrow(0, 1, 2).unwrap().narrow(1, 2, 4).unwrap();
+        assert_eq!(read_u16s(&c_then_r), vec![12, 13, 14, 15, 22, 23, 24, 25]);
+        assert_eq!(read_u16s(&c_then_r), read_u16s(&r_then_c));
+        assert_eq!(c_then_r.layout, r_then_c.layout);
+
+        let sub_col = cols[1].narrow(1, 1, 2).unwrap();
+        assert_eq!(read_u16s(&sub_col), vec![3, 4, 13, 14, 23, 24, 33, 34]);
+
+        // Narrowing dim=1 on a reshaped non-contiguous slice whose shape breaks chunk alignment
+        // must fail loudly instead of computing wrong offsets.
+        let reshaped_strided = cols[1].reshape(&[2, 8]).unwrap();
+        assert!(reshaped_strided.narrow(1, 1, 2).is_err());
+        // Narrowing dim=0 on reshaped non-contiguous slice (even cutting mid-chunk!) stays exact.
+        let reshaped_cut = cols[1].reshape(&[8, 2]).unwrap();
+        let mid_cut = reshaped_cut.narrow(0, 1, 2).unwrap();
+        assert_eq!(read_u16s(&mid_cut), vec![4, 5, 12, 13]);
+
+        // 3-D dim=1 and dim=2 slicing.
+        let d3_1 = r3d.narrow(1, 1, 2).unwrap();
+        assert_eq!(d3_1.shape, vec![2, 2, 3]);
+        assert_eq!(
+            read_u16s(&d3_1),
+            vec![3, 4, 5, 10, 11, 12, 23, 24, 25, 30, 31, 32]
+        );
+
+        // Element-span helpers (SlotSpan, StridedSlotSpan, GatherSlotSpan).
+        let sp_contig = w.slice_contiguous_elems(6, vec![2, 6]).unwrap();
+        assert_eq!(
+            read_u16s(&sp_contig),
+            read_u16s(&w.narrow(0, 1, 2).unwrap())
+        );
+
+        let sp_strided = w.slice_strided_elems(2, 3, 6, 4, vec![4, 3]).unwrap();
+        assert_eq!(
+            read_u16s(&sp_strided),
+            read_u16s(&w.narrow(1, 2, 3).unwrap())
+        );
+
+        let sp_gather = w
+            .slice_gather_elems(&[1, 8, 19], &[2, 3, 2], vec![7])
+            .unwrap();
+        assert_eq!(read_u16s(&sp_gather), vec![1, 2, 12, 13, 14, 31, 32]);
+
+        // Adjacent gather spans collapse automatically into Contiguous.
+        let sp_adj = w.slice_gather_elems(&[2, 5], &[3, 4], vec![7]).unwrap();
+        assert!(sp_adj.is_contiguous());
+        assert_eq!(read_u16s(&sp_adj), vec![2, 3, 4, 5, 10, 11, 12]);
+
+        // Uniform-stride gather collapses canonically into Strided2D!
+        let sp_unif_gather = w
+            .slice_gather_elems(&[2, 8, 14, 20], &[3, 3, 3, 3], vec![4, 3])
+            .unwrap();
+        assert_eq!(sp_unif_gather.layout, sp_strided.layout);
+
+        // outer_elems == 1 narrow on reshaped Strided2D and full-axis no-op on Gather.
+        let lead1 = cols[1]
+            .reshape(&[1, 4, 4])
+            .unwrap()
+            .narrow(1, 1, 2)
+            .unwrap();
+        assert_eq!(read_u16s(&lead1), read_u16s(&c_then_r));
+        let g_noop = sp_gather.narrow(0, 0, 7).unwrap();
+        assert_eq!(g_noop.layout, sp_gather.layout);
     }
 
     #[test]

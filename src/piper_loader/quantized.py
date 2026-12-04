@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -27,16 +28,9 @@ class RegisteredQuantized:
     @property
     def total_storage_bytes(self) -> int:
         return sum(
-            int(torch.empty(0, dtype=dt).element_size()) * _prod(sh)
+            int(torch.empty(0, dtype=dt).element_size()) * math.prod(sh)
             for dt, sh in zip(self.slot_dtypes, self.slot_shapes, strict=True)
         )
-
-
-def _prod(shape: tuple[int, ...]) -> int:
-    out = 1
-    for d in shape:
-        out *= d
-    return out
 
 
 def _source_meta(src: WeightSource) -> tuple[tuple[int, ...], torch.dtype]:
@@ -95,7 +89,7 @@ def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuanti
     shapes_t = tuple(shapes)
     dtypes_t = tuple(dtypes)
     raw_bytes = sum(
-        int(torch.empty(0, dtype=dt).element_size()) * _prod(sh)
+        int(torch.empty(0, dtype=dt).element_size()) * math.prod(sh)
         for dt, sh in zip(dtypes_t, shapes_t, strict=True)
     )
     resolved_active, gpu_bytes = _probe_active_target(spec, names, shapes_t, dtypes_t, raw_bytes)
@@ -177,14 +171,16 @@ def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) ->
         if name in req_slots:
             cpu_slots[name] = host.read_cpu_tensor(wid, dtype=dtype, shape=shape)
     if cpu_slots:
-        # Build lightweight meta/cpu shell for validation via the wrapper contract.
-        meta_slots: Mapping[str, torch.Tensor] = {
-            name: cpu_slots.get(name, torch.empty(shape, dtype=dtype, device="meta"))
-            for name, shape, dtype in zip(
-                reg.slot_names, reg.slot_shapes, reg.slot_dtypes, strict=True
-            )
-        }
-        shell = reg.spec.wrapper_type.from_storage(meta_slots, dict(reg.spec.metadata))
+        # Build lightweight all-`meta` shell (all storage slots must share one device)
+        # and pass materialized host tensors to `validate_cpu_slots(cpu_slots)`.
+        with torch.inference_mode(False):
+            meta_slots: Mapping[str, torch.Tensor] = {
+                name: torch.empty(shape, dtype=dtype, device="meta")
+                for name, shape, dtype in zip(
+                    reg.slot_names, reg.slot_shapes, reg.slot_dtypes, strict=True
+                )
+            }
+            shell = reg.spec.wrapper_type.from_storage(meta_slots, dict(reg.spec.metadata))
         shell.validate_cpu_slots(cpu_slots)
 
 

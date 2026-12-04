@@ -4,8 +4,8 @@ use std::sync::Arc;
 use piper_loader_core::{
     DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertPool, ExpertPoolConfig, FakeGpuRuntime,
     GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, LoaderError, MappedHostBuffer,
-    PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, StreamHandle, TensorSlice,
-    TicketRing, WeightBacking, WeightId, default_host_budgets,
+    PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle,
+    TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -31,8 +31,15 @@ fn py_default_host_budgets() -> (usize, usize) {
 
 // --- SafetensorsIndex & TensorSlice -----------------------------------------
 
-#[pyclass(name = "TensorSlice", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "SliceLayoutKey", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PySliceLayoutKey {
+    layout: SliceLayout,
+    nbytes: u64,
+}
+
+#[pyclass(name = "TensorSlice", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PyTensorSlice {
     inner: TensorSlice,
 }
@@ -46,12 +53,17 @@ impl PyTensorSlice {
 
     #[getter]
     fn offset(&self) -> u64 {
-        self.inner.offset
+        self.inner.offset()
     }
 
     #[getter]
     fn nbytes(&self) -> u64 {
         self.inner.nbytes
+    }
+
+    #[getter]
+    fn is_contiguous(&self) -> bool {
+        self.inner.is_contiguous()
     }
 
     #[getter]
@@ -78,17 +90,65 @@ impl PyTensorSlice {
         self.inner.numel()
     }
 
-    fn narrow_dim0(&self, start: usize, length: usize) -> PyResult<Self> {
+    fn layout_key(&self) -> PySliceLayoutKey {
+        PySliceLayoutKey {
+            layout: self.inner.layout.clone(),
+            nbytes: self.inner.nbytes,
+        }
+    }
+
+    fn reshape(&self, shape: Vec<isize>) -> PyResult<Self> {
         self.inner
-            .narrow_dim0(start, length)
+            .reshape(&shape)
             .map(|inner| Self { inner })
             .map_err(to_py_err)
     }
 
-    fn split_dim0(&self, sizes: Vec<usize>) -> PyResult<Vec<Self>> {
+    fn narrow(&self, dim: isize, start: usize, length: usize) -> PyResult<Self> {
         self.inner
-            .split_dim0(&sizes)
+            .narrow(dim, start, length)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (sizes, dim = 0))]
+    fn split(&self, sizes: Vec<usize>, dim: isize) -> PyResult<Vec<Self>> {
+        self.inner
+            .split(&sizes, dim)
             .map(|v| v.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(to_py_err)
+    }
+
+    fn slice_contiguous_elems(&self, offset: usize, shape: Vec<usize>) -> PyResult<Self> {
+        self.inner
+            .slice_contiguous_elems(offset, shape)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
+    }
+
+    fn slice_strided_elems(
+        &self,
+        offset: usize,
+        chunk: usize,
+        stride: usize,
+        num_chunks: usize,
+        shape: Vec<usize>,
+    ) -> PyResult<Self> {
+        self.inner
+            .slice_strided_elems(offset, chunk, stride, num_chunks, shape)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
+    }
+
+    fn slice_gather_elems(
+        &self,
+        offsets: Vec<i64>,
+        lengths: Vec<i64>,
+        shape: Vec<usize>,
+    ) -> PyResult<Self> {
+        self.inner
+            .slice_gather_elems(&offsets, &lengths, shape)
+            .map(|inner| Self { inner })
             .map_err(to_py_err)
     }
 }
@@ -469,10 +529,12 @@ impl PyHostStore {
             .inner
             .file(slice.inner.file_id)
             .ok_or_else(|| PyValueError::new_err("invalid file_id for SafetensorsIndex"))?;
+        let nbytes = usize::try_from(slice.inner.nbytes)
+            .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
         let id = self.inner.register_weight(WeightBacking::File {
             fp: Arc::new(fp.clone()),
-            offset: slice.inner.offset,
-            nbytes: slice.inner.nbytes as usize,
+            layout: slice.inner.layout.clone(),
+            nbytes,
         });
         Ok(id.0)
     }
@@ -512,8 +574,13 @@ impl PyHostStore {
     ) -> PyResult<u64> {
         let mut fields = Vec::with_capacity(file_fields.len() + mem_fields.len());
         for (record_offset, idx, sl) in file_fields {
-            let nbytes = sl.inner.nbytes as usize;
-            if record_offset + nbytes > record_stride {
+            let nbytes = usize::try_from(sl.inner.nbytes).map_err(|_| {
+                PyValueError::new_err("packed field nbytes exceeds addressable memory")
+            })?;
+            if record_offset
+                .checked_add(nbytes)
+                .is_none_or(|end| end > record_stride)
+            {
                 return Err(PyValueError::new_err("packed field exceeds record_stride"));
             }
             let fp = idx
@@ -525,14 +592,17 @@ impl PyHostStore {
                 nbytes,
                 source: PackedFieldSource::File {
                     fp: Arc::new(fp.clone()),
-                    file_offset: sl.inner.offset,
+                    layout: sl.inner.layout.clone(),
                     nbytes,
                 },
             });
         }
         for (record_offset, data) in mem_fields {
             let nbytes = data.len();
-            if record_offset + nbytes > record_stride {
+            if record_offset
+                .checked_add(nbytes)
+                .is_none_or(|end| end > record_stride)
+            {
                 return Err(PyValueError::new_err(
                     "packed memory field exceeds record_stride",
                 ));
@@ -885,6 +955,7 @@ impl PyExpertPool {
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_default_host_budgets, m)?)?;
+    m.add_class::<PySliceLayoutKey>()?;
     m.add_class::<PyTensorSlice>()?;
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;

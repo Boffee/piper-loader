@@ -418,16 +418,16 @@ wheels = [
 
 [[package]]
 name = "piper-kernels"
-version = "0.9.0rc4"
+version = "0.9.0rc5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "triton-windows", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/41/a3b8e194f8d8d70e1a2b721e05d4fe0504686316e51dd169848914a6621a/piper_kernels-0.9.0rc4.tar.gz", hash = "sha256:6da990f62a10db62076b08aa183bf74ac483d8c6d5cfc5bf61daf317cafb7c7b", size = 650531, upload-time = "2026-12-03T21:06:06.113Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e2/5a/05a53f925daa2ee2bc4295e55369db2e1836562133ede952a7fd9005877d/piper_kernels-0.9.0rc5.tar.gz", hash = "sha256:81051cbb8b9d3c2336f64e5e180d217765662d02e937c188cf90c71a7d50dff8", size = 721072, upload-time = "2026-12-04T06:11:36.841Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/11/a7688c2188db94ce5087de1c3b61d404bd37d390da9b606abf42d057d541/piper_kernels-0.9.0rc4-py3-none-any.whl", hash = "sha256:3266f7a587745d34981a7a4a342e2522bf94bfca5be6e2d05f7fcfc902f5891a", size = 780687, upload-time = "2026-12-03T21:06:04.568Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/b9/df97129afd884c6a8d28dfc535a4c50bd5acb2fd461757ff452b6898f51d/piper_kernels-0.9.0rc5-py3-none-any.whl", hash = "sha256:64d2c24c014e443520a3b7d18c0470aaaa91e58c6b33a1c3175cd0d92b104198", size = 862344, upload-time = "2026-12-04T06:11:35.142Z" },
 ]
 
 [[package]]
@@ -450,7 +450,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "piper-kernels", specifier = ">=0.9.0rc3,<0.10" },
+    { name = "piper-kernels", specifier = ">=0.9.0rc5,<0.10" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = ">=2.15,<2.16" },
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=2.15,<2.16", index = "https://download.pytorch.org/whl/cu132" },
 ]
