@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Generator, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
 import torch
 from piper_kernels.ops import MoEActivation, MoEWeights
+from piper_kernels.weights import ConvRotTrellisTensor
 
 from . import _core
-from .checkpoint import WeightSource
+from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, WeightSource
 from .host_store import (
     HostStore,
     TicketRing,
@@ -64,7 +65,12 @@ class SlotSchema:
     record so every expert miss stages in **1 single GPU DMA**.
     """
 
-    def __init__(self, fields: Mapping[str, int | tuple[torch.dtype, Sequence[int]]]) -> None:
+    def __init__(
+        self,
+        fields: Mapping[str, int | tuple[torch.dtype, Sequence[int]]],
+        *,
+        record_validator: Callable[[Mapping[str, WeightSource]], None] | None = None,
+    ) -> None:
         if not fields:
             raise ValueError("SlotSchema requires at least one field.")
         specs: list[FieldSpec] = []
@@ -106,6 +112,9 @@ class SlotSchema:
         self.fields: tuple[FieldSpec, ...] = tuple(specs)
         self.field_by_name: Mapping[str, FieldSpec] = MappingProxyType({f.name: f for f in specs})
         self.record_stride: int = max(_FIELD_ALIGN, offset)
+        self.record_validator: Callable[[Mapping[str, WeightSource]], None] | None = (
+            record_validator
+        )
 
 
 def _trellis_proj_fields(
@@ -130,6 +139,65 @@ def _trellis_proj_fields(
         f"{prefix}_scale": (torch.float32, (out_features,)),
         f"{prefix}_row_offsets": (torch.int32, (out_features + 1,)),
     }
+
+
+def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
+    if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
+        raise ValueError(
+            f"Expert metadata field {name!r} byte size ({src.nbytes}) exceeds "
+            f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
+        )
+    if isinstance(src, FileSlice):
+        return src.read_cpu()
+    if src.device.type != "cpu":
+        raise ValueError(f"Host tensor {name!r} must live on CPU; got {src.device}.")
+    if src.requires_grad:
+        raise ValueError(f"Host tensor {name!r} must be frozen (requires_grad=False).")
+    return src.detach().contiguous()
+
+
+def _make_trellis_record_validator(
+    *,
+    projections: tuple[tuple[str, int, int, int], ...],
+    group_size: int,
+    logical_dtype: torch.dtype,
+) -> Callable[[Mapping[str, WeightSource]], None]:
+    """Build a per-expert CPU validator delegating Trellis checks to `piper-kernels`."""
+
+    def _validate(expert_map: Mapping[str, WeightSource]) -> None:
+        for prefix, out_features, in_features, block_size in projections:
+            ro_name = f"{prefix}_row_offsets"
+            qd_name = f"{prefix}_qdata"
+            ro_cpu = _read_bounded_cpu_slot(expert_map[ro_name], ro_name)
+            if ro_cpu.dtype is not torch.int32 or tuple(ro_cpu.shape) != (out_features + 1,):
+                raise ValueError(
+                    f"ConvRot Trellis MoE {ro_name} must be 1-D int32 with shape "
+                    f"{(out_features + 1,)}, got {ro_cpu.dtype} {tuple(ro_cpu.shape)}."
+                )
+            base = int(ro_cpu[0].item())
+            if base != 0:
+                raise ValueError(
+                    f"ConvRot Trellis MoE {ro_name} must start at 0 per slot; got {base}."
+                )
+            blocks = in_features // block_size
+            qdata_bytes = int(expert_map[qd_name].nbytes)
+            with torch.inference_mode(False):
+                shell = ConvRotTrellisTensor.from_storage(
+                    {
+                        "bitstreams": torch.empty((qdata_bytes,), dtype=torch.uint8, device="meta"),
+                        "block_scales": torch.empty(
+                            (out_features, blocks), dtype=torch.uint8, device="meta"
+                        ),
+                        "scale": torch.empty((out_features, 1), dtype=torch.float32, device="meta"),
+                        "row_offsets": torch.empty(
+                            (out_features + 1,), dtype=torch.int32, device="meta"
+                        ),
+                    },
+                    {"block_size": block_size, "group_size": group_size, "dtype": logical_dtype},
+                )
+            shell.validate_cpu_slots({"row_offsets": ro_cpu})
+
+    return _validate
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,8 +285,16 @@ class MoESlotLayout:
                 slot_bytes=down_slot_bytes,
             )
         )
+        validator = _make_trellis_record_validator(
+            projections=(
+                ("gate_up", gate_up_out, hidden_size, gate_up_block_size),
+                ("down", hidden_size, intermediate_size, down_block_size),
+            ),
+            group_size=group_size,
+            logical_dtype=logical_dtype,
+        )
         return cls(
-            schema=SlotSchema(fields),
+            schema=SlotSchema(fields, record_validator=validator),
             logical_dtype=logical_dtype,
             group_size=group_size,
             activation_fn=activation_fn,
@@ -697,6 +773,31 @@ class ExpertPool:
         self._host_slot_maps.clear()
         self._hit_counts.clear()
 
+    def _validate_expert_fields(
+        self,
+        idx: int,
+        expert_map: Mapping[str, WeightSource],
+    ) -> list[tuple[int, WeightSource]]:
+        fields: list[tuple[int, WeightSource]] = []
+        for spec in self.schema.fields:
+            if spec.name not in expert_map:
+                raise ValueError(f"Expert {idx} missing schema field {spec.name!r}.")
+            src = expert_map[spec.name]
+            nbytes = src.nbytes
+            if spec.variable_bytes:
+                if nbytes == 0 or nbytes > spec.nbytes:
+                    raise ValueError(
+                        f"Expert {idx} field {spec.name!r} nbytes={nbytes} outside [1, {spec.nbytes}]."
+                    )
+            elif nbytes != spec.nbytes:
+                raise ValueError(
+                    f"Expert {idx} field {spec.name!r} nbytes={nbytes} != {spec.nbytes}."
+                )
+            fields.append((spec.record_offset, src))
+        if self.schema.record_validator is not None:
+            self.schema.record_validator(expert_map)
+        return fields
+
     def register_group(
         self,
         group_id: Hashable,
@@ -713,27 +814,22 @@ class ExpertPool:
             raise ValueError("experts must be non-empty.")
 
         gid = len(self._group_id_to_int)
-        weight_ids: list[int] = []
-        for idx, expert_map in enumerate(experts):
-            fields: list[tuple[int, WeightSource]] = []
-            for spec in self.schema.fields:
-                if spec.name not in expert_map:
-                    raise ValueError(f"Expert {idx} missing schema field {spec.name!r}.")
-                src = expert_map[spec.name]
-                nbytes = src.nbytes
-                if spec.variable_bytes:
-                    if nbytes == 0 or nbytes > spec.nbytes:
-                        raise ValueError(
-                            f"Expert {idx} field {spec.name!r} nbytes={nbytes} outside [1, {spec.nbytes}]."
-                        )
-                elif nbytes != spec.nbytes:
-                    raise ValueError(
-                        f"Expert {idx} field {spec.name!r} nbytes={nbytes} != {spec.nbytes}."
-                    )
-                fields.append((spec.record_offset, src))
-            weight_ids.append(self.host.register_packed_record(self.schema.record_stride, fields))
+        validated_fields = [
+            self._validate_expert_fields(idx, expert_map) for idx, expert_map in enumerate(experts)
+        ]
 
-        self._raw.register_group(gid, weight_ids)
+        weight_ids: list[int] = []
+        try:
+            for fields in validated_fields:
+                weight_ids.append(
+                    self.host.register_packed_record(self.schema.record_stride, fields)
+                )
+            self._raw.register_group(gid, weight_ids)
+        except BaseException:
+            for wid in weight_ids:
+                with contextlib.suppress(Exception):
+                    self.host.unregister(wid)
+            raise
         self._group_id_to_int[group_id] = gid
         self._group_slices[group_id] = (self._total_experts, len(experts))
         self._total_experts += len(experts)

@@ -32,6 +32,7 @@ from .quantized import (
     register_quantized,
     register_quantized_tensor,
     transcode_staged_on_stream,
+    validate_cpu_slots_if_required,
 )
 
 ModelWeightValue = WeightSource | QuantizedSpec
@@ -724,6 +725,10 @@ class ModelLoader:
         ) + self._offload_units[:k]
 
         try:
+            for unit in overflow:
+                for w in unit.weights:
+                    if w.quantized is not None:
+                        validate_cpu_slots_if_required(self.host, w.quantized)
             if to_load:
                 self._load_resident_units(to_load, plan=target_plan, cache_in_ram=cache_in_ram)
             elif overflow:

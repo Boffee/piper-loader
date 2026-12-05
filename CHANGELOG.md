@@ -17,6 +17,17 @@ All notable changes to Piper Loader are documented here.
   byte-budgeted (`staging_bytes`) double-buffered pinned staging and
   `TicketRing`.
 
+### Fixed
+
+- Validated `cpu_validated_slots` (variable-row Trellis `row_offsets`) on CPU
+  before GPU execution for direct-execution `ModelLoader` / adapter weights
+  (`active_type=ConvRotTrellisTensor`) and `ExpertPool`
+  `MoESlotLayout.convrot_trellis()` groups (enforcing per-slot start-at-0,
+  monotonic 4-byte-aligned 2–6 bpw widths, and `qdata` capacity bounds via
+  `piper-kernels` with atomic rollback on failure), and re-verified
+  `FileFingerprint` on cached `DirectFileReader` handles so in-place checkpoint
+  mutations fail closed with `CheckpointError`.
+
 ### Changed
 
 - Synced `MoESlotLayout.convrot_trellis()` and `MoESlotLayout.wrap_views()` to

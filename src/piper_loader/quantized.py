@@ -162,7 +162,7 @@ def allocate_quantized_buffers(
 def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) -> None:
     """Validate untrusted host metadata slots (e.g., variable-row Trellis `row_offsets`)."""
     req_slots: tuple[str, ...] = getattr(reg.spec.wrapper_type, "cpu_validated_slots", ())
-    if not req_slots:
+    if not req_slots or not any(name in req_slots for name in reg.slot_names):
         return
     cpu_slots: dict[str, torch.Tensor] = {}
     for name, wid, shape, dtype in zip(
@@ -199,10 +199,10 @@ def transcode_staged_on_stream(
     tickets: TicketRing,
     stream: int,
 ) -> None:
-    """Run `piper-kernels` GPU transcode (`transcode_into`) on the active copy stream."""
+    """Validate required CPU metadata slots and run `piper-kernels` GPU transcode if needed."""
     del tickets, stream
+    validate_cpu_slots_if_required(host, reg)
     staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
     if _resolve_target_type(reg.spec, staged_wrapper) is type(staged_wrapper):
         return
-    validate_cpu_slots_if_required(host, reg)
     staged_wrapper.transcode_into(active_target)

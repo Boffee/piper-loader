@@ -228,16 +228,19 @@ def test_moe_slot_layout_wraps_all_formats_zero_copy_on_cpu() -> None:
                 down_slot_bytes=2048,
             )
 
+    _, tv_experts, gu_max, dn_max = _make_varrow_trellis_moe(
+        num_experts=3, hidden_size=256, intermediate_size=256, block_size=256, seed=11
+    )
     tv = MoESlotLayout.convrot_trellis(
         hidden_size=256,
         intermediate_size=256,
         gate_up_block_size=256,
         down_block_size=256,
-        gate_up_slot_bytes=4096,
-        down_slot_bytes=2048,
+        gate_up_slot_bytes=gu_max,
+        down_slot_bytes=dn_max,
     )
     pool_v = ExpertPool(host, tv.schema, device="cpu", tickets=TicketRing(rt))
-    pool_v.register_group("L0", _dummy_experts(tv.schema, 3))
+    pool_v.register_group("L0", tv_experts)
     with torch.inference_mode():
         pool_v.load(max_slots=2, scratch_slots=1)
     assert (
@@ -279,13 +282,16 @@ def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
     """Variable-byte Trellis schemas include static int64 slot_offsets in vram_bytes and budgets."""
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
+    _, experts, gu_max, dn_max = _make_varrow_trellis_moe(
+        num_experts=4, hidden_size=256, intermediate_size=256, block_size=256, seed=13
+    )
     tv = MoESlotLayout.convrot_trellis(
         hidden_size=256,
         intermediate_size=256,
         gate_up_block_size=256,
         down_block_size=256,
-        gate_up_slot_bytes=4096,
-        down_slot_bytes=2048,
+        gate_up_slot_bytes=gu_max,
+        down_slot_bytes=dn_max,
     )
     pool = ExpertPool(host, tv.schema, device="cpu", tickets=TicketRing(rt))
     stride = tv.schema.record_stride
@@ -296,7 +302,6 @@ def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
     assert pool.slots_for_budget(3 * slot_unit - 1, scratch_slots=1) == 1
     assert pool.slots_for_budget(3 * slot_unit, scratch_slots=1) == 2
 
-    experts = [{f.name: torch.zeros(f.shape, dtype=f.dtype) for f in tv.schema.fields} for _ in range(4)]
     pool.register_group("L0", experts)
     smap_b = pool.slot_map_bytes
     sc = 1
@@ -567,3 +572,103 @@ def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
             pool.unload()
     finally:
         torch.cuda.set_device(0)
+
+
+def _mutate_trellis_experts(
+    valid_experts: list[dict[str, torch.Tensor]],
+    expert_idx: int,
+    field: str,
+    value: torch.Tensor,
+) -> list[dict[str, torch.Tensor]]:
+    cloned = [{k: v.clone() for k, v in e.items()} for e in valid_experts]
+    cloned[expert_idx][field] = value
+    return cloned
+
+
+def test_expert_pool_trellis_validates_row_offsets_and_fails_closed(tmp_path: Path) -> None:
+    """ExpertPool.register_group() validates Trellis row_offsets on CPU and leaks nothing on failure."""
+    hidden, inter, block_size = 256, 256, 256
+    _, valid_experts, gu_max, dn_max = _make_varrow_trellis_moe(
+        num_experts=2,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        block_size=block_size,
+        seed=17,
+    )
+    layout = MoESlotLayout.convrot_trellis(
+        hidden_size=hidden,
+        intermediate_size=inter,
+        gate_up_block_size=block_size,
+        down_block_size=block_size,
+        gate_up_slot_bytes=gu_max,
+        down_slot_bytes=dn_max,
+        group_size=64,
+    )
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
+
+    gu_ro0 = valid_experts[0]["gate_up_row_offsets"]
+    out_gu = gu_ro0.numel() - 1
+    nonmono = gu_ro0.clone()
+    nonmono[2] = 0
+    bad_second = _mutate_trellis_experts(
+        valid_experts, 1, "down_row_offsets", torch.zeros_like(valid_experts[1]["down_row_offsets"])
+    )
+    cases: list[tuple[str, list[dict[str, torch.Tensor]], str]] = [
+        ("nonzero_start", _mutate_trellis_experts(valid_experts, 0, "gate_up_row_offsets", gu_ro0 + 64), "start at 0"),
+        ("non_monotonic", _mutate_trellis_experts(valid_experts, 0, "gate_up_row_offsets", nonmono), "multiples of 4"),
+        (
+            "unaligned",
+            _mutate_trellis_experts(
+                valid_experts, 0, "gate_up_row_offsets", torch.arange(0, (out_gu + 1) * 70, 70, dtype=torch.int32)
+            ),
+            "multiples of 4",
+        ),
+        (
+            "below_2bpw",
+            _mutate_trellis_experts(
+                valid_experts, 0, "gate_up_row_offsets", torch.arange(0, (out_gu + 1) * 32, 32, dtype=torch.int32)
+            ),
+            "multiples of 4",
+        ),
+        (
+            "above_6bpw",
+            _mutate_trellis_experts(
+                valid_experts, 0, "gate_up_row_offsets", torch.arange(0, (out_gu + 1) * 256, 256, dtype=torch.int32)
+            ),
+            "multiples of 4",
+        ),
+        (
+            "exceeds_qdata",
+            _mutate_trellis_experts(valid_experts, 1, "down_qdata", valid_experts[1]["down_qdata"][:-4].clone()),
+            "shorter than row_offsets",
+        ),
+        ("all_zero_second_expert", bad_second, "multiples of 4"),
+    ]
+
+    for tag, bad_experts, match in cases:
+        pool = ExpertPool(host, layout.schema, device="cpu", tickets=TicketRing(rt))
+        before_bytes = host.stats.pinned_used_bytes + host.stats.private_used_bytes
+        with pytest.raises(ValueError, match=match):
+            pool.register_group("L0", bad_experts)
+        assert pool.total_registered_experts == 0, f"{tag} left partial group registered"
+        assert (
+            host.stats.pinned_used_bytes + host.stats.private_used_bytes == before_bytes
+        ), f"{tag} leaked HostStore bytes"
+
+    # FileSlice-backed bad row_offsets must also fail closed, while valid FileSlice experts succeed.
+    bad_file = tmp_path / "bad_moe.safetensors"
+    _write_safetensors(bad_file, {f"e{i}.{k}": v for i, e in enumerate(bad_second) for k, v in e.items()})
+    idx_bad = SafetensorsIndex.open(bad_file)
+    pool_bad = ExpertPool(host, layout.schema, device="cpu", tickets=TicketRing(rt))
+    with pytest.raises(ValueError, match="multiples of 4"):
+        pool_bad.register_group("L0", [{k: idx_bad[f"e{i}.{k}"] for k in e} for i, e in enumerate(bad_second)])
+    assert pool_bad.total_registered_experts == 0
+
+    good_file = tmp_path / "good_moe.safetensors"
+    _write_safetensors(good_file, {f"e{i}.{k}": v for i, e in enumerate(valid_experts) for k, v in e.items()})
+    idx_good = SafetensorsIndex.open(good_file)
+    pool_good = ExpertPool(host, layout.schema, device="cpu", tickets=TicketRing(rt))
+    pool_good.register_group("L0", [{k: idx_good[f"e{i}.{k}"] for k in e} for i, e in enumerate(valid_experts)])
+    assert pool_good.load(max_slots=2) == 2
+    pool_good.unload()
