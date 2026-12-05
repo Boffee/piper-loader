@@ -6,6 +6,14 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Format-agnostic `piper_quantization` v3 checkpoint envelope, folding, and
+  export helpers (`open_checkpoint()`, `fold_quantized_checkpoint()`,
+  `encode_checkpoint_quantization()`, `decode_checkpoint_quantization()`, and
+  `prepare_quantized_export()`): delegates per-weight JSON leaves to
+  `piper-kernels`'s `encode_weight_metadata()` / `decode_weight_metadata()`,
+  flattens/folds storage slots via `f"{key}.{slot}"` with zero payload disk I/O
+  and strict shard-metadata consistency checks across single-file and sharded
+  `.safetensors` checkpoints.
 - Disk-backed batched and async `dim=0` row gather engine (`IndexedFileTensor`
   and `GatherTicket`): logically concatenates single or multi-shard
   `FileSlice`s (contiguous or dim-1 strided 2-D) without `mmap`, dispatches
