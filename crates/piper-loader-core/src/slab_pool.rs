@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::arena::{
+    ArenaBudgetParams, ArenaMode, ArenaPlan, SlabLayoutSummary, plan_fixed_stride, plan_variable,
+};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, MappedHostBuffer, MappedHostLease, StreamHandle};
 use crate::host_store::{HostStore, WeightId};
@@ -33,39 +36,69 @@ pub struct SlabPoolStats {
     pub evictions: u64,
     pub promotions: u64,
     pub scratch_waves: u64,
+    pub vram_payload_bytes: usize,
+    pub host_payload_bytes: usize,
+    pub page_bytes: usize,
+    pub num_size_classes: usize,
 }
 
-/// Arguments for loading VRAM, optional scratch, and optional mapped-host slabs.
+/// Arguments for loading VRAM, optional scratch, optional mapped-host slabs,
+/// and optional split variable-byte payload arenas for a planned `plan_id`.
+#[derive(Default)]
 pub struct SlabLoadArgs {
+    pub plan_id: u64,
     pub slab_ptr: usize,
-    pub max_slots: usize,
     pub scratch_ptr: usize,
-    pub scratch_slots: usize,
     pub host_slab: Option<Arc<MappedHostBuffer>>,
-    pub host_slots: usize,
     pub gpu_vram_maps_ptr: usize,
     pub gpu_host_maps_ptr: usize,
     pub gpu_hit_counts_ptr: usize,
     pub copy_stream: StreamHandle,
+    // Optional split-arena pointers (all 0 when `num_offset_tables == 0`).
+    pub vram_payload_ptr: usize,
+    pub scratch_payload_ptr: usize,
+    pub gpu_vram_offsets_ptr: usize,
+    pub gpu_host_offsets_ptr: usize,
+    pub gpu_scratch_offsets_ptr: usize,
 }
 
 struct GroupInfo {
     offset: usize,
     num_items: usize,
     weights: Vec<WeightId>,
+    payload_weights: Option<Vec<WeightId>>,
 }
 
 struct PoolInner {
     record_stride: usize,
+    /// Number of variable-byte offset tables per tier (`0` for fixed-stride 1-DMA mode).
+    num_offset_tables: usize,
     slab_ptr: usize,
     max_slots: usize,
     scratch_ptr: usize,
     scratch_slots: usize,
 
-    // Exclusive GPU-mapped pinned host slab (`1.0x` placement + 1 spare slot when hybrid).
+    // Exclusive GPU-mapped pinned host buffer (`meta_slab` + optional aligned `payload_arena`).
     host_slab: Option<Arc<MappedHostLease>>,
     host_slots: usize,
-    spare_host_slot: Option<usize>,
+
+    // Split variable-byte arena buffers & sizing (all 0 / empty in fixed-stride mode).
+    vram_payload_ptr: usize,
+    vram_payload_bytes: usize,
+    scratch_payload_ptr: usize,
+    host_payload_offset: usize,
+    host_payload_bytes: usize,
+    gpu_vram_offsets_ptr: usize,
+    gpu_host_offsets_ptr: usize,
+    gpu_scratch_offsets_ptr: usize,
+    page_bytes: usize,
+    max_chunk_bytes: usize,
+    num_classes: usize,
+    next_plan_id: u64,
+    pending_plan: Option<(u64, ArenaPlan)>,
+
+    // Per-class spare host slot for zero-memcpy pipelined `promote()` swaps (len = `num_classes`).
+    spare_host_slot: Vec<Option<usize>>,
 
     // Flat contiguous GPU metadata buffers of length `total_items` (`int32`).
     gpu_vram_maps_ptr: usize,
@@ -76,10 +109,26 @@ struct PoolInner {
     vram_slot_map: Vec<i32>,
     host_slot_map: Vec<i32>,
 
+    // Per-registered-item variable payload metadata (empty in fixed-stride mode).
+    item_payload_bytes: Vec<usize>,
+    /// Flat per-item relative sub-offsets of length `total_items * num_offset_tables`.
+    item_sub_offsets: Vec<usize>,
+    /// Per-item size class (length = `total_items`; all `0` in fixed-stride mode).
+    item_class: Vec<usize>,
+
     // Per-VRAM-slot state (length = `max_slots`).
     slot_key: Vec<Option<ItemKey>>,
     slot_pinned: Vec<bool>,
+    slot_class: Vec<Option<usize>>,
+    vram_slot_chunk_offset: Vec<usize>,
+    /// Host mirror of flat `int64[num_offset_tables * max_slots]` GPU VRAM offset tables.
+    vram_slot_offsets: Vec<i64>,
     clock_hand: usize,
+
+    // Per-Host-slot arena state (empty in fixed-stride mode).
+    host_slot_chunk_offset: Vec<usize>,
+    /// Host mirror of flat `int64[num_offset_tables * host_slots]` GPU Host offset tables.
+    host_slot_offsets: Vec<i64>,
 
     // Separate prefill scratch slab state (never touches decode VRAM or policy).
     scratch_reader_ticket: Vec<u64>,
@@ -106,6 +155,11 @@ impl PoolInner {
     #[inline]
     fn is_loaded(&self) -> bool {
         self.max_slots > 0 || self.host_slots > 0
+    }
+
+    #[inline]
+    fn has_payload(&self) -> bool {
+        self.num_offset_tables > 0
     }
 }
 
@@ -146,6 +200,16 @@ impl SlabPool {
         record_stride: usize,
         policy: PolicyKind,
     ) -> Result<Self> {
+        Self::new_with_offsets(host, tickets, record_stride, 0, policy)
+    }
+
+    pub fn new_with_offsets(
+        host: Arc<HostStore>,
+        tickets: Arc<TicketRing>,
+        record_stride: usize,
+        num_offset_tables: usize,
+        policy: PolicyKind,
+    ) -> Result<Self> {
         if record_stride == 0 {
             return Err(LoaderError::InvalidArgument(
                 "record_stride must be > 0".into(),
@@ -156,21 +220,43 @@ impl SlabPool {
             tickets,
             inner: Mutex::new(PoolInner {
                 record_stride,
+                num_offset_tables,
                 slab_ptr: 0,
                 max_slots: 0,
                 scratch_ptr: 0,
                 scratch_slots: 0,
                 host_slab: None,
                 host_slots: 0,
-                spare_host_slot: None,
+                vram_payload_ptr: 0,
+                vram_payload_bytes: 0,
+                scratch_payload_ptr: 0,
+                host_payload_offset: 0,
+                host_payload_bytes: 0,
+                gpu_vram_offsets_ptr: 0,
+                gpu_host_offsets_ptr: 0,
+                gpu_scratch_offsets_ptr: 0,
+                page_bytes: 0,
+                max_chunk_bytes: 0,
+                num_classes: 0,
+                next_plan_id: 1,
+                pending_plan: None,
+                spare_host_slot: Vec::new(),
                 gpu_vram_maps_ptr: 0,
                 gpu_host_maps_ptr: 0,
                 gpu_hit_counts_ptr: 0,
                 vram_slot_map: Vec::new(),
                 host_slot_map: Vec::new(),
+                item_payload_bytes: Vec::new(),
+                item_sub_offsets: Vec::new(),
+                item_class: Vec::new(),
                 slot_key: Vec::new(),
                 slot_pinned: Vec::new(),
+                slot_class: Vec::new(),
+                vram_slot_chunk_offset: Vec::new(),
+                vram_slot_offsets: Vec::new(),
                 clock_hand: 0,
+                host_slot_chunk_offset: Vec::new(),
+                host_slot_offsets: Vec::new(),
                 scratch_reader_ticket: Vec::new(),
                 scratch_active: Vec::new(),
                 groups: HashMap::new(),
@@ -190,8 +276,20 @@ impl SlabPool {
         })
     }
 
-    /// Register one group's 1-DMA packed slab records while unloaded.
+    /// Register one group's 1-DMA fixed-stride records while unloaded.
     pub fn register_group(&self, group_id: u32, item_weights: Vec<WeightId>) -> Result<()> {
+        self.register_group_split(group_id, item_weights, None, None)
+    }
+
+    /// Register one group's fixed metadata records and (when `num_offset_tables > 0`)
+    /// variable-byte payload records plus per-item relative sub-offsets while unloaded.
+    pub fn register_group_split(
+        &self,
+        group_id: u32,
+        item_weights: Vec<WeightId>,
+        payload_weights: Option<Vec<WeightId>>,
+        sub_offsets: Option<Vec<Vec<usize>>>,
+    ) -> Result<()> {
         if item_weights.is_empty() {
             return Err(LoaderError::InvalidArgument(
                 "item_weights must be non-empty".into(),
@@ -208,6 +306,14 @@ impl SlabPool {
                 "group_id {group_id} already registered"
             )));
         }
+        let has_payload = g.has_payload();
+        let n_off = g.num_offset_tables;
+        if has_payload != payload_weights.is_some() || has_payload != sub_offsets.is_some() {
+            return Err(LoaderError::InvalidArgument(
+                "payload_weights and sub_offsets must be provided iff num_offset_tables > 0".into(),
+            ));
+        }
+        let num_items = item_weights.len();
         for &wid in &item_weights {
             let nbytes = self.host.weight_nbytes(wid)?;
             if nbytes > g.record_stride {
@@ -217,7 +323,41 @@ impl SlabPool {
                 )));
             }
         }
-        let num_items = item_weights.len();
+        let mut new_payload_bytes: Vec<usize> = Vec::new();
+        let mut new_sub_offsets: Vec<usize> = Vec::new();
+        if let (Some(pwids), Some(soffs)) = (payload_weights.as_ref(), sub_offsets.as_ref()) {
+            if pwids.len() != num_items || soffs.len() != num_items {
+                return Err(LoaderError::InvalidArgument(
+                    "payload_weights and sub_offsets lengths must match item_weights".into(),
+                ));
+            }
+            new_payload_bytes.reserve(num_items);
+            new_sub_offsets.reserve(num_items * n_off);
+            for (idx, (&pwid, item_subs)) in pwids.iter().zip(soffs.iter()).enumerate() {
+                let pbytes = self.host.weight_nbytes(pwid)?;
+                if pbytes == 0 || !pbytes.is_multiple_of(4) {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "item {idx} payload length {pbytes}B must be positive and 4-byte aligned"
+                    )));
+                }
+                if item_subs.len() != n_off {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "item {idx} sub_offsets length {} != num_offset_tables {n_off}",
+                        item_subs.len()
+                    )));
+                }
+                for &sub in item_subs {
+                    if !sub.is_multiple_of(4) || sub > pbytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "item {idx} sub_offset {sub} must be 4-byte aligned and <= {pbytes}"
+                        )));
+                    }
+                    new_sub_offsets.push(sub);
+                }
+                new_payload_bytes.push(pbytes);
+            }
+        }
+
         let offset = g.total_items;
         let new_total = offset.checked_add(num_items).ok_or_else(|| {
             LoaderError::InvalidArgument("total registered items overflow".into())
@@ -228,200 +368,274 @@ impl SlabPool {
                 offset,
                 num_items,
                 weights: item_weights,
+                payload_weights,
             },
         );
         g.group_order.push(group_id);
         g.total_items = new_total;
         g.vram_slot_map.resize(new_total, -1);
         g.host_slot_map.resize(new_total, -1);
+        if has_payload {
+            g.item_payload_bytes.extend_from_slice(&new_payload_bytes);
+            g.item_sub_offsets.extend_from_slice(&new_sub_offsets);
+        }
+        g.pending_plan = None;
         Ok(())
     }
 
-    /// Attach VRAM, optional scratch, and optional GPU-mapped pinned host slabs
-    /// and populate every registered item directly into exactly one tier
-    /// (`1.0x` placement, zero Tier 2a duplication).
-    ///
-    /// - Full VRAM (`max_slots >= total_items`): `host_slots == 0`,
-    ///   `gpu_host_maps_ptr == 0`, `gpu_hit_counts_ptr == 0`.
-    /// - 0-VRAM (`max_slots == 0`): `host_slots == total_items`,
-    ///   `gpu_vram_maps_ptr == 0`, `gpu_hit_counts_ptr == 0`.
-    /// - Hybrid (`0 < max_slots < total_items`): `host_slots == (total_items - max_slots) + 1`
-    ///   (1 spare slot enables zero-memcpy pipelined `promote()` swaps).
+    /// Compute and stage a unified layout plan for fixed-stride or split-arena `load()`.
+    pub fn plan(
+        &self,
+        max_slots: Option<usize>,
+        vram_budget: Option<usize>,
+        scratch_slots: usize,
+    ) -> Result<SlabLayoutSummary> {
+        let mut g = self.inner.lock();
+        if g.total_items == 0 {
+            return Err(LoaderError::InvalidArgument(
+                "SlabPool.load() requires at least one registered group".into(),
+            ));
+        }
+        let params = ArenaBudgetParams {
+            meta_stride: g.record_stride,
+            num_offset_tables: g.num_offset_tables,
+            scratch_slots,
+        };
+        let plan = if g.has_payload() {
+            plan_variable(&g.item_payload_bytes, max_slots, vram_budget, params)?
+        } else {
+            plan_fixed_stride(g.total_items, max_slots, vram_budget, params)?
+        };
+        let id = g.next_plan_id;
+        g.next_plan_id = g.next_plan_id.wrapping_add(1).max(1);
+        let summary = plan.summary(id);
+        g.pending_plan = Some((id, plan));
+        Ok(summary)
+    }
+
+    /// Attach VRAM, optional scratch, optional GPU-mapped pinned host slabs, and optional
+    /// split payload arenas for the plan staged by [`SlabPool::plan`], populating every item
+    /// exclusively into one tier (`1.0x` placement, zero Tier 2a duplication).
     pub fn load(&self, args: SlabLoadArgs) -> Result<()> {
         let SlabLoadArgs {
+            plan_id,
             slab_ptr,
-            max_slots,
             scratch_ptr,
-            scratch_slots,
             host_slab,
-            host_slots,
             gpu_vram_maps_ptr,
             gpu_host_maps_ptr,
             gpu_hit_counts_ptr,
             copy_stream,
+            vram_payload_ptr,
+            scratch_payload_ptr,
+            gpu_vram_offsets_ptr,
+            gpu_host_offsets_ptr,
+            gpu_scratch_offsets_ptr,
         } = args;
 
-        if (max_slots > 0) != (slab_ptr != 0) {
-            return Err(LoaderError::InvalidArgument(
-                "max_slots and slab_ptr must either both be zero or both non-zero".into(),
-            ));
-        }
-        if (scratch_slots > 0) != (scratch_ptr != 0) {
-            return Err(LoaderError::InvalidArgument(
-                "scratch_slots and scratch_ptr must either both be zero or both non-zero".into(),
-            ));
-        }
-        if (host_slots > 0) != host_slab.is_some() {
-            return Err(LoaderError::InvalidArgument(
-                "host_slots and host_slab must either both be empty or both provided".into(),
-            ));
+        struct OrderedGroup {
+            gid: u32,
+            offset: usize,
+            weights: Vec<WeightId>,
+            payload_weights: Option<Vec<WeightId>>,
         }
 
-        let (stride, total, spare_slot, ordered_groups) = {
+        struct LoadSetup {
+            plan: ArenaPlan,
+            stride: usize,
+            num_offset_tables: usize,
+            total: usize,
+            ordered_groups: Vec<OrderedGroup>,
+            item_payload_bytes: Vec<usize>,
+            item_sub_offsets: Vec<usize>,
+        }
+
+        let setup = {
             let mut g = self.inner.lock();
             if g.is_loaded() || g.mutating || g.poisoned {
                 return Err(LoaderError::State(
                     "SlabPool is already loaded or poisoned; call unload() first".into(),
                 ));
             }
-            if g.total_items == 0 {
+            let Some((pid, plan)) = g.pending_plan.take() else {
                 return Err(LoaderError::InvalidArgument(
-                    "load requires at least one registered group".into(),
+                    "no pending plan; call plan() before load()".into(),
                 ));
-            }
-            let total = g.total_items;
-            let cold = total.saturating_sub(max_slots);
-            let is_hybrid = max_slots > 0 && cold > 0;
-            let expected_host_slots = if is_hybrid { cold + 1 } else { cold };
-            if host_slots != expected_host_slots {
+            };
+            if pid != plan_id {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "load expects host_slots={expected_host_slots} for total_items={total}, max_slots={max_slots}; got {host_slots}"
+                    "stale or unknown plan_id {plan_id} (expected {pid})"
                 )));
             }
-            if (max_slots > 0) != (gpu_vram_maps_ptr != 0) {
+            let has_payload = g.has_payload();
+            let is_hybrid = plan.mode == ArenaMode::HybridPaged;
+            if (plan.vram_slots > 0) != (slab_ptr != 0)
+                || (plan.vram_slots > 0) != (gpu_vram_maps_ptr != 0)
+                || (plan.host_slots > 0) != host_slab.is_some()
+                || (plan.host_slots > 0) != (gpu_host_maps_ptr != 0)
+                || (plan.scratch_slots > 0) != (scratch_ptr != 0)
+                || is_hybrid != (gpu_hit_counts_ptr != 0)
+                || (plan.vram_payload_bytes > 0) != (vram_payload_ptr != 0)
+                || (has_payload && plan.vram_slots > 0) != (gpu_vram_offsets_ptr != 0)
+                || (has_payload && plan.host_slots > 0) != (gpu_host_offsets_ptr != 0)
+                || (has_payload && plan.scratch_slots > 0) != (scratch_payload_ptr != 0)
+                || (has_payload && plan.scratch_slots > 0) != (gpu_scratch_offsets_ptr != 0)
+            {
                 return Err(LoaderError::InvalidArgument(
-                    "gpu_vram_maps_ptr must be non-null iff max_slots > 0".into(),
+                    "load buffer pointers do not match planned layout".into(),
                 ));
             }
-            if (host_slots > 0) != (gpu_host_maps_ptr != 0) {
-                return Err(LoaderError::InvalidArgument(
-                    "gpu_host_maps_ptr must be non-null iff host_slots > 0".into(),
-                ));
+            if let Some(ref hb) = host_slab
+                && (hb.is_closed() || hb.size() < plan.total_mapped_host_bytes)
+            {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "host_slab must be open and at least {}B (got {}B, closed={})",
+                    plan.total_mapped_host_bytes,
+                    hb.size(),
+                    hb.is_closed()
+                )));
             }
-            if is_hybrid != (gpu_hit_counts_ptr != 0) {
-                return Err(LoaderError::InvalidArgument(
-                    "gpu_hit_counts_ptr must be non-null iff both max_slots > 0 and host_slots > 0"
-                        .into(),
-                ));
-            }
-            if let Some(ref hb) = host_slab {
-                let required = host_slots.checked_mul(g.record_stride).ok_or_else(|| {
-                    LoaderError::InvalidArgument("host_slots * record_stride overflow".into())
-                })?;
-                if hb.is_closed() || hb.size() < required {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "host_slab must be open and at least {required}B (got {}B, closed={})",
-                        hb.size(),
-                        hb.is_closed()
-                    )));
-                }
-            }
-            let ordered: Vec<(u32, usize, Vec<WeightId>)> = g
+            let ordered_groups = g
                 .group_order
                 .iter()
                 .map(|&gid| {
                     let gr = &g.groups[&gid];
-                    (gid, gr.offset, gr.weights.clone())
+                    OrderedGroup {
+                        gid,
+                        offset: gr.offset,
+                        weights: gr.weights.clone(),
+                        payload_weights: gr.payload_weights.clone(),
+                    }
                 })
                 .collect();
-            let spare = is_hybrid.then_some(cold);
             g.mutating = true;
-            (g.record_stride, total, spare, ordered)
+            LoadSetup {
+                plan,
+                stride: g.record_stride,
+                num_offset_tables: g.num_offset_tables,
+                total: g.total_items,
+                ordered_groups,
+                item_payload_bytes: g.item_payload_bytes.clone(),
+                item_sub_offsets: g.item_sub_offsets.clone(),
+            }
         };
         let _mut_guard = MutationGuard { inner: &self.inner };
 
+        let plan = setup.plan;
+        let max_slots = plan.vram_slots;
+        let host_slots = plan.host_slots;
+        let scratch_slots = plan.scratch_slots;
         let host_lease = match host_slab {
             Some(ref hb) => Some(Arc::new(hb.lease(None)?)),
             None => None,
         };
         let host_base = host_lease.as_ref().map_or(0, |hl| hl.host_ptr());
+        let n_off = setup.num_offset_tables;
+        let has_payload = n_off > 0;
 
         let mut slot_key: Vec<Option<ItemKey>> = vec![None; max_slots];
-        let mut new_vram_map = vec![-1i32; total];
-        let mut new_host_map = vec![-1i32; total];
-
-        let mut next_vram = 0usize;
-        let mut next_host = 0usize;
+        let mut new_vram_map = vec![-1i32; setup.total];
+        let mut new_host_map = vec![-1i32; setup.total];
+        let mut new_vram_offsets = vec![0i64; n_off * max_slots];
+        let mut new_host_offsets = vec![0i64; n_off * host_slots];
         let mut last_ticket = 0u64;
         let mut any_dma = false;
 
         let res: Result<()> = (|| {
-            for (gid, offset, weights) in &ordered_groups {
-                for (eid, &wid) in weights.iter().enumerate() {
-                    let flat = offset + eid;
+            for og in &setup.ordered_groups {
+                for (eid, &wid) in og.weights.iter().enumerate() {
+                    let flat = og.offset + eid;
                     let key = ItemKey {
-                        group: *gid,
+                        group: og.gid,
                         item: eid as u32,
                     };
-                    if next_vram < max_slots {
-                        let sid = next_vram;
-                        next_vram += 1;
-                        let dst = slab_ptr + sid * stride;
-                        any_dma = true;
-                        // SAFETY: `slab_ptr` holds `max_slots * stride` bytes on the ring's
-                        // bound device, and we sync `copy_stream` before returning on success/error.
-                        let t = unsafe {
-                            self.host.transfer_to_gpu(
-                                wid,
-                                dst,
-                                copy_stream,
-                                &self.tickets,
-                                false,
-                            )?
-                        };
-                        last_ticket = last_ticket.max(t);
-                        slot_key[sid] = Some(key);
-                        new_vram_map[flat] = sid as i32;
-                    } else {
-                        let hsid = next_host;
-                        next_host += 1;
-                        // SAFETY: `host_lease` pins the buffer against concurrent `close()`/`zero()`,
-                        // `mutating == true` blocks concurrent pool access, and
-                        // `(hsid + 1) * stride <= host_lease.size()`.
-                        let dst_slice = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (host_base + hsid * stride) as *mut u8,
-                                stride,
-                            )
-                        };
-                        self.host.populate_weight_into(wid, dst_slice)?;
-                        new_host_map[flat] = hsid as i32;
+                    match plan.initial_item_slot[flat] {
+                        Ok(sid) => {
+                            let dst = slab_ptr + sid * setup.stride;
+                            any_dma = true;
+                            // SAFETY: `slab_ptr` holds `max_slots * stride` bytes on the bound
+                            // device; we sync `copy_stream` before returning on success or error.
+                            let t = unsafe {
+                                self.host.transfer_to_gpu(
+                                    wid,
+                                    dst,
+                                    copy_stream,
+                                    &self.tickets,
+                                    false,
+                                )?
+                            };
+                            last_ticket = last_ticket.max(t);
+                            if has_payload {
+                                let pwid = og.payload_weights.as_ref().unwrap()[eid];
+                                let chunk_off = plan.vram_slot_chunk_offset[sid];
+                                // SAFETY: `chunk_off + payload_bytes <= vram_payload_bytes` by plan.
+                                let tp = unsafe {
+                                    self.host.transfer_to_gpu(
+                                        pwid,
+                                        vram_payload_ptr + chunk_off,
+                                        copy_stream,
+                                        &self.tickets,
+                                        false,
+                                    )?
+                                };
+                                last_ticket = last_ticket.max(tp);
+                                for p in 0..n_off {
+                                    let sub = setup.item_sub_offsets[flat * n_off + p];
+                                    new_vram_offsets[p * max_slots + sid] =
+                                        (chunk_off + sub) as i64;
+                                }
+                            }
+                            slot_key[sid] = Some(key);
+                            new_vram_map[flat] = sid as i32;
+                        }
+                        Err(hsid) => {
+                            // SAFETY: `host_lease` pins `host_base`, `mutating == true` blocks
+                            // concurrent access, and `(hsid + 1) * stride <= host_lease.size()`.
+                            let dst_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (host_base + hsid * setup.stride) as *mut u8,
+                                    setup.stride,
+                                )
+                            };
+                            self.host.populate_weight_into(wid, dst_slice)?;
+                            if has_payload {
+                                let pwid = og.payload_weights.as_ref().unwrap()[eid];
+                                let pbytes = setup.item_payload_bytes[flat];
+                                let chunk_off = plan.host_slot_chunk_offset[hsid];
+                                // SAFETY: `host_payload_offset + chunk_off + pbytes <= host_lease.size()`.
+                                let pdst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (host_base + plan.host_payload_offset + chunk_off)
+                                            as *mut u8,
+                                        pbytes,
+                                    )
+                                };
+                                self.host.populate_weight_into(pwid, pdst)?;
+                                for p in 0..n_off {
+                                    let sub = setup.item_sub_offsets[flat * n_off + p];
+                                    new_host_offsets[p * host_slots + hsid] =
+                                        (chunk_off + sub) as i64;
+                                }
+                            }
+                            new_host_map[flat] = hsid as i32;
+                        }
                     }
                 }
             }
-            if gpu_vram_maps_ptr != 0 {
-                any_dma = true;
-                // SAFETY: `gpu_vram_maps_ptr` is a caller-owned `int32[total]` GPU buffer.
-                last_ticket = last_ticket.max(unsafe {
-                    self.host.copy_slice_to_gpu(
-                        i32_slice_as_bytes(&new_vram_map),
-                        gpu_vram_maps_ptr,
-                        copy_stream,
-                        &self.tickets,
-                    )?
-                });
-            }
-            if gpu_host_maps_ptr != 0 {
-                any_dma = true;
-                // SAFETY: `gpu_host_maps_ptr` is a caller-owned `int32[total]` GPU buffer.
-                last_ticket = last_ticket.max(unsafe {
-                    self.host.copy_slice_to_gpu(
-                        i32_slice_as_bytes(&new_host_map),
-                        gpu_host_maps_ptr,
-                        copy_stream,
-                        &self.tickets,
-                    )?
-                });
+            for (ptr, bytes) in [
+                (gpu_vram_maps_ptr, i32_slice_as_bytes(&new_vram_map)),
+                (gpu_host_maps_ptr, i32_slice_as_bytes(&new_host_map)),
+                (gpu_vram_offsets_ptr, i64_slice_as_bytes(&new_vram_offsets)),
+                (gpu_host_offsets_ptr, i64_slice_as_bytes(&new_host_offsets)),
+            ] {
+                if ptr != 0 && !bytes.is_empty() {
+                    any_dma = true;
+                    // SAFETY: Caller-owned GPU buffer sized to match the planned slot/map count.
+                    last_ticket = last_ticket.max(unsafe {
+                        self.host
+                            .copy_slice_to_gpu(bytes, ptr, copy_stream, &self.tickets)?
+                    });
+                }
             }
             if last_ticket != 0 {
                 self.tickets.sync_host(last_ticket)?;
@@ -445,14 +659,31 @@ impl SlabPool {
         g.scratch_slots = scratch_slots;
         g.host_slab = host_lease;
         g.host_slots = host_slots;
-        g.spare_host_slot = spare_slot;
+        g.vram_payload_ptr = vram_payload_ptr;
+        g.vram_payload_bytes = plan.vram_payload_bytes;
+        g.scratch_payload_ptr = scratch_payload_ptr;
+        g.host_payload_offset = plan.host_payload_offset;
+        g.host_payload_bytes = plan.host_payload_bytes;
+        g.gpu_vram_offsets_ptr = gpu_vram_offsets_ptr;
+        g.gpu_host_offsets_ptr = gpu_host_offsets_ptr;
+        g.gpu_scratch_offsets_ptr = gpu_scratch_offsets_ptr;
+        g.page_bytes = plan.page_bytes;
+        g.max_chunk_bytes = plan.max_chunk_bytes;
+        g.num_classes = plan.num_classes;
+        g.spare_host_slot = plan.spare_host_slot_per_class;
         g.gpu_vram_maps_ptr = gpu_vram_maps_ptr;
         g.gpu_host_maps_ptr = gpu_host_maps_ptr;
         g.gpu_hit_counts_ptr = gpu_hit_counts_ptr;
         g.vram_slot_map = new_vram_map;
         g.host_slot_map = new_host_map;
+        g.item_class = plan.item_class;
         g.slot_key = slot_key;
         g.slot_pinned = vec![false; max_slots];
+        g.slot_class = plan.vram_slot_class;
+        g.vram_slot_chunk_offset = plan.vram_slot_chunk_offset;
+        g.vram_slot_offsets = new_vram_offsets;
+        g.host_slot_chunk_offset = plan.host_slot_chunk_offset;
+        g.host_slot_offsets = new_host_offsets;
         g.clock_hand = 0;
         g.scratch_reader_ticket = vec![0; scratch_slots];
         g.scratch_active = vec![false; scratch_slots];
@@ -498,14 +729,31 @@ impl SlabPool {
         g.scratch_slots = 0;
         g.host_slab = None;
         g.host_slots = 0;
-        g.spare_host_slot = None;
+        g.vram_payload_ptr = 0;
+        g.vram_payload_bytes = 0;
+        g.scratch_payload_ptr = 0;
+        g.host_payload_offset = 0;
+        g.host_payload_bytes = 0;
+        g.gpu_vram_offsets_ptr = 0;
+        g.gpu_host_offsets_ptr = 0;
+        g.gpu_scratch_offsets_ptr = 0;
+        g.page_bytes = 0;
+        g.max_chunk_bytes = 0;
+        g.num_classes = 0;
+        g.spare_host_slot.clear();
         g.gpu_vram_maps_ptr = 0;
         g.gpu_host_maps_ptr = 0;
         g.gpu_hit_counts_ptr = 0;
         g.vram_slot_map.fill(-1);
         g.host_slot_map.fill(-1);
+        g.item_class.clear();
         g.slot_key.clear();
         g.slot_pinned.clear();
+        g.slot_class.clear();
+        g.vram_slot_chunk_offset.clear();
+        g.vram_slot_offsets.clear();
+        g.host_slot_chunk_offset.clear();
+        g.host_slot_offsets.clear();
         g.clock_hand = 0;
         g.scratch_reader_ticket.clear();
         g.scratch_active.clear();
@@ -570,18 +818,24 @@ impl SlabPool {
         copy_stream: StreamHandle,
         compute_stream: StreamHandle,
     ) -> Result<usize> {
-        let (
-            stride,
-            total,
-            slab_ptr,
-            host_lease,
-            host_base,
-            spare_init,
-            vram_maps_ptr,
-            host_maps_ptr,
-            hit_counts_ptr,
-            can_swap,
-        ) = {
+        struct PromoteCtx {
+            stride: usize,
+            total: usize,
+            slab_ptr: usize,
+            host_lease: Arc<MappedHostLease>,
+            host_base: usize,
+            vram_payload_ptr: usize,
+            host_payload_base: usize,
+            vram_maps_ptr: usize,
+            host_maps_ptr: usize,
+            vram_offsets_ptr: usize,
+            host_offsets_ptr: usize,
+            hit_counts_ptr: usize,
+            has_payload: bool,
+            can_swap: bool,
+        }
+
+        let ctx = {
             let mut g = self.inner.lock();
             ensure_idle(&g, "promote", false)?;
             if !g.is_loaded() {
@@ -589,11 +843,13 @@ impl SlabPool {
                     "SlabPool is not loaded; call load() first".into(),
                 ));
             }
-            let (Some(hl), Some(spare)) = (g.host_slab.as_ref().map(Arc::clone), g.spare_host_slot)
-            else {
+            let Some(hl) = g.host_slab.as_ref().map(Arc::clone) else {
                 return Ok(0);
             };
-            if g.max_slots == 0 || g.gpu_hit_counts_ptr == 0 {
+            if g.max_slots == 0
+                || g.gpu_hit_counts_ptr == 0
+                || !g.spare_host_slot.iter().any(Option::is_some)
+            {
                 return Ok(0);
             }
             let h_base = hl.host_ptr();
@@ -601,21 +857,25 @@ impl SlabPool {
                 return Err(LoaderError::State("mapped host slab is closed".into()));
             }
             g.mutating = true;
-            (
-                g.record_stride,
-                g.total_items,
-                g.slab_ptr,
-                hl,
-                h_base,
-                spare,
-                g.gpu_vram_maps_ptr,
-                g.gpu_host_maps_ptr,
-                g.gpu_hit_counts_ptr,
-                max_promotions > 0,
-            )
+            PromoteCtx {
+                stride: g.record_stride,
+                total: g.total_items,
+                slab_ptr: g.slab_ptr,
+                host_lease: hl,
+                host_base: h_base,
+                vram_payload_ptr: g.vram_payload_ptr,
+                host_payload_base: h_base + g.host_payload_offset,
+                vram_maps_ptr: g.gpu_vram_maps_ptr,
+                host_maps_ptr: g.gpu_host_maps_ptr,
+                vram_offsets_ptr: g.gpu_vram_offsets_ptr,
+                host_offsets_ptr: g.gpu_host_offsets_ptr,
+                hit_counts_ptr: g.gpu_hit_counts_ptr,
+                has_payload: g.has_payload(),
+                can_swap: max_promotions > 0,
+            }
         };
         let _mut_guard = MutationGuard { inner: &self.inner };
-        let _host_keepalive = host_lease;
+        let _host_keepalive = ctx.host_lease;
 
         let rt = self.tickets.runtime();
         self.tickets.sync_all()?;
@@ -626,7 +886,7 @@ impl SlabPool {
         }
 
         // 1. Single coalesced D2H read of flat `int32[total]` hit_counts.
-        let mut host_counts = vec![0i32; total];
+        let mut host_counts = vec![0i32; ctx.total];
         {
             let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
             let d2h_res: Result<()> = (|| {
@@ -635,8 +895,8 @@ impl SlabPool {
                 unsafe {
                     rt.memcpy_d2h_async(
                         host_counts.as_mut_ptr().cast::<u8>(),
-                        hit_counts_ptr,
-                        total * std::mem::size_of::<i32>(),
+                        ctx.hit_counts_ptr,
+                        ctx.total * std::mem::size_of::<i32>(),
                         copy_stream,
                     )?;
                 }
@@ -648,16 +908,31 @@ impl SlabPool {
             }
         }
 
-        // 2. Round-robin sorted policy replay + swap plan (pure CPU).
+        // 2. Round-robin sorted policy replay + same-class swap plan (pure CPU).
         struct PlannedSwap {
             cand_key: ItemKey,
             cand_hsid: usize,
             victim_key: ItemKey,
             victim_vsid: usize,
             victim_dest_hsid: usize,
+            vram_payload_off: usize,
+            cand_payload_off: usize,
+            dest_payload_off: usize,
+            victim_payload_bytes: usize,
+            cand_payload_bytes: usize,
         }
 
-        let (swaps, new_vram_map, new_host_map, new_spare, any_nonzero, add_hits, add_misses) = {
+        let (
+            swaps,
+            new_vram_map,
+            new_host_map,
+            new_vram_offsets,
+            new_host_offsets,
+            new_spares,
+            any_nonzero,
+            add_hits,
+            add_misses,
+        ) = {
             let mut g = self.inner.lock();
             let mut accesses: Vec<(ItemKey, bool, u32)> = Vec::new();
             let mut cold_candidates: Vec<(ItemKey, usize, i32)> = Vec::new();
@@ -703,11 +978,16 @@ impl SlabPool {
             }
 
             let mut swaps = Vec::new();
-            let mut spare = spare_init;
+            let mut spares = g.spare_host_slot.clone();
             let mut next_vmap = g.vram_slot_map.clone();
             let mut next_hmap = g.host_slot_map.clone();
+            let mut next_voff = g.vram_slot_offsets.clone();
+            let mut next_hoff = g.host_slot_offsets.clone();
+            let n_off = g.num_offset_tables;
+            let max_s = g.max_slots;
+            let host_s = g.host_slots;
 
-            if can_swap && !cold_candidates.is_empty() {
+            if ctx.can_swap && !cold_candidates.is_empty() {
                 cold_candidates.sort_by(|a, b| {
                     b.2.cmp(&a.2)
                         .then_with(|| a.0.group.cmp(&b.0.group))
@@ -722,10 +1002,14 @@ impl SlabPool {
                     if cand_hsid < 0 {
                         continue;
                     }
+                    let cid = g.item_class[cand_flat];
+                    let Some(victim_dest_hsid) = spares[cid] else {
+                        continue;
+                    };
                     let Some((victim_vsid, victim_key)) =
-                        pick_promotion_victim(&mut g, &excluded_vram)
+                        pick_promotion_victim(&mut g, cid, &excluded_vram)
                     else {
-                        break;
+                        continue;
                     };
                     if !g.policy.should_admit(cand_key, victim_key) {
                         continue;
@@ -733,13 +1017,33 @@ impl SlabPool {
                     let victim_flat = g.groups[&victim_key.group].offset + victim_key.item as usize;
                     let cand_hsid = cand_hsid as usize;
                     excluded_vram.insert(victim_vsid);
-                    let victim_dest_hsid = spare;
-                    spare = cand_hsid;
+                    spares[cid] = Some(cand_hsid);
 
                     next_vmap[cand_flat] = victim_vsid as i32;
                     next_hmap[cand_flat] = -1;
                     next_vmap[victim_flat] = -1;
                     next_hmap[victim_flat] = victim_dest_hsid as i32;
+
+                    let (v_poff, c_poff, d_poff, v_pbytes, c_pbytes) = if ctx.has_payload {
+                        let vo = g.vram_slot_chunk_offset[victim_vsid];
+                        let co = g.host_slot_chunk_offset[cand_hsid];
+                        let doff = g.host_slot_chunk_offset[victim_dest_hsid];
+                        for p in 0..n_off {
+                            let csub = g.item_sub_offsets[cand_flat * n_off + p];
+                            let vsub = g.item_sub_offsets[victim_flat * n_off + p];
+                            next_voff[p * max_s + victim_vsid] = (vo + csub) as i64;
+                            next_hoff[p * host_s + victim_dest_hsid] = (doff + vsub) as i64;
+                        }
+                        (
+                            vo,
+                            co,
+                            doff,
+                            g.item_payload_bytes[victim_flat],
+                            g.item_payload_bytes[cand_flat],
+                        )
+                    } else {
+                        (0, 0, 0, 0, 0)
+                    };
 
                     swaps.push(PlannedSwap {
                         cand_key,
@@ -747,11 +1051,17 @@ impl SlabPool {
                         victim_key,
                         victim_vsid,
                         victim_dest_hsid,
+                        vram_payload_off: v_poff,
+                        cand_payload_off: c_poff,
+                        dest_payload_off: d_poff,
+                        victim_payload_bytes: v_pbytes,
+                        cand_payload_bytes: c_pbytes,
                     });
                 }
             }
             (
-                swaps, next_vmap, next_hmap, spare, any_nz, add_hits, add_misses,
+                swaps, next_vmap, next_hmap, next_voff, next_hoff, spares, any_nz, add_hits,
+                add_misses,
             )
         };
 
@@ -760,11 +1070,11 @@ impl SlabPool {
         }
 
         // 3. Single async pipeline on `copy_stream`: D2H victim -> spare, H2D cand -> VRAM,
-        // upload flat GPU slot maps, zero flat `hit_counts`, and sync ONCE.
+        // upload flat GPU slot maps + offset tables, zero flat `hit_counts`, and sync ONCE.
         let mut any_dma = false;
         let mut vram_mutated = false;
         let zeros = if any_nonzero {
-            vec![0i32; total]
+            vec![0i32; ctx.total]
         } else {
             Vec::new()
         };
@@ -773,15 +1083,31 @@ impl SlabPool {
             {
                 let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
                 for sw in &swaps {
-                    let vram_addr = slab_ptr + sw.victim_vsid * stride;
-                    let dest_addr = host_base + sw.victim_dest_hsid * stride;
-                    let cand_addr = host_base + sw.cand_hsid * stride;
+                    let vram_addr = ctx.slab_ptr + sw.victim_vsid * ctx.stride;
+                    let dest_addr = ctx.host_base + sw.victim_dest_hsid * ctx.stride;
+                    let cand_addr = ctx.host_base + sw.cand_hsid * ctx.stride;
                     any_dma = true;
                     // SAFETY: Streams are quiesced, `_host_keepalive` pins `host_base`,
                     // `victim_dest_hsid` is free on `copy_stream` (ordered strictly after any
                     // prior swap's H2D reading that slot), and `stride` fits within both slabs.
                     unsafe {
-                        rt.memcpy_d2h_async(dest_addr as *mut u8, vram_addr, stride, copy_stream)?;
+                        rt.memcpy_d2h_async(
+                            dest_addr as *mut u8,
+                            vram_addr,
+                            ctx.stride,
+                            copy_stream,
+                        )?;
+                    }
+                    if ctx.has_payload {
+                        // SAFETY: Same size-class chunk bounds verified by `ArenaPlan`.
+                        unsafe {
+                            rt.memcpy_d2h_async(
+                                (ctx.host_payload_base + sw.dest_payload_off) as *mut u8,
+                                ctx.vram_payload_ptr + sw.vram_payload_off,
+                                sw.victim_payload_bytes,
+                                copy_stream,
+                            )?;
+                        }
                     }
                     vram_mutated = true;
                     // SAFETY: Same FIFO `copy_stream` guarantees D2H above finishes reading
@@ -790,29 +1116,53 @@ impl SlabPool {
                         rt.memcpy_h2d_async(
                             vram_addr,
                             cand_addr as *const u8,
-                            stride,
+                            ctx.stride,
                             copy_stream,
                         )?;
+                    }
+                    if ctx.has_payload {
+                        // SAFETY: FIFO `copy_stream` guarantees victim payload D2H completed first.
+                        unsafe {
+                            rt.memcpy_h2d_async(
+                                ctx.vram_payload_ptr + sw.vram_payload_off,
+                                (ctx.host_payload_base + sw.cand_payload_off) as *const u8,
+                                sw.cand_payload_bytes,
+                                copy_stream,
+                            )?;
+                        }
                     }
                 }
             }
 
             if !swaps.is_empty() {
-                any_dma = true;
-                // SAFETY: `vram_maps_ptr` and `host_maps_ptr` are valid `int32[total]` GPU buffers.
-                unsafe {
-                    self.host.copy_slice_to_gpu(
-                        i32_slice_as_bytes(&new_vram_map),
-                        vram_maps_ptr,
-                        copy_stream,
-                        &self.tickets,
-                    )?;
-                    self.host.copy_slice_to_gpu(
-                        i32_slice_as_bytes(&new_host_map),
-                        host_maps_ptr,
-                        copy_stream,
-                        &self.tickets,
-                    )?;
+                for (ptr, bytes) in [
+                    (ctx.vram_maps_ptr, i32_slice_as_bytes(&new_vram_map)),
+                    (ctx.host_maps_ptr, i32_slice_as_bytes(&new_host_map)),
+                    (
+                        if ctx.has_payload {
+                            ctx.vram_offsets_ptr
+                        } else {
+                            0
+                        },
+                        i64_slice_as_bytes(&new_vram_offsets),
+                    ),
+                    (
+                        if ctx.has_payload {
+                            ctx.host_offsets_ptr
+                        } else {
+                            0
+                        },
+                        i64_slice_as_bytes(&new_host_offsets),
+                    ),
+                ] {
+                    if ptr != 0 && !bytes.is_empty() {
+                        any_dma = true;
+                        // SAFETY: Caller-owned GPU map/offset buffers sized to match slice lengths.
+                        unsafe {
+                            self.host
+                                .copy_slice_to_gpu(bytes, ptr, copy_stream, &self.tickets)?;
+                        }
+                    }
                 }
             }
             if any_nonzero {
@@ -821,7 +1171,7 @@ impl SlabPool {
                 unsafe {
                     self.host.copy_slice_to_gpu(
                         i32_slice_as_bytes(&zeros),
-                        hit_counts_ptr,
+                        ctx.hit_counts_ptr,
                         copy_stream,
                         &self.tickets,
                     )?;
@@ -842,7 +1192,7 @@ impl SlabPool {
             return Err(err);
         }
 
-        // 4. Atomic metadata commit after GPU + host slabs and GPU slot maps are fully synced.
+        // 4. Atomic metadata commit after GPU + host slabs and GPU slot maps/offsets are synced.
         let promoted = swaps.len();
         let mut g = self.inner.lock();
         g.hits += add_hits;
@@ -854,7 +1204,11 @@ impl SlabPool {
             }
             g.vram_slot_map = new_vram_map;
             g.host_slot_map = new_host_map;
-            g.spare_host_slot = Some(new_spare);
+            if ctx.has_payload {
+                g.vram_slot_offsets = new_vram_offsets;
+                g.host_slot_offsets = new_host_offsets;
+            }
+            g.spare_host_slot = new_spares;
             g.evictions += promoted as u64;
             g.promotions += promoted as u64;
         }
@@ -912,7 +1266,31 @@ impl SlabPool {
         copy_stream: StreamHandle,
         compute_stream: StreamHandle,
     ) -> Result<SlabWaveResult> {
-        let (staged, remaining, scratch_ptr, stride, host_lease) = {
+        struct StagedItem {
+            eid: u32,
+            ss: usize,
+            host_sid: usize,
+            payload_bytes: usize,
+            host_payload_off: usize,
+            sub_offsets: Vec<usize>,
+            prev_reader: u64,
+        }
+
+        struct ScratchCtx {
+            staged: Vec<StagedItem>,
+            remaining: Vec<u32>,
+            scratch_ptr: usize,
+            scratch_slots: usize,
+            stride: usize,
+            scratch_payload_ptr: usize,
+            max_chunk_bytes: usize,
+            host_payload_offset: usize,
+            gpu_scratch_offsets_ptr: usize,
+            num_offset_tables: usize,
+            host_lease: Arc<MappedHostLease>,
+        }
+
+        let sctx = {
             let mut g = self.inner.lock();
             ensure_ready(&g)?;
             if g.scratch_slots == 0 || g.scratch_ptr == 0 {
@@ -920,73 +1298,127 @@ impl SlabPool {
                     "prefill scratch waves require scratch_slots > 0".into(),
                 ));
             }
+            let host_lease = g.host_slab.as_ref().map(Arc::clone).ok_or_else(|| {
+                LoaderError::State("stage_scratch requires a loaded mapped host slab".into())
+            })?;
             let gr = g.groups.get(&group_id).ok_or_else(|| {
                 LoaderError::InvalidArgument(format!("unknown group_id {group_id}"))
             })?;
-            let off = gr.offset;
-            let num_e = gr.num_items;
-            let weights = gr.weights.clone();
+            let (off, num_e) = (gr.offset, gr.num_items);
+            let has_payload = g.has_payload();
+            let n_off = g.num_offset_tables;
 
-            let mut staged: Vec<(u32, usize, WeightId, Option<usize>, u64)> = Vec::new();
+            let mut staged = Vec::new();
             let mut remaining = Vec::new();
             let mut seen = HashSet::new();
+            let mut valid_eids = Vec::new();
             for &eid in item_ids {
                 if (eid as usize) >= num_e || !seen.insert(eid) {
                     continue;
                 }
+                if g.host_slot_map[off + eid as usize] < 0 {
+                    return Err(LoaderError::State(format!(
+                        "item ({group_id}, {eid}) is not mapped in host_slab"
+                    )));
+                }
+                valid_eids.push(eid);
+            }
+            for eid in valid_eids {
                 let Some(ss) = (0..g.scratch_slots).find(|&s| !g.scratch_active[s]) else {
                     remaining.push(eid);
                     continue;
                 };
                 g.scratch_active[ss] = true;
-                let prev_reader = g.scratch_reader_ticket[ss];
-                let hsid = g.host_slot_map[off + eid as usize];
-                let mapped_sid = (hsid >= 0).then_some(hsid as usize);
-                staged.push((eid, ss, weights[eid as usize], mapped_sid, prev_reader));
+                let flat = off + eid as usize;
+                let host_sid = g.host_slot_map[flat] as usize;
+                let (pbytes, hpoff, subs) = if has_payload {
+                    (
+                        g.item_payload_bytes[flat],
+                        g.host_slot_chunk_offset[host_sid],
+                        g.item_sub_offsets[flat * n_off..(flat + 1) * n_off].to_vec(),
+                    )
+                } else {
+                    (0, 0, Vec::new())
+                };
+                staged.push(StagedItem {
+                    eid,
+                    ss,
+                    host_sid,
+                    payload_bytes: pbytes,
+                    host_payload_off: hpoff,
+                    sub_offsets: subs,
+                    prev_reader: g.scratch_reader_ticket[ss],
+                });
             }
             if !staged.is_empty() {
                 g.scratch_waves += 1;
             }
-            (
+            ScratchCtx {
                 staged,
                 remaining,
-                g.scratch_ptr,
-                g.record_stride,
-                g.host_slab.clone(),
-            )
+                scratch_ptr: g.scratch_ptr,
+                scratch_slots: g.scratch_slots,
+                stride: g.record_stride,
+                scratch_payload_ptr: g.scratch_payload_ptr,
+                max_chunk_bytes: g.max_chunk_bytes,
+                host_payload_offset: g.host_payload_offset,
+                gpu_scratch_offsets_ptr: g.gpu_scratch_offsets_ptr,
+                num_offset_tables: n_off,
+                host_lease,
+            }
         };
 
         let mut any_dma = false;
         let copy_res: Result<()> = (|| {
+            let host_base = sctx.host_lease.host_ptr();
+            let rt = self.tickets.runtime();
             let mut max_t = 0u64;
-            for &(_eid, ss, wid, mapped_sid, prev_reader) in &staged {
-                self.tickets.wait_on_stream(copy_stream, prev_reader)?;
-                let dst = scratch_ptr + ss * stride;
-                let t = if let (Some(h_sid), Some(hl)) = (mapped_sid, host_lease.as_ref()) {
-                    let host_base = hl.host_ptr();
-                    let rt = self.tickets.runtime();
+            for item in &sctx.staged {
+                self.tickets.wait_on_stream(copy_stream, item.prev_reader)?;
+                {
                     let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
                     any_dma = true;
-                    // SAFETY: `hl` pins `host_base` against `close()`/`zero()`, `scratch_active[ss]`
-                    // blocks concurrent `promote()`/`unload()`, and `(h_sid + 1) * stride <= hl.size()`.
+                    // SAFETY: `host_lease` pins `host_base`, `scratch_active[ss]` blocks concurrent
+                    // `promote()`/`unload()`, and both meta & payload slices fit within allocated bounds.
                     unsafe {
                         rt.memcpy_h2d_async(
-                            dst,
-                            (host_base + h_sid * stride) as *const u8,
-                            stride,
+                            sctx.scratch_ptr + item.ss * sctx.stride,
+                            (host_base + item.host_sid * sctx.stride) as *const u8,
+                            sctx.stride,
                             copy_stream,
                         )?;
+                        if sctx.num_offset_tables > 0 {
+                            rt.memcpy_h2d_async(
+                                sctx.scratch_payload_ptr + item.ss * sctx.max_chunk_bytes,
+                                (host_base + sctx.host_payload_offset + item.host_payload_off)
+                                    as *const u8,
+                                item.payload_bytes,
+                                copy_stream,
+                            )?;
+                        }
                     }
-                    self.tickets.stamp(copy_stream)?
-                } else {
-                    any_dma = true;
-                    // SAFETY: `dst` is a valid scratch slot buffer on the ring's bound device.
-                    unsafe {
-                        self.host
-                            .transfer_to_gpu(wid, dst, copy_stream, &self.tickets, false)?
+                }
+                max_t = max_t.max(self.tickets.stamp(copy_stream)?);
+                // Write per-slot `i64` offsets ONLY for `item.ss` (after waiting on `prev_reader`),
+                // keeping concurrent in-flight waves on other scratch slots strictly race-free.
+                if sctx.num_offset_tables > 0 {
+                    let base = item.ss * sctx.max_chunk_bytes;
+                    for (p, &sub) in item.sub_offsets.iter().enumerate() {
+                        let off_val = (base + sub) as i64;
+                        let off_ptr = sctx.gpu_scratch_offsets_ptr
+                            + (p * sctx.scratch_slots + item.ss) * std::mem::size_of::<i64>();
+                        // SAFETY: `off_ptr` points to `[p, item.ss]` inside caller's `int64` buffer.
+                        let to = unsafe {
+                            self.host.copy_slice_to_gpu(
+                                &off_val.to_ne_bytes(),
+                                off_ptr,
+                                copy_stream,
+                                &self.tickets,
+                            )?
+                        };
+                        max_t = max_t.max(to);
                     }
-                };
-                max_t = max_t.max(t);
+                }
             }
             if max_t != 0 {
                 self.tickets.wait_on_stream(compute_stream, max_t)?;
@@ -1001,20 +1433,21 @@ impl SlabPool {
                 let _ = rt.stream_synchronize(copy_stream);
             }
             let mut g = self.inner.lock();
-            for &(_, ss, _, _, _) in &staged {
-                if ss < g.scratch_active.len() {
-                    g.scratch_active[ss] = false;
+            for item in &sctx.staged {
+                if item.ss < g.scratch_active.len() {
+                    g.scratch_active[item.ss] = false;
                 }
             }
             return Err(err);
         }
 
         Ok(SlabWaveResult {
-            pairs: staged
+            pairs: sctx
+                .staged
                 .into_iter()
-                .map(|(eid, ss, _, _, _)| (eid, ss as u32))
+                .map(|item| (item.eid, item.ss as u32))
                 .collect(),
-            remaining,
+            remaining: sctx.remaining,
         })
     }
 
@@ -1125,6 +1558,10 @@ impl SlabPool {
             evictions: g.evictions,
             promotions: g.promotions,
             scratch_waves: g.scratch_waves,
+            vram_payload_bytes: g.vram_payload_bytes,
+            host_payload_bytes: g.host_payload_bytes,
+            page_bytes: g.page_bytes,
+            num_size_classes: g.num_classes,
         }
     }
 }
@@ -1183,10 +1620,17 @@ fn i32_slice_as_bytes(s: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
 }
 
+#[inline]
+fn i64_slice_as_bytes(s: &[i64]) -> &[u8] {
+    // SAFETY: `i64` has no padding or invalid bit patterns; `&[u8]` shares `s`'s lifetime.
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
+}
+
 const PROMOTE_VICTIM_SAMPLE: usize = 64;
 
 fn pick_promotion_victim(
     g: &mut PoolInner,
+    target_class: usize,
     excluded_vram: &HashSet<usize>,
 ) -> Option<(usize, ItemKey)> {
     let n = g.max_slots;
@@ -1199,7 +1643,7 @@ fn pick_promotion_victim(
         let s = g.clock_hand;
         g.clock_hand = if s + 1 == n { 0 } else { s + 1 };
         visited += 1;
-        if g.slot_pinned[s] || excluded_vram.contains(&s) {
+        if g.slot_class[s] != Some(target_class) || g.slot_pinned[s] || excluded_vram.contains(&s) {
             continue;
         }
         if let Some(k) = g.slot_key[s] {
@@ -1250,19 +1694,15 @@ mod tests {
         let comp = StreamHandle(1);
 
         // 1. Full-VRAM mode (`host_slots == 0`, zero host slab or hit counts).
-        let mut full_slab = vec![0u8; 6 * stride];
+        let p_full = pool.plan(Some(6), None, 0).unwrap();
+        let mut full_slab = vec![0u8; p_full.vram_slots * stride];
         let mut full_vmap = vec![-1i32; 6];
         pool.load(SlabLoadArgs {
+            plan_id: p_full.plan_id,
             slab_ptr: full_slab.as_mut_ptr() as usize,
-            max_slots: 6,
-            scratch_ptr: 0,
-            scratch_slots: 0,
-            host_slab: None,
-            host_slots: 0,
             gpu_vram_maps_ptr: full_vmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: 0,
-            gpu_hit_counts_ptr: 0,
             copy_stream: copy,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(full_vmap, vec![0, 1, 2, 3, 4, 5]);
@@ -1273,24 +1713,25 @@ mod tests {
         pool.unload(&[comp, copy]).unwrap();
 
         // 2. Hybrid mode: 2 VRAM slots + (4 cold + 1 spare = 5) mapped host slots.
-        let mut vram_slab = vec![0u8; 2 * stride];
-        let mut scratch_slab = vec![0u8; 2 * stride];
-        let host_slab = Arc::new(MappedHostBuffer::alloc(gpu.clone(), 5 * stride).unwrap());
+        let p_hyb = pool.plan(Some(2), None, 2).unwrap();
+        let mut vram_slab = vec![0u8; p_hyb.vram_slots * stride];
+        let mut scratch_slab = vec![0u8; p_hyb.scratch_slots * stride];
+        let host_slab =
+            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_hyb.total_mapped_host_bytes).unwrap());
         let mut gpu_vmap = vec![-1i32; 6];
         let mut gpu_hmap = vec![-1i32; 6];
         let mut gpu_counts = vec![0i32; 6];
 
         pool.load(SlabLoadArgs {
+            plan_id: p_hyb.plan_id,
             slab_ptr: vram_slab.as_mut_ptr() as usize,
-            max_slots: 2,
             scratch_ptr: scratch_slab.as_mut_ptr() as usize,
-            scratch_slots: 2,
             host_slab: Some(Arc::clone(&host_slab)),
-            host_slots: 5,
             gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
             gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
             gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
             copy_stream: copy,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(store.stats().tier2a_entries, 0);
@@ -1372,17 +1813,16 @@ mod tests {
         let copy = StreamHandle(2);
         let comp = StreamHandle(1);
 
+        let p1 = pool.plan(Some(2), None, 0).unwrap();
         pool.load(SlabLoadArgs {
+            plan_id: p1.plan_id,
             slab_ptr: vram_slab.as_mut_ptr() as usize,
-            max_slots: 2,
-            scratch_ptr: 0,
-            scratch_slots: 0,
             host_slab: Some(Arc::clone(&host_slab)),
-            host_slots: 3,
             gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
             gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
             gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
             copy_stream: copy,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1406,17 +1846,16 @@ mod tests {
         // Unload clears poisoned state and allows clean reload.
         pool.unload(&[comp, copy]).unwrap();
         assert!(!pool.stats().poisoned);
+        let p2 = pool.plan(Some(2), None, 0).unwrap();
         pool.load(SlabLoadArgs {
+            plan_id: p2.plan_id,
             slab_ptr: vram_slab.as_mut_ptr() as usize,
-            max_slots: 2,
-            scratch_ptr: 0,
-            scratch_slots: 0,
             host_slab: Some(Arc::clone(&host_slab)),
-            host_slots: 3,
             gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
             gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
             gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
             copy_stream: copy,
+            ..Default::default()
         })
         .unwrap();
         pool.begin_session().unwrap();
@@ -1445,18 +1884,19 @@ mod tests {
         {
             let pool = SlabPool::new(store, ring, stride, PolicyKind::S3Fifo).unwrap();
             pool.register_group(0, wids).unwrap();
-            let host_slab = Arc::new(MappedHostBuffer::alloc(gpu.clone(), 3 * stride).unwrap());
+            let p = pool.plan(Some(2), None, 1).unwrap();
+            let host_slab =
+                Arc::new(MappedHostBuffer::alloc(gpu.clone(), p.total_mapped_host_bytes).unwrap());
             pool.load(SlabLoadArgs {
+                plan_id: p.plan_id,
                 slab_ptr: vram_slab.as_mut_ptr() as usize,
-                max_slots: 2,
                 scratch_ptr: scratch_slab.as_mut_ptr() as usize,
-                scratch_slots: 1,
                 host_slab: Some(host_slab),
-                host_slots: 3,
                 gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
                 gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
                 gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
                 copy_stream: copy,
+                ..Default::default()
             })
             .unwrap();
             gpu.set_auto_ready(false);
@@ -1492,21 +1932,24 @@ mod tests {
         let stream_a = StreamHandle(10);
         let stream_b = StreamHandle(11);
 
-        let mut load_args = || SlabLoadArgs {
-            slab_ptr: vram_slab.as_mut_ptr() as usize,
-            max_slots: 2,
-            scratch_ptr: scratch_slab.as_mut_ptr() as usize,
-            scratch_slots: 1,
-            host_slab: Some(Arc::clone(&host_slab)),
-            host_slots: 3,
-            gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
-            gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
-            copy_stream: copy,
+        let mut load_once = || {
+            let p = pool.plan(Some(2), None, 1).unwrap();
+            pool.load(SlabLoadArgs {
+                plan_id: p.plan_id,
+                slab_ptr: vram_slab.as_mut_ptr() as usize,
+                scratch_ptr: scratch_slab.as_mut_ptr() as usize,
+                host_slab: Some(Arc::clone(&host_slab)),
+                gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                ..Default::default()
+            })
+            .unwrap();
         };
 
         // 1. Failed `end_session()` stamp on stream_a releases session lock & poisons pool.
-        pool.load(load_args()).unwrap();
+        load_once();
         pool.begin_session().unwrap();
         gpu.set_fail_event_record(true);
         assert!(pool.end_session(stream_a).is_err());
@@ -1531,7 +1974,7 @@ mod tests {
         assert!(!pool.stats().poisoned && pool.stats().max_slots == 0);
 
         // 2. Failed `release_scratch()` stamp clears scratch_active & poisons until unload().
-        pool.load(load_args()).unwrap();
+        load_once();
         let sc = pool.stage_scratch(0, &[2], copy, stream_a).unwrap();
         gpu.set_fail_event_record(true);
         assert!(pool.release_scratch(&[sc.pairs[0].1], stream_a).is_err());
@@ -1545,5 +1988,205 @@ mod tests {
         pool.unload(&[stream_b, copy]).unwrap();
         assert_eq!(gpu.stats().device_syncs, dev_syncs_before + 1);
         assert!(!pool.stats().poisoned);
+    }
+
+    #[test]
+    fn split_arena_all_zero_hybrid_same_class_promote_scratch_and_poison() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 64).unwrap());
+        let store = make_store(&gpu);
+        let meta_stride = 64usize;
+
+        // 8 items across 2 classes (4x 128B, 4x 256B) with unique per-item sub-offsets.
+        let sizes = [128usize, 128, 128, 128, 256, 256, 256, 256];
+        let subs: Vec<Vec<usize>> = [64, 80, 96, 112, 128, 160, 192, 224]
+            .into_iter()
+            .map(|s1| vec![0, s1])
+            .collect();
+        let payloads: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| {
+                (0..sz)
+                    .map(|j| ((i as u8 + 1) * 29).wrapping_add(j as u8))
+                    .collect()
+            })
+            .collect();
+        let meta_wids: Vec<_> = (0u8..8)
+            .map(|i| {
+                store.register_weight(WeightBacking::Memory(Arc::new(vec![60 + i; meta_stride])))
+            })
+            .collect();
+        let pay_wids: Vec<_> = payloads
+            .iter()
+            .map(|b| store.register_weight(WeightBacking::Memory(Arc::new(b.clone()))))
+            .collect();
+
+        let pool = SlabPool::new_with_offsets(store.clone(), ring, meta_stride, 2, PolicyKind::Lru)
+            .unwrap();
+        pool.register_group_split(0, meta_wids, Some(pay_wids), Some(subs.clone()))
+            .unwrap();
+
+        let (copy, comp) = (StreamHandle(2), StreamHandle(1));
+
+        // 1. All-VRAM 0%-waste + stale plan_id rejection.
+        let p_all = pool.plan(None, None, 0).unwrap();
+        assert_eq!(p_all.vram_payload_bytes, sizes.iter().sum::<usize>());
+        let mut v_meta = vec![0u8; p_all.vram_slots * meta_stride];
+        let mut v_pay = vec![0u8; p_all.vram_payload_bytes];
+        let mut vmap = vec![-1i32; 8];
+        let mut voff = vec![0i64; 2 * p_all.vram_slots];
+        assert!(
+            pool.load(SlabLoadArgs {
+                plan_id: p_all.plan_id + 99,
+                slab_ptr: v_meta.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                copy_stream: copy,
+                vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+                gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        let p_all = pool.plan(None, None, 0).unwrap();
+        pool.load(SlabLoadArgs {
+            plan_id: p_all.plan_id,
+            slab_ptr: v_meta.as_mut_ptr() as usize,
+            gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+            copy_stream: copy,
+            vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+            gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(pool.stats().vram_payload_bytes, 1536);
+        assert_eq!(
+            &v_pay[voff[7] as usize..voff[7] as usize + sizes[7]],
+            &payloads[7][..]
+        );
+        pool.unload(&[comp, copy]).unwrap();
+
+        // 2. Zero-VRAM tight-packed host.
+        let p_zero = pool.plan(Some(0), None, 0).unwrap();
+        assert_eq!(p_zero.host_payload_bytes, 1536);
+        let h_zero =
+            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_zero.total_mapped_host_bytes).unwrap());
+        let mut hmap = vec![-1i32; 8];
+        let mut hoff = vec![0i64; 2 * p_zero.host_slots];
+        pool.load(SlabLoadArgs {
+            plan_id: p_zero.plan_id,
+            host_slab: Some(Arc::clone(&h_zero)),
+            gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+            copy_stream: copy,
+            gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
+            ..Default::default()
+        })
+        .unwrap();
+        let off7 = hoff[7] as usize;
+        let got7 = unsafe {
+            std::slice::from_raw_parts(
+                (h_zero.host_ptr() + p_zero.host_payload_offset + off7) as *const u8,
+                sizes[7],
+            )
+        };
+        assert_eq!(got7, &payloads[7][..]);
+        pool.unload(&[comp, copy]).unwrap();
+
+        // 3. HybridPaged: multi-class same-class promote, pinned skipping, sub-offsets, scratch, poison.
+        let p = pool.plan(Some(3), None, 2).unwrap();
+        assert!(p.is_hybrid && p.vram_slots == 3 && p.host_slots == 7);
+        let mut v_meta = vec![0u8; p.vram_slots * meta_stride];
+        let mut v_pay = vec![0u8; p.vram_payload_bytes];
+        let mut sc_meta = vec![0u8; p.scratch_slots * meta_stride];
+        let mut sc_pay = vec![0u8; p.scratch_payload_bytes];
+        let host_slab =
+            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p.total_mapped_host_bytes).unwrap());
+        let mut vmap = vec![-1i32; 8];
+        let mut hmap = vec![-1i32; 8];
+        let mut counts = vec![0i32; 8];
+        let mut voff = vec![0i64; 2 * p.vram_slots];
+        let mut hoff = vec![0i64; 2 * p.host_slots];
+        let mut scoff = vec![0i64; 2 * p.scratch_slots];
+
+        pool.load(SlabLoadArgs {
+            plan_id: p.plan_id,
+            slab_ptr: v_meta.as_mut_ptr() as usize,
+            scratch_ptr: sc_meta.as_mut_ptr() as usize,
+            host_slab: Some(Arc::clone(&host_slab)),
+            gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+            gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+            gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+            copy_stream: copy,
+            vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+            scratch_payload_ptr: sc_pay.as_mut_ptr() as usize,
+            gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+            gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
+            gpu_scratch_offsets_ptr: scoff.as_mut_ptr() as usize,
+        })
+        .unwrap();
+
+        let check_all = |vm: &[i32], hm: &[i32], vo: &[i64], ho: &[i64], vm_b: &[u8], vp: &[u8]| {
+            for i in 0..8usize {
+                if vm[i] >= 0 {
+                    let s = vm[i] as usize;
+                    assert_eq!(
+                        &vm_b[s * meta_stride..(s + 1) * meta_stride],
+                        &[60 + i as u8; 64]
+                    );
+                    let o0 = vo[s] as usize;
+                    assert_eq!(vo[p.vram_slots + s] as usize - o0, subs[i][1]);
+                    assert_eq!(&vp[o0..o0 + sizes[i]], &payloads[i][..]);
+                } else {
+                    let h = hm[i] as usize;
+                    let o0 = ho[h] as usize;
+                    assert_eq!(ho[p.host_slots + h] as usize - o0, subs[i][1]);
+                    let hp = unsafe {
+                        std::slice::from_raw_parts(
+                            (host_slab.host_ptr() + p.host_payload_offset + o0) as *const u8,
+                            sizes[i],
+                        )
+                    };
+                    assert_eq!(hp, &payloads[i][..]);
+                }
+            }
+        };
+        check_all(&vmap, &hmap, &voff, &hoff, &v_meta, &v_pay);
+
+        // Pin large item 4 -> large candidate 5 skipped while small candidates 2 & 3 promote!
+        assert_eq!(pool.pin_items(0, &[4]).unwrap(), 1);
+        counts[5] = 20;
+        counts[2] = 10;
+        counts[3] = 9;
+        assert_eq!(pool.promote(3, copy, comp).unwrap(), 2);
+        assert!(vmap[4] >= 0 && hmap[5] >= 0 && vmap[2] >= 0 && vmap[3] >= 0);
+        check_all(&vmap, &hmap, &voff, &hoff, &v_meta, &v_pay);
+
+        // Unpin item 4 -> large candidate 7 swaps into VRAM.
+        assert_eq!(pool.unpin_items(0, &[4]).unwrap(), 1);
+        counts[7] = 15;
+        assert_eq!(pool.promote(1, copy, comp).unwrap(), 1);
+        assert!(vmap[7] >= 0 && hmap[4] >= 0);
+        check_all(&vmap, &hmap, &voff, &hoff, &v_meta, &v_pay);
+
+        // Scratch waves stage mixed-class cold items directly from host_slab (0 disk reads).
+        let reads_before = store.stats().disk_reads;
+        let sc = pool.stage_scratch(0, &[0, 4], copy, comp).unwrap();
+        assert_eq!(store.stats().disk_reads, reads_before);
+        for &(eid, ss) in &sc.pairs {
+            let (i, s) = (eid as usize, ss as usize);
+            let o0 = scoff[s] as usize;
+            assert_eq!(scoff[p.scratch_slots + s] as usize - o0, subs[i][1]);
+            assert_eq!(&sc_pay[o0..o0 + sizes[i]], &payloads[i][..]);
+        }
+        pool.release_scratch(&sc.pairs.iter().map(|&(_, s)| s).collect::<Vec<_>>(), comp)
+            .unwrap();
+
+        // Failed offset upload during split-arena promote poisons pool until unload().
+        counts[0] = 12;
+        gpu.set_fail_h2d_on_call(3);
+        assert!(pool.promote(1, copy, comp).is_err());
+        assert!(pool.stats().poisoned);
+        pool.unload(&[comp, copy]).unwrap();
+        assert!(!pool.stats().poisoned && pool.stats().vram_payload_bytes == 0);
     }
 }

@@ -947,22 +947,24 @@ struct PySlabPool {
 #[pymethods]
 impl PySlabPool {
     #[new]
-    #[pyo3(signature = (host, tickets, record_stride, policy = "s3_fifo"))]
+    #[pyo3(signature = (host, tickets, record_stride, policy = "s3_fifo", num_offset_tables = 0))]
     fn new(
         host: &PyHostStore,
         tickets: &PyTicketRing,
         record_stride: usize,
         policy: &str,
+        num_offset_tables: usize,
     ) -> PyResult<Self> {
         let pol = PolicyKind::parse(policy).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "unknown policy {policy:?}; expected 's3_fifo', 'w_tinylfu', or 'lru'"
             ))
         })?;
-        let inner = SlabPool::new(
+        let inner = SlabPool::new_with_offsets(
             host.inner.clone(),
             tickets.inner.clone(),
             record_stride,
+            num_offset_tables,
             pol,
         )
         .map_err(to_py_err)?;
@@ -971,54 +973,99 @@ impl PySlabPool {
         })
     }
 
-    fn register_group(&self, group_id: u32, item_weights: Vec<u64>) -> PyResult<()> {
+    #[pyo3(signature = (group_id, item_weights, payload_weights = None, sub_offsets = None))]
+    fn register_group(
+        &self,
+        group_id: u32,
+        item_weights: Vec<u64>,
+        payload_weights: Option<Vec<u64>>,
+        sub_offsets: Option<Vec<Vec<usize>>>,
+    ) -> PyResult<()> {
         let weights = item_weights.into_iter().map(WeightId).collect();
+        let payloads = payload_weights.map(|v| v.into_iter().map(WeightId).collect());
         self.inner
-            .register_group(group_id, weights)
+            .register_group_split(group_id, weights, payloads, sub_offsets)
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (max_slots = None, vram_budget = None, scratch_slots = 0))]
+    fn plan<'py>(
+        &self,
+        py: Python<'py>,
+        max_slots: Option<usize>,
+        vram_budget: Option<usize>,
+        scratch_slots: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let s = self
+            .inner
+            .plan(max_slots, vram_budget, scratch_slots)
+            .map_err(to_py_err)?;
+        let d = PyDict::new(py);
+        d.set_item("plan_id", s.plan_id)?;
+        d.set_item("vram_slots", s.vram_slots)?;
+        d.set_item("host_slots", s.host_slots)?;
+        d.set_item("scratch_slots", s.scratch_slots)?;
+        d.set_item("is_hybrid", s.is_hybrid)?;
+        d.set_item("initial_vram_items", s.initial_vram_items)?;
+        d.set_item("vram_payload_bytes", s.vram_payload_bytes)?;
+        d.set_item("host_payload_offset", s.host_payload_offset)?;
+        d.set_item("host_payload_bytes", s.host_payload_bytes)?;
+        d.set_item("scratch_payload_bytes", s.scratch_payload_bytes)?;
+        d.set_item("total_vram_bytes", s.total_vram_bytes)?;
+        d.set_item("total_mapped_host_bytes", s.total_mapped_host_bytes)?;
+        Ok(d)
+    }
+
     #[pyo3(signature = (
+        plan_id,
         slab_ptr,
-        max_slots,
         scratch_ptr,
-        scratch_slots,
         host_slab,
-        host_slots,
         gpu_vram_maps_ptr,
         gpu_host_maps_ptr,
         gpu_hit_counts_ptr,
-        copy_stream
+        copy_stream,
+        vram_payload_ptr = 0,
+        scratch_payload_ptr = 0,
+        gpu_vram_offsets_ptr = 0,
+        gpu_host_offsets_ptr = 0,
+        gpu_scratch_offsets_ptr = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn load(
         &self,
         py: Python<'_>,
+        plan_id: u64,
         slab_ptr: usize,
-        max_slots: usize,
         scratch_ptr: usize,
-        scratch_slots: usize,
         host_slab: Option<&PyMappedHostBuffer>,
-        host_slots: usize,
         gpu_vram_maps_ptr: usize,
         gpu_host_maps_ptr: usize,
         gpu_hit_counts_ptr: usize,
         copy_stream: usize,
+        vram_payload_ptr: usize,
+        scratch_payload_ptr: usize,
+        gpu_vram_offsets_ptr: usize,
+        gpu_host_offsets_ptr: usize,
+        gpu_scratch_offsets_ptr: usize,
     ) -> PyResult<()> {
         let pool = self.inner.clone();
         let host_buf = host_slab.map(|b| Arc::clone(&b.inner));
         py.detach(move || {
             pool.load(SlabLoadArgs {
+                plan_id,
                 slab_ptr,
-                max_slots,
                 scratch_ptr,
-                scratch_slots,
                 host_slab: host_buf,
-                host_slots,
                 gpu_vram_maps_ptr,
                 gpu_host_maps_ptr,
                 gpu_hit_counts_ptr,
                 copy_stream: StreamHandle(copy_stream),
+                vram_payload_ptr,
+                scratch_payload_ptr,
+                gpu_vram_offsets_ptr,
+                gpu_host_offsets_ptr,
+                gpu_scratch_offsets_ptr,
             })
         })
         .map_err(to_py_err)
@@ -1128,6 +1175,10 @@ impl PySlabPool {
         d.set_item("evictions", st.evictions)?;
         d.set_item("promotions", st.promotions)?;
         d.set_item("scratch_waves", st.scratch_waves)?;
+        d.set_item("vram_payload_bytes", st.vram_payload_bytes)?;
+        d.set_item("host_payload_bytes", st.host_payload_bytes)?;
+        d.set_item("page_bytes", st.page_bytes)?;
+        d.set_item("num_size_classes", st.num_size_classes)?;
         Ok(d)
     }
 }

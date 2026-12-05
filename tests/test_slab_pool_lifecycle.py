@@ -270,13 +270,14 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0)
 
-    # 1. 1-D variable-row ConvRot Trellis (zero-copy flat slab + static slot_offsets, inference_mode-safe)
+    # 1. 1-D variable-row ConvRot Trellis (split metadata slab + paged payload arena, inference_mode-safe)
     _, _, tv_experts = _make_varrow_trellis_experts(
         num_experts=3, hidden_size=256, intermediate_size=256, block_size=256, seed=11
     )
     with torch.device("meta"):
         tv_schema = SlotSchema.from_items(tv_experts)
     assert tv_schema.view_names == ("gate_up", "down") and tv_schema.extra_vram_bytes_per_slot == 16
+    assert tv_schema.has_variable_arena and tv_schema.num_offset_tables == 2
     assert tv_schema.field_by_name["gate_up.bitstreams"].variable_bytes
     assert tv_schema.field_by_name["down.bitstreams"].variable_bytes
 
@@ -291,9 +292,6 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
         and pool_v.host_views is not None
         and pool_v.scratch_views is not None
     )
-    stride = tv_schema.record_stride
-    gu_off = tv_schema.field_by_name["gate_up.bitstreams"].record_offset
-    dn_off = tv_schema.field_by_name["down.bitstreams"].record_offset
     for slab, views, nslots in (
         (pool_v.vram_slab, pool_v.vram_views, 2),
         (pool_v.host_slab, pool_v.host_views, 2),
@@ -304,27 +302,39 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
         assert gu_w.shape == (nslots, 512, 256) and dn_w.shape == (nslots, 256, 256)
         assert gu_w.bitstreams.ndim == 1 and gu_w.bitstreams.data_ptr() == dn_w.bitstreams.data_ptr()
         if slab is not None:
-            assert gu_w.bitstreams.data_ptr() == slab.data_ptr() and gu_w.bitstreams.numel() == slab.numel()
+            # Bitstreams live in the split payload arena (not stuffed into meta_slab).
+            assert gu_w.bitstreams.data_ptr() != slab.data_ptr()
         assert gu_w.slot_offsets is not None and dn_w.slot_offsets is not None
         assert not gu_w.slot_offsets.is_inference() and not dn_w.slot_offsets.is_inference()
-        idx = torch.arange(nslots, dtype=torch.int64)
-        assert torch.equal(gu_w.slot_offsets, idx * stride + gu_off)
-        assert torch.equal(dn_w.slot_offsets, idx * stride + dn_off)
+        assert gu_w.slot_offsets.shape == (nslots,) and dn_w.slot_offsets.shape == (nslots,)
+    gu0_bs = tv_experts[0]["gate_up"].storage["bitstreams"]
+    vram_gu, vram_dn = pool_v.vram_views["gate_up"], pool_v.vram_views["down"]
+    assert (
+        isinstance(gu0_bs, torch.Tensor)
+        and isinstance(vram_gu, ConvRotTrellisTensor)
+        and isinstance(vram_dn, ConvRotTrellisTensor)
+        and vram_gu.slot_offsets is not None
+        and vram_dn.slot_offsets is not None
+    )
+    assert int(vram_dn.slot_offsets[0].item()) - int(vram_gu.slot_offsets[0].item()) == (
+        (gu0_bs.nbytes + 63) & ~63
+    )
     pool_v.unload()
 
-    # 2. Uniform-size Trellis experts still detect slab-wide variable_bytes so smaller layers fit too!
-    _, _, big_u = _make_varrow_trellis_experts(
-        1, hidden_size=256, intermediate_size=256, widths_pattern=(128,), seed=21
-    )
+    # 2. Split payload arena has NO upfront max_bytes ceiling: schema from small expert accepts larger layers!
     _, _, small_u = _make_varrow_trellis_experts(
         1, hidden_size=256, intermediate_size=256, widths_pattern=(64,), seed=22
     )
-    uni_schema = SlotSchema.from_items(big_u)
-    assert uni_schema.field_by_name["gate_up.bitstreams"].variable_bytes
+    _, _, big_u = _make_varrow_trellis_experts(
+        1, hidden_size=256, intermediate_size=256, widths_pattern=(192,), seed=21
+    )
+    uni_schema = SlotSchema.from_items(small_u)
+    assert uni_schema.has_variable_arena and uni_schema.field_by_name["gate_up.bitstreams"].variable_bytes
     pool_u = SlabPool(host, uni_schema, device="cpu", tickets=TicketRing(rt))
-    pool_u.register_group("L0", big_u)
-    pool_u.register_group("L1", small_u)
-    assert pool_u.load(max_slots=2) == 2
+    pool_u.register_group("L0", small_u)
+    pool_u.register_group("L1", big_u)
+    assert pool_u.load() == 2
+    assert pool_u.stats()["num_size_classes"] == 2
     pool_u.unload()
 
     # 3. Negative contract guards (transcoding active_type, wrapper_type, metadata mismatch)
@@ -359,7 +369,7 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
 
 
 def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
-    """Variable-byte Trellis schemas include static int64 slot_offsets in vram_bytes and budgets."""
+    """Variable-byte Trellis split-arena budgets account for meta, payload arena, scratch, and slot_offsets."""
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
     _, _, experts = _make_varrow_trellis_experts(
@@ -367,53 +377,69 @@ def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
     )
     schema = SlotSchema.from_items(experts)
     pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
-    stride = schema.record_stride
+    meta_stride = schema.record_stride
     off = 16  # 2 Trellis projections * 8B int64 slot_offsets per slot
-    assert schema.extra_vram_bytes_per_slot == off
-    slot_unit = stride + off
+    assert schema.has_variable_arena and schema.extra_vram_bytes_per_slot == off
 
-    # Before registering groups (total == 0), each slot costs stride + 16B.
-    assert pool.slots_for_budget(3 * slot_unit - 1, scratch_slots=1) == 1
-    assert pool.slots_for_budget(3 * slot_unit, scratch_slots=1) == 2
+    # Variable-payload schemas require registered groups before budgeting.
+    with pytest.raises(ValueError, match="registered group"):
+        pool.slots_for_budget(1 << 20, scratch_slots=1)
 
     pool.register_group("L0", experts)
     smap_b = pool.slot_map_bytes
     sc = 1
 
-    # 1. Exact 0-VRAM minimum budget (scratch + host slot_offsets + 1x slot map).
+    # Compute exact aligned payload byte sizes for each registered expert.
+    item_aligned_payloads: list[int] = []
+    for emap in experts:
+        gu_bs = emap["gate_up"].storage["bitstreams"]
+        dn_bs = emap["down"].storage["bitstreams"]
+        assert isinstance(gu_bs, torch.Tensor) and isinstance(dn_bs, torch.Tensor)
+        sub_dn = (gu_bs.nbytes + 63) & ~63
+        item_aligned_payloads.append(((sub_dn + dn_bs.nbytes) + 63) & ~63)
+    chunk_bytes = max(item_aligned_payloads)  # All 4 experts fall in 1 size class here.
+    slot_unit = meta_stride + chunk_bytes + off
+
+    # 1. Exact 0-VRAM minimum budget (scratch meta+payload+offsets + host slot_offsets + 1x slot map).
     zero_min = sc * slot_unit + smap_b + 4 * off
     with pytest.raises(ValueError, match="cannot fit"):
         pool.load(vram_budget=zero_min - 1, scratch_slots=sc)
+    assert pool.slots_for_budget(zero_min - 1, scratch_slots=sc) == 0
     assert pool.load(vram_budget=zero_min, scratch_slots=sc) == 0
     assert pool.vram_bytes == zero_min
 
     # 2. Exact hybrid budget for 2 VRAM + 3 host (2 cold + 1 spare) + 1 scratch + 3x maps.
-    hybrid_2 = (2 + sc) * stride + 3 * smap_b + (4 + 1 + sc) * off
+    hybrid_2 = (2 + sc) * (meta_stride + chunk_bytes) + 3 * smap_b + (4 + 1 + sc) * off
     assert pool.slots_for_budget(hybrid_2 - 1, scratch_slots=sc) == 1
     assert pool.slots_for_budget(hybrid_2, scratch_slots=sc) == 2
     assert pool.load(vram_budget=hybrid_2, scratch_slots=sc) == 2
     assert pool.host_slots == 3 and pool.vram_bytes == hybrid_2
     assert pool.vram_views is not None and pool.host_views is not None and pool.scratch_views is not None
-    # Verify vram_bytes equals exact sum of device slabs, maps, hit_counts, and static slot_offsets.
+    # Verify vram_bytes equals exact sum of meta slabs, payload arenas, maps, hit_counts, and slot_offsets.
     actual_offset_bytes = 0
     for views in (pool.vram_views, pool.host_views, pool.scratch_views):
         for proj_name in ("gate_up", "down"):
             w = views[proj_name]
             assert isinstance(w, ConvRotTrellisTensor) and w.slot_offsets is not None
             actual_offset_bytes += w.slot_offsets.nbytes
-    assert pool.vram_bytes == (pool.max_slots + pool.scratch_slots) * stride + 3 * smap_b + actual_offset_bytes
+    vram_gu = pool.vram_views["gate_up"]
+    sc_gu = pool.scratch_views["gate_up"]
+    assert isinstance(vram_gu, ConvRotTrellisTensor) and isinstance(sc_gu, ConvRotTrellisTensor)
+    assert (
+        pool.vram_bytes
+        == (pool.max_slots + pool.scratch_slots) * meta_stride
+        + vram_gu.bitstreams.nbytes
+        + sc_gu.bitstreams.nbytes
+        + 3 * smap_b
+        + actual_offset_bytes
+    )
 
-    # 3. Exact full-VRAM budget (4 VRAM + 1 scratch + 1x map, 0 host).
-    full_min = (4 + sc) * slot_unit + smap_b
+    # 3. Exact All-VRAM budget (tight-packed 4 payloads + 4 meta + vram slot_offsets + 1x map; 0 scratch waste!).
+    full_min = 4 * (meta_stride + off) + sum(item_aligned_payloads) + smap_b
     assert pool.slots_for_budget(full_min - 1, scratch_slots=sc) < 4
     assert pool.slots_for_budget(full_min, scratch_slots=sc) == 4
     assert pool.load(vram_budget=full_min, scratch_slots=sc) == 4
-    assert pool.is_all_vram and pool.vram_bytes == full_min
-
-    # 4. Uncapped full-VRAM slot calculation also accounts for per-slot offset bytes.
-    uncapped_6 = (6 + sc) * slot_unit + smap_b
-    assert pool.slots_for_budget(uncapped_6 - 1, scratch_slots=sc, cap_to_registered=False) == 5
-    assert pool.slots_for_budget(uncapped_6, scratch_slots=sc, cap_to_registered=False) == 6
+    assert pool.is_all_vram and pool.scratch_slots == 0 and pool.vram_bytes == full_min
     pool.unload()
 
 
