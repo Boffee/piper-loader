@@ -1,4 +1,4 @@
-"""Tests for ExpertPool lifecycle (unload/load/vram_budget), multi-GPU device scoping, and from_slab views."""
+"""Tests for SlabPool lifecycle (unload/load/vram_budget), multi-GPU device scoping, and from_storage views."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from piper_kernels.ops import moe_ffn
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from piper_loader import (
-    ExpertPool,
+    SlabPool,
     GpuRuntime,
     HostStore,
     QuantizedSpec,
@@ -127,7 +127,7 @@ def test_expert_pool_inference_mode_and_unloaded_guards() -> None:
         schema = SlotSchema({"w": (torch.float32, (8,))})
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
     pool.register_group("L0", [{"w": torch.randn(8, dtype=torch.float32)} for _ in range(2)])
 
     with pytest.raises(RuntimeError, match="not loaded"):
@@ -158,7 +158,7 @@ def test_expert_pool_lifecycle_budget_unload_and_reload(tmp_path: Path) -> None:
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
 
     # Starts unloaded with 0 VRAM; groups are registered before load().
     assert (
@@ -230,9 +230,9 @@ def test_slot_schema_from_experts_wraps_dense_and_int8_zero_copy() -> None:
         }
         for _ in range(2)
     ]
-    dense_schema = SlotSchema.from_experts(dense_experts)
+    dense_schema = SlotSchema.from_items(dense_experts)
     assert dense_schema.view_names == ("gate_up", "down") and dense_schema.extra_vram_bytes_per_slot == 0
-    pool_d = ExpertPool(host, dense_schema, device="cpu", tickets=TicketRing(rt))
+    pool_d = SlabPool(host, dense_schema, device="cpu", tickets=TicketRing(rt))
     pool_d.register_group("L0", dense_experts)
     pool_d.load(max_slots=2, scratch_slots=1)
     assert pool_d.vram_slab is not None and pool_d.vram_views is not None and pool_d.scratch_views is not None
@@ -249,9 +249,9 @@ def test_slot_schema_from_experts_wraps_dense_and_int8_zero_copy() -> None:
         mixed: list[dict[str, Any]] = [
             {**e, "bias": torch.zeros((128,), dtype=torch.float32)} for e in i8_experts
         ]
-        schema_i8 = SlotSchema.from_experts(mixed)
+        schema_i8 = SlotSchema.from_items(mixed)
         assert schema_i8.extra_vram_bytes_per_slot == 0
-        pool_i8 = ExpertPool(host, schema_i8, device="cpu", tickets=TicketRing(rt))
+        pool_i8 = SlabPool(host, schema_i8, device="cpu", tickets=TicketRing(rt))
         pool_i8.register_group("L0", mixed)
         pool_i8.load(max_slots=2, scratch_slots=1)
         assert pool_i8.vram_slab is not None and pool_i8.vram_views is not None and pool_i8.scratch_views is not None
@@ -275,12 +275,12 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
         num_experts=3, hidden_size=256, intermediate_size=256, block_size=256, seed=11
     )
     with torch.device("meta"):
-        tv_schema = SlotSchema.from_experts(tv_experts)
+        tv_schema = SlotSchema.from_items(tv_experts)
     assert tv_schema.view_names == ("gate_up", "down") and tv_schema.extra_vram_bytes_per_slot == 16
     assert tv_schema.field_by_name["gate_up.bitstreams"].variable_bytes
     assert tv_schema.field_by_name["down.bitstreams"].variable_bytes
 
-    pool_v = ExpertPool(host, tv_schema, device="cpu", tickets=TicketRing(rt))
+    pool_v = SlabPool(host, tv_schema, device="cpu", tickets=TicketRing(rt))
     pool_v.register_group("L0", tv_experts)
     with torch.inference_mode():
         pool_v.load(max_slots=2, scratch_slots=1)
@@ -319,9 +319,9 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
     _, _, small_u = _make_varrow_trellis_experts(
         1, hidden_size=256, intermediate_size=256, widths_pattern=(64,), seed=22
     )
-    uni_schema = SlotSchema.from_experts(big_u)
+    uni_schema = SlotSchema.from_items(big_u)
     assert uni_schema.field_by_name["gate_up.bitstreams"].variable_bytes
-    pool_u = ExpertPool(host, uni_schema, device="cpu", tickets=TicketRing(rt))
+    pool_u = SlabPool(host, uni_schema, device="cpu", tickets=TicketRing(rt))
     pool_u.register_group("L0", big_u)
     pool_u.register_group("L1", small_u)
     assert pool_u.load(max_slots=2) == 2
@@ -336,7 +336,7 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
         },
         metadata={"group_size": 64, "dtype": torch.bfloat16},
     )
-    i8_schema = SlotSchema.from_experts([{"gate_up": i8_spec}])
+    i8_schema = SlotSchema.from_items([{"gate_up": i8_spec}])
     assert i8_schema.view_names == ("gate_up",) and i8_schema.extra_vram_bytes_per_slot == 0
     bad_active = QuantizedSpec(
         wrapper_type=ConvRotTrellisTensor,
@@ -345,8 +345,8 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
         active_type=ConvRotInt8Tensor,
     )
     with pytest.raises(ValueError, match="without transcoding"):
-        SlotSchema.from_experts([{"gate_up": bad_active}])
-    pool_bad = ExpertPool(host, i8_schema, device="cpu", tickets=TicketRing(rt))
+        SlotSchema.from_items([{"gate_up": bad_active}])
+    pool_bad = SlabPool(host, i8_schema, device="cpu", tickets=TicketRing(rt))
     with pytest.raises(ValueError, match="wrapper_type"):
         pool_bad.register_group("L0", [{"gate_up": tv_experts[0]["gate_up"]}])
     wrong_meta = QuantizedSpec(
@@ -365,8 +365,8 @@ def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
     _, _, experts = _make_varrow_trellis_experts(
         num_experts=4, hidden_size=256, intermediate_size=256, block_size=256, seed=13
     )
-    schema = SlotSchema.from_experts(experts)
-    pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    schema = SlotSchema.from_items(experts)
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
     stride = schema.record_stride
     off = 16  # 2 Trellis projections * 8B int64 slot_offsets per slot
     assert schema.extra_vram_bytes_per_slot == off
@@ -419,7 +419,7 @@ def test_expert_pool_trellis_vram_budget_accounts_for_slot_offsets() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_gpu_expert_pool_live_moe_ffn_parity_all_formats() -> None:
-    """Zero-copy ExpertPool from_slab views -> live piper_kernels.ops.moe_ffn parity across all formats."""
+    """Zero-copy SlabPool from_storage views -> live piper_kernels.ops.moe_ffn parity across all formats."""
     device = torch.device("cuda:0")
     torch.manual_seed(31)
     num_experts, hidden_size, inter_size = 4, 256, 256
@@ -449,8 +449,8 @@ def test_gpu_expert_pool_live_moe_ffn_parity_all_formats() -> None:
         ref_dn_gpu = ref_dn_cpu.to(device)
         y_ref = moe_ffn(x, ref_gu_gpu, ref_dn_gpu, topk_ids, topk_w)
 
-        schema = SlotSchema.from_experts(experts)
-        pool = ExpertPool(host, schema, device=device)
+        schema = SlotSchema.from_items(experts)
+        pool = SlabPool(host, schema, device=device)
         pool.register_group("L0", experts)
         pool.load(max_slots=num_experts, scratch_slots=2)
 
@@ -481,12 +481,12 @@ def test_gpu_expert_pool_live_moe_ffn_parity_all_formats() -> None:
                     wave.views["down"],
                     topk_ids,
                     topk_w,
-                    expert_to_slot=wave.expert_to_slot,
+                    expert_to_slot=wave.item_to_slot,
                     out=y_wave,
                     accumulate=True,
                 )
                 ref_map = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
-                for eid in wave.expert_ids:
+                for eid in wave.item_ids:
                     ref_map[eid] = eid
                 moe_ffn(
                     x,
@@ -504,24 +504,24 @@ def test_gpu_expert_pool_live_moe_ffn_parity_all_formats() -> None:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")
 def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
-    """Two ExpertPools on cuda:0 and cuda:1 stay strictly on their bound GPUs regardless of global device."""
+    """Two SlabPools on cuda:0 and cuda:1 stay strictly on their bound GPUs regardless of global device."""
     torch.manual_seed(41)
     hidden_size, inter_size = 256, 256
     ref_gu, ref_dn, experts = _make_int8_experts(
         4, hidden_size=hidden_size, intermediate_size=inter_size, group_size=64, seed=41
     )
-    schema = SlotSchema.from_experts(experts)
+    schema = SlotSchema.from_items(experts)
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
 
     try:
         # Deliberately set thread-global CUDA device to the OPPOSITE GPU on every call!
         torch.cuda.set_device(1)
-        pool0 = ExpertPool(host, schema, device="cuda:0")
+        pool0 = SlabPool(host, schema, device="cuda:0")
         pool0.register_group("L0", experts[:2])
         pool0.load(max_slots=1, scratch_slots=1)
 
         torch.cuda.set_device(0)
-        pool1 = ExpertPool(host, schema, device="cuda:1")
+        pool1 = SlabPool(host, schema, device="cuda:1")
         pool1.register_group("L0", experts[2:])
         pool1.load(max_slots=2, scratch_slots=1)
 
@@ -544,19 +544,19 @@ def test_multi_gpu_expert_pool_strict_device_scoping() -> None:
         y0_acc, y0_acc_ref = torch.zeros_like(y0_ref), torch.zeros_like(y0_ref)
         with pool0.waves("L0", [0, 1]) as ws0:
             for w in ws0:
-                assert w.expert_to_slot.device == torch.device("cuda:0")
+                assert w.item_to_slot.device == torch.device("cuda:0")
                 moe_ffn(
                     x.to("cuda:0"),
                     w.views["gate_up"],
                     w.views["down"],
                     topk_ids.to("cuda:0"),
                     topk_w.to("cuda:0"),
-                    expert_to_slot=w.expert_to_slot,
+                    expert_to_slot=w.item_to_slot,
                     out=y0_acc,
                     accumulate=True,
                 )
                 rmap = torch.tensor(
-                    [e if e in w.expert_ids else -1 for e in range(2)], dtype=torch.int32, device="cuda:0"
+                    [e if e in w.item_ids else -1 for e in range(2)], dtype=torch.int32, device="cuda:0"
                 )
                 moe_ffn(
                     x.to("cuda:0"),
@@ -621,7 +621,7 @@ def _mutate_trellis_experts(
 
 
 def test_expert_pool_trellis_validates_row_offsets_and_fails_closed(tmp_path: Path) -> None:
-    """ExpertPool.register_group() validates cpu_validated_slots generically and leaks nothing on failure."""
+    """SlabPool.register_group() validates cpu_validated_slots generically and leaks nothing on failure."""
     hidden, inter, block_size = 256, 256, 256
     _, _, valid_experts = _make_varrow_trellis_experts(
         num_experts=2,
@@ -630,7 +630,7 @@ def test_expert_pool_trellis_validates_row_offsets_and_fails_closed(tmp_path: Pa
         block_size=block_size,
         seed=17,
     )
-    schema = SlotSchema.from_experts(valid_experts)
+    schema = SlotSchema.from_items(valid_experts)
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
 
@@ -690,11 +690,11 @@ def test_expert_pool_trellis_validates_row_offsets_and_fails_closed(tmp_path: Pa
     ]
 
     for tag, bad_experts, match in cases:
-        pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+        pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
         before_bytes = host.stats.pinned_used_bytes + host.stats.private_used_bytes
         with pytest.raises(ValueError, match=match):
             pool.register_group("L0", bad_experts)
-        assert pool.total_registered_experts == 0, f"{tag} left partial group registered"
+        assert pool.total_registered_items == 0, f"{tag} left partial group registered"
         assert (
             host.stats.pinned_used_bytes + host.stats.private_used_bytes == before_bytes
         ), f"{tag} leaked HostStore bytes"
@@ -724,14 +724,14 @@ def test_expert_pool_trellis_validates_row_offsets_and_fails_closed(tmp_path: Pa
 
     # FileSlice-backed bad row_offsets must also fail closed, while valid FileSlice experts succeed.
     bad_file_specs = _to_file_specs(tmp_path / "bad_moe.safetensors", bad_second)
-    pool_bad = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    pool_bad = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
     with pytest.raises(ValueError, match="multiples of 16"):
         pool_bad.register_group("L0", bad_file_specs)
-    assert pool_bad.total_registered_experts == 0
+    assert pool_bad.total_registered_items == 0
 
     good_file_specs = _to_file_specs(tmp_path / "good_moe.safetensors", valid_experts)
-    good_file_schema = SlotSchema.from_experts(good_file_specs)
-    pool_good = ExpertPool(host, good_file_schema, device="cpu", tickets=TicketRing(rt))
+    good_file_schema = SlotSchema.from_items(good_file_specs)
+    pool_good = SlabPool(host, good_file_schema, device="cpu", tickets=TicketRing(rt))
     pool_good.register_group("L0", good_file_specs)
     assert pool_good.load(max_slots=2) == 2
     pool_good.unload()

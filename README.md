@@ -24,15 +24,15 @@ online LoRA hot-swapping for **Piper Engine**.
     CUDA/HIP Graph all-resident mode, `load(vram_budget=...)`, `set_vram_budget`,
     `unload`, and overlapped ping-pong streaming backed by `HostStore.transfer_batch`,
     with no hidden `nn.Module` hooks).
-  - `ExpertPool` + `SlotSchema` — unified CUDA/HIP Graph-safe MoE pool
+  - `SlabPool` + `SlotSchema` — unified CUDA/HIP Graph-safe sparse weight pool
     covering full-VRAM (500+ TPS), hybrid exclusive VRAM + GPU-mapped pinned
     host (`1.0x` placement), and 0-VRAM modes through one `load(vram_budget=...)`
-    / `views()` -> `ExpertViews` / `unload()` lifecycle, step-boundary
+    / `views()` -> `SlabViews` / `unload()` lifecycle, step-boundary
     `promote()` with pipelined spare-slot swaps (zero CPU `memcpy`, zero graph
     recapture, poison-on-failure recovery), format-agnostic zero-copy 3-D
-    `QuantizedWeight.from_slab()` views, prefill scratch `waves()` streaming
-    directly from pinned host, and pluggable Rust eviction policies (`s3_fifo`,
-    `w_tinylfu`, `lru`).
+    `QuantizedWeight.from_storage()` views (driven by `variable_storage_slots`),
+    prefill scratch `waves()` streaming directly from pinned host, and pluggable
+    Rust eviction policies (`s3_fifo`, `w_tinylfu`, `lru`).
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
   per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.

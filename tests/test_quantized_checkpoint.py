@@ -19,7 +19,7 @@ from torch import nn
 from piper_loader import (
     PIPER_QUANT_FORMAT_VERSION,
     PIPER_QUANT_METADATA_KEY,
-    ExpertPool,
+    SlabPool,
     FileSlice,
     GpuRuntime,
     HostStore,
@@ -35,7 +35,7 @@ from piper_loader import (
     prepare_quantized_export,
 )
 from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
-from tests.test_experts_lifecycle import _make_int8_experts, _make_varrow_trellis_experts
+from tests.test_slab_pool_lifecycle import _make_int8_experts, _make_varrow_trellis_experts
 from tests.test_slicing_and_reshape import _write_safetensors
 
 
@@ -385,7 +385,7 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
 
 
 def test_end_to_end_export_open_checkpoint_model_loader_and_expert_pool_cpu(tmp_path: Path) -> None:
-    """Export dense + INT8 + Trellis ModelLoader & MoE ExpertPool -> open_checkpoint -> load."""
+    """Export dense + INT8 + Trellis ModelLoader & MoE SlabPool -> open_checkpoint -> load."""
     torch.manual_seed(29)
     q_lin_i8 = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
     q_lin_tr = _make_2d_trellis(out_features=64, in_features=256, seed=30)
@@ -437,13 +437,13 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_expert_pool_cpu(tmp_
     assert model.norm.weight.shape == (64,)
     loader.unload()
 
-    # 2. ExpertPool consumes folded INT8 and Trellis experts directly via SlotSchema.from_experts.
+    # 2. SlabPool consumes folded INT8 and Trellis experts directly via SlotSchema.from_items.
     for prefix, expected_cls in (("moe_i8", ConvRotInt8Tensor), ("moe_tr", ConvRotTrellisTensor)):
         exps: list[dict[str, Any]] = [
             {"gate_up": opened[f"{prefix}.e{e}.gate_up"], "down": opened[f"{prefix}.e{e}.down"]}
             for e in range(2)
         ]
-        pool = ExpertPool(host, SlotSchema.from_experts(exps), device="cpu", tickets=TicketRing(rt))
+        pool = SlabPool(host, SlotSchema.from_items(exps), device="cpu", tickets=TicketRing(rt))
         pool.register_group("L0", exps)
         assert pool.load(max_slots=2) == 2
         assert pool.vram_views is not None
@@ -454,7 +454,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_expert_pool_cpu(tmp_
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_gpu_export_open_checkpoint_expert_pool_moe_ffn_bit_exact(tmp_path: Path) -> None:
-    """End-to-end prepare_quantized_export -> safetensors -> open_checkpoint -> ExpertPool -> moe_ffn."""
+    """End-to-end prepare_quantized_export -> safetensors -> open_checkpoint -> SlabPool -> moe_ffn."""
     device = torch.device("cuda:0")
     torch.manual_seed(43)
     num_e, hidden, inter = 4, 256, 256
@@ -490,7 +490,7 @@ def test_gpu_export_open_checkpoint_expert_pool_moe_ffn_bit_exact(tmp_path: Path
             {"gate_up": opened[f"{prefix}.e{e}.gate_up"], "down": opened[f"{prefix}.e{e}.down"]}
             for e in range(num_e)
         ]
-        pool = ExpertPool(host, SlotSchema.from_experts(exps), device=device)
+        pool = SlabPool(host, SlotSchema.from_items(exps), device=device)
         pool.register_group("L0", exps)
         pool.load(max_slots=num_e)
         with pool.views() as ev:
@@ -503,5 +503,5 @@ def test_gpu_export_open_checkpoint_expert_pool_moe_ffn_bit_exact(tmp_path: Path
                 topk_w,
                 expert_to_slot=ev.vram_slot_maps["L0"],
             )
-        assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> ExpertPool -> moe_ffn mismatch"
+        assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> SlabPool -> moe_ffn mismatch"
         pool.unload()

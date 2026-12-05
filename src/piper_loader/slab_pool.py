@@ -1,4 +1,4 @@
-"""1-DMA packed MoE `ExpertPool`: unified full-VRAM & mapped-host CUDA/HIP Graphs + prefill scratch."""
+"""1-DMA packed GPU `SlabPool`: unified full-VRAM & mapped-host CUDA/HIP Graphs + prefill scratch."""
 
 from __future__ import annotations
 
@@ -22,9 +22,10 @@ from .host_store import (
 )
 
 _FIELD_ALIGN = 64
+_OFFSET_ELEM_BYTES = 8  # int64 byte-offset per slot for variable-byte storage slots
 
 SlotFieldSpec = int | tuple[torch.dtype, Sequence[int]]
-ExpertProjectionSource = WeightSource | QuantizedSpec | QuantizedWeight
+SlabFieldSource = WeightSource | QuantizedSpec | QuantizedWeight
 
 
 def _align_up(n: int, align: int) -> int:
@@ -62,8 +63,8 @@ def _normalize_quantized_source(value: object, *, label: str) -> QuantizedSpec:
     if value.active_type is not None and value.active_type is not value.wrapper_type:
         raise ValueError(
             f"{label} specifies active_type={value.active_type.__name__} != "
-            f"wrapper_type={value.wrapper_type.__name__}; ExpertPool slabs wrap weights "
-            "directly via from_slab() without transcoding."
+            f"wrapper_type={value.wrapper_type.__name__}; SlabPool slabs wrap weights "
+            "directly via from_storage() without transcoding."
         )
     return value
 
@@ -85,7 +86,7 @@ def _build_field_spec(name: str, desc: SlotFieldSpec, offset: int) -> FieldSpec:
 
 @dataclass(frozen=True, slots=True)
 class FieldSpec:
-    """One packed storage field inside a 1-DMA expert record."""
+    """One packed storage field inside a 1-DMA slab record."""
 
     name: str
     dtype: torch.dtype
@@ -108,62 +109,100 @@ class _QuantizedProjectionLayout:
     wrapper_type: type[QuantizedWeight]
     metadata: Mapping[str, Any]
     slot_fields: tuple[tuple[str, FieldSpec], ...]
-    field_offsets: Mapping[str, int]
-    slot_shapes: Mapping[str, tuple[int, ...]]
+    slot_names: frozenset[str]
     fixed_meta_slots: Mapping[str, torch.Tensor]
     has_variable_bytes: bool
     cpu_validated_slots: tuple[str, ...]
+    variable_storage_slots: tuple[tuple[str, str], ...]
 
 
-def _probe_quantized_projection(
-    wrapper_type: type[QuantizedWeight],
+def _make_plain_strided_view(slab_u8: torch.Tensor, f: FieldSpec) -> torch.Tensor:
+    num_slots, stride_bytes = int(slab_u8.shape[0]), int(slab_u8.shape[1])
+    elem_bytes = f.dtype.itemsize
+    if f.record_offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
+        raise ValueError(
+            f"Field {f.name!r} alignment incompatible with dtype {f.dtype} ({elem_bytes}B)."
+        )
+    inner_strides: list[int] = [1] * len(f.shape)
+    acc = 1
+    for i in range(len(f.shape) - 1, -1, -1):
+        inner_strides[i] = acc
+        acc *= f.shape[i]
+    flat = slab_u8.reshape(-1).view(f.dtype)
+    base_offset = flat.storage_offset()
+    offset = base_offset + (f.record_offset // elem_bytes) if num_slots > 0 and acc > 0 else base_offset
+    return torch.as_strided(
+        flat,
+        size=(num_slots, *f.shape),
+        stride=(stride_bytes // elem_bytes, *inner_strides),
+        storage_offset=offset,
+    )
+
+
+def _wrap_quantized_slab(
+    slab_u8: torch.Tensor,
+    proj: _QuantizedProjectionLayout,
+) -> QuantizedWeight:
+    """Wrap a 2-D `[num_slots, record_stride]` uint8 slab zero-copy via `from_storage`."""
+    num_slots, record_stride = int(slab_u8.shape[0]), int(slab_u8.shape[1])
+    var_map = dict(proj.variable_storage_slots)
+    tensors: dict[str, torch.Tensor] = {}
+    for sn, fspec in proj.slot_fields:
+        if sn in var_map:
+            tensors[sn] = slab_u8.reshape(-1)
+            tensors[var_map[sn]] = (
+                torch.arange(num_slots, device=slab_u8.device, dtype=torch.int64) * record_stride
+                + fspec.record_offset
+            )
+        else:
+            tensors[sn] = _make_plain_strided_view(slab_u8, fspec)
+    return proj.wrapper_type.from_storage(tensors, proj.metadata)
+
+
+def _build_quantized_projection_layout(
+    name: str,
+    qdesc: _QuantizedFieldSpec,
     record_stride: int,
     slot_fields: Sequence[tuple[str, FieldSpec]],
-    metadata: Mapping[str, Any],
-) -> tuple[tuple[tuple[str, FieldSpec], ...], int]:
-    """Validate `from_slab` on `meta`, detect slab-wide variable slots, and measure aux VRAM bytes/slot."""
-    field_offsets = {sn: fs.record_offset for sn, fs in slot_fields}
-    slot_shapes = {sn: fs.shape for sn, fs in slot_fields}
-    with torch.inference_mode(False):
-        w2 = wrapper_type.from_slab(
-            torch.empty((2, record_stride), dtype=torch.uint8, device="meta"),
-            field_offsets,
-            slot_shapes,
-            metadata,
-        )
-    s2, _ = w2.as_storage()
+) -> tuple[_QuantizedProjectionLayout, int]:
+    """Build and `meta`-validate a quantized projection's slab layout via `from_storage`."""
+    wtype = qdesc.wrapper_type
+    var_pairs = tuple(wtype.variable_storage_slots)
+    var_payloads = {payload for payload, _ in var_pairs}
     upgraded: list[tuple[str, FieldSpec]] = []
     for sn, fs in slot_fields:
-        t = s2.get(sn)
-        is_slab_wide = (
-            not fs.variable_bytes
-            and fs.dtype is torch.uint8
-            and len(fs.shape) == 1
-            and t is not None
-            and t.dtype is torch.uint8
-            and t.ndim == 1
-            and int(t.numel()) == 2 * record_stride
-        )
         out_spec = (
             FieldSpec(fs.name, fs.dtype, fs.shape, True, fs.nbytes, fs.record_offset)
-            if is_slab_wide
+            if sn in var_payloads and not fs.variable_bytes
             else fs
         )
         upgraded.append((sn, out_spec))
-
-    extra2 = sum(int(t.numel() * t.element_size()) for k, t in s2.items() if k not in field_offsets)
-    if extra2 == 0:
-        return tuple(upgraded), 0
+    upgraded_tuple = tuple(upgraded)
+    meta = MappingProxyType(dict(qdesc.metadata))
     with torch.inference_mode(False):
-        w1 = wrapper_type.from_slab(
-            torch.empty((1, record_stride), dtype=torch.uint8, device="meta"),
-            field_offsets,
-            slot_shapes,
-            metadata,
+        fixed_meta = MappingProxyType(
+            {
+                sn: torch.empty(fs.shape, dtype=fs.dtype, device="meta")
+                for sn, fs in upgraded_tuple
+                if not fs.variable_bytes
+            }
         )
-    s1, _ = w1.as_storage()
-    extra1 = sum(int(t.numel() * t.element_size()) for k, t in s1.items() if k not in field_offsets)
-    return tuple(upgraded), max(0, extra2 - extra1)
+        layout = _QuantizedProjectionLayout(
+            name=name,
+            wrapper_type=wtype,
+            metadata=meta,
+            slot_fields=upgraded_tuple,
+            slot_names=frozenset(sn for sn, _ in upgraded_tuple),
+            fixed_meta_slots=fixed_meta,
+            has_variable_bytes=any(fs.variable_bytes for _, fs in upgraded_tuple),
+            cpu_validated_slots=tuple(wtype.cpu_validated_slots),
+            variable_storage_slots=var_pairs,
+        )
+        _wrap_quantized_slab(
+            torch.empty((2, record_stride), dtype=torch.uint8, device="meta"),
+            layout,
+        )
+    return layout, len(var_pairs) * _OFFSET_ELEM_BYTES
 
 
 def _infer_plain_desc(proj_name: str, sources: Sequence[WeightSource]) -> SlotFieldSpec:
@@ -174,13 +213,13 @@ def _infer_plain_desc(proj_name: str, sources: Sequence[WeightSource]) -> SlotFi
         dt, sh = _source_meta(src)
         if dt is not first_dt:
             raise ValueError(
-                f"Expert {idx} field {proj_name!r} dtype {dt} != expert 0 dtype {first_dt}."
+                f"Item {idx} field {proj_name!r} dtype {dt} != item 0 dtype {first_dt}."
             )
         if sh != first_sh:
             same_shape = False
             if first_dt is not torch.uint8 or len(first_sh) != 1 or len(sh) != 1 or sh[0] <= 0:
                 raise ValueError(
-                    f"Field {proj_name!r} has inconsistent shapes across experts (first={first_sh}, "
+                    f"Field {proj_name!r} has inconsistent shapes across items (first={first_sh}, "
                     f"dtype={first_dt}); only 1-D uint8 fields may vary in byte length."
                 )
             max_len = max(max_len, sh[0])
@@ -205,18 +244,18 @@ def _infer_quantized_desc(proj_name: str, specs: Sequence[QuantizedSpec]) -> _Qu
     for idx, spec in enumerate(specs[1:], start=1):
         if spec.wrapper_type is not wtype:
             raise ValueError(
-                f"Expert {idx} projection {proj_name!r} wrapper_type {spec.wrapper_type.__name__} "
-                f"!= expert 0 wrapper_type {wtype.__name__}."
+                f"Item {idx} projection {proj_name!r} wrapper_type {spec.wrapper_type.__name__} "
+                f"!= item 0 wrapper_type {wtype.__name__}."
             )
         if spec.storage.keys() != first_keys:
             raise ValueError(
-                f"Expert {idx} projection {proj_name!r} storage slots {sorted(spec.storage.keys())} "
-                f"!= expert 0 slots {sorted(first_keys)}."
+                f"Item {idx} projection {proj_name!r} storage slots {sorted(spec.storage.keys())} "
+                f"!= item 0 slots {sorted(first_keys)}."
             )
         if spec.metadata != first.metadata:
             raise ValueError(
-                f"Expert {idx} projection {proj_name!r} metadata {dict(spec.metadata)!r} "
-                f"!= expert 0 metadata {dict(first.metadata)!r}."
+                f"Item {idx} projection {proj_name!r} metadata {dict(spec.metadata)!r} "
+                f"!= item 0 metadata {dict(first.metadata)!r}."
             )
     slots = {
         sn: _infer_plain_desc(f"{proj_name}.{sn}", [spec.storage[sn] for spec in specs])
@@ -226,12 +265,12 @@ def _infer_quantized_desc(proj_name: str, specs: Sequence[QuantizedSpec]) -> _Qu
 
 
 class SlotSchema:
-    """Contiguous 1-DMA packed record layout for an :class:`ExpertPool`.
+    """Contiguous 1-DMA packed record layout for a :class:`SlabPool`.
 
     Construct directly from plain tensor descriptors (`(torch.dtype, shape)` or
     `int` `max_bytes` for variable-byte `uint8` drawers), or call
-    :meth:`from_experts` to infer a 64B-aligned layout across dense and
-    `piper-kernels` `QuantizedWeight` / :class:`QuantizedSpec` experts.
+    :meth:`from_items` to infer a 64B-aligned layout across dense and
+    `piper-kernels` `QuantizedWeight` / :class:`QuantizedSpec` items.
     """
 
     fields: tuple[FieldSpec, ...]
@@ -281,33 +320,12 @@ class SlotSchema:
                 flat_specs.append(item)
                 continue
             name, qdesc, slot_fields = item
-            meta = MappingProxyType(dict(qdesc.metadata))
-            upgraded, per_slot = _probe_quantized_projection(
-                qdesc.wrapper_type, record_stride, slot_fields, meta
+            layout, per_slot = _build_quantized_projection_layout(
+                name, qdesc, record_stride, slot_fields
             )
             extra_per_slot += per_slot
-            flat_specs.extend(fs for _, fs in upgraded)
-            with torch.inference_mode(False):
-                fixed_meta = MappingProxyType(
-                    {
-                        sn: torch.empty(fs.shape, dtype=fs.dtype, device="meta")
-                        for sn, fs in upgraded
-                        if not fs.variable_bytes
-                    }
-                )
-            entries.append(
-                _QuantizedProjectionLayout(
-                    name=name,
-                    wrapper_type=qdesc.wrapper_type,
-                    metadata=meta,
-                    slot_fields=upgraded,
-                    field_offsets=MappingProxyType({sn: fs.record_offset for sn, fs in upgraded}),
-                    slot_shapes=MappingProxyType({sn: fs.shape for sn, fs in upgraded}),
-                    fixed_meta_slots=fixed_meta,
-                    has_variable_bytes=any(fs.variable_bytes for _, fs in upgraded),
-                    cpu_validated_slots=tuple(getattr(qdesc.wrapper_type, "cpu_validated_slots", ())),
-                )
-            )
+            flat_specs.extend(fs for _, fs in layout.slot_fields)
+            entries.append(layout)
 
         self.fields = tuple(flat_specs)
         self.field_by_name = MappingProxyType({f.name: f for f in flat_specs})
@@ -317,44 +335,44 @@ class SlotSchema:
         self._entries = tuple(entries)
 
     @classmethod
-    def from_experts(
+    def from_items(
         cls,
-        experts: Iterable[Mapping[str, ExpertProjectionSource]],
+        items: Iterable[Mapping[str, SlabFieldSource]],
     ) -> SlotSchema:
-        """Infer a 64B-aligned 1-DMA :class:`SlotSchema` from dense or quantized expert dicts."""
-        expert_list = list(experts)
-        if not expert_list:
-            raise ValueError("SlotSchema.from_experts() requires at least one expert.")
-        proj_names = tuple(expert_list[0].keys())
+        """Infer a 64B-aligned 1-DMA :class:`SlotSchema` from dense or quantized item dicts."""
+        item_list = list(items)
+        if not item_list:
+            raise ValueError("SlotSchema.from_items() requires at least one item.")
+        proj_names = tuple(item_list[0].keys())
         if not proj_names:
-            raise ValueError("SlotSchema.from_experts() requires non-empty expert mappings.")
-        first_keys = expert_list[0].keys()
-        for idx, emap in enumerate(expert_list[1:], start=1):
-            if emap.keys() != first_keys:
+            raise ValueError("SlotSchema.from_items() requires non-empty item mappings.")
+        first_keys = item_list[0].keys()
+        for idx, imap in enumerate(item_list[1:], start=1):
+            if imap.keys() != first_keys:
                 raise ValueError(
-                    f"Expert {idx} keys {sorted(emap.keys())} != expert 0 keys {sorted(first_keys)}."
+                    f"Item {idx} keys {sorted(imap.keys())} != item 0 keys {sorted(first_keys)}."
                 )
 
         inferred: dict[str, SlotFieldSpec | _QuantizedFieldSpec] = {}
         for proj_name in proj_names:
-            first_val = expert_list[0][proj_name]
+            first_val = item_list[0][proj_name]
             if isinstance(first_val, (QuantizedSpec, QuantizedWeight)):
                 q_specs = [
                     _normalize_quantized_source(
-                        emap[proj_name], label=f"Expert {idx} projection {proj_name!r}"
+                        imap[proj_name], label=f"Item {idx} projection {proj_name!r}"
                     )
-                    for idx, emap in enumerate(expert_list)
+                    for idx, imap in enumerate(item_list)
                 ]
                 inferred[proj_name] = _infer_quantized_desc(proj_name, q_specs)
             elif isinstance(first_val, (FileSlice, torch.Tensor)):
                 plain_sources = [
-                    _require_plain_source(emap[proj_name], label=f"Expert {idx} field {proj_name!r}")
-                    for idx, emap in enumerate(expert_list)
+                    _require_plain_source(imap[proj_name], label=f"Item {idx} field {proj_name!r}")
+                    for idx, imap in enumerate(item_list)
                 ]
                 inferred[proj_name] = _infer_plain_desc(proj_name, plain_sources)
             else:
                 raise TypeError(
-                    f"Expert 0 field {proj_name!r} must be a Tensor, FileSlice, QuantizedSpec, "
+                    f"Item 0 field {proj_name!r} must be a Tensor, FileSlice, QuantizedSpec, "
                     f"or QuantizedWeight; got {type(first_val).__name__}."
                 )
         schema = cls.__new__(cls)
@@ -365,7 +383,7 @@ class SlotSchema:
 def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
     if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
         raise ValueError(
-            f"Expert metadata field {name!r} byte size ({src.nbytes}) exceeds "
+            f"Slab metadata field {name!r} byte size ({src.nbytes}) exceeds "
             f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
         )
     if isinstance(src, FileSlice):
@@ -377,26 +395,6 @@ def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
     return src.detach().contiguous()
 
 
-def _make_plain_strided_view(slab_u8: torch.Tensor, f: FieldSpec) -> torch.Tensor:
-    num_slots, stride_bytes = int(slab_u8.shape[0]), int(slab_u8.shape[1])
-    elem_bytes = f.dtype.itemsize
-    if f.record_offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
-        raise ValueError(
-            f"Field {f.name!r} alignment incompatible with dtype {f.dtype} ({elem_bytes}B)."
-        )
-    inner_strides: list[int] = [1] * len(f.shape)
-    acc = 1
-    for i in range(len(f.shape) - 1, -1, -1):
-        inner_strides[i] = acc
-        acc *= f.shape[i]
-    return torch.as_strided(
-        slab_u8.view(-1).view(f.dtype),
-        size=(num_slots, *f.shape),
-        stride=(stride_bytes // elem_bytes, *inner_strides),
-        storage_offset=f.record_offset // elem_bytes,
-    )
-
-
 def _make_slab_views(slab_u8: torch.Tensor, schema: SlotSchema) -> Mapping[str, torch.Tensor]:
     """Build zero-copy per-projection views over a `[num_slots, record_stride]` uint8 slab."""
     views: dict[str, torch.Tensor] = {}
@@ -404,22 +402,20 @@ def _make_slab_views(slab_u8: torch.Tensor, schema: SlotSchema) -> Mapping[str, 
         if isinstance(entry, FieldSpec):
             views[entry.name] = _make_plain_strided_view(slab_u8, entry)
         else:
-            views[entry.name] = entry.wrapper_type.from_slab(
-                slab_u8, entry.field_offsets, entry.slot_shapes, entry.metadata
-            )
+            views[entry.name] = _wrap_quantized_slab(slab_u8, entry)
     return MappingProxyType(views)
 
 
 def _validate_plain_field(idx: int, spec: FieldSpec, val: object) -> tuple[int, WeightSource]:
-    src = _require_plain_source(val, label=f"Expert {idx} field {spec.name!r}")
+    src = _require_plain_source(val, label=f"Item {idx} field {spec.name!r}")
     nbytes = src.nbytes
     if spec.variable_bytes:
         if nbytes == 0 or nbytes > spec.nbytes:
             raise ValueError(
-                f"Expert {idx} field {spec.name!r} nbytes={nbytes} outside [1, {spec.nbytes}]."
+                f"Item {idx} field {spec.name!r} nbytes={nbytes} outside [1, {spec.nbytes}]."
             )
     elif nbytes != spec.nbytes:
-        raise ValueError(f"Expert {idx} field {spec.name!r} nbytes={nbytes} != {spec.nbytes}.")
+        raise ValueError(f"Item {idx} field {spec.name!r} nbytes={nbytes} != {spec.nbytes}.")
     return (spec.record_offset, src)
 
 
@@ -428,19 +424,19 @@ def _validate_quantized_slot(
     fspec: FieldSpec,
     val: object,
 ) -> tuple[WeightSource, int | None]:
-    src = _require_plain_source(val, label=f"Expert {idx} slot {fspec.name!r}")
+    src = _require_plain_source(val, label=f"Item {idx} slot {fspec.name!r}")
     dt, sh = _source_meta(src)
     if dt is not fspec.dtype:
-        raise ValueError(f"Expert {idx} slot {fspec.name!r} dtype {dt} != {fspec.dtype}.")
+        raise ValueError(f"Item {idx} slot {fspec.name!r} dtype {dt} != {fspec.dtype}.")
     if fspec.variable_bytes:
         if len(sh) != 1 or src.nbytes == 0 or src.nbytes > fspec.nbytes:
             raise ValueError(
-                f"Expert {idx} slot {fspec.name!r} shape={sh} nbytes={src.nbytes} "
+                f"Item {idx} slot {fspec.name!r} shape={sh} nbytes={src.nbytes} "
                 f"outside 1-D [1, {fspec.nbytes}]."
             )
         return src, sh[0]
     if sh != fspec.shape:
-        raise ValueError(f"Expert {idx} slot {fspec.name!r} shape {sh} != {fspec.shape}.")
+        raise ValueError(f"Item {idx} slot {fspec.name!r} shape {sh} != {fspec.shape}.")
     return src, None
 
 
@@ -450,20 +446,20 @@ def _validate_quantized_projection(
     val: object,
     shell_cache: dict[tuple[str, tuple[tuple[str, int], ...]], QuantizedWeight],
 ) -> tuple[list[tuple[int, WeightSource]], dict[str, torch.Tensor]]:
-    spec = _normalize_quantized_source(val, label=f"Expert {idx} projection {proj.name!r}")
+    spec = _normalize_quantized_source(val, label=f"Item {idx} projection {proj.name!r}")
     if spec.wrapper_type is not proj.wrapper_type:
         raise ValueError(
-            f"Expert {idx} projection {proj.name!r} wrapper_type {spec.wrapper_type.__name__} "
+            f"Item {idx} projection {proj.name!r} wrapper_type {spec.wrapper_type.__name__} "
             f"!= schema wrapper_type {proj.wrapper_type.__name__}."
         )
-    if spec.storage.keys() != proj.field_offsets.keys():
+    if spec.storage.keys() != proj.slot_names:
         raise ValueError(
-            f"Expert {idx} projection {proj.name!r} storage slots {sorted(spec.storage.keys())} "
-            f"!= schema slots {sorted(proj.field_offsets.keys())}."
+            f"Item {idx} projection {proj.name!r} storage slots {sorted(spec.storage.keys())} "
+            f"!= schema slots {sorted(proj.slot_names)}."
         )
     if spec.metadata != proj.metadata:
         raise ValueError(
-            f"Expert {idx} projection {proj.name!r} metadata {dict(spec.metadata)!r} "
+            f"Item {idx} projection {proj.name!r} metadata {dict(spec.metadata)!r} "
             f"!= schema metadata {dict(proj.metadata)!r}."
         )
 
@@ -496,7 +492,7 @@ def _validate_quantized_projection(
 
 
 @dataclass(frozen=True, slots=True)
-class ExpertViews:
+class SlabViews:
     """Stable VRAM and/or GPU-mapped pinned host views & slot maps (CUDA/HIP Graph safe)."""
 
     vram_views: Mapping[str, torch.Tensor] | None
@@ -510,21 +506,21 @@ class ExpertViews:
 
 
 @dataclass(frozen=True, slots=True)
-class ExpertWave:
-    """One ready wave of VRAM-resident or prefill-scratch experts."""
+class SlabWave:
+    """One ready wave of VRAM-resident or prefill-scratch items."""
 
     index: int
     group_id: Hashable
-    expert_ids: tuple[int, ...]
+    item_ids: tuple[int, ...]
     slot_ids: tuple[int, ...]
-    expert_to_slot: torch.Tensor
+    item_to_slot: torch.Tensor
     views: Mapping[str, torch.Tensor]
     is_hit_wave: bool
     in_scratch: bool
 
 
-class ExpertPool:
-    """Exclusive VRAM + GPU-mapped pinned host MoE expert pool with prefill scratch streaming."""
+class SlabPool:
+    """Exclusive VRAM + GPU-mapped pinned host slab pool with prefill scratch streaming."""
 
     def __init__(
         self,
@@ -560,9 +556,9 @@ class ExpertPool:
 
         self._group_id_to_int: dict[Hashable, int] = {}
         self._group_slices: dict[Hashable, tuple[int, int]] = {}
-        self._total_experts: int = 0
+        self._total_items: int = 0
 
-        self._raw = _core.ExpertPool(
+        self._raw = _core.SlabPool(
             host._raw,
             self.tickets._raw,
             schema.record_stride,
@@ -597,15 +593,15 @@ class ExpertPool:
         return 0 if self._scratch is None else int(self._scratch.shape[0])
 
     @property
-    def total_registered_experts(self) -> int:
-        return self._total_experts
+    def total_registered_items(self) -> int:
+        return self._total_items
 
     @property
     def slot_map_bytes(self) -> int:
-        return self._total_experts * 4
+        return self._total_items * 4
 
     def _vram_bytes_for(self, target_slots: int, scratch_slots: int) -> int:
-        cold = max(0, self._total_experts - target_slots)
+        cold = max(0, self._total_items - target_slots)
         is_hybrid = target_slots > 0 and cold > 0
         host_slots = cold + 1 if is_hybrid else cold
         map_mult = 3 if is_hybrid else 1
@@ -651,17 +647,17 @@ class ExpertPool:
 
     @property
     def vram_slot_maps(self) -> Mapping[Hashable, torch.Tensor]:
-        """Live device `int32[num_experts]` tables for VRAM slots (empty in 0-VRAM mode)."""
+        """Live device `int32[num_items]` tables for VRAM slots (empty in 0-VRAM mode)."""
         return MappingProxyType(self._vram_slot_maps)
 
     @property
     def host_slot_maps(self) -> Mapping[Hashable, torch.Tensor]:
-        """Live complementary device `int32[num_experts]` tables for mapped-host slots."""
+        """Live complementary device `int32[num_items]` tables for mapped-host slots."""
         return MappingProxyType(self._host_slot_maps)
 
     @property
     def hit_counts(self) -> Mapping[Hashable, torch.Tensor]:
-        """Live device `int32[num_experts]` hit counters consumed and zeroed by `promote()`."""
+        """Live device `int32[num_items]` hit counters consumed and zeroed by `promote()`."""
         return MappingProxyType(self._hit_counts)
 
     def _copy_stream_handle(self) -> int:
@@ -692,7 +688,7 @@ class ExpertPool:
         stride = self.schema.record_stride
         off = self.schema.extra_vram_bytes_per_slot
         slot_unit = stride + off
-        total = self._total_experts
+        total = self._total_items
         if total > 0 and budget >= self._vram_bytes_for(total, sc):
             if cap_to_registered:
                 return total
@@ -712,9 +708,9 @@ class ExpertPool:
         vram_budget: int | None,
         sc: int,
     ) -> int:
-        total = self._total_experts
+        total = self._total_items
         if total <= 0:
-            raise ValueError("ExpertPool.load() requires at least one registered group.")
+            raise ValueError("SlabPool.load() requires at least one registered group.")
         if max_slots is not None:
             target = _require_int(max_slots, "max_slots")
             if target < 0:
@@ -740,8 +736,8 @@ class ExpertPool:
     ) -> int:
         """Allocate VRAM, optional scratch, and automatic mapped-host fallback slabs.
 
-        Unloads any existing slabs first (zero 2x peak VRAM spike). Experts that
-        fit in VRAM are loaded directly into the VRAM slab; any remaining experts
+        Unloads any existing slabs first (zero 2x peak VRAM spike). Items that
+        fit in VRAM are loaded directly into the VRAM slab; any remaining items
         are placed exclusively in a single GPU-mapped pinned host slab (`1.0x`
         placement + 1 spare slot for zero-memcpy `promote()` swaps).
 
@@ -756,7 +752,7 @@ class ExpertPool:
         target_slots = self._resolve_target_slots(
             max_slots=max_slots, vram_budget=vram_budget, sc=sc
         )
-        cold = max(0, self._total_experts - target_slots)
+        cold = max(0, self._total_items - target_slots)
         is_hybrid = target_slots > 0 and cold > 0
         host_slots = cold + 1 if is_hybrid else cold
 
@@ -797,17 +793,17 @@ class ExpertPool:
                 None if new_host_slab is None else _make_slab_views(new_host_slab, self.schema)
             )
             new_vram_maps_buf = (
-                torch.full((self._total_experts,), -1, dtype=torch.int32, device=self.device)
+                torch.full((self._total_items,), -1, dtype=torch.int32, device=self.device)
                 if target_slots > 0
                 else None
             )
             new_host_maps_buf = (
-                torch.full((self._total_experts,), -1, dtype=torch.int32, device=self.device)
+                torch.full((self._total_items,), -1, dtype=torch.int32, device=self.device)
                 if host_slots > 0
                 else None
             )
             new_hit_counts_buf = (
-                torch.zeros((self._total_experts,), dtype=torch.int32, device=self.device)
+                torch.zeros((self._total_items,), dtype=torch.int32, device=self.device)
                 if is_hybrid
                 else None
             )
@@ -860,21 +856,21 @@ class ExpertPool:
         self._host_slot_maps.clear()
         self._hit_counts.clear()
 
-    def _validate_group_experts(
+    def _validate_group_items(
         self,
-        experts: Sequence[Mapping[str, ExpertProjectionSource]],
+        items: Sequence[Mapping[str, SlabFieldSource]],
     ) -> list[list[tuple[int, WeightSource]]]:
         validated_records: list[list[tuple[int, WeightSource]]] = []
         proj_cpu_slots: dict[str, dict[str, list[torch.Tensor]]] = {}
         proj_by_name: dict[str, _QuantizedProjectionLayout] = {}
         shell_cache: dict[tuple[str, tuple[tuple[str, int], ...]], QuantizedWeight] = {}
 
-        for idx, expert_map in enumerate(experts):
+        for idx, item_map in enumerate(items):
             record_fields: list[tuple[int, WeightSource]] = []
             for entry in self.schema._entries:
-                if entry.name not in expert_map:
-                    raise ValueError(f"Expert {idx} missing schema field {entry.name!r}.")
-                val = expert_map[entry.name]
+                if entry.name not in item_map:
+                    raise ValueError(f"Item {idx} missing schema field {entry.name!r}.")
+                val = item_map[entry.name]
                 if isinstance(entry, FieldSpec):
                     record_fields.append(_validate_plain_field(idx, entry, val))
                 else:
@@ -887,37 +883,42 @@ class ExpertPool:
                             per_slot.setdefault(sn, []).append(tensor)
             validated_records.append(record_fields)
 
-        num_experts = len(experts)
+        num_items = len(items)
         for proj_name, slot_lists in proj_cpu_slots.items():
             proj = proj_by_name[proj_name]
             with torch.inference_mode(False):
                 meta_slab = torch.empty(
-                    (num_experts, self.schema.record_stride), dtype=torch.uint8, device="meta"
+                    (num_items, self.schema.record_stride), dtype=torch.uint8, device="meta"
                 )
-                shell_3d = proj.wrapper_type.from_slab(
-                    meta_slab, proj.field_offsets, proj.slot_shapes, proj.metadata
+                shell_3d = _wrap_quantized_slab(meta_slab, proj)
+            cpu_payload = {sn: torch.stack(ts, dim=0) for sn, ts in slot_lists.items()}
+            slot_offsets_by_name = {sn: fs.record_offset for sn, fs in proj.slot_fields}
+            for payload_slot, offset_slot in proj.variable_storage_slots:
+                cpu_payload[offset_slot] = (
+                    torch.arange(num_items, dtype=torch.int64) * self.schema.record_stride
+                    + slot_offsets_by_name[payload_slot]
                 )
-            shell_3d.validate_cpu_slots({sn: torch.stack(ts, dim=0) for sn, ts in slot_lists.items()})
+            shell_3d.validate_cpu_slots(cpu_payload)
 
         return validated_records
 
     def register_group(
         self,
         group_id: Hashable,
-        experts: Sequence[Mapping[str, ExpertProjectionSource]],
+        items: Sequence[Mapping[str, SlabFieldSource]],
     ) -> None:
-        """Register one MoE layer's experts as 1-DMA packed records while unloaded."""
+        """Register one group's items as 1-DMA packed records while unloaded."""
         if self.is_loaded:
             raise RuntimeError(
-                "cannot register_group while ExpertPool is loaded; call unload() first."
+                "cannot register_group while SlabPool is loaded; call unload() first."
             )
         if group_id in self._group_id_to_int:
-            raise ValueError(f"Expert group {group_id!r} already registered.")
-        if not experts:
-            raise ValueError("experts must be non-empty.")
+            raise ValueError(f"Slab group {group_id!r} already registered.")
+        if not items:
+            raise ValueError("items must be non-empty.")
 
         gid = len(self._group_id_to_int)
-        validated_fields = self._validate_group_experts(experts)
+        validated_fields = self._validate_group_items(items)
 
         weight_ids: list[int] = []
         try:
@@ -932,8 +933,8 @@ class ExpertPool:
                     self.host.unregister(wid)
             raise
         self._group_id_to_int[group_id] = gid
-        self._group_slices[group_id] = (self._total_experts, len(experts))
-        self._total_experts += len(experts)
+        self._group_slices[group_id] = (self._total_items, len(items))
+        self._total_items += len(items)
 
     def _resolve_names(self, groups: Iterable[Hashable] | None) -> list[Hashable]:
         if groups is None:
@@ -945,18 +946,18 @@ class ExpertPool:
         return names
 
     @contextlib.contextmanager
-    def views(self, groups: Iterable[Hashable] | None = None) -> Iterator[ExpertViews]:
+    def views(self, groups: Iterable[Hashable] | None = None) -> Iterator[SlabViews]:
         """Borrow graph-safe VRAM and/or mapped-host views & complementary slot maps.
 
         Performs zero GPU allocations, zero syncs, and zero per-layer Rust calls
         during forward. Between graph replays, call :meth:`promote` to swap hot
-        mapped-host experts into VRAM in place without recapturing graphs.
+        mapped-host items into VRAM in place without recapturing graphs.
         """
         names = self._resolve_names(groups)
         comp_s = self._compute_stream_handle()
         self._raw.begin_session()
         try:
-            yield ExpertViews(
+            yield SlabViews(
                 vram_views=self._vram_views,
                 host_views=self._host_views,
                 vram_slot_maps=MappingProxyType(
@@ -976,7 +977,7 @@ class ExpertPool:
             self._raw.end_session(comp_s)
 
     def promote(self, *, max_promotions: int = 8) -> int:
-        """Step-boundary adaptive promotion: consume GPU `hit_counts` and swap hot host experts into VRAM."""
+        """Step-boundary adaptive promotion: consume GPU `hit_counts` and swap hot host items into VRAM."""
         limit = _require_int(max_promotions, "max_promotions")
         if limit < 0:
             raise ValueError(f"max_promotions must be >= 0; got {limit}.")
@@ -986,15 +987,15 @@ class ExpertPool:
     def waves(
         self,
         group_id: Hashable,
-        expert_ids: Sequence[int] | torch.Tensor,
-    ) -> Iterator[Iterator[ExpertWave]]:
+        item_ids: Sequence[int] | torch.Tensor,
+    ) -> Iterator[Iterator[SlabWave]]:
         """Prefill wave iterator: executes VRAM hits first, then streams misses via scratch."""
         gid = self._group_id_to_int[group_id]
         comp_s = self._compute_stream_handle()
         copy_s = self._copy_stream_handle()
 
-        def _gen() -> Generator[ExpertWave]:
-            ids = _normalize_expert_ids(expert_ids)
+        def _gen() -> Generator[SlabWave]:
+            ids = _normalize_item_ids(item_ids)
             if not ids:
                 return
             hit_pairs, remaining = self._raw.acquire_vram_hits(gid, ids)
@@ -1008,12 +1009,12 @@ class ExpertPool:
                         if not remaining
                         else self._build_wave_map(group_id, hit_pairs)
                     )
-                    yield ExpertWave(
+                    yield SlabWave(
                         index=wave_idx,
                         group_id=group_id,
-                        expert_ids=tuple(e for e, _ in hit_pairs),
+                        item_ids=tuple(e for e, _ in hit_pairs),
                         slot_ids=hit_sids,
-                        expert_to_slot=wave_map,
+                        item_to_slot=wave_map,
                         views=self._vram_views,
                         is_hit_wave=True,
                         in_scratch=False,
@@ -1026,17 +1027,17 @@ class ExpertPool:
                 pairs, remaining = self._raw.stage_scratch(gid, remaining, copy_s, comp_s)
                 if not pairs:
                     raise RuntimeError(
-                        f"No available scratch slots for group {group_id!r} experts {remaining}."
+                        f"No available scratch slots for group {group_id!r} items {remaining}."
                     )
                 assert self._scratch_views is not None
                 sids = tuple(s for _, s in pairs)
                 try:
-                    yield ExpertWave(
+                    yield SlabWave(
                         index=wave_idx,
                         group_id=group_id,
-                        expert_ids=tuple(e for e, _ in pairs),
+                        item_ids=tuple(e for e, _ in pairs),
                         slot_ids=sids,
-                        expert_to_slot=self._build_wave_map(group_id, pairs),
+                        item_to_slot=self._build_wave_map(group_id, pairs),
                         views=self._scratch_views,
                         is_hit_wave=False,
                         in_scratch=True,
@@ -1052,29 +1053,29 @@ class ExpertPool:
             gen.close()
 
     def _build_wave_map(self, group_id: Hashable, pairs: Sequence[tuple[int, int]]) -> torch.Tensor:
-        _, num_e = self._group_slices[group_id]
-        mapping = [-1] * num_e
-        for eid, sid in pairs:
-            mapping[eid] = sid
+        _, num_items = self._group_slices[group_id]
+        mapping = [-1] * num_items
+        for iid, sid in pairs:
+            mapping[iid] = sid
         with self._device_ctx():
             return torch.tensor(mapping, dtype=torch.int32, device=self.device)
 
-    def pin(self, group_id: Hashable, expert_ids: Sequence[int]) -> int:
+    def pin(self, group_id: Hashable, item_ids: Sequence[int]) -> int:
         gid = self._group_id_to_int[group_id]
-        return self._raw.pin_experts(gid, [int(e) for e in expert_ids])
+        return self._raw.pin_items(gid, [int(i) for i in item_ids])
 
-    def unpin(self, group_id: Hashable, expert_ids: Sequence[int]) -> int:
+    def unpin(self, group_id: Hashable, item_ids: Sequence[int]) -> int:
         gid = self._group_id_to_int[group_id]
-        return self._raw.unpin_experts(gid, [int(e) for e in expert_ids])
+        return self._raw.unpin_items(gid, [int(i) for i in item_ids])
 
     def stats(self) -> dict[str, Any]:
         return self._raw.stats()
 
 
-def _normalize_expert_ids(expert_ids: Sequence[int] | torch.Tensor) -> list[int]:
-    if isinstance(expert_ids, torch.Tensor):
-        if expert_ids.numel() == 0:
+def _normalize_item_ids(item_ids: Sequence[int] | torch.Tensor) -> list[int]:
+    if isinstance(item_ids, torch.Tensor):
+        if item_ids.numel() == 0:
             return []
-        raw = expert_ids.detach().reshape(-1).to("cpu").tolist()
+        raw = item_ids.detach().reshape(-1).to("cpu").tolist()
         return [int(x) for x in raw if int(x) >= 0]
-    return [int(x) for x in expert_ids if int(x) >= 0]
+    return [int(x) for x in item_ids if int(x) >= 0]

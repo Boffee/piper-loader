@@ -100,7 +100,7 @@ def _save_model_weights(model: nn.Module, path: Path, extra: dict[str, torch.Ten
 def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Path) -> None:
     torch.manual_seed(101)
     ref = _HybridDit(dim=16, n_double=3, n_single=3)
-    # Include extra unrelated checkpoint keys (e.g. MoE experts managed by ExpertPool).
+    # Include extra unrelated checkpoint keys (e.g. MoE experts managed by SlabPool).
     idx = _save_model_weights(ref, tmp_path / "hybrid.safetensors", {"moe.experts.0.w": torch.randn(4, 4)})
     x = torch.randn(3, 16)
     expected = ref(x, loader=None)

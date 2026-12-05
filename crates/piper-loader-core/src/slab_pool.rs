@@ -6,21 +6,21 @@ use parking_lot::Mutex;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, MappedHostBuffer, MappedHostLease, StreamHandle};
 use crate::host_store::{HostStore, WeightId};
-use crate::policy::{ExpertKey, ExpertPolicy, PolicyKind, make_policy};
+use crate::policy::{EvictionPolicy, ItemKey, PolicyKind, make_policy};
 use crate::ticket_ring::TicketRing;
 
 /// Result of partitioning VRAM hits or staging a prefill scratch wave.
 #[derive(Debug, Clone)]
-pub struct ExpertWaveResult {
-    /// `(expert_id, slot_id)` pairs ready to execute on `compute_stream`.
+pub struct SlabWaveResult {
+    /// `(item_id, slot_id)` pairs ready to execute on `compute_stream`.
     pub pairs: Vec<(u32, u32)>,
-    /// Remaining experts not included in this wave.
+    /// Remaining items not included in this wave.
     pub remaining: Vec<u32>,
 }
 
-/// Snapshot of `ExpertPool` placement and execution counters.
+/// Snapshot of `SlabPool` placement and execution counters.
 #[derive(Debug, Clone, Default)]
-pub struct ExpertPoolStats {
+pub struct SlabPoolStats {
     pub max_slots: usize,
     pub host_slots: usize,
     pub scratch_slots: usize,
@@ -36,7 +36,7 @@ pub struct ExpertPoolStats {
 }
 
 /// Arguments for loading VRAM, optional scratch, and optional mapped-host slabs.
-pub struct ExpertLoadArgs {
+pub struct SlabLoadArgs {
     pub slab_ptr: usize,
     pub max_slots: usize,
     pub scratch_ptr: usize,
@@ -51,7 +51,7 @@ pub struct ExpertLoadArgs {
 
 struct GroupInfo {
     offset: usize,
-    num_experts: usize,
+    num_items: usize,
     weights: Vec<WeightId>,
 }
 
@@ -67,17 +67,17 @@ struct PoolInner {
     host_slots: usize,
     spare_host_slot: Option<usize>,
 
-    // Flat contiguous GPU metadata buffers of length `total_experts` (`int32`).
+    // Flat contiguous GPU metadata buffers of length `total_items` (`int32`).
     gpu_vram_maps_ptr: usize,
     gpu_host_maps_ptr: usize,
     gpu_hit_counts_ptr: usize,
 
-    // Flat host mirrors of GPU `vram_slot_map` and `host_slot_map` (length = `total_experts`).
+    // Flat host mirrors of GPU `vram_slot_map` and `host_slot_map` (length = `total_items`).
     vram_slot_map: Vec<i32>,
     host_slot_map: Vec<i32>,
 
     // Per-VRAM-slot state (length = `max_slots`).
-    slot_key: Vec<Option<ExpertKey>>,
+    slot_key: Vec<Option<ItemKey>>,
     slot_pinned: Vec<bool>,
     clock_hand: usize,
 
@@ -87,10 +87,10 @@ struct PoolInner {
 
     groups: HashMap<u32, GroupInfo>,
     group_order: Vec<u32>,
-    total_experts: usize,
+    total_items: usize,
 
     policy_kind: PolicyKind,
-    policy: Box<dyn ExpertPolicy>,
+    policy: Box<dyn EvictionPolicy>,
 
     active_sessions: u32,
     mutating: bool,
@@ -119,7 +119,7 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
-/// Exclusive VRAM + GPU-mapped pinned host MoE expert pool.
+/// Exclusive VRAM + GPU-mapped pinned host slab pool.
 ///
 /// - **Full-VRAM & Hybrid Decode / MTP (`begin_session` / `end_session`):**
 ///   Static VRAM + mapped-host slabs and complementary flat `int32` slot maps
@@ -131,15 +131,15 @@ impl Drop for MutationGuard<'_> {
 ///   place without recapturing graphs. Poisons the pool if any post-mutation
 ///   DMA fails so stale GPU maps can never execute silently.
 /// - **Prefill Scratch Streaming (`acquire_vram_hits` + `stage_scratch`):**
-///   Streams non-VRAM experts directly from pinned `host_slab` into a tiny VRAM
+///   Streams non-VRAM items directly from pinned `host_slab` into a tiny VRAM
 ///   scratch slab with 0 disk reads and 0 decode-VRAM eviction.
-pub struct ExpertPool {
+pub struct SlabPool {
     host: Arc<HostStore>,
     tickets: Arc<TicketRing>,
     inner: Mutex<PoolInner>,
 }
 
-impl ExpertPool {
+impl SlabPool {
     pub fn new(
         host: Arc<HostStore>,
         tickets: Arc<TicketRing>,
@@ -175,7 +175,7 @@ impl ExpertPool {
                 scratch_active: Vec::new(),
                 groups: HashMap::new(),
                 group_order: Vec::new(),
-                total_experts: 0,
+                total_items: 0,
                 policy_kind: policy,
                 policy: make_policy(policy, 1),
                 active_sessions: 0,
@@ -190,17 +190,17 @@ impl ExpertPool {
         })
     }
 
-    /// Register one MoE layer's 1-DMA packed expert records while unloaded.
-    pub fn register_group(&self, group_id: u32, expert_weights: Vec<WeightId>) -> Result<()> {
-        if expert_weights.is_empty() {
+    /// Register one group's 1-DMA packed slab records while unloaded.
+    pub fn register_group(&self, group_id: u32, item_weights: Vec<WeightId>) -> Result<()> {
+        if item_weights.is_empty() {
             return Err(LoaderError::InvalidArgument(
-                "expert_weights must be non-empty".into(),
+                "item_weights must be non-empty".into(),
             ));
         }
         let mut g = self.inner.lock();
         if g.is_loaded() || g.mutating || g.poisoned {
             return Err(LoaderError::State(
-                "cannot register_group while ExpertPool is loaded; call unload() first".into(),
+                "cannot register_group while SlabPool is loaded; call unload() first".into(),
             ));
         }
         if g.groups.contains_key(&group_id) {
@@ -208,47 +208,47 @@ impl ExpertPool {
                 "group_id {group_id} already registered"
             )));
         }
-        for &wid in &expert_weights {
+        for &wid in &item_weights {
             let nbytes = self.host.weight_nbytes(wid)?;
             if nbytes > g.record_stride {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "expert weight {nbytes}B exceeds record_stride {}B",
+                    "item weight {nbytes}B exceeds record_stride {}B",
                     g.record_stride
                 )));
             }
         }
-        let num_experts = expert_weights.len();
-        let offset = g.total_experts;
-        let new_total = offset.checked_add(num_experts).ok_or_else(|| {
-            LoaderError::InvalidArgument("total registered experts overflow".into())
+        let num_items = item_weights.len();
+        let offset = g.total_items;
+        let new_total = offset.checked_add(num_items).ok_or_else(|| {
+            LoaderError::InvalidArgument("total registered items overflow".into())
         })?;
         g.groups.insert(
             group_id,
             GroupInfo {
                 offset,
-                num_experts,
-                weights: expert_weights,
+                num_items,
+                weights: item_weights,
             },
         );
         g.group_order.push(group_id);
-        g.total_experts = new_total;
+        g.total_items = new_total;
         g.vram_slot_map.resize(new_total, -1);
         g.host_slot_map.resize(new_total, -1);
         Ok(())
     }
 
     /// Attach VRAM, optional scratch, and optional GPU-mapped pinned host slabs
-    /// and populate every registered expert directly into exactly one tier
+    /// and populate every registered item directly into exactly one tier
     /// (`1.0x` placement, zero Tier 2a duplication).
     ///
-    /// - Full VRAM (`max_slots >= total_experts`): `host_slots == 0`,
+    /// - Full VRAM (`max_slots >= total_items`): `host_slots == 0`,
     ///   `gpu_host_maps_ptr == 0`, `gpu_hit_counts_ptr == 0`.
-    /// - 0-VRAM (`max_slots == 0`): `host_slots == total_experts`,
+    /// - 0-VRAM (`max_slots == 0`): `host_slots == total_items`,
     ///   `gpu_vram_maps_ptr == 0`, `gpu_hit_counts_ptr == 0`.
-    /// - Hybrid (`0 < max_slots < total_experts`): `host_slots == (total_experts - max_slots) + 1`
+    /// - Hybrid (`0 < max_slots < total_items`): `host_slots == (total_items - max_slots) + 1`
     ///   (1 spare slot enables zero-memcpy pipelined `promote()` swaps).
-    pub fn load(&self, args: ExpertLoadArgs) -> Result<()> {
-        let ExpertLoadArgs {
+    pub fn load(&self, args: SlabLoadArgs) -> Result<()> {
+        let SlabLoadArgs {
             slab_ptr,
             max_slots,
             scratch_ptr,
@@ -281,21 +281,21 @@ impl ExpertPool {
             let mut g = self.inner.lock();
             if g.is_loaded() || g.mutating || g.poisoned {
                 return Err(LoaderError::State(
-                    "ExpertPool is already loaded or poisoned; call unload() first".into(),
+                    "SlabPool is already loaded or poisoned; call unload() first".into(),
                 ));
             }
-            if g.total_experts == 0 {
+            if g.total_items == 0 {
                 return Err(LoaderError::InvalidArgument(
                     "load requires at least one registered group".into(),
                 ));
             }
-            let total = g.total_experts;
+            let total = g.total_items;
             let cold = total.saturating_sub(max_slots);
             let is_hybrid = max_slots > 0 && cold > 0;
             let expected_host_slots = if is_hybrid { cold + 1 } else { cold };
             if host_slots != expected_host_slots {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "load expects host_slots={expected_host_slots} for total_experts={total}, max_slots={max_slots}; got {host_slots}"
+                    "load expects host_slots={expected_host_slots} for total_items={total}, max_slots={max_slots}; got {host_slots}"
                 )));
             }
             if (max_slots > 0) != (gpu_vram_maps_ptr != 0) {
@@ -346,7 +346,7 @@ impl ExpertPool {
         };
         let host_base = host_lease.as_ref().map_or(0, |hl| hl.host_ptr());
 
-        let mut slot_key: Vec<Option<ExpertKey>> = vec![None; max_slots];
+        let mut slot_key: Vec<Option<ItemKey>> = vec![None; max_slots];
         let mut new_vram_map = vec![-1i32; total];
         let mut new_host_map = vec![-1i32; total];
 
@@ -359,9 +359,9 @@ impl ExpertPool {
             for (gid, offset, weights) in &ordered_groups {
                 for (eid, &wid) in weights.iter().enumerate() {
                     let flat = offset + eid;
-                    let key = ExpertKey {
+                    let key = ItemKey {
                         group: *gid,
-                        expert: eid as u32,
+                        item: eid as u32,
                     };
                     if next_vram < max_slots {
                         let sid = next_vram;
@@ -461,7 +461,7 @@ impl ExpertPool {
     }
 
     /// Release all GPU slabs, mapped host lease, and poisoned state at a step
-    /// boundary while keeping registered expert records intact.
+    /// boundary while keeping registered item records intact.
     pub fn unload(&self, quiesce_streams: &[StreamHandle]) -> Result<()> {
         let was_poisoned = {
             let mut g = self.inner.lock();
@@ -586,7 +586,7 @@ impl ExpertPool {
             ensure_idle(&g, "promote", false)?;
             if !g.is_loaded() {
                 return Err(LoaderError::State(
-                    "ExpertPool is not loaded; call load() first".into(),
+                    "SlabPool is not loaded; call load() first".into(),
                 ));
             }
             let (Some(hl), Some(spare)) = (g.host_slab.as_ref().map(Arc::clone), g.spare_host_slot)
@@ -603,7 +603,7 @@ impl ExpertPool {
             g.mutating = true;
             (
                 g.record_stride,
-                g.total_experts,
+                g.total_items,
                 g.slab_ptr,
                 hl,
                 h_base,
@@ -650,17 +650,17 @@ impl ExpertPool {
 
         // 2. Round-robin sorted policy replay + swap plan (pure CPU).
         struct PlannedSwap {
-            cand_key: ExpertKey,
+            cand_key: ItemKey,
             cand_hsid: usize,
-            victim_key: ExpertKey,
+            victim_key: ItemKey,
             victim_vsid: usize,
             victim_dest_hsid: usize,
         }
 
         let (swaps, new_vram_map, new_host_map, new_spare, any_nonzero, add_hits, add_misses) = {
             let mut g = self.inner.lock();
-            let mut accesses: Vec<(ExpertKey, bool, u32)> = Vec::new();
-            let mut cold_candidates: Vec<(ExpertKey, usize, i32)> = Vec::new();
+            let mut accesses: Vec<(ItemKey, bool, u32)> = Vec::new();
+            let mut cold_candidates: Vec<(ItemKey, usize, i32)> = Vec::new();
             let mut any_nz = false;
             let mut add_hits = 0u64;
             let mut add_misses = 0u64;
@@ -668,16 +668,16 @@ impl ExpertPool {
             for &gid in &g.group_order {
                 let gr = &g.groups[&gid];
                 let off = gr.offset;
-                for eid in 0..gr.num_experts {
+                for eid in 0..gr.num_items {
                     let flat = off + eid;
                     let cnt = host_counts[flat];
                     if cnt <= 0 {
                         continue;
                     }
                     any_nz = true;
-                    let key = ExpertKey {
+                    let key = ItemKey {
                         group: gid,
-                        expert: eid as u32,
+                        item: eid as u32,
                     };
                     let in_vram = g.vram_slot_map[flat] >= 0;
                     accesses.push((key, in_vram, (cnt as u32).min(16)));
@@ -692,7 +692,7 @@ impl ExpertPool {
                 }
             }
 
-            accesses.sort_by_key(|&(k, in_vram, reps)| (reps, in_vram, k.group, k.expert));
+            accesses.sort_by_key(|&(k, in_vram, reps)| (reps, in_vram, k.group, k.item));
             let max_reps = accesses.last().map_or(0, |&(_, _, r)| r);
             for round in 0..max_reps {
                 for &(key, in_vram, reps) in &accesses {
@@ -711,7 +711,7 @@ impl ExpertPool {
                 cold_candidates.sort_by(|a, b| {
                     b.2.cmp(&a.2)
                         .then_with(|| a.0.group.cmp(&b.0.group))
-                        .then_with(|| a.0.expert.cmp(&b.0.expert))
+                        .then_with(|| a.0.item.cmp(&b.0.item))
                 });
                 let mut excluded_vram: HashSet<usize> = HashSet::new();
                 for (cand_key, cand_flat, _) in cold_candidates {
@@ -730,8 +730,7 @@ impl ExpertPool {
                     if !g.policy.should_admit(cand_key, victim_key) {
                         continue;
                     }
-                    let victim_flat =
-                        g.groups[&victim_key.group].offset + victim_key.expert as usize;
+                    let victim_flat = g.groups[&victim_key.group].offset + victim_key.item as usize;
                     let cand_hsid = cand_hsid as usize;
                     excluded_vram.insert(victim_vsid);
                     let victim_dest_hsid = spare;
@@ -862,16 +861,16 @@ impl ExpertPool {
         Ok(promoted)
     }
 
-    /// Partition `active_expert_ids` into immediately executable VRAM hits and
-    /// remaining non-VRAM experts (prefill `waves()` entry point).
+    /// Partition `active_item_ids` into immediately executable VRAM hits and
+    /// remaining non-VRAM items (prefill `waves()` entry point).
     ///
     /// When `pairs` is non-empty, acquires a session lock that the caller must
-    /// release via [`ExpertPool::end_session`] after launching the hit wave.
+    /// release via [`SlabPool::end_session`] after launching the hit wave.
     pub fn acquire_vram_hits(
         &self,
         group_id: u32,
-        active_expert_ids: &[u32],
-    ) -> Result<ExpertWaveResult> {
+        active_item_ids: &[u32],
+    ) -> Result<SlabWaveResult> {
         let mut g = self.inner.lock();
         ensure_ready(&g)?;
         let gr = g
@@ -879,12 +878,12 @@ impl ExpertPool {
             .get(&group_id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown group_id {group_id}")))?;
         let off = gr.offset;
-        let num_e = gr.num_experts;
+        let num_e = gr.num_items;
 
         let mut pairs = Vec::new();
         let mut remaining = Vec::new();
         let mut seen = HashSet::new();
-        for &eid in active_expert_ids {
+        for &eid in active_item_ids {
             if (eid as usize) >= num_e || !seen.insert(eid) {
                 continue;
             }
@@ -901,18 +900,18 @@ impl ExpertPool {
                 .checked_add(1)
                 .ok_or_else(|| LoaderError::Capacity("active_sessions overflow".into()))?;
         }
-        Ok(ExpertWaveResult { pairs, remaining })
+        Ok(SlabWaveResult { pairs, remaining })
     }
 
-    /// Stage non-VRAM experts into the prefill scratch slab (direct pinned-host
+    /// Stage non-VRAM items into the prefill scratch slab (direct pinned-host
     /// DMA from `host_slab` with 0 disk reads; never evicts decode VRAM).
     pub fn stage_scratch(
         &self,
         group_id: u32,
-        expert_ids: &[u32],
+        item_ids: &[u32],
         copy_stream: StreamHandle,
         compute_stream: StreamHandle,
-    ) -> Result<ExpertWaveResult> {
+    ) -> Result<SlabWaveResult> {
         let (staged, remaining, scratch_ptr, stride, host_lease) = {
             let mut g = self.inner.lock();
             ensure_ready(&g)?;
@@ -925,13 +924,13 @@ impl ExpertPool {
                 LoaderError::InvalidArgument(format!("unknown group_id {group_id}"))
             })?;
             let off = gr.offset;
-            let num_e = gr.num_experts;
+            let num_e = gr.num_items;
             let weights = gr.weights.clone();
 
             let mut staged: Vec<(u32, usize, WeightId, Option<usize>, u64)> = Vec::new();
             let mut remaining = Vec::new();
             let mut seen = HashSet::new();
-            for &eid in expert_ids {
+            for &eid in item_ids {
                 if (eid as usize) >= num_e || !seen.insert(eid) {
                     continue;
                 }
@@ -1010,7 +1009,7 @@ impl ExpertPool {
             return Err(err);
         }
 
-        Ok(ExpertWaveResult {
+        Ok(SlabWaveResult {
             pairs: staged
                 .into_iter()
                 .map(|(eid, ss, _, _, _)| (eid, ss as u32))
@@ -1046,20 +1045,20 @@ impl ExpertPool {
     }
 
     /// Lock specific VRAM-resident experts so `promote()` never evicts them.
-    pub fn pin_experts(&self, group_id: u32, expert_ids: &[u32]) -> Result<usize> {
-        self.set_pin_state(group_id, expert_ids, true)
+    pub fn pin_items(&self, group_id: u32, item_ids: &[u32]) -> Result<usize> {
+        self.set_pin_state(group_id, item_ids, true)
     }
 
     /// Unlock previously pinned VRAM-resident experts.
-    pub fn unpin_experts(&self, group_id: u32, expert_ids: &[u32]) -> Result<usize> {
-        self.set_pin_state(group_id, expert_ids, false)
+    pub fn unpin_items(&self, group_id: u32, item_ids: &[u32]) -> Result<usize> {
+        self.set_pin_state(group_id, item_ids, false)
     }
 
-    fn set_pin_state(&self, group_id: u32, expert_ids: &[u32], pinned: bool) -> Result<usize> {
+    fn set_pin_state(&self, group_id: u32, item_ids: &[u32], pinned: bool) -> Result<usize> {
         let mut g = self.inner.lock();
         if g.mutating || g.poisoned {
             return Err(LoaderError::State(
-                "cannot pin/unpin experts while ExpertPool is mutating or poisoned".into(),
+                "cannot pin/unpin experts while SlabPool is mutating or poisoned".into(),
             ));
         }
         if !pinned && g.active_sessions > 0 {
@@ -1072,8 +1071,8 @@ impl ExpertPool {
             .get(&group_id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown group_id {group_id}")))?;
         let off = gr.offset;
-        let num_e = gr.num_experts;
-        let sids: Vec<usize> = expert_ids
+        let num_e = gr.num_items;
+        let sids: Vec<usize> = item_ids
             .iter()
             .filter_map(|&eid| {
                 if (eid as usize) >= num_e {
@@ -1090,30 +1089,30 @@ impl ExpertPool {
         Ok(count)
     }
 
-    /// Inspect a group's current host-side `expert_id -> vram_slot_id` table.
+    /// Inspect a group's current host-side `item_id -> vram_slot_id` table.
     pub fn vram_slot_map(&self, group_id: u32) -> Result<Vec<i32>> {
         let g = self.inner.lock();
         let gr = g
             .groups
             .get(&group_id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown group_id {group_id}")))?;
-        Ok(g.vram_slot_map[gr.offset..gr.offset + gr.num_experts].to_vec())
+        Ok(g.vram_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
     }
 
-    /// Inspect a group's current host-side `expert_id -> mapped_host_slot_id` table.
+    /// Inspect a group's current host-side `item_id -> mapped_host_slot_id` table.
     pub fn host_slot_map(&self, group_id: u32) -> Result<Vec<i32>> {
         let g = self.inner.lock();
         let gr = g
             .groups
             .get(&group_id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown group_id {group_id}")))?;
-        Ok(g.host_slot_map[gr.offset..gr.offset + gr.num_experts].to_vec())
+        Ok(g.host_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
     }
 
     #[must_use]
-    pub fn stats(&self) -> ExpertPoolStats {
+    pub fn stats(&self) -> SlabPoolStats {
         let g = self.inner.lock();
-        ExpertPoolStats {
+        SlabPoolStats {
             max_slots: g.max_slots,
             host_slots: g.host_slots,
             scratch_slots: g.scratch_slots,
@@ -1130,7 +1129,7 @@ impl ExpertPool {
     }
 }
 
-impl Drop for ExpertPool {
+impl Drop for SlabPool {
     fn drop(&mut self) {
         let inner = self.inner.get_mut();
         if inner.is_loaded() || inner.poisoned {
@@ -1148,17 +1147,17 @@ impl Drop for ExpertPool {
 fn ensure_ready(g: &PoolInner) -> Result<()> {
     if g.poisoned {
         return Err(LoaderError::State(
-            "ExpertPool is poisoned after a failed GPU operation; call unload() and reload".into(),
+            "SlabPool is poisoned after a failed GPU operation; call unload() and reload".into(),
         ));
     }
     if g.mutating {
         return Err(LoaderError::State(
-            "ExpertPool is currently mutating; retry after load/promote finishes".into(),
+            "SlabPool is currently mutating; retry after load/promote finishes".into(),
         ));
     }
     if !g.is_loaded() {
         return Err(LoaderError::State(
-            "ExpertPool is not loaded; call load() first".into(),
+            "SlabPool is not loaded; call load() first".into(),
         ));
     }
     Ok(())
@@ -1167,12 +1166,12 @@ fn ensure_ready(g: &PoolInner) -> Result<()> {
 fn ensure_idle(g: &PoolInner, op: &str, allow_poisoned: bool) -> Result<()> {
     if !allow_poisoned && g.poisoned {
         return Err(LoaderError::State(
-            "ExpertPool is poisoned after a failed GPU operation; call unload() and reload".into(),
+            "SlabPool is poisoned after a failed GPU operation; call unload() and reload".into(),
         ));
     }
     if g.active_sessions > 0 || g.mutating || g.scratch_active.iter().any(|&a| a) {
         return Err(LoaderError::State(format!(
-            "cannot {op} ExpertPool while session, wave, or promote is active"
+            "cannot {op} SlabPool while session, wave, or promote is active"
         )));
     }
     Ok(())
@@ -1189,12 +1188,12 @@ const PROMOTE_VICTIM_SAMPLE: usize = 64;
 fn pick_promotion_victim(
     g: &mut PoolInner,
     excluded_vram: &HashSet<usize>,
-) -> Option<(usize, ExpertKey)> {
+) -> Option<(usize, ItemKey)> {
     let n = g.max_slots;
     if n == 0 {
         return None;
     }
-    let mut sample: Vec<(usize, ExpertKey)> = Vec::with_capacity(n.min(PROMOTE_VICTIM_SAMPLE));
+    let mut sample: Vec<(usize, ItemKey)> = Vec::with_capacity(n.min(PROMOTE_VICTIM_SAMPLE));
     let mut visited = 0usize;
     while visited < n && sample.len() < PROMOTE_VICTIM_SAMPLE {
         let s = g.clock_hand;
@@ -1244,7 +1243,7 @@ mod tests {
         let wids: Vec<WeightId> = (0u8..6)
             .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![20 + i; stride]))))
             .collect();
-        let pool = ExpertPool::new(store.clone(), ring, stride, PolicyKind::S3Fifo).unwrap();
+        let pool = SlabPool::new(store.clone(), ring, stride, PolicyKind::S3Fifo).unwrap();
         pool.register_group(0, wids).unwrap();
 
         let copy = StreamHandle(2);
@@ -1253,7 +1252,7 @@ mod tests {
         // 1. Full-VRAM mode (`host_slots == 0`, zero host slab or hit counts).
         let mut full_slab = vec![0u8; 6 * stride];
         let mut full_vmap = vec![-1i32; 6];
-        pool.load(ExpertLoadArgs {
+        pool.load(SlabLoadArgs {
             slab_ptr: full_slab.as_mut_ptr() as usize,
             max_slots: 6,
             scratch_ptr: 0,
@@ -1281,7 +1280,7 @@ mod tests {
         let mut gpu_hmap = vec![-1i32; 6];
         let mut gpu_counts = vec![0i32; 6];
 
-        pool.load(ExpertLoadArgs {
+        pool.load(SlabLoadArgs {
             slab_ptr: vram_slab.as_mut_ptr() as usize,
             max_slots: 2,
             scratch_ptr: scratch_slab.as_mut_ptr() as usize,
@@ -1362,7 +1361,7 @@ mod tests {
         let wids: Vec<WeightId> = (0u8..4)
             .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![30 + i; stride]))))
             .collect();
-        let pool = ExpertPool::new(store, ring, stride, PolicyKind::Lru).unwrap();
+        let pool = SlabPool::new(store, ring, stride, PolicyKind::Lru).unwrap();
         pool.register_group(0, wids).unwrap();
 
         let mut vram_slab = vec![0u8; 2 * stride];
@@ -1373,7 +1372,7 @@ mod tests {
         let copy = StreamHandle(2);
         let comp = StreamHandle(1);
 
-        pool.load(ExpertLoadArgs {
+        pool.load(SlabLoadArgs {
             slab_ptr: vram_slab.as_mut_ptr() as usize,
             max_slots: 2,
             scratch_ptr: 0,
@@ -1407,7 +1406,7 @@ mod tests {
         // Unload clears poisoned state and allows clean reload.
         pool.unload(&[comp, copy]).unwrap();
         assert!(!pool.stats().poisoned);
-        pool.load(ExpertLoadArgs {
+        pool.load(SlabLoadArgs {
             slab_ptr: vram_slab.as_mut_ptr() as usize,
             max_slots: 2,
             scratch_ptr: 0,
@@ -1444,10 +1443,10 @@ mod tests {
         let comp = StreamHandle(1);
 
         {
-            let pool = ExpertPool::new(store, ring, stride, PolicyKind::S3Fifo).unwrap();
+            let pool = SlabPool::new(store, ring, stride, PolicyKind::S3Fifo).unwrap();
             pool.register_group(0, wids).unwrap();
             let host_slab = Arc::new(MappedHostBuffer::alloc(gpu.clone(), 3 * stride).unwrap());
-            pool.load(ExpertLoadArgs {
+            pool.load(SlabLoadArgs {
                 slab_ptr: vram_slab.as_mut_ptr() as usize,
                 max_slots: 2,
                 scratch_ptr: scratch_slab.as_mut_ptr() as usize,
@@ -1480,7 +1479,7 @@ mod tests {
         let wids: Vec<WeightId> = (0u8..4)
             .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![50 + i; stride]))))
             .collect();
-        let pool = ExpertPool::new(store, ring, stride, PolicyKind::S3Fifo).unwrap();
+        let pool = SlabPool::new(store, ring, stride, PolicyKind::S3Fifo).unwrap();
         pool.register_group(0, wids).unwrap();
 
         let mut vram_slab = vec![0u8; 2 * stride];
@@ -1493,7 +1492,7 @@ mod tests {
         let stream_a = StreamHandle(10);
         let stream_b = StreamHandle(11);
 
-        let mut load_args = || ExpertLoadArgs {
+        let mut load_args = || SlabLoadArgs {
             slab_ptr: vram_slab.as_mut_ptr() as usize,
             max_slots: 2,
             scratch_ptr: scratch_slab.as_mut_ptr() as usize,

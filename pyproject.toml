@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.15,<2.16",
-    "piper-kernels>=0.10.0rc1,<0.11",
+    "piper-kernels>=0.10.0rc2,<0.11",
 ]
 
 [project.urls]

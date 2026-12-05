@@ -1,6 +1,5 @@
 pub mod direct_io;
 pub mod error;
-pub mod expert_pool;
 pub mod gpu_ffi;
 pub mod host_memory;
 pub mod host_store;
@@ -9,11 +8,11 @@ pub mod io_pool;
 pub mod policy;
 pub mod row_cache;
 pub mod safetensors;
+pub mod slab_pool;
 pub mod ticket_ring;
 
 pub use direct_io::DirectFileReader;
 pub use error::{LoaderError, Result};
-pub use expert_pool::{ExpertLoadArgs, ExpertPool, ExpertPoolStats, ExpertWaveResult};
 pub use gpu_ffi::{
     DeviceGuard, DynamicGpuRuntime, EventHandle, FakeGpuRuntime, FakeGpuStats, GpuBackendKind,
     GpuRuntime, MAPPED_HOST_ALIGNMENT, MappedHostBuffer, MappedHostLease, StreamHandle,
@@ -28,7 +27,8 @@ pub use indexed_io::{
     IndexedFileTensorStats,
 };
 pub use io_pool::{IoPool, WorkerScratch};
-pub use policy::{ExpertKey, ExpertPolicy, LruPolicy, PolicyKind, S3FifoPolicy, WTinyLfuPolicy};
+pub use policy::{EvictionPolicy, ItemKey, LruPolicy, PolicyKind, S3FifoPolicy, WTinyLfuPolicy};
 pub use row_cache::{RowCacheStats, S3FifoRowCache};
 pub use safetensors::{DType, FileFingerprint, SafetensorsIndex, SliceLayout, TensorSlice};
+pub use slab_pool::{SlabLoadArgs, SlabPool, SlabPoolStats, SlabWaveResult};
 pub use ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
