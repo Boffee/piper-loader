@@ -8,7 +8,20 @@ from .adapters import (
     build_adapter_plan,
     resolve_path_strength,
 )
-from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
+from .checkpoint import (
+    PIPER_QUANT_FORMAT_VERSION,
+    PIPER_QUANT_METADATA_KEY,
+    CheckpointValue,
+    FileSlice,
+    QuantizedSpec,
+    SafetensorsIndex,
+    WeightSource,
+    decode_checkpoint_quantization,
+    encode_checkpoint_quantization,
+    fold_quantized_checkpoint,
+    open_checkpoint,
+    prepare_quantized_export,
+)
 from .collectives import CollectiveGroup, CollectiveTransportSelection
 from .experts import (
     ExpertPool,
@@ -36,10 +49,13 @@ from .quantized import (
 )
 
 __all__ = [
+    "PIPER_QUANT_FORMAT_VERSION",
+    "PIPER_QUANT_METADATA_KEY",
     "Adapter",
     "AdapterPlan",
     "AdapterStrength",
     "CheckpointError",
+    "CheckpointValue",
     "CollectiveGroup",
     "CollectiveTransportSelection",
     "ExpertPool",
@@ -62,7 +78,12 @@ __all__ = [
     "WeightSource",
     "allocate_quantized_buffers",
     "build_adapter_plan",
+    "decode_checkpoint_quantization",
     "default_host_budgets",
+    "encode_checkpoint_quantization",
+    "fold_quantized_checkpoint",
+    "open_checkpoint",
+    "prepare_quantized_export",
     "register_quantized",
     "register_quantized_tensor",
     "resolve_device",

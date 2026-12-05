@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 
 import torch
 from piper_kernels.weights import (
     ColSlicePlan,
     GatherSlotSpan,
+    QuantizedWeight,
     RowSlicePlan,
     SlotSpan,
     StridedSlotSpan,
+    WeightMetadataSpec,
+    decode_weight_metadata,
+    encode_weight_metadata,
 )
 
 from . import _core
@@ -22,6 +27,11 @@ from . import _core
 # Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
 # Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
 MAX_CPU_VALIDATED_SLOT_BYTES: int = 16 * 1024 * 1024
+
+PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
+PIPER_QUANT_FORMAT_VERSION: int = 3
+MAX_QUANT_METADATA_BYTES: int = 16 * 1024 * 1024
+_PIPER_QUANT_ROOT_KEYS: frozenset[str] = frozenset({"format_version", "weights"})
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "bool": torch.bool,
@@ -432,3 +442,233 @@ class QuantizedSpec:
             parts.append(self._apply_slice_plan(shell, cpu_slots, norm_dim, cursor, sz))
             cursor += sz
         return tuple(parts)
+
+
+CheckpointValue = WeightSource | QuantizedSpec
+
+
+def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key {k!r} in {PIPER_QUANT_METADATA_KEY!r} metadata.")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"Non-standard JSON constant {token!r} in {PIPER_QUANT_METADATA_KEY!r} metadata.")
+
+
+def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
+    """Strictly decode a `piper_quantization` v3 JSON string via `piper-kernels`."""
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata must be a str; got {type(raw).__name__}."
+        )
+    if len(raw) > MAX_QUANT_METADATA_BYTES or len(raw.encode("utf-8")) > MAX_QUANT_METADATA_BYTES:
+        raise ValueError(
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {MAX_QUANT_METADATA_BYTES}-byte limit."
+        )
+    try:
+        doc = json.loads(
+            raw,
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"Invalid {PIPER_QUANT_METADATA_KEY!r} JSON document: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} document must be a JSON object.")
+    if doc.keys() != _PIPER_QUANT_ROOT_KEYS:
+        raise ValueError(
+            f"{PIPER_QUANT_METADATA_KEY!r} document must contain only "
+            f"{sorted(_PIPER_QUANT_ROOT_KEYS)}; got {sorted(doc.keys())}."
+        )
+    version = doc["format_version"]
+    if type(version) is not int or version != PIPER_QUANT_FORMAT_VERSION:
+        raise ValueError(
+            f"{PIPER_QUANT_METADATA_KEY!r} document must declare "
+            f"format_version={PIPER_QUANT_FORMAT_VERSION}; got {version!r}."
+        )
+    weights = doc["weights"]
+    if not isinstance(weights, dict) or not weights:
+        raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} document must declare non-empty 'weights'.")
+
+    decoded: dict[str, WeightMetadataSpec] = {}
+    for key, leaf in weights.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
+        try:
+            decoded[key] = decode_weight_metadata(leaf)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid quantization metadata for {key!r}: {exc}") from exc
+    return decoded
+
+
+def encode_checkpoint_quantization(
+    weights: Mapping[str, QuantizedWeight | WeightMetadataSpec],
+) -> str:
+    """Encode a deterministic `piper_quantization` v3 JSON envelope via `piper-kernels`."""
+    if not weights:
+        raise ValueError("encode_checkpoint_quantization() requires at least one quantized weight.")
+    for key in weights:
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
+    encoded_leaves = {key: encode_weight_metadata(weights[key]) for key in sorted(weights)}
+    return json.dumps(
+        {
+            "format_version": PIPER_QUANT_FORMAT_VERSION,
+            "weights": encoded_leaves,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _merge_shard_quantization(index: SafetensorsIndex) -> dict[str, WeightMetadataSpec]:
+    """Decode and consistency-check `piper_quantization` across all shards of `index`."""
+    merged: dict[str, WeightMetadataSpec] = {}
+    seen_raw: set[str] = set()
+    for shard_path, shard_meta in index.shard_metadata().items():
+        raw = shard_meta.get(PIPER_QUANT_METADATA_KEY)
+        if raw is None or raw in seen_raw:
+            continue
+        shard_specs = decode_checkpoint_quantization(raw)
+        seen_raw.add(raw)
+        for key, spec in shard_specs.items():
+            existing = merged.get(key)
+            if existing is not None and existing != spec:
+                raise ValueError(
+                    f"Conflicting {PIPER_QUANT_METADATA_KEY!r} metadata for {key!r} "
+                    f"in shard {shard_path.name!r}: {spec!r} != {existing!r}."
+                )
+            merged[key] = spec
+    return merged
+
+
+def _extract_weight_storage(
+    key: str,
+    meta_spec: WeightMetadataSpec,
+    state: Mapping[str, CheckpointValue],
+    consumed: set[str],
+) -> QuantizedSpec:
+    if key in state:
+        raise ValueError(
+            f"Quantized weight {key!r} collides with an existing tensor key in checkpoint."
+        )
+    required = meta_spec.required_slots
+    missing = [slot for slot in required if f"{key}.{slot}" not in state]
+    if missing:
+        raise ValueError(f"Quantized weight {key!r} missing required storage slot(s): {missing}.")
+
+    storage: dict[str, WeightSource] = {}
+    for slot in (*required, *meta_spec.optional_slots):
+        flat_key = f"{key}.{slot}"
+        if flat_key not in state:
+            continue
+        if flat_key in consumed:
+            raise ValueError(
+                f"Storage slot {flat_key!r} is claimed by multiple quantized weights."
+            )
+        val = state[flat_key]
+        if isinstance(val, (QuantizedSpec, QuantizedWeight)):
+            raise TypeError(
+                f"Storage slot {flat_key!r} for quantized weight {key!r} must be a raw tensor or FileSlice."
+            )
+        consumed.add(flat_key)
+        storage[slot] = val
+
+    qspec = QuantizedSpec(
+        wrapper_type=meta_spec.weight_type,
+        storage=storage,
+        metadata=meta_spec.metadata,
+    )
+    # Zero-I/O structural validation (shapes, dtypes, alignment, metadata) on `meta`.
+    qspec._resolve_logical_meta()
+    return qspec
+
+
+def fold_quantized_checkpoint(
+    state: Mapping[str, CheckpointValue],
+    quantized: Mapping[str, WeightMetadataSpec],
+) -> dict[str, CheckpointValue]:
+    """Fold `f"{key}.{slot}"` storage entries into format-agnostic :class:`QuantizedSpec`s."""
+    if not quantized:
+        return dict(state)
+    consumed: set[str] = set()
+    folded_specs = {
+        key: _extract_weight_storage(key, meta_spec, state, consumed)
+        for key, meta_spec in quantized.items()
+    }
+    result: dict[str, CheckpointValue] = {
+        k: v for k, v in state.items() if k not in consumed
+    }
+    result.update(folded_specs)
+    return result
+
+
+def open_checkpoint(
+    source: str | Path | SafetensorsIndex,
+    *,
+    allow_external_symlinks: bool = True,
+) -> dict[str, CheckpointValue]:
+    """Open a `.safetensors` or sharded index checkpoint and fold Piper v3 quantized weights.
+
+    Performs zero payload disk I/O: unquantized tensors are returned as
+    :class:`FileSlice` handles and quantized weights declared in
+    ``__metadata__["piper_quantization"]`` (``format_version=3``) are validated
+    across all shards and folded into :class:`QuantizedSpec` descriptors.
+    """
+    index = (
+        source
+        if isinstance(source, SafetensorsIndex)
+        else SafetensorsIndex.open(source, allow_external_symlinks=allow_external_symlinks)
+    )
+    raw_state: dict[str, CheckpointValue] = {key: index[key] for key in index}
+    quantized = _merge_shard_quantization(index)
+    return fold_quantized_checkpoint(raw_state, quantized)
+
+
+def prepare_quantized_export(
+    state: Mapping[str, torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Flatten `QuantizedWeight` entries to `f"{key}.{slot}"` tensors + Piper v3 header metadata.
+
+    Returns ``(flat_tensors, metadata)`` ready to pass directly to a single-file
+    or per-shard ``safetensors`` writer. When ``state`` contains no
+    ``QuantizedWeight`` instances, ``metadata`` is empty.
+    """
+    flat_tensors: dict[str, torch.Tensor] = {}
+    quantized: dict[str, QuantizedWeight] = {}
+
+    for key, value in state.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("Checkpoint tensor keys must be non-empty strings.")
+        if isinstance(value, QuantizedWeight):
+            storage, _ = value.as_storage()
+            quantized[key] = value
+            for slot, tensor in storage.items():
+                flat_key = f"{key}.{slot}"
+                if flat_key in flat_tensors:
+                    raise ValueError(f"Export key collision on {flat_key!r}.")
+                flat_tensors[flat_key] = tensor
+        elif isinstance(value, torch.Tensor):
+            if key in flat_tensors:
+                raise ValueError(f"Export key collision on {key!r}.")
+            flat_tensors[key] = value
+        else:
+            raise TypeError(
+                f"Checkpoint entry {key!r} must be a torch.Tensor or QuantizedWeight; "
+                f"got {type(value).__name__}."
+            )
+
+    for qkey in quantized:
+        if qkey in flat_tensors:
+            raise ValueError(f"Export key collision on {qkey!r}.")
+
+    if not quantized:
+        return flat_tensors, {}
+    return flat_tensors, {PIPER_QUANT_METADATA_KEY: encode_checkpoint_quantization(quantized)}
