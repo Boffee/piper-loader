@@ -989,7 +989,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     bad_cases: list[tuple[str, torch.Tensor, int, str]] = [
         ("oob_capacity", valid_ro, valid_bytes - 4, "shorter than row_offsets"),
         ("non_monotonic", non_mono, valid_bytes, "multiples of 4"),
-        ("unaligned_width", torch.arange(0, (rows + 1) * 18, 18, dtype=torch.int32), (rows + 1) * 18, "multiples of 4"),
+        ("unaligned_width", torch.arange(0, (rows + 1) * 18, 18, dtype=torch.int32), rows * 18, "multiples of 4"),
         ("below_2bpw", torch.arange(0, (rows + 1) * 4, 4, dtype=torch.int32), (rows + 1) * 4, "multiples of 4"),
         ("above_6bpw", torch.arange(0, (rows + 1) * 64, 64, dtype=torch.int32), (rows + 1) * 64, "multiples of 4"),
         ("negative_base", valid_ro - 24, valid_bytes, "non-negative"),

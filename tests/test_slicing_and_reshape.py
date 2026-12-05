@@ -804,7 +804,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     # oversized `row_offsets` reads on a real ConvRotTrellisTensor before touching disk.
     rows = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
     slots_meta: list[tuple[str, str, list[int], int]] = [
-        ("bitstreams", "U8", [1], 1),
+        ("bitstreams", "U8", [4], 4),
         ("block_scales", "U8", [rows, 1], rows),
         ("scale", "F32", [rows, 1], rows * 4),
         ("row_offsets", "I32", [rows + 1], (rows + 1) * 4),
@@ -835,6 +835,13 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
+
+    from piper_loader import ExpertPool, SlotSchema, TicketRing
+
+    ep_pool = ExpertPool(host, SlotSchema.from_experts([{"w": spec}]), device="cpu", tickets=TicketRing(rt))
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        ep_pool.register_group("L0", [{"w": spec}])
+    assert ep_pool.total_registered_experts == 0
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.
     bad_alpha_ckpt = tmp_path / "bad_alpha.safetensors"

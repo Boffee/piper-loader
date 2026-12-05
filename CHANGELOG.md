@@ -19,24 +19,23 @@ All notable changes to Piper Loader are documented here.
 
 ### Fixed
 
-- Validated `cpu_validated_slots` (variable-row Trellis `row_offsets`) on CPU
-  before GPU execution for direct-execution `ModelLoader` / adapter weights
-  (`active_type=ConvRotTrellisTensor`) and `ExpertPool`
-  `MoESlotLayout.convrot_trellis()` groups (enforcing per-slot start-at-0,
-  monotonic 4-byte-aligned 2–6 bpw widths, and `qdata` capacity bounds via
-  `piper-kernels` with atomic rollback on failure), and re-verified
-  `FileFingerprint` on cached `DirectFileReader` handles so in-place checkpoint
-  mutations fail closed with `CheckpointError`.
+- Validated `cpu_validated_slots` (e.g., variable-row Trellis `row_offsets`) on
+  CPU before GPU execution for direct-execution `ModelLoader` / adapter weights
+  (`active_type=ConvRotTrellisTensor`) and quantized `ExpertPool` groups
+  (enforcing per-slot 3-D and per-expert 2-D invariants via `piper-kernels` with
+  atomic rollback on failure), and re-verified `FileFingerprint` on cached
+  `DirectFileReader` handles so in-place checkpoint mutations fail closed with
+  `CheckpointError`.
 
 ### Changed
 
-- Synced `MoESlotLayout.convrot_trellis()` and `MoESlotLayout.wrap_views()` to
-  `piper-kernels`'s 4-byte-aligned 1-D variable-row Trellis contract: removed
-  uniform `*_bytes_per_block` parameters, required 4-byte-aligned
-  `gate_up_slot_bytes` / `down_slot_bytes` with `row_offsets`, and wrapped
-  `ExpertPool` slabs zero-copy via `slab.view(-1)` plus precomputed static
-  `int64[num_slots]` `slot_offsets` (CUDA/HIP Graph safe, zero per-step
-  allocations).
+- Migrated `ExpertPool` and `SlotSchema` to `piper-kernels>=0.10.0rc1`'s unified
+  3-D `QuantizedWeight.from_slab()` contract: removed `MoESlotLayout` and all
+  format-specific `MoEWeights` / `ConvRotTrellisTensor` imports from
+  `piper-loader`, added `SlotSchema.from_experts()`, accepted
+  `WeightSource | QuantizedSpec | QuantizedWeight` in `register_group()` with format-agnostic `cpu_validated_slots` checks, and
+  wrapped slabs once on `load()` so `vram_views` / `host_views` /
+  `scratch_views` directly expose ready-to-run 3-D weights.
 
 ## [0.1.0] - 2026-12-04
 
