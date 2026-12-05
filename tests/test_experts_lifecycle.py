@@ -14,7 +14,6 @@ from piper_loader import (
     ExpertPool,
     GpuRuntime,
     HostStore,
-    QuantizedFieldSpec,
     QuantizedSpec,
     SafetensorsIndex,
     SlotSchema,
@@ -328,17 +327,17 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
     assert pool_u.load(max_slots=2) == 2
     pool_u.unload()
 
-    # 3. Explicit QuantizedFieldSpec + negative contract guards
-    explicit = SlotSchema(
-        {
-            "gate_up": QuantizedFieldSpec(
-                wrapper_type=ConvRotInt8Tensor,
-                slots={"qdata": (torch.int8, (128, 128)), "scale": (torch.float32, (128, 1))},
-                metadata={"group_size": 64, "dtype": torch.bfloat16},
-            )
-        }
+    # 3. Negative contract guards (transcoding active_type, wrapper_type, metadata mismatch)
+    i8_spec = QuantizedSpec(
+        wrapper_type=ConvRotInt8Tensor,
+        storage={
+            "qdata": torch.zeros((128, 128), dtype=torch.int8),
+            "scale": torch.ones((128, 1), dtype=torch.float32),
+        },
+        metadata={"group_size": 64, "dtype": torch.bfloat16},
     )
-    assert explicit.view_names == ("gate_up",) and explicit.extra_vram_bytes_per_slot == 0
+    i8_schema = SlotSchema.from_experts([{"gate_up": i8_spec}])
+    assert i8_schema.view_names == ("gate_up",) and i8_schema.extra_vram_bytes_per_slot == 0
     bad_active = QuantizedSpec(
         wrapper_type=ConvRotTrellisTensor,
         storage=tv_experts[0]["gate_up"].storage,
@@ -347,15 +346,12 @@ def test_slot_schema_from_experts_wraps_trellis_and_guards_mismatch() -> None:
     )
     with pytest.raises(ValueError, match="without transcoding"):
         SlotSchema.from_experts([{"gate_up": bad_active}])
-    pool_bad = ExpertPool(host, explicit, device="cpu", tickets=TicketRing(rt))
+    pool_bad = ExpertPool(host, i8_schema, device="cpu", tickets=TicketRing(rt))
     with pytest.raises(ValueError, match="wrapper_type"):
         pool_bad.register_group("L0", [{"gate_up": tv_experts[0]["gate_up"]}])
     wrong_meta = QuantizedSpec(
         wrapper_type=ConvRotInt8Tensor,
-        storage={
-            "qdata": torch.zeros((128, 128), dtype=torch.int8),
-            "scale": torch.ones((128, 1), dtype=torch.float32),
-        },
+        storage=i8_spec.storage,
         metadata={"group_size": 16, "dtype": torch.bfloat16},
     )
     with pytest.raises(ValueError, match="metadata"):

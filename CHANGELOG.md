@@ -32,9 +32,8 @@ All notable changes to Piper Loader are documented here.
 - Migrated `ExpertPool` and `SlotSchema` to `piper-kernels>=0.10.0rc1`'s unified
   3-D `QuantizedWeight.from_slab()` contract: removed `MoESlotLayout` and all
   format-specific `MoEWeights` / `ConvRotTrellisTensor` imports from
-  `piper-loader`, added `SlotSchema.from_experts()` and `QuantizedFieldSpec`,
-  accepted `WeightSource | QuantizedSpec | QuantizedWeight` in
-  `register_group()` with format-agnostic `cpu_validated_slots` checks, and
+  `piper-loader`, added `SlotSchema.from_experts()`, accepted
+  `WeightSource | QuantizedSpec | QuantizedWeight` in `register_group()` with format-agnostic `cpu_validated_slots` checks, and
   wrapped slabs once on `load()` so `vram_views` / `host_views` /
   `scratch_views` directly expose ready-to-run 3-D weights.
 

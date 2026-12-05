@@ -16,7 +16,6 @@ from .experts import (
     ExpertViews,
     ExpertWave,
     FieldSpec,
-    QuantizedFieldSpec,
     SlotSchema,
 )
 from .host_store import (
@@ -55,7 +54,6 @@ __all__ = [
     "HostStoreStats",
     "IndexedFileTensor",
     "ModelLoader",
-    "QuantizedFieldSpec",
     "QuantizedSpec",
     "RegisteredQuantized",
     "SafetensorsIndex",
