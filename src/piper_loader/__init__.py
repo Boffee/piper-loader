@@ -26,6 +26,7 @@ from .host_store import (
     default_host_budgets,
     resolve_device,
 )
+from .indexed import GatherTicket, IndexedFileTensor
 from .model_loader import ModelLoader, stream, use
 from .quantized import (
     RegisteredQuantized,
@@ -46,9 +47,11 @@ __all__ = [
     "ExpertWave",
     "FieldSpec",
     "FileSlice",
+    "GatherTicket",
     "GpuRuntime",
     "HostStore",
     "HostStoreStats",
+    "IndexedFileTensor",
     "MoESlotLayout",
     "ModelLoader",
     "QuantizedSpec",

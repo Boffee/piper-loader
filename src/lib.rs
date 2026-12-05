@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use piper_loader_core::{
     DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertLoadArgs, ExpertPool, FakeGpuRuntime,
-    GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, LoaderError, MappedHostBuffer,
-    MappedHostLease, PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout,
-    StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
+    GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor,
+    IndexedFileTensorConfig, LoaderError, MappedHostBuffer, MappedHostLease, PackedField,
+    PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice,
+    TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -1137,6 +1138,196 @@ impl PyExpertPool {
     }
 }
 
+fn copy_indices_from_ptr(indices_ptr: usize, num_indices: usize) -> PyResult<Vec<i64>> {
+    if num_indices == 0 {
+        return Ok(Vec::new());
+    }
+    let byte_len = num_indices
+        .checked_mul(std::mem::size_of::<i64>())
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| PyValueError::new_err("indices byte size overflowed isize::MAX"))?;
+    if indices_ptr == 0
+        || !indices_ptr.is_multiple_of(std::mem::align_of::<i64>())
+        || indices_ptr.checked_add(byte_len).is_none()
+    {
+        return Err(PyValueError::new_err(
+            "indices_ptr must be non-null, 8-byte aligned, and non-wrapping",
+        ));
+    }
+    // SAFETY: Caller passes a valid contiguous CPU `int64[num_indices]` tensor alive on the
+    // Python stack; alignment, non-nullness, and `<= isize::MAX` bounds are verified above.
+    Ok(unsafe { std::slice::from_raw_parts(indices_ptr as *const i64, num_indices) }.to_vec())
+}
+
+fn validate_dst_ptr(dst_ptr: usize, dst_nbytes: usize) -> PyResult<()> {
+    if dst_nbytes > isize::MAX as usize {
+        return Err(PyValueError::new_err("dst_nbytes exceeds isize::MAX"));
+    }
+    if dst_nbytes > 0 && (dst_ptr == 0 || dst_ptr.checked_add(dst_nbytes).is_none()) {
+        return Err(PyValueError::new_err(
+            "dst_ptr must be non-null and non-wrapping",
+        ));
+    }
+    Ok(())
+}
+
+// --- IndexedFileTensor ------------------------------------------------------
+
+#[pyclass(name = "IndexedFileTensor")]
+struct PyIndexedFileTensor {
+    inner: Arc<IndexedFileTensor>,
+}
+
+#[pymethods]
+impl PyIndexedFileTensor {
+    #[new]
+    #[pyo3(signature = (
+        shards,
+        tickets = None,
+        direct_io = true,
+        cache_bytes = 0,
+        staging_rows = 1024
+    ))]
+    fn new(
+        py: Python<'_>,
+        shards: Vec<(Py<PySafetensorsIndex>, Py<PyTensorSlice>)>,
+        tickets: Option<&PyTicketRing>,
+        direct_io: bool,
+        cache_bytes: usize,
+        staging_rows: usize,
+    ) -> PyResult<Self> {
+        let mut resolved = Vec::with_capacity(shards.len());
+        for (idx_obj, sl_obj) in shards {
+            let idx = idx_obj.borrow(py);
+            let sl = sl_obj.borrow(py);
+            let fp = idx
+                .inner
+                .file(sl.inner.file_id)
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!("invalid file_id {}", sl.inner.file_id))
+                })?
+                .clone();
+            resolved.push((fp, sl.inner.clone()));
+        }
+        let ring = tickets.map(|t| t.inner.clone());
+        let cfg = IndexedFileTensorConfig {
+            direct_io,
+            cache_bytes,
+            staging_rows,
+        };
+        let inner = py
+            .detach(move || IndexedFileTensor::new(resolved, ring, cfg))
+            .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    #[getter]
+    fn shape(&self) -> Vec<usize> {
+        self.inner.shape()
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        self.inner.dtype().torch_name()
+    }
+
+    #[getter]
+    fn row_bytes(&self) -> usize {
+        self.inner.row_bytes()
+    }
+
+    fn index_select_cpu(
+        &self,
+        py: Python<'_>,
+        indices_ptr: usize,
+        num_indices: usize,
+        dst_ptr: usize,
+        dst_nbytes: usize,
+    ) -> PyResult<()> {
+        validate_dst_ptr(dst_ptr, dst_nbytes)?;
+        let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
+        let table = self.inner.clone();
+        py.detach(move || {
+            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU tensor of
+            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
+            // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
+            let dst = if dst_nbytes == 0 {
+                &mut []
+            } else {
+                unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) }
+            };
+            table.index_select_cpu(&indices, dst)
+        })
+        .map_err(to_py_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_select_async(
+        &self,
+        py: Python<'_>,
+        indices_ptr: usize,
+        num_indices: usize,
+        dst_ptr: usize,
+        dst_nbytes: usize,
+        copy_stream: usize,
+        compute_stream: usize,
+    ) -> PyResult<u64> {
+        validate_dst_ptr(dst_ptr, dst_nbytes)?;
+        let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
+        let table = self.inner.clone();
+        py.detach(move || {
+            // SAFETY: `dst_ptr` points to the target tensor kept alive by Python `GatherTicket`
+            // until `wait()`/`abandon()`/`close()` completes.
+            unsafe {
+                table.index_select_async(
+                    &indices,
+                    dst_ptr,
+                    dst_nbytes,
+                    StreamHandle(copy_stream),
+                    StreamHandle(compute_stream),
+                )
+            }
+        })
+        .map_err(to_py_err)
+    }
+
+    fn wait(&self, py: Python<'_>, job_id: u64, compute_stream: usize) -> PyResult<()> {
+        let table = self.inner.clone();
+        py.detach(move || table.wait(job_id, StreamHandle(compute_stream)))
+            .map_err(to_py_err)
+    }
+
+    fn abandon(&self, py: Python<'_>, job_id: u64) -> PyResult<()> {
+        let table = self.inner.clone();
+        py.detach(move || table.abandon(job_id)).map_err(to_py_err)
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let table = self.inner.clone();
+        py.detach(move || table.close()).map_err(to_py_err)
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let table = self.inner.clone();
+        let st = py.detach(move || table.stats());
+        let d = PyDict::new(py);
+        d.set_item("total_rows", st.total_rows)?;
+        d.set_item("row_bytes", st.row_bytes)?;
+        d.set_item("open_files", st.open_files)?;
+        d.set_item("cache_capacity_rows", st.cache.capacity_rows)?;
+        d.set_item("cache_cached_rows", st.cache.cached_rows)?;
+        d.set_item("cache_hits", st.cache.hits)?;
+        d.set_item("cache_misses", st.cache.misses)?;
+        d.set_item("cache_evictions", st.cache.evictions)?;
+        d.set_item("disk_reads", st.disk_reads)?;
+        d.set_item("deduped_rows", st.deduped_rows)?;
+        d.set_item("closed", st.closed)?;
+        Ok(d)
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
@@ -1150,5 +1341,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
     m.add_class::<PyExpertPool>()?;
+    m.add_class::<PyIndexedFileTensor>()?;
     Ok(())
 }
