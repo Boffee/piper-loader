@@ -4,6 +4,19 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Disk-backed batched and async `dim=0` row gather engine (`IndexedFileTensor`
+  and `GatherTicket`): logically concatenates single or multi-shard
+  `FileSlice`s (contiguous or dim-1 strided 2-D) without `mmap`, dispatches
+  deduplicated/sorted parallel positional reads (`O_DIRECT`/`FADV_RANDOM` with
+  intra-batch 4 KiB page reuse and buffered fallback) across a shared
+  process-wide `IoPool`, provides an optional strictly RAM-bounded `O(1)`
+  25/75 2-queue S3-FIFO row cache with a compact flat `Vec<u32>` index
+  (`cache_bytes`), and overlaps background gathers with GPU compute via
+  byte-budgeted (`staging_bytes`) double-buffered pinned staging and
+  `TicketRing`.
+
 ### Changed
 
 - Synced `MoESlotLayout.convrot_trellis()` and `MoESlotLayout.wrap_views()` to

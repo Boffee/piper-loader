@@ -479,7 +479,10 @@ fn can_coalesce_span(win_start: u64, win_end: u64, off: u64, end: u64) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn open_file_maybe_direct(path: &std::path::Path, enable_direct: bool) -> Result<(File, bool)> {
+pub(crate) fn open_file_maybe_direct(
+    path: &std::path::Path,
+    enable_direct: bool,
+) -> Result<(File, bool)> {
     use std::os::unix::fs::OpenOptionsExt;
     if enable_direct
         && let Ok(f) = std::fs::OpenOptions::new()
@@ -487,18 +490,30 @@ fn open_file_maybe_direct(path: &std::path::Path, enable_direct: bool) -> Result
             .custom_flags(libc::O_DIRECT | libc::O_NONBLOCK)
             .open(path)
     {
-        return Ok((f, true));
+        if f.metadata()?.is_file() {
+            return Ok((f, true));
+        }
+        return Err(LoaderError::Checkpoint(format!(
+            "checkpoint path is not a regular file: {}",
+            path.display()
+        )));
     }
     Ok((open_regular_file(path)?, false))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn open_file_maybe_direct(path: &std::path::Path, _enable_direct: bool) -> Result<(File, bool)> {
+pub(crate) fn open_file_maybe_direct(
+    path: &std::path::Path,
+    _enable_direct: bool,
+) -> Result<(File, bool)> {
     Ok((open_regular_file(path)?, false))
 }
 
 #[cfg(windows)]
-fn open_file_maybe_direct(path: &std::path::Path, enable_direct: bool) -> Result<(File, bool)> {
+pub(crate) fn open_file_maybe_direct(
+    path: &std::path::Path,
+    enable_direct: bool,
+) -> Result<(File, bool)> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
     if enable_direct
@@ -507,9 +522,28 @@ fn open_file_maybe_direct(path: &std::path::Path, enable_direct: bool) -> Result
             .custom_flags(FILE_FLAG_NO_BUFFERING)
             .open(path)
     {
-        return Ok((f, true));
+        if f.metadata()?.is_file() {
+            return Ok((f, true));
+        }
+        return Err(LoaderError::Checkpoint(format!(
+            "checkpoint path is not a regular file: {}",
+            path.display()
+        )));
     }
     Ok((open_regular_file(path)?, false))
+}
+
+pub(crate) fn advise_random(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` is a valid open regular file descriptor.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
 }
 
 #[cfg(unix)]
@@ -552,7 +586,12 @@ fn pread_some(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
 /// reading past an unaligned EOF returns a short unaligned tail (`< dst.len()`).
 /// Issuing a second read at that unaligned offset/pointer would fail with
 /// `EINVAL` / `ERROR_INVALID_PARAMETER`, so stop at EOF or any unaligned boundary.
-fn pread_direct_some(file: &File, file_len: u64, offset: u64, dst: &mut [u8]) -> Result<usize> {
+pub(crate) fn pread_direct_some(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<usize> {
     let mut total = 0usize;
     while total < dst.len() {
         let n = pread_once(file, offset + total as u64, &mut dst[total..])?;
@@ -568,7 +607,7 @@ fn pread_direct_some(file: &File, file_len: u64, offset: u64, dst: &mut [u8]) ->
     Ok(total)
 }
 
-fn pread_exact(file: &File, offset: u64, dst: &mut [u8]) -> Result<()> {
+pub(crate) fn pread_exact(file: &File, offset: u64, dst: &mut [u8]) -> Result<()> {
     let got = pread_some(file, offset, dst)?;
     if got != dst.len() {
         return Err(LoaderError::Io(std::io::Error::new(
