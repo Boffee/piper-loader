@@ -6,6 +6,8 @@ use crate::error::{LoaderError, Result};
 
 const EMPTY_SLOT: u32 = u32::MAX;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
+/// Lower bound on fixed per-row metadata bytes: `keys(8) + freq(1) + queue(4) + buckets(>=6)`.
+const MIN_META_BYTES_PER_ROW: usize = 19;
 
 /// Observable statistics for [`S3FifoRowCache`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,7 +37,7 @@ const fn probe_dist(home: usize, pos: usize, len: usize) -> usize {
     }
 }
 
-/// 25% Small / 75% Main split (no Ghost queue) for high RAM density on small rows.
+/// 25% Small / 75% Main split for high RAM density on small rows.
 const fn split_capacities(capacity: usize) -> (usize, usize) {
     if capacity < 2 {
         (0, capacity)
@@ -65,36 +67,50 @@ fn estimated_total_bytes(cap: usize, row_bytes: usize) -> Option<usize> {
     if cap == 0 {
         return Some(0);
     }
-    let (small_cap, main_cap) = split_capacities(cap);
     let buckets = bucket_count(cap)?;
     let slab = cap.checked_mul(row_bytes)?;
     let keys = cap.checked_mul(std::mem::size_of::<u64>())?;
-    let freq = cap; // Vec<u8>
-    let queues = small_cap
-        .checked_add(main_cap)?
+    let queues = cap
         .checked_add(4)?
         .checked_mul(std::mem::size_of::<u32>())?;
     let index = buckets.checked_mul(std::mem::size_of::<u32>())?;
     slab.checked_add(keys)?
-        .checked_add(freq)?
+        .checked_add(cap)?
         .checked_add(queues)?
         .checked_add(index)
+}
+
+fn try_vec<T: Clone>(len: usize, fill: T, label: &str) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
+        LoaderError::InvalidArgument(format!("row cache {label} allocation failed"))
+    })?;
+    v.resize(len, fill);
+    Ok(v)
+}
+
+fn try_deque(cap: usize, label: &str) -> Result<VecDeque<u32>> {
+    let mut q = VecDeque::new();
+    q.try_reserve_exact(cap).map_err(|_| {
+        LoaderError::InvalidArgument(format!("row cache {label} allocation failed"))
+    })?;
+    Ok(q)
 }
 
 /// Strictly RAM-bounded, zero-`unsafe` `O(1)` 2-queue S3-FIFO fixed-stride row cache.
 ///
 /// - **Small FIFO (25% of slots):** absorbs one-hit cold scans without touching Main while
-///   giving repeated rows a wide in-RAM hit/promotion window without Ghost-set overhead.
+///   providing a wide in-RAM hit/promotion window for small quantized rows.
 /// - **Main FIFO (75% of slots):** retains multi-hit hot rows using 2-bit counters (`0..=3`).
 /// - **Compact flat index (`Vec<u32>`):** open-addressing linear probing with backward-shift
 ///   deletion (~6 B/row, zero tombstones, zero post-init allocations, ~19 B/row total overhead).
+#[derive(Default)]
 pub struct S3FifoRowCache {
     row_bytes: usize,
     capacity: usize,
     small_cap: usize,
     main_cap: usize,
     filled: usize,
-    live_count: usize,
     hash_seed: u64,
     slab: Vec<u8>,
     keys: Vec<u64>,
@@ -111,23 +127,26 @@ impl S3FifoRowCache {
     /// Create a row cache whose total RAM footprint (payload + metadata) fits in `max_bytes`.
     pub fn try_new(row_bytes: usize, max_bytes: usize) -> Result<Self> {
         if row_bytes == 0 || max_bytes == 0 {
-            return Ok(Self::disabled(row_bytes));
+            return Ok(Self {
+                row_bytes,
+                ..Self::default()
+            });
         }
 
-        // Binary-search the largest row count whose total footprint stays <= `max_bytes`.
-        let mut lo = 0usize;
-        let mut hi = (max_bytes / row_bytes).min(MAX_CAPACITY);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if estimated_total_bytes(mid, row_bytes).is_some_and(|b| b <= max_bytes) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
+        // `estimated_total_bytes(c, r) > c * (r + MIN_META_BYTES_PER_ROW)` for all `c >= 1`,
+        // so this upper bound reaches the exact maximum capacity in <= 2 steps.
+        let per_row_lb = row_bytes.saturating_add(MIN_META_BYTES_PER_ROW);
+        let mut capacity = (max_bytes / per_row_lb).min(MAX_CAPACITY);
+        while capacity > 0
+            && estimated_total_bytes(capacity, row_bytes).is_none_or(|b| b > max_bytes)
+        {
+            capacity -= 1;
         }
-        let capacity = lo;
         if capacity == 0 {
-            return Ok(Self::disabled(row_bytes));
+            return Ok(Self {
+                row_bytes,
+                ..Self::default()
+            });
         }
 
         let (small_cap, main_cap) = split_capacities(capacity);
@@ -138,81 +157,23 @@ impl S3FifoRowCache {
             .checked_mul(row_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("row cache slab size overflowed".into()))?;
 
-        let mut slab = Vec::new();
-        slab.try_reserve_exact(slab_bytes)
-            .map_err(|_| LoaderError::InvalidArgument("row cache slab allocation failed".into()))?;
-        slab.resize(slab_bytes, 0);
-
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(capacity)
-            .map_err(|_| LoaderError::InvalidArgument("row cache keys allocation failed".into()))?;
-        keys.resize(capacity, 0);
-
-        let mut freq = Vec::new();
-        freq.try_reserve_exact(capacity)
-            .map_err(|_| LoaderError::InvalidArgument("row cache freq allocation failed".into()))?;
-        freq.resize(capacity, 0);
-
-        let mut buckets = Vec::new();
-        buckets.try_reserve_exact(num_buckets).map_err(|_| {
-            LoaderError::InvalidArgument("row cache index allocation failed".into())
-        })?;
-        buckets.resize(num_buckets, EMPTY_SLOT);
-
-        let mut small = VecDeque::new();
-        small
-            .try_reserve_exact(small_cap.saturating_add(1))
-            .map_err(|_| {
-                LoaderError::InvalidArgument("row cache small queue allocation failed".into())
-            })?;
-
-        let mut main = VecDeque::new();
-        main.try_reserve_exact(main_cap.saturating_add(1))
-            .map_err(|_| {
-                LoaderError::InvalidArgument("row cache main queue allocation failed".into())
-            })?;
-
-        let hash_seed = RandomState::new().hash_one(0u64);
-
         Ok(Self {
             row_bytes,
             capacity,
             small_cap,
             main_cap,
             filled: 0,
-            live_count: 0,
-            hash_seed,
-            slab,
-            keys,
-            freq,
-            buckets,
-            small,
-            main,
+            hash_seed: RandomState::new().hash_one(0u64),
+            slab: try_vec(slab_bytes, 0u8, "slab")?,
+            keys: try_vec(capacity, 0u64, "keys")?,
+            freq: try_vec(capacity, 0u8, "freq")?,
+            buckets: try_vec(num_buckets, EMPTY_SLOT, "index")?,
+            small: try_deque(small_cap.saturating_add(1), "small queue")?,
+            main: try_deque(main_cap.saturating_add(1), "main queue")?,
             hits: 0,
             misses: 0,
             evictions: 0,
         })
-    }
-
-    fn disabled(row_bytes: usize) -> Self {
-        Self {
-            row_bytes,
-            capacity: 0,
-            small_cap: 0,
-            main_cap: 0,
-            filled: 0,
-            live_count: 0,
-            hash_seed: 0,
-            slab: Vec::new(),
-            keys: Vec::new(),
-            freq: Vec::new(),
-            buckets: Vec::new(),
-            small: VecDeque::new(),
-            main: VecDeque::new(),
-            hits: 0,
-            misses: 0,
-            evictions: 0,
-        }
     }
 
     #[must_use]
@@ -256,7 +217,6 @@ impl S3FifoRowCache {
             }
         }
         self.buckets[pos] = slot;
-        self.live_count += 1;
     }
 
     fn remove_bucket(&mut self, key: u64) {
@@ -275,7 +235,6 @@ impl S3FifoRowCache {
                 pos = 0;
             }
         }
-        self.live_count -= 1;
 
         // Backward-shift subsequent entries in the cluster to preserve linear-probing chains
         // with zero tombstones.
@@ -331,7 +290,7 @@ impl S3FifoRowCache {
 
         // Invariants preserved by both branches:
         //   small.len() <= small_cap, main.len() <= main_cap,
-        //   small.len() + main.len() == filled == live_count <= capacity.
+        //   small.len() + main.len() == filled <= capacity.
         let slot = if self.small_cap == 0 {
             if self.main.len() < self.main_cap {
                 self.alloc_fresh_slot()
@@ -404,7 +363,7 @@ impl S3FifoRowCache {
     pub fn stats(&self) -> RowCacheStats {
         RowCacheStats {
             capacity_rows: self.capacity,
-            cached_rows: self.live_count,
+            cached_rows: self.filled,
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -434,13 +393,14 @@ mod tests {
         let too_small = S3FifoRowCache::try_new(128, 128).unwrap();
         assert!(!too_small.is_enabled());
 
-        // Strict RAM budget: total estimated memory for allocated capacity never exceeds max_bytes,
+        // Strict RAM budget: capacity is the exact maximum whose footprint fits in max_bytes,
         // and compact flat index uses <= 20 B/row metadata on 128-B rows (>85% payload density).
         let budget = 64 * 1024;
         let bounded = S3FifoRowCache::try_new(128, budget).unwrap();
         let cap = bounded.stats().capacity_rows;
         assert!(cap > 430);
         assert!(estimated_total_bytes(cap, 128).unwrap() <= budget);
+        assert!(estimated_total_bytes(cap + 1, 128).unwrap() > budget);
 
         // Single-slot cache.
         let one_budget = estimated_total_bytes(1, 16).unwrap();
