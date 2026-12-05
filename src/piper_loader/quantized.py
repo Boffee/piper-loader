@@ -159,44 +159,10 @@ def allocate_quantized_buffers(
         return raw_bufs, wrapper
 
 
-def _freeze_meta_value(value: object) -> object:
-    if isinstance(value, Mapping):
-        return tuple(sorted((str(k), _freeze_meta_value(v)) for k, v in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_meta_value(v) for v in value)
-    return value
-
-
-def _validation_cache_key(
-    reg: RegisteredQuantized,
-) -> tuple[tuple[int, ...], tuple[object, ...]] | None:
-    try:
-        frozen_meta = tuple(
-            sorted((str(k), _freeze_meta_value(v)) for k, v in reg.spec.metadata.items())
-        )
-        key = (
-            reg.slot_weight_ids,
-            (
-                reg.spec.wrapper_type,
-                reg.slot_names,
-                reg.slot_shapes,
-                reg.slot_dtypes,
-                frozen_meta,
-            ),
-        )
-        hash(key)
-    except TypeError:
-        return None
-    return key
-
-
 def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) -> None:
-    """Validate untrusted host metadata slots once per registered weight (e.g. Trellis `row_offsets`)."""
+    """Validate untrusted host metadata slots (e.g., variable-row Trellis `row_offsets`)."""
     req_slots: tuple[str, ...] = getattr(reg.spec.wrapper_type, "cpu_validated_slots", ())
     if not req_slots or not any(name in req_slots for name in reg.slot_names):
-        return
-    cache_key = _validation_cache_key(reg)
-    if cache_key is not None and host._is_cpu_slots_validated(cache_key):
         return
     cpu_slots: dict[str, torch.Tensor] = {}
     for name, wid, shape, dtype in zip(
@@ -222,8 +188,6 @@ def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) ->
             }
             shell = reg.spec.wrapper_type.from_storage(meta_slots, dict(reg.spec.metadata))
         shell.validate_cpu_slots(cpu_slots)
-    if cache_key is not None:
-        host._mark_cpu_slots_validated(cache_key)
 
 
 def transcode_staged_on_stream(
@@ -235,7 +199,7 @@ def transcode_staged_on_stream(
     tickets: TicketRing,
     stream: int,
 ) -> None:
-    """Validate required CPU metadata slots once and run `piper-kernels` GPU transcode if needed."""
+    """Validate required CPU metadata slots and run `piper-kernels` GPU transcode if needed."""
     del tickets, stream
     validate_cpu_slots_if_required(host, reg)
     staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))

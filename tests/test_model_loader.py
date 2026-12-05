@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import threading
 import weakref
 from pathlib import Path
@@ -13,6 +14,7 @@ from torch import nn
 
 from piper_loader import (
     Adapter,
+    CheckpointError,
     GpuRuntime,
     HostStore,
     ModelLoader,
@@ -935,69 +937,61 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         assert torch.cuda.current_device() == 0
 
 
-def test_direct_trellis_validates_row_offsets_once_and_rejects_malformed(
+def _make_direct_trellis_spec(
+    row_offsets: torch.Tensor,
+    bitstream_bytes: int,
+    path: Path,
+    *,
+    rows: int = 16,
+    blocks: int = 1,
+    block_size: int = 64,
+    group_size: int = 64,
+) -> QuantizedSpec:
+    from piper_kernels.weights import ConvRotTrellisTensor
+
+    save_file(
+        {
+            "bitstreams": torch.zeros(bitstream_bytes, dtype=torch.uint8),
+            "block_scales": torch.ones((rows, blocks), dtype=torch.uint8),
+            "scale": torch.ones((rows, 1), dtype=torch.float32),
+            "row_offsets": row_offsets.to(torch.int32),
+        },
+        path,
+    )
+    idx = SafetensorsIndex.open(path)
+    return QuantizedSpec(
+        ConvRotTrellisTensor,
+        {k: idx[k] for k in ("bitstreams", "block_scales", "scale", "row_offsets")},
+        {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
+        active_type=ConvRotTrellisTensor,
+    )
+
+
+class _TwoBlockLinear(nn.Module):
+    def __init__(self, in_f: int = 64, rows: int = 16) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(
+            [nn.Linear(in_f, rows, bias=False), nn.Linear(in_f, rows, bias=False)]
+        )
+
+
+def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Direct 4-bit ConvRotTrellisTensor execution validates row_offsets once and fails closed."""
+    """Direct 4-bit ConvRotTrellisTensor execution validates row_offsets and catches disk mutation."""
     from piper_kernels.weights import ConvRotTrellisTensor
     from piper_loader.adapters import apply_terms_in_place, build_adapter_plan
 
-    rows, in_f, block_size, group_size = 16, 64, 64, 64
-    blocks = in_f // block_size  # 1
-
-    class _TwoBlock(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.blocks = nn.ModuleList(
-                [nn.Linear(in_f, rows, bias=False), nn.Linear(in_f, rows, bias=False)]
-            )
-
-    def _make_spec(row_offsets: torch.Tensor, bitstream_bytes: int, path: Path) -> QuantizedSpec:
-        save_file(
-            {
-                "bitstreams": torch.zeros(bitstream_bytes, dtype=torch.uint8),
-                "block_scales": torch.ones((rows, blocks), dtype=torch.uint8),
-                "scale": torch.ones((rows, 1), dtype=torch.float32),
-                "row_offsets": row_offsets.to(torch.int32),
-            },
-            path,
-        )
-        idx = SafetensorsIndex.open(path)
-        return QuantizedSpec(
-            ConvRotTrellisTensor,
-            {k: idx[k] for k in ("bitstreams", "block_scales", "scale", "row_offsets")},
-            {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
-            active_type=ConvRotTrellisTensor,
-        )
-
+    rows, in_f = 16, 64
     valid_ro = torch.arange(0, (rows + 1) * 24, 24, dtype=torch.int32)
-    valid_bytes = int(valid_ro[-1].item()) * blocks
+    valid_bytes = int(valid_ro[-1].item())
+    non_mono = torch.tensor([0, 24, 0] + [24 * i for i in range(3, rows + 1)])
     bad_cases: list[tuple[str, torch.Tensor, int, str]] = [
         ("oob_capacity", valid_ro, valid_bytes - 4, "shorter than row_offsets"),
-        (
-            "non_monotonic",
-            torch.tensor([0, 24, 0] + [24 * i for i in range(3, rows + 1)]),
-            valid_bytes,
-            "multiples of 4",
-        ),
-        (
-            "unaligned_width",
-            torch.arange(0, (rows + 1) * 18, 18, dtype=torch.int32),
-            (rows + 1) * 18,
-            "multiples of 4",
-        ),
-        (
-            "below_2bpw",
-            torch.arange(0, (rows + 1) * 4, 4, dtype=torch.int32),
-            (rows + 1) * 4,
-            "multiples of 4",
-        ),
-        (
-            "above_6bpw",
-            torch.arange(0, (rows + 1) * 64, 64, dtype=torch.int32),
-            (rows + 1) * 64,
-            "multiples of 4",
-        ),
+        ("non_monotonic", non_mono, valid_bytes, "multiples of 4"),
+        ("unaligned_width", torch.arange(0, (rows + 1) * 18, 18, dtype=torch.int32), (rows + 1) * 18, "multiples of 4"),
+        ("below_2bpw", torch.arange(0, (rows + 1) * 4, 4, dtype=torch.int32), (rows + 1) * 4, "multiples of 4"),
+        ("above_6bpw", torch.arange(0, (rows + 1) * 64, 64, dtype=torch.int32), (rows + 1) * 64, "multiples of 4"),
         ("negative_base", valid_ro - 24, valid_bytes, "non-negative"),
     ]
 
@@ -1006,11 +1000,11 @@ def test_direct_trellis_validates_row_offsets_once_and_rejects_malformed(
 
     # 1. Every malformed direct-execution Trellis weight must fail closed on resident & streamed load.
     for tag, bad_ro, nbytes, match in bad_cases:
-        good_spec = _make_spec(valid_ro, valid_bytes, tmp_path / f"{tag}_good.safetensors")
-        bad_spec = _make_spec(bad_ro, nbytes, tmp_path / f"{tag}_bad.safetensors")
+        good_spec = _make_direct_trellis_spec(valid_ro, valid_bytes, tmp_path / f"{tag}_good.safetensors")
+        bad_spec = _make_direct_trellis_spec(bad_ro, nbytes, tmp_path / f"{tag}_bad.safetensors")
         for budget in (None, 0):
             with torch.device("meta"):
-                shell = _TwoBlock()
+                shell = _TwoBlockLinear(in_f, rows)
             loader = ModelLoader(
                 shell,
                 {"blocks.0.weight": good_spec, "blocks.1.weight": bad_spec},
@@ -1023,8 +1017,11 @@ def test_direct_trellis_validates_row_offsets_once_and_rejects_malformed(
             assert not loader.is_loaded
 
         # Direct host=None quantized meta materialization fallback must also validate row_offsets.
-        adapter = Adapter.from_state_dict({"blocks.1.weight": bad_spec})
-        ad_plan = build_adapter_plan([adapter], [1.0], known_params=frozenset({"blocks.1.weight"}))
+        ad_plan = build_adapter_plan(
+            [Adapter.from_state_dict({"blocks.1.weight": bad_spec})],
+            [1.0],
+            known_params=frozenset({"blocks.1.weight"}),
+        )
         with pytest.raises(ValueError, match=match):
             apply_terms_in_place(
                 torch.empty((rows, in_f), dtype=torch.bfloat16, device="meta"),
@@ -1036,9 +1033,10 @@ def test_direct_trellis_validates_row_offsets_once_and_rejects_malformed(
                 stream=1,
             )
 
-    # 2. Valid direct-execution Trellis weights validate ONCE per registered weight across reloads.
-    s0 = _make_spec(valid_ro, valid_bytes, tmp_path / "valid_0.safetensors")
-    s1 = _make_spec(valid_ro, valid_bytes, tmp_path / "valid_1.safetensors")
+    # 2. Valid resident load validates once per weight and performs zero CPU reads during forward.
+    p0, p1 = tmp_path / "valid_0.safetensors", tmp_path / "valid_1.safetensors"
+    s0 = _make_direct_trellis_spec(valid_ro, valid_bytes, p0)
+    s1 = _make_direct_trellis_spec(valid_ro, valid_bytes, p1)
     read_calls = 0
     orig_read = host.read_cpu_tensor
 
@@ -1051,7 +1049,7 @@ def test_direct_trellis_validates_row_offsets_once_and_rejects_malformed(
 
     monkeypatch.setattr(host, "read_cpu_tensor", _counting_read)
     with torch.device("meta"):
-        shell = _TwoBlock()
+        shell = _TwoBlockLinear(in_f, rows)
     loader = ModelLoader(
         shell,
         {"blocks.0.weight": s0, "blocks.1.weight": s1},
@@ -1059,14 +1057,26 @@ def test_direct_trellis_validates_row_offsets_once_and_rejects_malformed(
         device="cpu",
         offload=shell.blocks,
     )
-    loader.load(vram_budget=0, streaming_slots_per_layout=1)
+    loader.load(vram_budget=None, cache_in_ram=False)
     assert read_calls == 2
-
-    # Repeated streaming passes (evicting & reloading both blocks) and reload incur zero extra reads.
     for _ in range(3):
-        for blk in stream(shell.blocks, loader):
-            assert isinstance(blk.weight, ConvRotTrellisTensor)
-    loader.unload()
-    loader.load(vram_budget=None)
+        for blk in shell.blocks:
+            with use(blk, loader):
+                assert isinstance(blk.weight, ConvRotTrellisTensor)
     assert read_calls == 2
     loader.unload()
+
+    # 3. Mutating row_offsets in place between unload/reload with cache_in_ram=False fails closed
+    # both when mtime is preserved (same-tick overwrite -> ValueError) and when mtime changes
+    # (cached DirectFileReader handle -> CheckpointError).
+    st_orig = p1.stat()
+    _make_direct_trellis_spec(torch.zeros(rows + 1, dtype=torch.int32), valid_bytes, p1)
+    os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+    with pytest.raises(ValueError, match="multiples of 4"):
+        loader.load(vram_budget=None, cache_in_ram=False)
+    assert not loader.is_loaded
+
+    os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns + 1_000_000_000))
+    with pytest.raises(CheckpointError, match="changed on disk"):
+        loader.load(vram_budget=None, cache_in_ram=False)
+    assert not loader.is_loaded

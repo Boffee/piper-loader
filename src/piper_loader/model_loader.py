@@ -725,7 +725,7 @@ class ModelLoader:
         ) + self._offload_units[:k]
 
         try:
-            for unit in (*to_load, *overflow):
+            for unit in overflow:
                 for w in unit.weights:
                     if w.quantized is not None:
                         validate_cpu_slots_if_required(self.host, w.quantized)

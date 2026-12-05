@@ -12,12 +12,7 @@ import torch
 
 from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
-from .quantized import (
-    allocate_quantized_buffers,
-    register_quantized,
-    transcode_staged_on_stream,
-    validate_cpu_slots_if_required,
-)
+from .quantized import allocate_quantized_buffers, register_quantized, transcode_staged_on_stream
 
 AdapterStrength = float | Mapping[str, float]
 AdapterValue = WeightSource | QuantizedSpec
@@ -412,7 +407,6 @@ def _materialize_meta_target(
         spec = terms[0].dense
         if host is not None and tickets is not None:
             reg = register_quantized(host, spec)
-            validate_cpu_slots_if_required(host, reg)
             raw_bufs, active = allocate_quantized_buffers(reg, device)
             for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
                 host.transfer_to_tensor(

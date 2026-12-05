@@ -77,7 +77,7 @@ impl DirectFileReader {
     }
 
     fn get_or_open(&self, fp: &FileFingerprint) -> Result<Arc<CachedHandle>> {
-        {
+        let cached = {
             let mut pool = self.handles.lock();
             if let Some(existing) = pool.by_path.get(&fp.path)
                 && &existing.fp == fp
@@ -87,8 +87,27 @@ impl DirectFileReader {
                     pool.lru.remove(pos);
                 }
                 pool.lru.push_back(fp.path.clone());
-                return Ok(h);
+                Some(h)
+            } else {
+                None
             }
+        };
+        if let Some(h) = cached {
+            if let Err(err) = fp.verify_open_file(&h.file) {
+                let mut pool = self.handles.lock();
+                if pool
+                    .by_path
+                    .get(&fp.path)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &h))
+                {
+                    pool.by_path.remove(&fp.path);
+                    if let Some(pos) = pool.lru.iter().position(|p| p == &fp.path) {
+                        pool.lru.remove(pos);
+                    }
+                }
+                return Err(err);
+            }
+            return Ok(h);
         }
 
         let (file, direct) = open_file_maybe_direct(&fp.path, self.enable_direct)?;
@@ -773,5 +792,30 @@ mod tests {
         // If the filesystem supports O_DIRECT, handle must STILL be direct (not downgraded!).
         let after_direct = reader.handles.lock().by_path[&fp.path].direct;
         assert_eq!(after_direct, initial_direct);
+    }
+
+    #[test]
+    fn cached_handle_detects_in_place_file_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("mutable.bin");
+        let data = vec![0xAAu8; 4096];
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let fp = FileFingerprint::from_path(&p).unwrap();
+
+        let reader = DirectFileReader::new(true);
+        let mut buf = vec![0u8; 64];
+        reader.read_exact_at(&fp, 0, &mut buf).unwrap();
+        assert_eq!(buf, vec![0xAAu8; 64]);
+        assert!(reader.handles.lock().by_path.contains_key(&fp.path));
+
+        // Mutate in place (change length) while handle is cached; next read must fail closed
+        // and evict the stale cached handle.
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(2048).unwrap();
+        drop(f);
+
+        let err = reader.read_exact_at(&fp, 0, &mut buf).unwrap_err();
+        assert!(matches!(err, LoaderError::Checkpoint(_)));
+        assert!(!reader.handles.lock().by_path.contains_key(&fp.path));
     }
 }
