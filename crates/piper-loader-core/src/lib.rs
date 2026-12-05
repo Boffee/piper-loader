@@ -1,3 +1,4 @@
+pub mod arena;
 pub mod direct_io;
 pub mod error;
 pub mod gpu_ffi;
@@ -11,6 +12,10 @@ pub mod safetensors;
 pub mod slab_pool;
 pub mod ticket_ring;
 
+pub use arena::{
+    ArenaBudgetParams, ArenaMode, ArenaPlan, PAYLOAD_ALIGN, SlabLayoutSummary, build_size_classes,
+    plan_fixed_stride, plan_variable,
+};
 pub use direct_io::DirectFileReader;
 pub use error::{LoaderError, Result};
 pub use gpu_ffi::{

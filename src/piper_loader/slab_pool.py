@@ -108,12 +108,19 @@ class _QuantizedProjectionLayout:
     name: str
     wrapper_type: type[QuantizedWeight]
     metadata: Mapping[str, Any]
-    slot_fields: tuple[tuple[str, FieldSpec], ...]
+    fixed_slot_fields: tuple[tuple[str, FieldSpec], ...]
+    variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_idx)
     slot_names: frozenset[str]
     fixed_meta_slots: Mapping[str, torch.Tensor]
-    has_variable_bytes: bool
     cpu_validated_slots: tuple[str, ...]
-    variable_storage_slots: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedItemRecord:
+    meta_fields: list[tuple[int, WeightSource]]
+    payload_fields: list[tuple[int, WeightSource]] | None
+    payload_nbytes: int
+    sub_offsets: list[int]
 
 
 def _make_plain_strided_view(slab_u8: torch.Tensor, f: FieldSpec) -> torch.Tensor:
@@ -142,67 +149,85 @@ def _make_plain_strided_view(slab_u8: torch.Tensor, f: FieldSpec) -> torch.Tenso
 def _wrap_quantized_slab(
     slab_u8: torch.Tensor,
     proj: _QuantizedProjectionLayout,
+    *,
+    payload_arena: torch.Tensor | None = None,
+    slot_offsets: torch.Tensor | None = None,
 ) -> QuantizedWeight:
-    """Wrap a 2-D `[num_slots, record_stride]` uint8 slab zero-copy via `from_storage`."""
-    num_slots, record_stride = int(slab_u8.shape[0]), int(slab_u8.shape[1])
-    var_map = dict(proj.variable_storage_slots)
-    tensors: dict[str, torch.Tensor] = {}
-    for sn, fspec in proj.slot_fields:
-        if sn in var_map:
-            tensors[sn] = slab_u8.reshape(-1)
-            tensors[var_map[sn]] = (
-                torch.arange(num_slots, device=slab_u8.device, dtype=torch.int64) * record_stride
-                + fspec.record_offset
+    """Wrap a 2-D `[num_slots, record_stride]` uint8 slab (+ optional payload arena) zero-copy."""
+    tensors: dict[str, torch.Tensor] = {
+        sn: _make_plain_strided_view(slab_u8, fspec) for sn, fspec in proj.fixed_slot_fields
+    }
+    if proj.variable_slots:
+        if payload_arena is None or slot_offsets is None:
+            raise ValueError(
+                f"Projection {proj.name!r} requires payload_arena and slot_offsets."
             )
-        else:
-            tensors[sn] = _make_plain_strided_view(slab_u8, fspec)
+        for payload_slot, offset_slot, table_idx in proj.variable_slots:
+            tensors[payload_slot] = payload_arena
+            tensors[offset_slot] = slot_offsets[table_idx]
     return proj.wrapper_type.from_storage(tensors, proj.metadata)
+
+
+def _validate_variable_slot_desc(flat_name: str, desc: SlotFieldSpec) -> None:
+    if isinstance(desc, int):
+        if isinstance(desc, bool) or desc <= 0:
+            raise ValueError(f"Variable slot {flat_name!r} byte length must be > 0.")
+        return
+    dtype, raw_shape = desc
+    shape = tuple(int(d) for d in raw_shape)
+    if dtype is not torch.uint8 or len(shape) != 1 or shape[0] <= 0:
+        raise ValueError(
+            f"Variable storage slot {flat_name!r} must be 1-D uint8 with positive length; "
+            f"got dtype={dtype}, shape={shape}."
+        )
 
 
 def _build_quantized_projection_layout(
     name: str,
     qdesc: _QuantizedFieldSpec,
     record_stride: int,
-    slot_fields: Sequence[tuple[str, FieldSpec]],
-) -> tuple[_QuantizedProjectionLayout, int]:
+    fixed_slot_fields: Sequence[tuple[str, FieldSpec]],
+    variable_slots: Sequence[tuple[str, str, int]],
+    total_offset_tables: int,
+) -> _QuantizedProjectionLayout:
     """Build and `meta`-validate a quantized projection's slab layout via `from_storage`."""
     wtype = qdesc.wrapper_type
-    var_pairs = tuple(wtype.variable_storage_slots)
-    var_payloads = {payload for payload, _ in var_pairs}
-    upgraded: list[tuple[str, FieldSpec]] = []
-    for sn, fs in slot_fields:
-        out_spec = (
-            FieldSpec(fs.name, fs.dtype, fs.shape, True, fs.nbytes, fs.record_offset)
-            if sn in var_payloads and not fs.variable_bytes
-            else fs
-        )
-        upgraded.append((sn, out_spec))
-    upgraded_tuple = tuple(upgraded)
+    fixed_tuple = tuple(fixed_slot_fields)
+    var_tuple = tuple(variable_slots)
+    slot_names = frozenset(
+        [sn for sn, _ in fixed_tuple] + [payload_slot for payload_slot, _, _ in var_tuple]
+    )
     meta = MappingProxyType(dict(qdesc.metadata))
     with torch.inference_mode(False):
         fixed_meta = MappingProxyType(
             {
                 sn: torch.empty(fs.shape, dtype=fs.dtype, device="meta")
-                for sn, fs in upgraded_tuple
-                if not fs.variable_bytes
+                for sn, fs in fixed_tuple
             }
         )
         layout = _QuantizedProjectionLayout(
             name=name,
             wrapper_type=wtype,
             metadata=meta,
-            slot_fields=upgraded_tuple,
-            slot_names=frozenset(sn for sn, _ in upgraded_tuple),
+            fixed_slot_fields=fixed_tuple,
+            variable_slots=var_tuple,
+            slot_names=slot_names,
             fixed_meta_slots=fixed_meta,
-            has_variable_bytes=any(fs.variable_bytes for _, fs in upgraded_tuple),
             cpu_validated_slots=tuple(wtype.cpu_validated_slots),
-            variable_storage_slots=var_pairs,
         )
         _wrap_quantized_slab(
             torch.empty((2, record_stride), dtype=torch.uint8, device="meta"),
             layout,
+            payload_arena=(
+                torch.empty((256,), dtype=torch.uint8, device="meta") if var_tuple else None
+            ),
+            slot_offsets=(
+                torch.empty((total_offset_tables, 2), dtype=torch.int64, device="meta")
+                if var_tuple
+                else None
+            ),
         )
-    return layout, len(var_pairs) * _OFFSET_ELEM_BYTES
+    return layout
 
 
 def _infer_plain_desc(proj_name: str, sources: Sequence[WeightSource]) -> SlotFieldSpec:
@@ -264,44 +289,103 @@ def _infer_quantized_desc(proj_name: str, specs: Sequence[QuantizedSpec]) -> _Qu
     return _QuantizedFieldSpec(wrapper_type=wtype, slots=slots, metadata=dict(first.metadata))
 
 
+def _collect_quantized_slots(
+    name: str,
+    desc: _QuantizedFieldSpec,
+    offset: int,
+    seen_flat: set[str],
+    variable_slots_all: list[tuple[str, str, str]],
+) -> tuple[
+    list[tuple[str, FieldSpec]],
+    list[tuple[str, str, int]],
+    list[FieldSpec],
+    int,
+]:
+    var_pairs = tuple(desc.wrapper_type.variable_storage_slots)
+    var_pair_map = dict(var_pairs)
+    for payload_slot, _ in var_pairs:
+        if payload_slot not in desc.slots:
+            raise ValueError(
+                f"Projection {name!r} missing declared variable storage slot {payload_slot!r}."
+            )
+    fixed_slot_fields: list[tuple[str, FieldSpec]] = []
+    proj_var_slots: list[tuple[str, str, int]] = []
+    proj_var_fspecs: list[FieldSpec] = []
+    for sn, sdesc in desc.slots.items():
+        flat_name = f"{name}.{sn}"
+        if flat_name in seen_flat:
+            raise ValueError(f"Duplicate packed field name {flat_name!r} in SlotSchema.")
+        seen_flat.add(flat_name)
+        if sn in var_pair_map:
+            _validate_variable_slot_desc(flat_name, sdesc)
+            table_idx = len(variable_slots_all)
+            offset_slot = var_pair_map[sn]
+            variable_slots_all.append((name, sn, offset_slot))
+            proj_var_slots.append((sn, offset_slot, table_idx))
+            proj_var_fspecs.append(FieldSpec(flat_name, torch.uint8, (0,), True, 0, 0))
+        else:
+            fspec = _build_field_spec(flat_name, sdesc, offset)
+            fixed_slot_fields.append((sn, fspec))
+            offset = _align_up(offset + fspec.nbytes, _FIELD_ALIGN)
+    return fixed_slot_fields, proj_var_slots, proj_var_fspecs, offset
+
+
 class SlotSchema:
-    """Contiguous 1-DMA packed record layout for a :class:`SlabPool`.
+    """Packed fixed-metadata (+ optional split variable-byte arena) layout for a :class:`SlabPool`.
 
     Construct directly from plain tensor descriptors (`(torch.dtype, shape)` or
-    `int` `max_bytes` for variable-byte `uint8` drawers), or call
-    :meth:`from_items` to infer a 64B-aligned layout across dense and
-    `piper-kernels` `QuantizedWeight` / :class:`QuantizedSpec` items.
+    `int` `max_bytes` for fixed-stride drawers), or call :meth:`from_items` to
+    infer a 64B-aligned layout across dense and `piper-kernels` `QuantizedWeight`
+    / :class:`QuantizedSpec` items. Quantized formats declaring
+    `variable_storage_slots` automatically route variable-byte payloads into the
+    paged size-class arena with zero upfront `max_bytes` ceiling.
     """
 
     fields: tuple[FieldSpec, ...]
     field_by_name: Mapping[str, FieldSpec]
     view_names: tuple[str, ...]
     record_stride: int
-    extra_vram_bytes_per_slot: int
+    _variable_slots: tuple[tuple[str, str, str], ...]
     _entries: tuple[FieldSpec | _QuantizedProjectionLayout, ...]
 
     def __init__(self, fields: Mapping[str, SlotFieldSpec]) -> None:
         self._init_entries(fields)
 
+    @property
+    def num_offset_tables(self) -> int:
+        return len(self._variable_slots)
+
+    @property
+    def has_variable_arena(self) -> bool:
+        return len(self._variable_slots) > 0
+
+    @property
+    def extra_vram_bytes_per_slot(self) -> int:
+        return len(self._variable_slots) * _OFFSET_ELEM_BYTES
+
     def _init_entries(self, fields: Mapping[str, SlotFieldSpec | _QuantizedFieldSpec]) -> None:
         if not fields:
             raise ValueError("SlotSchema requires at least one field.")
         seen_flat: set[str] = set()
-        pending: list[FieldSpec | tuple[str, _QuantizedFieldSpec, list[tuple[str, FieldSpec]]]] = []
+        pending: list[
+            FieldSpec
+            | tuple[
+                str,
+                _QuantizedFieldSpec,
+                list[tuple[str, FieldSpec]],
+                list[tuple[str, str, int]],
+                list[FieldSpec],
+            ]
+        ] = []
+        variable_slots_all: list[tuple[str, str, str]] = []
         offset = 0
 
         for name, desc in fields.items():
             if isinstance(desc, _QuantizedFieldSpec):
-                slot_fields: list[tuple[str, FieldSpec]] = []
-                for sn, sdesc in desc.slots.items():
-                    flat_name = f"{name}.{sn}"
-                    if flat_name in seen_flat:
-                        raise ValueError(f"Duplicate packed field name {flat_name!r} in SlotSchema.")
-                    seen_flat.add(flat_name)
-                    fspec = _build_field_spec(flat_name, sdesc, offset)
-                    slot_fields.append((sn, fspec))
-                    offset = _align_up(offset + fspec.nbytes, _FIELD_ALIGN)
-                pending.append((name, desc, slot_fields))
+                fixed_slots, var_slots, var_fspecs, offset = _collect_quantized_slots(
+                    name, desc, offset, seen_flat, variable_slots_all
+                )
+                pending.append((name, desc, fixed_slots, var_slots, var_fspecs))
             else:
                 if name in seen_flat:
                     raise ValueError(f"Duplicate packed field name {name!r} in SlotSchema.")
@@ -311,27 +395,27 @@ class SlotSchema:
                 offset = _align_up(offset + fspec.nbytes, _FIELD_ALIGN)
 
         record_stride = max(_FIELD_ALIGN, offset)
+        total_tables = len(variable_slots_all)
         entries: list[FieldSpec | _QuantizedProjectionLayout] = []
         flat_specs: list[FieldSpec] = []
-        extra_per_slot = 0
         for item in pending:
             if isinstance(item, FieldSpec):
                 entries.append(item)
                 flat_specs.append(item)
                 continue
-            name, qdesc, slot_fields = item
-            layout, per_slot = _build_quantized_projection_layout(
-                name, qdesc, record_stride, slot_fields
+            name, qdesc, fixed_slot_fields, proj_var_slots, proj_var_fspecs = item
+            layout = _build_quantized_projection_layout(
+                name, qdesc, record_stride, fixed_slot_fields, proj_var_slots, total_tables
             )
-            extra_per_slot += per_slot
-            flat_specs.extend(fs for _, fs in layout.slot_fields)
+            flat_specs.extend(fs for _, fs in layout.fixed_slot_fields)
+            flat_specs.extend(proj_var_fspecs)
             entries.append(layout)
 
         self.fields = tuple(flat_specs)
         self.field_by_name = MappingProxyType({f.name: f for f in flat_specs})
         self.view_names = tuple(e.name for e in entries)
         self.record_stride = record_stride
-        self.extra_vram_bytes_per_slot = extra_per_slot
+        self._variable_slots = tuple(variable_slots_all)
         self._entries = tuple(entries)
 
     @classmethod
@@ -395,14 +479,22 @@ def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
     return src.detach().contiguous()
 
 
-def _make_slab_views(slab_u8: torch.Tensor, schema: SlotSchema) -> Mapping[str, torch.Tensor]:
+def _make_slab_views(
+    slab_u8: torch.Tensor,
+    schema: SlotSchema,
+    *,
+    payload_arena: torch.Tensor | None = None,
+    slot_offsets: torch.Tensor | None = None,
+) -> Mapping[str, torch.Tensor]:
     """Build zero-copy per-projection views over a `[num_slots, record_stride]` uint8 slab."""
     views: dict[str, torch.Tensor] = {}
     for entry in schema._entries:
         if isinstance(entry, FieldSpec):
             views[entry.name] = _make_plain_strided_view(slab_u8, entry)
         else:
-            views[entry.name] = _wrap_quantized_slab(slab_u8, entry)
+            views[entry.name] = _wrap_quantized_slab(
+                slab_u8, entry, payload_arena=payload_arena, slot_offsets=slot_offsets
+            )
     return MappingProxyType(views)
 
 
@@ -419,25 +511,34 @@ def _validate_plain_field(idx: int, spec: FieldSpec, val: object) -> tuple[int, 
     return (spec.record_offset, src)
 
 
-def _validate_quantized_slot(
+def _validate_quantized_fixed_slot(
     idx: int,
     fspec: FieldSpec,
     val: object,
-) -> tuple[WeightSource, int | None]:
+) -> WeightSource:
     src = _require_plain_source(val, label=f"Item {idx} slot {fspec.name!r}")
     dt, sh = _source_meta(src)
     if dt is not fspec.dtype:
         raise ValueError(f"Item {idx} slot {fspec.name!r} dtype {dt} != {fspec.dtype}.")
-    if fspec.variable_bytes:
-        if len(sh) != 1 or src.nbytes == 0 or src.nbytes > fspec.nbytes:
-            raise ValueError(
-                f"Item {idx} slot {fspec.name!r} shape={sh} nbytes={src.nbytes} "
-                f"outside 1-D [1, {fspec.nbytes}]."
-            )
-        return src, sh[0]
     if sh != fspec.shape:
         raise ValueError(f"Item {idx} slot {fspec.name!r} shape {sh} != {fspec.shape}.")
-    return src, None
+    return src
+
+
+def _validate_quantized_variable_slot(
+    idx: int,
+    flat_name: str,
+    val: object,
+) -> tuple[WeightSource, int]:
+    src = _require_plain_source(val, label=f"Item {idx} slot {flat_name!r}")
+    dt, sh = _source_meta(src)
+    if dt is not torch.uint8:
+        raise ValueError(f"Item {idx} slot {flat_name!r} dtype {dt} != {torch.uint8}.")
+    if len(sh) != 1 or src.nbytes == 0:
+        raise ValueError(
+            f"Item {idx} slot {flat_name!r} must be non-empty 1-D uint8; got shape={sh}."
+        )
+    return src, sh[0]
 
 
 def _validate_quantized_projection(
@@ -445,7 +546,7 @@ def _validate_quantized_projection(
     proj: _QuantizedProjectionLayout,
     val: object,
     shell_cache: dict[tuple[str, tuple[tuple[str, int], ...]], QuantizedWeight],
-) -> tuple[list[tuple[int, WeightSource]], dict[str, torch.Tensor]]:
+) -> tuple[list[tuple[int, WeightSource]], list[tuple[int, WeightSource]], dict[str, torch.Tensor]]:
     spec = _normalize_quantized_source(val, label=f"Item {idx} projection {proj.name!r}")
     if spec.wrapper_type is not proj.wrapper_type:
         raise ValueError(
@@ -463,20 +564,26 @@ def _validate_quantized_projection(
             f"!= schema metadata {dict(proj.metadata)!r}."
         )
 
-    packed: list[tuple[int, WeightSource]] = []
+    packed_fixed: list[tuple[int, WeightSource]] = []
+    for sn, fspec in proj.fixed_slot_fields:
+        src = _validate_quantized_fixed_slot(idx, fspec, spec.storage[sn])
+        packed_fixed.append((fspec.record_offset, src))
+
+    var_sources: list[tuple[int, WeightSource]] = []
     var_lens: list[tuple[str, int]] = []
-    for sn, fspec in proj.slot_fields:
-        src, vlen = _validate_quantized_slot(idx, fspec, spec.storage[sn])
-        if vlen is not None:
-            var_lens.append((sn, vlen))
-        packed.append((fspec.record_offset, src))
+    for payload_slot, _, table_idx in proj.variable_slots:
+        src, vlen = _validate_quantized_variable_slot(
+            idx, f"{proj.name}.{payload_slot}", spec.storage[payload_slot]
+        )
+        var_sources.append((table_idx, src))
+        var_lens.append((payload_slot, vlen))
 
     cpu_slots = {
         sn: _read_bounded_cpu_slot(spec.storage[sn], f"{proj.name}.{sn}")
         for sn in proj.cpu_validated_slots
         if sn in spec.storage
     }
-    if proj.has_variable_bytes or cpu_slots:
+    if proj.variable_slots or cpu_slots:
         cache_key = (proj.name, tuple(var_lens))
         shell_2d = shell_cache.get(cache_key)
         if shell_2d is None:
@@ -488,7 +595,28 @@ def _validate_quantized_projection(
             shell_cache[cache_key] = shell_2d
         if cpu_slots:
             shell_2d.validate_cpu_slots(cpu_slots)
-    return packed, cpu_slots
+    return packed_fixed, var_sources, cpu_slots
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedBuffers:
+    vram_slab: torch.Tensor | None
+    scratch: torch.Tensor | None
+    host_slab: torch.Tensor | None
+    vram_payload: torch.Tensor | None
+    scratch_payload: torch.Tensor | None
+    host_payload: torch.Tensor | None
+    vram_offsets: torch.Tensor | None
+    host_offsets: torch.Tensor | None
+    scratch_offsets: torch.Tensor | None
+    vram_views: Mapping[str, torch.Tensor] | None
+    scratch_views: Mapping[str, torch.Tensor] | None
+    host_views: Mapping[str, torch.Tensor] | None
+    vram_maps: torch.Tensor | None
+    host_maps: torch.Tensor | None
+    hit_counts: torch.Tensor | None
+    vram_bytes: int
+    mapped_host_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,15 +669,7 @@ class SlabPool:
         else:
             self._copy_stream_obj = None
 
-        self._vram_slab: torch.Tensor | None = None
-        self._scratch: torch.Tensor | None = None
-        self._host_slab: torch.Tensor | None = None
-        self._vram_views: Mapping[str, torch.Tensor] | None = None
-        self._scratch_views: Mapping[str, torch.Tensor] | None = None
-        self._host_views: Mapping[str, torch.Tensor] | None = None
-        self._vram_maps_buf: torch.Tensor | None = None
-        self._host_maps_buf: torch.Tensor | None = None
-        self._hit_counts_buf: torch.Tensor | None = None
+        self._bufs: _LoadedBuffers | None = None
         self._vram_slot_maps: dict[Hashable, torch.Tensor] = {}
         self._host_slot_maps: dict[Hashable, torch.Tensor] = {}
         self._hit_counts: dict[Hashable, torch.Tensor] = {}
@@ -563,6 +683,7 @@ class SlabPool:
             self.tickets._raw,
             schema.record_stride,
             policy,
+            schema.num_offset_tables,
         )
 
     def _device_ctx(self) -> contextlib.AbstractContextManager[Any]:
@@ -574,23 +695,23 @@ class SlabPool:
 
     @property
     def is_loaded(self) -> bool:
-        return self._vram_slab is not None or self._host_slab is not None
+        return self._bufs is not None
 
     @property
     def is_all_vram(self) -> bool:
-        return self._vram_slab is not None and self._host_slab is None
+        return self._bufs is not None and self._bufs.vram_slab is not None and self._bufs.host_slab is None
 
     @property
     def max_slots(self) -> int:
-        return 0 if self._vram_slab is None else int(self._vram_slab.shape[0])
+        return 0 if self._bufs is None or self._bufs.vram_slab is None else int(self._bufs.vram_slab.shape[0])
 
     @property
     def host_slots(self) -> int:
-        return 0 if self._host_slab is None else int(self._host_slab.shape[0])
+        return 0 if self._bufs is None or self._bufs.host_slab is None else int(self._bufs.host_slab.shape[0])
 
     @property
     def scratch_slots(self) -> int:
-        return 0 if self._scratch is None else int(self._scratch.shape[0])
+        return 0 if self._bufs is None or self._bufs.scratch is None else int(self._bufs.scratch.shape[0])
 
     @property
     def total_registered_items(self) -> int:
@@ -600,46 +721,33 @@ class SlabPool:
     def slot_map_bytes(self) -> int:
         return self._total_items * 4
 
-    def _vram_bytes_for(self, target_slots: int, scratch_slots: int) -> int:
-        cold = max(0, self._total_items - target_slots)
-        is_hybrid = target_slots > 0 and cold > 0
-        host_slots = cold + 1 if is_hybrid else cold
-        map_mult = 3 if is_hybrid else 1
-        return (
-            (target_slots + scratch_slots) * self.schema.record_stride
-            + map_mult * self.slot_map_bytes
-            + (target_slots + scratch_slots + host_slots) * self.schema.extra_vram_bytes_per_slot
-        )
-
     @property
     def vram_bytes(self) -> int:
-        if not self.is_loaded:
-            return 0
-        return self._vram_bytes_for(self.max_slots, self.scratch_slots)
+        return 0 if self._bufs is None else self._bufs.vram_bytes
 
     @property
     def mapped_host_bytes(self) -> int:
-        return self.host_slots * self.schema.record_stride
+        return 0 if self._bufs is None else self._bufs.mapped_host_bytes
 
     @property
     def vram_views(self) -> Mapping[str, torch.Tensor] | None:
-        return self._vram_views
+        return None if self._bufs is None else self._bufs.vram_views
 
     @property
     def host_views(self) -> Mapping[str, torch.Tensor] | None:
-        return self._host_views
+        return None if self._bufs is None else self._bufs.host_views
 
     @property
     def scratch_views(self) -> Mapping[str, torch.Tensor] | None:
-        return self._scratch_views
+        return None if self._bufs is None else self._bufs.scratch_views
 
     @property
     def vram_slab(self) -> torch.Tensor | None:
-        return self._vram_slab
+        return None if self._bufs is None else self._bufs.vram_slab
 
     @property
     def host_slab(self) -> torch.Tensor | None:
-        return self._host_slab
+        return None if self._bufs is None else self._bufs.host_slab
 
     @property
     def record_stride(self) -> int:
@@ -678,54 +786,142 @@ class SlabPool:
         scratch_slots: int = 0,
         cap_to_registered: bool = True,
     ) -> int:
-        """Compute how many main VRAM slab slots fit in `vram_budget`."""
+        """Compute how many initial VRAM-resident items fit in `vram_budget`."""
         budget = _require_int(vram_budget, "vram_budget")
         sc = _require_int(scratch_slots, "scratch_slots")
         if budget < 0:
             raise ValueError(f"vram_budget must be >= 0; got {budget}.")
         if sc < 0:
             raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
-        stride = self.schema.record_stride
-        off = self.schema.extra_vram_bytes_per_slot
-        slot_unit = stride + off
-        total = self._total_items
-        if total > 0 and budget >= self._vram_bytes_for(total, sc):
-            if cap_to_registered:
-                return total
-            return (budget - sc * slot_unit - self.slot_map_bytes) // slot_unit
-        if total == 0:
-            avail = budget - sc * slot_unit
-            return 0 if avail <= 0 else avail // slot_unit
-        avail = budget - sc * slot_unit - 3 * self.slot_map_bytes - (total + 1) * off
-        if avail <= 0:
-            return 0
-        return avail // stride
-
-    def _resolve_target_slots(
-        self,
-        *,
-        max_slots: int | None,
-        vram_budget: int | None,
-        sc: int,
-    ) -> int:
-        total = self._total_items
-        if total <= 0:
-            raise ValueError("SlabPool.load() requires at least one registered group.")
-        if max_slots is not None:
-            target = _require_int(max_slots, "max_slots")
-            if target < 0:
-                raise ValueError(f"max_slots must be >= 0; got {target}.")
-            return target
-        if vram_budget is not None:
-            budget = _require_int(vram_budget, "vram_budget")
-            target = self.slots_for_budget(budget, scratch_slots=sc)
-            min_bytes = self._vram_bytes_for(target, sc)
-            if budget < min_bytes:
+        if self._total_items == 0:
+            if self.schema.has_variable_arena:
                 raise ValueError(
-                    f"vram_budget={budget} cannot fit slot maps/scratch ({min_bytes}B required)."
+                    "slots_for_budget() requires at least one registered group for "
+                    "variable-payload schemas."
                 )
-            return target
-        return total
+            avail = budget - sc * self.schema.record_stride
+            return 0 if avail <= 0 else avail // self.schema.record_stride
+        try:
+            layout = self._raw.plan(None, budget, sc)
+        except ValueError:
+            return 0
+        if (
+            not cap_to_registered
+            and not self.schema.has_variable_arena
+            and layout["host_slots"] == 0
+        ):
+            stride = self.schema.record_stride
+            return (budget - sc * stride - self.slot_map_bytes) // stride
+        return int(layout["initial_vram_items"])
+
+    def _alloc_load_buffers(
+        self, layout: Mapping[str, Any]
+    ) -> tuple[_LoadedBuffers, _core.MappedHostBuffer | None]:
+        stride = self.schema.record_stride
+        num_off = self.schema.num_offset_tables
+        dev_idx = 0 if self.device.type != "cuda" else int(self.device.index or 0)
+        dev = self.device
+        v_slots, h_slots, sc_slots = (
+            int(layout["vram_slots"]),
+            int(layout["host_slots"]),
+            int(layout["scratch_slots"]),
+        )
+        v_pbytes, h_pbytes, sc_pbytes = (
+            int(layout["vram_payload_bytes"]),
+            int(layout["host_payload_bytes"]),
+            int(layout["scratch_payload_bytes"]),
+        )
+
+        def _empty_u8(shape: tuple[int, ...], active: bool) -> torch.Tensor | None:
+            return torch.empty(shape, dtype=torch.uint8, device=dev) if active else None
+
+        def _zeros_i64(slots: int) -> torch.Tensor | None:
+            return (
+                torch.zeros((num_off, slots), dtype=torch.int64, device=dev)
+                if num_off > 0 and slots > 0
+                else None
+            )
+
+        with torch.inference_mode(False), self._device_ctx():
+            v_slab = _empty_u8((v_slots, stride), v_slots > 0)
+            v_pay = _empty_u8((v_pbytes,), v_pbytes > 0)
+            sc_slab = _empty_u8((sc_slots, stride), sc_slots > 0)
+            sc_pay = _empty_u8((sc_pbytes,), sc_pbytes > 0)
+            v_off, h_off, sc_off = _zeros_i64(v_slots), _zeros_i64(h_slots), _zeros_i64(sc_slots)
+            v_maps = (
+                torch.full((self._total_items,), -1, dtype=torch.int32, device=dev)
+                if v_slots > 0
+                else None
+            )
+            h_maps = (
+                torch.full((self._total_items,), -1, dtype=torch.int32, device=dev)
+                if h_slots > 0
+                else None
+            )
+            h_cnts = (
+                torch.zeros((self._total_items,), dtype=torch.int32, device=dev)
+                if layout["is_hybrid"]
+                else None
+            )
+            host_buf = (
+                self.host.runtime.alloc_mapped_host(int(layout["total_mapped_host_bytes"]))
+                if h_slots > 0
+                else None
+            )
+            h_slab: torch.Tensor | None = None
+            h_pay: torch.Tensor | None = None
+            if host_buf is not None:
+                host_raw = torch.from_dlpack(host_buf.as_dlpack(dev_idx))
+                h_slab = host_raw[: h_slots * stride].view(h_slots, stride)
+                if h_pbytes > 0:
+                    hp_off = int(layout["host_payload_offset"])
+                    h_pay = host_raw[hp_off : hp_off + h_pbytes]
+
+            v_views = (
+                None
+                if v_slab is None
+                else _make_slab_views(v_slab, self.schema, payload_arena=v_pay, slot_offsets=v_off)
+            )
+            sc_views = (
+                None
+                if sc_slab is None
+                else _make_slab_views(
+                    sc_slab, self.schema, payload_arena=sc_pay, slot_offsets=sc_off
+                )
+            )
+            h_views = (
+                None
+                if h_slab is None
+                else _make_slab_views(h_slab, self.schema, payload_arena=h_pay, slot_offsets=h_off)
+            )
+            if self._copy_stream_obj is not None:
+                self._copy_stream_obj.wait_stream(torch.cuda.current_stream(dev))
+                for buf in (sc_slab, sc_pay, sc_off):
+                    if buf is not None:
+                        buf.record_stream(self._copy_stream_obj)
+
+        return (
+            _LoadedBuffers(
+                vram_slab=v_slab,
+                scratch=sc_slab,
+                host_slab=h_slab,
+                vram_payload=v_pay,
+                scratch_payload=sc_pay,
+                host_payload=h_pay,
+                vram_offsets=v_off,
+                host_offsets=h_off,
+                scratch_offsets=sc_off,
+                vram_views=v_views,
+                scratch_views=sc_views,
+                host_views=h_views,
+                vram_maps=v_maps,
+                host_maps=h_maps,
+                hit_counts=h_cnts,
+                vram_bytes=int(layout["total_vram_bytes"]),
+                mapped_host_bytes=int(layout["total_mapped_host_bytes"]),
+            ),
+            host_buf,
+        )
 
     def load(
         self,
@@ -737,26 +933,22 @@ class SlabPool:
         """Allocate VRAM, optional scratch, and automatic mapped-host fallback slabs.
 
         Unloads any existing slabs first (zero 2x peak VRAM spike). Items that
-        fit in VRAM are loaded directly into the VRAM slab; any remaining items
-        are placed exclusively in a single GPU-mapped pinned host slab (`1.0x`
-        placement + 1 spare slot for zero-memcpy `promote()` swaps).
+        fit in VRAM are loaded directly into VRAM; any remaining items are
+        placed exclusively in a single GPU-mapped pinned host buffer (`1.0x`
+        placement + per-class spare slots for zero-memcpy `promote()` swaps).
 
-        Returns the number of allocated main VRAM slab slots (`0` in 0-VRAM mode).
+        Returns the number of initial VRAM-resident items (`0` in 0-VRAM mode).
         """
         if max_slots is not None and vram_budget is not None:
             raise ValueError("Specify at most one of max_slots or vram_budget.")
         sc = _require_int(scratch_slots, "scratch_slots")
-        if sc < 0:
-            raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
+        req_slots = None if max_slots is None else _require_int(max_slots, "max_slots")
+        req_budget = None if vram_budget is None else _require_int(vram_budget, "vram_budget")
+        if sc < 0 or (req_slots is not None and req_slots < 0) or (req_budget is not None and req_budget < 0):
+            raise ValueError("max_slots, vram_budget, and scratch_slots must be >= 0.")
 
-        target_slots = self._resolve_target_slots(
-            max_slots=max_slots, vram_budget=vram_budget, sc=sc
-        )
-        cold = max(0, self._total_items - target_slots)
-        is_hybrid = target_slots > 0 and cold > 0
-        host_slots = cold + 1 if is_hybrid else cold
-
-        if host_slots > 0:
+        layout = self._raw.plan(req_slots, req_budget, sc)
+        if int(layout["host_slots"]) > 0:
             if self.device.type == "cpu" and self.host.runtime.backend != "fake":
                 raise ValueError("Mapped host fallback on device='cpu' requires GpuRuntime.fake().")
             if self.device.type == "cuda" and self.host.runtime.backend == "fake":
@@ -765,93 +957,35 @@ class SlabPool:
         if self.is_loaded or bool(self._raw.stats()["poisoned"]):
             self.unload()
 
-        stride = self.schema.record_stride
-        dev_idx = 0 if self.device.type != "cuda" else int(self.device.index or 0)
-        host_buf = (
-            self.host.runtime.alloc_mapped_host(host_slots * stride) if host_slots > 0 else None
-        )
-
-        with torch.inference_mode(False), self._device_ctx():
-            new_slab = (
-                torch.empty((target_slots, stride), dtype=torch.uint8, device=self.device)
-                if target_slots > 0
-                else None
-            )
-            new_scratch = (
-                torch.empty((sc, stride), dtype=torch.uint8, device=self.device) if sc > 0 else None
-            )
-            new_host_slab = (
-                torch.from_dlpack(host_buf.as_dlpack(dev_idx)).view(host_slots, stride)
-                if host_buf is not None
-                else None
-            )
-            new_vram_views = None if new_slab is None else _make_slab_views(new_slab, self.schema)
-            new_scratch_views = (
-                None if new_scratch is None else _make_slab_views(new_scratch, self.schema)
-            )
-            new_host_views = (
-                None if new_host_slab is None else _make_slab_views(new_host_slab, self.schema)
-            )
-            new_vram_maps_buf = (
-                torch.full((self._total_items,), -1, dtype=torch.int32, device=self.device)
-                if target_slots > 0
-                else None
-            )
-            new_host_maps_buf = (
-                torch.full((self._total_items,), -1, dtype=torch.int32, device=self.device)
-                if host_slots > 0
-                else None
-            )
-            new_hit_counts_buf = (
-                torch.zeros((self._total_items,), dtype=torch.int32, device=self.device)
-                if is_hybrid
-                else None
-            )
-            if self._copy_stream_obj is not None:
-                self._copy_stream_obj.wait_stream(torch.cuda.current_stream(self.device))
-                if new_scratch is not None:
-                    new_scratch.record_stream(self._copy_stream_obj)
-
+        b, host_buf = self._alloc_load_buffers(layout)
+        ptr = lambda t: 0 if t is None else int(t.data_ptr())  # noqa: E731
         self._raw.load(
-            0 if new_slab is None else int(new_slab.data_ptr()),
-            target_slots,
-            0 if new_scratch is None else int(new_scratch.data_ptr()),
-            sc,
+            int(layout["plan_id"]),
+            ptr(b.vram_slab),
+            ptr(b.scratch),
             host_buf,
-            host_slots,
-            0 if new_vram_maps_buf is None else int(new_vram_maps_buf.data_ptr()),
-            0 if new_host_maps_buf is None else int(new_host_maps_buf.data_ptr()),
-            0 if new_hit_counts_buf is None else int(new_hit_counts_buf.data_ptr()),
+            ptr(b.vram_maps),
+            ptr(b.host_maps),
+            ptr(b.hit_counts),
             self._copy_stream_handle(),
+            ptr(b.vram_payload),
+            ptr(b.scratch_payload),
+            ptr(b.vram_offsets),
+            ptr(b.host_offsets),
+            ptr(b.scratch_offsets),
         )
-        self._vram_slab = new_slab
-        self._scratch = new_scratch
-        self._host_slab = new_host_slab
-        self._vram_views = new_vram_views
-        self._scratch_views = new_scratch_views
-        self._host_views = new_host_views
-        self._vram_maps_buf = new_vram_maps_buf
-        self._host_maps_buf = new_host_maps_buf
-        self._hit_counts_buf = new_hit_counts_buf
-        self._vram_slot_maps = self._slice_flat(new_vram_maps_buf)
-        self._host_slot_maps = self._slice_flat(new_host_maps_buf)
-        self._hit_counts = self._slice_flat(new_hit_counts_buf)
-        return target_slots
+        self._bufs = b
+        self._vram_slot_maps = self._slice_flat(b.vram_maps)
+        self._host_slot_maps = self._slice_flat(b.host_maps)
+        self._hit_counts = self._slice_flat(b.hit_counts)
+        return int(layout["initial_vram_items"])
 
     def unload(self) -> None:
         """Free GPU slabs, mapped host slab, and poisoned state while keeping groups registered."""
         if not self.is_loaded and not bool(self._raw.stats()["poisoned"]):
             return
         self._raw.unload([self._compute_stream_handle(), self._copy_stream_handle()])
-        self._vram_slab = None
-        self._scratch = None
-        self._host_slab = None
-        self._vram_views = None
-        self._scratch_views = None
-        self._host_views = None
-        self._vram_maps_buf = None
-        self._host_maps_buf = None
-        self._hit_counts_buf = None
+        self._bufs = None
         self._vram_slot_maps.clear()
         self._host_slot_maps.clear()
         self._hit_counts.clear()
@@ -859,55 +993,116 @@ class SlabPool:
     def _validate_group_items(
         self,
         items: Sequence[Mapping[str, SlabFieldSource]],
-    ) -> list[list[tuple[int, WeightSource]]]:
-        validated_records: list[list[tuple[int, WeightSource]]] = []
+    ) -> list[_ValidatedItemRecord]:
+        validated_records: list[_ValidatedItemRecord] = []
         proj_cpu_slots: dict[str, dict[str, list[torch.Tensor]]] = {}
         proj_by_name: dict[str, _QuantizedProjectionLayout] = {}
         shell_cache: dict[tuple[str, tuple[tuple[str, int], ...]], QuantizedWeight] = {}
+        num_off = self.schema.num_offset_tables
 
         for idx, item_map in enumerate(items):
-            record_fields: list[tuple[int, WeightSource]] = []
+            meta_fields: list[tuple[int, WeightSource]] = []
+            var_by_table: list[WeightSource | None] = [None] * num_off
             for entry in self.schema._entries:
                 if entry.name not in item_map:
                     raise ValueError(f"Item {idx} missing schema field {entry.name!r}.")
                 val = item_map[entry.name]
                 if isinstance(entry, FieldSpec):
-                    record_fields.append(_validate_plain_field(idx, entry, val))
+                    meta_fields.append(_validate_plain_field(idx, entry, val))
                 else:
-                    packed, cpu_slots = _validate_quantized_projection(idx, entry, val, shell_cache)
-                    record_fields.extend(packed)
+                    packed_fixed, var_sources, cpu_slots = _validate_quantized_projection(
+                        idx, entry, val, shell_cache
+                    )
+                    meta_fields.extend(packed_fixed)
+                    for table_idx, src in var_sources:
+                        var_by_table[table_idx] = src
                     if cpu_slots:
                         proj_by_name[entry.name] = entry
                         per_slot = proj_cpu_slots.setdefault(entry.name, {})
                         for sn, tensor in cpu_slots.items():
                             per_slot.setdefault(sn, []).append(tensor)
-            validated_records.append(record_fields)
+            validated_records.append(self._pack_item_record(meta_fields, var_by_table))
 
-        num_items = len(items)
+        self._validate_stacked_cpu_slots(validated_records, proj_cpu_slots, proj_by_name)
+        return validated_records
+
+    @staticmethod
+    def _pack_item_record(
+        meta_fields: list[tuple[int, WeightSource]],
+        var_by_table: Sequence[WeightSource | None],
+    ) -> _ValidatedItemRecord:
+        if not var_by_table:
+            return _ValidatedItemRecord(
+                meta_fields=meta_fields,
+                payload_fields=None,
+                payload_nbytes=0,
+                sub_offsets=[],
+            )
+        payload_fields: list[tuple[int, WeightSource]] = []
+        sub_offsets: list[int] = []
+        cursor = 0
+        for src in var_by_table:
+            assert src is not None
+            sub_off = _align_up(cursor, _FIELD_ALIGN)
+            payload_fields.append((sub_off, src))
+            sub_offsets.append(sub_off)
+            cursor = sub_off + src.nbytes
+        return _ValidatedItemRecord(
+            meta_fields=meta_fields,
+            payload_fields=payload_fields,
+            payload_nbytes=_align_up(cursor, 4),
+            sub_offsets=sub_offsets,
+        )
+
+    def _validate_stacked_cpu_slots(
+        self,
+        records: Sequence[_ValidatedItemRecord],
+        proj_cpu_slots: Mapping[str, Mapping[str, list[torch.Tensor]]],
+        proj_by_name: Mapping[str, _QuantizedProjectionLayout],
+    ) -> None:
+        if not proj_cpu_slots:
+            return
+        num_items = len(records)
+        num_off = self.schema.num_offset_tables
+        item_bases: list[int] = []
+        group_payload_bytes = 0
+        if num_off > 0:
+            for rec in records:
+                item_bases.append(group_payload_bytes)
+                group_payload_bytes += _align_up(rec.payload_nbytes, _FIELD_ALIGN)
         for proj_name, slot_lists in proj_cpu_slots.items():
             proj = proj_by_name[proj_name]
             with torch.inference_mode(False):
                 meta_slab = torch.empty(
                     (num_items, self.schema.record_stride), dtype=torch.uint8, device="meta"
                 )
-                shell_3d = _wrap_quantized_slab(meta_slab, proj)
+                meta_payload = (
+                    torch.empty((group_payload_bytes,), dtype=torch.uint8, device="meta")
+                    if proj.variable_slots
+                    else None
+                )
+                meta_offsets = (
+                    torch.empty((num_off, num_items), dtype=torch.int64, device="meta")
+                    if proj.variable_slots
+                    else None
+                )
+                shell_3d = _wrap_quantized_slab(
+                    meta_slab, proj, payload_arena=meta_payload, slot_offsets=meta_offsets
+                )
             cpu_payload = {sn: torch.stack(ts, dim=0) for sn, ts in slot_lists.items()}
-            slot_offsets_by_name = {sn: fs.record_offset for sn, fs in proj.slot_fields}
-            for payload_slot, offset_slot in proj.variable_storage_slots:
-                cpu_payload[offset_slot] = (
-                    torch.arange(num_items, dtype=torch.int64) * self.schema.record_stride
-                    + slot_offsets_by_name[payload_slot]
+            for _, offset_slot, table_idx in proj.variable_slots:
+                cpu_payload[offset_slot] = torch.tensor(
+                    [item_bases[i] + records[i].sub_offsets[table_idx] for i in range(num_items)],
+                    dtype=torch.int64,
                 )
             shell_3d.validate_cpu_slots(cpu_payload)
-
-        return validated_records
 
     def register_group(
         self,
         group_id: Hashable,
         items: Sequence[Mapping[str, SlabFieldSource]],
     ) -> None:
-        """Register one group's items as 1-DMA packed records while unloaded."""
+        """Register one group's items as packed records while unloaded."""
         if self.is_loaded:
             raise RuntimeError(
                 "cannot register_group while SlabPool is loaded; call unload() first."
@@ -918,17 +1113,30 @@ class SlabPool:
             raise ValueError("items must be non-empty.")
 
         gid = len(self._group_id_to_int)
-        validated_fields = self._validate_group_items(items)
+        validated_records = self._validate_group_items(items)
 
-        weight_ids: list[int] = []
+        meta_wids: list[int] = []
+        payload_wids: list[int] = []
         try:
-            for fields in validated_fields:
-                weight_ids.append(
-                    self.host.register_packed_record(self.schema.record_stride, fields)
+            for rec in validated_records:
+                meta_wids.append(
+                    self.host.register_packed_record(self.schema.record_stride, rec.meta_fields)
                 )
-            self._raw.register_group(gid, weight_ids)
+                if rec.payload_fields is not None:
+                    payload_wids.append(
+                        self.host.register_packed_record(rec.payload_nbytes, rec.payload_fields)
+                    )
+            if self.schema.has_variable_arena:
+                self._raw.register_group(
+                    gid,
+                    meta_wids,
+                    payload_wids,
+                    [rec.sub_offsets for rec in validated_records],
+                )
+            else:
+                self._raw.register_group(gid, meta_wids)
         except BaseException:
-            for wid in weight_ids:
+            for wid in (*meta_wids, *payload_wids):
                 with contextlib.suppress(Exception):
                     self.host.unregister(wid)
             raise
@@ -958,8 +1166,8 @@ class SlabPool:
         self._raw.begin_session()
         try:
             yield SlabViews(
-                vram_views=self._vram_views,
-                host_views=self._host_views,
+                vram_views=self.vram_views,
+                host_views=self.host_views,
                 vram_slot_maps=MappingProxyType(
                     {g: self._vram_slot_maps[g] for g in names if g in self._vram_slot_maps}
                 ),
@@ -969,8 +1177,8 @@ class SlabPool:
                 hit_counts=MappingProxyType(
                     {g: self._hit_counts[g] for g in names if g in self._hit_counts}
                 ),
-                vram_slab=self._vram_slab,
-                host_slab=self._host_slab,
+                vram_slab=self.vram_slab,
+                host_slab=self.host_slab,
                 record_stride=self.schema.record_stride,
             )
         finally:
@@ -1001,7 +1209,8 @@ class SlabPool:
             hit_pairs, remaining = self._raw.acquire_vram_hits(gid, ids)
             wave_idx = 0
             if hit_pairs:
-                assert self._vram_views is not None
+                v_views = self.vram_views
+                assert v_views is not None
                 hit_sids = tuple(s for _, s in hit_pairs)
                 try:
                     wave_map = (
@@ -1015,7 +1224,7 @@ class SlabPool:
                         item_ids=tuple(e for e, _ in hit_pairs),
                         slot_ids=hit_sids,
                         item_to_slot=wave_map,
-                        views=self._vram_views,
+                        views=v_views,
                         is_hit_wave=True,
                         in_scratch=False,
                     )
@@ -1029,7 +1238,8 @@ class SlabPool:
                     raise RuntimeError(
                         f"No available scratch slots for group {group_id!r} items {remaining}."
                     )
-                assert self._scratch_views is not None
+                sc_views = self.scratch_views
+                assert sc_views is not None
                 sids = tuple(s for _, s in pairs)
                 try:
                     yield SlabWave(
@@ -1038,7 +1248,7 @@ class SlabPool:
                         item_ids=tuple(e for e, _ in pairs),
                         slot_ids=sids,
                         item_to_slot=self._build_wave_map(group_id, pairs),
-                        views=self._scratch_views,
+                        views=sc_views,
                         is_hit_wave=False,
                         in_scratch=True,
                     )

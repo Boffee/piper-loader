@@ -177,20 +177,36 @@ class SlabPool:
         tickets: TicketRing,
         record_stride: int,
         policy: str = "s3_fifo",
+        num_offset_tables: int = 0,
     ) -> None: ...
-    def register_group(self, group_id: int, item_weights: Sequence[int]) -> None: ...
+    def register_group(
+        self,
+        group_id: int,
+        item_weights: Sequence[int],
+        payload_weights: Sequence[int] | None = None,
+        sub_offsets: Sequence[Sequence[int]] | None = None,
+    ) -> None: ...
+    def plan(
+        self,
+        max_slots: int | None = None,
+        vram_budget: int | None = None,
+        scratch_slots: int = 0,
+    ) -> dict[str, Any]: ...
     def load(
         self,
+        plan_id: int,
         slab_ptr: int,
-        max_slots: int,
         scratch_ptr: int,
-        scratch_slots: int,
         host_slab: MappedHostBuffer | None,
-        host_slots: int,
         gpu_vram_maps_ptr: int,
         gpu_host_maps_ptr: int,
         gpu_hit_counts_ptr: int,
         copy_stream: int,
+        vram_payload_ptr: int = 0,
+        scratch_payload_ptr: int = 0,
+        gpu_vram_offsets_ptr: int = 0,
+        gpu_host_offsets_ptr: int = 0,
+        gpu_scratch_offsets_ptr: int = 0,
     ) -> None: ...
     def unload(self, quiesce_streams: Sequence[int] = ...) -> None: ...
     def begin_session(self) -> None: ...
