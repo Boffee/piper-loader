@@ -1,4 +1,4 @@
-"""Tests for ExpertPool hybrid exclusive VRAM + GPU-mapped pinned host mode, DLPack export, and promote()."""
+"""Tests for SlabPool hybrid exclusive VRAM + GPU-mapped pinned host mode, DLPack export, and promote()."""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ import torch
 from piper_kernels.ops import moe_ffn, prepare_input
 
 from piper_loader import (
-    ExpertPool,
+    SlabPool,
     GpuRuntime,
     HostStore,
     SafetensorsIndex,
     SlotSchema,
     TicketRing,
 )
-from tests.test_experts_lifecycle import (
+from tests.test_slab_pool_lifecycle import (
     _make_int8_experts,
     _make_varrow_trellis_experts,
     _slice_int8_3d,
@@ -28,7 +28,7 @@ from tests.test_slicing_and_reshape import _write_safetensors
 
 
 def _assert_exclusive_coverage(
-    pool: ExpertPool,
+    pool: SlabPool,
     raw: dict[str, torch.Tensor],
     groups: tuple[str, ...],
     num_experts: int,
@@ -51,7 +51,7 @@ def _assert_exclusive_coverage(
                 assert pool.host_views is not None and hsid not in seen_host
                 seen_host.add(hsid)
                 torch.testing.assert_close(pool.host_views["w"][hsid], raw[f"{g}.e{e}"])
-    assert len(seen_vram) == min(pool.max_slots, pool.total_registered_experts)
+    assert len(seen_vram) == min(pool.max_slots, pool.total_registered_items)
     expected_host = len(seen_host) + (1 if pool.max_slots > 0 and seen_host else 0)
     assert pool.host_slots == expected_host
 
@@ -101,7 +101,7 @@ def test_expert_pool_hybrid_zero_vram_mode_and_guards(tmp_path: Path) -> None:
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
     with pytest.raises(ValueError, match="registered group"):
         pool.load(max_slots=2)
 
@@ -119,7 +119,7 @@ def test_expert_pool_hybrid_zero_vram_mode_and_guards(tmp_path: Path) -> None:
     assert pool.promote(max_promotions=2) == 0
 
     with pool.waves("L0", [0, 1, 2, 3]) as ws:
-        seen = [eid for w in ws for eid in w.expert_ids]
+        seen = [eid for w in ws for eid in w.item_ids]
         assert sorted(seen) == [0, 1, 2, 3]
 
     pool.unload()
@@ -139,7 +139,7 @@ def test_expert_pool_hybrid_mapped_fallback_cpu_lifecycle_and_promote(tmp_path: 
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    pool = ExpertPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
     for layer in range(2):
         pool.register_group(f"L{layer}", [{"w": idx[f"L{layer}.e{e}"]} for e in range(4)])
 
@@ -193,12 +193,12 @@ def test_expert_pool_hybrid_mapped_fallback_cpu_lifecycle_and_promote(tmp_path: 
     reads_before = host.stats.disk_reads
     with pool.waves("L1", [0, 1, 2, 3]) as ws:
         for w in ws:
-            for eid, sid in zip(w.expert_ids, w.slot_ids, strict=True):
+            for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
                 torch.testing.assert_close(w.views["w"][sid], raw[f"L1.e{eid}"])
     assert host.stats.disk_reads == reads_before
 
     pool.unload()
-    # Stale ExpertViews `h` keeps mapped host memory alive (zero UAF) until dropped.
+    # Stale SlabViews `h` keeps mapped host memory alive (zero UAF) until dropped.
     assert rt.fake_stats()["live_mapped_allocs"] == 1
     del h
     gc.collect()
@@ -213,7 +213,7 @@ def test_expert_pool_failed_promotion_poisons_until_unload() -> None:
     raw = {f"L0.e{e}": torch.randn(8, dtype=torch.float32) for e in range(4)}
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    pool = ExpertPool(host, schema, device="cpu", policy="lru", tickets=TicketRing(rt))
+    pool = SlabPool(host, schema, device="cpu", policy="lru", tickets=TicketRing(rt))
     pool.register_group("L0", [{"w": raw[f"L0.e{e}"]} for e in range(4)])
     pool.load(max_slots=2)
 
@@ -253,7 +253,7 @@ def test_expert_pool_hybrid_policies_pinning_capture_and_full_vram_mode() -> Non
     for policy in ("w_tinylfu", "lru"):
         rt = GpuRuntime.fake()
         host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-        pool = ExpertPool(host, schema, device="cpu", policy=policy, tickets=TicketRing(rt))
+        pool = SlabPool(host, schema, device="cpu", policy=policy, tickets=TicketRing(rt))
         for layer in range(2):
             pool.register_group(f"L{layer}", [{"w": raw[f"L{layer}.e{e}"]} for e in range(4)])
 
@@ -313,13 +313,13 @@ def _make_hybrid_format_cases(
     r_gu1, r_dn1, e_i8_1 = _make_int8_experts(
         num_e, hidden_size=hidden, intermediate_size=inter, group_size=64, seed=52
     )
-    schema_i8 = SlotSchema.from_experts([*e_i8_0, *e_i8_1])
+    schema_i8 = SlotSchema.from_items([*e_i8_0, *e_i8_1])
     cases.append(("convrot_int8", schema_i8, [(r_gu0, r_dn0), (r_gu1, r_dn1)], [e_i8_0, e_i8_1]))
 
     # 2. 1-D Variable-Row ConvRot Trellis
     t_gu0, t_dn0, e_tv0 = _make_varrow_trellis_experts(num_e, hidden_size=hidden, intermediate_size=inter, seed=71)
     t_gu1, t_dn1, e_tv1 = _make_varrow_trellis_experts(num_e, hidden_size=hidden, intermediate_size=inter, seed=72)
-    schema_tv = SlotSchema.from_experts([*e_tv0, *e_tv1])
+    schema_tv = SlotSchema.from_items([*e_tv0, *e_tv1])
     cases.append(("trellis_varrow", schema_tv, [(t_gu0, t_dn0), (t_gu1, t_dn1)], [e_tv0, e_tv1]))
     return cases
 
@@ -342,7 +342,7 @@ def _verify_gpu_hybrid_graph_case(
     ones: torch.Tensor,
 ) -> None:
     y_refs = [moe_ffn(x, gu.to(device), dn.to(device), topk_ids, topk_w) for gu, dn in refs_cpu]
-    pool = ExpertPool(host, schema, device=device)
+    pool = SlabPool(host, schema, device=device)
     pool.register_group("L0", layer_experts[0])
     pool.register_group("L1", layer_experts[1])
     assert pool.load(max_slots=4, scratch_slots=2) == 4
@@ -440,7 +440,7 @@ def test_gpu_hybrid_zero_vram_mapped_host_bit_exact() -> None:
     for tag, schema_case, refs_case, layers_case in _make_hybrid_format_cases(hidden, inter):
         ref_gu0, ref_dn0 = refs_case[0]
         y_ref0 = moe_ffn(x, ref_gu0.to(device), ref_dn0.to(device), topk_ids, topk_w)
-        pool0 = ExpertPool(host, schema_case, device=device)
+        pool0 = SlabPool(host, schema_case, device=device)
         pool0.register_group("L0", layers_case[0])
         assert pool0.load(max_slots=0) == 0
         with pool0.views() as h0:
@@ -460,21 +460,21 @@ def test_gpu_hybrid_zero_vram_mapped_host_bit_exact() -> None:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")
 def test_multi_gpu_hybrid_mapped_strict_device_scoping() -> None:
-    """Two hybrid ExpertPools on cuda:0 and cuda:1 stay strictly isolated under opposite global devices."""
+    """Two hybrid SlabPools on cuda:0 and cuda:1 stay strictly isolated under opposite global devices."""
     torch.manual_seed(97)
     hidden, inter = 256, 256
     ref_gu, ref_dn, experts = _make_int8_experts(4, hidden_size=hidden, intermediate_size=inter, group_size=64, seed=97)
-    schema = SlotSchema.from_experts(experts)
+    schema = SlotSchema.from_items(experts)
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
 
     try:
         torch.cuda.set_device(1)
-        p0 = ExpertPool(host, schema, device="cuda:0")
+        p0 = SlabPool(host, schema, device="cuda:0")
         p0.register_group("L0", experts[:2])
         p0.load(max_slots=1)
 
         torch.cuda.set_device(0)
-        p1 = ExpertPool(host, schema, device="cuda:1")
+        p1 = SlabPool(host, schema, device="cuda:1")
         p1.register_group("L0", experts[2:])
         p1.load(max_slots=1)
 

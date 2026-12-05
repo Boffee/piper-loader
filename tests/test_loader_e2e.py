@@ -1,4 +1,4 @@
-"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, ExpertPool)."""
+"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, SlabPool)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from torch import nn
 
 from piper_loader import (
     Adapter,
-    ExpertPool,
+    SlabPool,
     GpuRuntime,
     HostStore,
     ModelLoader,
@@ -260,7 +260,7 @@ def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Pat
 
     for policy in ("s3_fifo", "w_tinylfu", "lru"):
         rt, ring, host = _make_fake_host()
-        pool = ExpertPool(host, schema, device="cpu", policy=policy, tickets=ring)
+        pool = SlabPool(host, schema, device="cpu", policy=policy, tickets=ring)
         for layer in range(2):
             pool.register_group(
                 f"L{layer}",
@@ -304,7 +304,7 @@ def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Pat
         with pool.waves("L1", [0, 1, 2, 3]) as ws:
             for w in ws:
                 saw_scratch = saw_scratch or w.in_scratch
-                for eid, sid in zip(w.expert_ids, w.slot_ids, strict=True):
+                for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
                     torch.testing.assert_close(
                         w.views["scale"][sid], raw_tensors[f"L1.e{eid}.scale"]
                     )

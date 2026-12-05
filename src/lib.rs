@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DEFAULT_RING_CAPACITY, DEFAULT_STAGING_BYTES, DynamicGpuRuntime, ExpertLoadArgs, ExpertPool,
-    FakeGpuRuntime, GatherJob, GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig,
-    IndexedFileTensor, IndexedFileTensorConfig, LoaderError, MappedHostBuffer, MappedHostLease,
-    PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle,
-    TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
+    DEFAULT_RING_CAPACITY, DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob,
+    GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor,
+    IndexedFileTensorConfig, LoaderError, MappedHostBuffer, MappedHostLease, PackedField,
+    PackedFieldSource, PolicyKind, SafetensorsIndex, SlabLoadArgs, SlabPool, SliceLayout,
+    StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -775,7 +775,7 @@ impl PyHostStore {
         })
     }
 
-    /// Register a 1-DMA packed expert record.
+    /// Register a 1-DMA packed slab record.
     ///
     /// `file_fields`: list of `(record_offset, index, slice)`.
     /// `mem_fields`: list of `(record_offset, bytes)`.
@@ -937,15 +937,15 @@ impl PyHostStore {
     }
 }
 
-// --- ExpertPool -------------------------------------------------------------
+// --- SlabPool ---------------------------------------------------------------
 
-#[pyclass(name = "ExpertPool")]
-struct PyExpertPool {
-    inner: Arc<ExpertPool>,
+#[pyclass(name = "SlabPool")]
+struct PySlabPool {
+    inner: Arc<SlabPool>,
 }
 
 #[pymethods]
-impl PyExpertPool {
+impl PySlabPool {
     #[new]
     #[pyo3(signature = (host, tickets, record_stride, policy = "s3_fifo"))]
     fn new(
@@ -959,7 +959,7 @@ impl PyExpertPool {
                 "unknown policy {policy:?}; expected 's3_fifo', 'w_tinylfu', or 'lru'"
             ))
         })?;
-        let inner = ExpertPool::new(
+        let inner = SlabPool::new(
             host.inner.clone(),
             tickets.inner.clone(),
             record_stride,
@@ -971,8 +971,8 @@ impl PyExpertPool {
         })
     }
 
-    fn register_group(&self, group_id: u32, expert_weights: Vec<u64>) -> PyResult<()> {
-        let weights = expert_weights.into_iter().map(WeightId).collect();
+    fn register_group(&self, group_id: u32, item_weights: Vec<u64>) -> PyResult<()> {
+        let weights = item_weights.into_iter().map(WeightId).collect();
         self.inner
             .register_group(group_id, weights)
             .map_err(to_py_err)
@@ -1008,7 +1008,7 @@ impl PyExpertPool {
         let pool = self.inner.clone();
         let host_buf = host_slab.map(|b| Arc::clone(&b.inner));
         py.detach(move || {
-            pool.load(ExpertLoadArgs {
+            pool.load(SlabLoadArgs {
                 slab_ptr,
                 max_slots,
                 scratch_ptr,
@@ -1059,14 +1059,10 @@ impl PyExpertPool {
         .map_err(to_py_err)
     }
 
-    fn acquire_vram_hits(
-        &self,
-        group_id: u32,
-        active_expert_ids: Vec<u32>,
-    ) -> PyResult<PyWaveTuple> {
+    fn acquire_vram_hits(&self, group_id: u32, active_item_ids: Vec<u32>) -> PyResult<PyWaveTuple> {
         let res = self
             .inner
-            .acquire_vram_hits(group_id, &active_expert_ids)
+            .acquire_vram_hits(group_id, &active_item_ids)
             .map_err(to_py_err)?;
         Ok((res.pairs, res.remaining))
     }
@@ -1075,7 +1071,7 @@ impl PyExpertPool {
         &self,
         py: Python<'_>,
         group_id: u32,
-        expert_ids: Vec<u32>,
+        item_ids: Vec<u32>,
         copy_stream: usize,
         compute_stream: usize,
     ) -> PyResult<PyWaveTuple> {
@@ -1084,7 +1080,7 @@ impl PyExpertPool {
             .detach(move || {
                 pool.stage_scratch(
                     group_id,
-                    &expert_ids,
+                    &item_ids,
                     StreamHandle(copy_stream),
                     StreamHandle(compute_stream),
                 )
@@ -1099,15 +1095,13 @@ impl PyExpertPool {
             .map_err(to_py_err)
     }
 
-    fn pin_experts(&self, group_id: u32, expert_ids: Vec<u32>) -> PyResult<usize> {
-        self.inner
-            .pin_experts(group_id, &expert_ids)
-            .map_err(to_py_err)
+    fn pin_items(&self, group_id: u32, item_ids: Vec<u32>) -> PyResult<usize> {
+        self.inner.pin_items(group_id, &item_ids).map_err(to_py_err)
     }
 
-    fn unpin_experts(&self, group_id: u32, expert_ids: Vec<u32>) -> PyResult<usize> {
+    fn unpin_items(&self, group_id: u32, item_ids: Vec<u32>) -> PyResult<usize> {
         self.inner
-            .unpin_experts(group_id, &expert_ids)
+            .unpin_items(group_id, &item_ids)
             .map_err(to_py_err)
     }
 
@@ -1359,7 +1353,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMappedHostBuffer>()?;
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
-    m.add_class::<PyExpertPool>()?;
+    m.add_class::<PySlabPool>()?;
     m.add_class::<PyGatherJob>()?;
     m.add_class::<PyIndexedFileTensor>()?;
     Ok(())

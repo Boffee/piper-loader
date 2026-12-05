@@ -14,7 +14,7 @@ from torch import nn
 import piper_loader
 from piper_loader import (
     Adapter,
-    ExpertPool,
+    SlabPool,
     GpuRuntime,
     HostStore,
     ModelLoader,
@@ -242,7 +242,7 @@ def test_expert_pool_multi_wave_overflow_and_ticket_wraparound() -> None:
     torch.manual_seed(4)
     rt, ring, host = _fake_stack(ring_cap=4)
     schema = SlotSchema({"w": (torch.float32, (8,))})
-    pool = ExpertPool(host, schema, device="cpu", tickets=ring)
+    pool = SlabPool(host, schema, device="cpu", tickets=ring)
     experts = [{"w": torch.full((8,), float(i))} for i in range(6)]
     pool.register_group("L0", experts)
     pool.load(max_slots=2, scratch_slots=2)
@@ -252,7 +252,7 @@ def test_expert_pool_multi_wave_overflow_and_ticket_wraparound() -> None:
     seen_eids: list[int] = []
     with pool.waves("L0", [0, 1, 2, 3, 4, 5]) as ws:
         for w in ws:
-            for eid, sid in zip(w.expert_ids, w.slot_ids, strict=True):
+            for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
                 torch.testing.assert_close(w.views["w"][sid], torch.full((8,), float(eid)))
                 seen_eids.append(eid)
     assert sorted(seen_eids) == [0, 1, 2, 3, 4, 5]
@@ -385,7 +385,7 @@ def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> N
     rt = GpuRuntime.auto()
     ring = TicketRing(rt)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    pool = ExpertPool(host, schema, device=device, tickets=ring)
+    pool = SlabPool(host, schema, device=device, tickets=ring)
     for layer in range(2):
         pool.register_group(
             f"L{layer}",
@@ -428,7 +428,7 @@ def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> N
         seen = 0
         for w in ws:
             torch.cuda.synchronize(device)
-            for eid, sid in zip(w.expert_ids, w.slot_ids, strict=True):
+            for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
                 torch.testing.assert_close(w.views["scale"][sid].cpu(), raw[f"L1.e{eid}.scale"])
                 seen += 1
         assert seen == 4

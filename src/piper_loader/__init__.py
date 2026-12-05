@@ -1,4 +1,4 @@
-"""Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, DiT streamer, and MoE slab pool."""
+"""Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, DiT streamer, and GPU slab pool."""
 
 from ._core import CheckpointError
 from .adapters import (
@@ -23,14 +23,6 @@ from .checkpoint import (
     prepare_quantized_export,
 )
 from .collectives import CollectiveGroup, CollectiveTransportSelection
-from .experts import (
-    ExpertPool,
-    ExpertProjectionSource,
-    ExpertViews,
-    ExpertWave,
-    FieldSpec,
-    SlotSchema,
-)
 from .host_store import (
     GpuRuntime,
     HostStore,
@@ -47,6 +39,14 @@ from .quantized import (
     register_quantized,
     register_quantized_tensor,
 )
+from .slab_pool import (
+    FieldSpec,
+    SlabFieldSource,
+    SlabPool,
+    SlabViews,
+    SlabWave,
+    SlotSchema,
+)
 
 __all__ = [
     "PIPER_QUANT_FORMAT_VERSION",
@@ -58,10 +58,6 @@ __all__ = [
     "CheckpointValue",
     "CollectiveGroup",
     "CollectiveTransportSelection",
-    "ExpertPool",
-    "ExpertProjectionSource",
-    "ExpertViews",
-    "ExpertWave",
     "FieldSpec",
     "FileSlice",
     "GatherTicket",
@@ -73,6 +69,10 @@ __all__ = [
     "QuantizedSpec",
     "RegisteredQuantized",
     "SafetensorsIndex",
+    "SlabFieldSource",
+    "SlabPool",
+    "SlabViews",
+    "SlabWave",
     "SlotSchema",
     "TicketRing",
     "WeightSource",
