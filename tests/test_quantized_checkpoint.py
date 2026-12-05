@@ -234,15 +234,21 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
     dense_loaded = open_checkpoint(dense_ckpt)
     assert list(dense_loaded.keys()) == ["w"] and isinstance(dense_loaded["w"], FileSlice)
 
-    # Export collision & type guards.
-    with pytest.raises(ValueError, match="collision"):
-        prepare_quantized_export({"a": q_i8_static, "a.qdata": norm_w})
-    with pytest.raises(ValueError, match="collision"):
-        prepare_quantized_export({"a.qdata": norm_w, "a": q_i8_static})
-    with pytest.raises(ValueError, match="collision"):
-        prepare_quantized_export({"a": q_i8_static, "a.qdata": q_tr_2d})
-    with pytest.raises(ValueError, match="collision"):
-        prepare_quantized_export({"a.qdata": q_tr_2d, "a": q_i8_static})
+    # Export collision (required + absent optional slots in both orders) & type guards.
+    q_i8_dyn = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
+    for bad_export in (
+        {"a": q_i8_static, "a.qdata": norm_w},
+        {"a.qdata": norm_w, "a": q_i8_static},
+        {"a": q_i8_static, "a.qdata": q_tr_2d},
+        {"a.qdata": q_tr_2d, "a": q_i8_static},
+        {"a": q_i8_dyn, "a.act_per_tensor_scale": torch.tensor(0.5, dtype=torch.float32)},
+        {"a.act_per_tensor_scale": torch.tensor(0.5, dtype=torch.float32), "a": q_i8_dyn},
+        {"a": q_i8_dyn, "a.act_per_tensor_scale": q_tr_2d},
+        {"a": q_tr_2d, "a.slot_offsets": torch.zeros((1,), dtype=torch.int64)},
+        {"a.slot_offsets": torch.zeros((1,), dtype=torch.int64), "a": q_tr_2d},
+    ):
+        with pytest.raises(ValueError, match="collision"):
+            prepare_quantized_export(bad_export)
     with pytest.raises(TypeError, match=r"torch\.Tensor or QuantizedWeight"):
         prepare_quantized_export({"a": "bad"})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="non-empty strings"):

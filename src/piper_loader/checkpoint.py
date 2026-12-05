@@ -652,21 +652,29 @@ def prepare_quantized_export(
     """
     flat_tensors: dict[str, torch.Tensor] = {}
     quantized: dict[str, QuantizedWeight] = {}
+    reserved: set[str] = set()
 
     for key, value in state.items():
         if not isinstance(key, str) or not key:
             raise ValueError("Checkpoint tensor keys must be non-empty strings.")
-        if key in flat_tensors:
-            raise ValueError(f"Export key collision on {key!r}.")
         if isinstance(value, QuantizedWeight):
             storage, _ = value.as_storage()
+            opt_slots = type(value).optional_tensor_data_names
+            claimed = {
+                key,
+                *(f"{key}.{slot}" for slot in storage),
+                *(f"{key}.{slot}" for slot in opt_slots),
+            }
+            if conflict := claimed & reserved:
+                raise ValueError(f"Export key collision on {sorted(conflict)[0]!r}.")
+            reserved.update(claimed)
             quantized[key] = value
             for slot, tensor in storage.items():
-                flat_key = f"{key}.{slot}"
-                if flat_key in flat_tensors or flat_key in quantized:
-                    raise ValueError(f"Export key collision on {flat_key!r}.")
-                flat_tensors[flat_key] = tensor
+                flat_tensors[f"{key}.{slot}"] = tensor
         elif isinstance(value, torch.Tensor):
+            if key in reserved:
+                raise ValueError(f"Export key collision on {key!r}.")
+            reserved.add(key)
             flat_tensors[key] = value
         else:
             raise TypeError(
