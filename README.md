@@ -23,13 +23,13 @@ online LoRA hot-swapping for **Piper Engine**.
     CUDA/HIP Graph all-resident mode, `load(vram_budget=...)`, `set_vram_budget`,
     `unload`, and overlapped ping-pong streaming backed by `HostStore.transfer_batch`,
     with no hidden `nn.Module` hooks).
-  - `ExpertPool` + `MoESlotLayout` — unified CUDA/HIP Graph-safe MoE pool
+  - `ExpertPool` + `SlotSchema` — unified CUDA/HIP Graph-safe MoE pool
     covering full-VRAM (500+ TPS), hybrid exclusive VRAM + GPU-mapped pinned
     host (`1.0x` placement), and 0-VRAM modes through one `load(vram_budget=...)`
     / `views()` -> `ExpertViews` / `unload()` lifecycle, step-boundary
     `promote()` with pipelined spare-slot swaps (zero CPU `memcpy`, zero graph
-    recapture, poison-on-failure recovery), zero-copy
-    `piper_kernels.ops.MoEWeights` views, prefill scratch `waves()` streaming
+    recapture, poison-on-failure recovery), format-agnostic zero-copy 3-D
+    `QuantizedWeight.from_slab()` views, prefill scratch `waves()` streaming
     directly from pinned host, and pluggable Rust eviction policies (`s3_fifo`,
     `w_tinylfu`, `lru`).
 - **Format-agnostic quantized & online adapter bridge:** plugs into

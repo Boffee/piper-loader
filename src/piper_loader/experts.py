@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Generator, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
 import torch
-from piper_kernels.ops import MoEActivation, MoEWeights
-from piper_kernels.weights import ConvRotTrellisTensor
+from piper_kernels.weights import QuantizedWeight
 
 from . import _core
-from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, WeightSource
+from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
 from .host_store import (
     HostStore,
     TicketRing,
@@ -23,7 +22,9 @@ from .host_store import (
 )
 
 _FIELD_ALIGN = 64
-_GATED_MOE_ACTIVATIONS: frozenset[str] = frozenset({"swiglu", "swiglu_clamped"})
+
+SlotFieldSpec = int | tuple[torch.dtype, Sequence[int]]
+ExpertProjectionSource = WeightSource | QuantizedSpec | QuantizedWeight
 
 
 def _align_up(n: int, align: int) -> int:
@@ -36,17 +37,71 @@ def _require_int(value: object, name: str) -> int:
     return value
 
 
-def _moe_gate_up_out(intermediate_size: int, activation_fn: MoEActivation) -> int:
-    if activation_fn == "gelu_tanh":
-        return intermediate_size
-    if activation_fn in _GATED_MOE_ACTIVATIONS:
-        return 2 * intermediate_size
-    raise ValueError(f"Unsupported MoE activation_fn: {activation_fn!r}.")
+def _source_meta(src: WeightSource) -> tuple[torch.dtype, tuple[int, ...]]:
+    if isinstance(src, FileSlice):
+        return src.dtype, src.shape
+    return src.dtype, tuple(int(d) for d in src.shape)
+
+
+def _is_plain_source(value: object) -> bool:
+    return isinstance(value, FileSlice) or (
+        isinstance(value, torch.Tensor) and not isinstance(value, QuantizedWeight)
+    )
+
+
+def _normalize_quantized_source(
+    value: QuantizedSpec | QuantizedWeight,
+    *,
+    label: str,
+) -> QuantizedSpec:
+    if isinstance(value, QuantizedWeight):
+        storage_map, metadata = value.as_storage()
+        return QuantizedSpec(
+            wrapper_type=type(value),
+            storage=storage_map,
+            metadata=dict(metadata),
+        )
+    if value.active_type is not None and value.active_type is not value.wrapper_type:
+        raise ValueError(
+            f"{label} specifies active_type={value.active_type.__name__} != "
+            f"wrapper_type={value.wrapper_type.__name__}; ExpertPool slabs wrap weights "
+            "directly via from_slab() without transcoding."
+        )
+    return value
+
+
+def _build_field_spec(name: str, desc: SlotFieldSpec, offset: int) -> FieldSpec:
+    if isinstance(desc, int):
+        if isinstance(desc, bool) or desc <= 0:
+            raise ValueError(f"Field {name!r} max_bytes must be a positive int.")
+        return FieldSpec(
+            name=name,
+            dtype=torch.uint8,
+            shape=(desc,),
+            variable_bytes=True,
+            nbytes=desc,
+            record_offset=offset,
+        )
+    dtype, raw_shape = desc
+    shape = tuple(int(d) for d in raw_shape)
+    elems = 1
+    for d in shape:
+        if d <= 0:
+            raise ValueError(f"Field {name!r} shape dims must be > 0; got {shape}.")
+        elems *= d
+    return FieldSpec(
+        name=name,
+        dtype=dtype,
+        shape=shape,
+        variable_bytes=False,
+        nbytes=elems * dtype.itemsize,
+        record_offset=offset,
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class FieldSpec:
-    """One field inside a 1-DMA packed expert record."""
+    """One packed storage field inside a 1-DMA expert record."""
 
     name: str
     dtype: torch.dtype
@@ -56,89 +111,308 @@ class FieldSpec:
     record_offset: int
 
 
+@dataclass(frozen=True, slots=True)
+class QuantizedFieldSpec:
+    """Format-agnostic descriptor for one quantized projection inside a :class:`SlotSchema`."""
+
+    wrapper_type: type[QuantizedWeight]
+    slots: Mapping[str, SlotFieldSpec]
+    metadata: Mapping[str, Any]
+
+
+SlotEntrySpec = SlotFieldSpec | QuantizedFieldSpec
+
+
+@dataclass(frozen=True, slots=True)
+class _QuantizedProjectionLayout:
+    name: str
+    wrapper_type: type[QuantizedWeight]
+    raw_metadata: Mapping[str, Any]
+    canonical_metadata: Mapping[str, Any]
+    slot_fields: tuple[tuple[str, FieldSpec], ...]
+    field_offsets: Mapping[str, int]
+    slot_shapes: Mapping[str, tuple[int, ...]]
+    has_variable_bytes: bool
+    cpu_validated_slots: tuple[str, ...]
+
+
+def _probe_quantized_projection(
+    wrapper_type: type[QuantizedWeight],
+    record_stride: int,
+    field_offsets: Mapping[str, int],
+    slot_shapes: Mapping[str, tuple[int, ...]],
+    metadata: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], int, int]:
+    """Validate `from_slab` on zero-VRAM `meta` slabs and measure auxiliary per-slot VRAM bytes."""
+    with torch.inference_mode(False):
+        slab1 = torch.empty((1, record_stride), dtype=torch.uint8, device="meta")
+        slab2 = torch.empty((2, record_stride), dtype=torch.uint8, device="meta")
+        w1 = wrapper_type.from_slab(slab1, field_offsets, slot_shapes, dict(metadata))
+        w2 = wrapper_type.from_slab(slab2, field_offsets, slot_shapes, dict(metadata))
+    s1, canonical_meta = w1.as_storage()
+    s2, _ = w2.as_storage()
+    extra1 = sum(int(t.numel() * t.element_size()) for k, t in s1.items() if k not in field_offsets)
+    extra2 = sum(int(t.numel() * t.element_size()) for k, t in s2.items() if k not in field_offsets)
+    per_slot = max(0, extra2 - extra1)
+    base = max(0, extra1 - per_slot)
+    return MappingProxyType(dict(canonical_meta)), per_slot, base
+
+
+def _infer_plain_field_desc(
+    proj_name: str,
+    sources: Sequence[WeightSource],
+) -> SlotFieldSpec:
+    first_dtype, first_shape = _source_meta(sources[0])
+    all_shapes: list[tuple[int, ...]] = [first_shape]
+    for idx, src in enumerate(sources[1:], start=1):
+        dt, sh = _source_meta(src)
+        if dt is not first_dtype:
+            raise ValueError(
+                f"Expert {idx} field {proj_name!r} dtype {dt} != expert 0 dtype {first_dtype}."
+            )
+        all_shapes.append(sh)
+    if all(sh == first_shape for sh in all_shapes):
+        return (first_dtype, first_shape)
+    if first_dtype is torch.uint8 and all(len(sh) == 1 and sh[0] > 0 for sh in all_shapes):
+        return max(sh[0] for sh in all_shapes)
+    raise ValueError(
+        f"Field {proj_name!r} has inconsistent shapes across experts (first={first_shape}, "
+        f"dtype={first_dtype}); only 1-D uint8 fields may vary in byte length."
+    )
+
+
+def _upgrade_slab_wide_variable_slots(
+    wrapper_type: type[QuantizedWeight],
+    slots: dict[str, SlotFieldSpec],
+    metadata: Mapping[str, Any],
+) -> None:
+    """Mark 1-D uint8 slots as `variable_bytes` when `from_slab` flattens them across the slab."""
+    candidates = [
+        name
+        for name, desc in slots.items()
+        if isinstance(desc, tuple) and desc[0] is torch.uint8 and len(desc[1]) == 1
+    ]
+    if not candidates:
+        return
+    offset = 0
+    trial_offsets: dict[str, int] = {}
+    trial_shapes: dict[str, tuple[int, ...]] = {}
+    for name, desc in slots.items():
+        fspec = _build_field_spec(name, desc, offset)
+        trial_offsets[name] = fspec.record_offset
+        trial_shapes[name] = fspec.shape
+        offset = _align_up(offset + fspec.nbytes, _FIELD_ALIGN)
+    trial_stride = max(_FIELD_ALIGN, offset)
+    with torch.inference_mode(False):
+        slab2 = torch.empty((2, trial_stride), dtype=torch.uint8, device="meta")
+        w2 = wrapper_type.from_slab(slab2, trial_offsets, trial_shapes, dict(metadata))
+    s2, _ = w2.as_storage()
+    for name in candidates:
+        t = s2.get(name)
+        if t is not None and t.dtype is torch.uint8 and t.ndim == 1 and int(t.numel()) == 2 * trial_stride:
+            desc = slots[name]
+            assert isinstance(desc, tuple)
+            slots[name] = int(desc[1][0])
+
+
+def _infer_quantized_field_spec(
+    proj_name: str,
+    specs: Sequence[QuantizedSpec],
+) -> QuantizedFieldSpec:
+    first = specs[0]
+    wrapper_type = first.wrapper_type
+    if not (isinstance(wrapper_type, type) and issubclass(wrapper_type, QuantizedWeight)):
+        raise TypeError(
+            f"Projection {proj_name!r} wrapper_type must be a QuantizedWeight subclass; "
+            f"got {wrapper_type!r}."
+        )
+    slot_names = tuple(first.storage.keys())
+    if not slot_names:
+        raise ValueError(f"Projection {proj_name!r} storage mapping must be non-empty.")
+    slot_name_set = set(slot_names)
+    first_meta = dict(first.metadata)
+    for idx, spec in enumerate(specs[1:], start=1):
+        if spec.wrapper_type is not wrapper_type:
+            raise ValueError(
+                f"Expert {idx} projection {proj_name!r} wrapper_type {spec.wrapper_type.__name__} "
+                f"!= expert 0 wrapper_type {wrapper_type.__name__}."
+            )
+        if set(spec.storage.keys()) != slot_name_set:
+            raise ValueError(
+                f"Expert {idx} projection {proj_name!r} storage slots {sorted(spec.storage.keys())} "
+                f"!= expert 0 slots {sorted(slot_name_set)}."
+            )
+        if dict(spec.metadata) != first_meta:
+            raise ValueError(
+                f"Expert {idx} projection {proj_name!r} metadata {dict(spec.metadata)!r} "
+                f"!= expert 0 metadata {first_meta!r}."
+            )
+    slots: dict[str, SlotFieldSpec] = {}
+    for sname in slot_names:
+        slot_sources = [spec.storage[sname] for spec in specs]
+        slots[sname] = _infer_plain_field_desc(f"{proj_name}.{sname}", slot_sources)
+    _upgrade_slab_wide_variable_slots(wrapper_type, slots, first_meta)
+    return QuantizedFieldSpec(wrapper_type=wrapper_type, slots=slots, metadata=first_meta)
+
+
+def _layout_quantized_slots(
+    name: str,
+    desc: QuantizedFieldSpec,
+    offset: int,
+    seen_flat: set[str],
+    flat_specs: list[FieldSpec],
+) -> tuple[tuple[tuple[str, FieldSpec], ...], int]:
+    if not (isinstance(desc.wrapper_type, type) and issubclass(desc.wrapper_type, QuantizedWeight)):
+        raise TypeError(
+            f"Field {name!r} wrapper_type must be a QuantizedWeight subclass; "
+            f"got {desc.wrapper_type!r}."
+        )
+    if not desc.slots:
+        raise ValueError(f"Quantized field {name!r} requires at least one storage slot.")
+    slot_fields: list[tuple[str, FieldSpec]] = []
+    for slot_name, slot_desc in desc.slots.items():
+        flat_name = f"{name}.{slot_name}"
+        if flat_name in seen_flat:
+            raise ValueError(f"Duplicate packed field name {flat_name!r} in SlotSchema.")
+        seen_flat.add(flat_name)
+        fspec = _build_field_spec(flat_name, slot_desc, offset)
+        flat_specs.append(fspec)
+        slot_fields.append((slot_name, fspec))
+        offset = _align_up(offset + fspec.nbytes, _FIELD_ALIGN)
+    return tuple(slot_fields), offset
+
+
 class SlotSchema:
     """Contiguous 1-DMA packed record layout for an :class:`ExpertPool`.
 
-    Accepts either `(torch.dtype, shape)` for fixed native-dtype tensors or an
-    `int` `max_bytes` for variable-size `uint8` packed byte drawers. All fields
-    are laid out at 64-byte-aligned offsets inside a single `record_stride` byte
-    record so every expert miss stages in **1 single GPU DMA**.
+    Accepts plain tensor descriptors (`(torch.dtype, shape)` or `int` `max_bytes`
+    for variable-byte `uint8` drawers) and format-agnostic :class:`QuantizedFieldSpec`
+    descriptors backed by `piper_kernels.weights.QuantizedWeight.from_slab()`.
+    All fields are laid out at 64-byte-aligned offsets inside a single
+    `record_stride` byte record so every expert miss stages in **1 single GPU DMA**.
     """
 
-    def __init__(
-        self,
-        fields: Mapping[str, int | tuple[torch.dtype, Sequence[int]]],
-        *,
-        record_validator: Callable[[Mapping[str, WeightSource]], None] | None = None,
-    ) -> None:
+    def __init__(self, fields: Mapping[str, SlotEntrySpec]) -> None:
         if not fields:
             raise ValueError("SlotSchema requires at least one field.")
-        specs: list[FieldSpec] = []
+        flat_specs: list[FieldSpec] = []
+        seen_flat: set[str] = set()
+        pending_entries: list[
+            FieldSpec | tuple[str, QuantizedFieldSpec, tuple[tuple[str, FieldSpec], ...]]
+        ] = []
         offset = 0
+
         for name, desc in fields.items():
-            if isinstance(desc, int):
-                if isinstance(desc, bool) or desc <= 0:
-                    raise ValueError(f"Field {name!r} max_bytes must be a positive int.")
-                nbytes = desc
-                spec = FieldSpec(
-                    name=name,
-                    dtype=torch.uint8,
-                    shape=(desc,),
-                    variable_bytes=True,
-                    nbytes=nbytes,
-                    record_offset=offset,
+            if isinstance(desc, QuantizedFieldSpec):
+                slot_fields_t, offset = _layout_quantized_slots(
+                    name, desc, offset, seen_flat, flat_specs
                 )
+                pending_entries.append((name, desc, slot_fields_t))
             else:
-                dtype, raw_shape = desc
-                shape = tuple(int(d) for d in raw_shape)
-                elems = 1
-                for d in shape:
-                    if d <= 0:
-                        raise ValueError(f"Field {name!r} shape dims must be > 0; got {shape}.")
-                    elems *= d
-                elem_size = dtype.itemsize
-                nbytes = elems * elem_size
-                spec = FieldSpec(
+                if name in seen_flat:
+                    raise ValueError(f"Duplicate packed field name {name!r} in SlotSchema.")
+                seen_flat.add(name)
+                fspec = _build_field_spec(name, desc, offset)
+                flat_specs.append(fspec)
+                pending_entries.append(fspec)
+                offset = _align_up(offset + fspec.nbytes, _FIELD_ALIGN)
+
+        record_stride = max(_FIELD_ALIGN, offset)
+        entries: list[FieldSpec | _QuantizedProjectionLayout] = []
+        extra_per_slot = 0
+        extra_base = 0
+        for item in pending_entries:
+            if isinstance(item, FieldSpec):
+                entries.append(item)
+                continue
+            name, qdesc, slot_fields_t = item
+            field_offsets = MappingProxyType({sn: fs.record_offset for sn, fs in slot_fields_t})
+            slot_shapes = MappingProxyType({sn: fs.shape for sn, fs in slot_fields_t})
+            raw_meta = MappingProxyType(dict(qdesc.metadata))
+            canon_meta, per_slot, base = _probe_quantized_projection(
+                qdesc.wrapper_type,
+                record_stride,
+                field_offsets,
+                slot_shapes,
+                raw_meta,
+            )
+            extra_per_slot += per_slot
+            extra_base += base
+            entries.append(
+                _QuantizedProjectionLayout(
                     name=name,
-                    dtype=dtype,
-                    shape=shape,
-                    variable_bytes=False,
-                    nbytes=nbytes,
-                    record_offset=offset,
+                    wrapper_type=qdesc.wrapper_type,
+                    raw_metadata=raw_meta,
+                    canonical_metadata=canon_meta,
+                    slot_fields=slot_fields_t,
+                    field_offsets=field_offsets,
+                    slot_shapes=slot_shapes,
+                    has_variable_bytes=any(fs.variable_bytes for _, fs in slot_fields_t),
+                    cpu_validated_slots=tuple(getattr(qdesc.wrapper_type, "cpu_validated_slots", ())),
                 )
-            specs.append(spec)
-            offset = _align_up(offset + nbytes, _FIELD_ALIGN)
+            )
 
-        self.fields: tuple[FieldSpec, ...] = tuple(specs)
-        self.field_by_name: Mapping[str, FieldSpec] = MappingProxyType({f.name: f for f in specs})
-        self.record_stride: int = max(_FIELD_ALIGN, offset)
-        self.record_validator: Callable[[Mapping[str, WeightSource]], None] | None = (
-            record_validator
-        )
+        self.fields: tuple[FieldSpec, ...] = tuple(flat_specs)
+        self.field_by_name: Mapping[str, FieldSpec] = MappingProxyType({f.name: f for f in flat_specs})
+        self.view_names: tuple[str, ...] = tuple(e.name for e in entries)
+        self.record_stride: int = record_stride
+        self.extra_vram_bytes_per_slot: int = extra_per_slot
+        self.extra_vram_base_bytes: int = extra_base
+        self._entries: tuple[FieldSpec | _QuantizedProjectionLayout, ...] = tuple(entries)
 
+    @classmethod
+    def from_experts(
+        cls,
+        experts: Iterable[Mapping[str, ExpertProjectionSource]],
+    ) -> SlotSchema:
+        """Infer a 64B-aligned 1-DMA :class:`SlotSchema` from dense or quantized expert dicts."""
+        expert_list = list(experts)
+        if not expert_list:
+            raise ValueError("SlotSchema.from_experts() requires at least one expert.")
+        proj_names = tuple(expert_list[0].keys())
+        if not proj_names:
+            raise ValueError("SlotSchema.from_experts() requires non-empty expert mappings.")
+        proj_name_set = set(proj_names)
+        for idx, emap in enumerate(expert_list[1:], start=1):
+            if set(emap.keys()) != proj_name_set:
+                raise ValueError(
+                    f"Expert {idx} keys {sorted(emap.keys())} != expert 0 keys {sorted(proj_name_set)}."
+                )
 
-def _trellis_proj_fields(
-    prefix: str,
-    *,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    slot_bytes: int,
-) -> dict[str, int | tuple[torch.dtype, Sequence[int]]]:
-    if block_size <= 0 or in_features % block_size != 0:
-        raise ValueError(
-            f"{prefix} in_features ({in_features}) must be divisible by positive block_size ({block_size})."
-        )
-    sb = _require_int(slot_bytes, f"{prefix}_slot_bytes")
-    if sb <= 0 or sb % 4 != 0:
-        raise ValueError(f"{prefix}_slot_bytes must be a positive multiple of 4; got {sb}.")
-    blocks = in_features // block_size
-    return {
-        f"{prefix}_qdata": sb,
-        f"{prefix}_block_scales": (torch.uint8, (out_features, blocks)),
-        f"{prefix}_scale": (torch.float32, (out_features,)),
-        f"{prefix}_row_offsets": (torch.int32, (out_features + 1,)),
-    }
+        inferred: dict[str, SlotEntrySpec] = {}
+        for proj_name in proj_names:
+            first_val = expert_list[0][proj_name]
+            if _is_plain_source(first_val):
+                plain_sources: list[WeightSource] = []
+                for idx, emap in enumerate(expert_list):
+                    val = emap[proj_name]
+                    if not _is_plain_source(val):
+                        raise TypeError(
+                            f"Expert {idx} field {proj_name!r} expected Tensor or FileSlice; "
+                            f"got {type(val).__name__}."
+                        )
+                    assert isinstance(val, (FileSlice, torch.Tensor))
+                    plain_sources.append(val)
+                inferred[proj_name] = _infer_plain_field_desc(proj_name, plain_sources)
+            elif isinstance(first_val, (QuantizedSpec, QuantizedWeight)):
+                q_specs: list[QuantizedSpec] = []
+                for idx, emap in enumerate(expert_list):
+                    val = emap[proj_name]
+                    if not isinstance(val, (QuantizedSpec, QuantizedWeight)):
+                        raise TypeError(
+                            f"Expert {idx} projection {proj_name!r} expected QuantizedSpec or "
+                            f"QuantizedWeight; got {type(val).__name__}."
+                        )
+                    q_specs.append(
+                        _normalize_quantized_source(val, label=f"Expert {idx} projection {proj_name!r}")
+                    )
+                inferred[proj_name] = _infer_quantized_field_spec(proj_name, q_specs)
+            else:
+                raise TypeError(
+                    f"Expert 0 field {proj_name!r} must be a Tensor, FileSlice, QuantizedSpec, "
+                    f"or QuantizedWeight; got {type(first_val).__name__}."
+                )
+        return cls(inferred)
 
 
 def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
@@ -148,7 +422,7 @@ def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
             f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
         )
     if isinstance(src, FileSlice):
-        return src.read_cpu()
+        return src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
     if src.device.type != "cpu":
         raise ValueError(f"Host tensor {name!r} must live on CPU; got {src.device}.")
     if src.requires_grad:
@@ -156,252 +430,145 @@ def _read_bounded_cpu_slot(src: WeightSource, name: str) -> torch.Tensor:
     return src.detach().contiguous()
 
 
-def _make_trellis_record_validator(
-    *,
-    projections: tuple[tuple[str, int, int, int], ...],
-    group_size: int,
-    logical_dtype: torch.dtype,
-) -> Callable[[Mapping[str, WeightSource]], None]:
-    """Build a per-expert CPU validator delegating Trellis checks to `piper-kernels`."""
-
-    def _validate(expert_map: Mapping[str, WeightSource]) -> None:
-        for prefix, out_features, in_features, block_size in projections:
-            ro_name = f"{prefix}_row_offsets"
-            qd_name = f"{prefix}_qdata"
-            ro_cpu = _read_bounded_cpu_slot(expert_map[ro_name], ro_name)
-            if ro_cpu.dtype is not torch.int32 or tuple(ro_cpu.shape) != (out_features + 1,):
-                raise ValueError(
-                    f"ConvRot Trellis MoE {ro_name} must be 1-D int32 with shape "
-                    f"{(out_features + 1,)}, got {ro_cpu.dtype} {tuple(ro_cpu.shape)}."
-                )
-            base = int(ro_cpu[0].item())
-            if base != 0:
-                raise ValueError(
-                    f"ConvRot Trellis MoE {ro_name} must start at 0 per slot; got {base}."
-                )
-            blocks = in_features // block_size
-            qdata_bytes = int(expert_map[qd_name].nbytes)
-            with torch.inference_mode(False):
-                shell = ConvRotTrellisTensor.from_storage(
-                    {
-                        "bitstreams": torch.empty((qdata_bytes,), dtype=torch.uint8, device="meta"),
-                        "block_scales": torch.empty(
-                            (out_features, blocks), dtype=torch.uint8, device="meta"
-                        ),
-                        "scale": torch.empty((out_features, 1), dtype=torch.float32, device="meta"),
-                        "row_offsets": torch.empty(
-                            (out_features + 1,), dtype=torch.int32, device="meta"
-                        ),
-                    },
-                    {"block_size": block_size, "group_size": group_size, "dtype": logical_dtype},
-                )
-            shell.validate_cpu_slots({"row_offsets": ro_cpu})
-
-    return _validate
-
-
-@dataclass(frozen=True, slots=True)
-class MoESlotLayout:
-    """1-DMA :class:`SlotSchema` + zero-copy `piper_kernels.ops.MoEWeights` bridge."""
-
-    schema: SlotSchema
-    logical_dtype: torch.dtype
-    group_size: int = 0
-    activation_fn: MoEActivation = "swiglu"
-    up_first: bool = False
-    gate_up_block_size: int = 0
-    down_block_size: int = 0
-    gate_bound: float | None = None
-    up_bound: float | None = None
-
-    @classmethod
-    def convrot_int8(
-        cls,
-        *,
-        hidden_size: int,
-        intermediate_size: int,
-        logical_dtype: torch.dtype = torch.bfloat16,
-        group_size: int = 64,
-        activation_fn: MoEActivation = "swiglu",
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-    ) -> MoESlotLayout:
-        """Build a 1-DMA packed `SlotSchema` for `convrot_int8` `MoEWeights`."""
-        gate_up_out = _moe_gate_up_out(intermediate_size, activation_fn)
-        schema = SlotSchema(
-            {
-                "gate_up_qdata": (torch.int8, (gate_up_out, hidden_size)),
-                "gate_up_scale": (torch.float32, (gate_up_out,)),
-                "down_qdata": (torch.int8, (hidden_size, intermediate_size)),
-                "down_scale": (torch.float32, (hidden_size,)),
-            }
-        )
-        return cls(
-            schema=schema,
-            logical_dtype=logical_dtype,
-            group_size=group_size,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-        )
-
-    @classmethod
-    def convrot_trellis(  # noqa: PLR0913 - mirrors MoEWeights Trellis layout params
-        cls,
-        *,
-        hidden_size: int,
-        intermediate_size: int,
-        gate_up_block_size: int,
-        down_block_size: int,
-        gate_up_slot_bytes: int,
-        down_slot_bytes: int,
-        logical_dtype: torch.dtype = torch.bfloat16,
-        group_size: int = 64,
-        activation_fn: MoEActivation = "swiglu",
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-    ) -> MoESlotLayout:
-        """Build a 1-DMA packed `SlotSchema` for 4-byte-aligned 1-D variable-row Trellis `MoEWeights`."""
-        gate_up_out = _moe_gate_up_out(intermediate_size, activation_fn)
-        fields: dict[str, int | tuple[torch.dtype, Sequence[int]]] = {}
-        fields.update(
-            _trellis_proj_fields(
-                "gate_up",
-                out_features=gate_up_out,
-                in_features=hidden_size,
-                block_size=gate_up_block_size,
-                slot_bytes=gate_up_slot_bytes,
-            )
-        )
-        fields.update(
-            _trellis_proj_fields(
-                "down",
-                out_features=hidden_size,
-                in_features=intermediate_size,
-                block_size=down_block_size,
-                slot_bytes=down_slot_bytes,
-            )
-        )
-        validator = _make_trellis_record_validator(
-            projections=(
-                ("gate_up", gate_up_out, hidden_size, gate_up_block_size),
-                ("down", hidden_size, intermediate_size, down_block_size),
-            ),
-            group_size=group_size,
-            logical_dtype=logical_dtype,
-        )
-        return cls(
-            schema=SlotSchema(fields, record_validator=validator),
-            logical_dtype=logical_dtype,
-            group_size=group_size,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            gate_up_block_size=gate_up_block_size,
-            down_block_size=down_block_size,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-        )
-
-    def wrap_views(self, views: Mapping[str, torch.Tensor]) -> MoEWeights:
-        """Wrap an `ExpertPool` slab, scratch, resident, or wave view map as zero-copy `MoEWeights`."""
-        is_trellis = self.gate_up_block_size > 0 or self.down_block_size > 0
-        if is_trellis and isinstance(views, _SlabViews):
-            gate_up_qdata = views.flat_slab
-            down_qdata = views.flat_slab
-            gate_up_slot_offsets = views.slot_offsets.get("gate_up_qdata")
-            down_slot_offsets = views.slot_offsets.get("down_qdata")
-        else:
-            gate_up_qdata = views["gate_up_qdata"]
-            down_qdata = views["down_qdata"]
-            gate_up_slot_offsets = views.get("gate_up_slot_offsets")
-            down_slot_offsets = views.get("down_slot_offsets")
-        return MoEWeights.from_quantized(
-            gate_up_qdata=gate_up_qdata,
-            gate_up_scale=views["gate_up_scale"],
-            down_qdata=down_qdata,
-            down_scale=views["down_scale"],
-            logical_dtype=self.logical_dtype,
-            group_size=self.group_size,
-            activation_fn=self.activation_fn,
-            up_first=self.up_first,
-            gate_up_block_scales=views.get("gate_up_block_scales"),
-            down_block_scales=views.get("down_block_scales"),
-            gate_up_row_offsets=views.get("gate_up_row_offsets"),
-            down_row_offsets=views.get("down_row_offsets"),
-            gate_up_slot_offsets=gate_up_slot_offsets,
-            down_slot_offsets=down_slot_offsets,
-            gate_up_block_size=self.gate_up_block_size,
-            down_block_size=self.down_block_size,
-            gate_bound=self.gate_bound,
-            up_bound=self.up_bound,
-        )
-
-
-class _SlabViews(Mapping[str, torch.Tensor]):
-    """Zero-copy per-field strided views over one slab plus static 1-D `slot_offsets`."""
-
-    __slots__ = ("_fields", "flat_slab", "slot_offsets")
-
-    def __init__(
-        self,
-        fields: Mapping[str, torch.Tensor],
-        flat_slab: torch.Tensor,
-        slot_offsets: Mapping[str, torch.Tensor],
-    ) -> None:
-        self._fields = MappingProxyType(dict(fields))
-        self.flat_slab = flat_slab
-        self.slot_offsets = MappingProxyType(dict(slot_offsets))
-
-    def __getitem__(self, key: str) -> torch.Tensor:
-        return self._fields[key]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._fields)
-
-    def __len__(self) -> int:
-        return len(self._fields)
-
-    def __repr__(self) -> str:
-        return repr(self._fields)
-
-
-def _make_strided_views(slab_u8: torch.Tensor, schema: SlotSchema) -> _SlabViews:
-    """Build zero-copy native-dtype `[slots, *field_shape]` views + static `slot_offsets` over `slab_u8`."""
+def _make_plain_strided_view(slab_u8: torch.Tensor, f: FieldSpec) -> torch.Tensor:
     num_slots, stride_bytes = int(slab_u8.shape[0]), int(slab_u8.shape[1])
-    flat = slab_u8.view(-1)
-    views: dict[str, torch.Tensor] = {}
-    slot_offsets: dict[str, torch.Tensor] = {}
-    slot_bases: torch.Tensor | None = None
-    for f in schema.fields:
-        elem_bytes = f.dtype.itemsize
-        if f.record_offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
-            raise ValueError(
-                f"Field {f.name!r} alignment incompatible with dtype {f.dtype} ({elem_bytes}B)."
-            )
-        typed_flat = flat.view(f.dtype)
-        start_elem = f.record_offset // elem_bytes
-        slot_stride_elem = stride_bytes // elem_bytes
-        inner_strides: list[int] = [1] * len(f.shape)
-        acc = 1
-        for i in range(len(f.shape) - 1, -1, -1):
-            inner_strides[i] = acc
-            acc *= f.shape[i]
-        views[f.name] = torch.as_strided(
-            typed_flat,
-            size=(num_slots, *f.shape),
-            stride=(slot_stride_elem, *inner_strides),
-            storage_offset=start_elem,
+    elem_bytes = f.dtype.itemsize
+    if f.record_offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
+        raise ValueError(
+            f"Field {f.name!r} alignment incompatible with dtype {f.dtype} ({elem_bytes}B)."
         )
-        if f.variable_bytes:
-            if slot_bases is None:
-                slot_bases = (
-                    torch.arange(num_slots, dtype=torch.int64, device=slab_u8.device) * stride_bytes
+    typed_flat = slab_u8.view(-1).view(f.dtype)
+    start_elem = f.record_offset // elem_bytes
+    slot_stride_elem = stride_bytes // elem_bytes
+    inner_strides: list[int] = [1] * len(f.shape)
+    acc = 1
+    for i in range(len(f.shape) - 1, -1, -1):
+        inner_strides[i] = acc
+        acc *= f.shape[i]
+    return torch.as_strided(
+        typed_flat,
+        size=(num_slots, *f.shape),
+        stride=(slot_stride_elem, *inner_strides),
+        storage_offset=start_elem,
+    )
+
+
+def _make_slab_views(slab_u8: torch.Tensor, schema: SlotSchema) -> Mapping[str, torch.Tensor]:
+    """Build zero-copy per-projection views over a `[num_slots, record_stride]` uint8 slab."""
+    views: dict[str, torch.Tensor] = {}
+    for entry in schema._entries:
+        if isinstance(entry, FieldSpec):
+            views[entry.name] = _make_plain_strided_view(slab_u8, entry)
+        else:
+            views[entry.name] = entry.wrapper_type.from_slab(
+                slab_u8,
+                entry.field_offsets,
+                entry.slot_shapes,
+                dict(entry.raw_metadata),
+            )
+    return MappingProxyType(views)
+
+
+def _validate_plain_field(
+    idx: int,
+    spec: FieldSpec,
+    val: object,
+) -> tuple[int, WeightSource]:
+    if not _is_plain_source(val):
+        raise TypeError(
+            f"Expert {idx} field {spec.name!r} expected Tensor or FileSlice; got {type(val).__name__}."
+        )
+    assert isinstance(val, (FileSlice, torch.Tensor))
+    nbytes = val.nbytes
+    if spec.variable_bytes:
+        if nbytes == 0 or nbytes > spec.nbytes:
+            raise ValueError(
+                f"Expert {idx} field {spec.name!r} nbytes={nbytes} outside [1, {spec.nbytes}]."
+            )
+    elif nbytes != spec.nbytes:
+        raise ValueError(f"Expert {idx} field {spec.name!r} nbytes={nbytes} != {spec.nbytes}.")
+    return (spec.record_offset, val)
+
+
+def _validate_quantized_slots(
+    idx: int,
+    proj: _QuantizedProjectionLayout,
+    spec: QuantizedSpec,
+) -> tuple[list[tuple[int, WeightSource]], dict[str, tuple[torch.dtype, tuple[int, ...]]]]:
+    packed: list[tuple[int, WeightSource]] = []
+    meta_shapes: dict[str, tuple[torch.dtype, tuple[int, ...]]] = {}
+    for slot_name, fspec in proj.slot_fields:
+        src = spec.storage[slot_name]
+        if not _is_plain_source(src):
+            raise TypeError(
+                f"Expert {idx} slot {fspec.name!r} expected Tensor or FileSlice; "
+                f"got {type(src).__name__}."
+            )
+        dt, sh = _source_meta(src)
+        if dt is not fspec.dtype:
+            raise ValueError(f"Expert {idx} slot {fspec.name!r} dtype {dt} != {fspec.dtype}.")
+        if fspec.variable_bytes:
+            if len(sh) != 1 or src.nbytes == 0 or src.nbytes > fspec.nbytes:
+                raise ValueError(
+                    f"Expert {idx} slot {fspec.name!r} shape={sh} nbytes={src.nbytes} "
+                    f"outside 1-D [1, {fspec.nbytes}]."
                 )
-            slot_offsets[f.name] = slot_bases if f.record_offset == 0 else slot_bases + f.record_offset
-    return _SlabViews(views, flat, slot_offsets)
+        elif sh != fspec.shape:
+            raise ValueError(f"Expert {idx} slot {fspec.name!r} shape {sh} != {fspec.shape}.")
+        meta_shapes[slot_name] = (dt, sh)
+        packed.append((fspec.record_offset, src))
+    return packed, meta_shapes
+
+
+def _validate_quantized_projection(
+    idx: int,
+    proj: _QuantizedProjectionLayout,
+    val: object,
+) -> tuple[list[tuple[int, WeightSource]], dict[str, torch.Tensor]]:
+    if not isinstance(val, (QuantizedSpec, QuantizedWeight)):
+        raise TypeError(
+            f"Expert {idx} projection {proj.name!r} expected QuantizedSpec or QuantizedWeight; "
+            f"got {type(val).__name__}."
+        )
+    spec = _normalize_quantized_source(val, label=f"Expert {idx} projection {proj.name!r}")
+    if spec.wrapper_type is not proj.wrapper_type:
+        raise ValueError(
+            f"Expert {idx} projection {proj.name!r} wrapper_type {spec.wrapper_type.__name__} "
+            f"!= schema wrapper_type {proj.wrapper_type.__name__}."
+        )
+    expected_slots = set(proj.field_offsets.keys())
+    if set(spec.storage.keys()) != expected_slots:
+        raise ValueError(
+            f"Expert {idx} projection {proj.name!r} storage slots {sorted(spec.storage.keys())} "
+            f"!= schema slots {sorted(expected_slots)}."
+        )
+
+    packed, meta_shapes = _validate_quantized_slots(idx, proj, spec)
+    raw_meta = dict(spec.metadata)
+    meta_matches = raw_meta == dict(proj.raw_metadata) or raw_meta == dict(proj.canonical_metadata)
+    cpu_slots = {
+        slot_name: _read_bounded_cpu_slot(spec.storage[slot_name], f"{proj.name}.{slot_name}")
+        for slot_name in proj.cpu_validated_slots
+        if slot_name in spec.storage
+    }
+
+    if not meta_matches or proj.has_variable_bytes or cpu_slots:
+        with torch.inference_mode(False):
+            meta_tensors = {
+                sn: torch.empty(sh, dtype=dt, device="meta")
+                for sn, (dt, sh) in meta_shapes.items()
+            }
+            shell_2d = proj.wrapper_type.from_storage(meta_tensors, raw_meta)
+        if not meta_matches:
+            _, canon_meta = shell_2d.as_storage()
+            if dict(canon_meta) != dict(proj.canonical_metadata):
+                raise ValueError(
+                    f"Expert {idx} projection {proj.name!r} metadata {raw_meta!r} "
+                    f"!= schema metadata {dict(proj.raw_metadata)!r}."
+                )
+        if cpu_slots:
+            shell_2d.validate_cpu_slots(cpu_slots)
+    return packed, cpu_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,9 +624,9 @@ class ExpertPool:
         self._vram_slab: torch.Tensor | None = None
         self._scratch: torch.Tensor | None = None
         self._host_slab: torch.Tensor | None = None
-        self._vram_views: _SlabViews | None = None
-        self._scratch_views: _SlabViews | None = None
-        self._host_views: _SlabViews | None = None
+        self._vram_views: Mapping[str, torch.Tensor] | None = None
+        self._scratch_views: Mapping[str, torch.Tensor] | None = None
+        self._host_views: Mapping[str, torch.Tensor] | None = None
         self._vram_maps_buf: torch.Tensor | None = None
         self._host_maps_buf: torch.Tensor | None = None
         self._hit_counts_buf: torch.Tensor | None = None
@@ -513,19 +680,17 @@ class ExpertPool:
     def slot_map_bytes(self) -> int:
         return self._total_experts * 4
 
-    @property
-    def _slot_offset_bytes_per_slot(self) -> int:
-        return 8 * sum(1 for f in self.schema.fields if f.variable_bytes)
-
     def _vram_bytes_for(self, target_slots: int, scratch_slots: int) -> int:
         cold = max(0, self._total_experts - target_slots)
         is_hybrid = target_slots > 0 and cold > 0
         host_slots = cold + 1 if is_hybrid else cold
         map_mult = 3 if is_hybrid else 1
+        active_slabs = int(target_slots > 0) + int(scratch_slots > 0) + int(host_slots > 0)
         return (
             (target_slots + scratch_slots) * self.schema.record_stride
             + map_mult * self.slot_map_bytes
-            + (target_slots + scratch_slots + host_slots) * self._slot_offset_bytes_per_slot
+            + (target_slots + scratch_slots + host_slots) * self.schema.extra_vram_bytes_per_slot
+            + active_slabs * self.schema.extra_vram_base_bytes
         )
 
     @property
@@ -603,20 +768,30 @@ class ExpertPool:
         if sc < 0:
             raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
         stride = self.schema.record_stride
-        off = self._slot_offset_bytes_per_slot
+        off = self.schema.extra_vram_bytes_per_slot
+        base = self.schema.extra_vram_base_bytes
         slot_unit = stride + off
         total = self._total_experts
         if total > 0 and budget >= self._vram_bytes_for(total, sc):
             if cap_to_registered:
                 return total
-            return (budget - sc * slot_unit - self.slot_map_bytes) // slot_unit
+            full_slabs = 1 + int(sc > 0)
+            return (budget - sc * slot_unit - self.slot_map_bytes - full_slabs * base) // slot_unit
         if total == 0:
-            avail = budget - sc * slot_unit
+            full_slabs = 1 + int(sc > 0)
+            avail = budget - sc * slot_unit - full_slabs * base
             return 0 if avail <= 0 else avail // slot_unit
-        avail = budget - sc * slot_unit - 3 * self.slot_map_bytes - (total + 1) * off
+        hybrid_slabs = 2 + int(sc > 0)
+        avail = (
+            budget
+            - sc * slot_unit
+            - 3 * self.slot_map_bytes
+            - (total + 1) * off
+            - hybrid_slabs * base
+        )
         if avail <= 0:
             return 0
-        return avail // stride
+        return min(total - 1, avail // stride)
 
     def _resolve_target_slots(
         self,
@@ -702,12 +877,12 @@ class ExpertPool:
                 if host_buf is not None
                 else None
             )
-            new_vram_views = None if new_slab is None else _make_strided_views(new_slab, self.schema)
+            new_vram_views = None if new_slab is None else _make_slab_views(new_slab, self.schema)
             new_scratch_views = (
-                None if new_scratch is None else _make_strided_views(new_scratch, self.schema)
+                None if new_scratch is None else _make_slab_views(new_scratch, self.schema)
             )
             new_host_views = (
-                None if new_host_slab is None else _make_strided_views(new_host_slab, self.schema)
+                None if new_host_slab is None else _make_slab_views(new_host_slab, self.schema)
             )
             new_vram_maps_buf = (
                 torch.full((self._total_experts,), -1, dtype=torch.int32, device=self.device)
@@ -773,35 +948,51 @@ class ExpertPool:
         self._host_slot_maps.clear()
         self._hit_counts.clear()
 
-    def _validate_expert_fields(
+    def _validate_group_experts(
         self,
-        idx: int,
-        expert_map: Mapping[str, WeightSource],
-    ) -> list[tuple[int, WeightSource]]:
-        fields: list[tuple[int, WeightSource]] = []
-        for spec in self.schema.fields:
-            if spec.name not in expert_map:
-                raise ValueError(f"Expert {idx} missing schema field {spec.name!r}.")
-            src = expert_map[spec.name]
-            nbytes = src.nbytes
-            if spec.variable_bytes:
-                if nbytes == 0 or nbytes > spec.nbytes:
-                    raise ValueError(
-                        f"Expert {idx} field {spec.name!r} nbytes={nbytes} outside [1, {spec.nbytes}]."
-                    )
-            elif nbytes != spec.nbytes:
-                raise ValueError(
-                    f"Expert {idx} field {spec.name!r} nbytes={nbytes} != {spec.nbytes}."
+        experts: Sequence[Mapping[str, ExpertProjectionSource]],
+    ) -> list[list[tuple[int, WeightSource]]]:
+        validated_records: list[list[tuple[int, WeightSource]]] = []
+        proj_cpu_slots: dict[str, dict[str, list[torch.Tensor]]] = {}
+        proj_by_name: dict[str, _QuantizedProjectionLayout] = {}
+
+        for idx, expert_map in enumerate(experts):
+            record_fields: list[tuple[int, WeightSource]] = []
+            for entry in self.schema._entries:
+                if entry.name not in expert_map:
+                    raise ValueError(f"Expert {idx} missing schema field {entry.name!r}.")
+                val = expert_map[entry.name]
+                if isinstance(entry, FieldSpec):
+                    record_fields.append(_validate_plain_field(idx, entry, val))
+                else:
+                    packed, cpu_slots = _validate_quantized_projection(idx, entry, val)
+                    record_fields.extend(packed)
+                    if cpu_slots:
+                        proj_by_name[entry.name] = entry
+                        per_slot = proj_cpu_slots.setdefault(entry.name, {})
+                        for sname, tensor in cpu_slots.items():
+                            per_slot.setdefault(sname, []).append(tensor)
+            validated_records.append(record_fields)
+
+        num_experts = len(experts)
+        for proj_name, slot_lists in proj_cpu_slots.items():
+            proj = proj_by_name[proj_name]
+            with torch.inference_mode(False):
+                meta_slab = torch.empty(
+                    (num_experts, self.schema.record_stride), dtype=torch.uint8, device="meta"
                 )
-            fields.append((spec.record_offset, src))
-        if self.schema.record_validator is not None:
-            self.schema.record_validator(expert_map)
-        return fields
+                shell_3d = proj.wrapper_type.from_slab(
+                    meta_slab, proj.field_offsets, proj.slot_shapes, dict(proj.raw_metadata)
+                )
+            stacked_cpu = {sn: torch.stack(ts, dim=0) for sn, ts in slot_lists.items()}
+            shell_3d.validate_cpu_slots(stacked_cpu)
+
+        return validated_records
 
     def register_group(
         self,
         group_id: Hashable,
-        experts: Sequence[Mapping[str, WeightSource]],
+        experts: Sequence[Mapping[str, ExpertProjectionSource]],
     ) -> None:
         """Register one MoE layer's experts as 1-DMA packed records while unloaded."""
         if self.is_loaded:
@@ -814,9 +1005,7 @@ class ExpertPool:
             raise ValueError("experts must be non-empty.")
 
         gid = len(self._group_id_to_int)
-        validated_fields = [
-            self._validate_expert_fields(idx, expert_map) for idx, expert_map in enumerate(experts)
-        ]
+        validated_fields = self._validate_group_experts(experts)
 
         weight_ids: list[int] = []
         try:
