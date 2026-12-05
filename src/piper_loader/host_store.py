@@ -232,6 +232,7 @@ class HostStore:
         )
         self._source_cache_lock = threading.RLock()
         self._source_cache: dict[tuple[object, ...], int] = {}
+        self._validated_cpu_slots: set[tuple[tuple[int, ...], tuple[object, ...]]] = set()
 
     def register(self, source: WeightSource) -> int:
         """Register a :class:`FileSlice` or frozen CPU `torch.Tensor` and return its `weight_id`."""
@@ -299,7 +300,18 @@ class HostStore:
             stale = [k for k, v in self._source_cache.items() if v == weight_id]
             for k in stale:
                 self._source_cache.pop(k, None)
+            stale_val = [entry for entry in self._validated_cpu_slots if weight_id in entry[0]]
+            for entry in stale_val:
+                self._validated_cpu_slots.discard(entry)
         self._raw.unregister_weight(weight_id)
+
+    def _is_cpu_slots_validated(self, key: tuple[tuple[int, ...], tuple[object, ...]]) -> bool:
+        with self._source_cache_lock:
+            return key in self._validated_cpu_slots
+
+    def _mark_cpu_slots_validated(self, key: tuple[tuple[int, ...], tuple[object, ...]]) -> None:
+        with self._source_cache_lock:
+            self._validated_cpu_slots.add(key)
 
     def read_cpu_tensor(
         self,

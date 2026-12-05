@@ -10,9 +10,14 @@ from dataclasses import dataclass
 
 import torch
 
-from .checkpoint import FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
-from .quantized import allocate_quantized_buffers, register_quantized, transcode_staged_on_stream
+from .quantized import (
+    allocate_quantized_buffers,
+    register_quantized,
+    transcode_staged_on_stream,
+    validate_cpu_slots_if_required,
+)
 
 AdapterStrength = float | Mapping[str, float]
 AdapterValue = WeightSource | QuantizedSpec
@@ -407,6 +412,7 @@ def _materialize_meta_target(
         spec = terms[0].dense
         if host is not None and tickets is not None:
             reg = register_quantized(host, spec)
+            validate_cpu_slots_if_required(host, reg)
             raw_bufs, active = allocate_quantized_buffers(reg, device)
             for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
                 host.transfer_to_tensor(
@@ -416,8 +422,33 @@ def _materialize_meta_target(
                 reg, raw_bufs, active, host=host, tickets=tickets, stream=stream
             )
             return active
+        req_slots: tuple[str, ...] = getattr(spec.wrapper_type, "cpu_validated_slots", ())
+        cpu_slots: dict[str, torch.Tensor] = {}
+        for k in req_slots:
+            if k in spec.storage:
+                src = spec.storage[k]
+                if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
+                    raise ValueError(
+                        f"Quantized metadata slot {k!r} byte size ({src.nbytes}) exceeds "
+                        f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
+                    )
+                cpu_slots[k] = (
+                    src.read_cpu() if isinstance(src, FileSlice) else src.detach().to(device="cpu")
+                )
+        if cpu_slots:
+            with torch.inference_mode(False):
+                meta_slots = {
+                    k: torch.empty(tuple(v.shape), dtype=v.dtype, device="meta")
+                    for k, v in spec.storage.items()
+                }
+                shell = spec.wrapper_type.from_storage(meta_slots, dict(spec.metadata))
+            shell.validate_cpu_slots(cpu_slots)
         bufs = {
-            k: (v.read_cpu() if isinstance(v, FileSlice) else v.detach().clone()).to(device)
+            k: (
+                cpu_slots[k]
+                if k in cpu_slots
+                else (v.read_cpu() if isinstance(v, FileSlice) else v.detach().clone())
+            ).to(device)
             for k, v in spec.storage.items()
         }
         return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
