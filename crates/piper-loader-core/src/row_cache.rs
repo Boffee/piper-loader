@@ -1,6 +1,11 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 
 use crate::error::{LoaderError, Result};
+
+const EMPTY_SLOT: u32 = u32::MAX;
+const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 
 /// Observable statistics for [`S3FifoRowCache`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -12,101 +17,106 @@ pub struct RowCacheStats {
     pub evictions: u64,
 }
 
-/// Conservative upper bound of SwissTable allocation for `cap` live entries of `entry_bytes`.
-///
-/// We reserve for `2 * cap` entries so `full_capacity >= 2 * cap`, guaranteeing `hashbrown`
-/// satisfies `items <= full_capacity / 2` in steady state and exclusively performs zero-alloc
-/// in-place tombstone rehashing instead of doubling the table. Includes 32 mirror control bytes.
-fn swiss_table_bytes(cap: usize, entry_bytes: usize) -> Option<usize> {
+#[inline]
+const fn hash_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn probe_dist(home: usize, pos: usize, len: usize) -> usize {
+    if pos >= home {
+        pos - home
+    } else {
+        len - home + pos
+    }
+}
+
+/// 25% Small / 75% Main split (no Ghost queue) for high RAM density on small rows.
+const fn split_capacities(capacity: usize) -> (usize, usize) {
+    if capacity < 2 {
+        (0, capacity)
+    } else {
+        let small = if capacity / 4 > 0 { capacity / 4 } else { 1 };
+        (small, capacity - small)
+    }
+}
+
+/// Open-addressing bucket count (`<= 66.7%` load factor, always `>= cap + 1` so an
+/// `EMPTY_SLOT` sentinel always exists, with no power-of-2 doubling cliffs).
+fn bucket_count(cap: usize) -> Option<usize> {
     if cap == 0 {
         return Some(0);
     }
-    let reserved = cap.checked_mul(2)?;
-    let min_buckets = reserved.checked_mul(8)?.div_ceil(7).max(4);
-    let buckets = min_buckets.checked_next_power_of_two()?;
-    buckets
-        .checked_mul(entry_bytes.checked_add(1)?)?
-        .checked_add(32)
+    Some(
+        cap.checked_mul(3)?
+            .div_ceil(2)
+            .max(cap.checked_add(1)?)
+            .max(4),
+    )
 }
 
-/// Conservative total host RAM estimate (slab payload + keys/freq/queues/maps/ghost)
+/// Strict total host RAM footprint (payload slab + keys + freq + queues + flat bucket table)
 /// for a cache holding `cap` rows of `row_bytes` bytes each.
 fn estimated_total_bytes(cap: usize, row_bytes: usize) -> Option<usize> {
     if cap == 0 {
         return Some(0);
     }
-    let (small_cap, main_cap, ghost_cap) = split_capacities(cap);
+    let (small_cap, main_cap) = split_capacities(cap);
+    let buckets = bucket_count(cap)?;
     let slab = cap.checked_mul(row_bytes)?;
     let keys = cap.checked_mul(std::mem::size_of::<u64>())?;
     let freq = cap; // Vec<u8>
     let queues = small_cap
-        .saturating_add(main_cap)
-        .saturating_add(2)
+        .checked_add(main_cap)?
+        .checked_add(4)?
         .checked_mul(std::mem::size_of::<u32>())?;
-    let index = swiss_table_bytes(cap, 16)?; // (u64, u32) padded to 16 B
-    let ghost_order = ghost_cap
-        .saturating_add(1)
-        .checked_mul(std::mem::size_of::<u64>())?;
-    let ghost_set = swiss_table_bytes(ghost_cap, std::mem::size_of::<u64>())?;
-
+    let index = buckets.checked_mul(std::mem::size_of::<u32>())?;
     slab.checked_add(keys)?
         .checked_add(freq)?
         .checked_add(queues)?
-        .checked_add(index)?
-        .checked_add(ghost_order)?
-        .checked_add(ghost_set)
+        .checked_add(index)
 }
 
-const fn split_capacities(capacity: usize) -> (usize, usize, usize) {
-    if capacity < 2 {
-        (0, capacity, 0)
-    } else {
-        let small = if capacity / 10 > 0 { capacity / 10 } else { 1 };
-        let main = capacity - small;
-        (small, main, main)
-    }
-}
-
-/// Strictly bounded `O(1)` S3-FIFO fixed-stride row cache in userspace RAM.
+/// Strictly RAM-bounded, zero-`unsafe` `O(1)` 2-queue S3-FIFO fixed-stride row cache.
 ///
-/// - **Small FIFO (10% of slots):** absorbs one-hit cold scans without touching Main.
-/// - **Main FIFO (90% of slots):** retains multi-hit hot rows using 2-bit counters (`0..=3`).
-/// - **Ghost FIFO (`main_cap` keys):** tracks keys recently evicted from Small so
-///   moderately hot rows with reuse distance in `(small_cap, capacity]` promote directly
-///   into Main on their second lookup.
-/// - **Strict RAM budget:** `max_bytes` bounds *total* memory (payload slab plus keys,
-///   counters, queues, index, and ghost set), allocated fallibly so extreme budgets return
-///   `Err` instead of aborting the process.
+/// - **Small FIFO (25% of slots):** absorbs one-hit cold scans without touching Main while
+///   giving repeated rows a wide in-RAM hit/promotion window without Ghost-set overhead.
+/// - **Main FIFO (75% of slots):** retains multi-hit hot rows using 2-bit counters (`0..=3`).
+/// - **Compact flat index (`Vec<u32>`):** open-addressing linear probing with backward-shift
+///   deletion (~6 B/row, zero tombstones, zero post-init allocations, ~19 B/row total overhead).
 pub struct S3FifoRowCache {
     row_bytes: usize,
     capacity: usize,
     small_cap: usize,
     main_cap: usize,
-    ghost_cap: usize,
     filled: usize,
+    live_count: usize,
+    hash_seed: u64,
     slab: Vec<u8>,
     keys: Vec<u64>,
     freq: Vec<u8>,
-    index: HashMap<u64, u32>,
+    buckets: Vec<u32>,
     small: VecDeque<u32>,
     main: VecDeque<u32>,
-    ghost_order: VecDeque<u64>,
-    ghost_set: HashSet<u64>,
     hits: u64,
     misses: u64,
     evictions: u64,
 }
 
 impl S3FifoRowCache {
-    /// Create a row cache whose total RAM footprint (payload + metadata) stays within `max_bytes`.
+    /// Create a row cache whose total RAM footprint (payload + metadata) fits in `max_bytes`.
     pub fn try_new(row_bytes: usize, max_bytes: usize) -> Result<Self> {
         if row_bytes == 0 || max_bytes == 0 {
             return Ok(Self::disabled(row_bytes));
         }
 
-        // Binary-search the largest row count whose total estimated footprint fits in `max_bytes`.
+        // Binary-search the largest row count whose total footprint stays <= `max_bytes`.
         let mut lo = 0usize;
-        let mut hi = (max_bytes / row_bytes).min(u32::MAX as usize);
+        let mut hi = (max_bytes / row_bytes).min(MAX_CAPACITY);
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
             if estimated_total_bytes(mid, row_bytes).is_some_and(|b| b <= max_bytes) {
@@ -120,7 +130,10 @@ impl S3FifoRowCache {
             return Ok(Self::disabled(row_bytes));
         }
 
-        let (small_cap, main_cap, ghost_cap) = split_capacities(capacity);
+        let (small_cap, main_cap) = split_capacities(capacity);
+        let num_buckets = bucket_count(capacity).ok_or_else(|| {
+            LoaderError::InvalidArgument("row cache bucket size overflowed".into())
+        })?;
         let slab_bytes = capacity
             .checked_mul(row_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("row cache slab size overflowed".into()))?;
@@ -140,10 +153,11 @@ impl S3FifoRowCache {
             .map_err(|_| LoaderError::InvalidArgument("row cache freq allocation failed".into()))?;
         freq.resize(capacity, 0);
 
-        let mut index = HashMap::new();
-        index.try_reserve(capacity.saturating_mul(2)).map_err(|_| {
+        let mut buckets = Vec::new();
+        buckets.try_reserve_exact(num_buckets).map_err(|_| {
             LoaderError::InvalidArgument("row cache index allocation failed".into())
         })?;
+        buckets.resize(num_buckets, EMPTY_SLOT);
 
         let mut small = VecDeque::new();
         small
@@ -158,35 +172,22 @@ impl S3FifoRowCache {
                 LoaderError::InvalidArgument("row cache main queue allocation failed".into())
             })?;
 
-        let mut ghost_order = VecDeque::new();
-        ghost_order
-            .try_reserve_exact(ghost_cap.saturating_add(1))
-            .map_err(|_| {
-                LoaderError::InvalidArgument("row cache ghost queue allocation failed".into())
-            })?;
-
-        let mut ghost_set = HashSet::new();
-        ghost_set
-            .try_reserve(ghost_cap.saturating_mul(2))
-            .map_err(|_| {
-                LoaderError::InvalidArgument("row cache ghost set allocation failed".into())
-            })?;
+        let hash_seed = RandomState::new().hash_one(0u64);
 
         Ok(Self {
             row_bytes,
             capacity,
             small_cap,
             main_cap,
-            ghost_cap,
             filled: 0,
+            live_count: 0,
+            hash_seed,
             slab,
             keys,
             freq,
-            index,
+            buckets,
             small,
             main,
-            ghost_order,
-            ghost_set,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -199,16 +200,15 @@ impl S3FifoRowCache {
             capacity: 0,
             small_cap: 0,
             main_cap: 0,
-            ghost_cap: 0,
             filled: 0,
+            live_count: 0,
+            hash_seed: 0,
             slab: Vec::new(),
             keys: Vec::new(),
             freq: Vec::new(),
-            index: HashMap::new(),
+            buckets: Vec::new(),
             small: VecDeque::new(),
             main: VecDeque::new(),
-            ghost_order: VecDeque::new(),
-            ghost_set: HashSet::new(),
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -221,12 +221,91 @@ impl S3FifoRowCache {
     }
 
     #[inline]
+    fn bucket_index(&self, key: u64) -> usize {
+        let h = hash_u64(key ^ self.hash_seed);
+        (((h as u128) * (self.buckets.len() as u128)) >> 64) as usize
+    }
+
+    #[inline]
+    fn lookup(&self, key: u64) -> Option<u32> {
+        let len = self.buckets.len();
+        let mut pos = self.bucket_index(key);
+        loop {
+            let slot = self.buckets[pos];
+            if slot == EMPTY_SLOT {
+                return None;
+            }
+            if self.keys[slot as usize] == key {
+                return Some(slot);
+            }
+            pos += 1;
+            if pos == len {
+                pos = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_bucket(&mut self, key: u64, slot: u32) {
+        let len = self.buckets.len();
+        let mut pos = self.bucket_index(key);
+        while self.buckets[pos] != EMPTY_SLOT {
+            pos += 1;
+            if pos == len {
+                pos = 0;
+            }
+        }
+        self.buckets[pos] = slot;
+        self.live_count += 1;
+    }
+
+    fn remove_bucket(&mut self, key: u64) {
+        let len = self.buckets.len();
+        let mut pos = self.bucket_index(key);
+        loop {
+            let slot = self.buckets[pos];
+            if slot == EMPTY_SLOT {
+                return;
+            }
+            if self.keys[slot as usize] == key {
+                break;
+            }
+            pos += 1;
+            if pos == len {
+                pos = 0;
+            }
+        }
+        self.live_count -= 1;
+
+        // Backward-shift subsequent entries in the cluster to preserve linear-probing chains
+        // with zero tombstones.
+        let mut hole = pos;
+        let mut cur = if hole + 1 == len { 0 } else { hole + 1 };
+        loop {
+            let slot = self.buckets[cur];
+            if slot == EMPTY_SLOT {
+                self.buckets[hole] = EMPTY_SLOT;
+                return;
+            }
+            let home = self.bucket_index(self.keys[slot as usize]);
+            if probe_dist(home, hole, len) < probe_dist(home, cur, len) {
+                self.buckets[hole] = slot;
+                hole = cur;
+            }
+            cur += 1;
+            if cur == len {
+                cur = 0;
+            }
+        }
+    }
+
+    #[inline]
     pub fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
         debug_assert_eq!(dst.len(), self.row_bytes);
         if self.capacity == 0 {
             return false;
         }
-        if let Some(&slot) = self.index.get(&key) {
+        if let Some(slot) = self.lookup(key) {
             let s = slot as usize;
             self.freq[s] = (self.freq[s] + 1).min(3);
             let off = s * self.row_bytes;
@@ -244,19 +323,16 @@ impl S3FifoRowCache {
         if self.capacity == 0 {
             return;
         }
-        if let Some(&slot) = self.index.get(&key) {
+        if let Some(slot) = self.lookup(key) {
             let s = slot as usize;
             self.freq[s] = (self.freq[s] + 1).min(3);
             return;
         }
 
-        let in_ghost = self.ghost_set.contains(&key);
-        let to_main = self.small_cap == 0 || in_ghost;
-
         // Invariants preserved by both branches:
         //   small.len() <= small_cap, main.len() <= main_cap,
-        //   small.len() + main.len() == filled == index.len() <= capacity.
-        let slot = if to_main {
+        //   small.len() + main.len() == filled == live_count <= capacity.
+        let slot = if self.small_cap == 0 {
             if self.main.len() < self.main_cap {
                 self.alloc_fresh_slot()
             } else {
@@ -273,8 +349,8 @@ impl S3FifoRowCache {
         self.slab[off..off + self.row_bytes].copy_from_slice(src);
         self.keys[s] = key;
         self.freq[s] = 0;
-        self.index.insert(key, slot);
-        if to_main {
+        self.insert_bucket(key, slot);
+        if self.small_cap == 0 {
             self.main.push_back(slot);
         } else {
             self.small.push_back(slot);
@@ -287,19 +363,6 @@ impl S3FifoRowCache {
         let slot = self.filled as u32;
         self.filled += 1;
         slot
-    }
-
-    fn record_ghost(&mut self, key: u64) {
-        if self.ghost_cap == 0 || self.ghost_set.contains(&key) {
-            return;
-        }
-        if self.ghost_order.len() >= self.ghost_cap
-            && let Some(old) = self.ghost_order.pop_front()
-        {
-            self.ghost_set.remove(&old);
-        }
-        self.ghost_set.insert(key);
-        self.ghost_order.push_back(key);
     }
 
     fn evict_small(&mut self) -> u32 {
@@ -316,8 +379,7 @@ impl S3FifoRowCache {
             return self.alloc_fresh_slot();
         }
         let evicted_key = self.keys[s];
-        self.index.remove(&evicted_key);
-        self.record_ghost(evicted_key);
+        self.remove_bucket(evicted_key);
         self.evictions += 1;
         slot
     }
@@ -331,7 +393,7 @@ impl S3FifoRowCache {
                 self.main.push_back(slot);
             } else {
                 let evicted_key = self.keys[s];
-                self.index.remove(&evicted_key);
+                self.remove_bucket(evicted_key);
                 self.evictions += 1;
                 return slot;
             }
@@ -342,7 +404,7 @@ impl S3FifoRowCache {
     pub fn stats(&self) -> RowCacheStats {
         RowCacheStats {
             capacity_rows: self.capacity,
-            cached_rows: self.index.len(),
+            cached_rows: self.live_count,
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -353,6 +415,7 @@ impl S3FifoRowCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn row_data(key: u64, n: usize) -> Vec<u8> {
         (0..n)
@@ -361,21 +424,22 @@ mod tests {
     }
 
     #[test]
-    fn disabled_single_slot_budget_and_ghost_promotion() {
+    fn disabled_single_slot_budget_and_scan_resistance() {
         let mut off = S3FifoRowCache::try_new(16, 0).unwrap();
         let mut buf = [0u8; 16];
         off.insert(0, &row_data(0, 16));
         assert!(!off.is_enabled() && !off.get_copy(0, &mut buf));
 
-        // Tiny budget smaller than row + metadata disables cleanly instead of overshooting.
+        // Tiny budget smaller than 1 row + metadata disables cleanly instead of overshooting.
         let too_small = S3FifoRowCache::try_new(128, 128).unwrap();
         assert!(!too_small.is_enabled());
 
-        // Strict RAM budget: total estimated memory for allocated capacity never exceeds max_bytes.
+        // Strict RAM budget: total estimated memory for allocated capacity never exceeds max_bytes,
+        // and compact flat index uses <= 20 B/row metadata on 128-B rows (>85% payload density).
         let budget = 64 * 1024;
         let bounded = S3FifoRowCache::try_new(128, budget).unwrap();
         let cap = bounded.stats().capacity_rows;
-        assert!(cap > 0);
+        assert!(cap > 430);
         assert!(estimated_total_bytes(cap, 128).unwrap() <= budget);
 
         // Single-slot cache.
@@ -387,14 +451,11 @@ mod tests {
         one.insert(8, &row_data(8, 16));
         assert!(!one.get_copy(7, &mut buf) && one.get_copy(8, &mut buf));
 
-        // 10 slots -> small=1, main=9, ghost=9.
-        let ten_budget = estimated_total_bytes(10, 32).unwrap();
-        let mut cache = S3FifoRowCache::try_new(32, ten_budget).unwrap();
-        assert_eq!(cache.stats().capacity_rows, 10);
-        assert_eq!(
-            (cache.small_cap, cache.main_cap, cache.ghost_cap),
-            (1, 9, 9)
-        );
+        // 12 slots -> small=3 (25%), main=9 (75%).
+        let twelve_budget = estimated_total_bytes(12, 32).unwrap();
+        let mut cache = S3FifoRowCache::try_new(32, twelve_budget).unwrap();
+        assert_eq!(cache.stats().capacity_rows, 12);
+        assert_eq!((cache.small_cap, cache.main_cap), (3, 9));
 
         let mut b32 = [0u8; 32];
         // Warmup under cold scan must keep small <= small_cap (never bloat small to capacity).
@@ -403,42 +464,63 @@ mod tests {
             assert!(cache.small.len() <= cache.small_cap);
             assert!(cache.main.len() <= cache.main_cap);
         }
-        assert_eq!(cache.small.len(), 1);
+        assert_eq!(cache.small.len(), 3);
         assert_eq!(cache.main.len(), 0);
 
-        // Ghost promotion: key 45 was evicted from Small into Ghost (reuse distance 5 > small_cap=1).
-        // Re-inserting 45 promotes it straight into Main!
-        assert!(!cache.get_copy(45, &mut b32));
-        cache.insert(45, &row_data(45, 32));
-        assert_eq!(cache.main.len(), 1);
-        assert!(cache.get_copy(45, &mut b32));
-
-        // Promote 7 more hot keys into Main, then verify all 8 survive a 150-key cold scan.
-        for k in 200..207u64 {
+        // Promote 8 hot keys into Main via 2nd hits inside Small, then verify all 8 survive
+        // an arbitrary 200-key one-hit cold scan.
+        for k in 200..208u64 {
             cache.insert(k, &row_data(k, 32));
-            assert!(cache.get_copy(k, &mut b32)); // freq=1 in Small -> promotes on next Small eviction
+            assert!(cache.get_copy(k, &mut b32));
         }
-        for k in 1000..1150u64 {
+        for k in 1000..1200u64 {
             assert!(!cache.get_copy(k, &mut b32));
             cache.insert(k, &row_data(k, 32));
             assert!(cache.small.len() <= cache.small_cap);
             assert!(cache.main.len() <= cache.main_cap);
         }
-        assert!(cache.get_copy(45, &mut b32));
-        for k in 200..207u64 {
+        for k in 200..208u64 {
             assert!(
                 cache.get_copy(k, &mut b32),
                 "hot key {k} evicted by cold scan"
             );
+            assert_eq!(b32, row_data(k, 32).as_slice());
         }
+        assert_eq!(cache.stats().cached_rows, 11);
+    }
 
-        // Steady-state churn must rehash in place with zero SwissTable capacity growth.
-        let init_index_cap = cache.index.capacity();
-        let init_ghost_cap = cache.ghost_set.capacity();
-        for k in 10_000..15_000u64 {
-            cache.insert(k, &row_data(k, 32));
+    #[test]
+    fn flat_bucket_table_backward_shift_stress_parity() {
+        // Exercise heavy churn and wrap-around backward-shift deletes across small & medium sizes.
+        for target_cap in [1usize, 2, 3, 5, 16, 64] {
+            let budget = estimated_total_bytes(target_cap, 16).unwrap();
+            let mut cache = S3FifoRowCache::try_new(16, budget).unwrap();
+            assert_eq!(cache.stats().capacity_rows, target_cap);
+            let init_buckets_cap = cache.buckets.capacity();
+            let mut ref_data: HashMap<u64, Vec<u8>> = HashMap::new();
+            let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (target_cap as u64);
+            let mut buf = [0u8; 16];
+
+            for _ in 0..8_000 {
+                rng = hash_u64(rng.wrapping_add(1));
+                let key = rng % ((target_cap as u64) * 3 + 5);
+                if cache.get_copy(key, &mut buf) {
+                    assert_eq!(buf, ref_data[&key].as_slice());
+                } else {
+                    let row = row_data(key, 16);
+                    cache.insert(key, &row);
+                    ref_data.insert(key, row);
+                }
+            }
+            // Verify zero post-init bucket reallocation and exact live-entry consistency.
+            assert_eq!(cache.buckets.capacity(), init_buckets_cap);
+            let occupied = cache.buckets.iter().filter(|&&s| s != EMPTY_SLOT).count();
+            assert_eq!(occupied, cache.stats().cached_rows);
+            assert_eq!(cache.small.len() + cache.main.len(), occupied);
+            for &slot in cache.small.iter().chain(cache.main.iter()) {
+                let k = cache.keys[slot as usize];
+                assert_eq!(cache.lookup(k), Some(slot));
+            }
         }
-        assert_eq!(cache.index.capacity(), init_index_cap);
-        assert_eq!(cache.ghost_set.capacity(), init_ghost_cap);
     }
 }

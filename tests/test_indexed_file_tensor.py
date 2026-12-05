@@ -158,20 +158,23 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
     with IndexedFileTensor(slices, direct_io=True, cache_bytes=row_bytes) as tiny:
         assert tiny.stats()["cache_capacity_rows"] == 0
 
-    # Strict RAM budget (~3200 B holds ~10-14 128-B rows including 2x SwissTables + Ghost).
+    # Strict RAM budget (~3200 B holds ~21 128-B rows including compact flat index + queues).
     with IndexedFileTensor(
         slices,
         direct_io=True,
         cache_bytes=3200,
     ) as table:
         cap = table.stats()["cache_capacity_rows"]
-        assert 8 < cap < 3200 // row_bytes
+        assert 16 < cap < 3200 // row_bytes
+        small_cap = max(1, cap // 4)
+        main_cap = cap - small_cap
 
-        hot = list(range(cap - 2))
-        # First pass fills Small and spills older hot keys into Ghost; second pass promotes
-        # Ghost/Small hot keys straight into Main; third pass hits 100% cache with 0 disk reads.
-        assert torch.equal(table.index_select(hot), ref[hot])
-        assert torch.equal(table.index_select(hot), ref[hot])
+        hot = list(range(main_cap - 1))
+        # Warm hot rows in small_cap-sized windows so each row hits in Small and promotes to Main.
+        for start in range(0, len(hot), small_cap):
+            win = hot[start : start + small_cap]
+            assert torch.equal(table.index_select(win), ref[win])
+            assert torch.equal(table.index_select(win), ref[win])
         reads_after_promote = table.stats()["disk_reads"]
         hits_before = table.stats()["cache_hits"]
         assert torch.equal(table.index_select(hot), ref[hot])
