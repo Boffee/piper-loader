@@ -36,8 +36,11 @@ def _require_int(value: object, name: str) -> int:
 def _check_strided_storage(tensor: torch.Tensor, name: str) -> None:
     if tensor.layout != torch.strided or tensor.is_nested:
         raise ValueError(f"{name} tensor must be a dense strided tensor.")
-    if tensor.nbytes > 0:
-        end_byte = tensor.storage_offset() * tensor.element_size() + tensor.nbytes
+    if tensor.numel() > 0:
+        max_elem = tensor.storage_offset() + sum(
+            (dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        )
+        end_byte = (max_elem + 1) * tensor.element_size()
         if end_byte > tensor.untyped_storage().nbytes():
             raise ValueError(f"{name} tensor storage is smaller than its logical view.")
 

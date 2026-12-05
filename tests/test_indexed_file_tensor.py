@@ -282,6 +282,12 @@ def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
         unaligned_idx = torch.frombuffer(raw_buf, dtype=torch.int64, count=2, offset=1)
         assert torch.equal(table.index_select(unaligned_idx), t0[[4, 2]])
 
+        # Expanded (zero-stride) and strided 1-D index views are valid and materialize cleanly.
+        expanded_idx = torch.tensor([2], dtype=torch.int64).expand(4)
+        assert torch.equal(table.index_select(expanded_idx), t0[[2, 2, 2, 2]])
+        strided_idx = torch.tensor([5, 0, 4, 1, 3, 2], dtype=torch.int64)[::2]
+        assert torch.equal(table.index_select(strided_idx), t0[[5, 4, 3]])
+
         # Shrunk untyped_storage on out= or indices must be rejected before crossing FFI.
         shrunk_out = torch.empty((2, 16), dtype=torch.bfloat16)
         shrunk_out.untyped_storage().resize_(8)
@@ -291,6 +297,10 @@ def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
         shrunk_idx.untyped_storage().resize_(4)
         with pytest.raises(ValueError, match="storage is smaller"):
             table.index_select(shrunk_idx)
+        shrunk_exp = torch.tensor([0], dtype=torch.int64).expand(4)
+        shrunk_exp.untyped_storage().resize_(4)
+        with pytest.raises(ValueError, match="storage is smaller"):
+            table.index_select(shrunk_exp)
 
         with torch.inference_mode():
             inf_out = torch.empty((2, 16), dtype=torch.bfloat16)
