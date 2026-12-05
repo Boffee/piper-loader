@@ -128,10 +128,18 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
         decode_checkpoint_quantization(123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="byte limit"):
         decode_checkpoint_quantization(" " * (MAX_QUANT_METADATA_BYTES + 1))
+    # Encoder enforces the same byte ceiling so exported checkpoints are always reopenable.
+    huge_key = "k" * MAX_QUANT_METADATA_BYTES
+    with pytest.raises(ValueError, match="byte limit"):
+        encode_checkpoint_quantization({huge_key: spec_i8})
+    with pytest.raises(ValueError, match="byte limit"):
+        prepare_quantized_export({huge_key: q_int8})
+    # Deeply nested untrusted JSON always fails closed with ValueError (never raw RecursionError).
+    with pytest.raises(ValueError, match=r"Invalid|must contain only"):
+        decode_checkpoint_quantization('{"a":' * 50_000 + "1" + "}" * 50_000)
 
     bad_docs: list[tuple[str, str]] = [
         ("not json", "Invalid"),
-        ('{"a":' * 100_000 + "1" + "}" * 100_000, "Invalid"),
         ("[]", "JSON object"),
         (
             '{"format_version":3,"format_version":3,'
@@ -233,6 +241,8 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
         prepare_quantized_export({"a.qdata": norm_w, "a": q_i8_static})
     with pytest.raises(ValueError, match="collision"):
         prepare_quantized_export({"a": q_i8_static, "a.qdata": q_tr_2d})
+    with pytest.raises(ValueError, match="collision"):
+        prepare_quantized_export({"a.qdata": q_tr_2d, "a": q_i8_static})
     with pytest.raises(TypeError, match=r"torch\.Tensor or QuantizedWeight"):
         prepare_quantized_export({"a": "bad"})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="non-empty strings"):

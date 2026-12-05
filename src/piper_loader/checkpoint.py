@@ -517,7 +517,7 @@ def encode_checkpoint_quantization(
         if not isinstance(key, str) or not key:
             raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
     encoded_leaves = {key: encode_weight_metadata(weights[key]) for key in sorted(weights)}
-    return json.dumps(
+    encoded = json.dumps(
         {
             "format_version": PIPER_QUANT_FORMAT_VERSION,
             "weights": encoded_leaves,
@@ -526,6 +526,15 @@ def encode_checkpoint_quantization(
         separators=(",", ":"),
         allow_nan=False,
     )
+    if (
+        len(encoded) > MAX_QUANT_METADATA_BYTES
+        or len(encoded.encode("utf-8")) > MAX_QUANT_METADATA_BYTES
+    ):
+        raise ValueError(
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {MAX_QUANT_METADATA_BYTES}-byte limit; "
+            "export per-shard headers for very large checkpoints."
+        )
+    return encoded
 
 
 def _merge_shard_quantization(index: SafetensorsIndex) -> dict[str, WeightMetadataSpec]:
@@ -647,27 +656,23 @@ def prepare_quantized_export(
     for key, value in state.items():
         if not isinstance(key, str) or not key:
             raise ValueError("Checkpoint tensor keys must be non-empty strings.")
+        if key in flat_tensors:
+            raise ValueError(f"Export key collision on {key!r}.")
         if isinstance(value, QuantizedWeight):
             storage, _ = value.as_storage()
             quantized[key] = value
             for slot, tensor in storage.items():
                 flat_key = f"{key}.{slot}"
-                if flat_key in flat_tensors:
+                if flat_key in flat_tensors or flat_key in quantized:
                     raise ValueError(f"Export key collision on {flat_key!r}.")
                 flat_tensors[flat_key] = tensor
         elif isinstance(value, torch.Tensor):
-            if key in flat_tensors:
-                raise ValueError(f"Export key collision on {key!r}.")
             flat_tensors[key] = value
         else:
             raise TypeError(
                 f"Checkpoint entry {key!r} must be a torch.Tensor or QuantizedWeight; "
                 f"got {type(value).__name__}."
             )
-
-    for qkey in quantized:
-        if qkey in flat_tensors:
-            raise ValueError(f"Export key collision on {qkey!r}.")
 
     if not quantized:
         return flat_tensors, {}
