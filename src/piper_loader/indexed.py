@@ -20,6 +20,8 @@ from .host_store import (
     resolve_device,
 )
 
+_DEFAULT_STAGING_BYTES = 4 * 1024 * 1024
+
 _INT_INDEX_DTYPES: frozenset[torch.dtype] = frozenset(
     {torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8}
 )
@@ -31,13 +33,29 @@ def _require_int(value: object, name: str) -> int:
     return value
 
 
+def _check_strided_storage(tensor: torch.Tensor, name: str) -> None:
+    if tensor.layout != torch.strided or tensor.is_nested:
+        raise ValueError(f"{name} tensor must be a dense strided tensor.")
+    if tensor.nbytes > 0:
+        end_byte = tensor.storage_offset() * tensor.element_size() + tensor.nbytes
+        if end_byte > tensor.untyped_storage().nbytes():
+            raise ValueError(f"{name} tensor storage is smaller than its logical view.")
+
+
 def _normalize_indices(indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
     if isinstance(indices, torch.Tensor):
+        _check_strided_storage(indices, "indices")
         if indices.ndim != 1:
             raise ValueError(f"indices must be 1-D; got shape {tuple(indices.shape)}.")
         if indices.dtype not in _INT_INDEX_DTYPES:
             raise TypeError(f"indices must have an integer dtype; got {indices.dtype}.")
-        return indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        idx = indices.detach().to(device="cpu", dtype=torch.int64)
+        if idx.is_neg():
+            idx = idx.resolve_neg()
+        idx = idx.contiguous()
+        if idx.nbytes > 0 and idx.data_ptr() % 8 != 0:
+            idx = idx.clone()
+        return idx
     if isinstance(indices, (str, bytes)):
         raise TypeError("indices must be a 1-D integer Tensor or Sequence[int].")
     return torch.tensor([_require_int(x, "index") for x in indices], dtype=torch.int64, device="cpu")
@@ -80,23 +98,35 @@ class GatherTicket:
     unawaited, drains the job and host-syncs the DMA before releasing `out`.
     """
 
-    __slots__ = ("_job_id", "_out", "_table", "_waited")
+    __slots__ = ("_job", "_out", "_table", "_waited")
 
-    def __init__(self, table: IndexedFileTensor, job_id: int, out: torch.Tensor) -> None:
+    def __init__(
+        self,
+        table: IndexedFileTensor,
+        job: _core.GatherJob | None,
+        out: torch.Tensor,
+    ) -> None:
         self._table = table
-        self._job_id = job_id
+        self._job = job
         self._out = out
-        self._waited = job_id == 0
+        self._waited = job is None
 
     @property
     def out(self) -> torch.Tensor:
         return self._out
 
     def __del__(self) -> None:
-        if not self._waited and self._job_id != 0:
-            self._waited = True
-            with contextlib.suppress(Exception):
-                self._table._abandon(self._job_id)
+        if getattr(self, "_waited", True):
+            return
+        job = getattr(self, "_job", None)
+        table = getattr(self, "_table", None)
+        self._waited = True
+        if job is not None and table is not None:
+            # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
+            try:  # noqa: SIM105
+                table._abandon(job)
+            except Exception:
+                pass
 
 
 class IndexedFileTensor:
@@ -110,7 +140,7 @@ class IndexedFileTensor:
         device: torch.device | str | None = None,
         direct_io: bool = True,
         cache_bytes: int = 0,
-        staging_rows: int = 1024,
+        staging_bytes: int = _DEFAULT_STAGING_BYTES,
         tickets: TicketRing | None = None,
     ) -> None:
         shard_list = [slices] if isinstance(slices, FileSlice) else list(slices)
@@ -119,11 +149,11 @@ class IndexedFileTensor:
         if not isinstance(direct_io, bool):
             raise TypeError(f"direct_io must be a bool; got {type(direct_io).__name__}.")
         cb = _require_int(cache_bytes, "cache_bytes")
-        sr = _require_int(staging_rows, "staging_rows")
+        sb = _require_int(staging_bytes, "staging_bytes")
         if cb < 0:
             raise ValueError(f"cache_bytes must be >= 0; got {cb}.")
-        if sr <= 0:
-            raise ValueError(f"staging_rows must be > 0; got {sr}.")
+        if sb <= 0:
+            raise ValueError(f"staging_bytes must be > 0; got {sb}.")
 
         self.device: torch.device = torch.device("cpu") if device is None else resolve_device(device)
         if self.device.type not in ("cpu", "cuda"):
@@ -142,7 +172,7 @@ class IndexedFileTensor:
             tickets=None if self.tickets is None else self.tickets._raw,
             direct_io=direct_io,
             cache_bytes=cb,
-            staging_rows=sr,
+            staging_bytes=sb,
         )
         self._shape: tuple[int, ...] = tuple(self._raw.shape)
         self._row_shape: tuple[int, ...] = self._shape[1:]
@@ -173,6 +203,10 @@ class IndexedFileTensor:
     def row_bytes(self) -> int:
         return self._raw.row_bytes
 
+    @property
+    def staging_rows(self) -> int:
+        return self._raw.staging_rows
+
     def numel(self) -> int:
         return math.prod(self._shape)
 
@@ -181,6 +215,9 @@ class IndexedFileTensor:
         if out is None:
             with torch.inference_mode(False), self._device_ctx():
                 return torch.empty(expected_shape, dtype=self._dtype, device=self.device)
+        if not isinstance(out, torch.Tensor):
+            raise TypeError(f"out must be a torch.Tensor; got {type(out).__name__}.")
+        _check_strided_storage(out, "out")
         if out.dtype is not self._dtype:
             raise ValueError(f"out dtype {out.dtype} != IndexedFileTensor dtype {self._dtype}.")
         if tuple(out.shape) != expected_shape:
@@ -189,6 +226,12 @@ class IndexedFileTensor:
             raise ValueError("out tensor must be contiguous.")
         if out.requires_grad:
             raise ValueError("out tensor must not require gradients (requires_grad=False).")
+        if out.is_neg() or out.is_conj():
+            raise ValueError("out tensor must not be a negated or conjugated view.")
+        if out.is_inference() and not torch.is_inference_mode_enabled():
+            raise ValueError(
+                "out tensor is an inference tensor and cannot be mutated outside inference_mode."
+            )
         if out.device.type == "cuda":
             if self.device.type != "cuda" or out.device != self.device:
                 raise ValueError(
@@ -201,6 +244,29 @@ class IndexedFileTensor:
     def _use_gpu_dma(self, dst: torch.Tensor) -> bool:
         return dst.device.type == "cuda" or (self.tickets is not None and self.device.type == "cpu")
 
+    def _submit_async(self, idx_cpu: torch.Tensor, dst: torch.Tensor) -> GatherTicket:
+        if not self._use_gpu_dma(dst):
+            raise ValueError(
+                "index_select_async requires a GPU destination or FakeGpuRuntime TicketRing."
+            )
+        n = int(idx_cpu.numel())
+        job = self._raw.index_select_async(
+            int(idx_cpu.data_ptr()) if n > 0 else 0,
+            n,
+            int(dst.data_ptr()) if dst.nbytes > 0 else 0,
+            int(dst.nbytes),
+            self._copy_stream_handle(),
+            self._compute_stream_handle(),
+        )
+        try:
+            if job is not None and dst.device.type == "cuda" and self._copy_stream_obj is not None:
+                dst.record_stream(self._copy_stream_obj)
+            return GatherTicket(self, job, dst)
+        except BaseException:
+            if job is not None:
+                self._abandon(job)
+            raise
+
     def index_select(
         self,
         indices: Sequence[int] | torch.Tensor,
@@ -212,7 +278,7 @@ class IndexedFileTensor:
         n = int(idx_cpu.numel())
         dst = self._prepare_out(n, out)
         if self._use_gpu_dma(dst):
-            return self.wait(self.index_select_async(idx_cpu, out=dst))
+            return self.wait(self._submit_async(idx_cpu, dst))
         self._raw.index_select_cpu(
             int(idx_cpu.data_ptr()) if n > 0 else 0,
             n,
@@ -229,43 +295,37 @@ class IndexedFileTensor:
     ) -> GatherTicket:
         """Start a non-blocking gather + H2D transfer; call :meth:`wait` before consuming `out`."""
         idx_cpu = _normalize_indices(indices)
-        n = int(idx_cpu.numel())
-        dst = self._prepare_out(n, out)
-        if not self._use_gpu_dma(dst):
-            raise ValueError(
-                "index_select_async requires a GPU destination or FakeGpuRuntime TicketRing."
-            )
-        if dst.device.type == "cuda" and self._copy_stream_obj is not None:
-            dst.record_stream(self._copy_stream_obj)
-        job_id = self._raw.index_select_async(
-            int(idx_cpu.data_ptr()) if n > 0 else 0,
-            n,
-            int(dst.data_ptr()) if dst.nbytes > 0 else 0,
-            int(dst.nbytes),
-            self._copy_stream_handle(),
-            self._compute_stream_handle(),
-        )
-        return GatherTicket(self, job_id, dst)
+        dst = self._prepare_out(int(idx_cpu.numel()), out)
+        return self._submit_async(idx_cpu, dst)
 
     def wait(self, ticket: GatherTicket) -> torch.Tensor:
         """Wait for an async gather to enqueue and order `compute_stream` after H2D."""
         if not isinstance(ticket, GatherTicket) or ticket._table is not self:
             raise ValueError("ticket does not belong to this IndexedFileTensor.")
-        if ticket._waited:
+        if ticket._waited or ticket._job is None:
             return ticket._out
         comp_s = self._compute_stream_handle()
-        self._raw.wait(ticket._job_id, comp_s)
+        self._raw.wait(ticket._job, comp_s)
         ticket._waited = True
         return ticket._out
 
-    def _abandon(self, job_id: int) -> None:
-        self._raw.abandon(job_id)
+    def _abandon(self, job: _core.GatherJob) -> None:
+        self._raw.abandon(job)
 
     def stats(self) -> dict[str, Any]:
         return self._raw.stats()
 
     def close(self) -> None:
         self._raw.close()
+
+    def __del__(self) -> None:
+        raw = getattr(self, "_raw", None)
+        if raw is not None:
+            # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
+            try:  # noqa: SIM105
+                raw.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> Self:
         return self

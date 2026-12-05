@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DEFAULT_RING_CAPACITY, DynamicGpuRuntime, ExpertLoadArgs, ExpertPool, FakeGpuRuntime,
-    GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor,
-    IndexedFileTensorConfig, LoaderError, MappedHostBuffer, MappedHostLease, PackedField,
-    PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice,
-    TicketRing, WeightBacking, WeightId, default_host_budgets,
+    DEFAULT_RING_CAPACITY, DEFAULT_STAGING_BYTES, DynamicGpuRuntime, ExpertLoadArgs, ExpertPool,
+    FakeGpuRuntime, GatherJob, GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig,
+    IndexedFileTensor, IndexedFileTensorConfig, LoaderError, MappedHostBuffer, MappedHostLease,
+    PackedField, PackedFieldSource, PolicyKind, SafetensorsIndex, SliceLayout, StreamHandle,
+    TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -1156,7 +1156,12 @@ fn copy_indices_from_ptr(indices_ptr: usize, num_indices: usize) -> PyResult<Vec
     }
     // SAFETY: Caller passes a valid contiguous CPU `int64[num_indices]` tensor alive on the
     // Python stack; alignment, non-nullness, and `<= isize::MAX` bounds are verified above.
-    Ok(unsafe { std::slice::from_raw_parts(indices_ptr as *const i64, num_indices) }.to_vec())
+    let src = unsafe { std::slice::from_raw_parts(indices_ptr as *const i64, num_indices) };
+    let mut out = Vec::new();
+    out.try_reserve_exact(num_indices)
+        .map_err(|_| PyValueError::new_err("indices buffer allocation failed"))?;
+    out.extend_from_slice(src);
+    Ok(out)
 }
 
 fn validate_dst_ptr(dst_ptr: usize, dst_nbytes: usize) -> PyResult<()> {
@@ -1173,6 +1178,11 @@ fn validate_dst_ptr(dst_ptr: usize, dst_nbytes: usize) -> PyResult<()> {
 
 // --- IndexedFileTensor ------------------------------------------------------
 
+#[pyclass(name = "GatherJob")]
+struct PyGatherJob {
+    inner: Arc<GatherJob>,
+}
+
 #[pyclass(name = "IndexedFileTensor")]
 struct PyIndexedFileTensor {
     inner: Arc<IndexedFileTensor>,
@@ -1186,7 +1196,7 @@ impl PyIndexedFileTensor {
         tickets = None,
         direct_io = true,
         cache_bytes = 0,
-        staging_rows = 1024
+        staging_bytes = DEFAULT_STAGING_BYTES
     ))]
     fn new(
         py: Python<'_>,
@@ -1194,7 +1204,7 @@ impl PyIndexedFileTensor {
         tickets: Option<&PyTicketRing>,
         direct_io: bool,
         cache_bytes: usize,
-        staging_rows: usize,
+        staging_bytes: usize,
     ) -> PyResult<Self> {
         let mut resolved = Vec::with_capacity(shards.len());
         for (idx_obj, sl_obj) in shards {
@@ -1213,7 +1223,7 @@ impl PyIndexedFileTensor {
         let cfg = IndexedFileTensorConfig {
             direct_io,
             cache_bytes,
-            staging_rows,
+            staging_bytes,
         };
         let inner = py
             .detach(move || IndexedFileTensor::new(resolved, ring, cfg))
@@ -1236,6 +1246,11 @@ impl PyIndexedFileTensor {
     #[getter]
     fn row_bytes(&self) -> usize {
         self.inner.row_bytes()
+    }
+
+    #[getter]
+    fn staging_rows(&self) -> usize {
+        self.inner.staging_rows()
     }
 
     fn index_select_cpu(
@@ -1273,35 +1288,39 @@ impl PyIndexedFileTensor {
         dst_nbytes: usize,
         copy_stream: usize,
         compute_stream: usize,
-    ) -> PyResult<u64> {
+    ) -> PyResult<Option<PyGatherJob>> {
         validate_dst_ptr(dst_ptr, dst_nbytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
         let table = self.inner.clone();
-        py.detach(move || {
-            // SAFETY: `dst_ptr` points to the target tensor kept alive by Python `GatherTicket`
-            // until `wait()`/`abandon()`/`close()` completes.
-            unsafe {
-                table.index_select_async(
-                    &indices,
-                    dst_ptr,
-                    dst_nbytes,
-                    StreamHandle(copy_stream),
-                    StreamHandle(compute_stream),
-                )
-            }
-        })
-        .map_err(to_py_err)
+        let job = py
+            .detach(move || {
+                // SAFETY: `dst_ptr` points to the target tensor kept alive by Python `GatherTicket`
+                // until `wait()`/`abandon()`/`close()` completes.
+                unsafe {
+                    table.index_select_async(
+                        &indices,
+                        dst_ptr,
+                        dst_nbytes,
+                        StreamHandle(copy_stream),
+                        StreamHandle(compute_stream),
+                    )
+                }
+            })
+            .map_err(to_py_err)?;
+        Ok(job.map(|inner| PyGatherJob { inner }))
     }
 
-    fn wait(&self, py: Python<'_>, job_id: u64, compute_stream: usize) -> PyResult<()> {
+    fn wait(&self, py: Python<'_>, job: &PyGatherJob, compute_stream: usize) -> PyResult<()> {
         let table = self.inner.clone();
-        py.detach(move || table.wait(job_id, StreamHandle(compute_stream)))
+        let job = Arc::clone(&job.inner);
+        py.detach(move || table.wait(&job, StreamHandle(compute_stream)))
             .map_err(to_py_err)
     }
 
-    fn abandon(&self, py: Python<'_>, job_id: u64) -> PyResult<()> {
+    fn abandon(&self, py: Python<'_>, job: &PyGatherJob) -> PyResult<()> {
         let table = self.inner.clone();
-        py.detach(move || table.abandon(job_id)).map_err(to_py_err)
+        let job = Arc::clone(&job.inner);
+        py.detach(move || table.abandon(&job)).map_err(to_py_err)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
@@ -1341,6 +1360,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
     m.add_class::<PyExpertPool>()?;
+    m.add_class::<PyGatherJob>()?;
     m.add_class::<PyIndexedFileTensor>()?;
     Ok(())
 }

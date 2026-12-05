@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -10,20 +10,29 @@ use crate::direct_io::{advise_random, open_file_maybe_direct, pread_direct_some,
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, StreamHandle};
 use crate::host_memory::{AlignedRegion, align_up, os_page_size};
+use crate::io_pool::{IoPool, WorkerScratch};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{DType, FileFingerprint, SliceLayout, TensorSlice};
 use crate::ticket_ring::TicketRing;
 
+/// Default per-slot pinned staging budget (4 MiB per slot, 8 MiB double-buffered).
+pub const DEFAULT_STAGING_BYTES: usize = 4 * 1024 * 1024;
+
 const DIRECT_ALIGNMENT: usize = 4096;
 const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
-const DEFAULT_MAX_WORKERS: usize = 16;
+const MAX_MISS_WAVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GLOBAL_DEDUP_BYTES: usize = 32 * 1024 * 1024;
+const MIN_GLOBAL_DEDUP_BYTES: usize = 64 * 1024;
+
+static NEXT_FILE_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TABLE_UID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for [`IndexedFileTensor`].
 #[derive(Debug, Clone, Copy)]
 pub struct IndexedFileTensorConfig {
     pub direct_io: bool,
     pub cache_bytes: usize,
-    pub staging_rows: usize,
+    pub staging_bytes: usize,
 }
 
 impl Default for IndexedFileTensorConfig {
@@ -31,7 +40,7 @@ impl Default for IndexedFileTensorConfig {
         Self {
             direct_io: true,
             cache_bytes: 0,
-            staging_rows: 1024,
+            staging_bytes: DEFAULT_STAGING_BYTES,
         }
     }
 }
@@ -58,10 +67,12 @@ struct ShardEntry {
 }
 
 struct OpenedShardFile {
+    uid: u64,
     fp: FileFingerprint,
     primary: File,
     primary_is_direct: AtomicBool,
     fallback: OnceLock<File>,
+    fallback_lock: Mutex<()>,
 }
 
 impl OpenedShardFile {
@@ -72,14 +83,20 @@ impl OpenedShardFile {
             advise_random(&file);
         }
         Ok(Self {
+            uid: NEXT_FILE_UID.fetch_add(1, Ordering::Relaxed),
             fp,
             primary: file,
             primary_is_direct: AtomicBool::new(is_direct),
             fallback: OnceLock::new(),
+            fallback_lock: Mutex::new(()),
         })
     }
 
     fn buffered_fallback(&self) -> Result<&File> {
+        if let Some(f) = self.fallback.get() {
+            return Ok(f);
+        }
+        let _guard = self.fallback_lock.lock();
         if let Some(f) = self.fallback.get() {
             return Ok(f);
         }
@@ -100,289 +117,55 @@ struct MissTask {
     row_id: u64,
 }
 
-// --- Persistent parallel I/O worker pool ------------------------------------
-
-struct ActiveBatch {
-    files: Arc<[OpenedShardFile]>,
-    tasks_ptr: *const MissTask,
-    num_tasks: usize,
-    dst_ptr: *mut u8,
-    row_bytes: usize,
-    chunk_size: usize,
-    next_idx: AtomicUsize,
-    remaining_workers: AtomicUsize,
-    has_err: AtomicBool,
-    first_err: Mutex<Option<LoaderError>>,
-}
-
-impl ActiveBatch {
-    fn record_err(&self, err: LoaderError) {
-        let mut e = self.first_err.lock();
-        if e.is_none() {
-            *e = Some(err);
-        }
-        self.has_err.store(true, Ordering::Release);
-    }
-}
-
-// SAFETY: `tasks_ptr` is read-only during `execute`, every `MissTask` owns a disjoint
-// `[dst_offset, dst_offset + row_bytes)` slice in `dst_ptr`, and `BatchCleanupGuard`
-// waits until `remaining_workers == 0` even on unwind.
-unsafe impl Send for ActiveBatch {}
-unsafe impl Sync for ActiveBatch {}
-
-struct PoolState {
-    generation: u64,
-    batch: Option<Arc<ActiveBatch>>,
-    shutdown: bool,
-}
-
-struct WorkerPool {
-    state: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
-    handles: Mutex<Vec<JoinHandle<()>>>,
-    num_workers: usize,
-}
-
-struct WorkerDoneGuard<'a> {
-    batch: &'a ActiveBatch,
-    state: &'a (Mutex<PoolState>, Condvar, Condvar),
-}
-
-impl Drop for WorkerDoneGuard<'_> {
-    fn drop(&mut self) {
-        if self.batch.remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _g = self.state.0.lock();
-            self.state.2.notify_one();
-        }
-    }
-}
-
-struct BatchCleanupGuard<'a> {
-    batch: &'a ActiveBatch,
-    state: &'a (Mutex<PoolState>, Condvar, Condvar),
-}
-
-impl Drop for BatchCleanupGuard<'_> {
-    fn drop(&mut self) {
-        let mut g = self.state.0.lock();
-        while self.batch.remaining_workers.load(Ordering::Acquire) != 0 {
-            self.state.2.wait(&mut g);
-        }
-        g.batch = None;
-    }
-}
-
-impl WorkerPool {
-    fn new(num_workers: usize) -> Result<Self> {
-        let count = num_workers.max(1);
-        let pool = Self {
-            state: Arc::new((
-                Mutex::new(PoolState {
-                    generation: 0,
-                    batch: None,
-                    shutdown: false,
-                }),
-                Condvar::new(),
-                Condvar::new(),
-            )),
-            handles: Mutex::new(Vec::with_capacity(count.saturating_sub(1))),
-            num_workers: count,
-        };
-        for idx in 1..count {
-            let st = Arc::clone(&pool.state);
-            let h = thread::Builder::new()
-                .name(format!("piper-idx-io-{idx}"))
-                .spawn(move || worker_loop(st))?;
-            pool.handles.lock().push(h);
-        }
-        Ok(pool)
-    }
-
-    fn execute(
-        &self,
-        files: &Arc<[OpenedShardFile]>,
-        tasks: &[MissTask],
-        dst: &mut [u8],
-        row_bytes: usize,
-        bounce: &mut Option<AlignedRegion>,
-    ) -> Result<()> {
-        if tasks.is_empty() {
-            return Ok(());
-        }
-        if tasks.len() == 1 || self.num_workers == 1 {
-            for t in tasks {
-                read_row_into(
-                    &files[t.file_idx as usize],
-                    t.offset,
-                    &mut dst[t.dst_offset..t.dst_offset + row_bytes],
-                    bounce,
-                )?;
-            }
-            return Ok(());
-        }
-
-        let batch = Arc::new(ActiveBatch {
-            files: Arc::clone(files),
-            tasks_ptr: tasks.as_ptr(),
-            num_tasks: tasks.len(),
-            dst_ptr: dst.as_mut_ptr(),
-            row_bytes,
-            chunk_size: if tasks.len() >= self.num_workers * 16 {
-                8
-            } else {
-                1
-            },
-            next_idx: AtomicUsize::new(0),
-            remaining_workers: AtomicUsize::new(self.num_workers - 1),
-            has_err: AtomicBool::new(false),
-            first_err: Mutex::new(None),
-        });
-        {
-            let mut g = self.state.0.lock();
-            g.generation = g.generation.wrapping_add(1);
-            g.batch = Some(Arc::clone(&batch));
-            self.state.1.notify_all();
-        }
-        let cleanup = BatchCleanupGuard {
-            batch: &batch,
-            state: &self.state,
-        };
-        run_batch_slice(&batch, bounce);
-        drop(cleanup);
-        if let Some(err) = batch.first_err.lock().take() {
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    fn shutdown(&self) {
-        {
-            let mut g = self.state.0.lock();
-            if g.shutdown {
-                return;
-            }
-            g.shutdown = true;
-            g.generation = g.generation.wrapping_add(1);
-            self.state.1.notify_all();
-        }
-        for h in std::mem::take(&mut *self.handles.lock()) {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for WorkerPool {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn worker_loop(state: Arc<(Mutex<PoolState>, Condvar, Condvar)>) {
-    let mut bounce: Option<AlignedRegion> = None;
-    let mut seen_gen = 0u64;
-    loop {
-        let batch = {
-            let mut g = state.0.lock();
-            while !g.shutdown && g.generation == seen_gen {
-                state.1.wait(&mut g);
-            }
-            if g.shutdown {
-                return;
-            }
-            seen_gen = g.generation;
-            g.batch.clone()
-        };
-        if let Some(b) = batch {
-            let _done = WorkerDoneGuard {
-                batch: &b,
-                state: &state,
-            };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_batch_slice(&b, &mut bounce);
-            }))
-            .is_err()
-            {
-                b.record_err(LoaderError::State("indexed I/O worker panicked".into()));
-            }
-        }
-    }
-}
-
-fn run_batch_slice(batch: &ActiveBatch, bounce: &mut Option<AlignedRegion>) {
-    loop {
-        if batch.has_err.load(Ordering::Acquire) {
-            return;
-        }
-        let start = batch
-            .next_idx
-            .fetch_add(batch.chunk_size, Ordering::Relaxed);
-        if start >= batch.num_tasks {
-            break;
-        }
-        let end = (start + batch.chunk_size).min(batch.num_tasks);
-        for i in start..end {
-            if batch.has_err.load(Ordering::Acquire) {
-                return;
-            }
-            // SAFETY: `i < batch.num_tasks`, `tasks_ptr` & `dst_ptr` stay alive until all workers exit,
-            // and every task writes a unique disjoint `row_bytes` slice inside `dst_ptr`.
-            let task = unsafe { *batch.tasks_ptr.add(i) };
-            let dst_slice = unsafe {
-                std::slice::from_raw_parts_mut(batch.dst_ptr.add(task.dst_offset), batch.row_bytes)
-            };
-            if let Err(err) = read_row_into(
-                &batch.files[task.file_idx as usize],
-                task.offset,
-                dst_slice,
-                bounce,
-            ) {
-                batch.record_err(err);
-                return;
-            }
-        }
-    }
-}
-
 fn read_row_into(
     file: &OpenedShardFile,
+    batch_uid: u64,
     offset: u64,
     dst: &mut [u8],
-    bounce: &mut Option<AlignedRegion>,
+    scratch: &mut WorkerScratch,
 ) -> Result<()> {
     if !file.primary_is_direct.load(Ordering::Acquire) {
         return pread_exact(file.fallback.get().unwrap_or(&file.primary), offset, dst);
     }
     let aligned_start = offset & !(DIRECT_ALIGNMENT_U64 - 1);
     let prefix = (offset - aligned_start) as usize;
+    let page = os_page_size().max(DIRECT_ALIGNMENT);
     let span_end = prefix
         .checked_add(dst.len())
-        .filter(|&n| n <= (isize::MAX as usize) - (DIRECT_ALIGNMENT - 1))
+        .filter(|&n| n <= (isize::MAX as usize) - (page - 1))
         .ok_or_else(|| LoaderError::InvalidArgument("direct read size overflowed".into()))?;
-    let aligned_len = align_up(span_end, DIRECT_ALIGNMENT);
-    if bounce.as_ref().is_none_or(|b| b.len() < aligned_len) {
-        *bounce = Some(AlignedRegion::allocate(aligned_len)?);
-    }
-    let stage = bounce.as_mut().expect("bounce allocated above");
-    // SAFETY: `stage` is exclusively owned by this worker thread and `aligned_len <= stage.len()`.
-    let stage_slice = unsafe { std::slice::from_raw_parts_mut(stage.as_mut_ptr(), aligned_len) };
-    if let Ok(got) = pread_direct_some(&file.primary, file.fp.len, aligned_start, stage_slice)
-        && got >= span_end
-    {
-        dst.copy_from_slice(&stage_slice[prefix..span_end]);
+    if scratch.try_copy_cached_page(batch_uid, file.uid, aligned_start, prefix, span_end, dst) {
         return Ok(());
     }
+    let aligned_len = align_up(span_end, DIRECT_ALIGNMENT);
+    let stage = scratch.bounce_mut(aligned_len)?;
+    if let Ok(got) = pread_direct_some(&file.primary, file.fp.len, aligned_start, stage)
+        && got >= span_end
+    {
+        dst.copy_from_slice(&stage[prefix..span_end]);
+        scratch.record_cached_page(batch_uid, file.uid, aligned_start, got);
+        return Ok(());
+    }
+    scratch.clear_cached_page();
     pread_exact(file.buffered_fallback()?, offset, dst)
 }
 
-// --- Core GatherEngine & GPU Async Runner -----------------------------------
+fn try_alloc_zeroed(len: usize, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| LoaderError::InvalidArgument(format!("{label} allocation failed")))?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+// --- Core GatherEngine ------------------------------------------------------
 
 struct GatherEngine {
     row_bytes: usize,
     total_rows: u64,
     shards: Vec<ShardEntry>,
     files: Arc<[OpenedShardFile]>,
-    workers: WorkerPool,
-    gather_lock: Mutex<Option<AlignedRegion>>,
+    cache_enabled: bool,
     cache: Mutex<S3FifoRowCache>,
     disk_reads: AtomicU64,
     deduped_rows: AtomicU64,
@@ -399,7 +182,9 @@ impl GatherEngine {
     }
 
     fn validate_indices(&self, raw: &[i64]) -> Result<Vec<u64>> {
-        let mut out = Vec::with_capacity(raw.len());
+        let mut out = Vec::new();
+        out.try_reserve_exact(raw.len())
+            .map_err(|_| LoaderError::InvalidArgument("indices allocation failed".into()))?;
         for &idx in raw {
             if idx < 0 || (idx as u64) >= self.total_rows {
                 return Err(LoaderError::InvalidArgument(format!(
@@ -410,6 +195,58 @@ impl GatherEngine {
             out.push(idx as u64);
         }
         Ok(out)
+    }
+
+    fn probe_cache_into(
+        &self,
+        items: impl ExactSizeIterator<Item = (u64, usize)>,
+        dst: &mut [u8],
+    ) -> Result<Vec<MissTask>> {
+        let mut misses = Vec::new();
+        if self.cache_enabled {
+            let mut cache = self.cache.lock();
+            for (row_id, dst_pos) in items {
+                let dst_off = dst_pos * self.row_bytes;
+                if !cache.get_copy(row_id, &mut dst[dst_off..dst_off + self.row_bytes]) {
+                    let (file_idx, offset) = self.resolve_row(row_id);
+                    misses.try_reserve(1).map_err(|_| {
+                        LoaderError::InvalidArgument("miss list allocation failed".into())
+                    })?;
+                    misses.push(MissTask {
+                        file_idx,
+                        offset,
+                        dst_offset: dst_off,
+                        row_id,
+                    });
+                }
+            }
+        } else {
+            misses
+                .try_reserve_exact(items.len())
+                .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
+            for (row_id, dst_pos) in items {
+                let (file_idx, offset) = self.resolve_row(row_id);
+                misses.push(MissTask {
+                    file_idx,
+                    offset,
+                    dst_offset: dst_pos * self.row_bytes,
+                    row_id,
+                });
+            }
+        }
+        Ok(misses)
+    }
+
+    /// Gather already-unique row IDs into `dst` (which must be `unique_ids.len() * row_bytes`).
+    fn gather_unique(&self, unique_ids: &[u64], dst: &mut [u8]) -> Result<()> {
+        let misses = self.probe_cache_into(
+            unique_ids
+                .iter()
+                .enumerate()
+                .map(|(pos, &row_id)| (row_id, pos)),
+            dst,
+        )?;
+        self.read_misses(misses, dst)
     }
 
     fn gather_validated(&self, indices: &[u64], dst: &mut [u8]) -> Result<()> {
@@ -428,14 +265,22 @@ impl GatherEngine {
         }
 
         // 1. Deduplicate repeated IDs; each unique row writes directly to its first output slot.
-        let mut unique: Vec<(u64, usize)> = Vec::with_capacity(indices.len());
+        let mut unique: Vec<(u64, usize)> = Vec::new();
+        unique
+            .try_reserve_exact(indices.len())
+            .map_err(|_| LoaderError::InvalidArgument("dedup buffer allocation failed".into()))?;
         let mut dups: Vec<(usize, usize)> = Vec::new();
         if indices.len() == 1 {
             unique.push((indices[0], 0));
         } else {
-            let mut seen: HashMap<u64, usize> = HashMap::with_capacity(indices.len());
+            let mut seen: HashMap<u64, usize> = HashMap::new();
+            seen.try_reserve(indices.len())
+                .map_err(|_| LoaderError::InvalidArgument("dedup map allocation failed".into()))?;
             for (pos, &row_id) in indices.iter().enumerate() {
                 if let Some(&first_pos) = seen.get(&row_id) {
+                    dups.try_reserve(1).map_err(|_| {
+                        LoaderError::InvalidArgument("dup list allocation failed".into())
+                    })?;
                     dups.push((first_pos, pos));
                 } else {
                     seen.insert(row_id, pos);
@@ -449,45 +294,10 @@ impl GatherEngine {
         }
 
         // 2. Check optional S3-FIFO row cache; collect misses.
-        let mut misses: Vec<MissTask> = Vec::new();
-        let cache_enabled = {
-            let mut cache = self.cache.lock();
-            let enabled = cache.is_enabled();
-            for &(row_id, first_pos) in &unique {
-                let dst_off = first_pos * self.row_bytes;
-                if !enabled || !cache.get_copy(row_id, &mut dst[dst_off..dst_off + self.row_bytes])
-                {
-                    let (file_idx, offset) = self.resolve_row(row_id);
-                    misses.push(MissTask {
-                        file_idx,
-                        offset,
-                        dst_offset: dst_off,
-                        row_id,
-                    });
-                }
-            }
-            enabled
-        };
+        let misses = self.probe_cache_into(unique.iter().copied(), dst)?;
 
-        // 3. Sort misses by `(file_idx, offset)` and read in parallel across worker pool.
-        if !misses.is_empty() {
-            if misses.len() > 1 {
-                misses.sort_unstable_by_key(|m| (m.file_idx, m.offset));
-            }
-            {
-                let mut bounce = self.gather_lock.lock();
-                self.workers
-                    .execute(&self.files, &misses, dst, self.row_bytes, &mut bounce)?;
-            }
-            self.disk_reads
-                .fetch_add(misses.len() as u64, Ordering::Relaxed);
-            if cache_enabled {
-                let mut cache = self.cache.lock();
-                for m in &misses {
-                    cache.insert(m.row_id, &dst[m.dst_offset..m.dst_offset + self.row_bytes]);
-                }
-            }
-        }
+        // 3. Read misses sorted by `(file_idx, offset)` via the shared global IoPool.
+        self.read_misses(misses, dst)?;
 
         // 4. Fan out deduplicated rows within `dst`.
         for (src_pos, dst_pos) in dups {
@@ -496,22 +306,216 @@ impl GatherEngine {
         }
         Ok(())
     }
+
+    fn read_misses(&self, mut misses: Vec<MissTask>, dst: &mut [u8]) -> Result<()> {
+        if misses.is_empty() {
+            return Ok(());
+        }
+        if misses.len() > 1 {
+            misses.sort_unstable_by_key(|m| (m.file_idx, m.offset));
+        }
+
+        let pool = IoPool::global();
+        let batch_uid = IoPool::next_batch_uid();
+        let wave_rows = (MAX_MISS_WAVE_BYTES / self.row_bytes).max(1);
+
+        // Single miss or giant row (> MAX_MISS_WAVE_BYTES): read directly into `dst` with zero temp buffer.
+        if misses.len() == 1 || wave_rows == 1 {
+            pool.with_caller_scratch(|scratch| {
+                for m in &misses {
+                    read_row_into(
+                        &self.files[m.file_idx as usize],
+                        batch_uid,
+                        m.offset,
+                        &mut dst[m.dst_offset..m.dst_offset + self.row_bytes],
+                        scratch,
+                    )?;
+                }
+                Ok::<(), LoaderError>(())
+            })?;
+            self.disk_reads
+                .fetch_add(misses.len() as u64, Ordering::Relaxed);
+            if self.cache_enabled {
+                let mut cache = self.cache.lock();
+                for m in &misses {
+                    cache.insert(m.row_id, &dst[m.dst_offset..m.dst_offset + self.row_bytes]);
+                }
+            }
+            return Ok(());
+        }
+
+        // Multi-miss bounded waves: read in parallel into a safe contiguous wave buffer,
+        // then scatter into `dst` and insert into the optional row cache.
+        let max_wave = wave_rows.min(misses.len());
+        let mut wave_buf = try_alloc_zeroed(max_wave * self.row_bytes, "miss wave buffer")?;
+
+        for wave in misses.chunks(max_wave) {
+            let wave_bytes = wave.len() * self.row_bytes;
+            let chunk_size = if wave.len() >= pool.num_workers() * 8 {
+                8
+            } else {
+                1
+            };
+            pool.parallel_for_chunks_mut(
+                &mut wave_buf[..wave_bytes],
+                self.row_bytes,
+                chunk_size,
+                |idx, row_dst, scratch| {
+                    let m = wave[idx];
+                    read_row_into(
+                        &self.files[m.file_idx as usize],
+                        batch_uid,
+                        m.offset,
+                        row_dst,
+                        scratch,
+                    )
+                },
+            )?;
+            self.disk_reads
+                .fetch_add(wave.len() as u64, Ordering::Relaxed);
+            for (i, m) in wave.iter().enumerate() {
+                let src = &wave_buf[i * self.row_bytes..(i + 1) * self.row_bytes];
+                dst[m.dst_offset..m.dst_offset + self.row_bytes].copy_from_slice(src);
+            }
+            if self.cache_enabled {
+                let mut cache = self.cache.lock();
+                for (i, m) in wave.iter().enumerate() {
+                    let src = &wave_buf[i * self.row_bytes..(i + 1) * self.row_bytes];
+                    cache.insert(m.row_id, src);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-struct AsyncJob {
-    id: u64,
+// --- Async GPU GatherJob & Double-Buffered Runner ---------------------------
+
+enum JobState {
+    Pending,
+    Done(Result<u64>),
+    Waiting,
+    Consumed,
+}
+
+/// Handle to an in-flight asynchronous gather + H2D transfer submitted to [`IndexedFileTensor`].
+pub struct GatherJob {
+    table_id: u64,
+    state: Mutex<JobState>,
+    done_cvar: Condvar,
+}
+
+impl GatherJob {
+    fn new(table_id: u64) -> Self {
+        Self {
+            table_id,
+            state: Mutex::new(JobState::Pending),
+            done_cvar: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, result: Result<u64>) {
+        let mut st = self.state.lock();
+        *st = JobState::Done(result);
+        self.done_cvar.notify_all();
+    }
+
+    fn begin_wait(&self) -> Result<Result<u64>> {
+        let mut st = self.state.lock();
+        loop {
+            match std::mem::replace(&mut *st, JobState::Consumed) {
+                state @ (JobState::Pending | JobState::Waiting) => {
+                    *st = state;
+                    self.done_cvar.wait(&mut st);
+                }
+                JobState::Done(Ok(ticket)) => {
+                    *st = JobState::Waiting;
+                    return Ok(Ok(ticket));
+                }
+                JobState::Done(Err(err)) => {
+                    self.done_cvar.notify_all();
+                    return Ok(Err(err));
+                }
+                JobState::Consumed => {
+                    return Err(LoaderError::InvalidArgument(
+                        "gather job was already awaited or abandoned".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn begin_abandon(&self) -> Option<Result<u64>> {
+        let mut st = self.state.lock();
+        loop {
+            match std::mem::replace(&mut *st, JobState::Consumed) {
+                state @ (JobState::Pending | JobState::Waiting) => {
+                    *st = state;
+                    self.done_cvar.wait(&mut st);
+                }
+                JobState::Done(Ok(ticket)) => {
+                    *st = JobState::Waiting;
+                    return Some(Ok(ticket));
+                }
+                JobState::Done(Err(err)) => {
+                    self.done_cvar.notify_all();
+                    return Some(Err(err));
+                }
+                JobState::Consumed => return None,
+            }
+        }
+    }
+
+    fn finish_consume(&self) {
+        let mut st = self.state.lock();
+        *st = JobState::Consumed;
+        self.done_cvar.notify_all();
+    }
+
+    fn restore_ticket(&self, gpu_ticket: u64) {
+        let mut st = self.state.lock();
+        *st = JobState::Done(Ok(gpu_ticket));
+        self.done_cvar.notify_all();
+    }
+}
+
+struct TicketTransitionGuard<'a> {
+    job: &'a GatherJob,
+    gpu_ticket: Option<u64>,
+}
+
+impl TicketTransitionGuard<'_> {
+    fn commit(mut self) {
+        self.gpu_ticket = None;
+        self.job.finish_consume();
+    }
+}
+
+impl Drop for TicketTransitionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.gpu_ticket.take() {
+            self.job.restore_ticket(ticket);
+        }
+    }
+}
+
+struct AsyncRequest {
+    job: Option<Arc<GatherJob>>,
     indices: Vec<u64>,
     dst_ptr: usize,
     copy_stream: StreamHandle,
     prev_compute_ticket: u64,
 }
 
-struct AsyncQueue {
-    next_id: u64,
-    pending: VecDeque<AsyncJob>,
-    in_flight: HashSet<u64>,
-    completed: HashMap<u64, Result<u64>>,
-    shutdown: bool,
+impl Drop for AsyncRequest {
+    fn drop(&mut self) {
+        // Completes queued or active requests if the runner ever unwinds unexpectedly.
+        if let Some(job) = self.job.take() {
+            job.complete(Err(LoaderError::State(
+                "async gather runner exited before completing request".into(),
+            )));
+        }
+    }
 }
 
 struct StagingSlot {
@@ -521,7 +525,7 @@ struct StagingSlot {
 
 struct GpuAsync {
     tickets: Arc<TicketRing>,
-    state: Arc<(Mutex<AsyncQueue>, Condvar, Condvar)>,
+    tx: Mutex<Option<mpsc::Sender<AsyncRequest>>>,
     runner: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -541,6 +545,8 @@ fn sync_device_for_ring(ring: &Arc<TicketRing>) -> bool {
 
 impl Drop for StagingSyncGuard {
     fn drop(&mut self) {
+        let rt = self.tickets.runtime();
+        let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id());
         if !self.poisoned && self.tickets.sync_all().is_ok() {
             self.staging = None;
             return;
@@ -574,11 +580,12 @@ fn quiesce_copy_stream_or_poison(
 }
 
 fn async_runner_loop(
-    state: Arc<(Mutex<AsyncQueue>, Condvar, Condvar)>,
+    rx: mpsc::Receiver<AsyncRequest>,
     engine: Arc<GatherEngine>,
     tickets: Arc<TicketRing>,
     staging: [StagingSlot; 2],
     staging_rows: usize,
+    slot_bytes: usize,
 ) {
     let mut guard = StagingSyncGuard {
         tickets,
@@ -586,17 +593,7 @@ fn async_runner_loop(
         poisoned: false,
     };
     let mut slot_cursor = 0usize;
-    loop {
-        let job = {
-            let mut q = state.0.lock();
-            while q.pending.is_empty() && !q.shutdown {
-                state.1.wait(&mut q);
-            }
-            match q.pending.pop_front() {
-                Some(j) => j,
-                None => break,
-            }
-        };
+    while let Ok(mut req) = rx.recv() {
         let result = if guard.poisoned {
             Err(LoaderError::State(
                 "IndexedFileTensor async runner is poisoned after GPU sync failure; close() required"
@@ -605,11 +602,12 @@ fn async_runner_loop(
         } else {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_async_gpu_job(
-                    &job,
+                    &req,
                     &engine,
                     &guard.tickets,
                     guard.staging.as_mut().expect("staging alive"),
                     staging_rows,
+                    slot_bytes,
                     &mut slot_cursor,
                     &mut guard.poisoned,
                 )
@@ -618,26 +616,92 @@ fn async_runner_loop(
                 Err(_) => {
                     quiesce_copy_stream_or_poison(
                         &guard.tickets,
-                        job.copy_stream,
+                        req.copy_stream,
                         &mut guard.poisoned,
                     );
                     Err(LoaderError::State("async gather runner panicked".into()))
                 }
             }
         };
-        let mut q = state.0.lock();
-        q.in_flight.remove(&job.id);
-        q.completed.insert(job.id, result);
-        state.2.notify_all();
+        if let Some(job) = req.job.take() {
+            job.complete(result);
+        }
     }
 }
 
+/// Optional cross-chunk global deduplication table for multi-chunk GPU gathers.
+struct GlobalDedupPlan {
+    unique_buf: Vec<u8>,
+    pos_to_unique: Vec<u32>,
+}
+
+fn try_global_dedup(
+    indices: &[u64],
+    engine: &GatherEngine,
+    slot_bytes: usize,
+) -> Result<Option<GlobalDedupPlan>> {
+    let dedup_cap = slot_bytes
+        .saturating_mul(4)
+        .clamp(MIN_GLOBAL_DEDUP_BYTES, MAX_GLOBAL_DEDUP_BYTES);
+    let max_unique = (dedup_cap / engine.row_bytes).min(u32::MAX as usize);
+    if max_unique == 0
+        || indices.len().saturating_mul(std::mem::size_of::<u32>()) > MAX_GLOBAL_DEDUP_BYTES
+    {
+        return Ok(None);
+    }
+    let reserve_unique = indices.len().min(max_unique);
+    let mut seen: HashMap<u64, u32> = HashMap::new();
+    let mut unique_ids: Vec<u64> = Vec::new();
+    let mut pos_to_unique: Vec<u32> = Vec::new();
+    if seen.try_reserve(reserve_unique).is_err()
+        || unique_ids.try_reserve_exact(reserve_unique).is_err()
+        || pos_to_unique.try_reserve_exact(indices.len()).is_err()
+    {
+        return Ok(None);
+    }
+    for &row_id in indices {
+        if let Some(&uidx) = seen.get(&row_id) {
+            pos_to_unique.push(uidx);
+        } else {
+            if unique_ids.len() >= max_unique {
+                return Ok(None);
+            }
+            let uidx = unique_ids.len() as u32;
+            seen.insert(row_id, uidx);
+            unique_ids.push(row_id);
+            pos_to_unique.push(uidx);
+        }
+    }
+    let dup_count = indices.len() - unique_ids.len();
+    if dup_count == 0 {
+        return Ok(None);
+    }
+    let Some(unique_bytes) = unique_ids.len().checked_mul(engine.row_bytes) else {
+        return Ok(None);
+    };
+    let mut unique_buf = Vec::new();
+    if unique_buf.try_reserve_exact(unique_bytes).is_err() {
+        return Ok(None);
+    }
+    unique_buf.resize(unique_bytes, 0);
+    engine
+        .deduped_rows
+        .fetch_add(dup_count as u64, Ordering::Relaxed);
+    engine.gather_unique(&unique_ids, &mut unique_buf)?;
+    Ok(Some(GlobalDedupPlan {
+        unique_buf,
+        pos_to_unique,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_async_gpu_job(
-    job: &AsyncJob,
+    req: &AsyncRequest,
     engine: &GatherEngine,
     ring: &Arc<TicketRing>,
     slots: &mut [StagingSlot; 2],
     staging_rows: usize,
+    slot_bytes: usize,
     slot_cursor: &mut usize,
     poisoned: &mut bool,
 ) -> Result<u64> {
@@ -648,8 +712,19 @@ fn run_async_gpu_job(
     let mut touched = [false; 2];
 
     let res: Result<u64> = (|| {
-        for chunk in job.indices.chunks(staging_rows) {
-            let chunk_bytes = chunk.len() * engine.row_bytes;
+        // When a multi-chunk batch contains repeated IDs and unique rows fit within the
+        // bounded dedup ceiling, gather each unique row once globally and stream chunks.
+        let global_plan = if req.indices.len() > staging_rows {
+            try_global_dedup(&req.indices, engine, slot_bytes)?
+        } else {
+            None
+        };
+
+        let total = req.indices.len();
+        let mut offset_rows = 0usize;
+        while offset_rows < total {
+            let chunk_rows = (total - offset_rows).min(staging_rows);
+            let chunk_bytes = chunk_rows * engine.row_bytes;
             let slot_idx = *slot_cursor & 1;
             let slot = &mut slots[slot_idx];
             *slot_cursor = slot_cursor.wrapping_add(1);
@@ -661,13 +736,26 @@ fn run_async_gpu_job(
             // ticket was host-synced above; `chunk_bytes <= slot.region.len()`.
             let stage =
                 unsafe { std::slice::from_raw_parts_mut(slot.region.as_mut_ptr(), chunk_bytes) };
-            engine.gather_validated(chunk, stage)?;
+            if let Some(ref plan) = global_plan {
+                for (i, &uidx) in plan.pos_to_unique[offset_rows..offset_rows + chunk_rows]
+                    .iter()
+                    .enumerate()
+                {
+                    let src_off = (uidx as usize) * engine.row_bytes;
+                    let dst_row_off = i * engine.row_bytes;
+                    stage[dst_row_off..dst_row_off + engine.row_bytes]
+                        .copy_from_slice(&plan.unique_buf[src_off..src_off + engine.row_bytes]);
+                }
+            } else {
+                engine
+                    .gather_validated(&req.indices[offset_rows..offset_rows + chunk_rows], stage)?;
+            }
 
-            if !waited_prev && job.prev_compute_ticket != 0 {
-                ring.wait_on_stream(job.copy_stream, job.prev_compute_ticket)?;
+            if !waited_prev && req.prev_compute_ticket != 0 {
+                ring.wait_on_stream(req.copy_stream, req.prev_compute_ticket)?;
                 waited_prev = true;
             }
-            let dst_addr = job.dst_ptr.checked_add(dst_off).ok_or_else(|| {
+            let dst_addr = req.dst_ptr.checked_add(dst_off).ok_or_else(|| {
                 LoaderError::InvalidArgument("GPU destination pointer overflowed".into())
             })?;
             {
@@ -680,22 +768,23 @@ fn run_async_gpu_job(
                         dst_addr,
                         slot.region.as_ptr(),
                         chunk_bytes,
-                        job.copy_stream,
+                        req.copy_stream,
                     )?;
                 }
             }
             touched[slot_idx] = true;
-            let t = ring.stamp(job.copy_stream)?;
+            let t = ring.stamp(req.copy_stream)?;
             slot.busy_ticket = t;
             last_ticket = t;
             dst_off += chunk_bytes;
+            offset_rows += chunk_rows;
         }
         Ok(last_ticket)
     })();
 
     if res.is_err()
         && (touched[0] || touched[1])
-        && quiesce_copy_stream_or_poison(ring, job.copy_stream, poisoned)
+        && quiesce_copy_stream_or_poison(ring, req.copy_stream, poisoned)
     {
         for (slot, was_touched) in slots.iter_mut().zip(touched) {
             if was_touched {
@@ -711,10 +800,12 @@ fn run_async_gpu_job(
 /// Disk-backed `dim=0` `index_select` engine over one or many sharded `FileSlice`s,
 /// with optional bounded `O(1)` S3-FIFO row cache and async `TicketRing` H2D overlap.
 pub struct IndexedFileTensor {
+    id: u64,
     dtype: DType,
     row_shape: Vec<usize>,
     row_bytes: usize,
     total_rows: u64,
+    staging_rows: usize,
     engine: RwLock<Option<Arc<GatherEngine>>>,
     close_lock: Mutex<()>,
     gpu: Option<GpuAsync>,
@@ -726,14 +817,19 @@ impl IndexedFileTensor {
         tickets: Option<Arc<TicketRing>>,
         config: IndexedFileTensorConfig,
     ) -> Result<Self> {
-        if shards.is_empty() || config.staging_rows == 0 {
+        if shards.is_empty() || config.staging_bytes == 0 {
             return Err(LoaderError::InvalidArgument(
-                "IndexedFileTensor requires non-empty slices and staging_rows > 0".into(),
+                "IndexedFileTensor requires non-empty slices and staging_bytes > 0".into(),
             ));
         }
         if config.cache_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(
                 "cache_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        if config.staging_bytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "staging_bytes exceeds isize::MAX".into(),
             ));
         }
         let first = &shards[0].1;
@@ -747,9 +843,18 @@ impl IndexedFileTensor {
         let row_bytes = row_shape
             .iter()
             .try_fold(dtype.elem_bytes(), |acc, &d| acc.checked_mul(d))
-            .filter(|&b| b > 0)
+            .filter(|&b| b > 0 && b <= isize::MAX as usize)
             .ok_or_else(|| {
                 LoaderError::InvalidArgument("invalid or overflowing row shape".into())
+            })?;
+
+        let page = os_page_size().max(4096);
+        let staging_rows = (config.staging_bytes / row_bytes).max(1);
+        let slot_bytes = staging_rows
+            .checked_mul(row_bytes)
+            .filter(|&b| b <= (isize::MAX as usize) - (page - 1))
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("staging slot byte size overflowed".into())
             })?;
 
         let mut file_map: HashMap<FileFingerprint, u32> = HashMap::new();
@@ -821,67 +926,46 @@ impl IndexedFileTensor {
             }
         }
 
-        let num_workers = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(DEFAULT_MAX_WORKERS);
+        let cache = S3FifoRowCache::try_new(row_bytes, config.cache_bytes)?;
+        let cache_enabled = cache.is_enabled();
         let engine = Arc::new(GatherEngine {
             row_bytes,
             total_rows,
             shards: shard_entries,
             files: Arc::from(opened_files),
-            workers: WorkerPool::new(num_workers)?,
-            gather_lock: Mutex::new(None),
-            cache: Mutex::new(S3FifoRowCache::new(row_bytes, config.cache_bytes)),
+            cache_enabled,
+            cache: Mutex::new(cache),
             disk_reads: AtomicU64::new(0),
             deduped_rows: AtomicU64::new(0),
         });
 
         let gpu = if let Some(ring) = tickets {
-            let page = os_page_size().max(4096);
-            let slot_bytes = config
-                .staging_rows
-                .checked_mul(row_bytes)
-                .filter(|&b| b <= (isize::MAX as usize) - (page - 1))
-                .ok_or_else(|| {
-                    LoaderError::InvalidArgument("staging_rows * row_bytes overflowed".into())
-                })?;
-            let rt = Arc::clone(ring.runtime());
-            let staging = [
-                StagingSlot {
-                    region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(&rt))?,
-                    busy_ticket: 0,
-                },
-                StagingSlot {
-                    region: AlignedRegion::allocate_pinned(slot_bytes, rt)?,
-                    busy_ticket: 0,
-                },
-            ];
-            let state = Arc::new((
-                Mutex::new(AsyncQueue {
-                    next_id: 1,
-                    pending: VecDeque::new(),
-                    in_flight: HashSet::new(),
-                    completed: HashMap::new(),
-                    shutdown: false,
-                }),
-                Condvar::new(),
-                Condvar::new(),
-            ));
+            let rt = ring.runtime();
+            let staging = {
+                let _dev = DeviceGuard::enter_optional(rt.as_ref(), ring.device_id())?;
+                [
+                    StagingSlot {
+                        region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(rt))?,
+                        busy_ticket: 0,
+                    },
+                    StagingSlot {
+                        region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(rt))?,
+                        busy_ticket: 0,
+                    },
+                ]
+            };
+            let (tx, rx) = mpsc::channel();
             let runner = {
-                let (st, eng, r, sr) = (
-                    Arc::clone(&state),
-                    Arc::clone(&engine),
-                    Arc::clone(&ring),
-                    config.staging_rows,
-                );
+                let (eng, r) = (Arc::clone(&engine), Arc::clone(&ring));
                 thread::Builder::new()
                     .name("piper-idx-async".into())
-                    .spawn(move || async_runner_loop(st, eng, r, staging, sr))?
+                    .spawn(move || {
+                        async_runner_loop(rx, eng, r, staging, staging_rows, slot_bytes)
+                    })?
             };
             Some(GpuAsync {
                 tickets: ring,
-                state,
+                tx: Mutex::new(Some(tx)),
                 runner: Mutex::new(Some(runner)),
             })
         } else {
@@ -889,10 +973,12 @@ impl IndexedFileTensor {
         };
 
         Ok(Self {
+            id: NEXT_TABLE_UID.fetch_add(1, Ordering::Relaxed),
             dtype,
             row_shape,
             row_bytes,
             total_rows,
+            staging_rows,
             engine: RwLock::new(Some(engine)),
             close_lock: Mutex::new(()),
             gpu,
@@ -914,6 +1000,10 @@ impl IndexedFileTensor {
     #[must_use]
     pub const fn total_rows(&self) -> u64 {
         self.total_rows
+    }
+    #[must_use]
+    pub const fn staging_rows(&self) -> usize {
+        self.staging_rows
     }
     #[must_use]
     pub fn shape(&self) -> Vec<usize> {
@@ -942,7 +1032,7 @@ impl IndexedFileTensor {
         dst_nbytes: usize,
         copy_stream: StreamHandle,
         compute_stream: StreamHandle,
-    ) -> Result<u64> {
+    ) -> Result<Option<Arc<GatherJob>>> {
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
@@ -965,7 +1055,7 @@ impl IndexedFileTensor {
             )));
         }
         if validated.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
         if dst_ptr == 0 || dst_ptr.checked_add(dst_nbytes).is_none() {
             return Err(LoaderError::InvalidArgument(
@@ -986,27 +1076,27 @@ impl IndexedFileTensor {
         }
         let prev_compute_ticket = gpu.tickets.stamp(compute_stream)?;
 
-        let mut q = gpu.state.0.lock();
-        if q.shutdown {
-            return Err(LoaderError::State("IndexedFileTensor is closed".into()));
-        }
-        let id = q.next_id;
-        q.next_id = q.next_id.wrapping_add(1).max(1);
-        q.in_flight.insert(id);
-        q.pending.push_back(AsyncJob {
-            id,
+        let job = Arc::new(GatherJob::new(self.id));
+        let tx_guard = gpu.tx.lock();
+        let tx = tx_guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+        tx.send(AsyncRequest {
+            job: Some(Arc::clone(&job)),
             indices: validated,
             dst_ptr,
             copy_stream,
             prev_compute_ticket,
-        });
-        gpu.state.1.notify_one();
-        Ok(id)
+        })
+        .map_err(|_| LoaderError::State("IndexedFileTensor async runner exited".into()))?;
+        Ok(Some(job))
     }
 
-    pub fn wait(&self, job_id: u64, compute_stream: StreamHandle) -> Result<()> {
-        if job_id == 0 {
-            return Ok(());
+    pub fn wait(&self, job: &GatherJob, compute_stream: StreamHandle) -> Result<()> {
+        if job.table_id != self.id {
+            return Err(LoaderError::InvalidArgument(
+                "gather job does not belong to this IndexedFileTensor".into(),
+            ));
         }
         let gpu = self.gpu.as_ref().ok_or_else(|| {
             LoaderError::InvalidArgument("wait requires GPU async IndexedFileTensor".into())
@@ -1021,44 +1111,38 @@ impl IndexedFileTensor {
                 "cannot call IndexedFileTensor.wait while stream is capturing".into(),
             ));
         }
-        let gpu_ticket = self.take_completed(gpu, job_id)??;
-        if gpu_ticket != 0
-            && let Err(err) = gpu.tickets.wait_on_stream(compute_stream, gpu_ticket)
-        {
-            gpu.state.0.lock().completed.insert(job_id, Ok(gpu_ticket));
-            return Err(err);
+        let gpu_ticket = job.begin_wait()??;
+        let transition = TicketTransitionGuard {
+            job,
+            gpu_ticket: Some(gpu_ticket),
+        };
+        if gpu_ticket != 0 {
+            gpu.tickets.wait_on_stream(compute_stream, gpu_ticket)?;
         }
+        transition.commit();
         Ok(())
     }
 
-    pub fn abandon(&self, job_id: u64) -> Result<()> {
-        if job_id == 0 {
-            return Ok(());
+    pub fn abandon(&self, job: &GatherJob) -> Result<()> {
+        if job.table_id != self.id {
+            return Err(LoaderError::InvalidArgument(
+                "gather job does not belong to this IndexedFileTensor".into(),
+            ));
         }
         let Some(gpu) = self.gpu.as_ref() else {
             return Ok(());
         };
-        if let Ok(gpu_ticket) = self.take_completed(gpu, job_id)?
-            && gpu_ticket != 0
-        {
-            gpu.tickets.sync_host(gpu_ticket)?;
+        if let Some(Ok(gpu_ticket)) = job.begin_abandon() {
+            let transition = TicketTransitionGuard {
+                job,
+                gpu_ticket: Some(gpu_ticket),
+            };
+            if gpu_ticket != 0 {
+                gpu.tickets.sync_host(gpu_ticket)?;
+            }
+            transition.commit();
         }
         Ok(())
-    }
-
-    fn take_completed(&self, gpu: &GpuAsync, job_id: u64) -> Result<Result<u64>> {
-        let mut q = gpu.state.0.lock();
-        loop {
-            if let Some(res) = q.completed.remove(&job_id) {
-                return Ok(res);
-            }
-            if !q.in_flight.contains(&job_id) {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "unknown or already-awaited gather ticket {job_id}"
-                )));
-            }
-            gpu.state.2.wait(&mut q);
-        }
     }
 
     pub fn close(&self) -> Result<()> {
@@ -1068,12 +1152,7 @@ impl IndexedFileTensor {
             return Ok(());
         }
         let sync_res = if let Some(ref gpu) = self.gpu {
-            {
-                let mut q = gpu.state.0.lock();
-                q.shutdown = true;
-                gpu.state.1.notify_all();
-                gpu.state.2.notify_all();
-            }
+            drop(gpu.tx.lock().take());
             if let Some(h) = gpu.runner.lock().take() {
                 let _ = h.join();
             }
@@ -1081,9 +1160,7 @@ impl IndexedFileTensor {
         } else {
             Ok(())
         };
-        if let Some(eng) = taken {
-            eng.workers.shutdown();
-        }
+        drop(taken);
         sync_res
     }
 
@@ -1168,12 +1245,15 @@ mod tests {
                 None,
                 IndexedFileTensorConfig {
                     direct_io,
-                    cache_bytes: 32 * row_bytes,
-                    staging_rows: 16,
+                    cache_bytes: 16 * 1024,
+                    staging_bytes: 16 * row_bytes,
                 },
             )
             .unwrap();
             assert_eq!(t.stats().open_files, 40);
+            assert_eq!(t.staging_rows(), 16);
+            assert!(t.stats().cache.capacity_rows >= 32);
+
             let q = vec![(total - 1) as i64, 0, 17, 0, 55, 17, (total - 1) as i64, 3];
             let mut out = vec![0u8; q.len() * row_bytes];
             t.index_select_cpu(&q, &mut out).unwrap();
@@ -1202,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn async_gpu_chunking_abandon_and_partial_failure_sync() {
+    fn async_gpu_chunking_global_dedup_abandon_and_partial_failure_sync() {
         let dir = tempfile::tempdir().unwrap();
         let row_bytes = 64usize;
         let payload: Vec<u8> = (0..(20 * row_bytes))
@@ -1223,11 +1303,14 @@ mod tests {
             IndexedFileTensorConfig {
                 direct_io: true,
                 cache_bytes: 0,
-                staging_rows: 4,
+                staging_bytes: 4 * row_bytes,
             },
         )
         .unwrap();
+        assert_eq!(t.staging_rows(), 4);
 
+        // 13 indices spanning 4 chunks with only 4 unique rows: cross-chunk global dedup
+        // reads each unique row exactly once even with cache_bytes = 0!
         let q: Vec<i64> = (0..13).map(|i| (i * 5) % 20).collect();
         let mut dst = vec![0u8; 13 * row_bytes];
         let job = unsafe {
@@ -1239,15 +1322,25 @@ mod tests {
                 StreamHandle(1),
             )
             .unwrap()
+            .unwrap()
         };
-        t.wait(job, StreamHandle(1)).unwrap();
+        t.wait(&job, StreamHandle(1)).unwrap();
         assert_eq!(fake.stats().h2d_calls, 4);
+        assert_eq!(t.stats().disk_reads, 4);
+        assert_eq!(t.stats().deduped_rows, 9);
         for (pos, &r) in q.iter().enumerate() {
             assert_eq!(
                 &dst[pos * row_bytes..(pos + 1) * row_bytes],
                 &payload[(r as usize) * row_bytes..(r as usize + 1) * row_bytes]
             );
         }
+
+        // Empty async gather returns Ok(None).
+        let empty = unsafe {
+            t.index_select_async(&[], 0, 0, StreamHandle(2), StreamHandle(1))
+                .unwrap()
+        };
+        assert!(empty.is_none());
 
         // Partial multi-chunk H2D failure quiesces copy_stream before returning Err.
         fake.set_fail_h2d_on_call(2);
@@ -1262,11 +1355,12 @@ mod tests {
                 StreamHandle(1),
             )
             .unwrap()
+            .unwrap()
         };
-        assert!(t.wait(fail_job, StreamHandle(1)).is_err());
+        assert!(t.wait(&fail_job, StreamHandle(1)).is_err());
         assert_eq!(fake.stats().stream_syncs, syncs_before + 1);
         // Re-waiting a failed job must still fail (never silently return ok).
-        assert!(t.wait(fail_job, StreamHandle(1)).is_err());
+        assert!(t.wait(&fail_job, StreamHandle(1)).is_err());
 
         // Capture guard: wait() rejects capturing compute_stream without consuming the job.
         fake.set_fail_h2d_on_call(0);
@@ -1280,11 +1374,12 @@ mod tests {
                 StreamHandle(1),
             )
             .unwrap()
+            .unwrap()
         };
         fake.set_capturing(true);
-        assert!(t.wait(cap_job, StreamHandle(1)).is_err());
+        assert!(t.wait(&cap_job, StreamHandle(1)).is_err());
         fake.set_capturing(false);
-        t.wait(cap_job, StreamHandle(1)).unwrap();
+        t.wait(&cap_job, StreamHandle(1)).unwrap();
         assert_eq!(&dst_cap[..row_bytes], &payload[row_bytes..2 * row_bytes]);
 
         // Abandon drains cleanly after recovery.
@@ -1298,8 +1393,9 @@ mod tests {
                 StreamHandle(1),
             )
             .unwrap()
+            .unwrap()
         };
-        t.abandon(ab).unwrap();
+        t.abandon(&ab).unwrap();
         assert_eq!(&dst3[..row_bytes], &payload[3 * row_bytes..4 * row_bytes]);
         t.close().unwrap();
         assert_eq!(fake.stats().registered_regions, 0);

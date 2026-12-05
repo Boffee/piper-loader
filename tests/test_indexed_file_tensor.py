@@ -153,29 +153,35 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
         tmp_path, num_shards=8, row_shape=(64,), dtype=torch.bfloat16, seed=31
     )
     row_bytes = 64 * 2
-    # Cap cache to 10 rows (1280 B): 1 Small + 9 Main slots.
+
+    # Tiny budget smaller than 1 row + metadata cleanly disables caching instead of overshooting.
+    with IndexedFileTensor(slices, direct_io=True, cache_bytes=row_bytes) as tiny:
+        assert tiny.stats()["cache_capacity_rows"] == 0
+
+    # Strict RAM budget (~3200 B holds ~10-14 128-B rows including 2x SwissTables + Ghost).
     with IndexedFileTensor(
         slices,
         direct_io=True,
-        cache_bytes=10 * row_bytes,
+        cache_bytes=3200,
     ) as table:
-        assert table.stats()["cache_capacity_rows"] == 10
+        cap = table.stats()["cache_capacity_rows"]
+        assert 8 < cap < 3200 // row_bytes
 
-        hot = list(range(8))
-        # First pass warms cache; second & third pass promote hot rows into Main with 0 new disk reads!
-        y0 = table.index_select(hot)
-        assert torch.equal(y0, ref[hot])
-        reads_warm = table.stats()["disk_reads"]
-        assert reads_warm == 8
-        for _ in range(2):
-            assert torch.equal(table.index_select(hot), ref[hot])
-        assert table.stats()["disk_reads"] == reads_warm
-        assert table.stats()["cache_hits"] == 16
+        hot = list(range(cap - 2))
+        # First pass fills Small and spills older hot keys into Ghost; second pass promotes
+        # Ghost/Small hot keys straight into Main; third pass hits 100% cache with 0 disk reads.
+        assert torch.equal(table.index_select(hot), ref[hot])
+        assert torch.equal(table.index_select(hot), ref[hot])
+        reads_after_promote = table.stats()["disk_reads"]
+        hits_before = table.stats()["cache_hits"]
+        assert torch.equal(table.index_select(hot), ref[hot])
+        assert table.stats()["disk_reads"] == reads_after_promote
+        assert table.stats()["cache_hits"] == hits_before + len(hot)
 
-        # One-hit cold scan over rows 8..total must not evict hot Main rows.
-        cold = list(range(8, ref.shape[0]))
+        # One-hit cold scan over remaining rows must not evict hot Main rows.
+        cold = list(range(len(hot), ref.shape[0]))
         assert torch.equal(table.index_select(cold), ref[cold])
-        assert table.stats()["cache_cached_rows"] == 10
+        assert table.stats()["cache_cached_rows"] <= cap
         assert table.stats()["cache_evictions"] > 0
 
         reads_before_hot = table.stats()["disk_reads"]
@@ -211,8 +217,8 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
             IndexedFileTensor(bad_args)
     with pytest.raises(ValueError, match="cache_bytes"):
         IndexedFileTensor(idx["ok"], cache_bytes=-1)
-    with pytest.raises(ValueError, match="staging_rows"):
-        IndexedFileTensor(idx["ok"], staging_rows=0)
+    with pytest.raises(ValueError, match="staging_bytes"):
+        IndexedFileTensor(idx["ok"], staging_bytes=0)
     with pytest.raises(TypeError, match="direct_io"):
         IndexedFileTensor(idx["ok"], direct_io=1)  # type: ignore[arg-type]
 
@@ -253,6 +259,47 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
         IndexedFileTensor(idx["ok"])
 
 
+def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
+    t0 = torch.randn(6, 16, dtype=torch.bfloat16)
+    ckpt = tmp_path / "views.safetensors"
+    _write_safetensors(ckpt, {"ok": t0})
+    idx = SafetensorsIndex.open(ckpt)
+    with IndexedFileTensor(idx["ok"]) as table:
+        neg_view = torch._neg_view(torch.empty((2, 16), dtype=torch.bfloat16))
+        with pytest.raises(ValueError, match="negated or conjugated"):
+            table.index_select([0, 1], out=neg_view)
+
+        # Negated indices view must resolve sign before Rust reads raw memory.
+        neg_oob = torch._neg_view(torch.tensor([1, 2], dtype=torch.int64))
+        with pytest.raises(ValueError, match="out of bounds"):
+            table.index_select(neg_oob)
+        neg_valid = torch._neg_view(torch.tensor([-3, -1], dtype=torch.int64))
+        assert torch.equal(table.index_select(neg_valid), t0[[3, 1]])
+
+        # Unaligned CPU int64 buffer view (offset=1) is cloned safely instead of failing alignment.
+        raw_buf = bytearray(1 + 2 * 8)
+        raw_buf[1:] = struct.pack("<2q", 4, 2)
+        unaligned_idx = torch.frombuffer(raw_buf, dtype=torch.int64, count=2, offset=1)
+        assert torch.equal(table.index_select(unaligned_idx), t0[[4, 2]])
+
+        # Shrunk untyped_storage on out= or indices must be rejected before crossing FFI.
+        shrunk_out = torch.empty((2, 16), dtype=torch.bfloat16)
+        shrunk_out.untyped_storage().resize_(8)
+        with pytest.raises(ValueError, match="storage is smaller"):
+            table.index_select([0, 1], out=shrunk_out)
+        shrunk_idx = torch.tensor([0, 1], dtype=torch.int64)
+        shrunk_idx.untyped_storage().resize_(4)
+        with pytest.raises(ValueError, match="storage is smaller"):
+            table.index_select(shrunk_idx)
+
+        with torch.inference_mode():
+            inf_out = torch.empty((2, 16), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="inference tensor"):
+            table.index_select([0, 1], out=inf_out)
+        with torch.inference_mode():
+            assert torch.equal(table.index_select([0, 1], out=inf_out), t0[[0, 1]])
+
+
 def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path: Path) -> None:
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=6, row_shape=(32,), dtype=torch.float32, seed=41
@@ -264,16 +311,18 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
     with pytest.raises(ValueError, match="real GpuRuntime"):
         IndexedFileTensor(slices, device="cuda:0", tickets=ring)
 
-    # staging_rows=4 forces multi-chunk double-buffered H2D for 13-row batch.
+    # staging_bytes = 4 rows forces multi-chunk double-buffered H2D for 13-row batch.
+    row_bytes = 32 * 4
     table = IndexedFileTensor(
         slices,
         host=host,
         device="cpu",
         tickets=ring,
         direct_io=True,
-        cache_bytes=16 * 32 * 4,
-        staging_rows=4,
+        cache_bytes=8192,
+        staging_bytes=4 * row_bytes,
     )
+    assert table.staging_rows == 4
     assert rt.fake_stats()["registered_regions"] == 2  # 2 pinned staging slots
 
     # Capturing compute stream rejects index_select_async cleanly.
@@ -326,6 +375,38 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
             cpu_table.index_select_async([0, 2])
 
 
+def test_indexed_file_tensor_global_dedup_and_gc_teardown(tmp_path: Path) -> None:
+    ref, slices = _write_sharded_table(
+        tmp_path, num_shards=6, row_shape=(32,), dtype=torch.float32, seed=43
+    )
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt)
+    row_bytes = 32 * 4
+
+    # Cross-chunk global dedup with cache_bytes=0 reads each unique row once across 4 chunks,
+    # and GC teardown without explicit close() cleanly unpins staging via __del__.
+    gc_table = IndexedFileTensor(
+        slices,
+        device="cpu",
+        tickets=ring,
+        direct_io=True,
+        cache_bytes=0,
+        staging_bytes=4 * row_bytes,
+    )
+    assert gc_table.staging_rows == 4
+    assert rt.fake_stats()["registered_regions"] == 2
+    q_dup = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0]
+    h2d_dup_before = rt.fake_stats()["h2d_calls"]
+    got_dup = gc_table.wait(gc_table.index_select_async(q_dup))
+    assert torch.equal(got_dup, ref[q_dup])
+    assert rt.fake_stats()["h2d_calls"] - h2d_dup_before == 4
+    assert gc_table.stats()["disk_reads"] == 4
+    assert gc_table.stats()["deduped_rows"] == 9
+    del gc_table
+    gc.collect()
+    assert rt.fake_stats()["registered_regions"] == 0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path: Path) -> None:
     """Verify live CUDA/ROCm async gather, multi-chunk prefill, reused dst, and split Graph A/B."""
@@ -353,9 +434,10 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
         host=host,
         device=device,
         direct_io=True,
-        cache_bytes=16 * 128,
-        staging_rows=8,
+        cache_bytes=16 * 1024,
+        staging_bytes=8 * 128,
     ) as t_fp8:
+        assert t_fp8.staging_rows == 8
         q_fp8 = torch.tensor([0, 5, 11, 5, ref_fp8.shape[0] - 1], dtype=torch.int64)
         got_fp8 = t_fp8.index_select(q_fp8)
         assert got_fp8.device == device and got_fp8.dtype is torch.float8_e4m3fn
@@ -370,9 +452,10 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
         host=host,
         device=device,
         direct_io=True,
-        cache_bytes=32 * 256,
-        staging_rows=8,
+        cache_bytes=32 * 1024,
+        staging_bytes=8 * 256,
     ) as table:
+        assert table.staging_rows == 8
         q_prefill = torch.tensor([(i * 7) % ref_bf16.shape[0] for i in range(25)], dtype=torch.int64)
         w_dummy = torch.randn((256, 256), dtype=torch.bfloat16, device=device)
         x_dummy = torch.randn((32, 256), dtype=torch.bfloat16, device=device)
@@ -418,6 +501,26 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
             assert torch.equal(static_out.cpu(), expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_indexed_file_tensor_gc_teardown(tmp_path: Path) -> None:
+    """Live CUDA GC teardown without explicit close() joins runner before destroying copy stream."""
+    device = torch.device("cuda:0")
+    ref_bf16, slices_bf16 = _write_sharded_table(
+        tmp_path / "gc_gpu", num_shards=4, row_shape=(128,), dtype=torch.bfloat16, seed=61
+    )
+    gc_gpu = IndexedFileTensor(
+        slices_bf16,
+        device=device,
+        direct_io=True,
+        staging_bytes=8 * 256,
+    )
+    tk_gc = gc_gpu.index_select_async([0, 3, 6])
+    assert torch.equal(gc_gpu.wait(tk_gc).cpu(), ref_bf16[[0, 3, 6]])
+    del tk_gc, gc_gpu
+    gc.collect()
+    torch.cuda.synchronize(device)
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")
 def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> None:
     """Two IndexedFileTensors on cuda:0 and cuda:1 stay isolated under opposite global devices."""
@@ -428,9 +531,9 @@ def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> 
 
     try:
         torch.cuda.set_device(1)
-        t0 = IndexedFileTensor(slices, host=host, device="cuda:0", staging_rows=8)
+        t0 = IndexedFileTensor(slices, host=host, device="cuda:0", staging_bytes=8 * 128)
         torch.cuda.set_device(0)
-        t1 = IndexedFileTensor(slices, host=host, device="cuda:1", staging_rows=8)
+        t1 = IndexedFileTensor(slices, host=host, device="cuda:1", staging_bytes=8 * 128)
 
         q0 = [0, 3, 7, 11]
         q1 = [1, 4, 8, 12]

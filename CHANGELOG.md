@@ -10,9 +10,11 @@ All notable changes to Piper Loader are documented here.
   and `GatherTicket`): logically concatenates single or multi-shard
   `FileSlice`s (contiguous or dim-1 strided 2-D) without `mmap`, dispatches
   deduplicated/sorted parallel positional reads (`O_DIRECT`/`FADV_RANDOM` with
-  buffered fallback), provides an optional strictly bounded `O(1)` 2-queue
-  S3-FIFO row cache (`cache_bytes`), and overlaps background gathers with GPU
-  compute via double-buffered pinned staging and `TicketRing`.
+  intra-batch 4 KiB page reuse and buffered fallback) across a shared
+  process-wide `IoPool`, provides an optional strictly RAM-bounded `O(1)`
+  S3-FIFO row cache with a Ghost queue (`cache_bytes`), and overlaps background
+  gathers with GPU compute via byte-budgeted (`staging_bytes`) double-buffered
+  pinned staging and `TicketRing`.
 
 ### Changed
 
