@@ -37,6 +37,13 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- Unified `SlabPool` eviction and cross-class page rebalancing on one exact
+  per-item EWMA (`0.9 * ewma + hits`): removed `policy.rs` (`s3_fifo`,
+  `w_tinylfu`, `lru`) and the `policy=` argument on `SlabPool`, added
+  turn-pause `SlabPool.rebalance(max_pages=4, min_gain_ratio=1.25)` (flips
+  physical VRAM pages across size classes in place with zero GPU reallocation
+  and zero CUDA/HIP Graph recapture, plus `"rebalances"` in `stats()`), and
+  exposed pure-CPU `marginal_gain_per_mb()` / `marginal_loss_per_mb()` hooks.
 - Migrated `ExpertPool` and `SlotSchema` to `piper-kernels>=0.10.0rc1`'s unified
   3-D `QuantizedWeight.from_slab()` contract: removed `MoESlotLayout` and all
   format-specific `MoEWeights` / `ConvRotTrellisTensor` imports from

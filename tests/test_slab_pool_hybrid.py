@@ -213,7 +213,7 @@ def test_expert_pool_failed_promotion_poisons_until_unload() -> None:
     raw = {f"L0.e{e}": torch.randn(8, dtype=torch.float32) for e in range(4)}
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-    pool = SlabPool(host, schema, device="cpu", policy="lru", tickets=TicketRing(rt))
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
     pool.register_group("L0", [{"w": raw[f"L0.e{e}"]} for e in range(4)])
     pool.load(max_slots=2)
 
@@ -244,59 +244,63 @@ def test_expert_pool_failed_promotion_poisons_until_unload() -> None:
     assert rt.fake_stats()["live_mapped_allocs"] == 0
 
 
-def test_expert_pool_hybrid_policies_pinning_capture_and_full_vram_mode() -> None:
-    """Verify w_tinylfu/lru skewed replay, pin() protection, graph capture exit, and full-VRAM mode."""
+def test_expert_pool_hybrid_ewma_pinning_capture_and_full_vram_mode() -> None:
+    """Verify exact EWMA scan resistance, shift, pin() protection, graph capture exit, and full-VRAM mode."""
     torch.manual_seed(29)
     schema = SlotSchema({"w": (torch.float32, (8,))})
     raw = {f"L{layer}.e{e}": torch.randn(8, dtype=torch.float32) for layer in range(2) for e in range(4)}
 
-    for policy in ("w_tinylfu", "lru"):
-        rt = GpuRuntime.fake()
-        host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
-        pool = SlabPool(host, schema, device="cpu", policy=policy, tickets=TicketRing(rt))
-        for layer in range(2):
-            pool.register_group(f"L{layer}", [{"w": raw[f"L{layer}.e{e}"]} for e in range(4)])
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
+    pool = SlabPool(host, schema, device="cpu", tickets=TicketRing(rt))
+    for layer in range(2):
+        pool.register_group(f"L{layer}", [{"w": raw[f"L{layer}.e{e}"]} for e in range(4)])
 
-        # 4 VRAM slots (L0[0..3]) + 5 host slots (4 cold + 1 spare).
-        assert pool.load(max_slots=4) == 4
-        assert pool.pin("L0", [3]) == 1
+    # 4 VRAM slots (L0[0..3]) + 5 host slots (4 cold + 1 spare).
+    assert pool.load(max_slots=4) == 4
+    assert pool.pin("L0", [3]) == 1
 
-        # Entering views() during graph capture must NOT record an external event on exit!
-        rt._raw.fake_set_capturing(True)
-        ev_before = rt.fake_stats()["events_recorded"]
-        with pool.views() as h:
-            h.hit_counts["L0"][0] = 100
-            h.hit_counts["L0"][1] = 100
-            h.hit_counts["L0"][2] = 100
-            h.hit_counts["L1"][0] = 5
-        assert rt.fake_stats()["events_recorded"] == ev_before
-        rt._raw.fake_set_capturing(False)
+    # Entering views() during graph capture must NOT record an external event on exit!
+    rt._raw.fake_set_capturing(True)
+    ev_before = rt.fake_stats()["events_recorded"]
+    with pool.views() as h:
+        h.hit_counts["L0"][0] = 100
+        h.hit_counts["L0"][1] = 100
+        h.hit_counts["L0"][2] = 100
+        h.hit_counts["L1"][0] = 5
+    assert rt.fake_stats()["events_recorded"] == ev_before
+    rt._raw.fake_set_capturing(False)
 
-        assert pool.promote(max_promotions=0) == 0
-        assert int(pool.vram_slot_maps["L0"][3].item()) >= 0
-        if policy == "w_tinylfu":
-            assert all(int(pool.vram_slot_maps["L0"][e].item()) >= 0 for e in range(4))
+    assert pool.promote(max_promotions=0) == 0
+    assert all(int(pool.vram_slot_maps["L0"][e].item()) >= 0 for e in range(4))
 
-        with pool.views() as h2:
-            h2.hit_counts["L0"][0] = 1
-            h2.hit_counts["L0"][1] = 10
-            h2.hit_counts["L0"][2] = 10
-            h2.hit_counts["L1"][2] = 200
-        assert pool.promote(max_promotions=1) == 1
-        assert int(pool.vram_slot_maps["L1"][2].item()) >= 0
-        assert int(pool.vram_slot_maps["L0"][3].item()) >= 0  # pinned slot preserved
-        if policy == "lru":
-            assert int(pool.vram_slot_maps["L0"][0].item()) == -1  # lowest-count unpinned evicted
+    # One-hit cold scan must NOT evict warmed resident experts.
+    with pool.views() as hs:
+        hs.hit_counts["L1"][0] = 1
+    assert pool.promote(max_promotions=2) == 0
+    assert all(int(pool.vram_slot_maps["L0"][e].item()) >= 0 for e in range(4))
 
-        # Full-VRAM load (host_slots == 0) has 1x map overhead, no host slab, and no hit_counts!
-        assert pool.load() == 8
-        assert pool.is_all_vram and pool.host_slots == 0 and pool.host_views is None
-        assert pool.vram_bytes == 8 * pool.record_stride + pool.slot_map_bytes
-        assert not pool.hit_counts and not pool.host_slot_maps
-        del h, h2
-        pool.unload()
-        gc.collect()
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+    # Strong cold heat promotes and evicts the exact lowest-EWMA unpinned expert (L0[0]).
+    with pool.views() as h2:
+        h2.hit_counts["L0"][0] = 1
+        h2.hit_counts["L0"][1] = 10
+        h2.hit_counts["L0"][2] = 10
+        h2.hit_counts["L1"][2] = 200
+    assert pool.promote(max_promotions=1) == 1
+    assert int(pool.vram_slot_maps["L1"][2].item()) >= 0
+    assert int(pool.vram_slot_maps["L0"][3].item()) >= 0  # pinned slot preserved
+    assert int(pool.vram_slot_maps["L0"][0].item()) == -1  # lowest-EWMA unpinned evicted
+
+    # Full-VRAM load (host_slots == 0) has 1x map overhead, no host slab, and no hit_counts!
+    assert pool.load() == 8
+    assert pool.is_all_vram and pool.host_slots == 0 and pool.host_views is None
+    assert pool.vram_bytes == 8 * pool.record_stride + pool.slot_map_bytes
+    assert not pool.hit_counts and not pool.host_slot_maps
+    assert pool.marginal_gain_per_mb() == 0.0
+    del h, hs, h2
+    pool.unload()
+    gc.collect()
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
 
 
 def _make_hybrid_format_cases(

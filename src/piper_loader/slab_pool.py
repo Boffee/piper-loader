@@ -656,7 +656,6 @@ class SlabPool:
         schema: SlotSchema,
         *,
         device: torch.device | str = "cuda",
-        policy: str = "s3_fifo",
         tickets: TicketRing | None = None,
     ) -> None:
         self.host = host
@@ -682,7 +681,6 @@ class SlabPool:
             host._raw,
             self.tickets._raw,
             schema.record_stride,
-            policy,
             schema.num_offset_tables,
         )
 
@@ -1185,11 +1183,35 @@ class SlabPool:
             self._raw.end_session(comp_s)
 
     def promote(self, *, max_promotions: int = 8) -> int:
-        """Step-boundary adaptive promotion: consume GPU `hit_counts` and swap hot host items into VRAM."""
+        """Step-boundary adaptive promotion: fold GPU `hit_counts` into EWMA and swap hot items."""
         limit = _require_int(max_promotions, "max_promotions")
         if limit < 0:
             raise ValueError(f"max_promotions must be >= 0; got {limit}.")
         return self._raw.promote(limit, self._copy_stream_handle(), self._compute_stream_handle())
+
+    def rebalance(self, *, max_pages: int = 4, min_gain_ratio: float = 1.25) -> int:
+        """Turn-pause cross-class page rebalance with zero GPU reallocation or graph recapture."""
+        pages = _require_int(max_pages, "max_pages")
+        if pages < 0:
+            raise ValueError(f"max_pages must be >= 0; got {pages}.")
+        if isinstance(min_gain_ratio, bool) or not isinstance(min_gain_ratio, (int, float)):
+            raise TypeError(
+                f"min_gain_ratio must be a float; got {type(min_gain_ratio).__name__}."
+            )
+        return self._raw.rebalance(
+            pages,
+            float(min_gain_ratio),
+            self._copy_stream_handle(),
+            self._compute_stream_handle(),
+        )
+
+    def marginal_gain_per_mb(self) -> float:
+        """Pure-CPU marginal EWMA gain per MiB of adding one marginal VRAM unit to this pool."""
+        return float(self._raw.marginal_gain_per_mb())
+
+    def marginal_loss_per_mb(self) -> float:
+        """Pure-CPU marginal EWMA loss per MiB of reclaiming one unpinned VRAM unit (`inf` if none)."""
+        return float(self._raw.marginal_loss_per_mb())
 
     @contextlib.contextmanager
     def waves(

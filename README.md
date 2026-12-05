@@ -27,12 +27,13 @@ online LoRA hot-swapping for **Piper Engine**.
   - `SlabPool` + `SlotSchema` — unified CUDA/HIP Graph-safe sparse weight pool
     covering full-VRAM (500+ TPS), hybrid exclusive VRAM + GPU-mapped pinned
     host (`1.0x` placement), and 0-VRAM modes through one `load(vram_budget=...)`
-    / `views()` -> `SlabViews` / `unload()` lifecycle, step-boundary
-    `promote()` with pipelined spare-slot swaps (zero CPU `memcpy`, zero graph
-    recapture, poison-on-failure recovery), format-agnostic zero-copy 3-D
-    `QuantizedWeight.from_storage()` views (driven by `variable_storage_slots`),
-    prefill scratch `waves()` streaming directly from pinned host, and pluggable
-    Rust eviction policies (`s3_fifo`, `w_tinylfu`, `lru`).
+    / `views()` -> `SlabViews` / `unload()` lifecycle, unified exact-EWMA
+    step-boundary `promote()` (pipelined spare-slot swaps, zero CPU `memcpy`,
+    zero graph recapture, poison-on-failure recovery), turn-pause cross-class
+    `rebalance()` + `marginal_gain_per_mb()` / `marginal_loss_per_mb()`,
+    format-agnostic zero-copy 3-D `QuantizedWeight.from_storage()` views
+    (driven by `variable_storage_slots`), and prefill scratch `waves()`
+    streaming directly from pinned host.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
   per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.

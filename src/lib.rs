@@ -7,8 +7,8 @@ use piper_loader_core::{
     DEFAULT_RING_CAPACITY, DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob,
     GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor,
     IndexedFileTensorConfig, LoaderError, MappedHostBuffer, MappedHostLease, PackedField,
-    PackedFieldSource, PolicyKind, SafetensorsIndex, SlabLoadArgs, SlabPool, SliceLayout,
-    StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
+    PackedFieldSource, SafetensorsIndex, SlabLoadArgs, SlabPool, SliceLayout, StreamHandle,
+    TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -947,25 +947,18 @@ struct PySlabPool {
 #[pymethods]
 impl PySlabPool {
     #[new]
-    #[pyo3(signature = (host, tickets, record_stride, policy = "s3_fifo", num_offset_tables = 0))]
+    #[pyo3(signature = (host, tickets, record_stride, num_offset_tables = 0))]
     fn new(
         host: &PyHostStore,
         tickets: &PyTicketRing,
         record_stride: usize,
-        policy: &str,
         num_offset_tables: usize,
     ) -> PyResult<Self> {
-        let pol = PolicyKind::parse(policy).ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "unknown policy {policy:?}; expected 's3_fifo', 'w_tinylfu', or 'lru'"
-            ))
-        })?;
         let inner = SlabPool::new_with_offsets(
             host.inner.clone(),
             tickets.inner.clone(),
             record_stride,
             num_offset_tables,
-            pol,
         )
         .map_err(to_py_err)?;
         Ok(Self {
@@ -1106,6 +1099,34 @@ impl PySlabPool {
         .map_err(to_py_err)
     }
 
+    fn rebalance(
+        &self,
+        py: Python<'_>,
+        max_pages: usize,
+        min_gain_ratio: f32,
+        copy_stream: usize,
+        compute_stream: usize,
+    ) -> PyResult<usize> {
+        let pool = self.inner.clone();
+        py.detach(move || {
+            pool.rebalance(
+                max_pages,
+                min_gain_ratio,
+                StreamHandle(copy_stream),
+                StreamHandle(compute_stream),
+            )
+        })
+        .map_err(to_py_err)
+    }
+
+    fn marginal_gain_per_mb(&self) -> f64 {
+        self.inner.marginal_gain_per_mb()
+    }
+
+    fn marginal_loss_per_mb(&self) -> f64 {
+        self.inner.marginal_loss_per_mb()
+    }
+
     fn acquire_vram_hits(&self, group_id: u32, active_item_ids: Vec<u32>) -> PyResult<PyWaveTuple> {
         let res = self
             .inner
@@ -1174,6 +1195,7 @@ impl PySlabPool {
         d.set_item("misses", st.misses)?;
         d.set_item("evictions", st.evictions)?;
         d.set_item("promotions", st.promotions)?;
+        d.set_item("rebalances", st.rebalances)?;
         d.set_item("scratch_waves", st.scratch_waves)?;
         d.set_item("vram_payload_bytes", st.vram_payload_bytes)?;
         d.set_item("host_payload_bytes", st.host_payload_bytes)?;

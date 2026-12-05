@@ -176,7 +176,6 @@ class SlabPool:
         host: HostStore,
         tickets: TicketRing,
         record_stride: int,
-        policy: str = "s3_fifo",
         num_offset_tables: int = 0,
     ) -> None: ...
     def register_group(
@@ -217,6 +216,15 @@ class SlabPool:
         copy_stream: int,
         compute_stream: int,
     ) -> int: ...
+    def rebalance(
+        self,
+        max_pages: int,
+        min_gain_ratio: float,
+        copy_stream: int,
+        compute_stream: int,
+    ) -> int: ...
+    def marginal_gain_per_mb(self) -> float: ...
+    def marginal_loss_per_mb(self) -> float: ...
     def acquire_vram_hits(
         self,
         group_id: int,
