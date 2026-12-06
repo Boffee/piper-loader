@@ -1005,6 +1005,11 @@ impl GpuRuntime for DynamicGpuRuntime {
         let code = unsafe {
             (self.syms.host_get_device_pointer)(&mut dev_ptr, host_ptr.cast::<c_void>(), 0)
         };
+        if code != 0 {
+            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
+            // just produced by `HostGetDevicePointer` so later calls stay unpoisoned.
+            let _ = unsafe { (self.syms.get_last_error)() };
+        }
         self.check(code, "HostGetDevicePointer")?;
         Ok(dev_ptr as usize)
     }
@@ -1056,6 +1061,7 @@ pub struct FakeGpuRuntime {
     last_h2d_device: AtomicI32,
     last_d2d_device: AtomicI32,
     last_event_device: AtomicI32,
+    last_unregister_device: AtomicI32,
     next_event_id: AtomicUsize,
     h2d_calls: AtomicU64,
     h2d_bytes: AtomicU64,
@@ -1101,6 +1107,7 @@ impl FakeGpuRuntime {
             last_h2d_device: AtomicI32::new(-1),
             last_d2d_device: AtomicI32::new(-1),
             last_event_device: AtomicI32::new(-1),
+            last_unregister_device: AtomicI32::new(-1),
             next_event_id: AtomicUsize::new(1),
             h2d_calls: AtomicU64::new(0),
             h2d_bytes: AtomicU64::new(0),
@@ -1138,6 +1145,11 @@ impl FakeGpuRuntime {
     #[must_use]
     pub fn last_event_device(&self) -> i32 {
         self.last_event_device.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn last_unregister_device(&self) -> i32 {
+        self.last_unregister_device.load(Ordering::Acquire)
     }
 
     fn thread_device(&self) -> i32 {
@@ -1252,6 +1264,8 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+        self.last_unregister_device
+            .store(self.thread_device(), Ordering::Release);
         if self.fail_host_unregister.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu("injected host_unregister failure".into()));
         }
