@@ -81,7 +81,6 @@ pub struct ArenaPlan {
     pub class_cpp: Vec<usize>,
     pub class_tail_chunk_offset: Vec<usize>,
     pub item_class: Vec<usize>,
-    pub vram_slot_class: Vec<Option<usize>>,
     pub vram_slot_chunk_offset: Vec<usize>,
     pub host_slot_chunk_offset: Vec<usize>,
     pub spare_host_slot_per_class: Vec<Option<usize>>,
@@ -237,7 +236,6 @@ pub fn plan_fixed_stride(
         total_vram_bytes: vram_bytes_for(vram_slots),
         total_mapped_host_bytes: host_slots * stride,
         item_class: vec![0; total_items],
-        vram_slot_class: vec![Some(0); vram_slots],
         spare_host_slot_per_class: vec![is_hybrid.then_some(cold)],
         initial_item_slot: (0..total_items)
             .map(|i| {
@@ -381,7 +379,6 @@ fn plan_packed(
         plan.initial_vram_items = total;
         plan.vram_payload_bytes = cursor;
         plan.total_vram_bytes = total * (params.meta_stride + off_b) + cursor + map_bytes;
-        plan.vram_slot_class = item_class.iter().copied().map(Some).collect();
         plan.vram_slot_chunk_offset = offsets;
         plan.initial_item_slot = (0..total).map(Ok).collect();
     } else {
@@ -528,6 +525,35 @@ fn resident_slot_bounds(
     (min_vram, max_vram)
 }
 
+/// Exact `(vram_slots, host_slots)` metadata headroom for a `HybridPaged` layout.
+fn hybrid_slot_counts(
+    class_chunks: &[usize],
+    counts: &[usize],
+    page_bytes: usize,
+    total_vram_pages: usize,
+    vram_items: usize,
+    host_items: usize,
+) -> (usize, usize) {
+    if host_items == 0 {
+        return (vram_items, 0);
+    }
+    let k = class_chunks.len();
+    if k == 1 {
+        return (vram_items, host_items + 1);
+    }
+    let total = vram_items + host_items;
+    let (min_v, max_v) = resident_slot_bounds(class_chunks, counts, page_bytes, total_vram_pages);
+    let max_cpp = class_chunks
+        .iter()
+        .map(|&cb| (page_bytes / cb).max(1))
+        .max()
+        .unwrap_or(1);
+    (
+        max_v.max(vram_items),
+        (total - min_v).max(host_items) + k + max_cpp,
+    )
+}
+
 /// O(#classes) hybrid sizing probe used inside binary search (zero per-item allocations).
 fn hybrid_totals(
     class_chunks: &[usize],
@@ -544,23 +570,14 @@ fn hybrid_totals(
         .map(|c| (vram_pages[c] * (page_bytes / class_chunks[c]).max(1)).min(counts[c]))
         .sum();
     let host_items = total - vram_items;
-    let (vram_slots, host_slots) = if host_items == 0 {
-        (vram_items, 0)
-    } else if k == 1 {
-        (vram_items, host_items + 1)
-    } else {
-        let (min_v, max_v) =
-            resident_slot_bounds(class_chunks, counts, page_bytes, total_vram_pages);
-        let max_cpp = class_chunks
-            .iter()
-            .map(|&cb| (page_bytes / cb).max(1))
-            .max()
-            .unwrap_or(1);
-        (
-            max_v.max(vram_items),
-            (total - min_v).max(host_items) + k + max_cpp,
-        )
-    };
+    let (vram_slots, host_slots) = hybrid_slot_counts(
+        class_chunks,
+        counts,
+        page_bytes,
+        total_vram_pages,
+        vram_items,
+        host_items,
+    );
     let vram_payload = vram_pages.iter().sum::<usize>().saturating_mul(page_bytes);
     let off_b = params.offset_bytes_per_slot();
     let total_vram = vram_slots
@@ -637,19 +654,14 @@ fn build_hybrid_plan(
         class_host_free[c].reverse();
     }
 
-    let (vram_slots, host_slots) = if host_items == 0 {
-        (vram_items, 0)
-    } else if k == 1 {
-        (vram_items, host_items + 1)
-    } else {
-        let (min_v, max_v) =
-            resident_slot_bounds(class_chunks, counts, page_bytes, total_vram_pages);
-        let max_cpp = *class_cpp.iter().max().unwrap_or(&1);
-        (
-            max_v.max(vram_items),
-            (total - min_v).max(host_items) + k + max_cpp,
-        )
-    };
+    let (vram_slots, host_slots) = hybrid_slot_counts(
+        class_chunks,
+        counts,
+        page_bytes,
+        total_vram_pages,
+        vram_items,
+        host_items,
+    );
 
     let mut class_tail_chunk_offset = Vec::with_capacity(k);
     let mut spare_host_page_offset = None;
@@ -670,7 +682,6 @@ fn build_hybrid_plan(
 
     let mut placed_vram = vec![0usize; k];
     let mut vram_slot_chunk_offset = vec![0usize; vram_slots];
-    let mut vram_slot_class = vec![None; vram_slots];
     let mut host_slot_chunk_offset = vec![0usize; host_slots];
     let mut initial_item_slot = Vec::with_capacity(total);
     let (mut next_v, mut next_h) = (0usize, 0usize);
@@ -679,7 +690,6 @@ fn build_hybrid_plan(
         if placed_vram[c] < vram_cap[c] {
             let (vp_idx, off) = class_vram_free[c].pop().expect("vram quota verified");
             vram_slot_chunk_offset[next_v] = off;
-            vram_slot_class[next_v] = Some(c);
             vram_pages[vp_idx].slots.push(next_v);
             placed_vram[c] += 1;
             initial_item_slot.push(Ok(next_v));
@@ -729,7 +739,6 @@ fn build_hybrid_plan(
         class_cpp,
         class_tail_chunk_offset,
         item_class: item_class.to_vec(),
-        vram_slot_class,
         vram_slot_chunk_offset,
         host_slot_chunk_offset,
         spare_host_slot_per_class,

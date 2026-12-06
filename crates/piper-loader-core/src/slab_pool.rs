@@ -75,6 +75,243 @@ struct GroupInfo {
     payload_weights: Option<Vec<WeightId>>,
 }
 
+/// Immutable loaded-plan geometry shared via `Arc` across lock-free DMA phases.
+#[derive(Default)]
+struct ArenaMeta {
+    page_bytes: usize,
+    max_chunk_bytes: usize,
+    num_classes: usize,
+    class_chunks: Vec<usize>,
+    class_cpp: Vec<usize>,
+    class_tail_chunk_offset: Vec<usize>,
+    item_class: Vec<usize>,
+    item_payload_bytes: Vec<usize>,
+    item_sub_offsets: Vec<usize>,
+}
+
+/// Mutable VRAM/Host slot placement, offset mirrors, and page ownership.
+#[derive(Default, Clone)]
+struct PlacementState {
+    vram_slot_map: Vec<i32>,
+    host_slot_map: Vec<i32>,
+    slot_item: Vec<Option<usize>>,
+    vram_slot_chunk_offset: Vec<usize>,
+    host_slot_chunk_offset: Vec<usize>,
+    vram_slot_offsets: Vec<i64>,
+    host_slot_offsets: Vec<i64>,
+    spare_host_slot: Vec<Option<usize>>,
+    vram_pages: Vec<VramPage>,
+    host_pages: Vec<HostPage>,
+    spare_host_page: Option<usize>,
+}
+
+impl PlacementState {
+    fn empty(total_items: usize) -> Self {
+        Self {
+            vram_slot_map: vec![-1; total_items],
+            host_slot_map: vec![-1; total_items],
+            ..Default::default()
+        }
+    }
+
+    fn write_offsets(
+        offsets: &mut [i64],
+        num_slots: usize,
+        sid: usize,
+        flat: usize,
+        chunk_off: usize,
+        sub_offsets: &[usize],
+        n_off: usize,
+    ) {
+        for p in 0..n_off {
+            offsets[p * num_slots + sid] = (chunk_off + sub_offsets[flat * n_off + p]) as i64;
+        }
+    }
+
+    fn set_vram(
+        &mut self,
+        flat: usize,
+        vsid: usize,
+        chunk_off: usize,
+        meta: &ArenaMeta,
+        max_slots: usize,
+        n_off: usize,
+    ) {
+        self.vram_slot_map[flat] = vsid as i32;
+        self.host_slot_map[flat] = -1;
+        self.slot_item[vsid] = Some(flat);
+        if n_off > 0 {
+            self.vram_slot_chunk_offset[vsid] = chunk_off;
+            Self::write_offsets(
+                &mut self.vram_slot_offsets,
+                max_slots,
+                vsid,
+                flat,
+                chunk_off,
+                &meta.item_sub_offsets,
+                n_off,
+            );
+        }
+    }
+
+    fn set_host(
+        &mut self,
+        flat: usize,
+        hsid: usize,
+        chunk_off: usize,
+        meta: &ArenaMeta,
+        host_slots: usize,
+        n_off: usize,
+    ) {
+        self.vram_slot_map[flat] = -1;
+        self.host_slot_map[flat] = hsid as i32;
+        if n_off > 0 {
+            self.host_slot_chunk_offset[hsid] = chunk_off;
+            Self::write_offsets(
+                &mut self.host_slot_offsets,
+                host_slots,
+                hsid,
+                flat,
+                chunk_off,
+                &meta.item_sub_offsets,
+                n_off,
+            );
+        }
+    }
+
+    fn clear_vram(&mut self, vsid: usize, max_slots: usize, n_off: usize) {
+        self.slot_item[vsid] = None;
+        if n_off > 0 {
+            self.vram_slot_chunk_offset[vsid] = 0;
+            for p in 0..n_off {
+                self.vram_slot_offsets[p * max_slots + vsid] = 0;
+            }
+        }
+    }
+
+    fn clear_host(&mut self, hsid: usize, host_slots: usize, n_off: usize) {
+        if n_off > 0 {
+            self.host_slot_chunk_offset[hsid] = 0;
+            for p in 0..n_off {
+                self.host_slot_offsets[p * host_slots + hsid] = 0;
+            }
+        }
+    }
+
+    fn free_vram_slots(&self, max_slots: usize) -> Vec<usize> {
+        (0..max_slots)
+            .filter(|&s| self.slot_item[s].is_none())
+            .collect()
+    }
+
+    fn free_host_slots(&self, host_slots: usize) -> Vec<usize> {
+        let mut used = vec![false; host_slots];
+        for &h in &self.host_slot_map {
+            if h >= 0 {
+                used[h as usize] = true;
+            }
+        }
+        for &h in self.spare_host_slot.iter().flatten() {
+            used[h] = true;
+        }
+        (0..host_slots).filter(|&h| !used[h]).collect()
+    }
+
+    /// Evacuate the sparsest Host page owned by `rc` to become the next `spare_host_page`.
+    ///
+    /// Caller precondition: `host_payload_base` is pinned alive by a `MappedHostLease` and all
+    /// prior `copy_stream` DMAs touching `rc`'s host chunks have completed.
+    fn evacuate_host_page(
+        &mut self,
+        rc: usize,
+        meta: &ArenaMeta,
+        host_slots: usize,
+        n_off: usize,
+        host_payload_base: usize,
+    ) -> Result<usize> {
+        let (cb, cpp, page_bytes) = (meta.class_chunks[rc], meta.class_cpp[rc], meta.page_bytes);
+        let in_page = |off: usize, base: usize| off >= base && off < base + page_bytes;
+        let rec_hps: Vec<usize> = self
+            .host_pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hp)| (hp.class_id == rc).then_some(i))
+            .collect();
+        if rec_hps.is_empty() {
+            return Err(LoaderError::State(
+                "rebalance: receiver has no HostPage".into(),
+            ));
+        }
+        let rec_cold: Vec<(usize, usize, usize)> = self
+            .host_slot_map
+            .iter()
+            .enumerate()
+            .filter(|&(f, &hs)| hs >= 0 && meta.item_class[f] == rc)
+            .map(|(f, &hs)| (f, hs as usize, self.host_slot_chunk_offset[hs as usize]))
+            .collect();
+        let evac_idx = *rec_hps
+            .iter()
+            .min_by_key(|&&i| {
+                let base = self.host_pages[i].offset;
+                let cnt = rec_cold
+                    .iter()
+                    .filter(|&&(_, _, o)| in_page(o, base))
+                    .count();
+                (cnt, base)
+            })
+            .unwrap();
+        let evac_off = self.host_pages[evac_idx].offset;
+
+        let spare_hsid = self.spare_host_slot[rc];
+        let mut occupied: HashSet<usize> = rec_cold
+            .iter()
+            .map(|&(_, _, o)| o)
+            .chain(spare_hsid.map(|s| self.host_slot_chunk_offset[s]))
+            .filter(|&o| !in_page(o, evac_off))
+            .collect();
+        let mut free_chunks: Vec<usize> = rec_hps
+            .iter()
+            .filter(|&&i| i != evac_idx)
+            .flat_map(|&i| {
+                let base = self.host_pages[i].offset;
+                (0..cpp).map(move |j| base + j * cb)
+            })
+            .chain(std::iter::once(meta.class_tail_chunk_offset[rc]))
+            .filter(|o| occupied.insert(*o))
+            .collect();
+
+        for &(flat, hsid, src_off) in &rec_cold {
+            if !in_page(src_off, evac_off) {
+                continue;
+            }
+            let dst_off = free_chunks.pop().ok_or_else(|| {
+                LoaderError::State("rebalance: no free receiver host chunk".into())
+            })?;
+            let pbytes = meta.item_payload_bytes[flat];
+            // SAFETY: `host_payload_base` is pinned alive by caller's `MappedHostLease`,
+            // `copy_stream` was synced before this call, `src_off` lies in `[evac_off, evac_off + page_bytes)`
+            // while `dst_off` lies strictly outside and is unoccupied, and `pbytes <= cb`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (host_payload_base + src_off) as *const u8,
+                    (host_payload_base + dst_off) as *mut u8,
+                    pbytes,
+                );
+            }
+            self.set_host(flat, hsid, dst_off, meta, host_slots, n_off);
+        }
+        if let Some(sp_hsid) = spare_hsid
+            && in_page(self.host_slot_chunk_offset[sp_hsid], evac_off)
+        {
+            self.host_slot_chunk_offset[sp_hsid] = free_chunks
+                .pop()
+                .ok_or_else(|| LoaderError::State("rebalance: no free spare host chunk".into()))?;
+        }
+        self.host_pages.swap_remove(evac_idx);
+        Ok(evac_off)
+    }
+}
+
 struct PoolInner {
     record_stride: usize,
     /// Number of variable-byte offset tables per tier (`0` for fixed-stride 1-DMA mode).
@@ -88,7 +325,7 @@ struct PoolInner {
     host_slab: Option<Arc<MappedHostLease>>,
     host_slots: usize,
 
-    // Split variable-byte arena buffers & sizing (all 0 / empty in fixed-stride mode).
+    // Split variable-byte arena buffers & sizing (all 0 in fixed-stride mode).
     vram_payload_ptr: usize,
     vram_payload_bytes: usize,
     scratch_payload_ptr: usize,
@@ -97,58 +334,28 @@ struct PoolInner {
     gpu_vram_offsets_ptr: usize,
     gpu_host_offsets_ptr: usize,
     gpu_scratch_offsets_ptr: usize,
-    page_bytes: usize,
-    max_chunk_bytes: usize,
-    num_classes: usize,
     next_plan_id: u64,
     pending_plan: Option<(u64, ArenaPlan)>,
-
-    // Per-class spare host slot for zero-memcpy pipelined `promote()` swaps (len = `num_classes`).
-    spare_host_slot: Vec<Option<usize>>,
-
-    // Paged arena page ownership & slot headroom for zero-realloc `rebalance()`.
-    class_chunks: Vec<usize>,
-    class_cpp: Vec<usize>,
-    class_tail_chunk_offset: Vec<usize>,
-    vram_pages: Vec<VramPage>,
-    host_pages: Vec<HostPage>,
-    spare_host_page: Option<usize>,
-    free_vram_slots: Vec<usize>,
-    free_host_slots: Vec<usize>,
 
     // Flat contiguous GPU metadata buffers of length `total_items` (`int32`).
     gpu_vram_maps_ptr: usize,
     gpu_host_maps_ptr: usize,
     gpu_hit_counts_ptr: usize,
 
-    // Flat host mirrors of GPU `vram_slot_map` and `host_slot_map` (length = `total_items`).
-    vram_slot_map: Vec<i32>,
-    host_slot_map: Vec<i32>,
+    // Loaded immutable plan geometry & mutable placement/page state.
+    meta: Arc<ArenaMeta>,
+    state: PlacementState,
+    slot_pinned: Vec<bool>,
 
     // Exact per-item EWMA hotness & recency tie-breaker (length = `total_items`).
     ewma: Vec<f32>,
     last_access_step: Vec<u64>,
     access_step: u64,
 
-    // Per-registered-item variable payload metadata (empty in fixed-stride mode).
+    // Registered per-item variable payload metadata (persists across unload/load).
     item_payload_bytes: Vec<usize>,
     /// Flat per-item relative sub-offsets of length `total_items * num_offset_tables`.
     item_sub_offsets: Vec<usize>,
-    /// Per-item size class (length = `total_items`; all `0` in fixed-stride mode).
-    item_class: Vec<usize>,
-
-    // Per-VRAM-slot state (length = `max_slots`).
-    slot_item: Vec<Option<usize>>,
-    slot_pinned: Vec<bool>,
-    slot_class: Vec<Option<usize>>,
-    vram_slot_chunk_offset: Vec<usize>,
-    /// Host mirror of flat `int64[num_offset_tables * max_slots]` GPU VRAM offset tables.
-    vram_slot_offsets: Vec<i64>,
-
-    // Per-Host-slot arena state (empty in fixed-stride mode).
-    host_slot_chunk_offset: Vec<usize>,
-    /// Host mirror of flat `int64[num_offset_tables * host_slots]` GPU Host offset tables.
-    host_slot_offsets: Vec<i64>,
 
     // Separate prefill scratch slab state (never touches decode VRAM or EWMA).
     scratch_reader_ticket: Vec<u64>,
@@ -254,38 +461,19 @@ impl SlabPool {
                 gpu_vram_offsets_ptr: 0,
                 gpu_host_offsets_ptr: 0,
                 gpu_scratch_offsets_ptr: 0,
-                page_bytes: 0,
-                max_chunk_bytes: 0,
-                num_classes: 0,
                 next_plan_id: 1,
                 pending_plan: None,
-                spare_host_slot: Vec::new(),
-                class_chunks: Vec::new(),
-                class_cpp: Vec::new(),
-                class_tail_chunk_offset: Vec::new(),
-                vram_pages: Vec::new(),
-                host_pages: Vec::new(),
-                spare_host_page: None,
-                free_vram_slots: Vec::new(),
-                free_host_slots: Vec::new(),
                 gpu_vram_maps_ptr: 0,
                 gpu_host_maps_ptr: 0,
                 gpu_hit_counts_ptr: 0,
-                vram_slot_map: Vec::new(),
-                host_slot_map: Vec::new(),
+                meta: Arc::default(),
+                state: PlacementState::default(),
+                slot_pinned: Vec::new(),
                 ewma: Vec::new(),
                 last_access_step: Vec::new(),
                 access_step: 0,
                 item_payload_bytes: Vec::new(),
                 item_sub_offsets: Vec::new(),
-                item_class: Vec::new(),
-                slot_item: Vec::new(),
-                slot_pinned: Vec::new(),
-                slot_class: Vec::new(),
-                vram_slot_chunk_offset: Vec::new(),
-                vram_slot_offsets: Vec::new(),
-                host_slot_chunk_offset: Vec::new(),
-                host_slot_offsets: Vec::new(),
                 scratch_reader_ticket: Vec::new(),
                 scratch_active: Vec::new(),
                 groups: HashMap::new(),
@@ -401,8 +589,8 @@ impl SlabPool {
         );
         g.group_order.push(group_id);
         g.total_items = new_total;
-        g.vram_slot_map.resize(new_total, -1);
-        g.host_slot_map.resize(new_total, -1);
+        g.state.vram_slot_map.resize(new_total, -1);
+        g.state.host_slot_map.resize(new_total, -1);
         g.ewma.resize(new_total, 0.0);
         g.last_access_step.resize(new_total, 0);
         if has_payload {
@@ -561,11 +749,30 @@ impl SlabPool {
         let n_off = setup.num_offset_tables;
         let has_payload = n_off > 0;
 
-        let mut slot_item: Vec<Option<usize>> = vec![None; max_slots];
-        let mut new_vram_map = vec![-1i32; setup.total];
-        let mut new_host_map = vec![-1i32; setup.total];
-        let mut new_vram_offsets = vec![0i64; n_off * max_slots];
-        let mut new_host_offsets = vec![0i64; n_off * host_slots];
+        let meta = Arc::new(ArenaMeta {
+            page_bytes: plan.page_bytes,
+            max_chunk_bytes: plan.max_chunk_bytes,
+            num_classes: plan.num_classes,
+            class_chunks: plan.class_chunks,
+            class_cpp: plan.class_cpp,
+            class_tail_chunk_offset: plan.class_tail_chunk_offset,
+            item_class: plan.item_class,
+            item_payload_bytes: setup.item_payload_bytes,
+            item_sub_offsets: setup.item_sub_offsets,
+        });
+        let mut state = PlacementState {
+            vram_slot_map: vec![-1i32; setup.total],
+            host_slot_map: vec![-1i32; setup.total],
+            slot_item: vec![None; max_slots],
+            vram_slot_chunk_offset: plan.vram_slot_chunk_offset,
+            host_slot_chunk_offset: plan.host_slot_chunk_offset,
+            vram_slot_offsets: vec![0i64; n_off * max_slots],
+            host_slot_offsets: vec![0i64; n_off * host_slots],
+            spare_host_slot: plan.spare_host_slot_per_class,
+            vram_pages: plan.vram_pages,
+            host_pages: plan.host_pages,
+            spare_host_page: plan.spare_host_page_offset,
+        };
         let mut last_ticket = 0u64;
         let mut any_dma = false;
 
@@ -589,28 +796,25 @@ impl SlabPool {
                                 )?
                             };
                             last_ticket = last_ticket.max(t);
-                            if has_payload {
+                            let chunk_off = if has_payload {
                                 let pwid = og.payload_weights.as_ref().unwrap()[eid];
-                                let chunk_off = plan.vram_slot_chunk_offset[sid];
-                                // SAFETY: `chunk_off + payload_bytes <= vram_payload_bytes` by plan.
+                                let off = state.vram_slot_chunk_offset[sid];
+                                // SAFETY: `off + payload_bytes <= vram_payload_bytes` by plan.
                                 let tp = unsafe {
                                     self.host.transfer_to_gpu(
                                         pwid,
-                                        vram_payload_ptr + chunk_off,
+                                        vram_payload_ptr + off,
                                         copy_stream,
                                         &self.tickets,
                                         false,
                                     )?
                                 };
                                 last_ticket = last_ticket.max(tp);
-                                for p in 0..n_off {
-                                    let sub = setup.item_sub_offsets[flat * n_off + p];
-                                    new_vram_offsets[p * max_slots + sid] =
-                                        (chunk_off + sub) as i64;
-                                }
-                            }
-                            slot_item[sid] = Some(flat);
-                            new_vram_map[flat] = sid as i32;
+                                off
+                            } else {
+                                0
+                            };
+                            state.set_vram(flat, sid, chunk_off, &meta, max_slots, n_off);
                         }
                         Err(hsid) => {
                             // SAFETY: `host_lease` pins `host_base`, `mutating == true` blocks
@@ -622,39 +826,33 @@ impl SlabPool {
                                 )
                             };
                             self.host.populate_weight_into(wid, dst_slice)?;
-                            if has_payload {
+                            let chunk_off = if has_payload {
                                 let pwid = og.payload_weights.as_ref().unwrap()[eid];
-                                let pbytes = setup.item_payload_bytes[flat];
-                                let chunk_off = plan.host_slot_chunk_offset[hsid];
-                                // SAFETY: `host_payload_offset + chunk_off + pbytes <= host_lease.size()`.
+                                let pbytes = meta.item_payload_bytes[flat];
+                                let off = state.host_slot_chunk_offset[hsid];
+                                // SAFETY: `host_payload_offset + off + pbytes <= host_lease.size()`.
                                 let pdst = unsafe {
                                     std::slice::from_raw_parts_mut(
-                                        (host_base + plan.host_payload_offset + chunk_off)
-                                            as *mut u8,
+                                        (host_base + plan.host_payload_offset + off) as *mut u8,
                                         pbytes,
                                     )
                                 };
                                 self.host.populate_weight_into(pwid, pdst)?;
-                                for p in 0..n_off {
-                                    let sub = setup.item_sub_offsets[flat * n_off + p];
-                                    new_host_offsets[p * host_slots + hsid] =
-                                        (chunk_off + sub) as i64;
-                                }
-                            }
-                            new_host_map[flat] = hsid as i32;
+                                off
+                            } else {
+                                0
+                            };
+                            state.set_host(flat, hsid, chunk_off, &meta, host_slots, n_off);
                         }
                     }
                 }
             }
             last_ticket = last_ticket.max(self.upload_maps_and_offsets(
                 gpu_vram_maps_ptr,
-                &new_vram_map,
                 gpu_host_maps_ptr,
-                &new_host_map,
                 gpu_vram_offsets_ptr,
-                &new_vram_offsets,
                 gpu_host_offsets_ptr,
-                &new_host_offsets,
+                &state,
                 copy_stream,
                 &mut any_dma,
             )?);
@@ -673,20 +871,6 @@ impl SlabPool {
             return Err(err);
         }
 
-        let free_vram_slots: Vec<usize> = (0..max_slots)
-            .filter(|&sid| slot_item[sid].is_none())
-            .collect();
-        let mut host_used = vec![false; host_slots];
-        for &h in &new_host_map {
-            if h >= 0 {
-                host_used[h as usize] = true;
-            }
-        }
-        for &h in plan.spare_host_slot_per_class.iter().flatten() {
-            host_used[h] = true;
-        }
-        let free_host_slots: Vec<usize> = (0..host_slots).filter(|&h| !host_used[h]).collect();
-
         let mut g = self.inner.lock();
         g.slab_ptr = slab_ptr;
         g.max_slots = max_slots;
@@ -702,34 +886,15 @@ impl SlabPool {
         g.gpu_vram_offsets_ptr = gpu_vram_offsets_ptr;
         g.gpu_host_offsets_ptr = gpu_host_offsets_ptr;
         g.gpu_scratch_offsets_ptr = gpu_scratch_offsets_ptr;
-        g.page_bytes = plan.page_bytes;
-        g.max_chunk_bytes = plan.max_chunk_bytes;
-        g.num_classes = plan.num_classes;
-        g.spare_host_slot = plan.spare_host_slot_per_class;
-        g.class_chunks = plan.class_chunks;
-        g.class_cpp = plan.class_cpp;
-        g.class_tail_chunk_offset = plan.class_tail_chunk_offset;
-        g.vram_pages = plan.vram_pages;
-        g.host_pages = plan.host_pages;
-        g.spare_host_page = plan.spare_host_page_offset;
-        g.free_vram_slots = free_vram_slots;
-        g.free_host_slots = free_host_slots;
         g.gpu_vram_maps_ptr = gpu_vram_maps_ptr;
         g.gpu_host_maps_ptr = gpu_host_maps_ptr;
         g.gpu_hit_counts_ptr = gpu_hit_counts_ptr;
-        g.vram_slot_map = new_vram_map;
-        g.host_slot_map = new_host_map;
+        g.meta = meta;
+        g.state = state;
+        g.slot_pinned = vec![false; max_slots];
         g.ewma.fill(0.0);
         g.last_access_step.fill(0);
         g.access_step = 0;
-        g.item_class = plan.item_class;
-        g.slot_item = slot_item;
-        g.slot_pinned = vec![false; max_slots];
-        g.slot_class = plan.vram_slot_class;
-        g.vram_slot_chunk_offset = plan.vram_slot_chunk_offset;
-        g.vram_slot_offsets = new_vram_offsets;
-        g.host_slot_chunk_offset = plan.host_slot_chunk_offset;
-        g.host_slot_offsets = new_host_offsets;
         g.scratch_reader_ticket = vec![0; scratch_slots];
         g.scratch_active = vec![false; scratch_slots];
         Ok(())
@@ -781,34 +946,15 @@ impl SlabPool {
         g.gpu_vram_offsets_ptr = 0;
         g.gpu_host_offsets_ptr = 0;
         g.gpu_scratch_offsets_ptr = 0;
-        g.page_bytes = 0;
-        g.max_chunk_bytes = 0;
-        g.num_classes = 0;
-        g.spare_host_slot.clear();
-        g.class_chunks.clear();
-        g.class_cpp.clear();
-        g.class_tail_chunk_offset.clear();
-        g.vram_pages.clear();
-        g.host_pages.clear();
-        g.spare_host_page = None;
-        g.free_vram_slots.clear();
-        g.free_host_slots.clear();
         g.gpu_vram_maps_ptr = 0;
         g.gpu_host_maps_ptr = 0;
         g.gpu_hit_counts_ptr = 0;
-        g.vram_slot_map.fill(-1);
-        g.host_slot_map.fill(-1);
+        g.meta = Arc::default();
+        g.state = PlacementState::empty(g.total_items);
+        g.slot_pinned.clear();
         g.ewma.fill(0.0);
         g.last_access_step.fill(0);
         g.access_step = 0;
-        g.item_class.clear();
-        g.slot_item.clear();
-        g.slot_pinned.clear();
-        g.slot_class.clear();
-        g.vram_slot_chunk_offset.clear();
-        g.vram_slot_offsets.clear();
-        g.host_slot_chunk_offset.clear();
-        g.host_slot_offsets.clear();
         g.scratch_reader_ticket.clear();
         g.scratch_active.clear();
         g.poisoned = false;
@@ -901,7 +1047,7 @@ impl SlabPool {
             };
             if g.max_slots == 0
                 || g.gpu_hit_counts_ptr == 0
-                || !g.spare_host_slot.iter().any(Option::is_some)
+                || !g.state.spare_host_slot.iter().any(Option::is_some)
             {
                 return Ok(0);
             }
@@ -963,7 +1109,6 @@ impl SlabPool {
 
         // 2. Exact EWMA update + same-class swap plan (pure CPU).
         struct PlannedSwap {
-            cand_flat: usize,
             cand_hsid: usize,
             victim_vsid: usize,
             victim_dest_hsid: usize,
@@ -974,22 +1119,11 @@ impl SlabPool {
             cand_payload_bytes: usize,
         }
 
-        let (
-            swaps,
-            new_vram_map,
-            new_host_map,
-            new_vram_offsets,
-            new_host_offsets,
-            new_spares,
-            any_nonzero,
-            add_hits,
-            add_misses,
-        ) = {
+        let (swaps, next_state, any_nonzero, add_hits, add_misses) = {
             let mut g = self.inner.lock();
             let any_nz = host_counts.iter().any(|&c| c > 0);
             let mut cold_candidates: Vec<(usize, f32, i32)> = Vec::new();
-            let mut add_hits = 0u64;
-            let mut add_misses = 0u64;
+            let (mut add_hits, mut add_misses) = (0u64, 0u64);
 
             if any_nz {
                 g.access_step = g.access_step.saturating_add(1);
@@ -999,11 +1133,11 @@ impl SlabPool {
                     g.ewma[flat] = EWMA_DECAY * g.ewma[flat] + cnt;
                     if raw > 0 {
                         g.last_access_step[flat] = step;
-                        if g.vram_slot_map[flat] >= 0 {
+                        if g.state.vram_slot_map[flat] >= 0 {
                             add_hits += raw as u64;
                         } else {
                             add_misses += raw as u64;
-                            if g.host_slot_map[flat] >= 0 {
+                            if g.state.host_slot_map[flat] >= 0 {
                                 cold_candidates.push((flat, g.ewma[flat], raw));
                             }
                         }
@@ -1012,14 +1146,8 @@ impl SlabPool {
             }
 
             let mut swaps = Vec::new();
-            let mut spares = g.spare_host_slot.clone();
-            let mut next_vmap = g.vram_slot_map.clone();
-            let mut next_hmap = g.host_slot_map.clone();
-            let mut next_voff = g.vram_slot_offsets.clone();
-            let mut next_hoff = g.host_slot_offsets.clone();
-            let n_off = g.num_offset_tables;
-            let max_s = g.max_slots;
-            let host_s = g.host_slots;
+            let mut next = g.state.clone();
+            let (n_off, max_s, host_s) = (g.num_offset_tables, g.max_slots, g.host_slots);
 
             if ctx.can_swap && !cold_candidates.is_empty() {
                 cold_candidates.sort_by(|a, b| {
@@ -1032,12 +1160,12 @@ impl SlabPool {
                     if swaps.len() >= max_promotions {
                         break;
                     }
-                    let cand_hsid = next_hmap[cand_flat];
+                    let cand_hsid = next.host_slot_map[cand_flat];
                     if cand_hsid < 0 {
                         continue;
                     }
-                    let cid = g.item_class[cand_flat];
-                    let Some(victim_dest_hsid) = spares[cid] else {
+                    let cid = g.meta.item_class[cand_flat];
+                    let Some(victim_dest_hsid) = next.spare_host_slot[cid] else {
                         continue;
                     };
                     let Some((victim_vsid, victim_flat)) =
@@ -1050,51 +1178,35 @@ impl SlabPool {
                     }
                     let cand_hsid = cand_hsid as usize;
                     excluded_vram.insert(victim_vsid);
-                    spares[cid] = Some(cand_hsid);
+                    next.spare_host_slot[cid] = Some(cand_hsid);
 
-                    next_vmap[cand_flat] = victim_vsid as i32;
-                    next_hmap[cand_flat] = -1;
-                    next_vmap[victim_flat] = -1;
-                    next_hmap[victim_flat] = victim_dest_hsid as i32;
-
-                    let (v_poff, c_poff, d_poff, v_pbytes, c_pbytes) = if ctx.has_payload {
-                        let vo = g.vram_slot_chunk_offset[victim_vsid];
-                        let co = g.host_slot_chunk_offset[cand_hsid];
-                        let doff = g.host_slot_chunk_offset[victim_dest_hsid];
-                        for p in 0..n_off {
-                            let csub = g.item_sub_offsets[cand_flat * n_off + p];
-                            let vsub = g.item_sub_offsets[victim_flat * n_off + p];
-                            next_voff[p * max_s + victim_vsid] = (vo + csub) as i64;
-                            next_hoff[p * host_s + victim_dest_hsid] = (doff + vsub) as i64;
-                        }
+                    let (vo, co, doff, v_pbytes, c_pbytes) = if ctx.has_payload {
                         (
-                            vo,
-                            co,
-                            doff,
-                            g.item_payload_bytes[victim_flat],
-                            g.item_payload_bytes[cand_flat],
+                            g.state.vram_slot_chunk_offset[victim_vsid],
+                            g.state.host_slot_chunk_offset[cand_hsid],
+                            g.state.host_slot_chunk_offset[victim_dest_hsid],
+                            g.meta.item_payload_bytes[victim_flat],
+                            g.meta.item_payload_bytes[cand_flat],
                         )
                     } else {
                         (0, 0, 0, 0, 0)
                     };
+                    next.set_vram(cand_flat, victim_vsid, vo, &g.meta, max_s, n_off);
+                    next.set_host(victim_flat, victim_dest_hsid, doff, &g.meta, host_s, n_off);
 
                     swaps.push(PlannedSwap {
-                        cand_flat,
                         cand_hsid,
                         victim_vsid,
                         victim_dest_hsid,
-                        vram_payload_off: v_poff,
-                        cand_payload_off: c_poff,
-                        dest_payload_off: d_poff,
+                        vram_payload_off: vo,
+                        cand_payload_off: co,
+                        dest_payload_off: doff,
                         victim_payload_bytes: v_pbytes,
                         cand_payload_bytes: c_pbytes,
                     });
                 }
             }
-            (
-                swaps, next_vmap, next_hmap, next_voff, next_hoff, spares, any_nz, add_hits,
-                add_misses,
-            )
+            (swaps, next, any_nz, add_hits, add_misses)
         };
 
         if swaps.is_empty() && !any_nonzero {
@@ -1169,21 +1281,18 @@ impl SlabPool {
             if !swaps.is_empty() {
                 self.upload_maps_and_offsets(
                     ctx.vram_maps_ptr,
-                    &new_vram_map,
                     ctx.host_maps_ptr,
-                    &new_host_map,
                     if ctx.has_payload {
                         ctx.vram_offsets_ptr
                     } else {
                         0
                     },
-                    &new_vram_offsets,
                     if ctx.has_payload {
                         ctx.host_offsets_ptr
                     } else {
                         0
                     },
-                    &new_host_offsets,
+                    &next_state,
                     copy_stream,
                     &mut any_dma,
                 )?;
@@ -1205,13 +1314,7 @@ impl SlabPool {
         })();
 
         if let Err(err) = pipe_res {
-            if any_dma {
-                let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id()).ok();
-                let _ = rt.stream_synchronize(copy_stream);
-            }
-            if vram_mutated {
-                self.inner.lock().poisoned = true;
-            }
+            self.finish_dma_error(copy_stream, any_dma, vram_mutated);
             return Err(err);
         }
 
@@ -1221,16 +1324,7 @@ impl SlabPool {
         g.hits += add_hits;
         g.misses += add_misses;
         if promoted > 0 {
-            for sw in &swaps {
-                g.slot_item[sw.victim_vsid] = Some(sw.cand_flat);
-            }
-            g.vram_slot_map = new_vram_map;
-            g.host_slot_map = new_host_map;
-            if ctx.has_payload {
-                g.vram_slot_offsets = new_vram_offsets;
-                g.host_slot_offsets = new_host_offsets;
-            }
-            g.spare_host_slot = new_spares;
+            g.state = next_state;
             g.evictions += promoted as u64;
             g.promotions += promoted as u64;
         }
@@ -1256,13 +1350,11 @@ impl SlabPool {
             )));
         }
 
-        struct RebalanceCtx {
+        struct RebalancePtrs {
             stride: usize,
             max_slots: usize,
             host_slots: usize,
             n_off: usize,
-            page_bytes: usize,
-            num_classes: usize,
             slab_ptr: usize,
             host_lease: Arc<MappedHostLease>,
             host_base: usize,
@@ -1272,35 +1364,10 @@ impl SlabPool {
             host_maps_ptr: usize,
             vram_offsets_ptr: usize,
             host_offsets_ptr: usize,
-            class_chunks: Vec<usize>,
-            class_cpp: Vec<usize>,
-            class_tail_chunk_offset: Vec<usize>,
-            spare_host_slot: Vec<Option<usize>>,
-            item_class: Vec<usize>,
-            item_payload_bytes: Vec<usize>,
-            item_sub_offsets: Vec<usize>,
-            ewma: Vec<f32>,
-            last_access_step: Vec<u64>,
-            slot_pinned: Vec<bool>,
+            meta: Arc<ArenaMeta>,
         }
 
-        struct RebalanceWork {
-            vram_slot_map: Vec<i32>,
-            host_slot_map: Vec<i32>,
-            vram_slot_offsets: Vec<i64>,
-            host_slot_offsets: Vec<i64>,
-            slot_item: Vec<Option<usize>>,
-            slot_class: Vec<Option<usize>>,
-            vram_slot_chunk_offset: Vec<usize>,
-            host_slot_chunk_offset: Vec<usize>,
-            vram_pages: Vec<VramPage>,
-            host_pages: Vec<HostPage>,
-            spare_host_page: usize,
-            free_vram_slots: Vec<usize>,
-            free_host_slots: Vec<usize>,
-        }
-
-        let (ctx, mut work, first_move) = {
+        let (p, mut st, first_move) = {
             let mut g = self.inner.lock();
             ensure_idle(&g, "rebalance", false)?;
             if !g.is_loaded() {
@@ -1308,42 +1375,40 @@ impl SlabPool {
                     "SlabPool is not loaded; call load() first".into(),
                 ));
             }
-            if max_pages == 0 || !g.has_payload() || g.page_bytes == 0 || g.num_classes < 2 {
+            if max_pages == 0
+                || !g.has_payload()
+                || g.meta.page_bytes == 0
+                || g.meta.num_classes < 2
+            {
                 return Ok(0);
             }
             let Some(hl) = g.host_slab.as_ref().map(Arc::clone) else {
                 return Ok(0);
             };
-            let Some(spare_host_page) = g.spare_host_page else {
+            if g.state.spare_host_page.is_none() {
                 return Ok(0);
-            };
+            }
             let h_base = hl.host_ptr();
             if h_base == 0 {
                 return Err(LoaderError::State("mapped host slab is closed".into()));
             }
             // Zero-sync fast path when no cross-class flip beats `min_gain_ratio`.
             let Some(first_move) = pick_rebalance_move(
-                g.num_classes,
-                &g.class_cpp,
-                &g.item_class,
+                &g.state,
+                &g.meta,
                 &g.ewma,
                 &g.last_access_step,
-                &g.slot_item,
                 &g.slot_pinned,
-                &g.host_slot_map,
-                &g.vram_pages,
                 min_gain_ratio,
             ) else {
                 return Ok(0);
             };
             g.mutating = true;
-            let ctx = RebalanceCtx {
+            let ptrs = RebalancePtrs {
                 stride: g.record_stride,
                 max_slots: g.max_slots,
                 host_slots: g.host_slots,
                 n_off: g.num_offset_tables,
-                page_bytes: g.page_bytes,
-                num_classes: g.num_classes,
                 slab_ptr: g.slab_ptr,
                 host_lease: hl,
                 host_base: h_base,
@@ -1353,36 +1418,12 @@ impl SlabPool {
                 host_maps_ptr: g.gpu_host_maps_ptr,
                 vram_offsets_ptr: g.gpu_vram_offsets_ptr,
                 host_offsets_ptr: g.gpu_host_offsets_ptr,
-                class_chunks: g.class_chunks.clone(),
-                class_cpp: g.class_cpp.clone(),
-                class_tail_chunk_offset: g.class_tail_chunk_offset.clone(),
-                spare_host_slot: g.spare_host_slot.clone(),
-                item_class: g.item_class.clone(),
-                item_payload_bytes: g.item_payload_bytes.clone(),
-                item_sub_offsets: g.item_sub_offsets.clone(),
-                ewma: g.ewma.clone(),
-                last_access_step: g.last_access_step.clone(),
-                slot_pinned: g.slot_pinned.clone(),
+                meta: Arc::clone(&g.meta),
             };
-            let work = RebalanceWork {
-                vram_slot_map: g.vram_slot_map.clone(),
-                host_slot_map: g.host_slot_map.clone(),
-                vram_slot_offsets: g.vram_slot_offsets.clone(),
-                host_slot_offsets: g.host_slot_offsets.clone(),
-                slot_item: g.slot_item.clone(),
-                slot_class: g.slot_class.clone(),
-                vram_slot_chunk_offset: g.vram_slot_chunk_offset.clone(),
-                host_slot_chunk_offset: g.host_slot_chunk_offset.clone(),
-                vram_pages: g.vram_pages.clone(),
-                host_pages: g.host_pages.clone(),
-                spare_host_page,
-                free_vram_slots: g.free_vram_slots.clone(),
-                free_host_slots: g.free_host_slots.clone(),
-            };
-            (ctx, work, first_move)
+            (ptrs, g.state.clone(), first_move)
         };
         let _mut_guard = MutationGuard { inner: &self.inner };
-        let _host_keepalive = ctx.host_lease;
+        let _host_keepalive = p.host_lease;
 
         let rt = self.tickets.runtime();
         self.tickets.sync_all()?;
@@ -1400,233 +1441,190 @@ impl SlabPool {
         let reb_res: Result<()> = (|| {
             while flipped < max_pages {
                 let Some(mv) = next_move.take().or_else(|| {
+                    let g = self.inner.lock();
                     pick_rebalance_move(
-                        ctx.num_classes,
-                        &ctx.class_cpp,
-                        &ctx.item_class,
-                        &ctx.ewma,
-                        &ctx.last_access_step,
-                        &work.slot_item,
-                        &ctx.slot_pinned,
-                        &work.host_slot_map,
-                        &work.vram_pages,
+                        &st,
+                        &p.meta,
+                        &g.ewma,
+                        &g.last_access_step,
+                        &g.slot_pinned,
                         min_gain_ratio,
                     )
                 }) else {
                     break;
                 };
 
-                let donor_cid = work.vram_pages[mv.donor_vp_idx].class_id;
-                let vpage_off = work.vram_pages[mv.donor_vp_idx].offset;
-                let donor_vsids = work.vram_pages[mv.donor_vp_idx].slots.clone();
-                let d = donor_vsids.len();
-                let r = mv.receiver_flats.len();
-                let donor_cb = ctx.class_chunks[donor_cid];
-                let receiver_cb = ctx.class_chunks[mv.receiver_cid];
-                let spare_page_off = work.spare_host_page;
+                let donor_vp = &st.vram_pages[mv.donor_vp_idx];
+                let (donor_cid, vpage_off) = (donor_vp.class_id, donor_vp.offset);
+                let donor_vsids = donor_vp.slots.clone();
+                let (d, r) = (donor_vsids.len(), mv.receiver_flats.len());
+                let (donor_cb, receiver_cb) = (
+                    p.meta.class_chunks[donor_cid],
+                    p.meta.class_chunks[mv.receiver_cid],
+                );
+                let spare_off = st.spare_host_page.ok_or_else(|| {
+                    LoaderError::State("rebalance: missing spare_host_page".into())
+                })?;
 
-                if work.free_host_slots.len() < d {
+                let mut free_host = st.free_host_slots(p.host_slots);
+                if free_host.len() < d {
                     return Err(LoaderError::State(
-                        "internal rebalance invariant violated: insufficient free_host_slots"
-                            .into(),
+                        "rebalance: insufficient host slots".into(),
                     ));
                 }
-                let mut donor_dest_hsids = Vec::with_capacity(d);
-                for _ in 0..d {
-                    donor_dest_hsids.push(work.free_host_slots.pop().unwrap());
-                }
-                let mut donor_flats = Vec::with_capacity(d);
-                for &vsid in &donor_vsids {
-                    let Some(flat) = work.slot_item[vsid] else {
-                        return Err(LoaderError::State(
-                            "internal rebalance invariant violated: empty slot on VramPage".into(),
-                        ));
-                    };
-                    donor_flats.push(flat);
-                }
+                let donor_hsids: Vec<usize> = (0..d).map(|_| free_host.pop().unwrap()).collect();
+                let donor_flats: Vec<usize> = donor_vsids
+                    .iter()
+                    .map(|&s| {
+                        st.slot_item[s].ok_or_else(|| {
+                            LoaderError::State("rebalance: empty VramPage slot".into())
+                        })
+                    })
+                    .collect::<Result<_>>()?;
 
-                // Step A: D2H donor's `d` items to `spare_host_page` (VRAM still untouched).
+                // Step A: D2H donor's `d` items into `spare_off` (VRAM still untouched).
                 {
                     let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
                     for (j, (&vsid, (&d_flat, &hsid))) in donor_vsids
                         .iter()
-                        .zip(donor_flats.iter().zip(donor_dest_hsids.iter()))
+                        .zip(donor_flats.iter().zip(&donor_hsids))
                         .enumerate()
                     {
-                        let v_meta = ctx.slab_ptr + vsid * ctx.stride;
-                        let h_meta = ctx.host_base + hsid * ctx.stride;
-                        let v_pay = ctx.vram_payload_ptr + work.vram_slot_chunk_offset[vsid];
-                        let h_pay = ctx.host_payload_base + spare_page_off + j * donor_cb;
-                        let pbytes = ctx.item_payload_bytes[d_flat];
                         any_dma = true;
                         // SAFETY: Streams are quiesced, `_host_keepalive` pins `host_base`,
-                        // `hsid` is popped from `free_host_slots`, and `spare_page_off + j * donor_cb`
-                        // is disjoint from all live host items and within `host_payload_bytes`.
+                        // `hsid` is unused, and `spare_off + j * donor_cb` is disjoint & in-bounds.
                         unsafe {
                             rt.memcpy_d2h_async(
-                                h_meta as *mut u8,
-                                v_meta,
-                                ctx.stride,
+                                (p.host_base + hsid * p.stride) as *mut u8,
+                                p.slab_ptr + vsid * p.stride,
+                                p.stride,
                                 copy_stream,
                             )?;
-                            rt.memcpy_d2h_async(h_pay as *mut u8, v_pay, pbytes, copy_stream)?;
+                            rt.memcpy_d2h_async(
+                                (p.host_payload_base + spare_off + j * donor_cb) as *mut u8,
+                                p.vram_payload_ptr + st.vram_slot_chunk_offset[vsid],
+                                p.meta.item_payload_bytes[d_flat],
+                                copy_stream,
+                            )?;
                         }
                     }
                 }
 
-                // Assign `r` VRAM meta-slots (reusing `donor_vsids` + headroom `free_vram_slots`).
-                let mut receiver_vsids = Vec::with_capacity(r);
-                let mut freed_vsids = Vec::new();
-                if r <= d {
-                    receiver_vsids.extend_from_slice(&donor_vsids[..r]);
-                    freed_vsids.extend_from_slice(&donor_vsids[r..]);
+                // Assign `r` VRAM meta-slots (reuse `donor_vsids`, plus free VRAM headroom if `r > d`).
+                let mut free_vram = st.free_vram_slots(p.max_slots);
+                if r > d && free_vram.len() < r - d {
+                    return Err(LoaderError::State(
+                        "rebalance: insufficient VRAM slots".into(),
+                    ));
+                }
+                let (rec_vsids, freed_vsids) = if r <= d {
+                    (donor_vsids[..r].to_vec(), donor_vsids[r..].to_vec())
                 } else {
-                    let extra = r - d;
-                    if work.free_vram_slots.len() < extra {
-                        return Err(LoaderError::State(
-                            "internal rebalance invariant violated: insufficient free_vram_slots"
-                                .into(),
-                        ));
-                    }
-                    receiver_vsids.extend_from_slice(&donor_vsids);
-                    for _ in 0..extra {
-                        receiver_vsids.push(work.free_vram_slots.pop().unwrap());
-                    }
-                }
-                let mut receiver_old_hsids = Vec::with_capacity(r);
-                for &r_flat in &mv.receiver_flats {
-                    let hs = work.host_slot_map[r_flat];
-                    if hs < 0 {
-                        return Err(LoaderError::State(
-                            "internal rebalance invariant violated: receiver item not on host"
-                                .into(),
-                        ));
-                    }
-                    receiver_old_hsids.push(hs as usize);
-                }
+                    let mut v = donor_vsids;
+                    v.extend((0..r - d).map(|_| free_vram.pop().unwrap()));
+                    (v, Vec::new())
+                };
+                let rec_old_hsids: Vec<usize> = mv
+                    .receiver_flats
+                    .iter()
+                    .map(|&f| {
+                        let hs = st.host_slot_map[f];
+                        (hs >= 0).then_some(hs as usize).ok_or_else(|| {
+                            LoaderError::State("rebalance: receiver not on host".into())
+                        })
+                    })
+                    .collect::<Result<_>>()?;
 
-                // Step B: H2D receiver's `r` items into `vpage_off` + sync `copy_stream`
-                // so D2H finishes writing `spare_host_page` and H2D finishes reading receiver's
-                // old host chunks before Step C recycles/evacuates a receiver HostPage.
+                // Step B: H2D receiver's `r` items into `vpage_off` + sync `copy_stream`.
                 {
                     let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
                     vram_mutated = true;
                     for (j, ((&r_flat, &old_hsid), &vsid)) in mv
                         .receiver_flats
                         .iter()
-                        .zip(receiver_old_hsids.iter())
-                        .zip(receiver_vsids.iter())
+                        .zip(&rec_old_hsids)
+                        .zip(&rec_vsids)
                         .enumerate()
                     {
-                        let v_meta = ctx.slab_ptr + vsid * ctx.stride;
-                        let h_meta = ctx.host_base + old_hsid * ctx.stride;
-                        let v_pay = ctx.vram_payload_ptr + vpage_off + j * receiver_cb;
-                        let h_pay = ctx.host_payload_base + work.host_slot_chunk_offset[old_hsid];
-                        let pbytes = ctx.item_payload_bytes[r_flat];
                         any_dma = true;
-                        // SAFETY: FIFO `copy_stream` orders H2D strictly after Step A's D2H
-                        // finished reading donor's VRAM page; `_host_keepalive` pins `host_base`.
+                        // SAFETY: FIFO `copy_stream` orders H2D strictly after Step A's D2H;
+                        // `_host_keepalive` pins `host_base`.
                         unsafe {
                             rt.memcpy_h2d_async(
-                                v_meta,
-                                h_meta as *const u8,
-                                ctx.stride,
+                                p.slab_ptr + vsid * p.stride,
+                                (p.host_base + old_hsid * p.stride) as *const u8,
+                                p.stride,
                                 copy_stream,
                             )?;
-                            rt.memcpy_h2d_async(v_pay, h_pay as *const u8, pbytes, copy_stream)?;
+                            rt.memcpy_h2d_async(
+                                p.vram_payload_ptr + vpage_off + j * receiver_cb,
+                                (p.host_payload_base + st.host_slot_chunk_offset[old_hsid])
+                                    as *const u8,
+                                p.meta.item_payload_bytes[r_flat],
+                                copy_stream,
+                            )?;
                         }
                     }
                     rt.stream_synchronize(copy_stream)?;
                 }
 
-                // Step C: Update working slot maps/offsets and evacuate 1 receiver HostPage.
-                for (j, (&d_flat, &hsid)) in
-                    donor_flats.iter().zip(donor_dest_hsids.iter()).enumerate()
-                {
-                    let chunk_off = spare_page_off + j * donor_cb;
-                    work.vram_slot_map[d_flat] = -1;
-                    work.host_slot_map[d_flat] = hsid as i32;
-                    work.host_slot_chunk_offset[hsid] = chunk_off;
-                    for p in 0..ctx.n_off {
-                        let sub = ctx.item_sub_offsets[d_flat * ctx.n_off + p];
-                        work.host_slot_offsets[p * ctx.host_slots + hsid] =
-                            (chunk_off + sub) as i64;
-                    }
+                // Step C: Update placement maps/offsets, swap page ownership, evacuate 1 receiver HostPage.
+                for (j, (&d_flat, &hsid)) in donor_flats.iter().zip(&donor_hsids).enumerate() {
+                    st.set_host(
+                        d_flat,
+                        hsid,
+                        spare_off + j * donor_cb,
+                        &p.meta,
+                        p.host_slots,
+                        p.n_off,
+                    );
                 }
                 for &vsid in &freed_vsids {
-                    work.slot_item[vsid] = None;
-                    work.slot_class[vsid] = None;
-                    work.vram_slot_chunk_offset[vsid] = 0;
-                    for p in 0..ctx.n_off {
-                        work.vram_slot_offsets[p * ctx.max_slots + vsid] = 0;
-                    }
-                    work.free_vram_slots.push(vsid);
+                    st.clear_vram(vsid, p.max_slots, p.n_off);
                 }
                 for (j, ((&r_flat, &old_hsid), &vsid)) in mv
                     .receiver_flats
                     .iter()
-                    .zip(receiver_old_hsids.iter())
-                    .zip(receiver_vsids.iter())
+                    .zip(&rec_old_hsids)
+                    .zip(&rec_vsids)
                     .enumerate()
                 {
-                    let chunk_off = vpage_off + j * receiver_cb;
-                    work.vram_slot_map[r_flat] = vsid as i32;
-                    work.host_slot_map[r_flat] = -1;
-                    work.slot_item[vsid] = Some(r_flat);
-                    work.slot_class[vsid] = Some(mv.receiver_cid);
-                    work.vram_slot_chunk_offset[vsid] = chunk_off;
-                    for p in 0..ctx.n_off {
-                        let sub = ctx.item_sub_offsets[r_flat * ctx.n_off + p];
-                        work.vram_slot_offsets[p * ctx.max_slots + vsid] = (chunk_off + sub) as i64;
-                        work.host_slot_offsets[p * ctx.host_slots + old_hsid] = 0;
-                    }
-                    work.host_slot_chunk_offset[old_hsid] = 0;
-                    work.free_host_slots.push(old_hsid);
+                    st.set_vram(
+                        r_flat,
+                        vsid,
+                        vpage_off + j * receiver_cb,
+                        &p.meta,
+                        p.max_slots,
+                        p.n_off,
+                    );
+                    st.clear_host(old_hsid, p.host_slots, p.n_off);
                 }
-
-                work.host_pages.push(HostPage {
-                    offset: spare_page_off,
+                st.host_pages.push(HostPage {
+                    offset: spare_off,
                     class_id: donor_cid,
                 });
-                work.vram_pages[mv.donor_vp_idx] = VramPage {
+                st.vram_pages[mv.donor_vp_idx] = VramPage {
                     offset: vpage_off,
                     class_id: mv.receiver_cid,
-                    slots: receiver_vsids,
+                    slots: rec_vsids,
                 };
-
-                // Evacuate the sparsest receiver HostPage into `spare_host_page` (0 bytes copied
-                // whenever an empty receiver page exists; preserves `hsid` and `host_slot_map`).
-                work.spare_host_page = evacuate_receiver_host_page(
+                st.spare_host_page = Some(st.evacuate_host_page(
                     mv.receiver_cid,
-                    ctx.page_bytes,
-                    ctx.host_slots,
-                    ctx.n_off,
-                    ctx.host_payload_base,
-                    ctx.class_chunks[mv.receiver_cid],
-                    ctx.class_cpp[mv.receiver_cid],
-                    ctx.class_tail_chunk_offset[mv.receiver_cid],
-                    ctx.spare_host_slot[mv.receiver_cid],
-                    &ctx.item_class,
-                    &ctx.item_payload_bytes,
-                    &ctx.item_sub_offsets,
-                    &work.host_slot_map,
-                    &mut work.host_pages,
-                    &mut work.host_slot_chunk_offset,
-                    &mut work.host_slot_offsets,
-                )?;
+                    &p.meta,
+                    p.host_slots,
+                    p.n_off,
+                    p.host_payload_base,
+                )?);
                 flipped += 1;
             }
 
             if flipped > 0 {
                 self.upload_maps_and_offsets(
-                    ctx.vram_maps_ptr,
-                    &work.vram_slot_map,
-                    ctx.host_maps_ptr,
-                    &work.host_slot_map,
-                    ctx.vram_offsets_ptr,
-                    &work.vram_slot_offsets,
-                    ctx.host_offsets_ptr,
-                    &work.host_slot_offsets,
+                    p.vram_maps_ptr,
+                    p.host_maps_ptr,
+                    p.vram_offsets_ptr,
+                    p.host_offsets_ptr,
+                    &st,
                     copy_stream,
                     &mut any_dma,
                 )?;
@@ -1637,56 +1635,46 @@ impl SlabPool {
         })();
 
         if let Err(err) = reb_res {
-            if any_dma {
-                let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id()).ok();
-                let _ = rt.stream_synchronize(copy_stream);
-            }
-            if vram_mutated {
-                self.inner.lock().poisoned = true;
-            }
+            self.finish_dma_error(copy_stream, any_dma, vram_mutated);
             return Err(err);
         }
 
         if flipped > 0 {
             let mut g = self.inner.lock();
-            g.vram_slot_map = work.vram_slot_map;
-            g.host_slot_map = work.host_slot_map;
-            g.vram_slot_offsets = work.vram_slot_offsets;
-            g.host_slot_offsets = work.host_slot_offsets;
-            g.slot_item = work.slot_item;
-            g.slot_class = work.slot_class;
-            g.vram_slot_chunk_offset = work.vram_slot_chunk_offset;
-            g.host_slot_chunk_offset = work.host_slot_chunk_offset;
-            g.vram_pages = work.vram_pages;
-            g.host_pages = work.host_pages;
-            g.spare_host_page = Some(work.spare_host_page);
-            g.free_vram_slots = work.free_vram_slots;
-            g.free_host_slots = work.free_host_slots;
+            g.state = st;
             g.rebalances += flipped as u64;
         }
         Ok(flipped)
+    }
+
+    fn finish_dma_error(&self, copy_stream: StreamHandle, any_dma: bool, vram_mutated: bool) {
+        if any_dma {
+            let rt = self.tickets.runtime();
+            let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id()).ok();
+            let _ = rt.stream_synchronize(copy_stream);
+        }
+        if vram_mutated {
+            self.inner.lock().poisoned = true;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn upload_maps_and_offsets(
         &self,
         vram_maps_ptr: usize,
-        vram_map: &[i32],
         host_maps_ptr: usize,
-        host_map: &[i32],
         vram_offsets_ptr: usize,
-        vram_offsets: &[i64],
         host_offsets_ptr: usize,
-        host_offsets: &[i64],
+        st: &PlacementState,
         copy_stream: StreamHandle,
         any_dma: &mut bool,
     ) -> Result<u64> {
         let mut last_ticket = 0u64;
         for (ptr, bytes) in [
-            (vram_maps_ptr, i32_slice_as_bytes(vram_map)),
-            (host_maps_ptr, i32_slice_as_bytes(host_map)),
-            (vram_offsets_ptr, i64_slice_as_bytes(vram_offsets)),
-            (host_offsets_ptr, i64_slice_as_bytes(host_offsets)),
+            (vram_maps_ptr, i32_slice_as_bytes(&st.vram_slot_map)),
+            (host_maps_ptr, i32_slice_as_bytes(&st.host_slot_map)),
+            (vram_offsets_ptr, i64_slice_as_bytes(&st.vram_slot_offsets)),
+            (host_offsets_ptr, i64_slice_as_bytes(&st.host_slot_offsets)),
         ] {
             if ptr != 0 && !bytes.is_empty() {
                 *any_dma = true;
@@ -1708,47 +1696,26 @@ impl SlabPool {
         if !g.is_loaded() {
             return 0.0;
         }
-        let off_b = g.num_offset_tables * std::mem::size_of::<i64>();
-        if !g.has_payload() {
-            let unit_mb = g.record_stride as f64 / BYTES_PER_MB;
-            let mut best = 0.0f64;
-            for (flat, &hs) in g.host_slot_map.iter().enumerate() {
-                if hs >= 0 {
-                    best = best.max(g.ewma[flat] as f64 / unit_mb);
-                }
-            }
-            return best;
+        if g.has_payload() && g.meta.page_bytes > 0 {
+            return top_cold_by_class(
+                &g.state.host_slot_map,
+                &g.meta,
+                &g.ewma,
+                &g.last_access_step,
+            )
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, top))| !top.is_empty())
+            .map(|(c, (gain, _))| gain / page_unit_mb(&g, c))
+            .fold(0.0f64, f64::max);
         }
-        if g.page_bytes > 0 {
-            let mut class_cold: Vec<Vec<f32>> = vec![Vec::new(); g.num_classes];
-            for (flat, &hs) in g.host_slot_map.iter().enumerate() {
-                if hs >= 0 {
-                    class_cold[g.item_class[flat]].push(g.ewma[flat]);
-                }
-            }
-            let mut best = 0.0f64;
-            for (c, cold) in class_cold.iter_mut().enumerate() {
-                if cold.is_empty() {
-                    continue;
-                }
-                let cpp = g.class_cpp[c];
-                cold.sort_by(|a, b| b.total_cmp(a));
-                let sum: f64 = cold.iter().take(cpp).map(|&v| v as f64).sum();
-                let unit_bytes = g.page_bytes + cpp * (g.record_stride + off_b);
-                best = best.max(sum / (unit_bytes as f64 / BYTES_PER_MB));
-            }
-            return best;
-        }
-        // Tight-packed `AllVram` / `ZeroVram` variable-payload pool.
-        let mut best = 0.0f64;
-        for (flat, &hs) in g.host_slot_map.iter().enumerate() {
-            if hs >= 0 {
-                let item_bytes =
-                    g.record_stride + off_b + align_up(g.item_payload_bytes[flat], PAYLOAD_ALIGN);
-                best = best.max(g.ewma[flat] as f64 / (item_bytes as f64 / BYTES_PER_MB));
-            }
-        }
-        best
+        g.state
+            .host_slot_map
+            .iter()
+            .enumerate()
+            .filter(|&(_, &hs)| hs >= 0)
+            .map(|(flat, _)| g.ewma[flat] as f64 / item_unit_mb(&g, flat))
+            .fold(0.0f64, f64::max)
     }
 
     /// Pure-CPU marginal EWMA loss per MiB of reclaiming one marginal unpinned VRAM unit
@@ -1759,51 +1726,25 @@ impl SlabPool {
         if !g.is_loaded() {
             return f64::INFINITY;
         }
-        let off_b = g.num_offset_tables * std::mem::size_of::<i64>();
-        if !g.has_payload() {
-            let unit_mb = g.record_stride as f64 / BYTES_PER_MB;
-            let mut best = f64::INFINITY;
-            for (vsid, slot) in g.slot_item.iter().enumerate() {
-                if g.slot_pinned[vsid] {
-                    continue;
-                }
-                if let Some(flat) = *slot {
-                    best = best.min(g.ewma[flat] as f64 / unit_mb);
-                }
-            }
-            return best;
+        if g.has_payload() && g.meta.page_bytes > 0 {
+            return g
+                .state
+                .vram_pages
+                .iter()
+                .filter_map(|vp| {
+                    page_ewma(vp, &g.state.slot_item, &g.slot_pinned, &g.ewma)
+                        .map(|loss| loss / page_unit_mb(&g, vp.class_id))
+                })
+                .fold(f64::INFINITY, f64::min);
         }
-        if g.page_bytes > 0 {
-            let mut best = f64::INFINITY;
-            for vp in &g.vram_pages {
-                if vp.slots.is_empty() || vp.slots.iter().any(|&s| g.slot_pinned[s]) {
-                    continue;
-                }
-                let cpp = g.class_cpp[vp.class_id];
-                let unit_bytes = g.page_bytes + cpp * (g.record_stride + off_b);
-                let sum: f64 = vp
-                    .slots
-                    .iter()
-                    .filter_map(|&s| g.slot_item[s])
-                    .map(|f| g.ewma[f] as f64)
-                    .sum();
-                best = best.min(sum / (unit_bytes as f64 / BYTES_PER_MB));
-            }
-            return best;
-        }
-        // Tight-packed `AllVram` / `ZeroVram` variable-payload pool.
-        let mut best = f64::INFINITY;
-        for (vsid, slot) in g.slot_item.iter().enumerate() {
-            if g.slot_pinned[vsid] {
-                continue;
-            }
-            if let Some(flat) = *slot {
-                let item_bytes =
-                    g.record_stride + off_b + align_up(g.item_payload_bytes[flat], PAYLOAD_ALIGN);
-                best = best.min(g.ewma[flat] as f64 / (item_bytes as f64 / BYTES_PER_MB));
-            }
-        }
-        best
+        g.state
+            .slot_item
+            .iter()
+            .enumerate()
+            .filter(|&(vsid, _)| !g.slot_pinned[vsid])
+            .filter_map(|(_, slot)| *slot)
+            .map(|flat| g.ewma[flat] as f64 / item_unit_mb(&g, flat))
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Partition `active_item_ids` into immediately executable VRAM hits and
@@ -1832,7 +1773,7 @@ impl SlabPool {
             if (eid as usize) >= num_e || !seen.insert(eid) {
                 continue;
             }
-            let sid = g.vram_slot_map[off + eid as usize];
+            let sid = g.state.vram_slot_map[off + eid as usize];
             if sid >= 0 {
                 pairs.push((eid, sid as u32));
             } else {
@@ -1907,7 +1848,7 @@ impl SlabPool {
                 if (eid as usize) >= num_e || !seen.insert(eid) {
                     continue;
                 }
-                if g.host_slot_map[off + eid as usize] < 0 {
+                if g.state.host_slot_map[off + eid as usize] < 0 {
                     return Err(LoaderError::State(format!(
                         "item ({group_id}, {eid}) is not mapped in host_slab"
                     )));
@@ -1921,11 +1862,11 @@ impl SlabPool {
                 };
                 g.scratch_active[ss] = true;
                 let flat = off + eid as usize;
-                let host_sid = g.host_slot_map[flat] as usize;
+                let host_sid = g.state.host_slot_map[flat] as usize;
                 let (pbytes, hpoff, subs) = if has_payload {
                     (
                         g.item_payload_bytes[flat],
-                        g.host_slot_chunk_offset[host_sid],
+                        g.state.host_slot_chunk_offset[host_sid],
                         g.item_sub_offsets[flat * n_off..(flat + 1) * n_off].to_vec(),
                     )
                 } else {
@@ -1951,7 +1892,7 @@ impl SlabPool {
                 scratch_slots: g.scratch_slots,
                 stride: g.record_stride,
                 scratch_payload_ptr: g.scratch_payload_ptr,
-                max_chunk_bytes: g.max_chunk_bytes,
+                max_chunk_bytes: g.meta.max_chunk_bytes,
                 host_payload_offset: g.host_payload_offset,
                 gpu_scratch_offsets_ptr: g.gpu_scratch_offsets_ptr,
                 num_offset_tables: n_off,
@@ -2102,7 +2043,7 @@ impl SlabPool {
                 if (eid as usize) >= num_e {
                     return None;
                 }
-                let s = g.vram_slot_map[off + eid as usize];
+                let s = g.state.vram_slot_map[off + eid as usize];
                 (s >= 0).then_some(s as usize)
             })
             .collect();
@@ -2120,7 +2061,7 @@ impl SlabPool {
             .groups
             .get(&group_id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown group_id {group_id}")))?;
-        Ok(g.vram_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
+        Ok(g.state.vram_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
     }
 
     /// Inspect a group's current host-side `item_id -> mapped_host_slot_id` table.
@@ -2130,7 +2071,7 @@ impl SlabPool {
             .groups
             .get(&group_id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown group_id {group_id}")))?;
-        Ok(g.host_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
+        Ok(g.state.host_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
     }
 
     #[must_use]
@@ -2140,7 +2081,7 @@ impl SlabPool {
             max_slots: g.max_slots,
             host_slots: g.host_slots,
             scratch_slots: g.scratch_slots,
-            resident_slots: g.slot_item.iter().filter(|k| k.is_some()).count(),
+            resident_slots: g.state.slot_item.iter().filter(|k| k.is_some()).count(),
             pinned_slots: g.slot_pinned.iter().filter(|&&p| p).count(),
             active_sessions: g.active_sessions,
             poisoned: g.poisoned,
@@ -2152,8 +2093,8 @@ impl SlabPool {
             scratch_waves: g.scratch_waves,
             vram_payload_bytes: g.vram_payload_bytes,
             host_payload_bytes: g.host_payload_bytes,
-            page_bytes: g.page_bytes,
-            num_size_classes: g.num_classes,
+            page_bytes: g.meta.page_bytes,
+            num_size_classes: g.meta.num_classes,
         }
     }
 }
@@ -2218,35 +2159,91 @@ fn i64_slice_as_bytes(s: &[i64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
 }
 
+#[inline]
+fn page_unit_mb(g: &PoolInner, cid: usize) -> f64 {
+    let off_b = g.num_offset_tables * std::mem::size_of::<i64>();
+    let bytes = g.meta.page_bytes + g.meta.class_cpp[cid] * (g.record_stride + off_b);
+    bytes as f64 / BYTES_PER_MB
+}
+
+#[inline]
+fn item_unit_mb(g: &PoolInner, flat: usize) -> f64 {
+    let payload_b = if g.has_payload() {
+        g.num_offset_tables * std::mem::size_of::<i64>()
+            + align_up(g.meta.item_payload_bytes[flat], PAYLOAD_ALIGN)
+    } else {
+        0
+    };
+    (g.record_stride + payload_b) as f64 / BYTES_PER_MB
+}
+
+fn page_ewma(
+    vp: &VramPage,
+    slot_item: &[Option<usize>],
+    slot_pinned: &[bool],
+    ewma: &[f32],
+) -> Option<f64> {
+    if vp.slots.is_empty() || vp.slots.iter().any(|&s| slot_pinned[s]) {
+        return None;
+    }
+    Some(
+        vp.slots
+            .iter()
+            .filter_map(|&s| slot_item[s])
+            .map(|f| ewma[f] as f64)
+            .sum(),
+    )
+}
+
+fn top_cold_by_class(
+    host_slot_map: &[i32],
+    meta: &ArenaMeta,
+    ewma: &[f32],
+    last_access_step: &[u64],
+) -> Vec<(f64, Vec<usize>)> {
+    let mut by_class: Vec<Vec<usize>> = vec![Vec::new(); meta.num_classes];
+    for (flat, &hs) in host_slot_map.iter().enumerate() {
+        if hs >= 0 {
+            by_class[meta.item_class[flat]].push(flat);
+        }
+    }
+    by_class
+        .into_iter()
+        .enumerate()
+        .map(|(c, mut cold)| {
+            cold.sort_by(|&a, &b| {
+                ewma[b]
+                    .total_cmp(&ewma[a])
+                    .then_with(|| last_access_step[b].cmp(&last_access_step[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+            cold.truncate(meta.class_cpp[c]);
+            let gain: f64 = cold.iter().map(|&f| ewma[f] as f64).sum();
+            (gain, cold)
+        })
+        .collect()
+}
+
 fn pick_ewma_victim(
     g: &PoolInner,
     target_class: usize,
     excluded_vram: &HashSet<usize>,
 ) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for vsid in 0..g.max_slots {
-        if g.slot_class[vsid] != Some(target_class)
-            || g.slot_pinned[vsid]
-            || excluded_vram.contains(&vsid)
-        {
-            continue;
-        }
-        let Some(v_flat) = g.slot_item[vsid] else {
-            continue;
-        };
-        let better = match best {
-            None => true,
-            Some((best_s, best_f)) => g.ewma[v_flat]
-                .total_cmp(&g.ewma[best_f])
-                .then_with(|| g.last_access_step[v_flat].cmp(&g.last_access_step[best_f]))
-                .then_with(|| vsid.cmp(&best_s))
-                .is_lt(),
-        };
-        if better {
-            best = Some((vsid, v_flat));
-        }
-    }
-    best
+    g.state
+        .slot_item
+        .iter()
+        .enumerate()
+        .filter(|&(vsid, _)| !g.slot_pinned[vsid] && !excluded_vram.contains(&vsid))
+        .filter_map(|(vsid, slot)| {
+            let f = (*slot)?;
+            (g.meta.item_class[f] == target_class).then_some((vsid, f))
+        })
+        .min_by(|&(s1, f1), &(s2, f2)| {
+            g.ewma[f1]
+                .total_cmp(&g.ewma[f2])
+                .then_with(|| g.last_access_step[f1].cmp(&g.last_access_step[f2]))
+                .then_with(|| s1.cmp(&s2))
+        })
 }
 
 struct RebalanceMove {
@@ -2255,54 +2252,21 @@ struct RebalanceMove {
     receiver_flats: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pick_rebalance_move(
-    num_classes: usize,
-    class_cpp: &[usize],
-    item_class: &[usize],
+    st: &PlacementState,
+    meta: &ArenaMeta,
     ewma: &[f32],
     last_access_step: &[u64],
-    slot_item: &[Option<usize>],
     slot_pinned: &[bool],
-    host_slot_map: &[i32],
-    vram_pages: &[VramPage],
     min_gain_ratio: f32,
 ) -> Option<RebalanceMove> {
     let ratio = min_gain_ratio as f64;
-    let mut class_cold: Vec<Vec<usize>> = vec![Vec::new(); num_classes];
-    for (flat, &hs) in host_slot_map.iter().enumerate() {
-        if hs >= 0 {
-            class_cold[item_class[flat]].push(flat);
-        }
-    }
-    let mut class_top: Vec<(f64, Vec<usize>)> = Vec::with_capacity(num_classes);
-    for (c, cold) in class_cold.iter_mut().enumerate() {
-        if cold.is_empty() {
-            class_top.push((0.0, Vec::new()));
-            continue;
-        }
-        cold.sort_by(|&a, &b| {
-            ewma[b]
-                .total_cmp(&ewma[a])
-                .then_with(|| last_access_step[b].cmp(&last_access_step[a]))
-                .then_with(|| a.cmp(&b))
-        });
-        cold.truncate(class_cpp[c]);
-        let gain: f64 = cold.iter().map(|&f| ewma[f] as f64).sum();
-        class_top.push((gain, std::mem::take(cold)));
-    }
-
+    let mut class_top = top_cold_by_class(&st.host_slot_map, meta, ewma, last_access_step);
     let mut best: Option<(f64, usize, usize)> = None;
-    for (vp_idx, vp) in vram_pages.iter().enumerate() {
-        if vp.slots.is_empty() || vp.slots.iter().any(|&s| slot_pinned[s]) {
+    for (vp_idx, vp) in st.vram_pages.iter().enumerate() {
+        let Some(loss) = page_ewma(vp, &st.slot_item, slot_pinned, ewma) else {
             continue;
-        }
-        let loss: f64 = vp
-            .slots
-            .iter()
-            .filter_map(|&s| slot_item[s])
-            .map(|f| ewma[f] as f64)
-            .sum();
+        };
         let threshold = ratio * loss;
         for (rc, (gain, top)) in class_top.iter().enumerate() {
             if rc == vp.class_id || top.is_empty() || *gain <= 0.0 || *gain <= threshold {
@@ -2320,130 +2284,6 @@ fn pick_rebalance_move(
         receiver_cid,
         receiver_flats: std::mem::take(&mut class_top[receiver_cid].1),
     })
-}
-
-/// Evacuate the sparsest Host page owned by `rc` so it becomes the pool's next `spare_host_page`.
-///
-/// Caller precondition: `host_payload_base` is pinned alive by a `MappedHostLease` and all
-/// prior `copy_stream` DMAs reading/writing `rc`'s host chunks have completed.
-#[allow(clippy::too_many_arguments)]
-fn evacuate_receiver_host_page(
-    rc: usize,
-    page_bytes: usize,
-    host_slots: usize,
-    n_off: usize,
-    host_payload_base: usize,
-    receiver_cb: usize,
-    receiver_cpp: usize,
-    tail_off: usize,
-    spare_hsid: Option<usize>,
-    item_class: &[usize],
-    item_payload_bytes: &[usize],
-    item_sub_offsets: &[usize],
-    host_slot_map: &[i32],
-    host_pages: &mut Vec<HostPage>,
-    host_slot_chunk_offset: &mut [usize],
-    host_slot_offsets: &mut [i64],
-) -> Result<usize> {
-    let rec_hp_indices: Vec<usize> = host_pages
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, hp)| (hp.class_id == rc).then_some(idx))
-        .collect();
-    if rec_hp_indices.is_empty() {
-        return Err(LoaderError::State(
-            "internal rebalance invariant violated: receiver has no HostPage".into(),
-        ));
-    }
-    let rec_cold: Vec<(usize, usize, usize)> = host_slot_map
-        .iter()
-        .enumerate()
-        .filter(|&(flat, &hs)| hs >= 0 && item_class[flat] == rc)
-        .map(|(flat, &hs)| (flat, hs as usize, host_slot_chunk_offset[hs as usize]))
-        .collect();
-    let evac_hp_idx = *rec_hp_indices
-        .iter()
-        .min_by_key(|&&hp_idx| {
-            let p_off = host_pages[hp_idx].offset;
-            let p_end = p_off + page_bytes;
-            let count = rec_cold
-                .iter()
-                .filter(|&&(_, _, off)| off >= p_off && off < p_end)
-                .count();
-            (count, p_off)
-        })
-        .unwrap();
-    let evac_off = host_pages[evac_hp_idx].offset;
-    let evac_end = evac_off + page_bytes;
-
-    let mut occupied_outside: HashSet<usize> = HashSet::new();
-    for &(_, _, off) in &rec_cold {
-        if off < evac_off || off >= evac_end {
-            occupied_outside.insert(off);
-        }
-    }
-    if let Some(sp_hsid) = spare_hsid {
-        let sp_off = host_slot_chunk_offset[sp_hsid];
-        if sp_off < evac_off || sp_off >= evac_end {
-            occupied_outside.insert(sp_off);
-        }
-    }
-    let mut free_chunks: Vec<usize> = Vec::new();
-    for &hp_idx in &rec_hp_indices {
-        if hp_idx == evac_hp_idx {
-            continue;
-        }
-        let base = host_pages[hp_idx].offset;
-        for j in 0..receiver_cpp {
-            let off = base + j * receiver_cb;
-            if !occupied_outside.contains(&off) {
-                free_chunks.push(off);
-            }
-        }
-    }
-    if !occupied_outside.contains(&tail_off) {
-        free_chunks.push(tail_off);
-    }
-
-    for &(flat, hsid, src_off) in &rec_cold {
-        if src_off >= evac_off && src_off < evac_end {
-            let Some(dst_off) = free_chunks.pop() else {
-                return Err(LoaderError::State(
-                    "internal rebalance invariant violated: no free receiver host chunk".into(),
-                ));
-            };
-            let pbytes = item_payload_bytes[flat];
-            // SAFETY: `host_payload_base` is pinned alive by caller's `MappedHostLease`,
-            // `copy_stream` was synced before this call, `src_off` is inside `[evac_off, evac_end)`
-            // while `dst_off` is strictly outside and unoccupied, and `pbytes <= receiver_cb`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (host_payload_base + src_off) as *const u8,
-                    (host_payload_base + dst_off) as *mut u8,
-                    pbytes,
-                );
-            }
-            host_slot_chunk_offset[hsid] = dst_off;
-            for p in 0..n_off {
-                let sub = item_sub_offsets[flat * n_off + p];
-                host_slot_offsets[p * host_slots + hsid] = (dst_off + sub) as i64;
-            }
-        }
-    }
-    if let Some(sp_hsid) = spare_hsid {
-        let sp_off = host_slot_chunk_offset[sp_hsid];
-        if sp_off >= evac_off && sp_off < evac_end {
-            let Some(dst_off) = free_chunks.pop() else {
-                return Err(LoaderError::State(
-                    "internal rebalance invariant violated: no free chunk for spare slot".into(),
-                ));
-            };
-            host_slot_chunk_offset[sp_hsid] = dst_off;
-        }
-    }
-
-    host_pages.swap_remove(evac_hp_idx);
-    Ok(evac_off)
 }
 
 #[cfg(test)]
