@@ -4,17 +4,18 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::arena::{
-    ArenaBudgetParams, ArenaMode, ArenaPlan, HostPage, PAYLOAD_ALIGN, SlabLayoutSummary, VramPage,
+    ArenaBudgetParams, ArenaMode, ArenaPlan, HostPage, SlabLayoutSummary, VramPage,
     plan_fixed_stride, plan_variable,
 };
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, MappedHostBuffer, MappedHostLease, StreamHandle};
-use crate::host_memory::align_up;
 use crate::host_store::{HostStore, WeightId};
 use crate::ticket_ring::TicketRing;
 
 /// Per-step EWMA decay factor (`ewma[i] = 0.9 * ewma[i] + hits[i]`).
 const EWMA_DECAY: f32 = 0.9;
+/// Flush tiny decayed scores to `0.0` so idle pools never drift into f32 subnormals.
+const EWMA_FLUSH_EPS: f32 = 1e-12;
 const BYTES_PER_MB: f64 = (1024 * 1024) as f64;
 
 /// Result of partitioning VRAM hits or staging a prefill scratch wave.
@@ -1125,21 +1126,25 @@ impl SlabPool {
             let mut cold_candidates: Vec<(usize, f32, i32)> = Vec::new();
             let (mut add_hits, mut add_misses) = (0u64, 0u64);
 
-            if any_nz {
-                g.access_step = g.access_step.saturating_add(1);
-                let step = g.access_step;
-                for (flat, &raw) in host_counts.iter().enumerate() {
-                    let cnt = raw.max(0) as f32;
-                    g.ewma[flat] = EWMA_DECAY * g.ewma[flat] + cnt;
-                    if raw > 0 {
-                        g.last_access_step[flat] = step;
-                        if g.state.vram_slot_map[flat] >= 0 {
-                            add_hits += raw as u64;
-                        } else {
-                            add_misses += raw as u64;
-                            if g.state.host_slot_map[flat] >= 0 {
-                                cold_candidates.push((flat, g.ewma[flat], raw));
-                            }
+            g.access_step = g.access_step.saturating_add(1);
+            let step = g.access_step;
+            for (flat, &raw) in host_counts.iter().enumerate() {
+                let decayed = EWMA_DECAY * g.ewma[flat];
+                let base = if decayed < EWMA_FLUSH_EPS {
+                    0.0
+                } else {
+                    decayed
+                };
+                let cnt = raw.max(0) as f32;
+                g.ewma[flat] = base + cnt;
+                if raw > 0 {
+                    g.last_access_step[flat] = step;
+                    if g.state.vram_slot_map[flat] >= 0 {
+                        add_hits += raw as u64;
+                    } else {
+                        add_misses += raw as u64;
+                        if g.state.host_slot_map[flat] >= 0 {
+                            cold_candidates.push((flat, g.ewma[flat], raw));
                         }
                     }
                 }
@@ -1689,11 +1694,11 @@ impl SlabPool {
     }
 
     /// Pure-CPU marginal EWMA gain per MiB of adding one marginal VRAM unit to this pool
-    /// (`0.0` if unloaded or no cold items exist).
+    /// (`0.0` if unloaded, untracked non-hybrid `AllVram`/`ZeroVram`, or no cold items exist).
     #[must_use]
     pub fn marginal_gain_per_mb(&self) -> f64 {
         let g = self.inner.lock();
-        if !g.is_loaded() {
+        if !g.is_loaded() || g.gpu_hit_counts_ptr == 0 {
             return 0.0;
         }
         if g.has_payload() && g.meta.page_bytes > 0 {
@@ -1709,21 +1714,23 @@ impl SlabPool {
             .map(|(c, (gain, _))| gain / page_unit_mb(&g, c))
             .fold(0.0f64, f64::max);
         }
+        let unit_mb = g.record_stride as f64 / BYTES_PER_MB;
         g.state
             .host_slot_map
             .iter()
             .enumerate()
             .filter(|&(_, &hs)| hs >= 0)
-            .map(|(flat, _)| g.ewma[flat] as f64 / item_unit_mb(&g, flat))
+            .map(|(flat, _)| g.ewma[flat] as f64 / unit_mb)
             .fold(0.0f64, f64::max)
     }
 
     /// Pure-CPU marginal EWMA loss per MiB of reclaiming one marginal unpinned VRAM unit
-    /// from this pool (`f64::INFINITY` if unloaded, zero-VRAM, or all VRAM units are pinned).
+    /// from this pool (`f64::INFINITY` if unloaded, untracked non-hybrid `AllVram`/`ZeroVram`,
+    /// or all VRAM units are pinned).
     #[must_use]
     pub fn marginal_loss_per_mb(&self) -> f64 {
         let g = self.inner.lock();
-        if !g.is_loaded() {
+        if !g.is_loaded() || g.gpu_hit_counts_ptr == 0 {
             return f64::INFINITY;
         }
         if g.has_payload() && g.meta.page_bytes > 0 {
@@ -1737,13 +1744,14 @@ impl SlabPool {
                 })
                 .fold(f64::INFINITY, f64::min);
         }
+        let unit_mb = g.record_stride as f64 / BYTES_PER_MB;
         g.state
             .slot_item
             .iter()
             .enumerate()
             .filter(|&(vsid, _)| !g.slot_pinned[vsid])
             .filter_map(|(_, slot)| *slot)
-            .map(|flat| g.ewma[flat] as f64 / item_unit_mb(&g, flat))
+            .map(|flat| g.ewma[flat] as f64 / unit_mb)
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -2164,17 +2172,6 @@ fn page_unit_mb(g: &PoolInner, cid: usize) -> f64 {
     let off_b = g.num_offset_tables * std::mem::size_of::<i64>();
     let bytes = g.meta.page_bytes + g.meta.class_cpp[cid] * (g.record_stride + off_b);
     bytes as f64 / BYTES_PER_MB
-}
-
-#[inline]
-fn item_unit_mb(g: &PoolInner, flat: usize) -> f64 {
-    let payload_b = if g.has_payload() {
-        g.num_offset_tables * std::mem::size_of::<i64>()
-            + align_up(g.meta.item_payload_bytes[flat], PAYLOAD_ALIGN)
-    } else {
-        0
-    };
-    (g.record_stride + payload_b) as f64 / BYTES_PER_MB
 }
 
 fn page_ewma(
@@ -2691,6 +2688,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pool.stats().vram_payload_bytes, 1536);
+        assert_eq!(pool.marginal_gain_per_mb(), 0.0);
+        assert!(pool.marginal_loss_per_mb().is_infinite());
         assert_eq!(
             &v_pay[voff[7] as usize..voff[7] as usize + sizes[7]],
             &payloads[7][..]
@@ -2721,6 +2720,8 @@ mod tests {
             )
         };
         assert_eq!(got7, &payloads[7][..]);
+        assert_eq!(pool.marginal_gain_per_mb(), 0.0);
+        assert!(pool.marginal_loss_per_mb().is_infinite());
         pool.unload(&[comp, copy]).unwrap();
 
         // 3. HybridPaged: multi-class same-class promote, pinned skipping, sub-offsets, scratch, poison.
@@ -2873,8 +2874,17 @@ mod tests {
             let _ = pool.promote(1, copy, comp).unwrap();
         }
         assert!(vmap[4] >= 0 && hmap[4] == -1);
-        assert!(pool.marginal_gain_per_mb() > 0.0);
-        assert!(pool.marginal_loss_per_mb().is_finite());
+        let gain_before = pool.marginal_gain_per_mb();
+        let loss_before = pool.marginal_loss_per_mb();
+        assert!(gain_before > 0.0 && loss_before.is_finite() && loss_before > 0.0);
+
+        // Zero-hit promote() steps still decay EWMA by 0.9^n with 0 extra GPU H2D calls!
+        let h2d_before = gpu.stats().h2d_calls;
+        assert_eq!(pool.promote(1, copy, comp).unwrap(), 0);
+        assert_eq!(pool.promote(1, copy, comp).unwrap(), 0);
+        assert_eq!(gpu.stats().h2d_calls, h2d_before);
+        assert!((pool.marginal_gain_per_mb() / gain_before - 0.81).abs() < 1e-4);
+        assert!((pool.marginal_loss_per_mb() / loss_before - 0.81).abs() < 1e-4);
 
         // Pinning all resident slots makes marginal_loss_per_mb() == inf.
         let v_ids: Vec<u32> = (0..5u32).filter(|&i| vmap[i as usize] >= 0).collect();

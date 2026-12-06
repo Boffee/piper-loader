@@ -296,7 +296,7 @@ def test_expert_pool_hybrid_ewma_pinning_capture_and_full_vram_mode() -> None:
     assert pool.is_all_vram and pool.host_slots == 0 and pool.host_views is None
     assert pool.vram_bytes == 8 * pool.record_stride + pool.slot_map_bytes
     assert not pool.hit_counts and not pool.host_slot_maps
-    assert pool.marginal_gain_per_mb() == 0.0
+    assert pool.marginal_gain_per_mb() == 0.0 and pool.marginal_loss_per_mb() == float("inf")
     del h, hs, h2
     pool.unload()
     gc.collect()

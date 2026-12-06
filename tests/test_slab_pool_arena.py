@@ -68,15 +68,17 @@ def test_slab_pool_mixed_bpw_trellis_all_vram_zero_waste_and_zero_vram() -> None
     exact_sum = sum(_item_aligned_payload_bytes(e) for e in all_items)
     assert exact_sum < 12 * max(_item_aligned_payload_bytes(e) for e in all_items) * 0.7
 
-    # All-VRAM 0%-waste tight pack.
+    # All-VRAM 0%-waste tight pack (untracked -> gain=0.0, loss=inf).
     assert pool.load() == 12 and pool.is_all_vram and pool.mapped_host_bytes == 0
     assert pool.stats()["num_size_classes"] == 3 and pool.stats()["vram_payload_bytes"] == exact_sum
+    assert pool.marginal_gain_per_mb() == 0.0 and pool.marginal_loss_per_mb() == float("inf")
     _assert_mixed_trellis_bytes_intact(pool, layers)
     pool.unload()
 
-    # Zero-VRAM 0%-waste tight host pack.
+    # Zero-VRAM 0%-waste tight host pack (untracked -> gain=0.0, loss=inf).
     assert pool.load(max_slots=0) == 0 and not pool.is_all_vram
     assert pool.stats()["vram_payload_bytes"] == 0 and pool.stats()["host_payload_bytes"] == exact_sum
+    assert pool.marginal_gain_per_mb() == 0.0 and pool.marginal_loss_per_mb() == float("inf")
     _assert_mixed_trellis_bytes_intact(pool, layers)
     pool.unload()
     gc.collect()

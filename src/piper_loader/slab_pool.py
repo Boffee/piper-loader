@@ -1206,11 +1206,11 @@ class SlabPool:
         )
 
     def marginal_gain_per_mb(self) -> float:
-        """Pure-CPU marginal EWMA gain per MiB of adding one marginal VRAM unit to this pool."""
+        """Pure-CPU marginal EWMA gain per MiB of adding one VRAM unit (`0.0` if non-hybrid/unloaded)."""
         return float(self._raw.marginal_gain_per_mb())
 
     def marginal_loss_per_mb(self) -> float:
-        """Pure-CPU marginal EWMA loss per MiB of reclaiming one unpinned VRAM unit (`inf` if none)."""
+        """Pure-CPU marginal EWMA loss per MiB of reclaiming one VRAM unit (`inf` if untracked/pinned)."""
         return float(self._raw.marginal_loss_per_mb())
 
     @contextlib.contextmanager
