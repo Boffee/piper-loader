@@ -627,3 +627,118 @@ def test_gpu_deferred_mapped_host_thp_direct_io_and_memobj_ops(tmp_path: Path) -
     del host_copy_cpu, host_copy_gpu
     pool.unload()
     gc.collect()
+
+
+def test_slab_pool_host_store_budget_coordination_and_stale_dlpack_view() -> None:
+    """SlabPool mapped-host slabs coordinate with HostStore.max_pinned_bytes and track stale DLPack views."""
+    rt = GpuRuntime.fake()
+    # 4 x 64 KiB slabs = 256 KiB pinned budget, 128 KiB private budget.
+    host = HostStore(
+        rt,
+        max_pinned_bytes=256 * 1024,
+        max_private_bytes=128 * 1024,
+        slab_bytes=64 * 1024,
+        bounce_slots=2,
+        bounce_slot_bytes=8192,
+    )
+    ring = TicketRing(rt)
+
+    # Fill all 4 Tier 2a slabs with 64 KiB dense weights.
+    dense_tensors = [torch.full((32 * 1024,), i + 1, dtype=torch.int16) for i in range(4)]
+    dense_wids = [host.register(t) for t in dense_tensors]
+    dst = torch.empty((32 * 1024,), dtype=torch.int16)
+    for wid in dense_wids:
+        host.transfer_to_tensor(wid, dst, stream=1, tickets=ring, cache_in_ram=True)
+    ring.sync_all()
+    assert host.stats.pinned_reserved_bytes == 256 * 1024
+    assert host.stats.mapped_pinned_bytes == 0
+
+    # Register 5 x 32 KiB experts; max_slots=2 leaves 3 cold + 1 spare = 4 x 32 KiB = 128 KiB mapped host.
+    schema = SlotSchema({"w": (torch.int16, (16 * 1024,))})
+    pool = SlabPool(host, schema, device="cpu", tickets=ring)
+    pool.register_group("L0", [{"w": torch.full((16 * 1024,), 10 + i, dtype=torch.int16)} for i in range(5)])
+    assert pool.load(max_slots=2) == 2
+
+    st = host.stats
+    assert st.mapped_pinned_bytes == 128 * 1024
+    assert st.mapped_pinned_bytes >= pool.mapped_host_bytes
+    assert st.pinned_reserved_bytes == 128 * 1024
+    assert st.pinned_reserved_bytes + st.mapped_pinned_bytes <= st.max_pinned_bytes
+    assert st.demotions >= 2
+
+    # Shrinking max_pinned_bytes while loaded evicts remaining Tier 2a while preserving mapped_pinned_bytes.
+    host.set_budgets(160 * 1024, 128 * 1024)
+    st_shrunk = host.stats
+    assert st_shrunk.max_pinned_bytes == 160 * 1024
+    assert st_shrunk.mapped_pinned_bytes == 128 * 1024
+    assert st_shrunk.pinned_reserved_bytes <= 32 * 1024
+
+    # A stale DLPack view keeps the mapped-host reservation alive across pool.unload() until dropped.
+    assert pool.host_views is not None
+    stale_view = pool.host_views["w"]
+    pool.unload()
+    assert host.stats.mapped_pinned_bytes == 128 * 1024
+
+    del stale_view
+    gc.collect()
+    assert host.stats.mapped_pinned_bytes == 0
+
+    # Restored 256 KiB budget is immediately usable by Tier 2a again.
+    host.set_budgets(256 * 1024, 128 * 1024)
+    for wid in dense_wids:
+        for _ in range(2):
+            host.transfer_to_tensor(wid, dst, stream=1, tickets=ring, cache_in_ram=True)
+    ring.sync_all()
+    assert host.stats.pinned_reserved_bytes == 256 * 1024
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_slab_pool_host_store_budget_coordination(tmp_path: Path) -> None:
+    """Live GPU SlabPool load evicts idle HostStore Tier 2a slabs and restores headroom on unload."""
+    device = torch.device("cuda:0")
+    rt = GpuRuntime.auto()
+    host = HostStore(
+        rt,
+        max_pinned_bytes=8 << 20,
+        max_private_bytes=4 << 20,
+        slab_bytes=2 << 20,
+    )
+    ring = TicketRing(rt, device=device)
+
+    # Populate 4 x 2 MiB Tier 2a slabs (8 MiB = 100% of max_pinned_bytes).
+    dense_src = [torch.full((1024, 1024), i + 1, dtype=torch.bfloat16) for i in range(4)]
+    dense_wids = [host.register(t) for t in dense_src]
+    gpu_dst = torch.empty((1024, 1024), dtype=torch.bfloat16, device=device)
+    stream = int(torch.cuda.current_stream(device).cuda_stream)
+    for wid in dense_wids:
+        host.transfer_to_tensor(wid, gpu_dst, stream=stream, tickets=ring, cache_in_ram=True)
+    ring.sync_all()
+    assert host.stats.pinned_reserved_bytes == 8 << 20
+    assert host.stats.mapped_pinned_bytes == 0
+
+    # Hybrid SlabPool needing 4 x 1 MiB = 4 MiB mapped host (3 cold + 1 spare).
+    raw = {f"L0.e{e}": torch.randn((512, 1024), dtype=torch.bfloat16) for e in range(5)}
+    sf_path = tmp_path / "budget_experts.safetensors"
+    _write_safetensors(sf_path, raw)
+    idx = SafetensorsIndex.open(sf_path)
+
+    schema = SlotSchema({"w": (torch.bfloat16, (512, 1024))})
+    pool = SlabPool(host, schema, device=device)
+    pool.register_group("L0", [{"w": idx[f"L0.e{e}"]} for e in range(5)])
+    assert pool.load(max_slots=2) == 2
+
+    st = host.stats
+    assert st.mapped_pinned_bytes >= 4 << 20
+    assert st.pinned_reserved_bytes + st.mapped_pinned_bytes <= st.max_pinned_bytes
+    assert pool.host_views is not None and pool.vram_views is not None
+    for e in range(5):
+        vsid = int(pool.vram_slot_maps["L0"][e].item())
+        hsid = int(pool.host_slot_maps["L0"][e].item())
+        if vsid >= 0:
+            assert torch.equal(pool.vram_views["w"][vsid].cpu(), raw[f"L0.e{e}"])
+        else:
+            assert torch.equal(pool.host_views["w"][hsid].cpu(), raw[f"L0.e{e}"])
+
+    pool.unload()
+    gc.collect()
+    assert host.stats.mapped_pinned_bytes == 0

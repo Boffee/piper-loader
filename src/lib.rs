@@ -930,6 +930,7 @@ impl PyHostStore {
         let d = PyDict::new(py);
         d.set_item("pinned_used_bytes", st.pinned_used_bytes)?;
         d.set_item("pinned_reserved_bytes", st.pinned_reserved_bytes)?;
+        d.set_item("mapped_pinned_bytes", st.mapped_pinned_bytes)?;
         d.set_item("private_used_bytes", st.private_used_bytes)?;
         d.set_item("private_reserved_bytes", st.private_reserved_bytes)?;
         d.set_item("bounce_bytes", st.bounce_bytes)?;

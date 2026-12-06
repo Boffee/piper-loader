@@ -400,11 +400,13 @@ impl MappedHostBuffer {
             ));
         }
         let prev = std::mem::replace(&mut *guard, MappedBacking::Closed);
+        drop(guard);
         match prev {
             MappedBacking::RuntimeAlloc(host) => {
-                // SAFETY: Holding `self.backing` while transitioning to `Closed` guarantees `host`
-                // (allocated by `self.runtime.host_alloc_mapped(self.size)`) is freed at most once
-                // after no concurrent `zero()`, `device_pointer()`, or live lease can access it.
+                // SAFETY: Transitioning `self.backing` to `Closed` while holding the mutex
+                // with `leases == 0` guarantees `host` (allocated by
+                // `self.runtime.host_alloc_mapped(self.size)`) is freed at most once after no
+                // concurrent `zero()`, `device_pointer()`, or live lease can access it.
                 unsafe { self.runtime.host_free_mapped(host as *mut u8, self.size) }
             }
             MappedBacking::RegisteredRegion(mut region) => region.close(),

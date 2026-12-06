@@ -9,7 +9,6 @@ use crate::arena::{
 };
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, MappedHostBuffer, MappedHostLease, StreamHandle};
-use crate::host_memory::AlignedRegion;
 use crate::host_store::{HostStore, WeightId};
 use crate::ticket_ring::TicketRing;
 
@@ -637,8 +636,10 @@ impl SlabPool {
     /// by [`SlabPool::plan`], populating every item exclusively into one tier (`1.0x` placement,
     /// zero Tier 2a duplication).
     ///
-    /// When the plan includes mapped-host slots (`plan.host_slots > 0`), allocates, populates,
-    /// GPU-registers, and returns the backing [`MappedHostBuffer`] (keeping an internal
+    /// When the plan includes mapped-host slots (`plan.host_slots > 0`), reserves
+    /// and allocates the backing region through [`HostStore::allocate_mapped_region`]
+    /// (evicting idle Tier 2a slabs against `max_pinned_bytes`), populates and
+    /// GPU-registers it, and returns the [`MappedHostBuffer`] (keeping an internal
     /// [`MappedHostLease`] until `unload()`).
     pub fn load(&self, args: SlabLoadArgs) -> Result<Option<Arc<MappedHostBuffer>>> {
         let SlabLoadArgs {
@@ -862,11 +863,12 @@ impl SlabPool {
         if host_slots > 0 {
             let rt = self.tickets.runtime();
             let host_bytes = plan.total_mapped_host_bytes;
-            // Allocate plain OS RAM first (0ms anonymous mmap + 2 MiB THP hint on Linux;
-            // VirtualAlloc on Windows), populate in parallel via `IoPool` so page faults
-            // hide behind NVMe I/O and `O_DIRECT` writes straight into the region, then
-            // pin/map once with `HostRegister(PORTABLE | MAPPED)`.
-            let mut region = AlignedRegion::allocate(host_bytes)?;
+            // Reserve against `HostStore`'s pinned budget (evicting/unmapping idle Tier 2a
+            // slabs first) and allocate plain OS RAM (0ms anonymous mmap + 2 MiB THP hint
+            // on Linux; VirtualAlloc on Windows), populate in parallel via `IoPool` so page
+            // faults hide behind NVMe I/O and `O_DIRECT` writes straight into the region,
+            // then pin/map once with `HostRegister(PORTABLE | MAPPED)`.
+            let mut region = self.host.allocate_mapped_region(host_bytes)?;
             if !host_targets.is_empty() {
                 let dst = &mut region.as_mut_slice()[..host_bytes];
                 self.host.populate_weights_into_slice(dst, &host_targets)?;
@@ -3464,5 +3466,125 @@ mod tests {
         store.clear_idle().unwrap();
         assert_eq!(gpu.stats().live_mapped_allocs, 0);
         assert_eq!(gpu.stats().registered_regions, 0);
+    }
+
+    #[test]
+    fn slab_pool_load_coordinates_host_store_pinned_budget_and_rolls_back_on_error() {
+        let page = crate::host_memory::os_page_size().max(4096);
+        let slab = 2 * page;
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 32).unwrap());
+        let store = Arc::new(
+            HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: 4 * slab,
+                    max_private_bytes: 2 * slab,
+                    slab_bytes: slab,
+                    bounce_slots: 2,
+                    bounce_slot_bytes: page,
+                    enable_direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+
+        // Fill HostStore Tier 2a to 100% of max_pinned_bytes (4 slabs).
+        let dense_wids: Vec<WeightId> = (0u8..4)
+            .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![i + 1; slab]))))
+            .collect();
+        let mut dense_dst = vec![0u8; slab];
+        for &w in &dense_wids {
+            unsafe {
+                store
+                    .transfer_to_gpu(
+                        w,
+                        dense_dst.as_mut_ptr() as usize,
+                        StreamHandle(1),
+                        &ring,
+                        true,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * slab);
+        assert_eq!(store.stats().mapped_pinned_bytes, 0);
+
+        // Build a SlabPool whose hybrid plan needs `2 * slab` mapped host RAM (4 host slots x `page`).
+        let stride = page;
+        let expert_wids: Vec<WeightId> = (0u8..5)
+            .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![0xA0 + i; stride]))))
+            .collect();
+        let pool = SlabPool::new(store.clone(), ring.clone(), stride).unwrap();
+        pool.register_group(0, expert_wids).unwrap();
+
+        let p = pool.plan(Some(2), None, 0).unwrap();
+        assert_eq!(p.host_slots, 4); // 3 cold + 1 spare
+        assert_eq!(p.total_mapped_host_bytes, 2 * slab);
+        let mut vram_slab = vec![0u8; p.vram_slots * stride];
+        let mut vmap = vec![-1i32; 5];
+        let mut hmap = vec![-1i32; 5];
+        let mut counts = vec![0i32; 5];
+        let (copy, comp) = (StreamHandle(2), StreamHandle(1));
+
+        // Failed HostRegister during load must roll back mapped_pinned_bytes to 0.
+        gpu.set_fail_host_register(true);
+        let err = pool
+            .load(SlabLoadArgs {
+                plan_id: p.plan_id,
+                slab_ptr: vram_slab.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, LoaderError::Gpu(_)));
+        assert_eq!(store.stats().mapped_pinned_bytes, 0);
+        gpu.set_fail_host_register(false);
+
+        // Refill Tier 2a back to `4 * slab`, then perform a successful hybrid load.
+        for &w in &dense_wids {
+            for _ in 0..2 {
+                unsafe {
+                    store
+                        .transfer_to_gpu(
+                            w,
+                            dense_dst.as_mut_ptr() as usize,
+                            StreamHandle(1),
+                            &ring,
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * slab);
+
+        let p2 = pool.plan(Some(2), None, 0).unwrap();
+        let host_slab = pool
+            .load(SlabLoadArgs {
+                plan_id: p2.plan_id,
+                slab_ptr: vram_slab.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("hybrid load returns host_slab");
+
+        let st = store.stats();
+        assert_eq!(st.mapped_pinned_bytes, 2 * slab);
+        assert_eq!(st.pinned_reserved_bytes, 2 * slab);
+        assert!(st.pinned_reserved_bytes + st.mapped_pinned_bytes <= st.max_pinned_bytes);
+
+        // Unload while caller still holds `host_slab`: reservation remains accounted until dropped!
+        pool.unload(&[comp, copy]).unwrap();
+        assert_eq!(store.stats().mapped_pinned_bytes, 2 * slab);
+        drop(host_slab);
+        assert_eq!(store.stats().mapped_pinned_bytes, 0);
     }
 }

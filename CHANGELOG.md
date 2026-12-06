@@ -14,6 +14,14 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- Coordinated `SlabPool` mapped-host allocations with `HostStore`'s
+  `max_pinned_bytes` budget via `HostStore::allocate_mapped_region()`:
+  `SlabPool.load()` now evicts/demotes coldest idle Tier 2a slabs and unmaps
+  empty slabs before allocating mapped host RAM, accounts live reservations in
+  `HostStoreStats.mapped_pinned_bytes` (capping Tier 2a growth to
+  `max_pinned_bytes - mapped_pinned_bytes` while keeping `BounceRing` available),
+  and automatically restores Tier 2a headroom once the mapped region is
+  unregistered and unmapped (including after stale DLPack views drop).
 - Eliminated the upfront `cudaHostAlloc` / `hipHostMalloc` + single-threaded
   `memset(0)` bottleneck in `SlabPool.load()` across CUDA and ROCm/HIP:
   `AlignedRegion` now aligns `>= 2 MiB` Linux allocations to `2 MiB` with

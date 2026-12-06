@@ -165,6 +165,7 @@ pub struct AlignedRegion {
     ptr: *mut u8,
     len: usize,
     pinned: Option<PinnedRegion>,
+    on_free: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 // Safety: `AlignedRegion` owns a unique virtual memory allocation.
@@ -172,21 +173,32 @@ unsafe impl Send for AlignedRegion {}
 unsafe impl Sync for AlignedRegion {}
 
 impl AlignedRegion {
-    /// Allocate `len` bytes (rounded up to OS page size) of page-aligned host RAM.
-    pub fn allocate(len: usize) -> Result<Self> {
-        let page = os_page_size().max(4096);
+    fn aligned_len_for_page(len: usize, page: usize) -> Result<usize> {
         let max_len = (isize::MAX as usize) - (page - 1);
         if len == 0 || len > max_len {
             return Err(LoaderError::InvalidArgument(format!(
                 "AlignedRegion size {len} must be in 1..={max_len}"
             )));
         }
-        let alloc_len = align_up(len, page);
+        Ok(align_up(len, page))
+    }
+
+    /// Validate `len` and return the page-aligned byte length [`AlignedRegion::allocate`]
+    /// will reserve from the OS.
+    pub(crate) fn aligned_len(len: usize) -> Result<usize> {
+        Self::aligned_len_for_page(len, os_page_size().max(4096))
+    }
+
+    /// Allocate `len` bytes (rounded up to OS page size) of page-aligned host RAM.
+    pub fn allocate(len: usize) -> Result<Self> {
+        let page = os_page_size().max(4096);
+        let alloc_len = Self::aligned_len_for_page(len, page)?;
         let ptr = os_alloc_aligned(alloc_len, page)?;
         Ok(Self {
             ptr,
             len: alloc_len,
             pinned: None,
+            on_free: None,
         })
     }
 
@@ -281,6 +293,15 @@ impl AlignedRegion {
         self.pinned.as_ref().map(|p| &p.runtime)
     }
 
+    /// Attach a one-shot callback invoked after [`AlignedRegion::close`] or [`Drop`]
+    /// unregisters and unmaps the OS region. Skipped (dropped without running) if
+    /// `host_unregister` fails and the OS mapping must be retained.
+    pub(crate) fn set_on_free(&mut self, on_free: Box<dyn FnOnce() + Send + Sync>) {
+        debug_assert!(!self.ptr.is_null());
+        debug_assert!(self.on_free.is_none());
+        self.on_free = Some(on_free);
+    }
+
     /// Unregister (if GPU-pinned) and release the underlying OS mapping (idempotent).
     ///
     /// If GPU unregistration fails, retains the OS mapping safely instead of unmapping
@@ -296,12 +317,18 @@ impl AlignedRegion {
             if let Err(err) = unsafe { pin.runtime.host_unregister(self.ptr) } {
                 self.ptr = std::ptr::null_mut();
                 self.len = 0;
+                // Mapping stays pinned in the OS/driver; drop `on_free` without invoking it
+                // so pinned-budget accounting stays honest.
+                self.on_free = None;
                 return Err(err);
             }
         }
         os_free_aligned(self.ptr, self.len);
         self.ptr = std::ptr::null_mut();
         self.len = 0;
+        if let Some(on_free) = self.on_free.take() {
+            on_free();
+        }
         Ok(())
     }
 }
@@ -517,5 +544,52 @@ mod tests {
         reg.close().expect("close");
         assert_eq!(gpu.last_unregister_device(), 1);
         assert_eq!(gpu.get_device().expect("get dev"), 0);
+    }
+
+    #[test]
+    fn aligned_region_on_free_runs_once_and_skips_on_unregister_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Fires once on explicit close(), not again on idempotent close() or Drop.
+        let mut reg = AlignedRegion::allocate(4096).expect("alloc");
+        reg.register_mapped(gpu.clone()).expect("register");
+        let c1 = Arc::clone(&calls);
+        let g1 = Arc::clone(&gpu);
+        reg.set_on_free(Box::new(move || {
+            // Must run only after host_unregister has completed.
+            assert_eq!(g1.stats().registered_regions, 0);
+            c1.fetch_add(1, Ordering::SeqCst);
+        }));
+        reg.close().expect("close");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        reg.close().expect("idempotent close");
+        drop(reg);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Fires on Drop even when never GPU-registered.
+        {
+            let mut reg2 = AlignedRegion::allocate(4096).expect("alloc2");
+            let c2 = Arc::clone(&calls);
+            reg2.set_on_free(Box::new(move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Skipped when host_unregister fails and OS mapping is retained.
+        let mut reg3 = AlignedRegion::allocate(4096).expect("alloc3");
+        reg3.register_mapped(gpu.clone()).expect("register3");
+        let c3 = Arc::clone(&calls);
+        reg3.set_on_free(Box::new(move || {
+            c3.fetch_add(1, Ordering::SeqCst);
+        }));
+        gpu.set_fail_host_unregister(true);
+        assert!(matches!(reg3.close(), Err(LoaderError::Gpu(_))));
+        gpu.set_fail_host_unregister(false);
+        drop(reg3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

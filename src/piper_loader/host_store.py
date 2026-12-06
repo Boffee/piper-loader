@@ -176,6 +176,7 @@ class TicketRing:
 class HostStoreStats:
     pinned_used_bytes: int
     pinned_reserved_bytes: int
+    mapped_pinned_bytes: int
     private_used_bytes: int
     private_reserved_bytes: int
     bounce_bytes: int
