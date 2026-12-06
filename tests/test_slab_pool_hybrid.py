@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 from pathlib import Path
 
 from typing import Any
@@ -303,6 +304,41 @@ def test_expert_pool_hybrid_ewma_pinning_capture_and_full_vram_mode() -> None:
     assert rt.fake_stats()["live_mapped_allocs"] == 0
 
 
+def test_slab_pool_load_host_register_failure_rolls_back_cleanly(tmp_path: Path) -> None:
+    """HostRegister(Mapped) failure during load() leaves SlabPool unloaded with zero leaked pins."""
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
+    tickets = TicketRing(rt, capacity=32)
+    raw = {f"e{e}": torch.full((4, 8), float(e + 1), dtype=torch.bfloat16) for e in range(4)}
+    sf_path = tmp_path / "experts.safetensors"
+    _write_safetensors(sf_path, raw)
+    idx = SafetensorsIndex.open(sf_path)
+
+    schema = SlotSchema({"w": (torch.bfloat16, (4, 8))})
+    pool = SlabPool(host, schema, device="cpu", tickets=tickets)
+    pool.register_group("L0", [{"w": idx[f"e{e}"]} for e in range(4)])
+
+    rt._raw.fake_set_fail_host_register(True)
+    with pytest.raises(RuntimeError, match="host_register"):
+        pool.load(max_slots=2)
+    assert not pool.is_loaded
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
+    assert rt.fake_stats()["registered_regions"] == 0
+
+    rt._raw.fake_set_fail_host_register(False)
+    assert pool.load(max_slots=2) == 2
+    assert rt.fake_stats()["live_mapped_allocs"] == 1
+    assert pool.host_views is not None
+    for e in range(2, 4):
+        hsid = int(pool.host_slot_maps["L0"][e].item())
+        torch.testing.assert_close(pool.host_views["w"][hsid], raw[f"e{e}"])
+    pool.unload()
+    host.clear_idle()
+    gc.collect()
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
+    assert rt.fake_stats()["registered_regions"] == 0
+
+
 def _make_hybrid_format_cases(
     hidden: int = 256, inter: int = 256
 ) -> list[tuple[str, SlotSchema, list[tuple[torch.Tensor, torch.Tensor]], list[list[dict[str, Any]]]]]:
@@ -528,3 +564,64 @@ def test_multi_gpu_hybrid_mapped_strict_device_scoping() -> None:
             pool.unload()
     finally:
         torch.cuda.set_device(0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_deferred_mapped_host_thp_direct_io_and_memobj_ops(tmp_path: Path) -> None:
+    """Multi-MiB file-backed SlabPool exercises 2 MiB THP alignment, O_DIRECT fill, and single-memobj ops."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(101)
+    # 8 experts x 1 MiB (512 x 1024 bf16) -> hybrid(max_slots=2) needs 7 MiB (>= 2 MiB THP threshold).
+    raw = {f"L0.e{e}": torch.randn((512, 1024), dtype=torch.bfloat16) for e in range(8)}
+    sf_path = tmp_path / "large_experts.safetensors"
+    _write_safetensors(sf_path, raw)
+    idx = SafetensorsIndex.open(sf_path)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_private_bytes=0)
+    schema = SlotSchema({"w": (torch.bfloat16, (512, 1024))})
+    pool = SlabPool(host, schema, device=device)
+    pool.register_group("L0", [{"w": idx[f"L0.e{e}"]} for e in range(8)])
+
+    assert pool.load(max_slots=2) == 2
+    assert pool.host_slab is not None and pool.host_views is not None and pool.vram_views is not None
+    assert pool.mapped_host_bytes >= 7 * (1 << 20)
+    if sys.platform == "linux" and host.runtime.backend == "cuda":
+        assert int(pool.host_slab.data_ptr()) % (2 << 20) == 0
+
+    # Single CUDA memobj contract: full-slab .cpu() and .clone() succeed across the 2 MiB boundary.
+    host_copy_cpu = pool.host_slab.cpu()
+    host_copy_gpu = pool.host_slab.clone()
+    torch.cuda.synchronize(device)
+    assert torch.equal(host_copy_cpu, host_copy_gpu.cpu())
+
+    # Verify all resident + cold experts match bit-for-bit and the spare slot is OS-zeroed.
+    used_host: set[int] = set()
+    for e in range(8):
+        vsid = int(pool.vram_slot_maps["L0"][e].item())
+        hsid = int(pool.host_slot_maps["L0"][e].item())
+        if vsid >= 0:
+            assert torch.equal(pool.vram_views["w"][vsid].cpu(), raw[f"L0.e{e}"])
+        else:
+            used_host.add(hsid)
+            assert torch.equal(pool.host_views["w"][hsid].cpu(), raw[f"L0.e{e}"])
+    spare_slots = set(range(pool.host_slots)) - used_host
+    assert len(spare_slots) == 1
+    spare_idx = next(iter(spare_slots))
+    assert int(pool.host_slab[spare_idx].count_nonzero().item()) == 0
+
+    # Promote a cold expert into VRAM via D2H/H2D on the registered region and verify both swapped items.
+    with pool.views() as h:
+        h.hit_counts["L0"][5] = 10
+    assert pool.promote(max_promotions=1) == 1
+    assert int(pool.vram_slot_maps["L0"][5].item()) >= 0
+    for e in range(8):
+        vsid = int(pool.vram_slot_maps["L0"][e].item())
+        hsid = int(pool.host_slot_maps["L0"][e].item())
+        if vsid >= 0:
+            assert torch.equal(pool.vram_views["w"][vsid].cpu(), raw[f"L0.e{e}"])
+        else:
+            assert torch.equal(pool.host_views["w"][hsid].cpu(), raw[f"L0.e{e}"])
+
+    del host_copy_cpu, host_copy_gpu
+    pool.unload()
+    gc.collect()

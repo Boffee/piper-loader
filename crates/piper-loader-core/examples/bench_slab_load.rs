@@ -10,9 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use piper_loader_core::{
-    FakeGpuRuntime, FileFingerprint, HostStore, HostStoreConfig, MappedHostBuffer, PackedField,
-    PackedFieldSource, SlabLoadArgs, SlabPool, SliceLayout, StreamHandle, TicketRing,
-    WeightBacking,
+    FakeGpuRuntime, FileFingerprint, HostStore, HostStoreConfig, PackedField, PackedFieldSource,
+    SlabLoadArgs, SlabPool, SliceLayout, StreamHandle, TicketRing, WeightBacking,
 };
 
 const NUM_LAYERS: usize = 40;
@@ -154,59 +153,52 @@ fn main() {
             let mut hcnt = vec![0i32; TOTAL_EXPERTS];
             let mut voff = vec![0i64; 3 * plan.vram_slots];
             let mut hoff = vec![0i64; 3 * plan.host_slots];
-            let host_slab = (plan.host_slots > 0).then(|| {
-                Arc::new(
-                    MappedHostBuffer::alloc(gpu.clone(), plan.total_mapped_host_bytes)
-                        .expect("MappedHostBuffer"),
-                )
-            });
-
             let st_before = gpu.stats();
             let t0 = Instant::now();
-            pool.load(SlabLoadArgs {
-                plan_id: plan.plan_id,
-                slab_ptr: if plan.vram_slots > 0 {
-                    v_meta.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                scratch_ptr: 0,
-                host_slab: host_slab.clone(),
-                gpu_vram_maps_ptr: if plan.vram_slots > 0 {
-                    vmap.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                gpu_host_maps_ptr: if plan.host_slots > 0 {
-                    hmap.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                gpu_hit_counts_ptr: if plan.is_hybrid {
-                    hcnt.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                copy_stream: copy,
-                vram_payload_ptr: if plan.vram_payload_bytes > 0 {
-                    v_pay.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                scratch_payload_ptr: 0,
-                gpu_vram_offsets_ptr: if plan.vram_slots > 0 {
-                    voff.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                gpu_host_offsets_ptr: if plan.host_slots > 0 {
-                    hoff.as_mut_ptr() as usize
-                } else {
-                    0
-                },
-                gpu_scratch_offsets_ptr: 0,
-            })
-            .expect("load");
+            let host_slab = pool
+                .load(SlabLoadArgs {
+                    plan_id: plan.plan_id,
+                    slab_ptr: if plan.vram_slots > 0 {
+                        v_meta.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    scratch_ptr: 0,
+                    gpu_vram_maps_ptr: if plan.vram_slots > 0 {
+                        vmap.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    gpu_host_maps_ptr: if plan.host_slots > 0 {
+                        hmap.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    gpu_hit_counts_ptr: if plan.is_hybrid {
+                        hcnt.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    copy_stream: copy,
+                    vram_payload_ptr: if plan.vram_payload_bytes > 0 {
+                        v_pay.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    scratch_payload_ptr: 0,
+                    gpu_vram_offsets_ptr: if plan.vram_slots > 0 {
+                        voff.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    gpu_host_offsets_ptr: if plan.host_slots > 0 {
+                        hoff.as_mut_ptr() as usize
+                    } else {
+                        0
+                    },
+                    gpu_scratch_offsets_ptr: 0,
+                })
+                .expect("load");
             let dt = t0.elapsed();
             let st_after = gpu.stats();
 
