@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc1] - 2026-12-05
+
 ### Added
 
 - Unified dense-first single-budget coordination on `ModelLoader`: callers can
@@ -14,7 +16,7 @@ All notable changes to Piper Loader are documented here.
   `load()`, `set_vram_budget()`, `slab_views()`, `slab_waves()`, `promote()`,
   `rebalance() -> RebalanceResult` (zero-recapture intra-pool page flips plus
   optional cross-pool budget transfers), `unload()`, and `vram_bytes` /
-  `SlabPool.{min,full}_vram_bytes()`.
+  `SlabPool.{min,full}_vram_bytes()` / `SlabPool.is_idle`.
 - Format-agnostic `piper_quantization` v3 checkpoint envelope, folding, and
   export helpers (`open_checkpoint()`, `fold_quantized_checkpoint()`,
   `encode_checkpoint_quantization()`, `decode_checkpoint_quantization()`, and
@@ -38,14 +40,20 @@ All notable changes to Piper Loader are documented here.
 
 - Validated `cpu_validated_slots` (e.g., variable-row Trellis `row_offsets`) on
   CPU before GPU execution for direct-execution `ModelLoader` / adapter weights
-  (`active_type=ConvRotTrellisTensor`) and quantized `ExpertPool` groups
-  (enforcing per-slot 3-D and per-expert 2-D invariants via `piper-kernels` with
-  atomic rollback on failure), and re-verified `FileFingerprint` on cached
-  `DirectFileReader` handles so in-place checkpoint mutations fail closed with
-  `CheckpointError`.
+  and quantized `SlabPool` groups (enforcing per-slot 3-D and per-item 2-D
+  invariants via `piper-kernels` with atomic rollback on failure), and
+  re-verified `FileFingerprint` on cached `DirectFileReader` handles so
+  in-place checkpoint mutations fail closed with `CheckpointError`.
 
 ### Changed
 
+- Renamed `ExpertPool` -> `SlabPool` (`ExpertViews` -> `SlabViews`,
+  `ExpertWave` -> `SlabWave`, `ExpertFieldSource` -> `SlabFieldSource`,
+  `SlotSchema.from_experts()` -> `SlotSchema.from_items()`) and migrated to
+  `piper-kernels>=0.10.0rc2`'s unified `QuantizedWeight.from_storage()` +
+  `variable_storage_slots` contract with a paged size-class payload arena
+  (`arena.rs`), removing `MoESlotLayout` and all format-specific imports so
+  mixed-bpw layers (e.g. 2.0/4.0/6.0-bpw Trellis) share one `SlabPool`.
 - Unified `SlabPool` eviction and cross-class page rebalancing on one exact
   per-item EWMA (`0.9 * ewma + hits`): removed `policy.rs` (`s3_fifo`,
   `w_tinylfu`, `lru`) and the `policy=` argument on `SlabPool`, added
@@ -53,13 +61,6 @@ All notable changes to Piper Loader are documented here.
   physical VRAM pages across size classes in place with zero GPU reallocation
   and zero CUDA/HIP Graph recapture, plus `"rebalances"` in `stats()`), and
   exposed pure-CPU `marginal_gain_per_mb()` / `marginal_loss_per_mb()` hooks.
-- Migrated `ExpertPool` and `SlotSchema` to `piper-kernels>=0.10.0rc1`'s unified
-  3-D `QuantizedWeight.from_slab()` contract: removed `MoESlotLayout` and all
-  format-specific `MoEWeights` / `ConvRotTrellisTensor` imports from
-  `piper-loader`, added `SlotSchema.from_experts()`, accepted
-  `WeightSource | QuantizedSpec | QuantizedWeight` in `register_group()` with format-agnostic `cpu_validated_slots` checks, and
-  wrapped slabs once on `load()` so `vram_views` / `host_views` /
-  `scratch_views` directly expose ready-to-run 3-D weights.
 
 ## [0.1.0] - 2026-12-04
 
