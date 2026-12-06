@@ -357,6 +357,15 @@ impl PyGpuRuntime {
         Ok(())
     }
 
+    fn fake_set_fail_host_register(&self, fail: bool) -> PyResult<()> {
+        let f = self
+            .fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
+        f.set_fail_host_register(fail);
+        Ok(())
+    }
+
     fn fake_set_fail_enable_peer(&self, fail: bool) -> PyResult<()> {
         let f = self
             .fake
@@ -1013,7 +1022,6 @@ impl PySlabPool {
         plan_id,
         slab_ptr,
         scratch_ptr,
-        host_slab,
         gpu_vram_maps_ptr,
         gpu_host_maps_ptr,
         gpu_hit_counts_ptr,
@@ -1031,7 +1039,6 @@ impl PySlabPool {
         plan_id: u64,
         slab_ptr: usize,
         scratch_ptr: usize,
-        host_slab: Option<&PyMappedHostBuffer>,
         gpu_vram_maps_ptr: usize,
         gpu_host_maps_ptr: usize,
         gpu_hit_counts_ptr: usize,
@@ -1041,27 +1048,27 @@ impl PySlabPool {
         gpu_vram_offsets_ptr: usize,
         gpu_host_offsets_ptr: usize,
         gpu_scratch_offsets_ptr: usize,
-    ) -> PyResult<()> {
+    ) -> PyResult<Option<PyMappedHostBuffer>> {
         let pool = self.inner.clone();
-        let host_buf = host_slab.map(|b| Arc::clone(&b.inner));
-        py.detach(move || {
-            pool.load(SlabLoadArgs {
-                plan_id,
-                slab_ptr,
-                scratch_ptr,
-                host_slab: host_buf,
-                gpu_vram_maps_ptr,
-                gpu_host_maps_ptr,
-                gpu_hit_counts_ptr,
-                copy_stream: StreamHandle(copy_stream),
-                vram_payload_ptr,
-                scratch_payload_ptr,
-                gpu_vram_offsets_ptr,
-                gpu_host_offsets_ptr,
-                gpu_scratch_offsets_ptr,
+        let host_buf = py
+            .detach(move || {
+                pool.load(SlabLoadArgs {
+                    plan_id,
+                    slab_ptr,
+                    scratch_ptr,
+                    gpu_vram_maps_ptr,
+                    gpu_host_maps_ptr,
+                    gpu_hit_counts_ptr,
+                    copy_stream: StreamHandle(copy_stream),
+                    vram_payload_ptr,
+                    scratch_payload_ptr,
+                    gpu_vram_offsets_ptr,
+                    gpu_host_offsets_ptr,
+                    gpu_scratch_offsets_ptr,
+                })
             })
-        })
-        .map_err(to_py_err)
+            .map_err(to_py_err)?;
+        Ok(host_buf.map(|inner| PyMappedHostBuffer { inner }))
     }
 
     #[pyo3(signature = (quiesce_streams = Vec::new()))]

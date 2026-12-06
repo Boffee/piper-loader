@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Generator, Hashable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -833,21 +833,17 @@ class SlabPool:
             return (budget - sc * stride - self.slot_map_bytes) // stride
         return int(layout["initial_vram_items"])
 
-    def _alloc_load_buffers(
-        self, layout: Mapping[str, Any]
-    ) -> tuple[_LoadedBuffers, _core.MappedHostBuffer | None]:
+    def _alloc_vram_buffers(self, layout: Mapping[str, Any]) -> _LoadedBuffers:
         stride = self.schema.record_stride
         num_off = self.schema.num_offset_tables
-        dev_idx = 0 if self.device.type != "cuda" else int(self.device.index or 0)
         dev = self.device
         v_slots, h_slots, sc_slots = (
             int(layout["vram_slots"]),
             int(layout["host_slots"]),
             int(layout["scratch_slots"]),
         )
-        v_pbytes, h_pbytes, sc_pbytes = (
+        v_pbytes, sc_pbytes = (
             int(layout["vram_payload_bytes"]),
-            int(layout["host_payload_bytes"]),
             int(layout["scratch_payload_bytes"]),
         )
 
@@ -882,20 +878,6 @@ class SlabPool:
                 if layout["is_hybrid"]
                 else None
             )
-            host_buf = (
-                self.host.runtime.alloc_mapped_host(int(layout["total_mapped_host_bytes"]))
-                if h_slots > 0
-                else None
-            )
-            h_slab: torch.Tensor | None = None
-            h_pay: torch.Tensor | None = None
-            if host_buf is not None:
-                host_raw = torch.from_dlpack(host_buf.as_dlpack(dev_idx))
-                h_slab = host_raw[: h_slots * stride].view(h_slots, stride)
-                if h_pbytes > 0:
-                    hp_off = int(layout["host_payload_offset"])
-                    h_pay = host_raw[hp_off : hp_off + h_pbytes]
-
             v_views = (
                 None
                 if v_slab is None
@@ -908,39 +890,70 @@ class SlabPool:
                     sc_slab, self.schema, payload_arena=sc_pay, slot_offsets=sc_off
                 )
             )
-            h_views = (
-                None
-                if h_slab is None
-                else _make_slab_views(h_slab, self.schema, payload_arena=h_pay, slot_offsets=h_off)
-            )
             if self._copy_stream_obj is not None:
                 self._copy_stream_obj.wait_stream(torch.cuda.current_stream(dev))
                 for buf in (sc_slab, sc_pay, sc_off):
                     if buf is not None:
                         buf.record_stream(self._copy_stream_obj)
 
-        return (
-            _LoadedBuffers(
-                vram_slab=v_slab,
-                scratch=sc_slab,
-                host_slab=h_slab,
-                vram_payload=v_pay,
-                scratch_payload=sc_pay,
-                host_payload=h_pay,
-                vram_offsets=v_off,
-                host_offsets=h_off,
-                scratch_offsets=sc_off,
-                vram_views=v_views,
-                scratch_views=sc_views,
-                host_views=h_views,
-                vram_maps=v_maps,
-                host_maps=h_maps,
-                hit_counts=h_cnts,
-                vram_bytes=int(layout["total_vram_bytes"]),
-                mapped_host_bytes=int(layout["total_mapped_host_bytes"]),
-            ),
-            host_buf,
+        return _LoadedBuffers(
+            vram_slab=v_slab,
+            scratch=sc_slab,
+            host_slab=None,
+            vram_payload=v_pay,
+            scratch_payload=sc_pay,
+            host_payload=None,
+            vram_offsets=v_off,
+            host_offsets=h_off,
+            scratch_offsets=sc_off,
+            vram_views=v_views,
+            scratch_views=sc_views,
+            host_views=None,
+            vram_maps=v_maps,
+            host_maps=h_maps,
+            hit_counts=h_cnts,
+            vram_bytes=int(layout["total_vram_bytes"]),
+            mapped_host_bytes=int(layout["total_mapped_host_bytes"]),
         )
+
+    def _raw_needs_unload(self) -> bool:
+        st = self._raw.stats()
+        return bool(
+            st["poisoned"]
+            or st["max_slots"] > 0
+            or st["host_slots"] > 0
+            or st["scratch_slots"] > 0
+        )
+
+    def _attach_host_views(
+        self,
+        layout: Mapping[str, Any],
+        b: _LoadedBuffers,
+        host_buf: _core.MappedHostBuffer,
+    ) -> _LoadedBuffers:
+        stride = self.schema.record_stride
+        dev_idx = 0 if self.device.type != "cuda" else int(self.device.index or 0)
+        h_slots = int(layout["host_slots"])
+        h_pbytes = int(layout["host_payload_bytes"])
+        host_raw: torch.Tensor | None = None
+        h_slab: torch.Tensor | None = None
+        h_pay: torch.Tensor | None = None
+        try:
+            with torch.inference_mode(False), self._device_ctx():
+                host_raw = torch.from_dlpack(host_buf.as_dlpack(dev_idx))
+                h_slab = host_raw[: h_slots * stride].view(h_slots, stride)
+                if h_pbytes > 0:
+                    hp_off = int(layout["host_payload_offset"])
+                    h_pay = host_raw[hp_off : hp_off + h_pbytes]
+                h_views = _make_slab_views(
+                    h_slab, self.schema, payload_arena=h_pay, slot_offsets=b.host_offsets
+                )
+        except BaseException:
+            # Release any partial DLPack views before unwinding so traceback frames do not
+            # keep multi-GiB mapped host leases pinned during rollback.
+            host_raw = h_slab = h_pay = None
+            raise
+        return replace(b, host_slab=h_slab, host_payload=h_pay, host_views=h_views)
 
     def load(
         self,
@@ -973,16 +986,15 @@ class SlabPool:
             if self.device.type == "cuda" and self.host.runtime.backend == "fake":
                 raise ValueError("Mapped host fallback on CUDA/HIP requires a real GpuRuntime.")
 
-        if self.is_loaded or bool(self._raw.stats()["poisoned"]):
+        if self.is_loaded or self._raw_needs_unload():
             self.unload()
 
-        b, host_buf = self._alloc_load_buffers(layout)
+        b = self._alloc_vram_buffers(layout)
         ptr = lambda t: 0 if t is None else int(t.data_ptr())  # noqa: E731
-        self._raw.load(
+        host_buf = self._raw.load(
             int(layout["plan_id"]),
             ptr(b.vram_slab),
             ptr(b.scratch),
-            host_buf,
             ptr(b.vram_maps),
             ptr(b.host_maps),
             ptr(b.hit_counts),
@@ -993,15 +1005,30 @@ class SlabPool:
             ptr(b.host_offsets),
             ptr(b.scratch_offsets),
         )
+        try:
+            if (int(layout["host_slots"]) > 0) != (host_buf is not None):
+                raise RuntimeError("Rust SlabPool.load() returned unexpected host_slab presence.")
+            if host_buf is not None:
+                b = self._attach_host_views(layout, b, host_buf)
+            vram_slot_maps = self._slice_flat(b.vram_maps)
+            host_slot_maps = self._slice_flat(b.host_maps)
+            hit_counts = self._slice_flat(b.hit_counts)
+        except BaseException:
+            # `compute_stream` never saw `b`/`host_buf`; only quiesce `copy_stream` on rollback
+            # and eagerly close `host_buf` once leases hit 0 so traceback frames don't pin RAM.
+            self._raw.unload([self._copy_stream_handle()])
+            if host_buf is not None and host_buf.lease_count == 0:
+                host_buf.close()
+            raise
         self._bufs = b
-        self._vram_slot_maps = self._slice_flat(b.vram_maps)
-        self._host_slot_maps = self._slice_flat(b.host_maps)
-        self._hit_counts = self._slice_flat(b.hit_counts)
+        self._vram_slot_maps = vram_slot_maps
+        self._host_slot_maps = host_slot_maps
+        self._hit_counts = hit_counts
         return int(layout["initial_vram_items"])
 
     def unload(self) -> None:
         """Free GPU slabs, mapped host slab, and poisoned state while keeping groups registered."""
-        if not self.is_loaded and not bool(self._raw.stats()["poisoned"]):
+        if not self.is_loaded and not self._raw_needs_unload():
             return
         self._raw.unload([self._compute_stream_handle(), self._copy_stream_handle()])
         self._bufs = None

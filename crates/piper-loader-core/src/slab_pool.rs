@@ -8,7 +8,10 @@ use crate::arena::{
     plan_fixed_stride, plan_variable,
 };
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, MappedHostBuffer, MappedHostLease, StreamHandle};
+use crate::gpu_ffi::{
+    DeviceGuard, GpuBackendKind, MappedHostBuffer, MappedHostLease, StreamHandle,
+};
+use crate::host_memory::AlignedRegion;
 use crate::host_store::{HostStore, WeightId};
 use crate::ticket_ring::TicketRing;
 
@@ -49,14 +52,14 @@ pub struct SlabPoolStats {
     pub num_size_classes: usize,
 }
 
-/// Arguments for loading VRAM, optional scratch, optional mapped-host slabs,
-/// and optional split variable-byte payload arenas for a planned `plan_id`.
+/// Arguments for loading VRAM, optional scratch, and optional split variable-byte
+/// payload arenas for a planned `plan_id`. When `plan.host_slots > 0`, `SlabPool::load`
+/// allocates, populates, GPU-maps, and returns the backing [`MappedHostBuffer`].
 #[derive(Default)]
 pub struct SlabLoadArgs {
     pub plan_id: u64,
     pub slab_ptr: usize,
     pub scratch_ptr: usize,
-    pub host_slab: Option<Arc<MappedHostBuffer>>,
     pub gpu_vram_maps_ptr: usize,
     pub gpu_host_maps_ptr: usize,
     pub gpu_hit_counts_ptr: usize,
@@ -632,15 +635,18 @@ impl SlabPool {
         Ok(summary)
     }
 
-    /// Attach VRAM, optional scratch, optional GPU-mapped pinned host slabs, and optional
-    /// split payload arenas for the plan staged by [`SlabPool::plan`], populating every item
-    /// exclusively into one tier (`1.0x` placement, zero Tier 2a duplication).
-    pub fn load(&self, args: SlabLoadArgs) -> Result<()> {
+    /// Attach VRAM, optional scratch, and optional split payload arenas for the plan staged
+    /// by [`SlabPool::plan`], populating every item exclusively into one tier (`1.0x` placement,
+    /// zero Tier 2a duplication).
+    ///
+    /// When the plan includes mapped-host slots (`plan.host_slots > 0`), allocates, populates,
+    /// GPU-registers, and returns the backing [`MappedHostBuffer`] (keeping an internal
+    /// [`MappedHostLease`] until `unload()`).
+    pub fn load(&self, args: SlabLoadArgs) -> Result<Option<Arc<MappedHostBuffer>>> {
         let SlabLoadArgs {
             plan_id,
             slab_ptr,
             scratch_ptr,
-            host_slab,
             gpu_vram_maps_ptr,
             gpu_host_maps_ptr,
             gpu_hit_counts_ptr,
@@ -689,7 +695,6 @@ impl SlabPool {
             let is_hybrid = plan.mode == ArenaMode::HybridPaged;
             if (plan.vram_slots > 0) != (slab_ptr != 0)
                 || (plan.vram_slots > 0) != (gpu_vram_maps_ptr != 0)
-                || (plan.host_slots > 0) != host_slab.is_some()
                 || (plan.host_slots > 0) != (gpu_host_maps_ptr != 0)
                 || (plan.scratch_slots > 0) != (scratch_ptr != 0)
                 || is_hybrid != (gpu_hit_counts_ptr != 0)
@@ -702,16 +707,6 @@ impl SlabPool {
                 return Err(LoaderError::InvalidArgument(
                     "load buffer pointers do not match planned layout".into(),
                 ));
-            }
-            if let Some(ref hb) = host_slab
-                && (hb.is_closed() || hb.size() < plan.total_mapped_host_bytes)
-            {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "host_slab must be open and at least {}B (got {}B, closed={})",
-                    plan.total_mapped_host_bytes,
-                    hb.size(),
-                    hb.is_closed()
-                )));
             }
             let ordered_groups = g
                 .group_order
@@ -742,11 +737,6 @@ impl SlabPool {
         let max_slots = plan.vram_slots;
         let host_slots = plan.host_slots;
         let scratch_slots = plan.scratch_slots;
-        let host_lease = match host_slab {
-            Some(ref hb) => Some(Arc::new(hb.lease(None)?)),
-            None => None,
-        };
-        let host_base = host_lease.as_ref().map_or(0, |hl| hl.host_ptr());
         let n_off = setup.num_offset_tables;
         let has_payload = n_off > 0;
 
@@ -825,8 +815,11 @@ impl SlabPool {
             }
         }
 
-        // RAII guard ensures `copy_stream` is synchronized on both `Err` and panic unwind
-        // before `host_lease` or caller-owned GPU slabs can be released.
+        // Declare `host_buf` / `host_lease` BEFORE `sync_guard` so reverse-order Rust drop
+        // guarantees `sync_guard` drains `copy_stream` before any `MappedHostBuffer` unregisters
+        // or frees on `Err` or panic unwind.
+        let mut host_buf: Option<Arc<MappedHostBuffer>> = None;
+        let mut host_lease: Option<Arc<MappedHostLease>> = None;
         let mut last_ticket = 0u64;
         let mut sync_guard = crate::host_store::StreamSyncGuard {
             tickets: &self.tickets,
@@ -868,18 +861,54 @@ impl SlabPool {
                 last_ticket = last_ticket.max(tp);
             }
         }
-        if !host_targets.is_empty() {
-            let hl = host_lease
-                .as_ref()
-                .expect("host_lease present when host_targets non-empty");
-            // SAFETY: `hl` pins `host_base` for `hl.size()` bytes, and `mutating == true`
-            // guarantees exclusive mutable access during `load()`.
-            let host_buf =
-                unsafe { std::slice::from_raw_parts_mut(host_base as *mut u8, hl.size()) };
-            self.host
-                .populate_weights_into_slice(host_buf, &host_targets)?;
+        if host_slots > 0 {
+            let rt = self.tickets.runtime();
+            let host_bytes = plan.total_mapped_host_bytes;
+            let (hb, lease) = match rt.backend() {
+                GpuBackendKind::Cuda | GpuBackendKind::Fake => {
+                    // Allocate plain OS RAM first (0ms anonymous mmap + 2 MiB THP hint on Linux;
+                    // VirtualAlloc on Windows), populate in parallel via `IoPool` so page faults
+                    // hide behind NVMe I/O and `O_DIRECT` writes straight into the region, then
+                    // pin/map once with `HostRegister(PORTABLE | MAPPED)`.
+                    let mut region = AlignedRegion::allocate(host_bytes)?;
+                    if !host_targets.is_empty() {
+                        let dst = &mut region.as_mut_slice()[..host_bytes];
+                        self.host.populate_weights_into_slice(dst, &host_targets)?;
+                    }
+                    {
+                        let _dev =
+                            DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
+                        region.register_mapped(Arc::clone(rt))?;
+                    }
+                    let hb = Arc::new(MappedHostBuffer::from_registered_region(
+                        region, host_bytes,
+                    )?);
+                    let lease = Arc::new(hb.lease(None)?);
+                    (hb, lease)
+                }
+                GpuBackendKind::Hip => {
+                    // Preserve zero-initialized `HIP_HOST_MALLOC_COHERENT` until
+                    // `hipHostRegister(MAPPED)` is verified on live AMD hardware.
+                    let hb = {
+                        let _dev =
+                            DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
+                        Arc::new(MappedHostBuffer::alloc(Arc::clone(rt), host_bytes)?)
+                    };
+                    let lease = Arc::new(hb.lease(None)?);
+                    if !host_targets.is_empty() {
+                        // SAFETY: `MappedHostBuffer::alloc` zero-initialized all `host_bytes`
+                        // bytes, `lease` pins `hb`, and `hb` is exclusively owned prior to return.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(lease.host_ptr() as *mut u8, host_bytes)
+                        };
+                        self.host.populate_weights_into_slice(dst, &host_targets)?;
+                    }
+                    (hb, lease)
+                }
+            };
+            host_buf = Some(hb);
+            host_lease = Some(lease);
         }
-        let mut map_dma = false;
         let map_ticket = self.upload_maps_and_offsets(
             gpu_vram_maps_ptr,
             gpu_host_maps_ptr,
@@ -887,12 +916,9 @@ impl SlabPool {
             gpu_host_offsets_ptr,
             &state,
             copy_stream,
-            &mut map_dma,
-        );
-        if map_dma {
-            sync_guard.armed = true;
-        }
-        last_ticket = last_ticket.max(map_ticket?);
+            &mut sync_guard.armed,
+        )?;
+        last_ticket = last_ticket.max(map_ticket);
         if last_ticket != 0 {
             self.tickets.sync_host(last_ticket)?;
         }
@@ -924,7 +950,7 @@ impl SlabPool {
         g.access_step = 0;
         g.scratch_reader_ticket = vec![0; scratch_slots];
         g.scratch_active = vec![false; scratch_slots];
-        Ok(())
+        Ok(host_buf)
     }
 
     /// Release all GPU slabs, mapped host lease, and poisoned state at a step
@@ -2382,24 +2408,23 @@ mod tests {
         let p_hyb = pool.plan(Some(2), None, 2).unwrap();
         let mut vram_slab = vec![0u8; p_hyb.vram_slots * stride];
         let mut scratch_slab = vec![0u8; p_hyb.scratch_slots * stride];
-        let host_slab =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_hyb.total_mapped_host_bytes).unwrap());
         let mut gpu_vmap = vec![-1i32; 6];
         let mut gpu_hmap = vec![-1i32; 6];
         let mut gpu_counts = vec![0i32; 6];
 
-        pool.load(SlabLoadArgs {
-            plan_id: p_hyb.plan_id,
-            slab_ptr: vram_slab.as_mut_ptr() as usize,
-            scratch_ptr: scratch_slab.as_mut_ptr() as usize,
-            host_slab: Some(Arc::clone(&host_slab)),
-            gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
-            gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
-            copy_stream: copy,
-            ..Default::default()
-        })
-        .unwrap();
+        let host_slab = pool
+            .load(SlabLoadArgs {
+                plan_id: p_hyb.plan_id,
+                slab_ptr: vram_slab.as_mut_ptr() as usize,
+                scratch_ptr: scratch_slab.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("hybrid load returns mapped host_slab");
         assert_eq!(store.stats().tier2a_entries, 0);
         assert_eq!(gpu_vmap, vec![0, 1, -1, -1, -1, -1]);
         assert_eq!(gpu_hmap, vec![-1, -1, 0, 1, 2, 3]);
@@ -2472,7 +2497,6 @@ mod tests {
         pool.register_group(0, wids).unwrap();
 
         let mut vram_slab = vec![0u8; 2 * stride];
-        let host_slab = Arc::new(MappedHostBuffer::alloc(gpu.clone(), 3 * stride).unwrap());
         let mut gpu_vmap = vec![-1i32; 4];
         let mut gpu_hmap = vec![-1i32; 4];
         let mut gpu_counts = vec![0i32; 4];
@@ -2483,7 +2507,6 @@ mod tests {
         pool.load(SlabLoadArgs {
             plan_id: p1.plan_id,
             slab_ptr: vram_slab.as_mut_ptr() as usize,
-            host_slab: Some(Arc::clone(&host_slab)),
             gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
             gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
             gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
@@ -2516,7 +2539,6 @@ mod tests {
         pool.load(SlabLoadArgs {
             plan_id: p2.plan_id,
             slab_ptr: vram_slab.as_mut_ptr() as usize,
-            host_slab: Some(Arc::clone(&host_slab)),
             gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
             gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
             gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
@@ -2551,20 +2573,18 @@ mod tests {
             let pool = SlabPool::new(store, ring, stride).unwrap();
             pool.register_group(0, wids).unwrap();
             let p = pool.plan(Some(2), None, 1).unwrap();
-            let host_slab =
-                Arc::new(MappedHostBuffer::alloc(gpu.clone(), p.total_mapped_host_bytes).unwrap());
-            pool.load(SlabLoadArgs {
-                plan_id: p.plan_id,
-                slab_ptr: vram_slab.as_mut_ptr() as usize,
-                scratch_ptr: scratch_slab.as_mut_ptr() as usize,
-                host_slab: Some(host_slab),
-                gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
-                gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
-                gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
-                copy_stream: copy,
-                ..Default::default()
-            })
-            .unwrap();
+            let _host_slab = pool
+                .load(SlabLoadArgs {
+                    plan_id: p.plan_id,
+                    slab_ptr: vram_slab.as_mut_ptr() as usize,
+                    scratch_ptr: scratch_slab.as_mut_ptr() as usize,
+                    gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
+                    gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
+                    gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
+                    copy_stream: copy,
+                    ..Default::default()
+                })
+                .unwrap();
             gpu.set_auto_ready(false);
             let sc = pool.stage_scratch(0, &[2], copy, comp).unwrap();
             pool.release_scratch(&[sc.pairs[0].1], comp).unwrap();
@@ -2590,7 +2610,6 @@ mod tests {
 
         let mut vram_slab = vec![0u8; 2 * stride];
         let mut scratch_slab = vec![0u8; stride];
-        let host_slab = Arc::new(MappedHostBuffer::alloc(gpu.clone(), 3 * stride).unwrap());
         let mut gpu_vmap = vec![-1i32; 4];
         let mut gpu_hmap = vec![-1i32; 4];
         let mut gpu_counts = vec![0i32; 4];
@@ -2604,7 +2623,6 @@ mod tests {
                 plan_id: p.plan_id,
                 slab_ptr: vram_slab.as_mut_ptr() as usize,
                 scratch_ptr: scratch_slab.as_mut_ptr() as usize,
-                host_slab: Some(Arc::clone(&host_slab)),
                 gpu_vram_maps_ptr: gpu_vmap.as_mut_ptr() as usize,
                 gpu_host_maps_ptr: gpu_hmap.as_mut_ptr() as usize,
                 gpu_hit_counts_ptr: gpu_counts.as_mut_ptr() as usize,
@@ -2736,19 +2754,18 @@ mod tests {
         // 2. Zero-VRAM tight-packed host.
         let p_zero = pool.plan(Some(0), None, 0).unwrap();
         assert_eq!(p_zero.host_payload_bytes, 1536);
-        let h_zero =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_zero.total_mapped_host_bytes).unwrap());
         let mut hmap = vec![-1i32; 8];
         let mut hoff = vec![0i64; 2 * p_zero.host_slots];
-        pool.load(SlabLoadArgs {
-            plan_id: p_zero.plan_id,
-            host_slab: Some(Arc::clone(&h_zero)),
-            gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
-            copy_stream: copy,
-            gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
-            ..Default::default()
-        })
-        .unwrap();
+        let h_zero = pool
+            .load(SlabLoadArgs {
+                plan_id: p_zero.plan_id,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                copy_stream: copy,
+                gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("zero-vram load returns mapped host_slab");
         let off7 = hoff[7] as usize;
         let got7 = unsafe {
             std::slice::from_raw_parts(
@@ -2770,8 +2787,6 @@ mod tests {
         let mut v_pay = vec![0u8; p.vram_payload_bytes];
         let mut sc_meta = vec![0u8; p.scratch_slots * meta_stride];
         let mut sc_pay = vec![0u8; p.scratch_payload_bytes];
-        let host_slab =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p.total_mapped_host_bytes).unwrap());
         let mut vmap = vec![-1i32; 8];
         let mut hmap = vec![-1i32; 8];
         let mut counts = vec![0i32; 8];
@@ -2779,22 +2794,23 @@ mod tests {
         let mut hoff = vec![0i64; 2 * p.host_slots];
         let mut scoff = vec![0i64; 2 * p.scratch_slots];
 
-        pool.load(SlabLoadArgs {
-            plan_id: p.plan_id,
-            slab_ptr: v_meta.as_mut_ptr() as usize,
-            scratch_ptr: sc_meta.as_mut_ptr() as usize,
-            host_slab: Some(Arc::clone(&host_slab)),
-            gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
-            gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
-            copy_stream: copy,
-            vram_payload_ptr: v_pay.as_mut_ptr() as usize,
-            scratch_payload_ptr: sc_pay.as_mut_ptr() as usize,
-            gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
-            gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
-            gpu_scratch_offsets_ptr: scoff.as_mut_ptr() as usize,
-        })
-        .unwrap();
+        let host_slab = pool
+            .load(SlabLoadArgs {
+                plan_id: p.plan_id,
+                slab_ptr: v_meta.as_mut_ptr() as usize,
+                scratch_ptr: sc_meta.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+                scratch_payload_ptr: sc_pay.as_mut_ptr() as usize,
+                gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+                gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
+                gpu_scratch_offsets_ptr: scoff.as_mut_ptr() as usize,
+            })
+            .unwrap()
+            .expect("hybrid split-arena load returns mapped host_slab");
 
         let check_all = |vm: &[i32], hm: &[i32], vo: &[i64], ho: &[i64], vm_b: &[u8], vp: &[u8]| {
             for i in 0..8usize {
@@ -2875,8 +2891,6 @@ mod tests {
 
         let p = pool.plan(Some(2), None, 0).unwrap();
         let mut vram_slab = vec![0u8; p.vram_slots * stride];
-        let host_slab =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p.total_mapped_host_bytes).unwrap());
         let mut vmap = vec![-1i32; 5];
         let mut hmap = vec![-1i32; 5];
         let mut counts = vec![0i32; 5];
@@ -2884,7 +2898,6 @@ mod tests {
         pool.load(SlabLoadArgs {
             plan_id: p.plan_id,
             slab_ptr: vram_slab.as_mut_ptr() as usize,
-            host_slab: Some(Arc::clone(&host_slab)),
             gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
             gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
             gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
@@ -2978,8 +2991,6 @@ mod tests {
         let mut v_pay = vec![0u8; p.vram_payload_bytes];
         let mut sc_meta = vec![0u8; p.scratch_slots * meta_stride];
         let mut sc_pay = vec![0u8; p.scratch_payload_bytes];
-        let host_slab =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p.total_mapped_host_bytes).unwrap());
         let mut vmap = vec![-1i32; n];
         let mut hmap = vec![-1i32; n];
         let mut counts = vec![0i32; n];
@@ -2987,22 +2998,23 @@ mod tests {
         let mut hoff = vec![0i64; 2 * p.host_slots];
         let mut scoff = vec![0i64; 2 * p.scratch_slots];
 
-        pool.load(SlabLoadArgs {
-            plan_id: p.plan_id,
-            slab_ptr: v_meta.as_mut_ptr() as usize,
-            scratch_ptr: sc_meta.as_mut_ptr() as usize,
-            host_slab: Some(Arc::clone(&host_slab)),
-            gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
-            gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
-            copy_stream: copy,
-            vram_payload_ptr: v_pay.as_mut_ptr() as usize,
-            scratch_payload_ptr: sc_pay.as_mut_ptr() as usize,
-            gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
-            gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
-            gpu_scratch_offsets_ptr: scoff.as_mut_ptr() as usize,
-        })
-        .unwrap();
+        let host_slab = pool
+            .load(SlabLoadArgs {
+                plan_id: p.plan_id,
+                slab_ptr: v_meta.as_mut_ptr() as usize,
+                scratch_ptr: sc_meta.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+                scratch_payload_ptr: sc_pay.as_mut_ptr() as usize,
+                gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+                gpu_host_offsets_ptr: hoff.as_mut_ptr() as usize,
+                gpu_scratch_offsets_ptr: scoff.as_mut_ptr() as usize,
+            })
+            .unwrap()
+            .expect("rebalance load returns mapped host_slab");
 
         let verify_all = |vm: &[i32], hm: &[i32], vo: &[i64], ho: &[i64], vmb: &[u8], vp: &[u8]| {
             for i in 0..n {
@@ -3268,22 +3280,23 @@ mod tests {
         let mut voff = vec![0i64; 3 * p_all.vram_slots];
         let h2d_before = gpu.stats().h2d_calls;
         let ev_before = gpu.stats().events_recorded;
-        pool.load(SlabLoadArgs {
-            plan_id: p_all.plan_id,
-            slab_ptr: v_meta.as_mut_ptr() as usize,
-            scratch_ptr: 0,
-            host_slab: None,
-            gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: 0,
-            gpu_hit_counts_ptr: 0,
-            copy_stream: copy,
-            vram_payload_ptr: v_pay.as_mut_ptr() as usize,
-            scratch_payload_ptr: 0,
-            gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
-            gpu_host_offsets_ptr: 0,
-            gpu_scratch_offsets_ptr: 0,
-        })
-        .unwrap();
+        let h_all = pool
+            .load(SlabLoadArgs {
+                plan_id: p_all.plan_id,
+                slab_ptr: v_meta.as_mut_ptr() as usize,
+                scratch_ptr: 0,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: 0,
+                gpu_hit_counts_ptr: 0,
+                copy_stream: copy,
+                vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+                scratch_payload_ptr: 0,
+                gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+                gpu_host_offsets_ptr: 0,
+                gpu_scratch_offsets_ptr: 0,
+            })
+            .unwrap();
+        assert!(h_all.is_none());
         let h2d_all = gpu.stats().h2d_calls - h2d_before;
         let ev_all = gpu.stats().events_recorded - ev_before;
         // 1,280 experts (~245 KiB meta + ~1 MiB payload) -> <= 10 H2D calls total (vs 2,562 sequential)!
@@ -3316,25 +3329,24 @@ mod tests {
         let mut hcnt = vec![0i32; total];
         let mut hvoff = vec![0i64; 3 * p_hyb.vram_slots];
         let mut hhoff = vec![0i64; 3 * p_hyb.host_slots];
-        let host_slab =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_hyb.total_mapped_host_bytes).unwrap());
         let h2d_before = gpu.stats().h2d_calls;
-        pool.load(SlabLoadArgs {
-            plan_id: p_hyb.plan_id,
-            slab_ptr: hv_meta.as_mut_ptr() as usize,
-            scratch_ptr: 0,
-            host_slab: Some(Arc::clone(&host_slab)),
-            gpu_vram_maps_ptr: hvmap.as_mut_ptr() as usize,
-            gpu_host_maps_ptr: hhmap.as_mut_ptr() as usize,
-            gpu_hit_counts_ptr: hcnt.as_mut_ptr() as usize,
-            copy_stream: copy,
-            vram_payload_ptr: hv_pay.as_mut_ptr() as usize,
-            scratch_payload_ptr: 0,
-            gpu_vram_offsets_ptr: hvoff.as_mut_ptr() as usize,
-            gpu_host_offsets_ptr: hhoff.as_mut_ptr() as usize,
-            gpu_scratch_offsets_ptr: 0,
-        })
-        .unwrap();
+        let host_slab = pool
+            .load(SlabLoadArgs {
+                plan_id: p_hyb.plan_id,
+                slab_ptr: hv_meta.as_mut_ptr() as usize,
+                scratch_ptr: 0,
+                gpu_vram_maps_ptr: hvmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hhmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: hcnt.as_mut_ptr() as usize,
+                copy_stream: copy,
+                vram_payload_ptr: hv_pay.as_mut_ptr() as usize,
+                scratch_payload_ptr: 0,
+                gpu_vram_offsets_ptr: hvoff.as_mut_ptr() as usize,
+                gpu_host_offsets_ptr: hhoff.as_mut_ptr() as usize,
+                gpu_scratch_offsets_ptr: 0,
+            })
+            .unwrap()
+            .expect("hybrid load returns mapped host_slab");
         let h2d_hyb = gpu.stats().h2d_calls - h2d_before;
         assert!(
             h2d_hyb <= 20,
@@ -3386,15 +3398,13 @@ mod tests {
         drop(f);
 
         let p_fail = pool.plan(Some(total / 2), None, 0).unwrap();
-        let host_slab_fail =
-            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_fail.total_mapped_host_bytes).unwrap());
+        let reg_before_fail = gpu.stats().registered_regions;
         let syncs_before = gpu.stats().stream_syncs;
         let err = pool
             .load(SlabLoadArgs {
                 plan_id: p_fail.plan_id,
                 slab_ptr: hv_meta.as_mut_ptr() as usize,
                 scratch_ptr: 0,
-                host_slab: Some(Arc::clone(&host_slab_fail)),
                 gpu_vram_maps_ptr: hvmap.as_mut_ptr() as usize,
                 gpu_host_maps_ptr: hhmap.as_mut_ptr() as usize,
                 gpu_hit_counts_ptr: hcnt.as_mut_ptr() as usize,
@@ -3411,7 +3421,71 @@ mod tests {
         assert_eq!(pool.stats().max_slots, 0);
         assert_eq!(pool.stats().host_slots, 0);
         assert!(!pool.stats().poisoned);
-        drop(host_slab_fail);
         assert_eq!(gpu.stats().live_mapped_allocs, 0);
+        assert_eq!(gpu.stats().registered_regions, reg_before_fail);
+    }
+
+    #[test]
+    fn failed_host_register_during_load_syncs_vram_dma_and_leaks_nothing() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 32).unwrap());
+        let store = make_store(&gpu);
+        let stride = 64usize;
+        let wids: Vec<WeightId> = (0u8..4)
+            .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![90 + i; stride]))))
+            .collect();
+        let pool = SlabPool::new(store.clone(), ring, stride).unwrap();
+        pool.register_group(0, wids).unwrap();
+
+        let p = pool.plan(Some(2), None, 0).unwrap();
+        let mut vram_slab = vec![0u8; p.vram_slots * stride];
+        let mut vmap = vec![-1i32; 4];
+        let mut hmap = vec![-1i32; 4];
+        let mut counts = vec![0i32; 4];
+        let (copy, comp) = (StreamHandle(2), StreamHandle(1));
+
+        // Inject HostRegister(Mapped) failure after VRAM H2D DMAs were enqueued.
+        gpu.set_fail_host_register(true);
+        let syncs_before = gpu.stats().stream_syncs;
+        let err = pool
+            .load(SlabLoadArgs {
+                plan_id: p.plan_id,
+                slab_ptr: vram_slab.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, LoaderError::Gpu(_)));
+        assert!(gpu.stats().stream_syncs > syncs_before);
+        assert_eq!(pool.stats().max_slots, 0);
+        assert_eq!(pool.stats().host_slots, 0);
+        assert!(!pool.stats().poisoned);
+        assert_eq!(gpu.stats().live_mapped_allocs, 0);
+        assert_eq!(gpu.stats().registered_regions, 0);
+
+        // Recover cleanly once HostRegister succeeds again.
+        gpu.set_fail_host_register(false);
+        let p2 = pool.plan(Some(2), None, 0).unwrap();
+        let host_slab = pool
+            .load(SlabLoadArgs {
+                plan_id: p2.plan_id,
+                slab_ptr: vram_slab.as_mut_ptr() as usize,
+                gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: counts.as_mut_ptr() as usize,
+                copy_stream: copy,
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("recovered load returns host_slab");
+        assert_eq!(gpu.stats().live_mapped_allocs, 1);
+        pool.unload(&[comp, copy]).unwrap();
+        drop(host_slab);
+        store.clear_idle().unwrap();
+        assert_eq!(gpu.stats().live_mapped_allocs, 0);
+        assert_eq!(gpu.stats().registered_regions, 0);
     }
 }
