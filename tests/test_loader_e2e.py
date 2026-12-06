@@ -242,7 +242,7 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
 
-def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Path) -> None:
+def test_expert_pool_full_vram_miss_list_waves_ewma_and_reload(tmp_path: Path) -> None:
     torch.manual_seed(11)
     schema = SlotSchema({"up": 128, "scale": (torch.float32, (8,))})
 
@@ -258,67 +258,66 @@ def test_expert_pool_full_vram_miss_list_waves_policies_and_reload(tmp_path: Pat
     save_file(raw_tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    for policy in ("s3_fifo", "w_tinylfu", "lru"):
-        rt, ring, host = _make_fake_host()
-        pool = SlabPool(host, schema, device="cpu", policy=policy, tickets=ring)
+    rt, ring, host = _make_fake_host()
+    pool = SlabPool(host, schema, device="cpu", tickets=ring)
+    for layer in range(2):
+        pool.register_group(
+            f"L{layer}",
+            [
+                {
+                    "up": idx[f"L{layer}.e{eid}.up"],
+                    "scale": idx[f"L{layer}.e{eid}.scale"],
+                }
+                for eid in range(4)
+            ],
+        )
+
+    # Full-VRAM views(): 0 per-layer calls, exact contents, 1 exit event!
+    pool.load(max_slots=8, scratch_slots=2)
+    with pool.views() as ev:
+        assert pool.is_all_vram and ev.vram_views is not None and ev.host_views is None
         for layer in range(2):
-            pool.register_group(
-                f"L{layer}",
-                [
-                    {
-                        "up": idx[f"L{layer}.e{eid}.up"],
-                        "scale": idx[f"L{layer}.e{eid}.scale"],
-                    }
-                    for eid in range(4)
-                ],
-            )
+            smap = ev.vram_slot_maps[f"L{layer}"]
+            for eid in range(4):
+                sid = int(smap[eid].item())
+                assert sid >= 0
+                expected_up = raw_tensors[f"L{layer}.e{eid}.up"]
+                torch.testing.assert_close(
+                    ev.vram_views["up"][sid, : expected_up.nbytes], expected_up
+                )
+                torch.testing.assert_close(
+                    ev.vram_views["scale"][sid], raw_tensors[f"L{layer}.e{eid}.scale"]
+                )
+        with pytest.raises(RuntimeError, match="cannot unload"):
+            pool.unload()
+        ev_before = rt.fake_stats()["events_recorded"]
+    assert rt.fake_stats()["events_recorded"] - ev_before == 1
 
-        # Full-VRAM views(): 0 per-layer calls, exact contents, 1 exit event!
-        pool.load(max_slots=8, scratch_slots=2)
-        with pool.views() as ev:
-            assert pool.is_all_vram and ev.vram_views is not None and ev.host_views is None
-            for layer in range(2):
-                smap = ev.vram_slot_maps[f"L{layer}"]
-                for eid in range(4):
-                    sid = int(smap[eid].item())
-                    assert sid >= 0
-                    expected_up = raw_tensors[f"L{layer}.e{eid}.up"]
-                    torch.testing.assert_close(
-                        ev.vram_views["up"][sid, : expected_up.nbytes], expected_up
-                    )
-                    torch.testing.assert_close(
-                        ev.vram_views["scale"][sid], raw_tensors[f"L{layer}.e{eid}.scale"]
-                    )
-            with pytest.raises(RuntimeError, match="cannot unload"):
-                pool.unload()
-            ev_before = rt.fake_stats()["events_recorded"]
-        assert rt.fake_stats()["events_recorded"] - ev_before == 1
+    # Step-boundary reload to 3 VRAM slots + 6 host slots (5 cold + 1 spare) + 2 scratch!
+    pool.load(max_slots=3, scratch_slots=2)
+    assert pool.stats()["max_slots"] == 3 and pool.stats()["host_slots"] == 6
 
-        # Step-boundary reload to 3 VRAM slots + 6 host slots (5 cold + 1 spare) + 2 scratch!
-        pool.load(max_slots=3, scratch_slots=2)
-        assert pool.stats()["max_slots"] == 3 and pool.stats()["host_slots"] == 6
+    # Pin L0[0], run prefill scratch waves(), then promote hot L1[2] into VRAM!
+    assert pool.pin("L0", [0]) == 1
+    saw_scratch = False
+    with pool.waves("L1", [0, 1, 2, 3]) as ws:
+        for w in ws:
+            saw_scratch = saw_scratch or w.in_scratch
+            for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
+                torch.testing.assert_close(
+                    w.views["scale"][sid], raw_tensors[f"L1.e{eid}.scale"]
+                )
+    assert saw_scratch
+    assert int(pool.vram_slot_maps["L0"][0].item()) >= 0
 
-        # Pin L0[0], run prefill scratch waves(), then promote hot L1[2] into VRAM!
-        assert pool.pin("L0", [0]) == 1
-        saw_scratch = False
-        with pool.waves("L1", [0, 1, 2, 3]) as ws:
-            for w in ws:
-                saw_scratch = saw_scratch or w.in_scratch
-                for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
-                    torch.testing.assert_close(
-                        w.views["scale"][sid], raw_tensors[f"L1.e{eid}.scale"]
-                    )
-        assert saw_scratch
-        assert int(pool.vram_slot_maps["L0"][0].item()) >= 0
-
-        pool.hit_counts["L1"][2] = 16
-        assert pool.promote(max_promotions=1) == 1
-        sid = int(pool.vram_slot_maps["L1"][2].item())
-        assert sid >= 0 and pool.vram_views is not None
-        torch.testing.assert_close(pool.vram_views["scale"][sid], raw_tensors["L1.e2.scale"])
-        assert int(pool.vram_slot_maps["L0"][0].item()) >= 0  # pinned survived promote!
-        pool.unpin("L0", [0])
-        pool.unload()
+    pool.hit_counts["L1"][2] = 16
+    assert pool.promote(max_promotions=1) == 1
+    sid = int(pool.vram_slot_maps["L1"][2].item())
+    assert sid >= 0 and pool.vram_views is not None
+    torch.testing.assert_close(pool.vram_views["scale"][sid], raw_tensors["L1.e2.scale"])
+    assert int(pool.vram_slot_maps["L0"][0].item()) >= 0  # pinned survived promote!
+    pool.unpin("L0", [0])
+    pool.unload()
 
 
 @GPU

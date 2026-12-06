@@ -45,6 +45,21 @@ impl ArenaBudgetParams {
     }
 }
 
+/// One uniform physical VRAM page (`page_bytes`) owned by a size class, holding its active slots.
+#[derive(Debug, Clone)]
+pub struct VramPage {
+    pub offset: usize,
+    pub class_id: usize,
+    pub slots: Vec<usize>,
+}
+
+/// One uniform physical Host page (`page_bytes`) owned by a size class.
+#[derive(Debug, Clone, Copy)]
+pub struct HostPage {
+    pub offset: usize,
+    pub class_id: usize,
+}
+
 /// Concrete VRAM + mapped-host layout produced by Rust and kept inside `SlabPool`
 /// until consumed by `load()`.
 #[derive(Debug, Clone, Default)]
@@ -62,12 +77,17 @@ pub struct ArenaPlan {
     pub host_payload_bytes: usize,
     pub total_vram_bytes: usize,
     pub total_mapped_host_bytes: usize,
+    pub class_chunks: Vec<usize>,
+    pub class_cpp: Vec<usize>,
+    pub class_tail_chunk_offset: Vec<usize>,
     pub item_class: Vec<usize>,
-    pub vram_slot_class: Vec<Option<usize>>,
     pub vram_slot_chunk_offset: Vec<usize>,
     pub host_slot_chunk_offset: Vec<usize>,
     pub spare_host_slot_per_class: Vec<Option<usize>>,
     pub initial_item_slot: Vec<std::result::Result<usize, usize>>,
+    pub vram_pages: Vec<VramPage>,
+    pub host_pages: Vec<HostPage>,
+    pub spare_host_page_offset: Option<usize>,
 }
 
 /// Lightweight sizing summary returned from `SlabPool::plan()` to Python so callers
@@ -216,7 +236,6 @@ pub fn plan_fixed_stride(
         total_vram_bytes: vram_bytes_for(vram_slots),
         total_mapped_host_bytes: host_slots * stride,
         item_class: vec![0; total_items],
-        vram_slot_class: vec![Some(0); vram_slots],
         spare_host_slot_per_class: vec![is_hybrid.then_some(cold)],
         initial_item_slot: (0..total_items)
             .map(|i| {
@@ -349,6 +368,8 @@ fn plan_packed(
         },
         max_chunk_bytes,
         num_classes: class_chunks.len(),
+        class_chunks: class_chunks.to_vec(),
+        class_cpp: vec![1; class_chunks.len()],
         item_class: item_class.to_vec(),
         spare_host_slot_per_class: vec![None; class_chunks.len()],
         ..Default::default()
@@ -358,7 +379,6 @@ fn plan_packed(
         plan.initial_vram_items = total;
         plan.vram_payload_bytes = cursor;
         plan.total_vram_bytes = total * (params.meta_stride + off_b) + cursor + map_bytes;
-        plan.vram_slot_class = item_class.iter().copied().map(Some).collect();
         plan.vram_slot_chunk_offset = offsets;
         plan.initial_item_slot = (0..total).map(Ok).collect();
     } else {
@@ -462,6 +482,78 @@ fn apportion_vram_pages(
     pages
 }
 
+/// Exact `(min_vram_items, max_vram_items)` achievable across `total_vram_pages` under any
+/// cross-class page flip, accounting for at most one partial page (`counts[c] % cpp[c]`)
+/// per class so `rebalance()` never needs GPU buffer reallocation.
+fn resident_slot_bounds(
+    class_chunks: &[usize],
+    counts: &[usize],
+    page_bytes: usize,
+    total_vram_pages: usize,
+) -> (usize, usize) {
+    let mut page_weights: Vec<(usize, usize)> = Vec::with_capacity(class_chunks.len() * 2);
+    for (&cb, &cnt) in class_chunks.iter().zip(counts) {
+        if cnt == 0 {
+            continue;
+        }
+        let cpp = (page_bytes / cb).max(1);
+        let full = cnt / cpp;
+        let rem = cnt % cpp;
+        if full > 0 {
+            page_weights.push((cpp, full));
+        }
+        if rem > 0 {
+            page_weights.push((rem, 1));
+        }
+    }
+    let pick = |weights: &[(usize, usize)]| -> usize {
+        let (mut items, mut rem) = (0usize, total_vram_pages);
+        for &(w, n) in weights {
+            if rem == 0 {
+                break;
+            }
+            let take = rem.min(n);
+            items += take * w;
+            rem -= take;
+        }
+        items
+    };
+    page_weights.sort_unstable_by_key(|&(w, _)| std::cmp::Reverse(w));
+    let max_vram = pick(&page_weights);
+    page_weights.reverse();
+    let min_vram = pick(&page_weights);
+    (min_vram, max_vram)
+}
+
+/// Exact `(vram_slots, host_slots)` metadata headroom for a `HybridPaged` layout.
+fn hybrid_slot_counts(
+    class_chunks: &[usize],
+    counts: &[usize],
+    page_bytes: usize,
+    total_vram_pages: usize,
+    vram_items: usize,
+    host_items: usize,
+) -> (usize, usize) {
+    if host_items == 0 {
+        return (vram_items, 0);
+    }
+    let k = class_chunks.len();
+    if k == 1 {
+        return (vram_items, host_items + 1);
+    }
+    let total = vram_items + host_items;
+    let (min_v, max_v) = resident_slot_bounds(class_chunks, counts, page_bytes, total_vram_pages);
+    let max_cpp = class_chunks
+        .iter()
+        .map(|&cb| (page_bytes / cb).max(1))
+        .max()
+        .unwrap_or(1);
+    (
+        max_v.max(vram_items),
+        (total - min_v).max(host_items) + k + max_cpp,
+    )
+}
+
 /// O(#classes) hybrid sizing probe used inside binary search (zero per-item allocations).
 fn hybrid_totals(
     class_chunks: &[usize],
@@ -478,10 +570,17 @@ fn hybrid_totals(
         .map(|c| (vram_pages[c] * (page_bytes / class_chunks[c]).max(1)).min(counts[c]))
         .sum();
     let host_items = total - vram_items;
-    let host_slots = if host_items == 0 { 0 } else { host_items + k };
+    let (vram_slots, host_slots) = hybrid_slot_counts(
+        class_chunks,
+        counts,
+        page_bytes,
+        total_vram_pages,
+        vram_items,
+        host_items,
+    );
     let vram_payload = vram_pages.iter().sum::<usize>().saturating_mul(page_bytes);
     let off_b = params.offset_bytes_per_slot();
-    let total_vram = vram_items
+    let total_vram = vram_slots
         .saturating_mul(params.meta_stride + off_b)
         .saturating_add(vram_payload)
         .saturating_add(host_slots.saturating_mul(off_b))
@@ -501,90 +600,110 @@ fn build_hybrid_plan(
     let total = item_class.len();
     let k = class_chunks.len();
     let max_chunk_bytes = *class_chunks.last().unwrap_or(&PAYLOAD_ALIGN);
-    let vram_pages = apportion_vram_pages(class_chunks, counts, page_bytes, total_vram_pages);
+    let vram_pages_per_class =
+        apportion_vram_pages(class_chunks, counts, page_bytes, total_vram_pages);
+    let class_cpp: Vec<usize> = class_chunks
+        .iter()
+        .map(|&cb| (page_bytes / cb).max(1))
+        .collect();
 
     let mut vram_cap = vec![0usize; k];
-    let mut class_vram_free: Vec<Vec<usize>> = vec![Vec::new(); k];
+    let mut class_vram_free: Vec<Vec<(usize, usize)>> = vec![Vec::new(); k];
     let mut class_host_free: Vec<Vec<usize>> = vec![Vec::new(); k];
+    let mut vram_pages: Vec<VramPage> = Vec::new();
+    let mut host_pages: Vec<HostPage> = Vec::new();
     let (mut vram_cursor, mut host_cursor) = (0usize, 0usize);
     let (mut vram_items, mut host_items) = (0usize, 0usize);
 
-    let push_pages = |cursor: &mut usize,
-                      out: &mut Vec<usize>,
-                      n_pages: usize,
-                      cpp: usize,
-                      cb: usize|
-     -> Result<()> {
-        for _ in 0..n_pages {
-            for j in 0..cpp {
-                out.push(*cursor + j * cb);
-            }
-            *cursor = cursor
-                .checked_add(page_bytes)
-                .ok_or_else(|| LoaderError::InvalidArgument("payload_bytes overflow".into()))?;
-        }
-        out.reverse();
-        Ok(())
-    };
-
     for c in 0..k {
-        let cb = class_chunks[c];
-        let cpp = (page_bytes / cb).max(1);
-        let vi = (vram_pages[c] * cpp).min(counts[c]);
+        let (cb, cpp) = (class_chunks[c], class_cpp[c]);
+        let vi = (vram_pages_per_class[c] * cpp).min(counts[c]);
         let hi = counts[c] - vi;
         vram_cap[c] = vi;
         vram_items += vi;
         host_items += hi;
-        push_pages(
-            &mut vram_cursor,
-            &mut class_vram_free[c],
-            vram_pages[c],
-            cpp,
-            cb,
-        )?;
-        push_pages(
-            &mut host_cursor,
-            &mut class_host_free[c],
-            hi.div_ceil(cpp),
-            cpp,
-            cb,
-        )?;
+        for _ in 0..vram_pages_per_class[c] {
+            let p_idx = vram_pages.len();
+            let p_off = vram_cursor;
+            vram_pages.push(VramPage {
+                offset: p_off,
+                class_id: c,
+                slots: Vec::with_capacity(cpp),
+            });
+            for j in 0..cpp {
+                class_vram_free[c].push((p_idx, p_off + j * cb));
+            }
+            vram_cursor = vram_cursor.checked_add(page_bytes).ok_or_else(|| {
+                LoaderError::InvalidArgument("vram_payload_bytes overflow".into())
+            })?;
+        }
+        class_vram_free[c].reverse();
+        for _ in 0..hi.div_ceil(cpp) {
+            let p_off = host_cursor;
+            host_pages.push(HostPage {
+                offset: p_off,
+                class_id: c,
+            });
+            for j in 0..cpp {
+                class_host_free[c].push(p_off + j * cb);
+            }
+            host_cursor = host_cursor.checked_add(page_bytes).ok_or_else(|| {
+                LoaderError::InvalidArgument("host_payload_bytes overflow".into())
+            })?;
+        }
+        class_host_free[c].reverse();
     }
 
-    let host_slots = if host_items == 0 { 0 } else { host_items + k };
-    let mut spare_offsets = Vec::with_capacity(k);
+    let (vram_slots, host_slots) = hybrid_slot_counts(
+        class_chunks,
+        counts,
+        page_bytes,
+        total_vram_pages,
+        vram_items,
+        host_items,
+    );
+
+    let mut class_tail_chunk_offset = Vec::with_capacity(k);
+    let mut spare_host_page_offset = None;
     if host_slots > 0 {
         for &cb in class_chunks {
-            spare_offsets.push(host_cursor);
+            class_tail_chunk_offset.push(host_cursor);
             host_cursor = host_cursor.checked_add(cb).ok_or_else(|| {
+                LoaderError::InvalidArgument("host_payload_bytes overflow".into())
+            })?;
+        }
+        if k > 1 {
+            spare_host_page_offset = Some(host_cursor);
+            host_cursor = host_cursor.checked_add(page_bytes).ok_or_else(|| {
                 LoaderError::InvalidArgument("host_payload_bytes overflow".into())
             })?;
         }
     }
 
     let mut placed_vram = vec![0usize; k];
-    let mut vram_slot_chunk_offset = vec![0usize; vram_items];
-    let mut vram_slot_class = vec![None; vram_items];
+    let mut vram_slot_chunk_offset = vec![0usize; vram_slots];
     let mut host_slot_chunk_offset = vec![0usize; host_slots];
     let mut initial_item_slot = Vec::with_capacity(total);
     let (mut next_v, mut next_h) = (0usize, 0usize);
 
     for &c in item_class {
         if placed_vram[c] < vram_cap[c] {
-            vram_slot_chunk_offset[next_v] = class_vram_free[c].pop().expect("vram quota verified");
-            vram_slot_class[next_v] = Some(c);
+            let (vp_idx, off) = class_vram_free[c].pop().expect("vram quota verified");
+            vram_slot_chunk_offset[next_v] = off;
+            vram_pages[vp_idx].slots.push(next_v);
             placed_vram[c] += 1;
             initial_item_slot.push(Ok(next_v));
             next_v += 1;
         } else {
-            host_slot_chunk_offset[next_h] = class_host_free[c].pop().expect("host quota verified");
+            let off = class_host_free[c].pop().expect("host quota verified");
+            host_slot_chunk_offset[next_h] = off;
             initial_item_slot.push(Err(next_h));
             next_h += 1;
         }
     }
 
     let mut spare_host_slot_per_class = vec![None; k];
-    for (c, &off) in spare_offsets.iter().enumerate() {
+    for (c, &off) in class_tail_chunk_offset.iter().enumerate() {
         host_slot_chunk_offset[next_h] = off;
         spare_host_slot_per_class[c] = Some(next_h);
         next_h += 1;
@@ -603,7 +722,7 @@ fn build_hybrid_plan(
         page_bytes,
         max_chunk_bytes,
         num_classes: k,
-        vram_slots: vram_items,
+        vram_slots,
         host_slots,
         scratch_slots: params.scratch_slots,
         initial_vram_items: vram_items,
@@ -616,12 +735,17 @@ fn build_hybrid_plan(
         } else {
             host_payload_offset + host_cursor
         },
+        class_chunks: class_chunks.to_vec(),
+        class_cpp,
+        class_tail_chunk_offset,
         item_class: item_class.to_vec(),
-        vram_slot_class,
         vram_slot_chunk_offset,
         host_slot_chunk_offset,
         spare_host_slot_per_class,
         initial_item_slot,
+        vram_pages,
+        host_pages,
+        spare_host_page_offset,
     })
 }
 
@@ -678,6 +802,13 @@ mod tests {
         assert_eq!(hyb.num_classes, 3);
         assert!(hyb.initial_vram_items > 0 && hyb.host_slots > 3);
         assert_eq!(hyb.spare_host_slot_per_class.iter().flatten().count(), 3);
+        assert!(hyb.spare_host_page_offset.is_some());
+        assert!(!hyb.vram_pages.is_empty() && !hyb.host_pages.is_empty());
+
+        // Exact partial-page resident slot bounds: class 0 has 5 items @ cpp=3 (pages: 3, 2),
+        // class 1 has 4 items @ cpp=1 (pages: 1, 1, 1, 1). For 5 VRAM pages: max=8, min=6.
+        assert_eq!(resident_slot_bounds(&[64, 192], &[5, 4], 192, 5), (6, 8));
+        assert_eq!(resident_slot_bounds(&[64, 192], &[5, 4], 192, 2), (2, 5));
 
         let (mut v_spans, mut h_spans) = (Vec::new(), Vec::new());
         for (i, &slot) in hyb.initial_item_slot.iter().enumerate() {
