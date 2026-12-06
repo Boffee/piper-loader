@@ -4,6 +4,14 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `use(..., prefetch=...)` now accepts a sequence of `nn.Module`s (e.g.
+  `list`/`tuple`) in addition to a single `nn.Module`, best-effort prefetching
+  targets in order while protecting earlier targets in the same call from
+  self-eviction (rejecting `nn.ModuleList` to avoid ambiguity with
+  `stream(..., next=...)`).
+
 ### Changed
 
 - Parallelized and coalesced `SlabPool.load()` across the shared `IoPool` and
