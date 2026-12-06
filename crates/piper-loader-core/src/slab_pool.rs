@@ -8,9 +8,7 @@ use crate::arena::{
     plan_fixed_stride, plan_variable,
 };
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{
-    DeviceGuard, GpuBackendKind, MappedHostBuffer, MappedHostLease, StreamHandle,
-};
+use crate::gpu_ffi::{DeviceGuard, MappedHostBuffer, MappedHostLease, StreamHandle};
 use crate::host_memory::AlignedRegion;
 use crate::host_store::{HostStore, WeightId};
 use crate::ticket_ring::TicketRing;
@@ -864,48 +862,23 @@ impl SlabPool {
         if host_slots > 0 {
             let rt = self.tickets.runtime();
             let host_bytes = plan.total_mapped_host_bytes;
-            let (hb, lease) = match rt.backend() {
-                GpuBackendKind::Cuda | GpuBackendKind::Fake => {
-                    // Allocate plain OS RAM first (0ms anonymous mmap + 2 MiB THP hint on Linux;
-                    // VirtualAlloc on Windows), populate in parallel via `IoPool` so page faults
-                    // hide behind NVMe I/O and `O_DIRECT` writes straight into the region, then
-                    // pin/map once with `HostRegister(PORTABLE | MAPPED)`.
-                    let mut region = AlignedRegion::allocate(host_bytes)?;
-                    if !host_targets.is_empty() {
-                        let dst = &mut region.as_mut_slice()[..host_bytes];
-                        self.host.populate_weights_into_slice(dst, &host_targets)?;
-                    }
-                    {
-                        let _dev =
-                            DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
-                        region.register_mapped(Arc::clone(rt))?;
-                    }
-                    let hb = Arc::new(MappedHostBuffer::from_registered_region(
-                        region, host_bytes,
-                    )?);
-                    let lease = Arc::new(hb.lease(None)?);
-                    (hb, lease)
-                }
-                GpuBackendKind::Hip => {
-                    // Preserve zero-initialized `HIP_HOST_MALLOC_COHERENT` until
-                    // `hipHostRegister(MAPPED)` is verified on live AMD hardware.
-                    let hb = {
-                        let _dev =
-                            DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
-                        Arc::new(MappedHostBuffer::alloc(Arc::clone(rt), host_bytes)?)
-                    };
-                    let lease = Arc::new(hb.lease(None)?);
-                    if !host_targets.is_empty() {
-                        // SAFETY: `MappedHostBuffer::alloc` zero-initialized all `host_bytes`
-                        // bytes, `lease` pins `hb`, and `hb` is exclusively owned prior to return.
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(lease.host_ptr() as *mut u8, host_bytes)
-                        };
-                        self.host.populate_weights_into_slice(dst, &host_targets)?;
-                    }
-                    (hb, lease)
-                }
-            };
+            // Allocate plain OS RAM first (0ms anonymous mmap + 2 MiB THP hint on Linux;
+            // VirtualAlloc on Windows), populate in parallel via `IoPool` so page faults
+            // hide behind NVMe I/O and `O_DIRECT` writes straight into the region, then
+            // pin/map once with `HostRegister(PORTABLE | MAPPED)`.
+            let mut region = AlignedRegion::allocate(host_bytes)?;
+            if !host_targets.is_empty() {
+                let dst = &mut region.as_mut_slice()[..host_bytes];
+                self.host.populate_weights_into_slice(dst, &host_targets)?;
+            }
+            {
+                let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
+                region.register_mapped(Arc::clone(rt))?;
+            }
+            let hb = Arc::new(MappedHostBuffer::from_registered_region(
+                region, host_bytes,
+            )?);
+            let lease = Arc::new(hb.lease(None)?);
             host_buf = Some(hb);
             host_lease = Some(lease);
         }
@@ -984,33 +957,37 @@ impl SlabPool {
             rt.device_synchronize(dev)?;
         }
 
-        let mut g = self.inner.lock();
-        g.slab_ptr = 0;
-        g.max_slots = 0;
-        g.scratch_ptr = 0;
-        g.scratch_slots = 0;
-        g.host_slab = None;
-        g.host_slots = 0;
-        g.vram_payload_ptr = 0;
-        g.vram_payload_bytes = 0;
-        g.scratch_payload_ptr = 0;
-        g.host_payload_offset = 0;
-        g.host_payload_bytes = 0;
-        g.gpu_vram_offsets_ptr = 0;
-        g.gpu_host_offsets_ptr = 0;
-        g.gpu_scratch_offsets_ptr = 0;
-        g.gpu_vram_maps_ptr = 0;
-        g.gpu_host_maps_ptr = 0;
-        g.gpu_hit_counts_ptr = 0;
-        g.meta = Arc::default();
-        g.state = PlacementState::empty(g.total_items);
-        g.slot_pinned.clear();
-        g.ewma.fill(0.0);
-        g.last_access_step.fill(0);
-        g.access_step = 0;
-        g.scratch_reader_ticket.clear();
-        g.scratch_active.clear();
-        g.poisoned = false;
+        let old_host_slab = {
+            let mut g = self.inner.lock();
+            g.slab_ptr = 0;
+            g.max_slots = 0;
+            g.scratch_ptr = 0;
+            g.scratch_slots = 0;
+            let old_host_slab = g.host_slab.take();
+            g.host_slots = 0;
+            g.vram_payload_ptr = 0;
+            g.vram_payload_bytes = 0;
+            g.scratch_payload_ptr = 0;
+            g.host_payload_offset = 0;
+            g.host_payload_bytes = 0;
+            g.gpu_vram_offsets_ptr = 0;
+            g.gpu_host_offsets_ptr = 0;
+            g.gpu_scratch_offsets_ptr = 0;
+            g.gpu_vram_maps_ptr = 0;
+            g.gpu_host_maps_ptr = 0;
+            g.gpu_hit_counts_ptr = 0;
+            g.meta = Arc::default();
+            g.state = PlacementState::empty(g.total_items);
+            g.slot_pinned.clear();
+            g.ewma.fill(0.0);
+            g.last_access_step.fill(0);
+            g.access_step = 0;
+            g.scratch_reader_ticket.clear();
+            g.scratch_active.clear();
+            g.poisoned = false;
+            old_host_slab
+        };
+        drop(old_host_slab);
         Ok(())
     }
 

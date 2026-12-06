@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::GpuRuntime;
+use crate::gpu_ffi::{DeviceGuard, GpuRuntime};
 
 /// OS page size (at least 4096 bytes).
 #[must_use]
@@ -149,6 +149,12 @@ enum PinMode {
     Mapped,
 }
 
+struct PinnedRegion {
+    runtime: Arc<dyn GpuRuntime>,
+    mode: PinMode,
+    device_id: Option<i32>,
+}
+
 /// Page-aligned OS memory region (`mmap` on Unix, `VirtualAlloc` on Windows)
 /// with optional portable or device-mapped CUDA/HIP host registration.
 ///
@@ -158,7 +164,7 @@ enum PinMode {
 pub struct AlignedRegion {
     ptr: *mut u8,
     len: usize,
-    pinned: Option<(Arc<dyn GpuRuntime>, PinMode)>,
+    pinned: Option<PinnedRegion>,
 }
 
 // Safety: `AlignedRegion` owns a unique virtual memory allocation.
@@ -204,7 +210,12 @@ impl AlignedRegion {
         // SAFETY: `self.ptr` is a live page-aligned allocation of `self.len` bytes owned by
         // `self`, and `close()`/`Drop` unregisters it before unmapping.
         unsafe { runtime.host_register(self.ptr, self.len, mode == PinMode::Mapped)? };
-        self.pinned = Some((runtime, mode));
+        let device_id = runtime.get_device().ok();
+        self.pinned = Some(PinnedRegion {
+            runtime,
+            mode,
+            device_id,
+        });
         Ok(())
     }
 
@@ -256,12 +267,18 @@ impl AlignedRegion {
 
     #[must_use]
     pub fn is_mapped(&self) -> bool {
-        matches!(self.pinned, Some((_, PinMode::Mapped)))
+        matches!(
+            self.pinned,
+            Some(PinnedRegion {
+                mode: PinMode::Mapped,
+                ..
+            })
+        )
     }
 
     #[must_use]
     pub(crate) fn pinned_runtime(&self) -> Option<&Arc<dyn GpuRuntime>> {
-        self.pinned.as_ref().map(|(rt, _)| rt)
+        self.pinned.as_ref().map(|p| &p.runtime)
     }
 
     /// Unregister (if GPU-pinned) and release the underlying OS mapping (idempotent).
@@ -272,9 +289,11 @@ impl AlignedRegion {
         if self.ptr.is_null() {
             return Ok(());
         }
-        if let Some((rt, _)) = self.pinned.take() {
-            // SAFETY: `self.ptr` was registered on `rt`; caller ensures no in-flight DMA/GPU access.
-            if let Err(err) = unsafe { rt.host_unregister(self.ptr) } {
+        if let Some(pin) = self.pinned.take() {
+            let _dev = DeviceGuard::enter_optional(pin.runtime.as_ref(), pin.device_id).ok();
+            // SAFETY: `self.ptr` was registered on `pin.runtime`; caller ensures no in-flight
+            // DMA/GPU access.
+            if let Err(err) = unsafe { pin.runtime.host_unregister(self.ptr) } {
                 self.ptr = std::ptr::null_mut();
                 self.len = 0;
                 return Err(err);
@@ -485,5 +504,18 @@ mod tests {
         drop(reg_fail);
         // Mapping stayed registered because unregister failed; verify no crash or panic.
         assert_eq!(gpu.stats().live_mapped_allocs, 1);
+    }
+
+    #[test]
+    fn aligned_region_unregisters_on_registration_device_and_restores_caller_device() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let mut reg = AlignedRegion::allocate(4096).expect("alloc");
+        gpu.set_device(1).expect("set dev 1");
+        reg.register_mapped(gpu.clone()).expect("register on dev 1");
+
+        gpu.set_device(0).expect("set dev 0");
+        reg.close().expect("close");
+        assert_eq!(gpu.last_unregister_device(), 1);
+        assert_eq!(gpu.get_device().expect("get dev"), 0);
     }
 }

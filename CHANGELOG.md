@@ -14,16 +14,16 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
-- Eliminated the upfront `cudaHostAlloc` + single-threaded `memset(0)`
-  bottleneck in `SlabPool.load()` on CUDA: `AlignedRegion` now aligns `>= 2 MiB`
-  Linux allocations to `2 MiB` with `MADV_HUGEPAGE` (accelerating `HostStore`
-  Tier 2a slabs and `unload()` too) and supports deferred
-  `HostRegister(PORTABLE | MAPPED)`. Rust `SlabPool::load()` now owns
-  allocating, parallel-populating (enabling direct `O_DIRECT` into plain
+- Eliminated the upfront `cudaHostAlloc` / `hipHostMalloc` + single-threaded
+  `memset(0)` bottleneck in `SlabPool.load()` across CUDA and ROCm/HIP:
+  `AlignedRegion` now aligns `>= 2 MiB` Linux allocations to `2 MiB` with
+  `MADV_HUGEPAGE` (accelerating `HostStore` Tier 2a slabs and `unload()` too)
+  and supports deferred `HostRegister(PORTABLE | MAPPED)`. Rust `SlabPool::load()`
+  now owns allocating, parallel-populating (enabling direct `O_DIRECT` into plain
   anonymous RAM while hiding page faults behind NVMe reads), registering, and
-  returning `MappedHostBuffer` on CUDA (while preserving zero-initialized
-  `HIP_HOST_MALLOC_COHERENT` on ROCm/HIP until `hipHostRegister(MAPPED)` is
-  verified on AMD hardware).
+  returning `MappedHostBuffer` uniformly across CUDA and ROCm/HIP (while
+  `CollectiveMailbox` remains on zero-initialized `HIP_HOST_MALLOC_COHERENT` for
+  lock-free cross-GPU atomic flag polling).
 - Parallelized and coalesced `SlabPool.load()` across the shared `IoPool` and
   `HostStore` `BounceRing`: disk reads for `host_slab`/`host_payload` and
   `vram_slab`/`vram_payload` are sorted and coalesced per shard in bounded

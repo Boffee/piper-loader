@@ -585,10 +585,12 @@ def test_gpu_deferred_mapped_host_thp_direct_io_and_memobj_ops(tmp_path: Path) -
     assert pool.load(max_slots=2) == 2
     assert pool.host_slab is not None and pool.host_views is not None and pool.vram_views is not None
     assert pool.mapped_host_bytes >= 7 * (1 << 20)
+    assert int(pool.host_slab.data_ptr()) % 128 == 0
     if sys.platform == "linux" and host.runtime.backend == "cuda":
+        # CUDA UVA guarantees dev_ptr == host_ptr (2 MiB THP aligned); HIP only guarantees >= 128B on dev_ptr.
         assert int(pool.host_slab.data_ptr()) % (2 << 20) == 0
 
-    # Single CUDA memobj contract: full-slab .cpu() and .clone() succeed across the 2 MiB boundary.
+    # Single GPU memobj contract: full-slab .cpu() and .clone() succeed across the 2 MiB boundary.
     host_copy_cpu = pool.host_slab.cpu()
     host_copy_gpu = pool.host_slab.clone()
     torch.cuda.synchronize(device)
