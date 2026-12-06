@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import threading
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -18,6 +19,7 @@ from .slab_pool import (
     SlabFieldSource,
     SlabPool,
     SlabViews,
+    SlabWave,
     SlotSchema,
     _QuantizedProjectionLayout,
 )
@@ -281,6 +283,8 @@ class _SlabManager:
         # Tracks each pool's current target mode (`None`=AllVram, `0`=ZeroVram, `int`=budget).
         self._last_targets: list[int | None] = [None] * len(self.pools)
         self._pool_budget: int | None = None
+        self._wave_lock = threading.Lock()
+        self._active_wave_contexts = 0
 
     @property
     def has_pools(self) -> bool:
@@ -299,10 +303,12 @@ class _SlabManager:
         return sum(p.vram_bytes for p in self.pools)
 
     def require_idle(self, op: str) -> None:
-        for p in self.pools:
-            st = p.stats()
-            if st["active_sessions"] > 0:
-                raise RuntimeError(f"Cannot call ModelLoader.{op}() while a slab views() session is active.")
+        with self._wave_lock:
+            active_waves = self._active_wave_contexts > 0
+        if active_waves or any(not p.is_idle for p in self.pools):
+            raise RuntimeError(
+                f"Cannot call ModelLoader.{op}() while a slab views(), wave, or mutation is active."
+            )
 
     def target_budgets(self, pool_budget: int | None) -> list[int | None]:
         if not self.pools:
@@ -310,7 +316,10 @@ class _SlabManager:
         if pool_budget is None:
             return [None] * len(self.pools)
         if pool_budget == 0:
-            return [0] * len(self.pools)
+            return [
+                None if full <= floor else 0
+                for floor, full in zip(self._floors, self._fulls, strict=True)
+            ]
         return distribute_pool_budgets(pool_budget, self._floors, self._fulls)
 
     def load_all(self, pool_budget: int | None) -> None:
@@ -376,6 +385,20 @@ class _SlabManager:
                 for g in p_groups:
                     out[g] = sv
             yield MappingProxyType(out)
+
+    @contextlib.contextmanager
+    def waves(
+        self, group_id: Hashable, item_ids: Sequence[int] | torch.Tensor
+    ) -> Iterator[Iterator[SlabWave]]:
+        pool = self.group_to_pool[group_id]
+        with self._wave_lock:
+            self._active_wave_contexts += 1
+        try:
+            with pool.waves(group_id, item_ids) as ws:
+                yield ws
+        finally:
+            with self._wave_lock:
+                self._active_wave_contexts -= 1
 
     def rebalance(
         self,

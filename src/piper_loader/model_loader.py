@@ -902,7 +902,7 @@ class ModelLoader:
         """Prefill scratch wave iterator for `group_id` on its owning :class:`SlabPool`."""
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before slab_waves().")
-        with self.slab_pool(group_id).waves(group_id, item_ids) as ws:
+        with self._slabs.waves(group_id, item_ids) as ws:
             yield ws
 
     def promote(self, *, max_promotions: int = 8) -> int:

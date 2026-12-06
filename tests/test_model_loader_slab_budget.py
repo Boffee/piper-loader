@@ -237,6 +237,141 @@ def test_model_loader_multi_pool_auto_bucket_and_cross_pool_rebalance() -> None:
     assert rt.fake_stats()["live_mapped_allocs"] == 0
 
 
+def test_model_loader_active_scratch_wave_blocks_mutation_without_partial_unload() -> None:
+    """Active scratch wave in pool 1 must reject unload/resize/rebalance before mutating pool 0."""
+    torch.manual_seed(351)
+    ref = _MiniMoEModel(dim=256, num_blocks=1, dtype=torch.bfloat16)
+    weights: dict[str, Any] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    _, _, e_small = _make_varrow_trellis_experts(
+        6, hidden_size=256, intermediate_size=256, widths_pattern=(128,), seed=352
+    )
+    _, _, e_wide = _make_varrow_trellis_experts(
+        6, hidden_size=256, intermediate_size=512, widths_pattern=(128,), seed=353
+    )
+    groups = {"small_moe": e_small, "wide_moe": e_wide}
+
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=64 << 20, max_private_bytes=0)
+    loader = ModelLoader(
+        _MiniMoEModel(256, 1),
+        weights,
+        host=host,
+        device="cpu",
+        tickets=TicketRing(rt),
+        slab_groups=groups,
+        slab_scratch_slots=2,
+    )
+    p_small, p_wide = loader.slab_pool("small_moe"), loader.slab_pool("wide_moe")
+    loader.load(vram_budget=(loader.min_vram_bytes + loader.total_bytes) // 2)
+    cold_ids = [e for e in range(6) if int(p_wide.host_slot_maps["wide_moe"][e].item()) >= 0]
+    assert cold_ids and p_small.is_idle and p_wide.is_idle
+
+    # 1. Active scratch wave via ModelLoader.slab_waves() (including before stepping generator).
+    with loader.slab_waves("wide_moe", [cold_ids[0]]) as waves:
+        with pytest.raises(RuntimeError, match="active"):
+            loader.unload()
+        assert loader.is_loaded and p_small.is_loaded and p_wide.is_loaded
+        w = next(waves)
+        assert w.in_scratch and not p_wide.is_idle
+        for fn in (
+            loader.unload,
+            lambda: loader.set_vram_budget(None),
+            loader.promote,
+            loader.rebalance,
+        ):
+            with pytest.raises(RuntimeError, match="active"):
+                fn()
+            assert loader.is_loaded and p_small.is_loaded and p_wide.is_loaded
+
+    # 2. Direct pool.waves() scratch wave on pool 1 must also block loader.unload() before pool 0.
+    with p_wide.waves("wide_moe", [cold_ids[0]]) as waves:
+        w = next(waves)
+        assert w.in_scratch and not p_wide.is_idle
+        with pytest.raises(RuntimeError, match="active"):
+            loader.unload()
+        assert loader.is_loaded and p_small.is_loaded and p_wide.is_loaded
+
+    assert p_small.is_idle and p_wide.is_idle
+    _assert_slab_bytes_intact(loader, groups)
+    loader.unload()
+    gc.collect()
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+
+def test_model_loader_scratch_slots_all_vram_cheaper_than_zero_vram() -> None:
+    """When AllVram < ZeroVram (due to slab_scratch_slots), min_vram_bytes & budget=total/0 pick AllVram."""
+    torch.manual_seed(361)
+    ref = _MiniMoEModel(dim=256, num_blocks=2, dtype=torch.bfloat16)
+    weights: dict[str, Any] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    # Small 2-expert mixed-bpw group + 4 scratch slots => ZeroVram scratch exceeds AllVram!
+    _, _, e_tiny = _make_varrow_trellis_experts(
+        2, hidden_size=256, intermediate_size=256, widths_pattern=(64, 192), seed=362
+    )
+    # Larger 10-expert group => normal ZeroVram < AllVram.
+    _, _, e_big = _make_varrow_trellis_experts(
+        10, hidden_size=256, intermediate_size=512, widths_pattern=(128,), seed=363
+    )
+
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=64 << 20, max_private_bytes=0)
+
+    # Single-pool case: AllVram strictly cheaper than ZeroVram.
+    loader1 = ModelLoader(
+        _MiniMoEModel(256, 2),
+        weights,
+        host=host,
+        device="cpu",
+        tickets=TicketRing(rt),
+        slab_groups={"tiny": e_tiny},
+        slab_scratch_slots=4,
+    )
+    p_tiny = loader1.slab_pool("tiny")
+    zero_vram = int(p_tiny._raw.plan(0, None, 4)["total_vram_bytes"])
+    assert p_tiny.full_vram_bytes(scratch_slots=4) < zero_vram
+    assert p_tiny.min_vram_bytes(scratch_slots=4) == p_tiny.full_vram_bytes(scratch_slots=4)
+    assert loader1.min_vram_bytes <= loader1.total_bytes
+
+    loader1.load(vram_budget=loader1.total_bytes)
+    assert loader1.is_all_resident and p_tiny.is_all_vram and loader1.vram_bytes == loader1.total_bytes
+
+    loader1.set_vram_budget(loader1.min_vram_bytes)
+    assert p_tiny.is_all_vram and loader1.vram_bytes == loader1.min_vram_bytes
+
+    loader1.set_vram_budget(0)
+    assert p_tiny.is_all_vram and loader1.vram_bytes == loader1.min_vram_bytes
+
+    with pytest.raises(ValueError, match="below min_vram_bytes"):
+        loader1.set_vram_budget(loader1.min_vram_bytes - 1)
+    assert loader1.is_loaded and p_tiny.is_all_vram
+    loader1.unload()
+
+    # Mixed 2-pool case: tiny pool (AllVram < ZeroVram) + big pool (ZeroVram < AllVram).
+    loader2 = ModelLoader(
+        _MiniMoEModel(256, 2),
+        weights,
+        host=host,
+        device="cpu",
+        tickets=TicketRing(rt),
+        slab_groups={"tiny": e_tiny, "big": e_big},
+        slab_scratch_slots=4,
+    )
+    p0, p1 = loader2.slab_pool("tiny"), loader2.slab_pool("big")
+    assert loader2.min_vram_bytes < loader2.total_bytes
+
+    loader2.load(vram_budget=0)
+    assert p0.is_all_vram and p1.max_slots == 0 and loader2.vram_bytes == loader2.min_vram_bytes
+
+    loader2.set_vram_budget(loader2.min_vram_bytes)
+    assert p0.is_all_vram and p1.max_slots == 0 and loader2.vram_bytes == loader2.min_vram_bytes
+
+    loader2.set_vram_budget(loader2.total_bytes)
+    assert p0.is_all_vram and p1.is_all_vram and loader2.vram_bytes == loader2.total_bytes
+
+    loader2.unload()
+    gc.collect()
+    assert rt.fake_stats()["live_mapped_allocs"] == 0
+
+
 def _run_gpu_moe_step(
     shell: _MiniMoEModel,
     loader: ModelLoader,

@@ -2082,6 +2082,12 @@ impl SlabPool {
         Ok(g.state.host_slot_map[gr.offset..gr.offset + gr.num_items].to_vec())
     }
 
+    /// Returns `true` when no `views()` session, scratch wave, or mutation is active.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        is_pool_idle(&self.inner.lock())
+    }
+
     #[must_use]
     pub fn stats(&self) -> SlabPoolStats {
         let g = self.inner.lock();
@@ -2141,13 +2147,18 @@ fn ensure_ready(g: &PoolInner) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+fn is_pool_idle(g: &PoolInner) -> bool {
+    g.active_sessions == 0 && !g.mutating && !g.scratch_active.iter().any(|&a| a)
+}
+
 fn ensure_idle(g: &PoolInner, op: &str, allow_poisoned: bool) -> Result<()> {
     if !allow_poisoned && g.poisoned {
         return Err(LoaderError::State(
             "SlabPool is poisoned after a failed GPU operation; call unload() and reload".into(),
         ));
     }
-    if g.active_sessions > 0 || g.mutating || g.scratch_active.iter().any(|&a| a) {
+    if !is_pool_idle(g) {
         return Err(LoaderError::State(format!(
             "cannot {op} SlabPool while session, wave, or promote is active"
         )));

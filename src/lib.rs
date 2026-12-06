@@ -1181,6 +1181,10 @@ impl PySlabPool {
         self.inner.host_slot_map(group_id).map_err(to_py_err)
     }
 
+    fn is_idle(&self) -> bool {
+        self.inner.is_idle()
+    }
+
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.inner.stats();
         let d = PyDict::new(py);
