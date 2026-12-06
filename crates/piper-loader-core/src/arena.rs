@@ -181,25 +181,46 @@ pub fn plan_fixed_stride(
         ));
     }
     let (stride, sc) = (params.meta_stride, params.scratch_slots);
-    let map_bytes = total_items * std::mem::size_of::<i32>();
-    let vram_bytes_for = |slots: usize| -> usize {
+    let map_bytes = total_items
+        .checked_mul(std::mem::size_of::<i32>())
+        .ok_or_else(|| LoaderError::InvalidArgument("slot map byte size overflow".into()))?;
+    let vram_bytes_for = |slots: usize| -> Result<usize> {
         let map_mult = if slots > 0 && slots < total_items {
-            3
+            3usize
         } else {
-            1
+            1usize
         };
-        (slots + sc) * stride + map_mult * map_bytes
+        slots
+            .checked_add(sc)
+            .and_then(|s| s.checked_mul(stride))
+            .and_then(|b| {
+                map_mult
+                    .checked_mul(map_bytes)
+                    .and_then(|m| b.checked_add(m))
+            })
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("fixed-stride VRAM byte size overflow".into())
+            })
     };
 
     let vram_slots = match (max_slots, vram_budget) {
         (Some(k), None) => k,
         (None, Some(budget)) => {
-            let slots = if budget >= vram_bytes_for(total_items) {
+            let full_bytes = vram_bytes_for(total_items)?;
+            let slots = if budget >= full_bytes {
                 total_items
             } else {
-                (budget.saturating_sub(sc * stride + 3 * map_bytes) / stride).min(total_items)
+                let fixed_overhead = sc
+                    .checked_mul(stride)
+                    .and_then(|a| 3usize.checked_mul(map_bytes).and_then(|m| a.checked_add(m)))
+                    .ok_or_else(|| {
+                        LoaderError::InvalidArgument(
+                            "fixed-stride scratch/map overhead overflow".into(),
+                        )
+                    })?;
+                (budget.saturating_sub(fixed_overhead) / stride).min(total_items)
             };
-            let min_bytes = vram_bytes_for(slots);
+            let min_bytes = vram_bytes_for(slots)?;
             if budget < min_bytes {
                 return Err(LoaderError::InvalidArgument(format!(
                     "vram_budget={budget} cannot fit slot maps/scratch ({min_bytes}B required)"
@@ -215,9 +236,13 @@ pub fn plan_fixed_stride(
         }
     };
 
+    let total_vram_bytes = vram_bytes_for(vram_slots)?;
     let cold = total_items.saturating_sub(vram_slots);
     let is_hybrid = vram_slots > 0 && cold > 0;
     let host_slots = if is_hybrid { cold + 1 } else { cold };
+    let total_mapped_host_bytes = host_slots
+        .checked_mul(stride)
+        .ok_or_else(|| LoaderError::InvalidArgument("mapped host byte size overflow".into()))?;
     let mode = if cold == 0 {
         ArenaMode::AllVram
     } else if vram_slots == 0 {
@@ -233,8 +258,8 @@ pub fn plan_fixed_stride(
         host_slots,
         scratch_slots: sc,
         initial_vram_items: vram_slots.min(total_items),
-        total_vram_bytes: vram_bytes_for(vram_slots),
-        total_mapped_host_bytes: host_slots * stride,
+        total_vram_bytes,
+        total_mapped_host_bytes,
         item_class: vec![0; total_items],
         spare_host_slot_per_class: vec![is_hybrid.then_some(cold)],
         initial_item_slot: (0..total_items)

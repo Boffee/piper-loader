@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::direct_io::DirectFileReader;
+use crate::direct_io::{DirectFileReader, ScatterRead};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
 use crate::host_memory::{AlignedRegion, align_up, default_host_budgets};
@@ -15,6 +15,9 @@ const SPAN_ALIGNMENT: usize = 4096;
 const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_BOUNCE_SLOTS: usize = 4;
 const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum alignment/size-class padding gap bridged when coalescing adjacent GPU
+/// targets inside one caller-owned contiguous GPU buffer.
+const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
 
 /// Opaque ID for a weight or packed expert record registered in `HostStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -407,8 +410,19 @@ impl BounceRing {
         if num_slots == 0 || slot_bytes == 0 {
             return Ok(None);
         }
-        let aligned_slot = align_up(slot_bytes, SPAN_ALIGNMENT);
-        let region = match AlignedRegion::allocate_pinned(aligned_slot * num_slots, runtime) {
+        let aligned_slot = slot_bytes
+            .checked_add(SPAN_ALIGNMENT - 1)
+            .map(|n| n & !(SPAN_ALIGNMENT - 1))
+            .ok_or_else(|| LoaderError::InvalidArgument("bounce_slot_bytes overflowed".into()))?;
+        let total_bytes = aligned_slot
+            .checked_mul(num_slots)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument(
+                    "bounce_slots * bounce_slot_bytes exceeds isize::MAX".into(),
+                )
+            })?;
+        let region = match AlignedRegion::allocate_pinned(total_bytes, runtime) {
             Ok(r) => r,
             Err(_) => return Ok(None),
         };
@@ -442,6 +456,66 @@ impl BounceRing {
         Ok(all_idle)
     }
 
+    /// Acquire the next bounce slot, fill `chunk_len <= slot_bytes` bytes via `fill_chunk`,
+    /// launch one async H2D to `dst_gpu`, and attach its `TicketLease` to the slot.
+    fn stream_chunk<F>(
+        &self,
+        chunk_len: usize,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        fill_chunk: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(&mut [u8]) -> Result<()>,
+    {
+        if chunk_len > self.slot_bytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "bounce chunk {chunk_len}B exceeds slot_bytes {}B",
+                self.slot_bytes
+            )));
+        }
+        let slot_idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let mut slot = self.slots[slot_idx].lock();
+        if let Some(prev_lease) = slot.as_ref() {
+            prev_lease.sync_host()?;
+            *slot = None;
+        }
+        let offset = slot_idx * self.slot_bytes;
+        if offset
+            .checked_add(chunk_len)
+            .is_none_or(|e| e > self.region.len())
+        {
+            return Err(LoaderError::State(format!(
+                "bounce slot range [{offset}..+{chunk_len}) exceeds region {}B",
+                self.region.len()
+            )));
+        }
+        // SAFETY: `self.slots[slot_idx]` exclusively guards this disjoint
+        // bounce slot, `offset + chunk_len <= self.region.len()`, and any
+        // previous DMA lease on it has completed above.
+        let ptr = unsafe { self.region.as_ptr().add(offset).cast_mut() };
+        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, chunk_len) };
+        fill_chunk(buf)?;
+
+        // SAFETY: `ptr` points into this pinned bounce slot for `chunk_len`
+        // bytes; `*slot` records the returned `TicketLease` so the slot is
+        // neither reused nor dropped until the DMA completes, and `dst_gpu`
+        // is valid for `chunk_len` bytes per caller contract.
+        let ticket = unsafe {
+            h2d_and_stamp(
+                ticket_ring.runtime(),
+                dst_gpu,
+                ptr,
+                chunk_len,
+                stream,
+                ticket_ring,
+            )?
+        };
+        *slot = Some(TicketLease::new(ticket_ring, stream, ticket));
+        Ok(ticket)
+    }
+
     /// Stream `total_len` bytes to `dst_gpu` in `<= slot_bytes` chunks using
     /// per-slot locks completely outside `HostStore.inner`.
     fn stream_all<F>(
@@ -455,59 +529,23 @@ impl BounceRing {
     where
         F: FnMut(usize, &mut [u8]) -> Result<()>,
     {
+        let mut sync_guard = StreamSyncGuard {
+            tickets: ticket_ring,
+            stream,
+            armed: false,
+        };
         let mut pos = 0usize;
         let mut last_ticket = 0u64;
         while pos < total_len {
             let chunk_len = (total_len - pos).min(self.slot_bytes);
-            let step: Result<u64> = (|| {
-                let slot_idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
-                let mut slot = self.slots[slot_idx].lock();
-                if let Some(prev_lease) = slot.as_ref() {
-                    prev_lease.sync_host()?;
-                    *slot = None;
-                }
-                let offset = slot_idx * self.slot_bytes;
-                // SAFETY: `self.slots[slot_idx]` exclusively guards this disjoint
-                // bounce slot and any previous DMA lease on it has completed above.
-                let ptr = unsafe { self.region.as_ptr().add(offset).cast_mut() };
-                let buf = unsafe { std::slice::from_raw_parts_mut(ptr, chunk_len) };
-                fill_chunk(pos, buf)?;
-
-                // SAFETY: `ptr` points into this pinned bounce slot for `chunk_len`
-                // bytes; `*slot` records the returned `TicketLease` so the slot is
-                // neither reused nor dropped until the DMA completes, and `dst_gpu + pos`
-                // is valid for `chunk_len` bytes per `stream_all`'s caller contract.
-                let ticket = unsafe {
-                    h2d_and_stamp(
-                        ticket_ring.runtime(),
-                        dst_gpu + pos,
-                        ptr,
-                        chunk_len,
-                        stream,
-                        ticket_ring,
-                    )?
-                };
-                *slot = Some(TicketLease::new(ticket_ring, stream, ticket));
-                Ok(ticket)
-            })();
-            match step {
-                Ok(ticket) => {
-                    last_ticket = ticket;
-                    pos += chunk_len;
-                }
-                Err(err) => {
-                    if pos > 0 {
-                        let _dev = DeviceGuard::enter_optional(
-                            ticket_ring.runtime().as_ref(),
-                            ticket_ring.device_id(),
-                        )
-                        .ok();
-                        let _ = ticket_ring.runtime().stream_synchronize(stream);
-                    }
-                    return Err(err);
-                }
-            }
+            last_ticket =
+                self.stream_chunk(chunk_len, dst_gpu + pos, stream, ticket_ring, |buf| {
+                    fill_chunk(pos, buf)
+                })?;
+            sync_guard.armed = true;
+            pos += chunk_len;
         }
+        sync_guard.armed = false;
         Ok(last_ticket)
     }
 }
@@ -1298,27 +1336,21 @@ impl HostStore {
                 dst_ptrs.len()
             )));
         }
+        let mut sync_guard = StreamSyncGuard {
+            tickets: ticket_ring,
+            stream,
+            armed: false,
+        };
         let mut last_ticket = 0u64;
-        for (idx, (&wid, &dst_gpu)) in weight_ids.iter().zip(dst_ptrs).enumerate() {
-            match unsafe { self.transfer_to_gpu(wid, dst_gpu, stream, ticket_ring, cache_in_ram) } {
-                Ok(t) => {
-                    if t != 0 {
-                        last_ticket = t;
-                    }
-                }
-                Err(err) => {
-                    if idx > 0 {
-                        let _dev = DeviceGuard::enter_optional(
-                            ticket_ring.runtime().as_ref(),
-                            ticket_ring.device_id(),
-                        )
-                        .ok();
-                        let _ = ticket_ring.runtime().stream_synchronize(stream);
-                    }
-                    return Err(err);
-                }
+        for (&wid, &dst_gpu) in weight_ids.iter().zip(dst_ptrs) {
+            let t =
+                unsafe { self.transfer_to_gpu(wid, dst_gpu, stream, ticket_ring, cache_in_ram)? };
+            if t != 0 {
+                sync_guard.armed = true;
+                last_ticket = t;
             }
         }
+        sync_guard.armed = false;
         Ok(last_ticket)
     }
 
@@ -1382,86 +1414,343 @@ impl HostStore {
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0)))
     }
 
-    /// Populate `dst` directly from a registered weight's backing source (or
-    /// existing Tier 2a/2b cache) without admitting a duplicate copy into Tier 2a/2b.
-    pub fn populate_weight_into(&self, id: WeightId, dst: &mut [u8]) -> Result<()> {
-        let (cached_hit, miss_backing) = {
-            let mut g = self.inner.lock();
-            let nbytes = g
-                .registry
-                .get(&id)
-                .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0)))?
-                .nbytes();
-            if dst.len() < nbytes {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "destination slice {}B smaller than weight {}B",
-                    dst.len(),
-                    nbytes
-                )));
-            }
-            let cached_loc = if let Some(entry) = g.cached.get_mut(&id) {
-                entry.active_readers += 1;
-                Some((entry.tier, entry.span))
-            } else {
-                None
-            };
-            if let Some((tier, span)) = cached_loc {
-                let ptr = match tier {
-                    HostTier::Tier2aPinned => g.tier2a.ptr(span),
-                    HostTier::Tier2bPrivate => g.tier2b.ptr(span),
-                };
-                (Some((ptr, nbytes, EntryReadPin::new(self, id))), None)
-            } else {
-                let backing = g.registry[&id].clone();
-                (None, Some(backing))
-            }
-        };
+    /// Populate multiple `(weight_id, dst_offset)` targets inside `dst` in parallel
+    /// via `DirectFileReader::read_scatter_into` without admitting copies into Tier 2a/2b.
+    pub fn populate_weights_into_slice(
+        &self,
+        dst: &mut [u8],
+        targets: &[(WeightId, usize)],
+    ) -> Result<()> {
+        self.populate_targets_into_slice(dst, targets, false)
+    }
 
-        if let Some((src_ptr, nbytes, _pin)) = cached_hit {
-            // SAFETY: `_pin` keeps `entry.active_readers > 0`, protecting `src_ptr`
-            // from eviction/demotion/unregistration until this copy completes.
-            let src = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
-            dst[..nbytes].copy_from_slice(src);
+    fn populate_targets_into_slice(
+        &self,
+        dst: &mut [u8],
+        targets: &[(WeightId, usize)],
+        count_cache_hits: bool,
+    ) -> Result<()> {
+        if targets.is_empty() {
             return Ok(());
         }
 
-        let backing = miss_backing.expect("miss_backing populated when not cached");
-        let nbytes = backing.nbytes();
-        dst[..nbytes].fill(0);
-        self.populate_buffer(&backing, &mut dst[..nbytes])?;
-        self.inner.lock().disk_reads += 1;
+        let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
+        let mut cached_copies: Vec<(*const u8, usize, usize)> = Vec::new();
+        let mut misses: Vec<(WeightBacking, usize)> = Vec::new();
+        let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+        let (mut add_t2a_hits, mut add_t2b_hits) = (0u64, 0u64);
+
+        {
+            let mut g = self.inner.lock();
+            for &(id, dst_off) in targets {
+                let nbytes = g
+                    .registry
+                    .get(&id)
+                    .ok_or_else(|| {
+                        LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0))
+                    })?
+                    .nbytes();
+                let dst_end = dst_off.checked_add(nbytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument(
+                        "destination offset + weight size overflowed".into(),
+                    )
+                })?;
+                if dst_end > dst.len() {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "destination slice [{}..{dst_end}) exceeds buffer length {} (weight {}B)",
+                        dst_off,
+                        dst.len(),
+                        nbytes
+                    )));
+                }
+                if nbytes == 0 {
+                    continue;
+                }
+                dst_ranges.push((dst_off, dst_end));
+                let cached_loc = if let Some(entry) = g.cached.get_mut(&id) {
+                    entry.active_readers += 1;
+                    Some((entry.tier, entry.span))
+                } else {
+                    None
+                };
+                if let Some((tier, span)) = cached_loc {
+                    if count_cache_hits {
+                        match tier {
+                            HostTier::Tier2aPinned => add_t2a_hits += 1,
+                            HostTier::Tier2bPrivate => add_t2b_hits += 1,
+                        }
+                    }
+                    let ptr = match tier {
+                        HostTier::Tier2aPinned => g.tier2a.ptr(span),
+                        HostTier::Tier2bPrivate => g.tier2b.ptr(span),
+                    };
+                    pins.push(EntryReadPin::new(self, id));
+                    cached_copies.push((ptr, dst_off, nbytes));
+                } else {
+                    misses.push((g.registry[&id].clone(), dst_off));
+                }
+            }
+        }
+
+        check_disjoint_ranges(&mut dst_ranges, "populate_weights_into_slice")?;
+
+        for &(src_ptr, dst_off, nbytes) in &cached_copies {
+            // SAFETY: `pins` hold `active_readers > 0` for every cached entry in
+            // `cached_copies`, preventing eviction/demotion/unregistration until copied.
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+            dst[dst_off..dst_off + nbytes].copy_from_slice(src);
+        }
+        if !pins.is_empty() {
+            let mut g = self.inner.lock();
+            for pin in pins {
+                pin.release_locked(&mut g);
+            }
+            if misses.is_empty() && (add_t2a_hits > 0 || add_t2b_hits > 0) {
+                g.tier2a_hits += add_t2a_hits;
+                g.tier2b_hits += add_t2b_hits;
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok(());
+        }
+
+        let mut scatter_reads: Vec<ScatterRead> = Vec::with_capacity(misses.len());
+        let miss_count = misses.len() as u64;
+        for (backing, dst_off) in misses {
+            lower_backing_into(&backing, dst, dst_off, &mut scatter_reads)?;
+        }
+
+        self.reader.read_scatter_into(dst, &scatter_reads)?;
+        let mut g = self.inner.lock();
+        g.disk_reads += miss_count;
+        g.tier2a_hits += add_t2a_hits;
+        g.tier2b_hits += add_t2b_hits;
         Ok(())
     }
 
-    fn populate_buffer(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
-        match backing {
-            WeightBacking::File { fp, layout, nbytes } => {
-                self.reader.read_layout(fp, layout, &mut dst[..*nbytes])
-            }
-            WeightBacking::Memory(src) => {
-                dst[..src.len()].copy_from_slice(src);
-                Ok(())
-            }
-            WeightBacking::PackedRecord {
-                record_stride,
-                fields,
-            } => {
-                debug_assert_eq!(dst.len(), *record_stride);
-                for f in fields {
-                    let target = &mut dst[f.record_offset..f.record_offset + f.nbytes];
-                    match &f.source {
-                        PackedFieldSource::File { fp, layout, nbytes } => {
-                            self.reader
-                                .read_layout(fp, layout, &mut target[..*nbytes])?;
-                        }
-                        PackedFieldSource::Memory(src) => {
-                            target[..src.len()].copy_from_slice(src);
-                        }
-                    }
+    /// Bulk-transfer `(weight_id, byte_offset)` targets into one caller-owned contiguous
+    /// GPU allocation `[dst_gpu_base .. dst_gpu_base + dst_gpu_len)` without admitting
+    /// copies into Tier 2a/2b RAM (`cache_in_ram = false`).
+    ///
+    /// Adjacent targets (bridging `<= 64 KiB` alignment/size-class padding gaps, zero-filled
+    /// in staging) are coalesced into `<= BounceRing::slot_bytes` chunks, filled in parallel
+    /// via `IoPool`, and pipelined through `BounceRing` (or a reused pageable buffer when
+    /// pinned memory is disabled). If any error occurs after earlier DMAs were enqueued,
+    /// `stream` is synchronized before returning `Err`.
+    ///
+    /// # Safety
+    /// `[dst_gpu_base .. dst_gpu_base + dst_gpu_len)` must be a valid, exclusively writable
+    /// GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
+    pub unsafe fn transfer_weights_into_gpu_region(
+        &self,
+        dst_gpu_base: usize,
+        dst_gpu_len: usize,
+        targets: &[(WeightId, usize)],
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        if dst_gpu_base == 0 {
+            return Err(LoaderError::InvalidArgument(
+                "dst_gpu_base must be non-null for non-empty transfer".into(),
+            ));
+        }
+        dst_gpu_base.checked_add(dst_gpu_len).ok_or_else(|| {
+            LoaderError::InvalidArgument("dst_gpu_base + dst_gpu_len overflowed".into())
+        })?;
+
+        #[derive(Clone, Copy)]
+        struct ResolvedGpuItem {
+            id: WeightId,
+            offset: usize,
+            nbytes: usize,
+            is_tier2a: bool,
+        }
+
+        let mut resolved: Vec<ResolvedGpuItem> = Vec::with_capacity(targets.len());
+        {
+            let g = self.inner.lock();
+            for &(id, offset) in targets {
+                let nbytes = g
+                    .registry
+                    .get(&id)
+                    .ok_or_else(|| {
+                        LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0))
+                    })?
+                    .nbytes();
+                let end = offset.checked_add(nbytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument(
+                        "GPU target offset + weight size overflowed".into(),
+                    )
+                })?;
+                if end > dst_gpu_len {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "GPU target range [{offset}..{end}) exceeds region length {dst_gpu_len}"
+                    )));
                 }
-                Ok(())
+                if nbytes == 0 {
+                    continue;
+                }
+                let is_tier2a = g
+                    .cached
+                    .get(&id)
+                    .is_some_and(|e| e.tier == HostTier::Tier2aPinned);
+                resolved.push(ResolvedGpuItem {
+                    id,
+                    offset,
+                    nbytes,
+                    is_tier2a,
+                });
             }
         }
+
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+
+        if resolved.len() > 1 {
+            resolved.sort_unstable_by_key(|it| it.offset);
+            for pair in resolved.windows(2) {
+                if pair[0].offset + pair[0].nbytes > pair[1].offset {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "overlapping GPU region targets: [{}..{}) and [{}..{})",
+                        pair[0].offset,
+                        pair[0].offset + pair[0].nbytes,
+                        pair[1].offset,
+                        pair[1].offset + pair[1].nbytes,
+                    )));
+                }
+            }
+        }
+
+        // RAII guard guarantees `stream` is synchronized on both `Err` and panic unwind
+        // once any DMA has been enqueued, so callers can safely release destination VRAM.
+        let mut sync_guard = StreamSyncGuard {
+            tickets: ticket_ring,
+            stream,
+            armed: false,
+        };
+        let mut last_ticket = 0u64;
+
+        let needs_staging = resolved.iter().any(|it| !it.is_tier2a);
+        let bounce = if needs_staging {
+            self.get_or_init_bounce()?
+        } else {
+            None
+        };
+        let chunk_cap = bounce.as_ref().map_or_else(
+            || self.bounce_slot_bytes_cfg.max(SPAN_ALIGNMENT),
+            |b| b.slot_bytes,
+        );
+        let mut pageable_buf: Vec<u8> = Vec::new();
+        let mut rel_targets: Vec<(WeightId, usize)> = Vec::new();
+
+        let mut i = 0usize;
+        while i < resolved.len() {
+            let first = resolved[i];
+            // Tier 2a hits (zero-copy pinned H2D) and single items > bounce slot stream directly.
+            if first.is_tier2a || first.nbytes > chunk_cap {
+                // SAFETY: `dst_gpu_base + first.offset..+first.nbytes` is within the verified
+                // caller GPU region and non-overlapping with every other target.
+                let t = unsafe {
+                    self.transfer_to_gpu(
+                        first.id,
+                        dst_gpu_base + first.offset,
+                        stream,
+                        ticket_ring,
+                        false,
+                    )?
+                };
+                if t != 0 {
+                    sync_guard.armed = true;
+                    last_ticket = last_ticket.max(t);
+                }
+                i += 1;
+                continue;
+            }
+
+            // Coalesce consecutive non-Tier-2a items across small alignment/class padding gaps
+            // into one <= chunk_cap GPU transfer. Stopping before any Tier 2a or oversized item
+            // guarantees zero-filled gaps never overwrite another target.
+            let batch_base = first.offset;
+            let mut batch_end = first.offset + first.nbytes;
+            let mut j = i + 1;
+            while j < resolved.len() {
+                let nxt = resolved[j];
+                if nxt.is_tier2a || nxt.nbytes > chunk_cap {
+                    break;
+                }
+                let gap = nxt.offset - batch_end;
+                let cand_end = nxt.offset + nxt.nbytes;
+                if gap > MAX_GPU_COALESCE_GAP || cand_end - batch_base > chunk_cap {
+                    break;
+                }
+                batch_end = cand_end;
+                j += 1;
+            }
+
+            let batch_slice = &resolved[i..j];
+            let batch_len = batch_end - batch_base;
+            rel_targets.clear();
+            for it in batch_slice {
+                rel_targets.push((it.id, it.offset - batch_base));
+            }
+
+            let fill_batch = |buf: &mut [u8]| -> Result<()> {
+                let mut prev_end = 0usize;
+                for it in batch_slice {
+                    let rel_start = it.offset - batch_base;
+                    if rel_start > prev_end {
+                        buf[prev_end..rel_start].fill(0);
+                    }
+                    prev_end = rel_start + it.nbytes;
+                }
+                self.populate_targets_into_slice(buf, &rel_targets, true)
+            };
+
+            let ticket = if let Some(ref b) = bounce {
+                b.stream_chunk(
+                    batch_len,
+                    dst_gpu_base + batch_base,
+                    stream,
+                    ticket_ring,
+                    fill_batch,
+                )?
+            } else {
+                if pageable_buf.len() < batch_len {
+                    pageable_buf.resize(batch_len, 0);
+                }
+                fill_batch(&mut pageable_buf[..batch_len])?;
+                // SAFETY: `dst_gpu_base + batch_base..+batch_len` lies inside caller's GPU
+                // region, and `h2d_pageable_and_sync` drains GPU completion before returning.
+                unsafe {
+                    h2d_pageable_and_sync(
+                        &self.runtime,
+                        dst_gpu_base + batch_base,
+                        &pageable_buf[..batch_len],
+                        stream,
+                        ticket_ring,
+                    )?
+                }
+            };
+            if ticket != 0 {
+                sync_guard.armed = true;
+                last_ticket = last_ticket.max(ticket);
+            }
+            i = j;
+        }
+
+        sync_guard.armed = false;
+        Ok(last_ticket)
+    }
+
+    fn populate_buffer(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
+        let mut scatter_reads = Vec::new();
+        lower_backing_into(backing, dst, 0, &mut scatter_reads)?;
+        self.reader.read_scatter_into(dst, &scatter_reads)
     }
 
     /// Copy a small temporary host byte slice asynchronously to `dst_gpu` via the
@@ -1508,6 +1797,143 @@ impl HostStore {
             disk_reads: g.disk_reads,
             promotions: g.promotions,
             demotions: g.demotions,
+        }
+    }
+}
+
+/// RAII guard that synchronizes `stream` under `DeviceGuard` on `Err` or panic unwind
+/// whenever `armed` is true.
+pub(crate) struct StreamSyncGuard<'a> {
+    pub(crate) tickets: &'a TicketRing,
+    pub(crate) stream: StreamHandle,
+    pub(crate) armed: bool,
+}
+
+impl Drop for StreamSyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let rt = self.tickets.runtime();
+            let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id()).ok();
+            let _ = rt.stream_synchronize(self.stream);
+        }
+    }
+}
+
+/// Reject overlapping `[start..end)` destination ranges before parallel or GPU writes.
+fn check_disjoint_ranges(ranges: &mut [(usize, usize)], label: &str) -> Result<()> {
+    if ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "overlapping destination ranges in {label}: [{}..{}) and [{}..{})",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy in-memory fields, zero uncovered `PackedRecord` padding, and enqueue file-backed
+/// spans from `backing` targeting `dst[dst_off..dst_off + backing.nbytes()]`.
+fn lower_backing_into(
+    backing: &WeightBacking,
+    dst: &mut [u8],
+    dst_off: usize,
+    scatter_reads: &mut Vec<ScatterRead>,
+) -> Result<()> {
+    match backing {
+        WeightBacking::File { fp, layout, nbytes } => {
+            scatter_reads.push(ScatterRead {
+                fp: Arc::clone(fp),
+                layout: layout.clone(),
+                dst_offset: dst_off,
+                len: *nbytes,
+            });
+            Ok(())
+        }
+        WeightBacking::Memory(src) => {
+            let end = dst_off.checked_add(src.len()).ok_or_else(|| {
+                LoaderError::InvalidArgument("memory backing offset overflowed".into())
+            })?;
+            if end > dst.len() {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination slice [{dst_off}..{end}) exceeds buffer length {}",
+                    dst.len()
+                )));
+            }
+            dst[dst_off..end].copy_from_slice(src);
+            Ok(())
+        }
+        WeightBacking::PackedRecord {
+            record_stride,
+            fields,
+        } => {
+            let rec_end = dst_off.checked_add(*record_stride).ok_or_else(|| {
+                LoaderError::InvalidArgument("packed record offset overflowed".into())
+            })?;
+            if rec_end > dst.len() {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination slice [{dst_off}..{rec_end}) exceeds buffer length {}",
+                    dst.len()
+                )));
+            }
+            let rec_dst = &mut dst[dst_off..rec_end];
+            let (mut prev_end, mut sorted_disjoint) = (0usize, true);
+            for f in fields {
+                let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
+                })?;
+                if end > *record_stride {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "packed field range [{}..{end}) exceeds record_stride {record_stride}",
+                        f.record_offset
+                    )));
+                }
+                sorted_disjoint &= f.record_offset >= prev_end;
+                prev_end = prev_end.max(end);
+            }
+            if !sorted_disjoint {
+                rec_dst.fill(0);
+            }
+            let mut cursor = 0usize;
+            for f in fields {
+                if sorted_disjoint && f.record_offset > cursor {
+                    rec_dst[cursor..f.record_offset].fill(0);
+                }
+                let actual = match &f.source {
+                    PackedFieldSource::File { nbytes, .. } => *nbytes,
+                    PackedFieldSource::Memory(src) => src.len(),
+                };
+                if actual > f.nbytes {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "packed field {actual}B exceeds slot field {}B",
+                        f.nbytes
+                    )));
+                }
+                match &f.source {
+                    PackedFieldSource::File { fp, layout, nbytes } => {
+                        scatter_reads.push(ScatterRead {
+                            fp: Arc::clone(fp),
+                            layout: layout.clone(),
+                            dst_offset: dst_off + f.record_offset,
+                            len: *nbytes,
+                        });
+                    }
+                    PackedFieldSource::Memory(src) => {
+                        rec_dst[f.record_offset..f.record_offset + src.len()].copy_from_slice(src);
+                    }
+                }
+                if sorted_disjoint && actual < f.nbytes {
+                    rec_dst[f.record_offset + actual..f.record_offset + f.nbytes].fill(0);
+                }
+                cursor = f.record_offset + f.nbytes;
+            }
+            if sorted_disjoint && cursor < *record_stride {
+                rec_dst[cursor..].fill(0);
+            }
+            Ok(())
         }
     }
 }
@@ -2182,5 +2608,344 @@ mod tests {
             assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096) incremental chunks
             assert_eq!(store.stats().tier2a_entries, 0);
         }
+    }
+
+    #[test]
+    fn bulk_gpu_region_coalesces_preserves_tier2a_gaps_wddm_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bulk.bin");
+        let data: Vec<u8> = (0..128 * 1024usize)
+            .map(|i| (((i * 23) ^ (i >> 6)) & 0xFF) as u8)
+            .collect();
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
+
+        for max_pinned in [256 * 1024usize, 0usize] {
+            let gpu = Arc::new(FakeGpuRuntime::new());
+            let ring = Arc::new(TicketRing::new(gpu.clone(), 64).unwrap());
+            let store = HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: max_pinned,
+                    max_private_bytes: 256 * 1024,
+                    slab_bytes: 64 * 1024,
+                    bounce_slots: 4,
+                    bounce_slot_bytes: 8192,
+                    enable_direct_io: true,
+                },
+            )
+            .unwrap();
+
+            // Register 32 small PackedRecords (each 128B: 40B file + 24B pad + 32B memory + 32B pad),
+            // 1 Tier-2a cached item in the middle, 1 Tier-2b cached item, and 1 oversized (> 8192B) item.
+            let mut w_small = Vec::new();
+            for i in 0..32usize {
+                let off = (i * 256 + 17) as u64;
+                let mem = vec![0x80u8.wrapping_add(i as u8); 32];
+                let w = store.register_weight(WeightBacking::PackedRecord {
+                    record_stride: 128,
+                    fields: vec![
+                        PackedField {
+                            record_offset: 0,
+                            nbytes: 40,
+                            source: PackedFieldSource::File {
+                                fp: Arc::clone(&fp),
+                                layout: SliceLayout::Contiguous { offset: off },
+                                nbytes: 40,
+                            },
+                        },
+                        PackedField {
+                            record_offset: 64,
+                            nbytes: 32,
+                            source: PackedFieldSource::Memory(Arc::new(mem)),
+                        },
+                    ],
+                });
+                w_small.push(w);
+            }
+            let w_t2a = store.register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 40_000 },
+                nbytes: 256,
+            });
+            let w_big = store.register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 50_000 },
+                nbytes: 12_000, // > 8192B bounce slot
+            });
+
+            let s = StreamHandle(1);
+            // Warm `w_t2a` into Tier 2a (or Tier 2b when max_pinned == 0).
+            let mut warm_buf = vec![0u8; 256];
+            unsafe {
+                store
+                    .transfer_to_gpu(w_t2a, warm_buf.as_mut_ptr() as usize, s, &ring, true)
+                    .unwrap();
+            }
+
+            // Layout inside one contiguous GPU region with:
+            // - items 0..16 placed with 32B alignment gaps (coalesced into 1 H2D!)
+            // - w_t2a placed right after item 15 (must NOT be overwritten by neighbor coalescing!)
+            // - items 16..32 placed right after w_t2a (coalesced into 1 H2D!)
+            // - a large 80 KiB untouched gap (> MAX_GPU_COALESCE_GAP) filled with sentinel 0xCC
+            // - w_big (> bounce slot) at the end
+            let mut targets = Vec::new();
+            let mut off = 0usize;
+            for &w in &w_small[..16] {
+                targets.push((w, off));
+                off += 128 + 32; // 32B inter-item padding gap
+            }
+            let t2a_off = off;
+            targets.push((w_t2a, t2a_off));
+            off += 256;
+            let after_t2a_off = off;
+            for &w in &w_small[16..] {
+                targets.push((w, off));
+                off += 128;
+            }
+            let big_gap_start = off;
+            let big_gap_len = MAX_GPU_COALESCE_GAP + 16_384;
+            let big_off = big_gap_start + big_gap_len;
+            targets.push((w_big, big_off));
+            let total_region = big_off + 12_000;
+
+            // Pass targets in reverse order to verify internal sorting by offset.
+            targets.reverse();
+
+            // Pre-fill region with sentinel 0xCC to prove small gaps & packed padding are zeroed
+            // while the > 64 KiB large gap stays untouched!
+            let mut gpu_region = vec![0xCCu8; total_region];
+            let h2d_before = gpu.stats().h2d_calls;
+            let t = unsafe {
+                store
+                    .transfer_weights_into_gpu_region(
+                        gpu_region.as_mut_ptr() as usize,
+                        total_region,
+                        &targets,
+                        s,
+                        &ring,
+                    )
+                    .unwrap()
+            };
+            ring.sync_host(t).unwrap();
+            let h2d_used = gpu.stats().h2d_calls - h2d_before;
+            // 34 items total -> coalesced to <= 6 H2D calls (not 34)!
+            assert!(
+                h2d_used <= 6,
+                "expected <= 6 coalesced H2D calls, got {h2d_used}"
+            );
+            if max_pinned == 0 {
+                assert_eq!(store.stats().bounce_bytes, 0);
+            }
+
+            // Verify every small packed item + zeroed internal/inter-item padding.
+            for i in 0..16usize {
+                let base = i * 160;
+                let file_off = i * 256 + 17;
+                assert_eq!(&gpu_region[base..base + 40], &data[file_off..file_off + 40]);
+                assert_eq!(&gpu_region[base + 40..base + 64], &[0u8; 24]);
+                assert_eq!(
+                    &gpu_region[base + 64..base + 96],
+                    &vec![0x80u8.wrapping_add(i as u8); 32][..]
+                );
+                assert_eq!(&gpu_region[base + 96..base + 128], &[0u8; 32]);
+                if i + 1 < 16 {
+                    assert_eq!(&gpu_region[base + 128..base + 160], &[0u8; 32]);
+                }
+            }
+            // Verify Tier-2a middle item was NOT clobbered!
+            assert_eq!(&gpu_region[t2a_off..t2a_off + 256], &data[40_000..40_256]);
+            for i in 16..32usize {
+                let base = after_t2a_off + (i - 16) * 128;
+                let file_off = i * 256 + 17;
+                assert_eq!(&gpu_region[base..base + 40], &data[file_off..file_off + 40]);
+                assert_eq!(&gpu_region[base + 40..base + 64], &[0u8; 24]);
+                assert_eq!(
+                    &gpu_region[base + 64..base + 96],
+                    &vec![0x80u8.wrapping_add(i as u8); 32][..]
+                );
+                assert_eq!(&gpu_region[base + 96..base + 128], &[0u8; 32]);
+            }
+            // Large > 64 KiB gap must remain untouched (sentinel 0xCC).
+            assert!(
+                gpu_region[big_gap_start..big_off]
+                    .iter()
+                    .all(|&b| b == 0xCC)
+            );
+            // Oversized item matches exactly.
+            assert_eq!(
+                &gpu_region[big_off..big_off + 12_000],
+                &data[50_000..62_000]
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let p_ok = dir.path().join("ok.bin");
+        let p_bad = dir.path().join("bad.bin");
+        File::create(&p_ok)
+            .unwrap()
+            .write_all(&vec![0x11u8; 8192])
+            .unwrap();
+        File::create(&p_bad)
+            .unwrap()
+            .write_all(&vec![0x22u8; 8192])
+            .unwrap();
+        let fp_ok = Arc::new(FileFingerprint::from_path(&p_ok).unwrap());
+        let fp_bad = Arc::new(FileFingerprint::from_path(&p_bad).unwrap());
+
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 16).unwrap());
+        let store = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 64 * 1024,
+                max_private_bytes: 0,
+                slab_bytes: 64 * 1024,
+                bounce_slots: 2,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: true,
+            },
+        )
+        .unwrap();
+
+        let w1 = store.register_weight(WeightBacking::File {
+            fp: fp_ok,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: 4096,
+        });
+        let w2 = store.register_weight(WeightBacking::File {
+            fp: fp_bad,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: 4096,
+        });
+
+        let mut buf = vec![0u8; 8192];
+        // Overlapping targets rejected before touching disk or GPU.
+        assert!(matches!(
+            store.populate_weights_into_slice(&mut buf, &[(w1, 0), (w2, 2048)]),
+            Err(LoaderError::InvalidArgument(_))
+        ));
+        let h2d_before = gpu.stats().h2d_calls;
+        let err = unsafe {
+            store.transfer_weights_into_gpu_region(
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                &[(w1, 0), (w2, 2048)],
+                StreamHandle(1),
+                &ring,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err, LoaderError::InvalidArgument(_)));
+        assert_eq!(gpu.stats().h2d_calls, h2d_before);
+
+        // Unknown WeightId rejected before DMA.
+        let err = unsafe {
+            store.transfer_weights_into_gpu_region(
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                &[(WeightId(999_999), 0)],
+                StreamHandle(1),
+                &ring,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err, LoaderError::InvalidArgument(_)));
+
+        // Mutate second file so chunk 0 (4096B = full bounce slot) succeeds H2D and chunk 1 fails:
+        // must return CheckpointError AND synchronize the stream!
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p_bad)
+            .unwrap();
+        f.set_len(128).unwrap();
+        drop(f);
+
+        let syncs_before = gpu.stats().stream_syncs;
+        let err = unsafe {
+            store.transfer_weights_into_gpu_region(
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                &[(w1, 0), (w2, 4096)],
+                StreamHandle(1),
+                &ring,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err, LoaderError::Checkpoint(_)));
+        assert!(gpu.stats().stream_syncs > syncs_before);
+
+        // Pure Tier-2a bulk transfer must NOT eagerly allocate BounceRing.
+        let gpu2 = Arc::new(FakeGpuRuntime::new());
+        let ring2 = Arc::new(TicketRing::new(gpu2.clone(), 16).unwrap());
+        let store2 = HostStore::new(
+            gpu2.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 64 * 1024,
+                max_private_bytes: 0,
+                slab_bytes: 64 * 1024,
+                bounce_slots: 2,
+                bounce_slot_bytes: 4096,
+                enable_direct_io: true,
+            },
+        )
+        .unwrap();
+        let w_hot = store2.register_weight(WeightBacking::Memory(Arc::new(vec![0x77u8; 256])));
+        let mut tmp = vec![0u8; 256];
+        unsafe {
+            store2
+                .transfer_to_gpu(
+                    w_hot,
+                    tmp.as_mut_ptr() as usize,
+                    StreamHandle(1),
+                    &ring2,
+                    true,
+                )
+                .unwrap();
+        }
+        assert_eq!(store2.stats().bounce_bytes, 0);
+        let mut dst_hot = vec![0u8; 256];
+        unsafe {
+            store2
+                .transfer_weights_into_gpu_region(
+                    dst_hot.as_mut_ptr() as usize,
+                    dst_hot.len(),
+                    &[(w_hot, 0)],
+                    StreamHandle(1),
+                    &ring2,
+                )
+                .unwrap();
+        }
+        assert_eq!(dst_hot, vec![0x77u8; 256]);
+        assert_eq!(store2.stats().bounce_bytes, 0);
+
+        // Overflowing BounceRing config must fail cleanly with InvalidArgument (never wrap).
+        let store_ovf = HostStore::new(
+            gpu2.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 64 * 1024,
+                max_private_bytes: 0,
+                slab_bytes: 64 * 1024,
+                bounce_slots: 4,
+                bounce_slot_bytes: (isize::MAX as usize) / 2,
+                enable_direct_io: false,
+            },
+        )
+        .unwrap();
+        let w_ovf = store_ovf.register_weight(WeightBacking::Memory(Arc::new(vec![1u8; 64])));
+        let err = unsafe {
+            store_ovf.transfer_weights_into_gpu_region(
+                dst_hot.as_mut_ptr() as usize,
+                dst_hot.len(),
+                &[(w_ovf, 0)],
+                StreamHandle(1),
+                &ring2,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err, LoaderError::InvalidArgument(_)));
     }
 }

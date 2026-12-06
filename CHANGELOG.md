@@ -4,6 +4,17 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Parallelized and coalesced `SlabPool.load()` across the shared `IoPool` and
+  `HostStore` `BounceRing`: disk reads for `host_slab`/`host_payload` and
+  `vram_slab`/`vram_payload` are sorted and coalesced per shard in bounded
+  `<= 32`-FD batches (verifying each shard's `FileFingerprint` once per batch),
+  and adjacent VRAM targets coalesce across small alignment/size-class padding
+  gaps into pipelined `<= 4 MiB` H2D transfers with amortized `TicketRing`
+  stamps. Added a 10,240-expert / 81,920-`FileSlice` load benchmark example
+  (`crates/piper-loader-core/examples/bench_slab_load.rs`).
+
 ## [0.2.0rc1] - 2026-12-05
 
 ### Added

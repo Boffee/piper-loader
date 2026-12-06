@@ -774,103 +774,129 @@ impl SlabPool {
             host_pages: plan.host_pages,
             spare_host_page: plan.spare_host_page_offset,
         };
-        let mut last_ticket = 0u64;
-        let mut any_dma = false;
+        let vram_meta_bytes = max_slots
+            .checked_mul(setup.stride)
+            .ok_or_else(|| LoaderError::InvalidArgument("vram_slab byte size overflow".into()))?;
+        let mut vram_meta_targets: Vec<(WeightId, usize)> = Vec::new();
+        let mut vram_payload_targets: Vec<(WeightId, usize)> = Vec::new();
+        let mut host_targets: Vec<(WeightId, usize)> = Vec::new();
 
-        let res: Result<()> = (|| {
-            for og in &setup.ordered_groups {
-                for (eid, &wid) in og.weights.iter().enumerate() {
-                    let flat = og.offset + eid;
-                    match plan.initial_item_slot[flat] {
-                        Ok(sid) => {
-                            let dst = slab_ptr + sid * setup.stride;
-                            any_dma = true;
-                            // SAFETY: `slab_ptr` holds `max_slots * stride` bytes on the bound
-                            // device; we sync `copy_stream` before returning on success or error.
-                            let t = unsafe {
-                                self.host.transfer_to_gpu(
-                                    wid,
-                                    dst,
-                                    copy_stream,
-                                    &self.tickets,
-                                    false,
-                                )?
-                            };
-                            last_ticket = last_ticket.max(t);
-                            let chunk_off = if has_payload {
-                                let pwid = og.payload_weights.as_ref().unwrap()[eid];
-                                let off = state.vram_slot_chunk_offset[sid];
-                                // SAFETY: `off + payload_bytes <= vram_payload_bytes` by plan.
-                                let tp = unsafe {
-                                    self.host.transfer_to_gpu(
-                                        pwid,
-                                        vram_payload_ptr + off,
-                                        copy_stream,
-                                        &self.tickets,
-                                        false,
-                                    )?
-                                };
-                                last_ticket = last_ticket.max(tp);
-                                off
-                            } else {
-                                0
-                            };
-                            state.set_vram(flat, sid, chunk_off, &meta, max_slots, n_off);
-                        }
-                        Err(hsid) => {
-                            // SAFETY: `host_lease` pins `host_base`, `mutating == true` blocks
-                            // concurrent access, and `(hsid + 1) * stride <= host_lease.size()`.
-                            let dst_slice = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (host_base + hsid * setup.stride) as *mut u8,
-                                    setup.stride,
-                                )
-                            };
-                            self.host.populate_weight_into(wid, dst_slice)?;
-                            let chunk_off = if has_payload {
-                                let pwid = og.payload_weights.as_ref().unwrap()[eid];
-                                let pbytes = meta.item_payload_bytes[flat];
-                                let off = state.host_slot_chunk_offset[hsid];
-                                // SAFETY: `host_payload_offset + off + pbytes <= host_lease.size()`.
-                                let pdst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (host_base + plan.host_payload_offset + off) as *mut u8,
-                                        pbytes,
+        for og in &setup.ordered_groups {
+            for (eid, &wid) in og.weights.iter().enumerate() {
+                let flat = og.offset + eid;
+                match plan.initial_item_slot[flat] {
+                    Ok(sid) => {
+                        let meta_off = sid.checked_mul(setup.stride).ok_or_else(|| {
+                            LoaderError::InvalidArgument("vram slot offset overflow".into())
+                        })?;
+                        vram_meta_targets.push((wid, meta_off));
+                        let chunk_off = if has_payload {
+                            let pwid = og.payload_weights.as_ref().unwrap()[eid];
+                            let off = state.vram_slot_chunk_offset[sid];
+                            vram_payload_targets.push((pwid, off));
+                            off
+                        } else {
+                            0
+                        };
+                        state.set_vram(flat, sid, chunk_off, &meta, max_slots, n_off);
+                    }
+                    Err(hsid) => {
+                        let meta_off = hsid.checked_mul(setup.stride).ok_or_else(|| {
+                            LoaderError::InvalidArgument("host slot offset overflow".into())
+                        })?;
+                        host_targets.push((wid, meta_off));
+                        let chunk_off = if has_payload {
+                            let pwid = og.payload_weights.as_ref().unwrap()[eid];
+                            let off = state.host_slot_chunk_offset[hsid];
+                            let pay_off =
+                                plan.host_payload_offset.checked_add(off).ok_or_else(|| {
+                                    LoaderError::InvalidArgument(
+                                        "host payload offset overflow".into(),
                                     )
-                                };
-                                self.host.populate_weight_into(pwid, pdst)?;
-                                off
-                            } else {
-                                0
-                            };
-                            state.set_host(flat, hsid, chunk_off, &meta, host_slots, n_off);
-                        }
+                                })?;
+                            host_targets.push((pwid, pay_off));
+                            off
+                        } else {
+                            0
+                        };
+                        state.set_host(flat, hsid, chunk_off, &meta, host_slots, n_off);
                     }
                 }
             }
-            last_ticket = last_ticket.max(self.upload_maps_and_offsets(
-                gpu_vram_maps_ptr,
-                gpu_host_maps_ptr,
-                gpu_vram_offsets_ptr,
-                gpu_host_offsets_ptr,
-                &state,
-                copy_stream,
-                &mut any_dma,
-            )?);
-            if last_ticket != 0 {
-                self.tickets.sync_host(last_ticket)?;
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = res {
-            if any_dma {
-                let rt = self.tickets.runtime();
-                let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id()).ok();
-                let _ = rt.stream_synchronize(copy_stream);
-            }
-            return Err(err);
         }
+
+        // RAII guard ensures `copy_stream` is synchronized on both `Err` and panic unwind
+        // before `host_lease` or caller-owned GPU slabs can be released.
+        let mut last_ticket = 0u64;
+        let mut sync_guard = crate::host_store::StreamSyncGuard {
+            tickets: &self.tickets,
+            stream: copy_stream,
+            armed: false,
+        };
+
+        if !vram_meta_targets.is_empty() {
+            // SAFETY: `slab_ptr` holds `vram_meta_bytes` writable bytes on the bound
+            // device; `sync_guard` syncs `copy_stream` on `Err`/unwind and we `sync_host` below.
+            let t = unsafe {
+                self.host.transfer_weights_into_gpu_region(
+                    slab_ptr,
+                    vram_meta_bytes,
+                    &vram_meta_targets,
+                    copy_stream,
+                    &self.tickets,
+                )?
+            };
+            if t != 0 {
+                sync_guard.armed = true;
+                last_ticket = last_ticket.max(t);
+            }
+        }
+        if !vram_payload_targets.is_empty() {
+            // SAFETY: `vram_payload_ptr` holds `plan.vram_payload_bytes` writable bytes
+            // on the bound device; `sync_guard` syncs `copy_stream` on `Err`/unwind.
+            let tp = unsafe {
+                self.host.transfer_weights_into_gpu_region(
+                    vram_payload_ptr,
+                    plan.vram_payload_bytes,
+                    &vram_payload_targets,
+                    copy_stream,
+                    &self.tickets,
+                )?
+            };
+            if tp != 0 {
+                sync_guard.armed = true;
+                last_ticket = last_ticket.max(tp);
+            }
+        }
+        if !host_targets.is_empty() {
+            let hl = host_lease
+                .as_ref()
+                .expect("host_lease present when host_targets non-empty");
+            // SAFETY: `hl` pins `host_base` for `hl.size()` bytes, and `mutating == true`
+            // guarantees exclusive mutable access during `load()`.
+            let host_buf =
+                unsafe { std::slice::from_raw_parts_mut(host_base as *mut u8, hl.size()) };
+            self.host
+                .populate_weights_into_slice(host_buf, &host_targets)?;
+        }
+        let mut map_dma = false;
+        let map_ticket = self.upload_maps_and_offsets(
+            gpu_vram_maps_ptr,
+            gpu_host_maps_ptr,
+            gpu_vram_offsets_ptr,
+            gpu_host_offsets_ptr,
+            &state,
+            copy_stream,
+            &mut map_dma,
+        );
+        if map_dma {
+            sync_guard.armed = true;
+        }
+        last_ticket = last_ticket.max(map_ticket?);
+        if last_ticket != 0 {
+            self.tickets.sync_host(last_ticket)?;
+        }
+        sync_guard.armed = false;
 
         let mut g = self.inner.lock();
         g.slab_ptr = slab_ptr;
@@ -3097,5 +3123,295 @@ mod tests {
         assert!(!pool.stats().poisoned);
         assert_eq!(pool.marginal_gain_per_mb(), 0.0);
         assert!(pool.marginal_loss_per_mb().is_infinite());
+    }
+
+    #[test]
+    fn slab_pool_parallel_coalesced_load_40_shards_amortizes_h2d_and_recovers_on_error() {
+        use crate::host_store::{PackedField, PackedFieldSource};
+        use crate::safetensors::{FileFingerprint, SliceLayout};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let num_layers = 40usize; // > 32 handle LRU cap
+        let experts_per_layer = 32usize; // 1,280 variable-row experts, 8 fields each = 10,240 FileSlices
+        let meta_stride = 192usize; // 3 fixed 64B-aligned metadata fields (e.g. scales + row_offsets)
+
+        let mut shard_paths = Vec::with_capacity(num_layers);
+        let mut shard_fps = Vec::with_capacity(num_layers);
+        let mut shard_bytes = Vec::with_capacity(num_layers);
+
+        // Build 40 realistic shard files with variable-sized payloads across 3 size classes.
+        let payload_lens = [516usize, 772, 1028]; // intentionally non-64B multiples (4B aligned!)
+        let mut meta_expected = Vec::with_capacity(num_layers * experts_per_layer);
+        let mut pay_expected = Vec::with_capacity(num_layers * experts_per_layer);
+
+        for l in 0..num_layers {
+            let p = dir.path().join(format!("layer_{l:02}.bin"));
+            let mut blob = Vec::new();
+            for e in 0..experts_per_layer {
+                let flat = l * experts_per_layer + e;
+                // 5 fixed metadata slices (32B each -> 160B, packed at 0, 32, 64, 96, 128)
+                for f in 0..5usize {
+                    let b = ((flat.wrapping_mul(13) ^ f.wrapping_mul(37)) & 0xFF) as u8;
+                    blob.extend(std::iter::repeat_n(b, 32));
+                }
+                // 3 variable payload slices summing to payload_lens[class]
+                let plen = payload_lens[(l + e) % payload_lens.len()];
+                let s0 = 128usize;
+                let s1 = 192usize;
+                let s2 = plen - s0 - s1;
+                for (k, slen) in [s0, s1, s2].into_iter().enumerate() {
+                    for j in 0..slen {
+                        blob.push(((flat + k * 7 + j * 19) & 0xFF) as u8);
+                    }
+                }
+            }
+            std::fs::File::create(&p).unwrap().write_all(&blob).unwrap();
+            shard_fps.push(Arc::new(FileFingerprint::from_path(&p).unwrap()));
+            shard_paths.push(p);
+            shard_bytes.push(blob);
+        }
+
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = Arc::new(
+            HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: 32 * 1024 * 1024,
+                    max_private_bytes: 0,
+                    slab_bytes: 16 * 1024 * 1024,
+                    bounce_slots: 4,
+                    bounce_slot_bytes: 2 * 1024 * 1024,
+                    enable_direct_io: true,
+                },
+            )
+            .unwrap(),
+        );
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 128).unwrap());
+        let pool = SlabPool::new_with_offsets(store.clone(), ring, meta_stride, 3).unwrap();
+
+        for l in 0..num_layers {
+            let fp = &shard_fps[l];
+            let blob = &shard_bytes[l];
+            let mut cursor = 0usize;
+            let mut m_wids = Vec::with_capacity(experts_per_layer);
+            let mut p_wids = Vec::with_capacity(experts_per_layer);
+            let mut subs = Vec::with_capacity(experts_per_layer);
+
+            for e in 0..experts_per_layer {
+                let mut m_fields = Vec::with_capacity(5);
+                let mut exp_m = vec![0u8; meta_stride];
+                for f in 0..5usize {
+                    let rec_off = f * 32;
+                    m_fields.push(PackedField {
+                        record_offset: rec_off,
+                        nbytes: 32,
+                        source: PackedFieldSource::File {
+                            fp: Arc::clone(fp),
+                            layout: SliceLayout::Contiguous {
+                                offset: cursor as u64,
+                            },
+                            nbytes: 32,
+                        },
+                    });
+                    exp_m[rec_off..rec_off + 32].copy_from_slice(&blob[cursor..cursor + 32]);
+                    cursor += 32;
+                }
+                meta_expected.push(exp_m);
+                m_wids.push(store.register_weight(WeightBacking::PackedRecord {
+                    record_stride: meta_stride,
+                    fields: m_fields,
+                }));
+
+                let plen = payload_lens[(l + e) % payload_lens.len()];
+                let s0 = 128usize;
+                let s1 = 192usize;
+                let s2 = plen - s0 - s1;
+                let sub = [0usize, s0, s0 + s1];
+                let mut p_fields = Vec::with_capacity(3);
+                let mut exp_p = vec![0u8; plen];
+                for (&sub_off, slen) in sub.iter().zip([s0, s1, s2]) {
+                    p_fields.push(PackedField {
+                        record_offset: sub_off,
+                        nbytes: slen,
+                        source: PackedFieldSource::File {
+                            fp: Arc::clone(fp),
+                            layout: SliceLayout::Contiguous {
+                                offset: cursor as u64,
+                            },
+                            nbytes: slen,
+                        },
+                    });
+                    exp_p[sub_off..sub_off + slen].copy_from_slice(&blob[cursor..cursor + slen]);
+                    cursor += slen;
+                }
+                pay_expected.push(exp_p);
+                p_wids.push(store.register_weight(WeightBacking::PackedRecord {
+                    record_stride: plen,
+                    fields: p_fields,
+                }));
+                subs.push(sub.to_vec());
+            }
+            pool.register_group_split(l as u32, m_wids, Some(p_wids), Some(subs))
+                .unwrap();
+        }
+
+        let copy = StreamHandle(2);
+        let comp = StreamHandle(1);
+        let total = num_layers * experts_per_layer;
+
+        // 1. AllVram: 1,280 variable-row experts (2,560 records) must amortize H2D & tickets!
+        let p_all = pool.plan(None, None, 0).unwrap();
+        let mut v_meta = vec![0xAAu8; p_all.vram_slots * meta_stride];
+        let mut v_pay = vec![0xAAu8; p_all.vram_payload_bytes];
+        let mut vmap = vec![-1i32; total];
+        let mut voff = vec![0i64; 3 * p_all.vram_slots];
+        let h2d_before = gpu.stats().h2d_calls;
+        let ev_before = gpu.stats().events_recorded;
+        pool.load(SlabLoadArgs {
+            plan_id: p_all.plan_id,
+            slab_ptr: v_meta.as_mut_ptr() as usize,
+            scratch_ptr: 0,
+            host_slab: None,
+            gpu_vram_maps_ptr: vmap.as_mut_ptr() as usize,
+            gpu_host_maps_ptr: 0,
+            gpu_hit_counts_ptr: 0,
+            copy_stream: copy,
+            vram_payload_ptr: v_pay.as_mut_ptr() as usize,
+            scratch_payload_ptr: 0,
+            gpu_vram_offsets_ptr: voff.as_mut_ptr() as usize,
+            gpu_host_offsets_ptr: 0,
+            gpu_scratch_offsets_ptr: 0,
+        })
+        .unwrap();
+        let h2d_all = gpu.stats().h2d_calls - h2d_before;
+        let ev_all = gpu.stats().events_recorded - ev_before;
+        // 1,280 experts (~245 KiB meta + ~1 MiB payload) -> <= 10 H2D calls total (vs 2,562 sequential)!
+        assert!(
+            h2d_all <= 10,
+            "expected <= 10 coalesced H2D calls, got {h2d_all}"
+        );
+        assert!(ev_all <= 10, "expected <= 10 ticket stamps, got {ev_all}");
+        for flat in 0..total {
+            let sid = vmap[flat] as usize;
+            assert_eq!(
+                &v_meta[sid * meta_stride..(sid + 1) * meta_stride],
+                &meta_expected[flat][..]
+            );
+            let o0 = voff[sid] as usize;
+            assert_eq!(
+                &v_pay[o0..o0 + pay_expected[flat].len()],
+                &pay_expected[flat][..]
+            );
+        }
+        pool.unload(&[comp, copy]).unwrap();
+
+        // 2. HybridPaged (50/50 VRAM + mapped host): verifies both bulk GPU + bulk mapped-host load!
+        let p_hyb = pool.plan(Some(total / 2), None, 0).unwrap();
+        assert!(p_hyb.is_hybrid && p_hyb.host_slots > 0);
+        let mut hv_meta = vec![0xBBu8; p_hyb.vram_slots * meta_stride];
+        let mut hv_pay = vec![0xBBu8; p_hyb.vram_payload_bytes];
+        let mut hvmap = vec![-1i32; total];
+        let mut hhmap = vec![-1i32; total];
+        let mut hcnt = vec![0i32; total];
+        let mut hvoff = vec![0i64; 3 * p_hyb.vram_slots];
+        let mut hhoff = vec![0i64; 3 * p_hyb.host_slots];
+        let host_slab =
+            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_hyb.total_mapped_host_bytes).unwrap());
+        let h2d_before = gpu.stats().h2d_calls;
+        pool.load(SlabLoadArgs {
+            plan_id: p_hyb.plan_id,
+            slab_ptr: hv_meta.as_mut_ptr() as usize,
+            scratch_ptr: 0,
+            host_slab: Some(Arc::clone(&host_slab)),
+            gpu_vram_maps_ptr: hvmap.as_mut_ptr() as usize,
+            gpu_host_maps_ptr: hhmap.as_mut_ptr() as usize,
+            gpu_hit_counts_ptr: hcnt.as_mut_ptr() as usize,
+            copy_stream: copy,
+            vram_payload_ptr: hv_pay.as_mut_ptr() as usize,
+            scratch_payload_ptr: 0,
+            gpu_vram_offsets_ptr: hvoff.as_mut_ptr() as usize,
+            gpu_host_offsets_ptr: hhoff.as_mut_ptr() as usize,
+            gpu_scratch_offsets_ptr: 0,
+        })
+        .unwrap();
+        let h2d_hyb = gpu.stats().h2d_calls - h2d_before;
+        assert!(
+            h2d_hyb <= 20,
+            "expected <= 20 hybrid H2D calls, got {h2d_hyb}"
+        );
+        for flat in 0..total {
+            if hvmap[flat] >= 0 {
+                let sid = hvmap[flat] as usize;
+                assert_eq!(
+                    &hv_meta[sid * meta_stride..(sid + 1) * meta_stride],
+                    &meta_expected[flat][..]
+                );
+                let o0 = hvoff[sid] as usize;
+                assert_eq!(
+                    &hv_pay[o0..o0 + pay_expected[flat].len()],
+                    &pay_expected[flat][..]
+                );
+            } else {
+                let hsid = hhmap[flat] as usize;
+                let hm = unsafe {
+                    std::slice::from_raw_parts(
+                        (host_slab.host_ptr() + hsid * meta_stride) as *const u8,
+                        meta_stride,
+                    )
+                };
+                assert_eq!(hm, &meta_expected[flat][..]);
+                let o0 = hhoff[hsid] as usize;
+                let hp = unsafe {
+                    std::slice::from_raw_parts(
+                        (host_slab.host_ptr() + p_hyb.host_payload_offset + o0) as *const u8,
+                        pay_expected[flat].len(),
+                    )
+                };
+                assert_eq!(hp, &pay_expected[flat][..]);
+            }
+        }
+        pool.unload(&[comp, copy]).unwrap();
+        drop(host_slab);
+        assert_eq!(gpu.stats().live_mapped_allocs, 0);
+
+        // 3. Mid-load failure atomicity: truncate the last shard (mapped-host tier) after VRAM DMAs
+        // have launched -> must return CheckpointError, sync copy_stream, leave pool cleanly
+        // unloaded/unpoisoned, and release all MappedHostBuffer leases!
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard_paths[num_layers - 1])
+            .unwrap();
+        f.set_len(64).unwrap();
+        drop(f);
+
+        let p_fail = pool.plan(Some(total / 2), None, 0).unwrap();
+        let host_slab_fail =
+            Arc::new(MappedHostBuffer::alloc(gpu.clone(), p_fail.total_mapped_host_bytes).unwrap());
+        let syncs_before = gpu.stats().stream_syncs;
+        let err = pool
+            .load(SlabLoadArgs {
+                plan_id: p_fail.plan_id,
+                slab_ptr: hv_meta.as_mut_ptr() as usize,
+                scratch_ptr: 0,
+                host_slab: Some(Arc::clone(&host_slab_fail)),
+                gpu_vram_maps_ptr: hvmap.as_mut_ptr() as usize,
+                gpu_host_maps_ptr: hhmap.as_mut_ptr() as usize,
+                gpu_hit_counts_ptr: hcnt.as_mut_ptr() as usize,
+                copy_stream: copy,
+                vram_payload_ptr: hv_pay.as_mut_ptr() as usize,
+                scratch_payload_ptr: 0,
+                gpu_vram_offsets_ptr: hvoff.as_mut_ptr() as usize,
+                gpu_host_offsets_ptr: hhoff.as_mut_ptr() as usize,
+                gpu_scratch_offsets_ptr: 0,
+            })
+            .unwrap_err();
+        assert!(matches!(err, LoaderError::Checkpoint(_)));
+        assert!(gpu.stats().stream_syncs > syncs_before);
+        assert_eq!(pool.stats().max_slots, 0);
+        assert_eq!(pool.stats().host_slots, 0);
+        assert!(!pool.stats().poisoned);
+        drop(host_slab_fail);
+        assert_eq!(gpu.stats().live_mapped_allocs, 0);
     }
 }
