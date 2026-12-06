@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use crate::direct_io::{DirectFileReader, ScatterRead};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
-use crate::host_memory::{AlignedRegion, align_up, default_host_budgets};
+use crate::host_memory::{AlignedRegion, align_down, align_up, default_host_budgets, os_page_size};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::TicketRing;
 
@@ -98,6 +98,8 @@ impl Default for HostStoreConfig {
 pub struct HostStoreStats {
     pub pinned_used_bytes: usize,
     pub pinned_reserved_bytes: usize,
+    /// Page-aligned bytes currently reserved by GPU-mapped host slabs (e.g. `SlabPool`).
+    pub mapped_pinned_bytes: usize,
     pub private_used_bytes: usize,
     pub private_reserved_bytes: usize,
     pub bounce_bytes: usize,
@@ -188,6 +190,7 @@ struct SlabArena {
     pinned: bool,
     max_bytes: usize,
     slab_bytes: usize,
+    page_bytes: usize,
     slabs: Vec<Option<Slab>>,
     reserved_bytes: usize,
     used_bytes: usize,
@@ -195,14 +198,30 @@ struct SlabArena {
 
 impl SlabArena {
     fn new(pinned: bool, max_bytes: usize, slab_bytes: usize) -> Self {
+        let page_bytes = os_page_size().max(SPAN_ALIGNMENT);
+        let max_slab = align_down(isize::MAX as usize, page_bytes);
+        let aligned_slab = align_up(slab_bytes.clamp(page_bytes, max_slab), page_bytes);
         Self {
             pinned,
             max_bytes,
-            slab_bytes: align_up(slab_bytes.max(SPAN_ALIGNMENT), SPAN_ALIGNMENT),
+            slab_bytes: aligned_slab,
+            page_bytes,
             slabs: Vec::new(),
             reserved_bytes: 0,
             used_bytes: 0,
         }
+    }
+
+    fn span_and_min_slab(&self, nbytes: usize) -> Option<(usize, usize)> {
+        let max_len = (isize::MAX as usize) - (self.page_bytes - 1);
+        let len = nbytes.max(1);
+        if len > max_len {
+            return None;
+        }
+        Some((
+            align_up(len, SPAN_ALIGNMENT),
+            align_up(len, self.page_bytes),
+        ))
     }
 
     fn try_alloc(
@@ -210,8 +229,13 @@ impl SlabArena {
         nbytes: usize,
         runtime: &Arc<dyn GpuRuntime>,
     ) -> Result<Option<SlabSpan>> {
-        let aligned_len = align_up(nbytes.max(1), SPAN_ALIGNMENT);
-        if aligned_len > self.max_bytes {
+        let Some((aligned_len, min_slab)) = self.span_and_min_slab(nbytes) else {
+            return Ok(None);
+        };
+        if aligned_len > self.max_bytes
+            || self.reserved_bytes > self.max_bytes
+            || self.used_bytes.saturating_add(aligned_len) > self.max_bytes
+        {
             return Ok(None);
         }
         for (idx, maybe_slab) in self.slabs.iter_mut().enumerate() {
@@ -227,12 +251,12 @@ impl SlabArena {
             }
         }
         let remaining = self.max_bytes.saturating_sub(self.reserved_bytes);
-        if remaining < aligned_len {
+        if remaining < min_slab {
             return Ok(None);
         }
-        let new_cap = align_up(
-            self.slab_bytes.max(aligned_len).min(remaining),
-            SPAN_ALIGNMENT,
+        let new_cap = align_down(
+            self.slab_bytes.max(min_slab).min(remaining),
+            self.page_bytes,
         );
         let region = if self.pinned {
             match AlignedRegion::allocate_pinned(new_cap, runtime.clone()) {
@@ -240,9 +264,14 @@ impl SlabArena {
                 Err(_) => return Ok(None), // Graceful fallback if driver pin quota exhausted.
             }
         } else {
-            AlignedRegion::allocate(new_cap)?
+            match AlignedRegion::allocate(new_cap) {
+                Ok(r) => r,
+                Err(LoaderError::Io(_)) => return Ok(None), // Graceful fallback to Tier 3 on host OOM.
+                Err(err) => return Err(err),
+            }
         };
         let actual_cap = region.len();
+        debug_assert!(actual_cap <= remaining);
         let mut slab = Slab::new(region);
         let off = slab.alloc(aligned_len).expect("fresh slab fits span");
         let idx = if let Some(empty_idx) = self.slabs.iter().position(Option::is_none) {
@@ -268,15 +297,22 @@ impl SlabArena {
         }
     }
 
-    fn trim_empty_slabs(&mut self) {
+    fn take_empty_slabs(&mut self, out: &mut Vec<Slab>) {
         for slot in &mut self.slabs {
             if let Some(slab) = slot
                 && slab.used_bytes == 0
             {
                 self.reserved_bytes = self.reserved_bytes.saturating_sub(slab.region.len());
-                *slot = None;
+                if let Some(removed) = slot.take() {
+                    out.push(removed);
+                }
             }
         }
+    }
+
+    fn trim_empty_slabs(&mut self) {
+        let mut dropped = Vec::new();
+        self.take_empty_slabs(&mut dropped);
     }
 
     fn ptr(&self, span: SlabSpan) -> *const u8 {
@@ -632,6 +668,12 @@ struct HostStoreInner {
     registry: HashMap<WeightId, WeightBacking>,
     cached: HashMap<WeightId, CachedWeight>,
     seen_once: HashMap<WeightId, u64>, // 2-hit scan-resistance probation table
+    /// Configured total pinned RAM ceiling shared across Tier 2a slabs and
+    /// external mapped-host regions (`SlabPool`).
+    max_pinned_bytes: usize,
+    /// Page-aligned bytes currently held by live mapped-host regions allocated
+    /// via [`HostStore::allocate_mapped_region`].
+    mapped_pinned_bytes: usize,
     tier2a: SlabArena,
     tier2b: SlabArena,
     tier2a_hits: u64,
@@ -642,6 +684,12 @@ struct HostStoreInner {
 }
 
 impl HostStoreInner {
+    fn recompute_tier2a_budget(&mut self) {
+        self.tier2a.max_bytes = self
+            .max_pinned_bytes
+            .saturating_sub(self.mapped_pinned_bytes);
+    }
+
     fn arena(&self, tier: HostTier) -> &SlabArena {
         match tier {
             HostTier::Tier2aPinned => &self.tier2a,
@@ -689,6 +737,63 @@ impl HostStoreInner {
             }
         }
         Ok(best.map(|(id, _, _)| id))
+    }
+
+    /// Evict/demote idle entries in `tier` until physical reserved slab bytes
+    /// fit within `target_max`, collecting emptied slabs in `evicted_slabs` so
+    /// the caller can unregister/unmap them outside `inner`.
+    fn shrink_arena_to_budget(
+        &mut self,
+        tier: HostTier,
+        target_max: usize,
+        runtime: &Arc<dyn GpuRuntime>,
+        evicted_slabs: &mut Vec<Slab>,
+    ) -> Result<()> {
+        self.arena_mut(tier).take_empty_slabs(evicted_slabs);
+        if self.arena(tier).reserved_bytes > target_max {
+            // Group entries by slab in one pass; drain coldest completely-idle slabs whole
+            // so OS slabs actually free without scattering holes across hotter slabs.
+            let mut by_slab: Vec<(bool, u32, u64, Vec<WeightId>)> =
+                vec![(false, 0, 0, Vec::new()); self.arena(tier).slabs.len()];
+            for (&id, entry) in &mut self.cached {
+                if entry.tier != tier {
+                    continue;
+                }
+                let s = &mut by_slab[entry.span.slab_idx];
+                if s.0 || !entry.is_idle()? {
+                    s.0 = true;
+                    continue;
+                }
+                s.1 = s.1.max(entry.transfer_hits);
+                s.2 = s.2.max(entry.last_seq);
+                s.3.push(id);
+            }
+            let mut idle_slabs: Vec<(u32, u64, Vec<WeightId>)> = by_slab
+                .into_iter()
+                .filter_map(|(busy, hits, seq, ids)| {
+                    (!busy && !ids.is_empty()).then_some((hits, seq, ids))
+                })
+                .collect();
+            idle_slabs.sort_unstable_by_key(|&(hits, seq, _)| (hits, seq));
+            for (_, _, ids) in idle_slabs {
+                if self.arena(tier).reserved_bytes <= target_max {
+                    break;
+                }
+                for id in ids {
+                    self.evict_one(tier, id, runtime, None)?;
+                }
+                self.arena_mut(tier).take_empty_slabs(evicted_slabs);
+            }
+        }
+        // If busy entries pinned remaining slabs above `target_max`, still evict idle entries.
+        while self.arena(tier).used_bytes > target_max {
+            let Some(victim) = self.pick_victim(tier, None)? else {
+                break;
+            };
+            self.evict_one(tier, victim, runtime, None)?;
+        }
+        self.arena_mut(tier).take_empty_slabs(evicted_slabs);
+        Ok(())
     }
 
     fn evict_one(
@@ -762,14 +867,16 @@ impl HostStoreInner {
         runtime: &Arc<dyn GpuRuntime>,
         exclude_tier2b: Option<WeightId>,
     ) -> Result<Option<SlabSpan>> {
-        let aligned = align_up(nbytes.max(1), SPAN_ALIGNMENT);
-        if aligned > self.arena(tier).max_bytes {
+        let Some((_aligned, min_slab)) = self.arena(tier).span_and_min_slab(nbytes) else {
+            return Ok(None);
+        };
+        if min_slab > self.arena(tier).max_bytes {
             return Ok(None);
         }
         if let Some(span) = self.arena_mut(tier).try_alloc(nbytes, runtime)? {
             return Ok(Some(span));
         }
-        if self.arena(tier).reserved_bytes + aligned > self.arena(tier).max_bytes {
+        if self.arena(tier).reserved_bytes.saturating_add(min_slab) > self.arena(tier).max_bytes {
             self.arena_mut(tier).trim_empty_slabs();
             if let Some(span) = self.arena_mut(tier).try_alloc(nbytes, runtime)? {
                 return Ok(Some(span));
@@ -782,7 +889,8 @@ impl HostStoreInner {
         };
         while let Some(victim) = self.pick_victim(tier, exclude)? {
             self.evict_one(tier, victim, runtime, exclude_tier2b)?;
-            if self.arena(tier).reserved_bytes + aligned > self.arena(tier).max_bytes {
+            if self.arena(tier).reserved_bytes.saturating_add(min_slab) > self.arena(tier).max_bytes
+            {
                 self.arena_mut(tier).trim_empty_slabs();
             }
             if let Some(span) = self.arena_mut(tier).try_alloc(nbytes, runtime)? {
@@ -912,6 +1020,8 @@ impl HostStore {
                 registry: HashMap::new(),
                 cached: HashMap::new(),
                 seen_once: HashMap::new(),
+                max_pinned_bytes: cfg.max_pinned_bytes,
+                mapped_pinned_bytes: 0,
                 tier2a: SlabArena::new(true, cfg.max_pinned_bytes, cfg.slab_bytes),
                 tier2b: SlabArena::new(false, cfg.max_private_bytes, cfg.slab_bytes),
                 tier2a_hits: 0,
@@ -924,7 +1034,7 @@ impl HostStore {
     }
 
     fn get_or_init_bounce(&self) -> Result<Option<Arc<BounceRing>>> {
-        let allow_pinned = self.inner.lock().tier2a.max_bytes > 0;
+        let allow_pinned = self.inner.lock().max_pinned_bytes > 0;
         let mut bguard = self.bounce.lock();
         if let Some(ref existing) = *bguard {
             return Ok(Some(Arc::clone(existing)));
@@ -1043,53 +1153,121 @@ impl HostStore {
     }
 
     /// Adjust Tier 2a pinned and Tier 2b private RAM ceilings, evicting idle
-    /// entries immediately down to the new budgets.
+    /// entries and freeing empty slabs immediately down to the new budgets.
+    ///
+    /// Live mapped-host reservations (from [`HostStore::allocate_mapped_region`])
+    /// remain accounted against `max_pinned_bytes`, so Tier 2a's effective cap
+    /// becomes `max_pinned_bytes.saturating_sub(mapped_pinned_bytes)`.
     pub fn set_budgets(&self, max_pinned_bytes: usize, max_private_bytes: usize) -> Result<()> {
+        let mut evicted_slabs = Vec::new();
         {
             let mut guard = self.inner.lock();
-            guard.tier2a.max_bytes = max_pinned_bytes;
+            guard.max_pinned_bytes = max_pinned_bytes;
+            guard.recompute_tier2a_budget();
             guard.tier2b.max_bytes = max_private_bytes;
 
-            while guard.tier2a.used_bytes > max_pinned_bytes {
-                let Some(victim) = guard.pick_victim(HostTier::Tier2aPinned, None)? else {
-                    break;
-                };
-                guard.evict_one(HostTier::Tier2aPinned, victim, &self.runtime, None)?;
-            }
-            while guard.tier2b.used_bytes > max_private_bytes {
-                let Some(victim) = guard.pick_victim(HostTier::Tier2bPrivate, None)? else {
-                    break;
-                };
-                guard.drop_cached(victim);
-            }
-            guard.tier2a.trim_empty_slabs();
-            guard.tier2b.trim_empty_slabs();
+            let (t2b, t2a) = (guard.tier2b.max_bytes, guard.tier2a.max_bytes);
+            // Shrink Tier 2b first so over-budget private slabs clear cleanly
+            // before Tier 2a demotes into Tier 2b.
+            let r2b = guard.shrink_arena_to_budget(
+                HostTier::Tier2bPrivate,
+                t2b,
+                &self.runtime,
+                &mut evicted_slabs,
+            );
+            let r2a = guard.shrink_arena_to_budget(
+                HostTier::Tier2aPinned,
+                t2a,
+                &self.runtime,
+                &mut evicted_slabs,
+            );
+            r2b.and(r2a)?;
         }
+        drop(evicted_slabs);
         if max_pinned_bytes == 0 {
             self.try_release_idle_bounce()?;
         }
         Ok(())
     }
 
+    /// Allocate an [`AlignedRegion`] intended for GPU-mapped host storage (such as
+    /// `SlabPool`'s cold expert slab) coordinated with this store's `max_pinned_bytes`
+    /// ceiling.
+    ///
+    /// Reserves the page-aligned allocation size against `mapped_pinned_bytes`,
+    /// evicts/demotes idle Tier 2a slabs and unmaps empty slabs outside `inner`
+    /// *before* allocating OS RAM, and attaches an automatic release hook that
+    /// restores Tier 2a's budget once the region is unregistered and unmapped.
+    pub fn allocate_mapped_region(self: &Arc<Self>, nbytes: usize) -> Result<AlignedRegion> {
+        let alloc_len = AlignedRegion::aligned_len(nbytes)?;
+        let mut evicted_slabs = Vec::new();
+        {
+            let mut guard = self.inner.lock();
+            let new_mapped = guard
+                .mapped_pinned_bytes
+                .checked_add(alloc_len)
+                .ok_or_else(|| {
+                    LoaderError::Capacity("mapped_pinned_bytes accounting overflow".into())
+                })?;
+            let target_tier2a = guard.max_pinned_bytes.saturating_sub(new_mapped);
+            guard.shrink_arena_to_budget(
+                HostTier::Tier2aPinned,
+                target_tier2a,
+                &self.runtime,
+                &mut evicted_slabs,
+            )?;
+            guard.mapped_pinned_bytes = new_mapped;
+            guard.recompute_tier2a_budget();
+        }
+        // Drop evicted Tier 2a slabs outside `inner` before allocating so OS RAM
+        // and GPU pin quota are freed first.
+        drop(evicted_slabs);
+
+        let mut region = match AlignedRegion::allocate(nbytes) {
+            Ok(r) => r,
+            Err(err) => {
+                self.release_mapped_pinned(alloc_len);
+                return Err(err);
+            }
+        };
+        debug_assert_eq!(region.len(), alloc_len);
+        let weak = Arc::downgrade(self);
+        region.set_on_free(Box::new(move || {
+            if let Some(store) = weak.upgrade() {
+                store.release_mapped_pinned(alloc_len);
+            }
+        }));
+        Ok(region)
+    }
+
+    fn release_mapped_pinned(&self, bytes: usize) {
+        let mut guard = self.inner.lock();
+        debug_assert!(guard.mapped_pinned_bytes >= bytes);
+        guard.mapped_pinned_bytes = guard.mapped_pinned_bytes.saturating_sub(bytes);
+        guard.recompute_tier2a_budget();
+    }
+
     /// Clear all idle Tier 2a/2b cached entries, trim empty slabs, and release the
     /// bounce ring if idle.
     pub fn clear_idle(&self) -> Result<()> {
+        let mut evicted_slabs = Vec::new();
         {
             let mut guard = self.inner.lock();
             let ids: Vec<WeightId> = guard.cached.keys().copied().collect();
             for id in ids {
-                let idle = guard
+                if guard
                     .cached
                     .get_mut(&id)
-                    .map_or(Ok(false), CachedWeight::is_idle)?;
-                if idle {
+                    .map_or(Ok(false), CachedWeight::is_idle)?
+                {
                     guard.drop_cached(id);
                 }
             }
             guard.seen_once.clear();
-            guard.tier2a.trim_empty_slabs();
-            guard.tier2b.trim_empty_slabs();
+            guard.tier2a.take_empty_slabs(&mut evicted_slabs);
+            guard.tier2b.take_empty_slabs(&mut evicted_slabs);
         }
+        drop(evicted_slabs);
         self.try_release_idle_bounce()?;
         self.reader.clear_handles();
         Ok(())
@@ -1221,9 +1399,14 @@ impl HostStore {
         // Cache miss: apply 2-hit scan resistance when both tiers are full.
         let admit_ram = cache_in_ram && {
             let mut guard = self.inner.lock();
-            let aligned = align_up(nbytes, SPAN_ALIGNMENT);
-            let has_room = guard.tier2a.used_bytes + aligned <= guard.tier2a.max_bytes
-                || guard.tier2b.used_bytes + aligned <= guard.tier2b.max_bytes;
+            let aligned = guard
+                .tier2a
+                .span_and_min_slab(nbytes)
+                .map_or(usize::MAX, |(a, _)| a);
+            let has_room = (guard.tier2a.reserved_bytes <= guard.tier2a.max_bytes
+                && guard.tier2a.used_bytes.saturating_add(aligned) <= guard.tier2a.max_bytes)
+                || (guard.tier2b.reserved_bytes <= guard.tier2b.max_bytes
+                    && guard.tier2b.used_bytes.saturating_add(aligned) <= guard.tier2b.max_bytes);
             if has_room {
                 guard.seen_once.remove(&id);
                 true
@@ -1785,10 +1968,11 @@ impl HostStore {
         HostStoreStats {
             pinned_used_bytes: g.tier2a.used_bytes,
             pinned_reserved_bytes: g.tier2a.reserved_bytes,
+            mapped_pinned_bytes: g.mapped_pinned_bytes,
             private_used_bytes: g.tier2b.used_bytes,
             private_reserved_bytes: g.tier2b.reserved_bytes,
             bounce_bytes,
-            max_pinned_bytes: g.tier2a.max_bytes,
+            max_pinned_bytes: g.max_pinned_bytes,
             max_private_bytes: g.tier2b.max_bytes,
             tier2a_entries,
             tier2b_entries,
@@ -2947,5 +3131,341 @@ mod tests {
         }
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn mapped_region_evicts_coldest_tier2a_slabs_caps_growth_and_restores_budget() {
+        let page = os_page_size().max(4096);
+        let slab = 2 * page;
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 32).unwrap());
+        let store = Arc::new(
+            HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: 4 * slab,
+                    max_private_bytes: 2 * slab,
+                    slab_bytes: slab,
+                    bounce_slots: 2,
+                    bounce_slot_bytes: page,
+                    enable_direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+
+        // Fill 4 Tier 2a slabs completely (`4 * slab`).
+        let wids: Vec<WeightId> = (0u8..4)
+            .map(|i| store.register_weight(WeightBacking::Memory(Arc::new(vec![i + 1; slab]))))
+            .collect();
+        let mut dst = vec![0u8; slab];
+        for &w in &wids {
+            unsafe {
+                store
+                    .transfer_to_gpu(w, dst.as_mut_ptr() as usize, StreamHandle(1), &ring, true)
+                    .unwrap();
+            }
+        }
+        // Heat up wids[2] and wids[3] so their slabs are strictly hotter than wids[0]/wids[1].
+        for _ in 0..3 {
+            for &w in &wids[2..4] {
+                unsafe {
+                    store
+                        .transfer_to_gpu(w, dst.as_mut_ptr() as usize, StreamHandle(1), &ring, true)
+                        .unwrap();
+                }
+            }
+        }
+        let st0 = store.stats();
+        assert_eq!(st0.pinned_reserved_bytes, 4 * slab);
+        assert_eq!(st0.tier2a_entries, 4);
+        assert_eq!(st0.mapped_pinned_bytes, 0);
+        assert_eq!(gpu.stats().registered_regions, 4);
+
+        // Reserve `2 * slab` mapped region: must drain & unpin the 2 coldest slabs (demoting to Tier 2b),
+        // keeping the 2 hotter slabs in Tier 2a and total pinned <= max_pinned_bytes.
+        let r1 = store.allocate_mapped_region(2 * slab).unwrap();
+        let st1 = store.stats();
+        assert_eq!(st1.mapped_pinned_bytes, 2 * slab);
+        assert_eq!(st1.max_pinned_bytes, 4 * slab);
+        assert_eq!(st1.pinned_reserved_bytes, 2 * slab);
+        assert_eq!(st1.tier2a_entries, 2);
+        assert_eq!(st1.tier2b_entries, 2);
+        assert_eq!(st1.demotions, 2);
+        // Only the 2 remaining Tier 2a slabs are GPU-registered so far (`r1` is not registered yet).
+        assert_eq!(gpu.stats().registered_regions, 2);
+
+        // Hot entries wids[2] and wids[3] must still hit Tier 2a directly.
+        let hits_before = store.stats().tier2a_hits;
+        for &w in &wids[2..4] {
+            unsafe {
+                store
+                    .transfer_to_gpu(w, dst.as_mut_ptr() as usize, StreamHandle(1), &ring, true)
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.stats().tier2a_hits, hits_before + 2);
+
+        // While `r1` holds `2 * slab`, Tier 2a cannot grow past `4 * slab - 2 * slab = 2 * slab`.
+        let w4 = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x55; slab])));
+        for _ in 0..2 {
+            unsafe {
+                store
+                    .transfer_to_gpu(w4, dst.as_mut_ptr() as usize, StreamHandle(1), &ring, true)
+                    .unwrap();
+            }
+        }
+        assert!(store.stats().pinned_reserved_bytes <= 2 * slab);
+        assert_eq!(store.stats().mapped_pinned_bytes, 2 * slab);
+
+        // Soft eviction-first: a second `4 * slab` mapped region exceeds `max_pinned_bytes` (total `6 * slab`),
+        // drains 100% of remaining idle Tier 2a slabs, and still permits `BounceRing` transfers because
+        // configured `max_pinned_bytes > 0`.
+        let r2 = store.allocate_mapped_region(4 * slab).unwrap();
+        let st2 = store.stats();
+        assert_eq!(st2.mapped_pinned_bytes, 6 * slab);
+        assert_eq!(st2.max_pinned_bytes, 4 * slab);
+        assert_eq!(st2.pinned_reserved_bytes, 0);
+        assert_eq!(st2.tier2a_entries, 0);
+
+        let w_cold = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xAB; page])));
+        let mut dst_small = vec![0u8; page];
+        unsafe {
+            store
+                .transfer_to_gpu(
+                    w_cold,
+                    dst_small.as_mut_ptr() as usize,
+                    StreamHandle(1),
+                    &ring,
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(dst_small, vec![0xAB; page]);
+        assert!(store.stats().bounce_bytes > 0);
+        assert_eq!(store.stats().pinned_reserved_bytes, 0);
+
+        // Dropping both mapped regions restores full `4 * slab` Tier 2a headroom.
+        drop(r1);
+        assert_eq!(store.stats().mapped_pinned_bytes, 4 * slab);
+        drop(r2);
+        assert_eq!(store.stats().mapped_pinned_bytes, 0);
+
+        for &w in &wids {
+            for _ in 0..2 {
+                unsafe {
+                    store
+                        .transfer_to_gpu(w, dst.as_mut_ptr() as usize, StreamHandle(1), &ring, true)
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * slab);
+        assert_eq!(store.stats().tier2a_entries, 4);
+    }
+
+    #[test]
+    fn mapped_region_protects_inflight_tier2a_respects_set_budgets_and_handles_edge_cases() {
+        let page = os_page_size().max(4096);
+        let slab = 4 * page;
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 64).unwrap());
+        let store = Arc::new(
+            HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: 2 * slab,
+                    max_private_bytes: 0,
+                    slab_bytes: slab,
+                    bounce_slots: 2,
+                    bounce_slot_bytes: page,
+                    enable_direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+
+        // Put an entry into Tier 2a with an in-flight (non-complete) DMA lease.
+        gpu.set_auto_ready(false);
+        let w_busy = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x11; page])));
+        let w_idle = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x22; page])));
+        let mut dst = vec![0u8; page];
+        unsafe {
+            store
+                .transfer_to_gpu(
+                    w_busy,
+                    dst.as_mut_ptr() as usize,
+                    StreamHandle(1),
+                    &ring,
+                    true,
+                )
+                .unwrap();
+        }
+        // Keep w_busy in-flight while allocating mapped region (`6 * page`, leaving `2 * page < slab`).
+        let r_big = store.allocate_mapped_region(6 * page).unwrap();
+        // Busy slab MUST NOT be evicted while DMA is in flight.
+        assert_eq!(store.stats().mapped_pinned_bytes, 6 * page);
+        assert_eq!(store.stats().tier2a_entries, 1);
+        assert_eq!(store.stats().pinned_reserved_bytes, slab);
+
+        // Because the slab is already over effective Tier 2a budget (`slab > 2 * page`), a new weight
+        // must NOT allocate inside that oversized slab and keep it pinned open.
+        for _ in 0..2 {
+            unsafe {
+                store
+                    .transfer_to_gpu(
+                        w_idle,
+                        dst.as_mut_ptr() as usize,
+                        StreamHandle(1),
+                        &ring,
+                        true,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.stats().tier2a_entries, 1);
+
+        // Complete the DMA; now `set_budgets` can drain the oversized slab cleanly.
+        gpu.complete_all_events();
+        gpu.set_auto_ready(true);
+        store.set_budgets(2 * slab, 0).unwrap();
+        assert_eq!(store.stats().pinned_reserved_bytes, 0);
+        assert_eq!(store.stats().tier2a_entries, 0);
+        assert_eq!(store.stats().mapped_pinned_bytes, 6 * page);
+
+        // `set_budgets` while mapped region is live keeps effective Tier 2a = max - mapped.
+        drop(r_big);
+        let r_half = store.allocate_mapped_region(slab).unwrap();
+        // Refill Tier 2a up to remaining `slab` (1 slab).
+        for _ in 0..2 {
+            unsafe {
+                store
+                    .transfer_to_gpu(
+                        w_idle,
+                        dst.as_mut_ptr() as usize,
+                        StreamHandle(1),
+                        &ring,
+                        true,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.stats().pinned_reserved_bytes, slab);
+        // Shrink total max_pinned_bytes to `6 * page` -> effective Tier 2a = `2 * page < slab` -> drained!
+        store.set_budgets(6 * page, 0).unwrap();
+        assert_eq!(store.stats().max_pinned_bytes, 6 * page);
+        assert_eq!(store.stats().mapped_pinned_bytes, slab);
+        assert_eq!(store.stats().pinned_reserved_bytes, 0);
+        drop(r_half);
+        assert_eq!(store.stats().mapped_pinned_bytes, 0);
+
+        // Non-page-aligned budget and extreme slab_bytes must never overshoot `max_bytes` or overflow.
+        let unaligned_store = Arc::new(
+            HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: page + (page / 2),
+                    max_private_bytes: 0,
+                    slab_bytes: usize::MAX,
+                    bounce_slots: 1,
+                    bounce_slot_bytes: page,
+                    enable_direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+        let w_u1 = unaligned_store.register_weight(WeightBacking::Memory(Arc::new(vec![1; 512])));
+        let w_u2 = unaligned_store.register_weight(WeightBacking::Memory(Arc::new(vec![2; 512])));
+        let mut dst_u = vec![0u8; 512];
+        for &w in &[w_u1, w_u2] {
+            unsafe {
+                unaligned_store
+                    .transfer_to_gpu(w, dst_u.as_mut_ptr() as usize, StreamHandle(1), &ring, true)
+                    .unwrap();
+            }
+        }
+        let st_u = unaligned_store.stats();
+        assert_eq!(st_u.pinned_reserved_bytes, page);
+        assert!(st_u.pinned_reserved_bytes <= st_u.max_pinned_bytes);
+
+        // Invalid sizes reject cleanly without mutating accounting.
+        assert!(matches!(
+            store.allocate_mapped_region(0),
+            Err(LoaderError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.allocate_mapped_region(usize::MAX),
+            Err(LoaderError::InvalidArgument(_))
+        ));
+        assert_eq!(store.stats().mapped_pinned_bytes, 0);
+
+        // Unregister failure retains OS mapping AND keeps `mapped_pinned_bytes` accounted for.
+        let mut r_unreg_fail = store.allocate_mapped_region(page).unwrap();
+        r_unreg_fail.register_mapped(gpu.clone()).unwrap();
+        assert_eq!(store.stats().mapped_pinned_bytes, page);
+        gpu.set_fail_host_unregister(true);
+        assert!(matches!(r_unreg_fail.close(), Err(LoaderError::Gpu(_))));
+        gpu.set_fail_host_unregister(false);
+        drop(r_unreg_fail);
+        assert_eq!(store.stats().mapped_pinned_bytes, page);
+
+        // Concurrent allocate/drop + transfer + set_budgets stress (no deadlocks, exact release).
+        let store2 = Arc::new(
+            HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: 8 * page,
+                    max_private_bytes: 4 * page,
+                    slab_bytes: 2 * page,
+                    bounce_slots: 2,
+                    bounce_slot_bytes: page,
+                    enable_direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+        let w_c = store2.register_weight(WeightBacking::Memory(Arc::new(vec![0x77; page])));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let s = Arc::clone(&store2);
+                scope.spawn(move || {
+                    for _ in 0..25 {
+                        let r = s.allocate_mapped_region(2 * page).unwrap();
+                        std::thread::yield_now();
+                        drop(r);
+                    }
+                });
+            }
+            let s_tx = Arc::clone(&store2);
+            let r_tx = Arc::clone(&ring);
+            scope.spawn(move || {
+                let mut buf = vec![0u8; page];
+                for _ in 0..40 {
+                    unsafe {
+                        s_tx.transfer_to_gpu(
+                            w_c,
+                            buf.as_mut_ptr() as usize,
+                            StreamHandle(2),
+                            &r_tx,
+                            true,
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+            let s_cfg = Arc::clone(&store2);
+            scope.spawn(move || {
+                for i in 0..20 {
+                    let pin = if i % 2 == 0 { 4 * page } else { 8 * page };
+                    s_cfg.set_budgets(pin, 4 * page).unwrap();
+                }
+            });
+        });
+        assert_eq!(store2.stats().mapped_pinned_bytes, 0);
+
+        // Dropping HostStore while an AlignedRegion outlives it must be a clean no-op on region drop.
+        let r_orphan = store2.allocate_mapped_region(page).unwrap();
+        drop(store2);
+        drop(r_orphan);
     }
 }
