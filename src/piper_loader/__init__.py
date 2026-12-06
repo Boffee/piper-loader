@@ -1,5 +1,6 @@
 """Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, DiT streamer, and GPU slab pool."""
 
+from ._budget import RebalanceResult
 from ._core import CheckpointError
 from .adapters import (
     Adapter,
@@ -67,6 +68,7 @@ __all__ = [
     "IndexedFileTensor",
     "ModelLoader",
     "QuantizedSpec",
+    "RebalanceResult",
     "RegisteredQuantized",
     "SafetensorsIndex",
     "SlabFieldSource",

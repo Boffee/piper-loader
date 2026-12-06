@@ -6,6 +6,15 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Unified dense-first single-budget coordination on `ModelLoader`: callers can
+  now pass `slab_paths` (checkpoint key prefixes `<prefix>.<expert_idx>.<proj>`)
+  or `slab_groups` + `slab_scratch_slots` directly to `ModelLoader` to auto-infer
+  `SlotSchema`s and auto-bucket compatible layers (including mixed-bpw Trellis)
+  into the minimum number of `SlabPool`s, managed under one `vram_budget` via
+  `load()`, `set_vram_budget()`, `slab_views()`, `slab_waves()`, `promote()`,
+  `rebalance() -> RebalanceResult` (zero-recapture intra-pool page flips plus
+  optional cross-pool budget transfers), `unload()`, and `vram_bytes` /
+  `SlabPool.{min,full}_vram_bytes()`.
 - Format-agnostic `piper_quantization` v3 checkpoint envelope, folding, and
   export helpers (`open_checkpoint()`, `fold_quantized_checkpoint()`,
   `encode_checkpoint_quantization()`, `decode_checkpoint_quantization()`, and
