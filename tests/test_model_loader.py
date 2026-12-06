@@ -1080,3 +1080,121 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     with pytest.raises(CheckpointError, match="changed on disk"):
         loader.load(vram_budget=None, cache_in_ram=False)
     assert not loader.is_loaded
+
+
+class _DualLayoutModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stem = nn.Linear(16, 16, bias=False)
+        self.a_blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(3)])
+        self.b_blocks = nn.ModuleList([nn.Linear(16, 32, bias=False) for _ in range(3)])
+
+
+def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
+    """`use(..., prefetch=[...])` prefetches multi-layout targets and prevents self-eviction."""
+    torch.manual_seed(77)
+    ref = _DualLayoutModel()
+    weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    x = torch.randn(2, 16)
+
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=4 << 20, max_private_bytes=0)
+
+    with torch.device("meta"):
+        shell = _DualLayoutModel()
+    loader = ModelLoader(
+        shell,
+        weights,
+        host=host,
+        device="cpu",
+        offload=[shell.a_blocks, shell.b_blocks],
+    )
+    loader.load(vram_budget=0, streaming_slots_per_layout=2)
+
+    # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
+    with use(shell.stem, loader, prefetch=[shell.a_blocks[0], shell.b_blocks[0]]):
+        y_stem = shell.stem(x)
+    torch.testing.assert_close(y_stem, ref.stem(x))
+    assert loader.streamer_stats()["prefetches"] == 2
+    assert loader.streamer_stats()["misses"] == 0
+
+    with use(shell.a_blocks[0], loader):
+        y_a0 = shell.a_blocks[0](x)
+    with use(shell.b_blocks[0], loader):
+        y_b0 = shell.b_blocks[0](x)
+    torch.testing.assert_close(y_a0, ref.a_blocks[0](x))
+    torch.testing.assert_close(y_b0, ref.b_blocks[0](x))
+    assert loader.streamer_stats()["hits"] == 2
+    assert loader.streamer_stats()["misses"] == 0
+
+    # 2. Same-layout 2-slot pool: prefetch=[a1, a2] stages a1 and skips a2 (never evicts a1!).
+    #    Duplicate & current-module entries are safely ignored.
+    st = loader.streamer_stats()
+    with use(
+        shell.a_blocks[0],
+        loader,
+        prefetch=[shell.a_blocks[0], shell.a_blocks[1], shell.a_blocks[1], shell.a_blocks[2]],
+    ):
+        _ = shell.a_blocks[0](x)
+    assert loader.streamer_stats()["prefetches"] == st["prefetches"] + 1
+    assert loader.streamer_stats()["evictions"] == st["evictions"]
+
+    # Calling again while a1 is already resident in slot 1 must STILL protect a1 from a2!
+    st = loader.streamer_stats()
+    with use(shell.a_blocks[0], loader, prefetch=[shell.a_blocks[1], shell.a_blocks[2]]):
+        _ = shell.a_blocks[0](x)
+    assert loader.streamer_stats()["prefetches"] == st["prefetches"]
+    assert loader.streamer_stats()["evictions"] == st["evictions"]
+
+    with use(shell.a_blocks[1], loader):
+        torch.testing.assert_close(shell.a_blocks[1](x), ref.a_blocks[1](x))
+    assert loader.streamer_stats()["misses"] == st["misses"]
+
+    # 3. With streaming_slots_per_layout=3, prefetch=(a1, a2) stages BOTH ahead as hits!
+    loader.load(vram_budget=0, streaming_slots_per_layout=3)
+    with use(shell.a_blocks[0], loader, prefetch=(shell.a_blocks[1], shell.a_blocks[2])):
+        torch.testing.assert_close(shell.a_blocks[0](x), ref.a_blocks[0](x))
+    st = loader.streamer_stats()
+    with use(shell.a_blocks[1], loader):
+        torch.testing.assert_close(shell.a_blocks[1](x), ref.a_blocks[1](x))
+    with use(shell.a_blocks[2], loader):
+        torch.testing.assert_close(shell.a_blocks[2](x), ref.a_blocks[2](x))
+    assert loader.streamer_stats()["hits"] == st["hits"] + 2
+    assert loader.streamer_stats()["misses"] == st["misses"]
+    loader.unload()
+
+
+def test_use_prefetch_sequence_validation() -> None:
+    """`use(..., prefetch=...)` rejects ModuleList, generators, non-modules, and foreign modules."""
+    ref = _DualLayoutModel()
+    weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_private_bytes=0)
+    with torch.device("meta"):
+        shell = _DualLayoutModel()
+    loader = ModelLoader(
+        shell,
+        weights,
+        host=host,
+        device="cpu",
+        offload=[shell.a_blocks, shell.b_blocks],
+    )
+    loader.load(vram_budget=0)
+
+    foreign = nn.Linear(16, 16)
+    for bad in (
+        shell.a_blocks,
+        [shell.a_blocks],
+        [shell.a_blocks[0], "not_a_module"],
+        (m for m in shell.a_blocks),
+        "blocks.0",
+    ):
+        with pytest.raises(TypeError):
+            with use(shell.stem, loader, prefetch=bad):  # type: ignore[arg-type]
+                pass
+        with pytest.raises(TypeError):
+            with use(shell.stem, None, prefetch=bad):  # type: ignore[arg-type]
+                pass
+    with pytest.raises(ValueError, match="does not belong"):
+        with use(shell.stem, loader, prefetch=[shell.a_blocks[0], foreign]):
+            pass
+    loader.unload()

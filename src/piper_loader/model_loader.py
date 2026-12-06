@@ -327,10 +327,12 @@ def _collect_tied_targets(
     return tuple(targets)
 
 
-def _pick_idle_slot(pool: Sequence[_Slot]) -> _Slot | None:
+def _pick_idle_slot(
+    pool: Sequence[_Slot], *, exclude: frozenset[int] | set[int] = frozenset()
+) -> _Slot | None:
     best_lru: _Slot | None = None
     for s in pool:
-        if s.in_use:
+        if s.in_use or id(s) in exclude:
             continue
         if s.resident is None:
             return s
@@ -1036,14 +1038,16 @@ class ModelLoader:
             return chosen, False, prev_reader
 
     def _claim_slot_for_prefetch(
-        self, unit: _Unit, key: tuple[int, int]
+        self, unit: _Unit, key: tuple[int, int], *, protected: set[int]
     ) -> tuple[_Slot, int] | None:
         """Atomically reserve an idle slot for best-effort prefetch, or return `None`."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
-            if any(s.resident == key for s in pool):
-                return None
-            slot = _pick_idle_slot(pool)
+            for s in pool:
+                if s.resident == key:
+                    protected.add(id(s))
+                    return None
+            slot = _pick_idle_slot(pool, exclude=protected)
             if slot is None:
                 return None
             slot.in_use = True
@@ -1053,6 +1057,7 @@ class ModelLoader:
             self._stats["prefetches"] += 1
             slot.resident = None
             slot.ready_ticket = 0
+            protected.add(id(slot))
             return slot, prev_reader
 
     def _stage_slot(
@@ -1113,33 +1118,58 @@ class ModelLoader:
             slot.reader_ticket = ticket
             slot.in_use = False
 
-    def _prefetch_unit(self, next_unit: _Unit, *, cache_in_ram: bool) -> None:
-        key = (next_unit.unit_id, self._adapter_plan.epoch)
+    def _prefetch_units(self, next_units: Sequence[_Unit], *, cache_in_ram: bool) -> None:
+        if not next_units:
+            return
+        epoch = self._adapter_plan.epoch
+        protected: set[int] = set()
         with self._device_ctx():
             copy_s = self._copy_stream()
-            claimed = self._claim_slot_for_prefetch(next_unit, key)
-            if claimed is None:
-                return
-            slot, prev_reader = claimed
-            self._stage_slot(
-                slot,
-                next_unit,
-                key,
-                prev_reader,
-                copy_s,
-                None,
-                cache_in_ram=cache_in_ram,
-                mark_in_use=False,
-            )
+            for next_unit in next_units:
+                key = (next_unit.unit_id, epoch)
+                claimed = self._claim_slot_for_prefetch(next_unit, key, protected=protected)
+                if claimed is None:
+                    continue
+                slot, prev_reader = claimed
+                self._stage_slot(
+                    slot,
+                    next_unit,
+                    key,
+                    prev_reader,
+                    copy_s,
+                    None,
+                    cache_in_ram=cache_in_ram,
+                    mark_in_use=False,
+                )
+
+    def _resolve_prefetch_units(
+        self,
+        prefetch_mods: tuple[nn.Module, ...],
+        *,
+        skip_unit_id: int | None = None,
+    ) -> tuple[_Unit, ...]:
+        if not prefetch_mods:
+            return ()
+        units: list[_Unit] = []
+        seen: set[int] = set()
+        if skip_unit_id is not None:
+            seen.add(skip_unit_id)
+        for mod in prefetch_mods:
+            p_unit = self._resolve_streamed_unit(mod)
+            if p_unit is not None and p_unit.unit_id not in seen:
+                seen.add(p_unit.unit_id)
+                units.append(p_unit)
+        return tuple(units)
 
     @contextlib.contextmanager
     def _enter_module(
         self,
         module: nn.Module,
         *,
-        prefetch: nn.Module | None = None,
+        prefetch: nn.Module | Sequence[nn.Module] | None = None,
         cache_in_ram: bool = True,
     ) -> Iterator[None]:
+        prefetch_mods = _normalize_prefetch(prefetch)
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
         if self.is_all_resident:
@@ -1147,10 +1177,11 @@ class ModelLoader:
             return
 
         unit = self._resolve_streamed_unit(module)
-        prefetch_unit = None if prefetch is None else self._resolve_streamed_unit(prefetch)
+        prefetch_units = self._resolve_prefetch_units(
+            prefetch_mods, skip_unit_id=None if unit is None else unit.unit_id
+        )
         if unit is None:
-            if prefetch_unit is not None:
-                self._prefetch_unit(prefetch_unit, cache_in_ram=cache_in_ram)
+            self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram)
             yield
             return
 
@@ -1180,8 +1211,7 @@ class ModelLoader:
 
             try:
                 self._install_slot(unit, slot)
-                if prefetch_unit is not None:
-                    self._prefetch_unit(prefetch_unit, cache_in_ram=cache_in_ram)
+                self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram)
             except BaseException:
                 self._release_slot(slot, comp_s)
                 raise
@@ -1199,6 +1229,34 @@ class ModelLoader:
     def streamer_stats(self) -> dict[str, int]:
         with self._slot_lock:
             return dict(self._stats)
+
+
+def _normalize_prefetch(
+    prefetch: nn.Module | Sequence[nn.Module] | None,
+) -> tuple[nn.Module, ...]:
+    if prefetch is None:
+        return ()
+    if isinstance(prefetch, nn.ModuleList):
+        raise TypeError(
+            "use(..., prefetch=...) does not accept nn.ModuleList directly; pass a "
+            "list/tuple of modules (e.g. [blocks[0], other]) or use stream(..., next=blocks)."
+        )
+    if isinstance(prefetch, nn.Module):
+        return (prefetch,)
+    if isinstance(prefetch, Sequence) and not isinstance(prefetch, (str, bytes)):
+        out: list[nn.Module] = []
+        for idx, item in enumerate(prefetch):
+            if isinstance(item, nn.ModuleList) or not isinstance(item, nn.Module):
+                raise TypeError(
+                    f"use(..., prefetch=...) item {idx} must be an nn.Module (not nn.ModuleList); "
+                    f"got {type(item).__name__}."
+                )
+            out.append(item)
+        return tuple(out)
+    raise TypeError(
+        "use(..., prefetch=...) requires an nn.Module or Sequence[nn.Module] "
+        f"(got {type(prefetch).__name__}); one-shot iterators are not allowed."
+    )
 
 
 def _resolve_next_target(
@@ -1223,14 +1281,20 @@ def use(
     module: nn.Module,
     loader: ModelLoader | None,
     *,
-    prefetch: nn.Module | None = None,
+    prefetch: nn.Module | Sequence[nn.Module] | None = None,
     cache_in_ram: bool = True,
 ) -> Iterator[None]:
-    """Ensure `module` is staged on device for the duration of the `with` block."""
+    """Ensure `module` is staged on device for the duration of the `with` block.
+
+    `prefetch` may be a single `nn.Module` or an explicit sequence (e.g. `list`/`tuple`)
+    of modules to best-effort prefetch in order without evicting earlier targets in the
+    same call. `nn.ModuleList` is rejected to avoid ambiguity with `stream(..., next=...)`.
+    """
+    prefetch_mods = _normalize_prefetch(prefetch)
     if loader is None:
         yield
         return
-    with loader._enter_module(module, prefetch=prefetch, cache_in_ram=cache_in_ram):
+    with loader._enter_module(module, prefetch=prefetch_mods, cache_in_ram=cache_in_ram):
         yield
 
 
