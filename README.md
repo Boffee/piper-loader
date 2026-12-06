@@ -20,10 +20,12 @@ online LoRA hot-swapping for **Piper Engine**.
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
 - **Two GPU loaders on one deli-ticket event ring:**
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
-    module-first hybrid residency (`load(vram_budget=None)` for zero-overhead
-    CUDA/HIP Graph all-resident mode, `load(vram_budget=...)`, `set_vram_budget`,
-    `unload`, and overlapped ping-pong streaming backed by `HostStore.transfer_batch`,
-    with no hidden `nn.Module` hooks).
+    unified dense-first loader covering both dense module streaming (`load(vram_budget=...)`,
+    `set_vram_budget`, `unload`, overlapped ping-pong streaming backed by
+    `HostStore.transfer_batch`, no hidden `nn.Module` hooks) and auto-bucketed
+    sparse expert `SlabPool`s via `slab_paths` / `slab_groups` (`slab_views()`,
+    `slab_waves()`, `promote()`, and turn-pause intra- + cross-pool `rebalance()`
+    under one `vram_budget`).
   - `SlabPool` + `SlotSchema` — unified CUDA/HIP Graph-safe sparse weight pool
     covering full-VRAM (500+ TPS), hybrid exclusive VRAM + GPU-mapped pinned
     host (`1.0x` placement), and 0-VRAM modes through one `load(vram_budget=...)`

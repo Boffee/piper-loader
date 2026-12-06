@@ -777,6 +777,20 @@ class SlabPool:
             return {}
         return {name: buf[off : off + cnt] for name, (off, cnt) in self._group_slices.items()}
 
+    def min_vram_bytes(self, *, scratch_slots: int = 0) -> int:
+        """Exact 0-VRAM floor in bytes (slot maps, offset tables, and scratch); pure CPU."""
+        sc = _require_int(scratch_slots, "scratch_slots")
+        if sc < 0:
+            raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
+        return int(self._raw.plan(0, None, sc)["total_vram_bytes"])
+
+    def full_vram_bytes(self, *, scratch_slots: int = 0) -> int:
+        """Exact All-VRAM footprint in bytes for all registered items; pure CPU."""
+        sc = _require_int(scratch_slots, "scratch_slots")
+        if sc < 0:
+            raise ValueError(f"scratch_slots must be >= 0; got {sc}.")
+        return int(self._raw.plan(None, None, sc)["total_vram_bytes"])
+
     def slots_for_budget(
         self,
         vram_budget: int,
