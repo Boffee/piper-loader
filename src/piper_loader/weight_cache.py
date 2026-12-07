@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self
@@ -70,16 +71,44 @@ class _LoadedState:
     host_bytes: int
 
 
-def _group_tiers(validated: Sequence[ValidatedWeightItem]) -> tuple[_TierSpec, ...]:
-    buckets: dict[tuple[int, ...], list[int]] = {}
-    meta: dict[tuple[int, ...], tuple[int, tuple[int, ...]]] = {}
-    for item_id, item in enumerate(validated):
-        key = item.aligned_var_lens
-        buckets.setdefault(key, []).append(item_id)
-        meta.setdefault(key, (item.payload_stride, item.sub_offsets))
-    return tuple(
-        _TierSpec(tuple(buckets[k]), *meta[k]) for k in sorted(buckets)
-    )
+def _tier_spec(item_ids: Sequence[int], max_lens: Sequence[int]) -> _TierSpec:
+    offs = tuple(itertools.accumulate(max_lens, initial=0))
+    return _TierSpec(tuple(item_ids), offs[-1], offs[:-1])
+
+
+def _coalesce_tiny_items(
+    validated: Sequence[ValidatedWeightItem], tiny_ids: Sequence[int], tolerance: float
+) -> list[_TierSpec]:
+    buckets: list[tuple[list[int], list[int], list[int]]] = []  # (ids, mins, maxs)
+    for item_id in sorted(tiny_ids, key=lambda i: (validated[i].payload_stride, validated[i].aligned_var_lens)):
+        lens = validated[item_id].aligned_var_lens
+        for bids, lo, hi in buckets:
+            nlo = [min(a, b) for a, b in zip(lo, lens, strict=True)]
+            nhi = [max(a, b) for a, b in zip(hi, lens, strict=True)]
+            if all(mx - mn <= mn * tolerance for mn, mx in zip(nlo, nhi, strict=True)):
+                bids.append(item_id)
+                lo[:], hi[:] = nlo, nhi
+                break
+        else:
+            buckets.append(([item_id], list(lens), list(lens)))
+    return [_tier_spec(sorted(bids), hi) for bids, _, hi in buckets]
+
+
+def _group_tiers(
+    validated: Sequence[ValidatedWeightItem], *, max_active: int, tolerance: float
+) -> tuple[_TierSpec, ...]:
+    exact_map: dict[tuple[int, ...], list[int]] = {}
+    for i, item in enumerate(validated):
+        exact_map.setdefault(item.aligned_var_lens, []).append(i)
+    exact = tuple(_tier_spec(exact_map[k], k) for k in sorted(exact_map))
+    if tolerance == 0.0 or len(exact) <= 1:
+        return exact
+    kept = [t for t in exact if t.count > max_active]
+    tiny = [i for t in exact if t.count <= max_active for i in t.item_ids]
+    if len(tiny) <= max_active:
+        return exact
+    merged = kept + _coalesce_tiny_items(validated, tiny, tolerance)
+    return tuple(sorted(merged, key=lambda t: (t.payload_stride, t.sub_offsets, t.item_ids)))
 
 
 def _tiers_vram_bytes(
@@ -184,6 +213,7 @@ class WeightCache:
         decay: float = 0.99,
         hysteresis: float = 1.05,
         max_promote: int = 2,
+        tier_tolerance: float = 0.15,
     ) -> None:
         if mode not in ("exclusive", "inclusive"):
             raise ValueError(f"mode must be 'exclusive' or 'inclusive'; got {mode!r}.")
@@ -195,24 +225,25 @@ class WeightCache:
         self._decay = require_finite_float(decay, "decay", gt=0.0, le=1.0)
         self._hysteresis = require_finite_float(hysteresis, "hysteresis", ge=0.0)
         self._max_promote = require_nonneg_int(max_promote, "max_promote")
+        self._tier_tolerance = require_finite_float(tier_tolerance, "tier_tolerance", ge=0.0)
 
         schema, validated = infer_and_validate_items(items)
         self._schema: WeightRecordSchema = schema
         self._items = tuple(validated)
         self._num_items = len(validated)
         self._max_active = min(require_pos_int(max_active, "max_active"), self._num_items)
-        self._tiers = _group_tiers(validated)
+        self._tiers = _group_tiers(validated, max_active=self._max_active, tolerance=self._tier_tolerance)
 
         self._fixed_wids: list[int] = []
-        self._payload_wids: list[int | None] = []
+        self._payload_wids: list[list[int]] = []
         try:
             for item in self._items:
                 self._fixed_wids.append(host.register_packed_record(schema.record_stride, item.fixed_fields))
-                self._payload_wids.append(
-                    host.register_packed_record(item.payload_stride, item.payload_fields)
-                    if schema.num_offset_tables
-                    else None
-                )
+                if schema.num_offset_tables:
+                    pwids: list[int] = []
+                    self._payload_wids.append(pwids)
+                    for psrc in item.payload_sources:
+                        pwids.append(host.register(psrc))
         except BaseException:
             self._unregister_all()
             raise
@@ -240,8 +271,8 @@ class WeightCache:
     def _unregister_all(self) -> None:
         for wid in self._fixed_wids:
             self.host.unregister(wid)
-        for pwid in self._payload_wids:
-            if pwid is not None:
+        for pwids in self._payload_wids:
+            for pwid in pwids:
                 self.host.unregister(pwid)
         self._fixed_wids.clear()
         self._payload_wids.clear()
@@ -334,10 +365,11 @@ class WeightCache:
                 h_offs = torch.empty((num_tables, self._num_items), dtype=torch.int64)
                 cur = 0
                 for i, item in enumerate(self._items):
-                    pay_wids.append(int(self._payload_wids[i] or 0))
-                    pay_offs.append(cur)
-                    for t, sub in enumerate(item.sub_offsets):
-                        h_offs[t, i] = cur + sub
+                    for t, (pwid, sub) in enumerate(zip(self._payload_wids[i], item.sub_offsets, strict=True)):
+                        off = cur + sub
+                        h_offs[t, i] = off
+                        pay_wids.append(pwid)
+                        pay_offs.append(off)
                     cur += item.payload_stride
                 dev_offs = h_offs.to(self.device)
             slot_map = torch.arange(self._num_items, dtype=torch.int32, device=self.device)
@@ -412,9 +444,9 @@ class WeightCache:
             if h_pay is not None:
                 ps = p.spec.payload_stride
                 self.host.populate_tensor(
-                    [int(self._payload_wids[i] or 0) for i in host_items],
+                    [w for eid in host_items for w in self._payload_wids[eid]],
                     h_pay,
-                    [s * ps for s in range(len(host_items))],
+                    [s * ps + sub for s in range(len(host_items)) for sub in p.spec.sub_offsets],
                 )
         return sc, host_bufs
 
@@ -453,8 +485,10 @@ class WeightCache:
                 res_fw.append(self._fixed_wids[eid])
                 res_fo.append((p.slot_base + ls) * stride)
                 if num_tables:
-                    res_pw.append(int(self._payload_wids[eid] or 0))
-                    res_po.append(p.pay_base + ls * p.spec.payload_stride)
+                    base = p.pay_base + ls * p.spec.payload_stride
+                    for pwid, sub in zip(self._payload_wids[eid], p.spec.sub_offsets, strict=True):
+                        res_pw.append(pwid)
+                        res_po.append(base + sub)
             if p.num_host == 0:
                 if res_items and self.device.type != "meta":
                     shared_map.index_copy_(

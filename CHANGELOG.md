@@ -41,6 +41,14 @@ All notable changes to Piper Loader are documented here.
   `HostStore::copy_slice_to_gpu`), deleting ~7,800 net lines superseded by `WeightCache`,
   `PageCache`, and `piper_kernels.cache`.
 
+### Fixed
+
+- Coalesce fragmented variable-length `WeightCache` offloaded tiers within per-field
+  `tier_tolerance` (default `0.15`, `0.0` for exact 64B grouping) and register variable
+  payload fields individually in `HostStore`, unblocking offloading on per-row variable-bitrate
+  Trellis MoE checkpoints while keeping all-VRAM, uniform, and exact discrete-bitrate tiers at
+  `0%` padding.
+
 ## [0.2.0rc1] - 2026-12-05
 
 ### Added

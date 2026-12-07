@@ -73,28 +73,52 @@ def _make_varrow_trellis_experts(
     seed: int = 17,
 ) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
     """Construct 3-D variable-row ConvRotTrellisTensor pair + per-expert 2-D QuantizedSpec dicts."""
+
+    def _widths(out_f: int) -> list[torch.Tensor]:
+        return [
+            torch.full((out_f,), widths_pattern[e % 2], dtype=torch.int32)
+            if mixed_per_expert
+            else torch.tensor([widths_pattern[(r + e) % len(widths_pattern)] for r in range(out_f)], dtype=torch.int32)
+            for e in range(num_experts)
+        ]
+
+    return _make_custom_varrow_trellis_experts(
+        _widths(2 * intermediate_size),
+        _widths(hidden_size),
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        block_size=block_size,
+        group_size=group_size,
+        seed=seed,
+    )
+
+
+def _make_custom_varrow_trellis_experts(
+    gu_row_widths: list[torch.Tensor],
+    dn_row_widths: list[torch.Tensor],
+    *,
+    hidden_size: int = 256,
+    intermediate_size: int = 256,
+    block_size: int = 256,
+    group_size: int = 64,
+    seed: int = 101,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
+    """Construct 3-D reference + per-expert QuantizedSpec dicts from explicit per-row width vectors."""
+    assert len(gu_row_widths) == len(dn_row_widths)
+    num_experts = len(gu_row_widths)
     gen = torch.Generator().manual_seed(seed)
-    gate_up_out = 2 * intermediate_size
-    gu_blocks = hidden_size // block_size
-    dn_blocks = intermediate_size // block_size
     meta = {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16}
 
-    def _proj(out_f: int, blocks: int) -> tuple[ConvRotTrellisTensor, list[QuantizedSpec]]:
+    def _proj(
+        widths_list: list[torch.Tensor], out_f: int, blocks: int
+    ) -> tuple[ConvRotTrellisTensor, list[QuantizedSpec]]:
         q_list: list[torch.Tensor] = []
         row_offs = torch.zeros((num_experts, out_f + 1), dtype=torch.int32)
         slot_offs: list[int] = []
         cursor = 0
-        for e in range(num_experts):
-            if mixed_per_expert:
-                # Two distinct expert byte sizes (alternating even/odd bitrates) to stress multi-tier.
-                w_val = widths_pattern[e % 2]
-                w = torch.full((out_f,), w_val, dtype=torch.int32)
-            else:
-                w = torch.tensor(
-                    [widths_pattern[(r + e) % len(widths_pattern)] for r in range(out_f)],
-                    dtype=torch.int32,
-                )
-            row_offs[e, 1:] = torch.cumsum(w, dim=0)
+        for e, w in enumerate(widths_list):
+            assert w.shape == (out_f,)
+            row_offs[e, 1:] = torch.cumsum(w.to(torch.int32), dim=0)
             nbytes = int(row_offs[e, -1].item()) * blocks
             q_list.append(torch.randint(0, 256, (nbytes,), dtype=torch.uint8, generator=gen))
             slot_offs.append(cursor)
@@ -127,10 +151,36 @@ def _make_varrow_trellis_experts(
         ]
         return ref, per_expert
 
-    ref_gu, per_gu = _proj(gate_up_out, gu_blocks)
-    ref_dn, per_dn = _proj(hidden_size, dn_blocks)
+    ref_gu, per_gu = _proj(gu_row_widths, 2 * intermediate_size, hidden_size // block_size)
+    ref_dn, per_dn = _proj(dn_row_widths, hidden_size, intermediate_size // block_size)
     experts = [{"gate_up": per_gu[e], "down": per_dn[e]} for e in range(num_experts)]
     return ref_gu, ref_dn, experts
+
+
+def _make_distinct_varrow_trellis_experts(
+    num_routed: int = 35,
+    *,
+    include_shared_outlier: bool = True,
+    seed: int = 101,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
+    """Construct realistic variable-row MoE experts where every expert has distinct 64B-aligned lengths."""
+    gu_out, dn_out = 512, 256
+    gu_widths: list[torch.Tensor] = []
+    dn_widths: list[torch.Tensor] = []
+    for e in range(num_routed):
+        # Flip 4*k rows from 112B (3.5 bpw) to 128B (4.0 bpw) -> +64B per step, ~8% spread.
+        gu_w = torch.full((gu_out,), 112, dtype=torch.int32)
+        gu_w[: 8 * (e + 1)] = 128
+        dn_w = torch.full((dn_out,), 112, dtype=torch.int32)
+        dn_k = (e * 7 + 3) % num_routed
+        dn_w[: 4 * (dn_k + 1)] = 128
+        gu_widths.append(gu_w)
+        dn_widths.append(dn_w)
+    if include_shared_outlier:
+        # ~1.6x larger 6.0-bpw shared expert -> naturally stays in its own pinned tier.
+        gu_widths.append(torch.full((gu_out,), 192, dtype=torch.int32))
+        dn_widths.append(torch.full((dn_out,), 192, dtype=torch.int32))
+    return _make_custom_varrow_trellis_experts(gu_widths, dn_widths, seed=seed)
 
 
 # --- Deterministic CPU & FakeTensorMode Tests -------------------------------
@@ -264,6 +314,14 @@ def test_weight_cache_validation_errors() -> None:
         WeightCache(host, [{"w": torch.zeros(4)}], hysteresis=-0.1, device="cpu", tickets=ring)
     with pytest.raises(TypeError, match="hysteresis"):
         WeightCache(host, [{"w": torch.zeros(4)}], hysteresis=True, device="cpu", tickets=ring)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="tier_tolerance"):
+        WeightCache(host, [{"w": torch.zeros(4)}], tier_tolerance=-0.05, device="cpu", tickets=ring)
+    with pytest.raises(ValueError, match="tier_tolerance"):
+        WeightCache(host, [{"w": torch.zeros(4)}], tier_tolerance=float("nan"), device="cpu", tickets=ring)
+    with pytest.raises(ValueError, match="tier_tolerance"):
+        WeightCache(host, [{"w": torch.zeros(4)}], tier_tolerance=float("inf"), device="cpu", tickets=ring)
+    with pytest.raises(TypeError, match="tier_tolerance"):
+        WeightCache(host, [{"w": torch.zeros(4)}], tier_tolerance=True, device="cpu", tickets=ring)  # type: ignore[arg-type]
 
     # Corrupt Trellis row_offsets rejected at registration via validate_cpu_slots.
     _, _, tr_exps = _make_varrow_trellis_experts(2, hidden_size=256, intermediate_size=256, seed=9)
@@ -385,6 +443,134 @@ def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Pat
     for c in caches:
         c.close()
     loader.unload()
+
+
+def test_weight_cache_coarse_tier_bucketing_varrow_and_fileslice(tmp_path: Path) -> None:
+    """Coarse tier bucketing unblocks distinct variable-row Trellis offload while keeping all-VRAM 0%-padded."""
+    _, ring, host = _fake_host()
+
+    # 1. Realistic distinct variable-row MoE (35 distinct routed + 1 large shared outlier, max_active=8).
+    _, _, var_exps = _make_distinct_varrow_trellis_experts(num_routed=35, include_shared_outlier=True, seed=110)
+    unique_pairs = {
+        ((it["gate_up"].storage["bitstreams"].nbytes + 63) & ~63, (it["down"].storage["bitstreams"].nbytes + 63) & ~63)
+        for it in var_exps
+    }
+    assert len(unique_pairs) == len(var_exps) == 36
+
+    bank_exact = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring, tier_tolerance=0.0)
+    assert bank_exact.min_vram_bytes == bank_exact.full_vram_bytes
+    bank_exact.close()
+
+    bank = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring)
+    assert bank.min_vram_bytes < bank.full_vram_bytes // 2
+
+    bank2 = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring)
+    half_total = (bank.full_vram_bytes + bank2.full_vram_bytes) // 2
+    b0, b1 = split_vram_budget([bank, bank2], vram_bytes=half_total)
+    assert b0 is not None and b1 is not None and b0 + b1 == half_total
+
+    with FakeTensorMode():
+        for budget in (
+            bank.min_vram_bytes,
+            (bank.min_vram_bytes + bank.full_vram_bytes) // 2,
+            bank.full_vram_bytes - 1,
+            bank.full_vram_bytes,
+        ):
+            bank.load(vram_bytes=budget)
+            assert bank.is_loaded and bank.is_offloaded == (budget < bank.full_vram_bytes)
+            assert bank.vram_bytes <= budget
+            if budget == bank.full_vram_bytes:
+                assert bank.vram_bytes == bank.full_vram_bytes and bank.host_bytes == 0
+            else:
+                assert bank.host_bytes > 0
+                slots = bank.fetch(torch.tensor([0, 17, 34, 35], dtype=torch.int32, device="cuda:0"))
+                assert slots.shape == (4,) and slots.dtype is torch.int32
+                bank.rebalance(max_swaps=2)
+            bank.unload()
+    bank.close()
+    bank2.close()
+
+    # 2. FileSlice-backed variable-row Trellis loads tightly in all-VRAM on CPU with byte-exact bitstreams.
+    raw_fs = {
+        f"e{e}.{proj}.{sn}": t
+        for e, it in enumerate(var_exps[:4])
+        for proj in ("gate_up", "down")
+        for sn, t in it[proj].storage.items()
+        if isinstance(t, torch.Tensor)
+    }
+    ckpt = tmp_path / "varrow_trellis.safetensors"
+    save_file(raw_fs, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    fs_items = [
+        {
+            proj: QuantizedSpec(
+                wrapper_type=ConvRotTrellisTensor,
+                storage={sn: idx[f"e{e}.{proj}.{sn}"] for sn in var_exps[e][proj].storage},
+                metadata=dict(var_exps[e][proj].metadata),
+            )
+            for proj in ("gate_up", "down")
+        }
+        for e in range(4)
+    ]
+    b_fs = WeightCache(host, fs_items, max_active=2, device="cpu", tickets=ring).load()
+    assert b_fs.vram_bytes == b_fs.full_vram_bytes and not b_fs.is_offloaded
+    for e in range(4):
+        for proj in ("gate_up", "down"):
+            view = b_fs.views[proj]
+            assert isinstance(view, ConvRotTrellisTensor)
+            start = int(view.slot_offsets[e].item())
+            ref_bs = raw_fs[f"e{e}.{proj}.bitstreams"]
+            assert torch.equal(view.bitstreams[start : start + ref_bs.nbytes], ref_bs)
+    b_fs.close()
+
+
+def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> None:
+    """Discrete exact-bitrate tiers stay 0%-padded and anti-correlated (gu, dn) extremes stay separated."""
+    _, ring, host = _fake_host()
+
+    # Exact discrete bitrates (4.0 bpw + 4.5 bpw = 12.5% apart < 15% tol, + 6.0 bpw outlier) keep 0% padding.
+    disc_gu = (
+        [torch.full((512,), 128, dtype=torch.int32)] * 12
+        + [torch.full((512,), 144, dtype=torch.int32)] * 12
+        + [torch.full((512,), 192, dtype=torch.int32)]
+    )
+    disc_dn = (
+        [torch.full((256,), 128, dtype=torch.int32)] * 12
+        + [torch.full((256,), 144, dtype=torch.int32)] * 12
+        + [torch.full((256,), 192, dtype=torch.int32)]
+    )
+    _, _, disc_exps = _make_custom_varrow_trellis_experts(disc_gu, disc_dn, seed=111)
+    d_default = WeightCache(host, disc_exps, max_active=4, device="cuda:0", tickets=ring)
+    d_exact = WeightCache(host, disc_exps, max_active=4, device="cuda:0", tickets=ring, tier_tolerance=0.0)
+    assert d_default.min_vram_bytes == d_exact.min_vram_bytes
+    with FakeTensorMode():
+        d_default.load(vram_bytes=d_default.min_vram_bytes)
+        d_exact.load(vram_bytes=d_exact.min_vram_bytes)
+        assert d_default.vram_bytes == d_exact.vram_bytes
+        assert d_default.host_bytes == d_exact.host_bytes
+        d_default.unload()
+        d_exact.unload()
+    d_default.close()
+    d_exact.close()
+
+    # Anti-correlated extremes ((low gu, high dn) vs (high gu, low dn)) stay in separate tiers without 2x blowup.
+    anti_gu: list[torch.Tensor] = []
+    anti_dn: list[torch.Tensor] = []
+    for e in range(16):
+        g1, d1 = torch.full((512,), 64, dtype=torch.int32), torch.full((256,), 176, dtype=torch.int32)
+        g2, d2 = torch.full((512,), 176, dtype=torch.int32), torch.full((256,), 64, dtype=torch.int32)
+        g1[: 4 * (e + 1)], d1[: 4 * (e + 1)] = 80, 192
+        g2[: 4 * (e + 1)], d2[: 4 * (e + 1)] = 192, 80
+        anti_gu.extend((g1, g2))
+        anti_dn.extend((d1, d2))
+    _, _, anti_exps = _make_custom_varrow_trellis_experts(anti_gu, anti_dn, seed=112)
+    b_anti = WeightCache(host, anti_exps, max_active=4, device="cuda:0", tickets=ring)
+    assert b_anti.min_vram_bytes < b_anti.full_vram_bytes // 2
+    with FakeTensorMode():
+        b_anti.load(vram_bytes=b_anti.min_vram_bytes)
+        assert b_anti.host_bytes < int(b_anti.full_vram_bytes * 1.15)
+        b_anti.unload()
+    b_anti.close()
 
 
 # --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -576,3 +762,74 @@ def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path
     for c in caches:
         c.close()
     loader.unload()
+
+
+@GPU
+@pytest.mark.parametrize("mode", ["exclusive", "inclusive"])
+def test_gpu_weight_cache_distinct_varrow_trellis_moe_ffn_parity(mode: str) -> None:
+    """Distinct variable-row Trellis experts offload cleanly with bit-exact moe_ffn parity and graph safety."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(120)
+    ref_gu, ref_dn, exps = _make_distinct_varrow_trellis_experts(num_routed=35, include_shared_outlier=True, seed=121)
+    ref_gu_dev = ref_gu.to(device)
+    ref_dn_dev = ref_dn.to(device)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+
+    bank = WeightCache(host, exps, max_active=8, device=device, mode=mode)  # type: ignore[arg-type]
+    assert bank.min_vram_bytes < bank.full_vram_bytes // 2
+
+    x = torch.randn((1, 256), dtype=torch.bfloat16, device=device)
+    topk_w = torch.full((1, 8), 0.125, dtype=torch.bfloat16, device=device)
+    waves = [
+        [0, 1, 2, 3, 4, 5, 6, 35],  # smallest routed + pinned shared outlier
+        [34, 33, 32, 31, 30, 29, 28, 35],  # largest routed + pinned shared outlier
+        [0, 5, 11, 17, 23, 29, 34, 35],  # full spread across bucketed sizes
+        [34, 33, 32, 31, 30, 29, 28, 35],  # repeat hot wave
+        [2, 7, 13, 19, 25, 31, 1, 35],
+    ]
+
+    # Verify all-VRAM (0% padding), pure-scratch min offloaded, and hybrid offloaded parity.
+    for budget in (None, bank.min_vram_bytes, (bank.min_vram_bytes + bank.full_vram_bytes) // 2):
+        bank.load(vram_bytes=budget)
+        if budget is None:
+            assert not bank.is_offloaded and bank.vram_bytes == bank.full_vram_bytes
+        else:
+            assert bank.is_offloaded and bank.vram_bytes <= budget and bank.host_bytes > 0
+
+        with torch.inference_mode():
+            for wave in waves:
+                ids = torch.tensor([wave], dtype=torch.int32, device=device)
+                y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, topk_w)
+                slot_ids = bank.fetch(ids)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
+                assert torch.equal(y, y_ref), f"mismatch mode={mode} budget={budget} wave={wave}"
+            bank.rebalance(max_swaps=4)
+            for wave in ([34, 33, 32, 31, 30, 29, 28, 35], [0, 8, 16, 24, 32, 3, 19, 35]):
+                ids = torch.tensor([wave], dtype=torch.int32, device=device)
+                y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, topk_w)
+                slot_ids = bank.fetch(ids)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
+                assert torch.equal(y, y_ref), f"post-rebalance mismatch mode={mode} budget={budget} wave={wave}"
+
+            # Verify CUDA/HIP Graph capture + multi-replay on the hybrid offloaded tier layout.
+            if budget is not None and budget > bank.min_vram_bytes:
+                ids_buf = torch.tensor([[0, 5, 11, 17, 23, 29, 34, 35]], dtype=torch.int32, device=device)
+                out_buf = torch.empty((1, 256), dtype=torch.bfloat16, device=device)
+
+                def _graph_body(ids_b: torch.Tensor = ids_buf, out_b: torch.Tensor = out_buf) -> None:
+                    slots = bank.fetch(ids_b)
+                    out_b.copy_(moe_ffn(x, bank.views["gate_up"], bank.views["down"], slots, topk_w))
+
+                _graph_body()
+                torch.cuda.synchronize(device)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    _graph_body()
+                for wave in ([1, 6, 12, 18, 24, 30, 33, 35], [34, 28, 22, 16, 10, 4, 0, 35]):
+                    ids_buf.copy_(torch.tensor([wave], dtype=torch.int32, device=device))
+                    g.replay()
+                    torch.cuda.synchronize(device)
+                    y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids_buf, topk_w)
+                    assert torch.equal(out_buf, y_ref)
+        bank.unload()
+    bank.close()
