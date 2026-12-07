@@ -12,7 +12,7 @@ from piper_kernels.attention import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_loader import PageCache, PageStaging
+from piper_loader import PageCache, PageStaging, split_vram_budget
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
 
@@ -77,14 +77,34 @@ def test_page_cache_validation_and_fake_cuda_offload() -> None:
         PageCache(specs, max_active=4, vram_bytes=1, device="cpu")
 
     with FakeTensorMode():
+        min_b, full_b = PageCache.budget_bounds(specs, max_active=4)
         probe = PageCache(specs, max_active=4, vram_bytes=None, device="cuda:0")
-        full = probe.full_vram_bytes
+        assert (probe.min_vram_bytes, probe.full_vram_bytes) == (min_b, full_b)
+        assert probe.vram_bytes == full_b
         probe.unload()
+
+        # Budgeting exactly full_vram_bytes fits all-VRAM without exceeding budget;
+        # one byte below forces offloading and still stays within budget.
+        exact = PageCache(specs, max_active=4, vram_bytes=full_b, device="cuda:0")
+        assert not exact.is_offloaded and exact.vram_bytes == full_b
+        exact.unload()
+
+        just_under = PageCache(specs, max_active=4, vram_bytes=full_b - 1, device="cuda:0")
+        assert just_under.is_offloaded and just_under.vram_bytes <= full_b - 1
+        just_under.unload()
+
+        # split_vram_budget across two PageCaches at their exact combined full budget fits without overflow.
+        budgets = split_vram_budget([(min_b, full_b), (min_b, full_b)], vram_bytes=2 * full_b)
+        assert budgets == [None, None]
+        caches = [PageCache(specs, max_active=4, vram_bytes=b, device="cuda:0") for b in budgets]
+        assert sum(c.vram_bytes for c in caches) == 2 * full_b
+        for c in caches:
+            c.unload()
 
         with pytest.raises(ValueError, match="below minimum required"):
             PageCache(specs, max_active=4, vram_bytes=64, device="cuda:0")
 
-        mid = full // 2
+        mid = full_b // 2
         off = PageCache(specs, max_active=4, vram_bytes=mid, device="cuda:0")
         assert off.is_offloaded
         assert off.vram_bytes <= mid

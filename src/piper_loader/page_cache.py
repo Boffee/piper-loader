@@ -43,6 +43,14 @@ def _extract_page_specs(
     return max_pages, PackedLayout.from_item_specs(per_page)
 
 
+def _page_budget_bounds(max_pages: int, num_scratch: int, record_stride: int) -> tuple[int, int]:
+    full = (max_pages + 1) * record_stride + max_pages * 4
+    min_offload = num_scratch * record_stride + slot_cache_dir_bytes(
+        max_pages, 0, num_scratch, "inclusive", "s3_fifo"
+    )
+    return min(min_offload, full), full
+
+
 def _plan_resident_slots(
     *, max_pages: int, num_scratch: int, record_stride: int, vram_bytes: int
 ) -> tuple[int, int]:
@@ -91,11 +99,7 @@ class PageCache:
         """Return `(min_vram_bytes, full_vram_bytes)` for `split_vram_budget()` without allocating."""
         max_pages, layout = _extract_page_specs(specs)
         num_scratch = min(require_pos_int(max_active, "max_active"), max_pages)
-        full = max_pages * layout.record_stride
-        min_b = num_scratch * layout.record_stride + slot_cache_dir_bytes(
-            max_pages, 0, num_scratch, "inclusive", "s3_fifo"
-        )
-        return min(min_b, full), full
+        return _page_budget_bounds(max_pages, num_scratch, layout.record_stride)
 
     def __init__(
         self,
@@ -113,11 +117,8 @@ class PageCache:
         self._layout = layout
         self._max_pages = max_pages
         self._max_active = num_scratch
-        self._full_vram_bytes = max_pages * layout.record_stride
-        self._min_vram_bytes = min(
-            num_scratch * layout.record_stride
-            + slot_cache_dir_bytes(max_pages, 0, num_scratch, "inclusive", "s3_fifo"),
-            self._full_vram_bytes,
+        self._min_vram_bytes, self._full_vram_bytes = _page_budget_bounds(
+            max_pages, num_scratch, layout.record_stride
         )
 
         self._dev_backing: torch.Tensor | None = None
