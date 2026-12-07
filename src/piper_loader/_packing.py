@@ -269,7 +269,7 @@ class ValidatedWeightItem:
     """Validated packed fixed fields and optional variable payload fields for one item."""
 
     fixed_fields: tuple[tuple[int, WeightSource], ...]
-    payload_fields: tuple[tuple[int, WeightSource], ...]
+    payload_sources: tuple[WeightSource, ...]
     aligned_var_lens: tuple[int, ...]
     sub_offsets: tuple[int, ...]
     payload_stride: int
@@ -504,17 +504,15 @@ def infer_and_validate_items(
 
     validated: list[ValidatedWeightItem] = []
     for i in range(n):
-        p_fields: list[tuple[int, WeightSource]] = []
         alens: list[int] = []
         sub_offs: list[int] = []
         cursor = 0
         for psrc in item_vars[i]:
             sub_offs.append(cursor)
-            p_fields.append((cursor, psrc))
             alen = align_up(psrc.nbytes)
             alens.append(alen)
             cursor += alen
         validated.append(
-            ValidatedWeightItem(tuple(item_fixed[i]), tuple(p_fields), tuple(alens), tuple(sub_offs), cursor)
+            ValidatedWeightItem(tuple(item_fixed[i]), tuple(item_vars[i]), tuple(alens), tuple(sub_offs), cursor)
         )
     return schema, validated
