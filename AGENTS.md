@@ -22,12 +22,11 @@ Match rigor to blast radius across three layers:
   invariants on every `unsafe` block, release/unpin/free host memory only after
   in-flight DMA or GPU access finishes, clean up deterministically on partial
   failure, and cover failure paths with negative + red-first tests.
-- **Tier 2 — Rust Schedulers & Thin Python Facades**
-  (`crates/piper-loader-core/src/{resident,streamer,slab_pool,policy}.rs`,
-  `src/piper_loader/*.py`): keep interfaces narrow, explicit, and single-owner.
-  Validate once at the boundary; defer quantized math, kernel capability probes,
-  and tensor validation to `piper-kernels` and PyTorch rather than mirroring
-  GPU-arch tables or eligibility logic here.
+- **Tier 2 — Thin Python Facades & GPU Caches**
+  (`src/piper_loader/*.py`): keep interfaces narrow, explicit, and single-owner.
+  Validate once at the boundary; defer quantized math, GPU slot-cache directory
+  kernels, kernel capability probes, and tensor validation to `piper-kernels`
+  and PyTorch rather than mirroring GPU-arch tables or eligibility logic here.
 - **Tier 3 — Tests** (`tests/`): assert observable contracts using
   `FakeGpuRuntime` for deterministic CPU CI and real GPU tests for live
   CUDA/ROCm hardware; avoid whitebox coupling to private attributes.
@@ -38,8 +37,8 @@ Pause and discuss tradeoffs with the user before:
 
 - re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
   Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
-- widening `HostStore`, `ModelLoader`, `SlabPool`, or `CollectiveGroup` to
-  accommodate one architecture's quirk,
+- widening `HostStore`, `ModelLoader`, `WeightCache`, `PageCache`, or
+  `CollectiveGroup` to accommodate one architecture's quirk,
 - adding dual runtime implementations or duplicating validation already owned by
   `piper-kernels` or PyTorch,
 - reaching into private `piper_kernels` or PyTorch internals, or
@@ -63,17 +62,15 @@ Pause and discuss tradeoffs with the user before:
   `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
   free a Tier 2a/2b slab or `MappedHostBuffer` while any GPU kernel or async H2D
   DMA referencing it may still be in flight.
-- **CUDA/HIP Graph safety:** `SlabPool.views()` (full-VRAM, hybrid, and
-  0-VRAM) and full-VRAM `ModelLoader` paths must perform zero cross-stream
-  event waits during forward. Never call `stream_query` or drop
-  `MappedHostBuffer`/DLPack handles (`SlabViews`, `SlabPool`) while
-  a stream is capturing (`hipHostFree`/`cudaFreeHost` invalidates capture).
-- **Step-boundary mutations:** `SlabPool.unload()` / `SlabPool.load()` /
-  `SlabPool.promote()`, `HostStore.set_budgets()`, and
+- **CUDA/HIP Graph safety:** `WeightCache.fetch()` / `rebalance()`,
+  `PageCache.put()` / `fetch()`, and full-VRAM `ModelLoader` paths must perform
+  zero host syncs or cross-stream event waits during forward. Never call
+  `stream_query` or drop `MappedHostBuffer` handles while a stream is
+  capturing (`hipHostFree`/`cudaFreeHost` invalidates capture).
+- **Step-boundary mutations:** `WeightCache.unload()` / `WeightCache.load()`,
+  `PageCache.unload()`, `HostStore.set_budgets()`, and
   `CollectiveGroup.reset()` are step-boundary operations that synchronize
-  in-flight GPU work before mutating backing buffers. If a mutating `promote()`
-  DMA or a session/scratch stamp fails, `SlabPool` poisons itself until
-  `unload()` (which device-synchronizes before releasing slabs).
+  in-flight GPU work before mutating or freeing backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.

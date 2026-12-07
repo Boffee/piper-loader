@@ -18,24 +18,24 @@ online LoRA hot-swapping for **Piper Engine**.
     (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
   - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
-- **Two GPU loaders on one deli-ticket event ring:**
+- **Three simple GPU memory primitives on one deli-ticket event ring:**
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
-    unified dense-first loader covering both dense module streaming (`load(vram_budget=...)`,
-    `set_vram_budget`, `unload`, overlapped ping-pong streaming backed by
-    `HostStore.transfer_batch`, no hidden `nn.Module` hooks) and auto-bucketed
-    sparse expert `SlabPool`s via `slab_paths` / `slab_groups` (`slab_views()`,
-    `slab_waves()`, `promote()`, and turn-pause intra- + cross-pool `rebalance()`
-    under one `vram_budget`).
-  - `SlabPool` + `SlotSchema` — unified CUDA/HIP Graph-safe sparse weight pool
-    covering full-VRAM (500+ TPS), hybrid exclusive VRAM + GPU-mapped pinned
-    host (`1.0x` placement), and 0-VRAM modes through one `load(vram_budget=...)`
-    / `views()` -> `SlabViews` / `unload()` lifecycle, unified exact-EWMA
-    step-boundary `promote()` (pipelined spare-slot swaps, zero CPU `memcpy`,
-    zero graph recapture, poison-on-failure recovery), turn-pause cross-class
-    `rebalance()` + `marginal_gain_per_mb()` / `marginal_loss_per_mb()`,
-    format-agnostic zero-copy 3-D `QuantizedWeight.from_storage()` views
-    (driven by `variable_storage_slots`), and prefill scratch `waves()`
-    streaming directly from pinned host.
+    pure dense/DiT `nn.Module` loader (`load(vram_budget=...)`, `set_vram_budget`,
+    `unload`, `set_adapters`, overlapped ping-pong streaming backed by
+    `HostStore.transfer_batch`, no hidden `nn.Module` hooks).
+  - `WeightCache` — read-only indexed weight bank (MoE experts, embeddings, LoRAs)
+    backed by full VRAM when it fits or GPU-driven `piper_kernels.cache.SlotCache`
+    (`mode="exclusive"`, `policy="ewma"`, persistent inclusive scratch) when offloaded.
+    Exposes one zero-copy `views` dict (`QuantizedWeight.from_storage()` or plain
+    tensors) and Graph/compile-safe `fetch(ids) -> slot_ids`, `rebalance()`, and
+    `reset_scores()` with zero `if offloaded:` branching in models.
+  - `PageCache` + `split_vram_budget` — format- and attention-agnostic read/write
+    fixed-size paged cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents)
+    backed by full VRAM or GPU-driven `SlotCache` (`mode="inclusive"`, `policy="s3_fifo"`).
+    Packs all fields of each page into one contiguous 64B-aligned `TieredSlab` for
+    single-burst PCIe UVA transfers, exposing `views`, `slot_map`, `allocate_staging()`,
+    `put()`, `fetch()`, and `reset()`. Pair with `split_vram_budget()` to divide
+    remaining VRAM uniformly across `WeightCache`s and `PageCache`s.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
   per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.

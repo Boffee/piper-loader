@@ -1,0 +1,501 @@
+"""Tests for WeightCache and ModelLoader dense-first WeightCache coordination (CPU + GPU)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+from piper_kernels.ops import moe_ffn
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from piper_loader import (
+    GpuRuntime,
+    HostStore,
+    ModelLoader,
+    PageCache,
+    QuantizedSpec,
+    SafetensorsIndex,
+    TicketRing,
+    WeightCache,
+    split_vram_budget,
+)
+from tests.test_loader_e2e import save_file
+
+GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
+
+
+def _fake_host() -> tuple[GpuRuntime, TicketRing, HostStore]:
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt)
+    host = HostStore(rt, max_pinned_bytes=32 << 20, max_private_bytes=0)
+    return rt, ring, host
+
+
+def _make_int8_experts(
+    num_experts: int,
+    *,
+    hidden_size: int = 256,
+    intermediate_size: int = 256,
+    group_size: int = 64,
+    activation_fn: str = "swiglu",
+    seed: int = 19,
+) -> tuple[ConvRotInt8Tensor, ConvRotInt8Tensor, list[dict[str, ConvRotInt8Tensor]]]:
+    """Construct 3-D reference ConvRotInt8Tensor pair + per-expert 2-D ConvRotInt8Tensor dicts."""
+    gen = torch.Generator().manual_seed(seed)
+    gate_up_out = intermediate_size if activation_fn == "gelu_tanh" else 2 * intermediate_size
+    gu_hp = torch.randn((num_experts, gate_up_out, hidden_size), dtype=torch.bfloat16, generator=gen)
+    dn_hp = torch.randn((num_experts, hidden_size, intermediate_size), dtype=torch.bfloat16, generator=gen)
+    ref_gu = ConvRotInt8Tensor.from_hp(gu_hp, group_size=group_size)
+    ref_dn = ConvRotInt8Tensor.from_hp(dn_hp, group_size=group_size)
+    meta = {"group_size": group_size, "dtype": torch.bfloat16}
+    experts = [
+        {
+            "gate_up": ConvRotInt8Tensor.from_storage({"qdata": ref_gu.qdata[e], "scale": ref_gu.scale[e]}, meta),
+            "down": ConvRotInt8Tensor.from_storage({"qdata": ref_dn.qdata[e], "scale": ref_dn.scale[e]}, meta),
+        }
+        for e in range(num_experts)
+    ]
+    return ref_gu, ref_dn, experts
+
+
+def _make_varrow_trellis_experts(
+    num_experts: int,
+    *,
+    hidden_size: int = 256,
+    intermediate_size: int = 256,
+    block_size: int = 256,
+    group_size: int = 64,
+    widths_pattern: tuple[int, ...] = (64, 96, 128),
+    mixed_per_expert: bool = False,
+    seed: int = 17,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
+    """Construct 3-D variable-row ConvRotTrellisTensor pair + per-expert 2-D QuantizedSpec dicts."""
+    gen = torch.Generator().manual_seed(seed)
+    gate_up_out = 2 * intermediate_size
+    gu_blocks = hidden_size // block_size
+    dn_blocks = intermediate_size // block_size
+    meta = {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16}
+
+    def _proj(out_f: int, blocks: int) -> tuple[ConvRotTrellisTensor, list[QuantizedSpec]]:
+        q_list: list[torch.Tensor] = []
+        row_offs = torch.zeros((num_experts, out_f + 1), dtype=torch.int32)
+        slot_offs: list[int] = []
+        cursor = 0
+        for e in range(num_experts):
+            if mixed_per_expert:
+                # Two distinct expert byte sizes (alternating even/odd bitrates) to stress multi-tier.
+                w_val = widths_pattern[e % 2]
+                w = torch.full((out_f,), w_val, dtype=torch.int32)
+            else:
+                w = torch.tensor(
+                    [widths_pattern[(r + e) % len(widths_pattern)] for r in range(out_f)],
+                    dtype=torch.int32,
+                )
+            row_offs[e, 1:] = torch.cumsum(w, dim=0)
+            nbytes = int(row_offs[e, -1].item()) * blocks
+            q_list.append(torch.randint(0, 256, (nbytes,), dtype=torch.uint8, generator=gen))
+            slot_offs.append(cursor)
+            cursor += nbytes
+        q1d = torch.cat(q_list)
+        bscales = torch.randint(1, 200, (num_experts, out_f, blocks), dtype=torch.uint8, generator=gen)
+        scales = torch.rand((num_experts, out_f, 1), dtype=torch.float32, generator=gen) + 0.1
+        ref = ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": q1d,
+                "block_scales": bscales,
+                "scale": scales,
+                "row_offsets": row_offs,
+                "slot_offsets": torch.tensor(slot_offs, dtype=torch.int64),
+            },
+            meta,
+        )
+        per_expert = [
+            QuantizedSpec(
+                wrapper_type=ConvRotTrellisTensor,
+                storage={
+                    "bitstreams": q_list[e],
+                    "block_scales": bscales[e],
+                    "scale": scales[e],
+                    "row_offsets": row_offs[e],
+                },
+                metadata=meta,
+            )
+            for e in range(num_experts)
+        ]
+        return ref, per_expert
+
+    ref_gu, per_gu = _proj(gate_up_out, gu_blocks)
+    ref_dn, per_dn = _proj(hidden_size, dn_blocks)
+    experts = [{"gate_up": per_gu[e], "down": per_dn[e]} for e in range(num_experts)]
+    return ref_gu, ref_dn, experts
+
+
+# --- Deterministic CPU & FakeTensorMode Tests -------------------------------
+
+
+def test_weight_cache_all_vram_plain_and_quantized_cpu(tmp_path: Path) -> None:
+    torch.manual_seed(1)
+    _, ring, host = _fake_host()
+
+    # Plain FileSlice items via parallel HostStore.populate_tensor.
+    raw = {f"e{i}.w": torch.randn((4, 8), dtype=torch.float32) for i in range(6)}
+    ckpt = tmp_path / "plain.safetensors"
+    save_file(raw, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    bank = WeightCache(host, [{"w": idx[f"e{i}.w"]} for i in range(6)], max_active=2, device="cpu", tickets=ring)
+    assert not bank.is_loaded
+    assert bank.num_items == 6 and bank.max_active == 2
+    assert bank.min_vram_bytes < bank.full_vram_bytes
+
+    with pytest.raises(RuntimeError, match="not loaded"):
+        _ = bank.views
+    with pytest.raises(ValueError, match="CUDA/ROCm GPU"):
+        bank.load(vram_bytes=bank.min_vram_bytes)
+
+    bank.load(vram_bytes=None)
+    assert bank.is_loaded and not bank.is_offloaded
+    assert bank.vram_bytes == bank.full_vram_bytes and bank.host_bytes == 0
+    slots = bank.fetch(torch.tensor([-1, 0, 5, 6], dtype=torch.int32))
+    assert slots.tolist() == [-1, 0, 5, -1]
+    for i in range(6):
+        torch.testing.assert_close(bank.views["w"][i], raw[f"e{i}.w"])
+
+    # No-op rebalance and reset_scores in all-VRAM mode.
+    bank.rebalance()
+    bank.reset_scores()
+    bank.close()
+    assert not bank.is_loaded
+    with pytest.raises(RuntimeError, match="closed"):
+        bank.load()
+
+    # Quantized INT8 + mixed-bitrate Trellis all-VRAM on CPU.
+    _, _, i8_exps = _make_int8_experts(4, hidden_size=128, intermediate_size=64, seed=2)
+    b_i8 = WeightCache(host, i8_exps, max_active=2, device="cpu", tickets=ring).load()
+    assert isinstance(b_i8.views["gate_up"], ConvRotInt8Tensor)
+    assert isinstance(b_i8.views["down"], ConvRotInt8Tensor)
+    b_i8.close()
+
+    _, _, tr_exps = _make_varrow_trellis_experts(
+        4, hidden_size=256, intermediate_size=256, mixed_per_expert=True, seed=3
+    )
+    b_tr = WeightCache(host, tr_exps, max_active=2, device="cpu", tickets=ring).load()
+    assert isinstance(b_tr.views["gate_up"], ConvRotTrellisTensor)
+    assert isinstance(b_tr.views["down"], ConvRotTrellisTensor)
+    b_tr.close()
+
+
+def test_weight_cache_offloaded_planning_and_multitier_fake_cuda() -> None:
+    """Exercise offloaded SlotCache construction, multi-tier sharing, and dispatch under FakeTensorMode."""
+    _, ring, host = _fake_host()
+    _, _, tr_exps = _make_varrow_trellis_experts(
+        8, hidden_size=256, intermediate_size=256, mixed_per_expert=True, seed=5
+    )
+    bank = WeightCache(host, tr_exps, max_active=2, device="cuda:0", tickets=ring)
+    assert bank.min_vram_bytes < bank.full_vram_bytes
+    with FakeTensorMode():
+        with pytest.raises(ValueError, match="below minimum required"):
+            bank.load(vram_bytes=bank.min_vram_bytes - 1)
+
+        mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
+        bank.load(vram_bytes=mid)
+        assert bank.is_loaded and bank.is_offloaded
+        assert bank.vram_bytes <= mid
+        assert bank.host_bytes > 0
+        assert isinstance(bank.views["gate_up"], ConvRotTrellisTensor)
+
+        ids = torch.tensor([0, 1, 6, 7], dtype=torch.int32, device="cuda:0")
+        slots = bank.fetch(ids)
+        assert slots.shape == (4,) and slots.dtype is torch.int32 and slots.device == torch.device("cuda:0")
+        bank.rebalance(max_swaps=2)
+        bank.reset_scores()
+        bank.unload()
+        assert not bank.is_loaded
+        bank.close()
+
+
+def test_weight_cache_validation_errors() -> None:
+    _, ring, host = _fake_host()
+    with pytest.raises(ValueError, match="at least one item"):
+        WeightCache(host, [], device="cpu", tickets=ring)
+    with pytest.raises(ValueError, match="mode"):
+        WeightCache(host, [{"w": torch.zeros(4)}], mode="bad", device="cpu", tickets=ring)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="field keys"):
+        WeightCache(host, [{"a": torch.zeros(4)}, {"b": torch.zeros(4)}], device="cpu", tickets=ring)
+
+    # Corrupt Trellis row_offsets rejected at registration via validate_cpu_slots.
+    _, _, tr_exps = _make_varrow_trellis_experts(2, hidden_size=256, intermediate_size=256, seed=9)
+    bad_spec = tr_exps[0]["gate_up"]
+    bad_storage = dict(bad_spec.storage)
+    bad_storage["row_offsets"] = torch.full_like(bad_storage["row_offsets"], -1)
+    tr_exps[0]["gate_up"] = QuantizedSpec(
+        wrapper_type=bad_spec.wrapper_type, storage=bad_storage, metadata=bad_spec.metadata
+    )
+    with pytest.raises(ValueError, match="row_offsets"):
+        WeightCache(host, tr_exps, device="cpu", tickets=ring)
+
+
+def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Path) -> None:
+    """Verify standalone dense-first ModelLoader + split_vram_budget across WeightCache and PageCache."""
+    torch.manual_seed(13)
+
+    class _HybridNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 8, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(2)])
+
+    raw: dict[str, torch.Tensor] = {
+        "embed.weight": torch.randn(8, 8),
+        "blocks.0.weight": torch.randn(8, 8),
+        "blocks.1.weight": torch.randn(8, 8),
+    }
+    for layer in range(2):
+        for e in range(4):
+            raw[f"layers.{layer}.experts.{e}.up"] = torch.randn(4, 8)
+            raw[f"layers.{layer}.experts.{e}.down"] = torch.randn(8, 4)
+
+    ckpt = tmp_path / "hybrid.safetensors"
+    save_file(raw, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    with torch.device("meta"):
+        model = _HybridNet()
+    _, ring, host = _fake_host()
+    loader = ModelLoader(model, idx, host=host, device="cpu", offload=(model.blocks,), tickets=ring)
+    loader.load(vram_budget=None)
+    assert loader.is_loaded and loader.is_all_resident
+    assert loader.vram_bytes == loader.total_bytes
+
+    caches = [
+        WeightCache(
+            host,
+            [
+                {"up": idx[f"layers.{layer}.experts.{e}.up"], "down": idx[f"layers.{layer}.experts.{e}.down"]}
+                for e in range(4)
+            ],
+            max_active=2,
+            device="cpu",
+            tickets=ring,
+        )
+        for layer in range(2)
+    ]
+    kv_specs = {"k": ((16, 2, 16, 32), torch.bfloat16), "v": ((16, 2, 16, 32), torch.bfloat16)}
+    kv_bounds = PageCache.budget_bounds(kv_specs, max_active=2)
+    targets = [*caches, kv_bounds]
+
+    # None -> all-VRAM; 0 -> minimum offloaded; mid -> exact sum within budget; below min -> ValueError.
+    assert split_vram_budget(targets, None) == [None, None, None]
+    min_split = split_vram_budget(targets, 0)
+    assert min_split == [caches[0].min_vram_bytes, caches[1].min_vram_bytes, kv_bounds[0]]
+
+    combined_min = caches[0].min_vram_bytes + caches[1].min_vram_bytes + kv_bounds[0]
+    combined_full = caches[0].full_vram_bytes + caches[1].full_vram_bytes + kv_bounds[1]
+    with pytest.raises(ValueError, match="combined min_vram_bytes"):
+        split_vram_budget(targets, combined_min - 1)
+    mid = (combined_min + combined_full) // 2
+    mid_split = split_vram_budget(targets, mid)
+    assert all(b is not None for b in mid_split)
+    assert sum(b for b in mid_split if b is not None) == mid
+
+    for b, c in zip(split_vram_budget(caches, None), caches, strict=True):
+        c.load(vram_bytes=b)
+    assert caches[0].fetch(torch.tensor([0, 3], dtype=torch.int32)).tolist() == [0, 3]
+    torch.testing.assert_close(caches[0].views["up"][3], raw["layers.0.experts.3.up"])
+    for c in caches:
+        c.close()
+    loader.unload()
+
+
+# --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
+
+
+@GPU
+@pytest.mark.parametrize("mode", ["exclusive", "inclusive"])
+@pytest.mark.parametrize("kind", ["int8", "trellis_uniform", "trellis_mixed"])
+def test_gpu_weight_cache_offloaded_moe_ffn_parity_and_rebalance(mode: str, kind: str) -> None:
+    """Offloaded WeightCache -> fetch() -> moe_ffn matches all-VRAM reference bit-for-bit."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    num_e, hidden, inter = 12, 256, 256
+    if kind == "int8":
+        ref_gu, ref_dn, exps = _make_int8_experts(num_e, hidden_size=hidden, intermediate_size=inter, seed=50)
+    elif kind == "trellis_uniform":
+        ref_gu, ref_dn, exps = _make_varrow_trellis_experts(
+            num_e, hidden_size=hidden, intermediate_size=inter, mixed_per_expert=False, seed=51
+        )
+    else:
+        ref_gu, ref_dn, exps = _make_varrow_trellis_experts(
+            num_e, hidden_size=hidden, intermediate_size=inter, mixed_per_expert=True, seed=52
+        )
+
+    ref_gu_dev = ref_gu.to(device)
+    ref_dn_dev = ref_dn.to(device)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+
+    # Offloaded hybrid budget (~50% between min_vram_bytes and full_vram_bytes) + pure-scratch min budget.
+    bank = WeightCache(host, exps, max_active=2, device=device, mode=mode)  # type: ignore[arg-type]
+    budgets = (bank.min_vram_bytes, (bank.min_vram_bytes + bank.full_vram_bytes) // 2)
+
+    for budget in budgets:
+        bank.load(vram_bytes=budget)
+        assert bank.is_offloaded
+        assert bank.vram_bytes <= budget
+        assert bank.host_bytes > 0
+
+        x = torch.randn((1, hidden), dtype=torch.bfloat16, device=device)
+        topk_w = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
+        steps = [
+            [0, 1],
+            [10, 11],  # cold misses -> scratch / promote
+            [10, 11],  # bursty repeat -> persistent scratch / resident hit!
+            [5, 8],
+            [9, 2],
+            [10, 11],
+            [3, 7],
+            [11, 4],
+        ]
+        with torch.inference_mode():
+            for pair in steps:
+                ids = torch.tensor([pair], dtype=torch.int32, device=device)
+                y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, topk_w)
+                slot_ids = bank.fetch(ids)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
+                assert torch.equal(y, y_ref), f"mismatch for {kind}/{mode}/budget={budget} pair={pair}"
+            bank.rebalance(max_swaps=2)
+            # Verify exact parity after rebalance too!
+            for pair in ([10, 11], [0, 7], [6, 9]):
+                ids = torch.tensor([pair], dtype=torch.int32, device=device)
+                y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, topk_w)
+                slot_ids = bank.fetch(ids)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
+                assert torch.equal(y, y_ref)
+            bank.reset_scores()
+        bank.unload()
+    bank.close()
+
+
+@GPU
+def test_gpu_weight_cache_offloaded_compile_and_graph_replay() -> None:
+    """Verify offloaded WeightCache fetch + moe_ffn under torch.compile(fullgraph=True) and CUDA/HIP Graph."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(61)
+    num_e, hidden, inter = 8, 256, 256
+    ref_gu, ref_dn, exps = _make_int8_experts(num_e, hidden_size=hidden, intermediate_size=inter, seed=62)
+    ref_gu_dev = ref_gu.to(device)
+    ref_dn_dev = ref_dn.to(device)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    bank = WeightCache(host, exps, max_active=2, device=device)
+    mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
+    bank.load(vram_bytes=mid)
+    assert bank.is_offloaded
+
+    x = torch.randn((1, hidden), dtype=torch.bfloat16, device=device)
+    topk_w = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
+
+    # 1. torch.compile(fullgraph=True)
+    @torch.compile(fullgraph=True)
+    def _compiled_step(inp: torch.Tensor, ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        slots = bank.fetch(ids)
+        return moe_ffn(inp, bank.views["gate_up"], bank.views["down"], slots, w)
+
+    with torch.inference_mode():
+        for pair in ([0, 7], [6, 1], [5, 4]):
+            ids = torch.tensor([pair], dtype=torch.int32, device=device)
+            y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, topk_w)
+            y = _compiled_step(x, ids, topk_w)
+            assert torch.equal(y, y_ref)
+
+        # 2. CUDA/HIP Graph capture + multi-replay
+        ids_buf = torch.tensor([[0, 7]], dtype=torch.int32, device=device)
+        out_buf = torch.empty((1, hidden), dtype=torch.bfloat16, device=device)
+
+        def _graph_body() -> None:
+            slots = bank.fetch(ids_buf)
+            out_buf.copy_(moe_ffn(x, bank.views["gate_up"], bank.views["down"], slots, topk_w))
+
+        _graph_body()
+        torch.cuda.synchronize(device)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            _graph_body()
+
+        for pair in ([7, 2], [3, 6], [6, 3], [1, 5]):
+            ids_buf.copy_(torch.tensor([pair], dtype=torch.int32, device=device))
+            g.replay()
+            torch.cuda.synchronize(device)
+            y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids_buf, topk_w)
+            assert torch.equal(out_buf, y_ref)
+
+    bank.close()
+
+
+@GPU
+def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path) -> None:
+    """Verify dense-first ModelLoader + split_vram_budget across offloaded WeightCaches and PageCache on GPU."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(71)
+
+    class _MiniMoE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(16, 16, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(2)])
+
+    raw: dict[str, torch.Tensor] = {
+        "embed.weight": torch.randn(16, 16),
+        "blocks.0.weight": torch.randn(16, 16),
+        "blocks.1.weight": torch.randn(16, 16),
+    }
+    for layer in range(2):
+        for e in range(8):
+            raw[f"L{layer}.experts.{e}.w"] = torch.randn(32, 32)
+    ckpt = tmp_path / "gpu_hybrid.safetensors"
+    save_file(raw, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    with torch.device("meta"):
+        model = _MiniMoE()
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    loader = ModelLoader(model, idx, host=host, device=device, offload=(model.blocks,))
+    loader.load(vram_budget=None)
+
+    caches = [
+        WeightCache(host, [{"w": idx[f"L{layer}.experts.{e}.w"]} for e in range(8)], max_active=2, device=device)
+        for layer in range(2)
+    ]
+    kv_specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
+    kv_bounds = PageCache.budget_bounds(kv_specs, max_active=2)
+
+    combined_min = sum(c.min_vram_bytes for c in caches) + kv_bounds[0]
+    combined_full = sum(c.full_vram_bytes for c in caches) + kv_bounds[1]
+    rem_budget = (combined_min + combined_full) // 2
+    b0, b1, b_kv = split_vram_budget([caches[0], caches[1], kv_bounds], rem_budget)
+
+    caches[0].load(vram_bytes=b0)
+    caches[1].load(vram_bytes=b1)
+    kv = PageCache(kv_specs, max_active=2, vram_bytes=b_kv, device=device)
+    assert caches[0].is_offloaded and caches[1].is_offloaded and kv.is_offloaded
+    assert caches[0].vram_bytes + caches[1].vram_bytes + kv.vram_bytes <= rem_budget
+
+    with torch.inference_mode():
+        slots = caches[0].fetch(torch.tensor([0, 7], dtype=torch.int32, device=device)).to(torch.int64)
+        torch.testing.assert_close(caches[0].views["w"][slots[1]].cpu(), raw["L0.experts.7.w"])
+        caches[0].rebalance()
+
+    # Reload caches to full VRAM seamlessly.
+    for c in caches:
+        c.load(vram_bytes=None)
+        assert not c.is_offloaded
+    with torch.inference_mode():
+        s = caches[1].fetch(torch.tensor([5], dtype=torch.int32, device=device))
+        torch.testing.assert_close(caches[1].views["w"][int(s[0].item())].cpu(), raw["L1.experts.5.w"])
+
+    kv.unload()
+    for c in caches:
+        c.close()
+    loader.unload()

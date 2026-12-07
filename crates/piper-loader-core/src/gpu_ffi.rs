@@ -9,7 +9,6 @@ use libloading::Library;
 use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
-use crate::host_memory::AlignedRegion;
 
 /// Opaque GPU stream handle (`cudaStream_t` or `hipStream_t` encoded as `usize`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -35,13 +34,12 @@ pub enum GpuBackendKind {
 pub trait GpuRuntime: Send + Sync {
     fn backend(&self) -> GpuBackendKind;
 
-    /// Pin host memory with `Portable` (and optionally `Mapped` device-accessible) visibility
-    /// across all local GPUs (2–4 GPU SP/TP/EP).
+    /// Pin host memory with `Portable` visibility across all local GPUs (2–4 GPU SP/TP/EP).
     ///
     /// # Safety
     /// `ptr` must point to a valid, page-aligned host allocation of at least `size` bytes
     /// that outlives the registration until `host_unregister`.
-    unsafe fn host_register(&self, ptr: *mut u8, size: usize, mapped: bool) -> Result<()>;
+    unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()>;
 
     /// Unregister host memory previously pinned with `host_register`.
     ///
@@ -57,30 +55,6 @@ pub trait GpuRuntime: Send + Sync {
         &self,
         dst_gpu: usize,
         src_host: *const u8,
-        size: usize,
-        stream: StreamHandle,
-    ) -> Result<()>;
-
-    /// Asynchronous device-to-device copy on `stream`.
-    ///
-    /// # Safety
-    /// `dst_gpu` and `src_gpu` must be valid for `size` bytes.
-    unsafe fn memcpy_d2d_async(
-        &self,
-        dst_gpu: usize,
-        src_gpu: usize,
-        size: usize,
-        stream: StreamHandle,
-    ) -> Result<()>;
-
-    /// Asynchronous device-to-host copy on `stream`.
-    ///
-    /// # Safety
-    /// `dst_host` and `src_gpu` must be valid for `size` bytes until `stream` completes the copy.
-    unsafe fn memcpy_d2h_async(
-        &self,
-        dst_host: *mut u8,
-        src_gpu: usize,
         size: usize,
         stream: StreamHandle,
     ) -> Result<()>;
@@ -124,83 +98,27 @@ pub trait GpuRuntime: Send + Sync {
     /// in-flight GPU reads or writes.
     unsafe fn host_free_mapped(&self, ptr: *mut u8, size: usize) -> Result<()>;
 
-    /// Resolve the device virtual address for a `host_alloc_mapped` or `host_register(..., true)`
-    /// buffer on `device_id`. Restores the calling thread's active device on exit.
+    /// Resolve the device virtual address for a `host_alloc_mapped` buffer on `device_id`.
+    /// Restores the calling thread's active device on exit.
     ///
     /// # Safety
-    /// `host_ptr` must be a live allocation returned by `host_alloc_mapped` or registered via
-    /// `host_register(..., true)`.
+    /// `host_ptr` must be a live allocation returned by `host_alloc_mapped`.
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize>;
 }
 
 /// Minimum alignment required by `piper_kernels.collectives.CollectiveMailbox` (128 bytes).
 pub const MAPPED_HOST_ALIGNMENT: usize = 128;
 
-/// RAII lease keeping a [`MappedHostBuffer`] open and non-zeroable while a
-/// zero-copy DLPack tensor view or Rust scheduler references its memory.
-pub struct MappedHostLease {
-    buf: Arc<MappedHostBuffer>,
-    host_ptr: usize,
-    data_ptr: usize,
-    size: usize,
-}
-
-impl MappedHostLease {
-    #[must_use]
-    pub fn host_ptr(&self) -> usize {
-        self.host_ptr
-    }
-
-    #[must_use]
-    pub fn data_ptr(&self) -> usize {
-        self.data_ptr
-    }
-
-    #[must_use]
-    pub fn size(&self) -> usize {
-        self.size
-    }
-}
-
-impl Drop for MappedHostLease {
-    fn drop(&mut self) {
-        let prev = self.buf.leases.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0, "MappedHostLease underflow");
-    }
-}
-
-enum MappedBacking {
-    /// Allocated by `GpuRuntime::host_alloc_mapped` and released via `host_free_mapped`.
-    RuntimeAlloc(usize),
-    /// OS `AlignedRegion` registered via `GpuRuntime::host_register(..., true)`.
-    RegisteredRegion(AlignedRegion),
-    /// Released via `close()` or `Drop`.
-    Closed,
-}
-
-impl MappedBacking {
-    #[inline]
-    fn host_ptr(&self) -> usize {
-        match self {
-            Self::RuntimeAlloc(ptr) => *ptr,
-            Self::RegisteredRegion(region) => region.as_ptr() as usize,
-            Self::Closed => 0,
-        }
-    }
-}
-
 /// RAII handle for a portable, GPU-mapped pinned host buffer.
 ///
-/// Frees or unregisters the underlying allocation automatically on
-/// [`MappedHostBuffer::close`] or [`Drop`]. Serializes `zero()`, `device_pointer()`,
-/// lease acquisition, and `close()` via an internal mutex so concurrent callers cannot
-/// race a host write or FFI lookup against deallocation. Callers must still synchronize
-/// every GPU device that touched this buffer before closing or dropping it.
+/// Frees the underlying allocation automatically on [`MappedHostBuffer::close`] or [`Drop`].
+/// Serializes `zero()`, `device_pointer()`, and `close()` via an internal mutex so concurrent
+/// callers cannot race a host write or FFI lookup against deallocation. Callers must still
+/// synchronize every GPU device that touched this buffer before closing or dropping it.
 pub struct MappedHostBuffer {
     runtime: Arc<dyn GpuRuntime>,
-    backing: Mutex<MappedBacking>,
+    host_ptr: Mutex<usize>,
     size: usize,
-    leases: AtomicUsize,
 }
 
 impl MappedHostBuffer {
@@ -232,48 +150,9 @@ impl MappedHostBuffer {
         unsafe { std::ptr::write_bytes(raw, 0, size) };
         Ok(Self {
             runtime,
-            backing: Mutex::new(MappedBacking::RuntimeAlloc(raw as usize)),
+            host_ptr: Mutex::new(raw as usize),
             size,
-            leases: AtomicUsize::new(0),
         })
-    }
-
-    /// Wrap an already-populated, `PORTABLE | MAPPED`-registered [`AlignedRegion`] as a
-    /// [`MappedHostBuffer`] with logical byte length `logical_size`.
-    pub fn from_registered_region(region: AlignedRegion, logical_size: usize) -> Result<Self> {
-        if logical_size == 0 || logical_size > isize::MAX as usize || logical_size > region.len() {
-            return Err(LoaderError::InvalidArgument(format!(
-                "MappedHostBuffer logical_size {logical_size} must be in 1..={} (region_len={})",
-                region.len().min(isize::MAX as usize),
-                region.len()
-            )));
-        }
-        if !region.is_mapped() || region.as_ptr().is_null() {
-            return Err(LoaderError::State(
-                "AlignedRegion must be open and registered with register_mapped()".into(),
-            ));
-        }
-        if ((region.as_ptr() as usize) & (MAPPED_HOST_ALIGNMENT - 1)) != 0 {
-            return Err(LoaderError::Gpu(format!(
-                "AlignedRegion pointer {:#x} is not {}-byte aligned",
-                region.as_ptr() as usize,
-                MAPPED_HOST_ALIGNMENT
-            )));
-        }
-        let runtime = Arc::clone(region.pinned_runtime().ok_or_else(|| {
-            LoaderError::State("AlignedRegion missing pinned runtime handle".into())
-        })?);
-        Ok(Self {
-            runtime,
-            backing: Mutex::new(MappedBacking::RegisteredRegion(region)),
-            size: logical_size,
-            leases: AtomicUsize::new(0),
-        })
-    }
-
-    #[must_use]
-    pub fn backend(&self) -> GpuBackendKind {
-        self.runtime.backend()
     }
 
     #[must_use]
@@ -283,21 +162,22 @@ impl MappedHostBuffer {
 
     #[must_use]
     pub fn host_ptr(&self) -> usize {
-        self.backing.lock().host_ptr()
+        *self.host_ptr.lock()
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        matches!(*self.backing.lock(), MappedBacking::Closed)
+        *self.host_ptr.lock() == 0
     }
 
-    #[must_use]
-    pub fn lease_count(&self) -> usize {
-        self.leases.load(Ordering::Acquire)
-    }
-
-    fn resolve_dev_ptr_locked(&self, host: usize, device_id: i32) -> Result<usize> {
-        // SAFETY: Caller holds `self.backing` mutex with `host != 0`, preventing concurrent `close()`.
+    /// Resolve the 128-byte-aligned GPU device virtual address visible from `device_id`.
+    pub fn device_pointer(&self, device_id: i32) -> Result<usize> {
+        let guard = self.host_ptr.lock();
+        let host = *guard;
+        if host == 0 {
+            return Err(LoaderError::State("MappedHostBuffer is closed".into()));
+        }
+        // SAFETY: Holding `self.host_ptr` mutex with `host != 0` prevents concurrent `close()`.
         let dev_ptr = unsafe {
             self.runtime
                 .host_get_device_pointer(host as *mut u8, device_id)?
@@ -316,100 +196,34 @@ impl MappedHostBuffer {
         Ok(dev_ptr)
     }
 
-    /// Acquire an RAII lease preventing `close()` / `zero()` until dropped.
-    ///
-    /// When `device_id` is `Some(dev)`, resolves the aligned GPU device pointer
-    /// on CUDA/HIP (or returns `host_ptr` on `GpuBackendKind::Fake` for CPU tests).
-    pub fn lease(self: &Arc<Self>, device_id: Option<i32>) -> Result<MappedHostLease> {
-        if let Some(dev) = device_id
-            && dev < 0
-        {
-            return Err(LoaderError::InvalidArgument(format!(
-                "device_id must be >= 0, got {dev}"
-            )));
-        }
-        let guard = self.backing.lock();
-        let host = guard.host_ptr();
-        if host == 0 {
-            return Err(LoaderError::State("MappedHostBuffer is closed".into()));
-        }
-        if self.leases.load(Ordering::Acquire) >= isize::MAX as usize {
-            return Err(LoaderError::Capacity(
-                "MappedHostBuffer lease count overflow".into(),
-            ));
-        }
-        let data_ptr = match (device_id, self.runtime.backend()) {
-            (Some(dev), GpuBackendKind::Cuda | GpuBackendKind::Hip) => {
-                self.resolve_dev_ptr_locked(host, dev)?
-            }
-            _ => host,
-        };
-        self.leases.fetch_add(1, Ordering::AcqRel);
-        Ok(MappedHostLease {
-            buf: Arc::clone(self),
-            host_ptr: host,
-            data_ptr,
-            size: self.size,
-        })
-    }
-
-    /// Resolve the 128-byte-aligned GPU device virtual address visible from `device_id`.
-    pub fn device_pointer(&self, device_id: i32) -> Result<usize> {
-        let guard = self.backing.lock();
-        let host = guard.host_ptr();
-        if host == 0 {
-            return Err(LoaderError::State("MappedHostBuffer is closed".into()));
-        }
-        self.resolve_dev_ptr_locked(host, device_id)
-    }
-
     /// Zero all bytes of this host buffer.
     ///
-    /// Fails with `LoaderError::State` while any lease (DLPack view or scheduler pin) is active.
     /// Caller must ensure all GPU streams referencing this buffer are synchronized first.
     pub fn zero(&self) -> Result<()> {
-        let guard = self.backing.lock();
-        let host = guard.host_ptr();
+        let guard = self.host_ptr.lock();
+        let host = *guard;
         if host == 0 {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
         }
-        if self.leases.load(Ordering::Acquire) != 0 {
-            return Err(LoaderError::State(
-                "cannot zero MappedHostBuffer while live leases exist".into(),
-            ));
-        }
-        // SAFETY: Holding `self.backing` serializes against concurrent `zero()`, `lease()`, and
-        // `close()`, `host != 0` is valid and writable for `self.size <= isize::MAX` bytes, and
-        // no leases exist.
+        // SAFETY: Holding `self.host_ptr` serializes against concurrent `zero()` and `close()`,
+        // and `host != 0` is valid and writable for `self.size <= isize::MAX` bytes.
         unsafe { std::ptr::write_bytes(host as *mut u8, 0, self.size) };
         Ok(())
     }
 
     /// Release the underlying mapped host memory (idempotent).
     ///
-    /// Fails with `LoaderError::State` while any lease (DLPack view or scheduler pin) is active.
     /// Caller must ensure all GPU streams referencing this buffer are synchronized first.
     pub fn close(&self) -> Result<()> {
-        let mut guard = self.backing.lock();
-        if matches!(*guard, MappedBacking::Closed) {
+        let mut guard = self.host_ptr.lock();
+        if *guard == 0 {
             return Ok(());
         }
-        if self.leases.load(Ordering::Acquire) != 0 {
-            return Err(LoaderError::State(
-                "cannot close MappedHostBuffer while live leases exist".into(),
-            ));
-        }
-        let prev = std::mem::replace(&mut *guard, MappedBacking::Closed);
-        match prev {
-            MappedBacking::RuntimeAlloc(host) => {
-                // SAFETY: Holding `self.backing` while transitioning to `Closed` guarantees `host`
-                // (allocated by `self.runtime.host_alloc_mapped(self.size)`) is freed at most once
-                // after no concurrent `zero()`, `device_pointer()`, or live lease can access it.
-                unsafe { self.runtime.host_free_mapped(host as *mut u8, self.size) }
-            }
-            MappedBacking::RegisteredRegion(mut region) => region.close(),
-            MappedBacking::Closed => Ok(()),
-        }
+        let host = std::mem::replace(&mut *guard, 0);
+        // SAFETY: Holding `self.host_ptr` while transitioning to 0 guarantees `host`
+        // (allocated by `self.runtime.host_alloc_mapped(self.size)`) is freed at most once
+        // after no concurrent `zero()` or `device_pointer()` can access it.
+        unsafe { self.runtime.host_free_mapped(host as *mut u8, self.size) }
     }
 }
 
@@ -419,7 +233,6 @@ impl std::fmt::Debug for MappedHostBuffer {
             .field("backend", &self.runtime.backend())
             .field("size", &self.size)
             .field("is_closed", &self.is_closed())
-            .field("leases", &self.lease_count())
             .finish()
     }
 }
@@ -434,10 +247,7 @@ impl Drop for MappedHostBuffer {
 
 // Identical numeric constants in both CUDA Runtime API and HIP Runtime API:
 const MEMCPY_HOST_TO_DEVICE: c_int = 1;
-const MEMCPY_DEVICE_TO_HOST: c_int = 2;
-const MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
 const HOST_REGISTER_PORTABLE: c_uint = 0x01;
-const HOST_REGISTER_MAPPED: c_uint = 0x02;
 const HOST_ALLOC_PORTABLE: c_uint = 0x01;
 const HOST_ALLOC_MAPPED: c_uint = 0x02;
 const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
@@ -737,26 +547,16 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.kind
     }
 
-    unsafe fn host_register(&self, ptr: *mut u8, size: usize, mapped: bool) -> Result<()> {
-        let flags = if mapped {
-            HOST_REGISTER_PORTABLE | HOST_REGISTER_MAPPED
-        } else {
-            HOST_REGISTER_PORTABLE
+    unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()> {
+        let code = unsafe {
+            (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
         };
-        let code = unsafe { (self.syms.host_register)(ptr.cast::<c_void>(), size, flags) };
         if code != 0 {
             // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
             // just produced by `HostRegister` so fallback/recovery calls stay unpoisoned.
             let _ = unsafe { (self.syms.get_last_error)() };
         }
-        self.check(
-            code,
-            if mapped {
-                "HostRegister(Mapped)"
-            } else {
-                "HostRegister"
-            },
-        )
+        self.check(code, "HostRegister")
     }
 
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
@@ -789,50 +589,6 @@ impl GpuRuntime for DynamicGpuRuntime {
             )
         };
         self.check(code, "MemcpyAsync(H2D)")
-    }
-
-    unsafe fn memcpy_d2d_async(
-        &self,
-        dst_gpu: usize,
-        src_gpu: usize,
-        size: usize,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        if size == 0 {
-            return Ok(());
-        }
-        let code = unsafe {
-            (self.syms.memcpy_async)(
-                dst_gpu as *mut c_void,
-                src_gpu as *const c_void,
-                size,
-                MEMCPY_DEVICE_TO_DEVICE,
-                stream.0 as *mut c_void,
-            )
-        };
-        self.check(code, "MemcpyAsync(D2D)")
-    }
-
-    unsafe fn memcpy_d2h_async(
-        &self,
-        dst_host: *mut u8,
-        src_gpu: usize,
-        size: usize,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        if size == 0 {
-            return Ok(());
-        }
-        let code = unsafe {
-            (self.syms.memcpy_async)(
-                dst_host.cast::<c_void>(),
-                src_gpu as *const c_void,
-                size,
-                MEMCPY_DEVICE_TO_HOST,
-                stream.0 as *mut c_void,
-            )
-        };
-        self.check(code, "MemcpyAsync(D2H)")
     }
 
     fn event_create_disable_timing(&self) -> Result<EventHandle> {
@@ -1021,8 +777,6 @@ impl GpuRuntime for DynamicGpuRuntime {
 pub struct FakeGpuStats {
     pub h2d_calls: u64,
     pub h2d_bytes: u64,
-    pub d2d_calls: u64,
-    pub d2h_calls: u64,
     pub events_created: u64,
     pub events_destroyed: u64,
     pub events_recorded: u64,
@@ -1055,18 +809,14 @@ pub struct FakeGpuRuntime {
     fail_host_unregister: AtomicBool,
     fail_enable_peer: AtomicBool,
     fail_device_sync: AtomicBool,
-    fail_event_record: AtomicBool,
     fail_h2d_countdown: AtomicU64,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
     last_h2d_device: AtomicI32,
-    last_d2d_device: AtomicI32,
     last_event_device: AtomicI32,
     last_unregister_device: AtomicI32,
     next_event_id: AtomicUsize,
     h2d_calls: AtomicU64,
     h2d_bytes: AtomicU64,
-    d2d_calls: AtomicU64,
-    d2h_calls: AtomicU64,
     events_created: AtomicU64,
     events_destroyed: AtomicU64,
     events_recorded: AtomicU64,
@@ -1079,7 +829,6 @@ pub struct FakeGpuRuntime {
     mapped_frees: AtomicU64,
     events: Mutex<HashMap<EventHandle, FakeEventState>>,
     registered: Mutex<HashSet<usize>>,
-    registered_mapped: Mutex<HashSet<usize>>,
     mapped_live: Mutex<HashMap<usize, usize>>,
     can_access_peer: Mutex<HashSet<(i32, i32)>>,
     enabled_peers: Mutex<HashSet<(i32, i32)>>,
@@ -1101,18 +850,14 @@ impl FakeGpuRuntime {
             fail_host_unregister: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
             fail_device_sync: AtomicBool::new(false),
-            fail_event_record: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
             current_devices: Mutex::new(HashMap::new()),
             last_h2d_device: AtomicI32::new(-1),
-            last_d2d_device: AtomicI32::new(-1),
             last_event_device: AtomicI32::new(-1),
             last_unregister_device: AtomicI32::new(-1),
             next_event_id: AtomicUsize::new(1),
             h2d_calls: AtomicU64::new(0),
             h2d_bytes: AtomicU64::new(0),
-            d2d_calls: AtomicU64::new(0),
-            d2h_calls: AtomicU64::new(0),
             events_created: AtomicU64::new(0),
             events_destroyed: AtomicU64::new(0),
             events_recorded: AtomicU64::new(0),
@@ -1125,7 +870,6 @@ impl FakeGpuRuntime {
             mapped_frees: AtomicU64::new(0),
             events: Mutex::new(HashMap::new()),
             registered: Mutex::new(HashSet::new()),
-            registered_mapped: Mutex::new(HashSet::new()),
             mapped_live: Mutex::new(HashMap::new()),
             can_access_peer: Mutex::new(HashSet::new()),
             enabled_peers: Mutex::new(HashSet::new()),
@@ -1135,11 +879,6 @@ impl FakeGpuRuntime {
     #[must_use]
     pub fn last_h2d_device(&self) -> i32 {
         self.last_h2d_device.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn last_d2d_device(&self) -> i32 {
-        self.last_d2d_device.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -1195,10 +934,6 @@ impl FakeGpuRuntime {
         self.fail_device_sync.store(fail, Ordering::Release);
     }
 
-    pub fn set_fail_event_record(&self, fail: bool) {
-        self.fail_event_record.store(fail, Ordering::Release);
-    }
-
     /// Inject a one-shot failure on the `call_index`-th subsequent `memcpy_h2d_async`
     /// (`0` disables injection, `1` fails the very next H2D, `2` succeeds once then fails).
     pub fn set_fail_h2d_on_call(&self, call_index: u64) {
@@ -1214,15 +949,12 @@ impl FakeGpuRuntime {
 
     #[must_use]
     pub fn stats(&self) -> FakeGpuStats {
-        let reg_portable = self.registered.lock().len();
-        let reg_mapped = self.registered_mapped.lock().len();
-        let mapped_alloc_live = self.mapped_live.lock().len();
+        let registered_regions = self.registered.lock().len();
+        let live_mapped_allocs = self.mapped_live.lock().len();
         let enabled_peer_pairs = self.enabled_peers.lock().len();
         FakeGpuStats {
             h2d_calls: self.h2d_calls.load(Ordering::Relaxed),
             h2d_bytes: self.h2d_bytes.load(Ordering::Relaxed),
-            d2d_calls: self.d2d_calls.load(Ordering::Relaxed),
-            d2h_calls: self.d2h_calls.load(Ordering::Relaxed),
             events_created: self.events_created.load(Ordering::Relaxed),
             events_destroyed: self.events_destroyed.load(Ordering::Relaxed),
             events_recorded: self.events_recorded.load(Ordering::Relaxed),
@@ -1231,10 +963,10 @@ impl FakeGpuRuntime {
             stream_syncs: self.stream_syncs.load(Ordering::Relaxed),
             stream_queries: self.stream_queries.load(Ordering::Relaxed),
             device_syncs: self.device_syncs.load(Ordering::Relaxed),
-            registered_regions: reg_portable + reg_mapped,
+            registered_regions,
             mapped_allocs: self.mapped_allocs.load(Ordering::Relaxed),
             mapped_frees: self.mapped_frees.load(Ordering::Relaxed),
-            live_mapped_allocs: mapped_alloc_live + reg_mapped,
+            live_mapped_allocs,
             enabled_peer_pairs,
         }
     }
@@ -1245,21 +977,11 @@ impl GpuRuntime for FakeGpuRuntime {
         GpuBackendKind::Fake
     }
 
-    unsafe fn host_register(&self, ptr: *mut u8, _size: usize, mapped: bool) -> Result<()> {
+    unsafe fn host_register(&self, ptr: *mut u8, _size: usize) -> Result<()> {
         if self.fail_host_register.load(Ordering::Acquire) {
-            return Err(LoaderError::Gpu(if mapped {
-                "injected host_register(mapped) failure".into()
-            } else {
-                "injected host_register failure".into()
-            }));
+            return Err(LoaderError::Gpu("injected host_register failure".into()));
         }
-        if mapped {
-            if self.registered_mapped.lock().insert(ptr as usize) {
-                self.mapped_allocs.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
-            self.registered.lock().insert(ptr as usize);
-        }
+        self.registered.lock().insert(ptr as usize);
         Ok(())
     }
 
@@ -1269,11 +991,7 @@ impl GpuRuntime for FakeGpuRuntime {
         if self.fail_host_unregister.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu("injected host_unregister failure".into()));
         }
-        if self.registered_mapped.lock().remove(&(ptr as usize)) {
-            self.mapped_frees.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.registered.lock().remove(&(ptr as usize));
-        }
+        self.registered.lock().remove(&(ptr as usize));
         Ok(())
     }
 
@@ -1309,36 +1027,6 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    unsafe fn memcpy_d2d_async(
-        &self,
-        dst_gpu: usize,
-        src_gpu: usize,
-        size: usize,
-        _stream: StreamHandle,
-    ) -> Result<()> {
-        self.last_d2d_device
-            .store(self.thread_device(), Ordering::Release);
-        if size > 0 {
-            unsafe { std::ptr::copy(src_gpu as *const u8, dst_gpu as *mut u8, size) };
-        }
-        self.d2d_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    unsafe fn memcpy_d2h_async(
-        &self,
-        dst_host: *mut u8,
-        src_gpu: usize,
-        size: usize,
-        _stream: StreamHandle,
-    ) -> Result<()> {
-        if size > 0 {
-            unsafe { std::ptr::copy_nonoverlapping(src_gpu as *const u8, dst_host, size) };
-        }
-        self.d2h_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
     fn event_create_disable_timing(&self) -> Result<EventHandle> {
         let dev = self.thread_device();
         self.last_event_device.store(dev, Ordering::Release);
@@ -1363,9 +1051,6 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
-        if self.fail_event_record.load(Ordering::Acquire) {
-            return Err(LoaderError::Gpu("injected event_record failure".into()));
-        }
         let cur = self.thread_device();
         let mut events = self.events.lock();
         let st = events
@@ -1537,9 +1222,7 @@ impl GpuRuntime for FakeGpuRuntime {
 
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, _device_id: i32) -> Result<usize> {
         let addr = host_ptr as usize;
-        let in_alloc = self.mapped_live.lock().contains_key(&addr);
-        let in_reg = !in_alloc && self.registered_mapped.lock().contains(&addr);
-        if !in_alloc && !in_reg {
+        if !self.mapped_live.lock().contains_key(&addr) {
             return Err(LoaderError::State(
                 "host_get_device_pointer called for unknown host pointer".into(),
             ));
@@ -1655,106 +1338,6 @@ mod tests {
             }
             assert!(buf.is_closed());
         }
-        assert_eq!(fake.stats().live_mapped_allocs, 0);
-        assert_eq!(fake.stats().mapped_allocs, fake.stats().mapped_frees);
-    }
-
-    #[test]
-    fn mapped_host_buffer_lease_blocks_close_and_zero_until_released() {
-        let fake = Arc::new(FakeGpuRuntime::new());
-        let rt: Arc<dyn GpuRuntime> = fake.clone();
-        let buf = Arc::new(MappedHostBuffer::alloc(rt, 4096).expect("alloc"));
-        let dev_lease = buf.lease(Some(0)).expect("dev_lease");
-        assert_eq!(dev_lease.data_ptr(), buf.host_ptr());
-        assert_eq!(buf.lease_count(), 1);
-        assert!(matches!(buf.close(), Err(LoaderError::State(_))));
-        assert!(matches!(buf.zero(), Err(LoaderError::State(_))));
-        assert!(!buf.is_closed());
-
-        let host_lease = buf.lease(None).expect("host_lease");
-        assert_eq!(host_lease.host_ptr(), buf.host_ptr());
-        assert_eq!(buf.lease_count(), 2);
-        drop(dev_lease);
-        assert_eq!(buf.lease_count(), 1);
-        assert!(matches!(buf.close(), Err(LoaderError::State(_))));
-        assert!(matches!(buf.zero(), Err(LoaderError::State(_))));
-
-        drop(host_lease);
-        assert_eq!(buf.lease_count(), 0);
-        buf.zero().expect("zero after release");
-        buf.close().expect("close after release");
-        assert!(buf.is_closed());
-        assert!(matches!(buf.lease(Some(0)), Err(LoaderError::State(_))));
-        assert!(matches!(buf.lease(None), Err(LoaderError::State(_))));
-        assert_eq!(fake.stats().live_mapped_allocs, 0);
-    }
-
-    #[test]
-    fn mapped_host_buffer_from_registered_region_lifecycle_and_negative_checks() {
-        let fake = Arc::new(FakeGpuRuntime::new());
-        let rt: Arc<dyn GpuRuntime> = fake.clone();
-
-        // Rejects unregistered and portable-only regions without leaking registrations.
-        let unreg = AlignedRegion::allocate(4096).expect("alloc unreg");
-        assert!(matches!(
-            MappedHostBuffer::from_registered_region(unreg, 256),
-            Err(LoaderError::State(_))
-        ));
-        let portable = AlignedRegion::allocate_pinned(4096, rt.clone()).expect("alloc portable");
-        assert!(matches!(
-            MappedHostBuffer::from_registered_region(portable, 256),
-            Err(LoaderError::State(_))
-        ));
-        assert_eq!(fake.stats().registered_regions, 0);
-        assert_eq!(fake.stats().live_mapped_allocs, 0);
-
-        // Rejects 0 and out-of-bounds logical_size while unregistering region on drop.
-        let mut r_bad = AlignedRegion::allocate(4096).expect("alloc bad");
-        r_bad.register_mapped(rt.clone()).expect("register_mapped");
-        assert!(matches!(
-            MappedHostBuffer::from_registered_region(r_bad, 0),
-            Err(LoaderError::InvalidArgument(_))
-        ));
-        let mut r_big = AlignedRegion::allocate(4096).expect("alloc big");
-        let cap = r_big.len();
-        r_big.register_mapped(rt.clone()).expect("register_mapped");
-        assert!(matches!(
-            MappedHostBuffer::from_registered_region(r_big, cap + 1),
-            Err(LoaderError::InvalidArgument(_))
-        ));
-        assert_eq!(fake.stats().registered_regions, 0);
-        assert_eq!(fake.stats().live_mapped_allocs, 0);
-
-        // Populate before register_mapped, wrap with logical_size < page_size, verify bytes stay intact.
-        let mut reg = AlignedRegion::allocate(4096).expect("alloc");
-        reg.as_mut_slice()[..300].fill(0x5C);
-        reg.register_mapped(rt.clone()).expect("register_mapped");
-        let buf = Arc::new(MappedHostBuffer::from_registered_region(reg, 300).expect("wrap"));
-        assert_eq!(buf.size(), 300);
-        assert_eq!(fake.stats().registered_regions, 1);
-        assert_eq!(fake.stats().live_mapped_allocs, 1);
-        assert_eq!(buf.device_pointer(0).expect("devptr"), buf.host_ptr());
-        unsafe {
-            assert_eq!(
-                std::slice::from_raw_parts(buf.host_ptr() as *const u8, 300),
-                &[0x5Cu8; 300]
-            );
-        }
-
-        let lease = buf.lease(Some(0)).expect("lease");
-        assert_eq!(lease.size(), 300);
-        assert!(matches!(buf.close(), Err(LoaderError::State(_))));
-        assert!(matches!(buf.zero(), Err(LoaderError::State(_))));
-        drop(lease);
-
-        buf.zero().expect("zero");
-        unsafe {
-            assert_eq!(*(buf.host_ptr() as *const u8), 0);
-        }
-        buf.close().expect("close");
-        buf.close().expect("idempotent close");
-        assert!(buf.is_closed());
-        assert_eq!(fake.stats().registered_regions, 0);
         assert_eq!(fake.stats().live_mapped_allocs, 0);
         assert_eq!(fake.stats().mapped_allocs, fake.stats().mapped_frees);
     }

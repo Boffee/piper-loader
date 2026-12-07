@@ -284,7 +284,7 @@ class HostStore:
         record_stride: int,
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
-        """Register a 1-DMA packed expert record assembled at exact byte offsets."""
+        """Register a 1-DMA packed record assembled at exact byte offsets."""
         file_fields: list[tuple[int, _core.SafetensorsIndex, _core.TensorSlice]] = []
         mem_fields: list[tuple[int, bytes]] = []
         for offset, src in fields:
@@ -348,6 +348,49 @@ class HostStore:
             stream,
             tickets._raw,
             cache_in_ram,
+        )
+
+    def populate_tensor(
+        self,
+        weight_ids: Sequence[int],
+        dst: torch.Tensor,
+        dst_offsets: Sequence[int],
+    ) -> None:
+        """Populate registered weights in parallel into a contiguous writable CPU byte buffer."""
+        if dst.device.type != "cpu":
+            raise ValueError(f"populate_tensor destination must live on CPU; got {dst.device}.")
+        if dst.requires_grad:
+            raise ValueError("populate_tensor destination must not require gradients.")
+        if not dst.is_contiguous():
+            raise ValueError("populate_tensor destination must be contiguous.")
+        self._raw.populate_host_buffer(
+            weight_ids,
+            dst_offsets,
+            int(dst.data_ptr()),
+            int(dst.nbytes),
+        )
+
+    def populate_gpu_tensor(
+        self,
+        weight_ids: Sequence[int],
+        dst: torch.Tensor,
+        dst_offsets: Sequence[int],
+        *,
+        stream: int,
+        tickets: TicketRing,
+    ) -> int:
+        """Populate registered weights in parallel into a contiguous GPU byte buffer via BounceRing."""
+        if dst.requires_grad:
+            raise ValueError("populate_gpu_tensor destination must not require gradients.")
+        if not dst.is_contiguous():
+            raise ValueError("populate_gpu_tensor destination must be contiguous.")
+        return self._raw.transfer_gpu_region(
+            weight_ids,
+            dst_offsets,
+            int(dst.data_ptr()),
+            int(dst.nbytes),
+            stream,
+            tickets._raw,
         )
 
     def set_budgets(

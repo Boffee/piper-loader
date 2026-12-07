@@ -143,20 +143,13 @@ fn available_host_ram_bytes() -> Option<usize> {
 #[cfg(target_os = "linux")]
 const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PinMode {
-    Portable,
-    Mapped,
-}
-
 struct PinnedRegion {
     runtime: Arc<dyn GpuRuntime>,
-    mode: PinMode,
     device_id: Option<i32>,
 }
 
 /// Page-aligned OS memory region (`mmap` on Unix, `VirtualAlloc` on Windows)
-/// with optional portable or device-mapped CUDA/HIP host registration.
+/// with optional portable CUDA/HIP host registration.
 ///
 /// On Linux, allocations of at least 2 MiB are aligned to 2 MiB and hinted with
 /// `MADV_HUGEPAGE` so kernel page faulting and `HostRegister` operate on 2 MiB
@@ -190,15 +183,16 @@ impl AlignedRegion {
         })
     }
 
-    /// Allocate and immediately register with `host_register(..., false)` so all
-    /// 2–4 local GPUs can DMA directly from this slab.
+    /// Allocate and immediately register with `host_register` so all 2–4 local
+    /// GPUs can DMA directly from this slab.
     pub fn allocate_pinned(len: usize, runtime: Arc<dyn GpuRuntime>) -> Result<Self> {
         let mut region = Self::allocate(len)?;
         region.register_portable(runtime)?;
         Ok(region)
     }
 
-    fn register(&mut self, runtime: Arc<dyn GpuRuntime>, mode: PinMode) -> Result<()> {
+    /// Register this region with `PORTABLE` DMA pinning across all GPUs.
+    pub fn register_portable(&mut self, runtime: Arc<dyn GpuRuntime>) -> Result<()> {
         if self.ptr.is_null() {
             return Err(LoaderError::State("AlignedRegion is closed".into()));
         }
@@ -209,25 +203,10 @@ impl AlignedRegion {
         }
         // SAFETY: `self.ptr` is a live page-aligned allocation of `self.len` bytes owned by
         // `self`, and `close()`/`Drop` unregisters it before unmapping.
-        unsafe { runtime.host_register(self.ptr, self.len, mode == PinMode::Mapped)? };
+        unsafe { runtime.host_register(self.ptr, self.len)? };
         let device_id = runtime.get_device().ok();
-        self.pinned = Some(PinnedRegion {
-            runtime,
-            mode,
-            device_id,
-        });
+        self.pinned = Some(PinnedRegion { runtime, device_id });
         Ok(())
-    }
-
-    /// Register this region with `PORTABLE` DMA pinning across all GPUs.
-    pub fn register_portable(&mut self, runtime: Arc<dyn GpuRuntime>) -> Result<()> {
-        self.register(runtime, PinMode::Portable)
-    }
-
-    /// Register this region with `PORTABLE | MAPPED` visibility so GPU kernels and
-    /// async DMAs on any local GPU can access it directly.
-    pub fn register_mapped(&mut self, runtime: Arc<dyn GpuRuntime>) -> Result<()> {
-        self.register(runtime, PinMode::Mapped)
     }
 
     #[must_use]
@@ -238,16 +217,6 @@ impl AlignedRegion {
     #[must_use]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr
-    }
-
-    /// Mutable byte view over the full allocated region (`len()` bytes).
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        if self.ptr.is_null() || self.len == 0 {
-            return &mut [];
-        }
-        // SAFETY: `self.ptr` is uniquely owned by `&mut self` and valid for `self.len <= isize::MAX` bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
     #[must_use]
@@ -263,22 +232,6 @@ impl AlignedRegion {
     #[must_use]
     pub fn is_pinned(&self) -> bool {
         self.pinned.is_some()
-    }
-
-    #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        matches!(
-            self.pinned,
-            Some(PinnedRegion {
-                mode: PinMode::Mapped,
-                ..
-            })
-        )
-    }
-
-    #[must_use]
-    pub(crate) fn pinned_runtime(&self) -> Option<&Arc<dyn GpuRuntime>> {
-        self.pinned.as_ref().map(|p| &p.runtime)
     }
 
     /// Unregister (if GPU-pinned) and release the underlying OS mapping (idempotent).
@@ -433,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn aligned_region_deferred_mapped_registration_alignment_and_errors() {
+    fn aligned_region_thp_alignment_registration_and_errors() {
         let gpu = Arc::new(FakeGpuRuntime::new());
         assert!(matches!(
             AlignedRegion::allocate(0),
@@ -449,61 +402,45 @@ mod tests {
         let mut reg = AlignedRegion::allocate(big_len).expect("allocate >= 2 MiB");
         assert!(reg.len() >= big_len);
         assert!(!reg.is_pinned());
-        assert!(!reg.is_mapped());
         #[cfg(target_os = "linux")]
         assert_eq!(reg.as_ptr() as usize % HUGE_PAGE_BYTES, 0);
-
-        // Populate before deferred mapped registration; untouched tail stays OS-zeroed.
-        reg.as_mut_slice()[..4096].fill(0x3D);
-        assert_eq!(reg.as_mut_slice()[big_len - 1], 0);
 
         // Failed registration leaves region cleanly unpinned and recoverable.
         gpu.set_fail_host_register(true);
         assert!(matches!(
-            reg.register_mapped(gpu.clone()),
+            reg.register_portable(gpu.clone()),
             Err(LoaderError::Gpu(_))
         ));
         assert!(!reg.is_pinned());
         assert_eq!(gpu.stats().registered_regions, 0);
-        assert_eq!(gpu.stats().live_mapped_allocs, 0);
         gpu.set_fail_host_register(false);
 
-        reg.register_mapped(gpu.clone()).expect("register_mapped");
+        reg.register_portable(gpu.clone())
+            .expect("register_portable");
         assert!(reg.is_pinned());
-        assert!(reg.is_mapped());
         assert_eq!(gpu.stats().registered_regions, 1);
-        assert_eq!(gpu.stats().live_mapped_allocs, 1);
-        // Double registration rejected.
         assert!(matches!(
             reg.register_portable(gpu.clone()),
             Err(LoaderError::State(_))
         ));
-        assert!(matches!(
-            reg.register_mapped(gpu.clone()),
-            Err(LoaderError::State(_))
-        ));
-        assert_eq!(reg.as_mut_slice()[0], 0x3D);
 
         reg.close().expect("close");
         reg.close().expect("idempotent close");
         assert!(reg.is_empty());
-        assert_eq!(reg.len(), 0);
         assert_eq!(gpu.stats().registered_regions, 0);
-        assert_eq!(gpu.stats().live_mapped_allocs, 0);
 
         // Unregister failure returns Err and retains mapping safely (no double-unregister on Drop).
         let mut reg_fail = AlignedRegion::allocate(4096).expect("alloc fail");
         reg_fail
-            .register_mapped(gpu.clone())
-            .expect("register_mapped");
+            .register_portable(gpu.clone())
+            .expect("register_portable");
         gpu.set_fail_host_unregister(true);
         assert!(matches!(reg_fail.close(), Err(LoaderError::Gpu(_))));
         assert!(reg_fail.as_ptr().is_null());
         assert!(reg_fail.is_empty());
         gpu.set_fail_host_unregister(false);
         drop(reg_fail);
-        // Mapping stayed registered because unregister failed; verify no crash or panic.
-        assert_eq!(gpu.stats().live_mapped_allocs, 1);
+        assert_eq!(gpu.stats().registered_regions, 1);
     }
 
     #[test]
@@ -511,7 +448,8 @@ mod tests {
         let gpu = Arc::new(FakeGpuRuntime::new());
         let mut reg = AlignedRegion::allocate(4096).expect("alloc");
         gpu.set_device(1).expect("set dev 1");
-        reg.register_mapped(gpu.clone()).expect("register on dev 1");
+        reg.register_portable(gpu.clone())
+            .expect("register on dev 1");
 
         gpu.set_device(0).expect("set dev 0");
         reg.close().expect("close");

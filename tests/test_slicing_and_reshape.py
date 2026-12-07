@@ -836,12 +836,10 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
 
-    from piper_loader import SlabPool, SlotSchema, TicketRing
+    from piper_loader import TicketRing, WeightCache
 
-    ep_pool = SlabPool(host, SlotSchema.from_items([{"w": spec}]), device="cpu", tickets=TicketRing(rt))
     with pytest.raises(ValueError, match="exceeds max_bytes"):
-        ep_pool.register_group("L0", [{"w": spec}])
-    assert ep_pool.total_registered_items == 0
+        WeightCache(host, [{"w": spec}], device="cpu", tickets=TicketRing(rt))
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.
     bad_alpha_ckpt = tmp_path / "bad_alpha.safetensors"

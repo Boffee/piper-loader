@@ -6,6 +6,15 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Added `WeightCache` (read-only indexed weight bank for MoE experts, embeddings, and LoRAs),
+  `PageCache` + `PageStaging` (format- and attention-agnostic read/write fixed-size paged
+  cache for Trellis KV, BF16/FP8 KV, or MLA latents), and `split_vram_budget()` to divide a
+  VRAM budget uniformly across `WeightCache`s and `PageCache`s. Both caches run on plain VRAM
+  when within budget or GPU-driven `piper_kernels.cache.SlotCache` (`exclusive`+`ewma` for
+  weights, `inclusive`+`s3_fifo` for pages) with zero host syncs and zero `if offloaded:`
+  branching in models.
+- Exposed `HostStore.populate_tensor` and `HostStore.populate_gpu_tensor` over Rust
+  `IoPool`/`BounceRing` parallel scatter I/O for fast bulk weight-cache loading.
 - `use(..., prefetch=...)` now accepts a sequence of `nn.Module`s (e.g.
   `list`/`tuple`) in addition to a single `nn.Module`, best-effort prefetching
   targets in order while protecting earlier targets in the same call from
@@ -14,24 +23,23 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
-- Eliminated the upfront `cudaHostAlloc` / `hipHostMalloc` + single-threaded
-  `memset(0)` bottleneck in `SlabPool.load()` across CUDA and ROCm/HIP:
-  `AlignedRegion` now aligns `>= 2 MiB` Linux allocations to `2 MiB` with
-  `MADV_HUGEPAGE` (accelerating `HostStore` Tier 2a slabs and `unload()` too)
-  and supports deferred `HostRegister(PORTABLE | MAPPED)`. Rust `SlabPool::load()`
-  now owns allocating, parallel-populating (enabling direct `O_DIRECT` into plain
-  anonymous RAM while hiding page faults behind NVMe reads), registering, and
-  returning `MappedHostBuffer` uniformly across CUDA and ROCm/HIP (while
-  `CollectiveMailbox` remains on zero-initialized `HIP_HOST_MALLOC_COHERENT` for
-  lock-free cross-GPU atomic flag polling).
-- Parallelized and coalesced `SlabPool.load()` across the shared `IoPool` and
-  `HostStore` `BounceRing`: disk reads for `host_slab`/`host_payload` and
-  `vram_slab`/`vram_payload` are sorted and coalesced per shard in bounded
-  `<= 32`-FD batches (verifying each shard's `FileFingerprint` once per batch),
-  and adjacent VRAM targets coalesce across small alignment/size-class padding
-  gaps into pipelined `<= 4 MiB` H2D transfers with amortized `TicketRing`
-  stamps. Added a 10,240-expert / 81,920-`FileSlice` load benchmark example
-  (`crates/piper-loader-core/examples/bench_slab_load.rs`).
+- **Breaking:** Restored `ModelLoader` to pure dense/DiT `nn.Module` loading (removed
+  `slab_paths` / `slab_groups` / `slab_scratch_slots` / `slab_views()` / `slab_waves()` /
+  `promote()` / `rebalance()` / `RebalanceResult`); pair `ModelLoader` with standalone
+  `WeightCache`, `PageCache`, and `split_vram_budget()`.
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc3,<0.11`.
+- `AlignedRegion` aligns `>= 2 MiB` Linux allocations to `2 MiB` with `MADV_HUGEPAGE`
+  (accelerating `HostStore` Tier 2a slabs).
+
+### Removed
+
+- **Breaking:** Removed legacy `SlabPool`, `SlotSchema`, `FieldSpec`, `SlabFieldSource`,
+  `SlabViews`, `SlabWave`, `RebalanceResult`, Rust `piper-loader-core::{arena,slab_pool}`
+  modules, `MappedHostBuffer.as_dlpack()` / `DlpackView` / `MappedHostLease`, and unused
+  Rust `SlabPool` FFI hooks (`memcpy_d2d_async`, `memcpy_d2h_async`,
+  `MappedHostBuffer::from_registered_region`, `AlignedRegion::register_mapped`,
+  `HostStore::copy_slice_to_gpu`), deleting ~7,800 net lines superseded by `WeightCache`,
+  `PageCache`, and `piper_kernels.cache`.
 
 ## [0.2.0rc1] - 2026-12-05
 
