@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self
@@ -15,9 +14,12 @@ from ._packing import (
     WeightCacheSource,
     WeightRecordSchema,
     alloc_host_slab,
+    allocated_device_bytes,
     identity_fetch,
     infer_and_validate_items,
     make_weight_views,
+    require_bool,
+    require_finite_float,
     require_nonneg_int,
     require_pos_int,
     slot_cache_dir_bytes,
@@ -92,12 +94,17 @@ def _tiers_vram_bytes(
     shared_map = num_items * 4
     total = shared_map
     total_dev_slots = 0
+    multi_tier = len(tiers) > 1
     for tier, (r, s, h) in zip(tiers, counts, strict=True):
         dev_slots = r + s
         total_dev_slots += dev_slots
         total += dev_slots * tier.slot_bytes(record_stride)
         if h > 0:
             total += slot_cache_dir_bytes(num_items, r, s, mode, "ewma") - shared_map
+            if multi_tier:
+                total += dev_slots * 8  # fixed TieredSlab.device_offsets
+            if num_tables:
+                total += dev_slots * 8  # payload TieredSlab.device_offsets
     return total + num_tables * total_dev_slots * 8
 
 
@@ -180,17 +187,13 @@ class WeightCache:
     ) -> None:
         if mode not in ("exclusive", "inclusive"):
             raise ValueError(f"mode must be 'exclusive' or 'inclusive'; got {mode!r}.")
-        if not (math.isfinite(decay) and 0.0 <= decay <= 1.0):
-            raise ValueError(f"decay must be finite in [0.0, 1.0]; got {decay!r}.")
-        if not (math.isfinite(hysteresis) and hysteresis >= 1.0):
-            raise ValueError(f"hysteresis must be finite and >= 1.0; got {hysteresis!r}.")
 
         self.host = host
         self.device = resolve_device(device)
         self.tickets = resolve_ticket_ring(host, self.device, tickets)
         self._mode: CacheMode = mode
-        self._decay = float(decay)
-        self._hysteresis = float(hysteresis)
+        self._decay = require_finite_float(decay, "decay", gt=0.0, le=1.0)
+        self._hysteresis = require_finite_float(hysteresis, "hysteresis", ge=0.0)
         self._max_promote = require_nonneg_int(max_promote, "max_promote")
 
         schema, validated = infer_and_validate_items(items)
@@ -343,9 +346,8 @@ class WeightCache:
         self._populate_device(dev_fixed, self._fixed_wids, [i * stride for i in range(self._num_items)])
         if dev_pay is not None:
             self._populate_device(dev_pay, pay_wids, pay_offs)
-        return _LoadedState(
-            dev_fixed, dev_pay, dev_offs, slot_map, views, (), (), self._full_vram_bytes, 0
-        )
+        actual_vram = allocated_device_bytes((dev_fixed, dev_pay, dev_offs, slot_map))
+        return _LoadedState(dev_fixed, dev_pay, dev_offs, slot_map, views, (), (), actual_vram, 0)
 
     def _build_offloaded_tier(
         self,
@@ -416,21 +418,8 @@ class WeightCache:
                 )
         return sc, host_bufs
 
-    def _load_offloaded(self, budget: int) -> _LoadedState:
-        if self.device.type not in ("cuda", "meta"):
-            raise ValueError(
-                f"Offloaded WeightCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
-            )
+    def _load_offloaded(self, plans: Sequence[_TierPlan]) -> _LoadedState:
         stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
-        plans, planned_vram = _plan_offloaded_tiers(
-            self._tiers,
-            num_items=self._num_items,
-            max_active=self._max_active,
-            record_stride=stride,
-            num_tables=num_tables,
-            mode=self._mode,
-            vram_bytes=budget,
-        )
         total_slots = sum(p.num_dev_slots for p in plans)
         total_pay = sum(p.num_dev_slots * p.spec.payload_stride for p in plans)
         multi_tier = len(plans) > 1
@@ -484,6 +473,8 @@ class WeightCache:
         self._populate_device(dev_fixed_base, res_fw, res_fo)
         if dev_pay is not None:
             self._populate_device(dev_pay, res_pw, res_po)
+        tc_tuple = tuple(tier_caches)
+        actual_vram = allocated_device_bytes((dev_fixed_base, dev_pay, dev_offs, shared_map), tc_tuple)
         return _LoadedState(
             dev_fixed_base,
             dev_pay,
@@ -491,8 +482,8 @@ class WeightCache:
             shared_map,
             views,
             tuple(host_bufs),
-            tuple(tier_caches),
-            planned_vram,
+            tc_tuple,
+            actual_vram,
             sum(int(t.nbytes) for t in host_bufs),
         )
 
@@ -501,13 +492,29 @@ class WeightCache:
         if self._closed:
             raise RuntimeError("WeightCache is closed; cannot call load().")
         budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
+        plans: list[_TierPlan] | None = None
+        if budget is not None and budget < self._full_vram_bytes:
+            if budget < self._min_vram_bytes:
+                raise ValueError(
+                    f"vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
+                    f"max_active={self._max_active} scratch slots and directory metadata."
+                )
+            if self.device.type not in ("cuda", "meta"):
+                raise ValueError(
+                    f"Offloaded WeightCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
+                )
+            plans, _ = _plan_offloaded_tiers(
+                self._tiers,
+                num_items=self._num_items,
+                max_active=self._max_active,
+                record_stride=self._schema.record_stride,
+                num_tables=self._schema.num_offset_tables,
+                mode=self._mode,
+                vram_bytes=budget,
+            )
         if self._state is not None:
             self.unload()
-        self._state = (
-            self._load_all_vram()
-            if budget is None or budget >= self._full_vram_bytes
-            else self._load_offloaded(budget)
-        )
+        self._state = self._load_all_vram() if plans is None else self._load_offloaded(plans)
         return self
 
     def fetch(
@@ -522,11 +529,12 @@ class WeightCache:
         """Ensure `ids` live in `views` and return GPU `int32` slot IDs (no-op if all-VRAM)."""
         st = self._require_loaded("fetch")
         validate_id_tensor(ids, self.device, "ids")
+        require_bool(promote, "promote")
+        mp = self._max_promote if max_promote is None else require_nonneg_int(max_promote, "max_promote")
+        dc = self._decay if decay is None else require_finite_float(decay, "decay", gt=0.0, le=1.0)
+        hy = self._hysteresis if hysteresis is None else require_finite_float(hysteresis, "hysteresis", ge=0.0)
         if not st.tier_caches:
             return identity_fetch(ids, self._num_items)
-        mp = self._max_promote if max_promote is None else require_nonneg_int(max_promote, "max_promote")
-        dc = self._decay if decay is None else float(decay)
-        hy = self._hysteresis if hysteresis is None else float(hysteresis)
         out: torch.Tensor | None = None
         for tc in st.tier_caches:
             out = cache_fetch_(ids, tc, promote=promote, max_promote=mp, decay=dc, hysteresis=hy)
@@ -536,10 +544,10 @@ class WeightCache:
     def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None:
         """Optional step/turn-boundary EWMA resident/host swap pass (no-op if all-VRAM)."""
         st = self._require_loaded("rebalance")
+        swaps = require_nonneg_int(max_swaps, "max_swaps")
+        hy = self._hysteresis if hysteresis is None else require_finite_float(hysteresis, "hysteresis", ge=0.0)
         if not st.tier_caches:
             return
-        swaps = require_nonneg_int(max_swaps, "max_swaps")
-        hy = self._hysteresis if hysteresis is None else float(hysteresis)
         for tc in st.tier_caches:
             cache_rebalance_(tc, max_swaps=swaps, hysteresis=hy)
 

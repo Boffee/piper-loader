@@ -73,11 +73,25 @@ def test_page_cache_validation_and_fake_cuda_offload() -> None:
 
     with pytest.raises(ValueError, match="at least one field"):
         PageCache({}, device="cpu")
-    with pytest.raises(ValueError, match="CUDA/ROCm GPU"):
+    min_b, full_b = PageCache.budget_bounds(specs, max_active=4)
+    with pytest.raises(ValueError, match=f"below minimum required \\({min_b}\\)"):
         PageCache(specs, max_active=4, vram_bytes=1, device="cpu")
+    with pytest.raises(ValueError, match="CUDA/ROCm GPU"):
+        PageCache(specs, max_active=4, vram_bytes=min_b, device="cpu")
+
+    # Tiny cache where min_vram_bytes == full_vram_bytes reports min_vram_bytes even on CPU,
+    # and all-VRAM put() validates admit type consistently with offloaded mode.
+    tiny_specs = {"s": ((4,), torch.float32)}
+    t_min, t_full = PageCache.budget_bounds(tiny_specs, max_active=4)
+    assert t_min == t_full
+    with pytest.raises(ValueError, match=f"below minimum required \\({t_min}\\)"):
+        PageCache(tiny_specs, max_active=4, vram_bytes=t_min - 1, device="cpu")
+    tiny_c = PageCache(tiny_specs, max_active=4, vram_bytes=None, device="cpu")
+    with pytest.raises(TypeError, match="admit"):
+        tiny_c.put(torch.tensor([0], dtype=torch.int32), {"s": torch.zeros(1)}, admit=1)  # type: ignore[arg-type]
+    tiny_c.unload()
 
     with FakeTensorMode():
-        min_b, full_b = PageCache.budget_bounds(specs, max_active=4)
         probe = PageCache(specs, max_active=4, vram_bytes=None, device="cuda:0")
         assert (probe.min_vram_bytes, probe.full_vram_bytes) == (min_b, full_b)
         assert probe.vram_bytes == full_b

@@ -380,6 +380,12 @@ class HostStore:
         tickets: TicketRing,
     ) -> int:
         """Populate registered weights in parallel into a contiguous GPU byte buffer via BounceRing."""
+        expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
+        if dst.device.type != expected_dev:
+            raise ValueError(
+                f"populate_gpu_tensor destination must live on {expected_dev} for "
+                f"{self.runtime.backend!r} runtime; got {dst.device}."
+            )
         if dst.requires_grad:
             raise ValueError("populate_gpu_tensor destination must not require gradients.")
         if not dst.is_contiguous():

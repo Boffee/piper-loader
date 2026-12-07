@@ -189,32 +189,63 @@ def test_weight_cache_all_vram_plain_and_quantized_cpu(tmp_path: Path) -> None:
 
 
 def test_weight_cache_offloaded_planning_and_multitier_fake_cuda() -> None:
-    """Exercise offloaded SlotCache construction, multi-tier sharing, and dispatch under FakeTensorMode."""
+    """Exercise offloaded SlotCache planning, exact VRAM byte accounting, and multi-tier dispatch."""
     _, ring, host = _fake_host()
+    torch.manual_seed(5)
+    _, _, i8_exps = _make_int8_experts(8, hidden_size=256, intermediate_size=128, seed=4)
     _, _, tr_exps = _make_varrow_trellis_experts(
         8, hidden_size=256, intermediate_size=256, mixed_per_expert=True, seed=5
     )
-    bank = WeightCache(host, tr_exps, max_active=2, device="cuda:0", tickets=ring)
-    assert bank.min_vram_bytes < bank.full_vram_bytes
-    with FakeTensorMode():
-        with pytest.raises(ValueError, match="below minimum required"):
-            bank.load(vram_bytes=bank.min_vram_bytes - 1)
+    # Uniform single-tier Trellis (all items share one payload length) + asymmetric multi-tier.
+    unif_tr = [tr_exps[0]] * 8
+    asym_tr = [tr_exps[0], tr_exps[2]] + [tr_exps[1]] * 6
 
-        mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
-        bank.load(vram_bytes=mid)
-        assert bank.is_loaded and bank.is_offloaded
-        assert bank.vram_bytes <= mid
-        assert bank.host_bytes > 0
-        assert isinstance(bank.views["gate_up"], ConvRotTrellisTensor)
+    for items in (i8_exps, unif_tr, tr_exps, asym_tr):
+        for mode in ("exclusive", "inclusive"):
+            bank = WeightCache(host, items, max_active=2, device="cuda:0", tickets=ring, mode=mode)
+            assert bank.min_vram_bytes < bank.full_vram_bytes
+            with FakeTensorMode():
+                with pytest.raises(ValueError, match="below minimum required"):
+                    bank.load(vram_bytes=bank.min_vram_bytes - 1)
+
+                for budget in (
+                    bank.min_vram_bytes,
+                    (bank.min_vram_bytes + bank.full_vram_bytes) // 2,
+                    bank.full_vram_bytes - 1,
+                    bank.full_vram_bytes,
+                ):
+                    bank.load(vram_bytes=budget)
+                    assert bank.is_loaded
+                    assert bank.is_offloaded == (budget < bank.full_vram_bytes)
+                    assert bank.vram_bytes <= budget
+                    if budget == bank.full_vram_bytes:
+                        assert bank.vram_bytes == bank.full_vram_bytes
+                    if bank.is_offloaded:
+                        assert bank.host_bytes > 0
+                    bank.unload()
+            bank.close()
+
+    # Verify dispatch, rebalance, reset_scores, and split_vram_budget exact-min compliance on multi-tier.
+    b0 = WeightCache(host, tr_exps, max_active=2, device="cuda:0", tickets=ring)
+    b1 = WeightCache(host, asym_tr, max_active=2, device="cuda:0", tickets=ring)
+    combined_min = b0.min_vram_bytes + b1.min_vram_bytes
+    with FakeTensorMode():
+        budgets = split_vram_budget([b0, b1], vram_bytes=combined_min)
+        b0.load(vram_bytes=budgets[0])
+        b1.load(vram_bytes=budgets[1])
+        assert b0.vram_bytes + b1.vram_bytes <= combined_min
+        assert isinstance(b0.views["gate_up"], ConvRotTrellisTensor)
 
         ids = torch.tensor([0, 1, 6, 7], dtype=torch.int32, device="cuda:0")
-        slots = bank.fetch(ids)
+        slots = b0.fetch(ids)
         assert slots.shape == (4,) and slots.dtype is torch.int32 and slots.device == torch.device("cuda:0")
-        bank.rebalance(max_swaps=2)
-        bank.reset_scores()
-        bank.unload()
-        assert not bank.is_loaded
-        bank.close()
+        b0.rebalance(max_swaps=2)
+        b0.reset_scores()
+        b0.unload()
+        b1.unload()
+        assert not b0.is_loaded
+    b0.close()
+    b1.close()
 
 
 def test_weight_cache_validation_errors() -> None:
@@ -225,6 +256,14 @@ def test_weight_cache_validation_errors() -> None:
         WeightCache(host, [{"w": torch.zeros(4)}], mode="bad", device="cpu", tickets=ring)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="field keys"):
         WeightCache(host, [{"a": torch.zeros(4)}, {"b": torch.zeros(4)}], device="cpu", tickets=ring)
+    with pytest.raises(ValueError, match="decay"):
+        WeightCache(host, [{"w": torch.zeros(4)}], decay=0.0, device="cpu", tickets=ring)
+    with pytest.raises(TypeError, match="decay"):
+        WeightCache(host, [{"w": torch.zeros(4)}], decay=True, device="cpu", tickets=ring)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="hysteresis"):
+        WeightCache(host, [{"w": torch.zeros(4)}], hysteresis=-0.1, device="cpu", tickets=ring)
+    with pytest.raises(TypeError, match="hysteresis"):
+        WeightCache(host, [{"w": torch.zeros(4)}], hysteresis=True, device="cpu", tickets=ring)  # type: ignore[arg-type]
 
     # Corrupt Trellis row_offsets rejected at registration via validate_cpu_slots.
     _, _, tr_exps = _make_varrow_trellis_experts(2, hidden_size=256, intermediate_size=256, seed=9)
@@ -236,6 +275,44 @@ def test_weight_cache_validation_errors() -> None:
     )
     with pytest.raises(ValueError, match="row_offsets"):
         WeightCache(host, tr_exps, device="cpu", tickets=ring)
+
+
+def test_weight_cache_boundary_validation_and_atomic_load() -> None:
+    """Verify consistent all-VRAM/offload boundary validation, atomic load() errors, and FFI device guard."""
+    _, ring, host = _fake_host()
+    bank = WeightCache(host, [{"w": torch.randn((32, 32))} for _ in range(8)], max_active=2, device="cpu", tickets=ring)
+    bank.load()
+    ids = torch.tensor([0, 1], dtype=torch.int32)
+    with pytest.raises(TypeError, match="promote"):
+        bank.fetch(ids, promote=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="decay"):
+        bank.fetch(ids, decay=0.0)
+    with pytest.raises(TypeError, match="hysteresis"):
+        bank.fetch(ids, hysteresis=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="hysteresis"):
+        bank.rebalance(hysteresis=-1.0)
+    with pytest.raises(ValueError, match="below minimum required"):
+        bank.load(vram_bytes=1)
+    assert bank.is_loaded  # invalid budget must not unload an already-loaded cache
+    with pytest.raises(ValueError, match="CUDA/ROCm GPU"):
+        bank.load(vram_bytes=bank.min_vram_bytes)
+    assert bank.is_loaded  # invalid offload device must not unload an already-loaded cache
+    bank.close()
+
+    # Tiny cache where min_vram_bytes == full_vram_bytes reports min_vram_bytes even on CPU.
+    tiny = WeightCache(host, [{"w": torch.zeros(4)} for _ in range(4)], max_active=4, device="cpu", tickets=ring)
+    assert tiny.min_vram_bytes == tiny.full_vram_bytes
+    with pytest.raises(ValueError, match=f"below minimum required \\({tiny.min_vram_bytes}\\)"):
+        tiny.load(vram_bytes=tiny.min_vram_bytes - 1)
+    tiny.close()
+
+    # split_vram_budget tuple arity + HostStore.populate_gpu_tensor device-type guard.
+    with pytest.raises(ValueError, match="Budget bound tuple"):
+        split_vram_budget([(1, 2, 3)], 10)  # type: ignore[list-item]
+    with FakeTensorMode():
+        fake_cuda = torch.empty((64,), dtype=torch.uint8, device="cuda:0")
+        with pytest.raises(ValueError, match="must live on cpu"):
+            host.populate_gpu_tensor([], fake_cuda, [], stream=0, tickets=ring)
 
 
 def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Path) -> None:

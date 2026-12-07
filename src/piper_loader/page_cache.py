@@ -11,7 +11,9 @@ from piper_kernels.cache import SlotCache, TieredSlab, cache_fetch_, cache_put_
 from ._packing import (
     PackedLayout,
     alloc_host_slab,
+    allocated_device_bytes,
     identity_fetch,
+    require_bool,
     require_nonneg_int,
     require_pos_int,
     slot_cache_dir_bytes,
@@ -147,15 +149,20 @@ class PageCache:
                 views,
                 slot_map,
             )
-            self._vram_bytes = int(backing.nbytes + slot_map.nbytes)
+            self._vram_bytes = allocated_device_bytes((backing, slot_map))
             self._loaded = True
             return
 
+        if budget < self._min_vram_bytes:
+            raise ValueError(
+                f"vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
+                f"max_active={self._max_active} scratch pages and directory metadata."
+            )
         if self.device.type not in ("cuda", "meta"):
             raise ValueError(
                 f"Offloaded PageCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
             )
-        num_resident, planned_vram = _plan_resident_slots(
+        num_resident, _ = _plan_resident_slots(
             max_pages=self._max_pages,
             num_scratch=self._max_active,
             record_stride=stride,
@@ -177,7 +184,8 @@ class PageCache:
             views = self._layout.make_views(dev_slab)
         self._host_slab, self._dev_slab, self._cache = host_slab, dev_slab, slot_cache
         self._views, self._slot_map = views, slot_cache.item_to_slot
-        self._vram_bytes, self._host_bytes, self._loaded = planned_vram, int(host_slab.nbytes), True
+        self._vram_bytes = allocated_device_bytes((dev_slab,), (slot_cache,))
+        self._host_bytes, self._loaded = int(host_slab.nbytes), True
 
     def _require_loaded(self, op: str) -> None:
         if not self._loaded:
@@ -284,6 +292,7 @@ class PageCache:
     ) -> None:
         """Write finalized pages (GPU write-through `cache_put_` if offloaded, scatter if all-VRAM)."""
         self._require_loaded("put")
+        require_bool(admit, "admit")
         validate_id_tensor(page_ids, self.device, "page_ids")
         num_put = int(page_ids.numel())
         src_slab = self._resolve_source_slab(sources, num_put)

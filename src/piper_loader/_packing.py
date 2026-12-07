@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Protocol
 
 import torch
-from piper_kernels.cache import CacheMode, CachePolicy, slot_cache_storage_specs
+from piper_kernels.cache import CacheMode, CachePolicy, SlotCache, slot_cache_storage_specs
 from piper_kernels.weights import QuantizedWeight
 
 from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
@@ -42,6 +42,60 @@ def require_pos_int(value: object, name: str) -> int:
     if val < 1:
         raise ValueError(f"{name} must be >= 1; got {val}.")
     return val
+
+
+def require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool; got {type(value).__name__}.")
+    return value
+
+
+def require_finite_float(
+    value: object,
+    name: str,
+    *,
+    gt: float | None = None,
+    ge: float | None = None,
+    le: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number; got {type(value).__name__}.")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite; got {value!r}.")
+    if gt is not None and not (val > gt):
+        raise ValueError(f"{name} must be > {gt}; got {value!r}.")
+    if ge is not None and not (val >= ge):
+        raise ValueError(f"{name} must be >= {ge}; got {value!r}.")
+    if le is not None and not (val <= le):
+        raise ValueError(f"{name} must be <= {le}; got {value!r}.")
+    return val
+
+
+def allocated_device_bytes(
+    tensors: Iterable[torch.Tensor | None],
+    caches: Iterable[SlotCache] = (),
+) -> int:
+    """Sum exact byte sizes of unique device-side tensors owned by a cache."""
+    seen: set[int] = set()
+    total = 0
+
+    def _add(t: torch.Tensor | None) -> None:
+        nonlocal total
+        if t is not None and id(t) not in seen:
+            seen.add(id(t))
+            total += int(t.nbytes)
+
+    for tensor in tensors:
+        _add(tensor)
+    for cache in caches:
+        for dt in cache.directory_tensors():
+            _add(dt)
+        for slab in cache.slabs:
+            _add(slab.device)
+            _add(slab.device_offsets)
+            _add(slab.host_offsets)
+    return total
 
 
 def slot_cache_dir_bytes(
@@ -84,6 +138,18 @@ def sync_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
         torch.cuda.synchronize(device)
 
 
+def _extract_budget_bound(target: _Budgetable | tuple[int, int]) -> tuple[int, int]:
+    if isinstance(target, tuple):
+        if len(target) != 2:
+            raise ValueError(f"Budget bound tuple must be (min_bytes, full_bytes); got len={len(target)}.")
+        mn, full = require_nonneg_int(target[0], "min_bytes"), require_nonneg_int(target[1], "full_bytes")
+    else:
+        mn, full = target.min_vram_bytes, target.full_vram_bytes
+    if mn > full:
+        raise ValueError(f"min_vram_bytes ({mn}) exceeds full_vram_bytes ({full}).")
+    return mn, full
+
+
 def split_vram_budget(
     targets: Sequence[_Budgetable | tuple[int, int]],
     vram_bytes: int | None,
@@ -95,15 +161,7 @@ def split_vram_budget(
     """
     if not targets:
         return []
-    bounds = [
-        (require_nonneg_int(t[0], "min_bytes"), require_nonneg_int(t[1], "full_bytes"))
-        if isinstance(t, tuple)
-        else (t.min_vram_bytes, t.full_vram_bytes)
-        for t in targets
-    ]
-    for mn, full in bounds:
-        if mn > full:
-            raise ValueError(f"min_vram_bytes ({mn}) exceeds full_vram_bytes ({full}).")
+    bounds = [_extract_budget_bound(t) for t in targets]
     if vram_bytes is None:
         return [None] * len(bounds)
     budget = require_nonneg_int(vram_bytes, "vram_bytes")
