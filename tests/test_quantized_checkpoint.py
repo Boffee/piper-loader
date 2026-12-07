@@ -19,15 +19,14 @@ from torch import nn
 from piper_loader import (
     PIPER_QUANT_FORMAT_VERSION,
     PIPER_QUANT_METADATA_KEY,
-    SlabPool,
     FileSlice,
     GpuRuntime,
     HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    SlotSchema,
     TicketRing,
+    WeightCache,
     decode_checkpoint_quantization,
     encode_checkpoint_quantization,
     fold_quantized_checkpoint,
@@ -35,8 +34,8 @@ from piper_loader import (
     prepare_quantized_export,
 )
 from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
-from tests.test_slab_pool_lifecycle import _make_int8_experts, _make_varrow_trellis_experts
 from tests.test_slicing_and_reshape import _write_safetensors
+from tests.test_weight_cache import _make_int8_experts, _make_varrow_trellis_experts
 
 
 def _make_2d_trellis(
@@ -384,8 +383,8 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
     assert isinstance(folded["b.w"], QuantizedSpec) and folded["b.w"].shape == (64, 256)
 
 
-def test_end_to_end_export_open_checkpoint_model_loader_and_expert_pool_cpu(tmp_path: Path) -> None:
-    """Export dense + INT8 + Trellis ModelLoader & MoE SlabPool -> open_checkpoint -> load."""
+def test_end_to_end_export_open_checkpoint_model_loader_and_weight_cache_cpu(tmp_path: Path) -> None:
+    """Export dense + INT8 + Trellis ModelLoader & MoE WeightCache -> open_checkpoint -> load."""
     torch.manual_seed(29)
     q_lin_i8 = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
     q_lin_tr = _make_2d_trellis(out_features=64, in_features=256, seed=30)
@@ -437,24 +436,21 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_expert_pool_cpu(tmp_
     assert model.norm.weight.shape == (64,)
     loader.unload()
 
-    # 2. SlabPool consumes folded INT8 and Trellis experts directly via SlotSchema.from_items.
+    # 2. WeightCache consumes folded INT8 and Trellis experts directly.
     for prefix, expected_cls in (("moe_i8", ConvRotInt8Tensor), ("moe_tr", ConvRotTrellisTensor)):
         exps: list[dict[str, Any]] = [
             {"gate_up": opened[f"{prefix}.e{e}.gate_up"], "down": opened[f"{prefix}.e{e}.down"]}
             for e in range(2)
         ]
-        pool = SlabPool(host, SlotSchema.from_items(exps), device="cpu", tickets=TicketRing(rt))
-        pool.register_group("L0", exps)
-        assert pool.load(max_slots=2) == 2
-        assert pool.vram_views is not None
-        assert isinstance(pool.vram_views["gate_up"], expected_cls)
-        assert isinstance(pool.vram_views["down"], expected_cls)
-        pool.unload()
+        bank = WeightCache(host, exps, device="cpu", tickets=TicketRing(rt)).load()
+        assert isinstance(bank.views["gate_up"], expected_cls)
+        assert isinstance(bank.views["down"], expected_cls)
+        bank.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
-def test_gpu_export_open_checkpoint_expert_pool_moe_ffn_bit_exact(tmp_path: Path) -> None:
-    """End-to-end prepare_quantized_export -> safetensors -> open_checkpoint -> SlabPool -> moe_ffn."""
+def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Path) -> None:
+    """End-to-end prepare_quantized_export -> safetensors -> open_checkpoint -> WeightCache -> moe_ffn."""
     device = torch.device("cuda:0")
     torch.manual_seed(43)
     num_e, hidden, inter = 4, 256, 256
@@ -490,18 +486,9 @@ def test_gpu_export_open_checkpoint_expert_pool_moe_ffn_bit_exact(tmp_path: Path
             {"gate_up": opened[f"{prefix}.e{e}.gate_up"], "down": opened[f"{prefix}.e{e}.down"]}
             for e in range(num_e)
         ]
-        pool = SlabPool(host, SlotSchema.from_items(exps), device=device)
-        pool.register_group("L0", exps)
-        pool.load(max_slots=num_e)
-        with pool.views() as ev:
-            assert ev.vram_views is not None
-            y = moe_ffn(
-                x,
-                ev.vram_views["gate_up"],
-                ev.vram_views["down"],
-                topk_ids,
-                topk_w,
-                expert_to_slot=ev.vram_slot_maps["L0"],
-            )
-        assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> SlabPool -> moe_ffn mismatch"
-        pool.unload()
+        bank = WeightCache(host, exps, device=device).load()
+        with torch.inference_mode():
+            slot_ids = bank.fetch(topk_ids)
+            y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
+        assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> WeightCache -> moe_ffn mismatch"
+        bank.close()

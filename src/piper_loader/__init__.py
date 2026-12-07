@@ -1,7 +1,7 @@
-"""Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, DiT streamer, and GPU slab pool."""
+"""Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, GPU WeightCache, and PageCache."""
 
-from ._budget import RebalanceResult
 from ._core import CheckpointError
+from ._packing import WeightCacheSource, split_vram_budget
 from .adapters import (
     Adapter,
     AdapterPlan,
@@ -34,20 +34,14 @@ from .host_store import (
 )
 from .indexed import GatherTicket, IndexedFileTensor
 from .model_loader import ModelLoader, stream, use
+from .page_cache import PageCache, PageStaging
 from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
     register_quantized,
     register_quantized_tensor,
 )
-from .slab_pool import (
-    FieldSpec,
-    SlabFieldSource,
-    SlabPool,
-    SlabViews,
-    SlabWave,
-    SlotSchema,
-)
+from .weight_cache import WeightCache
 
 __all__ = [
     "PIPER_QUANT_FORMAT_VERSION",
@@ -59,7 +53,6 @@ __all__ = [
     "CheckpointValue",
     "CollectiveGroup",
     "CollectiveTransportSelection",
-    "FieldSpec",
     "FileSlice",
     "GatherTicket",
     "GpuRuntime",
@@ -67,16 +60,14 @@ __all__ = [
     "HostStoreStats",
     "IndexedFileTensor",
     "ModelLoader",
+    "PageCache",
+    "PageStaging",
     "QuantizedSpec",
-    "RebalanceResult",
     "RegisteredQuantized",
     "SafetensorsIndex",
-    "SlabFieldSource",
-    "SlabPool",
-    "SlabViews",
-    "SlabWave",
-    "SlotSchema",
     "TicketRing",
+    "WeightCache",
+    "WeightCacheSource",
     "WeightSource",
     "allocate_quantized_buffers",
     "build_adapter_plan",
@@ -90,6 +81,7 @@ __all__ = [
     "register_quantized_tensor",
     "resolve_device",
     "resolve_path_strength",
+    "split_vram_budget",
     "stream",
     "use",
 ]

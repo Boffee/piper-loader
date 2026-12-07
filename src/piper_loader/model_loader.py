@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch import nn
 
-from ._budget import RebalanceResult, _SlabManager
 from .adapters import (
     Adapter,
     AdapterPlan,
@@ -35,7 +34,6 @@ from .quantized import (
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
-from .slab_pool import SlabFieldSource, SlabPool, SlabViews, SlabWave
 
 ModelWeightValue = WeightSource | QuantizedSpec
 WeightMapping = Mapping[str, ModelWeightValue | None] | SafetensorsIndex
@@ -370,9 +368,6 @@ class ModelLoader:
         device: torch.device | str = "cuda",
         offload: Sequence[nn.Module] = (),
         tickets: TicketRing | None = None,
-        slab_paths: Sequence[str] = (),
-        slab_groups: Mapping[Hashable, Sequence[Mapping[str, SlabFieldSource | str]]] | None = None,
-        slab_scratch_slots: int = 0,
     ) -> None:
         self.model = _unwrap_module(model)
         self.host = host
@@ -405,23 +400,12 @@ class ModelLoader:
         self._stream_seq = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
-        self._slabs = _SlabManager(
-            host=self.host,
-            device=self.device,
-            tickets=self.tickets,
-            weights=weights,
-            slab_paths=slab_paths,
-            slab_groups=slab_groups,
-            scratch_slots=slab_scratch_slots,
-        )
-        self._bind_model(weights, offload, excluded_keys=self._slabs.excluded_keys)
+        self._bind_model(weights, offload)
 
     def _bind_model(
         self,
         weights: WeightMapping,
         offload: Sequence[nn.Module],
-        *,
-        excluded_keys: frozenset[str] = frozenset(),
     ) -> None:
         named_mods = list(_iter_unwrapped_modules(self.model))
         mod_to_path = {id(mod): path for path, mod in named_mods}
@@ -446,7 +430,7 @@ class ModelLoader:
 
         for mod, leaf, is_param, full_name, owner, tensor in attrs:
             ref_key = (id(mod), leaf, is_param)
-            if ref_key in consumed or full_name in excluded_keys or full_name not in weights:
+            if ref_key in consumed or full_name not in weights:
                 continue
             src = weights[full_name]
             targets = _collect_tied_targets(
@@ -508,34 +492,17 @@ class ModelLoader:
 
     @property
     def total_bytes(self) -> int:
-        return self._dense_total_bytes() + self._slabs.full_vram_bytes
+        return self._dense_total_bytes()
 
     @property
     def min_vram_bytes(self) -> int:
-        return self._dense_vram_for(0, _DEFAULT_STREAMING_SLOTS_PER_LAYOUT) + self._slabs.min_vram_bytes
-
-    @property
-    def dense_vram_bytes(self) -> int:
-        if not self._loaded:
-            return 0
-        return self._dense_vram_for(self._pinned_count, self._streaming_slots_per_layout)
-
-    @property
-    def slab_vram_bytes(self) -> int:
-        return 0 if not self._loaded else self._slabs.vram_bytes
+        return self._dense_vram_for(0, _DEFAULT_STREAMING_SLOTS_PER_LAYOUT)
 
     @property
     def vram_bytes(self) -> int:
-        return self.dense_vram_bytes + self.slab_vram_bytes
-
-    @property
-    def slab_pools(self) -> tuple[SlabPool, ...]:
-        """Auto-created :class:`SlabPool` instances owned by this loader."""
-        return self._slabs.pools
-
-    def slab_pool(self, group_id: Hashable) -> SlabPool:
-        """Return the :class:`SlabPool` owning `group_id`."""
-        return self._slabs.group_to_pool[group_id]
+        if not self._loaded:
+            return 0
+        return self._dense_vram_for(self._pinned_count, self._streaming_slots_per_layout)
 
     @property
     def is_loaded(self) -> bool:
@@ -592,7 +559,6 @@ class ModelLoader:
             )
         if active:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
-        self._slabs.require_idle(op)
 
     def _choose_pinned_count(self, vram_budget: int | None, slots_per_layout: int) -> int:
         n = len(self._offload_units)
@@ -610,27 +576,6 @@ class ModelLoader:
             ):
                 return k
         return 0
-
-    def _plan_budget_split(
-        self, total_budget: int | None, slots_per_layout: int
-    ) -> tuple[int, int | None]:
-        """Split one `total_budget` dense-first into `(dense_pinned_count, slab_pool_budget)`."""
-        if not self._slabs.has_pools:
-            return self._choose_pinned_count(total_budget, slots_per_layout), None
-        if total_budget is None:
-            return len(self._offload_units), None
-        if total_budget == 0:
-            return 0, 0
-        dense_min = self._dense_vram_for(0, slots_per_layout)
-        pools_min = self._slabs.min_vram_bytes
-        if total_budget < dense_min + pools_min:
-            raise ValueError(
-                f"vram_budget={total_budget} is below min_vram_bytes={dense_min + pools_min} "
-                "(pass vram_budget=0 for minimum streaming / 0-VRAM mode)."
-            )
-        dense_k = self._choose_pinned_count(total_budget - pools_min, slots_per_layout)
-        dense_used = self._dense_vram_for(dense_k, slots_per_layout)
-        return dense_k, max(pools_min, total_budget - dense_used)
 
     def _apply_weight_post_copy(
         self,
@@ -790,9 +735,8 @@ class ModelLoader:
                 aliases=self._param_aliases,
             )
         )
-        k, pool_budget = self._plan_budget_split(budget, streaming_slots_per_layout)
+        k = self._choose_pinned_count(budget, streaming_slots_per_layout)
         if self._loaded:
-            self._slabs.unload_all()
             self._cleanup_gpu_state()
 
         overflow = self._offload_units[k:]
@@ -810,9 +754,7 @@ class ModelLoader:
             elif overflow:
                 self._sync_compute_stream()
             self._setup_overflow_slots(overflow, streaming_slots_per_layout)
-            self._slabs.load_all(pool_budget)
         except BaseException:
-            self._slabs.unload_all()
             self._cleanup_gpu_state()
             raise
 
@@ -832,32 +774,19 @@ class ModelLoader:
             raise RuntimeError("ModelLoader is not loaded; call load() first.")
 
         old_k = self._pinned_count
-        new_k, pool_budget = self._plan_budget_split(budget, self._streaming_slots_per_layout)
+        new_k = self._choose_pinned_count(budget, self._streaming_slots_per_layout)
         if new_k == old_k:
-            try:
-                self._slabs.resize_if_needed(pool_budget)
-            except BaseException:
-                self._slabs.unload_all()
-                self._cleanup_gpu_state()
-                raise
             self._vram_budget = budget
             return
 
-        # Pre-allocate newly pinned slots before mutating live dense state when no slabs need unloading.
         prealloc: dict[int, _Slot] = {}
-        if not self._slabs.has_pools and new_k > old_k:
+        if new_k > old_k:
             with self._device_ctx():
                 for unit in self._offload_units[old_k:new_k]:
                     prealloc[unit.unit_id] = _allocate_slot(unit, self.device)
 
         new_overflow = self._offload_units[new_k:]
         try:
-            if self._slabs.has_pools:
-                self._slabs.unload_all()
-                if new_k > old_k:
-                    with self._device_ctx():
-                        for unit in self._offload_units[old_k:new_k]:
-                            prealloc[unit.unit_id] = _allocate_slot(unit, self.device)
             self._quiesce_gpu()
             if new_k < old_k:
                 for unit in self._offload_units[new_k:old_k]:
@@ -870,9 +799,7 @@ class ModelLoader:
                     cache_in_ram=cache_in_ram,
                 )
             self._setup_overflow_slots(new_overflow, self._streaming_slots_per_layout)
-            self._slabs.load_all(pool_budget)
         except BaseException:
-            self._slabs.unload_all()
             self._cleanup_gpu_state()
             raise
 
@@ -881,65 +808,10 @@ class ModelLoader:
         self._vram_budget = budget
 
     def unload(self) -> None:
-        """Free all GPU weight buffers, slab pools, and restore `meta` placeholders."""
+        """Free all GPU weight buffers and restore `meta` placeholders."""
         self._require_idle("unload")
-        self._slabs.unload_all()
         if self._loaded:
             self._cleanup_gpu_state()
-
-    @contextlib.contextmanager
-    def slab_views(
-        self, groups: Sequence[Hashable] | None = None
-    ) -> Iterator[Mapping[Hashable, SlabViews]]:
-        """Borrow CUDA/HIP Graph-safe :class:`SlabViews` keyed by group id across owned pools."""
-        if not self._loaded:
-            raise RuntimeError("ModelLoader is not loaded; call load() before slab_views().")
-        with self._slabs.views(groups) as sv:
-            yield sv
-
-    @contextlib.contextmanager
-    def slab_waves(
-        self, group_id: Hashable, item_ids: Sequence[int] | torch.Tensor
-    ) -> Iterator[Iterator[SlabWave]]:
-        """Prefill scratch wave iterator for `group_id` on its owning :class:`SlabPool`."""
-        if not self._loaded:
-            raise RuntimeError("ModelLoader is not loaded; call load() before slab_waves().")
-        with self._slabs.waves(group_id, item_ids) as ws:
-            yield ws
-
-    def promote(self, *, max_promotions: int = 8) -> int:
-        """Step-boundary EWMA promotion across all owned :class:`SlabPool`s."""
-        if not self._loaded:
-            raise RuntimeError("ModelLoader is not loaded; call load() first.")
-        self._require_idle("promote")
-        return self._slabs.promote(max_promotions=max_promotions)
-
-    def rebalance(
-        self,
-        *,
-        max_pages: int = 4,
-        min_gain_ratio: float = 1.25,
-        cross_pool_min_gain_ratio: float = 1.5,
-        cross_pool_step_bytes: int | None = None,
-        allow_cross_pool: bool = True,
-    ) -> RebalanceResult:
-        """Turn-pause intra-pool page flips (0 recapture) plus optional cross-pool budget shift."""
-        if not self._loaded:
-            raise RuntimeError("ModelLoader is not loaded; call load() first.")
-        self._require_idle("rebalance")
-        try:
-            return self._slabs.rebalance(
-                max_pages=max_pages,
-                min_gain_ratio=min_gain_ratio,
-                cross_pool_min_gain_ratio=cross_pool_min_gain_ratio,
-                cross_pool_step_bytes=cross_pool_step_bytes,
-                allow_cross_pool=allow_cross_pool,
-            )
-        except BaseException:
-            if any(not p.is_loaded for p in self._slabs.pools):
-                self._slabs.unload_all()
-                self._cleanup_gpu_state()
-            raise
 
     def set_adapters(
         self,

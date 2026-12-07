@@ -14,14 +14,13 @@ from torch import nn
 import piper_loader
 from piper_loader import (
     Adapter,
-    SlabPool,
     GpuRuntime,
     HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    SlotSchema,
     TicketRing,
+    WeightCache,
     resolve_device,
     resolve_path_strength,
 )
@@ -238,27 +237,17 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
     assert resolve_path_strength("blocks.0.attn.q", {"blocks": 0.5, "blocks.0.attn": 1.25}) == 1.25
 
 
-def test_expert_pool_multi_wave_overflow_and_ticket_wraparound() -> None:
+def test_weight_cache_populate_and_fetch_cpu() -> None:
     torch.manual_seed(4)
-    rt, ring, host = _fake_stack(ring_cap=4)
-    schema = SlotSchema({"w": (torch.float32, (8,))})
-    pool = SlabPool(host, schema, device="cpu", tickets=ring)
+    _, ring, host = _fake_stack(ring_cap=4)
     experts = [{"w": torch.full((8,), float(i))} for i in range(6)]
-    pool.register_group("L0", experts)
-    pool.load(max_slots=2, scratch_slots=2)
-    # Non-auto-ready events stress TicketRing wraparound & host backpressure across scratch waves.
-    rt._raw.fake_set_auto_ready(False)
-
-    seen_eids: list[int] = []
-    with pool.waves("L0", [0, 1, 2, 3, 4, 5]) as ws:
-        for w in ws:
-            for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
-                torch.testing.assert_close(w.views["w"][sid], torch.full((8,), float(eid)))
-                seen_eids.append(eid)
-    assert sorted(seen_eids) == [0, 1, 2, 3, 4, 5]
-    assert rt.fake_stats()["event_syncs"] >= 1
-    rt._raw.fake_set_auto_ready(True)
-    pool.unload()
+    bank = WeightCache(host, experts, device="cpu", tickets=ring).load()
+    ids = torch.tensor([0, 3, 5, -1, 99], dtype=torch.int32)
+    slots = bank.fetch(ids)
+    assert slots.tolist() == [0, 3, 5, -1, -1]
+    for eid in (0, 3, 5):
+        torch.testing.assert_close(bank.views["w"][eid], torch.full((8,), float(eid)))
+    bank.close()
 
 
 # --- Real GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -368,16 +357,14 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
 
 
 @GPU
-def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> None:
+def test_gpu_weight_cache_resident_and_offloaded_graph(tmp_path: Path) -> None:
     torch.manual_seed(77)
     device = torch.device("cuda")
-    schema = SlotSchema({"up": 256, "scale": (torch.float32, (8,))})
 
     raw: dict[str, torch.Tensor] = {}
-    for layer in range(2):
-        for eid in range(4):
-            raw[f"L{layer}.e{eid}.up"] = torch.randint(0, 255, (256,), dtype=torch.uint8)
-            raw[f"L{layer}.e{eid}.scale"] = torch.randn(8, dtype=torch.float32)
+    for eid in range(8):
+        raw[f"L0.e{eid}.up"] = torch.randint(0, 255, (256,), dtype=torch.uint8)
+        raw[f"L0.e{eid}.scale"] = torch.randn(8, dtype=torch.float32)
     ckpt = tmp_path / "gpu_moe.safetensors"
     save_file(raw, ckpt)
     idx = SafetensorsIndex.open(ckpt)
@@ -385,54 +372,37 @@ def test_gpu_expert_pool_resident_graph_and_partial_offload(tmp_path: Path) -> N
     rt = GpuRuntime.auto()
     ring = TicketRing(rt)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    pool = SlabPool(host, schema, device=device, tickets=ring)
-    for layer in range(2):
-        pool.register_group(
-            f"L{layer}",
-            [{"up": idx[f"L{layer}.e{eid}.up"], "scale": idx[f"L{layer}.e{eid}.scale"]} for eid in range(4)],
-        )
-    pool.load(max_slots=8, scratch_slots=2)
+    items = [{"up": idx[f"L0.e{eid}.up"], "scale": idx[f"L0.e{eid}.scale"]} for eid in range(8)]
 
-    # Full-VRAM CUDA/HIP Graph capture & replay over views()!
-    with pool.views() as ev:
-        assert ev.vram_views is not None and ev.host_views is None
-        idx_buf = torch.tensor([0, 3], dtype=torch.int64, device=device)
+    # Both all-VRAM and offloaded modes execute identical Graph-captured fetch() + gather!
+    bank_all = WeightCache(host, items, max_active=2, device=device, tickets=ring).load(vram_bytes=None)
+    assert not bank_all.is_offloaded
+    mid_budget = (bank_all.min_vram_bytes + bank_all.full_vram_bytes) // 2
+    bank_off = WeightCache(host, items, max_active=2, device=device, tickets=ring).load(vram_bytes=mid_budget)
+    assert bank_off.is_offloaded
+
+    for bank in (bank_all, bank_off):
+        idx_buf = torch.tensor([0, 7], dtype=torch.int32, device=device)
         out_buf = torch.empty((2, 8), dtype=torch.float32, device=device)
 
-        def _step() -> None:
-            assert ev.vram_views is not None
-            s0 = ev.vram_slot_maps["L0"].index_select(0, idx_buf).to(torch.int64)
-            s1 = ev.vram_slot_maps["L1"].index_select(0, idx_buf).to(torch.int64)
-            out_buf.copy_(
-                ev.vram_views["scale"].index_select(0, s0) + ev.vram_views["scale"].index_select(0, s1)
-            )
+        def _step(b: WeightCache = bank, ib: torch.Tensor = idx_buf, ob: torch.Tensor = out_buf) -> None:
+            slots = b.fetch(ib).to(torch.int64)
+            ob.copy_(b.views["scale"].index_select(0, slots))
 
-        _step()
-        torch.cuda.synchronize(device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.inference_mode():
             _step()
-
-        for pair in ([0, 3], [1, 2], [2, 0]):
-            idx_buf.copy_(torch.tensor(pair, dtype=torch.int64, device=device))
-            graph.replay()
             torch.cuda.synchronize(device)
-            expected = torch.stack(
-                [raw[f"L0.e{e}.scale"] + raw[f"L1.e{e}.scale"] for e in pair]
-            ).to(device)
-            torch.testing.assert_close(out_buf, expected, rtol=1e-5, atol=1e-5)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                _step()
 
-    # Step-boundary reload to 3 VRAM slots + mapped host + 2 scratch slots -> prefill waves on real GPU!
-    pool.load(max_slots=3, scratch_slots=2)
-    with pool.waves("L1", [0, 1, 2, 3]) as ws:
-        seen = 0
-        for w in ws:
-            torch.cuda.synchronize(device)
-            for eid, sid in zip(w.item_ids, w.slot_ids, strict=True):
-                torch.testing.assert_close(w.views["scale"][sid].cpu(), raw[f"L1.e{eid}.scale"])
-                seen += 1
-        assert seen == 4
-    pool.unload()
+            for pair in ([0, 7], [1, 6], [5, 2], [7, 0]):
+                idx_buf.copy_(torch.tensor(pair, dtype=torch.int32, device=device))
+                graph.replay()
+                torch.cuda.synchronize(device)
+                expected = torch.stack([raw[f"L0.e{e}.scale"] for e in pair]).to(device)
+                torch.testing.assert_close(out_buf, expected, rtol=1e-5, atol=1e-5)
+        bank.close()
 
 
 @MULTI_GPU

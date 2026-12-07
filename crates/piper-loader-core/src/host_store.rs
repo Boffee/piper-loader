@@ -1753,24 +1753,6 @@ impl HostStore {
         self.reader.read_scatter_into(dst, &scatter_reads)
     }
 
-    /// Copy a small temporary host byte slice asynchronously to `dst_gpu` via the
-    /// pinned bounce ring (safe to drop `src` immediately upon return).
-    ///
-    /// # Safety
-    /// `dst_gpu` must be a valid GPU buffer of at least `src.len()` bytes.
-    pub unsafe fn copy_slice_to_gpu(
-        &self,
-        src: &[u8],
-        dst_gpu: usize,
-        stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
-    ) -> Result<u64> {
-        if src.is_empty() {
-            return Ok(0);
-        }
-        self.stream_slice_via_bounce(src, dst_gpu, stream, ticket_ring)
-    }
-
     /// Return current memory accounting and hit/miss counters.
     #[must_use]
     pub fn stats(&self) -> HostStoreStats {

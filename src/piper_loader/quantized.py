@@ -129,11 +129,6 @@ def _resolve_target_type(spec: QuantizedSpec, wrapper: torch.Tensor) -> type[Any
     )
 
 
-def estimate_quantized_gpu_bytes(reg: RegisteredQuantized) -> int:
-    """Return total GPU bytes needed for one slot of `reg` without allocating GPU VRAM."""
-    return reg.gpu_bytes
-
-
 def allocate_quantized_buffers(
     reg: RegisteredQuantized,
     device: torch.device,
