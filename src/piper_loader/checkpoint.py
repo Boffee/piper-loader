@@ -164,6 +164,33 @@ def _apply_slot_span(src: WeightSource, span: object) -> WeightSource:
     return FileSlice(index=src.index, _raw=raw)
 
 
+def bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+    """Convert raw little-endian bytes into a fresh resizable CPU tensor."""
+    if not raw:
+        return torch.empty(shape, dtype=dtype)
+    buf = bytearray(raw)
+    return torch.frombuffer(buf, dtype=torch.uint8).clone().view(dtype).reshape(shape)
+
+
+def read_bounded_cpu_slot(
+    src: WeightSource,
+    label: str,
+    *,
+    require_frozen_cpu: bool = False,
+) -> torch.Tensor:
+    """Read a host metadata slot enforcing `MAX_CPU_VALIDATED_SLOT_BYTES`."""
+    if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
+        raise ValueError(
+            f"Quantized metadata slot {label!r} byte size ({src.nbytes}) exceeds "
+            f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
+        )
+    if isinstance(src, FileSlice):
+        return src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
+    if require_frozen_cpu and (src.device.type != "cpu" or src.requires_grad):
+        raise ValueError(f"Host tensor {label!r} must be a frozen CPU tensor.")
+    return src.detach().to("cpu").contiguous()
+
+
 @dataclass(frozen=True, slots=True)
 class FileSlice:
     """Handle-free byte-layout slice into an opened :class:`SafetensorsIndex`."""
@@ -247,11 +274,7 @@ class FileSlice:
     def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
         """Read exact bytes from disk into a fresh resizable CPU tensor."""
         raw = self.read_bytes(max_bytes=max_bytes)
-        if not raw:
-            return torch.empty(self.shape, dtype=self.dtype)
-        buf = bytearray(raw)
-        t = torch.frombuffer(buf, dtype=torch.uint8).clone()
-        return t.view(self.dtype).reshape(self.shape)
+        return bytes_to_cpu_tensor(raw, dtype=self.dtype, shape=self.shape)
 
 
 class SafetensorsIndex:
@@ -347,7 +370,16 @@ class QuantizedSpec:
         if self.active_type is not None:
             return self.active_type
         default_active = getattr(self.wrapper_type, "default_active_type", None)
-        return default_active if isinstance(default_active, type) else self.wrapper_type
+        if isinstance(default_active, type):
+            return default_active
+        if default_active is not None:
+            try:
+                resolved = getattr(self._build_meta_shell(), "default_active_type", None)
+                if isinstance(resolved, type):
+                    return resolved
+            except (NotImplementedError, RuntimeError, TypeError, ValueError):
+                pass
+        return self.wrapper_type
 
     @property
     def needs_transcode(self) -> bool:
@@ -357,11 +389,7 @@ class QuantizedSpec:
         """Construct a zero-VRAM, zero-I/O `meta` wrapper shell."""
         with torch.inference_mode(False):
             meta_slots = {
-                name: torch.empty(
-                    src.shape if isinstance(src, FileSlice) else tuple(src.shape),
-                    dtype=src.dtype,
-                    device="meta",
-                )
+                name: torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
                 for name, src in self.storage.items()
             }
             shell: _SliceableQuantized = self.wrapper_type.from_storage(
@@ -372,16 +400,22 @@ class QuantizedSpec:
     def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
         req_slots: tuple[str, ...] = getattr(self.wrapper_type, "cpu_validated_slots", ())
-        cpu_slots: dict[str, torch.Tensor] = {}
-        for name in req_slots:
-            if name in self.storage:
-                src = self.storage[name]
-                cpu_slots[name] = (
-                    src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
-                    if isinstance(src, FileSlice)
-                    else src.detach().to("cpu")
-                )
+        cpu_slots = {
+            name: read_bounded_cpu_slot(self.storage[name], name)
+            for name in req_slots
+            if name in self.storage
+        }
         return cpu_slots or None
+
+    def _validate_cpu_slots(
+        self, cpu_slots: Mapping[str, torch.Tensor] | None = None
+    ) -> dict[str, torch.Tensor]:
+        """Validate required untrusted host metadata slots via an all-`meta` shell."""
+        resolved = self._read_cpu_slots() if cpu_slots is None else dict(cpu_slots)
+        if resolved:
+            shell = self._build_meta_shell()
+            getattr(shell, "validate_cpu_slots")(resolved)  # noqa: B009
+        return resolved or {}
 
     def _apply_slice_plan(
         self,

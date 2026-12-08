@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DEFAULT_RING_CAPACITY, DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob,
-    GpuBackendKind, GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor,
-    IndexedFileTensorConfig, LoaderError, MappedHostBuffer, PackedField, PackedFieldSource,
-    SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId,
-    default_host_budgets,
+    DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_RING_CAPACITY, DEFAULT_SLAB_BYTES,
+    DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob, GpuBackendKind,
+    GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor, IndexedFileTensorConfig,
+    LoaderError, MappedHostBuffer, PackedField, PackedFieldSource, SafetensorsIndex, SliceLayout,
+    StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -238,6 +238,14 @@ struct PyGpuRuntime {
     fake: Option<Arc<FakeGpuRuntime>>,
 }
 
+impl PyGpuRuntime {
+    fn require_fake(&self) -> PyResult<&Arc<FakeGpuRuntime>> {
+        self.fake
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))
+    }
+}
+
 #[pymethods]
 impl PyGpuRuntime {
     #[staticmethod]
@@ -321,11 +329,7 @@ impl PyGpuRuntime {
     }
 
     fn fake_set_capturing(&self, capturing: bool) -> PyResult<()> {
-        let f = self
-            .fake
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
-        f.set_capturing(capturing);
+        self.require_fake()?.set_capturing(capturing);
         Ok(())
     }
 
@@ -335,38 +339,23 @@ impl PyGpuRuntime {
         peer_device_id: i32,
         can_access: bool,
     ) -> PyResult<()> {
-        let f = self
-            .fake
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
-        f.set_peer_access(device_id, peer_device_id, can_access);
+        self.require_fake()?
+            .set_peer_access(device_id, peer_device_id, can_access);
         Ok(())
     }
 
     fn fake_set_fail_enable_peer(&self, fail: bool) -> PyResult<()> {
-        let f = self
-            .fake
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
-        f.set_fail_enable_peer(fail);
+        self.require_fake()?.set_fail_enable_peer(fail);
         Ok(())
     }
 
     fn fake_set_fail_device_sync(&self, fail: bool) -> PyResult<()> {
-        let f = self
-            .fake
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
-        f.set_fail_device_sync(fail);
+        self.require_fake()?.set_fail_device_sync(fail);
         Ok(())
     }
 
     fn fake_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let f = self
-            .fake
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("not a FakeGpuRuntime"))?;
-        let st = f.stats();
+        let st = self.require_fake()?.stats();
         let d = PyDict::new(py);
         d.set_item("h2d_calls", st.h2d_calls)?;
         d.set_item("h2d_bytes", st.h2d_bytes)?;
@@ -485,9 +474,9 @@ impl PyHostStore {
         runtime,
         max_pinned_bytes = None,
         max_private_bytes = None,
-        slab_bytes = 64 * 1024 * 1024,
-        bounce_slots = 4,
-        bounce_slot_bytes = 4 * 1024 * 1024,
+        slab_bytes = DEFAULT_SLAB_BYTES,
+        bounce_slots = DEFAULT_BOUNCE_SLOTS,
+        bounce_slot_bytes = DEFAULT_BOUNCE_SLOT_BYTES,
         direct_io = true
     ))]
     fn new(
@@ -534,13 +523,13 @@ impl PyHostStore {
     }
 
     fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, nbytes: usize) -> PyResult<u64> {
-        validate_dst_ptr(ptr, nbytes)?;
+        validate_host_ptr_range(ptr, nbytes)?;
         let host = self.inner.clone();
         Ok(py.detach(move || {
             let data = if nbytes == 0 {
                 Vec::new()
             } else {
-                // SAFETY: `validate_dst_ptr` checked non-null, non-wrapping, and `<= isize::MAX`;
+                // SAFETY: `validate_host_ptr_range` checked non-null, non-wrapping, and `<= isize::MAX`;
                 // Python caller passes `data_ptr()` and `nbytes` of a live contiguous CPU tensor.
                 unsafe { std::slice::from_raw_parts(ptr as *const u8, nbytes) }.to_vec()
             };
@@ -686,27 +675,14 @@ impl PyHostStore {
         dst_ptr: usize,
         dst_nbytes: usize,
     ) -> PyResult<()> {
-        if weight_ids.len() != dst_offsets.len() {
-            return Err(PyValueError::new_err(
-                "weight_ids and dst_offsets must have the same length",
-            ));
-        }
-        validate_dst_ptr(dst_ptr, dst_nbytes)?;
-        let targets: Vec<(WeightId, usize)> = weight_ids
-            .into_iter()
-            .zip(dst_offsets)
-            .map(|(w, off)| (WeightId(w), off))
-            .collect();
+        let targets = zip_weight_targets(weight_ids, dst_offsets)?;
+        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let host = self.inner.clone();
         py.detach(move || {
-            let dst = if dst_nbytes == 0 {
-                &mut []
-            } else {
-                // SAFETY: `dst_ptr` points to a valid writable contiguous CPU buffer of
-                // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-                // `populate_weights_into_slice` validates every target bound and disjointness.
-                unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) }
-            };
+            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU buffer of
+            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
+            // `populate_weights_into_slice` validates every target bound and disjointness.
+            let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
             host.populate_weights_into_slice(dst, &targets)
         })
         .map_err(to_py_err)
@@ -723,16 +699,7 @@ impl PyHostStore {
         stream: usize,
         tickets: &PyTicketRing,
     ) -> PyResult<u64> {
-        if weight_ids.len() != dst_offsets.len() {
-            return Err(PyValueError::new_err(
-                "weight_ids and dst_offsets must have the same length",
-            ));
-        }
-        let targets: Vec<(WeightId, usize)> = weight_ids
-            .into_iter()
-            .zip(dst_offsets)
-            .map(|(w, off)| (WeightId(w), off))
-            .collect();
+        let targets = zip_weight_targets(weight_ids, dst_offsets)?;
         let host = self.inner.clone();
         let ring = tickets.inner.clone();
         // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_ptr, dst_ptr + dst_nbytes)`
@@ -812,16 +779,46 @@ fn copy_indices_from_ptr(indices_ptr: usize, num_indices: usize) -> PyResult<Vec
     Ok(out)
 }
 
-fn validate_dst_ptr(dst_ptr: usize, dst_nbytes: usize) -> PyResult<()> {
-    if dst_nbytes > isize::MAX as usize {
-        return Err(PyValueError::new_err("dst_nbytes exceeds isize::MAX"));
-    }
-    if dst_nbytes > 0 && (dst_ptr == 0 || dst_ptr.checked_add(dst_nbytes).is_none()) {
+fn zip_weight_targets(
+    weight_ids: Vec<u64>,
+    dst_offsets: Vec<usize>,
+) -> PyResult<Vec<(WeightId, usize)>> {
+    if weight_ids.len() != dst_offsets.len() {
         return Err(PyValueError::new_err(
-            "dst_ptr must be non-null and non-wrapping",
+            "weight_ids and dst_offsets must have the same length",
+        ));
+    }
+    Ok(weight_ids
+        .into_iter()
+        .zip(dst_offsets)
+        .map(|(w, off)| (WeightId(w), off))
+        .collect())
+}
+
+fn validate_host_ptr_range(ptr: usize, nbytes: usize) -> PyResult<()> {
+    if nbytes > isize::MAX as usize {
+        return Err(PyValueError::new_err("nbytes exceeds isize::MAX"));
+    }
+    if nbytes > 0 && (ptr == 0 || ptr.checked_add(nbytes).is_none()) {
+        return Err(PyValueError::new_err(
+            "pointer must be non-null and non-wrapping",
         ));
     }
     Ok(())
+}
+
+/// Construct a mutable byte slice from a validated non-null, non-wrapping raw host pointer.
+///
+/// # Safety
+/// If `nbytes > 0`, `ptr` must point to a valid, exclusively writable contiguous host buffer of
+/// `nbytes <= isize::MAX` bytes for lifetime `'a`.
+unsafe fn host_slice_mut<'a>(ptr: usize, nbytes: usize) -> &'a mut [u8] {
+    if nbytes == 0 {
+        &mut []
+    } else {
+        // SAFETY: Preconditions guaranteed by caller.
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, nbytes) }
+    }
 }
 
 // --- IndexedFileTensor ------------------------------------------------------
@@ -909,18 +906,14 @@ impl PyIndexedFileTensor {
         dst_ptr: usize,
         dst_nbytes: usize,
     ) -> PyResult<()> {
-        validate_dst_ptr(dst_ptr, dst_nbytes)?;
+        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
         let table = self.inner.clone();
         py.detach(move || {
-            let dst = if dst_nbytes == 0 {
-                &mut []
-            } else {
-                // SAFETY: `dst_ptr` points to a valid writable contiguous CPU tensor of
-                // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-                // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
-                unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) }
-            };
+            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU tensor of
+            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
+            // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
+            let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
             table.index_select_cpu(&indices, dst)
         })
         .map_err(to_py_err)
@@ -937,7 +930,7 @@ impl PyIndexedFileTensor {
         copy_stream: usize,
         compute_stream: usize,
     ) -> PyResult<Option<PyGatherJob>> {
-        validate_dst_ptr(dst_ptr, dst_nbytes)?;
+        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
         let table = self.inner.clone();
         let job = py

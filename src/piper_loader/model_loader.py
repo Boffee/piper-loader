@@ -480,10 +480,7 @@ class ModelLoader:
     def resident_bytes(self) -> int:
         return 0 if self._resident_unit is None else self._resident_unit.gpu_bytes
 
-    def _dense_total_bytes(self) -> int:
-        return self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
-
-    def _dense_vram_for(self, pinned_count: int, slots_per_layout: int) -> int:
+    def _vram_for(self, pinned_count: int, slots_per_layout: int) -> int:
         return (
             self.resident_bytes
             + sum(u.gpu_bytes for u in self._offload_units[:pinned_count])
@@ -492,17 +489,17 @@ class ModelLoader:
 
     @property
     def total_bytes(self) -> int:
-        return self._dense_total_bytes()
+        return self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
 
     @property
     def min_vram_bytes(self) -> int:
-        return self._dense_vram_for(0, _DEFAULT_STREAMING_SLOTS_PER_LAYOUT)
+        return self._vram_for(0, _DEFAULT_STREAMING_SLOTS_PER_LAYOUT)
 
     @property
     def vram_bytes(self) -> int:
         if not self._loaded:
             return 0
-        return self._dense_vram_for(self._pinned_count, self._streaming_slots_per_layout)
+        return self._vram_for(self._pinned_count, self._streaming_slots_per_layout)
 
     @property
     def is_loaded(self) -> bool:
@@ -562,7 +559,7 @@ class ModelLoader:
 
     def _choose_pinned_count(self, vram_budget: int | None, slots_per_layout: int) -> int:
         n = len(self._offload_units)
-        if n == 0 or vram_budget is None or vram_budget >= self._dense_total_bytes():
+        if n == 0 or vram_budget is None or vram_budget >= self.total_bytes:
             return n
         if vram_budget == 0:
             return 0
@@ -588,9 +585,7 @@ class ModelLoader:
         active = slot.active_tensors[idx]
         if w.quantized is not None:
             raw_map = dict(zip(w.quantized.slot_names, slot.raw_by_weight[idx], strict=True))
-            transcode_staged_on_stream(
-                w.quantized, raw_map, active, host=self.host, tickets=self.tickets, stream=stream
-            )
+            transcode_staged_on_stream(w.quantized, raw_map, active, host=self.host)
         terms = plan.per_param.get(w.full_name)
         if terms:
             target = (
@@ -700,6 +695,7 @@ class ModelLoader:
         self._streamed_by_mod_id.clear()
         self._dirty_resident_params.clear()
         self._pinned_count = 0
+        self._vram_budget = None
         if self._resident_unit is not None:
             _restore_unit_meta(self._resident_unit)
         for unit in self._offload_units:
@@ -719,8 +715,8 @@ class ModelLoader:
     ) -> None:
         """Load bound weights onto `self.device` according to `vram_budget`."""
         budget = _validate_vram_budget(vram_budget)
-        if streaming_slots_per_layout < 1:
-            raise ValueError("streaming_slots_per_layout must be >= 1.")
+        if isinstance(streaming_slots_per_layout, bool) or streaming_slots_per_layout < 1:
+            raise ValueError("streaming_slots_per_layout must be an integer >= 1.")
         if adapters is None and strengths is not None:
             raise ValueError("strengths requires adapters to be provided.")
         self._require_idle("load")
@@ -767,7 +763,7 @@ class ModelLoader:
         self._loaded = True
 
     def set_vram_budget(self, vram_budget: int | None, *, cache_in_ram: bool = True) -> None:
-        """Adjust VRAM budget at a step boundary, keeping already-pinned dense blocks intact."""
+        """Adjust VRAM budget at a step boundary, keeping already-pinned blocks intact."""
         budget = _validate_vram_budget(vram_budget)
         self._require_idle("set_vram_budget")
         if not self._loaded:
@@ -1038,10 +1034,9 @@ class ModelLoader:
         self,
         module: nn.Module,
         *,
-        prefetch: nn.Module | Sequence[nn.Module] | None = None,
+        prefetch_mods: tuple[nn.Module, ...] = (),
         cache_in_ram: bool = True,
     ) -> Iterator[None]:
-        prefetch_mods = _normalize_prefetch(prefetch)
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
         if self.is_all_resident:
@@ -1141,7 +1136,15 @@ def _resolve_next_target(
     if isinstance(nxt, nn.Module):
         return nxt
     if isinstance(nxt, Sequence) and not isinstance(nxt, (str, bytes)):
-        return nxt[0] if len(nxt) > 0 else None
+        if len(nxt) == 0:
+            return None
+        first = nxt[0]
+        if isinstance(first, nn.ModuleList) or not isinstance(first, nn.Module):
+            raise TypeError(
+                "stream(..., next=...) first item must be an nn.Module (not nn.ModuleList); "
+                f"got {type(first).__name__}."
+            )
+        return first
     raise TypeError(
         "stream(..., next=...) requires an nn.Module, nn.ModuleList, or Sequence[nn.Module] "
         f"(got {type(nxt).__name__}); one-shot iterators are not allowed."
@@ -1166,7 +1169,7 @@ def use(
     if loader is None:
         yield
         return
-    with loader._enter_module(module, prefetch=prefetch_mods, cache_in_ram=cache_in_ram):
+    with loader._enter_module(module, prefetch_mods=prefetch_mods, cache_in_ram=cache_in_ram):
         yield
 
 
@@ -1192,5 +1195,6 @@ def stream[T: nn.Module](
     last = len(mod_list) - 1
     for i, blk in enumerate(mod_list):
         prefetch_mod: nn.Module | None = mod_list[i + 1] if i < last else tail_prefetch
-        with loader._enter_module(blk, prefetch=prefetch_mod, cache_in_ram=cache_in_ram):
+        prefetch_mods = (prefetch_mod,) if prefetch_mod is not None else ()
+        with loader._enter_module(blk, prefetch_mods=prefetch_mods, cache_in_ram=cache_in_ram):
             yield blk

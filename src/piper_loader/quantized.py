@@ -9,8 +9,8 @@ from typing import Any
 
 import torch
 
-from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
-from .host_store import HostStore, TicketRing
+from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec
+from .host_store import HostStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,41 +28,22 @@ class RegisteredQuantized:
     @property
     def total_storage_bytes(self) -> int:
         return sum(
-            int(torch.empty(0, dtype=dt).element_size()) * math.prod(sh)
+            dt.itemsize * math.prod(sh)
             for dt, sh in zip(self.slot_dtypes, self.slot_shapes, strict=True)
         )
 
 
-def _source_meta(src: WeightSource) -> tuple[tuple[int, ...], torch.dtype]:
-    if isinstance(src, FileSlice):
-        return src.shape, src.dtype
-    return tuple(src.shape), src.dtype
-
-
-def _probe_active_target(
-    spec: QuantizedSpec,
-    slot_names: tuple[str, ...],
-    slot_shapes: tuple[tuple[int, ...], ...],
-    slot_dtypes: tuple[torch.dtype, ...],
-    raw_bytes: int,
-) -> tuple[type[Any], int]:
-    """Resolve true active type and GPU slot bytes using a zero-VRAM `meta` shell.
-
-    Handles formats whose `default_active_type` is an instance `@property` on
-    `QuantizedWeight` rather than a class attribute.
-    """
+def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[Any], int]:
+    """Resolve true active type and GPU slot bytes using a zero-VRAM `meta` shell."""
     if spec.active_type is spec.wrapper_type:
         return spec.wrapper_type, raw_bytes
     try:
-        meta_bufs = {
-            name: torch.empty(shape, dtype=dtype, device="meta")
-            for name, shape, dtype in zip(slot_names, slot_shapes, slot_dtypes, strict=True)
-        }
-        shell = spec.wrapper_type.from_storage(meta_bufs, dict(spec.metadata))
+        shell = spec._build_meta_shell()
         target_type = _resolve_target_type(spec, shell)
         if target_type is type(shell):
             return target_type, raw_bytes
-        active = shell.empty_active(target_type, device="meta")
+        with torch.inference_mode(False):
+            active = getattr(shell, "empty_active")(target_type, device="meta")  # noqa: B009
         if hasattr(active, "as_storage"):
             storage_map, _ = getattr(active, "as_storage")()  # noqa: B009
             active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
@@ -81,18 +62,16 @@ def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuanti
     dtypes: list[torch.dtype] = []
     for name in names:
         src = spec.storage[name]
-        sh, dt = _source_meta(src)
         wid = host.register_cached(src) if isinstance(src, FileSlice) else host.register(src)
         wids.append(wid)
-        shapes.append(sh)
-        dtypes.append(dt)
+        shapes.append(tuple(src.shape))
+        dtypes.append(src.dtype)
     shapes_t = tuple(shapes)
     dtypes_t = tuple(dtypes)
     raw_bytes = sum(
-        int(torch.empty(0, dtype=dt).element_size()) * math.prod(sh)
-        for dt, sh in zip(dtypes_t, shapes_t, strict=True)
+        dt.itemsize * math.prod(sh) for dt, sh in zip(dtypes_t, shapes_t, strict=True)
     )
-    resolved_active, gpu_bytes = _probe_active_target(spec, names, shapes_t, dtypes_t, raw_bytes)
+    resolved_active, gpu_bytes = _probe_active_target(spec, raw_bytes)
     return RegisteredQuantized(
         spec=spec,
         slot_names=names,
@@ -121,7 +100,7 @@ def register_quantized_tensor(
     return register_quantized(host, spec)
 
 
-def _resolve_target_type(spec: QuantizedSpec, wrapper: torch.Tensor) -> type[Any]:
+def _resolve_target_type(spec: QuantizedSpec, wrapper: object) -> type[Any]:
     return (
         spec.active_type
         or getattr(wrapper, "default_active_type", None)
@@ -172,17 +151,7 @@ def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) ->
                 )
             cpu_slots[name] = host.read_cpu_tensor(wid, dtype=dtype, shape=shape)
     if cpu_slots:
-        # Build lightweight all-`meta` shell (all storage slots must share one device)
-        # and pass materialized host tensors to `validate_cpu_slots(cpu_slots)`.
-        with torch.inference_mode(False):
-            meta_slots: Mapping[str, torch.Tensor] = {
-                name: torch.empty(shape, dtype=dtype, device="meta")
-                for name, shape, dtype in zip(
-                    reg.slot_names, reg.slot_shapes, reg.slot_dtypes, strict=True
-                )
-            }
-            shell = reg.spec.wrapper_type.from_storage(meta_slots, dict(reg.spec.metadata))
-        shell.validate_cpu_slots(cpu_slots)
+        reg.spec._validate_cpu_slots(cpu_slots)
 
 
 def transcode_staged_on_stream(
@@ -191,11 +160,8 @@ def transcode_staged_on_stream(
     active_target: torch.Tensor,
     *,
     host: HostStore,
-    tickets: TicketRing,
-    stream: int,
 ) -> None:
     """Validate required CPU metadata slots and run `piper-kernels` GPU transcode if needed."""
-    del tickets, stream
     validate_cpu_slots_if_required(host, reg)
     staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
     if _resolve_target_type(reg.spec, staged_wrapper) is type(staged_wrapper):

@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import json
-import struct
-from collections.abc import Mapping
 from pathlib import Path
 
-import pytest
 import torch
 from torch import nn
 
@@ -22,63 +19,7 @@ from piper_loader import (
     stream,
     use,
 )
-from piper_loader.host_store import tensor_to_bytes
-
-GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
-
-_ST_DTYPE = {
-    torch.bool: "BOOL",
-    torch.uint8: "U8",
-    torch.int8: "I8",
-    torch.int16: "I16",
-    torch.int32: "I32",
-    torch.int64: "I64",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float32: "F32",
-    torch.float64: "F64",
-}
-
-
-def save_file(tensors: Mapping[str, torch.Tensor], path: Path) -> None:
-    """Minimal numpy-free `.safetensors` writer for tests."""
-    header: dict[str, object] = {}
-    blobs: list[bytes] = []
-    offset = 0
-    for name, t in tensors.items():
-        raw = tensor_to_bytes(t.detach().cpu().contiguous())
-        header[name] = {
-            "dtype": _ST_DTYPE[t.dtype],
-            "shape": list(t.shape),
-            "data_offsets": [offset, offset + len(raw)],
-        }
-        blobs.append(raw)
-        offset += len(raw)
-    hdr_bytes = json.dumps(header).encode("utf-8")
-    with path.open("wb") as f:
-        f.write(struct.pack("<Q", len(hdr_bytes)))
-        f.write(hdr_bytes)
-        for b in blobs:
-            f.write(b)
-
-
-def _make_fake_host(
-    *,
-    max_pinned_bytes: int = 16 * 1024 * 1024,
-    max_private_bytes: int = 16 * 1024 * 1024,
-    slab_bytes: int = 64 * 1024,
-) -> tuple[GpuRuntime, TicketRing, HostStore]:
-    rt = GpuRuntime.fake()
-    ring = TicketRing(rt, capacity=128)
-    host = HostStore(
-        rt,
-        max_pinned_bytes=max_pinned_bytes,
-        max_private_bytes=max_private_bytes,
-        slab_bytes=slab_bytes,
-        bounce_slots=2,
-        bounce_slot_bytes=64 * 1024,
-    )
-    return rt, ring, host
+from tests._helpers import GPU, make_fake_host as _make_fake_host, save_file
 
 
 def test_safetensors_sharded_index_and_dim0_sharding(tmp_path: Path) -> None:

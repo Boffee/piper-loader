@@ -62,6 +62,20 @@ impl WorkerScratch {
 
 type ErasedTaskFn = dyn Fn(usize, &mut WorkerScratch) -> Result<()> + Sync + 'static;
 
+/// Wrapper allowing disjoint raw destination pointers to be shared across [`IoPool::parallel_for`]
+/// worker closures.
+///
+/// Callers must verify that every worker writes to strictly disjoint, in-bounds byte ranges of
+/// a destination buffer that outlives the [`IoPool::parallel_for`] call.
+#[derive(Clone, Copy)]
+pub(crate) struct SendMutPtr(pub(crate) *mut u8);
+
+// SAFETY: Callers verify disjoint destination byte ranges per worker and `IoPool::parallel_for`
+// drains all workers before the backing destination buffer can be dropped or re-borrowed.
+unsafe impl Send for SendMutPtr {}
+// SAFETY: Same disjoint-range and worker-drain invariant as `Send` above.
+unsafe impl Sync for SendMutPtr {}
+
 struct PoolJob {
     /// Lifetime-erased borrowed closure; strictly valid until `ScopeGuard::drop`
     /// removes this job from the queue and drains `active_workers` to 0.
@@ -302,48 +316,6 @@ impl IoPool {
         }
         Ok(())
     }
-
-    /// Split `buf` into fixed-size `item_bytes` disjoint slices and run
-    /// `f(idx, item_slice, &mut scratch)` across `0..buf.len() / item_bytes` in parallel.
-    pub fn parallel_for_chunks_mut<F>(
-        &self,
-        buf: &mut [u8],
-        item_bytes: usize,
-        chunk_size: usize,
-        f: F,
-    ) -> Result<()>
-    where
-        F: Fn(usize, &mut [u8], &mut WorkerScratch) -> Result<()> + Sync,
-    {
-        if item_bytes == 0 || !buf.len().is_multiple_of(item_bytes) {
-            return Err(LoaderError::InvalidArgument(format!(
-                "buffer length {} is not a multiple of non-zero item_bytes {item_bytes}",
-                buf.len()
-            )));
-        }
-        let num_items = buf.len() / item_bytes;
-        if num_items == 0 {
-            return Ok(());
-        }
-        #[derive(Clone, Copy)]
-        struct SendMutPtr(*mut u8);
-        // SAFETY: Disjoint index ranges guarantee unique mutable access per worker, and
-        // `parallel_for` drains all workers before `buf` is released.
-        unsafe impl Send for SendMutPtr {}
-        // SAFETY: Same disjoint-slice and worker-drain invariant as `Send` above.
-        unsafe impl Sync for SendMutPtr {}
-
-        let base_ptr = SendMutPtr(buf.as_mut_ptr());
-        self.parallel_for(num_items, chunk_size, |idx, scratch| {
-            let ptr = base_ptr;
-            // SAFETY: `idx < num_items` is handed out at most once across all workers,
-            // preserving strict provenance from `buf.as_mut_ptr()`; `[idx * item_bytes .. (idx + 1) * item_bytes)`
-            // is uniquely owned and lies strictly inside `buf`, which stays live until `parallel_for` drains.
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(ptr.0.add(idx * item_bytes), item_bytes) };
-            f(idx, slice, scratch)
-        })
-    }
 }
 
 fn worker_loop(queue: Arc<Mutex<VecDeque<Arc<PoolJob>>>>, work_cvar: Arc<Condvar>) {
@@ -394,7 +366,11 @@ mod tests {
         for tid in 0..4usize {
             threads.push(thread::spawn(move || {
                 let mut buf = vec![0u8; 200 * 16];
-                pool.parallel_for_chunks_mut(&mut buf, 16, 4, |idx, dst, _| {
+                let base = SendMutPtr(buf.as_mut_ptr());
+                pool.parallel_for(200, 4, |idx, _| {
+                    let ptr = base;
+                    // SAFETY: Each `idx` in `0..200` is claimed once and targets a disjoint 16-byte slice of `buf`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(idx * 16), 16) };
                     for (b, byte) in dst.iter_mut().enumerate() {
                         *byte = ((tid * 37 + idx * 13 + b) & 0xFF) as u8;
                     }
@@ -416,9 +392,8 @@ mod tests {
     #[test]
     fn error_propagates_and_worker_scratch_reuses_bounce() {
         let pool = IoPool::global();
-        let mut buf = vec![0u8; 64 * 8];
         let err = pool
-            .parallel_for_chunks_mut(&mut buf, 8, 2, |idx, _, _| {
+            .parallel_for(64, 2, |idx, _| {
                 if idx == 17 {
                     return Err(LoaderError::InvalidArgument("boom".into()));
                 }

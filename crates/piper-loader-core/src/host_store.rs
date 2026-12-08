@@ -4,17 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::direct_io::{DirectFileReader, ScatterRead};
+use crate::direct_io::{DirectFileReader, ScatterRead, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
+use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle, validate_gpu_range};
 use crate::host_memory::{AlignedRegion, align_up, default_host_budgets};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::TicketRing;
 
 const SPAN_ALIGNMENT: usize = 4096;
-const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
-const DEFAULT_BOUNCE_SLOTS: usize = 4;
-const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_BOUNCE_SLOTS: usize = 4;
+pub const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum alignment/size-class padding gap bridged when coalescing adjacent GPU
 /// targets inside one caller-owned contiguous GPU buffer.
 const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
@@ -1103,27 +1103,19 @@ impl HostStore {
         Ok(())
     }
 
-    /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.
+    /// Fast path: check Tier 2a pinned hit or Tier 2b private hit/promotion.
     ///
-    /// # Safety
-    /// `dst_gpu` must be a valid GPU buffer of at least `weight_nbytes(id)` bytes.
-    pub unsafe fn transfer_to_gpu(
+    /// Both Tier 2a H2D submission and Tier 2b bounce streaming run outside `HostStore.inner`
+    /// under `EntryReadPin` so 2–4 GPUs submit DMAs in parallel.
+    unsafe fn try_transfer_cached(
         &self,
         id: WeightId,
+        nbytes: usize,
         dst_gpu: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
         cache_in_ram: bool,
-    ) -> Result<u64> {
-        let backing = self.get_backing(id)?;
-        let nbytes = backing.nbytes();
-        if nbytes == 0 {
-            return Ok(0);
-        }
-
-        // Fast paths: check Tier 2a pinned hit or Tier 2b private hit/promotion.
-        // Both Tier 2a H2D submission and Tier 2b bounce streaming run outside
-        // `HostStore.inner` under `EntryReadPin` so 2–4 GPUs submit DMAs in parallel.
+    ) -> Result<Option<u64>> {
         enum FastHit<'a> {
             Tier2a(*const u8, EntryReadPin<'a>),
             Tier2b(*const u8, EntryReadPin<'a>),
@@ -1186,7 +1178,7 @@ impl HostStore {
                                 e.record_lease(ticket_ring, stream, ticket);
                             }
                             guard.promotions += 1;
-                            return Ok(ticket);
+                            return Ok(Some(ticket));
                         }
                         // Pin Tier 2b span while CPU-copying into BounceRing outside `inner`.
                         let src_ptr = guard.tier2b.ptr(src_span);
@@ -1201,53 +1193,79 @@ impl HostStore {
             }
         };
 
-        if let Some(hit) = fast_hit {
-            return match hit {
-                FastHit::Tier2a(ptr, pin) => {
-                    // SAFETY: `pin` holds `active_readers > 0`, preventing eviction,
-                    // demotion, trimming, or unregistration of `ptr`'s Tier 2a span
-                    // until `record_lease` runs under `inner` before `pin` releases.
-                    let ticket = unsafe {
-                        h2d_and_stamp(&self.runtime, dst_gpu, ptr, nbytes, stream, ticket_ring)?
-                    };
-                    let mut guard = self.inner.lock();
-                    if let Some(e) = guard.cached.get_mut(&id) {
-                        e.record_lease(ticket_ring, stream, ticket);
-                    }
-                    pin.release_locked(&mut guard);
-                    Ok(ticket)
+        let Some(hit) = fast_hit else {
+            return Ok(None);
+        };
+        let ticket = match hit {
+            FastHit::Tier2a(ptr, pin) => {
+                // SAFETY: `pin` holds `active_readers > 0`, preventing eviction,
+                // demotion, trimming, or unregistration of `ptr`'s Tier 2a span
+                // until `record_lease` runs under `inner` before `pin` releases.
+                let ticket = unsafe {
+                    h2d_and_stamp(&self.runtime, dst_gpu, ptr, nbytes, stream, ticket_ring)?
+                };
+                let mut guard = self.inner.lock();
+                if let Some(e) = guard.cached.get_mut(&id) {
+                    e.record_lease(ticket_ring, stream, ticket);
                 }
-                FastHit::Tier2b(src_ptr, _pin) => {
-                    // SAFETY: `_pin` holds `active_readers > 0`, protecting `src_ptr`
-                    // until the CPU copy into BounceRing (or sync pageable H2D) finishes.
-                    let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
-                    self.stream_slice_via_bounce(src_slice, dst_gpu, stream, ticket_ring)
-                }
-            };
+                pin.release_locked(&mut guard);
+                ticket
+            }
+            FastHit::Tier2b(src_ptr, _pin) => {
+                // SAFETY: `_pin` holds `active_readers > 0`, protecting `src_ptr`
+                // until the CPU copy into BounceRing (or sync pageable H2D) finishes.
+                let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+                self.stream_slice_via_bounce(src_slice, dst_gpu, stream, ticket_ring)?
+            }
+        };
+        Ok(Some(ticket))
+    }
+
+    fn should_admit_ram(&self, id: WeightId, nbytes: usize) -> bool {
+        let mut guard = self.inner.lock();
+        let aligned = align_up(nbytes, SPAN_ALIGNMENT);
+        let has_room = guard.tier2a.used_bytes + aligned <= guard.tier2a.max_bytes
+            || guard.tier2b.used_bytes + aligned <= guard.tier2b.max_bytes;
+        let was_seen = guard.seen_once.remove(&id).is_some();
+        if has_room || was_seen {
+            return true;
+        }
+        if guard.seen_once.len() > 65_536 {
+            guard.seen_once.clear();
+        }
+        let seq = guard.next_seq();
+        guard.seen_once.insert(id, seq);
+        false
+    }
+
+    /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.
+    ///
+    /// # Safety
+    /// `dst_gpu` must be a valid GPU buffer of at least `weight_nbytes(id)` bytes.
+    pub unsafe fn transfer_to_gpu(
+        &self,
+        id: WeightId,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<u64> {
+        let backing = self.get_backing(id)?;
+        let nbytes = backing.nbytes();
+        if nbytes == 0 {
+            return Ok(0);
+        }
+        validate_gpu_range(dst_gpu, nbytes)?;
+
+        // SAFETY: Caller guarantees `[dst_gpu, dst_gpu + nbytes)` is a valid GPU allocation.
+        if let Some(ticket) = unsafe {
+            self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring, cache_in_ram)?
+        } {
+            return Ok(ticket);
         }
 
         // Cache miss: apply 2-hit scan resistance when both tiers are full.
-        let admit_ram = cache_in_ram && {
-            let mut guard = self.inner.lock();
-            let aligned = align_up(nbytes, SPAN_ALIGNMENT);
-            let has_room = guard.tier2a.used_bytes + aligned <= guard.tier2a.max_bytes
-                || guard.tier2b.used_bytes + aligned <= guard.tier2b.max_bytes;
-            if has_room {
-                guard.seen_once.remove(&id);
-                true
-            } else if guard.seen_once.remove(&id).is_some() {
-                true
-            } else {
-                if guard.seen_once.len() > 65_536 {
-                    guard.seen_once.clear();
-                }
-                let seq = guard.next_seq();
-                guard.seen_once.insert(id, seq);
-                false
-            }
-        };
-
-        if !admit_ram {
+        if !cache_in_ram || !self.should_admit_ram(id, nbytes) {
             return self.stream_uncached_via_bounce(&backing, dst_gpu, stream, ticket_ring);
         }
 
@@ -1538,47 +1556,11 @@ impl HostStore {
         Ok(())
     }
 
-    /// Bulk-transfer `(weight_id, byte_offset)` targets into one caller-owned contiguous
-    /// GPU allocation `[dst_gpu_base .. dst_gpu_base + dst_gpu_len)` without admitting
-    /// copies into Tier 2a/2b RAM (`cache_in_ram = false`).
-    ///
-    /// Adjacent targets (bridging `<= 64 KiB` alignment/size-class padding gaps, zero-filled
-    /// in staging) are coalesced into `<= BounceRing::slot_bytes` chunks, filled in parallel
-    /// via `IoPool`, and pipelined through `BounceRing` (or a reused pageable buffer when
-    /// pinned memory is disabled). If any error occurs after earlier DMAs were enqueued,
-    /// `stream` is synchronized before returning `Err`.
-    ///
-    /// # Safety
-    /// `[dst_gpu_base .. dst_gpu_base + dst_gpu_len)` must be a valid, exclusively writable
-    /// GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
-    pub unsafe fn transfer_weights_into_gpu_region(
+    fn resolve_sorted_gpu_targets(
         &self,
-        dst_gpu_base: usize,
-        dst_gpu_len: usize,
+        dst_nbytes: usize,
         targets: &[(WeightId, usize)],
-        stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
-    ) -> Result<u64> {
-        if targets.is_empty() {
-            return Ok(0);
-        }
-        if dst_gpu_base == 0 {
-            return Err(LoaderError::InvalidArgument(
-                "dst_gpu_base must be non-null for non-empty transfer".into(),
-            ));
-        }
-        dst_gpu_base.checked_add(dst_gpu_len).ok_or_else(|| {
-            LoaderError::InvalidArgument("dst_gpu_base + dst_gpu_len overflowed".into())
-        })?;
-
-        #[derive(Clone, Copy)]
-        struct ResolvedGpuItem {
-            id: WeightId,
-            offset: usize,
-            nbytes: usize,
-            is_tier2a: bool,
-        }
-
+    ) -> Result<Vec<ResolvedGpuItem>> {
         let mut resolved: Vec<ResolvedGpuItem> = Vec::with_capacity(targets.len());
         {
             let g = self.inner.lock();
@@ -1595,9 +1577,9 @@ impl HostStore {
                         "GPU target offset + weight size overflowed".into(),
                     )
                 })?;
-                if end > dst_gpu_len {
+                if end > dst_nbytes {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "GPU target range [{offset}..{end}) exceeds region length {dst_gpu_len}"
+                        "GPU target range [{offset}..{end}) exceeds region length {dst_nbytes}"
                     )));
                 }
                 if nbytes == 0 {
@@ -1615,11 +1597,6 @@ impl HostStore {
                 });
             }
         }
-
-        if resolved.is_empty() {
-            return Ok(0);
-        }
-
         if resolved.len() > 1 {
             resolved.sort_unstable_by_key(|it| it.offset);
             for pair in resolved.windows(2) {
@@ -1634,6 +1611,38 @@ impl HostStore {
                 }
             }
         }
+        Ok(resolved)
+    }
+
+    /// Bulk-transfer `(weight_id, byte_offset)` targets into one caller-owned contiguous
+    /// GPU allocation `[dst_ptr .. dst_ptr + dst_nbytes)` without admitting
+    /// copies into Tier 2a/2b RAM (`cache_in_ram = false`).
+    ///
+    /// Adjacent targets (bridging `<= 64 KiB` alignment/size-class padding gaps, zero-filled
+    /// in staging) are coalesced into `<= BounceRing::slot_bytes` chunks, filled in parallel
+    /// via `IoPool`, and pipelined through `BounceRing` (or a reused pageable buffer when
+    /// pinned memory is disabled). If any error occurs after earlier DMAs were enqueued,
+    /// `stream` is synchronized before returning `Err`.
+    ///
+    /// # Safety
+    /// `[dst_ptr .. dst_ptr + dst_nbytes)` must be a valid, exclusively writable
+    /// GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
+    pub unsafe fn transfer_weights_into_gpu_region(
+        &self,
+        dst_ptr: usize,
+        dst_nbytes: usize,
+        targets: &[(WeightId, usize)],
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let resolved = self.resolve_sorted_gpu_targets(dst_nbytes, targets)?;
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        validate_gpu_range(dst_ptr, dst_nbytes)?;
 
         // RAII guard guarantees `stream` is synchronized on both `Err` and panic unwind
         // once any DMA has been enqueued, so callers can safely release destination VRAM.
@@ -1662,12 +1671,12 @@ impl HostStore {
             let first = resolved[i];
             // Tier 2a hits (zero-copy pinned H2D) and single items > bounce slot stream directly.
             if first.is_tier2a || first.nbytes > chunk_cap {
-                // SAFETY: `dst_gpu_base + first.offset..+first.nbytes` is within the verified
+                // SAFETY: `dst_ptr + first.offset..+first.nbytes` is within the verified
                 // caller GPU region and non-overlapping with every other target.
                 let t = unsafe {
                     self.transfer_to_gpu(
                         first.id,
-                        dst_gpu_base + first.offset,
+                        dst_ptr + first.offset,
                         stream,
                         ticket_ring,
                         false,
@@ -1723,7 +1732,7 @@ impl HostStore {
             let ticket = if let Some(ref b) = bounce {
                 b.stream_chunk(
                     batch_len,
-                    dst_gpu_base + batch_base,
+                    dst_ptr + batch_base,
                     stream,
                     ticket_ring,
                     fill_batch,
@@ -1733,12 +1742,12 @@ impl HostStore {
                     pageable_buf.resize(batch_len, 0);
                 }
                 fill_batch(&mut pageable_buf[..batch_len])?;
-                // SAFETY: `dst_gpu_base + batch_base..+batch_len` lies inside caller's GPU
+                // SAFETY: `dst_ptr + batch_base..+batch_len` lies inside caller's GPU
                 // region, and `h2d_pageable_and_sync` drains GPU completion before returning.
                 unsafe {
                     h2d_pageable_and_sync(
                         &self.runtime,
-                        dst_gpu_base + batch_base,
+                        dst_ptr + batch_base,
                         &pageable_buf[..batch_len],
                         stream,
                         ticket_ring,
@@ -1792,12 +1801,20 @@ impl HostStore {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedGpuItem {
+    id: WeightId,
+    offset: usize,
+    nbytes: usize,
+    is_tier2a: bool,
+}
+
 /// RAII guard that synchronizes `stream` under `DeviceGuard` on `Err` or panic unwind
 /// whenever `armed` is true.
-pub(crate) struct StreamSyncGuard<'a> {
-    pub(crate) tickets: &'a TicketRing,
-    pub(crate) stream: StreamHandle,
-    pub(crate) armed: bool,
+struct StreamSyncGuard<'a> {
+    tickets: &'a TicketRing,
+    stream: StreamHandle,
+    armed: bool,
 }
 
 impl Drop for StreamSyncGuard<'_> {
@@ -1808,22 +1825,6 @@ impl Drop for StreamSyncGuard<'_> {
             let _ = rt.stream_synchronize(self.stream);
         }
     }
-}
-
-/// Reject overlapping `[start..end)` destination ranges before parallel or GPU writes.
-fn check_disjoint_ranges(ranges: &mut [(usize, usize)], label: &str) -> Result<()> {
-    if ranges.len() > 1 {
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        for pair in ranges.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "overlapping destination ranges in {label}: [{}..{}) and [{}..{})",
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Copy in-memory fields, zero uncovered `PackedRecord` padding, and enqueue file-backed
@@ -2821,5 +2822,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn transfer_rejects_null_and_wrapping_gpu_pointers() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 8).unwrap());
+        let store = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: 8192,
+                max_private_bytes: 0,
+                slab_bytes: 8192,
+                bounce_slots: 1,
+                bounce_slot_bytes: 4096,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let w = store.register_weight(WeightBacking::Memory(Arc::new(vec![1u8; 64])));
+        let w_empty = store.register_weight(WeightBacking::Memory(Arc::new(Vec::new())));
+        let s = StreamHandle(1);
+
+        // SAFETY: `transfer_to_gpu` rejects null/wrapping `dst_gpu` before any DMA, and
+        // zero-byte transfers never dereference `dst_gpu`.
+        let (r_null, r_wrap, r_empty, r_reg_empty, r_reg_null) = unsafe {
+            (
+                store.transfer_to_gpu(w, 0, s, &ring, true),
+                store.transfer_to_gpu(w, usize::MAX - 8, s, &ring, true),
+                store.transfer_to_gpu(w_empty, 0, s, &ring, true),
+                store.transfer_weights_into_gpu_region(0, 0, &[(w_empty, 0)], s, &ring),
+                store.transfer_weights_into_gpu_region(0, 64, &[(w, 0)], s, &ring),
+            )
+        };
+        assert!(matches!(r_null, Err(LoaderError::InvalidArgument(_))));
+        assert!(matches!(r_wrap, Err(LoaderError::InvalidArgument(_))));
+        assert_eq!(r_empty.unwrap(), 0);
+        assert_eq!(r_reg_empty.unwrap(), 0);
+        assert!(matches!(r_reg_null, Err(LoaderError::InvalidArgument(_))));
+        assert_eq!(gpu.stats().h2d_calls, 0);
     }
 }

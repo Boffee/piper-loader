@@ -34,8 +34,13 @@ from piper_loader import (
     prepare_quantized_export,
 )
 from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
-from tests.test_slicing_and_reshape import _write_safetensors
-from tests.test_weight_cache import _make_int8_experts, _make_varrow_trellis_experts
+from tests._helpers import (
+    GPU,
+    make_int8_experts as _make_int8_experts,
+    make_varrow_trellis,
+    make_varrow_trellis_experts as _make_varrow_trellis_experts,
+    save_file,
+)
 
 
 def _make_2d_trellis(
@@ -46,20 +51,8 @@ def _make_2d_trellis(
     group_size: int = 64,
     seed: int = 7,
 ) -> ConvRotTrellisTensor:
-    gen = torch.Generator().manual_seed(seed)
-    blocks = in_features // block_size
-    widths = torch.tensor([64, 96, 128] * (out_features // 3 + 1), dtype=torch.int32)[:out_features]
-    row_offsets = torch.zeros((out_features + 1,), dtype=torch.int32)
-    row_offsets[1:] = torch.cumsum(widths, dim=0)
-    nbytes = int(row_offsets[-1].item()) * blocks
-    return ConvRotTrellisTensor.from_storage(
-        {
-            "bitstreams": torch.randint(0, 256, (nbytes,), dtype=torch.uint8, generator=gen),
-            "block_scales": torch.randint(1, 200, (out_features, blocks), dtype=torch.uint8, generator=gen),
-            "scale": torch.rand((out_features, 1), dtype=torch.float32, generator=gen) + 0.1,
-            "row_offsets": row_offsets,
-        },
-        {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
+    return make_varrow_trellis(
+        out_features, in_features, block_size=block_size, group_size=group_size, seed=seed
     )
 
 
@@ -69,7 +62,7 @@ def _write_sharded_checkpoint(
 ) -> Path:
     weight_map: dict[str, str] = {}
     for fname, tensors, metadata in shards:
-        _write_safetensors(directory / fname, tensors, metadata=metadata)
+        save_file(tensors, directory / fname, metadata=metadata)
         for key in tensors:
             weight_map[key] = fname
     index_path = directory / "model.safetensors.index.json"
@@ -207,7 +200,7 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
     assert "moe_tr.gate_up.slot_offsets" in flat
 
     ckpt = tmp_path / "mixed.safetensors"
-    _write_safetensors(ckpt, flat, metadata=meta)
+    save_file(flat, ckpt, metadata=meta)
 
     for loaded in (open_checkpoint(ckpt), open_checkpoint(SafetensorsIndex.open(ckpt))):
         assert set(loaded.keys()) == set(state_in.keys())
@@ -229,7 +222,7 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
     dense_flat, dense_meta = prepare_quantized_export({"w": norm_w})
     assert dense_meta == {} and set(dense_flat.keys()) == {"w"}
     dense_ckpt = tmp_path / "dense.safetensors"
-    _write_safetensors(dense_ckpt, dense_flat, metadata=dense_meta)
+    save_file(dense_flat, dense_ckpt, metadata=dense_meta)
     dense_loaded = open_checkpoint(dense_ckpt)
     assert list(dense_loaded.keys()) == ["w"] and isinstance(dense_loaded["w"], FileSlice)
 
@@ -375,7 +368,7 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
 
     # Zero payload disk I/O proof: unlinking the file after SafetensorsIndex.open() still folds cleanly.
     ckpt = tmp_path / "zero_io.safetensors"
-    _write_safetensors(ckpt, flat, metadata=meta)
+    save_file(flat, ckpt, metadata=meta)
     idx = SafetensorsIndex.open(ckpt)
     ckpt.unlink()
     folded = open_checkpoint(idx)
@@ -408,7 +401,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_weight_cache_cpu(tmp
 
     flat, meta = prepare_quantized_export(export_state)
     ckpt = tmp_path / "e2e_v3.safetensors"
-    _write_safetensors(ckpt, flat, metadata=meta)
+    save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
 
     # 1. ModelLoader consumes folded dense + INT8 + Trellis QuantizedSpecs directly.
@@ -448,7 +441,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_weight_cache_cpu(tmp
         bank.close()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@GPU
 def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Path) -> None:
     """End-to-end prepare_quantized_export -> safetensors -> open_checkpoint -> WeightCache -> moe_ffn."""
     device = torch.device("cuda:0")
@@ -476,7 +469,7 @@ def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Pat
 
     flat, meta = prepare_quantized_export(export_state)
     ckpt = tmp_path / "gpu_moe_v3.safetensors"
-    _write_safetensors(ckpt, flat, metadata=meta)
+    save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
 
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)

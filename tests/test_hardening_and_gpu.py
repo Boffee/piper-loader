@@ -24,32 +24,7 @@ from piper_loader import (
     resolve_device,
     resolve_path_strength,
 )
-from tests.test_loader_e2e import save_file
-
-GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
-MULTI_GPU = pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="At least 2 GPUs required (SP test)"
-)
-
-
-def _fake_stack(
-    *,
-    max_pinned_bytes: int = 32 * 1024 * 1024,
-    max_private_bytes: int = 32 * 1024 * 1024,
-    slab_bytes: int = 64 * 1024,
-    ring_cap: int = 64,
-) -> tuple[GpuRuntime, TicketRing, HostStore]:
-    rt = GpuRuntime.fake()
-    ring = TicketRing(rt, capacity=ring_cap)
-    host = HostStore(
-        rt,
-        max_pinned_bytes=max_pinned_bytes,
-        max_private_bytes=max_private_bytes,
-        slab_bytes=slab_bytes,
-        bounce_slots=2,
-        bounce_slot_bytes=64 * 1024,
-    )
-    return rt, ring, host
+from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_stack, save_file
 
 
 def test_adapter_routes_file_backed_lora_through_host_store_tier2a(tmp_path: Path) -> None:
@@ -239,7 +214,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
 
 def test_weight_cache_populate_and_fetch_cpu() -> None:
     torch.manual_seed(4)
-    _, ring, host = _fake_stack(ring_cap=4)
+    _, ring, host = _fake_stack(ring_capacity=4)
     experts = [{"w": torch.full((8,), float(i))} for i in range(6)]
     bank = WeightCache(host, experts, device="cpu", tickets=ring).load()
     ids = torch.tensor([0, 3, 5, -1, 99], dtype=torch.int32)
@@ -453,3 +428,66 @@ def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
         store.register_cpu_ptr(4096, (1 << 63))
     wid = store.register_cpu_ptr(0, 0)
     assert store.read_cpu_bytes(wid) == b""
+
+
+def test_transfer_to_tensor_validates_dst_and_model_loader_resets_budget() -> None:
+    _, ring, host = _fake_stack()
+    src = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    wid = host.register(src)
+
+    non_contig = torch.empty((4, 4), dtype=torch.float32).t()
+    with pytest.raises(ValueError, match="contiguous"):
+        host.transfer_to_tensor(wid, non_contig, stream=1, tickets=ring)
+
+    grad_dst = torch.empty((4, 4), dtype=torch.float32, requires_grad=True)
+    with pytest.raises(ValueError, match="gradients"):
+        host.transfer_to_tensor(wid, grad_dst, stream=1, tickets=ring)
+
+    # ModelLoader.unload() resets vram_budget, and load() rejects bool streaming_slots_per_layout.
+    m = nn.Linear(4, 4, bias=False)
+    m.requires_grad_(False)
+    loader = ModelLoader(m, {"weight": src}, host=host, device="cpu", tickets=ring)
+    with pytest.raises(ValueError, match="streaming_slots_per_layout"):
+        loader.load(streaming_slots_per_layout=True)  # type: ignore[arg-type]
+    loader.load(vram_budget=1024)
+    assert loader.vram_budget == 1024
+    loader.unload()
+    assert loader.vram_budget is None
+
+
+def test_quantized_spec_property_active_type_and_inference_mode_probe() -> None:
+    class _Active(torch.Tensor):
+        pass
+
+    class _PropWrapper:
+        def __init__(self, shape: tuple[int, ...], dtype: torch.dtype) -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+        @property
+        def default_active_type(self) -> type[torch.Tensor]:
+            return _Active
+
+        @classmethod
+        def from_storage(
+            cls, slots: dict[str, torch.Tensor], meta: dict[str, object]
+        ) -> _PropWrapper:
+            assert not slots["q"].is_inference()
+            return cls(tuple(slots["q"].shape), slots["q"].dtype)
+
+        def empty_active(
+            self, target_type: type[torch.Tensor], device: str | torch.device
+        ) -> torch.Tensor:
+            assert not torch.is_inference_mode_enabled()
+            return torch.empty(self.shape, dtype=self.dtype, device=device)
+
+    q = torch.zeros((4, 4), dtype=torch.uint8)
+    spec = QuantizedSpec(wrapper_type=_PropWrapper, storage={"q": q}, metadata={})
+    assert spec.resolved_active_type is _Active
+    assert spec.needs_transcode is True
+
+    _, _, host = _fake_stack()
+    with torch.inference_mode():
+        reg = piper_loader.register_quantized(host, spec)
+    assert reg.resolved_active_type is _Active
+    assert reg.gpu_bytes == 32

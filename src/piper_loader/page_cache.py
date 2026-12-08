@@ -55,26 +55,18 @@ def _page_budget_bounds(max_pages: int, num_scratch: int, record_stride: int) ->
 
 def _plan_resident_slots(
     *, max_pages: int, num_scratch: int, record_stride: int, vram_bytes: int
-) -> tuple[int, int]:
-    min_bytes = num_scratch * record_stride + slot_cache_dir_bytes(
-        max_pages, 0, num_scratch, "inclusive", "s3_fifo"
-    )
-    if vram_bytes < min_bytes:
-        raise ValueError(
-            f"vram_bytes ({vram_bytes}) is below minimum required ({min_bytes}) for "
-            f"max_active={num_scratch} scratch pages and directory metadata."
-        )
-    lo, hi, best_r, best_bytes = 0, max_pages - 1, 0, min_bytes
+) -> int:
+    lo, hi, best_r = 0, max_pages - 1, 0
     while lo <= hi:
         mid = (lo + hi) // 2
         needed = (mid + num_scratch) * record_stride + slot_cache_dir_bytes(
             max_pages, mid, num_scratch, "inclusive", "s3_fifo"
         )
         if needed <= vram_bytes:
-            best_r, best_bytes, lo = mid, needed, mid + 1
+            best_r, lo = mid, mid + 1
         else:
             hi = mid - 1
-    return best_r, best_bytes
+    return best_r
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +154,7 @@ class PageCache:
             raise ValueError(
                 f"Offloaded PageCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
             )
-        num_resident, _ = _plan_resident_slots(
+        num_resident = _plan_resident_slots(
             max_pages=self._max_pages,
             num_scratch=self._max_active,
             record_stride=stride,

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
 from .quantized import allocate_quantized_buffers, register_quantized, transcode_staged_on_stream
 
@@ -79,7 +79,7 @@ _MAX_SCALAR_BYTES = 8
 
 
 def _read_scalar_float(src: WeightSource) -> float:
-    shape = _source_shape(src)
+    shape = tuple(src.shape)
     if math.prod(shape) != 1:
         raise ValueError(f"LoRA .alpha must be a 1-element scalar; got shape {shape}.")
     t = src.read_cpu(max_bytes=_MAX_SCALAR_BYTES) if isinstance(src, FileSlice) else src
@@ -87,10 +87,6 @@ def _read_scalar_float(src: WeightSource) -> float:
     if not math.isfinite(val):
         raise ValueError(f"LoRA .alpha must be finite; got {val!r}.")
     return val
-
-
-def _source_shape(src: WeightSource) -> tuple[int, ...]:
-    return src.shape if isinstance(src, FileSlice) else tuple(src.shape)
 
 
 class Adapter:
@@ -150,8 +146,8 @@ class Adapter:
                     raise ValueError(
                         f"Incomplete LoRA pair for {target_name!r}: requires both lora_A and lora_B."
                     )
-                sa = _source_shape(a)
-                sb = _source_shape(b)
+                sa = tuple(a.shape)
+                sb = tuple(b.shape)
                 if len(sa) != 2 or len(sb) != 2 or sa[0] != sb[1] or sa[0] == 0:
                     raise ValueError(
                         f"Incompatible LoRA shapes for {target_name!r}: A={sa}, B={sb}."
@@ -239,7 +235,7 @@ def _load_source_to_device(
     stream: int = 0,
 ) -> torch.Tensor:
     if host is not None and tickets is not None:
-        shape = src.shape if isinstance(src, FileSlice) else tuple(src.shape)
+        shape = tuple(src.shape)
         src_dtype = src.dtype
         wid = host.register_cached(src)
         with torch.inference_mode(False):
@@ -412,31 +408,9 @@ def _materialize_meta_target(
                 host.transfer_to_tensor(
                     wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
                 )
-            transcode_staged_on_stream(
-                reg, raw_bufs, active, host=host, tickets=tickets, stream=stream
-            )
+            transcode_staged_on_stream(reg, raw_bufs, active, host=host)
             return active
-        req_slots: tuple[str, ...] = getattr(spec.wrapper_type, "cpu_validated_slots", ())
-        cpu_slots: dict[str, torch.Tensor] = {}
-        for k in req_slots:
-            if k in spec.storage:
-                src = spec.storage[k]
-                if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
-                    raise ValueError(
-                        f"Quantized metadata slot {k!r} byte size ({src.nbytes}) exceeds "
-                        f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
-                    )
-                cpu_slots[k] = (
-                    src.read_cpu() if isinstance(src, FileSlice) else src.detach().to(device="cpu")
-                )
-        if cpu_slots:
-            with torch.inference_mode(False):
-                meta_slots = {
-                    k: torch.empty(tuple(v.shape), dtype=v.dtype, device="meta")
-                    for k, v in spec.storage.items()
-                }
-                shell = spec.wrapper_type.from_storage(meta_slots, dict(spec.metadata))
-            shell.validate_cpu_slots(cpu_slots)
+        cpu_slots = spec._validate_cpu_slots()
         bufs = {
             k: (
                 cpu_slots[k]
