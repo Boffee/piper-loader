@@ -66,7 +66,7 @@ class GpuRuntime:
   def stream_query(self, stream: int) -> bool
   property backend -> str
 class HostStore:
-  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_private_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, enable_direct_io: bool = True) -> None
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_private_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
   def clear_idle(self) -> None
   def populate_gpu_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing) -> int
   def populate_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int]) -> None
@@ -103,13 +103,27 @@ class IndexedFileTensor:
   def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
   def index_select_async(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> GatherTicket
   def numel(self) -> int
-  def stats(self) -> dict[str, Any]
   def wait(self, ticket: GatherTicket) -> torch.Tensor
   property dtype -> torch.dtype
   property ndim -> int
   property row_bytes -> int
   property shape -> tuple[int, ...]
   property staging_rows -> int
+  property stats -> IndexedFileTensorStats
+class IndexedFileTensorStats:
+  def __init__(self, total_rows: int, row_bytes: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int, closed: bool) -> None
+  field cache_cached_rows: int
+  field cache_capacity_rows: int
+  field cache_evictions: int
+  field cache_hits: int
+  field cache_misses: int
+  field closed: bool
+  field deduped_rows: int
+  field disk_reads: int
+  field io_ops: int
+  field open_files: int
+  field row_bytes: int
+  field total_rows: int
 class ModelLoader:
   def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), tickets: TicketRing | None = None) -> None
   def load(self, *, vram_budget: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True, streaming_slots_per_layout: int = 2) -> None

@@ -36,9 +36,14 @@ All notable changes to Piper Loader are documented here.
   zero-copy direct miss scatter (removing temporary `wave_buf` allocations, cross-chunk
   `try_global_dedup`, and per-worker `WorkerScratch` page caching), and a dedicated QD-128
   async page reader (`io_uring` with registered files/buffers on Linux, `FILE_FLAG_OVERLAPPED`
-  + IOCP on Windows, `IoPool` fallback), exposing `io_ops` in `stats()`.
+  + IOCP on Windows, `IoPool` fallback), exposing `io_ops` in `stats`.
   `IndexedFileTensor.index_select()` / `index_select_async()` now require CPU `indices`
   tensors (rejecting GPU tensors to prevent hidden GPU→CPU sync stalls).
+- **Breaking:** Unified public naming across `HostStore` and `IndexedFileTensor`:
+  renamed `HostStore(..., enable_direct_io=...)` (and Rust `HostStoreConfig::enable_direct_io`)
+  to `direct_io`, and changed `IndexedFileTensor.stats()` (`dict[str, Any]` method) to a
+  typed `IndexedFileTensor.stats` property returning a frozen `IndexedFileTensorStats`
+  dataclass (matching `HostStore.stats -> HostStoreStats`).
 
 ### Removed
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self
 
@@ -21,6 +22,22 @@ from .host_store import (
 )
 
 _DEFAULT_STAGING_BYTES = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedFileTensorStats:
+    total_rows: int
+    row_bytes: int
+    open_files: int
+    cache_capacity_rows: int
+    cache_cached_rows: int
+    cache_hits: int
+    cache_misses: int
+    cache_evictions: int
+    disk_reads: int
+    io_ops: int
+    deduped_rows: int
+    closed: bool
 
 _INT_INDEX_DTYPES: frozenset[torch.dtype] = frozenset(
     {torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8}
@@ -324,8 +341,10 @@ class IndexedFileTensor:
     def _abandon(self, job: _core.GatherJob) -> None:
         self._raw.abandon(job)
 
-    def stats(self) -> dict[str, Any]:
-        return self._raw.stats()
+    @property
+    def stats(self) -> IndexedFileTensorStats:
+        d: dict[str, Any] = self._raw.stats()
+        return IndexedFileTensorStats(**d)
 
     def close(self) -> None:
         self._raw.close()

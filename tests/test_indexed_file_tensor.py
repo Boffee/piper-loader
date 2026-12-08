@@ -17,6 +17,7 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     IndexedFileTensor,
+    IndexedFileTensorStats,
     SafetensorsIndex,
     TicketRing,
 )
@@ -100,14 +101,15 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
             assert table.ndim == 2
             assert table.row_bytes == 256
             assert table.numel() == total_rows * 128
-            assert table.stats()["open_files"] == 40
+            assert isinstance(table.stats, IndexedFileTensorStats)
+            assert table.stats.open_files == 40
 
             # Duplicate, out-of-order, cross-shard indices (both Tensor and Python list).
             idx_list = [total_rows - 1, 0, 19, 0, 77, 19, total_rows - 1, 5, 42]
             out_list = table.index_select(idx_list)
             expected = torch.index_select(ref, 0, torch.tensor(idx_list, dtype=torch.int64))
             assert torch.equal(out_list, expected)
-            assert table.stats()["deduped_rows"] == 3
+            assert table.stats.deduped_rows == 3
 
             # Pre-allocated out= buffer + int32 Tensor indices + empty indices.
             dst = torch.empty((len(idx_list), 128), dtype=torch.bfloat16)
@@ -156,7 +158,7 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
 
     # Tiny budget smaller than 1 row + metadata cleanly disables caching instead of overshooting.
     with IndexedFileTensor(slices, direct_io=True, cache_bytes=row_bytes) as tiny:
-        assert tiny.stats()["cache_capacity_rows"] == 0
+        assert tiny.stats.cache_capacity_rows == 0
 
     # Strict RAM budget (~3200 B holds ~21 128-B rows including compact flat index + queues).
     with IndexedFileTensor(
@@ -164,7 +166,7 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
         direct_io=True,
         cache_bytes=3200,
     ) as table:
-        cap = table.stats()["cache_capacity_rows"]
+        cap = table.stats.cache_capacity_rows
         assert 16 < cap < 3200 // row_bytes
         small_cap = max(1, cap // 4)
         main_cap = cap - small_cap
@@ -175,21 +177,21 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
             win = hot[start : start + small_cap]
             assert torch.equal(table.index_select(win), ref[win])
             assert torch.equal(table.index_select(win), ref[win])
-        reads_after_promote = table.stats()["disk_reads"]
-        hits_before = table.stats()["cache_hits"]
+        reads_after_promote = table.stats.disk_reads
+        hits_before = table.stats.cache_hits
         assert torch.equal(table.index_select(hot), ref[hot])
-        assert table.stats()["disk_reads"] == reads_after_promote
-        assert table.stats()["cache_hits"] == hits_before + len(hot)
+        assert table.stats.disk_reads == reads_after_promote
+        assert table.stats.cache_hits == hits_before + len(hot)
 
         # One-hit cold scan over remaining rows must not evict hot Main rows.
         cold = list(range(len(hot), ref.shape[0]))
         assert torch.equal(table.index_select(cold), ref[cold])
-        assert table.stats()["cache_cached_rows"] <= cap
-        assert table.stats()["cache_evictions"] > 0
+        assert table.stats.cache_cached_rows <= cap
+        assert table.stats.cache_evictions > 0
 
-        reads_before_hot = table.stats()["disk_reads"]
+        reads_before_hot = table.stats.disk_reads
         assert torch.equal(table.index_select(hot), ref[hot])
-        assert table.stats()["disk_reads"] == reads_before_hot
+        assert table.stats.disk_reads == reads_before_hot
 
 
 def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path) -> None:
@@ -251,7 +253,7 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
             assert torch.equal(other.wait(tk), t0[[0, 1]])
 
     # Closed table rejects new calls; close() is idempotent.
-    assert table.stats()["closed"] is True
+    assert table.stats.closed is True
     table.close()
     with pytest.raises(RuntimeError, match="closed"):
         table.index_select([0])
@@ -391,7 +393,7 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
         idx_step = list(range(start, start + 4))
         assert table.wait(table.index_select_async(idx_step, out=reused)) is reused
         assert torch.equal(reused, ref[idx_step])
-    assert table.stats()["io_ops"] <= table.stats()["disk_reads"]
+    assert table.stats.io_ops <= table.stats.disk_reads
 
     # Dropping an unawaited ticket drains safely via __del__ (abandon) without UAF!
     dst_drop = torch.empty((4, 32), dtype=torch.float32)
@@ -434,7 +436,7 @@ def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: 
     got_dup = gc_table.wait(gc_table.index_select_async(q_dup))
     assert torch.equal(got_dup, ref[q_dup])
     assert rt.fake_stats()["h2d_calls"] - h2d_dup_before == 4
-    assert gc_table.stats()["disk_reads"] == 4
+    assert gc_table.stats.disk_reads == 4
     del gc_table
     gc.collect()
     assert rt.fake_stats()["registered_regions"] == 0
@@ -554,7 +556,7 @@ def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> 
             table.wait(table.index_select_async(warm_ids, out=out))
             torch.cuda.synchronize(device)
             assert torch.equal(out.cpu(), ref[warm_ids])
-        assert table.stats()["io_ops"] <= table.stats()["disk_reads"]
+        assert table.stats.io_ops <= table.stats.disk_reads
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")

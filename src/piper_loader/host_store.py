@@ -217,7 +217,7 @@ class HostStore:
         slab_bytes: int = 64 * 1024 * 1024,
         bounce_slots: int = 4,
         bounce_slot_bytes: int = 4 * 1024 * 1024,
-        enable_direct_io: bool = True,
+        direct_io: bool = True,
     ) -> None:
         resolved_rt = GpuRuntime.auto() if runtime is None else runtime
         self.runtime = resolved_rt
@@ -228,7 +228,7 @@ class HostStore:
             slab_bytes,
             bounce_slots,
             bounce_slot_bytes,
-            enable_direct_io,
+            direct_io,
         )
         self._source_cache_lock = threading.RLock()
         self._source_cache: dict[tuple[object, ...], int] = {}
