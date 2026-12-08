@@ -41,7 +41,6 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "indexed",
             "model_loader",
             "page_cache",
-            "quantized",
             "weight_cache",
         }
     ),
@@ -119,6 +118,8 @@ def _render_class(name: str, cls: type) -> list[str]:
 
     for mname, raw in cls.__dict__.items():
         if mname.startswith("_") and mname not in PUBLIC_DUNDERS:
+            continue
+        if mname == "__init__" and getattr(raw, "__module__", None) == "typing":
             continue
         if isinstance(raw, property):
             ret = ""

@@ -18,7 +18,9 @@ FIELD_ALIGN = 64
 WeightCacheSource = WeightSource | QuantizedSpec | QuantizedWeight
 
 
-class _Budgetable(Protocol):
+class Budgetable(Protocol):
+    """VRAM-budgetable primitive exposing `(min_vram_bytes, full_vram_bytes)` bounds."""
+
     @property
     def min_vram_bytes(self) -> int: ...
     @property
@@ -138,39 +140,40 @@ def sync_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
         torch.cuda.synchronize(device)
 
 
-def _extract_budget_bound(target: _Budgetable | tuple[int, int]) -> tuple[int, int]:
+def _extract_budget_bound(target: Budgetable | tuple[int, int]) -> tuple[int, int]:
     if isinstance(target, tuple):
         if len(target) != 2:
             raise ValueError(f"Budget bound tuple must be (min_bytes, full_bytes); got len={len(target)}.")
-        mn, full = require_nonneg_int(target[0], "min_bytes"), require_nonneg_int(target[1], "full_bytes")
+        raw_min, raw_full = target
     else:
-        mn, full = target.min_vram_bytes, target.full_vram_bytes
+        raw_min, raw_full = target.min_vram_bytes, target.full_vram_bytes
+    mn = require_nonneg_int(raw_min, "min_vram_bytes")
+    full = require_nonneg_int(raw_full, "full_vram_bytes")
     if mn > full:
         raise ValueError(f"min_vram_bytes ({mn}) exceeds full_vram_bytes ({full}).")
     return mn, full
 
 
 def split_vram_budget(
-    targets: Sequence[_Budgetable | tuple[int, int]],
+    targets: Sequence[Budgetable | tuple[int, int]],
     vram_bytes: int | None,
 ) -> list[int | None]:
-    """Split `vram_bytes` proportionally across caches (`WeightCache`, `PageCache`, or `(min, full)` pairs).
+    """Split `vram_bytes` proportionally across budgetable targets or `(min, full)` pairs.
 
+    Accepts `ModelLoader`, `WeightCache`, `PageCache`, or `(min_bytes, full_bytes)` pairs.
     Returns one per-target `vram_bytes` budget (`None` when a target fits completely in VRAM).
-    Pass `vram_bytes=None` for all-VRAM, or `vram_bytes=0` for minimum offloaded budgets.
+    Pass `vram_bytes=None` for all-VRAM, or an integer `>= sum(min_vram_bytes)` as a hard cap.
     """
+    budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
     if not targets:
         return []
     bounds = [_extract_budget_bound(t) for t in targets]
-    if vram_bytes is None:
+    if budget is None:
         return [None] * len(bounds)
-    budget = require_nonneg_int(vram_bytes, "vram_bytes")
     total_min = sum(mn for mn, _ in bounds)
     total_full = sum(full for _, full in bounds)
     if budget >= total_full:
         return [None] * len(bounds)
-    if budget == 0:
-        return [None if mn >= full else mn for mn, full in bounds]
     if budget < total_min:
         raise ValueError(f"vram_bytes ({budget}) is below combined min_vram_bytes ({total_min}).")
 

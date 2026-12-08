@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Self
 
 import torch
@@ -239,6 +240,10 @@ class WeightCache:
     @property
     def is_loaded(self) -> bool:
         return self._state is not None
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     @property
     def is_offloaded(self) -> bool:
@@ -597,3 +602,17 @@ class WeightCache:
         if not self._closed:
             self._unregister_all()
             self._closed = True
+
+    def __enter__(self) -> Self:
+        if self._closed:
+            raise RuntimeError("WeightCache has been closed.")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        self.close()

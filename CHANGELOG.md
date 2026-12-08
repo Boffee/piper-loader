@@ -10,11 +10,11 @@ All notable changes to Piper Loader are documented here.
   including 1-D total-size multi-tier shared-scratch offloading and prefill wave streaming via
   `plan_waves()`, `stage_wave()`, `iter_waves()`, and `clear_scratch()`),
   `PageCache` + `PageStaging` (format- and attention-agnostic read/write fixed-size paged
-  cache for Trellis KV, BF16/FP8 KV, or MLA latents), and `split_vram_budget()` to divide a
-  VRAM budget uniformly across `WeightCache`s and `PageCache`s. Both caches run on plain VRAM
-  when within budget or GPU-driven `piper_kernels.cache.SlotCache` (`exclusive`+`ewma` for
-  weights, `inclusive`+`s3_fifo` for pages) with zero host syncs and zero `if offloaded:`
-  branching in models.
+  cache for Trellis KV, BF16/FP8 KV, or MLA latents), and `split_vram_budget()` (`Budgetable`
+  protocol) to divide a VRAM budget uniformly across `ModelLoader`s, `WeightCache`s, and
+  `PageCache`s. Both caches run on plain VRAM when within budget or GPU-driven
+  `piper_kernels.cache.SlotCache` (`exclusive`+`ewma` for weights, `inclusive`+`s3_fifo` for
+  pages) with zero host syncs and zero `if offloaded:` branching in models.
 - Exposed `HostStore.populate_tensor` and `HostStore.populate_gpu_tensor` over Rust
   `IoPool`/`BounceRing` parallel scatter I/O for fast bulk weight-cache loading.
 - `use(..., prefetch=...)` now accepts a sequence of `nn.Module`s (e.g.
@@ -44,6 +44,30 @@ All notable changes to Piper Loader are documented here.
   to `direct_io`, and changed `IndexedFileTensor.stats()` (`dict[str, Any]` method) to a
   typed `IndexedFileTensor.stats` property returning a frozen `IndexedFileTensorStats`
   dataclass (matching `HostStore.stats -> HostStoreStats`).
+- **Breaking:** Aligned `ModelLoader`, `WeightCache`, `PageCache`, `IndexedFileTensor`, and
+  `split_vram_budget()` onto one uniform pre-1.0 contract:
+  - `ModelLoader`: moved `streaming_slots_per_layout` to `__init__()` (so `min_vram_bytes` is
+    always exact pre-load), renamed `total_bytes` -> `full_vram_bytes`,
+    `is_all_resident` -> `is_offloaded`, `load(vram_budget=...) -> None` ->
+    `load(vram_bytes=...) -> Self`, `set_vram_budget()` -> `set_vram_bytes()`, replaced
+    `streamer_stats() -> dict[str, int]` with typed `stats -> ModelLoaderStats`, removed the
+    redundant `vram_budget` property, and added context-manager support (`__enter__`/`__exit__`
+    unloading on exit).
+  - `PageCache`: moved GPU/host allocation out of `__init__()` into reversible
+    `load(*, vram_bytes=None) -> Self` (deleting `PageCache.budget_bounds()` and making
+    `unload()` reversible) and added context-manager support (`__enter__`/`__exit__` unloading
+    on exit).
+  - Strict `vram_bytes` upper-bound semantics across `ModelLoader`, `WeightCache`, `PageCache`,
+    and `split_vram_budget()`: `vram_bytes=None` means full VRAM and any integer
+    `< min_vram_bytes` (including `0` when `min_vram_bytes > 0`) raises `ValueError` (pass
+    `min_vram_bytes` explicitly for minimum offloading).
+  - Added `is_closed` to `WeightCache` and `IndexedFileTensor`, added `__enter__`/`__exit__`
+    to `WeightCache` (closing on exit), and rejected entering already-closed `WeightCache` /
+    `IndexedFileTensor` instances (matching `CollectiveGroup`).
+  - Trimmed 6 half-exported internal plumbing symbols (`AdapterPlan`, `build_adapter_plan`,
+    `RegisteredQuantized`, `allocate_quantized_buffers`, `register_quantized`,
+    `register_quantized_tensor`) from top-level `piper_loader.__all__` (still available in
+    `piper_loader.adapters` and `piper_loader.quantized`).
 
 ### Removed
 

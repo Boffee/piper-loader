@@ -1,4 +1,4 @@
-"""Module-first `ModelLoader` with hybrid residency, `vram_budget`, `unload`, and `stream`/`use`."""
+"""Module-first `ModelLoader` with hybrid residency, `vram_bytes`, `unload`, and `stream`/`use`."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import contextlib
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import torch
 from torch import nn
@@ -40,6 +41,16 @@ WeightMapping = Mapping[str, ModelWeightValue | None] | SafetensorsIndex
 _ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 
 _DEFAULT_STREAMING_SLOTS_PER_LAYOUT = 2
+
+
+@dataclass(frozen=True, slots=True)
+class ModelLoaderStats:
+    """Streaming slot counters for :class:`ModelLoader`."""
+
+    hits: int
+    misses: int
+    prefetches: int
+    evictions: int
 
 
 @dataclass(slots=True)
@@ -100,14 +111,24 @@ def _iter_unwrapped_modules(root: nn.Module) -> Iterator[tuple[str, nn.Module]]:
         yield path, mod
 
 
-def _validate_vram_budget(vram_budget: int | None) -> int | None:
-    if vram_budget is None:
+def _validate_vram_bytes(vram_bytes: int | None) -> int | None:
+    if vram_bytes is None:
         return None
-    if isinstance(vram_budget, bool) or not isinstance(vram_budget, int):
-        raise TypeError(f"vram_budget must be an int >= 0 or None; got {vram_budget!r}.")
-    if vram_budget < 0:
-        raise ValueError(f"vram_budget must be >= 0 or None; got {vram_budget}.")
-    return vram_budget
+    if isinstance(vram_bytes, bool) or not isinstance(vram_bytes, int):
+        raise TypeError(f"vram_bytes must be an int >= 0 or None; got {vram_bytes!r}.")
+    if vram_bytes < 0:
+        raise ValueError(f"vram_bytes must be >= 0 or None; got {vram_bytes}.")
+    return vram_bytes
+
+
+def _validate_streaming_slots(slots: object) -> int:
+    if isinstance(slots, bool) or not isinstance(slots, int):
+        raise TypeError(
+            f"streaming_slots_per_layout must be an int; got {type(slots).__name__}."
+        )
+    if slots < 1:
+        raise ValueError(f"streaming_slots_per_layout must be >= 1; got {slots}.")
+    return slots
 
 
 def _set_targets(targets: Sequence[_ParamTarget], value: torch.Tensor) -> None:
@@ -340,17 +361,17 @@ def _pick_idle_slot(
 
 
 class ModelLoader:
-    """Module-first weight loader with hybrid VRAM residency, `vram_budget`, and `unload()`.
+    """Module-first weight loader with hybrid VRAM residency, `vram_bytes`, and `unload()`.
 
     Walks `model.named_modules()` once at construction to bind only keys present
     in `weights` (plus `{key: None}` for adapter-materialized `meta` slots) with
     zero hidden `nn.Module` hooks or `ContextVar` state:
 
     - Parameters/buffers outside `offload` stay resident while loaded.
-    - Offloaded blocks pin in order up to `vram_budget` and stream only the
+    - Offloaded blocks pin in order up to `vram_bytes` and stream only the
       overflow through reusable per-layout ping-pong GPU slots via :func:`stream`
       and :func:`use`.
-    - `load(vram_budget=None)` pins every weight onto `device` with zero
+    - `load(vram_bytes=None)` pins every weight onto `device` with zero
       per-block forward overhead (100% CUDA/HIP Graph safe).
     - `unload()` frees all GPU weight buffers and restores `meta` placeholders
       while keeping registered records warm in `HostStore` RAM.
@@ -368,7 +389,9 @@ class ModelLoader:
         device: torch.device | str = "cuda",
         offload: Sequence[nn.Module] = (),
         tickets: TicketRing | None = None,
+        streaming_slots_per_layout: int = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT,
     ) -> None:
+        self._streaming_slots_per_layout = _validate_streaming_slots(streaming_slots_per_layout)
         self.model = _unwrap_module(model)
         self.host = host
         self.device = resolve_device(device)
@@ -393,8 +416,6 @@ class ModelLoader:
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._dirty_resident_params: set[str] = set()
         self._loaded = False
-        self._vram_budget: int | None = None
-        self._streaming_slots_per_layout = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT
         self._slot_lock = threading.Lock()
         self._active_stream_depth = 0
         self._stream_seq = 0
@@ -480,38 +501,34 @@ class ModelLoader:
     def resident_bytes(self) -> int:
         return 0 if self._resident_unit is None else self._resident_unit.gpu_bytes
 
-    def _vram_for(self, pinned_count: int, slots_per_layout: int) -> int:
+    def _vram_for(self, pinned_count: int) -> int:
         return (
             self.resident_bytes
             + sum(u.gpu_bytes for u in self._offload_units[:pinned_count])
-            + _streaming_bytes(self._offload_units[pinned_count:], slots_per_layout)
+            + _streaming_bytes(self._offload_units[pinned_count:], self._streaming_slots_per_layout)
         )
 
     @property
-    def total_bytes(self) -> int:
+    def full_vram_bytes(self) -> int:
         return self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
 
     @property
     def min_vram_bytes(self) -> int:
-        return self._vram_for(0, _DEFAULT_STREAMING_SLOTS_PER_LAYOUT)
+        return self._vram_for(0)
 
     @property
     def vram_bytes(self) -> int:
         if not self._loaded:
             return 0
-        return self._vram_for(self._pinned_count, self._streaming_slots_per_layout)
+        return self._vram_for(self._pinned_count)
 
     @property
     def is_loaded(self) -> bool:
         return self._loaded
 
     @property
-    def is_all_resident(self) -> bool:
-        return self._loaded and not self._streamed_by_mod_id
-
-    @property
-    def vram_budget(self) -> int | None:
-        return self._vram_budget
+    def is_offloaded(self) -> bool:
+        return bool(self._streamed_by_mod_id)
 
     @property
     def pinned_block_count(self) -> int:
@@ -557,19 +574,23 @@ class ModelLoader:
         if active:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
 
-    def _choose_pinned_count(self, vram_budget: int | None, slots_per_layout: int) -> int:
+    def _choose_pinned_count(self, vram_bytes: int | None) -> int:
         n = len(self._offload_units)
-        if n == 0 or vram_budget is None or vram_budget >= self.total_bytes:
+        if vram_bytes is None or vram_bytes >= self.full_vram_bytes:
             return n
-        if vram_budget == 0:
-            return 0
+        min_bytes = self.min_vram_bytes
+        if vram_bytes < min_bytes:
+            raise ValueError(
+                f"vram_bytes ({vram_bytes}) is below minimum required ({min_bytes}) for "
+                f"resident weights and streaming_slots_per_layout={self._streaming_slots_per_layout}."
+            )
         pinned_bytes = self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
-        for k in range(n, -1, -1):
-            if k < n:
-                pinned_bytes -= self._offload_units[k].gpu_bytes
+        for k in range(n - 1, -1, -1):
+            pinned_bytes -= self._offload_units[k].gpu_bytes
             if (
-                pinned_bytes + _streaming_bytes(self._offload_units[k:], slots_per_layout)
-                <= vram_budget
+                pinned_bytes
+                + _streaming_bytes(self._offload_units[k:], self._streaming_slots_per_layout)
+                <= vram_bytes
             ):
                 return k
         return 0
@@ -662,7 +683,7 @@ class ModelLoader:
                 self._resident_slots[unit.unit_id] = (unit, slot)
             self._sync_compute_stream()
 
-    def _setup_overflow_slots(self, overflow: Sequence[_Unit], slots_per_layout: int) -> None:
+    def _setup_overflow_slots(self, overflow: Sequence[_Unit]) -> None:
         for unit in overflow:
             _restore_unit_meta(unit)
         self._slots_by_layout.clear()
@@ -673,7 +694,7 @@ class ModelLoader:
             by_layout.setdefault(unit.layout_key, []).append(unit)
         with self._device_ctx():
             for key, grp in by_layout.items():
-                count = min(slots_per_layout, len(grp))
+                count = min(self._streaming_slots_per_layout, len(grp))
                 self._slots_by_layout[key] = [
                     _allocate_slot(grp[0], self.device) for _ in range(count)
                 ]
@@ -695,7 +716,6 @@ class ModelLoader:
         self._streamed_by_mod_id.clear()
         self._dirty_resident_params.clear()
         self._pinned_count = 0
-        self._vram_budget = None
         if self._resident_unit is not None:
             _restore_unit_meta(self._resident_unit)
         for unit in self._offload_units:
@@ -707,16 +727,13 @@ class ModelLoader:
     def load(
         self,
         *,
-        vram_budget: int | None = None,
+        vram_bytes: int | None = None,
         adapters: Sequence[Adapter] | None = None,
         strengths: Sequence[AdapterStrength] | None = None,
         cache_in_ram: bool = True,
-        streaming_slots_per_layout: int = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT,
-    ) -> None:
-        """Load bound weights onto `self.device` according to `vram_budget`."""
-        budget = _validate_vram_budget(vram_budget)
-        if isinstance(streaming_slots_per_layout, bool) or streaming_slots_per_layout < 1:
-            raise ValueError("streaming_slots_per_layout must be an integer >= 1.")
+    ) -> Self:
+        """Load bound weights onto `self.device` according to `vram_bytes`."""
+        budget = _validate_vram_bytes(vram_bytes)
         if adapters is None and strengths is not None:
             raise ValueError("strengths requires adapters to be provided.")
         self._require_idle("load")
@@ -731,7 +748,7 @@ class ModelLoader:
                 aliases=self._param_aliases,
             )
         )
-        k = self._choose_pinned_count(budget, streaming_slots_per_layout)
+        k = self._choose_pinned_count(budget)
         if self._loaded:
             self._cleanup_gpu_state()
 
@@ -749,7 +766,7 @@ class ModelLoader:
                 self._load_resident_units(to_load, plan=target_plan, cache_in_ram=cache_in_ram)
             elif overflow:
                 self._sync_compute_stream()
-            self._setup_overflow_slots(overflow, streaming_slots_per_layout)
+            self._setup_overflow_slots(overflow)
         except BaseException:
             self._cleanup_gpu_state()
             raise
@@ -758,21 +775,19 @@ class ModelLoader:
         self._dirty_resident_params.clear()
         self._pinned_count = k
         self._streamed_by_mod_id = {id(u.module): u for u in overflow}
-        self._streaming_slots_per_layout = streaming_slots_per_layout
-        self._vram_budget = budget
         self._loaded = True
+        return self
 
-    def set_vram_budget(self, vram_budget: int | None, *, cache_in_ram: bool = True) -> None:
-        """Adjust VRAM budget at a step boundary, keeping already-pinned blocks intact."""
-        budget = _validate_vram_budget(vram_budget)
-        self._require_idle("set_vram_budget")
+    def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None:
+        """Adjust VRAM cap at a step boundary, keeping already-pinned blocks intact."""
+        budget = _validate_vram_bytes(vram_bytes)
+        self._require_idle("set_vram_bytes")
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() first.")
 
         old_k = self._pinned_count
-        new_k = self._choose_pinned_count(budget, self._streaming_slots_per_layout)
+        new_k = self._choose_pinned_count(budget)
         if new_k == old_k:
-            self._vram_budget = budget
             return
 
         prealloc: dict[int, _Slot] = {}
@@ -794,20 +809,31 @@ class ModelLoader:
                     preallocated=prealloc,
                     cache_in_ram=cache_in_ram,
                 )
-            self._setup_overflow_slots(new_overflow, self._streaming_slots_per_layout)
+            self._setup_overflow_slots(new_overflow)
         except BaseException:
             self._cleanup_gpu_state()
             raise
 
         self._pinned_count = new_k
         self._streamed_by_mod_id = {id(u.module): u for u in new_overflow}
-        self._vram_budget = budget
 
     def unload(self) -> None:
         """Free all GPU weight buffers and restore `meta` placeholders."""
         self._require_idle("unload")
         if self._loaded:
             self._cleanup_gpu_state()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        self.unload()
 
     def set_adapters(
         self,
@@ -1039,7 +1065,7 @@ class ModelLoader:
     ) -> Iterator[None]:
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-        if self.is_all_resident:
+        if not self.is_offloaded:
             yield
             return
 
@@ -1093,9 +1119,10 @@ class ModelLoader:
             with self._device_ctx():
                 self._release_slot(slot, self._compute_stream())
 
-    def streamer_stats(self) -> dict[str, int]:
+    @property
+    def stats(self) -> ModelLoaderStats:
         with self._slot_lock:
-            return dict(self._stats)
+            return ModelLoaderStats(**self._stats)
 
 
 def _normalize_prefetch(
@@ -1187,7 +1214,7 @@ def stream[T: nn.Module](
         return
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-    if loader.is_all_resident:
+    if not loader.is_offloaded:
         yield from blocks
         return
 

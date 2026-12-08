@@ -13,6 +13,7 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     ModelLoader,
+    ModelLoaderStats,
     SafetensorsIndex,
     TicketRing,
     WeightCache,
@@ -153,23 +154,24 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
         tickets=ring,
     )
 
-    # 1) Streaming mode (`vram_budget=0` pins embed+head resident, streams all 4 blocks).
-    loader.load(vram_budget=0)
-    assert not loader.is_all_resident
+    # 1) Streaming mode (`vram_bytes=min_vram_bytes` pins embed+head resident, streams all 4 blocks).
+    assert loader.load(vram_bytes=loader.min_vram_bytes) is loader
+    assert loader.is_offloaded
     assert loader.pinned_block_count == 0
     assert loader.streamed_block_count == 4
 
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
-    assert loader.streamer_stats()["prefetches"] >= 3
-    assert loader.streamer_stats()["hits"] >= 3
+    assert isinstance(loader.stats, ModelLoaderStats)
+    assert loader.stats.prefetches >= 3
+    assert loader.stats.hits >= 3
 
     # Hot-swap LoRA in streaming mode -> updates resident head + invalidates streamed blocks!
     loader.set_adapters([adapter], [strengths])
     torch.testing.assert_close(_run_model(shell, x, loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # 2) Full-VRAM all-resident mode + selective LoRA hot-swap (only dirty weights reload).
-    loader.load(vram_budget=None, adapters=[])
-    assert loader.is_all_resident
+    loader.load(vram_bytes=None, adapters=[])
+    assert not loader.is_offloaded
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
     reads_before = host.stats.disk_reads
@@ -204,10 +206,11 @@ def test_weight_cache_variable_plain_fields_and_reload(tmp_path: Path) -> None:
         torch.testing.assert_close(bank.views["up"][eid, : expected_up.nbytes], expected_up)
         torch.testing.assert_close(bank.views["scale"][eid], raw_tensors[f"L0.e{eid}.scale"])
     bank.unload()
-    assert not bank.is_loaded
+    assert not bank.is_loaded and not bank.is_closed
     bank.load()
     assert bank.is_loaded
     bank.close()
+    assert bank.is_closed
 
 
 @GPU
@@ -225,7 +228,7 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
 
     shell = _MiniDit(dim=32, num_blocks=3)
     loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,), tickets=ring)
-    loader.load(vram_budget=None)
+    loader.load(vram_bytes=None)
 
     x_buf = torch.randn(2, 32, device=device)
     out_buf = torch.empty_like(x_buf)
