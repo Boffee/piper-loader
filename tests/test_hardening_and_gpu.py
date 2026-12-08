@@ -296,11 +296,10 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
         device=device,
         tickets=ring,
     )
-    assert loader.total_bytes > loader.resident_bytes or loader.total_bytes == loader.resident_bytes
-    assert loader.resident_bytes == loader.total_bytes
+    assert loader.resident_bytes == loader.full_vram_bytes
     # Transcoded Trellis->ConvRotInt8 accounts for both staging and active target bytes.
     raw_sum = sum(v.nbytes for v in i8_storage.values()) + sum(v.nbytes for v in tr_storage.values())
-    assert loader.total_bytes > raw_sum
+    assert loader.full_vram_bytes > raw_sum
     loader.load()
 
     assert isinstance(model.l0.weight, ConvRotInt8Tensor)
@@ -443,16 +442,26 @@ def test_transfer_to_tensor_validates_dst_and_model_loader_resets_budget() -> No
     with pytest.raises(ValueError, match="gradients"):
         host.transfer_to_tensor(wid, grad_dst, stream=1, tickets=ring)
 
-    # ModelLoader.unload() resets vram_budget, and load() rejects bool streaming_slots_per_layout.
+    # ModelLoader validates streaming_slots_per_layout in __init__, enforces strict vram_bytes
+    # even without offload blocks, and unloads cleanly on context-manager exit.
     m = nn.Linear(4, 4, bias=False)
     m.requires_grad_(False)
-    loader = ModelLoader(m, {"weight": src}, host=host, device="cpu", tickets=ring)
+    with pytest.raises(TypeError, match="streaming_slots_per_layout"):
+        ModelLoader(
+            m, {"weight": src}, host=host, device="cpu", tickets=ring, streaming_slots_per_layout=True  # type: ignore[arg-type]
+        )
     with pytest.raises(ValueError, match="streaming_slots_per_layout"):
-        loader.load(streaming_slots_per_layout=True)  # type: ignore[arg-type]
-    loader.load(vram_budget=1024)
-    assert loader.vram_budget == 1024
-    loader.unload()
-    assert loader.vram_budget is None
+        ModelLoader(
+            m, {"weight": src}, host=host, device="cpu", tickets=ring, streaming_slots_per_layout=0
+        )
+    with ModelLoader(m, {"weight": src}, host=host, device="cpu", tickets=ring) as loader:
+        with pytest.raises(ValueError, match="below minimum required"):
+            loader.load(vram_bytes=loader.min_vram_bytes - 1)
+        assert not loader.is_loaded
+        assert loader.load(vram_bytes=1024) is loader
+        assert loader.is_loaded and not loader.is_offloaded
+        assert loader.vram_bytes == loader.full_vram_bytes
+    assert not loader.is_loaded and loader.vram_bytes == 0
 
 
 def test_quantized_spec_property_active_type_and_inference_mode_probe() -> None:
@@ -486,8 +495,10 @@ def test_quantized_spec_property_active_type_and_inference_mode_probe() -> None:
     assert spec.resolved_active_type is _Active
     assert spec.needs_transcode is True
 
+    from piper_loader.quantized import register_quantized
+
     _, _, host = _fake_stack()
     with torch.inference_mode():
-        reg = piper_loader.register_quantized(host, spec)
+        reg = register_quantized(host, spec)
     assert reg.resolved_active_type is _Active
     assert reg.gpu_bytes == 32

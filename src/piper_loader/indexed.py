@@ -346,6 +346,10 @@ class IndexedFileTensor:
         d: dict[str, Any] = self._raw.stats()
         return IndexedFileTensorStats(**d)
 
+    @property
+    def is_closed(self) -> bool:
+        return bool(self._raw.stats()["closed"])
+
     def close(self) -> None:
         self._raw.close()
 
@@ -359,6 +363,8 @@ class IndexedFileTensor:
                 pass
 
     def __enter__(self) -> Self:
+        if self.is_closed:
+            raise RuntimeError("IndexedFileTensor has been closed.")
         return self
 
     def __exit__(

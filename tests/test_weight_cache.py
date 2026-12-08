@@ -243,9 +243,21 @@ def test_weight_cache_boundary_validation_and_atomic_load() -> None:
         tiny.load(vram_bytes=tiny.min_vram_bytes - 1)
     tiny.close()
 
-    # split_vram_budget tuple arity + HostStore.populate_gpu_tensor device-type guard.
+    # split_vram_budget validation (tuple arity, custom Budgetable bounds, empty targets)
+    # + HostStore.populate_gpu_tensor device-type guard.
+    class _BadBudgetable:
+        min_vram_bytes = -1
+        full_vram_bytes = 64
+
     with pytest.raises(ValueError, match="Budget bound tuple"):
         split_vram_budget([(1, 2, 3)], 10)  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="min_vram_bytes"):
+        split_vram_budget([_BadBudgetable()], 64)
+    with pytest.raises(ValueError, match="vram_bytes"):
+        split_vram_budget([], -1)
+    with pytest.raises(TypeError, match="vram_bytes"):
+        split_vram_budget([], True)  # type: ignore[arg-type]
+    assert split_vram_budget([], 0) == []
     with FakeTensorMode():
         fake_cuda = torch.empty((64,), dtype=torch.uint8, device="cuda:0")
         with pytest.raises(ValueError, match="must live on cpu"):
@@ -253,19 +265,20 @@ def test_weight_cache_boundary_validation_and_atomic_load() -> None:
 
 
 def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Path) -> None:
-    """Verify standalone dense-first ModelLoader + split_vram_budget across WeightCache and PageCache."""
+    """Verify uniform ModelLoader + WeightCache + PageCache budgeting via split_vram_budget."""
     torch.manual_seed(13)
 
     class _HybridNet(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.embed = nn.Linear(8, 8, bias=False)
-            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(2)])
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(3)])
 
     raw: dict[str, torch.Tensor] = {
         "embed.weight": torch.randn(8, 8),
         "blocks.0.weight": torch.randn(8, 8),
         "blocks.1.weight": torch.randn(8, 8),
+        "blocks.2.weight": torch.randn(8, 8),
     }
     for layer in range(2):
         for e in range(4):
@@ -280,9 +293,7 @@ def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Pat
         model = _HybridNet()
     _, ring, host = _fake_host()
     loader = ModelLoader(model, idx, host=host, device="cpu", offload=(model.blocks,), tickets=ring)
-    loader.load(vram_budget=None)
-    assert loader.is_loaded and loader.is_all_resident
-    assert loader.vram_bytes == loader.total_bytes
+    assert loader.min_vram_bytes < loader.full_vram_bytes
 
     caches = [
         WeightCache(
@@ -298,16 +309,16 @@ def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Pat
         for layer in range(2)
     ]
     kv_specs = {"k": ((16, 2, 16, 32), torch.bfloat16), "v": ((16, 2, 16, 32), torch.bfloat16)}
-    kv_bounds = PageCache.budget_bounds(kv_specs, max_active=2)
-    targets = [*caches, kv_bounds]
+    kv = PageCache(kv_specs, max_active=2, device="cpu")
+    targets = [loader, *caches, kv]
 
-    # None -> all-VRAM; 0 -> minimum offloaded; mid -> exact sum within budget; below min -> ValueError.
-    assert split_vram_budget(targets, None) == [None, None, None]
-    min_split = split_vram_budget(targets, 0)
-    assert min_split == [caches[0].min_vram_bytes, caches[1].min_vram_bytes, kv_bounds[0]]
-
-    combined_min = caches[0].min_vram_bytes + caches[1].min_vram_bytes + kv_bounds[0]
-    combined_full = caches[0].full_vram_bytes + caches[1].full_vram_bytes + kv_bounds[1]
+    # None -> all-VRAM; exact combined_min -> minimum offloaded; 0 or < combined_min -> ValueError.
+    assert split_vram_budget(targets, None) == [None, None, None, None]
+    combined_min = sum(t.min_vram_bytes for t in targets)
+    combined_full = sum(t.full_vram_bytes for t in targets)
+    assert split_vram_budget(targets, combined_min) == [t.min_vram_bytes for t in targets]
+    with pytest.raises(ValueError, match="combined min_vram_bytes"):
+        split_vram_budget(targets, 0)
     with pytest.raises(ValueError, match="combined min_vram_bytes"):
         split_vram_budget(targets, combined_min - 1)
     mid = (combined_min + combined_full) // 2
@@ -315,12 +326,21 @@ def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Pat
     assert all(b is not None for b in mid_split)
     assert sum(b for b in mid_split if b is not None) == mid
 
-    for b, c in zip(split_vram_budget(caches, None), caches, strict=True):
-        c.load(vram_bytes=b)
+    # Uniform load() across all three primitives + WeightCache context manager / is_closed contract.
+    for b, t in zip(split_vram_budget(targets, None), targets, strict=True):
+        assert t.load(vram_bytes=b) is t
+    assert loader.is_loaded and not loader.is_offloaded and loader.vram_bytes == loader.full_vram_bytes
+    assert kv.is_loaded and not kv.is_offloaded and kv.vram_bytes == kv.full_vram_bytes
     assert caches[0].fetch(torch.tensor([0, 3], dtype=torch.int32)).tolist() == [0, 3]
     torch.testing.assert_close(caches[0].views["up"][3], raw["layers.0.experts.3.up"])
+    kv.unload()
     for c in caches:
-        c.close()
+        with c:
+            assert not c.is_closed
+        assert c.is_closed and not c.is_loaded
+        with pytest.raises(RuntimeError, match="closed"):
+            with c:
+                pass
     loader.unload()
 
 
@@ -668,23 +688,23 @@ def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path
         model = _MiniMoE()
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
     loader = ModelLoader(model, idx, host=host, device=device, offload=(model.blocks,))
-    loader.load(vram_budget=None)
+    loader.load(vram_bytes=None)
 
     caches = [
         WeightCache(host, [{"w": idx[f"L{layer}.experts.{e}.w"]} for e in range(8)], max_active=2, device=device)
         for layer in range(2)
     ]
     kv_specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
-    kv_bounds = PageCache.budget_bounds(kv_specs, max_active=2)
+    kv = PageCache(kv_specs, max_active=2, device=device)
 
-    combined_min = sum(c.min_vram_bytes for c in caches) + kv_bounds[0]
-    combined_full = sum(c.full_vram_bytes for c in caches) + kv_bounds[1]
+    combined_min = sum(c.min_vram_bytes for c in caches) + kv.min_vram_bytes
+    combined_full = sum(c.full_vram_bytes for c in caches) + kv.full_vram_bytes
     rem_budget = (combined_min + combined_full) // 2
-    b0, b1, b_kv = split_vram_budget([caches[0], caches[1], kv_bounds], rem_budget)
+    b0, b1, b_kv = split_vram_budget([caches[0], caches[1], kv], rem_budget)
 
     caches[0].load(vram_bytes=b0)
     caches[1].load(vram_bytes=b1)
-    kv = PageCache(kv_specs, max_active=2, vram_bytes=b_kv, device=device)
+    kv.load(vram_bytes=b_kv)
     assert caches[0].is_offloaded and caches[1].is_offloaded and kv.is_offloaded
     assert caches[0].vram_bytes + caches[1].vram_bytes + kv.vram_bytes <= rem_budget
 
@@ -693,10 +713,12 @@ def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path
         torch.testing.assert_close(caches[0].views["w"][slots[1]].cpu(), raw["L0.experts.7.w"])
         caches[0].rebalance()
 
-    # Reload caches to full VRAM seamlessly.
+    # Reload caches and PageCache to full VRAM seamlessly.
     for c in caches:
         c.load(vram_bytes=None)
         assert not c.is_offloaded
+    kv.load(vram_bytes=None)
+    assert not kv.is_offloaded and kv.vram_bytes == kv.full_vram_bytes
     with torch.inference_mode():
         s = caches[1].fetch(torch.tensor([5], dtype=torch.int32, device=device))
         torch.testing.assert_close(caches[1].views["w"][int(s[0].item())].cpu(), raw["L1.experts.5.w"])

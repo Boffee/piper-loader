@@ -26,7 +26,12 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
         "k": ((8, 2, 16, 32), torch.bfloat16),
         "v": ((8, 2, 16, 32), torch.bfloat16),
     }
-    cache = PageCache(specs, max_active=4, vram_bytes=None, device="cpu")
+    cache = PageCache(specs, max_active=4, device="cpu")
+    assert not cache.is_loaded and not cache.is_offloaded
+    assert cache.vram_bytes == 0 and cache.host_bytes == 0
+    with pytest.raises(RuntimeError, match="not loaded"):
+        cache.fetch(torch.tensor([0], dtype=torch.int32))
+    assert cache.load(vram_bytes=None) is cache
     assert cache.is_loaded and not cache.is_offloaded
     assert cache.max_pages == 8 and cache.num_vram_slots == 8
     assert cache.host_bytes == 0
@@ -55,74 +60,94 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
     assert slots.tolist() == [-1, 0, 3, -1]
     cache.reset()
     cache.unload()
-    assert not cache.is_loaded
-    with pytest.raises(RuntimeError, match="unloaded"):
+    assert not cache.is_loaded and cache.vram_bytes == 0
+    with pytest.raises(RuntimeError, match="not loaded"):
         cache.fetch(torch.tensor([0], dtype=torch.int32))
+    # PageCache.unload() is reversible: reloading works and context manager unloads on exit.
+    with cache.load():
+        assert cache.is_loaded and cache.vram_bytes == cache.full_vram_bytes
+        assert cache.fetch(torch.tensor([0], dtype=torch.int32)).tolist() == [0]
+    assert not cache.is_loaded and cache.vram_bytes == 0
 
     # 2. Direct trellis_kv_storage_specs compatibility -> zero-copy TrellisKVPagePool.from_tensors!
     t_specs = trellis_kv_storage_specs(num_pages=6, kv_heads=2, head_dim=128, page_tokens=16, key_bpw=4, value_bpw=4)
-    t_cache = PageCache(t_specs, max_active=2, vram_bytes=None, device="cpu")
-    pool = TrellisKVPagePool.from_tensors(**t_cache.views, head_dim=128)
-    assert pool.num_pages == 6 and pool.page_tokens == 16
-    t_cache.unload()
+    with PageCache(t_specs, max_active=2, device="cpu").load() as t_cache:
+        pool = TrellisKVPagePool.from_tensors(**t_cache.views, head_dim=128)
+        assert pool.num_pages == 6 and pool.page_tokens == 16
+    assert not t_cache.is_loaded
 
 
-def test_page_cache_validation_and_fake_cuda_offload() -> None:
+def test_page_cache_validation_cpu() -> None:
     specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
 
     with pytest.raises(ValueError, match="at least one field"):
         PageCache({}, device="cpu")
-    min_b, full_b = PageCache.budget_bounds(specs, max_active=4)
+    cpu_cache = PageCache(specs, max_active=4, device="cpu")
+    min_b, full_b = cpu_cache.min_vram_bytes, cpu_cache.full_vram_bytes
     with pytest.raises(ValueError, match=f"below minimum required \\({min_b}\\)"):
-        PageCache(specs, max_active=4, vram_bytes=1, device="cpu")
+        cpu_cache.load(vram_bytes=0)
+    with pytest.raises(ValueError, match=f"below minimum required \\({min_b}\\)"):
+        cpu_cache.load(vram_bytes=1)
     with pytest.raises(ValueError, match="CUDA/ROCm GPU"):
-        PageCache(specs, max_active=4, vram_bytes=min_b, device="cpu")
+        cpu_cache.load(vram_bytes=min_b)
+    # Invalid reload leaves an already-loaded PageCache intact.
+    cpu_cache.load()
+    with pytest.raises(ValueError, match="below minimum required"):
+        cpu_cache.load(vram_bytes=min_b - 1)
+    assert cpu_cache.is_loaded and cpu_cache.vram_bytes == full_b
+    cpu_cache.unload()
 
     # Tiny cache where min_vram_bytes == full_vram_bytes reports min_vram_bytes even on CPU,
     # and all-VRAM put() validates admit type consistently with offloaded mode.
     tiny_specs = {"s": ((4,), torch.float32)}
-    t_min, t_full = PageCache.budget_bounds(tiny_specs, max_active=4)
+    tiny_c = PageCache(tiny_specs, max_active=4, device="cpu")
+    t_min, t_full = tiny_c.min_vram_bytes, tiny_c.full_vram_bytes
     assert t_min == t_full
     with pytest.raises(ValueError, match=f"below minimum required \\({t_min}\\)"):
-        PageCache(tiny_specs, max_active=4, vram_bytes=t_min - 1, device="cpu")
-    tiny_c = PageCache(tiny_specs, max_active=4, vram_bytes=None, device="cpu")
+        tiny_c.load(vram_bytes=t_min - 1)
+    tiny_c.load(vram_bytes=None)
     with pytest.raises(TypeError, match="admit"):
         tiny_c.put(torch.tensor([0], dtype=torch.int32), {"s": torch.zeros(1)}, admit=1)  # type: ignore[arg-type]
     tiny_c.unload()
 
+
+def test_page_cache_fake_cuda_offload_and_reload() -> None:
+    specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
+
     with FakeTensorMode():
-        probe = PageCache(specs, max_active=4, vram_bytes=None, device="cuda:0")
-        assert (probe.min_vram_bytes, probe.full_vram_bytes) == (min_b, full_b)
+        probe = PageCache(specs, max_active=4, device="cuda:0")
+        min_b, full_b = probe.min_vram_bytes, probe.full_vram_bytes
+        assert min_b < full_b
+        probe.load(vram_bytes=None)
         assert probe.vram_bytes == full_b
-        probe.unload()
 
         # Budgeting exactly full_vram_bytes fits all-VRAM without exceeding budget;
-        # one byte below forces offloading and still stays within budget.
-        exact = PageCache(specs, max_active=4, vram_bytes=full_b, device="cuda:0")
-        assert not exact.is_offloaded and exact.vram_bytes == full_b
-        exact.unload()
+        # one byte below forces offloading and still stays within budget (reloading in place!).
+        probe.load(vram_bytes=full_b)
+        assert not probe.is_offloaded and probe.vram_bytes == full_b
 
-        just_under = PageCache(specs, max_active=4, vram_bytes=full_b - 1, device="cuda:0")
-        assert just_under.is_offloaded and just_under.vram_bytes <= full_b - 1
-        just_under.unload()
+        probe.load(vram_bytes=full_b - 1)
+        assert probe.is_offloaded and probe.vram_bytes <= full_b - 1
+        probe.unload()
 
-        # split_vram_budget across two PageCaches at their exact combined full budget fits without overflow.
-        budgets = split_vram_budget([(min_b, full_b), (min_b, full_b)], vram_bytes=2 * full_b)
+        # split_vram_budget accepts unloaded PageCache instances directly without budget_bounds().
+        caches = [PageCache(specs, max_active=4, device="cuda:0") for _ in range(2)]
+        budgets = split_vram_budget(caches, vram_bytes=2 * full_b)
         assert budgets == [None, None]
-        caches = [PageCache(specs, max_active=4, vram_bytes=b, device="cuda:0") for b in budgets]
+        for c, b in zip(caches, budgets, strict=True):
+            c.load(vram_bytes=b)
         assert sum(c.vram_bytes for c in caches) == 2 * full_b
         for c in caches:
             c.unload()
 
+        off = PageCache(specs, max_active=4, device="cuda:0")
         with pytest.raises(ValueError, match="below minimum required"):
-            PageCache(specs, max_active=4, vram_bytes=64, device="cuda:0")
+            off.load(vram_bytes=64)
 
         mid = full_b // 2
-        off = PageCache(specs, max_active=4, vram_bytes=mid, device="cuda:0")
-        assert off.is_offloaded
-        assert off.vram_bytes <= mid
-        assert off.host_bytes == 32 * off.record_stride
-        assert off.num_vram_slots < 32
+        off.load(vram_bytes=mid)
+        assert off.is_offloaded and off.vram_bytes <= mid
+        assert off.host_bytes == 32 * off.record_stride and off.num_vram_slots < 32
 
         pool = TrellisKVPagePool.from_tensors(**off.views, head_dim=128)
         assert pool.num_pages == off.num_vram_slots
@@ -170,9 +195,9 @@ def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
         key_bpw=4,
         value_bpw=4,
     )
-    ref_cache = PageCache(specs, max_active=4, vram_bytes=None, device=device)
+    ref_cache = PageCache(specs, max_active=4, device=device).load(vram_bytes=None)
     tight_budget = ref_cache.full_vram_bytes // 3
-    off_cache = PageCache(specs, max_active=4, vram_bytes=tight_budget, device=device)
+    off_cache = PageCache(specs, max_active=4, device=device).load(vram_bytes=tight_budget)
     assert not ref_cache.is_offloaded and off_cache.is_offloaded
     assert off_cache.num_vram_slots < max_pages and off_cache.vram_bytes <= tight_budget
 
@@ -247,11 +272,8 @@ def test_gpu_page_cache_compile_fullgraph() -> None:
     """Verify offloaded PageCache put + fetch traces cleanly under torch.compile(fullgraph=True)."""
     device = torch.device("cuda:0")
     specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
-    full = PageCache(specs, max_active=2, vram_bytes=None, device=device)
-    budget = full.full_vram_bytes // 2
-    full.unload()
-
-    cache = PageCache(specs, max_active=2, vram_bytes=budget, device=device)
+    cache = PageCache(specs, max_active=2, device=device)
+    cache.load(vram_bytes=cache.full_vram_bytes // 2)
     assert cache.is_offloaded
     staging = cache.allocate_staging(num_pages=1)
 

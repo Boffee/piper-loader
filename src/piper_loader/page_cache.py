@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import TracebackType
+from typing import Self
 
 import torch
 from piper_kernels.cache import SlotCache, TieredSlab, cache_fetch_, cache_put_
@@ -86,26 +88,15 @@ class PageCache:
     or plain `{name: ((max_pages, ...), dtype)}` mappings with zero attention coupling.
     """
 
-    @staticmethod
-    def budget_bounds(
-        specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64
-    ) -> tuple[int, int]:
-        """Return `(min_vram_bytes, full_vram_bytes)` for `split_vram_budget()` without allocating."""
-        max_pages, layout = _extract_page_specs(specs)
-        num_scratch = min(require_pos_int(max_active, "max_active"), max_pages)
-        return _page_budget_bounds(max_pages, num_scratch, layout.record_stride)
-
     def __init__(
         self,
         specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
         *,
         max_active: int = 64,
-        vram_bytes: int | None = None,
         device: torch.device | str = "cuda",
     ) -> None:
         max_pages, layout = _extract_page_specs(specs)
         num_scratch = min(require_pos_int(max_active, "max_active"), max_pages)
-        budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
 
         self.device = resolve_device(device)
         self._layout = layout
@@ -125,41 +116,25 @@ class PageCache:
         self._host_bytes = 0
         self._loaded = False
 
-        self._allocate(budget)
-
-    def _allocate(self, budget: int | None) -> None:
+    def _load_all_vram(self) -> None:
         stride = self._layout.record_stride
-        if budget is None or budget >= self._full_vram_bytes:
-            with torch.inference_mode(False):
-                backing = torch.empty((self._max_pages + 1, stride), dtype=torch.uint8, device=self.device)
-                dev_slab = backing[: self._max_pages]
-                slot_map = torch.arange(self._max_pages, dtype=torch.int32, device=self.device)
-                views = self._layout.make_views(dev_slab)
-            self._dev_backing, self._dev_slab, self._views, self._slot_map = (
-                backing,
-                dev_slab,
-                views,
-                slot_map,
-            )
-            self._vram_bytes = allocated_device_bytes((backing, slot_map))
-            self._loaded = True
-            return
-
-        if budget < self._min_vram_bytes:
-            raise ValueError(
-                f"vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
-                f"max_active={self._max_active} scratch pages and directory metadata."
-            )
-        if self.device.type not in ("cuda", "meta"):
-            raise ValueError(
-                f"Offloaded PageCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
-            )
-        num_resident = _plan_resident_slots(
-            max_pages=self._max_pages,
-            num_scratch=self._max_active,
-            record_stride=stride,
-            vram_bytes=budget,
+        with torch.inference_mode(False):
+            backing = torch.empty((self._max_pages + 1, stride), dtype=torch.uint8, device=self.device)
+            dev_slab = backing[: self._max_pages]
+            slot_map = torch.arange(self._max_pages, dtype=torch.int32, device=self.device)
+            views = self._layout.make_views(dev_slab)
+        self._dev_backing, self._dev_slab, self._views, self._slot_map = (
+            backing,
+            dev_slab,
+            views,
+            slot_map,
         )
+        self._vram_bytes = allocated_device_bytes((backing, slot_map))
+        self._host_bytes = 0
+        self._loaded = True
+
+    def _load_offloaded(self, num_resident: int) -> None:
+        stride = self._layout.record_stride
         with torch.inference_mode(False):
             host_slab = alloc_host_slab((self._max_pages, stride), self.device)
             dev_slab = torch.empty(
@@ -179,9 +154,37 @@ class PageCache:
         self._vram_bytes = allocated_device_bytes((dev_slab,), (slot_cache,))
         self._host_bytes, self._loaded = int(host_slab.nbytes), True
 
+    def load(self, *, vram_bytes: int | None = None) -> Self:
+        """Allocate VRAM (and pinned host RAM if `vram_bytes` requires offloading)."""
+        budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
+        num_resident: int | None = None
+        if budget is not None and budget < self._full_vram_bytes:
+            if budget < self._min_vram_bytes:
+                raise ValueError(
+                    f"vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
+                    f"max_active={self._max_active} scratch pages and directory metadata."
+                )
+            if self.device.type not in ("cuda", "meta"):
+                raise ValueError(
+                    f"Offloaded PageCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
+                )
+            num_resident = _plan_resident_slots(
+                max_pages=self._max_pages,
+                num_scratch=self._max_active,
+                record_stride=self._layout.record_stride,
+                vram_bytes=budget,
+            )
+        if self._loaded:
+            self.unload()
+        if num_resident is None:
+            self._load_all_vram()
+        else:
+            self._load_offloaded(num_resident)
+        return self
+
     def _require_loaded(self, op: str) -> None:
         if not self._loaded:
-            raise RuntimeError(f"PageCache is unloaded; cannot call {op}().")
+            raise RuntimeError(f"PageCache is not loaded; call load() before {op}().")
 
     @property
     def is_loaded(self) -> bool:
@@ -320,3 +323,15 @@ class PageCache:
         self._dev_backing = self._dev_slab = self._host_slab = self._cache = self._views = self._slot_map = None
         self._vram_bytes = self._host_bytes = 0
         self._loaded = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        self.unload()

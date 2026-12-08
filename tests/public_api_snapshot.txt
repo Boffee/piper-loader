@@ -1,12 +1,10 @@
 class Adapter:
   classmethod from_state_dict(cls, state_dict: Mapping[str, AdapterValue], *, allow_partial_targets: bool = False, name: str = '') -> Adapter
   def __init__(self, targets: Mapping[str, TargetContribution], *, allow_partial_targets: bool = False, name: str = '') -> None
-class AdapterPlan:
-  def __init__(self, epoch: int, per_param: Mapping[str, tuple[PlannedTerm, ...]]) -> None
-  field epoch: int
-  field per_param: Mapping[str, tuple[PlannedTerm, ...]]
-  property affected_params -> frozenset[str]
 type AdapterStrength = float | Mapping[str, float]
+class Budgetable(Protocol):
+  property full_vram_bytes -> int
+  property min_vram_bytes -> int
 class CheckpointError(RuntimeError):
 type CheckpointValue = torch.Tensor | FileSlice | QuantizedSpec
 class CollectiveGroup:
@@ -105,6 +103,7 @@ class IndexedFileTensor:
   def numel(self) -> int
   def wait(self, ticket: GatherTicket) -> torch.Tensor
   property dtype -> torch.dtype
+  property is_closed -> bool
   property ndim -> int
   property row_bytes -> int
   property shape -> tuple[int, ...]
@@ -125,29 +124,39 @@ class IndexedFileTensorStats:
   field row_bytes: int
   field total_rows: int
 class ModelLoader:
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), tickets: TicketRing | None = None) -> None
-  def load(self, *, vram_budget: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True, streaming_slots_per_layout: int = 2) -> None
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
+  def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
-  def set_vram_budget(self, vram_budget: int | None, *, cache_in_ram: bool = True) -> None
-  def streamer_stats(self) -> dict[str, int]
+  def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
   def unload(self) -> None
   property adapter_epoch -> int
   property bound_names -> frozenset[str]
-  property is_all_resident -> bool
+  property full_vram_bytes -> int
   property is_loaded -> bool
+  property is_offloaded -> bool
   property min_vram_bytes -> int
   property pinned_block_count -> int
   property resident_bytes -> int
+  property stats -> ModelLoaderStats
   property streamed_block_count -> int
-  property total_bytes -> int
-  property vram_budget -> int | None
   property vram_bytes -> int
+class ModelLoaderStats:
+  def __init__(self, hits: int, misses: int, prefetches: int, evictions: int) -> None
+  field evictions: int
+  field hits: int
+  field misses: int
+  field prefetches: int
 const PIPER_QUANT_FORMAT_VERSION = 3
 const PIPER_QUANT_METADATA_KEY = 'piper_quantization'
 class PageCache:
-  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, vram_bytes: int | None = None, device: torch.device | str = 'cuda') -> None
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
+  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, device: torch.device | str = 'cuda') -> None
   def allocate_staging(self, num_pages: int = 1) -> PageStaging
   def fetch(self, page_ids: torch.Tensor) -> torch.Tensor
+  def load(self, *, vram_bytes: int | None = None) -> Self
   def put(self, page_ids: torch.Tensor, sources: PageStaging | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
   def reset(self) -> None
   def unload(self) -> None
@@ -163,7 +172,6 @@ class PageCache:
   property slot_map -> torch.Tensor
   property views -> Mapping[str, torch.Tensor]
   property vram_bytes -> int
-  staticmethod budget_bounds(specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64) -> tuple[int, int]
 class PageStaging:
   def __init__(self, slab: torch.Tensor, views: Mapping[str, torch.Tensor]) -> None
   field slab: torch.Tensor
@@ -182,16 +190,6 @@ class QuantizedSpec:
   property needs_transcode -> bool
   property resolved_active_type -> type[Any]
   property shape -> tuple[int, ...]
-class RegisteredQuantized:
-  def __init__(self, spec: QuantizedSpec, slot_names: tuple[str, ...], slot_weight_ids: tuple[int, ...], slot_shapes: tuple[tuple[int, ...], ...], slot_dtypes: tuple[torch.dtype, ...], resolved_active_type: type[Any], gpu_bytes: int) -> None
-  field gpu_bytes: int
-  field resolved_active_type: type[Any]
-  field slot_dtypes: tuple[torch.dtype, ...]
-  field slot_names: tuple[str, ...]
-  field slot_shapes: tuple[tuple[int, ...], ...]
-  field slot_weight_ids: tuple[int, ...]
-  field spec: QuantizedSpec
-  property total_storage_bytes -> int
 class SafetensorsIndex:
   classmethod open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex
   def __contains__(self, key: object) -> bool
@@ -214,6 +212,8 @@ class TicketRing:
   def wait_on_stream(self, stream: int, ticket: int) -> None
   property device_id -> int | None
 class WeightCache:
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
   def __init__(self, host: HostStore, items: Sequence[Mapping[str, WeightCacheSource]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15) -> None
   def clear_scratch(self) -> None
   def close(self) -> None
@@ -227,6 +227,7 @@ class WeightCache:
   def unload(self) -> None
   property full_vram_bytes -> int
   property host_bytes -> int
+  property is_closed -> bool
   property is_loaded -> bool
   property is_offloaded -> bool
   property max_active -> int
@@ -239,18 +240,14 @@ class WeightCache:
   property vram_bytes -> int
 type WeightCacheSource = torch.Tensor | FileSlice | QuantizedSpec | QuantizedWeight
 type WeightSource = torch.Tensor | FileSlice
-def allocate_quantized_buffers(reg: RegisteredQuantized, device: torch.device) -> tuple[dict[str, torch.Tensor], torch.Tensor]
-def build_adapter_plan(adapters: Sequence[Adapter], strengths: Sequence[AdapterStrength] | None, *, known_params: frozenset[str], aliases: Mapping[str, str] | None = None) -> AdapterPlan
 def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
 def default_host_budgets() -> tuple[int, int]
 def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | WeightMetadataSpec]) -> str
 def fold_quantized_checkpoint(state: Mapping[str, CheckpointValue], quantized: Mapping[str, WeightMetadataSpec]) -> dict[str, CheckpointValue]
 def open_checkpoint(source: str | Path | SafetensorsIndex, *, allow_external_symlinks: bool = True) -> dict[str, CheckpointValue]
 def prepare_quantized_export(state: Mapping[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict[str, str]]
-def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuantized
-def register_quantized_tensor(host: HostStore, weight: torch.Tensor, *, active_type: type[Any] | None = None) -> RegisteredQuantized
 def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
-def split_vram_budget(targets: Sequence[_Budgetable | tuple[int, int]], vram_bytes: int | None) -> list[int | None]
+def split_vram_budget(targets: Sequence[Budgetable | tuple[int, int]], vram_bytes: int | None) -> list[int | None]
 def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
 def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]

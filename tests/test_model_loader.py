@@ -106,10 +106,10 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     # each double block = 2 * (16*32*4) = 4096 B (x3 = 12288 B)
     # each single block = 2 * (16*16*4) = 2048 B (x3 = 6144 B)
     assert loader.resident_bytes == 2048
-    assert loader.total_bytes == 2048 + 3 * 4096 + 3 * 2048
+    assert loader.full_vram_bytes == 2048 + 3 * 4096 + 3 * 2048
     # min_vram_bytes = resident (2048) + 2*4096 (double ping-pong) + 2*2048 (single ping-pong)
     assert loader.min_vram_bytes == 2048 + 2 * 4096 + 2 * 2048
-    assert not loader.is_loaded
+    assert not loader.is_loaded and not loader.is_offloaded
     assert "rope_scale" not in loader.bound_names
     assert "moe.experts.0.w" not in loader.bound_names
 
@@ -117,29 +117,30 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     with pytest.raises(RuntimeError, match="not loaded"):
         shell(x, loader=loader)
 
-    # 1) Hybrid budget: pin 2 double blocks, stream remaining 1 double + 3 single blocks.
-    # Needed for K=2: resident(2048) + 2*double(8192) + 1*double_slot(4096) + 2*single_slots(4096) = 18432 B.
-    # K=3 needs: resident(2048) + 3*double(12288) + 2*single_slots(4096) = 18432 B (fits K=3!).
-    loader.load(vram_budget=18432)
-    assert loader.is_loaded and not loader.is_all_resident
+    # 1) Hybrid budget: pin 3 double blocks, stream remaining 3 single blocks.
+    # K=3 needs: resident(2048) + 3*double(12288) + 2*single_slots(4096) = 18432 B.
+    assert loader.load(vram_bytes=18432) is loader
+    assert loader.is_loaded and loader.is_offloaded
     assert loader.pinned_block_count == 3  # all 3 double_blocks pinned!
     assert loader.streamed_block_count == 3  # all 3 single_blocks streamed!
     assert shell.double_blocks[0].fc1.weight.device.type == "cpu"
     assert shell.single_blocks[0].fc1.weight.device.type == "meta"
     torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
     # Cross-list boundary prefetch (double_blocks[2] -> single_blocks[0]) + intra-list prefetches!
-    assert loader.streamer_stats()["prefetches"] >= 3
-    assert loader.streamer_stats()["hits"] >= 3
+    assert loader.stats.prefetches >= 3
+    assert loader.stats.hits >= 3
 
-    # 2) Budget pinning exactly 1 double block:
-    # K=1 needs: 2048 + 4096 + 2*4096 (2 double overflow) + 2*2048 (3 single overflow) = 18432 -> wait:
-    # K=1 needs 2048 + 4096 + 8192 + 4096 = 18432 (same as K=3!), so budget < 18432 drops to K=0.
-    # Let's test K=4 (all 3 double + 1 single pinned, 2 single streamed):
-    # K=4 needs: 2048 + 12288 + 2048 + 2*2048 = 20480 B; K=6 (all) = 20480 B.
-    # Shrink budget to 0 -> streams all 6 blocks; embed & head stay resident!
-    loader.set_vram_budget(0)
+    # 2) Shrink budget to min_vram_bytes -> streams all 6 blocks; embed & head stay resident!
+    #    Strict cap rejects budgets below min_vram_bytes (including 0) without disturbing state.
+    with pytest.raises(ValueError, match="below minimum required"):
+        loader.set_vram_bytes(0)
+    with pytest.raises(ValueError, match="below minimum required"):
+        loader.set_vram_bytes(loader.min_vram_bytes - 1)
+    assert loader.pinned_block_count == 3
+    loader.set_vram_bytes(loader.min_vram_bytes)
     assert loader.pinned_block_count == 0
     assert loader.streamed_block_count == 6
+    assert loader.vram_bytes == loader.min_vram_bytes
     assert shell.embed.weight.device.type == "cpu"
     assert shell.head.weight.device.type == "cpu"
     assert shell.double_blocks[0].fc1.weight.device.type == "meta"
@@ -147,8 +148,8 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
 
     # 3) Grow back to all-resident from Tier 2a RAM with 0 additional disk reads!
     reads_before = host.stats.disk_reads
-    loader.set_vram_budget(None)
-    assert loader.is_all_resident
+    loader.set_vram_bytes(None)
+    assert not loader.is_offloaded
     assert loader.pinned_block_count == 6
     assert loader.streamed_block_count == 0
     assert host.stats.disk_reads == reads_before
@@ -226,7 +227,7 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
     )
     # embed = 1024B; each block = 2048B.
     # K=1 pinned + 2 ping-pong slots (for blocks 1..3) = 1024 + 2048 + 4096 = 7168 B.
-    loader.load(vram_budget=7168)
+    loader.load(vram_bytes=7168)
     assert loader.pinned_block_count == 1
     assert loader.streamed_block_count == 3
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
@@ -238,12 +239,12 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
         torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Grow budget while adapter is active -> newly pinned blocks keep merged adapter weights!
-    loader.set_vram_budget(None)
-    assert loader.is_all_resident
+    loader.set_vram_bytes(None)
+    assert not loader.is_offloaded
     torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Shrink back to streaming and clear adapter -> streamed meta slot resets cleanly to meta!
-    loader.set_vram_budget(0)
+    loader.set_vram_bytes(loader.min_vram_bytes)
     loader.set_adapters([])
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
 
@@ -270,10 +271,9 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
     loader = ModelLoader(shell, idx, host=host, device="cpu", offload=(shell.block,), tickets=ring)
     # Tied lm_head does not double-count resident_bytes.
     assert loader.resident_bytes == w_emb.nbytes
-    loader.load(vram_budget=0)
+    loader.load(vram_bytes=loader.min_vram_bytes)
     assert shell.lm_head.weight is shell.embed.weight
     torch.testing.assert_close(shell.lm_head.weight.data, w_emb)
-    # Warm the streamed block once so both weights are cached in HostStore Tier 2a.
     with use(shell.block, loader):
         torch.testing.assert_close(shell.block.weight.data, w_blk)
 
@@ -287,7 +287,7 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
 
     # Re-loading serves BOTH weights from warm HostStore RAM with 0 disk reads!
     reads_before = host.stats.disk_reads
-    loader.load(vram_budget=None)
+    loader.load(vram_bytes=None)
     assert host.stats.disk_reads == reads_before
     assert shell.lm_head.weight is shell.embed.weight
 
@@ -312,7 +312,7 @@ def test_tied_state_dict_coalescing_and_alias_adapters() -> None:
         sd_shell, sd, host=host, device="cpu", offload=(sd_shell.block,), tickets=ring
     )
     assert sd_loader.resident_bytes == w_emb.nbytes
-    sd_loader.load(vram_budget=None)
+    sd_loader.load(vram_bytes=None)
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
 
     delta = torch.ones_like(w_emb)
@@ -364,9 +364,15 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     _, ring, host = _fake_host()
 
     loader = ModelLoader(
-        ref, idx, host=host, device="cpu", offload=(ref.double_blocks, ref.single_blocks), tickets=ring
+        ref,
+        idx,
+        host=host,
+        device="cpu",
+        offload=(ref.double_blocks, ref.single_blocks),
+        tickets=ring,
+        streaming_slots_per_layout=1,
     )
-    loader.load(vram_budget=0, streaming_slots_per_layout=1)
+    loader.load(vram_bytes=loader.min_vram_bytes)
 
     # One-shot generator passed to `next=` must be rejected loudly without consuming block 0.
     gen = (b for b in ref.single_blocks)
@@ -418,7 +424,7 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     # Once prefetch finishes, entering block 0 hits the completed slot cleanly!
     with use(ref.double_blocks[0], loader):
         pass
-    assert loader.streamer_stats()["hits"] == 1
+    assert loader.stats.hits == 1
 
 
 def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None:
@@ -428,9 +434,15 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     _, ring, host = _fake_host()
 
     loader = ModelLoader(
-        ref, idx, host=host, device="cpu", offload=(ref.double_blocks, ref.single_blocks), tickets=ring
+        ref,
+        idx,
+        host=host,
+        device="cpu",
+        offload=(ref.double_blocks, ref.single_blocks),
+        tickets=ring,
+        streaming_slots_per_layout=1,
     )
-    loader.load(vram_budget=0, streaming_slots_per_layout=1)
+    loader.load(vram_bytes=loader.min_vram_bytes)
 
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
     ctx_entered = threading.Event()
@@ -490,16 +502,29 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
         ModelLoader(ref, idx, host=host, device="cpu", offload=(unrelated,))
 
     loader = ModelLoader(
-        ref, idx, host=host, device="cpu", offload=(ref.double_blocks,), tickets=ring
+        ref,
+        idx,
+        host=host,
+        device="cpu",
+        offload=(ref.double_blocks,),
+        tickets=ring,
+        streaming_slots_per_layout=1,
     )
-    with pytest.raises(ValueError, match="vram_budget"):
-        loader.load(vram_budget=-1)
-    with pytest.raises(TypeError, match="vram_budget"):
-        loader.load(vram_budget=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="vram_bytes"):
+        loader.load(vram_bytes=-1)
+    with pytest.raises(TypeError, match="vram_bytes"):
+        loader.load(vram_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="below minimum required"):
+        loader.load(vram_bytes=0)
     with pytest.raises(RuntimeError, match="not loaded"):
-        loader.set_vram_budget(0)
+        loader.set_vram_bytes(loader.min_vram_bytes)
 
-    loader.load(vram_budget=0)
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    assert loader.is_offloaded
+    # Invalid reload on an already-loaded loader must leave existing loaded state intact.
+    with pytest.raises(ValueError, match="below minimum required"):
+        loader.load(vram_bytes=loader.min_vram_bytes - 1)
+    assert loader.is_loaded and loader.is_offloaded
 
     # Foreign module passed to use() rejected.
     with pytest.raises(ValueError, match="does not belong"), use(unrelated, loader):
@@ -510,7 +535,7 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
             loader.unload()
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
-            loader.set_vram_budget(None)
+            loader.set_vram_bytes(None)
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
             loader.set_adapters([])
         _ = blk(torch.randn(1, 16))
@@ -638,18 +663,18 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
         def transcode_into(self, target: torch.Tensor) -> None:
             target.as_subclass(torch.Tensor).fill_(float(self._meta.get("fill", 0.0)))
 
-    # 1) Instance @property `default_active_type` counted in total_bytes even when active_type=None,
-    #    AND two offloaded blocks with different compressed payload sizes get distinct layout_sigs!
-    class _TwoQBlocks(nn.Module):
+    # 1) Instance @property `default_active_type` counted in full_vram_bytes even when active_type=None,
+    #    AND offloaded blocks with different compressed payload sizes get distinct layout_sigs!
+    class _FourQBlocks(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False)])
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(4)])
             self.opt = nn.Linear(8, 8, bias=False)
             self.opt.weight = nn.Parameter(torch.empty(8, 8, device="meta"), requires_grad=False)
             self.requires_grad_(False)
 
     _, ring, host = _fake_host()
-    m = _TwoQBlocks()
+    m = _FourQBlocks()
     spec0 = QuantizedSpec(
         _FakeQuantWrapper,
         {"packed": torch.zeros(16, dtype=torch.uint8)},
@@ -662,15 +687,24 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
     )
     loader = ModelLoader(
         m,
-        {"blocks.0.weight": spec0, "blocks.1.weight": spec1, "opt.weight": None},
+        {
+            "blocks.0.weight": spec0,
+            "blocks.1.weight": spec1,
+            "blocks.2.weight": spec0,
+            "blocks.3.weight": spec1,
+            "opt.weight": None,
+        },
         host=host,
         device="cpu",
         offload=(m.blocks,),
         tickets=ring,
+        streaming_slots_per_layout=1,
     )
-    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B.
-    assert loader.total_bytes == (16 + 256) + (32 + 256)
-    loader.load(vram_budget=0)
+    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B (2 blocks of each layout).
+    assert loader.min_vram_bytes == (16 + 256) + (32 + 256)
+    assert loader.full_vram_bytes == 2 * ((16 + 256) + (32 + 256))
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    assert loader.is_offloaded
 
     # Streaming block 0 then block 1 must NOT overflow block 0's 16B slot with block 1's 32B payload!
     with use(m.blocks[0], loader):
@@ -800,7 +834,7 @@ def test_gpu_torch_compile_fullgraph_dynamic_zero_recompiles_on_ping_pong(
         device=device,
         offload=(shell.blocks,),
     )
-    loader.load(vram_budget=0)  # 2 ping-pong slots shared across 4 blocks!
+    loader.load(vram_bytes=loader.min_vram_bytes)  # 2 ping-pong slots shared across 4 blocks!
 
     compile_counts = [0] * 4
 
@@ -886,9 +920,10 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         loader1 = ModelLoader(
             m1, idx, host=host, device=d1, offload=(m1.double_blocks, m1.single_blocks)
         )
-        loader0.load(vram_budget=None)
-        loader1.load(vram_budget=0)
+        loader0.load(vram_bytes=None)
+        loader1.load(vram_bytes=loader1.min_vram_bytes)
         assert torch.cuda.current_device() == 0
+        assert not loader0.is_offloaded and loader1.is_offloaded
         assert m0.embed.weight.device == d0 and m1.embed.weight.device == d1
 
         x0, x1 = x_cpu.to(d0), x_cpu.to(d1)
@@ -911,8 +946,8 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         torch.testing.assert_close(y0_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(y1_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
 
-        loader1.set_vram_budget(None)
-        assert loader1.is_all_resident and torch.cuda.current_device() == 0
+        loader1.set_vram_bytes(None)
+        assert not loader1.is_offloaded and torch.cuda.current_device() == 0
         loader0.unload()
         loader1.unload()
         assert torch.cuda.current_device() == 0
@@ -948,12 +983,10 @@ def _make_direct_trellis_spec(
     )
 
 
-class _TwoBlockLinear(nn.Module):
+class _ThreeBlockLinear(nn.Module):
     def __init__(self, in_f: int = 64, rows: int = 16) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList(
-            [nn.Linear(in_f, rows, bias=False), nn.Linear(in_f, rows, bias=False)]
-        )
+        self.blocks = nn.ModuleList([nn.Linear(in_f, rows, bias=False) for _ in range(3)])
 
 
 def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
@@ -983,30 +1016,36 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     for tag, bad_ro, nbytes, match in bad_cases:
         good_spec = _make_direct_trellis_spec(valid_ro, valid_bytes, tmp_path / f"{tag}_good.safetensors")
         bad_spec = _make_direct_trellis_spec(bad_ro, nbytes, tmp_path / f"{tag}_bad.safetensors")
-        for budget in (None, 0):
+        for offloaded in (False, True):
             with torch.device("meta"):
-                shell = _TwoBlockLinear(in_f, rows)
+                shell = _ThreeBlockLinear(in_f, rows)
             loader = ModelLoader(
                 shell,
-                {"blocks.0.weight": good_spec, "blocks.1.weight": bad_spec},
+                {
+                    "blocks.0.weight": good_spec,
+                    "blocks.1.weight": good_spec,
+                    "blocks.2.weight": bad_spec,
+                },
                 host=host,
                 device="cpu",
                 offload=shell.blocks,
+                streaming_slots_per_layout=1,
             )
+            assert not offloaded or loader.min_vram_bytes < loader.full_vram_bytes
             with pytest.raises(ValueError, match=match):
-                loader.load(vram_budget=budget)
+                loader.load(vram_bytes=loader.min_vram_bytes if offloaded else None)
             assert not loader.is_loaded
 
         # Direct host=None quantized meta materialization fallback must also validate row_offsets.
         ad_plan = build_adapter_plan(
-            [Adapter.from_state_dict({"blocks.1.weight": bad_spec})],
+            [Adapter.from_state_dict({"blocks.2.weight": bad_spec})],
             [1.0],
-            known_params=frozenset({"blocks.1.weight"}),
+            known_params=frozenset({"blocks.2.weight"}),
         )
         with pytest.raises(ValueError, match=match):
             apply_terms_in_place(
                 torch.empty((rows, in_f), dtype=torch.bfloat16, device="meta"),
-                ad_plan.per_param["blocks.1.weight"],
+                ad_plan.per_param["blocks.2.weight"],
                 is_meta_target=True,
                 device=torch.device("cpu"),
                 host=None,
@@ -1030,7 +1069,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
 
     monkeypatch.setattr(host, "read_cpu_tensor", _counting_read)
     with torch.device("meta"):
-        shell = _TwoBlockLinear(in_f, rows)
+        shell = _ThreeBlockLinear(in_f, rows)
     loader = ModelLoader(
         shell,
         {"blocks.0.weight": s0, "blocks.1.weight": s1},
@@ -1038,12 +1077,11 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
         device="cpu",
         offload=shell.blocks,
     )
-    loader.load(vram_budget=None, cache_in_ram=False)
+    loader.load(vram_bytes=None, cache_in_ram=False)
     assert read_calls == 2
-    for _ in range(3):
-        for blk in shell.blocks:
-            with use(blk, loader):
-                assert isinstance(blk.weight, ConvRotTrellisTensor)
+    for blk in shell.blocks[:2]:
+        with use(blk, loader):
+            assert isinstance(blk.weight, ConvRotTrellisTensor)
     assert read_calls == 2
     loader.unload()
 
@@ -1054,27 +1092,27 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     _make_direct_trellis_spec(torch.zeros(rows + 1, dtype=torch.int32), valid_bytes, p1)
     os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
     with pytest.raises(ValueError, match="multiples of 4"):
-        loader.load(vram_budget=None, cache_in_ram=False)
+        loader.load(vram_bytes=None, cache_in_ram=False)
     assert not loader.is_loaded
 
     os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns + 1_000_000_000))
     with pytest.raises(CheckpointError, match="changed on disk"):
-        loader.load(vram_budget=None, cache_in_ram=False)
+        loader.load(vram_bytes=None, cache_in_ram=False)
     assert not loader.is_loaded
 
 
 class _DualLayoutModel(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, n_blocks: int = 3) -> None:
         super().__init__()
         self.stem = nn.Linear(16, 16, bias=False)
-        self.a_blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(3)])
-        self.b_blocks = nn.ModuleList([nn.Linear(16, 32, bias=False) for _ in range(3)])
+        self.a_blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(n_blocks)])
+        self.b_blocks = nn.ModuleList([nn.Linear(16, 32, bias=False) for _ in range(n_blocks)])
 
 
 def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     """`use(..., prefetch=[...])` prefetches multi-layout targets and prevents self-eviction."""
     torch.manual_seed(77)
-    ref = _DualLayoutModel()
+    ref = _DualLayoutModel(n_blocks=4)
     weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     x = torch.randn(2, 16)
 
@@ -1082,22 +1120,23 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     host = HostStore(rt, max_pinned_bytes=4 << 20, max_private_bytes=0)
 
     with torch.device("meta"):
-        shell = _DualLayoutModel()
+        shell = _DualLayoutModel(n_blocks=4)
     loader = ModelLoader(
         shell,
         weights,
         host=host,
         device="cpu",
         offload=[shell.a_blocks, shell.b_blocks],
+        streaming_slots_per_layout=2,
     )
-    loader.load(vram_budget=0, streaming_slots_per_layout=2)
+    loader.load(vram_bytes=loader.min_vram_bytes)
 
     # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
     with use(shell.stem, loader, prefetch=[shell.a_blocks[0], shell.b_blocks[0]]):
         y_stem = shell.stem(x)
     torch.testing.assert_close(y_stem, ref.stem(x))
-    assert loader.streamer_stats()["prefetches"] == 2
-    assert loader.streamer_stats()["misses"] == 0
+    assert loader.stats.prefetches == 2
+    assert loader.stats.misses == 0
 
     with use(shell.a_blocks[0], loader):
         y_a0 = shell.a_blocks[0](x)
@@ -1105,44 +1144,69 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
         y_b0 = shell.b_blocks[0](x)
     torch.testing.assert_close(y_a0, ref.a_blocks[0](x))
     torch.testing.assert_close(y_b0, ref.b_blocks[0](x))
-    assert loader.streamer_stats()["hits"] == 2
-    assert loader.streamer_stats()["misses"] == 0
+    assert loader.stats.hits == 2
+    assert loader.stats.misses == 0
 
     # 2. Same-layout 2-slot pool: prefetch=[a1, a2] stages a1 and skips a2 (never evicts a1!).
     #    Duplicate & current-module entries are safely ignored.
-    st = loader.streamer_stats()
+    st = loader.stats
     with use(
         shell.a_blocks[0],
         loader,
         prefetch=[shell.a_blocks[0], shell.a_blocks[1], shell.a_blocks[1], shell.a_blocks[2]],
     ):
         _ = shell.a_blocks[0](x)
-    assert loader.streamer_stats()["prefetches"] == st["prefetches"] + 1
-    assert loader.streamer_stats()["evictions"] == st["evictions"]
+    assert loader.stats.prefetches == st.prefetches + 1
+    assert loader.stats.evictions == st.evictions
 
     # Calling again while a1 is already resident in slot 1 must STILL protect a1 from a2!
-    st = loader.streamer_stats()
+    st = loader.stats
     with use(shell.a_blocks[0], loader, prefetch=[shell.a_blocks[1], shell.a_blocks[2]]):
         _ = shell.a_blocks[0](x)
-    assert loader.streamer_stats()["prefetches"] == st["prefetches"]
-    assert loader.streamer_stats()["evictions"] == st["evictions"]
+    assert loader.stats.prefetches == st.prefetches
+    assert loader.stats.evictions == st.evictions
 
     with use(shell.a_blocks[1], loader):
         torch.testing.assert_close(shell.a_blocks[1](x), ref.a_blocks[1](x))
-    assert loader.streamer_stats()["misses"] == st["misses"]
-
-    # 3. With streaming_slots_per_layout=3, prefetch=(a1, a2) stages BOTH ahead as hits!
-    loader.load(vram_budget=0, streaming_slots_per_layout=3)
-    with use(shell.a_blocks[0], loader, prefetch=(shell.a_blocks[1], shell.a_blocks[2])):
-        torch.testing.assert_close(shell.a_blocks[0](x), ref.a_blocks[0](x))
-    st = loader.streamer_stats()
-    with use(shell.a_blocks[1], loader):
-        torch.testing.assert_close(shell.a_blocks[1](x), ref.a_blocks[1](x))
-    with use(shell.a_blocks[2], loader):
-        torch.testing.assert_close(shell.a_blocks[2](x), ref.a_blocks[2](x))
-    assert loader.streamer_stats()["hits"] == st["hits"] + 2
-    assert loader.streamer_stats()["misses"] == st["misses"]
+    assert loader.stats.misses == st.misses
     loader.unload()
+
+
+def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
+    """With `streaming_slots_per_layout=3` on 4 blocks, `prefetch=(a1, a2)` stages both as hits."""
+    torch.manual_seed(78)
+    ref = _DualLayoutModel(n_blocks=4)
+    weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    x = torch.randn(2, 16)
+    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_private_bytes=0)
+
+    with torch.device("meta"):
+        shell2 = _DualLayoutModel(n_blocks=4)
+        shell3 = _DualLayoutModel(n_blocks=4)
+    loader2 = ModelLoader(
+        shell2, weights, host=host, device="cpu", offload=[shell2.a_blocks, shell2.b_blocks]
+    )
+    loader3 = ModelLoader(
+        shell3,
+        weights,
+        host=host,
+        device="cpu",
+        offload=[shell3.a_blocks, shell3.b_blocks],
+        streaming_slots_per_layout=3,
+    )
+    assert loader3.min_vram_bytes > loader2.min_vram_bytes
+    assert loader3.min_vram_bytes < loader3.full_vram_bytes
+    with loader3.load(vram_bytes=loader3.min_vram_bytes):
+        with use(shell3.a_blocks[0], loader3, prefetch=(shell3.a_blocks[1], shell3.a_blocks[2])):
+            torch.testing.assert_close(shell3.a_blocks[0](x), ref.a_blocks[0](x))
+        st = loader3.stats
+        with use(shell3.a_blocks[1], loader3):
+            torch.testing.assert_close(shell3.a_blocks[1](x), ref.a_blocks[1](x))
+        with use(shell3.a_blocks[2], loader3):
+            torch.testing.assert_close(shell3.a_blocks[2](x), ref.a_blocks[2](x))
+        assert loader3.stats.hits == st.hits + 2
+        assert loader3.stats.misses == st.misses
+    assert not loader3.is_loaded
 
 
 def test_use_prefetch_sequence_validation() -> None:
@@ -1159,7 +1223,7 @@ def test_use_prefetch_sequence_validation() -> None:
         device="cpu",
         offload=[shell.a_blocks, shell.b_blocks],
     )
-    loader.load(vram_budget=0)
+    loader.load(vram_bytes=loader.min_vram_bytes)
 
     foreign = nn.Linear(16, 16)
     for bad in (

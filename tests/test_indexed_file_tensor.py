@@ -371,13 +371,27 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
     gc.collect()
     assert torch.equal(dst_drop, ref[[1, 2, 3, 4]])
 
+    assert not table.is_closed
     table.close()
+    assert table.is_closed
     assert rt.fake_stats()["registered_regions"] == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        with table:
+            pass
 
-    # Pure CPU table without GPU/TicketRing rejects index_select_async cleanly.
+
+def test_indexed_file_tensor_cpu_async_rejection_and_context_manager(tmp_path: Path) -> None:
+    _, slices = _write_sharded_table(
+        tmp_path, num_shards=2, row_shape=(16,), dtype=torch.float32, seed=42
+    )
     with IndexedFileTensor(slices, device="cpu", direct_io=False) as cpu_table:
+        assert not cpu_table.is_closed
         with pytest.raises(ValueError, match="index_select_async"):
             cpu_table.index_select_async([0, 2])
+    assert cpu_table.is_closed
+    with pytest.raises(RuntimeError, match="closed"):
+        with cpu_table:
+            pass
 
 
 def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: Path) -> None:

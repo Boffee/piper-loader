@@ -20,9 +20,10 @@ online LoRA hot-swapping for **Piper Engine**.
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
 - **Three simple GPU memory primitives on one deli-ticket event ring:**
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
-    pure dense/DiT `nn.Module` loader (`load(vram_budget=...)`, `set_vram_budget`,
-    `unload`, `set_adapters`, overlapped ping-pong streaming backed by
-    `HostStore.transfer_batch`, no hidden `nn.Module` hooks).
+    pure dense/DiT `nn.Module` loader (`load(vram_bytes=...)`, `set_vram_bytes`,
+    `unload`, `set_adapters`, typed `stats -> ModelLoaderStats`, overlapped
+    ping-pong streaming backed by `HostStore.transfer_batch`, no hidden
+    `nn.Module` hooks).
   - `WeightCache` — read-only indexed weight bank (MoE experts, embeddings, LoRAs)
     backed by full VRAM when it fits or GPU-driven `piper_kernels.cache.SlotCache`
     (`mode="exclusive"`, `policy="ewma"`, persistent inclusive scratch) when offloaded.
@@ -33,9 +34,10 @@ online LoRA hot-swapping for **Piper Engine**.
     fixed-size paged cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents)
     backed by full VRAM or GPU-driven `SlotCache` (`mode="inclusive"`, `policy="s3_fifo"`).
     Packs all fields of each page into one contiguous 64B-aligned `TieredSlab` for
-    single-burst PCIe UVA transfers, exposing `views`, `slot_map`, `allocate_staging()`,
-    `put()`, `fetch()`, and `reset()`. Pair with `split_vram_budget()` to divide
-    remaining VRAM uniformly across `WeightCache`s and `PageCache`s.
+    single-burst PCIe UVA transfers, exposing `load(vram_bytes=...)`, `unload()`,
+    `views`, `slot_map`, `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
+    Pair with `split_vram_budget()` to divide VRAM uniformly across `ModelLoader`s,
+    `WeightCache`s, and `PageCache`s.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
   per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.

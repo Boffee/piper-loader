@@ -68,7 +68,7 @@ Pause and discuss tradeoffs with the user before:
   `stream_query` or drop `MappedHostBuffer` handles while a stream is
   capturing (`hipHostFree`/`cudaFreeHost` invalidates capture).
 - **Step-boundary mutations:** `WeightCache.unload()` / `WeightCache.load()`,
-  `PageCache.unload()`, `HostStore.set_budgets()`, and
+  `PageCache.unload()` / `PageCache.load()`, `HostStore.set_budgets()`, and
   `CollectiveGroup.reset()` are step-boundary operations that synchronize
   in-flight GPU work before mutating or freeing backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
