@@ -583,14 +583,28 @@ def test_weight_cache_1d_total_size_tiers_and_wave_contracts() -> None:
     dn_w = [torch.full((256,), 192, dtype=torch.int32)] * 4 + [torch.full((256,), 128, dtype=torch.int32)] * 4
     _, _, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=130)
 
+    def _assert_bitstreams(bank: WeightCache, items: list[dict[str, QuantizedSpec]]) -> None:
+        for e, item in enumerate(items):
+            for proj in ("gate_up", "down"):
+                view = bank.views[proj]
+                assert isinstance(view, ConvRotTrellisTensor)
+                ref_bs = item[proj].storage["bitstreams"]
+                assert isinstance(ref_bs, torch.Tensor)
+                start = int(view.slot_offsets[e].item())
+                assert torch.equal(view.bitstreams[start : start + ref_bs.nbytes], ref_bs)
+
     b_cpu = WeightCache(host, exps, max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
     assert b_cpu.num_tiers == 1
-    assert b_cpu._schema.sub_offsets_field is not None  # mixed (gu, dn) split needs per-slot sub_offsets
-    # Uniform (gu, dn) split skips _sub_offsets completely (zero metadata + zero per-step sync launch).
-    b_unif = WeightCache(host, exps[:4], max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
-    assert b_unif.num_tiers == 1 and b_unif._schema.sub_offsets_field is None
-    b_unif.close()
     b_cpu.load(vram_bytes=None)
+    _assert_bitstreams(b_cpu, exps)
+
+    # Equal-count uniform (gu, dn) split avoids per-slot sub-offset metadata and stays byte-exact.
+    unif_exps = exps[:4] + exps[:4]
+    b_unif = WeightCache(host, unif_exps, max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
+    assert b_unif.num_tiers == 1 and b_unif.full_vram_bytes < b_cpu.full_vram_bytes
+    b_unif.load(vram_bytes=None)
+    _assert_bitstreams(b_unif, unif_exps)
+    b_unif.close()
     req_cpu = torch.tensor([[0, 4]], dtype=torch.int32)
     assert b_cpu.plan_waves(req_cpu) is None
     waves = list(b_cpu.iter_waves(req_cpu))
