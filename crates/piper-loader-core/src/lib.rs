@@ -1,3 +1,4 @@
+mod async_page_io;
 pub mod direct_io;
 pub mod error;
 pub mod gpu_ffi;

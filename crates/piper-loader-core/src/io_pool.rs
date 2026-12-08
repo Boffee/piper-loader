@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -13,78 +13,27 @@ const DEFAULT_MAX_WORKERS: usize = 16;
 const MAX_RETAINED_BOUNCE_BYTES: usize = 1024 * 1024;
 
 static GLOBAL_IO_POOL: OnceLock<IoPool> = OnceLock::new();
-static NEXT_BATCH_UID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static CALLER_SCRATCH: RefCell<WorkerScratch> = const { RefCell::new(WorkerScratch::new()) };
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CachedPage {
-    batch_uid: u64,
-    file_uid: u64,
-    aligned_start: u64,
-    valid_len: usize,
-}
-
-/// Per-worker reusable aligned bounce buffer and intra-batch 4 KiB page cache
-/// for `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` positional reads.
+/// Per-worker reusable aligned bounce buffer for `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`
+/// positional reads.
 #[derive(Default)]
 pub struct WorkerScratch {
     bounce: Option<AlignedRegion>,
-    cached_page: Option<CachedPage>,
 }
 
 impl WorkerScratch {
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            bounce: None,
-            cached_page: None,
-        }
-    }
-
-    /// Try copying `[prefix..span_end)` from this worker's cached aligned page
-    /// if `(batch_uid, file_uid, aligned_start)` matches and `valid_len >= span_end`.
-    #[inline]
-    pub fn try_copy_cached_page(
-        &self,
-        batch_uid: u64,
-        file_uid: u64,
-        aligned_start: u64,
-        prefix: usize,
-        span_end: usize,
-        dst: &mut [u8],
-    ) -> bool {
-        if prefix > span_end || dst.len() != span_end - prefix {
-            return false;
-        }
-        let Some(page) = self.cached_page else {
-            return false;
-        };
-        if page.batch_uid != batch_uid
-            || page.file_uid != file_uid
-            || page.aligned_start != aligned_start
-            || page.valid_len < span_end
-        {
-            return false;
-        }
-        let Some(ref region) = self.bounce else {
-            return false;
-        };
-        if region.len() < span_end {
-            return false;
-        }
-        // SAFETY: `region` is exclusively owned by this worker and `span_end <= region.len()`.
-        let buf = unsafe { std::slice::from_raw_parts(region.as_ptr(), span_end) };
-        dst.copy_from_slice(&buf[prefix..span_end]);
-        true
+        Self { bounce: None }
     }
 
     /// Ensure the worker's aligned bounce buffer is at least `aligned_len` bytes
     /// and return a mutable slice of exactly `aligned_len` bytes.
     pub fn bounce_mut(&mut self, aligned_len: usize) -> Result<&mut [u8]> {
-        self.cached_page = None;
         let page = os_page_size().max(4096);
         let max_len = (isize::MAX as usize) - (page - 1);
         if aligned_len == 0 || aligned_len > max_len {
@@ -100,31 +49,7 @@ impl WorkerScratch {
         Ok(unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr(), aligned_len) })
     }
 
-    /// Record the aligned page currently stored in the worker's bounce buffer.
-    #[inline]
-    pub fn record_cached_page(
-        &mut self,
-        batch_uid: u64,
-        file_uid: u64,
-        aligned_start: u64,
-        valid_len: usize,
-    ) {
-        let clamped = self.bounce.as_ref().map_or(0, |b| valid_len.min(b.len()));
-        self.cached_page = Some(CachedPage {
-            batch_uid,
-            file_uid,
-            aligned_start,
-            valid_len: clamped,
-        });
-    }
-
-    #[inline]
-    pub fn clear_cached_page(&mut self) {
-        self.cached_page = None;
-    }
-
     fn trim_oversized(&mut self) {
-        self.cached_page = None;
         if self
             .bounce
             .as_ref()
@@ -254,12 +179,6 @@ impl IoPool {
     #[must_use]
     pub fn global() -> &'static Self {
         GLOBAL_IO_POOL.get_or_init(Self::new_default)
-    }
-
-    /// Return a fresh monotonic batch ID for intra-batch page caching.
-    #[must_use]
-    pub fn next_batch_uid() -> u64 {
-        NEXT_BATCH_UID.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Run `f` with this thread's reusable [`WorkerScratch`] (avoiding per-call
@@ -493,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn error_propagates_and_worker_scratch_caches_page() {
+    fn error_propagates_and_worker_scratch_reuses_bounce() {
         let pool = IoPool::global();
         let mut buf = vec![0u8; 64 * 8];
         let err = pool
@@ -507,17 +426,8 @@ mod tests {
         assert!(err.to_string().contains("boom"));
 
         let mut scratch = WorkerScratch::default();
-        let b = IoPool::next_batch_uid();
-        {
-            let page = scratch.bounce_mut(4096).unwrap();
-            page[128..144].fill(0x5A);
-        }
-        scratch.record_cached_page(b, 42, 4096, 4096);
-        let mut out = [0u8; 16];
-        assert!(scratch.try_copy_cached_page(b, 42, 4096, 128, 144, &mut out));
-        assert_eq!(out, [0x5A; 16]);
-        // Different batch_uid or file_uid must miss.
-        assert!(!scratch.try_copy_cached_page(b + 1, 42, 4096, 128, 144, &mut out));
-        assert!(!scratch.try_copy_cached_page(b, 43, 4096, 128, 144, &mut out));
+        let p1 = scratch.bounce_mut(4096).unwrap().as_ptr();
+        let p2 = scratch.bounce_mut(4096).unwrap().as_ptr();
+        assert_eq!(p1, p2);
     }
 }

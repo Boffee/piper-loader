@@ -305,6 +305,26 @@ def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="storage is smaller"):
             table.index_select(shrunk_exp)
 
+        # Malicious custom Sequence resizing `out` during __iter__ must be materialized BEFORE
+        # `_prepare_out` snapshots `out.data_ptr()` (prevents re-entrant UAF).
+        reentrant_out = torch.empty((2, 16), dtype=torch.bfloat16)
+
+        class _EvilSeq(list[int]):
+            def __iter__(self):
+                reentrant_out.untyped_storage().resize_(0)
+                return super().__iter__()
+
+        with pytest.raises(ValueError, match="storage is smaller"):
+            table.index_select(_EvilSeq([0, 1]), out=reentrant_out)
+
+        for bad_seq in ([True], "01", b"\x00\x01", bytearray(b"\x00"), 3):
+            with pytest.raises(TypeError):
+                table.index_select(bad_seq)  # type: ignore[arg-type]
+        with pytest.raises((ValueError, OverflowError)):
+            table.index_select([1 << 80])
+        assert torch.equal(table.index_select((3, 0, 3)), t0[[3, 0, 3]])
+        assert torch.equal(table.index_select(range(3)), t0[:3])
+
         with torch.inference_mode():
             inf_out = torch.empty((2, 16), dtype=torch.bfloat16)
         with pytest.raises(ValueError, match="inference tensor"):
@@ -336,7 +356,8 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
         staging_bytes=4 * row_bytes,
     )
     assert table.staging_rows == 4
-    assert rt.fake_stats()["registered_regions"] == 2  # 2 pinned staging slots
+    # Unified double-buffered StagingPool pins only 2 regions even when cache_bytes > 0.
+    assert rt.fake_stats()["registered_regions"] == 2
 
     # Capturing compute stream rejects index_select_async cleanly.
     rt._raw.fake_set_capturing(True)
@@ -365,12 +386,12 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
     assert rt.fake_stats()["h2d_calls"] - h2d_before == 4
 
     # Reusing the same destination buffer across sequential async gathers works cleanly.
-    reused = torch.empty((5, 32), dtype=torch.float32)
-    for start in (0, 5, 10):
-        idx_step = list(range(start, start + 5))
-        tk_s = table.index_select_async(idx_step, out=reused)
-        assert table.wait(tk_s) is reused
+    reused = torch.empty((4, 32), dtype=torch.float32)
+    for start in (0, 4, 8):
+        idx_step = list(range(start, start + 4))
+        assert table.wait(table.index_select_async(idx_step, out=reused)) is reused
         assert torch.equal(reused, ref[idx_step])
+    assert table.stats()["io_ops"] <= table.stats()["disk_reads"]
 
     # Dropping an unawaited ticket drains safely via __del__ (abandon) without UAF!
     dst_drop = torch.empty((4, 32), dtype=torch.float32)
@@ -388,7 +409,7 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
             cpu_table.index_select_async([0, 2])
 
 
-def test_indexed_file_tensor_global_dedup_and_gc_teardown(tmp_path: Path) -> None:
+def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: Path) -> None:
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=6, row_shape=(32,), dtype=torch.float32, seed=43
     )
@@ -396,14 +417,14 @@ def test_indexed_file_tensor_global_dedup_and_gc_teardown(tmp_path: Path) -> Non
     ring = TicketRing(rt)
     row_bytes = 32 * 4
 
-    # Cross-chunk global dedup with cache_bytes=0 reads each unique row once across 4 chunks,
-    # and GC teardown without explicit close() cleanly unpins staging via __del__.
+    # S3-FIFO RAM cache deduplicates repeated rows across chunks so each unique row reads once
+    # from disk, and GC teardown without explicit close() cleanly unpins staging via __del__.
     gc_table = IndexedFileTensor(
         slices,
         device="cpu",
         tickets=ring,
         direct_io=True,
-        cache_bytes=0,
+        cache_bytes=4096,
         staging_bytes=4 * row_bytes,
     )
     assert gc_table.staging_rows == 4
@@ -414,7 +435,6 @@ def test_indexed_file_tensor_global_dedup_and_gc_teardown(tmp_path: Path) -> Non
     assert torch.equal(got_dup, ref[q_dup])
     assert rt.fake_stats()["h2d_calls"] - h2d_dup_before == 4
     assert gc_table.stats()["disk_reads"] == 4
-    assert gc_table.stats()["deduped_rows"] == 9
     del gc_table
     gc.collect()
     assert rt.fake_stats()["registered_regions"] == 0
@@ -512,6 +532,29 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
             torch.cuda.synchronize(device)
             expected = expected_mid + ref_bf16[step_ids]
             assert torch.equal(static_out.cpu(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> None:
+    """Live GPU strict CPU-only indices contract and coalesced `io_ops` accounting."""
+    device = torch.device("cuda:0")
+    ref, slices = _write_sharded_table(
+        tmp_path / "cpu_idx", num_shards=4, row_shape=(128,), dtype=torch.bfloat16, seed=67
+    )
+    with IndexedFileTensor(
+        slices, device=device, direct_io=True, cache_bytes=64 * 1024, staging_bytes=8 * 256
+    ) as table:
+        q_gpu = torch.tensor([0, 1, 2], dtype=torch.int64, device=device)
+        for fn in (table.index_select, table.index_select_async):
+            with pytest.raises(ValueError, match="must be on CPU"):
+                fn(q_gpu)
+        out = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+        warm_ids = [0, 3, 1, 3, 2, 0, 4, 5]
+        for _ in range(2):
+            table.wait(table.index_select_async(warm_ids, out=out))
+            torch.cuda.synchronize(device)
+            assert torch.equal(out.cpu(), ref[warm_ids])
+        assert table.stats()["io_ops"] <= table.stats()["disk_reads"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
