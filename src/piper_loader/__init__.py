@@ -32,7 +32,7 @@ from .host_store import (
     default_host_budgets,
     resolve_device,
 )
-from .indexed import GatherTicket, IndexedFileTensor
+from .indexed import GatherTicket, IndexedFileTensor, IndexedFileTensorStats
 from .model_loader import ModelLoader, stream, use
 from .page_cache import PageCache, PageStaging
 from .quantized import (
@@ -59,6 +59,7 @@ __all__ = [
     "HostStore",
     "HostStoreStats",
     "IndexedFileTensor",
+    "IndexedFileTensorStats",
     "ModelLoader",
     "PageCache",
     "PageStaging",

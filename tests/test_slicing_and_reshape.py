@@ -260,7 +260,7 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     assert d0._raw.layout_key() != d1._raw.layout_key()
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0, enable_direct_io=True)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0, direct_io=True)
     tickets = TicketRing(rt)
 
     wid0 = host.register_cached(d0)

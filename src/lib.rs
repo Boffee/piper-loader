@@ -488,7 +488,7 @@ impl PyHostStore {
         slab_bytes = 64 * 1024 * 1024,
         bounce_slots = 4,
         bounce_slot_bytes = 4 * 1024 * 1024,
-        enable_direct_io = true
+        direct_io = true
     ))]
     fn new(
         runtime: &PyGpuRuntime,
@@ -497,7 +497,7 @@ impl PyHostStore {
         slab_bytes: usize,
         bounce_slots: usize,
         bounce_slot_bytes: usize,
-        enable_direct_io: bool,
+        direct_io: bool,
     ) -> PyResult<Self> {
         let (def_pin, def_priv) = default_host_budgets();
         let cfg = HostStoreConfig {
@@ -506,7 +506,7 @@ impl PyHostStore {
             slab_bytes,
             bounce_slots,
             bounce_slot_bytes,
-            enable_direct_io,
+            direct_io,
         };
         let inner = HostStore::new(runtime.inner.clone(), cfg).map_err(to_py_err)?;
         Ok(Self {

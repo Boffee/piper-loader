@@ -76,7 +76,7 @@ pub struct HostStoreConfig {
     pub slab_bytes: usize,
     pub bounce_slots: usize,
     pub bounce_slot_bytes: usize,
-    pub enable_direct_io: bool,
+    pub direct_io: bool,
 }
 
 impl Default for HostStoreConfig {
@@ -88,7 +88,7 @@ impl Default for HostStoreConfig {
             slab_bytes: DEFAULT_SLAB_BYTES,
             bounce_slots: DEFAULT_BOUNCE_SLOTS,
             bounce_slot_bytes: DEFAULT_BOUNCE_SLOT_BYTES,
-            enable_direct_io: true,
+            direct_io: true,
         }
     }
 }
@@ -909,7 +909,7 @@ impl HostStore {
     pub fn new(runtime: Arc<dyn GpuRuntime>, cfg: HostStoreConfig) -> Result<Self> {
         Ok(Self {
             runtime,
-            reader: DirectFileReader::new(cfg.enable_direct_io),
+            reader: DirectFileReader::new(cfg.direct_io),
             bounce_slots_cfg: cfg.bounce_slots,
             bounce_slot_bytes_cfg: cfg.bounce_slot_bytes,
             bounce: Mutex::new(None),
@@ -1993,7 +1993,7 @@ mod tests {
                 slab_bytes: 4096,
                 bounce_slots: 2,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: true,
+                direct_io: true,
             },
         )
         .unwrap();
@@ -2055,7 +2055,7 @@ mod tests {
                 slab_bytes: 16384,
                 bounce_slots: 2,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2101,7 +2101,7 @@ mod tests {
                 slab_bytes: 4096,
                 bounce_slots: 1,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2152,7 +2152,7 @@ mod tests {
                 slab_bytes: 4096,
                 bounce_slots: 1,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2188,7 +2188,7 @@ mod tests {
                 slab_bytes: 4096,
                 bounce_slots: 1,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2223,7 +2223,7 @@ mod tests {
                 slab_bytes: 16384,
                 bounce_slots: 1,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2279,7 +2279,7 @@ mod tests {
                 slab_bytes: 4096,
                 bounce_slots: 1,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2317,7 +2317,7 @@ mod tests {
                 slab_bytes: 4096,
                 bounce_slots: 1,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
@@ -2372,7 +2372,7 @@ mod tests {
                 slab_bytes: 32768,
                 bounce_slots: 2,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: true,
+                direct_io: true,
             },
         )
         .unwrap();
@@ -2485,7 +2485,7 @@ mod tests {
                     slab_bytes: 4096,
                     bounce_slots: 2,
                     bounce_slot_bytes: 4096,
-                    enable_direct_io: true,
+                    direct_io: true,
                 },
             )
             .unwrap();
@@ -2539,7 +2539,7 @@ mod tests {
                     slab_bytes: 64 * 1024,
                     bounce_slots: 4,
                     bounce_slot_bytes: 8192,
-                    enable_direct_io: true,
+                    direct_io: true,
                 },
             )
             .unwrap();
@@ -2701,7 +2701,7 @@ mod tests {
                 slab_bytes: 64 * 1024,
                 bounce_slots: 2,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: true,
+                direct_io: true,
             },
         )
         .unwrap();
@@ -2778,7 +2778,7 @@ mod tests {
                 slab_bytes: 64 * 1024,
                 bounce_slots: 2,
                 bounce_slot_bytes: 4096,
-                enable_direct_io: true,
+                direct_io: true,
             },
         )
         .unwrap();
@@ -2807,7 +2807,7 @@ mod tests {
                 slab_bytes: 64 * 1024,
                 bounce_slots: 4,
                 bounce_slot_bytes: (isize::MAX as usize) / 2,
-                enable_direct_io: false,
+                direct_io: false,
             },
         )
         .unwrap();
