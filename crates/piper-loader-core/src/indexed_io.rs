@@ -953,6 +953,10 @@ mod tests {
         f.write_all(bytes).unwrap();
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
     #[test]
     fn sharded_multi_file_gather_dedup_cache_and_bounds() {
         let dir = tempfile::tempdir().unwrap();
@@ -1021,6 +1025,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
     #[test]
     fn coalesces_same_page_and_contiguous_pages_into_minimal_io_ops() {
         let dir = tempfile::tempdir().unwrap();
@@ -1082,6 +1090,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
     #[test]
     fn oversized_rows_and_truncated_file_handle_fallback_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1126,6 +1138,10 @@ mod tests {
         t.close().unwrap();
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
     #[test]
     fn async_gpu_chunking_cached_dedup_abandon_and_partial_failure_sync() {
         let dir = tempfile::tempdir().unwrap();
@@ -1155,21 +1171,24 @@ mod tests {
         assert_eq!(t.staging_rows(), 4);
         assert_eq!(fake.stats().registered_regions, 2);
 
+        let gather_into = |indices: &[i64], dst: &mut [u8]| {
+            // SAFETY: `dst` is a live writable CPU buffer passed to `FakeGpuRuntime` in this test.
+            unsafe {
+                t.index_select_async(
+                    indices,
+                    dst.as_mut_ptr() as usize,
+                    dst.len(),
+                    StreamHandle(2),
+                    StreamHandle(1),
+                )
+            }
+        };
+
         // 13 indices spanning 4 chunks with only 4 unique rows: S3-FIFO RAM cache deduplicates
         // across chunks so each unique row reads from disk exactly once!
         let q: Vec<i64> = (0..13).map(|i| (i * 5) % 20).collect();
         let mut dst = vec![0u8; 13 * row_bytes];
-        let job = unsafe {
-            t.index_select_async(
-                &q,
-                dst.as_mut_ptr() as usize,
-                dst.len(),
-                StreamHandle(2),
-                StreamHandle(1),
-            )
-            .unwrap()
-            .unwrap()
-        };
+        let job = gather_into(&q, &mut dst).unwrap().unwrap();
         t.wait(&job, StreamHandle(1)).unwrap();
         assert_eq!(fake.stats().h2d_calls, 4);
         assert_eq!(t.stats().disk_reads, 4);
@@ -1181,27 +1200,16 @@ mod tests {
         }
 
         // Empty async gather returns Ok(None).
-        let empty = unsafe {
-            t.index_select_async(&[], 0, 0, StreamHandle(2), StreamHandle(1))
-                .unwrap()
-        };
+        let empty = gather_into(&[], &mut []).unwrap();
         assert!(empty.is_none());
 
         // Partial multi-chunk H2D failure quiesces copy_stream before returning Err.
         fake.set_fail_h2d_on_call(2);
         let syncs_before = fake.stats().stream_syncs;
         let mut dst2 = vec![0u8; 8 * row_bytes];
-        let fail_job = unsafe {
-            t.index_select_async(
-                &(0..8i64).collect::<Vec<_>>(),
-                dst2.as_mut_ptr() as usize,
-                dst2.len(),
-                StreamHandle(2),
-                StreamHandle(1),
-            )
+        let fail_job = gather_into(&(0..8i64).collect::<Vec<_>>(), &mut dst2)
             .unwrap()
-            .unwrap()
-        };
+            .unwrap();
         assert!(t.wait(&fail_job, StreamHandle(1)).is_err());
         assert_eq!(fake.stats().stream_syncs, syncs_before + 1);
         assert!(t.wait(&fail_job, StreamHandle(1)).is_err());
@@ -1209,17 +1217,7 @@ mod tests {
         // Capture guard: wait() rejects capturing compute_stream without consuming the job.
         fake.set_fail_h2d_on_call(0);
         let mut dst_cap = vec![0u8; 2 * row_bytes];
-        let cap_job = unsafe {
-            t.index_select_async(
-                &[11, 12],
-                dst_cap.as_mut_ptr() as usize,
-                dst_cap.len(),
-                StreamHandle(2),
-                StreamHandle(1),
-            )
-            .unwrap()
-            .unwrap()
-        };
+        let cap_job = gather_into(&[11, 12], &mut dst_cap).unwrap().unwrap();
         fake.set_capturing(true);
         assert!(t.wait(&cap_job, StreamHandle(1)).is_err());
         fake.set_capturing(false);
@@ -1231,17 +1229,7 @@ mod tests {
 
         // Abandon drains cleanly after recovery.
         let mut dst3 = vec![0u8; 2 * row_bytes];
-        let ab = unsafe {
-            t.index_select_async(
-                &[13, 19],
-                dst3.as_mut_ptr() as usize,
-                dst3.len(),
-                StreamHandle(2),
-                StreamHandle(1),
-            )
-            .unwrap()
-            .unwrap()
-        };
+        let ab = gather_into(&[13, 19], &mut dst3).unwrap().unwrap();
         t.abandon(&ab).unwrap();
         assert_eq!(&dst3[..row_bytes], &payload[13 * row_bytes..14 * row_bytes]);
         t.close().unwrap();

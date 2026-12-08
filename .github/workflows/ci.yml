@@ -20,6 +20,16 @@ jobs:
       - run: cargo test -p piper-loader-core
       - run: cargo clippy -p piper-loader-core --all-targets -- -D warnings
 
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@miri
+      - run: cargo miri test -p piper-loader-core
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-permissive-provenance"
+
   python:
     strategy:
       matrix:
@@ -28,8 +38,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --dev
+      - run: uv run cargo clippy --lib -- -D warnings
       - run: uv run maturin develop --release
       - run: uv run pytest tests -q
       - run: uv run ruff check .

@@ -239,6 +239,7 @@ struct SendMutPtr(*mut u8);
 // strictly disjoint and in bounds of `dst`, and `IoPool::parallel_for` drains all workers before
 // returning.
 unsafe impl Send for SendMutPtr {}
+// SAFETY: Same disjoint-destination and worker-drain invariant as `Send` above.
 unsafe impl Sync for SendMutPtr {}
 
 #[inline]
@@ -870,7 +871,9 @@ mod platform {
                             ov_ptr,
                         )
                     };
-                    if ok != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING {
+                    // SAFETY: Called immediately on the same thread after `ReadFile` returned `0`.
+                    let pending = ok != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING;
+                    if pending {
                         *guard.inflight += 1;
                     } else {
                         slots.release(slot);

@@ -461,7 +461,8 @@ mod tests {
             let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (target_cap as u64);
             let mut buf = [0u8; 16];
 
-            for _ in 0..8_000 {
+            let iters = if cfg!(miri) { 200 } else { 8_000 };
+            for _ in 0..iters {
                 rng = hash_u64(rng.wrapping_add(1));
                 let key = rng % ((target_cap as u64) * 3 + 5);
                 if cache.get_copy(key, &mut buf) {

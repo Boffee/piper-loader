@@ -88,6 +88,7 @@ struct SendMutPtr(*mut u8);
 // SAFETY: `read_scatter_into` verifies all destination ranges are strictly disjoint and
 // in bounds of `dst`, and `IoPool::parallel_for` drains all workers before `dst` is dropped.
 unsafe impl Send for SendMutPtr {}
+// SAFETY: Same disjoint-destination and worker-drain invariant as `Send` above.
 unsafe impl Sync for SendMutPtr {}
 
 struct CachedHandle {
@@ -791,6 +792,7 @@ mod tests {
     use crate::host_memory::AlignedRegion;
     use std::io::Write;
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn reads_aligned_and_unaligned_slices_with_direct_or_fallback() {
         let dir = tempfile::tempdir().unwrap();
@@ -809,11 +811,13 @@ mod tests {
 
         // Aligned 4 KiB read straight into an AlignedRegion.
         let mut aligned = AlignedRegion::allocate(8192).unwrap();
+        // SAFETY: `aligned` owns a live 8192-byte page-aligned allocation uniquely borrowed here.
         let slice = unsafe { std::slice::from_raw_parts_mut(aligned.as_mut_ptr(), 8192) };
         reader.read_exact_at(&fp, 4096, slice).unwrap();
         assert_eq!(slice, &data[4096..12288]);
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn reads_strided_and_gather_layouts_across_multiple_windows() {
         let dir = tempfile::tempdir().unwrap();
@@ -905,6 +909,7 @@ mod tests {
         assert_eq!(count_windows(200), 2);
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn direct_eof_tail_read_does_not_downgrade_direct_handle() {
         let dir = tempfile::tempdir().unwrap();
@@ -943,6 +948,7 @@ mod tests {
         assert_eq!(after_direct, initial_direct);
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn cached_handle_detects_in_place_file_mutation() {
         let dir = tempfile::tempdir().unwrap();
@@ -968,6 +974,7 @@ mod tests {
         assert!(!reader.handles.lock().by_path.contains_key(&fp.path));
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
         let dir = tempfile::tempdir().unwrap();
@@ -1060,6 +1067,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         let dir = tempfile::tempdir().unwrap();

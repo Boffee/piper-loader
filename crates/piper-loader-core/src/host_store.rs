@@ -176,10 +176,14 @@ impl Slab {
     }
 
     fn ptr_at(&self, offset: usize) -> *const u8 {
+        debug_assert!(offset <= self.region.len());
+        // SAFETY: All `SlabSpan` offsets are allocated within `[0, self.region.len())`.
         unsafe { self.region.as_ptr().add(offset) }
     }
 
     fn mut_ptr_at(&mut self, offset: usize) -> *mut u8 {
+        debug_assert!(offset <= self.region.len());
+        // SAFETY: All `SlabSpan` offsets are allocated within `[0, self.region.len())`.
         unsafe { self.region.as_mut_ptr().add(offset) }
     }
 }
@@ -494,8 +498,11 @@ impl BounceRing {
         // SAFETY: `self.slots[slot_idx]` exclusively guards this disjoint
         // bounce slot, `offset + chunk_len <= self.region.len()`, and any
         // previous DMA lease on it has completed above.
-        let ptr = unsafe { self.region.as_ptr().add(offset).cast_mut() };
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, chunk_len) };
+        let (ptr, buf) = unsafe {
+            let ptr = self.region.as_ptr().add(offset).cast_mut();
+            let buf = std::slice::from_raw_parts_mut(ptr, chunk_len);
+            (ptr, buf)
+        };
         fill_chunk(buf)?;
 
         // SAFETY: `ptr` points into this pinned bounce slot for `chunk_len`
@@ -1033,6 +1040,7 @@ impl HostStore {
             let guard = self.inner.lock();
             if let Some(entry) = guard.cached.get(&id) {
                 let ptr = guard.arena(entry.tier).ptr(entry.span);
+                // SAFETY: `self.inner` lock is held, keeping `entry`'s slab live for `entry.nbytes`.
                 return Ok(unsafe { std::slice::from_raw_parts(ptr, entry.nbytes) }.to_vec());
             }
         }
@@ -1343,6 +1351,7 @@ impl HostStore {
         };
         let mut last_ticket = 0u64;
         for (&wid, &dst_gpu) in weight_ids.iter().zip(dst_ptrs) {
+            // SAFETY: Caller guarantees every `dst_gpu` in `dst_ptrs` is valid for its weight's size.
             let t =
                 unsafe { self.transfer_to_gpu(wid, dst_gpu, stream, ticket_ring, cache_in_ram)? };
             if t != 0 {
@@ -1927,6 +1936,38 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
 
+    fn transfer_into(
+        store: &HostStore,
+        id: WeightId,
+        dst: &mut [u8],
+        stream: StreamHandle,
+        ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<u64> {
+        // SAFETY: `dst` is a live writable CPU slice passed to `FakeGpuRuntime` in tests.
+        unsafe { store.transfer_to_gpu(id, dst.as_mut_ptr() as usize, stream, ring, cache_in_ram) }
+    }
+
+    fn transfer_region_into(
+        store: &HostStore,
+        dst: &mut [u8],
+        targets: &[(WeightId, usize)],
+        stream: StreamHandle,
+        ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        // SAFETY: `dst` is a live writable CPU slice of `dst.len()` bytes passed to `FakeGpuRuntime`.
+        unsafe {
+            store.transfer_weights_into_gpu_region(
+                dst.as_mut_ptr() as usize,
+                dst.len(),
+                targets,
+                stream,
+                ring,
+            )
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn tier2a_demotes_to_tier2b_and_promotes_back_without_disk_reread() {
         let dir = tempfile::tempdir().unwrap();
@@ -1976,47 +2017,27 @@ mod tests {
         let mut dst = vec![0u8; 4096];
         let s = StreamHandle(1);
 
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
         assert_eq!(dst, payload_a);
         assert_eq!(store.stats().tier2a_entries, 1);
 
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
         assert_eq!(store.stats().tier2a_hits, 1);
 
-        unsafe {
-            store
-                .transfer_to_gpu(wb, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wb, &mut dst, s, &ring, true).unwrap();
         assert_eq!(dst, payload_b);
         assert_eq!(store.stats().demotions, 1);
         assert_eq!(store.stats().tier2a_entries, 1);
         assert_eq!(store.stats().tier2b_entries, 1);
 
         let reads_before = store.stats().disk_reads;
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
         assert_eq!(dst, payload_a);
         assert_eq!(store.stats().disk_reads, reads_before);
         assert_eq!(store.stats().tier2b_hits, 1);
         assert_eq!(store.stats().promotions, 1);
 
-        unsafe {
-            store
-                .transfer_to_gpu(wc, dst.as_mut_ptr() as usize, s, &ring, false)
-                .unwrap();
-        }
+        transfer_into(&store, wc, &mut dst, s, &ring, false).unwrap();
         assert_eq!(dst, payload_c);
         assert_eq!(store.stats().tier2a_entries, 1);
         assert_eq!(store.stats().tier2b_entries, 1);
@@ -2057,17 +2078,7 @@ mod tests {
 
         let mut dst = vec![0u8; 128];
         let before = gpu.stats().h2d_calls;
-        unsafe {
-            store
-                .transfer_to_gpu(
-                    rec_id,
-                    dst.as_mut_ptr() as usize,
-                    StreamHandle(1),
-                    &ring,
-                    true,
-                )
-                .unwrap();
-        }
+        transfer_into(&store, rec_id, &mut dst, StreamHandle(1), &ring, true).unwrap();
         assert_eq!(gpu.stats().h2d_calls - before, 1);
         assert_eq!(&dst[0..16], &[0xAA; 16]);
         assert_eq!(&dst[64..96], &[0xBB; 32]);
@@ -2102,32 +2113,12 @@ mod tests {
         let mut dst0 = vec![0u8; 4096];
         let mut dst1 = vec![0u8; 4096];
 
-        let t0 = unsafe {
-            store
-                .transfer_to_gpu(
-                    wa,
-                    dst0.as_mut_ptr() as usize,
-                    StreamHandle(10),
-                    &ring0,
-                    true,
-                )
-                .unwrap()
-        };
+        let t0 = transfer_into(&store, wa, &mut dst0, StreamHandle(10), &ring0, true).unwrap();
         assert!(!ring0.is_complete(t0).unwrap());
         assert_eq!(store.stats().tier2a_entries, 1);
 
         for _ in 0..2 {
-            unsafe {
-                store
-                    .transfer_to_gpu(
-                        wb,
-                        dst1.as_mut_ptr() as usize,
-                        StreamHandle(20),
-                        &ring1,
-                        true,
-                    )
-                    .unwrap();
-            }
+            transfer_into(&store, wb, &mut dst1, StreamHandle(20), &ring1, true).unwrap();
             assert_eq!(gpu.last_h2d_device(), 1);
             assert_eq!(gpu.get_device().unwrap(), 0);
         }
@@ -2138,17 +2129,7 @@ mod tests {
         assert!(store.stats().bounce_bytes > 0);
 
         let syncs_before = gpu.stats().event_syncs;
-        unsafe {
-            store
-                .transfer_to_gpu(
-                    wc,
-                    dst0.as_mut_ptr() as usize,
-                    StreamHandle(10),
-                    &ring0,
-                    false,
-                )
-                .unwrap();
-        }
+        transfer_into(&store, wc, &mut dst0, StreamHandle(10), &ring0, false).unwrap();
         assert!(gpu.stats().event_syncs > syncs_before);
         assert_eq!(dst0, vec![0x33; 4096]);
 
@@ -2181,23 +2162,13 @@ mod tests {
         let mut dst = vec![0u8; 4096];
         let s = StreamHandle(1);
 
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-            store
-                .transfer_to_gpu(wb, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
+        transfer_into(&store, wb, &mut dst, s, &ring, true).unwrap();
         assert_eq!(store.stats().tier2a_entries, 1);
         assert_eq!(store.stats().tier2b_entries, 1);
 
         dst.fill(0);
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
         assert_eq!(dst, vec![0xAA; 4096]);
         assert_eq!(store.stats().tier2a_entries, 1);
         assert_eq!(store.stats().pinned_used_bytes, 4096);
@@ -2228,14 +2199,8 @@ mod tests {
         let s1 = StreamHandle(10);
         let s2 = StreamHandle(20);
 
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst1.as_mut_ptr() as usize, s1, &ring, true)
-                .unwrap();
-            store
-                .transfer_to_gpu(wa, dst2.as_mut_ptr() as usize, s2, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst1, s1, &ring, true).unwrap();
+        transfer_into(&store, wa, &mut dst2, s2, &ring, true).unwrap();
         gpu.stream_synchronize(s2).unwrap();
         store.clear_idle().unwrap();
         assert_eq!(store.stats().tier2a_entries, 1);
@@ -2269,6 +2234,7 @@ mod tests {
 
         let mut d1 = vec![0u8; 64];
         let mut d2 = vec![0u8; 64];
+        // SAFETY: `d1` and `d2` are live writable 64-byte CPU buffers passed to `FakeGpuRuntime`.
         let t = unsafe {
             store
                 .transfer_batch(
@@ -2286,6 +2252,7 @@ mod tests {
 
         // Failure on item 2 must synchronize `copy` so item 1's DMA finishes before returning Err.
         let syncs_before = gpu.stats().stream_syncs;
+        // SAFETY: `d1` and `d2` are live writable 64-byte CPU buffers passed to `FakeGpuRuntime`.
         let res = unsafe {
             store.transfer_batch(
                 &[w1, WeightId(999_999)],
@@ -2324,24 +2291,14 @@ mod tests {
         let mut dst8 = vec![0u8; 8192];
         let s = StreamHandle(1);
 
-        unsafe {
-            store
-                .transfer_to_gpu(s1, dst4.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-            store
-                .transfer_to_gpu(s2, dst4.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, s1, &mut dst4, s, &ring, true).unwrap();
+        transfer_into(&store, s2, &mut dst4, s, &ring, true).unwrap();
         assert_eq!(store.stats().pinned_reserved_bytes, 8192);
 
         // Two touches pass 2-hit scan resistance; on the 2nd touch, `big` evicts s1+s2,
         // trims the empty 4096B slabs, and caches in a fresh 8192B slab!
         for _ in 0..2 {
-            unsafe {
-                store
-                    .transfer_to_gpu(big, dst8.as_mut_ptr() as usize, s, &ring, true)
-                    .unwrap();
-            }
+            transfer_into(&store, big, &mut dst8, s, &ring, true).unwrap();
         }
         assert_eq!(dst8, vec![0x99; 8192]);
         assert_eq!(store.stats().tier2a_entries, 1);
@@ -2371,14 +2328,8 @@ mod tests {
         let s = StreamHandle(1);
 
         // Put `wa` in Tier 2b by loading `wa`, then `wb` (demotes `wa` to Tier 2b).
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-            store
-                .transfer_to_gpu(wb, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
+        transfer_into(&store, wb, &mut dst, s, &ring, true).unwrap();
         assert_eq!(store.stats().tier2b_entries, 1);
 
         // Simulate an active Tier 2b bounce reader holding `EntryReadPin` outside `inner`.
@@ -2389,11 +2340,7 @@ mod tests {
         };
         let promos_before = store.stats().promotions;
         dst.fill(0);
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
         // Must bounce-stream without promoting or freeing `wa`'s Tier 2b span!
         assert_eq!(dst, vec![0xAA; 4096]);
         assert_eq!(store.stats().promotions, promos_before);
@@ -2401,14 +2348,11 @@ mod tests {
 
         // Once the active reader drops its pin, the next cached hit promotes cleanly.
         drop(pin);
-        unsafe {
-            store
-                .transfer_to_gpu(wa, dst.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, wa, &mut dst, s, &ring, true).unwrap();
         assert_eq!(store.stats().promotions, promos_before + 1);
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
         let dir = tempfile::tempdir().unwrap();
@@ -2484,37 +2428,26 @@ mod tests {
         // Cached strided transfer -> compacted into Tier 2a, 1 contiguous H2D DMA.
         let mut dst_s = vec![0u8; 64];
         let h2d_before = gpu.stats().h2d_calls;
-        unsafe {
-            store
-                .transfer_to_gpu(w_strided, dst_s.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, w_strided, &mut dst_s, s, &ring, true).unwrap();
         assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
         assert_eq!(dst_s, exp_strided);
 
         // Uncached bounce transfer on gather layout -> exact bytes, does not populate Tier 2a.
         let mut dst_g = vec![0u8; 16];
-        unsafe {
-            store
-                .transfer_to_gpu(w_gather, dst_g.as_mut_ptr() as usize, s, &ring, false)
-                .unwrap();
-        }
+        transfer_into(&store, w_gather, &mut dst_g, s, &ring, false).unwrap();
         assert_eq!(dst_g, exp_gather);
         assert_eq!(store.stats().tier2a_entries, 1);
 
         // PackedRecord combining strided + gather fields -> 1 contiguous H2D DMA.
         let mut dst_p = vec![0u8; 128];
         let h2d_before = gpu.stats().h2d_calls;
-        unsafe {
-            store
-                .transfer_to_gpu(w_packed, dst_p.as_mut_ptr() as usize, s, &ring, true)
-                .unwrap();
-        }
+        transfer_into(&store, w_packed, &mut dst_p, s, &ring, true).unwrap();
         assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
         assert_eq!(&dst_p[0..64], &exp_strided[..]);
         assert_eq!(&dst_p[64..80], &exp_gather[..]);
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
         let dir = tempfile::tempdir().unwrap();
@@ -2571,27 +2504,20 @@ mod tests {
 
             let mut dst_s = vec![0u8; 10_000];
             let before = gpu.stats().h2d_calls;
-            unsafe {
-                store
-                    .transfer_to_gpu(ws, dst_s.as_mut_ptr() as usize, s, &ring, false)
-                    .unwrap();
-            }
+            transfer_into(&store, ws, &mut dst_s, s, &ring, false).unwrap();
             assert_eq!(dst_s, exp_strided);
             assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(10000 / 4096) incremental chunks
 
             let mut dst_g = vec![0u8; 9500];
             let before = gpu.stats().h2d_calls;
-            unsafe {
-                store
-                    .transfer_to_gpu(wg, dst_g.as_mut_ptr() as usize, s, &ring, false)
-                    .unwrap();
-            }
+            transfer_into(&store, wg, &mut dst_g, s, &ring, false).unwrap();
             assert_eq!(dst_g, exp_gather);
             assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096) incremental chunks
             assert_eq!(store.stats().tier2a_entries, 0);
         }
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn bulk_gpu_region_coalesces_preserves_tier2a_gaps_wddm_and_oversized() {
         let dir = tempfile::tempdir().unwrap();
@@ -2659,11 +2585,7 @@ mod tests {
             let s = StreamHandle(1);
             // Warm `w_t2a` into Tier 2a (or Tier 2b when max_pinned == 0).
             let mut warm_buf = vec![0u8; 256];
-            unsafe {
-                store
-                    .transfer_to_gpu(w_t2a, warm_buf.as_mut_ptr() as usize, s, &ring, true)
-                    .unwrap();
-            }
+            transfer_into(&store, w_t2a, &mut warm_buf, s, &ring, true).unwrap();
 
             // Layout inside one contiguous GPU region with:
             // - items 0..16 placed with 32B alignment gaps (coalesced into 1 H2D!)
@@ -2698,17 +2620,7 @@ mod tests {
             // while the > 64 KiB large gap stays untouched!
             let mut gpu_region = vec![0xCCu8; total_region];
             let h2d_before = gpu.stats().h2d_calls;
-            let t = unsafe {
-                store
-                    .transfer_weights_into_gpu_region(
-                        gpu_region.as_mut_ptr() as usize,
-                        total_region,
-                        &targets,
-                        s,
-                        &ring,
-                    )
-                    .unwrap()
-            };
+            let t = transfer_region_into(&store, &mut gpu_region, &targets, s, &ring).unwrap();
             ring.sync_host(t).unwrap();
             let h2d_used = gpu.stats().h2d_calls - h2d_before;
             // 34 items total -> coalesced to <= 6 H2D calls (not 34)!
@@ -2762,6 +2674,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
     #[test]
     fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -2811,29 +2724,25 @@ mod tests {
             Err(LoaderError::InvalidArgument(_))
         ));
         let h2d_before = gpu.stats().h2d_calls;
-        let err = unsafe {
-            store.transfer_weights_into_gpu_region(
-                buf.as_mut_ptr() as usize,
-                buf.len(),
-                &[(w1, 0), (w2, 2048)],
-                StreamHandle(1),
-                &ring,
-            )
-        }
+        let err = transfer_region_into(
+            &store,
+            &mut buf,
+            &[(w1, 0), (w2, 2048)],
+            StreamHandle(1),
+            &ring,
+        )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
         assert_eq!(gpu.stats().h2d_calls, h2d_before);
 
         // Unknown WeightId rejected before DMA.
-        let err = unsafe {
-            store.transfer_weights_into_gpu_region(
-                buf.as_mut_ptr() as usize,
-                buf.len(),
-                &[(WeightId(999_999), 0)],
-                StreamHandle(1),
-                &ring,
-            )
-        }
+        let err = transfer_region_into(
+            &store,
+            &mut buf,
+            &[(WeightId(999_999), 0)],
+            StreamHandle(1),
+            &ring,
+        )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
 
@@ -2847,15 +2756,13 @@ mod tests {
         drop(f);
 
         let syncs_before = gpu.stats().stream_syncs;
-        let err = unsafe {
-            store.transfer_weights_into_gpu_region(
-                buf.as_mut_ptr() as usize,
-                buf.len(),
-                &[(w1, 0), (w2, 4096)],
-                StreamHandle(1),
-                &ring,
-            )
-        }
+        let err = transfer_region_into(
+            &store,
+            &mut buf,
+            &[(w1, 0), (w2, 4096)],
+            StreamHandle(1),
+            &ring,
+        )
         .unwrap_err();
         assert!(matches!(err, LoaderError::Checkpoint(_)));
         assert!(gpu.stats().stream_syncs > syncs_before);
@@ -2877,30 +2784,17 @@ mod tests {
         .unwrap();
         let w_hot = store2.register_weight(WeightBacking::Memory(Arc::new(vec![0x77u8; 256])));
         let mut tmp = vec![0u8; 256];
-        unsafe {
-            store2
-                .transfer_to_gpu(
-                    w_hot,
-                    tmp.as_mut_ptr() as usize,
-                    StreamHandle(1),
-                    &ring2,
-                    true,
-                )
-                .unwrap();
-        }
+        transfer_into(&store2, w_hot, &mut tmp, StreamHandle(1), &ring2, true).unwrap();
         assert_eq!(store2.stats().bounce_bytes, 0);
         let mut dst_hot = vec![0u8; 256];
-        unsafe {
-            store2
-                .transfer_weights_into_gpu_region(
-                    dst_hot.as_mut_ptr() as usize,
-                    dst_hot.len(),
-                    &[(w_hot, 0)],
-                    StreamHandle(1),
-                    &ring2,
-                )
-                .unwrap();
-        }
+        transfer_region_into(
+            &store2,
+            &mut dst_hot,
+            &[(w_hot, 0)],
+            StreamHandle(1),
+            &ring2,
+        )
+        .unwrap();
         assert_eq!(dst_hot, vec![0x77u8; 256]);
         assert_eq!(store2.stats().bounce_bytes, 0);
 
@@ -2918,15 +2812,13 @@ mod tests {
         )
         .unwrap();
         let w_ovf = store_ovf.register_weight(WeightBacking::Memory(Arc::new(vec![1u8; 64])));
-        let err = unsafe {
-            store_ovf.transfer_weights_into_gpu_region(
-                dst_hot.as_mut_ptr() as usize,
-                dst_hot.len(),
-                &[(w_ovf, 0)],
-                StreamHandle(1),
-                &ring2,
-            )
-        }
+        let err = transfer_region_into(
+            &store_ovf,
+            &mut dst_hot,
+            &[(w_ovf, 0)],
+            StreamHandle(1),
+            &ring2,
+        )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
     }

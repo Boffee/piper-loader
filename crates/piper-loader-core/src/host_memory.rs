@@ -6,15 +6,22 @@ use crate::gpu_ffi::{DeviceGuard, GpuRuntime};
 /// OS page size (at least 4096 bytes).
 #[must_use]
 pub fn os_page_size() -> usize {
-    #[cfg(unix)]
+    #[cfg(miri)]
     {
+        4096
+    }
+    #[cfg(all(unix, not(miri)))]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query taking no pointers.
         let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if sz > 0 { sz as usize } else { 4096 }
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(miri)))]
     {
         use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        // SAFETY: `SYSTEM_INFO` is a plain Win32 POD struct filled by `GetSystemInfo`.
         let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `&mut info` is valid writable storage for `SYSTEM_INFO`.
         unsafe { GetSystemInfo(&mut info) };
         if info.dwPageSize > 0 {
             info.dwPageSize as usize
@@ -119,8 +126,10 @@ fn linux_cgroup_memory_limit() -> Option<u64> {
 #[cfg(windows)]
 fn available_host_ram_bytes() -> Option<usize> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` is a plain Win32 POD struct filled by `GlobalMemoryStatusEx`.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `&mut status` is valid writable storage with `dwLength` initialized.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if ok == 0 {
         return None;
@@ -130,7 +139,9 @@ fn available_host_ram_bytes() -> Option<usize> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn available_host_ram_bytes() -> Option<usize> {
+    // SAFETY: `sysconf` queries read-only OS constants and takes no pointers.
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    // SAFETY: `sysconf` queries read-only OS constants and takes no pointers.
     let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if pages > 0 && page_sz > 0 {
         usize::try_from((pages as u128) * (page_sz as u128)).ok()
@@ -140,7 +151,7 @@ fn available_host_ram_bytes() -> Option<usize> {
 }
 
 /// Minimum size for 2 MiB alignment + Linux `MADV_HUGEPAGE` hint.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 struct PinnedRegion {
@@ -160,8 +171,9 @@ pub struct AlignedRegion {
     pinned: Option<PinnedRegion>,
 }
 
-// Safety: `AlignedRegion` owns a unique virtual memory allocation.
+// SAFETY: `AlignedRegion` owns a unique virtual memory allocation.
 unsafe impl Send for AlignedRegion {}
+// SAFETY: Shared references only expose immutable base pointer/metadata; mutation requires `&mut self`.
 unsafe impl Sync for AlignedRegion {}
 
 impl AlignedRegion {
@@ -265,7 +277,31 @@ impl Drop for AlignedRegion {
     }
 }
 
-#[cfg(unix)]
+#[cfg(miri)]
+fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
+    debug_assert!(len > 0);
+    let layout = std::alloc::Layout::from_size_align(len, page)
+        .map_err(|e| LoaderError::InvalidArgument(format!("invalid aligned layout: {e}")))?;
+    // SAFETY: `len` is non-zero and rounded up to power-of-two `page` by `AlignedRegion::allocate`.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(LoaderError::Capacity(format!(
+            "failed to allocate {len} bytes of aligned host memory"
+        )));
+    }
+    Ok(ptr)
+}
+
+#[cfg(miri)]
+fn os_free_aligned(ptr: *mut u8, len: usize) {
+    let page = os_page_size().max(4096);
+    if let Ok(layout) = std::alloc::Layout::from_size_align(len, page) {
+        // SAFETY: `ptr` was allocated by `os_alloc_aligned(len, page)` above and freed at most once.
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
+}
+
+#[cfg(all(unix, not(miri)))]
 fn mmap_anon(len: usize) -> *mut libc::c_void {
     // SAFETY: Anonymous private mapping of `len` page-aligned bytes.
     unsafe {
@@ -280,7 +316,7 @@ fn mmap_anon(len: usize) -> *mut libc::c_void {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
     if len >= HUGE_PAGE_BYTES
         && HUGE_PAGE_BYTES.is_multiple_of(page)
@@ -297,16 +333,19 @@ fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
             let tail = reserve - head - len;
             // SAFETY: `head < HUGE_PAGE_BYTES` and `head + len + tail == reserve`, with `head`,
             // `len`, and `tail` all multiples of `page`. Unmapping the leading/trailing slivers
-            // leaves an exact `[aligned, aligned + len)` VMA.
-            let aligned = unsafe { raw.add(head) };
-            if head > 0 {
-                let _ = unsafe { libc::munmap(raw.cast(), head) };
-            }
-            if tail > 0 {
-                let _ = unsafe { libc::munmap(aligned.add(len).cast(), tail) };
-            }
-            // Best-effort THP hint: kernel falls back to base pages automatically if unavailable.
-            let _ = unsafe { libc::madvise(aligned.cast(), len, libc::MADV_HUGEPAGE) };
+            // leaves an exact `[aligned, aligned + len)` VMA, and `MADV_HUGEPAGE` is a best-effort
+            // hint on that live mapping.
+            let aligned = unsafe {
+                let aligned = raw.add(head);
+                if head > 0 {
+                    let _ = libc::munmap(raw.cast(), head);
+                }
+                if tail > 0 {
+                    let _ = libc::munmap(aligned.add(len).cast(), tail);
+                }
+                let _ = libc::madvise(aligned.cast(), len, libc::MADV_HUGEPAGE);
+                aligned
+            };
             return Ok(aligned);
         }
     }
@@ -317,7 +356,7 @@ fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
     Ok(ptr.cast::<u8>())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(target_os = "linux"), not(miri)))]
 fn os_alloc_aligned(len: usize, _page: usize) -> Result<*mut u8> {
     let ptr = mmap_anon(len);
     if ptr == libc::MAP_FAILED || ptr.is_null() {
@@ -326,16 +365,18 @@ fn os_alloc_aligned(len: usize, _page: usize) -> Result<*mut u8> {
     Ok(ptr.cast::<u8>())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 fn os_free_aligned(ptr: *mut u8, len: usize) {
+    // SAFETY: `ptr` and `len` were returned by `os_alloc_aligned` and are unmapped at most once.
     let _ = unsafe { libc::munmap(ptr.cast(), len) };
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 fn os_alloc_aligned(len: usize, _page: usize) -> Result<*mut u8> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
+    // SAFETY: Requests a fresh anonymous read/write virtual allocation of `len` bytes from Win32.
     let ptr = unsafe {
         VirtualAlloc(
             std::ptr::null(),
@@ -350,9 +391,10 @@ fn os_alloc_aligned(len: usize, _page: usize) -> Result<*mut u8> {
     Ok(ptr.cast::<u8>())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 fn os_free_aligned(ptr: *mut u8, _len: usize) {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: `ptr` was returned by `VirtualAlloc` above and is released at most once.
     let _ = unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
 }
 
@@ -369,6 +411,7 @@ mod tests {
             assert!(reg.is_pinned());
             assert_eq!(reg.as_ptr() as usize % 4096, 0);
             assert_eq!(gpu.stats().registered_regions, 1);
+            // SAFETY: `reg` owns a live `reg.len()`-byte page-aligned allocation uniquely borrowed here.
             unsafe {
                 std::ptr::write_bytes(reg.as_mut_ptr(), 0xAB, reg.len());
                 assert_eq!(*reg.as_ptr(), 0xAB);
@@ -377,6 +420,7 @@ mod tests {
         assert_eq!(gpu.stats().registered_regions, 0);
     }
 
+    #[cfg_attr(miri, ignore = "reads /proc and cgroup memory limits")]
     #[test]
     fn default_budgets_are_page_aligned() {
         let page = os_page_size();
@@ -402,7 +446,7 @@ mod tests {
         let mut reg = AlignedRegion::allocate(big_len).expect("allocate >= 2 MiB");
         assert!(reg.len() >= big_len);
         assert!(!reg.is_pinned());
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(miri)))]
         assert_eq!(reg.as_ptr() as usize % HUGE_PAGE_BYTES, 0);
 
         // Failed registration leaves region cleanly unpinned and recoverable.
@@ -428,7 +472,15 @@ mod tests {
         reg.close().expect("idempotent close");
         assert!(reg.is_empty());
         assert_eq!(gpu.stats().registered_regions, 0);
+    }
 
+    #[cfg_attr(
+        miri,
+        ignore = "intentionally retains mapping on host_unregister failure"
+    )]
+    #[test]
+    fn aligned_region_retains_mapping_on_unregister_failure() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
         // Unregister failure returns Err and retains mapping safely (no double-unregister on Drop).
         let mut reg_fail = AlignedRegion::allocate(4096).expect("alloc fail");
         reg_fail

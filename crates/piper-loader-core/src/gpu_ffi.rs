@@ -1,6 +1,7 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::ThreadId;
@@ -109,6 +110,13 @@ pub trait GpuRuntime: Send + Sync {
 /// Minimum alignment required by `piper_kernels.collectives.CollectiveMailbox` (128 bytes).
 pub const MAPPED_HOST_ALIGNMENT: usize = 128;
 
+#[derive(Clone, Copy)]
+struct MappedPtr(NonNull<u8>);
+
+// SAFETY: `MappedPtr` points to a portable host-mapped allocation exclusively owned by
+// `MappedHostBuffer` and serialized behind its internal `Mutex`.
+unsafe impl Send for MappedPtr {}
+
 /// RAII handle for a portable, GPU-mapped pinned host buffer.
 ///
 /// Frees the underlying allocation automatically on [`MappedHostBuffer::close`] or [`Drop`].
@@ -117,7 +125,7 @@ pub const MAPPED_HOST_ALIGNMENT: usize = 128;
 /// synchronize every GPU device that touched this buffer before closing or dropping it.
 pub struct MappedHostBuffer {
     runtime: Arc<dyn GpuRuntime>,
-    host_ptr: Mutex<usize>,
+    host_ptr: Mutex<Option<MappedPtr>>,
     size: usize,
 }
 
@@ -133,9 +141,9 @@ impl MappedHostBuffer {
         // SAFETY: `size` is in `1..=isize::MAX`; the runtime allocates an owned mapped host
         // buffer of at least `size` bytes or returns an error.
         let raw = unsafe { runtime.host_alloc_mapped(size)? };
-        if raw.is_null() {
+        let Some(non_null) = NonNull::new(raw) else {
             return Err(LoaderError::Gpu("host_alloc_mapped returned null".into()));
-        }
+        };
         if ((raw as usize) & (MAPPED_HOST_ALIGNMENT - 1)) != 0 {
             // SAFETY: `raw` was just returned by `runtime.host_alloc_mapped(size)` and has never
             // been exposed to any GPU stream, so freeing it immediately is exclusive and leak-free.
@@ -150,7 +158,7 @@ impl MappedHostBuffer {
         unsafe { std::ptr::write_bytes(raw, 0, size) };
         Ok(Self {
             runtime,
-            host_ptr: Mutex::new(raw as usize),
+            host_ptr: Mutex::new(Some(MappedPtr(non_null))),
             size,
         })
     }
@@ -162,25 +170,24 @@ impl MappedHostBuffer {
 
     #[must_use]
     pub fn host_ptr(&self) -> usize {
-        *self.host_ptr.lock()
+        self.host_ptr.lock().map_or(0, |p| p.0.as_ptr() as usize)
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        *self.host_ptr.lock() == 0
+        self.host_ptr.lock().is_none()
     }
 
     /// Resolve the 128-byte-aligned GPU device virtual address visible from `device_id`.
     pub fn device_pointer(&self, device_id: i32) -> Result<usize> {
         let guard = self.host_ptr.lock();
-        let host = *guard;
-        if host == 0 {
+        let Some(host) = *guard else {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
-        }
-        // SAFETY: Holding `self.host_ptr` mutex with `host != 0` prevents concurrent `close()`.
+        };
+        // SAFETY: Holding `self.host_ptr` mutex with `Some(host)` prevents concurrent `close()`.
         let dev_ptr = unsafe {
             self.runtime
-                .host_get_device_pointer(host as *mut u8, device_id)?
+                .host_get_device_pointer(host.0.as_ptr(), device_id)?
         };
         if dev_ptr == 0 {
             return Err(LoaderError::Gpu(format!(
@@ -201,13 +208,12 @@ impl MappedHostBuffer {
     /// Caller must ensure all GPU streams referencing this buffer are synchronized first.
     pub fn zero(&self) -> Result<()> {
         let guard = self.host_ptr.lock();
-        let host = *guard;
-        if host == 0 {
+        let Some(host) = *guard else {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
-        }
+        };
         // SAFETY: Holding `self.host_ptr` serializes against concurrent `zero()` and `close()`,
-        // and `host != 0` is valid and writable for `self.size <= isize::MAX` bytes.
-        unsafe { std::ptr::write_bytes(host as *mut u8, 0, self.size) };
+        // and `host` is valid and writable for `self.size <= isize::MAX` bytes.
+        unsafe { std::ptr::write_bytes(host.0.as_ptr(), 0, self.size) };
         Ok(())
     }
 
@@ -216,14 +222,13 @@ impl MappedHostBuffer {
     /// Caller must ensure all GPU streams referencing this buffer are synchronized first.
     pub fn close(&self) -> Result<()> {
         let mut guard = self.host_ptr.lock();
-        if *guard == 0 {
+        let Some(host) = guard.take() else {
             return Ok(());
-        }
-        let host = std::mem::replace(&mut *guard, 0);
-        // SAFETY: Holding `self.host_ptr` while transitioning to 0 guarantees `host`
+        };
+        // SAFETY: Holding `self.host_ptr` while transitioning to `None` guarantees `host`
         // (allocated by `self.runtime.host_alloc_mapped(self.size)`) is freed at most once
         // after no concurrent `zero()` or `device_pointer()` can access it.
-        unsafe { self.runtime.host_free_mapped(host as *mut u8, self.size) }
+        unsafe { self.runtime.host_free_mapped(host.0.as_ptr(), self.size) }
     }
 }
 
@@ -315,8 +320,9 @@ pub struct DynamicGpuRuntime {
     syms: GpuSymbols,
 }
 
-// Safety: C function pointers in `GpuSymbols` and the loaded OS library handle are thread-safe.
+// SAFETY: C function pointers in `GpuSymbols` and the loaded OS library handle are thread-safe.
 unsafe impl Send for DynamicGpuRuntime {}
+// SAFETY: All `GpuSymbols` calls are thread-safe CUDA/HIP runtime entry points and `_library` is immutable.
 unsafe impl Sync for DynamicGpuRuntime {}
 
 impl DynamicGpuRuntime {
@@ -390,6 +396,7 @@ impl DynamicGpuRuntime {
         #[cfg(unix)]
         if loaded_only {
             let lib = Library::from(libloading::os::unix::Library::this());
+            // SAFETY: `lib` is the live process handle; `resolve_symbols` binds matching CUDA/HIP C ABI symbols.
             if let Ok(syms) = unsafe { resolve_symbols(&lib, kind, prefix) } {
                 return Ok(Self {
                     kind,
@@ -401,14 +408,15 @@ impl DynamicGpuRuntime {
 
         for name in candidates {
             let lib_res = open_library(name, loaded_only);
-            if let Ok(lib) = lib_res
-                && let Ok(syms) = unsafe { resolve_symbols(&lib, kind, prefix) }
-            {
-                return Ok(Self {
-                    kind,
-                    _library: Some(lib),
-                    syms,
-                });
+            if let Ok(lib) = lib_res {
+                // SAFETY: `lib` is kept alive inside `DynamicGpuRuntime._library` for the lifetime of `syms`.
+                if let Ok(syms) = unsafe { resolve_symbols(&lib, kind, prefix) } {
+                    return Ok(Self {
+                        kind,
+                        _library: Some(lib),
+                        syms,
+                    });
+                }
             }
         }
         Err(LoaderError::Gpu(format!(
@@ -420,6 +428,7 @@ impl DynamicGpuRuntime {
         if code == 0 {
             return Ok(());
         }
+        // SAFETY: `{cuda,hip}GetErrorString` returns either null or a static NUL-terminated C string.
         let msg = unsafe {
             let ptr = (self.syms.get_error_string)(code);
             if ptr.is_null() {
@@ -439,8 +448,10 @@ impl DynamicGpuRuntime {
 fn open_library(name: &str, loaded_only: bool) -> std::result::Result<Library, libloading::Error> {
     if loaded_only {
         let flags = libc::RTLD_LAZY | libc::RTLD_NOLOAD;
+        // SAFETY: Opens an already-loaded CUDA/HIP runtime shared library handle by known SONAME.
         unsafe { libloading::os::unix::Library::open(Some(name), flags) }.map(Library::from)
     } else {
+        // SAFETY: Loads a standard CUDA/HIP runtime shared library (`libcudart` / `libamdhip64`).
         unsafe { Library::new(name) }
     }
 }
@@ -450,12 +461,15 @@ fn open_library(name: &str, loaded_only: bool) -> std::result::Result<Library, l
     if loaded_only {
         libloading::os::windows::Library::open_already_loaded(name).map(Library::from)
     } else {
+        // SAFETY: Loads a standard CUDA/HIP runtime DLL (`cudart64_*` / `amdhip64*`).
         unsafe { Library::new(name) }
     }
 }
 
 unsafe fn load_sym<T: Copy>(lib: &Library, prefix: &str, suffix: &str) -> Result<T> {
     let sym_name = format!("{prefix}{suffix}\0");
+    // SAFETY: Caller guarantees `T` matches the exact C ABI signature of `{prefix}{suffix}`
+    // and keeps `lib` loaded for the lifetime of the returned function pointer.
     let sym: libloading::Symbol<'_, T> = unsafe { lib.get(sym_name.as_bytes()) }
         .map_err(|e| LoaderError::Gpu(format!("missing symbol {prefix}{suffix}: {e}")))?;
     Ok(*sym)
@@ -474,30 +488,32 @@ unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> 
     // SAFETY: Each `load_sym` binds an `extern "C"` function pointer matching the official
     // CUDA Runtime API (`cuda*`) / ROCm HIP Runtime API (`hip*`) C ABI; `lib` stays loaded
     // inside `DynamicGpuRuntime._library` for the full lifetime of `GpuSymbols`.
-    Ok(GpuSymbols {
-        host_register: unsafe { load_sym(lib, prefix, "HostRegister")? },
-        host_unregister: unsafe { load_sym(lib, prefix, "HostUnregister")? },
-        host_alloc: unsafe { load_sym(lib, prefix, alloc_suffix)? },
-        host_free: unsafe { load_sym(lib, prefix, free_suffix)? },
-        host_get_device_pointer: unsafe { load_sym(lib, prefix, "HostGetDevicePointer")? },
-        memcpy_async: unsafe { load_sym(lib, prefix, "MemcpyAsync")? },
-        event_create_with_flags: unsafe { load_sym(lib, prefix, "EventCreateWithFlags")? },
-        event_destroy: unsafe { load_sym(lib, prefix, "EventDestroy")? },
-        event_record: unsafe { load_sym(lib, prefix, "EventRecord")? },
-        event_query: unsafe { load_sym(lib, prefix, "EventQuery")? },
-        event_synchronize: unsafe { load_sym(lib, prefix, "EventSynchronize")? },
-        stream_wait_event: unsafe { load_sym(lib, prefix, "StreamWaitEvent")? },
-        stream_synchronize: unsafe { load_sym(lib, prefix, "StreamSynchronize")? },
-        stream_query: unsafe { load_sym(lib, prefix, "StreamQuery")? },
-        stream_is_capturing: unsafe { load_sym(lib, prefix, "StreamIsCapturing").ok() },
-        get_device: unsafe { load_sym(lib, prefix, "GetDevice")? },
-        set_device: unsafe { load_sym(lib, prefix, "SetDevice")? },
-        device_synchronize: unsafe { load_sym(lib, prefix, "DeviceSynchronize")? },
-        device_can_access_peer: unsafe { load_sym(lib, prefix, "DeviceCanAccessPeer")? },
-        device_enable_peer_access: unsafe { load_sym(lib, prefix, "DeviceEnablePeerAccess")? },
-        get_last_error: unsafe { load_sym(lib, prefix, "GetLastError")? },
-        get_error_string: unsafe { load_sym(lib, prefix, "GetErrorString")? },
-    })
+    unsafe {
+        Ok(GpuSymbols {
+            host_register: load_sym(lib, prefix, "HostRegister")?,
+            host_unregister: load_sym(lib, prefix, "HostUnregister")?,
+            host_alloc: load_sym(lib, prefix, alloc_suffix)?,
+            host_free: load_sym(lib, prefix, free_suffix)?,
+            host_get_device_pointer: load_sym(lib, prefix, "HostGetDevicePointer")?,
+            memcpy_async: load_sym(lib, prefix, "MemcpyAsync")?,
+            event_create_with_flags: load_sym(lib, prefix, "EventCreateWithFlags")?,
+            event_destroy: load_sym(lib, prefix, "EventDestroy")?,
+            event_record: load_sym(lib, prefix, "EventRecord")?,
+            event_query: load_sym(lib, prefix, "EventQuery")?,
+            event_synchronize: load_sym(lib, prefix, "EventSynchronize")?,
+            stream_wait_event: load_sym(lib, prefix, "StreamWaitEvent")?,
+            stream_synchronize: load_sym(lib, prefix, "StreamSynchronize")?,
+            stream_query: load_sym(lib, prefix, "StreamQuery")?,
+            stream_is_capturing: load_sym(lib, prefix, "StreamIsCapturing").ok(),
+            get_device: load_sym(lib, prefix, "GetDevice")?,
+            set_device: load_sym(lib, prefix, "SetDevice")?,
+            device_synchronize: load_sym(lib, prefix, "DeviceSynchronize")?,
+            device_can_access_peer: load_sym(lib, prefix, "DeviceCanAccessPeer")?,
+            device_enable_peer_access: load_sym(lib, prefix, "DeviceEnablePeerAccess")?,
+            get_last_error: load_sym(lib, prefix, "GetLastError")?,
+            get_error_string: load_sym(lib, prefix, "GetErrorString")?,
+        })
+    }
 }
 
 /// RAII guard that switches the calling thread's active GPU device and restores
@@ -548,6 +564,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     }
 
     unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
         let code = unsafe {
             (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
         };
@@ -560,6 +577,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     }
 
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+        // SAFETY: Caller guarantees `ptr` was registered by `host_register` and no DMA is in flight.
         let code = unsafe { (self.syms.host_unregister)(ptr.cast::<c_void>()) };
         if code != 0 {
             // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
@@ -579,6 +597,8 @@ impl GpuRuntime for DynamicGpuRuntime {
         if size == 0 {
             return Ok(());
         }
+        // SAFETY: Caller guarantees `src_host` and `dst_gpu` remain valid for `size` bytes until
+        // the async copy on `stream` completes.
         let code = unsafe {
             (self.syms.memcpy_async)(
                 dst_gpu as *mut c_void,
@@ -593,23 +613,27 @@ impl GpuRuntime for DynamicGpuRuntime {
 
     fn event_create_disable_timing(&self) -> Result<EventHandle> {
         let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `&mut raw` is valid writable out-parameter storage for `{cuda,hip}EventCreateWithFlags`.
         let code = unsafe { (self.syms.event_create_with_flags)(&mut raw, EVENT_DISABLE_TIMING) };
         self.check(code, "EventCreateWithFlags")?;
         Ok(EventHandle(raw as usize))
     }
 
     fn event_destroy(&self, event: EventHandle) -> Result<()> {
+        // SAFETY: `event` is a live opaque CUDA/HIP event handle created by this runtime.
         let code = unsafe { (self.syms.event_destroy)(event.0 as *mut c_void) };
         self.check(code, "EventDestroy")
     }
 
     fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `event` and `stream` are live opaque CUDA/HIP handles (or default stream 0).
         let code =
             unsafe { (self.syms.event_record)(event.0 as *mut c_void, stream.0 as *mut c_void) };
         self.check(code, "EventRecord")
     }
 
     fn event_query(&self, event: EventHandle) -> Result<bool> {
+        // SAFETY: `event` is a live opaque CUDA/HIP event handle.
         let code = unsafe { (self.syms.event_query)(event.0 as *mut c_void) };
         if code == 0 {
             Ok(true)
@@ -622,11 +646,13 @@ impl GpuRuntime for DynamicGpuRuntime {
     }
 
     fn event_synchronize(&self, event: EventHandle) -> Result<()> {
+        // SAFETY: `event` is a live opaque CUDA/HIP event handle.
         let code = unsafe { (self.syms.event_synchronize)(event.0 as *mut c_void) };
         self.check(code, "EventSynchronize")
     }
 
     fn stream_wait_event(&self, stream: StreamHandle, event: EventHandle) -> Result<()> {
+        // SAFETY: `stream` and `event` are live opaque CUDA/HIP handles (or default stream 0).
         let code = unsafe {
             (self.syms.stream_wait_event)(stream.0 as *mut c_void, event.0 as *mut c_void, 0)
         };
@@ -634,6 +660,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     }
 
     fn stream_synchronize(&self, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `stream` is either `0` (default stream) or a live opaque CUDA/HIP stream handle.
         let code = unsafe { (self.syms.stream_synchronize)(stream.0 as *mut c_void) };
         self.check(code, "StreamSynchronize")
     }
@@ -1020,6 +1047,7 @@ impl GpuRuntime for FakeGpuRuntime {
         self.last_h2d_device
             .store(self.thread_device(), Ordering::Release);
         if size > 0 {
+            // SAFETY: Caller guarantees `src_host` and `dst_gpu` are valid non-overlapping buffers of `size` bytes.
             unsafe { std::ptr::copy_nonoverlapping(src_host, dst_gpu as *mut u8, size) };
         }
         self.h2d_calls.fetch_add(1, Ordering::Relaxed);
@@ -1251,11 +1279,13 @@ mod tests {
             assert_eq!(dev1, buf.host_ptr());
 
             // Write non-zero bytes and verify zero() clears them.
+            // SAFETY: `buf` is a live 4096-byte `MappedHostBuffer` owned exclusively by this test.
             unsafe {
                 std::ptr::write_bytes(buf.host_ptr() as *mut u8, 0xAB, 64);
                 assert_eq!(*(buf.host_ptr() as *const u8), 0xAB);
             }
             buf.zero().expect("zero");
+            // SAFETY: `buf` is still open and exclusively owned by this test.
             unsafe {
                 assert_eq!(*(buf.host_ptr() as *const u8), 0);
             }
