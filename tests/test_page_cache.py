@@ -13,8 +13,7 @@ from piper_kernels.attention import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_loader import PageCache, PageStaging, split_vram_budget
-
-GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
+from tests._helpers import GPU
 
 
 # --- Deterministic CPU & FakeTensorMode Tests -------------------------------

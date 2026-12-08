@@ -12,7 +12,7 @@ import torch
 from piper_kernels.cache import CacheMode, CachePolicy, SlotCache, slot_cache_storage_specs
 from piper_kernels.weights import QuantizedWeight
 
-from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
 
 FIELD_ALIGN = 64
 WeightCacheSource = WeightSource | QuantizedSpec | QuantizedWeight
@@ -275,10 +275,6 @@ class ValidatedWeightItem:
     payload_stride: int
 
 
-def _source_meta(src: WeightSource) -> tuple[torch.dtype, tuple[int, ...]]:
-    return (src.dtype, src.shape) if isinstance(src, FileSlice) else (src.dtype, tuple(int(d) for d in src.shape))
-
-
 def _require_plain(value: object, label: str) -> WeightSource:
     if isinstance(value, FileSlice) or (
         isinstance(value, torch.Tensor) and not isinstance(value, QuantizedWeight)
@@ -302,11 +298,11 @@ def _normalize_quantized(value: object, label: str) -> QuantizedSpec:
 
 
 def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) -> PackedField:
-    dt0, sh0 = _source_meta(sources[0])
+    dt0, sh0 = sources[0].dtype, tuple(sources[0].shape)
     max_len = sh0[0] if len(sh0) == 1 else 0
     same = True
     for idx, src in enumerate(sources[1:], start=1):
-        dt, sh = _source_meta(src)
+        dt, sh = src.dtype, tuple(src.shape)
         if dt is not dt0:
             raise ValueError(f"Item {idx} field {name!r} dtype {dt} != item 0 dtype {dt0}.")
         if sh != sh0:
@@ -323,20 +319,7 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
     return PackedField(name, dt0, shape, math.prod(shape) * dt0.itemsize, offset)
 
 
-def _read_bounded_cpu(src: WeightSource, name: str) -> torch.Tensor:
-    if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
-        raise ValueError(
-            f"Metadata field {name!r} byte size ({src.nbytes}) exceeds max_bytes limit "
-            f"({MAX_CPU_VALIDATED_SLOT_BYTES})."
-        )
-    if isinstance(src, FileSlice):
-        return src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
-    if src.device.type != "cpu" or src.requires_grad:
-        raise ValueError(f"Host tensor {name!r} must be a frozen CPU tensor.")
-    return src.detach().contiguous()
-
-
-def wrap_quantized_slab(
+def _wrap_quantized_slab(
     slab_u8: torch.Tensor,
     proj: QuantizedProjectionLayout,
     *,
@@ -367,7 +350,7 @@ def make_weight_views(
             e.name: (
                 make_strided_view(slab_u8, e)
                 if isinstance(e, PackedField)
-                else wrap_quantized_slab(
+                else _wrap_quantized_slab(
                     slab_u8, e, payload_arena=payload_arena, slot_offsets=slot_offsets
                 )
             )
@@ -404,7 +387,9 @@ def _validate_quantized_column_items(
             shells[vlens] = shell
         if cpu_names:
             cpu_slots = {
-                sn: _read_bounded_cpu(sp.storage[sn], f"{name}.{sn}")
+                sn: read_bounded_cpu_slot(
+                    sp.storage[sn], f"{name}.{sn}", require_frozen_cpu=True
+                )
                 for sn in cpu_names
                 if sn in sp.storage
             }
@@ -434,7 +419,7 @@ def _process_quantized_column(
         col = [sp.storage[sn] for sp in specs]
         if sn in var_map:
             for i, s in enumerate(col):
-                dt, sh = _source_meta(s)
+                dt, sh = s.dtype, tuple(s.shape)
                 if dt is not torch.uint8 or len(sh) != 1 or sh[0] <= 0:
                     raise ValueError(f"Item {i} variable slot {name}.{sn!r} must be non-empty 1-D uint8.")
             var_slots.append((sn, var_map[sn], num_tables))

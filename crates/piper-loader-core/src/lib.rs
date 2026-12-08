@@ -18,8 +18,8 @@ pub use gpu_ffi::{
 };
 pub use host_memory::{AlignedRegion, align_down, align_up, default_host_budgets, os_page_size};
 pub use host_store::{
-    HostStore, HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource, WeightBacking,
-    WeightId,
+    DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_SLAB_BYTES, HostStore,
+    HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource, WeightBacking, WeightId,
 };
 pub use indexed_io::{
     DEFAULT_STAGING_BYTES, GatherJob, IndexedFileTensor, IndexedFileTensorConfig,

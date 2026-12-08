@@ -8,11 +8,11 @@ use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
 use crate::host_memory::align_up;
-use crate::io_pool::{IoPool, WorkerScratch};
+use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
 use crate::safetensors::{FileFingerprint, SliceLayout, open_regular_file};
 
-const DIRECT_ALIGNMENT: usize = 4096;
-const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
+pub(crate) const DIRECT_ALIGNMENT: usize = 4096;
+pub(crate) const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
 /// Coalescing window & gap ceilings for all positional reads: keeps each worker's
 /// aligned bounce buffer under `IoPool`'s 1 MiB retention cap and allows high
 /// multi-worker parallelism even within a 4 MiB GPU `BounceRing` slot.
@@ -82,14 +82,21 @@ struct ScatterWindow {
     span_end: usize,
 }
 
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut u8);
-
-// SAFETY: `read_scatter_into` verifies all destination ranges are strictly disjoint and
-// in bounds of `dst`, and `IoPool::parallel_for` drains all workers before `dst` is dropped.
-unsafe impl Send for SendMutPtr {}
-// SAFETY: Same disjoint-destination and worker-drain invariant as `Send` above.
-unsafe impl Sync for SendMutPtr {}
+/// Reject overlapping `[start..end)` destination ranges before parallel or GPU writes.
+pub(crate) fn check_disjoint_ranges(ranges: &mut [(usize, usize)], label: &str) -> Result<()> {
+    if ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "overlapping destination ranges in {label}: [{}..{}) and [{}..{})",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 struct CachedHandle {
     fp: FileFingerprint,
@@ -302,17 +309,7 @@ impl DirectFileReader {
         }
 
         // Verify strict disjointness of all destination ranges before launching workers.
-        if dst_ranges.len() > 1 {
-            dst_ranges.sort_unstable_by_key(|&(start, _)| start);
-            for pair in dst_ranges.windows(2) {
-                if pair[0].1 > pair[1].0 {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "overlapping destination ranges in read_scatter_into: [{}..{}) and [{}..{})",
-                        pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                    )));
-                }
-            }
-        }
+        check_disjoint_ranges(&mut dst_ranges, "read_scatter_into")?;
 
         if spans.is_empty() {
             return Ok(());

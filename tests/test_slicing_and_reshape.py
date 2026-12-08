@@ -29,48 +29,7 @@ from piper_loader import (
     TicketRing,
 )
 from piper_loader.checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES
-from piper_loader.host_store import tensor_to_bytes
-
-_DTYPE_TO_ST: dict[torch.dtype, str] = {
-    torch.uint8: "U8",
-    torch.int8: "I8",
-    torch.int16: "I16",
-    torch.int32: "I32",
-    torch.int64: "I64",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float32: "F32",
-}
-
-
-def _write_safetensors(
-    path: Path,
-    tensors: dict[str, torch.Tensor],
-    *,
-    metadata: dict[str, str] | None = None,
-) -> None:
-    header: dict[str, object] = {}
-    if metadata:
-        header["__metadata__"] = dict(metadata)
-    chunks: list[bytes] = []
-    offset = 0
-    for name, tensor in tensors.items():
-        contig = tensor.detach().cpu().contiguous()
-        raw = tensor_to_bytes(contig)
-        end = offset + len(raw)
-        header[name] = {
-            "dtype": _DTYPE_TO_ST[contig.dtype],
-            "shape": list(contig.shape),
-            "data_offsets": [offset, end],
-        }
-        chunks.append(raw)
-        offset = end
-    header_bytes = json.dumps(header).encode("utf-8")
-    with path.open("wb") as f:
-        f.write(struct.pack("<Q", len(header_bytes)))
-        f.write(header_bytes)
-        for c in chunks:
-            f.write(c)
+from tests._helpers import GPU, MULTI_GPU, make_varrow_trellis as _make_varrow_trellis, save_file
 
 
 def _spec_from_index(
@@ -99,25 +58,6 @@ def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Te
     return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
 
 
-def _make_varrow_trellis(rows: int = 32, cols: int = 1024, seed: int = 2) -> ConvRotTrellisTensor:
-    gen = torch.Generator().manual_seed(seed)
-    blocks_per_row = cols // 256
-    # Mix 2-bpw (64 B/block), 3-bpw (96 B/block), and 4-bpw (128 B/block) across rows.
-    pattern = [64, 96, 128]
-    widths = torch.tensor([pattern[i % len(pattern)] for i in range(rows)], dtype=torch.int32)
-    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
-    row_offsets[1:] = torch.cumsum(widths, dim=0)
-    total_bytes = int(row_offsets[-1].item()) * blocks_per_row
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams=torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=gen),
-        block_scales=torch.randint(1, 200, (rows, blocks_per_row), dtype=torch.uint8, generator=gen),
-        scale=torch.rand((rows, 1), dtype=torch.float32, generator=gen) + 0.1,
-        row_offsets=row_offsets,
-        block_size=256,
-        group_size=64,
-    )
-
-
 def _assert_quantized_storage_parity(actual: torch.Tensor, expected: torch.Tensor) -> None:
     sa, ma = getattr(actual, "as_storage")()  # noqa: B009
     se, me = getattr(expected, "as_storage")()  # noqa: B009
@@ -138,7 +78,7 @@ def _assert_quantized_storage_parity(actual: torch.Tensor, expected: torch.Tenso
 def test_fileslice_reshape_metadata_only(tmp_path: Path) -> None:
     t = torch.arange(64, dtype=torch.bfloat16).reshape(16, 4, 1, 1)
     ckpt = tmp_path / "vae.safetensors"
-    _write_safetensors(ckpt, {"conv.weight": t, "scalar": torch.tensor([7.0], dtype=torch.float32)})
+    save_file({"conv.weight": t, "scalar": torch.tensor([7.0], dtype=torch.float32)}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     sl = idx["conv.weight"]
 
@@ -187,7 +127,7 @@ def test_fileslice_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> No
     bf16 = torch.arange(16 * 24, dtype=torch.int32).to(torch.bfloat16).reshape(16, 24)
     fp16 = torch.arange(4 * 6 * 8, dtype=torch.int32).to(torch.float16).reshape(4, 6, 8)
     ckpt = tmp_path / "dense.safetensors"
-    _write_safetensors(ckpt, {"w2": bf16, "w3": fp16})
+    save_file({"w2": bf16, "w3": fp16}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     w2 = idx["w2"]
     w3 = idx["w3"]
@@ -250,7 +190,7 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     # > 4 MiB matrix so dim=1 column slice spans multiple 4 MiB sequential windows.
     big = torch.arange(1200 * 2048, dtype=torch.int32).remainder(32767).to(torch.int16).reshape(1200, 2048)
     ckpt = tmp_path / "cache_test.safetensors"
-    _write_safetensors(ckpt, {"small": small, "big": big})
+    save_file({"small": small, "big": big}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
     # Same file_id, same start offset, same nbytes (256 B), DIFFERENT layouts!
@@ -333,7 +273,7 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
         meta_map[prefix] = (type(qw), tuple(st.keys()), dict(meta), qw)
 
     ckpt = tmp_path / "quantized.safetensors"
-    _write_safetensors(ckpt, all_tensors)
+    save_file(all_tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.fake()
@@ -428,7 +368,7 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
         tensors[f"tv.{k}"] = v
 
     ckpt = tmp_path / "tp2_sim.safetensors"
-    _write_safetensors(ckpt, tensors)
+    save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
     d_r0, d_r1 = idx["dense"].split(64, dim=1)
@@ -463,7 +403,7 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
     assert host.stats.pinned_used_bytes == 2 * 8192  # 64*64*2 = 8192 B per rank (total = 1x full weight!)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@GPU
 def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
     device = torch.device("cuda:0")
     torch.manual_seed(11)
@@ -478,7 +418,7 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
         for k, v in st.items():
             tensors[f"{prefix}.{k}"] = v
     ckpt = tmp_path / "gpu_tp.safetensors"
-    _write_safetensors(ckpt, tensors)
+    save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
@@ -531,7 +471,7 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
                 )
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")
+@MULTI_GPU
 def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
     torch.manual_seed(23)
     # 2-layer TP=2 MLP:
@@ -551,7 +491,7 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
         tensors[f"fc3.{k}"] = v
 
     ckpt = tmp_path / "tp2_multi_gpu.safetensors"
-    _write_safetensors(ckpt, tensors)
+    save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
     fc1_shards = _spec_from_index(
@@ -631,7 +571,7 @@ def test_safetensors_sharded_metadata_items_and_errors(tmp_path: Path) -> None:
     # Single-file metadata, shard_metadata, items, values, and bounded reads.
     single = tmp_path / "single.safetensors"
     payload = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
-    _write_safetensors(single, {"a": payload}, metadata={"piper_quantization": "v2"})
+    save_file({"a": payload}, single, metadata={"piper_quantization": "v2"})
     idx_single = SafetensorsIndex.open(single)
     assert idx_single.metadata() == {"piper_quantization": "v2"}
     assert idx_single.shard_metadata() == {single: {"piper_quantization": "v2"}}
@@ -652,14 +592,14 @@ def test_safetensors_sharded_metadata_items_and_errors(tmp_path: Path) -> None:
     # Sharded index preserves per-shard __metadata__ and merged metadata().
     s0 = tmp_path / "model-00001-of-00002.safetensors"
     s1 = tmp_path / "model-00002-of-00002.safetensors"
-    _write_safetensors(
-        s0,
+    save_file(
         {"w0": torch.ones(4, dtype=torch.float32)},
+        s0,
         metadata={"piper_quantization": "v2", "shard_tag": "0"},
     )
-    _write_safetensors(
-        s1,
+    save_file(
         {"w1": torch.zeros(4, dtype=torch.float32)},
+        s1,
         metadata={"piper_quantization": "v2", "shard_tag": "1", "extra": "yes"},
     )
     idx_path = tmp_path / "model.safetensors.index.json"
@@ -725,7 +665,7 @@ def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
         entries.append((prefix, qw, type(qw), tuple(st), dict(meta)))
 
     ckpt = tmp_path / "quant_meta.safetensors"
-    _write_safetensors(ckpt, tensors)
+    save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     specs = {
         prefix: _spec_from_index(idx, prefix, wtype, slot_names, meta)
@@ -843,13 +783,13 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.
     bad_alpha_ckpt = tmp_path / "bad_alpha.safetensors"
-    _write_safetensors(
-        bad_alpha_ckpt,
+    save_file(
         {
             "m.lora_A.weight": torch.zeros(2, 4, dtype=torch.float32),
             "m.lora_B.weight": torch.zeros(4, 2, dtype=torch.float32),
             "m.alpha": torch.zeros(2, 2, dtype=torch.float32),
         },
+        bad_alpha_ckpt,
     )
     a_idx = SafetensorsIndex.open(bad_alpha_ckpt)
     bad_alpha_ckpt.unlink()

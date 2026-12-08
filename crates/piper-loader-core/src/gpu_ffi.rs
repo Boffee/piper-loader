@@ -11,6 +11,17 @@ use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
 
+/// Validate that a destination GPU pointer range `[ptr, ptr + nbytes)` is non-null and
+/// non-wrapping whenever `nbytes > 0`.
+pub(crate) fn validate_gpu_range(ptr: usize, nbytes: usize) -> Result<()> {
+    if nbytes > 0 && (ptr == 0 || ptr.checked_add(nbytes).is_none()) {
+        return Err(LoaderError::InvalidArgument(
+            "destination GPU pointer must be non-null and non-wrapping".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Opaque GPU stream handle (`cudaStream_t` or `hipStream_t` encoded as `usize`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StreamHandle(pub usize);
@@ -442,6 +453,26 @@ impl DynamicGpuRuntime {
             self.kind
         )))
     }
+
+    fn check_and_clear(&self, code: c_int, op: &str) -> Result<()> {
+        if code != 0 {
+            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only this thread's
+            // sticky runtime error so fallback/drop recovery calls remain unpoisoned.
+            let _ = unsafe { (self.syms.get_last_error)() };
+        }
+        self.check(code, op)
+    }
+
+    fn check_query(&self, code: c_int, op: &str) -> Result<bool> {
+        if code == 0 {
+            Ok(true)
+        } else if code == ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            self.check(code, op)?;
+            unreachable!()
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -568,23 +599,13 @@ impl GpuRuntime for DynamicGpuRuntime {
         let code = unsafe {
             (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
         };
-        if code != 0 {
-            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
-            // just produced by `HostRegister` so fallback/recovery calls stay unpoisoned.
-            let _ = unsafe { (self.syms.get_last_error)() };
-        }
-        self.check(code, "HostRegister")
+        self.check_and_clear(code, "HostRegister")
     }
 
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
         // SAFETY: Caller guarantees `ptr` was registered by `host_register` and no DMA is in flight.
         let code = unsafe { (self.syms.host_unregister)(ptr.cast::<c_void>()) };
-        if code != 0 {
-            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
-            // produced by `HostUnregister` (especially important when called from `Drop`).
-            let _ = unsafe { (self.syms.get_last_error)() };
-        }
-        self.check(code, "HostUnregister")
+        self.check_and_clear(code, "HostUnregister")
     }
 
     unsafe fn memcpy_h2d_async(
@@ -635,14 +656,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     fn event_query(&self, event: EventHandle) -> Result<bool> {
         // SAFETY: `event` is a live opaque CUDA/HIP event handle.
         let code = unsafe { (self.syms.event_query)(event.0 as *mut c_void) };
-        if code == 0 {
-            Ok(true)
-        } else if code == ERROR_NOT_READY {
-            Ok(false)
-        } else {
-            self.check(code, "EventQuery")?;
-            unreachable!()
-        }
+        self.check_query(code, "EventQuery")
     }
 
     fn event_synchronize(&self, event: EventHandle) -> Result<()> {
@@ -668,14 +682,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
         // SAFETY: `stream` is either `0` (default stream) or an opaque live CUDA/HIP stream handle.
         let code = unsafe { (self.syms.stream_query)(stream.0 as *mut c_void) };
-        if code == 0 {
-            Ok(true)
-        } else if code == ERROR_NOT_READY {
-            Ok(false)
-        } else {
-            self.check(code, "StreamQuery")?;
-            unreachable!()
-        }
+        self.check_query(code, "StreamQuery")
     }
 
     fn is_stream_capturing(&self, stream: StreamHandle) -> Result<bool> {
@@ -763,12 +770,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         // SAFETY: `&mut raw` is a valid stack out-pointer; runtime allocates `size` bytes of
         // portable device-mapped pinned host memory (coherent on HIP) or returns a non-zero error.
         let code = unsafe { (self.syms.host_alloc)(&mut raw, size, flags) };
-        if code != 0 {
-            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
-            // just produced by `HostAlloc(Mapped)` so cleanup/recovery calls stay unpoisoned.
-            let _ = unsafe { (self.syms.get_last_error)() };
-        }
-        self.check(code, "HostAlloc(Mapped)")?;
+        self.check_and_clear(code, "HostAlloc(Mapped)")?;
         Ok(raw.cast::<u8>())
     }
 
@@ -776,7 +778,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         // SAFETY: Caller guarantees `ptr` was returned by `host_alloc_mapped` on this runtime,
         // has not already been freed, and has no in-flight GPU reads or writes.
         let code = unsafe { (self.syms.host_free)(ptr.cast::<c_void>()) };
-        self.check(code, "HostFree(Mapped)")
+        self.check_and_clear(code, "HostFree(Mapped)")
     }
 
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
@@ -788,12 +790,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         let code = unsafe {
             (self.syms.host_get_device_pointer)(&mut dev_ptr, host_ptr.cast::<c_void>(), 0)
         };
-        if code != 0 {
-            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears the sticky error
-            // just produced by `HostGetDevicePointer` so later calls stay unpoisoned.
-            let _ = unsafe { (self.syms.get_last_error)() };
-        }
-        self.check(code, "HostGetDevicePointer")?;
+        self.check_and_clear(code, "HostGetDevicePointer")?;
         Ok(dev_ptr as usize)
     }
 }
@@ -965,13 +962,6 @@ impl FakeGpuRuntime {
     /// (`0` disables injection, `1` fails the very next H2D, `2` succeeds once then fails).
     pub fn set_fail_h2d_on_call(&self, call_index: u64) {
         self.fail_h2d_countdown.store(call_index, Ordering::Release);
-    }
-
-    pub fn complete_all_events(&self) {
-        let mut events = self.events.lock();
-        for ev in events.values_mut() {
-            ev.ready = true;
-        }
     }
 
     #[must_use]

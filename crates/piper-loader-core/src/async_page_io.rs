@@ -4,16 +4,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::direct_io::{advise_random, open_file_maybe_direct, pread_direct_some, pread_exact};
+use crate::direct_io::{
+    DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, open_file_maybe_direct,
+    pread_direct_some, pread_exact,
+};
 use crate::error::{LoaderError, Result};
 use crate::host_memory::os_page_size;
-use crate::io_pool::{IoPool, WorkerScratch};
+use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
 use crate::safetensors::FileFingerprint;
 
-pub(crate) const DIRECT_ALIGNMENT: usize = 4096;
-pub(crate) const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
 /// Maximum byte length of one coalesced fixed-slot async `O_DIRECT` / overlapped read.
-pub(crate) const MAX_ASYNC_OP_BYTES: usize = 16 * 1024;
+const MAX_ASYNC_OP_BYTES: usize = 16 * 1024;
 #[cfg(any(target_os = "linux", windows))]
 const ASYNC_QUEUE_DEPTH: usize = 128;
 
@@ -49,7 +50,7 @@ impl OpenedShardFile {
         })
     }
 
-    pub(crate) fn buffered_fallback(&self) -> Result<&File> {
+    fn buffered_fallback(&self) -> Result<&File> {
         if let Some(f) = self.fallback.get() {
             return Ok(f);
         }
@@ -77,11 +78,11 @@ pub(crate) struct MissTask {
 /// One 4 KiB-aligned disk read covering one or more sorted misses in `[miss_start..miss_end)`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReadOp {
-    pub(crate) file_idx: u32,
-    pub(crate) aligned_start: u64,
-    pub(crate) aligned_len: usize,
-    pub(crate) miss_start: usize,
-    pub(crate) miss_end: usize,
+    file_idx: u32,
+    aligned_start: u64,
+    aligned_len: usize,
+    miss_start: usize,
+    miss_end: usize,
 }
 
 /// Collapse sorted `misses` (ordered by `(file_idx, offset)`) into 4 KiB-aligned `ReadOp`s,
@@ -231,16 +232,6 @@ fn partition_ops(
     }
     (eligible, fallback)
 }
-
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut u8);
-
-// SAFETY: `read_ops_via_pool` verifies every miss's `[dst_offset..dst_offset + row_bytes)` is
-// strictly disjoint and in bounds of `dst`, and `IoPool::parallel_for` drains all workers before
-// returning.
-unsafe impl Send for SendMutPtr {}
-// SAFETY: Same disjoint-destination and worker-drain invariant as `Send` above.
-unsafe impl Sync for SendMutPtr {}
 
 #[inline]
 unsafe fn scatter_ptr(

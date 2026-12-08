@@ -12,7 +12,7 @@ from typing import Any
 import torch
 
 from . import _core
-from .checkpoint import FileSlice, WeightSource
+from .checkpoint import FileSlice, WeightSource, bytes_to_cpu_tensor
 
 
 def default_host_budgets() -> tuple[int, int]:
@@ -20,13 +20,26 @@ def default_host_budgets() -> tuple[int, int]:
     return _core.py_default_host_budgets()
 
 
-def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
-    """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
+def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.device.type != "cpu":
         raise ValueError(f"Host tensor must live on CPU; got {tensor.device}.")
     if tensor.requires_grad:
         raise ValueError("Host tensor must be frozen (requires_grad=False).")
-    contig = tensor.detach().contiguous()
+    return tensor.detach().contiguous()
+
+
+def _validate_dst_tensor(dst: torch.Tensor, expected_dev: str, op: str) -> None:
+    if dst.device.type != expected_dev:
+        raise ValueError(f"{op} destination must live on {expected_dev}; got {dst.device}.")
+    if dst.requires_grad:
+        raise ValueError(f"{op} destination must not require gradients.")
+    if not dst.is_contiguous():
+        raise ValueError(f"{op} destination must be contiguous.")
+
+
+def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
+    """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
+    contig = _validate_frozen_cpu_tensor(tensor)
     if contig.nbytes == 0:
         return b""
     return ctypes.string_at(int(contig.data_ptr()), int(contig.nbytes))
@@ -41,7 +54,7 @@ def resolve_device(device: torch.device | str) -> torch.device:
     return dev
 
 
-def resolve_cuda_device_index(device: torch.device | str | int | None) -> int | None:
+def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int | None:
     """Resolve an optional device specification into a concrete CUDA/HIP device index."""
     if device is None:
         return None
@@ -149,7 +162,7 @@ class TicketRing:
         device: torch.device | str | int | None = None,
     ) -> None:
         self.runtime = runtime
-        device_id = resolve_cuda_device_index(device)
+        device_id = _resolve_cuda_device_index(device)
         self._raw = _core.TicketRing(runtime._raw, capacity, device_id)
 
     @property
@@ -237,11 +250,7 @@ class HostStore:
         """Register a :class:`FileSlice` or frozen CPU `torch.Tensor` and return its `weight_id`."""
         if isinstance(source, FileSlice):
             return self._raw.register_file_slice(source.index._raw, source._raw)
-        if source.device.type != "cpu":
-            raise ValueError(f"Host tensor must live on CPU; got {source.device}.")
-        if source.requires_grad:
-            raise ValueError("Host tensor must be frozen (requires_grad=False).")
-        contig = source.detach().contiguous()
+        contig = _validate_frozen_cpu_tensor(source)
         return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
 
     def register_cached(self, source: WeightSource) -> int:
@@ -309,10 +318,7 @@ class HostStore:
         shape: tuple[int, ...],
     ) -> torch.Tensor:
         raw = self._raw.read_cpu_bytes(weight_id)
-        if not raw:
-            return torch.empty(shape, dtype=dtype)
-        buf = bytearray(raw)
-        return torch.frombuffer(buf, dtype=torch.uint8).clone().view(dtype).reshape(shape)
+        return bytes_to_cpu_tensor(raw, dtype=dtype, shape=shape)
 
     def transfer_to_tensor(
         self,
@@ -324,6 +330,8 @@ class HostStore:
         cache_in_ram: bool = True,
     ) -> int:
         """Asynchronously transfer `weight_id` into `dst`'s data pointer."""
+        expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
+        _validate_dst_tensor(dst, expected_dev, "transfer_to_tensor")
         return self._raw.transfer_to_gpu(
             weight_id,
             int(dst.data_ptr()),
@@ -357,12 +365,7 @@ class HostStore:
         dst_offsets: Sequence[int],
     ) -> None:
         """Populate registered weights in parallel into a contiguous writable CPU byte buffer."""
-        if dst.device.type != "cpu":
-            raise ValueError(f"populate_tensor destination must live on CPU; got {dst.device}.")
-        if dst.requires_grad:
-            raise ValueError("populate_tensor destination must not require gradients.")
-        if not dst.is_contiguous():
-            raise ValueError("populate_tensor destination must be contiguous.")
+        _validate_dst_tensor(dst, "cpu", "populate_tensor")
         self._raw.populate_host_buffer(
             weight_ids,
             dst_offsets,
@@ -381,15 +384,7 @@ class HostStore:
     ) -> int:
         """Populate registered weights in parallel into a contiguous GPU byte buffer via BounceRing."""
         expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
-        if dst.device.type != expected_dev:
-            raise ValueError(
-                f"populate_gpu_tensor destination must live on {expected_dev} for "
-                f"{self.runtime.backend!r} runtime; got {dst.device}."
-            )
-        if dst.requires_grad:
-            raise ValueError("populate_gpu_tensor destination must not require gradients.")
-        if not dst.is_contiguous():
-            raise ValueError("populate_gpu_tensor destination must be contiguous.")
+        _validate_dst_tensor(dst, expected_dev, "populate_gpu_tensor")
         return self._raw.transfer_gpu_region(
             weight_ids,
             dst_offsets,

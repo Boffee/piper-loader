@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import json
 import struct
 from pathlib import Path
 
@@ -21,37 +20,7 @@ from piper_loader import (
     SafetensorsIndex,
     TicketRing,
 )
-from piper_loader.host_store import tensor_to_bytes
-
-_ST_DTYPES: dict[torch.dtype, str] = {
-    torch.uint8: "U8",
-    torch.int8: "I8",
-    torch.int32: "I32",
-    torch.int64: "I64",
-    torch.float8_e4m3fn: "F8_E4M3",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float32: "F32",
-}
-
-
-def _write_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header: dict[str, object] = {}
-    chunks: list[bytes] = []
-    off = 0
-    for name, t in tensors.items():
-        c = t.detach().cpu().contiguous()
-        raw = tensor_to_bytes(c)
-        header[name] = {"dtype": _ST_DTYPES[c.dtype], "shape": list(c.shape), "data_offsets": [off, off + len(raw)]}
-        chunks.append(raw)
-        off += len(raw)
-    hb = json.dumps(header).encode("utf-8")
-    with path.open("wb") as f:
-        f.write(struct.pack("<Q", len(hb)))
-        f.write(hb)
-        for ch in chunks:
-            f.write(ch)
+from tests._helpers import GPU, MULTI_GPU, save_file
 
 
 def _write_sharded_table(
@@ -75,7 +44,7 @@ def _write_sharded_table(
         else:
             t = torch.randint(0, 255, (rows, *row_shape), dtype=dtype, generator=gen)
         ckpt = tmp_path / f"shard_{s:03d}.safetensors"
-        _write_safetensors(ckpt, {"emb": t})
+        save_file({"emb": t}, ckpt)
         idx = SafetensorsIndex.open(ckpt)
         chunks.append(t)
         slices.append(idx["emb"])
@@ -142,7 +111,7 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
 
     i64_table = torch.tensor([100, 200, 300, 400, 500], dtype=torch.int64)
     i64_ckpt = tmp_path / "i64.safetensors"
-    _write_safetensors(i64_ckpt, {"vals": i64_table})
+    save_file({"vals": i64_table}, i64_ckpt)
     with IndexedFileTensor(SafetensorsIndex.open(i64_ckpt)["vals"]) as ti64:
         aliased = torch.tensor([4, 1, 3, 1, 0], dtype=torch.int64)
         expected_i64 = i64_table[aliased.clone()]
@@ -200,9 +169,9 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
     t_bad_shape = torch.randn(6, 8, dtype=torch.bfloat16)
     t_scalar = torch.tensor(1.0, dtype=torch.float32)
     ckpt = tmp_path / "val.safetensors"
-    _write_safetensors(
-        ckpt,
+    save_file(
         {"ok": t0, "bad_dt": t_bad_dtype, "bad_sh": t_bad_shape, "scalar": t_scalar},
+        ckpt,
     )
     idx = SafetensorsIndex.open(ckpt)
 
@@ -267,7 +236,7 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
 def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
     t0 = torch.randn(6, 16, dtype=torch.bfloat16)
     ckpt = tmp_path / "views.safetensors"
-    _write_safetensors(ckpt, {"ok": t0})
+    save_file({"ok": t0}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     with IndexedFileTensor(idx["ok"]) as table:
         neg_view = torch._neg_view(torch.empty((2, 16), dtype=torch.bfloat16))
@@ -442,7 +411,7 @@ def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: 
     assert rt.fake_stats()["registered_regions"] == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@GPU
 def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path: Path) -> None:
     """Verify live CUDA/ROCm async gather, multi-chunk prefill, reused dst, and split Graph A/B."""
     device = torch.device("cuda:0")
@@ -536,7 +505,7 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
             assert torch.equal(static_out.cpu(), expected)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@GPU
 def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> None:
     """Live GPU strict CPU-only indices contract and coalesced `io_ops` accounting."""
     device = torch.device("cuda:0")
@@ -559,7 +528,7 @@ def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> 
         assert table.stats.io_ops <= table.stats.disk_reads
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@GPU
 def test_gpu_indexed_file_tensor_gc_teardown(tmp_path: Path) -> None:
     """Live CUDA GC teardown without explicit close() joins runner before destroying copy stream."""
     device = torch.device("cuda:0")
@@ -579,7 +548,7 @@ def test_gpu_indexed_file_tensor_gc_teardown(tmp_path: Path) -> None:
     torch.cuda.synchronize(device)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA/ROCm GPUs")
+@MULTI_GPU
 def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> None:
     """Two IndexedFileTensors on cuda:0 and cuda:1 stay isolated under opposite global devices."""
     ref, slices = _write_sharded_table(

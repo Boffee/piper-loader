@@ -7,7 +7,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::async_page_io::{AsyncPageReader, MissTask, OpenedShardFile, plan_read_ops};
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, StreamHandle};
+use crate::gpu_ffi::{DeviceGuard, StreamHandle, validate_gpu_range};
 use crate::host_memory::{AlignedRegion, os_page_size};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{DType, FileFingerprint, SliceLayout, TensorSlice};
@@ -789,11 +789,7 @@ impl IndexedFileTensor {
         if validated.is_empty() {
             return Ok(None);
         }
-        if dst_ptr == 0 || dst_ptr.checked_add(dst_nbytes).is_none() {
-            return Err(LoaderError::InvalidArgument(
-                "destination pointer must be non-null and non-wrapping".into(),
-            ));
-        }
+        validate_gpu_range(dst_ptr, dst_nbytes)?;
 
         let capturing = {
             let rt = gpu.tickets.runtime();

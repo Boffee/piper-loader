@@ -24,26 +24,7 @@ from piper_loader import (
     stream,
     use,
 )
-from tests.test_loader_e2e import save_file
-
-GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
-MULTI_GPU = pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="At least 2 GPUs required"
-)
-
-
-def _fake_host() -> tuple[GpuRuntime, TicketRing, HostStore]:
-    rt = GpuRuntime.fake()
-    ring = TicketRing(rt, capacity=128)
-    host = HostStore(
-        rt,
-        max_pinned_bytes=32 * 1024 * 1024,
-        max_private_bytes=32 * 1024 * 1024,
-        slab_bytes=64 * 1024,
-        bounce_slots=2,
-        bounce_slot_bytes=64 * 1024,
-    )
-    return rt, ring, host
+from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_host, save_file
 
 
 class _FeedForwardBlock(nn.Module):
