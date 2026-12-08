@@ -6,7 +6,9 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
-- Added `WeightCache` (read-only indexed weight bank for MoE experts, embeddings, and LoRAs),
+- Added `WeightCache` (read-only indexed weight bank for MoE experts, embeddings, and LoRAs,
+  including 1-D total-size multi-tier shared-scratch offloading and prefill wave streaming via
+  `plan_waves()`, `stage_wave()`, `iter_waves()`, and `clear_scratch()`),
   `PageCache` + `PageStaging` (format- and attention-agnostic read/write fixed-size paged
   cache for Trellis KV, BF16/FP8 KV, or MLA latents), and `split_vram_budget()` to divide a
   VRAM budget uniformly across `WeightCache`s and `PageCache`s. Both caches run on plain VRAM
@@ -27,7 +29,7 @@ All notable changes to Piper Loader are documented here.
   `slab_paths` / `slab_groups` / `slab_scratch_slots` / `slab_views()` / `slab_waves()` /
   `promote()` / `rebalance()` / `RebalanceResult`); pair `ModelLoader` with standalone
   `WeightCache`, `PageCache`, and `split_vram_budget()`.
-- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc3,<0.11`.
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc4,<0.11`.
 - `AlignedRegion` aligns `>= 2 MiB` Linux allocations to `2 MiB` with `MADV_HUGEPAGE`
   (accelerating `HostStore` Tier 2a slabs).
 

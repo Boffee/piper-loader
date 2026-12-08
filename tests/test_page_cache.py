@@ -177,12 +177,12 @@ def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
     assert not ref_cache.is_offloaded and off_cache.is_offloaded
     assert off_cache.num_vram_slots < max_pages and off_cache.vram_bytes <= tight_budget
 
-    k_all = torch.randn((max_pages, kv_heads, page_tokens, head_dim), dtype=torch.bfloat16, device=device)
-    v_all = torch.randn((max_pages, kv_heads, page_tokens, head_dim), dtype=torch.bfloat16, device=device)
-    tail_k = torch.randn((1, kv_heads, page_tokens, head_dim), dtype=torch.bfloat16, device=device)
-    tail_v = torch.randn((1, kv_heads, page_tokens, head_dim), dtype=torch.bfloat16, device=device)
+    k_all = torch.randn((max_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_all = torch.randn((max_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    tail_k = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    tail_v = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_len = torch.tensor([7], dtype=torch.int32, device=device)
-    q = torch.randn((1, q_heads, 1, head_dim), dtype=torch.bfloat16, device=device)
+    q = torch.randn((1, 1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
     num_blocks = torch.tensor([4], dtype=torch.int32, device=device)
 
     with torch.inference_mode():
@@ -216,7 +216,7 @@ def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
         put_id_buf = torch.tensor([-1], dtype=torch.int32, device=device)
         fetch_pages_buf = torch.tensor([0, 3, 17, 31], dtype=torch.int32, device=device)
         block_ids_buf = (fetch_pages_buf * blocks_per_page).unsqueeze(0).contiguous()
-        out_buf = torch.empty((1, q_heads, 1, head_dim), dtype=torch.bfloat16, device=device)
+        out_buf = torch.empty((1, 1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
 
         def _graph_step() -> None:
             off_cache.put(put_id_buf, off_staging)

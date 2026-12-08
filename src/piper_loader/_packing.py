@@ -111,7 +111,7 @@ def slot_cache_dir_bytes(
     return sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
 
 
-def alloc_host_slab(shape: tuple[int, int], device: torch.device) -> torch.Tensor:
+def alloc_host_slab(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
     if device.type == "meta":
         return torch.empty(shape, dtype=torch.uint8, device="meta")
     return torch.empty(shape, dtype=torch.uint8, pin_memory=True)
@@ -262,6 +262,7 @@ class WeightRecordSchema:
     record_stride: int
     num_offset_tables: int
     view_names: tuple[str, ...]
+    sub_offsets_field: PackedField | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +271,6 @@ class ValidatedWeightItem:
 
     fixed_fields: tuple[tuple[int, WeightSource], ...]
     payload_sources: tuple[WeightSource, ...]
-    aligned_var_lens: tuple[int, ...]
     sub_offsets: tuple[int, ...]
     payload_stride: int
 
@@ -455,6 +455,40 @@ def _process_quantized_column(
     return layout, offset, num_tables
 
 
+def _compute_payload_layouts(
+    item_vars: Sequence[Sequence[WeightSource]],
+) -> tuple[list[tuple[int, ...]], list[int]]:
+    item_subs: list[tuple[int, ...]] = []
+    item_strides: list[int] = []
+    for vars_raw in item_vars:
+        sub_offs: list[int] = []
+        cursor = 0
+        for psrc in vars_raw:
+            sub_offs.append(cursor)
+            cursor += align_up(psrc.nbytes)
+        item_subs.append(tuple(sub_offs))
+        item_strides.append(cursor)
+    return item_subs, item_strides
+
+
+def _build_validated_items(
+    item_fixed: Sequence[Sequence[tuple[int, WeightSource]]],
+    item_vars: Sequence[Sequence[WeightSource]],
+    item_subs: Sequence[tuple[int, ...]],
+    item_strides: Sequence[int],
+    sub_offsets_field: PackedField | None,
+) -> list[ValidatedWeightItem]:
+    validated: list[ValidatedWeightItem] = []
+    for fixed_raw, vars_raw, sub_offs, stride in zip(
+        item_fixed, item_vars, item_subs, item_strides, strict=True
+    ):
+        fixed_fields = list(fixed_raw)
+        if sub_offsets_field is not None:
+            fixed_fields.append((sub_offsets_field.offset, torch.tensor(sub_offs, dtype=torch.int64)))
+        validated.append(ValidatedWeightItem(tuple(fixed_fields), tuple(vars_raw), sub_offs, stride))
+    return validated
+
+
 def infer_and_validate_items(
     items: Sequence[Mapping[str, WeightCacheSource]],
 ) -> tuple[WeightRecordSchema, list[ValidatedWeightItem]]:
@@ -492,8 +526,17 @@ def infer_and_validate_items(
                 item_fixed[i].append((fspec.offset, s))
             entries.append(fspec)
 
+    item_subs, item_strides = _compute_payload_layouts(item_vars)
+    sub_offsets_field: PackedField | None = None
+    if num_tables > 1 and any(s != item_subs[0] for s in item_subs[1:]):
+        sub_nbytes = num_tables * 8
+        sub_offsets_field = PackedField("_sub_offsets", torch.int64, (num_tables,), sub_nbytes, offset)
+        offset = align_up(offset + sub_nbytes)
+
     stride = max(FIELD_ALIGN, align_up(offset))
-    schema = WeightRecordSchema(tuple(entries), stride, num_tables, tuple(e.name for e in entries))
+    schema = WeightRecordSchema(
+        tuple(entries), stride, num_tables, tuple(e.name for e in entries), sub_offsets_field
+    )
     with torch.inference_mode(False):
         make_weight_views(
             torch.empty((2, stride), dtype=torch.uint8, device="meta"),
@@ -502,17 +545,4 @@ def infer_and_validate_items(
             slot_offsets=torch.empty((num_tables, 2), dtype=torch.int64, device="meta") if num_tables else None,
         )
 
-    validated: list[ValidatedWeightItem] = []
-    for i in range(n):
-        alens: list[int] = []
-        sub_offs: list[int] = []
-        cursor = 0
-        for psrc in item_vars[i]:
-            sub_offs.append(cursor)
-            alen = align_up(psrc.nbytes)
-            alens.append(alen)
-            cursor += alen
-        validated.append(
-            ValidatedWeightItem(tuple(item_fixed[i]), tuple(item_vars[i]), tuple(alens), tuple(sub_offs), cursor)
-        )
-    return schema, validated
+    return schema, _build_validated_items(item_fixed, item_vars, item_subs, item_strides, sub_offsets_field)
