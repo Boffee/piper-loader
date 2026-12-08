@@ -533,17 +533,20 @@ impl PyHostStore {
         Ok(id.0)
     }
 
-    fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, nbytes: usize) -> u64 {
+    fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, nbytes: usize) -> PyResult<u64> {
+        validate_dst_ptr(ptr, nbytes)?;
         let host = self.inner.clone();
-        py.detach(move || {
+        Ok(py.detach(move || {
             let data = if nbytes == 0 {
                 Vec::new()
             } else {
+                // SAFETY: `validate_dst_ptr` checked non-null, non-wrapping, and `<= isize::MAX`;
+                // Python caller passes `data_ptr()` and `nbytes` of a live contiguous CPU tensor.
                 unsafe { std::slice::from_raw_parts(ptr as *const u8, nbytes) }.to_vec()
             };
             host.register_weight(WeightBacking::Memory(Arc::new(data)))
                 .0
-        })
+        }))
     }
 
     /// Register a 1-DMA packed record.
@@ -640,6 +643,8 @@ impl PyHostStore {
     ) -> PyResult<u64> {
         let host = self.inner.clone();
         let ring = tickets.inner.clone();
+        // SAFETY: Python caller passes a live destination GPU allocation of sufficient size
+        // for `weight_id` and a valid stream handle belonging to `tickets`'s device.
         py.detach(move || unsafe {
             host.transfer_to_gpu(
                 WeightId(weight_id),
@@ -665,6 +670,8 @@ impl PyHostStore {
         let host = self.inner.clone();
         let ring = tickets.inner.clone();
         let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
+        // SAFETY: Python caller passes live destination GPU allocations of sufficient size
+        // for each weight in `wids` and a valid stream handle belonging to `tickets`'s device.
         py.detach(move || unsafe {
             host.transfer_batch(&wids, &dst_ptrs, StreamHandle(stream), &ring, cache_in_ram)
         })
@@ -692,12 +699,12 @@ impl PyHostStore {
             .collect();
         let host = self.inner.clone();
         py.detach(move || {
-            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU buffer of
-            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-            // `populate_weights_into_slice` validates every target bound and disjointness.
             let dst = if dst_nbytes == 0 {
                 &mut []
             } else {
+                // SAFETY: `dst_ptr` points to a valid writable contiguous CPU buffer of
+                // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
+                // `populate_weights_into_slice` validates every target bound and disjointness.
                 unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) }
             };
             host.populate_weights_into_slice(dst, &targets)
@@ -728,6 +735,8 @@ impl PyHostStore {
             .collect();
         let host = self.inner.clone();
         let ring = tickets.inner.clone();
+        // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_ptr, dst_ptr + dst_nbytes)`
+        // and a valid stream handle; `transfer_weights_into_gpu_region` validates target bounds and disjointness.
         py.detach(move || unsafe {
             host.transfer_weights_into_gpu_region(
                 dst_ptr,
@@ -904,12 +913,12 @@ impl PyIndexedFileTensor {
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
         let table = self.inner.clone();
         py.detach(move || {
-            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU tensor of
-            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-            // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
             let dst = if dst_nbytes == 0 {
                 &mut []
             } else {
+                // SAFETY: `dst_ptr` points to a valid writable contiguous CPU tensor of
+                // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
+                // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
                 unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) }
             };
             table.index_select_cpu(&indices, dst)

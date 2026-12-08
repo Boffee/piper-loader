@@ -10,6 +10,14 @@ rust-version = "1.88"
 description = "End-to-end Rust-backed weight loader, 3-tier host/NVMe cache, GPU streamer, and GPU-driven weight/page caches for Piper Engine."
 repository = "https://github.com/Boffee/piper-loader"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+
 [package]
 name = "piper-loader"
 version.workspace = true
@@ -18,6 +26,9 @@ license.workspace = true
 rust-version.workspace = true
 description.workspace = true
 repository.workspace = true
+
+[lints]
+workspace = true
 
 [lib]
 name = "_core"

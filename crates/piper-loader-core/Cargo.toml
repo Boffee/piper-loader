@@ -7,6 +7,9 @@ rust-version.workspace = true
 description.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 libloading = "0.9"
 parking_lot = "0.13"

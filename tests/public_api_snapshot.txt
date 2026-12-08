@@ -1,0 +1,242 @@
+class Adapter:
+  classmethod from_state_dict(cls, state_dict: Mapping[str, AdapterValue], *, allow_partial_targets: bool = False, name: str = '') -> Adapter
+  def __init__(self, targets: Mapping[str, TargetContribution], *, allow_partial_targets: bool = False, name: str = '') -> None
+class AdapterPlan:
+  def __init__(self, epoch: int, per_param: Mapping[str, tuple[PlannedTerm, ...]]) -> None
+  field epoch: int
+  field per_param: Mapping[str, tuple[PlannedTerm, ...]]
+  property affected_params -> frozenset[str]
+type AdapterStrength = float | Mapping[str, float]
+class CheckpointError(RuntimeError):
+type CheckpointValue = torch.Tensor | FileSlice | QuantizedSpec
+class CollectiveGroup:
+  def __enter__(self) -> CollectiveGroup
+  def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None
+  def __getitem__(self, rank: int) -> CollectiveMailbox
+  def __init__(self, devices: Sequence[torch.device | str | int], *, transport: CollectiveTransportSelection = 'auto', slot_bytes: int = 262144, num_slots: int = 2, max_blocks: int = 16, timeout_ns: int | None = None, allow_unvalidated: bool = False, runtime: GpuRuntime | None = None, warmup: bool = False) -> None
+  def __iter__(self) -> Iterator[CollectiveMailbox]
+  def __len__(self) -> int
+  def close(self) -> None
+  def flush_stream(self, rank: int, stream: int | None = None) -> None
+  def mailbox(self, rank: int) -> CollectiveMailbox
+  def poisoned_ranks(self) -> tuple[int, ...]
+  def reset(self) -> None
+  def warmup(self, ops: Sequence[CollectiveOp] | Literal['all'] = 'all', *, dtypes: Sequence[torch.dtype] = (torch.bfloat16,), include_unaligned: bool = False) -> None
+  def warmup_only(self, rank: int) -> AbstractContextManager[None]
+  property capabilities -> tuple[CollectiveCapabilities, ...]
+  property devices -> tuple[torch.device, ...]
+  property is_closed -> bool
+  property mailboxes -> tuple[CollectiveMailbox, ...]
+  property requires_host_stream_flush -> bool
+  property specs -> CollectiveMailboxSpecs
+  property transport -> CollectiveTransport
+  property world_size -> int
+type CollectiveTransportSelection = Literal['auto', 'p2p_push', 'host_mapped']
+class FileSlice:
+  def __init__(self, index: SafetensorsIndex, _raw: _core.TensorSlice) -> None
+  def narrow(self, dim: int, start: int, length: int) -> FileSlice
+  def numel(self) -> int
+  def read_bytes(self, *, max_bytes: int | None = None) -> bytes
+  def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor
+  def reshape(self, *shape: int | Sequence[int]) -> FileSlice
+  def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileSlice, ...]
+  field index: SafetensorsIndex
+  property dtype -> torch.dtype
+  property file_id -> int
+  property is_contiguous -> bool
+  property nbytes -> int
+  property ndim -> int
+  property offset -> int
+  property shape -> tuple[int, ...]
+class GatherTicket:
+  def __init__(self, table: IndexedFileTensor, job: _core.GatherJob | None, out: torch.Tensor) -> None
+  property out -> torch.Tensor
+class GpuRuntime:
+  classmethod auto(cls) -> GpuRuntime
+  classmethod cuda(cls) -> GpuRuntime
+  classmethod fake(cls) -> GpuRuntime
+  classmethod hip(cls) -> GpuRuntime
+  def __init__(self, raw: _core.GpuRuntime) -> None
+  def alloc_mapped_host(self, size: int) -> _core.MappedHostBuffer
+  def device_can_access_peer(self, device_id: int, peer_device_id: int) -> bool
+  def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None
+  def device_synchronize(self, device_id: int) -> None
+  def fake_stats(self) -> dict[str, int]
+  def is_stream_capturing(self, stream: int) -> bool
+  def stream_query(self, stream: int) -> bool
+  property backend -> str
+class HostStore:
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_private_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, enable_direct_io: bool = True) -> None
+  def clear_idle(self) -> None
+  def populate_gpu_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing) -> int
+  def populate_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int]) -> None
+  def read_cpu_tensor(self, weight_id: int, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor
+  def register(self, source: WeightSource) -> int
+  def register_cached(self, source: WeightSource) -> int
+  def register_packed_record(self, record_stride: int, fields: Sequence[tuple[int, WeightSource]]) -> int
+  def set_budgets(self, max_pinned_bytes: int, max_private_bytes: int) -> None
+  def transfer_batch(self, weight_ids: Sequence[int], dst_ptrs: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
+  def transfer_to_tensor(self, weight_id: int, dst: torch.Tensor, *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
+  def unregister(self, weight_id: int) -> None
+  property stats -> HostStoreStats
+class HostStoreStats:
+  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, private_used_bytes: int, private_reserved_bytes: int, bounce_bytes: int, max_pinned_bytes: int, max_private_bytes: int, tier2a_entries: int, tier2b_entries: int, tier2a_hits: int, tier2b_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
+  field bounce_bytes: int
+  field demotions: int
+  field disk_reads: int
+  field max_pinned_bytes: int
+  field max_private_bytes: int
+  field pinned_reserved_bytes: int
+  field pinned_used_bytes: int
+  field private_reserved_bytes: int
+  field private_used_bytes: int
+  field promotions: int
+  field tier2a_entries: int
+  field tier2a_hits: int
+  field tier2b_entries: int
+  field tier2b_hits: int
+class IndexedFileTensor:
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
+  def __init__(self, slices: FileSlice | Sequence[FileSlice], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
+  def close(self) -> None
+  def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
+  def index_select_async(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> GatherTicket
+  def numel(self) -> int
+  def stats(self) -> dict[str, Any]
+  def wait(self, ticket: GatherTicket) -> torch.Tensor
+  property dtype -> torch.dtype
+  property ndim -> int
+  property row_bytes -> int
+  property shape -> tuple[int, ...]
+  property staging_rows -> int
+class ModelLoader:
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), tickets: TicketRing | None = None) -> None
+  def load(self, *, vram_budget: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True, streaming_slots_per_layout: int = 2) -> None
+  def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
+  def set_vram_budget(self, vram_budget: int | None, *, cache_in_ram: bool = True) -> None
+  def streamer_stats(self) -> dict[str, int]
+  def unload(self) -> None
+  property adapter_epoch -> int
+  property bound_names -> frozenset[str]
+  property is_all_resident -> bool
+  property is_loaded -> bool
+  property min_vram_bytes -> int
+  property pinned_block_count -> int
+  property resident_bytes -> int
+  property streamed_block_count -> int
+  property total_bytes -> int
+  property vram_budget -> int | None
+  property vram_bytes -> int
+const PIPER_QUANT_FORMAT_VERSION = 3
+const PIPER_QUANT_METADATA_KEY = 'piper_quantization'
+class PageCache:
+  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, vram_bytes: int | None = None, device: torch.device | str = 'cuda') -> None
+  def allocate_staging(self, num_pages: int = 1) -> PageStaging
+  def fetch(self, page_ids: torch.Tensor) -> torch.Tensor
+  def put(self, page_ids: torch.Tensor, sources: PageStaging | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
+  def reset(self) -> None
+  def unload(self) -> None
+  property full_vram_bytes -> int
+  property host_bytes -> int
+  property is_loaded -> bool
+  property is_offloaded -> bool
+  property max_active -> int
+  property max_pages -> int
+  property min_vram_bytes -> int
+  property num_vram_slots -> int
+  property record_stride -> int
+  property slot_map -> torch.Tensor
+  property views -> Mapping[str, torch.Tensor]
+  property vram_bytes -> int
+  staticmethod budget_bounds(specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64) -> tuple[int, int]
+class PageStaging:
+  def __init__(self, slab: torch.Tensor, views: Mapping[str, torch.Tensor]) -> None
+  field slab: torch.Tensor
+  field views: Mapping[str, torch.Tensor]
+class QuantizedSpec:
+  def __init__(self, wrapper_type: type[Any], storage: Mapping[str, WeightSource], metadata: Mapping[str, Any], active_type: type[Any] | None = None) -> None
+  def narrow(self, dim: int, start: int, length: int) -> QuantizedSpec
+  def numel(self) -> int
+  def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedSpec, ...]
+  field active_type: type[Any] | None
+  field metadata: Mapping[str, Any]
+  field storage: Mapping[str, WeightSource]
+  field wrapper_type: type[Any]
+  property dtype -> torch.dtype
+  property ndim -> int
+  property needs_transcode -> bool
+  property resolved_active_type -> type[Any]
+  property shape -> tuple[int, ...]
+class RegisteredQuantized:
+  def __init__(self, spec: QuantizedSpec, slot_names: tuple[str, ...], slot_weight_ids: tuple[int, ...], slot_shapes: tuple[tuple[int, ...], ...], slot_dtypes: tuple[torch.dtype, ...], resolved_active_type: type[Any], gpu_bytes: int) -> None
+  field gpu_bytes: int
+  field resolved_active_type: type[Any]
+  field slot_dtypes: tuple[torch.dtype, ...]
+  field slot_names: tuple[str, ...]
+  field slot_shapes: tuple[tuple[int, ...], ...]
+  field slot_weight_ids: tuple[int, ...]
+  field spec: QuantizedSpec
+  property total_storage_bytes -> int
+class SafetensorsIndex:
+  classmethod open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex
+  def __contains__(self, key: object) -> bool
+  def __getitem__(self, key: str) -> FileSlice
+  def __init__(self, raw: _core.SafetensorsIndex) -> None
+  def __iter__(self) -> Iterator[str]
+  def __len__(self) -> int
+  def get(self, key: str) -> FileSlice | None
+  def items(self) -> list[tuple[str, FileSlice]]
+  def keys(self) -> list[str]
+  def metadata(self) -> dict[str, str]
+  def shard_metadata(self) -> dict[Path, dict[str, str]]
+  def values(self) -> list[FileSlice]
+class TicketRing:
+  def __init__(self, runtime: GpuRuntime, *, capacity: int = 256, device: torch.device | str | int | None = None) -> None
+  def is_complete(self, ticket: int) -> bool
+  def stamp(self, stream: int) -> int
+  def sync_all(self) -> None
+  def sync_host(self, ticket: int) -> None
+  def wait_on_stream(self, stream: int, ticket: int) -> None
+  property device_id -> int | None
+class WeightCache:
+  def __init__(self, host: HostStore, items: Sequence[Mapping[str, WeightCacheSource]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15) -> None
+  def clear_scratch(self) -> None
+  def close(self) -> None
+  def fetch(self, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None) -> torch.Tensor
+  def iter_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None, wave_buf: torch.Tensor | None = None) -> Iterator[tuple[torch.Tensor, bool]]
+  def load(self, *, vram_bytes: int | None = None) -> Self
+  def plan_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None) -> WavePlan | None
+  def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None
+  def reset_scores(self) -> None
+  def stage_wave(self, plan: WavePlan, wave: int, *, out: torch.Tensor | None = None) -> torch.Tensor
+  def unload(self) -> None
+  property full_vram_bytes -> int
+  property host_bytes -> int
+  property is_loaded -> bool
+  property is_offloaded -> bool
+  property max_active -> int
+  property min_vram_bytes -> int
+  property num_items -> int
+  property num_tiers -> int
+  property slot_map -> torch.Tensor
+  property view_names -> tuple[str, ...]
+  property views -> Mapping[str, torch.Tensor]
+  property vram_bytes -> int
+type WeightCacheSource = torch.Tensor | FileSlice | QuantizedSpec | QuantizedWeight
+type WeightSource = torch.Tensor | FileSlice
+def allocate_quantized_buffers(reg: RegisteredQuantized, device: torch.device) -> tuple[dict[str, torch.Tensor], torch.Tensor]
+def build_adapter_plan(adapters: Sequence[Adapter], strengths: Sequence[AdapterStrength] | None, *, known_params: frozenset[str], aliases: Mapping[str, str] | None = None) -> AdapterPlan
+def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
+def default_host_budgets() -> tuple[int, int]
+def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | WeightMetadataSpec]) -> str
+def fold_quantized_checkpoint(state: Mapping[str, CheckpointValue], quantized: Mapping[str, WeightMetadataSpec]) -> dict[str, CheckpointValue]
+def open_checkpoint(source: str | Path | SafetensorsIndex, *, allow_external_symlinks: bool = True) -> dict[str, CheckpointValue]
+def prepare_quantized_export(state: Mapping[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict[str, str]]
+def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuantized
+def register_quantized_tensor(host: HostStore, weight: torch.Tensor, *, active_type: type[Any] | None = None) -> RegisteredQuantized
+def resolve_device(device: torch.device | str) -> torch.device
+def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
+def split_vram_budget(targets: Sequence[_Budgetable | tuple[int, int]], vram_bytes: int | None) -> list[int | None]
+def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
+def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]

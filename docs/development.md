@@ -12,6 +12,7 @@ cargo fmt --all -- --check
 cargo test -p piper-loader-core
 cargo clippy -p piper-loader-core --all-targets -- -D warnings
 cargo clippy --lib -- -D warnings
+MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-permissive-provenance" cargo +nightly miri test -p piper-loader-core
 
 # Build Python extension and run CPU checks
 uv sync --dev
@@ -19,6 +20,8 @@ uv run maturin develop --release
 uv run ruff check .
 uv run pyright
 uv run pytest tests -q
+# Regenerate tests/public_api_snapshot.txt after intentional public API changes:
+# UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py
 
 # Optional: run full live GPU suite in a ROCm/CUDA venv (e.g. 2x AMD RX 9070 XT)
 VIRTUAL_ENV=.venv-rocm .venv-rocm/bin/maturin develop --release
@@ -37,7 +40,8 @@ uvx --from twine==7.0.0 twine check --strict /tmp/piper-loader-dist/*
   be exercised locally (e.g. NVIDIA CUDA, AMD ROCm/HIP, Windows WDDM).
 - **Lockfiles & CI:** commit `Cargo.lock` and `uv.lock` whenever versions or
   dependencies change. [ci.yml](../.github/workflows/ci.yml) runs Rust and
-  Python checks on `ubuntu-latest` and `windows-latest`;
+  Python checks on `ubuntu-latest` and `windows-latest` plus Miri on
+  `ubuntu-latest`;
   [release.yml](../.github/workflows/release.yml) builds `manylinux_2_28_x86_64`
   and `win_amd64` wheels + `sdist` with `--locked`, smoke-tests with runtime
   deps, runs `twine check --strict`, publishes to PyPI via Trusted Publishing,

@@ -78,6 +78,7 @@ struct PoolJob {
 // SAFETY: `func` points to a `Sync` closure whose stack frame outlives all workers
 // touching this `PoolJob` (enforced by `ScopeGuard::drop`).
 unsafe impl Send for PoolJob {}
+// SAFETY: Shared fields use atomics/mutexes, and `func` is `Sync` and outlives all workers.
 unsafe impl Sync for PoolJob {}
 
 impl PoolJob {
@@ -329,6 +330,7 @@ impl IoPool {
         // SAFETY: Disjoint index ranges guarantee unique mutable access per worker, and
         // `parallel_for` drains all workers before `buf` is released.
         unsafe impl Send for SendMutPtr {}
+        // SAFETY: Same disjoint-slice and worker-drain invariant as `Send` above.
         unsafe impl Sync for SendMutPtr {}
 
         let base_ptr = SendMutPtr(buf.as_mut_ptr());

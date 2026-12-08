@@ -440,3 +440,16 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     torch.testing.assert_close(t1.cpu(), w)
     assert host.stats.disk_reads == 1
     assert host.stats.tier2a_hits == 1
+
+
+def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
+    from piper_loader import _core
+
+    rt = _core.GpuRuntime.fake()
+    store = _core.HostStore(rt, 0, 0, 4096, 1, 4096, False)
+    with pytest.raises(ValueError, match="non-null"):
+        store.register_cpu_ptr(0, 16)
+    with pytest.raises(ValueError, match="isize::MAX"):
+        store.register_cpu_ptr(4096, (1 << 63))
+    wid = store.register_cpu_ptr(0, 0)
+    assert store.read_cpu_bytes(wid) == b""

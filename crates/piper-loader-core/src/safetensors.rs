@@ -196,7 +196,9 @@ fn os_file_identity(file: &File, _meta: &std::fs::Metadata) -> Result<(u64, u64)
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 POD struct initialized by the OS call.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open Windows file handle and `&mut info` is valid writable storage.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -1278,6 +1280,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn single_file_and_dim0_narrow_split() {
         let dir = tempfile::tempdir().unwrap();
@@ -1301,6 +1304,7 @@ mod tests {
         assert_eq!(idx.read_slice_bytes(&parts[1]).unwrap(), payload[12..]);
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn reshape_and_dim1_slicing_and_chaining() {
         let dir = tempfile::tempdir().unwrap();
@@ -1386,6 +1390,39 @@ mod tests {
             vec![3, 4, 5, 10, 11, 12, 23, 24, 25, 30, 31, 32]
         );
 
+        // outer_elems == 1 narrow on reshaped Strided2D.
+        let lead1 = cols[1]
+            .reshape(&[1, 4, 4])
+            .unwrap()
+            .narrow(1, 1, 2)
+            .unwrap();
+        assert_eq!(read_u16s(&lead1), read_u16s(&c_then_r));
+    }
+
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
+    #[test]
+    fn element_span_slice_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("model.safetensors");
+        let mut payload = Vec::with_capacity(48);
+        for r in 0u16..4 {
+            for c in 0u16..6 {
+                payload.extend_from_slice(&(r * 10 + c).to_le_bytes());
+            }
+        }
+        write_test_safetensors(&p, &[("w", "U16", &[4, 6], &payload)]);
+        let idx = SafetensorsIndex::open(&p, false).unwrap();
+        let w = idx.get("w").unwrap();
+        let read_u16s = |sl: &TensorSlice| -> Vec<u16> {
+            idx.read_slice_bytes(sl)
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect()
+        };
+
         // Element-span helpers (SlotSpan, StridedSlotSpan, GatherSlotSpan).
         let sp_contig = w.slice_contiguous_elems(6, vec![2, 6]).unwrap();
         assert_eq!(
@@ -1415,17 +1452,12 @@ mod tests {
             .unwrap();
         assert_eq!(sp_unif_gather.layout, sp_strided.layout);
 
-        // outer_elems == 1 narrow on reshaped Strided2D and full-axis no-op on Gather.
-        let lead1 = cols[1]
-            .reshape(&[1, 4, 4])
-            .unwrap()
-            .narrow(1, 1, 2)
-            .unwrap();
-        assert_eq!(read_u16s(&lead1), read_u16s(&c_then_r));
+        // Full-axis no-op on Gather preserves layout.
         let g_noop = sp_gather.narrow(0, 0, 7).unwrap();
         assert_eq!(g_noop.layout, sp_gather.layout);
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn sharded_index_and_path_traversal_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -1464,6 +1496,7 @@ mod tests {
         assert!(SafetensorsIndex::open(&bad, false).is_err());
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn rejects_deep_json_and_detects_file_mutation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1479,6 +1512,7 @@ mod tests {
         assert!(idx.read_slice_bytes(&slice).is_err());
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn sharded_metadata_preserved_per_shard() {
         let dir = tempfile::tempdir().unwrap();
@@ -1544,6 +1578,7 @@ mod tests {
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn sharded_order_dedup_and_malformed_metadata_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -1637,6 +1672,7 @@ mod tests {
         ));
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn rejects_duplicate_keys_invalid_offsets_extreme_shapes_and_supports_uppercase_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -1775,6 +1811,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "requires libc::mkfifo syscall")]
     #[test]
     fn fifo_paths_fail_immediately_without_blocking() {
         use std::ffi::CString;
