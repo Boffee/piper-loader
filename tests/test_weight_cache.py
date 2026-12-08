@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from piper_kernels.ops import moe_ffn
+from piper_kernels.ops import moe_ffn, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -458,11 +458,12 @@ def test_weight_cache_coarse_tier_bucketing_varrow_and_fileslice(tmp_path: Path)
     assert len(unique_pairs) == len(var_exps) == 36
 
     bank_exact = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring, tier_tolerance=0.0)
-    assert bank_exact.min_vram_bytes == bank_exact.full_vram_bytes
-    bank_exact.close()
+    assert bank_exact.min_vram_bytes < bank_exact.full_vram_bytes // 2
 
     bank = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring)
+    assert bank.num_tiers < bank_exact.num_tiers
     assert bank.min_vram_bytes < bank.full_vram_bytes // 2
+    bank_exact.close()
 
     bank2 = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring)
     half_total = (bank.full_vram_bytes + bank2.full_vram_bytes) // 2
@@ -525,7 +526,7 @@ def test_weight_cache_coarse_tier_bucketing_varrow_and_fileslice(tmp_path: Path)
 
 
 def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> None:
-    """Discrete exact-bitrate tiers stay 0%-padded and anti-correlated (gu, dn) extremes stay separated."""
+    """Discrete exact-bitrate tiers stay 0%-padded and widely separated 1-D total sizes stay distinct."""
     _, ring, host = _fake_host()
 
     # Exact discrete bitrates (4.0 bpw + 4.5 bpw = 12.5% apart < 15% tol, + 6.0 bpw outlier) keep 0% padding.
@@ -553,7 +554,7 @@ def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> Non
     d_default.close()
     d_exact.close()
 
-    # Anti-correlated extremes ((low gu, high dn) vs (high gu, low dn)) stay in separate tiers without 2x blowup.
+    # Distinct total-size anti-correlated extremes ((low gu, high dn) vs (high gu, low dn)) stay separated.
     anti_gu: list[torch.Tensor] = []
     anti_dn: list[torch.Tensor] = []
     for e in range(16):
@@ -571,6 +572,69 @@ def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> Non
         assert b_anti.host_bytes < int(b_anti.full_vram_bytes * 1.15)
         b_anti.unload()
     b_anti.close()
+
+
+def test_weight_cache_1d_total_size_tiers_and_wave_contracts() -> None:
+    """Equal total-byte (gu + dn) experts share one tier, and wave APIs validate cleanly."""
+    _, ring, host = _fake_host()
+
+    # (128B gu, 192B dn) and (160B gu, 128B dn) both total 114,688B -> collapse to 1 tier at tol=0!
+    gu_w = [torch.full((512,), 128, dtype=torch.int32)] * 4 + [torch.full((512,), 160, dtype=torch.int32)] * 4
+    dn_w = [torch.full((256,), 192, dtype=torch.int32)] * 4 + [torch.full((256,), 128, dtype=torch.int32)] * 4
+    _, _, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=130)
+
+    def _assert_bitstreams(bank: WeightCache, items: list[dict[str, QuantizedSpec]]) -> None:
+        for e, item in enumerate(items):
+            for proj in ("gate_up", "down"):
+                view = bank.views[proj]
+                assert isinstance(view, ConvRotTrellisTensor)
+                ref_bs = item[proj].storage["bitstreams"]
+                assert isinstance(ref_bs, torch.Tensor)
+                start = int(view.slot_offsets[e].item())
+                assert torch.equal(view.bitstreams[start : start + ref_bs.nbytes], ref_bs)
+
+    b_cpu = WeightCache(host, exps, max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
+    assert b_cpu.num_tiers == 1
+    b_cpu.load(vram_bytes=None)
+    _assert_bitstreams(b_cpu, exps)
+
+    # Equal-count uniform (gu, dn) split avoids per-slot sub-offset metadata and stays byte-exact.
+    unif_exps = exps[:4] + exps[:4]
+    b_unif = WeightCache(host, unif_exps, max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
+    assert b_unif.num_tiers == 1 and b_unif.full_vram_bytes < b_cpu.full_vram_bytes
+    b_unif.load(vram_bytes=None)
+    _assert_bitstreams(b_unif, unif_exps)
+    b_unif.close()
+    req_cpu = torch.tensor([[0, 4]], dtype=torch.int32)
+    assert b_cpu.plan_waves(req_cpu) is None
+    waves = list(b_cpu.iter_waves(req_cpu))
+    assert len(waves) == 1 and waves[0][1] is False and torch.equal(waves[0][0], b_cpu.slot_map)
+    b_cpu.clear_scratch()
+    with pytest.raises(RuntimeError, match="all-VRAM"):
+        b_cpu.stage_wave(None, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="decay"):
+        b_cpu.plan_waves(req_cpu, decay=0.0)
+    with pytest.raises(TypeError, match="update_stats"):
+        b_cpu.plan_waves(req_cpu, update_stats=1)  # type: ignore[arg-type]
+    b_cpu.close()
+
+    # FakeTensorMode offloaded wave planning, staging, and clear_scratch on a 2-tier bank.
+    gu_w2 = gu_w + [torch.full((512,), 96, dtype=torch.int32)] * 6
+    dn_w2 = dn_w + [torch.full((256,), 96, dtype=torch.int32)] * 6
+    _, _, exps2 = _make_custom_varrow_trellis_experts(gu_w2, dn_w2, seed=131)
+    b_gpu = WeightCache(host, exps2, max_active=2, device="cuda:0", tickets=ring, tier_tolerance=0.0)
+    assert b_gpu.num_tiers == 2
+    with FakeTensorMode():
+        b_gpu.load(vram_bytes=(b_gpu.min_vram_bytes + b_gpu.full_vram_bytes) // 2)
+        req_f = torch.empty((16, 4), dtype=torch.int32, device="cuda:0")
+        plan = b_gpu.plan_waves(req_f, update_stats=True)
+        assert plan is not None
+        assert plan.miss_items.shape == (14,) and plan.num_misses.shape == (1,)
+        w0 = b_gpu.stage_wave(plan, 0)
+        assert w0.shape == (14,) and w0.dtype is torch.int32
+        b_gpu.clear_scratch()
+        b_gpu.unload()
+    b_gpu.close()
 
 
 # --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -832,4 +896,160 @@ def test_gpu_weight_cache_distinct_varrow_trellis_moe_ffn_parity(mode: str) -> N
                     y_ref = moe_ffn(x, ref_gu_dev, ref_dn_dev, ids_buf, topk_w)
                     assert torch.equal(out_buf, y_ref)
         bank.unload()
+    bank.close()
+
+
+def _make_1d_mixed_gu_dn_experts(
+    seed: int = 141,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
+    """24 experts in 2 1-D total-size tiers: 12x (96,96) + 6x (128,192) + 6x (160,128)."""
+    gu_w = (
+        [torch.full((512,), 96, dtype=torch.int32)] * 12
+        + [torch.full((512,), 128, dtype=torch.int32)] * 6
+        + [torch.full((512,), 160, dtype=torch.int32)] * 6
+    )
+    dn_w = (
+        [torch.full((256,), 96, dtype=torch.int32)] * 12
+        + [torch.full((256,), 192, dtype=torch.int32)] * 6
+        + [torch.full((256,), 128, dtype=torch.int32)] * 6
+    )
+    return _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=seed)
+
+
+@GPU
+def test_gpu_weight_cache_1d_tiers_prefill_waves_and_decode() -> None:
+    """Verify bit-exact 1-D mixed (gu, dn) prefill wave streaming + rebalance + decode."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(140)
+    ref_gu, ref_dn, exps = _make_1d_mixed_gu_dn_experts(seed=141)
+    ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    bank = WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0)
+    assert bank.num_tiers == 2  # NOT 3: both 114,688B (gu, dn) pairs collapsed into one 1-D tier
+    mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
+    bank.load(vram_bytes=mid)
+    assert bank.is_offloaded and bank.vram_bytes <= mid
+
+    cpu_gen = torch.Generator(device="cpu").manual_seed(142)
+    x_pre = torch.randn((48, 256), dtype=torch.bfloat16, device=device) * 1e-3
+    topk_ids = torch.stack([torch.randperm(24, generator=cpu_gen)[:4] for _ in range(48)]).to(
+        device=device, dtype=torch.int32
+    )
+    topk_w = torch.softmax(torch.randn((48, 4), dtype=torch.float32, device=device), dim=-1).to(torch.bfloat16)
+
+    with torch.inference_mode():
+        prepared = prepare_input(x_pre, bank.views["gate_up"])
+        out_pre, out_waves_ref = torch.empty_like(x_pre), torch.empty_like(x_pre)
+        all_ids = torch.arange(24, dtype=torch.int32, device=device)
+        wave_count = 0
+        for smap, accum in bank.iter_waves(topk_ids, update_stats=True, decay=0.99):
+            moe_ffn(
+                prepared,
+                bank.views["gate_up"],
+                bank.views["down"],
+                topk_ids,
+                topk_w,
+                expert_to_slot=smap,
+                out=out_pre,
+                accumulate=accum,
+            )
+            moe_ffn(
+                prepared,
+                ref_gu_dev,
+                ref_dn_dev,
+                topk_ids,
+                topk_w,
+                expert_to_slot=torch.where(smap >= 0, all_ids, -1),
+                out=out_waves_ref,
+                accumulate=accum,
+            )
+            wave_count += 1
+        assert wave_count >= 3
+        assert torch.equal(out_pre, out_waves_ref)
+        torch.testing.assert_close(
+            out_pre, moe_ffn(x_pre, ref_gu_dev, ref_dn_dev, topk_ids, topk_w), rtol=2e-2, atol=2e-2
+        )
+
+        bank.clear_scratch()
+        bank.rebalance(max_swaps=6, hysteresis=1.0)
+        x_dec = torch.randn((1, 256), dtype=torch.bfloat16, device=device)
+        w_dec = torch.full((1, 4), 0.25, dtype=torch.bfloat16, device=device)
+        for quad in ([0, 12, 18, 23], [13, 19, 14, 20], [18, 12, 22, 17]):
+            ids_dec = torch.tensor([quad], dtype=torch.int32, device=device)
+            slots = bank.fetch(ids_dec, promote=True, max_promote=2, hysteresis=1.0)
+            y_dec = moe_ffn(x_dec, bank.views["gate_up"], bank.views["down"], slots, w_dec)
+            assert torch.equal(y_dec, moe_ffn(x_dec, ref_gu_dev, ref_dn_dev, ids_dec, w_dec))
+    bank.close()
+
+
+@GPU
+def test_gpu_weight_cache_1d_tiers_waves_compile_and_graph() -> None:
+    """Verify fullgraph dynamic torch.compile and CUDA/HIP Graph replay over 1-D tier waves."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(145)
+    ref_gu, ref_dn, exps = _make_1d_mixed_gu_dn_experts(seed=146)
+    ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    bank = WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0)
+    bank.load(vram_bytes=(bank.min_vram_bytes + bank.full_vram_bytes) // 2)
+    x_dec = torch.randn((1, 256), dtype=torch.bfloat16, device=device)
+    w_dec = torch.full((1, 4), 0.25, dtype=torch.bfloat16, device=device)
+
+    with torch.inference_mode():
+
+        @torch.compile(fullgraph=True)
+        def _compiled_step(
+            inp_dec: torch.Tensor, ids_d: torch.Tensor, w_d: torch.Tensor, ids_p: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            slots_d = bank.fetch(ids_d, promote=True, max_promote=2, hysteresis=1.0)
+            y_d = moe_ffn(inp_dec, bank.views["gate_up"], bank.views["down"], slots_d, w_d)
+            plan = bank.plan_waves(ids_p, update_stats=True, decay=0.95)
+            assert plan is not None
+            return y_d, bank.stage_wave(plan, 0)
+
+        for n_rows, quad in ((4, [15, 21, 3, 11]), (6, [16, 22, 5, 19])):
+            ids_d = torch.tensor([quad], dtype=torch.int32, device=device)
+            ids_p = torch.arange(n_rows * 4, dtype=torch.int32, device=device).view(n_rows, 4)
+            torch._dynamo.mark_dynamic(ids_p, 0)
+            y_c, wm0 = _compiled_step(x_dec, ids_d, w_dec, ids_p)
+            assert torch.equal(y_c, moe_ffn(x_dec, ref_gu_dev, ref_dn_dev, ids_d, w_dec))
+            assert wm0.shape == (24,)
+
+        req_buf = torch.arange(24, dtype=torch.int32, device=device).view(6, 4)
+        wm_buf = torch.empty((24,), dtype=torch.int32, device=device)
+        out_g = torch.empty((6, 256), dtype=torch.bfloat16, device=device)
+        x_g = torch.randn((6, 256), dtype=torch.bfloat16, device=device) * 1e-3
+        w_g = torch.full((6, 4), 0.25, dtype=torch.bfloat16, device=device)
+
+        def _graph_body() -> None:
+            gp = bank.plan_waves(req_buf, update_stats=False)
+            assert gp is not None
+            bank.stage_wave(gp, 0, out=wm_buf)
+            moe_ffn(
+                x_g,
+                bank.views["gate_up"],
+                bank.views["down"],
+                req_buf,
+                w_g,
+                expert_to_slot=wm_buf,
+                out=out_g,
+                accumulate=False,
+            )
+
+        _graph_body()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _graph_body()
+        graph.replay()
+        torch.cuda.synchronize(device)
+        direct_mask = torch.where(wm_buf >= 0, torch.arange(24, dtype=torch.int32, device=device), -1)
+        torch.testing.assert_close(
+            out_g,
+            moe_ffn(x_g, ref_gu_dev, ref_dn_dev, req_buf, w_g, expert_to_slot=direct_mask),
+            rtol=1e-2,
+            atol=1e-2,
+        )
     bank.close()

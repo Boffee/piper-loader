@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self
 
 import torch
-from piper_kernels.cache import CacheMode, SlotCache, TieredSlab, cache_fetch_, cache_rebalance_
+from piper_kernels.cache import (
+    CacheMode,
+    SlotCache,
+    TieredSlab,
+    WavePlan,
+    cache_fetch_,
+    cache_plan_waves_,
+    cache_rebalance_,
+    cache_stage_wave_,
+)
 
 from ._packing import (
     ValidatedWeightItem,
@@ -18,6 +26,7 @@ from ._packing import (
     allocated_device_bytes,
     identity_fetch,
     infer_and_validate_items,
+    make_strided_view,
     make_weight_views,
     require_bool,
     require_finite_float,
@@ -34,28 +43,10 @@ from .host_store import HostStore, TicketRing, current_stream_handle, resolve_de
 class _TierSpec:
     item_ids: tuple[int, ...]
     payload_stride: int
-    sub_offsets: tuple[int, ...]
 
     @property
     def count(self) -> int:
         return len(self.item_ids)
-
-    def slot_bytes(self, record_stride: int) -> int:
-        return record_stride + self.payload_stride
-
-
-@dataclass(frozen=True, slots=True)
-class _TierPlan:
-    spec: _TierSpec
-    slot_base: int
-    pay_base: int
-    num_resident: int
-    num_scratch: int
-    num_host: int
-
-    @property
-    def num_dev_slots(self) -> int:
-        return self.num_resident + self.num_scratch
 
 
 @dataclass(slots=True)
@@ -63,133 +54,66 @@ class _LoadedState:
     dev_fixed: torch.Tensor
     dev_payload: torch.Tensor | None
     dev_offsets: torch.Tensor | None
+    pay_slot_base: torch.Tensor | None
     slot_map: torch.Tensor
     views: Mapping[str, torch.Tensor]
     host_buffers: tuple[torch.Tensor, ...]
-    tier_caches: tuple[SlotCache, ...]
+    slot_cache: SlotCache | None
     vram_bytes: int
     host_bytes: int
-
-
-def _tier_spec(item_ids: Sequence[int], max_lens: Sequence[int]) -> _TierSpec:
-    offs = tuple(itertools.accumulate(max_lens, initial=0))
-    return _TierSpec(tuple(item_ids), offs[-1], offs[:-1])
 
 
 def _coalesce_tiny_items(
     validated: Sequence[ValidatedWeightItem], tiny_ids: Sequence[int], tolerance: float
 ) -> list[_TierSpec]:
-    buckets: list[tuple[list[int], list[int], list[int]]] = []  # (ids, mins, maxs)
-    for item_id in sorted(tiny_ids, key=lambda i: (validated[i].payload_stride, validated[i].aligned_var_lens)):
-        lens = validated[item_id].aligned_var_lens
-        for bids, lo, hi in buckets:
-            nlo = [min(a, b) for a, b in zip(lo, lens, strict=True)]
-            nhi = [max(a, b) for a, b in zip(hi, lens, strict=True)]
-            if all(mx - mn <= mn * tolerance for mn, mx in zip(nlo, nhi, strict=True)):
-                bids.append(item_id)
-                lo[:], hi[:] = nlo, nhi
-                break
+    buckets: list[tuple[list[int], int, int]] = []  # (ids, min_stride, max_stride)
+    for item_id in sorted(tiny_ids, key=lambda i: validated[i].payload_stride):
+        stride = validated[item_id].payload_stride
+        if buckets and stride - buckets[-1][1] <= buckets[-1][1] * tolerance:
+            bids, lo, _ = buckets[-1]
+            bids.append(item_id)
+            buckets[-1] = (bids, lo, stride)
         else:
-            buckets.append(([item_id], list(lens), list(lens)))
-    return [_tier_spec(sorted(bids), hi) for bids, _, hi in buckets]
+            buckets.append(([item_id], stride, stride))
+    return [_TierSpec(tuple(sorted(bids)), hi) for bids, _, hi in buckets]
 
 
 def _group_tiers(
     validated: Sequence[ValidatedWeightItem], *, max_active: int, tolerance: float
 ) -> tuple[_TierSpec, ...]:
-    exact_map: dict[tuple[int, ...], list[int]] = {}
+    exact_map: dict[int, list[int]] = {}
     for i, item in enumerate(validated):
-        exact_map.setdefault(item.aligned_var_lens, []).append(i)
-    exact = tuple(_tier_spec(exact_map[k], k) for k in sorted(exact_map))
+        exact_map.setdefault(item.payload_stride, []).append(i)
+    exact = tuple(_TierSpec(tuple(exact_map[k]), k) for k in sorted(exact_map))
     if tolerance == 0.0 or len(exact) <= 1:
         return exact
     kept = [t for t in exact if t.count > max_active]
     tiny = [i for t in exact if t.count <= max_active for i in t.item_ids]
-    if len(tiny) <= max_active:
+    if len(tiny) <= 1:
         return exact
     merged = kept + _coalesce_tiny_items(validated, tiny, tolerance)
-    return tuple(sorted(merged, key=lambda t: (t.payload_stride, t.sub_offsets, t.item_ids)))
+    return tuple(sorted(merged, key=lambda t: (t.payload_stride, t.item_ids)))
 
 
-def _tiers_vram_bytes(
-    tiers: Sequence[_TierSpec],
-    counts: Sequence[Sequence[int]],
-    *,
-    num_items: int,
-    record_stride: int,
-    num_tables: int,
-    mode: CacheMode,
-) -> int:
-    shared_map = num_items * 4
-    total = shared_map
-    total_dev_slots = 0
-    multi_tier = len(tiers) > 1
-    for tier, (r, s, h) in zip(tiers, counts, strict=True):
-        dev_slots = r + s
-        total_dev_slots += dev_slots
-        total += dev_slots * tier.slot_bytes(record_stride)
-        if h > 0:
-            total += slot_cache_dir_bytes(num_items, r, s, mode, "ewma") - shared_map
-            if multi_tier:
-                total += dev_slots * 8  # fixed TieredSlab.device_offsets
-            if num_tables:
-                total += dev_slots * 8  # payload TieredSlab.device_offsets
-    return total + num_tables * total_dev_slots * 8
+def _host_count(tier: _TierSpec, res: int, mode: CacheMode) -> int:
+    if res >= tier.count:
+        return 0
+    return tier.count - res if mode == "exclusive" else tier.count
 
 
-def _min_tier_counts(tiers: Sequence[_TierSpec], max_active: int) -> list[list[int]]:
-    return [
-        [t.count, 0, 0] if t.count <= max_active else [0, max_active, t.count]
-        for t in tiers
-    ]
-
-
-def _plan_offloaded_tiers(
-    tiers: Sequence[_TierSpec],
-    *,
-    num_items: int,
-    max_active: int,
-    record_stride: int,
-    num_tables: int,
-    mode: CacheMode,
-    vram_bytes: int,
-) -> tuple[list[_TierPlan], int]:
-    counts = _min_tier_counts(tiers, max_active)
-    vram_fn = lambda: _tiers_vram_bytes(  # noqa: E731
-        tiers, counts, num_items=num_items, record_stride=record_stride, num_tables=num_tables, mode=mode
-    )
-    min_vram = vram_fn()
-    if vram_bytes < min_vram:
-        raise ValueError(
-            f"vram_bytes ({vram_bytes}) is below minimum required ({min_vram}) for "
-            f"max_active={max_active} scratch slots and directory metadata."
-        )
-    while True:
-        progressed = False
-        for tier, st in zip(tiers, counts, strict=True):
-            if st[2] == 0:
-                continue
-            saved = tuple(st)
-            new_r = st[0] + 1
-            st[:] = (
-                [tier.count, 0, 0]
-                if new_r + st[1] >= tier.count
-                else [new_r, st[1], tier.count - new_r if mode == "exclusive" else tier.count]
-            )
-            if vram_fn() <= vram_bytes:
-                progressed = True
-            else:
-                st[:] = list(saved)
-        if not progressed:
-            break
-
-    plans: list[_TierPlan] = []
-    slot_cur = pay_cur = 0
-    for tier, (r, s, h) in zip(tiers, counts, strict=True):
-        plans.append(_TierPlan(tier, slot_cur, pay_cur, r, s, h))
-        slot_cur += r + s
-        pay_cur += (r + s) * tier.payload_stride
-    return plans, vram_fn()
+def _pack_tier_offsets(
+    tiers: Sequence[_TierSpec], counts: Sequence[int], *, tail_count: int = 0, tail_stride: int = 0
+) -> tuple[list[int], int]:
+    offs: list[int] = []
+    cur = 0
+    for tier, cnt in zip(tiers, counts, strict=True):
+        for _ in range(cnt):
+            offs.append(cur)
+            cur += tier.payload_stride
+    for _ in range(tail_count):
+        offs.append(cur)
+        cur += tail_stride
+    return offs, cur
 
 
 class WeightCache:
@@ -197,8 +121,9 @@ class WeightCache:
 
     Supports dense tensors, `FileSlice`s, `ConvRotInt8Tensor`, and uniform or mixed-bitrate
     `ConvRotTrellisTensor` weights wrapped zero-copy via `QuantizedWeight.from_storage()`.
-    Callers always index `views` with the `int32` GPU slot IDs returned by `fetch(ids)` with
-    zero `if offloaded:` branching.
+    Mixed-bitrate experts share one multi-tier `SlotCache` and one shared scratch pool
+    partitioned by 1-D total payload size. Callers index `views` with GPU `int32` slot IDs
+    returned by `fetch()` (decode) or `plan_waves()`/`stage_wave()`/`iter_waves()` (prefill).
     """
 
     def __init__(
@@ -257,16 +182,45 @@ class WeightCache:
             + self._num_items * 4
         )
         self._min_vram_bytes = min(
-            _tiers_vram_bytes(
-                self._tiers,
-                _min_tier_counts(self._tiers, self._max_active),
-                num_items=self._num_items,
-                record_stride=schema.record_stride,
-                num_tables=schema.num_offset_tables,
-                mode=mode,
-            ),
+            self._offload_vram_bytes([0] * len(self._tiers), [t.count for t in self._tiers]),
             self._full_vram_bytes,
         )
+
+    def _offload_vram_bytes(self, res_counts: Sequence[int], host_counts: Sequence[int]) -> int:
+        total_res = sum(res_counts)
+        total_slots = total_res + self._max_active
+        total = total_slots * self._schema.record_stride
+        total += slot_cache_dir_bytes(self._num_items, total_res, self._max_active, self._mode, "ewma")
+        if self._schema.num_offset_tables:
+            max_stride = max(t.payload_stride for t in self._tiers)
+            total += sum(r * t.payload_stride for r, t in zip(res_counts, self._tiers, strict=True))
+            total += self._max_active * max_stride
+            total += (self._schema.num_offset_tables + 1) * total_slots * 8  # dev_offsets + pay_slot_base
+            if len(self._tiers) > 1:
+                total += sum(host_counts) * 8  # TieredSlab.host_offsets
+        return total
+
+    def _plan_offloaded_tiers(self, vram_bytes: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        res = [0] * len(self._tiers)
+        host = [t.count for t in self._tiers]
+        while True:
+            progressed = False
+            for i, tier in enumerate(self._tiers):
+                if res[i] >= tier.count:
+                    continue
+                new_r = res[i] + 1
+                new_h = _host_count(tier, new_r, self._mode)
+                if sum(host) - host[i] + new_h <= 0:
+                    continue
+                old_r, old_h = res[i], host[i]
+                res[i], host[i] = new_r, new_h
+                if self._offload_vram_bytes(res, host) <= vram_bytes:
+                    progressed = True
+                else:
+                    res[i], host[i] = old_r, old_h
+            if not progressed:
+                break
+        return tuple(res), tuple(host)
 
     def _unregister_all(self) -> None:
         for wid in self._fixed_wids:
@@ -288,7 +242,7 @@ class WeightCache:
 
     @property
     def is_offloaded(self) -> bool:
-        return self._state is not None and bool(self._state.tier_caches)
+        return self._state is not None and self._state.slot_cache is not None
 
     @property
     def num_items(self) -> int:
@@ -297,6 +251,10 @@ class WeightCache:
     @property
     def max_active(self) -> int:
         return self._max_active
+
+    @property
+    def num_tiers(self) -> int:
+        return len(self._tiers)
 
     @property
     def full_vram_bytes(self) -> int:
@@ -326,16 +284,17 @@ class WeightCache:
     def views(self) -> Mapping[str, torch.Tensor]:
         st = self._require_loaded("views")
         if torch.compiler.is_compiling():
-            stride = self._schema.record_stride
-            dev_2d = (
-                st.dev_fixed
-                if st.dev_fixed.ndim == 2
-                else st.dev_fixed.view(int(st.dev_fixed.shape[0]) // stride, stride)
-            )
             return make_weight_views(
-                dev_2d, self._schema, payload_arena=st.dev_payload, slot_offsets=st.dev_offsets
+                st.dev_fixed, self._schema, payload_arena=st.dev_payload, slot_offsets=st.dev_offsets
             )
         return st.views
+
+    def _sync_sub_offsets(self, st: _LoadedState) -> None:
+        field = self._schema.sub_offsets_field
+        if field is None or st.dev_offsets is None or st.pay_slot_base is None:
+            return
+        sub_offs = make_strided_view(st.dev_fixed, field)
+        st.dev_offsets.copy_(st.pay_slot_base.unsqueeze(0) + sub_offs.transpose(0, 1))
 
     def _populate_device(
         self, dst: torch.Tensor, wids: Sequence[int], offsets: Sequence[int]
@@ -350,183 +309,163 @@ class WeightCache:
         )
         self.tickets.sync_host(ticket)
 
+    def _payload_writes(
+        self, item_ids: Sequence[int], base_offsets: Sequence[int]
+    ) -> tuple[list[int], list[int]]:
+        wids = [w for e in item_ids for w in self._payload_wids[e]]
+        offs = [
+            base + sub
+            for base, e in zip(base_offsets, item_ids, strict=True)
+            for sub in self._items[e].sub_offsets
+        ]
+        return wids, offs
+
     def _load_all_vram(self) -> _LoadedState:
         stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
-        total_pay = sum(it.payload_stride for it in self._items)
+        base_offs: list[int] = []
+        total_pay = 0
+        for item in self._items:
+            base_offs.append(total_pay)
+            total_pay += item.payload_stride
+
         with torch.inference_mode(False):
             dev_fixed = torch.empty((self._num_items, stride), dtype=torch.uint8, device=self.device)
             dev_pay = (
                 torch.empty((total_pay,), dtype=torch.uint8, device=self.device) if num_tables else None
             )
             dev_offs: torch.Tensor | None = None
-            pay_wids: list[int] = []
-            pay_offs: list[int] = []
             if num_tables:
-                h_offs = torch.empty((num_tables, self._num_items), dtype=torch.int64)
-                cur = 0
-                for i, item in enumerate(self._items):
-                    for t, (pwid, sub) in enumerate(zip(self._payload_wids[i], item.sub_offsets, strict=True)):
-                        off = cur + sub
-                        h_offs[t, i] = off
-                        pay_wids.append(pwid)
-                        pay_offs.append(off)
-                    cur += item.payload_stride
+                h_offs = torch.tensor(
+                    [
+                        [base + item.sub_offsets[t] for base, item in zip(base_offs, self._items, strict=True)]
+                        for t in range(num_tables)
+                    ],
+                    dtype=torch.int64,
+                )
                 dev_offs = h_offs.to(self.device)
             slot_map = torch.arange(self._num_items, dtype=torch.int32, device=self.device)
             views = make_weight_views(dev_fixed, self._schema, payload_arena=dev_pay, slot_offsets=dev_offs)
 
         self._populate_device(dev_fixed, self._fixed_wids, [i * stride for i in range(self._num_items)])
         if dev_pay is not None:
-            self._populate_device(dev_pay, pay_wids, pay_offs)
+            self._populate_device(dev_pay, *self._payload_writes(range(self._num_items), base_offs))
         actual_vram = allocated_device_bytes((dev_fixed, dev_pay, dev_offs, slot_map))
-        return _LoadedState(dev_fixed, dev_pay, dev_offs, slot_map, views, (), (), actual_vram, 0)
+        return _LoadedState(dev_fixed, dev_pay, dev_offs, None, slot_map, views, (), None, actual_vram, 0)
 
-    def _build_offloaded_tier(
-        self,
-        p: _TierPlan,
-        dev_fixed_base: torch.Tensor,
-        multi_tier: bool,
-        dev_pay: torch.Tensor | None,
-        shared_map: torch.Tensor,
-        res_items: Sequence[int],
-        host_items: Sequence[int],
-    ) -> tuple[SlotCache, list[torch.Tensor]]:
-        stride = self._schema.record_stride
-        host_bufs: list[torch.Tensor] = []
-        with torch.inference_mode(False):
-            h_fixed = alloc_host_slab((p.num_host, stride), self.device)
-            host_bufs.append(h_fixed)
-            fixed_slab = (
-                TieredSlab(
-                    host=h_fixed,
-                    device=dev_fixed_base,
-                    device_offsets=torch.arange(
-                        p.slot_base, p.slot_base + p.num_dev_slots, dtype=torch.int64, device=self.device
-                    )
-                    * stride,
-                    slot_bytes=stride,
-                )
-                if multi_tier
-                else TieredSlab(host=h_fixed, device=dev_fixed_base)
+    def _load_offloaded(
+        self, res_counts: tuple[int, ...], host_counts: tuple[int, ...]
+    ) -> _LoadedState:
+        stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
+        total_res, total_host = sum(res_counts), sum(host_counts)
+        total_slots = total_res + self._max_active
+        multi_tier = len(self._tiers) > 1
+        res_items = [e for t, rc in zip(self._tiers, res_counts, strict=True) for e in t.item_ids[:rc]]
+        host_items = [
+            e
+            for t, rc, hc in zip(self._tiers, res_counts, host_counts, strict=True)
+            if hc > 0
+            for e in (t.item_ids[rc:] if self._mode == "exclusive" else t.item_ids)
+        ]
+
+        max_stride = max(t.payload_stride for t in self._tiers) if num_tables else 0
+        dev_pay_offs_l, total_dev_pay = (
+            _pack_tier_offsets(
+                self._tiers, res_counts, tail_count=self._max_active, tail_stride=max_stride
             )
-            slabs = [fixed_slab]
+            if num_tables
+            else ([], 0)
+        )
+        h_pay_offs_l, total_host_pay = (
+            _pack_tier_offsets(self._tiers, host_counts) if num_tables else ([], 0)
+        )
+
+        with torch.inference_mode(False):
+            dev_fixed = torch.empty((total_slots, stride), dtype=torch.uint8, device=self.device)
+            if self._schema.sub_offsets_field is not None:
+                make_strided_view(dev_fixed, self._schema.sub_offsets_field).zero_()
+            h_fixed = alloc_host_slab((total_host, stride), self.device)
+            host_bufs: list[torch.Tensor] = [h_fixed]
+            slabs: list[TieredSlab] = [TieredSlab(host=h_fixed, device=dev_fixed)]
+
+            dev_pay: torch.Tensor | None = None
             h_pay: torch.Tensor | None = None
-            if dev_pay is not None:
-                ps = p.spec.payload_stride
-                h_pay = alloc_host_slab((p.num_host, ps), self.device)
-                host_bufs.append(h_pay)
-                slabs.append(
-                    TieredSlab(
+            dev_offs: torch.Tensor | None = None
+            pay_slot_base: torch.Tensor | None = None
+            if num_tables:
+                dev_pay = torch.empty((total_dev_pay,), dtype=torch.uint8, device=self.device)
+                pay_slot_base = torch.tensor(dev_pay_offs_l, dtype=torch.int64, device=self.device)
+                if self._schema.sub_offsets_field is None:
+                    const_subs = torch.tensor(self._items[0].sub_offsets, dtype=torch.int64, device=self.device)
+                    dev_offs = (pay_slot_base.unsqueeze(0) + const_subs.unsqueeze(1)).contiguous()
+                else:
+                    dev_offs = torch.zeros((num_tables, total_slots), dtype=torch.int64, device=self.device)
+                if multi_tier:
+                    h_pay = alloc_host_slab((total_host_pay,), self.device)
+                    h_pay_offs = torch.tensor(h_pay_offs_l, dtype=torch.int64, device=self.device)
+                    pay_slab = TieredSlab(
                         host=h_pay,
                         device=dev_pay,
-                        device_offsets=p.pay_base
-                        + torch.arange(p.num_dev_slots, dtype=torch.int64, device=self.device) * ps,
-                        slot_bytes=ps,
+                        host_offsets=h_pay_offs,
+                        device_offsets=pay_slot_base,
+                        tier_slot_bytes=tuple(t.payload_stride for t in self._tiers),
                     )
-                )
+                else:
+                    h_pay = alloc_host_slab((total_host, max_stride), self.device)
+                    pay_slab = TieredSlab(
+                        host=h_pay, device=dev_pay, device_offsets=pay_slot_base, slot_bytes=max_stride
+                    )
+                slabs.append(pay_slab)
+                host_bufs.append(h_pay)
+
             sc = SlotCache.empty(
                 slabs=tuple(slabs),
                 num_items=self._num_items,
-                num_resident=p.num_resident,
-                num_scratch=p.num_scratch,
+                num_resident=total_res,
+                num_scratch=self._max_active,
                 mode=self._mode,
                 policy="ewma",
-                slot_base=p.slot_base,
-                item_to_slot=shared_map,
                 initial_resident_items=res_items,
                 initial_host_items=host_items,
+                tier_resident_counts=res_counts if multi_tier else None,
+                tier_host_counts=host_counts if multi_tier else None,
             )
+            views = make_weight_views(dev_fixed, self._schema, payload_arena=dev_pay, slot_offsets=dev_offs)
 
+        self._populate_device(
+            dev_fixed, [self._fixed_wids[e] for e in res_items], [s * stride for s in range(total_res)]
+        )
+        if dev_pay is not None:
+            self._populate_device(dev_pay, *self._payload_writes(res_items, dev_pay_offs_l[:total_res]))
         if self.device.type != "meta" and type(h_fixed) is torch.Tensor:
             self.host.populate_tensor(
-                [self._fixed_wids[i] for i in host_items], h_fixed, [s * stride for s in range(len(host_items))]
+                [self._fixed_wids[e] for e in host_items], h_fixed, [h * stride for h in range(total_host)]
             )
             if h_pay is not None:
-                ps = p.spec.payload_stride
-                self.host.populate_tensor(
-                    [w for eid in host_items for w in self._payload_wids[eid]],
-                    h_pay,
-                    [s * ps + sub for s in range(len(host_items)) for sub in p.spec.sub_offsets],
-                )
-        return sc, host_bufs
+                host_pw, host_po = self._payload_writes(host_items, h_pay_offs_l)
+                self.host.populate_tensor(host_pw, h_pay, host_po)
 
-    def _load_offloaded(self, plans: Sequence[_TierPlan]) -> _LoadedState:
-        stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
-        total_slots = sum(p.num_dev_slots for p in plans)
-        total_pay = sum(p.num_dev_slots * p.spec.payload_stride for p in plans)
-        multi_tier = len(plans) > 1
-
-        with torch.inference_mode(False):
-            dev_fixed_base = torch.empty(
-                (total_slots * stride,) if multi_tier else (total_slots, stride),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            dev_2d = dev_fixed_base.view(total_slots, stride) if multi_tier else dev_fixed_base
-            dev_pay = torch.empty((total_pay,), dtype=torch.uint8, device=self.device) if num_tables else None
-            dev_offs: torch.Tensor | None = None
-            if num_tables:
-                h_offs = torch.empty((num_tables, total_slots), dtype=torch.int64)
-                for p in plans:
-                    for ls in range(p.num_dev_slots):
-                        base = p.pay_base + ls * p.spec.payload_stride
-                        for tbl, sub in enumerate(p.spec.sub_offsets):
-                            h_offs[tbl, p.slot_base + ls] = base + sub
-                dev_offs = h_offs.to(self.device)
-            shared_map = torch.full((self._num_items,), -1, dtype=torch.int32, device=self.device)
-            views = make_weight_views(dev_2d, self._schema, payload_arena=dev_pay, slot_offsets=dev_offs)
-
-        res_fw, res_fo, res_pw, res_po = [], [], [], []
-        host_bufs: list[torch.Tensor] = []
-        tier_caches: list[SlotCache] = []
-        for p in plans:
-            res_items = p.spec.item_ids[: p.num_resident]
-            for ls, eid in enumerate(res_items):
-                res_fw.append(self._fixed_wids[eid])
-                res_fo.append((p.slot_base + ls) * stride)
-                if num_tables:
-                    base = p.pay_base + ls * p.spec.payload_stride
-                    for pwid, sub in zip(self._payload_wids[eid], p.spec.sub_offsets, strict=True):
-                        res_pw.append(pwid)
-                        res_po.append(base + sub)
-            if p.num_host == 0:
-                if res_items and self.device.type != "meta":
-                    shared_map.index_copy_(
-                        0,
-                        torch.tensor(res_items, dtype=torch.int64, device=self.device),
-                        torch.arange(p.slot_base, p.slot_base + len(res_items), dtype=torch.int32, device=self.device),
-                    )
-                continue
-            host_items = p.spec.item_ids[p.num_resident :] if self._mode == "exclusive" else p.spec.item_ids
-            sc, hbufs = self._build_offloaded_tier(
-                p, dev_fixed_base, multi_tier, dev_pay, shared_map, res_items, host_items
-            )
-            tier_caches.append(sc)
-            host_bufs.extend(hbufs)
-
-        self._populate_device(dev_fixed_base, res_fw, res_fo)
-        if dev_pay is not None:
-            self._populate_device(dev_pay, res_pw, res_po)
-        tc_tuple = tuple(tier_caches)
-        actual_vram = allocated_device_bytes((dev_fixed_base, dev_pay, dev_offs, shared_map), tc_tuple)
-        return _LoadedState(
-            dev_fixed_base,
+        actual_vram = allocated_device_bytes((dev_fixed, dev_pay, dev_offs, pay_slot_base), (sc,))
+        st = _LoadedState(
+            dev_fixed,
             dev_pay,
             dev_offs,
-            shared_map,
+            pay_slot_base,
+            sc.item_to_slot,
             views,
             tuple(host_bufs),
-            tc_tuple,
+            sc,
             actual_vram,
             sum(int(t.nbytes) for t in host_bufs),
         )
+        self._sync_sub_offsets(st)
+        return st
 
     def load(self, *, vram_bytes: int | None = None) -> Self:
         """Allocate and populate VRAM (and pinned host RAM if `vram_bytes` requires offloading)."""
         if self._closed:
             raise RuntimeError("WeightCache is closed; cannot call load().")
         budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
-        plans: list[_TierPlan] | None = None
+        plan: tuple[tuple[int, ...], tuple[int, ...]] | None = None
         if budget is not None and budget < self._full_vram_bytes:
             if budget < self._min_vram_bytes:
                 raise ValueError(
@@ -537,18 +476,10 @@ class WeightCache:
                 raise ValueError(
                     f"Offloaded WeightCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
                 )
-            plans, _ = _plan_offloaded_tiers(
-                self._tiers,
-                num_items=self._num_items,
-                max_active=self._max_active,
-                record_stride=self._schema.record_stride,
-                num_tables=self._schema.num_offset_tables,
-                mode=self._mode,
-                vram_bytes=budget,
-            )
+            plan = self._plan_offloaded_tiers(budget)
         if self._state is not None:
             self.unload()
-        self._state = self._load_all_vram() if plans is None else self._load_offloaded(plans)
+        self._state = self._load_all_vram() if plan is None else self._load_offloaded(*plan)
         return self
 
     def fetch(
@@ -567,28 +498,91 @@ class WeightCache:
         mp = self._max_promote if max_promote is None else require_nonneg_int(max_promote, "max_promote")
         dc = self._decay if decay is None else require_finite_float(decay, "decay", gt=0.0, le=1.0)
         hy = self._hysteresis if hysteresis is None else require_finite_float(hysteresis, "hysteresis", ge=0.0)
-        if not st.tier_caches:
+        if st.slot_cache is None:
             return identity_fetch(ids, self._num_items)
-        out: torch.Tensor | None = None
-        for tc in st.tier_caches:
-            out = cache_fetch_(ids, tc, promote=promote, max_promote=mp, decay=dc, hysteresis=hy)
-        assert out is not None
+        out = cache_fetch_(ids, st.slot_cache, promote=promote, max_promote=mp, decay=dc, hysteresis=hy)
+        self._sync_sub_offsets(st)
         return out
+
+    def plan_waves(
+        self,
+        ids: torch.Tensor,
+        *,
+        update_stats: bool = True,
+        decay: float | None = None,
+    ) -> WavePlan | None:
+        """Plan active offloaded misses on GPU for prefill wave streaming (`None` if all-VRAM)."""
+        st = self._require_loaded("plan_waves")
+        validate_id_tensor(ids, self.device, "ids")
+        require_bool(update_stats, "update_stats")
+        dc = self._decay if decay is None else require_finite_float(decay, "decay", gt=0.0, le=1.0)
+        if st.slot_cache is None:
+            return None
+        return cache_plan_waves_(ids, st.slot_cache, update_stats=update_stats, decay=dc)
+
+    def stage_wave(
+        self,
+        plan: WavePlan,
+        wave: int,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Stage one wave of `plan` 1-way into scratch and return a wave-only `slot_map`."""
+        st = self._require_loaded("stage_wave")
+        if st.slot_cache is None:
+            raise RuntimeError("WeightCache is all-VRAM; stage_wave() requires an offloaded cache.")
+        wave_map = cache_stage_wave_(plan, st.slot_cache, wave, out=out)
+        self._sync_sub_offsets(st)
+        return wave_map
+
+    def iter_waves(
+        self,
+        ids: torch.Tensor,
+        *,
+        update_stats: bool = True,
+        decay: float | None = None,
+        wave_buf: torch.Tensor | None = None,
+    ) -> Iterator[tuple[torch.Tensor, bool]]:
+        """Yield ``(slot_map, accumulate)`` pairs for Wave 0 (resident) + Waves 1..W (offloaded).
+
+        Syncs once after Wave 0 to read ``num_misses``; use ``plan_waves()`` + ``stage_wave()``
+        for zero-sync ``torch.compile`` or CUDA/HIP Graph capture.
+        """
+        st = self._require_loaded("iter_waves")
+        plan = self.plan_waves(ids, update_stats=update_stats, decay=decay)
+        yield st.slot_map, False
+        if plan is None or st.slot_cache is None:
+            return
+        num_misses = int(plan.num_misses.item())
+        if num_misses <= 0:
+            return
+        buf = torch.empty_like(st.slot_map) if wave_buf is None else wave_buf
+        num_scratch = st.slot_cache.num_scratch
+        num_waves = (num_misses + num_scratch - 1) // num_scratch
+        for w in range(num_waves):
+            yield self.stage_wave(plan, w, out=buf), True
 
     def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None:
         """Optional step/turn-boundary EWMA resident/host swap pass (no-op if all-VRAM)."""
         st = self._require_loaded("rebalance")
         swaps = require_nonneg_int(max_swaps, "max_swaps")
         hy = self._hysteresis if hysteresis is None else require_finite_float(hysteresis, "hysteresis", ge=0.0)
-        if not st.tier_caches:
+        if st.slot_cache is None:
             return
-        for tc in st.tier_caches:
-            cache_rebalance_(tc, max_swaps=swaps, hysteresis=hy)
+        cache_rebalance_(st.slot_cache, max_swaps=swaps, hysteresis=hy)
+        self._sync_sub_offsets(st)
+
+    def clear_scratch(self) -> None:
+        """Clear transient scratch mappings while preserving resident slots and EWMA scores."""
+        st = self._require_loaded("clear_scratch")
+        if st.slot_cache is not None:
+            st.slot_cache.clear_scratch_()
 
     def reset_scores(self) -> None:
         """Zero EWMA hotness scores between sessions while keeping current residency."""
-        for tc in self._require_loaded("reset_scores").tier_caches:
-            tc.reset_scores_()
+        st = self._require_loaded("reset_scores")
+        if st.slot_cache is not None:
+            st.slot_cache.reset_scores_()
 
     def unload(self) -> None:
         """Synchronize GPU (if live) and release all GPU and pinned-host buffers."""
