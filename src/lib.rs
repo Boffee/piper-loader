@@ -980,6 +980,7 @@ impl PyIndexedFileTensor {
         d.set_item("cache_misses", st.cache.misses)?;
         d.set_item("cache_evictions", st.cache.evictions)?;
         d.set_item("disk_reads", st.disk_reads)?;
+        d.set_item("io_ops", st.io_ops)?;
         d.set_item("deduped_rows", st.deduped_rows)?;
         d.set_item("closed", st.closed)?;
         Ok(d)

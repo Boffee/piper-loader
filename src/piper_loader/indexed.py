@@ -47,20 +47,29 @@ def _check_strided_storage(tensor: torch.Tensor, name: str) -> None:
 
 def _normalize_indices(indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
     if isinstance(indices, torch.Tensor):
+        if indices.device.type != "cpu":
+            raise ValueError(f"indices tensor must be on CPU; got {indices.device}.")
         _check_strided_storage(indices, "indices")
         if indices.ndim != 1:
             raise ValueError(f"indices must be 1-D; got shape {tuple(indices.shape)}.")
         if indices.dtype not in _INT_INDEX_DTYPES:
             raise TypeError(f"indices must have an integer dtype; got {indices.dtype}.")
-        idx = indices.detach().to(device="cpu", dtype=torch.int64)
+        if (
+            indices.dtype is torch.int64
+            and indices.is_contiguous()
+            and not indices.is_neg()
+            and (indices.nbytes == 0 or indices.data_ptr() % 8 == 0)
+        ):
+            return indices
+        idx = indices.detach().to(dtype=torch.int64)
         if idx.is_neg():
             idx = idx.resolve_neg()
         idx = idx.contiguous()
         if idx.nbytes > 0 and idx.data_ptr() % 8 != 0:
             idx = idx.clone()
         return idx
-    if isinstance(indices, (str, bytes)):
-        raise TypeError("indices must be a 1-D integer Tensor or Sequence[int].")
+    if isinstance(indices, (str, bytes, bytearray)) or not isinstance(indices, Sequence):
+        raise TypeError("indices must be a 1-D CPU integer Tensor or Sequence[int].")
     return torch.tensor([_require_int(x, "index") for x in indices], dtype=torch.int64, device="cpu")
 
 
