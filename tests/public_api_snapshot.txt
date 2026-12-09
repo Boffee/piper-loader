@@ -218,12 +218,12 @@ class WeightCache:
   def clear_scratch(self) -> None
   def close(self) -> None
   def fetch(self, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None) -> torch.Tensor
-  def iter_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None, wave_buf: torch.Tensor | None = None) -> Iterator[tuple[torch.Tensor, bool]]
+  def iter_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None, wave_buf: torch.Tensor | None = None, double_buffer: bool = False) -> Iterator[tuple[torch.Tensor, bool]]
   def load(self, *, vram_bytes: int | None = None) -> Self
   def plan_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None) -> WavePlan | None
   def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None
   def reset_scores(self) -> None
-  def stage_wave(self, plan: WavePlan, wave: int, *, out: torch.Tensor | None = None) -> torch.Tensor
+  def stage_wave(self, plan: WavePlan, wave: int, *, out: torch.Tensor | None = None, double_buffer: bool = False) -> torch.Tensor
   def unload(self) -> None
   property full_vram_bytes -> int
   property host_bytes -> int

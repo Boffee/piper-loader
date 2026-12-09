@@ -137,7 +137,7 @@ class WeightCache:
     payload table (static `slot_offsets`, zero per-step offset syncs) and one shared scratch
     pool sized strictly from offloaded (`host_count > 0`) tiers. Callers index `views` with GPU
     `int32` slot IDs returned by `fetch()` (decode) or `plan_waves()`/`stage_wave()`/`iter_waves()`
-    (prefill).
+    (wave streaming for prefill or ping-pong overlapped decode/MTP).
     """
 
     def __init__(
@@ -572,7 +572,7 @@ class WeightCache:
         update_stats: bool = True,
         decay: float | None = None,
     ) -> WavePlan | None:
-        """Plan active offloaded misses on GPU for prefill wave streaming (`None` if all-VRAM)."""
+        """Plan active offloaded misses on GPU for wave streaming (`None` if all-VRAM)."""
         st = self._require_loaded("plan_waves")
         dc = self._decay if decay is None else decay
         if st.slot_cache is not None:
@@ -588,12 +588,24 @@ class WeightCache:
         wave: int,
         *,
         out: torch.Tensor | None = None,
+        double_buffer: bool = False,
     ) -> torch.Tensor:
-        """Stage one wave of `plan` 1-way into scratch and return a wave-only `slot_map`."""
+        """Stage one wave of `plan` 1-way into transient scratch and return a wave-only `slot_map`.
+
+        Pass ``double_buffer=True`` (requires even ``max_active >= 2``) to alternate ping-pong
+        scratch halves ``[0..H)`` and ``[H..2H)`` (``H = max_active // 2``) so compute on wave
+        ``w - 1`` overlaps with staging wave ``w`` on a separate copy stream using two alternating
+        ``out`` buffers (``wave_maps[w & 1]``). Because wave scratch is transient and never writes
+        new entries into ``slot_map``, calling ``clear_scratch()`` once when transitioning from
+        ``fetch()`` lets Wave 0 (compute stream) overlap safely with staging wave ``0`` (copy
+        stream), waiting on the prior compute wave before reusing the same half on wave ``w + 2``.
+        Waves past ``plan.num_misses`` are zero-copy GPU no-ops (all ``-1``) for sync-free
+        fixed-wave CUDA/HIP Graphs.
+        """
         st = self._require_loaded("stage_wave")
         if st.slot_cache is None:
             raise RuntimeError("WeightCache is all-VRAM; stage_wave() requires an offloaded cache.")
-        return cache_stage_wave_(plan, st.slot_cache, wave, out=out)
+        return cache_stage_wave_(plan, st.slot_cache, wave, out=out, double_buffer=double_buffer)
 
     def iter_waves(
         self,
@@ -602,13 +614,24 @@ class WeightCache:
         update_stats: bool = True,
         decay: float | None = None,
         wave_buf: torch.Tensor | None = None,
+        double_buffer: bool = False,
     ) -> Iterator[tuple[torch.Tensor, bool]]:
         """Yield ``(slot_map, accumulate)`` pairs for Wave 0 (resident) + Waves 1..W (offloaded).
 
-        Syncs once after Wave 0 to read ``num_misses``; use ``plan_waves()`` + ``stage_wave()``
-        for zero-sync ``torch.compile`` or CUDA/HIP Graph capture.
+        Syncs once after Wave 0 to read ``num_misses``. Pass ``double_buffer=True`` (requires even
+        ``max_active >= 2`` when offloaded) to stage ``max_active // 2`` misses per wave across
+        alternating scratch halves. For zero-sync ``torch.compile``, CUDA/HIP Graph capture, or
+        2-stream compute/H2D overlap, use ``plan_waves()`` + ``stage_wave(..., double_buffer=True)``
+        directly.
         """
         st = self._require_loaded("iter_waves")
+        require_bool(double_buffer, "double_buffer")
+        if double_buffer and st.slot_cache is not None:
+            num_scratch = st.slot_cache.num_scratch
+            if num_scratch < 2 or num_scratch % 2 != 0:
+                raise ValueError(
+                    f"iter_waves() with double_buffer=True requires even max_active >= 2; got {num_scratch}."
+                )
         plan = self.plan_waves(ids, update_stats=update_stats, decay=decay)
         yield st.slot_map, False
         if plan is None or st.slot_cache is None:
@@ -616,11 +639,19 @@ class WeightCache:
         num_misses = int(plan.num_misses.item())
         if num_misses <= 0:
             return
-        buf = torch.empty_like(st.slot_map) if wave_buf is None else wave_buf
-        num_scratch = st.slot_cache.num_scratch
-        num_waves = (num_misses + num_scratch - 1) // num_scratch
+        bufs: tuple[torch.Tensor, ...] = (
+            (wave_buf,)
+            if wave_buf is not None
+            else (
+                (torch.empty_like(st.slot_map), torch.empty_like(st.slot_map))
+                if double_buffer
+                else (torch.empty_like(st.slot_map),)
+            )
+        )
+        wave_slots = st.slot_cache.num_scratch // 2 if double_buffer else st.slot_cache.num_scratch
+        num_waves = (num_misses + wave_slots - 1) // wave_slots
         for w in range(num_waves):
-            yield self.stage_wave(plan, w, out=buf), True
+            yield self.stage_wave(plan, w, out=bufs[w % len(bufs)], double_buffer=double_buffer), True
 
     def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None:
         """Optional step/turn-boundary EWMA resident/host swap pass (no-op if all-VRAM)."""
