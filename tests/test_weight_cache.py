@@ -824,6 +824,85 @@ def test_weight_cache_double_buffer_wave_contracts() -> None:
                     next(b_odd.iter_waves(req, double_buffer=True))
 
 
+def test_weight_cache_pinned_items_validation_and_all_pinned() -> None:
+    """Validate pinned_items boundary checks and all-pinned -> all-VRAM budgeting."""
+    _, ring, host = _fake_host()
+    items = [{"w": torch.randn((16, 16))} for _ in range(8)]
+
+    for bad_type in ("01", b"01", {0}, [True]):
+        with pytest.raises(TypeError, match="pinned_items"):
+            WeightCache(host, items, max_active=2, device="cpu", tickets=ring, pinned_items=bad_type)  # type: ignore[arg-type]
+    for bad_val in ([-1], [8], [2, 2]):
+        with pytest.raises(ValueError, match="pinned_items"):
+            WeightCache(host, items, max_active=2, device="cpu", tickets=ring, pinned_items=bad_val)
+
+    # Empty pinned_items matches None; dense pinned_items stays resident and isolates host slab.
+    with (
+        WeightCache(host, items, max_active=2, device="cuda:0", tickets=ring, pinned_items=()) as b_empty,
+        WeightCache(host, items, max_active=2, device="cuda:0", tickets=ring) as b_none,
+        WeightCache(host, items, max_active=2, device="cuda:0", tickets=ring, pinned_items=[5, 1]) as b_dense,
+        WeightCache(host, items, max_active=2, device="cpu", tickets=ring, pinned_items=range(8)) as b_all,
+    ):
+        assert b_empty.min_vram_bytes == b_none.min_vram_bytes and b_empty.num_tiers == 1
+        assert b_dense.num_tiers == 2 and b_dense.min_vram_bytes < b_dense.full_vram_bytes
+        with FakeTensorMode():
+            b_dense.load(vram_bytes=b_dense.min_vram_bytes)
+            assert b_dense.is_offloaded and b_dense.vram_bytes <= b_dense.min_vram_bytes
+            assert b_dense.views["w"].shape[0] == 4  # 2 pinned resident + 2 scratch
+            assert b_dense.host_bytes == 6 * 16 * 16 * 4  # only 6 unpinned items on host
+
+        assert b_all.min_vram_bytes == b_all.full_vram_bytes
+        assert split_vram_budget([b_all], b_all.full_vram_bytes) == [None]
+        with pytest.raises(ValueError, match="below minimum required"):
+            b_all.load(vram_bytes=b_all.full_vram_bytes - 1)
+        b_all.load(vram_bytes=b_all.full_vram_bytes)
+        assert not b_all.is_offloaded and b_all.vram_bytes == b_all.full_vram_bytes and b_all.host_bytes == 0
+
+
+def test_weight_cache_pinned_items_zero_padded_and_small_scratch() -> None:
+    """Mixed-bitrate pinned items pack 0%-padded in 1 pinned tier and leave scratch sized from routed tiers only."""
+    _, ring, host = _fake_host()
+
+    # 32 routed 3.5-bpw experts (112B/row) + 10 oversized mixed-bitrate pinned experts (5x 160B + 5x 192B).
+    # At max_active=4, 10 oversized items would NOT be auto-pinned by _compute_base_offload_plan alone.
+    routed_gu = [torch.full((512,), 112, dtype=torch.int32)] * 32
+    routed_dn = [torch.full((256,), 112, dtype=torch.int32)] * 32
+    pin_gu = [torch.full((512,), 160, dtype=torch.int32)] * 5 + [torch.full((512,), 192, dtype=torch.int32)] * 5
+    pin_dn = [torch.full((256,), 160, dtype=torch.int32)] * 5 + [torch.full((256,), 192, dtype=torch.int32)] * 5
+    _, _, exps = _make_custom_varrow_trellis_experts(routed_gu + pin_gu, routed_dn + pin_dn, seed=175)
+
+    exact_pin_gu = 5 * (512 * 160) + 5 * (512 * 192)
+    exact_pin_dn = 5 * (256 * 160) + 5 * (256 * 192)
+    routed_gu_stride, routed_dn_stride = 512 * 112, 256 * 112
+    pinned_ids = tuple(range(32, 42))
+
+    for mode in ("exclusive", "inclusive"):
+        for tol in (0.15, 0.0):
+            with WeightCache(
+                host, exps, max_active=4, device="cuda:0", tickets=ring,
+                mode=mode, tier_tolerance=tol, pinned_items=pinned_ids,
+            ) as bank:
+                # 1 routed tier + 1 single 0%-padded pinned tier (even at tol=0 with 2 distinct pinned bitrates).
+                assert bank.num_tiers == 2
+                with FakeTensorMode():
+                    bank.load(vram_bytes=bank.min_vram_bytes)
+                    assert bank.is_offloaded and bank.vram_bytes <= bank.min_vram_bytes
+                    gu, dn = bank.views["gate_up"], bank.views["down"]
+                    assert isinstance(gu, ConvRotTrellisTensor) and isinstance(dn, ConvRotTrellisTensor)
+                    assert int(gu.slot_offsets.shape[0]) == 10 + 4  # 10 pinned resident + 4 scratch
+                    # Exact 0%-padded pinned bitstreams + routed-only scratch (112B/row, NOT 192B/row).
+                    assert int(gu.bitstreams.nbytes) == exact_pin_gu + 4 * routed_gu_stride
+                    assert int(dn.bitstreams.nbytes) == exact_pin_dn + 4 * routed_dn_stride
+                    # Host slab carries only the 32 routed experts (0 pinned items on host).
+                    assert bank.host_bytes < 32 * (routed_gu_stride + routed_dn_stride + 32_768)
+
+                    for budget in ((bank.min_vram_bytes + bank.full_vram_bytes) // 2, bank.full_vram_bytes - 1):
+                        bank.load(vram_bytes=budget)
+                        assert bank.is_offloaded and bank.vram_bytes <= budget and bank.host_bytes > 0
+                    bank.load(vram_bytes=bank.full_vram_bytes)
+                    assert not bank.is_offloaded and bank.vram_bytes == bank.full_vram_bytes and bank.host_bytes == 0
+
+
 # --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
 
 
@@ -1428,3 +1507,68 @@ def test_gpu_weight_cache_ping_pong_wave_overlap_and_graph() -> None:
 
             c0, c1 = _compiled_stage(all_req)
             assert c0.shape == (24,) and c1.shape == (24,)
+
+
+@GPU
+def test_gpu_weight_cache_pinned_items_never_evicted_and_parity() -> None:
+    """Mixed-bitrate pinned shared experts stay 100% resident across heavy EWMA churn and match moe_ffn bit-for-bit."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(178)
+    # 32 routed experts (16x 3.5-bpw + 16x 4.0-bpw -> 1 coalesced routed tier) + 6 mixed oversized pinned experts.
+    gu_w = (
+        [torch.full((512,), 112, dtype=torch.int32)] * 16
+        + [torch.full((512,), 128, dtype=torch.int32)] * 16
+        + [torch.full((512,), 160, dtype=torch.int32)] * 3
+        + [torch.full((512,), 192, dtype=torch.int32)] * 3
+    )
+    dn_w = (
+        [torch.full((256,), 112, dtype=torch.int32)] * 16
+        + [torch.full((256,), 128, dtype=torch.int32)] * 16
+        + [torch.full((256,), 160, dtype=torch.int32)] * 3
+        + [torch.full((256,), 192, dtype=torch.int32)] * 3
+    )
+    ref_gu, ref_dn, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=179)
+    ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    with WeightCache(host, exps, max_active=4, device=device, mode="exclusive", pinned_items=range(32, 38)) as bank:
+        assert bank.num_tiers == 2
+        budget = bank.min_vram_bytes + (bank.full_vram_bytes - bank.min_vram_bytes) // 4
+        bank.load(vram_bytes=budget)
+        assert bank.is_offloaded and bank.vram_bytes <= budget
+
+        pinned_slots = bank.slot_map[32:].clone()
+        assert (pinned_slots >= 0).all().item()
+        assert int((bank.slot_map[:32] >= 0).sum().item()) < 32
+
+        x = torch.randn((1, 256), dtype=torch.bfloat16, device=device)
+        w = torch.full((1, 4), 0.25, dtype=torch.bfloat16, device=device)
+        with torch.inference_mode():
+            # Hammer routed-only EWMA updates + rebalance so routed scores dwarf untouched pinned items.
+            for start in (16, 20, 24, 28, 16, 20, 24, 28):
+                bank.fetch(torch.tensor([[start, start + 1, start + 2, start + 3]], dtype=torch.int32, device=device))
+            bank.rebalance(max_swaps=8, hysteresis=0.0)
+            assert torch.equal(bank.slot_map[32:], pinned_slots)
+
+            # Bit-exact moe_ffn parity mixing routed + 5-bpw/6-bpw pinned experts.
+            for quad in ([0, 17, 32, 37], [31, 5, 34, 35], [12, 28, 33, 36]):
+                ids = torch.tensor([quad], dtype=torch.int32, device=device)
+                slots = bank.fetch(ids)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slots, w)
+                assert torch.equal(y, moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, w))
+
+            # Wave mode: pinned items stay resident in Wave 0 (0 pinned misses) and outputs match reference.
+            bank.clear_scratch()
+            req = torch.tensor([[32, 33, 34, 35], [36, 37, 0, 31]], dtype=torch.int32, device=device)
+            plan = bank.plan_waves(req, update_stats=False)
+            assert plan is not None and int(plan.num_misses.item()) <= 2
+            x2 = torch.randn((2, 256), dtype=torch.bfloat16, device=device) * 1e-3
+            w2 = torch.full((2, 4), 0.25, dtype=torch.bfloat16, device=device)
+            out = torch.empty_like(x2)
+            for smap, accum in bank.iter_waves(req, update_stats=False, double_buffer=True):
+                moe_ffn(
+                    x2, bank.views["gate_up"], bank.views["down"], req, w2,
+                    expert_to_slot=smap, out=out, accumulate=accum,
+                )
+            torch.testing.assert_close(out, moe_ffn(x2, ref_gu_dev, ref_dn_dev, req, w2), rtol=2e-2, atol=2e-2)
+            assert torch.equal(bank.slot_map[32:], pinned_slots)
