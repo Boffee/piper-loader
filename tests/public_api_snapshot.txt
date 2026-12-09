@@ -214,7 +214,7 @@ class TicketRing:
 class WeightCache:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, host: HostStore, items: Sequence[Mapping[str, WeightCacheSource]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15) -> None
+  def __init__(self, host: HostStore, items: Sequence[Mapping[str, WeightCacheSource]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15, pinned_items: Sequence[int] | None = None) -> None
   def clear_scratch(self) -> None
   def close(self) -> None
   def fetch(self, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None) -> torch.Tensor

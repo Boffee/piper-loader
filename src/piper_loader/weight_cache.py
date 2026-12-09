@@ -44,6 +44,8 @@ from .host_store import HostStore, TicketRing, current_stream_handle, resolve_de
 class _TierSpec:
     item_ids: tuple[int, ...]
     payload_strides: tuple[int, ...]
+    pinned: bool = False
+    pinned_payload_bytes: int = 0
 
     @property
     def count(self) -> int:
@@ -67,32 +69,60 @@ class _LoadedState:
     host_bytes: int
 
 
+def _validate_pinned_items(pinned_items: Sequence[int] | None, num_items: int) -> tuple[int, ...]:
+    if pinned_items is None:
+        return ()
+    if isinstance(pinned_items, (str, bytes)) or not isinstance(pinned_items, Sequence):
+        raise TypeError(f"pinned_items must be a sequence of ints or None; got {type(pinned_items).__name__}.")
+    seen: set[int] = set()
+    for raw in pinned_items:
+        idx = require_nonneg_int(raw, "pinned_items entry")
+        if idx >= num_items:
+            raise ValueError(f"pinned_items entry ({idx}) out of range [0, {num_items}).")
+        if idx in seen:
+            raise ValueError(f"Duplicate pinned_items entry: {idx}.")
+        seen.add(idx)
+    return tuple(sorted(seen))
+
+
 def _group_tiers(
-    validated: Sequence[ValidatedWeightItem], *, tolerance: float
+    validated: Sequence[ValidatedWeightItem],
+    *,
+    tolerance: float,
+    pinned_ids: Sequence[int] = (),
 ) -> tuple[_TierSpec, ...]:
+    pinned_set = set(pinned_ids)
     exact_map: dict[tuple[int, ...], list[int]] = {}
     for i, item in enumerate(validated):
-        exact_map.setdefault(item.payload_strides, []).append(i)
+        if i not in pinned_set:
+            exact_map.setdefault(item.payload_strides, []).append(i)
     exact = tuple(
         _TierSpec(tuple(exact_map[k]), k)
         for k in sorted(exact_map, key=lambda strides: (sum(strides), strides))
     )
     if tolerance == 0.0 or len(exact) <= 1:
-        return exact
-    buckets: list[tuple[list[int], list[int], list[int]]] = []  # (ids, mins, maxs)
-    for tier in exact:
-        lens = tier.payload_strides
-        for bids, lo, hi in buckets:
-            nlo = [min(a, b) for a, b in zip(lo, lens, strict=True)]
-            nhi = [max(a, b) for a, b in zip(hi, lens, strict=True)]
-            if all(mx - mn <= mn * tolerance for mn, mx in zip(nlo, nhi, strict=True)):
-                bids.extend(tier.item_ids)
-                lo[:], hi[:] = nlo, nhi
-                break
-        else:
-            buckets.append((list(tier.item_ids), list(lens), list(lens)))
-    merged = (_TierSpec(tuple(sorted(bids)), tuple(hi)) for bids, _, hi in buckets)
-    return tuple(sorted(merged, key=lambda t: (t.total_payload_bytes, t.payload_strides, t.item_ids)))
+        offload_tiers = exact
+    else:
+        buckets: list[tuple[list[int], list[int], list[int]]] = []  # (ids, mins, maxs)
+        for tier in exact:
+            lens = tier.payload_strides
+            for bids, lo, hi in buckets:
+                nlo = [min(a, b) for a, b in zip(lo, lens, strict=True)]
+                nhi = [max(a, b) for a, b in zip(hi, lens, strict=True)]
+                if all(mx - mn <= mn * tolerance for mn, mx in zip(nlo, nhi, strict=True)):
+                    bids.extend(tier.item_ids)
+                    lo[:], hi[:] = nlo, nhi
+                    break
+            else:
+                buckets.append((list(tier.item_ids), list(lens), list(lens)))
+        merged = (_TierSpec(tuple(sorted(bids)), tuple(hi)) for bids, _, hi in buckets)
+        offload_tiers = tuple(sorted(merged, key=lambda t: (t.total_payload_bytes, t.payload_strides, t.item_ids)))
+    if not pinned_ids:
+        return offload_tiers
+    pinned_tuple = tuple(sorted(pinned_ids))
+    pinned_bytes = sum(sum(validated[i].payload_strides) for i in pinned_tuple)
+    # Place the single 0%-padded pinned tier last so host-tier lookup hits offloadable tiers first.
+    return (*offload_tiers, _TierSpec(pinned_tuple, (), pinned=True, pinned_payload_bytes=pinned_bytes))
 
 
 def _host_count(tier: _TierSpec, res: int, mode: CacheMode) -> int:
@@ -117,13 +147,19 @@ def _pack_tier_offsets(
     counts: Sequence[int],
     table_idx: int,
     *,
+    items: Sequence[ValidatedWeightItem] = (),
     tail_count: int = 0,
     tail_stride: int = 0,
 ) -> tuple[list[int], int]:
-    strides = [
-        *(tier.payload_strides[table_idx] for tier, cnt in zip(tiers, counts, strict=True) for _ in range(cnt)),
-        *([tail_stride] * tail_count),
-    ]
+    strides: list[int] = []
+    for tier, cnt in zip(tiers, counts, strict=True):
+        if cnt <= 0:
+            continue
+        if tier.pinned:
+            strides.extend(items[e].payload_strides[table_idx] for e in tier.item_ids[:cnt])
+        else:
+            strides.extend([tier.payload_strides[table_idx]] * cnt)
+    strides.extend([tail_stride] * tail_count)
     offs = list(itertools.accumulate(strides, initial=0))
     return offs[:-1], offs[-1]
 
@@ -135,12 +171,14 @@ class WeightCache:
     `ConvRotTrellisTensor` weights wrapped zero-copy via `QuantizedWeight.from_storage()`.
     Mixed-bitrate experts share one multi-tier `SlotCache` with one `TieredSlab` per variable
     payload table (static `slot_offsets`, zero per-step offset syncs) and one shared scratch
-    pool sized strictly from offloaded (`host_count > 0`) tiers. Callers index `views` with GPU
-    `int32` slot IDs returned by `fetch()` (decode) or `plan_waves()`/`stage_wave()`/`iter_waves()`
-    (wave streaming for prefill or ping-pong overlapped decode/MTP).
+    pool sized strictly from offloaded (`host_count > 0`) tiers. Optional `pinned_items` pack
+    at 0% padding in a dedicated resident-only tier excluded from host RAM, scratch sizing,
+    and eviction. Callers index `views` with GPU `int32` slot IDs returned by `fetch()` (decode)
+    or `plan_waves()`/`stage_wave()`/`iter_waves()` (wave streaming for prefill or ping-pong
+    overlapped decode/MTP).
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - mirrors SlotCache policy/budget configuration kwargs
         self,
         host: HostStore,
         items: Sequence[Mapping[str, WeightCacheSource]],
@@ -153,6 +191,7 @@ class WeightCache:
         hysteresis: float = 1.05,
         max_promote: int = 2,
         tier_tolerance: float = 0.15,
+        pinned_items: Sequence[int] | None = None,
     ) -> None:
         if mode not in ("exclusive", "inclusive"):
             raise ValueError(f"mode must be 'exclusive' or 'inclusive'; got {mode!r}.")
@@ -171,7 +210,8 @@ class WeightCache:
         self._items = tuple(validated)
         self._num_items = len(validated)
         self._max_active = min(require_pos_int(max_active, "max_active"), self._num_items)
-        self._tiers = _group_tiers(validated, tolerance=self._tier_tolerance)
+        pinned_ids = _validate_pinned_items(pinned_items, self._num_items)
+        self._tiers = _group_tiers(validated, tolerance=self._tier_tolerance, pinned_ids=pinned_ids)
 
         self._fixed_wids: list[int] = []
         self._payload_wids: list[list[int]] = []
@@ -196,9 +236,10 @@ class WeightCache:
             + self._num_items * 4
         )
         self._base_plan = self._compute_base_offload_plan()
-        self._min_vram_bytes = min(
-            self._offload_vram_bytes(*self._base_plan),
-            self._full_vram_bytes,
+        self._min_vram_bytes = (
+            self._full_vram_bytes
+            if sum(self._base_plan[1]) <= 0
+            else min(self._offload_vram_bytes(*self._base_plan), self._full_vram_bytes)
         )
 
     def _offload_vram_bytes(self, res_counts: Sequence[int], host_counts: Sequence[int]) -> int:
@@ -209,7 +250,10 @@ class WeightCache:
         total += slot_cache_dir_bytes(self._num_items, total_res, self._max_active, self._mode, "ewma")
         if num_tables:
             scr_strides = _scratch_strides(self._tiers, host_counts, num_tables)
-            total += sum(r * t.total_payload_bytes for r, t in zip(res_counts, self._tiers, strict=True))
+            total += sum(
+                t.pinned_payload_bytes if t.pinned else r * t.total_payload_bytes
+                for r, t in zip(res_counts, self._tiers, strict=True)
+            )
             total += self._max_active * sum(scr_strides)
             total += num_tables * total_slots * 8  # static per-table dev_offsets
             if len(self._tiers) > 1:
@@ -230,8 +274,9 @@ class WeightCache:
 
     def _compute_base_offload_plan(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Find the lowest-VRAM offloaded baseline, pinning small oversized tiers when that shrinks scratch."""
-        res, host = [0] * len(self._tiers), [t.count for t in self._tiers]
-        if not self._schema.num_offset_tables or len(self._tiers) <= 1:
+        res = [t.count if t.pinned else 0 for t in self._tiers]
+        host = [0 if t.pinned else t.count for t in self._tiers]
+        if not self._schema.num_offset_tables or sum(host) <= 0 or len(self._tiers) <= 1:
             return tuple(res), tuple(host)
         best_vram = self._offload_vram_bytes(res, host)
         while True:
@@ -427,7 +472,12 @@ class WeightCache:
         scr_strides = _scratch_strides(self._tiers, host_counts, num_tables)
         dev_pay_plans = [
             _pack_tier_offsets(
-                self._tiers, res_counts, k, tail_count=self._max_active, tail_stride=scr_strides[k]
+                self._tiers,
+                res_counts,
+                k,
+                items=self._items,
+                tail_count=self._max_active,
+                tail_stride=scr_strides[k],
             )
             for k in range(num_tables)
         ]
