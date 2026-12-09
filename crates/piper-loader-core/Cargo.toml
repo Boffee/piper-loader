@@ -34,4 +34,5 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
