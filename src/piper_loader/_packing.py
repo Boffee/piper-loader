@@ -265,17 +265,15 @@ class WeightRecordSchema:
     record_stride: int
     num_offset_tables: int
     view_names: tuple[str, ...]
-    sub_offsets_field: PackedField | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ValidatedWeightItem:
-    """Validated packed fixed fields and optional variable payload fields for one item."""
+    """Validated packed fixed fields and per-table variable payload fields for one item."""
 
     fixed_fields: tuple[tuple[int, WeightSource], ...]
     payload_sources: tuple[WeightSource, ...]
-    sub_offsets: tuple[int, ...]
-    payload_stride: int
+    payload_strides: tuple[int, ...]
 
 
 def _require_plain(value: object, label: str) -> WeightSource:
@@ -326,17 +324,17 @@ def _wrap_quantized_slab(
     slab_u8: torch.Tensor,
     proj: QuantizedProjectionLayout,
     *,
-    payload_arena: torch.Tensor | None = None,
-    slot_offsets: torch.Tensor | None = None,
+    payload_arenas: Sequence[torch.Tensor] = (),
+    slot_offsets: Sequence[torch.Tensor] = (),
 ) -> QuantizedWeight:
     tensors: dict[str, torch.Tensor] = {
         sn: make_strided_view(slab_u8, fspec) for sn, fspec in proj.fixed_slot_fields
     }
     if proj.variable_slots:
-        if payload_arena is None or slot_offsets is None:
-            raise ValueError(f"Projection {proj.name!r} requires payload_arena and slot_offsets.")
+        if not payload_arenas or not slot_offsets:
+            raise ValueError(f"Projection {proj.name!r} requires payload_arenas and slot_offsets.")
         for payload_slot, offset_slot, table_idx in proj.variable_slots:
-            tensors[payload_slot] = payload_arena
+            tensors[payload_slot] = payload_arenas[table_idx]
             tensors[offset_slot] = slot_offsets[table_idx]
     return proj.wrapper_type.from_storage(tensors, proj.metadata)
 
@@ -345,8 +343,8 @@ def make_weight_views(
     slab_u8: torch.Tensor,
     schema: WeightRecordSchema,
     *,
-    payload_arena: torch.Tensor | None = None,
-    slot_offsets: torch.Tensor | None = None,
+    payload_arenas: Sequence[torch.Tensor] = (),
+    slot_offsets: Sequence[torch.Tensor] = (),
 ) -> Mapping[str, torch.Tensor]:
     return MappingProxyType(
         {
@@ -354,7 +352,7 @@ def make_weight_views(
                 make_strided_view(slab_u8, e)
                 if isinstance(e, PackedField)
                 else _wrap_quantized_slab(
-                    slab_u8, e, payload_arena=payload_arena, slot_offsets=slot_offsets
+                    slab_u8, e, payload_arenas=payload_arenas, slot_offsets=slot_offsets
                 )
             )
             for e in schema.entries
@@ -443,40 +441,6 @@ def _process_quantized_column(
     return layout, offset, num_tables
 
 
-def _compute_payload_layouts(
-    item_vars: Sequence[Sequence[WeightSource]],
-) -> tuple[list[tuple[int, ...]], list[int]]:
-    item_subs: list[tuple[int, ...]] = []
-    item_strides: list[int] = []
-    for vars_raw in item_vars:
-        sub_offs: list[int] = []
-        cursor = 0
-        for psrc in vars_raw:
-            sub_offs.append(cursor)
-            cursor += align_up(psrc.nbytes)
-        item_subs.append(tuple(sub_offs))
-        item_strides.append(cursor)
-    return item_subs, item_strides
-
-
-def _build_validated_items(
-    item_fixed: Sequence[Sequence[tuple[int, WeightSource]]],
-    item_vars: Sequence[Sequence[WeightSource]],
-    item_subs: Sequence[tuple[int, ...]],
-    item_strides: Sequence[int],
-    sub_offsets_field: PackedField | None,
-) -> list[ValidatedWeightItem]:
-    validated: list[ValidatedWeightItem] = []
-    for fixed_raw, vars_raw, sub_offs, stride in zip(
-        item_fixed, item_vars, item_subs, item_strides, strict=True
-    ):
-        fixed_fields = list(fixed_raw)
-        if sub_offsets_field is not None:
-            fixed_fields.append((sub_offsets_field.offset, torch.tensor(sub_offs, dtype=torch.int64)))
-        validated.append(ValidatedWeightItem(tuple(fixed_fields), tuple(vars_raw), sub_offs, stride))
-    return validated
-
-
 def infer_and_validate_items(
     items: Sequence[Mapping[str, WeightCacheSource]],
 ) -> tuple[WeightRecordSchema, list[ValidatedWeightItem]]:
@@ -514,23 +478,28 @@ def infer_and_validate_items(
                 item_fixed[i].append((fspec.offset, s))
             entries.append(fspec)
 
-    item_subs, item_strides = _compute_payload_layouts(item_vars)
-    sub_offsets_field: PackedField | None = None
-    if num_tables > 1 and any(s != item_subs[0] for s in item_subs[1:]):
-        sub_nbytes = num_tables * 8
-        sub_offsets_field = PackedField("_sub_offsets", torch.int64, (num_tables,), sub_nbytes, offset)
-        offset = align_up(offset + sub_nbytes)
-
     stride = max(FIELD_ALIGN, align_up(offset))
     schema = WeightRecordSchema(
-        tuple(entries), stride, num_tables, tuple(e.name for e in entries), sub_offsets_field
+        tuple(entries), stride, num_tables, tuple(e.name for e in entries)
     )
     with torch.inference_mode(False):
         make_weight_views(
             torch.empty((2, stride), dtype=torch.uint8, device="meta"),
             schema,
-            payload_arena=torch.empty((256,), dtype=torch.uint8, device="meta") if num_tables else None,
-            slot_offsets=torch.empty((num_tables, 2), dtype=torch.int64, device="meta") if num_tables else None,
+            payload_arenas=tuple(
+                torch.empty((256,), dtype=torch.uint8, device="meta") for _ in range(num_tables)
+            ),
+            slot_offsets=tuple(
+                torch.empty((2,), dtype=torch.int64, device="meta") for _ in range(num_tables)
+            ),
         )
 
-    return schema, _build_validated_items(item_fixed, item_vars, item_subs, item_strides, sub_offsets_field)
+    validated = [
+        ValidatedWeightItem(
+            tuple(fixed_raw),
+            tuple(vars_raw),
+            tuple(align_up(psrc.nbytes) for psrc in vars_raw),
+        )
+        for fixed_raw, vars_raw in zip(item_fixed, item_vars, strict=True)
+    ]
+    return schema, validated
