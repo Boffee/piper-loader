@@ -426,10 +426,11 @@ def test_weight_cache_coarse_tier_bucketing_varrow_and_fileslice(tmp_path: Path)
 
 
 def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> None:
-    """Discrete exact-bitrate tiers stay 0%-padded and widely separated 1-D total sizes stay distinct."""
+    """Close tiers coalesce within tolerance while widely separated and anti-correlated tiers stay distinct."""
     _, ring, host = _fake_host()
 
-    # Exact discrete bitrates (4.0 bpw + 4.5 bpw = 12.5% apart < 15% tol, + 6.0 bpw outlier) keep 0% padding.
+    # Large close-size discrete tiers (4.0 + 4.5 bpw = 12.5% < 15% tol, count > max_active) coalesce into
+    # one shared EWMA pool under default tolerance, while the 6.0 bpw outlier stays separate and tol=0 stays exact.
     disc_gu = (
         [torch.full((512,), 128, dtype=torch.int32)] * 12
         + [torch.full((512,), 144, dtype=torch.int32)] * 12
@@ -441,18 +442,32 @@ def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> Non
         + [torch.full((256,), 192, dtype=torch.int32)]
     )
     _, _, disc_exps = _make_custom_varrow_trellis_experts(disc_gu, disc_dn, seed=111)
-    d_default = WeightCache(host, disc_exps, max_active=4, device="cuda:0", tickets=ring)
-    d_exact = WeightCache(host, disc_exps, max_active=4, device="cuda:0", tickets=ring, tier_tolerance=0.0)
-    assert d_default.min_vram_bytes == d_exact.min_vram_bytes
-    with FakeTensorMode():
-        d_default.load(vram_bytes=d_default.min_vram_bytes)
-        d_exact.load(vram_bytes=d_exact.min_vram_bytes)
-        assert d_default.vram_bytes == d_exact.vram_bytes
-        assert d_default.host_bytes == d_exact.host_bytes
-        d_default.unload()
-        d_exact.unload()
-    d_default.close()
-    d_exact.close()
+    with (
+        WeightCache(host, disc_exps, max_active=4, device="cuda:0", tickets=ring) as d_default,
+        WeightCache(host, disc_exps, max_active=4, device="cuda:0", tickets=ring, tier_tolerance=0.0) as d_exact,
+    ):
+        assert d_default.num_tiers == 2 and d_exact.num_tiers == 3
+        assert d_default.full_vram_bytes == d_exact.full_vram_bytes
+        with FakeTensorMode():
+            d_default.load(vram_bytes=d_default.min_vram_bytes)
+            d_exact.load(vram_bytes=d_exact.min_vram_bytes)
+            assert d_default.vram_bytes <= d_default.min_vram_bytes
+            assert d_default.host_bytes > d_exact.host_bytes  # 4.0 bpw padded up to 4.5 bpw in shared pool
+
+    # Widely separated discrete tiers (3.5 + 4.5 bpw = 28.6% > 15% tol) stay separate with 0% padding.
+    sep_gu = [torch.full((512,), 112, dtype=torch.int32)] * 12 + [torch.full((512,), 144, dtype=torch.int32)] * 12
+    sep_dn = [torch.full((256,), 112, dtype=torch.int32)] * 12 + [torch.full((256,), 144, dtype=torch.int32)] * 12
+    _, _, sep_exps = _make_custom_varrow_trellis_experts(sep_gu, sep_dn, seed=113)
+    with (
+        WeightCache(host, sep_exps, max_active=4, device="cuda:0", tickets=ring) as s_default,
+        WeightCache(host, sep_exps, max_active=4, device="cuda:0", tickets=ring, tier_tolerance=0.0) as s_exact,
+    ):
+        assert s_default.num_tiers == s_exact.num_tiers == 2
+        assert s_default.min_vram_bytes == s_exact.min_vram_bytes
+        with FakeTensorMode():
+            s_default.load(vram_bytes=s_default.min_vram_bytes)
+            s_exact.load(vram_bytes=s_exact.min_vram_bytes)
+            assert s_default.vram_bytes == s_exact.vram_bytes and s_default.host_bytes == s_exact.host_bytes
 
     # Distinct total-size anti-correlated extremes ((low gu, high dn) vs (high gu, low dn)) stay separated.
     anti_gu: list[torch.Tensor] = []
@@ -465,13 +480,131 @@ def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> Non
         anti_gu.extend((g1, g2))
         anti_dn.extend((d1, d2))
     _, _, anti_exps = _make_custom_varrow_trellis_experts(anti_gu, anti_dn, seed=112)
-    b_anti = WeightCache(host, anti_exps, max_active=4, device="cuda:0", tickets=ring)
-    assert b_anti.min_vram_bytes < b_anti.full_vram_bytes // 2
-    with FakeTensorMode():
-        b_anti.load(vram_bytes=b_anti.min_vram_bytes)
-        assert b_anti.host_bytes < int(b_anti.full_vram_bytes * 1.15)
-        b_anti.unload()
-    b_anti.close()
+    with WeightCache(host, anti_exps, max_active=4, device="cuda:0", tickets=ring) as b_anti:
+        assert b_anti.min_vram_bytes < b_anti.full_vram_bytes // 2
+        with FakeTensorMode():
+            b_anti.load(vram_bytes=b_anti.min_vram_bytes)
+            assert b_anti.host_bytes < int(b_anti.full_vram_bytes * 1.15)
+
+
+def test_weight_cache_coalesces_all_close_tiers() -> None:
+    """All close-size tiers (not just tiny tiers) coalesce within tier_tolerance while outliers stay separate."""
+    _, ring, host = _fake_host()
+
+    # Five large close-size tiers (each count > max_active=4, ~12.5% total spread) + 1 large 6-bpw outlier tier.
+    # All five close tiers must coalesce into one pool under default tier_tolerance=0.15 (2 tiers total),
+    # while tier_tolerance=0.0 preserves all 6 exact tiers and all-VRAM remains 0%-padded.
+    close_counts = (12, 20, 28, 16, 24)
+    close_gu: list[torch.Tensor] = []
+    close_dn: list[torch.Tensor] = []
+    for step, cnt in enumerate(close_counts):
+        g = torch.full((512,), 128, dtype=torch.int32)
+        d = torch.full((256,), 128, dtype=torch.int32)
+        g[: 128 * step] = 144  # 0% .. +12.5% spread across 5 large tiers
+        d[: 64 * step] = 144
+        close_gu.extend(g.clone() for _ in range(cnt))
+        close_dn.extend(d.clone() for _ in range(cnt))
+    close_gu.extend(torch.full((512,), 192, dtype=torch.int32) for _ in range(8))
+    close_dn.extend(torch.full((256,), 192, dtype=torch.int32) for _ in range(8))
+    _, _, close_exps = _make_custom_varrow_trellis_experts(close_gu, close_dn, seed=160)
+
+    with (
+        WeightCache(host, close_exps, max_active=4, device="cuda:0", tickets=ring) as b_merged,
+        WeightCache(host, close_exps, max_active=4, device="cuda:0", tickets=ring, tier_tolerance=0.0) as b_exact,
+    ):
+        assert b_merged.num_tiers == 2 and b_exact.num_tiers == 6
+        assert b_merged.full_vram_bytes == b_exact.full_vram_bytes
+
+
+def _recover_three_tier_res(
+    bank: WeightCache,
+    *,
+    g_lo: int,
+    g_hi: int,
+    d_lo: int,
+    d_hi: int,
+    pinned_extra: int = 0,
+    pinned_gu: int = 0,
+    pinned_dn: int = 0,
+) -> tuple[int, int, int]:
+    """Recover exact per-tier resident counts from public views on a (g_lo,d_lo)/(g_lo,d_hi)/(g_hi,d_hi) bank."""
+    gu, dn = bank.views["gate_up"], bank.views["down"]
+    assert isinstance(gu, ConvRotTrellisTensor) and isinstance(dn, ConvRotTrellisTensor)
+    total_res = int(gu.slot_offsets.shape[0]) - bank.max_active - pinned_extra
+    res_gu = int(gu.bitstreams.nbytes) - bank.max_active * g_hi - pinned_gu
+    res_dn = int(dn.bitstreams.nbytes) - bank.max_active * d_hi - pinned_dn
+    assert (res_gu - total_res * g_lo) % (g_hi - g_lo) == 0
+    assert (total_res * d_hi - res_dn) % (d_hi - d_lo) == 0
+    r2 = (res_gu - total_res * g_lo) // (g_hi - g_lo)
+    r0 = (total_res * d_hi - res_dn) // (d_hi - d_lo)
+    return r0, total_res - r0 - r2, r2
+
+
+def test_weight_cache_allocates_resident_vram_proportionally() -> None:
+    """Resident VRAM splits proportionally by tier size without starving large tiers or breaking outlier auto-pin."""
+    _, ring, host = _fake_host()
+
+    # Uneven separated tiers (tiny=10, medium=50, large=200) must get proportional resident fractions,
+    # never pinning the tiny tier to 100% while starving the large tier.
+    c0, c1, c2 = 10, 50, 200
+    g_lo, g_hi, d_lo, d_hi = 512 * 64, 512 * 128, 256 * 64, 256 * 128
+    uneven_gu = (
+        [torch.full((512,), 64, dtype=torch.int32)] * (c0 + c1)
+        + [torch.full((512,), 128, dtype=torch.int32)] * c2
+    )
+    uneven_dn = (
+        [torch.full((256,), 64, dtype=torch.int32)] * c0
+        + [torch.full((256,), 128, dtype=torch.int32)] * (c1 + c2)
+    )
+    _, _, uneven_exps = _make_custom_varrow_trellis_experts(uneven_gu, uneven_dn, seed=161)
+
+    for mode in ("exclusive", "inclusive"):
+        with WeightCache(host, uneven_exps, max_active=4, device="cuda:0", tickets=ring, mode=mode) as bank:
+            assert bank.num_tiers == 3
+            with FakeTensorMode():
+                span = bank.full_vram_bytes - bank.min_vram_bytes
+                # Mid budgets (15% and 40%): all 3 tiers receive matching resident fractions within <= 1 slot.
+                for frac in (0.15, 0.40):
+                    budget = bank.min_vram_bytes + int(frac * span)
+                    bank.load(vram_bytes=budget)
+                    assert bank.is_offloaded and bank.vram_bytes <= budget
+                    r0, r1, r2 = _recover_three_tier_res(bank, g_lo=g_lo, g_hi=g_hi, d_lo=d_lo, d_hi=d_hi)
+                    assert 0 <= r0 < c0 and 0 <= r1 < c1 and 0 <= r2 < c2
+                    assert abs(r0 / c0 - r2 / c2) <= 1.0 / c0 + 1e-6
+                    assert abs(r1 / c1 - r2 / c2) <= 1.0 / c1 + 1e-6
+
+                # Tight budget (~5 slots): large tier gets the slots instead of over-allocating tiny tier.
+                tight = bank.min_vram_bytes + 5 * (g_hi + d_hi)
+                bank.load(vram_bytes=tight)
+                assert bank.is_offloaded and bank.vram_bytes <= tight
+                r0, _, r2 = _recover_three_tier_res(bank, g_lo=g_lo, g_hi=g_hi, d_lo=d_lo, d_hi=d_hi)
+                assert r0 == 0 and r2 >= 3
+
+                # Near-full budget stays offloaded with at least 1 host item and respects hard cap.
+                near_full = bank.full_vram_bytes - 1
+                bank.load(vram_bytes=near_full)
+                assert bank.is_offloaded and bank.vram_bytes <= near_full and bank.host_bytes > 0
+
+    # Adding 1 oversized 6-bpw outlier (192B/row, max_active=8) auto-pins it to shrink scratch while
+    # the 3 uneven offloadable tiers still split remaining resident VRAM proportionally.
+    _, _, with_outlier = _make_custom_varrow_trellis_experts(
+        [*uneven_gu, torch.full((512,), 192, dtype=torch.int32)],
+        [*uneven_dn, torch.full((256,), 192, dtype=torch.int32)],
+        seed=162,
+    )
+    with WeightCache(host, with_outlier, max_active=8, device="cuda:0", tickets=ring) as b_out:
+        assert b_out.num_tiers == 4
+        with FakeTensorMode():
+            budget = b_out.min_vram_bytes + int(0.25 * (b_out.full_vram_bytes - b_out.min_vram_bytes))
+            b_out.load(vram_bytes=budget)
+            assert b_out.is_offloaded and b_out.vram_bytes <= budget
+            r0, r1, r2 = _recover_three_tier_res(
+                b_out, g_lo=g_lo, g_hi=g_hi, d_lo=d_lo, d_hi=d_hi,
+                pinned_extra=1, pinned_gu=512 * 192, pinned_dn=256 * 192,
+            )
+            assert 0 < r0 < c0 and 0 < r1 < c1 and 0 < r2 < c2
+            assert abs(r0 / c0 - r2 / c2) <= 1.0 / c0 + 1e-6
+            assert abs(r1 / c1 - r2 / c2) <= 1.0 / c1 + 1e-6
 
 
 def test_weight_cache_per_projection_tiers_and_wave_contracts() -> None:
@@ -1066,3 +1199,51 @@ def test_gpu_weight_cache_mixed_tiers_waves_compile_and_graph() -> None:
             atol=1e-2,
         )
     bank.close()
+
+
+@GPU
+def test_gpu_weight_cache_coalesced_large_tiers_and_proportional_residency() -> None:
+    """Coalesced large tiers share EWMA slots with bit-exact moe_ffn parity and proportional slot_map residency."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(165)
+    # 12x 4.0-bpw + 24x 4.5-bpw (12.5% apart -> coalesced 36-item pool) + 6x 6.0-bpw (separate 6-item tier).
+    gu_w = (
+        [torch.full((512,), 128, dtype=torch.int32)] * 12
+        + [torch.full((512,), 144, dtype=torch.int32)] * 24
+        + [torch.full((512,), 192, dtype=torch.int32)] * 6
+    )
+    dn_w = (
+        [torch.full((256,), 128, dtype=torch.int32)] * 12
+        + [torch.full((256,), 144, dtype=torch.int32)] * 24
+        + [torch.full((256,), 192, dtype=torch.int32)] * 6
+    )
+    ref_gu, ref_dn, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=166)
+    ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    with WeightCache(host, exps, max_active=2, device=device, mode="exclusive") as bank:
+        assert bank.num_tiers == 2
+        budget = bank.min_vram_bytes + int(0.25 * (bank.full_vram_bytes - bank.min_vram_bytes))
+        bank.load(vram_bytes=budget)
+        assert bank.is_offloaded and bank.vram_bytes <= budget
+
+        smap = bank.slot_map.cpu()
+        res_pool = int((smap[:36] >= 0).sum().item())
+        res_high = int((smap[36:] >= 0).sum().item())
+        assert 0 < res_pool < 36 and 0 < res_high < 6
+        assert abs(res_pool / 36 - res_high / 6) <= 1.0 / 6 + 1e-6
+
+        x = torch.randn((1, 256), dtype=torch.bfloat16, device=device)
+        w = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
+        with torch.inference_mode():
+            for pair in ([0, 35], [11, 12], [20, 41], [35, 0], [35, 0], [5, 38]):
+                ids = torch.tensor([pair], dtype=torch.int32, device=device)
+                slots = bank.fetch(ids, promote=True, max_promote=2, hysteresis=1.0)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slots, w)
+                assert torch.equal(y, moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, w))
+            bank.rebalance(max_swaps=4, hysteresis=1.0)
+            for pair in ([35, 0], [1, 25], [12, 40]):
+                ids = torch.tensor([pair], dtype=torch.int32, device=device)
+                slots = bank.fetch(ids)
+                y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slots, w)
+                assert torch.equal(y, moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, w))

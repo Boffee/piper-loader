@@ -67,9 +67,20 @@ class _LoadedState:
     host_bytes: int
 
 
-def _coalesce_tiny_tiers(tiny_tiers: Sequence[_TierSpec], tolerance: float) -> list[_TierSpec]:
+def _group_tiers(
+    validated: Sequence[ValidatedWeightItem], *, tolerance: float
+) -> tuple[_TierSpec, ...]:
+    exact_map: dict[tuple[int, ...], list[int]] = {}
+    for i, item in enumerate(validated):
+        exact_map.setdefault(item.payload_strides, []).append(i)
+    exact = tuple(
+        _TierSpec(tuple(exact_map[k]), k)
+        for k in sorted(exact_map, key=lambda strides: (sum(strides), strides))
+    )
+    if tolerance == 0.0 or len(exact) <= 1:
+        return exact
     buckets: list[tuple[list[int], list[int], list[int]]] = []  # (ids, mins, maxs)
-    for tier in sorted(tiny_tiers, key=lambda t: (t.total_payload_bytes, t.payload_strides)):
+    for tier in exact:
         lens = tier.payload_strides
         for bids, lo, hi in buckets:
             nlo = [min(a, b) for a, b in zip(lo, lens, strict=True)]
@@ -80,23 +91,7 @@ def _coalesce_tiny_tiers(tiny_tiers: Sequence[_TierSpec], tolerance: float) -> l
                 break
         else:
             buckets.append((list(tier.item_ids), list(lens), list(lens)))
-    return [_TierSpec(tuple(sorted(bids)), tuple(hi)) for bids, _, hi in buckets]
-
-
-def _group_tiers(
-    validated: Sequence[ValidatedWeightItem], *, max_active: int, tolerance: float
-) -> tuple[_TierSpec, ...]:
-    exact_map: dict[tuple[int, ...], list[int]] = {}
-    for i, item in enumerate(validated):
-        exact_map.setdefault(item.payload_strides, []).append(i)
-    exact = tuple(_TierSpec(tuple(exact_map[k]), k) for k in sorted(exact_map))
-    if tolerance == 0.0 or len(exact) <= 1:
-        return exact
-    kept = [t for t in exact if t.count > max_active]
-    tiny = [t for t in exact if t.count <= max_active]
-    if len(tiny) <= 1:
-        return exact
-    merged = kept + _coalesce_tiny_tiers(tiny, tolerance)
+    merged = (_TierSpec(tuple(sorted(bids)), tuple(hi)) for bids, _, hi in buckets)
     return tuple(sorted(merged, key=lambda t: (t.total_payload_bytes, t.payload_strides, t.item_ids)))
 
 
@@ -176,7 +171,7 @@ class WeightCache:
         self._items = tuple(validated)
         self._num_items = len(validated)
         self._max_active = min(require_pos_int(max_active, "max_active"), self._num_items)
-        self._tiers = _group_tiers(validated, max_active=self._max_active, tolerance=self._tier_tolerance)
+        self._tiers = _group_tiers(validated, tolerance=self._tier_tolerance)
 
         self._fixed_wids: list[int] = []
         self._payload_wids: list[list[int]] = []
@@ -256,12 +251,40 @@ class WeightCache:
         return tuple(res), tuple(host)
 
     def _plan_offloaded_tiers(self, vram_bytes: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        res, host = list(self._base_plan[0]), list(self._base_plan[1])
+        base_res, base_host = self._base_plan
+        offloadable = [i for i, hc in enumerate(base_host) if hc > 0]
+        total_offloadable = sum(self._tiers[i].count for i in offloadable)
+
+        def _scaled(num: int) -> tuple[list[int], list[int]]:
+            cand_res, cand_host = list(base_res), list(base_host)
+            for i in offloadable:
+                tier = self._tiers[i]
+                r = (num * tier.count) // total_offloadable
+                cand_res[i] = r
+                cand_host[i] = _host_count(tier, r, self._mode)
+            return cand_res, cand_host
+
+        res, host = list(base_res), list(base_host)
+        if total_offloadable > 1:
+            # While num < total_offloadable, every offloadable tier keeps host_count > 0, so scratch
+            # strides stay constant and VRAM is monotonically non-decreasing in num.
+            lo, hi = 0, total_offloadable - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if self._offload_vram_bytes(*_scaled(mid)) <= vram_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            res, host = _scaled(lo)
+
         while True:
+            candidates = sorted(
+                (i for i, t in enumerate(self._tiers) if res[i] < t.count),
+                key=lambda i: ((res[i] + 0.5) / self._tiers[i].count, -self._tiers[i].count, i),
+            )
             progressed = False
-            for i, tier in enumerate(self._tiers):
-                if res[i] >= tier.count:
-                    continue
+            for i in candidates:
+                tier = self._tiers[i]
                 new_r = res[i] + 1
                 new_h = _host_count(tier, new_r, self._mode)
                 # Try +1 first; if that exceeds budget while hc > 0, try pinning the whole tier (hc -> 0).
@@ -269,6 +292,7 @@ class WeightCache:
                     new_h > 0 and self._try_tier_update(res, host, i, tier.count, 0, vram_bytes)
                 ):
                     progressed = True
+                    break
             if not progressed:
                 break
         return tuple(res), tuple(host)
