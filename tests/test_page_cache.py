@@ -207,7 +207,10 @@ def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
     tail_v = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_len = torch.tensor([7], dtype=torch.int32, device=device)
     q = torch.randn((1, 1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
-    num_blocks = torch.tensor([4], dtype=torch.int32, device=device)
+    num_pages, num_blocks = (
+        torch.tensor([max_pages], dtype=torch.int32, device=device),
+        torch.tensor([4], dtype=torch.int32, device=device),
+    )
 
     with torch.inference_mode():
         ref_pool, _ = _populate_trellis_pages(ref_cache, k_all, v_all, head_dim)
@@ -219,6 +222,7 @@ def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
                 q,
                 pool,
                 cache.slot_map.unsqueeze(0),
+                num_pages=num_pages,
                 block_indices=block_ids,
                 num_blocks=num_blocks,
                 tail_key=tail_k,

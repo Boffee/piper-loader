@@ -776,9 +776,52 @@ def test_weight_cache_fetch_and_waves_zero_extra_offset_sync_ops() -> None:
             wave_ops = _profile_ops(lambda: bank.stage_wave(plan, 0, out=wave_out))
             assert "piper_kernels::cache_stage_wave_" in wave_ops
             assert not {k for k in wave_ops if k.startswith("aten::")}
+            db_ops = _profile_ops(lambda: bank.stage_wave(plan, 1, out=wave_out, double_buffer=True))
+            assert "piper_kernels::cache_stage_wave_" in db_ops
+            assert not {k for k in db_ops if k.startswith("aten::")}
             bank.unload()
     finally:
         bank.close()
+
+
+def test_weight_cache_double_buffer_wave_contracts() -> None:
+    """Ping-pong double_buffer wave staging validates bool/even-scratch contracts on CPU & FakeTensorMode."""
+    _, ring, host = _fake_host()
+    items = [{"w": torch.randn((16, 16))} for _ in range(8)]
+
+    # All-VRAM CPU: double_buffer=True yields Wave 0 cleanly (even with odd max_active); non-bool raises TypeError.
+    with WeightCache(host, items, max_active=3, device="cpu", tickets=ring).load() as b_cpu:
+        req_cpu = torch.tensor([[0, 1]], dtype=torch.int32)
+        waves = list(b_cpu.iter_waves(req_cpu, double_buffer=True))
+        assert len(waves) == 1 and waves[0][1] is False and torch.equal(waves[0][0], b_cpu.slot_map)
+        with pytest.raises(TypeError, match="double_buffer"):
+            next(b_cpu.iter_waves(req_cpu, double_buffer=1))  # type: ignore[arg-type]
+
+    # Offloaded FakeTensorMode: even max_active >= 2 succeeds; odd/1 max_active and non-bool fail upfront.
+    with WeightCache(host, items, max_active=4, device="cuda:0", tickets=ring) as b_even:
+        with FakeTensorMode():
+            b_even.load(vram_bytes=b_even.min_vram_bytes)
+            req = torch.empty((2, 4), dtype=torch.int32, device="cuda:0")
+            plan = b_even.plan_waves(req, update_stats=False)
+            assert plan is not None
+            wm0 = torch.empty((8,), dtype=torch.int32, device="cuda:0")
+            wm1 = torch.empty((8,), dtype=torch.int32, device="cuda:0")
+            assert b_even.stage_wave(plan, 0, out=wm0, double_buffer=True) is wm0
+            assert b_even.stage_wave(plan, 1, out=wm1, double_buffer=True) is wm1
+            with pytest.raises(TypeError, match="double_buffer"):
+                b_even.stage_wave(plan, 0, double_buffer=1)  # type: ignore[arg-type]
+
+    for bad_active in (1, 3):
+        with WeightCache(host, items, max_active=bad_active, device="cuda:0", tickets=ring) as b_odd:
+            with FakeTensorMode():
+                b_odd.load(vram_bytes=b_odd.min_vram_bytes)
+                req = torch.empty((2, 2), dtype=torch.int32, device="cuda:0")
+                plan = b_odd.plan_waves(req, update_stats=False)
+                assert plan is not None
+                with pytest.raises(ValueError, match="even"):
+                    b_odd.stage_wave(plan, 0, double_buffer=True)
+                with pytest.raises(ValueError, match="even"):
+                    next(b_odd.iter_waves(req, double_buffer=True))
 
 
 # --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -1247,3 +1290,141 @@ def test_gpu_weight_cache_coalesced_large_tiers_and_proportional_residency() -> 
                 slots = bank.fetch(ids)
                 y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slots, w)
                 assert torch.equal(y, moe_ffn(x, ref_gu_dev, ref_dn_dev, ids, w))
+
+
+def _run_two_stream_ping_pong_waves(
+    bank: WeightCache,
+    prepared: torch.Tensor,
+    req_buf: torch.Tensor,
+    w_buf: torch.Tensor,
+    out_buf: torch.Tensor,
+    wave_maps: tuple[torch.Tensor, torch.Tensor],
+    copy_stream: torch.cuda.Stream,
+    events: tuple[
+        torch.cuda.Event,
+        tuple[torch.cuda.Event, torch.cuda.Event],
+        tuple[torch.cuda.Event, torch.cuda.Event],
+    ],
+    num_fixed_waves: int,
+) -> None:
+    """Sync-free 2-stream ping-pong wave schedule (Graph-capturable): Wave 0 || Stage 0 -> Wave w || Stage w+1."""
+    plan_ready, stage_done, wave_done = events
+    compute_stream = torch.cuda.current_stream(bank.device)
+    plan = bank.plan_waves(req_buf, update_stats=False)
+    assert plan is not None
+    plan_ready.record(compute_stream)
+
+    with torch.cuda.stream(copy_stream):
+        copy_stream.wait_event(plan_ready)
+        bank.stage_wave(plan, 0, out=wave_maps[0], double_buffer=True)
+        stage_done[0].record(copy_stream)
+
+    moe_ffn(
+        prepared, bank.views["gate_up"], bank.views["down"], req_buf, w_buf,
+        expert_to_slot=bank.slot_map, out=out_buf, accumulate=False,
+    )
+    for w in range(num_fixed_waves):
+        nxt = w + 1
+        if nxt < num_fixed_waves:
+            with torch.cuda.stream(copy_stream):
+                if nxt >= 2:
+                    copy_stream.wait_event(wave_done[nxt & 1])
+                bank.stage_wave(plan, nxt, out=wave_maps[nxt & 1], double_buffer=True)
+                stage_done[nxt & 1].record(copy_stream)
+        compute_stream.wait_event(stage_done[w & 1])
+        moe_ffn(
+            prepared, bank.views["gate_up"], bank.views["down"], req_buf, w_buf,
+            expert_to_slot=wave_maps[w & 1], out=out_buf, accumulate=True,
+        )
+        wave_done[w & 1].record(compute_stream)
+
+
+@GPU
+def test_gpu_weight_cache_ping_pong_wave_overlap_and_graph() -> None:
+    """Verify iter_waves(double_buffer=True), 2-stream ping-pong CUDA/HIP Graph overlap, and fullgraph compile."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(170)
+    ref_gu, ref_dn, exps = _make_mixed_gu_dn_experts(seed=171)
+    ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    with WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0) as bank:
+        bank.load(vram_bytes=(bank.min_vram_bytes + bank.full_vram_bytes) // 2)
+        bank.clear_scratch()
+        slot_map_before = bank.slot_map.clone()
+        res_ids = torch.nonzero(slot_map_before >= 0, as_tuple=False).flatten().to(torch.int32)
+        assert res_ids.numel() >= 4
+
+        x = torch.randn((6, 256), dtype=torch.bfloat16, device=device) * 1e-3
+        w_tok = torch.full((6, 4), 0.25, dtype=torch.bfloat16, device=device)
+        all_req = torch.arange(24, dtype=torch.int32, device=device).view(6, 4)
+
+        with torch.inference_mode():
+            # 1. iter_waves(double_buffer=True): half-sized waves, alternating buffers, bit-exact masked parity.
+            prepared = prepare_input(x, bank.views["gate_up"])
+            out_iter, out_ref = torch.empty_like(x), torch.empty_like(x)
+            all_ids = torch.arange(24, dtype=torch.int32, device=device)
+            stage_buf_ids: list[int] = []
+            for smap, accum in bank.iter_waves(all_req, update_stats=True, double_buffer=True):
+                if accum:
+                    stage_buf_ids.append(id(smap))
+                moe_ffn(
+                    prepared, bank.views["gate_up"], bank.views["down"], all_req, w_tok,
+                    expert_to_slot=smap, out=out_iter, accumulate=accum,
+                )
+                moe_ffn(
+                    prepared, ref_gu_dev, ref_dn_dev, all_req, w_tok,
+                    expert_to_slot=torch.where(smap >= 0, all_ids, -1), out=out_ref, accumulate=accum,
+                )
+            expected_waves = (24 - int(res_ids.numel()) + 1) // 2
+            assert len(stage_buf_ids) == expected_waves and len(set(stage_buf_ids)) == 2
+            assert torch.equal(out_iter, out_ref)
+            assert torch.equal(bank.slot_map, slot_map_before)
+
+            # 2. 2-stream ping-pong CUDA/HIP Graph capture + multi-replay (full-miss, partial-miss, and 0-miss).
+            req_buf, out_g = all_req.clone(), torch.empty_like(x)
+            wave_maps = (
+                torch.empty((24,), dtype=torch.int32, device=device),
+                torch.empty((24,), dtype=torch.int32, device=device),
+            )
+            copy_stream = torch.cuda.Stream(device=device)
+            events = (
+                torch.cuda.Event(),
+                (torch.cuda.Event(), torch.cuda.Event()),
+                (torch.cuda.Event(), torch.cuda.Event()),
+            )
+            num_fixed = expected_waves + 1  # include an explicit tail no-op wave in graph
+
+            _run_two_stream_ping_pong_waves(
+                bank, prepared, req_buf, w_tok, out_g, wave_maps, copy_stream, events, num_fixed
+            )
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                _run_two_stream_ping_pong_waves(
+                    bank, prepared, req_buf, w_tok, out_g, wave_maps, copy_stream, events, num_fixed
+                )
+
+            zero_miss_req = res_ids[:4].unsqueeze(0).expand(6, 4).contiguous()
+            partial_req = all_ids.flip(0).view(6, 4)
+            for test_req in (all_req, zero_miss_req, partial_req):
+                req_buf.copy_(test_req)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(
+                    out_g, moe_ffn(x, ref_gu_dev, ref_dn_dev, test_req, w_tok), rtol=2e-2, atol=2e-2
+                )
+            assert torch.equal(bank.slot_map, slot_map_before)
+
+            # 3. torch.compile(fullgraph=True) with double_buffer=True.
+            @torch.compile(fullgraph=True)
+            def _compiled_stage(ids_p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                plan = bank.plan_waves(ids_p, update_stats=False)
+                assert plan is not None
+                return (
+                    bank.stage_wave(plan, 0, out=wave_maps[0], double_buffer=True),
+                    bank.stage_wave(plan, 1, out=wave_maps[1], double_buffer=True),
+                )
+
+            c0, c1 = _compiled_stage(all_req)
+            assert c0.shape == (24,) and c1.shape == (24,)
