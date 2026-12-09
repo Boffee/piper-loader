@@ -7,7 +7,8 @@ All notable changes to Piper Loader are documented here.
 ### Added
 
 - Added `WeightCache` (read-only indexed weight bank for MoE experts, embeddings, and LoRAs,
-  including 1-D total-size multi-tier shared-scratch offloading and prefill wave streaming via
+  including multi-tier per-projection variable payload `TieredSlab`s with static `slot_offsets`,
+  offloaded-only shared scratch sizing, and prefill wave streaming via
   `plan_waves()`, `stage_wave()`, `iter_waves()`, and `clear_scratch()`),
   `PageCache` + `PageStaging` (format- and attention-agnostic read/write fixed-size paged
   cache for Trellis KV, BF16/FP8 KV, or MLA latents), and `split_vram_budget()` (`Budgetable`

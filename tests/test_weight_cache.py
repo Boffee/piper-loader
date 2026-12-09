@@ -10,6 +10,7 @@ from piper_kernels.ops import moe_ffn, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_loader import (
     GpuRuntime,
@@ -473,11 +474,12 @@ def test_weight_cache_coarse_tier_preserves_discrete_and_anticorrelated() -> Non
     b_anti.close()
 
 
-def test_weight_cache_1d_total_size_tiers_and_wave_contracts() -> None:
-    """Equal total-byte (gu + dn) experts share one tier, and wave APIs validate cleanly."""
+def test_weight_cache_per_projection_tiers_and_wave_contracts() -> None:
+    """Per-projection slabs keep distinct (gu, dn) ratios 0%-padded and wave APIs validate cleanly."""
     _, ring, host = _fake_host()
 
-    # (128B gu, 192B dn) and (160B gu, 128B dn) both total 114,688B -> collapse to 1 tier at tol=0!
+    # (128B gu, 192B dn) and (160B gu, 128B dn) total 114,688B each, yet keep distinct exact tiers at tol=0
+    # so per-projection TieredSlabs stay 0%-padded with static slot_offsets (no hidden _sub_offsets metadata).
     gu_w = [torch.full((512,), 128, dtype=torch.int32)] * 4 + [torch.full((512,), 160, dtype=torch.int32)] * 4
     dn_w = [torch.full((256,), 192, dtype=torch.int32)] * 4 + [torch.full((256,), 128, dtype=torch.int32)] * 4
     _, _, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=130)
@@ -493,14 +495,14 @@ def test_weight_cache_1d_total_size_tiers_and_wave_contracts() -> None:
                 assert torch.equal(view.bitstreams[start : start + ref_bs.nbytes], ref_bs)
 
     b_cpu = WeightCache(host, exps, max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
-    assert b_cpu.num_tiers == 1
+    assert b_cpu.num_tiers == 2
     b_cpu.load(vram_bytes=None)
     _assert_bitstreams(b_cpu, exps)
 
-    # Equal-count uniform (gu, dn) split avoids per-slot sub-offset metadata and stays byte-exact.
+    # Equal total-byte mixed (gu, dn) pays zero extra sub-offset metadata vs. uniform (gu, dn).
     unif_exps = exps[:4] + exps[:4]
     b_unif = WeightCache(host, unif_exps, max_active=2, device="cpu", tickets=ring, tier_tolerance=0.0)
-    assert b_unif.num_tiers == 1 and b_unif.full_vram_bytes < b_cpu.full_vram_bytes
+    assert b_unif.num_tiers == 1 and b_unif.full_vram_bytes == b_cpu.full_vram_bytes
     b_unif.load(vram_bytes=None)
     _assert_bitstreams(b_unif, unif_exps)
     b_unif.close()
@@ -517,12 +519,12 @@ def test_weight_cache_1d_total_size_tiers_and_wave_contracts() -> None:
         b_cpu.plan_waves(req_cpu, update_stats=1)  # type: ignore[arg-type]
     b_cpu.close()
 
-    # FakeTensorMode offloaded wave planning, staging, and clear_scratch on a 2-tier bank.
+    # FakeTensorMode offloaded wave planning, staging, and clear_scratch on a 3-tier bank.
     gu_w2 = gu_w + [torch.full((512,), 96, dtype=torch.int32)] * 6
     dn_w2 = dn_w + [torch.full((256,), 96, dtype=torch.int32)] * 6
     _, _, exps2 = _make_custom_varrow_trellis_experts(gu_w2, dn_w2, seed=131)
     b_gpu = WeightCache(host, exps2, max_active=2, device="cuda:0", tickets=ring, tier_tolerance=0.0)
-    assert b_gpu.num_tiers == 2
+    assert b_gpu.num_tiers == 3
     with FakeTensorMode():
         b_gpu.load(vram_bytes=(b_gpu.min_vram_bytes + b_gpu.full_vram_bytes) // 2)
         req_f = torch.empty((16, 4), dtype=torch.int32, device="cuda:0")
@@ -534,6 +536,113 @@ def test_weight_cache_1d_total_size_tiers_and_wave_contracts() -> None:
         b_gpu.clear_scratch()
         b_gpu.unload()
     b_gpu.close()
+
+
+def test_weight_cache_resident_only_tier_excluded_from_scratch_stride() -> None:
+    """Oversized 100%-resident tiers (host_count == 0) must not inflate offloaded scratch slots."""
+    _, ring, host = _fake_host()
+
+    # 32 smaller routed experts (112B/row) + oversized 6-bit shared expert(s) (192B/row) at max_active=16.
+    # Pinning the 1-2 oversized item(s) permanently in VRAM drops scratch from 16 * 192B-tier to 16 * 112B-tier.
+    routed_gu = [torch.full((512,), 112, dtype=torch.int32)] * 32
+    routed_dn = [torch.full((256,), 112, dtype=torch.int32)] * 32
+    _, _, routed_exps = _make_custom_varrow_trellis_experts(routed_gu, routed_dn, seed=150)
+
+    shared_gu = [torch.full((512,), 192, dtype=torch.int32)]
+    shared_dn = [torch.full((256,), 192, dtype=torch.int32)]
+    _, _, with_one_shared = _make_custom_varrow_trellis_experts(
+        routed_gu + shared_gu, routed_dn + shared_dn, seed=151
+    )
+    _, _, with_two_shared = _make_custom_varrow_trellis_experts(
+        routed_gu + shared_gu * 2, routed_dn + shared_dn * 2, seed=152
+    )
+
+    routed_pay = (
+        routed_exps[0]["gate_up"].storage["bitstreams"].nbytes
+        + routed_exps[0]["down"].storage["bitstreams"].nbytes
+    )
+    shared_pay = (
+        with_one_shared[-1]["gate_up"].storage["bitstreams"].nbytes
+        + with_one_shared[-1]["down"].storage["bitstreams"].nbytes
+    )
+    assert shared_pay > int(routed_pay * 1.5)
+
+    for mode in ("exclusive", "inclusive"):
+        b_routed = WeightCache(host, routed_exps, max_active=16, device="cuda:0", tickets=ring, mode=mode)
+        b_one = WeightCache(host, with_one_shared, max_active=16, device="cuda:0", tickets=ring, mode=mode)
+        b_two = WeightCache(host, with_two_shared, max_active=16, device="cuda:0", tickets=ring, mode=mode)
+        b_small = WeightCache(host, with_two_shared, max_active=2, device="cuda:0", tickets=ring, mode=mode)
+        try:
+            # Adding 1 (or 2) oversized always-resident shared expert(s) must add ~1x (or ~2x) shared payload,
+            # NOT +16 * (shared_pay - routed_pay) scratch bloat.
+            bloat_if_unfixed = 16 * (shared_pay - routed_pay)
+            delta_one = b_one.min_vram_bytes - b_routed.min_vram_bytes
+            delta_two = b_two.min_vram_bytes - b_routed.min_vram_bytes
+            assert delta_one < shared_pay + bloat_if_unfixed // 4
+            assert delta_two < 2 * shared_pay + bloat_if_unfixed // 4
+
+            with FakeTensorMode():
+                for bank in (b_one, b_two):
+                    bank.load(vram_bytes=bank.min_vram_bytes)
+                    assert bank.is_offloaded and bank.vram_bytes <= bank.min_vram_bytes
+                    assert bank.host_bytes > 0
+                    # Host slab must not carry copies of the 100%-resident shared tier.
+                    expected_max_host = 32 * (routed_pay + 65_536)
+                    assert bank.host_bytes < expected_max_host
+                    slots = bank.fetch(torch.tensor([0, 31, bank.num_items - 1], dtype=torch.int32, device="cuda:0"))
+                    assert slots.shape == (3,)
+                    bank.unload()
+
+                # When max_active is small (2), pinning a 2-item oversized tier costs net positive VRAM
+                # at min_vram_bytes, yet a tight mid-budget should still cross the whole-tier pin hump.
+                pin_budget = b_small.min_vram_bytes + 2 * shared_pay - 2 * (shared_pay - routed_pay) + 65_536
+                b_small.load(vram_bytes=pin_budget)
+                assert b_small.is_offloaded and b_small.vram_bytes <= pin_budget
+                # Both oversized items are pinned -> host slab only carries the 32 routed experts.
+                assert b_small.host_bytes < 32 * (routed_pay + 65_536)
+                b_small.unload()
+        finally:
+            b_routed.close()
+            b_one.close()
+            b_two.close()
+            b_small.close()
+
+
+def test_weight_cache_fetch_and_waves_zero_extra_offset_sync_ops() -> None:
+    """Offloaded mixed-bitrate fetch(), stage_wave(), and rebalance() dispatch zero PyTorch offset-sync ops."""
+    _, ring, host = _fake_host()
+    _, _, exps = _make_distinct_varrow_trellis_experts(num_routed=12, include_shared_outlier=True, seed=155)
+    bank = WeightCache(host, exps, max_active=4, device="cuda:0", tickets=ring)
+
+    class _OpRecorder(TorchDispatchMode):
+        def __init__(self) -> None:
+            self.ops: list[str] = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+            self.ops.append(str(func))
+            return func(*args, **(kwargs or {}))
+
+    try:
+        with FakeTensorMode():
+            bank.load(vram_bytes=(bank.min_vram_bytes + bank.full_vram_bytes) // 2)
+            ids = torch.empty((1, 4), dtype=torch.int32, device="cuda:0")
+            with _OpRecorder() as rec_fetch:
+                bank.fetch(ids)
+            assert rec_fetch.ops == ["piper_kernels.cache_ewma_fetch_.default"]
+
+            with _OpRecorder() as rec_rebal:
+                bank.rebalance(max_swaps=2)
+            assert rec_rebal.ops == ["piper_kernels.cache_ewma_rebalance_.default"]
+
+            plan = bank.plan_waves(ids, update_stats=False)
+            assert plan is not None
+            wave_out = torch.empty((bank.num_items,), dtype=torch.int32, device="cuda:0")
+            with _OpRecorder() as rec_wave:
+                bank.stage_wave(plan, 0, out=wave_out)
+            assert rec_wave.ops == ["piper_kernels.cache_stage_wave_.default"]
+            bank.unload()
+    finally:
+        bank.close()
 
 
 # --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -800,10 +909,10 @@ def test_gpu_weight_cache_distinct_varrow_trellis_moe_ffn_parity(mode: str) -> N
     bank.close()
 
 
-def _make_1d_mixed_gu_dn_experts(
+def _make_mixed_gu_dn_experts(
     seed: int = 141,
 ) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
-    """24 experts in 2 1-D total-size tiers: 12x (96,96) + 6x (128,192) + 6x (160,128)."""
+    """24 experts across 3 exact (gu, dn) tiers: 12x (96,96) + 6x (128,192) + 6x (160,128)."""
     gu_w = (
         [torch.full((512,), 96, dtype=torch.int32)] * 12
         + [torch.full((512,), 128, dtype=torch.int32)] * 6
@@ -818,16 +927,16 @@ def _make_1d_mixed_gu_dn_experts(
 
 
 @GPU
-def test_gpu_weight_cache_1d_tiers_prefill_waves_and_decode() -> None:
-    """Verify bit-exact 1-D mixed (gu, dn) prefill wave streaming + rebalance + decode."""
+def test_gpu_weight_cache_mixed_tiers_prefill_waves_and_decode() -> None:
+    """Verify bit-exact mixed (gu, dn) per-projection slab prefill wave streaming + rebalance + decode."""
     device = torch.device("cuda:0")
     torch.manual_seed(140)
-    ref_gu, ref_dn, exps = _make_1d_mixed_gu_dn_experts(seed=141)
+    ref_gu, ref_dn, exps = _make_mixed_gu_dn_experts(seed=141)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
     bank = WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0)
-    assert bank.num_tiers == 2  # NOT 3: both 114,688B (gu, dn) pairs collapsed into one 1-D tier
+    assert bank.num_tiers == 3  # 3 exact 0%-padded (gu, dn) tiers sharing 1 SlotCache + 2 payload slabs
     mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
     bank.load(vram_bytes=mid)
     assert bank.is_offloaded and bank.vram_bytes <= mid
@@ -885,11 +994,11 @@ def test_gpu_weight_cache_1d_tiers_prefill_waves_and_decode() -> None:
 
 
 @GPU
-def test_gpu_weight_cache_1d_tiers_waves_compile_and_graph() -> None:
-    """Verify fullgraph dynamic torch.compile and CUDA/HIP Graph replay over 1-D tier waves."""
+def test_gpu_weight_cache_mixed_tiers_waves_compile_and_graph() -> None:
+    """Verify fullgraph dynamic torch.compile and CUDA/HIP Graph replay over per-projection slab waves."""
     device = torch.device("cuda:0")
     torch.manual_seed(145)
-    ref_gu, ref_dn, exps = _make_1d_mixed_gu_dn_experts(seed=146)
+    ref_gu, ref_dn, exps = _make_mixed_gu_dn_experts(seed=146)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
