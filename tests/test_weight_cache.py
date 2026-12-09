@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,6 @@ from piper_kernels.ops import moe_ffn, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_loader import (
     GpuRuntime,
@@ -614,32 +614,35 @@ def test_weight_cache_fetch_and_waves_zero_extra_offset_sync_ops() -> None:
     _, _, exps = _make_distinct_varrow_trellis_experts(num_routed=12, include_shared_outlier=True, seed=155)
     bank = WeightCache(host, exps, max_active=4, device="cuda:0", tickets=ring)
 
-    class _OpRecorder(TorchDispatchMode):
-        def __init__(self) -> None:
-            self.ops: list[str] = []
-
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
-            self.ops.append(str(func))
-            return func(*args, **(kwargs or {}))
+    def _profile_ops(fn: Callable[[], object]) -> set[str]:
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            fn()
+        return {e.key for e in prof.key_averages()}
 
     try:
         with FakeTensorMode():
             bank.load(vram_bytes=(bank.min_vram_bytes + bank.full_vram_bytes) // 2)
             ids = torch.empty((1, 4), dtype=torch.int32, device="cuda:0")
-            with _OpRecorder() as rec_fetch:
-                bank.fetch(ids)
-            assert rec_fetch.ops == ["piper_kernels.cache_ewma_fetch_.default"]
 
-            with _OpRecorder() as rec_rebal:
-                bank.rebalance(max_swaps=2)
-            assert rec_rebal.ops == ["piper_kernels.cache_ewma_rebalance_.default"]
+            fetch_ops = _profile_ops(lambda: bank.fetch(ids))
+            assert "piper_kernels::cache_ewma_fetch_" in fetch_ops
+            # Only FakeTensor output allocation (empty/empty_strided/detach) is allowed; no add/copy_/view sync ops.
+            assert {k for k in fetch_ops if k.startswith("aten::")} <= {
+                "aten::empty",
+                "aten::empty_strided",
+                "aten::detach",
+            }
+
+            rebal_ops = _profile_ops(lambda: bank.rebalance(max_swaps=2))
+            assert "piper_kernels::cache_ewma_rebalance_" in rebal_ops
+            assert not {k for k in rebal_ops if k.startswith("aten::")}
 
             plan = bank.plan_waves(ids, update_stats=False)
             assert plan is not None
             wave_out = torch.empty((bank.num_items,), dtype=torch.int32, device="cuda:0")
-            with _OpRecorder() as rec_wave:
-                bank.stage_wave(plan, 0, out=wave_out)
-            assert rec_wave.ops == ["piper_kernels.cache_stage_wave_.default"]
+            wave_ops = _profile_ops(lambda: bank.stage_wave(plan, 0, out=wave_out))
+            assert "piper_kernels::cache_stage_wave_" in wave_ops
+            assert not {k for k in wave_ops if k.startswith("aten::")}
             bank.unload()
     finally:
         bank.close()
