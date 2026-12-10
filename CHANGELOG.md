@@ -6,6 +6,10 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- `WeightCache` now packs fixed-shape N-D `variable_storage_slots` (such as uniform 2-D
+  `ConvRotTrellisTensor` `[out, row_bytes]` `bitstreams` with omitted `row_offsets`) directly into
+  the single 64B-aligned fixed slab with zero payload arenas and zero `slot_offsets` tables
+  (1-DMA per expert), while keeping 1-D ragged variable-row payloads on `TieredSlab` arenas.
 - Added `WeightCache` (read-only indexed weight bank for MoE experts, embeddings, and LoRAs,
   including multi-tier per-projection variable payload `TieredSlab`s with static `slot_offsets`,
   offloaded-only shared scratch sizing, optional 0%-padded resident-only `pinned_items`, and wave

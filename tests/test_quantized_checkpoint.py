@@ -36,7 +36,10 @@ from piper_loader import (
 from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
 from tests._helpers import (
     GPU,
+    UNIFORM_TRELLIS,
     make_int8_experts as _make_int8_experts,
+    make_uniform_trellis as _make_uniform_trellis,
+    make_uniform_trellis_experts as _make_uniform_trellis_experts,
     make_varrow_trellis,
     make_varrow_trellis_experts as _make_varrow_trellis_experts,
     save_file,
@@ -485,3 +488,196 @@ def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Pat
             y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
         assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> WeightCache -> moe_ffn mismatch"
         bank.close()
+
+
+@UNIFORM_TRELLIS
+def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) -> None:
+    """Uniform Trellis (no row_offsets/slot_offsets) round-trips, slices zero-I/O, and loads via ModelLoader."""
+    q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=51)
+    q_3d, _, _ = _make_uniform_trellis_experts(
+        3, hidden_size=256, intermediate_size=256, block_size=256, group_size=64, bytes_per_block=80, seed=52
+    )
+    flat, meta = prepare_quantized_export({"lin.weight": q_2d, "moe.gate_up": q_3d})
+
+    assert set(flat.keys()) == {
+        "lin.weight.bitstreams",
+        "lin.weight.block_scales",
+        "lin.weight.scale",
+        "moe.gate_up.bitstreams",
+        "moe.gate_up.block_scales",
+        "moe.gate_up.scale",
+    }
+    assert flat["lin.weight.bitstreams"].shape == (32, 2 * 112) and flat["moe.gate_up.bitstreams"].shape == (3, 512, 80)
+    assert json.loads(meta[PIPER_QUANT_METADATA_KEY])["weights"]["lin.weight"] == {
+        "block_size": 256,
+        "dtype": "bfloat16",
+        "format": "convrot_trellis",
+        "group_size": 64,
+    }
+
+    ckpt = tmp_path / "uniform_trellis.safetensors"
+    save_file(flat, ckpt, metadata=meta)
+    opened = open_checkpoint(ckpt)
+    lin_spec, moe_spec = opened["lin.weight"], opened["moe.gate_up"]
+    assert isinstance(lin_spec, QuantizedSpec) and lin_spec.shape == (32, 512)
+    assert isinstance(moe_spec, QuantizedSpec) and moe_spec.shape == (3, 512, 256)
+    assert "row_offsets" not in lin_spec.storage
+    assert "row_offsets" not in moe_spec.storage and "slot_offsets" not in moe_spec.storage
+
+    # Zero-disk-I/O slicing proof: unlinking file after open still supports open_checkpoint + narrow + split.
+    ckpt_zero = tmp_path / "uniform_zero_io.safetensors"
+    save_file(flat, ckpt_zero, metadata=meta)
+    idx_zero = SafetensorsIndex.open(ckpt_zero)
+    ckpt_zero.unlink()
+    zero_spec = open_checkpoint(idx_zero)["lin.weight"]
+    assert isinstance(zero_spec, QuantizedSpec)
+    assert zero_spec.narrow(0, 8, 16).shape == (16, 512) and zero_spec.narrow(1, 256, 256).shape == (32, 256)
+    assert tuple(p.shape for p in zero_spec.split([12, 20], dim=0)) == ((12, 512), (20, 512))
+
+    # Materialize full + row/col slices via ModelLoader and verify bit-exact dequantize() parity.
+    ref_deq = q_2d.dequantize()
+
+    class _SliceModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.full = nn.Linear(512, 32, bias=False, dtype=torch.bfloat16)
+            self.row_s = nn.Linear(512, 17, bias=False, dtype=torch.bfloat16)
+            self.col_s = nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
+
+    with torch.device("meta"):
+        model = _SliceModel()
+    rt = GpuRuntime.fake()
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0)
+    with ModelLoader(
+        model,
+        {
+            "full.weight": lin_spec,
+            "row_s.weight": lin_spec.narrow(0, 5, 17),
+            "col_s.weight": lin_spec.narrow(1, 256, 256),
+        },
+        host=host,
+        device="cpu",
+        tickets=TicketRing(rt),
+    ).load():
+        for w_mod, expected in (
+            (model.full.weight, ref_deq),
+            (model.row_s.weight, ref_deq[5:22]),
+            (model.col_s.weight, ref_deq[:, 256:512]),
+        ):
+            assert isinstance(w_mod, ConvRotTrellisTensor) and "row_offsets" not in w_mod.as_storage()[0]
+            torch.testing.assert_close(w_mod.dequantize(), expected, rtol=0, atol=0)
+
+
+@UNIFORM_TRELLIS
+def test_uniform_trellis_fold_rejects_invalid_storage() -> None:
+    """Omitting row_offsets on 1-D bitstreams or passing invalid uniform row_bytes fails closed."""
+    q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=53)
+    flat, meta = prepare_quantized_export({"lin.weight": q_2d})
+    decoded_specs = decode_checkpoint_quantization(meta[PIPER_QUANT_METADATA_KEY])
+    with pytest.raises(ValueError, match="2-D uint8 tensor"):
+        fold_quantized_checkpoint(
+            {**flat, "lin.weight.bitstreams": torch.zeros((32 * 224,), dtype=torch.uint8)},
+            decoded_specs,
+        )
+    with pytest.raises(ValueError, match="divisible by blocks_per_row"):
+        fold_quantized_checkpoint(
+            {**flat, "lin.weight.bitstreams": torch.zeros((32, 223), dtype=torch.uint8)},
+            decoded_specs,
+        )
+    with pytest.raises(ValueError, match="trellis blocks"):
+        fold_quantized_checkpoint(
+            {**flat, "lin.weight.bitstreams": torch.zeros((32, 2 * 24), dtype=torch.uint8)},
+            decoded_specs,
+        )
+
+
+@GPU
+@UNIFORM_TRELLIS
+def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_moe_ffn(
+    tmp_path: Path,
+) -> None:
+    """End-to-end uniform Trellis checkpoint -> ModelLoader (direct + transcode) & WeightCache -> moe_ffn."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(59)
+    num_e, hidden, inter = 6, 256, 256
+    q_lin = _make_uniform_trellis(rows=64, cols=256, block_size=256, group_size=64, bytes_per_block=112, seed=60)
+    ref_gu, ref_dn, u_exps = _make_uniform_trellis_experts(
+        num_e, hidden_size=hidden, intermediate_size=inter, bytes_per_block=112, seed=61
+    )
+
+    export_state: dict[str, torch.Tensor] = {"lin.weight": q_lin}
+    for e in range(num_e):
+        export_state[f"moe.e{e}.gate_up"] = u_exps[e]["gate_up"]
+        export_state[f"moe.e{e}.down"] = u_exps[e]["down"]
+    flat, meta = prepare_quantized_export(export_state)
+    assert all("row_offsets" not in k and "slot_offsets" not in k for k in flat)
+    ckpt = tmp_path / "gpu_uniform_trellis.safetensors"
+    save_file(flat, ckpt, metadata=meta)
+    opened = open_checkpoint(ckpt)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+
+    # 1. ModelLoader: direct ConvRotTrellisTensor F.linear AND transcode to ConvRotInt8Tensor parity.
+    x_lin = torch.randn((4, 256), dtype=torch.bfloat16, device=device)
+    lin_ref = torch.nn.functional.linear(x_lin, q_lin.to(device))
+    lin_spec = opened["lin.weight"]
+    assert isinstance(lin_spec, QuantizedSpec)
+    lin_transcode_spec = QuantizedSpec(
+        wrapper_type=lin_spec.wrapper_type,
+        storage=lin_spec.storage,
+        metadata=lin_spec.metadata,
+        active_type=ConvRotInt8Tensor,
+    )
+
+    class _PairLinear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.direct = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16)
+            self.transcoded = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16)
+
+    with torch.device("meta"):
+        lin_model = _PairLinear()
+    with ModelLoader(
+        lin_model,
+        {"direct.weight": lin_spec, "transcoded.weight": lin_transcode_spec},
+        host=host,
+        device=device,
+    ).load():
+        assert isinstance(lin_model.direct.weight, ConvRotTrellisTensor)
+        assert isinstance(lin_model.transcoded.weight, ConvRotInt8Tensor)
+        with torch.inference_mode():
+            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model.direct.weight), lin_ref)
+            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model.transcoded.weight), lin_ref)
+
+    # 2. WeightCache: single fixed slab (0 offset tables, 0 payload arenas), full-VRAM AND offloaded double-buffer.
+    exps: list[dict[str, Any]] = [
+        {"gate_up": opened[f"moe.e{e}.gate_up"], "down": opened[f"moe.e{e}.down"]}
+        for e in range(num_e)
+    ]
+    x = torch.randn((2, hidden), dtype=torch.bfloat16, device=device) * 1e-3
+    ids = torch.tensor([[0, 3], [5, 2]], dtype=torch.int32, device=device)
+    w = torch.full((2, 2), 0.5, dtype=torch.bfloat16, device=device)
+    y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), ids, w)
+
+    with WeightCache(host, exps, max_active=2, device=device, pinned_items=(5,)) as bank:
+        assert bank._schema.num_offset_tables == 0
+        bank.load()
+        with torch.inference_mode():
+            assert torch.equal(moe_ffn(x, bank.views["gate_up"], bank.views["down"], bank.fetch(ids), w), y_ref)
+        bank.unload()
+        bank.load(vram_bytes=bank.min_vram_bytes)
+        assert bank.is_offloaded
+        ids_fetch = torch.tensor([[0, 5], [2, 5]], dtype=torch.int32, device=device)
+        y_fetch_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), ids_fetch, w)
+        with torch.inference_mode():
+            assert torch.equal(
+                moe_ffn(x, bank.views["gate_up"], bank.views["down"], bank.fetch(ids_fetch), w),
+                y_fetch_ref,
+            )
+            bank.clear_scratch()
+            out_wave = torch.empty_like(x)
+            for smap, accum in bank.iter_waves(ids, update_stats=False, double_buffer=True):
+                moe_ffn(
+                    x, bank.views["gate_up"], bank.views["down"], ids, w,
+                    expert_to_slot=smap, out=out_wave, accumulate=accum,
+                )
+            torch.testing.assert_close(out_wave, y_ref, rtol=2e-2, atol=2e-2)
