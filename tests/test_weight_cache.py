@@ -1651,15 +1651,17 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
     )
     ref_gu_deq, ref_dn_deq = ref_gu.dequantize(), ref_dn.dequantize()
 
-    # 1. In-memory uniform ConvRotTrellisTensor items pack with 0 offset tables and bit-exact dequantize().
+    # 1. In-memory uniform ConvRotTrellisTensor items pack into a single slab without row/slot offsets.
     _, ring, host = _fake_host()
     with WeightCache(host, u_exps, max_active=2, device="cpu", tickets=ring, pinned_items=(4,)) as bank:
-        assert bank._schema.num_offset_tables == 0
         assert bank.num_tiers == 2  # routed tier + pinned tier
         bank.load()
         assert not bank.is_offloaded
         gu_v, dn_v = bank.views["gate_up"], bank.views["down"]
         assert isinstance(gu_v, ConvRotTrellisTensor) and isinstance(dn_v, ConvRotTrellisTensor)
+        for v in (gu_v, dn_v):
+            st, _ = v.as_storage()
+            assert "row_offsets" not in st and "slot_offsets" not in st
         torch.testing.assert_close(gu_v.dequantize(), ref_gu_deq, rtol=0, atol=0)
         torch.testing.assert_close(dn_v.dequantize(), ref_dn_deq, rtol=0, atol=0)
 
@@ -1675,21 +1677,34 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
     fs_exps: list[dict[str, object]] = [
         {"gate_up": opened[f"e{e}.gate_up"], "down": opened[f"e{e}.down"]} for e in range(num_e)
     ]
-    with WeightCache(host, fs_exps, max_active=2, device="cpu", tickets=ring) as bank_fs:
-        assert bank_fs._schema.num_offset_tables == 0
+    _, _, var_same_exps = _make_varrow_trellis_experts(
+        num_e, hidden_size=hidden, intermediate_size=inter, widths_pattern=(112, 112), seed=214
+    )
+    with (
+        WeightCache(host, fs_exps, max_active=2, device="cpu", tickets=ring) as bank_fs,
+        WeightCache(host, var_same_exps, max_active=2, device="cpu", tickets=ring) as bank_var,
+    ):
         assert bank_fs.num_tiers == 1
+        assert bank_fs.full_vram_bytes < bank_var.full_vram_bytes
+        assert bank_fs.min_vram_bytes < bank_var.min_vram_bytes
         bank_fs.load()
         gu_fs, dn_fs = bank_fs.views["gate_up"], bank_fs.views["down"]
         assert isinstance(gu_fs, ConvRotTrellisTensor) and isinstance(dn_fs, ConvRotTrellisTensor)
+        for v in (gu_fs, dn_fs):
+            st, _ = v.as_storage()
+            assert "row_offsets" not in st and "slot_offsets" not in st
         torch.testing.assert_close(gu_fs.dequantize(), ref_gu_deq, rtol=0, atol=0)
         torch.testing.assert_close(dn_fs.dequantize(), ref_dn_deq, rtol=0, atol=0)
     for mode in ("exclusive", "inclusive"):
         with WeightCache(host, fs_exps, max_active=2, device="meta", tickets=ring, mode=mode) as bank_meta:
-            assert bank_meta._schema.num_offset_tables == 0
+            assert bank_meta.num_tiers == 1
             bank_meta.load(vram_bytes=bank_meta.min_vram_bytes)
-            assert bank_meta.is_offloaded
-            assert isinstance(bank_meta.views["gate_up"], ConvRotTrellisTensor)
-            assert isinstance(bank_meta.views["down"], ConvRotTrellisTensor)
+            assert bank_meta.is_offloaded and bank_meta.vram_bytes <= bank_meta.min_vram_bytes
+            for proj_name in ("gate_up", "down"):
+                v = bank_meta.views[proj_name]
+                assert isinstance(v, ConvRotTrellisTensor)
+                st, _ = v.as_storage()
+                assert "row_offsets" not in st and "slot_offsets" not in st
 
     # 3. Negative guards: mixed uniform rates across experts & mixing uniform with variable-row fail closed.
     diff_rate = _make_uniform_trellis(

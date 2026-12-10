@@ -605,10 +605,10 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
         num_e, hidden_size=hidden, intermediate_size=inter, bytes_per_block=112, seed=61
     )
 
-    export_state: dict[str, torch.Tensor] = {"lin.weight": q_lin}
-    for e in range(num_e):
-        export_state[f"moe.e{e}.gate_up"] = u_exps[e]["gate_up"]
-        export_state[f"moe.e{e}.down"] = u_exps[e]["down"]
+    export_state: dict[str, torch.Tensor] = {
+        "lin.weight": q_lin,
+        **{f"moe.e{e}.{p}": u_exps[e][p] for e in range(num_e) for p in ("gate_up", "down")},
+    }
     flat, meta = prepare_quantized_export(export_state)
     assert all("row_offsets" not in k and "slot_offsets" not in k for k in flat)
     ckpt = tmp_path / "gpu_uniform_trellis.safetensors"
@@ -628,25 +628,24 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
         active_type=ConvRotInt8Tensor,
     )
 
-    class _PairLinear(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.direct = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16)
-            self.transcoded = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16)
-
     with torch.device("meta"):
-        lin_model = _PairLinear()
+        lin_model = nn.ModuleDict(
+            {
+                "direct": nn.Linear(256, 64, bias=False, dtype=torch.bfloat16),
+                "transcoded": nn.Linear(256, 64, bias=False, dtype=torch.bfloat16),
+            }
+        )
     with ModelLoader(
         lin_model,
         {"direct.weight": lin_spec, "transcoded.weight": lin_transcode_spec},
         host=host,
         device=device,
     ).load():
-        assert isinstance(lin_model.direct.weight, ConvRotTrellisTensor)
-        assert isinstance(lin_model.transcoded.weight, ConvRotInt8Tensor)
+        assert isinstance(lin_model["direct"].weight, ConvRotTrellisTensor)
+        assert isinstance(lin_model["transcoded"].weight, ConvRotInt8Tensor)
         with torch.inference_mode():
-            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model.direct.weight), lin_ref)
-            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model.transcoded.weight), lin_ref)
+            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["direct"].weight), lin_ref)
+            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["transcoded"].weight), lin_ref)
 
     # 2. WeightCache: single fixed slab (0 offset tables, 0 payload arenas), full-VRAM AND offloaded double-buffer.
     exps: list[dict[str, Any]] = [
@@ -659,8 +658,14 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
     y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), ids, w)
 
     with WeightCache(host, exps, max_active=2, device=device, pinned_items=(5,)) as bank:
-        assert bank._schema.num_offset_tables == 0
+        assert bank.num_tiers == 2  # routed tier + pinned tier
         bank.load()
+        assert not bank.is_offloaded and bank.vram_bytes <= bank.full_vram_bytes
+        assert all(
+            "row_offsets" not in bank.views[p].as_storage()[0]
+            and "slot_offsets" not in bank.views[p].as_storage()[0]
+            for p in ("gate_up", "down")
+        )
         with torch.inference_mode():
             assert torch.equal(moe_ffn(x, bank.views["gate_up"], bank.views["down"], bank.fetch(ids), w), y_ref)
         bank.unload()
