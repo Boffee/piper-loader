@@ -19,7 +19,7 @@ from .adapters import (
     apply_terms_in_place,
     build_adapter_plan,
 )
-from .checkpoint import FileSlice, QuantizedSpec, SafetensorsIndex, WeightSource
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
 from .host_store import (
     HostStore,
     TicketRing,
@@ -36,8 +36,7 @@ from .quantized import (
     validate_cpu_slots_if_required,
 )
 
-ModelWeightValue = WeightSource | QuantizedSpec
-WeightMapping = Mapping[str, ModelWeightValue | None] | SafetensorsIndex
+WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
 _ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 
 _DEFAULT_STREAMING_SLOTS_PER_LAYOUT = 2
@@ -212,7 +211,7 @@ def _bind_weight(
     rel_name: str,
     targets: tuple[_ParamTarget, ...],
     cur_tensor: torch.Tensor,
-    src: ModelWeightValue | None,
+    src: CheckpointValue | None,
 ) -> _BoundWeight:
     ph_shape, ph_dtype = tuple(cur_tensor.shape), cur_tensor.dtype
     if src is None:
@@ -276,7 +275,7 @@ def _expand_offload(
     return expanded, owner_map
 
 
-def _sources_equivalent(a: ModelWeightValue | None, b: ModelWeightValue | None) -> bool:
+def _sources_equivalent(a: CheckpointValue | None, b: CheckpointValue | None) -> bool:
     if a is b:
         return True
     if isinstance(a, FileSlice) and isinstance(b, FileSlice):
@@ -317,7 +316,7 @@ def _sources_equivalent(a: ModelWeightValue | None, b: ModelWeightValue | None) 
 def _collect_tied_targets(
     primary: tuple[nn.Module, str, bool, str, int],
     siblings: Sequence[tuple[nn.Module, str, bool, str, int]],
-    src: ModelWeightValue | None,
+    src: CheckpointValue | None,
     weights: WeightMapping,
     consumed: set[tuple[int, str, bool]],
     aliases: dict[str, str],

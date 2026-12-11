@@ -6,9 +6,12 @@ import ast
 import difflib
 import inspect
 import os
+import re
 import types
 import typing
 from pathlib import Path
+
+import pytest
 
 import piper_loader
 
@@ -67,6 +70,8 @@ def _format_annotation(ann: object) -> str:
         res = f"{_format_annotation(origin)}[{args}]"
     elif isinstance(ann, type):
         res = f"torch.{ann.__qualname__}" if ann.__module__ == "torch" else ann.__qualname__
+    elif isinstance(ann, typing.TypeAliasType):
+        res = ann.__name__
     else:
         res = repr(ann)
     return res
@@ -150,6 +155,8 @@ def _render_public_api() -> str:
             lines.extend(_render_class(name, obj))
         elif inspect.isfunction(obj):
             lines.append(f"def {name}{_format_signature(obj)}")
+        elif isinstance(obj, typing.TypeAliasType):
+            lines.append(f"type {name} = {_format_annotation(obj.__value__)}")
         elif isinstance(obj, types.UnionType) or typing.get_origin(obj) is not None:
             lines.append(f"type {name} = {_format_annotation(obj)}")
         else:
@@ -184,6 +191,228 @@ def test_public_api_matches_snapshot() -> None:
             "regenerate with: UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py\n\n"
             f"{diff}"
         )
+
+
+def _public_callables(sym: str, obj: object) -> list[tuple[str, object]]:
+    if inspect.isfunction(obj):
+        return [(f"piper_loader.{sym}", obj)]
+    if not inspect.isclass(obj):
+        return []
+    result: list[tuple[str, object]] = []
+    for attr_name, attr_val in obj.__dict__.items():
+        if attr_name.startswith("_") and attr_name not in PUBLIC_DUNDERS:
+            continue
+        fn = (
+            attr_val.__func__
+            if isinstance(attr_val, (classmethod, staticmethod))
+            else (attr_val.fget if isinstance(attr_val, property) else attr_val)
+        )
+        if callable(fn):
+            result.append((f"piper_loader.{sym}.{attr_name}", fn))
+    return result
+
+
+def test_public_api_signatures_are_self_contained() -> None:
+    """Block private parameter/type leaks, `Any`, and unexported type names in public APIs."""
+    exported = set(piper_loader.__all__)
+    private_param_leaks: list[str] = []
+    for sym in sorted(piper_loader.__all__):
+        obj = getattr(piper_loader, sym)
+        for qname, fn in _public_callables(sym, obj):
+            exported.update(tp.__name__ for tp in getattr(fn, "__type_params__", ()))
+            try:
+                sig = inspect.signature(fn)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            private_param_leaks.extend(
+                f"{qname}({pname})" for pname in sig.parameters if pname.startswith("_")
+            )
+    assert not private_param_leaks, (
+        "Public API callables must not expose private '_'-prefixed parameters: "
+        f"{sorted(private_param_leaks)}"
+    )
+
+    allowed_external = {
+        "AbstractContextManager",
+        "BaseException",
+        "CacheMode",
+        "CollectiveCapabilities",
+        "CollectiveMailbox",
+        "CollectiveMailboxSpecs",
+        "CollectiveOp",
+        "CollectiveTransport",
+        "False",
+        "Iterable",
+        "Iterator",
+        "Literal",
+        "Mapping",
+        "Module",
+        "ModuleList",
+        "None",
+        "Path",
+        "Protocol",
+        "QuantizedWeight",
+        "RuntimeError",
+        "Self",
+        "Sequence",
+        "Tensor",
+        "TracebackType",
+        "True",
+        "WavePlan",
+        "WeightMetadataSpec",
+    }
+    private_type_leaks: list[str] = []
+    unexported_type_refs: list[str] = []
+    for line in _render_public_api().splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(
+            ("def ", "classmethod ", "staticmethod ", "property ", "property(rw) ", "field ", "type ")
+        ):
+            continue
+        cleaned = re.sub(r"'[^']*'|\"[^\"]*\"", "", stripped)
+        private_type_leaks.extend(
+            f"{tok} in {stripped}"
+            for tok in re.findall(r"\b_[A-Za-z][A-Za-z0-9_]*\b", cleaned)
+            if not (tok.startswith("__") and tok.endswith("__"))
+        )
+        unexported_type_refs.extend(
+            f"{tok} in {stripped}"
+            for tok in re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", cleaned)
+            if tok not in exported and tok not in allowed_external and not tok.isupper()
+        )
+
+    assert not private_type_leaks, (
+        f"Public API snapshot leaks private '_'-prefixed names: {private_type_leaks}"
+    )
+    assert not unexported_type_refs, (
+        "Public API signatures reference `Any` or unexported type names "
+        "(export in __all__, narrow the type, or register an external type): "
+        f"{unexported_type_refs}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("cls", "expected_factory"),
+    [
+        (piper_loader.Adapter, "Adapter.from_state_dict"),
+        (piper_loader.FileSlice, "SafetensorsIndex"),
+        (piper_loader.GatherTicket, "IndexedFileTensor.index_select_async"),
+        (piper_loader.GpuRuntime, "GpuRuntime.auto"),
+        (piper_loader.SafetensorsIndex, "SafetensorsIndex.open"),
+    ],
+)
+def test_factory_only_types_reject_direct_init(cls: type[object], expected_factory: str) -> None:
+    """Internal handle/factory-only types must raise TypeError on direct instantiation."""
+    with pytest.raises(TypeError, match=re.escape(expected_factory)):
+        cls()
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Remove fenced code blocks and inline code spans from Markdown text."""
+    lines: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        match = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+                continue
+        if fence is None:
+            lines.append(re.sub(r"`[^`]*`", "", line))
+    return "\n".join(lines)
+
+
+def _markdown_heading_slugs(text: str) -> set[str]:
+    """Compute GitHub-compatible heading anchor slugs for a Markdown document."""
+    counts: dict[str, int] = {}
+    slugs: set[str] = set()
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        fence_match = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+            elif marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        heading_match = re.match(r"^\s*#{1,6}\s+(.+?)\s*$", line)
+        if not heading_match:
+            continue
+        raw = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", heading_match.group(1))
+        raw = raw.replace("`", "").strip().lower()
+        slug = re.sub(r"[^\w\- ]", "", raw).replace(" ", "-")
+        seen = counts.get(slug, 0)
+        counts[slug] = seen + 1
+        slugs.add(slug if seen == 0 else f"{slug}-{seen}")
+    return slugs
+
+
+def _markdown_link_violations(
+    md_path: Path,
+    text: str,
+    repo_root: Path,
+    slug_cache: dict[Path, set[str]],
+) -> list[str]:
+    """Return broken relative file paths and missing Markdown heading anchors in `md_path`."""
+    issues: list[str] = []
+    rel_src = md_path.resolve().relative_to(repo_root).as_posix()
+    for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", _strip_markdown_code(text)):
+        target = match.group(1).strip().split()[0].strip("<>")
+        if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+            continue
+        rel_path, _, anchor = target.partition("#")
+        resolved = (md_path.parent / rel_path).resolve() if rel_path else md_path.resolve()
+        if not resolved.is_relative_to(repo_root) or not resolved.exists():
+            issues.append(f"{rel_src}: broken link {target!r}")
+            continue
+        if anchor and resolved.is_file() and resolved.suffix.lower() == ".md":
+            if resolved not in slug_cache:
+                slug_cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
+            if anchor not in slug_cache[resolved]:
+                issues.append(f"{rel_src}: missing anchor #{anchor} in {target!r}")
+    return issues
+
+
+def test_markdown_links_and_anchors(tmp_path: Path) -> None:
+    """Verify every relative Markdown link and #anchor across repo docs resolves."""
+    synth_root = tmp_path.resolve()
+    target_doc = synth_root / "target.md"
+    target_doc.write_text("# Foo\n\n## Foo\n", encoding="utf-8")
+    sample_doc = synth_root / "sample.md"
+    sample_text = (
+        "[ok](target.md#foo-1) [ext](https://example.com/nope)\n"
+        "```md\n[ignored](missing.md)\n```\n"
+        "[bad file](missing.md) [bad anchor](target.md#nope)\n"
+    )
+    sample_doc.write_text(sample_text, encoding="utf-8")
+    synth_issues = _markdown_link_violations(sample_doc, sample_text, synth_root, {})
+    assert len(synth_issues) == 2
+
+    repo_root = REPO_ROOT.resolve()
+    md_files = sorted(
+        {
+            *REPO_ROOT.glob("*.md"),
+            *(REPO_ROOT / "docs").rglob("*.md"),
+            *(REPO_ROOT / ".github").rglob("*.md"),
+        }
+    )
+    assert md_files, "Expected repo Markdown files to check"
+    slug_cache: dict[Path, set[str]] = {}
+    issues = [
+        issue
+        for md_path in md_files
+        for issue in _markdown_link_violations(
+            md_path, md_path.read_text(encoding="utf-8"), repo_root, slug_cache
+        )
+    ]
+    assert not issues, f"Broken Markdown links or heading anchors: {issues}"
 
 
 def _assert_dag(graph: dict[str, frozenset[str]]) -> None:

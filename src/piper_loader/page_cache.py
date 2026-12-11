@@ -233,7 +233,11 @@ class PageCache:
         """Immutable zero-copy per-field GPU views indexed by physical slot."""
         self._require_loaded("views")
         if torch.compiler.is_compiling():
-            slab = self._dev_slab if self._cache is not None else self._dev_backing[: self._max_pages]  # type: ignore[index]
+            if self._cache is not None:
+                slab = self._dev_slab
+            else:
+                assert self._dev_backing is not None
+                slab = self._dev_backing[: self._max_pages]
             assert slab is not None
             return self._layout.make_views(slab)
         assert self._views is not None

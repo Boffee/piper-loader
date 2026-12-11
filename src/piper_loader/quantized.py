@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import cast
 
 import torch
+from piper_kernels.weights import QuantizedWeight
 
 from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec
 from .host_store import HostStore
@@ -22,7 +23,7 @@ class RegisteredQuantized:
     slot_weight_ids: tuple[int, ...]
     slot_shapes: tuple[tuple[int, ...], ...]
     slot_dtypes: tuple[torch.dtype, ...]
-    resolved_active_type: type[Any]
+    resolved_active_type: type[torch.Tensor]
     gpu_bytes: int
 
     @property
@@ -33,7 +34,7 @@ class RegisteredQuantized:
         )
 
 
-def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[Any], int]:
+def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torch.Tensor], int]:
     """Resolve true active type and GPU slot bytes using a zero-VRAM `meta` shell."""
     if spec.active_type is spec.wrapper_type:
         return spec.wrapper_type, raw_bytes
@@ -43,8 +44,11 @@ def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[Any]
         if target_type is type(shell):
             return target_type, raw_bytes
         with torch.inference_mode(False):
-            active = getattr(shell, "empty_active")(target_type, device="meta")  # noqa: B009
-        if hasattr(active, "as_storage"):
+            active = shell.empty_active(target_type, device="meta")
+        if isinstance(active, QuantizedWeight):
+            storage_map, _ = active.as_storage()
+            active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
+        elif hasattr(active, "as_storage"):
             storage_map, _ = getattr(active, "as_storage")()  # noqa: B009
             active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
         else:
@@ -87,12 +91,16 @@ def register_quantized_tensor(
     host: HostStore,
     weight: torch.Tensor,
     *,
-    active_type: type[Any] | None = None,
+    active_type: type[torch.Tensor] | None = None,
 ) -> RegisteredQuantized:
     """Register an in-memory `piper_kernels.weights.QuantizedWeight` instance in `host`."""
-    storage_map, metadata = getattr(weight, "as_storage")()  # noqa: B009
+    storage_map, metadata = (
+        weight.as_storage()
+        if isinstance(weight, QuantizedWeight)
+        else getattr(weight, "as_storage")()  # noqa: B009
+    )
     spec = QuantizedSpec(
-        wrapper_type=type(weight),
+        wrapper_type=cast(type[QuantizedWeight], type(weight)),
         storage=storage_map,
         metadata=metadata,
         active_type=active_type,
@@ -100,12 +108,13 @@ def register_quantized_tensor(
     return register_quantized(host, spec)
 
 
-def _resolve_target_type(spec: QuantizedSpec, wrapper: object) -> type[Any]:
-    return (
-        spec.active_type
-        or getattr(wrapper, "default_active_type", None)
-        or type(wrapper)
-    )
+def _resolve_target_type(spec: QuantizedSpec, wrapper: torch.Tensor) -> type[torch.Tensor]:
+    if spec.active_type is not None:
+        return spec.active_type
+    default_active = getattr(wrapper, "default_active_type", None)
+    if isinstance(default_active, type) and issubclass(default_active, torch.Tensor):
+        return default_active
+    return type(wrapper)
 
 
 def allocate_quantized_buffers(

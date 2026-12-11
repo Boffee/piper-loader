@@ -26,10 +26,13 @@ online LoRA hot-swapping for **Piper Engine**.
     `nn.Module` hooks).
   - `WeightCache` — read-only indexed weight bank (MoE experts, embeddings, LoRAs)
     backed by full VRAM when it fits or GPU-driven `piper_kernels.cache.SlotCache`
-    (`mode="exclusive"`, `policy="ewma"`, persistent inclusive scratch) when offloaded.
-    Exposes one zero-copy `views` dict (`QuantizedWeight.from_storage()` or plain
-    tensors) and Graph/compile-safe `fetch(ids) -> slot_ids`, `rebalance()`, and
-    `reset_scores()` with zero `if offloaded:` branching in models.
+    (`mode="exclusive"`, `policy="ewma"`, persistent inclusive scratch, optional
+    resident-only `pinned_items`) when offloaded. Exposes one zero-copy `views` dict
+    (`QuantizedWeight.from_storage()` or plain tensors), Graph/compile-safe
+    `fetch(ids) -> slot_ids`, `rebalance()`, `reset_scores()`, and wave streaming
+    (`plan_waves()`, `stage_wave(..., double_buffer=...)`,
+    `iter_waves(..., double_buffer=...)`, `clear_scratch()`) with zero
+    `if offloaded:` branching in models.
   - `PageCache` + `split_vram_budget` — format- and attention-agnostic read/write
     fixed-size paged cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents)
     backed by full VRAM or GPU-driven `SlotCache` (`mode="inclusive"`, `policy="s3_fifo"`).

@@ -129,16 +129,27 @@ class GatherTicket:
 
     __slots__ = ("_job", "_out", "_table", "_waited")
 
-    def __init__(
-        self,
+    _table: IndexedFileTensor
+    _job: _core.GatherJob | None
+    _out: torch.Tensor
+    _waited: bool
+
+    def __init__(self) -> None:
+        raise TypeError("Obtain GatherTicket from IndexedFileTensor.index_select_async()")
+
+    @classmethod
+    def _create(
+        cls,
         table: IndexedFileTensor,
         job: _core.GatherJob | None,
         out: torch.Tensor,
-    ) -> None:
-        self._table = table
-        self._job = job
-        self._out = out
-        self._waited = job is None
+    ) -> GatherTicket:
+        inst = object.__new__(cls)
+        inst._table = table
+        inst._job = job
+        inst._out = out
+        inst._waited = job is None
+        return inst
 
     @property
     def out(self) -> torch.Tensor:
@@ -290,7 +301,7 @@ class IndexedFileTensor:
         try:
             if job is not None and dst.device.type == "cuda" and self._copy_stream_obj is not None:
                 dst.record_stream(self._copy_stream_obj)
-            return GatherTicket(self, job, dst)
+            return GatherTicket._create(self, job, dst)
         except BaseException:
             if job is not None:
                 self._abandon(job)

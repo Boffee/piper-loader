@@ -52,8 +52,12 @@ include = ["src/piper_loader"]
 exclude = ["tests"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"
+reportIncompatibleMethodOverride = "error"
 reportMissingImports = "none"
+reportMissingTypeArgument = "error"
 reportPrivateImportUsage = "none"
+reportUnnecessaryCast = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 
 [tool.uv.sources]
 torch = [
