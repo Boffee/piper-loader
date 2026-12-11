@@ -36,7 +36,6 @@ from piper_loader import (
 from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
 from tests._helpers import (
     GPU,
-    UNIFORM_TRELLIS,
     make_int8_experts as _make_int8_experts,
     make_uniform_trellis as _make_uniform_trellis,
     make_uniform_trellis_experts as _make_uniform_trellis_experts,
@@ -490,7 +489,6 @@ def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Pat
         bank.close()
 
 
-@UNIFORM_TRELLIS
 def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) -> None:
     """Uniform Trellis (no row_offsets/slot_offsets) round-trips, slices zero-I/O, and loads via ModelLoader."""
     q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=51)
@@ -568,7 +566,6 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
             torch.testing.assert_close(w_mod.dequantize(), expected, rtol=0, atol=0)
 
 
-@UNIFORM_TRELLIS
 def test_uniform_trellis_fold_rejects_invalid_storage() -> None:
     """Omitting row_offsets on 1-D bitstreams or passing invalid uniform row_bytes fails closed."""
     q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=53)
@@ -592,7 +589,6 @@ def test_uniform_trellis_fold_rejects_invalid_storage() -> None:
 
 
 @GPU
-@UNIFORM_TRELLIS
 def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_moe_ffn(
     tmp_path: Path,
 ) -> None:

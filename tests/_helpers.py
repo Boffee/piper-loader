@@ -18,11 +18,6 @@ GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU re
 MULTI_GPU = pytest.mark.skipif(
     torch.cuda.device_count() < 2, reason="At least 2 CUDA/ROCm GPUs required"
 )
-HAS_UNIFORM_TRELLIS = "row_offsets" in ConvRotTrellisTensor.optional_tensor_data_names
-UNIFORM_TRELLIS = pytest.mark.skipif(
-    not HAS_UNIFORM_TRELLIS,
-    reason="requires piper-kernels uniform Trellis storage support (Boffee/piper-kernels#642)",
-)
 
 _ST_DTYPE: dict[torch.dtype, str] = {
     torch.bool: "BOOL",

@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 resolution-markers = [
     "sys_platform == 'linux' or sys_platform == 'win32'",
@@ -418,16 +418,16 @@ wheels = [
 
 [[package]]
 name = "piper-kernels"
-version = "0.10.0rc5"
+version = "0.10.0rc6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "triton-windows", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/c8/0b909e92ee8d2e9f87fef30e7aa22a512defe20fc1b0cee820ad96cb72fe/piper_kernels-0.10.0rc5.tar.gz", hash = "sha256:5add912b12e60c60a42fb5e6cabbb2b949e5082efce607f5fe9e164270413ee6", size = 1005116, upload-time = "2026-12-09T08:07:35.743Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b7/ae/57bfd29ba6e16965292f6dc74322052b2784730599285c22018f5d5a82ae/piper_kernels-0.10.0rc6.tar.gz", hash = "sha256:1d0a4a62d4842bd8bfa960064bb72c9c0079ac8dc0b2c2b14bc73127f68b3efd", size = 1053075, upload-time = "2026-12-11T22:49:27.596Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4f/df/690cd321807c70e2eaa5c65afbf96308da21775e12a0d73e8ec864c893b5/piper_kernels-0.10.0rc5-py3-none-any.whl", hash = "sha256:6eb7cc36d48a300c6b219be49ff4b89b7732e79f6a99303af190dd5096e3fbe9", size = 1193163, upload-time = "2026-12-09T08:07:34.279Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/c9/dfb7e99b5fe14635e401b011efede0ba7af2a27a98b6943d74ec11759a78/piper_kernels-0.10.0rc6-py3-none-any.whl", hash = "sha256:091cf216ea56dabf54ed45b12aedc57db23ca45573c540eb5431a3757a2d5c25", size = 1248181, upload-time = "2026-12-11T22:49:25.853Z" },
 ]
 
 [[package]]
@@ -450,7 +450,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "piper-kernels", specifier = ">=0.10.0rc5,<0.11" },
+    { name = "piper-kernels", specifier = ">=0.10.0rc6,<0.11" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = ">=2.15,<2.16" },
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=2.15,<2.16", index = "https://download.pytorch.org/whl/cu132" },
 ]

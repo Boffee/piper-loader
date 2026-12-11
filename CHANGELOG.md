@@ -36,7 +36,7 @@ All notable changes to Piper Loader are documented here.
   `slab_paths` / `slab_groups` / `slab_scratch_slots` / `slab_views()` / `slab_waves()` /
   `promote()` / `rebalance()` / `RebalanceResult`); pair `ModelLoader` with standalone
   `WeightCache`, `PageCache`, and `split_vram_budget()`.
-- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc4,<0.11`.
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc6,<0.11`.
 - `AlignedRegion` aligns `>= 2 MiB` Linux allocations to `2 MiB` with `MADV_HUGEPAGE`
   (accelerating `HostStore` Tier 2a slabs).
 - **Breaking:** Accelerated `IndexedFileTensor` with coalesced 4–16 KiB `ReadOp` planning,

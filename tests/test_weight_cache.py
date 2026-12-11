@@ -25,7 +25,6 @@ from piper_loader import (
 )
 from tests._helpers import (
     GPU,
-    UNIFORM_TRELLIS,
     make_custom_varrow_trellis_experts as _make_custom_varrow_trellis_experts,
     make_fake_host,
     make_int8_experts as _make_int8_experts,
@@ -1640,7 +1639,6 @@ def test_weight_cache_fixed_shape_variable_slot_packs_into_fixed_slab_cpu() -> N
         infer_and_validate_items(bad_items)
 
 
-@UNIFORM_TRELLIS
 def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path: Path) -> None:
     """Uniform 2-D Trellis experts pack into 1 fixed slab (0 offset tables, 0 arenas) on CPU/offload."""
     from piper_loader import open_checkpoint, prepare_quantized_export
