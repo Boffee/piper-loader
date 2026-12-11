@@ -28,6 +28,8 @@ from tests._helpers import (
     make_custom_varrow_trellis_experts as _make_custom_varrow_trellis_experts,
     make_fake_host,
     make_int8_experts as _make_int8_experts,
+    make_uniform_trellis as _make_uniform_trellis,
+    make_uniform_trellis_experts as _make_uniform_trellis_experts,
     make_varrow_trellis_experts as _make_varrow_trellis_experts,
     save_file,
 )
@@ -1572,3 +1574,73 @@ def test_gpu_weight_cache_pinned_items_never_evicted_and_parity() -> None:
                 )
             torch.testing.assert_close(out, moe_ffn(x2, ref_gu_dev, ref_dn_dev, req, w2), rtol=2e-2, atol=2e-2)
             assert torch.equal(bank.slot_map[32:], pinned_slots)
+
+
+def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path: Path) -> None:
+    """Uniform 2-D Trellis experts pack into 1 fixed slab (0 offset tables, 0 arenas) on CPU/offload."""
+    from piper_loader import open_checkpoint, prepare_quantized_export
+
+    def _assert_uniform_views(bank: WeightCache, expected: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
+        for idx, proj_name in enumerate(("gate_up", "down")):
+            v = bank.views[proj_name]
+            assert isinstance(v, ConvRotTrellisTensor)
+            st, _ = v.as_storage()
+            assert "row_offsets" not in st and "slot_offsets" not in st
+            if expected is not None:
+                torch.testing.assert_close(v.dequantize(), expected[idx], rtol=0, atol=0)
+
+    num_e, hidden, inter = 5, 256, 256
+    ref_gu, ref_dn, u_exps = _make_uniform_trellis_experts(
+        num_e, hidden_size=hidden, intermediate_size=inter, bytes_per_block=112, seed=211
+    )
+    refs = (ref_gu.dequantize(), ref_dn.dequantize())
+
+    # 1. In-memory uniform ConvRotTrellisTensor items pack into a single slab without row/slot offsets.
+    _, ring, host = _fake_host()
+    with WeightCache(host, u_exps, max_active=2, device="cpu", tickets=ring, pinned_items=(4,)) as bank:
+        assert bank.num_tiers == 2  # routed tier + pinned tier
+        bank.load()
+        assert not bank.is_offloaded
+        _assert_uniform_views(bank, refs)
+
+    # 2. FileSlice-backed uniform checkpoint on CPU all-VRAM + meta offloaded planning (exclusive & inclusive).
+    flat, meta = prepare_quantized_export(
+        {f"e{e}.{p}": u_exps[e][p] for e in range(num_e) for p in ("gate_up", "down")}
+    )
+    ckpt = tmp_path / "uniform_bank.safetensors"
+    save_file(flat, ckpt, metadata=meta)
+    opened = open_checkpoint(ckpt)
+    fs_exps = [{"gate_up": opened[f"e{e}.gate_up"], "down": opened[f"e{e}.down"]} for e in range(num_e)]
+    _, _, var_same_exps = _make_varrow_trellis_experts(
+        num_e, hidden_size=hidden, intermediate_size=inter, widths_pattern=(112, 112), seed=214
+    )
+    with (
+        WeightCache(host, fs_exps, max_active=2, device="cpu", tickets=ring) as bank_fs,
+        WeightCache(host, var_same_exps, max_active=2, device="cpu", tickets=ring) as bank_var,
+    ):
+        assert bank_fs.num_tiers == 1
+        assert bank_fs.full_vram_bytes < bank_var.full_vram_bytes
+        assert bank_fs.min_vram_bytes < bank_var.min_vram_bytes
+        bank_fs.load()
+        _assert_uniform_views(bank_fs, refs)
+    for mode in ("exclusive", "inclusive"):
+        with WeightCache(host, fs_exps, max_active=2, device="meta", tickets=ring, mode=mode) as bank_meta:
+            assert bank_meta.num_tiers == 1
+            bank_meta.load(vram_bytes=bank_meta.min_vram_bytes)
+            assert bank_meta.is_offloaded and bank_meta.vram_bytes <= bank_meta.min_vram_bytes
+            _assert_uniform_views(bank_meta)
+
+    # 3. Negative guards: mixed uniform rates across experts & mixing uniform with variable-row fail closed.
+    diff_rate = _make_uniform_trellis(
+        rows=2 * inter, cols=hidden, block_size=256, group_size=64, bytes_per_block=80, seed=212
+    )
+    with pytest.raises(ValueError, match="inconsistent shapes"):
+        WeightCache(
+            host,
+            [u_exps[0], {"gate_up": diff_rate, "down": u_exps[1]["down"]}],
+            device="cpu",
+            tickets=ring,
+        )
+    _, _, var_exps = _make_varrow_trellis_experts(1, hidden_size=hidden, intermediate_size=inter, seed=213)
+    with pytest.raises(ValueError, match="incompatible with item 0"):
+        WeightCache(host, [u_exps[0], var_exps[0]], device="cpu", tickets=ring)

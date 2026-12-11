@@ -248,3 +248,65 @@ def make_varrow_trellis_experts(
         group_size=group_size,
         seed=seed,
     )
+
+
+def make_uniform_trellis(
+    rows: int = 32,
+    cols: int = 1024,
+    *,
+    block_size: int = 256,
+    group_size: int = 64,
+    bytes_per_block: int = 112,
+    seed: int = 3,
+) -> ConvRotTrellisTensor:
+    """Construct a 2-D uniform `ConvRotTrellisTensor` without `row_offsets`."""
+    gen = torch.Generator().manual_seed(seed)
+    blocks_per_row = cols // block_size
+    row_bytes = blocks_per_row * bytes_per_block
+    return ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": torch.randint(0, 256, (rows, row_bytes), dtype=torch.uint8, generator=gen),
+            "block_scales": torch.randint(
+                1, 64, (rows, blocks_per_row), dtype=torch.uint8, generator=gen
+            ),
+            "scale": torch.rand((rows, 1), dtype=torch.float32, generator=gen) + 0.1,
+        },
+        {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
+    )
+
+
+def make_uniform_trellis_experts(
+    num_experts: int,
+    *,
+    hidden_size: int = 256,
+    intermediate_size: int = 256,
+    block_size: int = 256,
+    group_size: int = 64,
+    bytes_per_block: int = 112,
+    seed: int = 29,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, ConvRotTrellisTensor]]]:
+    """Construct 3-D uniform `ConvRotTrellisTensor` reference pair + per-expert 2-D uniform dicts."""
+    gen = torch.Generator().manual_seed(seed)
+    meta = {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16}
+
+    def _proj(out_f: int, in_f: int) -> tuple[ConvRotTrellisTensor, list[ConvRotTrellisTensor]]:
+        blocks = in_f // block_size
+        row_bytes = blocks * bytes_per_block
+        bs = torch.randint(0, 256, (num_experts, out_f, row_bytes), dtype=torch.uint8, generator=gen)
+        bscales = torch.randint(1, 64, (num_experts, out_f, blocks), dtype=torch.uint8, generator=gen)
+        scales = torch.rand((num_experts, out_f, 1), dtype=torch.float32, generator=gen) + 0.1
+        ref = ConvRotTrellisTensor.from_storage(
+            {"bitstreams": bs, "block_scales": bscales, "scale": scales}, meta
+        )
+        per_expert = [
+            ConvRotTrellisTensor.from_storage(
+                {"bitstreams": bs[e], "block_scales": bscales[e], "scale": scales[e]}, meta
+            )
+            for e in range(num_experts)
+        ]
+        return ref, per_expert
+
+    ref_gu, per_gu = _proj(2 * intermediate_size, hidden_size)
+    ref_dn, per_dn = _proj(hidden_size, intermediate_size)
+    experts = [{"gate_up": per_gu[e], "down": per_dn[e]} for e in range(num_experts)]
+    return ref_gu, ref_dn, experts

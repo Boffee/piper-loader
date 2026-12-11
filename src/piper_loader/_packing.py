@@ -418,7 +418,10 @@ def _process_quantized_column(
     var_slots: list[tuple[str, str, int]] = []
     for sn in slot_keys:
         col = [sp.storage[sn] for sp in specs]
-        if sn in var_map:
+        # Only 1-D ragged variable-byte slots (e.g. variable-row Trellis bitstreams) need a
+        # secondary payload arena + slot_offsets table; fixed-shape N-D slots (e.g. uniform
+        # 2-D Trellis [out, row_bytes] bitstreams) pack directly into the 1-DMA fixed slab.
+        if sn in var_map and len(col[0].shape) == 1:
             for i, s in enumerate(col):
                 dt, sh = s.dtype, tuple(s.shape)
                 if dt is not torch.uint8 or len(sh) != 1 or sh[0] <= 0:
