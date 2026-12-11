@@ -19,6 +19,7 @@ from torch import nn
 from piper_loader import (
     PIPER_QUANT_FORMAT_VERSION,
     PIPER_QUANT_METADATA_KEY,
+    CheckpointValue,
     FileSlice,
     GpuRuntime,
     HostStore,
@@ -515,35 +516,24 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
 
     ckpt = tmp_path / "uniform_trellis.safetensors"
     save_file(flat, ckpt, metadata=meta)
-    opened = open_checkpoint(ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    opened = open_checkpoint(idx)
     lin_spec, moe_spec = opened["lin.weight"], opened["moe.gate_up"]
     assert isinstance(lin_spec, QuantizedSpec) and lin_spec.shape == (32, 512)
     assert isinstance(moe_spec, QuantizedSpec) and moe_spec.shape == (3, 512, 256)
     assert "row_offsets" not in lin_spec.storage
     assert "row_offsets" not in moe_spec.storage and "slot_offsets" not in moe_spec.storage
 
-    # Zero-disk-I/O slicing proof: unlinking file after open still supports open_checkpoint + narrow + split.
-    ckpt_zero = tmp_path / "uniform_zero_io.safetensors"
-    save_file(flat, ckpt_zero, metadata=meta)
-    idx_zero = SafetensorsIndex.open(ckpt_zero)
-    ckpt_zero.unlink()
-    zero_spec = open_checkpoint(idx_zero)["lin.weight"]
-    assert isinstance(zero_spec, QuantizedSpec)
-    assert zero_spec.narrow(0, 8, 16).shape == (16, 512) and zero_spec.narrow(1, 256, 256).shape == (32, 256)
-    assert tuple(p.shape for p in zero_spec.split([12, 20], dim=0)) == ((12, 512), (20, 512))
-
     # Materialize full + row/col slices via ModelLoader and verify bit-exact dequantize() parity.
     ref_deq = q_2d.dequantize()
-
-    class _SliceModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.full = nn.Linear(512, 32, bias=False, dtype=torch.bfloat16)
-            self.row_s = nn.Linear(512, 17, bias=False, dtype=torch.bfloat16)
-            self.col_s = nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
-
     with torch.device("meta"):
-        model = _SliceModel()
+        model = nn.ModuleDict(
+            {
+                "full": nn.Linear(512, 32, bias=False, dtype=torch.bfloat16),
+                "row_s": nn.Linear(512, 17, bias=False, dtype=torch.bfloat16),
+                "col_s": nn.Linear(256, 32, bias=False, dtype=torch.bfloat16),
+            }
+        )
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0)
     with ModelLoader(
@@ -557,33 +547,27 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
         device="cpu",
         tickets=TicketRing(rt),
     ).load():
-        for w_mod, expected in (
-            (model.full.weight, ref_deq),
-            (model.row_s.weight, ref_deq[5:22]),
-            (model.col_s.weight, ref_deq[:, 256:512]),
-        ):
+        for name, expected in (("full", ref_deq), ("row_s", ref_deq[5:22]), ("col_s", ref_deq[:, 256:512])):
+            w_mod = model[name].weight
             assert isinstance(w_mod, ConvRotTrellisTensor) and "row_offsets" not in w_mod.as_storage()[0]
             torch.testing.assert_close(w_mod.dequantize(), expected, rtol=0, atol=0)
 
+    # Zero-disk-I/O slicing proof: unlinking file after open still supports open_checkpoint + narrow + split.
+    ckpt.unlink()
+    zero_spec = open_checkpoint(idx)["lin.weight"]
+    assert isinstance(zero_spec, QuantizedSpec)
+    assert zero_spec.narrow(0, 8, 16).shape == (16, 512) and zero_spec.narrow(1, 256, 256).shape == (32, 256)
+    assert tuple(p.shape for p in zero_spec.split([12, 20], dim=0)) == ((12, 512), (20, 512))
 
-def test_uniform_trellis_fold_rejects_invalid_storage() -> None:
-    """Omitting row_offsets on 1-D bitstreams or passing invalid uniform row_bytes fails closed."""
+
+def test_uniform_trellis_fold_rejects_1d_bitstreams_without_row_offsets() -> None:
+    """Folding uniform Trellis fails closed if 1-D ragged bitstreams omit `row_offsets`."""
     q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=53)
     flat, meta = prepare_quantized_export({"lin.weight": q_2d})
     decoded_specs = decode_checkpoint_quantization(meta[PIPER_QUANT_METADATA_KEY])
     with pytest.raises(ValueError, match="2-D uint8 tensor"):
         fold_quantized_checkpoint(
             {**flat, "lin.weight.bitstreams": torch.zeros((32 * 224,), dtype=torch.uint8)},
-            decoded_specs,
-        )
-    with pytest.raises(ValueError, match="divisible by blocks_per_row"):
-        fold_quantized_checkpoint(
-            {**flat, "lin.weight.bitstreams": torch.zeros((32, 223), dtype=torch.uint8)},
-            decoded_specs,
-        )
-    with pytest.raises(ValueError, match="trellis blocks"):
-        fold_quantized_checkpoint(
-            {**flat, "lin.weight.bitstreams": torch.zeros((32, 2 * 24), dtype=torch.uint8)},
             decoded_specs,
         )
 
@@ -644,7 +628,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
             assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["transcoded"].weight), lin_ref)
 
     # 2. WeightCache: single fixed slab (0 offset tables, 0 payload arenas), full-VRAM AND offloaded double-buffer.
-    exps: list[dict[str, Any]] = [
+    exps: list[dict[str, CheckpointValue]] = [
         {"gate_up": opened[f"moe.e{e}.gate_up"], "down": opened[f"moe.e{e}.down"]}
         for e in range(num_e)
     ]

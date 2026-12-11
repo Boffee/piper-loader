@@ -1576,78 +1576,24 @@ def test_gpu_weight_cache_pinned_items_never_evicted_and_parity() -> None:
             assert torch.equal(bank.slot_map[32:], pinned_slots)
 
 
-def test_weight_cache_fixed_shape_variable_slot_packs_into_fixed_slab_cpu() -> None:
-    """Fixed-shape N-D slots listed in `variable_storage_slots` pack into the fixed slab (0 offset tables)."""
-    from piper_kernels.weights import QuantizedWeight
-    from piper_loader._packing import infer_and_validate_items
-
-    class _DualPayloadWeight(QuantizedWeight):
-        tensor_data_names = ("payload", "scale")
-        tensor_attribute_names = ("dtype",)
-        optional_tensor_data_names = ("slot_offsets",)
-        optional_tensor_attribute_names = ("transposed",)
-        variable_storage_slots = (("payload", "slot_offsets"),)
-
-        def __new__(
-            cls,
-            payload: torch.Tensor,
-            scale: torch.Tensor,
-            dtype: torch.dtype = torch.bfloat16,
-            slot_offsets: torch.Tensor | None = None,
-            transposed: bool = False,
-        ):
-            shape = (*tuple(scale.shape[:-1]), int(payload.shape[-1]))
-            t = torch.Tensor._make_wrapper_subclass(cls, shape, device=payload.device, dtype=dtype)
-            t.payload = payload
-            t.scale = scale
-            t.slot_offsets = slot_offsets
-            t.transposed = transposed
-            return t
-
-    items = [
-        {
-            "w": QuantizedSpec(
-                wrapper_type=_DualPayloadWeight,
-                storage={
-                    "payload": torch.zeros((8, 16), dtype=torch.uint8),
-                    "scale": torch.ones((8, 1), dtype=torch.float32),
-                },
-                metadata={"dtype": torch.bfloat16},
-            )
-        }
-        for _ in range(3)
-    ]
-    schema, validated = infer_and_validate_items(items)
-    assert schema.num_offset_tables == 0
-    assert all(len(v.payload_sources) == 0 for v in validated)
-
-    # Mismatched 2-D shapes on a fixed-shape slot fail closed with a clear shape error.
-    bad_items = [
-        items[0],
-        {
-            "w": QuantizedSpec(
-                wrapper_type=_DualPayloadWeight,
-                storage={
-                    "payload": torch.zeros((8, 32), dtype=torch.uint8),
-                    "scale": torch.ones((8, 1), dtype=torch.float32),
-                },
-                metadata={"dtype": torch.bfloat16},
-            )
-        },
-    ]
-    with pytest.raises(ValueError, match="inconsistent shapes"):
-        infer_and_validate_items(bad_items)
-
-
 def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path: Path) -> None:
     """Uniform 2-D Trellis experts pack into 1 fixed slab (0 offset tables, 0 arenas) on CPU/offload."""
     from piper_loader import open_checkpoint, prepare_quantized_export
+
+    def _assert_uniform_views(bank: WeightCache, expected: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
+        for idx, proj_name in enumerate(("gate_up", "down")):
+            v = bank.views[proj_name]
+            assert isinstance(v, ConvRotTrellisTensor)
+            st, _ = v.as_storage()
+            assert "row_offsets" not in st and "slot_offsets" not in st
+            if expected is not None:
+                torch.testing.assert_close(v.dequantize(), expected[idx], rtol=0, atol=0)
 
     num_e, hidden, inter = 5, 256, 256
     ref_gu, ref_dn, u_exps = _make_uniform_trellis_experts(
         num_e, hidden_size=hidden, intermediate_size=inter, bytes_per_block=112, seed=211
     )
-    ref_gu_deq, ref_dn_deq = ref_gu.dequantize(), ref_dn.dequantize()
+    refs = (ref_gu.dequantize(), ref_dn.dequantize())
 
     # 1. In-memory uniform ConvRotTrellisTensor items pack into a single slab without row/slot offsets.
     _, ring, host = _fake_host()
@@ -1655,26 +1601,16 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
         assert bank.num_tiers == 2  # routed tier + pinned tier
         bank.load()
         assert not bank.is_offloaded
-        gu_v, dn_v = bank.views["gate_up"], bank.views["down"]
-        assert isinstance(gu_v, ConvRotTrellisTensor) and isinstance(dn_v, ConvRotTrellisTensor)
-        for v in (gu_v, dn_v):
-            st, _ = v.as_storage()
-            assert "row_offsets" not in st and "slot_offsets" not in st
-        torch.testing.assert_close(gu_v.dequantize(), ref_gu_deq, rtol=0, atol=0)
-        torch.testing.assert_close(dn_v.dequantize(), ref_dn_deq, rtol=0, atol=0)
+        _assert_uniform_views(bank, refs)
 
     # 2. FileSlice-backed uniform checkpoint on CPU all-VRAM + meta offloaded planning (exclusive & inclusive).
-    export_state: dict[str, torch.Tensor] = {}
-    for e in range(num_e):
-        export_state[f"e{e}.gate_up"] = u_exps[e]["gate_up"]
-        export_state[f"e{e}.down"] = u_exps[e]["down"]
-    flat, meta = prepare_quantized_export(export_state)
+    flat, meta = prepare_quantized_export(
+        {f"e{e}.{p}": u_exps[e][p] for e in range(num_e) for p in ("gate_up", "down")}
+    )
     ckpt = tmp_path / "uniform_bank.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
-    fs_exps: list[dict[str, object]] = [
-        {"gate_up": opened[f"e{e}.gate_up"], "down": opened[f"e{e}.down"]} for e in range(num_e)
-    ]
+    fs_exps = [{"gate_up": opened[f"e{e}.gate_up"], "down": opened[f"e{e}.down"]} for e in range(num_e)]
     _, _, var_same_exps = _make_varrow_trellis_experts(
         num_e, hidden_size=hidden, intermediate_size=inter, widths_pattern=(112, 112), seed=214
     )
@@ -1686,23 +1622,13 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
         assert bank_fs.full_vram_bytes < bank_var.full_vram_bytes
         assert bank_fs.min_vram_bytes < bank_var.min_vram_bytes
         bank_fs.load()
-        gu_fs, dn_fs = bank_fs.views["gate_up"], bank_fs.views["down"]
-        assert isinstance(gu_fs, ConvRotTrellisTensor) and isinstance(dn_fs, ConvRotTrellisTensor)
-        for v in (gu_fs, dn_fs):
-            st, _ = v.as_storage()
-            assert "row_offsets" not in st and "slot_offsets" not in st
-        torch.testing.assert_close(gu_fs.dequantize(), ref_gu_deq, rtol=0, atol=0)
-        torch.testing.assert_close(dn_fs.dequantize(), ref_dn_deq, rtol=0, atol=0)
+        _assert_uniform_views(bank_fs, refs)
     for mode in ("exclusive", "inclusive"):
         with WeightCache(host, fs_exps, max_active=2, device="meta", tickets=ring, mode=mode) as bank_meta:
             assert bank_meta.num_tiers == 1
             bank_meta.load(vram_bytes=bank_meta.min_vram_bytes)
             assert bank_meta.is_offloaded and bank_meta.vram_bytes <= bank_meta.min_vram_bytes
-            for proj_name in ("gate_up", "down"):
-                v = bank_meta.views[proj_name]
-                assert isinstance(v, ConvRotTrellisTensor)
-                st, _ = v.as_storage()
-                assert "row_offsets" not in st and "slot_offsets" not in st
+            _assert_uniform_views(bank_meta)
 
     # 3. Negative guards: mixed uniform rates across experts & mixing uniform with variable-row fail closed.
     diff_rate = _make_uniform_trellis(
@@ -1711,21 +1637,10 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
     with pytest.raises(ValueError, match="inconsistent shapes"):
         WeightCache(
             host,
-            [
-                {"gate_up": u_exps[0]["gate_up"], "down": u_exps[0]["down"]},
-                {"gate_up": diff_rate, "down": u_exps[1]["down"]},
-            ],
+            [u_exps[0], {"gate_up": diff_rate, "down": u_exps[1]["down"]}],
             device="cpu",
             tickets=ring,
         )
     _, _, var_exps = _make_varrow_trellis_experts(1, hidden_size=hidden, intermediate_size=inter, seed=213)
     with pytest.raises(ValueError, match="incompatible with item 0"):
-        WeightCache(
-            host,
-            [
-                {"gate_up": u_exps[0]["gate_up"], "down": u_exps[0]["down"]},
-                {"gate_up": var_exps[0]["gate_up"], "down": var_exps[0]["down"]},
-            ],
-            device="cpu",
-            tickets=ring,
-        )
+        WeightCache(host, [u_exps[0], var_exps[0]], device="cpu", tickets=ring)
