@@ -75,6 +75,15 @@ All notable changes to Piper Loader are documented here.
     `RegisteredQuantized`, `allocate_quantized_buffers`, `register_quantized`,
     `register_quantized_tensor`) from top-level `piper_loader.__all__` (still available in
     `piper_loader.adapters` and `piper_loader.quantized`).
+- **Breaking:** Tightened the public Python API to be self-contained and zero-`Any`:
+  re-exported `MappedHostBuffer` and `WeightMapping` from top-level `piper_loader`, unified
+  `Adapter.from_state_dict()`, `ModelLoader`, and `WeightCache` onto `CheckpointValue`
+  (removing duplicate `AdapterValue`, `ModelWeightValue`, and `WeightCacheSource` aliases),
+  hid direct `__init__()` behind `TypeError` on factory-only types (`Adapter`, `FileSlice`,
+  `GatherTicket`, `GpuRuntime`, `SafetensorsIndex`), narrowed `QuantizedSpec` to
+  `type[QuantizedWeight]` / `Mapping[str, object]` / `type[torch.Tensor]` (retiring legacy
+  GGUF `default_active_type` probing), and aligned `CollectiveGroup.__enter__`/`__exit__`
+  signatures with the other context managers.
 
 ### Removed
 

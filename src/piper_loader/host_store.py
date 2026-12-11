@@ -7,11 +7,11 @@ import threading
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 
 from . import _core
+from ._core import MappedHostBuffer
 from .checkpoint import FileSlice, WeightSource, bytes_to_cpu_tensor
 
 
@@ -102,28 +102,36 @@ def current_stream_handle(device: torch.device) -> int:
 class GpuRuntime:
     """Runtime-loaded CUDA/ROCm backend or deterministic CPU `fake()` test runtime."""
 
-    def __init__(self, raw: _core.GpuRuntime) -> None:
-        self._raw = raw
+    _raw: _core.GpuRuntime
+
+    def __init__(self) -> None:
+        raise TypeError("Construct GpuRuntime via GpuRuntime.auto(), .cuda(), .hip(), or .fake()")
+
+    @classmethod
+    def _from_raw(cls, raw: _core.GpuRuntime) -> GpuRuntime:
+        inst = object.__new__(cls)
+        inst._raw = raw
+        return inst
 
     @classmethod
     def auto(cls) -> GpuRuntime:
         if getattr(torch.version, "hip", None) is not None:
-            return cls(_core.GpuRuntime.hip())
+            return cls._from_raw(_core.GpuRuntime.hip())
         if getattr(torch.version, "cuda", None) is not None:
-            return cls(_core.GpuRuntime.cuda())
-        return cls(_core.GpuRuntime.auto())
+            return cls._from_raw(_core.GpuRuntime.cuda())
+        return cls._from_raw(_core.GpuRuntime.auto())
 
     @classmethod
     def cuda(cls) -> GpuRuntime:
-        return cls(_core.GpuRuntime.cuda())
+        return cls._from_raw(_core.GpuRuntime.cuda())
 
     @classmethod
     def hip(cls) -> GpuRuntime:
-        return cls(_core.GpuRuntime.hip())
+        return cls._from_raw(_core.GpuRuntime.hip())
 
     @classmethod
     def fake(cls) -> GpuRuntime:
-        return cls(_core.GpuRuntime.fake())
+        return cls._from_raw(_core.GpuRuntime.fake())
 
     @property
     def backend(self) -> str:
@@ -144,7 +152,7 @@ class GpuRuntime:
     def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None:
         self._raw.device_enable_peer_access(device_id, peer_device_id)
 
-    def alloc_mapped_host(self, size: int) -> _core.MappedHostBuffer:
+    def alloc_mapped_host(self, size: int) -> MappedHostBuffer:
         return self._raw.alloc_mapped_host(size)
 
     def fake_stats(self) -> dict[str, int]:
@@ -406,5 +414,4 @@ class HostStore:
 
     @property
     def stats(self) -> HostStoreStats:
-        d: dict[str, Any] = self._raw.stats()
-        return HostStoreStats(**d)
+        return HostStoreStats(**self._raw.stats())

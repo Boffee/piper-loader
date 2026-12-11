@@ -176,9 +176,9 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
     idx = SafetensorsIndex.open(ckpt)
 
     # Non-uniform 3-span Gather layout cannot collapse to Strided2D and must be rejected.
-    gather_sl = FileSlice(
-        index=idx,
-        _raw=idx["ok"]._raw.slice_gather_elems([0, 16, 48], [16, 16, 16], [3, 16]),
+    gather_sl = FileSlice._create(
+        idx,
+        idx["ok"]._raw.slice_gather_elems([0, 16, 48], [16, 16, 16], [3, 16]),
     )
     for bad_args, match in (
         ([], "non-empty"),

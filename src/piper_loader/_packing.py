@@ -6,16 +6,15 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Protocol
 
 import torch
 from piper_kernels.cache import CacheMode, CachePolicy, SlotCache, slot_cache_storage_specs
 from piper_kernels.weights import QuantizedWeight
 
-from .checkpoint import FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
 
 FIELD_ALIGN = 64
-WeightCacheSource = WeightSource | QuantizedSpec | QuantizedWeight
 
 
 class Budgetable(Protocol):
@@ -252,7 +251,7 @@ class QuantizedProjectionLayout:
 
     name: str
     wrapper_type: type[QuantizedWeight]
-    metadata: Mapping[str, Any]
+    metadata: Mapping[str, object]
     fixed_slot_fields: tuple[tuple[str, PackedField], ...]
     variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_idx)
 
@@ -363,7 +362,7 @@ def make_weight_views(
 def _validate_quantized_column_items(
     name: str,
     wtype: type[QuantizedWeight],
-    meta: dict[str, Any],
+    meta: dict[str, object],
     specs: Sequence[QuantizedSpec],
     fixed_fields: Sequence[tuple[str, PackedField]],
     var_slots: Sequence[tuple[str, str, int]],
@@ -445,7 +444,7 @@ def _process_quantized_column(
 
 
 def infer_and_validate_items(
-    items: Sequence[Mapping[str, WeightCacheSource]],
+    items: Sequence[Mapping[str, CheckpointValue]],
 ) -> tuple[WeightRecordSchema, list[ValidatedWeightItem]]:
     """Single-pass packed schema inference, `meta`/CPU slot validation, and item normalization."""
     if not items:

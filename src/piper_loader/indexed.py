@@ -7,7 +7,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Self
+from typing import Self
 
 import torch
 
@@ -129,16 +129,27 @@ class GatherTicket:
 
     __slots__ = ("_job", "_out", "_table", "_waited")
 
-    def __init__(
-        self,
+    _table: IndexedFileTensor
+    _job: _core.GatherJob | None
+    _out: torch.Tensor
+    _waited: bool
+
+    def __init__(self) -> None:
+        raise TypeError("Obtain GatherTicket from IndexedFileTensor.index_select_async()")
+
+    @classmethod
+    def _create(
+        cls,
         table: IndexedFileTensor,
         job: _core.GatherJob | None,
         out: torch.Tensor,
-    ) -> None:
-        self._table = table
-        self._job = job
-        self._out = out
-        self._waited = job is None
+    ) -> GatherTicket:
+        inst = object.__new__(cls)
+        inst._table = table
+        inst._job = job
+        inst._out = out
+        inst._waited = job is None
+        return inst
 
     @property
     def out(self) -> torch.Tensor:
@@ -192,7 +203,7 @@ class IndexedFileTensor:
         self.tickets = _resolve_indexed_tickets(self.device, host, tickets)
         if self.device.type == "cuda":
             with self._device_ctx():
-                self._copy_stream_obj: Any = torch.cuda.Stream(device=self.device)
+                self._copy_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
         else:
             self._copy_stream_obj = None
 
@@ -207,7 +218,7 @@ class IndexedFileTensor:
         self._row_shape: tuple[int, ...] = self._shape[1:]
         self._dtype: torch.dtype = torch_dtype_from_name(self._raw.dtype)
 
-    def _device_ctx(self) -> contextlib.AbstractContextManager[Any]:
+    def _device_ctx(self) -> contextlib.AbstractContextManager[object]:
         return torch.cuda.device(self.device) if self.device.type == "cuda" else contextlib.nullcontext()
 
     def _copy_stream_handle(self) -> int:
@@ -290,7 +301,7 @@ class IndexedFileTensor:
         try:
             if job is not None and dst.device.type == "cuda" and self._copy_stream_obj is not None:
                 dst.record_stream(self._copy_stream_obj)
-            return GatherTicket(self, job, dst)
+            return GatherTicket._create(self, job, dst)
         except BaseException:
             if job is not None:
                 self._abandon(job)
@@ -343,8 +354,7 @@ class IndexedFileTensor:
 
     @property
     def stats(self) -> IndexedFileTensorStats:
-        d: dict[str, Any] = self._raw.stats()
-        return IndexedFileTensorStats(**d)
+        return IndexedFileTensorStats(**self._raw.stats())
 
     @property
     def is_closed(self) -> bool:

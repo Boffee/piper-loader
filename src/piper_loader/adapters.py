@@ -9,13 +9,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
+from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
-from .checkpoint import FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
 from .quantized import allocate_quantized_buffers, register_quantized, transcode_staged_on_stream
 
 AdapterStrength = float | Mapping[str, float]
-AdapterValue = WeightSource | QuantizedSpec
 
 _ADAPTER_UID_COUNTER = itertools.count(1)
 
@@ -34,7 +34,7 @@ class LoRAPair:
 @dataclass(frozen=True, slots=True)
 class TargetContribution:
     lora: LoRAPair | None = None
-    dense: AdapterValue | None = None
+    dense: CheckpointValue | None = None
 
 
 def _validate_strength_value(val: object) -> float:
@@ -92,22 +92,33 @@ def _read_scalar_float(src: WeightSource) -> float:
 class Adapter:
     """Immutable reusable host adapter (LoRA pairs, full-rank deltas, or quantized `meta` weights)."""
 
-    def __init__(
-        self,
+    _uid: int
+    _targets: dict[str, TargetContribution]
+    allow_partial_targets: bool
+    name: str
+
+    def __init__(self) -> None:
+        raise TypeError("Construct Adapter via Adapter.from_state_dict()")
+
+    @classmethod
+    def _create(
+        cls,
         targets: Mapping[str, TargetContribution],
         *,
         allow_partial_targets: bool = False,
         name: str = "",
-    ) -> None:
-        self._uid: int = next(_ADAPTER_UID_COUNTER)
-        self.targets: dict[str, TargetContribution] = dict(targets)
-        self.allow_partial_targets = allow_partial_targets
-        self.name = name
+    ) -> Adapter:
+        inst = object.__new__(cls)
+        inst._uid = next(_ADAPTER_UID_COUNTER)
+        inst._targets = dict(targets)
+        inst.allow_partial_targets = allow_partial_targets
+        inst.name = name
+        return inst
 
     @classmethod
     def from_state_dict(
         cls,
-        state_dict: Mapping[str, AdapterValue],
+        state_dict: Mapping[str, CheckpointValue],
         *,
         allow_partial_targets: bool = False,
         name: str = "",
@@ -116,7 +127,7 @@ class Adapter:
         lora_a_map: dict[str, WeightSource] = {}
         lora_b_map: dict[str, WeightSource] = {}
         alpha_map: dict[str, WeightSource] = {}
-        dense_map: dict[str, AdapterValue] = {}
+        dense_map: dict[str, CheckpointValue] = {}
 
         for key, val in state_dict.items():
             if key.endswith(_LORA_A_SUFFIX):
@@ -163,14 +174,14 @@ class Adapter:
                 lora=lora_pair,
                 dense=dense_map.get(target_name),
             )
-        return cls(targets, allow_partial_targets=allow_partial_targets, name=name)
+        return cls._create(targets, allow_partial_targets=allow_partial_targets, name=name)
 
 
 @dataclass(frozen=True, slots=True)
 class PlannedTerm:
     strength: float
     lora: LoRAPair | None
-    dense: AdapterValue | None
+    dense: CheckpointValue | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +215,7 @@ def build_adapter_plan(
 
     for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
         hasher.update(f"a:{idx}:{adapter._uid}:".encode())
-        for param_name, contrib in sorted(adapter.targets.items()):
+        for param_name, contrib in sorted(adapter._targets.items()):
             eff = resolve_path_strength(param_name, strength)
             if eff == 0.0:
                 continue
@@ -286,10 +297,9 @@ def apply_terms_in_place(
         )
 
     # Quantized `piper_kernels.weights.QuantizedWeight` targets.
-    caps = getattr(target, "capabilities", None)
-    if caps is not None:
+    if isinstance(target, QuantizedWeight):
         return _apply_quantized_terms(
-            target, terms, caps=caps, host=host, tickets=tickets, stream=stream
+            target, terms, caps=target.capabilities, host=host, tickets=tickets, stream=stream
         )
 
     if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -328,10 +338,10 @@ def apply_terms_in_place(
 
 
 def _apply_quantized_terms(
-    target: torch.Tensor,
+    target: QuantizedWeight,
     terms: Sequence[PlannedTerm],
     *,
-    caps: object,
+    caps: WeightCapabilities,
     host: HostStore | None,
     tickets: TicketRing | None,
     stream: int,
@@ -341,7 +351,7 @@ def _apply_quantized_terms(
     with torch.inference_mode(False), torch.no_grad():
         for term in terms:
             if term.lora is not None:
-                if not getattr(caps, "addmm_update", False):
+                if not caps.addmm_update:
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support LoRA merge."
                     )
@@ -367,7 +377,7 @@ def _apply_quantized_terms(
                     )
                 target.addmm_(b, a, alpha=term.strength * term.lora.scale)
             if term.dense is not None:
-                if isinstance(term.dense, QuantizedSpec) or not getattr(caps, "add_update", False):
+                if isinstance(term.dense, QuantizedSpec) or not caps.add_update:
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support dense merge."
                     )

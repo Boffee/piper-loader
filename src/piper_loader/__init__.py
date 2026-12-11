@@ -1,7 +1,7 @@
 """Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, GPU WeightCache, and PageCache."""
 
-from ._core import CheckpointError
-from ._packing import Budgetable, WeightCacheSource, split_vram_budget
+from ._core import CheckpointError, MappedHostBuffer
+from ._packing import Budgetable, split_vram_budget
 from .adapters import (
     Adapter,
     AdapterStrength,
@@ -31,7 +31,7 @@ from .host_store import (
     resolve_device,
 )
 from .indexed import GatherTicket, IndexedFileTensor, IndexedFileTensorStats
-from .model_loader import ModelLoader, ModelLoaderStats, stream, use
+from .model_loader import ModelLoader, ModelLoaderStats, WeightMapping, stream, use
 from .page_cache import PageCache, PageStaging
 from .weight_cache import WeightCache
 
@@ -52,6 +52,7 @@ __all__ = [
     "HostStoreStats",
     "IndexedFileTensor",
     "IndexedFileTensorStats",
+    "MappedHostBuffer",
     "ModelLoader",
     "ModelLoaderStats",
     "PageCache",
@@ -60,7 +61,7 @@ __all__ = [
     "SafetensorsIndex",
     "TicketRing",
     "WeightCache",
-    "WeightCacheSource",
+    "WeightMapping",
     "WeightSource",
     "decode_checkpoint_quantization",
     "default_host_budgets",

@@ -1,6 +1,8 @@
 class Adapter:
-  classmethod from_state_dict(cls, state_dict: Mapping[str, AdapterValue], *, allow_partial_targets: bool = False, name: str = '') -> Adapter
-  def __init__(self, targets: Mapping[str, TargetContribution], *, allow_partial_targets: bool = False, name: str = '') -> None
+  classmethod from_state_dict(cls, state_dict: Mapping[str, CheckpointValue], *, allow_partial_targets: bool = False, name: str = '') -> Adapter
+  def __init__(self) -> None
+  field allow_partial_targets: bool
+  field name: str
 type AdapterStrength = float | Mapping[str, float]
 class Budgetable(Protocol):
   property full_vram_bytes -> int
@@ -8,8 +10,8 @@ class Budgetable(Protocol):
 class CheckpointError(RuntimeError):
 type CheckpointValue = torch.Tensor | FileSlice | QuantizedSpec
 class CollectiveGroup:
-  def __enter__(self) -> CollectiveGroup
-  def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
   def __getitem__(self, rank: int) -> CollectiveMailbox
   def __init__(self, devices: Sequence[torch.device | str | int], *, transport: CollectiveTransportSelection = 'auto', slot_bytes: int = 262144, num_slots: int = 2, max_blocks: int = 16, timeout_ns: int | None = None, allow_unvalidated: bool = False, runtime: GpuRuntime | None = None, warmup: bool = False) -> None
   def __iter__(self) -> Iterator[CollectiveMailbox]
@@ -31,7 +33,7 @@ class CollectiveGroup:
   property world_size -> int
 type CollectiveTransportSelection = Literal['auto', 'p2p_push', 'host_mapped']
 class FileSlice:
-  def __init__(self, index: SafetensorsIndex, _raw: _core.TensorSlice) -> None
+  def __init__(self) -> None
   def narrow(self, dim: int, start: int, length: int) -> FileSlice
   def numel(self) -> int
   def read_bytes(self, *, max_bytes: int | None = None) -> bytes
@@ -47,15 +49,15 @@ class FileSlice:
   property offset -> int
   property shape -> tuple[int, ...]
 class GatherTicket:
-  def __init__(self, table: IndexedFileTensor, job: _core.GatherJob | None, out: torch.Tensor) -> None
+  def __init__(self) -> None
   property out -> torch.Tensor
 class GpuRuntime:
   classmethod auto(cls) -> GpuRuntime
   classmethod cuda(cls) -> GpuRuntime
   classmethod fake(cls) -> GpuRuntime
   classmethod hip(cls) -> GpuRuntime
-  def __init__(self, raw: _core.GpuRuntime) -> None
-  def alloc_mapped_host(self, size: int) -> _core.MappedHostBuffer
+  def __init__(self) -> None
+  def alloc_mapped_host(self, size: int) -> MappedHostBuffer
   def device_can_access_peer(self, device_id: int, peer_device_id: int) -> bool
   def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None
   def device_synchronize(self, device_id: int) -> None
@@ -123,6 +125,13 @@ class IndexedFileTensorStats:
   field open_files: int
   field row_bytes: int
   field total_rows: int
+class MappedHostBuffer:
+  attr host_ptr: getset_descriptor
+  attr is_closed: getset_descriptor
+  attr size: getset_descriptor
+  def close(self, /)
+  def device_pointer(self, /, device_id)
+  def zero(self, /)
 class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
@@ -177,24 +186,24 @@ class PageStaging:
   field slab: torch.Tensor
   field views: Mapping[str, torch.Tensor]
 class QuantizedSpec:
-  def __init__(self, wrapper_type: type[Any], storage: Mapping[str, WeightSource], metadata: Mapping[str, Any], active_type: type[Any] | None = None) -> None
+  def __init__(self, wrapper_type: type[QuantizedWeight], storage: Mapping[str, WeightSource], metadata: Mapping[str, object], active_type: type[torch.Tensor] | None = None) -> None
   def narrow(self, dim: int, start: int, length: int) -> QuantizedSpec
   def numel(self) -> int
   def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedSpec, ...]
-  field active_type: type[Any] | None
-  field metadata: Mapping[str, Any]
+  field active_type: type[torch.Tensor] | None
+  field metadata: Mapping[str, object]
   field storage: Mapping[str, WeightSource]
-  field wrapper_type: type[Any]
+  field wrapper_type: type[QuantizedWeight]
   property dtype -> torch.dtype
   property ndim -> int
   property needs_transcode -> bool
-  property resolved_active_type -> type[Any]
+  property resolved_active_type -> type[torch.Tensor]
   property shape -> tuple[int, ...]
 class SafetensorsIndex:
   classmethod open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex
   def __contains__(self, key: object) -> bool
   def __getitem__(self, key: str) -> FileSlice
-  def __init__(self, raw: _core.SafetensorsIndex) -> None
+  def __init__(self) -> None
   def __iter__(self) -> Iterator[str]
   def __len__(self) -> int
   def get(self, key: str) -> FileSlice | None
@@ -214,7 +223,7 @@ class TicketRing:
 class WeightCache:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, host: HostStore, items: Sequence[Mapping[str, WeightCacheSource]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15, pinned_items: Sequence[int] | None = None) -> None
+  def __init__(self, host: HostStore, items: Sequence[Mapping[str, CheckpointValue]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15, pinned_items: Sequence[int] | None = None) -> None
   def clear_scratch(self) -> None
   def close(self) -> None
   def fetch(self, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None) -> torch.Tensor
@@ -238,7 +247,7 @@ class WeightCache:
   property view_names -> tuple[str, ...]
   property views -> Mapping[str, torch.Tensor]
   property vram_bytes -> int
-type WeightCacheSource = torch.Tensor | FileSlice | QuantizedSpec | QuantizedWeight
+type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
 def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
 def default_host_budgets() -> tuple[int, int]

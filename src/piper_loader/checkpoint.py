@@ -7,14 +7,12 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn, Protocol
+from typing import NoReturn
 
 import torch
 from piper_kernels.weights import (
-    ColSlicePlan,
     GatherSlotSpan,
     QuantizedWeight,
-    RowSlicePlan,
     SlotSpan,
     StridedSlotSpan,
     WeightMetadataSpec,
@@ -97,29 +95,6 @@ def _resolve_split_sizes(sizes: int | Sequence[int], dim_size: int) -> list[int]
     raise TypeError(f"split sizes must be an int or sequence of ints; got {type(sizes).__name__}.")
 
 
-class _SliceableQuantized(Protocol):
-    @property
-    def ndim(self) -> int: ...
-    @property
-    def shape(self) -> torch.Size: ...
-    @property
-    def dtype(self) -> torch.dtype: ...
-    def row_slice_plan(
-        self,
-        start: int,
-        end: int,
-        *,
-        cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> RowSlicePlan: ...
-    def col_slice_plan(
-        self,
-        start: int,
-        end: int,
-        *,
-        cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> ColSlicePlan: ...
-
-
 def _apply_tensor_span(
     src: torch.Tensor,
     span: SlotSpan | StridedSlotSpan | GatherSlotSpan,
@@ -161,7 +136,7 @@ def _apply_slot_span(src: WeightSource, span: object) -> WeightSource:
         offs: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
         lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
         raw = src._raw.slice_gather_elems(offs, lens, list(span.shape))
-    return FileSlice(index=src.index, _raw=raw)
+    return FileSlice._create(src.index, raw)
 
 
 def bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
@@ -191,12 +166,22 @@ def read_bounded_cpu_slot(
     return src.detach().to("cpu").contiguous()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class FileSlice:
     """Handle-free byte-layout slice into an opened :class:`SafetensorsIndex`."""
 
     index: SafetensorsIndex
     _raw: _core.TensorSlice
+
+    def __init__(self) -> None:
+        raise TypeError("Obtain FileSlice from SafetensorsIndex or open_checkpoint()")
+
+    @classmethod
+    def _create(cls, index: SafetensorsIndex, raw: _core.TensorSlice) -> FileSlice:
+        inst = object.__new__(cls)
+        object.__setattr__(inst, "index", index)
+        object.__setattr__(inst, "_raw", raw)
+        return inst
 
     @property
     def file_id(self) -> int:
@@ -245,21 +230,21 @@ class FileSlice:
             dims = [_require_int(d, "shape dim") for d in shape[0]]
         else:
             dims = [_require_int(d, "shape dim") for d in shape]
-        return FileSlice(index=self.index, _raw=self._raw.reshape(dims))
+        return FileSlice._create(self.index, self._raw.reshape(dims))
 
     def narrow(self, dim: int, start: int, length: int) -> FileSlice:
         """Zero-read slice along ``dim`` (supports ``dim=0``, ``dim=1``, and negative dims)."""
         d = _require_int(dim, "dim")
         s = _require_nonneg_int(start, "start")
         ln = _require_nonneg_int(length, "length")
-        return FileSlice(index=self.index, _raw=self._raw.narrow(d, s, ln))
+        return FileSlice._create(self.index, self._raw.narrow(d, s, ln))
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileSlice, ...]:
         """Split along ``dim`` into :class:`FileSlice` parts (section sizes or chunk size)."""
         norm_dim = _normalize_dim(dim, self.ndim)
         resolved = _resolve_split_sizes(sizes, self.shape[norm_dim])
         return tuple(
-            FileSlice(index=self.index, _raw=s) for s in self._raw.split(resolved, norm_dim)
+            FileSlice._create(self.index, s) for s in self._raw.split(resolved, norm_dim)
         )
 
     def read_bytes(self, *, max_bytes: int | None = None) -> bytes:
@@ -280,12 +265,20 @@ class FileSlice:
 class SafetensorsIndex:
     """Handle-free index over a `.safetensors` file or sharded `*.safetensors.index.json`."""
 
-    def __init__(self, raw: _core.SafetensorsIndex) -> None:
-        self._raw = raw
+    _raw: _core.SafetensorsIndex
+
+    def __init__(self) -> None:
+        raise TypeError("Construct SafetensorsIndex via SafetensorsIndex.open()")
+
+    @classmethod
+    def _from_raw(cls, raw: _core.SafetensorsIndex) -> SafetensorsIndex:
+        inst = object.__new__(cls)
+        inst._raw = raw
+        return inst
 
     @classmethod
     def open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex:
-        return cls(_core.SafetensorsIndex.open(str(path), allow_external_symlinks))
+        return cls._from_raw(_core.SafetensorsIndex.open(str(path), allow_external_symlinks))
 
     def __len__(self) -> int:
         return len(self._raw)
@@ -316,11 +309,11 @@ class SafetensorsIndex:
         sl = self._raw.get(key)
         if sl is None:
             raise KeyError(key)
-        return FileSlice(index=self, _raw=sl)
+        return FileSlice._create(self, sl)
 
     def get(self, key: str) -> FileSlice | None:
         sl = self._raw.get(key)
-        return None if sl is None else FileSlice(index=self, _raw=sl)
+        return None if sl is None else FileSlice._create(self, sl)
 
 
 WeightSource = torch.Tensor | FileSlice
@@ -330,10 +323,10 @@ WeightSource = torch.Tensor | FileSlice
 class QuantizedSpec:
     """Handle-free quantized weight descriptor bridging to `piper_kernels.weights.QuantizedWeight`."""
 
-    wrapper_type: type[Any]
+    wrapper_type: type[QuantizedWeight]
     storage: Mapping[str, WeightSource]
-    metadata: Mapping[str, Any]
-    active_type: type[Any] | None = None
+    metadata: Mapping[str, object]
+    active_type: type[torch.Tensor] | None = None
     _logical_meta: tuple[tuple[int, ...], torch.dtype] | None = field(
         default=None, init=False, repr=False, compare=False, hash=False
     )
@@ -366,40 +359,26 @@ class QuantizedSpec:
         return math.prod(self.shape)
 
     @property
-    def resolved_active_type(self) -> type[Any]:
-        if self.active_type is not None:
-            return self.active_type
-        default_active = getattr(self.wrapper_type, "default_active_type", None)
-        if isinstance(default_active, type):
-            return default_active
-        if default_active is not None:
-            try:
-                resolved = getattr(self._build_meta_shell(), "default_active_type", None)
-                if isinstance(resolved, type):
-                    return resolved
-            except (NotImplementedError, RuntimeError, TypeError, ValueError):
-                pass
-        return self.wrapper_type
+    def resolved_active_type(self) -> type[torch.Tensor]:
+        return self.wrapper_type if self.active_type is None else self.active_type
 
     @property
     def needs_transcode(self) -> bool:
         return self.resolved_active_type is not self.wrapper_type
 
-    def _build_meta_shell(self) -> _SliceableQuantized:
+    def _build_meta_shell(self) -> QuantizedWeight:
         """Construct a zero-VRAM, zero-I/O `meta` wrapper shell."""
         with torch.inference_mode(False):
             meta_slots = {
                 name: torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
                 for name, src in self.storage.items()
             }
-            shell: _SliceableQuantized = self.wrapper_type.from_storage(
-                meta_slots, dict(self.metadata)
-            )
+            shell = self.wrapper_type.from_storage(meta_slots, dict(self.metadata))
         return shell
 
     def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
-        req_slots: tuple[str, ...] = getattr(self.wrapper_type, "cpu_validated_slots", ())
+        req_slots = self.wrapper_type.cpu_validated_slots
         cpu_slots = {
             name: read_bounded_cpu_slot(self.storage[name], name)
             for name in req_slots
@@ -414,12 +393,12 @@ class QuantizedSpec:
         resolved = self._read_cpu_slots() if cpu_slots is None else dict(cpu_slots)
         if resolved:
             shell = self._build_meta_shell()
-            getattr(shell, "validate_cpu_slots")(resolved)  # noqa: B009
+            shell.validate_cpu_slots(resolved)
         return resolved or {}
 
     def _apply_slice_plan(
         self,
-        shell: _SliceableQuantized,
+        shell: QuantizedWeight,
         cpu_slots: dict[str, torch.Tensor] | None,
         norm_dim: int,
         start: int,
@@ -481,8 +460,8 @@ class QuantizedSpec:
 CheckpointValue = WeightSource | QuantizedSpec
 
 
-def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+def _strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
     for k, v in pairs:
         if k in out:
             raise ValueError(f"Duplicate JSON key {k!r} in {PIPER_QUANT_METADATA_KEY!r} metadata.")

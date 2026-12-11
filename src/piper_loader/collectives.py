@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
-from typing import Literal
+from types import TracebackType
+from typing import Literal, Self
 
 import torch
 from piper_kernels.collectives import (
@@ -285,8 +286,8 @@ class CollectiveGroup:
                     state = torch.zeros(
                         self._specs.state_shape, dtype=self._specs.state_dtype, device=dev
                     )
-                    data_ptrs = torch.tensor(dptrs_per_rank[rank], dtype=torch.int64, device=dev)
-                    flag_ptrs = torch.tensor(fptrs_per_rank[rank], dtype=torch.int64, device=dev)
+                    data_ptrs = torch.tensor(dptrs_per_rank[rank], dtype=torch.int64).to(device=dev)
+                    flag_ptrs = torch.tensor(fptrs_per_rank[rank], dtype=torch.int64).to(device=dev)
                     self._states.append(state)
                     mailboxes.append(
                         CollectiveMailbox(
@@ -381,11 +382,16 @@ class CollectiveGroup:
     def __iter__(self) -> Iterator[CollectiveMailbox]:
         return iter(self.mailboxes)
 
-    def __enter__(self) -> CollectiveGroup:
+    def __enter__(self) -> Self:
         self._require_open()
         return self
 
-    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def _require_open(self) -> None:

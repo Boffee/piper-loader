@@ -22,7 +22,6 @@ from piper_kernels.cache import (
 
 from ._packing import (
     ValidatedWeightItem,
-    WeightCacheSource,
     WeightRecordSchema,
     alloc_host_slab,
     allocated_device_bytes,
@@ -37,6 +36,7 @@ from ._packing import (
     sync_if_live_cuda,
     validate_id_tensor,
 )
+from .checkpoint import CheckpointValue
 from .host_store import HostStore, TicketRing, current_stream_handle, resolve_device, resolve_ticket_ring
 
 
@@ -181,7 +181,7 @@ class WeightCache:
     def __init__(  # noqa: PLR0913 - mirrors SlotCache policy/budget configuration kwargs
         self,
         host: HostStore,
-        items: Sequence[Mapping[str, WeightCacheSource]],
+        items: Sequence[Mapping[str, CheckpointValue]],
         *,
         max_active: int = 8,
         device: torch.device | str = "cuda",
