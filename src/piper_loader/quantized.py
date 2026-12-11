@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
 
 import torch
 from piper_kernels.weights import QuantizedWeight
@@ -35,27 +34,22 @@ class RegisteredQuantized:
 
 
 def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torch.Tensor], int]:
-    """Resolve true active type and GPU slot bytes using a zero-VRAM `meta` shell."""
-    if spec.active_type is spec.wrapper_type:
-        return spec.wrapper_type, raw_bytes
+    """Resolve active target type and GPU slot bytes using a zero-VRAM `meta` shell when transcoding."""
+    target_type = spec.resolved_active_type
+    if target_type is spec.wrapper_type:
+        return target_type, raw_bytes
     try:
         shell = spec._build_meta_shell()
-        target_type = _resolve_target_type(spec, shell)
-        if target_type is type(shell):
-            return target_type, raw_bytes
         with torch.inference_mode(False):
             active = shell.empty_active(target_type, device="meta")
         if isinstance(active, QuantizedWeight):
             storage_map, _ = active.as_storage()
             active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
-        elif hasattr(active, "as_storage"):
-            storage_map, _ = getattr(active, "as_storage")()  # noqa: B009
-            active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
         else:
             active_bytes = int(active.numel() * active.element_size())
         return target_type, raw_bytes + active_bytes
     except (NotImplementedError, RuntimeError, TypeError, ValueError):
-        return spec.resolved_active_type, raw_bytes
+        return target_type, raw_bytes
 
 
 def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuantized:
@@ -89,32 +83,19 @@ def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuanti
 
 def register_quantized_tensor(
     host: HostStore,
-    weight: torch.Tensor,
+    weight: QuantizedWeight,
     *,
     active_type: type[torch.Tensor] | None = None,
 ) -> RegisteredQuantized:
     """Register an in-memory `piper_kernels.weights.QuantizedWeight` instance in `host`."""
-    storage_map, metadata = (
-        weight.as_storage()
-        if isinstance(weight, QuantizedWeight)
-        else getattr(weight, "as_storage")()  # noqa: B009
-    )
+    storage_map, metadata = weight.as_storage()
     spec = QuantizedSpec(
-        wrapper_type=cast(type[QuantizedWeight], type(weight)),
+        wrapper_type=type(weight),
         storage=storage_map,
         metadata=metadata,
         active_type=active_type,
     )
     return register_quantized(host, spec)
-
-
-def _resolve_target_type(spec: QuantizedSpec, wrapper: torch.Tensor) -> type[torch.Tensor]:
-    if spec.active_type is not None:
-        return spec.active_type
-    default_active = getattr(wrapper, "default_active_type", None)
-    if isinstance(default_active, type) and issubclass(default_active, torch.Tensor):
-        return default_active
-    return type(wrapper)
 
 
 def allocate_quantized_buffers(
@@ -135,16 +116,15 @@ def allocate_quantized_buffers(
             )
         }
         wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
-        target_type = _resolve_target_type(reg.spec, wrapper)
+        target_type = reg.spec.resolved_active_type
         if target_type is not type(wrapper):
-            active = wrapper.empty_active(target_type, device=device)
-            return raw_bufs, active
+            return raw_bufs, wrapper.empty_active(target_type, device=device)
         return raw_bufs, wrapper
 
 
 def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) -> None:
     """Validate untrusted host metadata slots (e.g., variable-row Trellis `row_offsets`)."""
-    req_slots: tuple[str, ...] = getattr(reg.spec.wrapper_type, "cpu_validated_slots", ())
+    req_slots = reg.spec.wrapper_type.cpu_validated_slots
     if not req_slots or not any(name in req_slots for name in reg.slot_names):
         return
     cpu_slots: dict[str, torch.Tensor] = {}
@@ -172,7 +152,7 @@ def transcode_staged_on_stream(
 ) -> None:
     """Validate required CPU metadata slots and run `piper-kernels` GPU transcode if needed."""
     validate_cpu_slots_if_required(host, reg)
-    staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
-    if _resolve_target_type(reg.spec, staged_wrapper) is type(staged_wrapper):
+    if not reg.spec.needs_transcode:
         return
+    staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))
     staged_wrapper.transcode_into(active_target)

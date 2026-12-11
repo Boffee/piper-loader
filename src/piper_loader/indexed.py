@@ -7,7 +7,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Self
+from typing import Self
 
 import torch
 
@@ -203,7 +203,7 @@ class IndexedFileTensor:
         self.tickets = _resolve_indexed_tickets(self.device, host, tickets)
         if self.device.type == "cuda":
             with self._device_ctx():
-                self._copy_stream_obj: Any = torch.cuda.Stream(device=self.device)
+                self._copy_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
         else:
             self._copy_stream_obj = None
 
@@ -218,7 +218,7 @@ class IndexedFileTensor:
         self._row_shape: tuple[int, ...] = self._shape[1:]
         self._dtype: torch.dtype = torch_dtype_from_name(self._raw.dtype)
 
-    def _device_ctx(self) -> contextlib.AbstractContextManager[Any]:
+    def _device_ctx(self) -> contextlib.AbstractContextManager[object]:
         return torch.cuda.device(self.device) if self.device.type == "cuda" else contextlib.nullcontext()
 
     def _copy_stream_handle(self) -> int:
@@ -354,8 +354,7 @@ class IndexedFileTensor:
 
     @property
     def stats(self) -> IndexedFileTensorStats:
-        d: dict[str, Any] = self._raw.stats()
-        return IndexedFileTensorStats(**d)
+        return IndexedFileTensorStats(**self._raw.stats())
 
     @property
     def is_closed(self) -> bool:

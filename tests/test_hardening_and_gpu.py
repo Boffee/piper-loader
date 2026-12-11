@@ -464,34 +464,34 @@ def test_transfer_to_tensor_validates_dst_and_model_loader_resets_budget() -> No
     assert not loader.is_loaded and loader.vram_bytes == 0
 
 
-def test_quantized_spec_property_active_type_and_inference_mode_probe() -> None:
+def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
+    from piper_kernels.weights import QuantizedWeight
+
     class _Active(torch.Tensor):
         pass
 
-    class _PropWrapper:
-        def __init__(self, shape: tuple[int, ...], dtype: torch.dtype) -> None:
-            self.shape = shape
-            self.dtype = dtype
-
-        @property
-        def default_active_type(self) -> type[torch.Tensor]:
-            return _Active
+    class _PropWrapper(QuantizedWeight):
+        @staticmethod
+        def __new__(cls, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> _PropWrapper:
+            return torch.Tensor._make_wrapper_subclass(cls, shape, dtype=dtype, device=device)
 
         @classmethod
         def from_storage(
             cls, slots: dict[str, torch.Tensor], meta: dict[str, object]
         ) -> _PropWrapper:
+            del meta
             assert not slots["q"].is_inference()
-            return cls(tuple(slots["q"].shape), slots["q"].dtype)
+            return cls(tuple(slots["q"].shape), slots["q"].dtype, slots["q"].device)
 
         def empty_active(
-            self, target_type: type[torch.Tensor], device: str | torch.device
+            self, target_type: type[torch.Tensor], *, device: str | torch.device
         ) -> torch.Tensor:
+            del target_type
             assert not torch.is_inference_mode_enabled()
             return torch.empty(self.shape, dtype=self.dtype, device=device)
 
     q = torch.zeros((4, 4), dtype=torch.uint8)
-    spec = QuantizedSpec(wrapper_type=_PropWrapper, storage={"q": q}, metadata={})
+    spec = QuantizedSpec(wrapper_type=_PropWrapper, storage={"q": q}, metadata={}, active_type=_Active)
     assert spec.resolved_active_type is _Active
     assert spec.needs_transcode is True
 

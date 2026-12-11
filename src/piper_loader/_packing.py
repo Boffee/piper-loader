@@ -12,10 +12,9 @@ import torch
 from piper_kernels.cache import CacheMode, CachePolicy, SlotCache, slot_cache_storage_specs
 from piper_kernels.weights import QuantizedWeight
 
-from .checkpoint import FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
 
 FIELD_ALIGN = 64
-WeightCacheSource = WeightSource | QuantizedSpec | QuantizedWeight
 
 
 class Budgetable(Protocol):
@@ -442,7 +441,7 @@ def _process_quantized_column(
 
 
 def infer_and_validate_items(
-    items: Sequence[Mapping[str, WeightCacheSource]],
+    items: Sequence[Mapping[str, CheckpointValue]],
 ) -> tuple[WeightRecordSchema, list[ValidatedWeightItem]]:
     """Single-pass packed schema inference, `meta`/CPU slot validation, and item normalization."""
     if not items:

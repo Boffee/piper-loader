@@ -619,51 +619,53 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
 ) -> None:
     """Verify Findings 2.2, 2.3, 2.4, and 2.5 on deterministic fake runtime."""
 
-    class _FakeActiveTensor(torch.Tensor):
-        @staticmethod
-        def __new__(cls, data: torch.Tensor) -> _FakeActiveTensor:
-            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+    from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
-        def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
-            return {"dense": self.as_subclass(torch.Tensor)}, {}
+    class _FakeActiveTensor(QuantizedWeight):
+        tensor_data_names = ("dense",)
+        tensor_attribute_names = ()
 
-    class _FakeQuantWrapper(torch.Tensor):
         @staticmethod
-        def __new__(
-            cls,
-            payload: torch.Tensor,
-            *,
-            meta: dict[str, object],
-        ) -> _FakeQuantWrapper:
-            obj = torch.Tensor._make_subclass(cls, payload, require_grad=False)
-            obj._meta = meta
+        def __new__(cls, dense: torch.Tensor) -> _FakeActiveTensor:
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, tuple(dense.shape), dtype=dense.dtype, device=dense.device
+            )
+            obj.dense = dense
             return obj
 
-        @property
-        def default_active_type(self) -> type[torch.Tensor]:
-            # Instance @property (matching piper-kernels QuantizedWeight contract!).
-            return _FakeActiveTensor if self._meta.get("transcode") else _FakeQuantWrapper
+        def _validate_storage_for_export(self) -> None:
+            pass
+
+    class _FakeQuantWrapper(QuantizedWeight):
+        tensor_data_names = ("packed",)
+        tensor_attribute_names = ()
+        optional_tensor_attribute_names = ("fill",)
+
+        @staticmethod
+        def __new__(cls, packed: torch.Tensor, *, fill: float = 0.0) -> _FakeQuantWrapper:
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, tuple(packed.shape), dtype=packed.dtype, device=packed.device
+            )
+            obj.packed = packed
+            obj.fill = fill
+            return obj
+
+        def _validate_storage_for_export(self) -> None:
+            pass
 
         @property
-        def capabilities(self) -> object:
-            return type("_Caps", (), {"direct_execution": True, "addmm_update": False, "add_update": False})()
-
-        @classmethod
-        def from_storage(
-            cls,
-            bufs: dict[str, torch.Tensor],
-            metadata: dict[str, object],
-        ) -> _FakeQuantWrapper:
-            return cls(bufs["packed"], meta=dict(metadata))
+        def capabilities(self) -> WeightCapabilities:
+            return WeightCapabilities(direct_execution=True, addmm_update=False, add_update=False)
 
         def empty_active(self, target_type: type[torch.Tensor], *, device: torch.device | str) -> torch.Tensor:
             assert target_type is _FakeActiveTensor
             return _FakeActiveTensor(torch.empty((8, 8), dtype=torch.float32, device=device))
 
         def transcode_into(self, target: torch.Tensor) -> None:
-            target.as_subclass(torch.Tensor).fill_(float(self._meta.get("fill", 0.0)))
+            assert isinstance(target, _FakeActiveTensor)
+            target.dense.fill_(self.fill)
 
-    # 1) Instance @property `default_active_type` counted in full_vram_bytes even when active_type=None,
+    # 1) Explicit `active_type` transcoding counted in full_vram_bytes,
     #    AND offloaded blocks with different compressed payload sizes get distinct layout_sigs!
     class _FourQBlocks(nn.Module):
         def __init__(self) -> None:
@@ -678,12 +680,14 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
     spec0 = QuantizedSpec(
         _FakeQuantWrapper,
         {"packed": torch.zeros(16, dtype=torch.uint8)},
-        {"transcode": True, "fill": 1.0},
+        {"fill": 1.0},
+        active_type=_FakeActiveTensor,
     )
     spec1 = QuantizedSpec(
         _FakeQuantWrapper,
         {"packed": torch.zeros(32, dtype=torch.uint8)},
-        {"transcode": True, "fill": 2.0},
+        {"fill": 2.0},
+        active_type=_FakeActiveTensor,
     )
     loader = ModelLoader(
         m,
@@ -708,18 +712,22 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
 
     # Streaming block 0 then block 1 must NOT overflow block 0's 16B slot with block 1's 32B payload!
     with use(m.blocks[0], loader):
-        assert float(m.blocks[0].weight.as_subclass(torch.Tensor)[0, 0].item()) == 1.0
+        assert isinstance(m.blocks[0].weight, _FakeActiveTensor)
+        assert float(m.blocks[0].weight.dense[0, 0].item()) == 1.0
     with use(m.blocks[1], loader):
-        assert float(m.blocks[1].weight.as_subclass(torch.Tensor)[0, 0].item()) == 2.0
+        assert isinstance(m.blocks[1].weight, _FakeActiveTensor)
+        assert float(m.blocks[1].weight.dense[0, 0].item()) == 2.0
 
     # 2) Swapping a QuantizedSpec adapter on an is_meta slot to a second QuantizedSpec must cleanly
     #    re-materialize instead of routing into _apply_quantized_terms!
-    qa = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 7, dtype=torch.uint8)}, {"transcode": False})
-    qb = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 9, dtype=torch.uint8)}, {"transcode": False})
+    qa = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 7, dtype=torch.uint8)}, {})
+    qb = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 9, dtype=torch.uint8)}, {})
     loader.set_adapters([Adapter.from_state_dict({"opt.weight": qa})], [1.0])
-    assert int(m.opt.weight.as_subclass(torch.Tensor)[0].item()) == 7
+    assert isinstance(m.opt.weight, _FakeQuantWrapper)
+    assert int(m.opt.weight.packed[0].item()) == 7
     loader.set_adapters([Adapter.from_state_dict({"opt.weight": qb})], [1.0])
-    assert int(m.opt.weight.as_subclass(torch.Tensor)[0].item()) == 9
+    assert isinstance(m.opt.weight, _FakeQuantWrapper)
+    assert int(m.opt.weight.packed[0].item()) == 9
 
     # 3) Failed resident set_adapters must NOT commit the failed plan (retrying still raises, recovery works!).
     bad = Adapter.from_state_dict({"opt.weight": torch.randn(3, 3)})

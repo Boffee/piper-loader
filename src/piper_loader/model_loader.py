@@ -7,9 +7,10 @@ import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Self
+from typing import Self
 
 import torch
+from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from .adapters import (
@@ -218,9 +219,7 @@ def _bind_weight(
         return _BoundWeight(
             full_name, rel_name, targets, ph_shape, ph_dtype, ph_shape, ph_dtype, 0, (), is_meta=True
         )
-    if isinstance(src, QuantizedSpec) or (
-        isinstance(src, torch.Tensor) and hasattr(src, "as_storage") and hasattr(src, "capabilities")
-    ):
+    if isinstance(src, (QuantizedSpec, QuantizedWeight)):
         if isinstance(src, QuantizedSpec):
             reg, sh, dt = register_quantized(host, src), ph_shape, torch.uint8
         else:
@@ -294,9 +293,9 @@ def _sources_equivalent(a: CheckpointValue | None, b: CheckpointValue | None) ->
             and all(_sources_equivalent(a.storage[k], b.storage[k]) for k in a.storage)
         )
     if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and type(a) is type(b):
-        if hasattr(a, "as_storage"):
-            sa, ma = getattr(a, "as_storage")()  # noqa: B009
-            sb, mb = getattr(b, "as_storage")()  # noqa: B009
+        if isinstance(a, QuantizedWeight) and isinstance(b, QuantizedWeight):
+            sa, ma = a.as_storage()
+            sb, mb = b.as_storage()
             return (
                 dict(ma) == dict(mb)
                 and set(sa) == set(sb)
@@ -397,7 +396,7 @@ class ModelLoader:
         self.tickets = resolve_ticket_ring(host, self.device, tickets)
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
-                self._copy_stream_obj: Any = torch.cuda.Stream(device=self.device)
+                self._copy_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
         else:
             self._copy_stream_obj = None
 
@@ -547,7 +546,7 @@ class ModelLoader:
 
     # --- Device, stream, and slot helpers -----------------------------------
 
-    def _device_ctx(self) -> contextlib.AbstractContextManager[Any]:
+    def _device_ctx(self) -> contextlib.AbstractContextManager[object]:
         return (
             torch.cuda.device(self.device)
             if self.device.type == "cuda"
@@ -632,7 +631,7 @@ class ModelLoader:
         plan: AdapterPlan | None = None,
     ) -> None:
         eff_plan = self._adapter_plan if plan is None else plan
-        stream_ctx: contextlib.AbstractContextManager[Any] = (
+        stream_ctx: contextlib.AbstractContextManager[object] = (
             torch.cuda.stream(self._copy_stream_obj)
             if self._copy_stream_obj is not None and stream == int(self._copy_stream_obj.cuda_stream)
             else contextlib.nullcontext()

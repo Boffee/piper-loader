@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 class CheckpointError(RuntimeError): ...
 
@@ -171,6 +171,21 @@ class HostStore:
 
 class GatherJob: ...
 
+class _IndexedStatsDict(TypedDict):
+    total_rows: int
+    row_bytes: int
+    open_files: int
+    cache_capacity_rows: int
+    cache_cached_rows: int
+    cache_hits: int
+    cache_misses: int
+    cache_evictions: int
+    disk_reads: int
+    io_ops: int
+    deduped_rows: int
+    closed: bool
+
+
 class IndexedFileTensor:
     def __init__(
         self,
@@ -207,4 +222,4 @@ class IndexedFileTensor:
     def wait(self, job: GatherJob, compute_stream: int) -> None: ...
     def abandon(self, job: GatherJob) -> None: ...
     def close(self) -> None: ...
-    def stats(self) -> dict[str, Any]: ...
+    def stats(self) -> _IndexedStatsDict: ...

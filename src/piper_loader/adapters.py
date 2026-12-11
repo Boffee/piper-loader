@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
+from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
@@ -296,10 +297,9 @@ def apply_terms_in_place(
         )
 
     # Quantized `piper_kernels.weights.QuantizedWeight` targets.
-    caps = getattr(target, "capabilities", None)
-    if caps is not None:
+    if isinstance(target, QuantizedWeight):
         return _apply_quantized_terms(
-            target, terms, caps=caps, host=host, tickets=tickets, stream=stream
+            target, terms, caps=target.capabilities, host=host, tickets=tickets, stream=stream
         )
 
     if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -338,10 +338,10 @@ def apply_terms_in_place(
 
 
 def _apply_quantized_terms(
-    target: torch.Tensor,
+    target: QuantizedWeight,
     terms: Sequence[PlannedTerm],
     *,
-    caps: object,
+    caps: WeightCapabilities,
     host: HostStore | None,
     tickets: TicketRing | None,
     stream: int,
@@ -351,7 +351,7 @@ def _apply_quantized_terms(
     with torch.inference_mode(False), torch.no_grad():
         for term in terms:
             if term.lora is not None:
-                if not getattr(caps, "addmm_update", False):
+                if not caps.addmm_update:
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support LoRA merge."
                     )
@@ -377,7 +377,7 @@ def _apply_quantized_terms(
                     )
                 target.addmm_(b, a, alpha=term.strength * term.lora.scale)
             if term.dense is not None:
-                if isinstance(term.dense, QuantizedSpec) or not getattr(caps, "add_update", False):
+                if isinstance(term.dense, QuantizedSpec) or not caps.add_update:
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support dense merge."
                     )

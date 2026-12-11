@@ -7,7 +7,6 @@ import threading
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 
@@ -415,5 +414,4 @@ class HostStore:
 
     @property
     def stats(self) -> HostStoreStats:
-        d: dict[str, Any] = self._raw.stats()
-        return HostStoreStats(**d)
+        return HostStoreStats(**self._raw.stats())

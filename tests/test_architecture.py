@@ -29,7 +29,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "quantized": frozenset({"checkpoint", "host_store"}),
     "adapters": frozenset({"checkpoint", "host_store", "quantized"}),
     "model_loader": frozenset({"adapters", "checkpoint", "host_store", "quantized"}),
-    "weight_cache": frozenset({"_packing", "host_store"}),
+    "weight_cache": frozenset({"_packing", "checkpoint", "host_store"}),
     "page_cache": frozenset({"_packing", "host_store"}),
     "indexed": frozenset({"_core", "checkpoint", "host_store"}),
     "collectives": frozenset({"_core", "host_store"}),
@@ -493,3 +493,28 @@ def test_module_import_dag_and_boundaries() -> None:
         _check_module_imports(path, ALLOWED_INTERNAL_IMPORTS[path.stem], violations)
 
     assert not violations, "Architecture boundary violations:\n" + "\n".join(violations)
+
+
+def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
+    """Enforce zero `Any`, `typing.cast`, `# type: ignore`, and `# noqa: B009` in `src/piper_loader/`."""
+    violations: list[str] = []
+    for path in sorted((*PKG_DIR.glob("*.py"), *PKG_DIR.glob("*.pyi"))):
+        source = path.read_text(encoding="utf-8")
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(source, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "typing":
+                for alias in node.names:
+                    if alias.name in ("Any", "cast"):
+                        violations.append(f"{rel}:{node.lineno}: forbidden typing import {alias.name!r}")
+            elif isinstance(node, ast.Name) and node.id in ("Any", "cast"):
+                violations.append(f"{rel}:{node.lineno}: forbidden {node.id!r} reference")
+            elif isinstance(node, ast.Attribute) and node.attr in ("Any", "cast"):
+                violations.append(f"{rel}:{node.lineno}: forbidden .{node.attr} reference")
+        for lineno, line in enumerate(source.splitlines(), start=1):
+            if "# type: ignore" in line or "pyright: ignore" in line:
+                violations.append(f"{rel}:{lineno}: forbidden type-ignore comment")
+            if "B009" in line:
+                violations.append(f"{rel}:{lineno}: forbidden noqa: B009 duck-typing escape")
+
+    assert not violations, "Source typing/hygiene violations:\n" + "\n".join(violations)

@@ -360,19 +360,7 @@ class QuantizedSpec:
 
     @property
     def resolved_active_type(self) -> type[torch.Tensor]:
-        if self.active_type is not None:
-            return self.active_type
-        default_active = getattr(self.wrapper_type, "default_active_type", None)
-        if isinstance(default_active, type) and issubclass(default_active, torch.Tensor):
-            return default_active
-        if default_active is not None:
-            try:
-                resolved = getattr(self._build_meta_shell(), "default_active_type", None)
-                if isinstance(resolved, type) and issubclass(resolved, torch.Tensor):
-                    return resolved
-            except (NotImplementedError, RuntimeError, TypeError, ValueError):
-                pass
-        return self.wrapper_type
+        return self.wrapper_type if self.active_type is None else self.active_type
 
     @property
     def needs_transcode(self) -> bool:
@@ -390,7 +378,7 @@ class QuantizedSpec:
 
     def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
-        req_slots: tuple[str, ...] = getattr(self.wrapper_type, "cpu_validated_slots", ())
+        req_slots = self.wrapper_type.cpu_validated_slots
         cpu_slots = {
             name: read_bounded_cpu_slot(self.storage[name], name)
             for name in req_slots
