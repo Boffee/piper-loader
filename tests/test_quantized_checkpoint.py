@@ -23,6 +23,7 @@ from piper_loader import (
     FileSlice,
     GpuRuntime,
     HostStore,
+    IndexedFileTensor,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -666,3 +667,51 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
                     expert_to_slot=smap, out=out_wave, accumulate=accum,
                 )
             torch.testing.assert_close(out_wave, y_ref, rtol=2e-2, atol=2e-2)
+
+
+def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> None:
+    w0 = _make_uniform_trellis(rows=64, cols=128, block_size=128, group_size=64, bytes_per_block=80, seed=41)
+    w1 = _make_uniform_trellis(rows=64, cols=128, block_size=128, group_size=64, bytes_per_block=80, seed=42)
+    flat0, hdr0 = prepare_quantized_export({"emb.shard_0.weight": w0})
+    flat1, hdr1 = prepare_quantized_export({"emb.shard_1.weight": w1})
+    index_path = _write_sharded_checkpoint(
+        tmp_path,
+        [("shard_0.safetensors", flat0, hdr0), ("shard_1.safetensors", flat1, hdr1)],
+    )
+
+    ckpt = open_checkpoint(index_path)
+    specs = [ckpt["emb.shard_0.weight"], ckpt["emb.shard_1.weight"]]
+    bs_slices: list[FileSlice] = []
+    for sp in specs:
+        assert isinstance(sp, QuantizedSpec) and sp.wrapper_type is ConvRotTrellisTensor
+        assert sp.shape == (64, 128) and "row_offsets" not in sp.storage and "slot_offsets" not in sp.storage
+        bs_sl = sp.storage["bitstreams"]
+        assert isinstance(bs_sl, FileSlice) and bs_sl.shape == (64, 80)
+        bs_slices.append(bs_sl)
+
+    s0, s1 = specs
+    assert isinstance(s0, QuantizedSpec) and isinstance(s1, QuantizedSpec)
+    all_bscales = torch.cat([s0.storage["block_scales"].read_cpu(), s1.storage["block_scales"].read_cpu()], dim=0)
+    all_scales = torch.cat([s0.storage["scale"].read_cpu(), s1.storage["scale"].read_cpu()], dim=0)
+    ref_bs = torch.cat([w0.as_storage()[0]["bitstreams"], w1.as_storage()[0]["bitstreams"]], dim=0)
+    # Row 51 spans bytes [4080, 4160) straddling a 4 KiB page; 63->64 crosses the shard boundary.
+    idx = torch.tensor([127, 0, 50, 51, 52, 63, 64, 51, 115], dtype=torch.int64)
+    ref_deq = (
+        torch.cat([w0.to("cuda").dequantize(), w1.to("cuda").dequantize()], dim=0)[idx.to("cuda")]
+        if torch.cuda.is_available()
+        else None
+    )
+
+    for direct_io in (True, False):
+        with IndexedFileTensor(bs_slices, direct_io=direct_io, cache_bytes=1024) as table:
+            bs_rows = table.index_select(idx)
+            assert bs_rows.shape == (9, 80) and table.row_bytes == 80 and table.stats.deduped_rows == 1
+            assert torch.equal(bs_rows, ref_bs[idx])
+            gathered = ConvRotTrellisTensor.from_storage(
+                {"bitstreams": bs_rows, "block_scales": all_bscales[idx], "scale": all_scales[idx]},
+                s0.metadata,
+            )
+            assert gathered.shape == (9, 128) and "row_offsets" not in gathered.as_storage()[0]
+            if ref_deq is not None:
+                assert torch.equal(gathered.to("cuda").dequantize(), ref_deq)
+
