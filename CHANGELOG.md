@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc2] - 2026-12-11
+
 ### Added
 
 - `WeightCache` now packs fixed-shape N-D `variable_storage_slots` (such as uniform 2-D
