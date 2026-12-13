@@ -1,4 +1,4 @@
-"""Packed 64B-aligned byte-slab layouts, zero-copy views, and shared cache budget helpers."""
+"""Packed 64B-aligned byte-slab layouts and zero-copy views."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol
 
 import torch
 from piper_kernels.cache import CacheMode, CachePolicy, SlotCache, slot_cache_storage_specs
@@ -15,15 +14,6 @@ from piper_kernels.weights import QuantizedWeight
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
 
 FIELD_ALIGN = 64
-
-
-class Budgetable(Protocol):
-    """VRAM-budgetable primitive exposing `(min_vram_bytes, full_vram_bytes)` bounds."""
-
-    @property
-    def min_vram_bytes(self) -> int: ...
-    @property
-    def full_vram_bytes(self) -> int: ...
 
 
 def align_up(n: int, align: int = FIELD_ALIGN) -> int:
@@ -137,56 +127,6 @@ def sync_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
         and torch.cuda.is_available()
     ):
         torch.cuda.synchronize(device)
-
-
-def _extract_budget_bound(target: Budgetable | tuple[int, int]) -> tuple[int, int]:
-    if isinstance(target, tuple):
-        if len(target) != 2:
-            raise ValueError(f"Budget bound tuple must be (min_bytes, full_bytes); got len={len(target)}.")
-        raw_min, raw_full = target
-    else:
-        raw_min, raw_full = target.min_vram_bytes, target.full_vram_bytes
-    mn = require_nonneg_int(raw_min, "min_vram_bytes")
-    full = require_nonneg_int(raw_full, "full_vram_bytes")
-    if mn > full:
-        raise ValueError(f"min_vram_bytes ({mn}) exceeds full_vram_bytes ({full}).")
-    return mn, full
-
-
-def split_vram_budget(
-    targets: Sequence[Budgetable | tuple[int, int]],
-    vram_bytes: int | None,
-) -> list[int | None]:
-    """Split `vram_bytes` proportionally across budgetable targets or `(min, full)` pairs.
-
-    Accepts `ModelLoader`, `WeightCache`, `PageCache`, or `(min_bytes, full_bytes)` pairs.
-    Returns one per-target `vram_bytes` budget (`None` when a target fits completely in VRAM).
-    Pass `vram_bytes=None` for all-VRAM, or an integer `>= sum(min_vram_bytes)` as a hard cap.
-    """
-    budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
-    if not targets:
-        return []
-    bounds = [_extract_budget_bound(t) for t in targets]
-    if budget is None:
-        return [None] * len(bounds)
-    total_min = sum(mn for mn, _ in bounds)
-    total_full = sum(full for _, full in bounds)
-    if budget >= total_full:
-        return [None] * len(bounds)
-    if budget < total_min:
-        raise ValueError(f"vram_bytes ({budget}) is below combined min_vram_bytes ({total_min}).")
-
-    slack = budget - total_min
-    total_want = max(1, total_full - total_min)
-    alloc = [mn + min(full - mn, (slack * (full - mn)) // total_want) for mn, full in bounds]
-    rem = budget - sum(alloc)
-    for i, (_, full) in enumerate(bounds):
-        if rem <= 0:
-            break
-        take = min(rem, full - alloc[i])
-        alloc[i] += take
-        rem -= take
-    return [None if a >= full else a for a, (_, full) in zip(alloc, bounds, strict=True)]
 
 
 @dataclass(frozen=True, slots=True)

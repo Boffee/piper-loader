@@ -33,14 +33,14 @@ online LoRA hot-swapping for **Piper Engine**.
     (`plan_waves()`, `stage_wave(..., double_buffer=...)`,
     `iter_waves(..., double_buffer=...)`, `clear_scratch()`) with zero
     `if offloaded:` branching in models.
-  - `PageCache` + `split_vram_budget` — format- and attention-agnostic read/write
-    fixed-size paged cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents)
-    backed by full VRAM or GPU-driven `SlotCache` (`mode="inclusive"`, `policy="s3_fifo"`).
-    Packs all fields of each page into one contiguous 64B-aligned `TieredSlab` for
-    single-burst PCIe UVA transfers, exposing `load(vram_bytes=...)`, `unload()`,
-    `views`, `slot_map`, `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
-    Pair with `split_vram_budget()` to divide VRAM uniformly across `ModelLoader`s,
-    `WeightCache`s, and `PageCache`s.
+  - `PageCache` — format- and attention-agnostic read/write fixed-size paged
+    cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents) backed by
+    full VRAM or GPU-driven `SlotCache` (`mode="inclusive"`, `policy="s3_fifo"`).
+    Packs all fields of each page into one contiguous 64B-aligned `TieredSlab`
+    for single-burst PCIe UVA transfers, exposing `load(vram_bytes=...)`,
+    non-destructive `unload()` (parks live pages in pageable CPU RAM for
+    seamless restore across VRAM/offload modes), `close()`, `views`,
+    `slot_map`, `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
   per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.
