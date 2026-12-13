@@ -370,6 +370,12 @@ enum HostOp {
         cache_in_ram: bool,
         sync_now: bool,
     },
+    TransferRegion {
+        indices: Vec<usize>,
+        stream: usize,
+        cache_in_ram: bool,
+        sync_now: bool,
+    },
     ReadCpu {
         idx: usize,
     },
@@ -403,6 +409,20 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
         )
             .prop_map(|(indices, stream, cache_in_ram, sync_now)| {
                 HostOp::TransferBatch {
+                    indices,
+                    stream,
+                    cache_in_ram,
+                    sync_now,
+                }
+            }),
+        3 => (
+            prop::collection::vec(0usize..12, 0..=5),
+            1usize..=3,
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(|(indices, stream, cache_in_ram, sync_now)| {
+                HostOp::TransferRegion {
                     indices,
                     stream,
                     cache_in_ram,
@@ -522,6 +542,49 @@ fn run_host_op(
             }
             for (dst, &i) in dsts.iter().zip(&chosen) {
                 prop_assert_eq!(dst.as_slice(), payloads[i].as_slice());
+            }
+        }
+        HostOp::TransferRegion {
+            indices,
+            stream,
+            cache_in_ram,
+            sync_now,
+        } => {
+            let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
+            let mut targets: Vec<(WeightId, usize)> = Vec::with_capacity(chosen.len());
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chosen.len());
+            let mut off = 0usize;
+            for &i in &chosen {
+                let len = payloads[i].len();
+                targets.push((ids[i], off));
+                ranges.push((off, len));
+                off += len + 64; // 64B inter-item padding gap
+            }
+            let mut region = vec![0xCCu8; off];
+            let ptr = if region.is_empty() {
+                0
+            } else {
+                region.as_mut_ptr() as usize
+            };
+            // SAFETY: `region` is a live writable buffer sized to cover every disjoint target
+            // (`0` only when `region.is_empty()`, which short-circuits before dereferencing);
+            // `FakeGpuRuntime` completes every memcpy synchronously before returning.
+            let ticket = unsafe {
+                store.transfer_weights_into_gpu_region(
+                    ptr,
+                    region.len(),
+                    &targets,
+                    StreamHandle(*stream),
+                    ring,
+                    *cache_in_ram,
+                )
+            }
+            .expect("transfer_weights_into_gpu_region");
+            if *sync_now && ticket != 0 {
+                ring.sync_host(ticket).expect("sync_host");
+            }
+            for (&(start, len), &i) in ranges.iter().zip(&chosen) {
+                prop_assert_eq!(&region[start..start + len], payloads[i].as_slice());
             }
         }
         HostOp::ReadCpu { idx } => {

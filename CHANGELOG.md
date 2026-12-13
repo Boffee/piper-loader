@@ -4,6 +4,13 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Added `cache_in_ram: bool = True` to `WeightCache.load()` and `HostStore.populate_gpu_tensor()`
+  (and Rust `HostStore::transfer_weights_into_gpu_region()`), admitting bulk GPU region loads into
+  `HostStore` Tier 2a/2b RAM (with Tier 2b → Tier 2a promotion and batched Tier 2a `TicketRing`
+  stamping) so `WeightCache.unload()`/`load()` shares unified RAM LRU eviction with `ModelLoader`.
+
 ## [0.2.0rc2] - 2026-12-11
 
 ### Added

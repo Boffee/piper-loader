@@ -18,6 +18,9 @@ pub const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum alignment/size-class padding gap bridged when coalescing adjacent GPU
 /// targets inside one caller-owned contiguous GPU buffer.
 const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
+/// Maximum consecutive Tier 2a hits grouped under one lock acquisition, one
+/// `DeviceGuard`, and one `TicketRing::stamp` during bulk GPU region transfers.
+const MAX_TIER2A_DMA_BATCH: usize = 64;
 
 /// Opaque ID for a weight or packed expert record registered in `HostStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -668,6 +671,87 @@ impl HostStoreInner {
         self.seq
     }
 
+    fn should_admit_ram(&mut self, id: WeightId, nbytes: usize) -> bool {
+        let aligned = align_up(nbytes, SPAN_ALIGNMENT);
+        let has_room = self.tier2a.used_bytes + aligned <= self.tier2a.max_bytes
+            || self.tier2b.used_bytes + aligned <= self.tier2b.max_bytes;
+        let was_seen = self.seen_once.remove(&id).is_some();
+        if has_room || was_seen {
+            return true;
+        }
+        if self.seen_once.len() > 65_536 {
+            self.seen_once.clear();
+        }
+        let seq = self.next_seq();
+        self.seen_once.insert(id, seq);
+        false
+    }
+
+    /// Admit a freshly read slice into Tier 2a/2b (subject to 2-hit scan resistance),
+    /// or update recency and promote an idle Tier 2b hit to Tier 2a.
+    fn admit_or_promote_slice(
+        &mut self,
+        id: WeightId,
+        src: &[u8],
+        runtime: &Arc<dyn GpuRuntime>,
+        exclude: &[WeightId],
+    ) -> Result<()> {
+        let nbytes = src.len();
+        if nbytes == 0 || !self.registry.contains_key(&id) {
+            return Ok(());
+        }
+        if self.cached.contains_key(&id) {
+            let seq = self.next_seq();
+            let promote_src = {
+                let e = self.cached.get_mut(&id).expect("checked cached entry");
+                e.transfer_hits = e.transfer_hits.saturating_add(1);
+                e.last_seq = seq;
+                (e.tier == HostTier::Tier2bPrivate && e.active_readers == 0).then_some(e.span)
+            };
+            if let Some(src_span) = promote_src
+                && let Some(dst_span) =
+                    self.alloc_with_eviction(HostTier::Tier2aPinned, nbytes, runtime, exclude)?
+            {
+                let dst_ptr = self.tier2a.mut_ptr(dst_span);
+                // SAFETY: `src` is a live `nbytes`-byte slice disjoint from freshly
+                // allocated `dst_span` inside `self.tier2a`.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, nbytes) };
+                self.tier2b.free(src_span);
+                let e = self.cached.get_mut(&id).expect("excluded from eviction");
+                e.tier = HostTier::Tier2aPinned;
+                e.span = dst_span;
+                self.promotions += 1;
+            }
+            return Ok(());
+        }
+
+        if self.tier2a.max_bytes == 0 && self.tier2b.max_bytes == 0 {
+            return Ok(());
+        }
+        if !self.should_admit_ram(id, nbytes) {
+            return Ok(());
+        }
+
+        let seq = self.next_seq();
+        let admitted = if let Some(span) =
+            self.alloc_with_eviction(HostTier::Tier2aPinned, nbytes, runtime, exclude)?
+        {
+            Some((HostTier::Tier2aPinned, span))
+        } else {
+            self.alloc_with_eviction(HostTier::Tier2bPrivate, nbytes, runtime, exclude)?
+                .map(|span| (HostTier::Tier2bPrivate, span))
+        };
+        if let Some((tier, span)) = admitted {
+            let dst_ptr = self.arena_mut(tier).mut_ptr(span);
+            // SAFETY: `src` is a live `nbytes`-byte slice disjoint from freshly allocated
+            // `span` inside `self.arena_mut(tier)`.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, nbytes) };
+            self.cached
+                .insert(id, CachedWeight::new(tier, span, nbytes, seq));
+        }
+        Ok(())
+    }
+
     fn drop_cached(&mut self, id: WeightId) {
         if let Some(entry) = self.cached.remove(&id) {
             self.arena_mut(entry.tier).free(entry.span);
@@ -675,15 +759,11 @@ impl HostStoreInner {
     }
 
     /// Bounded O(1) 32-entry sample over randomized HashMap order (Redis-style).
-    fn pick_victim(
-        &mut self,
-        tier: HostTier,
-        exclude: Option<WeightId>,
-    ) -> Result<Option<WeightId>> {
+    fn pick_victim(&mut self, tier: HostTier, exclude: &[WeightId]) -> Result<Option<WeightId>> {
         let mut best: Option<(WeightId, u32, u64)> = None;
         let mut checked = 0usize;
         for (&id, entry) in &mut self.cached {
-            if entry.tier != tier || exclude == Some(id) || !entry.is_idle()? {
+            if entry.tier != tier || exclude.contains(&id) || !entry.is_idle()? {
                 continue;
             }
             let cand = (entry.transfer_hits, entry.last_seq);
@@ -703,7 +783,7 @@ impl HostStoreInner {
         tier: HostTier,
         victim_id: WeightId,
         runtime: &Arc<dyn GpuRuntime>,
-        exclude_tier2b: Option<WeightId>,
+        exclude: &[WeightId],
     ) -> Result<()> {
         if tier == HostTier::Tier2bPrivate {
             self.drop_cached(victim_id);
@@ -721,12 +801,7 @@ impl HostStoreInner {
         // never leaks `entry_span` in Tier 2a (`victim_id` is Tier 2a, so Tier 2b
         // eviction cannot select it).
         let demote_span = if self.tier2b.max_bytes >= entry_span.alloc_len {
-            self.alloc_with_eviction(
-                HostTier::Tier2bPrivate,
-                entry_nbytes,
-                runtime,
-                exclude_tier2b,
-            )?
+            self.alloc_with_eviction(HostTier::Tier2bPrivate, entry_nbytes, runtime, exclude)?
         } else {
             None
         };
@@ -767,7 +842,7 @@ impl HostStoreInner {
         tier: HostTier,
         nbytes: usize,
         runtime: &Arc<dyn GpuRuntime>,
-        exclude_tier2b: Option<WeightId>,
+        exclude: &[WeightId],
     ) -> Result<Option<SlabSpan>> {
         let aligned = align_up(nbytes.max(1), SPAN_ALIGNMENT);
         if aligned > self.arena(tier).max_bytes {
@@ -782,13 +857,8 @@ impl HostStoreInner {
                 return Ok(Some(span));
             }
         }
-        let exclude = if tier == HostTier::Tier2bPrivate {
-            exclude_tier2b
-        } else {
-            None
-        };
         while let Some(victim) = self.pick_victim(tier, exclude)? {
-            self.evict_one(tier, victim, runtime, exclude_tier2b)?;
+            self.evict_one(tier, victim, runtime, exclude)?;
             if self.arena(tier).reserved_bytes + aligned > self.arena(tier).max_bytes {
                 self.arena_mut(tier).trim_empty_slabs();
             }
@@ -1059,13 +1129,13 @@ impl HostStore {
             guard.tier2b.max_bytes = max_private_bytes;
 
             while guard.tier2a.used_bytes > max_pinned_bytes {
-                let Some(victim) = guard.pick_victim(HostTier::Tier2aPinned, None)? else {
+                let Some(victim) = guard.pick_victim(HostTier::Tier2aPinned, &[])? else {
                     break;
                 };
-                guard.evict_one(HostTier::Tier2aPinned, victim, &self.runtime, None)?;
+                guard.evict_one(HostTier::Tier2aPinned, victim, &self.runtime, &[])?;
             }
             while guard.tier2b.used_bytes > max_private_bytes {
-                let Some(victim) = guard.pick_victim(HostTier::Tier2bPrivate, None)? else {
+                let Some(victim) = guard.pick_victim(HostTier::Tier2bPrivate, &[])? else {
                     break;
                 };
                 guard.drop_cached(victim);
@@ -1153,7 +1223,7 @@ impl HostStore {
                                 HostTier::Tier2aPinned,
                                 nbytes,
                                 &self.runtime,
-                                Some(id),
+                                &[id],
                             )?
                         {
                             let src_ptr = guard.tier2b.ptr(src_span);
@@ -1221,23 +1291,6 @@ impl HostStore {
         Ok(Some(ticket))
     }
 
-    fn should_admit_ram(&self, id: WeightId, nbytes: usize) -> bool {
-        let mut guard = self.inner.lock();
-        let aligned = align_up(nbytes, SPAN_ALIGNMENT);
-        let has_room = guard.tier2a.used_bytes + aligned <= guard.tier2a.max_bytes
-            || guard.tier2b.used_bytes + aligned <= guard.tier2b.max_bytes;
-        let was_seen = guard.seen_once.remove(&id).is_some();
-        if has_room || was_seen {
-            return true;
-        }
-        if guard.seen_once.len() > 65_536 {
-            guard.seen_once.clear();
-        }
-        let seq = guard.next_seq();
-        guard.seen_once.insert(id, seq);
-        false
-    }
-
     /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.
     ///
     /// # Safety
@@ -1265,7 +1318,7 @@ impl HostStore {
         }
 
         // Cache miss: apply 2-hit scan resistance when both tiers are full.
-        if !cache_in_ram || !self.should_admit_ram(id, nbytes) {
+        if !cache_in_ram || !self.inner.lock().should_admit_ram(id, nbytes) {
             return self.stream_uncached_via_bounce(&backing, dst_gpu, stream, ticket_ring);
         }
 
@@ -1296,7 +1349,7 @@ impl HostStore {
                     HostTier::Tier2bPrivate => None,
                 }
             } else if let Some(span) =
-                guard.alloc_with_eviction(HostTier::Tier2aPinned, nbytes, &self.runtime, None)?
+                guard.alloc_with_eviction(HostTier::Tier2aPinned, nbytes, &self.runtime, &[])?
             {
                 // SAFETY: `staging` is a live `nbytes`-byte buffer disjoint from
                 // freshly allocated `span`, and we record `ticket` before unlocking.
@@ -1319,7 +1372,7 @@ impl HostStore {
                     HostTier::Tier2bPrivate,
                     nbytes,
                     &self.runtime,
-                    None,
+                    &[],
                 )? {
                     let dst_ptr = guard.tier2b.mut_ptr(span);
                     // SAFETY: `staging` and freshly allocated `span` in `tier2b` are
@@ -1614,15 +1667,154 @@ impl HostStore {
         Ok(resolved)
     }
 
-    /// Bulk-transfer `(weight_id, byte_offset)` targets into one caller-owned contiguous
-    /// GPU allocation `[dst_ptr .. dst_ptr + dst_nbytes)` without admitting
-    /// copies into Tier 2a/2b RAM (`cache_in_ram = false`).
+    fn admit_or_promote_batch(
+        &self,
+        batch_slice: &[ResolvedGpuItem],
+        batch_base: usize,
+        buf: &[u8],
+    ) -> Result<()> {
+        let batch_ids: Vec<WeightId> = batch_slice.iter().map(|it| it.id).collect();
+        let mut guard = self.inner.lock();
+        for it in batch_slice {
+            let rel_start = it.offset - batch_base;
+            guard.admit_or_promote_slice(
+                it.id,
+                &buf[rel_start..rel_start + it.nbytes],
+                &self.runtime,
+                &batch_ids,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Transfer a run of expected Tier 2a hits using one lock acquisition, one
+    /// `DeviceGuard`, and one `TicketRing::stamp`, falling back cleanly to
+    /// `transfer_to_gpu` if an item was concurrently demoted or evicted.
     ///
-    /// Adjacent targets (bridging `<= 64 KiB` alignment/size-class padding gaps, zero-filled
-    /// in staging) are coalesced into `<= BounceRing::slot_bytes` chunks, filled in parallel
-    /// via `IoPool`, and pipelined through `BounceRing` (or a reused pageable buffer when
-    /// pinned memory is disabled). If any error occurs after earlier DMAs were enqueued,
-    /// `stream` is synchronized before returning `Err`.
+    /// # Safety
+    /// Every item's `[dst_ptr + offset .. dst_ptr + offset + nbytes)` must lie in
+    /// a valid, disjoint writable GPU buffer on `ticket_ring`'s bound device.
+    unsafe fn transfer_tier2a_run(
+        &self,
+        items: &[ResolvedGpuItem],
+        dst_ptr: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+        outer_sync: &mut StreamSyncGuard<'_>,
+    ) -> Result<u64> {
+        let mut last_ticket = 0u64;
+        let mut fallbacks: Vec<ResolvedGpuItem> = Vec::new();
+        {
+            let mut pins: Vec<EntryReadPin<'_>> = Vec::with_capacity(items.len());
+            let mut copies: Vec<(WeightId, usize, *const u8, usize)> =
+                Vec::with_capacity(items.len());
+            {
+                let mut guard = self.inner.lock();
+                for &it in items {
+                    let ptr = guard
+                        .registry
+                        .contains_key(&it.id)
+                        .then(|| {
+                            guard
+                                .cached
+                                .get(&it.id)
+                                .filter(|e| {
+                                    e.tier == HostTier::Tier2aPinned && e.nbytes == it.nbytes
+                                })
+                                .map(|e| guard.tier2a.ptr(e.span))
+                        })
+                        .flatten();
+                    if let Some(src_ptr) = ptr {
+                        guard.tier2a_hits += 1;
+                        let seq = if cache_in_ram { guard.next_seq() } else { 0 };
+                        if let Some(e) = guard.cached.get_mut(&it.id) {
+                            e.active_readers += 1;
+                            if cache_in_ram {
+                                e.transfer_hits = e.transfer_hits.saturating_add(1);
+                                e.last_seq = seq;
+                            }
+                        }
+                        pins.push(EntryReadPin::new(self, it.id));
+                        copies.push((it.id, dst_ptr + it.offset, src_ptr, it.nbytes));
+                    } else {
+                        fallbacks.push(it);
+                    }
+                }
+            }
+
+            if !copies.is_empty() {
+                // Declared AFTER `pins` so LIFO drop synchronizes `stream` before any
+                // `EntryReadPin` releases on `Err` or panic unwind.
+                let mut pin_sync = StreamSyncGuard {
+                    tickets: ticket_ring,
+                    stream,
+                    armed: false,
+                };
+                let ticket = {
+                    let _dev = DeviceGuard::enter_optional(
+                        self.runtime.as_ref(),
+                        ticket_ring.device_id(),
+                    )?;
+                    for &(_, dst_gpu, src_ptr, nbytes) in &copies {
+                        // SAFETY: `dst_gpu` is a valid disjoint GPU slice per caller contract,
+                        // `src_ptr` is protected by `pins` (`active_readers > 0`), and
+                        // `pin_sync` synchronizes `stream` before `pins` drop on error.
+                        unsafe {
+                            self.runtime
+                                .memcpy_h2d_async(dst_gpu, src_ptr, nbytes, stream)?;
+                        }
+                        pin_sync.armed = true;
+                    }
+                    ticket_ring.stamp(stream)?
+                };
+                let mut guard = self.inner.lock();
+                for &(id, _, _, _) in &copies {
+                    if let Some(e) = guard.cached.get_mut(&id) {
+                        e.record_lease(ticket_ring, stream, ticket);
+                    }
+                }
+                for pin in pins {
+                    pin.release_locked(&mut guard);
+                }
+                pin_sync.armed = false;
+                if ticket != 0 {
+                    outer_sync.armed = true;
+                    last_ticket = last_ticket.max(ticket);
+                }
+            }
+        }
+
+        for it in fallbacks {
+            // SAFETY: `dst_ptr + it.offset..+it.nbytes` is within the verified caller GPU region.
+            let t = unsafe {
+                self.transfer_to_gpu(
+                    it.id,
+                    dst_ptr + it.offset,
+                    stream,
+                    ticket_ring,
+                    cache_in_ram,
+                )?
+            };
+            if t != 0 {
+                outer_sync.armed = true;
+                last_ticket = last_ticket.max(t);
+            }
+        }
+        Ok(last_ticket)
+    }
+
+    /// Bulk-transfer `(weight_id, byte_offset)` targets into one caller-owned contiguous
+    /// GPU allocation `[dst_ptr .. dst_ptr + dst_nbytes)`.
+    ///
+    /// Consecutive Tier 2a hits stream zero-copy from pinned slabs under batched
+    /// `TicketRing` stamps. Adjacent non-Tier-2a targets (bridging `<= 64 KiB`
+    /// alignment/size-class padding gaps, zero-filled in staging) are coalesced into
+    /// `<= BounceRing::slot_bytes` chunks, filled in parallel via `IoPool`, optionally
+    /// admitted or promoted into Tier 2a/2b RAM when `cache_in_ram` is `true` (subject to
+    /// 2-hit scan resistance), and pipelined through `BounceRing` (or a reused pageable
+    /// buffer when pinned memory is disabled). If any error occurs after earlier DMAs were
+    /// enqueued, `stream` is synchronized before returning `Err`.
     ///
     /// # Safety
     /// `[dst_ptr .. dst_ptr + dst_nbytes)` must be a valid, exclusively writable
@@ -1634,6 +1826,7 @@ impl HostStore {
         targets: &[(WeightId, usize)],
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
     ) -> Result<u64> {
         if targets.is_empty() {
             return Ok(0);
@@ -1669,8 +1862,30 @@ impl HostStore {
         let mut i = 0usize;
         while i < resolved.len() {
             let first = resolved[i];
-            // Tier 2a hits (zero-copy pinned H2D) and single items > bounce slot stream directly.
-            if first.is_tier2a || first.nbytes > chunk_cap {
+            // Consecutive Tier 2a hits stream zero-copy from pinned slabs under batched stamps.
+            if first.is_tier2a {
+                let mut j = i + 1;
+                while j < resolved.len() && j - i < MAX_TIER2A_DMA_BATCH && resolved[j].is_tier2a {
+                    j += 1;
+                }
+                // SAFETY: Every item in `resolved[i..j]` lies within the verified
+                // caller GPU region and is non-overlapping with every other target.
+                let t = unsafe {
+                    self.transfer_tier2a_run(
+                        &resolved[i..j],
+                        dst_ptr,
+                        stream,
+                        ticket_ring,
+                        cache_in_ram,
+                        &mut sync_guard,
+                    )?
+                };
+                last_ticket = last_ticket.max(t);
+                i = j;
+                continue;
+            }
+            // Single items larger than a bounce slot delegate directly to `transfer_to_gpu`.
+            if first.nbytes > chunk_cap {
                 // SAFETY: `dst_ptr + first.offset..+first.nbytes` is within the verified
                 // caller GPU region and non-overlapping with every other target.
                 let t = unsafe {
@@ -1679,7 +1894,7 @@ impl HostStore {
                         dst_ptr + first.offset,
                         stream,
                         ticket_ring,
-                        false,
+                        cache_in_ram,
                     )?
                 };
                 if t != 0 {
@@ -1726,7 +1941,11 @@ impl HostStore {
                     }
                     prev_end = rel_start + it.nbytes;
                 }
-                self.populate_targets_into_slice(buf, &rel_targets, true)
+                self.populate_targets_into_slice(buf, &rel_targets, true)?;
+                if cache_in_ram {
+                    self.admit_or_promote_batch(batch_slice, batch_base, buf)?;
+                }
+                Ok(())
             };
 
             let ticket = if let Some(ref b) = bounce {
@@ -1955,6 +2174,7 @@ mod tests {
         targets: &[(WeightId, usize)],
         stream: StreamHandle,
         ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
     ) -> Result<u64> {
         // SAFETY: `dst` is a live writable CPU slice of `dst.len()` bytes passed to `FakeGpuRuntime`.
         unsafe {
@@ -1964,6 +2184,7 @@ mod tests {
                 targets,
                 stream,
                 ring,
+                cache_in_ram,
             )
         }
     }
@@ -2621,7 +2842,8 @@ mod tests {
             // while the > 64 KiB large gap stays untouched!
             let mut gpu_region = vec![0xCCu8; total_region];
             let h2d_before = gpu.stats().h2d_calls;
-            let t = transfer_region_into(&store, &mut gpu_region, &targets, s, &ring).unwrap();
+            let t =
+                transfer_region_into(&store, &mut gpu_region, &targets, s, &ring, false).unwrap();
             ring.sync_host(t).unwrap();
             let h2d_used = gpu.stats().h2d_calls - h2d_before;
             // 34 items total -> coalesced to <= 6 H2D calls (not 34)!
@@ -2731,6 +2953,7 @@ mod tests {
             &[(w1, 0), (w2, 2048)],
             StreamHandle(1),
             &ring,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
@@ -2743,6 +2966,7 @@ mod tests {
             &[(WeightId(999_999), 0)],
             StreamHandle(1),
             &ring,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
@@ -2763,6 +2987,7 @@ mod tests {
             &[(w1, 0), (w2, 4096)],
             StreamHandle(1),
             &ring,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, LoaderError::Checkpoint(_)));
@@ -2794,6 +3019,7 @@ mod tests {
             &[(w_hot, 0)],
             StreamHandle(1),
             &ring2,
+            false,
         )
         .unwrap();
         assert_eq!(dst_hot, vec![0x77u8; 256]);
@@ -2819,9 +3045,265 @@ mod tests {
             &[(w_ovf, 0)],
             StreamHandle(1),
             &ring2,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn bulk_gpu_region_caches_in_ram_batches_tier2a_stamps_and_promotes_tier2b() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 64).unwrap());
+        let num_items = MAX_TIER2A_DMA_BATCH + 6; // 70 items -> spans 2 batched Tier 2a stamps
+        let stride = 4096usize;
+        let store = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: num_items * stride,
+                max_private_bytes: num_items * stride,
+                slab_bytes: 64 * 1024,
+                bounce_slots: 2,
+                bounce_slot_bytes: 16 * 1024,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..num_items)
+            .map(|i| vec![(i as u8).wrapping_mul(7).wrapping_add(1); stride])
+            .collect();
+        let ids: Vec<WeightId> = payloads
+            .iter()
+            .map(|p| store.register_weight(WeightBacking::Memory(Arc::new(p.clone()))))
+            .collect();
+        let targets: Vec<(WeightId, usize)> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i * stride))
+            .collect();
+        let expected: Vec<u8> = payloads.iter().flatten().copied().collect();
+
+        let s = StreamHandle(1);
+        let mut dst = vec![0u8; num_items * stride];
+
+        // 1. Cold load with cache_in_ram=true admits all 70 items into Tier 2a.
+        let t = transfer_region_into(&store, &mut dst, &targets, s, &ring, true).unwrap();
+        ring.sync_host(t).unwrap();
+        assert_eq!(dst, expected);
+        let st1 = store.stats();
+        assert_eq!(st1.tier2a_entries, num_items);
+        assert_eq!(st1.tier2b_entries, 0);
+        assert_eq!(st1.disk_reads, num_items as u64);
+
+        // 2. Warm reload hits Tier 2a with 0 new disk_reads and batched TicketRing stamps (2, not 70!).
+        dst.fill(0);
+        let events_before = gpu.stats().events_recorded;
+        let t = transfer_region_into(&store, &mut dst, &targets, s, &ring, true).unwrap();
+        ring.sync_host(t).unwrap();
+        assert_eq!(dst, expected);
+        let st2 = store.stats();
+        assert_eq!(st2.disk_reads, st1.disk_reads);
+        assert_eq!(st2.tier2a_hits, num_items as u64);
+        assert_eq!(gpu.stats().events_recorded - events_before, 2);
+
+        // 3. Competing model weights demote region items from Tier 2a -> Tier 2b; reloading with
+        //    cache_in_ram=true serves from Tier 2b (0 disk_reads) and promotes back to Tier 2a.
+        let rival_ids: Vec<WeightId> = (0..num_items)
+            .map(|i| {
+                store.register_weight(WeightBacking::Memory(Arc::new(vec![
+                    0xF0u8.wrapping_sub(
+                        i as u8
+                    );
+                    stride
+                ])))
+            })
+            .collect();
+        let mut rival_dst = vec![0u8; stride];
+        for &rid in &rival_ids {
+            let rt = transfer_into(&store, rid, &mut rival_dst, s, &ring, true).unwrap();
+            ring.sync_host(rt).unwrap();
+        }
+        let st_after_rival = store.stats();
+        assert!(st_after_rival.demotions > 0);
+        assert!(st_after_rival.tier2b_entries > 0);
+
+        dst.fill(0);
+        let t = transfer_region_into(&store, &mut dst, &targets, s, &ring, true).unwrap();
+        ring.sync_host(t).unwrap();
+        assert_eq!(dst, expected);
+        let st3 = store.stats();
+        assert_eq!(st3.disk_reads, st_after_rival.disk_reads);
+        assert!(st3.tier2b_hits > 0);
+        assert!(st3.promotions > 0);
+        assert_eq!(st3.tier2a_entries, num_items);
+
+        // 4. Mid-batch H2D failure in transfer_tier2a_run syncs stream and leaks zero EntryReadPins.
+        let syncs_before = gpu.stats().stream_syncs;
+        gpu.set_fail_h2d_on_call(4);
+        let err = transfer_region_into(&store, &mut dst, &targets, s, &ring, true).unwrap_err();
+        assert!(matches!(err, LoaderError::Gpu(_)));
+        assert!(gpu.stats().stream_syncs > syncs_before);
+        // Zero leaked active_readers pins -> clear_idle() reclaims every cached entry!
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().tier2a_entries, 0);
+        assert_eq!(store.stats().tier2b_entries, 0);
+    }
+
+    #[test]
+    fn bulk_gpu_region_protects_tier2b_siblings_scan_resistance_and_uncached_tier2b() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 32).unwrap());
+        const SZ: usize = 4096;
+        // Tier 2a fits 2 items (8 KiB), Tier 2b fits 2 items (8 KiB).
+        let store = HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 2 * SZ,
+                max_private_bytes: 2 * SZ,
+                slab_bytes: 2 * SZ,
+                bounce_slots: 2,
+                bounce_slot_bytes: 4 * SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let w0 = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x10; SZ])));
+        let w1 = store.register_weight(WeightBacking::Memory(Arc::new(vec![0x20; SZ])));
+        let h0 = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xA0; SZ])));
+        let h1 = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xB0; SZ])));
+        let cold = store.register_weight(WeightBacking::Memory(Arc::new(vec![0xCC; SZ])));
+        let s = StreamHandle(1);
+        let mut one = vec![0u8; SZ];
+
+        // Fill Tier 2b with [w0, w1] and Tier 2a with [h0, h1].
+        transfer_into(&store, w0, &mut one, s, &ring, true).unwrap();
+        transfer_into(&store, w1, &mut one, s, &ring, true).unwrap();
+        transfer_into(&store, h0, &mut one, s, &ring, true).unwrap();
+        transfer_into(&store, h1, &mut one, s, &ring, true).unwrap();
+        assert_eq!(store.stats().tier2a_entries, 2);
+        assert_eq!(store.stats().tier2b_entries, 2);
+
+        // 1. 2-hit scan resistance on bulk miss when both tiers are full: 1st miss stays out of RAM.
+        let mut cold_dst = vec![0u8; SZ];
+        let reads_before = store.stats().disk_reads;
+        transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, &ring, true).unwrap();
+        assert_eq!(cold_dst, vec![0xCC; SZ]);
+        assert_eq!(store.stats().disk_reads, reads_before + 1);
+        // `cold` was not admitted (still in `seen_once`), so a second read with cache_in_ram=false
+        // still reads from disk (and does not promote Tier 2b entries).
+        transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, &ring, false).unwrap();
+        assert_eq!(store.stats().disk_reads, reads_before + 2);
+
+        // 2. cache_in_ram=false on Tier 2b hits serves from Tier 2b without promoting.
+        let mut two = vec![0u8; 2 * SZ];
+        let promos_before = store.stats().promotions;
+        let t2b_before = store.stats().tier2b_hits;
+        let reads_before = store.stats().disk_reads;
+        transfer_region_into(&store, &mut two, &[(w0, 0), (w1, SZ)], s, &ring, false).unwrap();
+        assert_eq!(&two[..SZ], &[0x10; SZ]);
+        assert_eq!(&two[SZ..], &[0x20; SZ]);
+        assert_eq!(store.stats().disk_reads, reads_before);
+        assert_eq!(store.stats().tier2b_hits, t2b_before + 2);
+        assert_eq!(store.stats().promotions, promos_before);
+
+        // 3. Within-batch sibling protection: promoting [w0, w1] together under 100% full
+        //    Tier 2a + Tier 2b must NOT evict sibling `w1` before promoting it -> both promote!
+        two.fill(0);
+        let promos_before = store.stats().promotions;
+        transfer_region_into(&store, &mut two, &[(w0, 0), (w1, SZ)], s, &ring, true).unwrap();
+        assert_eq!(&two[..SZ], &[0x10; SZ]);
+        assert_eq!(&two[SZ..], &[0x20; SZ]);
+        assert_eq!(store.stats().promotions, promos_before + 2);
+        assert_eq!(store.stats().tier2a_entries, 2);
+
+        // 4. 2nd hit on `cold` (now in `seen_once`) admits into Tier 2a via bulk region transfer.
+        cold_dst.fill(0);
+        let reads_before = store.stats().disk_reads;
+        transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, &ring, true).unwrap();
+        assert_eq!(cold_dst, vec![0xCC; SZ]);
+        assert_eq!(store.stats().disk_reads, reads_before + 1);
+        // Subsequent load of `cold` hits Tier 2a with 0 new disk reads.
+        cold_dst.fill(0);
+        transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, &ring, true).unwrap();
+        assert_eq!(cold_dst, vec![0xCC; SZ]);
+        assert_eq!(store.stats().disk_reads, reads_before + 1);
+    }
+
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+    #[test]
+    fn bulk_gpu_region_caches_file_oversized_and_wddm_tier2b() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("region_cache.bin");
+        let data: Vec<u8> = (0..64 * 1024usize)
+            .map(|i| (((i * 37) ^ (i >> 4)) & 0xFF) as u8)
+            .collect();
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
+
+        for max_pinned in [128 * 1024usize, 0usize] {
+            let gpu = Arc::new(FakeGpuRuntime::new());
+            let ring = Arc::new(TicketRing::new(gpu.clone(), 32).unwrap());
+            let store = HostStore::new(
+                gpu.clone(),
+                HostStoreConfig {
+                    max_pinned_bytes: max_pinned,
+                    max_private_bytes: 128 * 1024,
+                    slab_bytes: 64 * 1024,
+                    bounce_slots: 2,
+                    bounce_slot_bytes: 8192,
+                    direct_io: true,
+                },
+            )
+            .unwrap();
+
+            let w0 = store.register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 0 },
+                nbytes: 2048,
+            });
+            let w1 = store.register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 4096 },
+                nbytes: 2048,
+            });
+            let w_big = store.register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 16_384 },
+                nbytes: 12_288, // > 8192B bounce slot
+            });
+            let targets = [(w0, 0), (w1, 2048 + 64), (w_big, 8192)];
+            let mut region = vec![0xAAu8; 8192 + 12_288];
+            let s = StreamHandle(1);
+
+            let t1 = transfer_region_into(&store, &mut region, &targets, s, &ring, true).unwrap();
+            ring.sync_host(t1).unwrap();
+            let st1 = store.stats();
+            assert_eq!(st1.disk_reads, 3);
+            if max_pinned > 0 {
+                assert_eq!(st1.tier2a_entries, 3);
+                assert_eq!(st1.tier2b_entries, 0);
+            } else {
+                assert_eq!(st1.tier2a_entries, 0);
+                assert_eq!(st1.tier2b_entries, 3);
+                assert_eq!(st1.bounce_bytes, 0);
+            }
+
+            region.fill(0x55);
+            let t2 = transfer_region_into(&store, &mut region, &targets, s, &ring, true).unwrap();
+            ring.sync_host(t2).unwrap();
+            let st2 = store.stats();
+            assert_eq!(st2.disk_reads, 3); // 0 re-reads on warm reload
+            if max_pinned > 0 {
+                assert_eq!(st2.tier2a_hits, 3);
+            } else {
+                assert_eq!(st2.tier2b_hits, 3);
+            }
+            assert_eq!(&region[0..2048], &data[0..2048]);
+            assert_eq!(&region[2112..4160], &data[4096..6144]);
+            assert_eq!(&region[8192..8192 + 12_288], &data[16_384..16_384 + 12_288]);
+        }
     }
 
     #[test]
@@ -2851,8 +3333,8 @@ mod tests {
                 store.transfer_to_gpu(w, 0, s, &ring, true),
                 store.transfer_to_gpu(w, usize::MAX - 8, s, &ring, true),
                 store.transfer_to_gpu(w_empty, 0, s, &ring, true),
-                store.transfer_weights_into_gpu_region(0, 0, &[(w_empty, 0)], s, &ring),
-                store.transfer_weights_into_gpu_region(0, 64, &[(w, 0)], s, &ring),
+                store.transfer_weights_into_gpu_region(0, 0, &[(w_empty, 0)], s, &ring, true),
+                store.transfer_weights_into_gpu_region(0, 64, &[(w, 0)], s, &ring, true),
             )
         };
         assert!(matches!(r_null, Err(LoaderError::InvalidArgument(_))));

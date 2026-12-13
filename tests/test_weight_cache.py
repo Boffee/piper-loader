@@ -1644,3 +1644,148 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
     _, _, var_exps = _make_varrow_trellis_experts(1, hidden_size=hidden, intermediate_size=inter, seed=213)
     with pytest.raises(ValueError, match="incompatible with item 0"):
         WeightCache(host, [u_exps[0], var_exps[0]], device="cpu", tickets=ring)
+
+
+def test_populate_gpu_tensor_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -> None:
+    """HostStore.populate_gpu_tensor caches/promotes in RAM when cache_in_ram=True and validates bools."""
+    torch.manual_seed(301)
+    n_items = 6
+    raw = {f"w{i}": torch.randn((32, 32), dtype=torch.bfloat16) for i in range(n_items)}
+    ckpt = tmp_path / "wc_ram.safetensors"
+    save_file(raw, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    stride = raw["w0"].nbytes  # 2048B -> 4096B aligned span in HostStore
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt, device="cpu")
+    host = HostStore(
+        rt,
+        max_pinned_bytes=n_items * 4096,
+        max_private_bytes=n_items * 4096,
+        slab_bytes=16 * 4096,
+        direct_io=False,
+    )
+    wids = [host.register(idx[f"w{i}"]) for i in range(n_items)]
+    offsets = [i * stride for i in range(n_items)]
+    expected = torch.cat([raw[f"w{i}"].view(torch.uint8).reshape(-1) for i in range(n_items)])
+
+    # 1. cache_in_ram=False streams via BounceRing without populating Tier 2a/2b.
+    dst = torch.empty((n_items * stride,), dtype=torch.uint8)
+    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring, cache_in_ram=False)
+    ring.sync_host(tk)
+    assert torch.equal(dst, expected)
+    assert host.stats.tier2a_entries == 0 and host.stats.tier2b_entries == 0
+    assert host.stats.disk_reads == n_items
+
+    # 2. Default cache_in_ram=True admits all items into Tier 2a; reload has 0 new disk reads.
+    dst.zero_()
+    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring)
+    ring.sync_host(tk)
+    assert torch.equal(dst, expected)
+    assert host.stats.tier2a_entries == n_items
+    reads_after_cold = host.stats.disk_reads
+
+    dst.zero_()
+    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring)
+    ring.sync_host(tk)
+    assert torch.equal(dst, expected)
+    assert host.stats.disk_reads == reads_after_cold
+    assert host.stats.tier2a_hits == n_items
+
+    # 3. Competing model demotes region weights to Tier 2b; reload serves from Tier 2b & promotes back.
+    rivals = [host.register(torch.randn((32, 32), dtype=torch.bfloat16)) for _ in range(n_items)]
+    rival_dst = torch.empty((32, 32), dtype=torch.bfloat16)
+    for rid in rivals:
+        rtk = host.transfer_to_tensor(rid, rival_dst, stream=1, tickets=ring, cache_in_ram=True)
+        ring.sync_host(rtk)
+    assert host.stats.demotions > 0 and host.stats.tier2b_entries > 0
+    reads_after_rival = host.stats.disk_reads
+
+    dst.zero_()
+    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring, cache_in_ram=True)
+    ring.sync_host(tk)
+    assert torch.equal(dst, expected)
+    assert host.stats.disk_reads == reads_after_rival
+    assert host.stats.tier2b_hits > 0 and host.stats.promotions > 0
+
+    # 4. Atomic cache_in_ram type validation on WeightCache.load() leaves loaded cache intact.
+    with WeightCache(host, [{"w": idx["w0"]}], device="cpu", tickets=ring) as bank:
+        bank.load()
+        with pytest.raises(TypeError, match="cache_in_ram"):
+            bank.load(cache_in_ram=1)  # type: ignore[arg-type]
+        assert bank.is_loaded
+
+
+@GPU
+def test_gpu_weight_cache_unload_reload_shares_host_store_ram_cache(tmp_path: Path) -> None:
+    """Live GPU: WeightCache.unload()/load() reuses HostStore Tier 2a/2b LRU alongside ModelLoader."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(307)
+    n_experts = 8
+    raw_wc = {
+        f"e{i}.{p}": torch.randn((64, 64), dtype=torch.bfloat16)
+        for i in range(n_experts)
+        for p in ("up", "down")
+    }
+    raw_ml = {f"layers.{i}.weight": torch.randn((128, 128), dtype=torch.bfloat16) for i in range(4)}
+    wc_ckpt, ml_ckpt = tmp_path / "experts.safetensors", tmp_path / "rival.safetensors"
+    save_file(raw_wc, wc_ckpt)
+    save_file(raw_ml, ml_ckpt)
+    wc_idx, ml_idx = SafetensorsIndex.open(wc_ckpt), SafetensorsIndex.open(ml_ckpt)
+
+    # 128 KiB pinned fits one model (8x16 KiB experts or 4x32 KiB rival layers), forcing the rival
+    # ModelLoader to demote idle experts into Tier 2b private RAM.
+    rt = GpuRuntime.auto()
+    ring = TicketRing(rt, device=device)
+    host = HostStore(
+        rt, max_pinned_bytes=128 * 1024, max_private_bytes=256 * 1024, slab_bytes=64 * 1024, direct_io=False
+    )
+    items = [{"up": wc_idx[f"e{i}.up"], "down": wc_idx[f"e{i}.down"]} for i in range(n_experts)]
+    with torch.device("meta"):
+        rival = nn.Module()
+        rival.layers = nn.ModuleList([nn.Linear(128, 128, bias=False) for _ in range(4)])
+    ref_up = torch.stack([raw_wc[f"e{i}.up"] for i in range(n_experts)]).to(device)
+
+    with (
+        WeightCache(host, items, max_active=2, device=device, tickets=ring) as bank,
+        ModelLoader(rival, ml_idx, host=host, device=device, tickets=ring) as rival_loader,
+    ):
+        # 1. Cold all-VRAM load caches in Tier 2a; unload -> reload hits Tier 2a (0 disk reads).
+        bank.load()
+        st1 = host.stats
+        assert st1.tier2a_entries == n_experts and st1.disk_reads == n_experts and torch.equal(bank.views["up"], ref_up)
+        bank.unload()
+        bank.load()
+        assert host.stats.disk_reads == st1.disk_reads and host.stats.tier2a_hits == n_experts
+        assert torch.equal(bank.views["up"], ref_up)
+
+        # 2. Competing ModelLoader demotes experts to Tier 2b; reload reads Tier 2b (0 disk reads) & promotes.
+        bank.unload()
+        rival_loader.load()
+        rival_loader.unload()
+        st_rival = host.stats
+        assert st_rival.demotions > 0 and st_rival.tier2b_entries > 0
+        bank.load()
+        assert host.stats.disk_reads == st_rival.disk_reads and host.stats.tier2b_hits > 0 and host.stats.promotions > 0
+        assert torch.equal(bank.views["up"], ref_up)
+
+        # 3. cache_in_ram=False after clear_idle() bypasses Tier 2a/2b admission.
+        bank.unload()
+        host.clear_idle()
+        bank.load(cache_in_ram=False)
+        assert (
+            host.stats.tier2a_entries == 0
+            and host.stats.tier2b_entries == 0
+            and torch.equal(bank.views["up"], ref_up)
+        )
+
+        # 4. Offloaded mode caches resident GPU items in Tier 2a without double-caching host slabs.
+        bank.unload()
+        host.clear_idle()
+        mid_budget = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
+        bank.load(vram_bytes=mid_budget, cache_in_ram=True)
+        res_cached, reads_before = host.stats.tier2a_entries, host.stats.disk_reads
+        assert bank.is_offloaded and 0 < res_cached < n_experts
+        bank.unload()
+        bank.load(vram_bytes=mid_budget, cache_in_ram=True)
+        assert host.stats.tier2a_hits >= res_cached and host.stats.disk_reads < reads_before + n_experts

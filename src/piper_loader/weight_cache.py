@@ -414,7 +414,12 @@ class WeightCache:
         return st.views
 
     def _populate_device(
-        self, dst: torch.Tensor, wids: Sequence[int], offsets: Sequence[int]
+        self,
+        dst: torch.Tensor,
+        wids: Sequence[int],
+        offsets: Sequence[int],
+        *,
+        cache_in_ram: bool,
     ) -> None:
         if not wids or self.device.type == "meta" or type(dst) is not torch.Tensor:
             return
@@ -422,11 +427,16 @@ class WeightCache:
             self.host.populate_tensor(wids, dst, offsets)
             return
         ticket = self.host.populate_gpu_tensor(
-            wids, dst, offsets, stream=current_stream_handle(self.device), tickets=self.tickets
+            wids,
+            dst,
+            offsets,
+            stream=current_stream_handle(self.device),
+            tickets=self.tickets,
+            cache_in_ram=cache_in_ram,
         )
         self.tickets.sync_host(ticket)
 
-    def _load_all_vram(self) -> _LoadedState:
+    def _load_all_vram(self, *, cache_in_ram: bool) -> _LoadedState:
         stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
         table_plans = [
             list(itertools.accumulate((it.payload_strides[k] for it in self._items), initial=0))
@@ -446,16 +456,24 @@ class WeightCache:
                 dev_fixed, self._schema, payload_arenas=dev_payloads, slot_offsets=dev_offsets
             )
 
-        self._populate_device(dev_fixed, self._fixed_wids, [i * stride for i in range(self._num_items)])
+        self._populate_device(
+            dev_fixed,
+            self._fixed_wids,
+            [i * stride for i in range(self._num_items)],
+            cache_in_ram=cache_in_ram,
+        )
         for k, dev_pay in enumerate(dev_payloads):
             self._populate_device(
-                dev_pay, [self._payload_wids[e][k] for e in range(self._num_items)], table_plans[k][:-1]
+                dev_pay,
+                [self._payload_wids[e][k] for e in range(self._num_items)],
+                table_plans[k][:-1],
+                cache_in_ram=cache_in_ram,
             )
         actual_vram = allocated_device_bytes((dev_fixed, *dev_payloads, *dev_offsets, slot_map))
         return _LoadedState(dev_fixed, dev_payloads, dev_offsets, slot_map, views, (), None, actual_vram, 0)
 
     def _load_offloaded(
-        self, res_counts: tuple[int, ...], host_counts: tuple[int, ...]
+        self, res_counts: tuple[int, ...], host_counts: tuple[int, ...], *, cache_in_ram: bool
     ) -> _LoadedState:
         stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
         total_res, total_host = sum(res_counts), sum(host_counts)
@@ -542,11 +560,17 @@ class WeightCache:
             )
 
         self._populate_device(
-            dev_fixed, [self._fixed_wids[e] for e in res_items], [s * stride for s in range(total_res)]
+            dev_fixed,
+            [self._fixed_wids[e] for e in res_items],
+            [s * stride for s in range(total_res)],
+            cache_in_ram=cache_in_ram,
         )
         for k, dev_pay in enumerate(dev_payloads):
             self._populate_device(
-                dev_pay, [self._payload_wids[e][k] for e in res_items], dev_pay_plans[k][0][:total_res]
+                dev_pay,
+                [self._payload_wids[e][k] for e in res_items],
+                dev_pay_plans[k][0][:total_res],
+                cache_in_ram=cache_in_ram,
             )
         if self.device.type != "meta" and type(h_fixed) is torch.Tensor:
             self.host.populate_tensor(
@@ -570,10 +594,17 @@ class WeightCache:
             sum(int(t.nbytes) for t in host_bufs),
         )
 
-    def load(self, *, vram_bytes: int | None = None) -> Self:
-        """Allocate and populate VRAM (and pinned host RAM if `vram_bytes` requires offloading)."""
+    def load(self, *, vram_bytes: int | None = None, cache_in_ram: bool = True) -> Self:
+        """Allocate and populate VRAM (and pinned host RAM if `vram_bytes` requires offloading).
+
+        When `cache_in_ram=True`, GPU-resident weights populated via `HostStore` are cached in
+        `HostStore` Tier 2a/2b RAM so `unload()`/`load()` reloads without re-reading from disk
+        and shares RAM LRU eviction with `ModelLoader`. Applies only to GPU transfers (`device`
+        on CUDA/ROCm), not CPU caches or offloaded host slabs.
+        """
         if self._closed:
             raise RuntimeError("WeightCache is closed; cannot call load().")
+        require_bool(cache_in_ram, "cache_in_ram")
         budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
         plan: tuple[tuple[int, ...], tuple[int, ...]] | None = None
         if budget is not None and budget < self._full_vram_bytes:
@@ -589,7 +620,11 @@ class WeightCache:
             plan = self._plan_offloaded_tiers(budget)
         if self._state is not None:
             self.unload()
-        self._state = self._load_all_vram() if plan is None else self._load_offloaded(*plan)
+        self._state = (
+            self._load_all_vram(cache_in_ram=cache_in_ram)
+            if plan is None
+            else self._load_offloaded(*plan, cache_in_ram=cache_in_ram)
+        )
         return self
 
     def fetch(
