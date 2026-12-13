@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc3] - 2026-12-13
+
 ### Added
 
 - Added `cache_in_ram: bool = True` to `WeightCache.load()` and
