@@ -191,7 +191,7 @@ class _IndexedStatsDict(TypedDict):
 class IndexedFileTensor:
     def __init__(
         self,
-        shards: Sequence[tuple[SafetensorsIndex, TensorSlice]],
+        fields: Sequence[Sequence[tuple[SafetensorsIndex, TensorSlice]]],
         tickets: TicketRing | None = None,
         direct_io: bool = True,
         cache_bytes: int = 0,
@@ -205,19 +205,28 @@ class IndexedFileTensor:
     def row_bytes(self) -> int: ...
     @property
     def staging_rows(self) -> int: ...
-    def index_select_cpu(
+    def index_select_cpu_packed(
         self,
         indices_ptr: int,
         num_indices: int,
         dst_ptr: int,
         dst_nbytes: int,
+        field_dst_offs: Sequence[int],
     ) -> None: ...
-    def index_select_async(
+    def index_select_cpu_fields(
         self,
         indices_ptr: int,
         num_indices: int,
-        dst_ptr: int,
-        dst_nbytes: int,
+        dst_ptrs: Sequence[int],
+        dst_nbytes: Sequence[int],
+    ) -> None: ...
+    def index_select_async_fields(
+        self,
+        indices_ptr: int,
+        num_indices: int,
+        dst_ptrs: Sequence[int],
+        dst_nbytes: Sequence[int],
+        single_dma_nbytes: int | None,
         copy_stream: int,
         compute_stream: int,
     ) -> GatherJob | None: ...

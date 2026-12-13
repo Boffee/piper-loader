@@ -822,6 +822,35 @@ fn validate_host_ptr_range(ptr: usize, nbytes: usize) -> PyResult<()> {
     Ok(())
 }
 
+fn zip_and_validate_ptr_ranges(
+    ptrs: Vec<usize>,
+    nbytes_list: Vec<usize>,
+) -> PyResult<Vec<(usize, usize)>> {
+    if ptrs.len() != nbytes_list.len() {
+        return Err(PyValueError::new_err(
+            "dst_ptrs and dst_nbytes must have the same length",
+        ));
+    }
+    let mut out = Vec::with_capacity(ptrs.len());
+    let mut spans = Vec::with_capacity(ptrs.len());
+    for (ptr, nbytes) in ptrs.into_iter().zip(nbytes_list) {
+        validate_host_ptr_range(ptr, nbytes)?;
+        if nbytes > 0 {
+            spans.push((ptr, ptr + nbytes));
+        }
+        out.push((ptr, nbytes));
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(PyValueError::new_err(
+                "overlapping destination field buffers",
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Construct a mutable byte slice from a validated non-null, non-wrapping raw host pointer.
 ///
 /// # Safety
@@ -852,7 +881,7 @@ struct PyIndexedFileTensor {
 impl PyIndexedFileTensor {
     #[new]
     #[pyo3(signature = (
-        shards,
+        fields,
         tickets = None,
         direct_io = true,
         cache_bytes = 0,
@@ -860,24 +889,28 @@ impl PyIndexedFileTensor {
     ))]
     fn new(
         py: Python<'_>,
-        shards: Vec<(Py<PySafetensorsIndex>, Py<PyTensorSlice>)>,
+        fields: Vec<Vec<(Py<PySafetensorsIndex>, Py<PyTensorSlice>)>>,
         tickets: Option<&PyTicketRing>,
         direct_io: bool,
         cache_bytes: usize,
         staging_bytes: usize,
     ) -> PyResult<Self> {
-        let mut resolved = Vec::with_capacity(shards.len());
-        for (idx_obj, sl_obj) in shards {
-            let idx = idx_obj.borrow(py);
-            let sl = sl_obj.borrow(py);
-            let fp = idx
-                .inner
-                .file(sl.inner.file_id)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!("invalid file_id {}", sl.inner.file_id))
-                })?
-                .clone();
-            resolved.push((fp, sl.inner.clone()));
+        let mut resolved_fields = Vec::with_capacity(fields.len());
+        for shards in fields {
+            let mut resolved = Vec::with_capacity(shards.len());
+            for (idx_obj, sl_obj) in shards {
+                let idx = idx_obj.borrow(py);
+                let sl = sl_obj.borrow(py);
+                let fp = idx
+                    .inner
+                    .file(sl.inner.file_id)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!("invalid file_id {}", sl.inner.file_id))
+                    })?
+                    .clone();
+                resolved.push((fp, sl.inner.clone()));
+            }
+            resolved_fields.push(resolved);
         }
         let ring = tickets.map(|t| t.inner.clone());
         let cfg = IndexedFileTensorConfig {
@@ -886,7 +919,7 @@ impl PyIndexedFileTensor {
             staging_bytes,
         };
         let inner = py
-            .detach(move || IndexedFileTensor::new(resolved, ring, cfg))
+            .detach(move || IndexedFileTensor::new_fields(resolved_fields, ring, cfg))
             .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -913,13 +946,14 @@ impl PyIndexedFileTensor {
         self.inner.staging_rows()
     }
 
-    fn index_select_cpu(
+    fn index_select_cpu_packed(
         &self,
         py: Python<'_>,
         indices_ptr: usize,
         num_indices: usize,
         dst_ptr: usize,
         dst_nbytes: usize,
+        field_dst_offs: Vec<usize>,
     ) -> PyResult<()> {
         validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
@@ -929,34 +963,65 @@ impl PyIndexedFileTensor {
             // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
             // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
             let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            table.index_select_cpu(&indices, dst)
+            table.index_select_cpu_packed(&indices, dst, &field_dst_offs)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn index_select_cpu_fields(
+        &self,
+        py: Python<'_>,
+        indices_ptr: usize,
+        num_indices: usize,
+        dst_ptrs: Vec<usize>,
+        dst_nbytes: Vec<usize>,
+    ) -> PyResult<()> {
+        let ranges = zip_and_validate_ptr_ranges(dst_ptrs, dst_nbytes)?;
+        let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
+        let table = self.inner.clone();
+        py.detach(move || {
+            // SAFETY: `ranges` were validated non-null, non-wrapping, `<= isize::MAX`, and
+            // pairwise disjoint above; caller keeps all backing CPU tensors alive across this
+            // synchronous call, and `indices` was already copied into a separate `Vec<i64>`.
+            let mut slices: Vec<&mut [u8]> = ranges
+                .iter()
+                .map(|&(ptr, nbytes)| unsafe { host_slice_mut(ptr, nbytes) })
+                .collect();
+            table.index_select_cpu_fields(&indices, &mut slices)
         })
         .map_err(to_py_err)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn index_select_async(
+    fn index_select_async_fields(
         &self,
         py: Python<'_>,
         indices_ptr: usize,
         num_indices: usize,
-        dst_ptr: usize,
-        dst_nbytes: usize,
+        dst_ptrs: Vec<usize>,
+        dst_nbytes: Vec<usize>,
+        single_dma_nbytes: Option<usize>,
         copy_stream: usize,
         compute_stream: usize,
     ) -> PyResult<Option<PyGatherJob>> {
-        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
+        let ranges = zip_and_validate_ptr_ranges(dst_ptrs, dst_nbytes)?;
+        if let Some(nbytes) = single_dma_nbytes
+            && let Some(&(base_ptr, _)) = ranges.first()
+        {
+            validate_host_ptr_range(base_ptr, nbytes)?;
+        }
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
         let table = self.inner.clone();
         let job = py
             .detach(move || {
-                // SAFETY: `dst_ptr` points to the target tensor kept alive by Python `GatherTicket`
+                // SAFETY: Each pointer in `ranges` (and `[base_ptr..+single_dma_nbytes)` if
+                // set) points to target tensor storage kept alive by Python `GatherTicket`
                 // until `wait()`/`abandon()`/`close()` completes.
                 unsafe {
-                    table.index_select_async(
+                    table.index_select_async_fields(
                         &indices,
-                        dst_ptr,
-                        dst_nbytes,
+                        &ranges,
+                        single_dma_nbytes,
                         StreamHandle(copy_stream),
                         StreamHandle(compute_stream),
                     )

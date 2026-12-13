@@ -95,7 +95,7 @@ class HostStoreStats:
 class IndexedFileTensor:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, slices: FileSlice | Sequence[FileSlice], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
+  def __init__(self, slices: FileSlice | QuantizedSpec | Sequence[FileSlice] | Sequence[QuantizedSpec], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
   def clear_idle(self) -> None
   def close(self) -> None
   def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor

@@ -17,6 +17,39 @@ use crate::ticket_ring::TicketRing;
 pub const DEFAULT_STAGING_BYTES: usize = 4 * 1024 * 1024;
 
 const STACK_DEDUP_LIMIT: usize = 32;
+const FIELD_ALIGN: usize = 64;
+const MAX_FIELDS: usize = 64;
+
+#[inline]
+fn align_up_64(n: usize) -> Option<usize> {
+    n.checked_add(FIELD_ALIGN - 1)
+        .map(|v| v & !(FIELD_ALIGN - 1))
+}
+
+fn validate_disjoint_ranges(ranges: &[(usize, usize)]) -> Result<()> {
+    if ranges.len() <= 1 {
+        return Ok(());
+    }
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(start, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| LoaderError::InvalidArgument("destination range overflowed".into()))?;
+        spans.push((start, end));
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(LoaderError::InvalidArgument(
+                "overlapping destination field buffers".into(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 static NEXT_TABLE_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -107,10 +140,60 @@ fn with_deduped<R>(
 
 // --- Core GatherEngine ------------------------------------------------------
 
-struct GatherEngine {
+struct FieldSpec {
     row_bytes: usize,
-    total_rows: u64,
+    cache_offset: usize,
     shards: Vec<ShardEntry>,
+}
+
+impl FieldSpec {
+    #[inline]
+    fn resolve_row(&self, row_id: u64) -> (u32, u64) {
+        let shard = &self.shards[self.shards.partition_point(|s| s.end_row <= row_id)];
+        (
+            shard.file_idx,
+            shard.base_offset + (row_id - shard.start_row) * shard.row_stride_bytes,
+        )
+    }
+}
+
+fn compute_packed_field_offsets(
+    fields: &[FieldSpec],
+    num_rows: usize,
+) -> Result<(Vec<usize>, usize)> {
+    let mut offs = Vec::with_capacity(fields.len());
+    let mut cursor = 0usize;
+    for (idx, field) in fields.iter().enumerate() {
+        let f_bytes = num_rows
+            .checked_mul(field.row_bytes)
+            .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
+        let end = cursor
+            .checked_add(f_bytes)
+            .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
+        offs.push(cursor);
+        cursor = if idx + 1 < fields.len() {
+            align_up_64(end)
+                .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?
+        } else {
+            end
+        };
+    }
+    if cursor > isize::MAX as usize {
+        return Err(LoaderError::InvalidArgument(
+            "gather byte size exceeds isize::MAX".into(),
+        ));
+    }
+    Ok((offs, cursor))
+}
+
+struct ProbeMisses {
+    rows: Vec<(u64, usize)>,
+    tasks: Vec<MissTask>,
+}
+
+struct GatherEngine {
+    fields: Vec<FieldSpec>,
+    total_rows: u64,
     /// Declared BEFORE `files` so any Linux `io_uring` registered FDs drop before closing files.
     async_reader: AsyncPageReader,
     files: Arc<[OpenedShardFile]>,
@@ -122,15 +205,6 @@ struct GatherEngine {
 }
 
 impl GatherEngine {
-    #[inline]
-    fn resolve_row(&self, row_id: u64) -> (u32, u64) {
-        let shard = &self.shards[self.shards.partition_point(|s| s.end_row <= row_id)];
-        (
-            shard.file_idx,
-            shard.base_offset + (row_id - shard.start_row) * shard.row_stride_bytes,
-        )
-    }
-
     fn validate_indices(&self, raw: &[i64]) -> Result<Vec<u64>> {
         let mut out = Vec::new();
         out.try_reserve_exact(raw.len())
@@ -147,64 +221,118 @@ impl GatherEngine {
         Ok(out)
     }
 
-    fn probe_cache_into(&self, items: &[(u64, usize)], dst: &mut [u8]) -> Result<Vec<MissTask>> {
-        let mut misses = Vec::new();
+    fn push_row_misses(
+        &self,
+        row_id: u64,
+        dst_pos: usize,
+        field_dst_offs: &[usize],
+        misses: &mut Vec<MissTask>,
+    ) -> Result<()> {
+        misses
+            .try_reserve(self.fields.len())
+            .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
+        for (f, field) in self.fields.iter().enumerate() {
+            let (file_idx, offset) = field.resolve_row(row_id);
+            misses.push(MissTask {
+                file_idx,
+                offset,
+                dst_offset: field_dst_offs[f] + dst_pos * field.row_bytes,
+                len: field.row_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn probe_cache_into(
+        &self,
+        items: &[(u64, usize)],
+        dst: &mut [u8],
+        field_dst_offs: &[usize],
+    ) -> Result<ProbeMisses> {
+        let mut rows = Vec::new();
+        let mut tasks = Vec::new();
         if self.cache_enabled {
             let mut cache = self.cache.lock();
             for &(row_id, dst_pos) in items {
-                let dst_off = dst_pos * self.row_bytes;
-                if !cache.get_copy(row_id, &mut dst[dst_off..dst_off + self.row_bytes]) {
-                    let (file_idx, offset) = self.resolve_row(row_id);
-                    misses.try_reserve(1).map_err(|_| {
+                if let Some(cached) = cache.get_slice(row_id) {
+                    for (f, field) in self.fields.iter().enumerate() {
+                        let dst_off = field_dst_offs[f] + dst_pos * field.row_bytes;
+                        let src_off = field.cache_offset;
+                        dst[dst_off..dst_off + field.row_bytes]
+                            .copy_from_slice(&cached[src_off..src_off + field.row_bytes]);
+                    }
+                } else {
+                    rows.try_reserve(1).map_err(|_| {
                         LoaderError::InvalidArgument("miss list allocation failed".into())
                     })?;
-                    misses.push(MissTask {
-                        file_idx,
-                        offset,
-                        dst_offset: dst_off,
-                        row_id,
-                    });
+                    rows.push((row_id, dst_pos));
+                    self.push_row_misses(row_id, dst_pos, field_dst_offs, &mut tasks)?;
                 }
             }
         } else {
-            misses
-                .try_reserve_exact(items.len())
+            rows.try_reserve_exact(items.len())
+                .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
+            let total_misses = items
+                .len()
+                .checked_mul(self.fields.len())
+                .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
+            tasks
+                .try_reserve_exact(total_misses)
                 .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
             for &(row_id, dst_pos) in items {
-                let (file_idx, offset) = self.resolve_row(row_id);
-                misses.push(MissTask {
-                    file_idx,
-                    offset,
-                    dst_offset: dst_pos * self.row_bytes,
-                    row_id,
-                });
+                rows.push((row_id, dst_pos));
+                self.push_row_misses(row_id, dst_pos, field_dst_offs, &mut tasks)?;
             }
         }
-        Ok(misses)
+        Ok(ProbeMisses { rows, tasks })
     }
 
-    fn gather_validated(&self, indices: &[u64], dst: &mut [u8]) -> Result<()> {
-        let expected = indices
-            .len()
-            .checked_mul(self.row_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
-        if dst.len() != expected {
+    fn gather_packed(
+        &self,
+        indices: &[u64],
+        dst: &mut [u8],
+        field_dst_offs: &[usize],
+    ) -> Result<()> {
+        if field_dst_offs.len() != self.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
-                "destination buffer size {} != expected {expected}",
-                dst.len()
+                "field_dst_offs length {} != expected {}",
+                field_dst_offs.len(),
+                self.fields.len()
             )));
         }
+        let mut ranges = Vec::with_capacity(self.fields.len());
+        for (f, field) in self.fields.iter().enumerate() {
+            let need = indices.len().checked_mul(field.row_bytes).ok_or_else(|| {
+                LoaderError::InvalidArgument("gather output size overflowed".into())
+            })?;
+            let end = field_dst_offs[f].checked_add(need).ok_or_else(|| {
+                LoaderError::InvalidArgument("gather destination offset overflowed".into())
+            })?;
+            if end > dst.len() {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "field {f} destination range [{}..{end}) exceeds buffer length {}",
+                    field_dst_offs[f],
+                    dst.len()
+                )));
+            }
+            ranges.push((field_dst_offs[f], need));
+        }
+        validate_disjoint_ranges(&ranges)?;
         if indices.is_empty() {
             return Ok(());
         }
 
         with_deduped(indices, |unique, dups| {
-            let misses = self.probe_cache_into(unique, dst)?;
-            self.read_misses(misses, dst)?;
+            let probed = self.probe_cache_into(unique, dst, field_dst_offs)?;
+            self.read_misses(&probed.rows, probed.tasks, dst, field_dst_offs)?;
             if !dups.is_empty() {
-                for &(src_pos, dst_pos) in dups {
-                    let src_off = src_pos * self.row_bytes;
-                    dst.copy_within(src_off..src_off + self.row_bytes, dst_pos * self.row_bytes);
+                for (f, field) in self.fields.iter().enumerate() {
+                    let base = field_dst_offs[f];
+                    let rb = field.row_bytes;
+                    for &(src_pos, dst_pos) in dups {
+                        let src_off = base + src_pos * rb;
+                        dst.copy_within(src_off..src_off + rb, base + dst_pos * rb);
+                    }
                 }
                 self.deduped_rows
                     .fetch_add(dups.len() as u64, Ordering::Relaxed);
@@ -213,7 +341,13 @@ impl GatherEngine {
         })
     }
 
-    fn read_misses(&self, mut misses: Vec<MissTask>, dst: &mut [u8]) -> Result<()> {
+    fn read_misses(
+        &self,
+        missed_rows: &[(u64, usize)],
+        mut misses: Vec<MissTask>,
+        dst: &mut [u8],
+        field_dst_offs: &[usize],
+    ) -> Result<()> {
         if misses.is_empty() {
             return Ok(());
         }
@@ -221,18 +355,25 @@ impl GatherEngine {
             misses.sort_unstable_by_key(|m| (m.file_idx, m.offset));
         }
 
-        let ops = plan_read_ops(&misses, self.row_bytes)?;
+        let ops = plan_read_ops(&misses)?;
         self.async_reader
-            .read_ops(&self.files, &ops, &misses, self.row_bytes, dst)?;
+            .read_ops(&self.files, &ops, &misses, dst)?;
 
         self.disk_reads
-            .fetch_add(misses.len() as u64, Ordering::Relaxed);
+            .fetch_add(missed_rows.len() as u64, Ordering::Relaxed);
         self.io_ops.fetch_add(ops.len() as u64, Ordering::Relaxed);
 
         if self.cache_enabled {
             let mut cache = self.cache.lock();
-            for m in &misses {
-                cache.insert(m.row_id, &dst[m.dst_offset..m.dst_offset + self.row_bytes]);
+            for &(row_id, dst_pos) in missed_rows {
+                cache.insert_with(row_id, |slot_buf| {
+                    for (f, field) in self.fields.iter().enumerate() {
+                        let src_off = field_dst_offs[f] + dst_pos * field.row_bytes;
+                        let dst_off = field.cache_offset;
+                        slot_buf[dst_off..dst_off + field.row_bytes]
+                            .copy_from_slice(&dst[src_off..src_off + field.row_bytes]);
+                    }
+                });
             }
         }
         Ok(())
@@ -327,7 +468,8 @@ impl Drop for TicketTransitionGuard<'_> {
 struct GatherRequest {
     job: Option<Arc<GatherJob>>,
     indices: Vec<u64>,
-    dst_ptr: usize,
+    dst_ptrs: Vec<usize>,
+    single_dma: bool,
     copy_stream: StreamHandle,
     prev_compute_ticket: u64,
 }
@@ -535,7 +677,6 @@ fn run_async_gpu_job(
     let ring = Arc::clone(&pool.tickets);
     let runtime = ring.runtime();
     let mut last_ticket = 0u64;
-    let mut dst_off = 0usize;
     let mut waited_prev = false;
     let mut touched = [false; 2];
 
@@ -546,7 +687,8 @@ fn run_async_gpu_job(
         let mut offset_rows = 0usize;
         while offset_rows < total {
             let chunk_rows = (total - offset_rows).min(staging_rows);
-            let chunk_bytes = chunk_rows * engine.row_bytes;
+            let (stage_offs, stage_total) =
+                compute_packed_field_offsets(&engine.fields, chunk_rows)?;
             let slot_idx = pool.cursor & 1;
             let slot = &mut slots[slot_idx];
             pool.cursor = pool.cursor.wrapping_add(1);
@@ -555,37 +697,66 @@ fn run_async_gpu_job(
                 slot.busy_ticket = 0;
             }
             // SAFETY: `slot.region` is uniquely owned by this runner thread and its prior H2D
-            // ticket was host-synced above; `chunk_bytes <= slot.region.len()`.
+            // ticket was host-synced above; `stage_total <= slot.region.len()`.
             let stage =
-                unsafe { std::slice::from_raw_parts_mut(slot.region.as_mut_ptr(), chunk_bytes) };
-            engine.gather_validated(&req.indices[offset_rows..offset_rows + chunk_rows], stage)?;
+                unsafe { std::slice::from_raw_parts_mut(slot.region.as_mut_ptr(), stage_total) };
+            engine.gather_packed(
+                &req.indices[offset_rows..offset_rows + chunk_rows],
+                stage,
+                &stage_offs,
+            )?;
 
             if !waited_prev && req.prev_compute_ticket != 0 {
                 ring.wait_on_stream(req.copy_stream, req.prev_compute_ticket)?;
                 waited_prev = true;
             }
-            let dst_addr = req.dst_ptr.checked_add(dst_off).ok_or_else(|| {
-                LoaderError::InvalidArgument("GPU destination pointer overflowed".into())
-            })?;
             {
                 let _dev = DeviceGuard::enter_optional(runtime.as_ref(), ring.device_id())?;
-                // SAFETY: `dst_addr..dst_addr+chunk_bytes` lies within caller-owned GPU buffer,
-                // `slot.region` is host-pinned, and `slot.busy_ticket` (or error sync below)
-                // prevents overwrite until DMA completes.
-                unsafe {
-                    runtime.memcpy_h2d_async(
-                        dst_addr,
-                        slot.region.as_ptr(),
-                        chunk_bytes,
-                        req.copy_stream,
-                    )?;
+                if req.single_dma && offset_rows == 0 && chunk_rows == total {
+                    // SAFETY: Caller verified `[dst_ptrs[0] .. +stage_total)` is a single packed
+                    // GPU allocation matching `stage_offs`; `slot.region` is host-pinned and
+                    // protected by `slot.busy_ticket` (or error sync below) until DMA completes.
+                    unsafe {
+                        runtime.memcpy_h2d_async(
+                            req.dst_ptrs[0],
+                            slot.region.as_ptr(),
+                            stage_total,
+                            req.copy_stream,
+                        )?;
+                    }
+                    touched[slot_idx] = true;
+                } else {
+                    for (f, field) in engine.fields.iter().enumerate() {
+                        let dst_off =
+                            offset_rows.checked_mul(field.row_bytes).ok_or_else(|| {
+                                LoaderError::InvalidArgument(
+                                    "GPU destination offset overflowed".into(),
+                                )
+                            })?;
+                        let dst_addr = req.dst_ptrs[f].checked_add(dst_off).ok_or_else(|| {
+                            LoaderError::InvalidArgument(
+                                "GPU destination pointer overflowed".into(),
+                            )
+                        })?;
+                        let f_bytes = chunk_rows * field.row_bytes;
+                        // SAFETY: `stage_offs[f] + f_bytes <= stage_total <= slot.region.len()`,
+                        // `dst_addr..dst_addr+f_bytes` lies within caller-owned field GPU buffer,
+                        // and `slot.busy_ticket` (or error sync below) protects `slot.region`.
+                        unsafe {
+                            runtime.memcpy_h2d_async(
+                                dst_addr,
+                                slot.region.as_ptr().add(stage_offs[f]),
+                                f_bytes,
+                                req.copy_stream,
+                            )?;
+                        }
+                        touched[slot_idx] = true;
+                    }
                 }
             }
-            touched[slot_idx] = true;
             let t = ring.stamp(req.copy_stream)?;
             slot.busy_ticket = t;
             last_ticket = t;
-            dst_off += chunk_bytes;
             offset_rows += chunk_rows;
         }
         Ok(last_ticket)
@@ -607,13 +778,119 @@ fn run_async_gpu_job(
 
 // --- Public IndexedFileTensor -----------------------------------------------
 
-/// Disk-backed `dim=0` `index_select` engine over one or many sharded `FileSlice`s,
+struct ParsedField {
+    dtype: DType,
+    row_shape: Vec<usize>,
+    row_bytes: usize,
+    total_rows: u64,
+    shards: Vec<ShardEntry>,
+}
+
+fn parse_field_shards(
+    shards: &[(FileFingerprint, TensorSlice)],
+    direct_io: bool,
+    file_map: &mut HashMap<FileFingerprint, u32>,
+    opened_files: &mut Vec<OpenedShardFile>,
+) -> Result<ParsedField> {
+    if shards.is_empty() {
+        return Err(LoaderError::InvalidArgument(
+            "IndexedFileTensor requires non-empty slices and staging_bytes > 0".into(),
+        ));
+    }
+    let first = &shards[0].1;
+    if first.shape.is_empty() {
+        return Err(LoaderError::InvalidArgument(
+            "slices must have ndim >= 1".into(),
+        ));
+    }
+    let dtype = first.dtype;
+    let row_shape: Vec<usize> = first.shape[1..].to_vec();
+    let row_bytes = row_shape
+        .iter()
+        .try_fold(dtype.elem_bytes(), |acc, &d| acc.checked_mul(d))
+        .filter(|&b| b > 0 && b <= isize::MAX as usize)
+        .ok_or_else(|| LoaderError::InvalidArgument("invalid or overflowing row shape".into()))?;
+
+    let mut shard_entries: Vec<ShardEntry> = Vec::new();
+    let mut total_rows = 0u64;
+    for (i, (fp, slice)) in shards.iter().enumerate() {
+        if slice.shape.is_empty() || slice.dtype != dtype || slice.shape[1..] != row_shape[..] {
+            return Err(LoaderError::InvalidArgument(format!(
+                "shard {i} dtype/trailing shape does not match shard 0"
+            )));
+        }
+        let rows = slice.shape[0] as u64;
+        let (base_offset, row_stride_bytes) = match &slice.layout {
+            SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
+            SliceLayout::Strided2D {
+                offset,
+                chunk_bytes,
+                stride_bytes,
+                num_chunks,
+            } if *chunk_bytes == row_bytes && *num_chunks == slice.shape[0] => {
+                (*offset, *stride_bytes)
+            }
+            _ => {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "shard {i} must be row-contiguous (contiguous or dim-1 strided 2-D)"
+                )));
+            }
+        };
+        if rows > 0 {
+            let last_off = (rows - 1)
+                .checked_mul(row_stride_bytes)
+                .and_then(|d| base_offset.checked_add(d))
+                .and_then(|o| o.checked_add(row_bytes as u64))
+                .ok_or_else(|| LoaderError::InvalidArgument("shard offset overflowed".into()))?;
+            if last_off > fp.len {
+                return Err(LoaderError::Checkpoint(format!(
+                    "shard {i} end {last_off} exceeds file length {}",
+                    fp.len
+                )));
+            }
+        }
+        let file_idx = match file_map.get(fp) {
+            Some(&idx) => idx,
+            None => {
+                let idx = u32::try_from(opened_files.len())
+                    .map_err(|_| LoaderError::InvalidArgument("too many shard files".into()))?;
+                opened_files.push(OpenedShardFile::open(fp.clone(), direct_io)?);
+                file_map.insert(fp.clone(), idx);
+                idx
+            }
+        };
+        if rows > 0 {
+            let end_row = total_rows
+                .checked_add(rows)
+                .filter(|&r| usize::try_from(r).is_ok())
+                .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
+            shard_entries.push(ShardEntry {
+                start_row: total_rows,
+                end_row,
+                file_idx,
+                base_offset,
+                row_stride_bytes,
+            });
+            total_rows = end_row;
+        }
+    }
+    Ok(ParsedField {
+        dtype,
+        row_shape,
+        row_bytes,
+        total_rows,
+        shards: shard_entries,
+    })
+}
+
+/// Disk-backed `dim=0` `index_select` engine over one or many sharded `FileSlice` fields,
 /// with coalesced high-QD async page reads (`io_uring` / Windows IOCP / `IoPool`),
 /// optional bounded `O(1)` S3-FIFO row cache, and async `TicketRing` H2D overlap.
 pub struct IndexedFileTensor {
     id: u64,
     dtype: DType,
     row_shape: Vec<usize>,
+    field_row_bytes: Vec<usize>,
     row_bytes: usize,
     total_rows: u64,
     staging_rows: usize,
@@ -628,10 +905,24 @@ impl IndexedFileTensor {
         tickets: Option<Arc<TicketRing>>,
         config: IndexedFileTensorConfig,
     ) -> Result<Self> {
-        if shards.is_empty() || config.staging_bytes == 0 {
+        Self::new_fields(vec![shards], tickets, config)
+    }
+
+    pub fn new_fields(
+        field_shards: Vec<Vec<(FileFingerprint, TensorSlice)>>,
+        tickets: Option<Arc<TicketRing>>,
+        config: IndexedFileTensorConfig,
+    ) -> Result<Self> {
+        if field_shards.is_empty() || config.staging_bytes == 0 {
             return Err(LoaderError::InvalidArgument(
                 "IndexedFileTensor requires non-empty slices and staging_bytes > 0".into(),
             ));
+        }
+        if field_shards.len() > MAX_FIELDS {
+            return Err(LoaderError::InvalidArgument(format!(
+                "IndexedFileTensor supports at most {MAX_FIELDS} fields; got {}",
+                field_shards.len()
+            )));
         }
         if config.cache_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(
@@ -643,108 +934,67 @@ impl IndexedFileTensor {
                 "staging_bytes exceeds isize::MAX".into(),
             ));
         }
-        let first = &shards[0].1;
-        if first.shape.is_empty() {
-            return Err(LoaderError::InvalidArgument(
-                "slices must have ndim >= 1".into(),
-            ));
-        }
-        let dtype = first.dtype;
-        let row_shape: Vec<usize> = first.shape[1..].to_vec();
-        let row_bytes = row_shape
-            .iter()
-            .try_fold(dtype.elem_bytes(), |acc, &d| acc.checked_mul(d))
-            .filter(|&b| b > 0 && b <= isize::MAX as usize)
-            .ok_or_else(|| {
-                LoaderError::InvalidArgument("invalid or overflowing row shape".into())
-            })?;
 
+        let mut file_map: HashMap<FileFingerprint, u32> = HashMap::new();
+        let mut opened_files: Vec<OpenedShardFile> = Vec::new();
+        let mut fields: Vec<FieldSpec> = Vec::with_capacity(field_shards.len());
+        let mut field_row_bytes: Vec<usize> = Vec::with_capacity(field_shards.len());
+        let mut first_dtype: Option<DType> = None;
+        let mut first_row_shape: Option<Vec<usize>> = None;
+        let mut expected_total_rows: Option<u64> = None;
+        let mut record_bytes = 0usize;
+
+        for (f_idx, shards) in field_shards.iter().enumerate() {
+            let parsed =
+                parse_field_shards(shards, config.direct_io, &mut file_map, &mut opened_files)?;
+            match expected_total_rows {
+                None => expected_total_rows = Some(parsed.total_rows),
+                Some(exp) if exp != parsed.total_rows => {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "field {f_idx} total rows {} != field 0 total rows {exp}",
+                        parsed.total_rows
+                    )));
+                }
+                Some(_) => {}
+            }
+            if first_dtype.is_none() {
+                first_dtype = Some(parsed.dtype);
+                first_row_shape = Some(parsed.row_shape);
+            }
+            let cache_offset = record_bytes;
+            record_bytes = record_bytes
+                .checked_add(parsed.row_bytes)
+                .filter(|&b| b <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("combined field row bytes overflowed".into())
+                })?;
+            field_row_bytes.push(parsed.row_bytes);
+            fields.push(FieldSpec {
+                row_bytes: parsed.row_bytes,
+                cache_offset,
+                shards: parsed.shards,
+            });
+        }
+
+        let total_rows = expected_total_rows.unwrap_or(0);
         let page = os_page_size().max(4096);
-        let staging_rows = (config.staging_bytes / row_bytes).max(1);
+        let pad_budget = (fields.len() - 1) * FIELD_ALIGN;
+        let staging_rows = (config.staging_bytes.saturating_sub(pad_budget) / record_bytes).max(1);
         let slot_bytes = staging_rows
-            .checked_mul(row_bytes)
+            .checked_mul(record_bytes)
+            .and_then(|b| b.checked_add(pad_budget))
             .filter(|&b| b <= (isize::MAX as usize) - (page - 1))
             .ok_or_else(|| {
                 LoaderError::InvalidArgument("staging slot byte size overflowed".into())
             })?;
 
-        let mut file_map: HashMap<FileFingerprint, u32> = HashMap::new();
-        let mut opened_files: Vec<OpenedShardFile> = Vec::new();
-        let mut shard_entries: Vec<ShardEntry> = Vec::new();
-        let mut total_rows = 0u64;
-
-        for (i, (fp, slice)) in shards.iter().enumerate() {
-            if slice.shape.is_empty() || slice.dtype != dtype || slice.shape[1..] != row_shape[..] {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "shard {i} dtype/trailing shape does not match shard 0"
-                )));
-            }
-            let rows = slice.shape[0] as u64;
-            let (base_offset, row_stride_bytes) = match &slice.layout {
-                SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
-                SliceLayout::Strided2D {
-                    offset,
-                    chunk_bytes,
-                    stride_bytes,
-                    num_chunks,
-                } if *chunk_bytes == row_bytes && *num_chunks == slice.shape[0] => {
-                    (*offset, *stride_bytes)
-                }
-                _ => {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "shard {i} must be row-contiguous (contiguous or dim-1 strided 2-D)"
-                    )));
-                }
-            };
-            if rows > 0 {
-                let last_off = (rows - 1)
-                    .checked_mul(row_stride_bytes)
-                    .and_then(|d| base_offset.checked_add(d))
-                    .and_then(|o| o.checked_add(row_bytes as u64))
-                    .ok_or_else(|| {
-                        LoaderError::InvalidArgument("shard offset overflowed".into())
-                    })?;
-                if last_off > fp.len {
-                    return Err(LoaderError::Checkpoint(format!(
-                        "shard {i} end {last_off} exceeds file length {}",
-                        fp.len
-                    )));
-                }
-            }
-            let file_idx = match file_map.get(fp) {
-                Some(&idx) => idx,
-                None => {
-                    let idx = u32::try_from(opened_files.len())
-                        .map_err(|_| LoaderError::InvalidArgument("too many shard files".into()))?;
-                    opened_files.push(OpenedShardFile::open(fp.clone(), config.direct_io)?);
-                    file_map.insert(fp.clone(), idx);
-                    idx
-                }
-            };
-            if rows > 0 {
-                let end_row = total_rows
-                    .checked_add(rows)
-                    .filter(|&r| usize::try_from(r).is_ok())
-                    .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
-                shard_entries.push(ShardEntry {
-                    start_row: total_rows,
-                    end_row,
-                    file_idx,
-                    base_offset,
-                    row_stride_bytes,
-                });
-                total_rows = end_row;
-            }
-        }
-
-        let cache = S3FifoRowCache::try_new(row_bytes, config.cache_bytes)?;
+        let cache = S3FifoRowCache::try_new(record_bytes, config.cache_bytes)?;
         let cache_enabled = cache.is_enabled();
         let files: Arc<[OpenedShardFile]> = Arc::from(opened_files);
         let async_reader = AsyncPageReader::new(&files);
         let engine = Arc::new(GatherEngine {
-            row_bytes,
+            fields,
             total_rows,
-            shards: shard_entries,
             async_reader,
             files,
             cache_enabled,
@@ -774,9 +1024,10 @@ impl IndexedFileTensor {
 
         Ok(Self {
             id: NEXT_TABLE_UID.fetch_add(1, Ordering::Relaxed),
-            dtype,
-            row_shape,
-            row_bytes,
+            dtype: first_dtype.expect("at least one field"),
+            row_shape: first_row_shape.expect("at least one field"),
+            field_row_bytes,
+            row_bytes: record_bytes,
             total_rows,
             staging_rows,
             engine: RwLock::new(Some(engine)),
@@ -792,6 +1043,14 @@ impl IndexedFileTensor {
     #[must_use]
     pub fn row_shape(&self) -> &[usize] {
         &self.row_shape
+    }
+    #[must_use]
+    pub fn num_fields(&self) -> usize {
+        self.field_row_bytes.len()
+    }
+    #[must_use]
+    pub fn field_row_bytes(&self) -> &[usize] {
+        &self.field_row_bytes
     }
     #[must_use]
     pub const fn row_bytes(&self) -> usize {
@@ -814,12 +1073,104 @@ impl IndexedFileTensor {
     }
 
     pub fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
+        if self.field_row_bytes.len() != 1 {
+            return Err(LoaderError::InvalidArgument(
+                "index_select_cpu requires a single-field IndexedFileTensor; use index_select_cpu_packed or index_select_cpu_fields"
+                    .into(),
+            ));
+        }
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
         let validated = engine.validate_indices(indices)?;
-        engine.gather_validated(&validated, dst)
+        let expected = validated
+            .len()
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
+        if dst.len() != expected {
+            return Err(LoaderError::InvalidArgument(format!(
+                "destination buffer size {} != expected {expected}",
+                dst.len()
+            )));
+        }
+        engine.gather_packed(&validated, dst, &[0])
+    }
+
+    pub fn index_select_cpu_packed(
+        &self,
+        indices: &[i64],
+        dst: &mut [u8],
+        field_dst_offs: &[usize],
+    ) -> Result<()> {
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+        let validated = engine.validate_indices(indices)?;
+        engine.gather_packed(&validated, dst, field_dst_offs)
+    }
+
+    pub fn index_select_cpu_fields(&self, indices: &[i64], dsts: &mut [&mut [u8]]) -> Result<()> {
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+        if dsts.len() != engine.fields.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "destination field count {} != expected {}",
+                dsts.len(),
+                engine.fields.len()
+            )));
+        }
+        let validated = engine.validate_indices(indices)?;
+        for (f, field) in engine.fields.iter().enumerate() {
+            let expected = validated
+                .len()
+                .checked_mul(field.row_bytes)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("gather output size overflowed".into())
+                })?;
+            if dsts[f].len() != expected {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "field {f} destination buffer size {} != expected {expected}",
+                    dsts[f].len()
+                )));
+            }
+        }
+        if validated.is_empty() {
+            return Ok(());
+        }
+        if engine.fields.len() == 1 {
+            return engine.gather_packed(&validated, dsts[0], &[0]);
+        }
+
+        let max_chunk = validated.len().min(self.staging_rows);
+        let (_, max_buf_bytes) = compute_packed_field_offsets(&engine.fields, max_chunk)?;
+        let mut tmp = Vec::new();
+        tmp.try_reserve_exact(max_buf_bytes).map_err(|_| {
+            LoaderError::InvalidArgument("cpu gather scratch allocation failed".into())
+        })?;
+        tmp.resize(max_buf_bytes, 0);
+
+        let mut offset_rows = 0usize;
+        while offset_rows < validated.len() {
+            let chunk_rows = (validated.len() - offset_rows).min(max_chunk);
+            let (chunk_offs, chunk_total) =
+                compute_packed_field_offsets(&engine.fields, chunk_rows)?;
+            engine.gather_packed(
+                &validated[offset_rows..offset_rows + chunk_rows],
+                &mut tmp[..chunk_total],
+                &chunk_offs,
+            )?;
+            for (f, field) in engine.fields.iter().enumerate() {
+                let rb = field.row_bytes;
+                let src = &tmp[chunk_offs[f]..chunk_offs[f] + chunk_rows * rb];
+                dsts[f][offset_rows * rb..(offset_rows + chunk_rows) * rb].copy_from_slice(src);
+            }
+            offset_rows += chunk_rows;
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -833,6 +1184,38 @@ impl IndexedFileTensor {
         copy_stream: StreamHandle,
         compute_stream: StreamHandle,
     ) -> Result<Option<Arc<GatherJob>>> {
+        if self.field_row_bytes.len() != 1 {
+            return Err(LoaderError::InvalidArgument(
+                "index_select_async requires a single-field IndexedFileTensor; use index_select_async_fields"
+                    .into(),
+            ));
+        }
+        // SAFETY: Same precondition as `index_select_async_fields` for 1 field.
+        unsafe {
+            self.index_select_async_fields(
+                indices,
+                &[(dst_ptr, dst_nbytes)],
+                None,
+                copy_stream,
+                compute_stream,
+            )
+        }
+    }
+
+    /// # Safety
+    /// Each `(ptr, nbytes)` in `dsts` must point to a valid, disjoint, writable GPU (or
+    /// fake-runtime) buffer of `indices.len() * field_row_bytes[f]` bytes that stays alive
+    /// until `wait`/`abandon`/`close`. If `single_dma_nbytes` is `Some(backing_nbytes)`,
+    /// `[dsts[0].0 .. dsts[0].0 + backing_nbytes)` must be a single valid writable allocation
+    /// containing all fields at their 64B-aligned packed offsets.
+    pub unsafe fn index_select_async_fields(
+        &self,
+        indices: &[i64],
+        dsts: &[(usize, usize)],
+        single_dma_nbytes: Option<usize>,
+        copy_stream: StreamHandle,
+        compute_stream: StreamHandle,
+    ) -> Result<Option<Arc<GatherJob>>> {
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
@@ -843,21 +1226,56 @@ impl IndexedFileTensor {
                     .into(),
             )
         })?;
-        let validated = engine.validate_indices(indices)?;
-        let expected = validated
-            .len()
-            .checked_mul(self.row_bytes)
-            .filter(|&b| b <= isize::MAX as usize)
-            .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
-        if dst_nbytes != expected {
+        if dsts.len() != engine.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
-                "destination buffer size {dst_nbytes} != expected {expected}"
+                "destination field count {} != expected {}",
+                dsts.len(),
+                engine.fields.len()
             )));
+        }
+        let validated = engine.validate_indices(indices)?;
+        for (f, field) in engine.fields.iter().enumerate() {
+            let expected = validated
+                .len()
+                .checked_mul(field.row_bytes)
+                .filter(|&b| b <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("gather byte size overflowed".into())
+                })?;
+            if dsts[f].1 != expected {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination buffer size {} != expected {expected}",
+                    dsts[f].1
+                )));
+            }
         }
         if validated.is_empty() {
             return Ok(None);
         }
-        validate_gpu_range(dst_ptr, dst_nbytes)?;
+        for &(ptr, nbytes) in dsts {
+            validate_gpu_range(ptr, nbytes)?;
+        }
+        validate_disjoint_ranges(dsts)?;
+
+        let mut single_dma = false;
+        if let Some(backing_nbytes) = single_dma_nbytes {
+            let (packed_offs, packed_total) =
+                compute_packed_field_offsets(&engine.fields, validated.len())?;
+            if packed_total > backing_nbytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "single_dma backing size {backing_nbytes} < required {packed_total}"
+                )));
+            }
+            for (f, &off) in packed_offs.iter().enumerate() {
+                if dsts[0].0.checked_add(off) != Some(dsts[f].0) {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "field {f} pointer does not match packed offset {off}"
+                    )));
+                }
+            }
+            validate_gpu_range(dsts[0].0, packed_total)?;
+            single_dma = validated.len() <= self.staging_rows;
+        }
 
         let capturing = {
             let rt = gpu.tickets.runtime();
@@ -882,7 +1300,8 @@ impl IndexedFileTensor {
         tx.send(AsyncCommand::Gather(GatherRequest {
             job: Some(Arc::clone(&job)),
             indices: validated,
-            dst_ptr,
+            dst_ptrs: dsts.iter().map(|&(p, _)| p).collect(),
+            single_dma,
             copy_stream,
             prev_compute_ticket,
         }))
@@ -1470,5 +1889,238 @@ mod tests {
         gpu_t.close().unwrap();
         assert_eq!(fake.stats().registered_regions, 0);
         assert!(gpu_t.clear_idle().is_err());
+    }
+
+    fn write_multi_field_st(path: &std::path::Path, entries: &[(&str, &[usize], &[u8])]) {
+        let mut hdr = serde_json::Map::new();
+        let mut off = 0usize;
+        for &(name, shape, bytes) in entries {
+            hdr.insert(
+                name.into(),
+                serde_json::json!({
+                    "dtype": "U8",
+                    "shape": shape,
+                    "data_offsets": [off, off + bytes.len()],
+                }),
+            );
+            off += bytes.len();
+        }
+        let hb = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+        let mut f = File::create(path).unwrap();
+        f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hb).unwrap();
+        for &(_, _, bytes) in entries {
+            f.write_all(bytes).unwrap();
+        }
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
+    #[test]
+    fn multi_field_sharded_gather_single_dma_and_partial_field_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // 3 fields mirroring uniform Trellis: bitstreams (80B), block_scales (16B), scale (4B)
+        // across 2 shard files (rows 0..6 in shard 0, rows 6..14 in shard 1).
+        let f_bytes = [80usize, 16usize, 4usize];
+        let shard_rows = [6usize, 8usize];
+        let total_rows: usize = shard_rows.iter().sum();
+
+        let make_field = |seed: usize, rows: usize, rb: usize| -> Vec<u8> {
+            (0..(rows * rb))
+                .map(|i| ((i.wrapping_mul(17 + seed * 13) + seed * 31) & 0xFF) as u8)
+                .collect()
+        };
+        let mut ref_fields = [Vec::new(), Vec::new(), Vec::new()];
+        let mut field_shards: [Vec<(FileFingerprint, TensorSlice)>; 3] =
+            [Vec::new(), Vec::new(), Vec::new()];
+
+        for (s_idx, &nrows) in shard_rows.iter().enumerate() {
+            let p = dir.path().join(format!("shard_{s_idx}.safetensors"));
+            let b0 = make_field(s_idx * 3, nrows, f_bytes[0]);
+            let b1 = make_field(s_idx * 3 + 1, nrows, f_bytes[1]);
+            let b2 = make_field(s_idx * 3 + 2, nrows, f_bytes[2]);
+            write_multi_field_st(
+                &p,
+                &[
+                    ("f0", &[nrows, f_bytes[0]], &b0),
+                    ("f1", &[nrows, f_bytes[1]], &b1),
+                    ("f2", &[nrows, f_bytes[2]], &b2),
+                ],
+            );
+            let idx = SafetensorsIndex::open(&p, false).unwrap();
+            for (fi, (name, bytes)) in [("f0", b0), ("f1", b1), ("f2", b2)].into_iter().enumerate()
+            {
+                let sl = idx.get(name).unwrap().clone();
+                let fp = idx.file(sl.file_id).unwrap().clone();
+                field_shards[fi].push((fp, sl));
+                ref_fields[fi].extend_from_slice(&bytes);
+            }
+        }
+
+        // Mismatched row counts across fields must fail cleanly.
+        assert!(
+            IndexedFileTensor::new_fields(
+                vec![field_shards[0].clone(), vec![field_shards[1][0].clone()]],
+                None,
+                IndexedFileTensorConfig::default(),
+            )
+            .is_err()
+        );
+
+        let fake = Arc::new(FakeGpuRuntime::new());
+        let rt: Arc<dyn GpuRuntime> = fake.clone();
+        let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
+        let record_bytes: usize = f_bytes.iter().sum();
+        // staging_rows = 4 (4 * 100 + 2 * 64 = 528 bytes)
+        let t = IndexedFileTensor::new_fields(
+            field_shards.to_vec(),
+            Some(ring),
+            IndexedFileTensorConfig {
+                direct_io: true,
+                cache_bytes: 8192,
+                staging_bytes: 4 * record_bytes + 2 * FIELD_ALIGN,
+            },
+        )
+        .unwrap();
+        assert_eq!(t.num_fields(), 3);
+        assert_eq!(t.field_row_bytes(), &f_bytes);
+        assert_eq!(t.row_bytes(), record_bytes);
+        assert_eq!(t.total_rows(), total_rows as u64);
+        assert_eq!(t.staging_rows(), 4);
+        // All 3 fields share the same 2 shard files -> only 2 FDs opened.
+        assert_eq!(t.stats().open_files, 2);
+
+        let check_rows = |q: &[i64], got: [&[u8]; 3]| {
+            for (f, rb) in f_bytes.iter().enumerate() {
+                for (pos, &r) in q.iter().enumerate() {
+                    let ru = r as usize;
+                    assert_eq!(
+                        &got[f][pos * rb..(pos + 1) * rb],
+                        &ref_fields[f][ru * rb..(ru + 1) * rb]
+                    );
+                }
+            }
+        };
+
+        // 1. CPU separate-buffer gather (multi-chunk > staging_rows) + cache warm.
+        let q = [13i64, 0, 6, 0, 5, 13, 9];
+        let mut c0 = vec![0u8; q.len() * f_bytes[0]];
+        let mut c1 = vec![0u8; q.len() * f_bytes[1]];
+        let mut c2 = vec![0u8; q.len() * f_bytes[2]];
+        t.index_select_cpu_fields(&q, &mut [&mut c0, &mut c1, &mut c2])
+            .unwrap();
+        // Chunk 1 [13, 0, 6, 0] dedups `0` (1 dedup, 3 disk reads); Chunk 2 [5, 13, 9]
+        // hits cached `13` and reads `5` & `9` (2 disk reads -> 5 total).
+        assert_eq!(t.stats().disk_reads, 5);
+        assert_eq!(t.stats().deduped_rows, 1);
+        check_rows(&q, [&c0, &c1, &c2]);
+
+        // 2. Single-chunk packed GPU gather -> 1 SINGLE H2D DMA for all 3 fields!
+        let q_dec = [13i64, 6, 0];
+        let o0 = 0usize;
+        let o1 = align_up_64(q_dec.len() * f_bytes[0]).unwrap();
+        let o2 = align_up_64(o1 + q_dec.len() * f_bytes[1]).unwrap();
+        let packed_total = o2 + q_dec.len() * f_bytes[2];
+        let mut packed = vec![0u8; packed_total];
+        let base = packed.as_mut_ptr() as usize;
+        let h2d_before = fake.stats().h2d_calls;
+        let reads_before = t.stats().disk_reads;
+        // SAFETY: `packed` stays live until after `wait()` completes below.
+        let job_single = unsafe {
+            t.index_select_async_fields(
+                &q_dec,
+                &[
+                    (base + o0, q_dec.len() * f_bytes[0]),
+                    (base + o1, q_dec.len() * f_bytes[1]),
+                    (base + o2, q_dec.len() * f_bytes[2]),
+                ],
+                Some(packed_total),
+                StreamHandle(2),
+                StreamHandle(1),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        t.wait(&job_single, StreamHandle(1)).unwrap();
+        assert_eq!(fake.stats().h2d_calls - h2d_before, 1);
+        assert_eq!(t.stats().disk_reads, reads_before); // 100% cache hit!
+        check_rows(
+            &q_dec,
+            [
+                &packed[o0..o0 + q_dec.len() * f_bytes[0]],
+                &packed[o1..o1 + q_dec.len() * f_bytes[1]],
+                &packed[o2..o2 + q_dec.len() * f_bytes[2]],
+            ],
+        );
+
+        // 3. Multi-chunk separate GPU buffers + overlapping/mismatched validation.
+        let mut g0 = vec![0u8; q.len() * f_bytes[0]];
+        let mut g1 = vec![0u8; q.len() * f_bytes[1]];
+        let mut g2 = vec![0u8; q.len() * f_bytes[2]];
+        // Overlapping field pointers must be rejected.
+        assert!(
+            // SAFETY: Rejected before DMA due to overlapping ranges.
+            unsafe {
+                t.index_select_async_fields(
+                    &[0, 1],
+                    &[
+                        (g0.as_mut_ptr() as usize, 2 * f_bytes[0]),
+                        (g0.as_mut_ptr() as usize + 16, 2 * f_bytes[1]),
+                        (g2.as_mut_ptr() as usize, 2 * f_bytes[2]),
+                    ],
+                    None,
+                    StreamHandle(2),
+                    StreamHandle(1),
+                )
+            }
+            .is_err()
+        );
+        // SAFETY: `g0`, `g1`, `g2` stay live until after `wait()` completes below.
+        let job_multi = unsafe {
+            t.index_select_async_fields(
+                &q,
+                &[
+                    (g0.as_mut_ptr() as usize, g0.len()),
+                    (g1.as_mut_ptr() as usize, g1.len()),
+                    (g2.as_mut_ptr() as usize, g2.len()),
+                ],
+                None,
+                StreamHandle(2),
+                StreamHandle(1),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        t.wait(&job_multi, StreamHandle(1)).unwrap();
+        assert_eq!(g0, c0);
+        assert_eq!(g1, c1);
+        assert_eq!(g2, c2);
+
+        // 4. Partial H2D failure on field 1 (after field 0 submitted) quiesces copy_stream!
+        fake.set_fail_h2d_on_call(2);
+        let syncs_before = fake.stats().stream_syncs;
+        // SAFETY: `g0`, `g1`, `g2` stay live until after `wait()` completes below.
+        let fail_job = unsafe {
+            t.index_select_async_fields(
+                &[0, 1],
+                &[
+                    (g0.as_mut_ptr() as usize, 2 * f_bytes[0]),
+                    (g1.as_mut_ptr() as usize, 2 * f_bytes[1]),
+                    (g2.as_mut_ptr() as usize, 2 * f_bytes[2]),
+                ],
+                None,
+                StreamHandle(2),
+                StreamHandle(1),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert!(t.wait(&fail_job, StreamHandle(1)).is_err());
+        assert_eq!(fake.stats().stream_syncs, syncs_before + 1);
+
+        t.close().unwrap();
+        assert_eq!(fake.stats().registered_regions, 0);
     }
 }
