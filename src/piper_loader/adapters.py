@@ -251,7 +251,7 @@ def _load_source_to_device(
         wid = host.register_cached(src)
         with torch.inference_mode(False):
             buf = torch.empty(shape, dtype=src_dtype, device=device)
-        host.transfer_to_tensor(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
+        host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
         return buf if buf.dtype is dtype else buf.to(dtype=dtype)
     cpu = src.read_cpu() if isinstance(src, FileSlice) else src.detach()
     return cpu.to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
@@ -277,7 +277,7 @@ def apply_terms_in_place(
 ) -> torch.Tensor:
     """Apply ordered LoRA / dense / broadcast / quantized terms in place onto `target`.
 
-    Routes adapter sources through `HostStore` Tier 2a pinned slabs whenever
+    Routes adapter sources through `HostStore` pinned slabs whenever
     `host` and `tickets` are supplied. Returns the resulting active tensor (may
     allocate a concrete tensor when `is_meta_target=True`).
     """
@@ -415,7 +415,7 @@ def _materialize_meta_target(
             reg = register_quantized(host, spec)
             raw_bufs, active = allocate_quantized_buffers(reg, device)
             for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
-                host.transfer_to_tensor(
+                host.transfer_to_gpu(
                     wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
                 )
             transcode_staged_on_stream(reg, raw_bufs, active, host=host)

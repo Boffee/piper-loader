@@ -1,0 +1,1213 @@
+//! Unified 3-tier Host Weight Store (`HostStore`):
+//!
+//! - **Layer 1 (`slab_arena`, `bounce_ring`, `DirectFileReader`):** Page-aligned
+//!   pinned/pageable slab allocator, sticky pre-pinned bounce ring, and direct
+//!   scatter file reader.
+//! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine and
+//!   `EntryReadPin` refcounting with zero H2D DMA or file I/O under its mutex.
+//! - **Layer 3 (GPU DMA & staging transport below):** Single-owner pinned batch
+//!   H2D (`submit_pinned_h2d_batch`) and bounce-or-pageable staging helpers
+//!   (`stage_chunk_to_gpu`, `stage_all_to_gpu`, `stream_slice_to_gpu`).
+//! - **Layer 4 (Public API below):** Single, batch, and bulk-region CPU/GPU
+//!   transfers composing Layers 2–3.
+
+mod bounce_ring;
+mod ram_cache;
+mod slab_arena;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use self::bounce_ring::{BounceRing, StreamSyncGuard, h2d_pageable_and_sync};
+use self::ram_cache::{
+    CachedHitPtr, EntryReadPin, RamCache, RamTier, ReadOrBacking, UnregisterStep,
+};
+use self::slab_arena::{SPAN_ALIGNMENT, checked_align_span};
+use crate::direct_io::{DirectFileReader, ScatterRead, check_disjoint_ranges};
+use crate::error::{LoaderError, Result};
+use crate::gpu_ffi::{DeviceGuard, GpuBackendKind, GpuRuntime, StreamHandle, validate_gpu_range};
+use crate::host_memory::default_host_budgets;
+use crate::safetensors::{FileFingerprint, SliceLayout};
+use crate::ticket_ring::TicketRing;
+
+pub const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_BOUNCE_SLOTS: usize = 4;
+pub const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum alignment/size-class padding gap bridged when coalescing adjacent GPU
+/// targets inside one caller-owned contiguous GPU buffer.
+const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
+/// Maximum consecutive pinned hits grouped under one lock acquisition, one
+/// `DeviceGuard`, and one `TicketRing::stamp` during batched H2D transfers.
+const MAX_PINNED_DMA_BATCH: usize = 64;
+
+/// Opaque ID for a weight or packed expert record registered in `HostStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WeightId(pub u64);
+
+/// One source field inside a contiguous 1-DMA packed record.
+#[derive(Debug, Clone)]
+pub enum PackedFieldSource {
+    File {
+        fp: Arc<FileFingerprint>,
+        layout: SliceLayout,
+        nbytes: usize,
+    },
+    Memory(Arc<Vec<u8>>),
+}
+
+/// Field placement inside a packed record buffer.
+#[derive(Debug, Clone)]
+pub struct PackedField {
+    pub record_offset: usize,
+    pub nbytes: usize,
+    pub source: PackedFieldSource,
+}
+
+/// Backing storage descriptor for a registered weight.
+#[derive(Debug, Clone)]
+pub enum WeightBacking {
+    File {
+        fp: Arc<FileFingerprint>,
+        layout: SliceLayout,
+        nbytes: usize,
+    },
+    Memory(Arc<Vec<u8>>),
+    PackedRecord {
+        record_stride: usize,
+        fields: Vec<PackedField>,
+    },
+}
+
+impl WeightBacking {
+    #[must_use]
+    pub fn nbytes(&self) -> usize {
+        match self {
+            Self::File { nbytes, .. } => *nbytes,
+            Self::Memory(v) => v.len(),
+            Self::PackedRecord { record_stride, .. } => *record_stride,
+        }
+    }
+}
+
+/// Configuration for `HostStore`.
+#[derive(Debug, Clone)]
+pub struct HostStoreConfig {
+    pub max_pinned_bytes: usize,
+    pub max_pageable_bytes: usize,
+    pub slab_bytes: usize,
+    pub bounce_slots: usize,
+    pub bounce_slot_bytes: usize,
+    pub direct_io: bool,
+}
+
+impl Default for HostStoreConfig {
+    fn default() -> Self {
+        let (pinned, pageable) = default_host_budgets();
+        Self {
+            max_pinned_bytes: pinned,
+            max_pageable_bytes: pageable,
+            slab_bytes: DEFAULT_SLAB_BYTES,
+            bounce_slots: DEFAULT_BOUNCE_SLOTS,
+            bounce_slot_bytes: DEFAULT_BOUNCE_SLOT_BYTES,
+            direct_io: true,
+        }
+    }
+}
+
+/// Snapshot of `HostStore` accounting and cache hits.
+#[derive(Debug, Clone, Default)]
+pub struct HostStoreStats {
+    pub pinned_used_bytes: usize,
+    pub pinned_reserved_bytes: usize,
+    pub pageable_used_bytes: usize,
+    pub pageable_reserved_bytes: usize,
+    pub bounce_bytes: usize,
+    pub max_pinned_bytes: usize,
+    pub max_pageable_bytes: usize,
+    pub pinned_entries: usize,
+    pub pageable_entries: usize,
+    pub pinned_hits: u64,
+    pub pageable_hits: u64,
+    pub disk_reads: u64,
+    pub promotions: u64,
+    pub demotions: u64,
+}
+
+/// Unified 3-tier Host Weight Store shared across models and 1–4 local GPUs.
+///
+/// - **Pinned RAM:** Portable pre-pinned slabs ranked by H2D transfer heat.
+/// - **Pageable RAM:** OS-managed pageable slabs holding overflow & paused models (WDDM safe).
+/// - **Bounce Ring:** Sticky pre-pinned ring for cold or `cache_in_ram=false` sweeps.
+pub struct HostStore {
+    runtime: Arc<dyn GpuRuntime>,
+    reader: DirectFileReader,
+    bounce_slots_cfg: usize,
+    bounce_slot_bytes_cfg: usize,
+    bounce: Mutex<Option<Arc<BounceRing>>>,
+    cache: Mutex<RamCache>,
+}
+
+impl HostStore {
+    pub fn new(runtime: Arc<dyn GpuRuntime>, cfg: HostStoreConfig) -> Result<Self> {
+        let aligned_slab_bytes = checked_align_span(cfg.slab_bytes.max(SPAN_ALIGNMENT))
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("slab_bytes exceeds maximum aligned span size".into())
+            })?;
+        let cache = RamCache::new(&cfg, aligned_slab_bytes);
+        Ok(Self {
+            runtime,
+            reader: DirectFileReader::new(cfg.direct_io),
+            bounce_slots_cfg: cfg.bounce_slots,
+            bounce_slot_bytes_cfg: cfg.bounce_slot_bytes,
+            bounce: Mutex::new(None),
+            cache: Mutex::new(cache),
+        })
+    }
+
+    #[must_use]
+    pub fn runtime(&self) -> &Arc<dyn GpuRuntime> {
+        &self.runtime
+    }
+
+    /// Register a weight or packed expert record and return its opaque `WeightId`.
+    pub fn register_weight(&self, backing: WeightBacking) -> WeightId {
+        self.cache.lock().register(backing)
+    }
+
+    /// Unregister a weight and release its cached span once all in-flight DMA
+    /// leases and bounce readers complete.
+    pub fn unregister_weight(&self, id: WeightId) -> Result<()> {
+        self.cache.lock().begin_unregister(id);
+        loop {
+            match self.cache.lock().poll_unregister(id)? {
+                UnregisterStep::Removed => return Ok(()),
+                UnregisterStep::Wait {
+                    leases,
+                    has_readers,
+                } => {
+                    for lease in leases {
+                        lease.sync_host()?;
+                    }
+                    if has_readers {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn weight_nbytes(&self, id: WeightId) -> Result<usize> {
+        self.cache.lock().weight_nbytes(id)
+    }
+
+    /// Read a registered weight's exact bytes into a CPU `Vec<u8>`.
+    pub fn read_cpu_bytes(&self, id: WeightId) -> Result<Vec<u8>> {
+        let backing = match self.cache.lock().read_or_get_backing(id)? {
+            ReadOrBacking::Cached(bytes) => return Ok(bytes),
+            ReadOrBacking::Backing(backing) => backing,
+        };
+        let mut out = vec![0u8; backing.nbytes()];
+        self.read_backing_into(&backing, &mut out)?;
+        Ok(out)
+    }
+
+    /// Read multiple `(weight_id, dst_offset)` targets into `dst` in parallel
+    /// via `DirectFileReader::read_scatter_into` without admitting copies into RAM.
+    pub fn read_cpu_region(&self, dst: &mut [u8], targets: &[(WeightId, usize)]) -> Result<()> {
+        self.read_cpu_region_inner(dst, targets, false)
+    }
+
+    /// Adjust pinned and pageable RAM ceilings, evicting idle entries immediately
+    /// down to the new budgets.
+    pub fn set_budgets(&self, max_pinned_bytes: usize, max_pageable_bytes: usize) -> Result<()> {
+        self.cache
+            .lock()
+            .set_budgets(max_pinned_bytes, max_pageable_bytes, &self.runtime)?;
+        if max_pinned_bytes == 0 {
+            self.try_release_idle_bounce()?;
+        }
+        Ok(())
+    }
+
+    /// Clear all idle pinned/pageable cached entries, trim empty slabs, and release
+    /// the bounce ring if idle.
+    pub fn clear_idle(&self) -> Result<()> {
+        self.cache.lock().clear_idle()?;
+        self.try_release_idle_bounce()?;
+        self.reader.clear_handles();
+        Ok(())
+    }
+
+    /// Return current memory accounting and hit/miss counters.
+    #[must_use]
+    pub fn stats(&self) -> HostStoreStats {
+        let bounce_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
+        self.cache.lock().stats(bounce_bytes)
+    }
+
+    /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.
+    ///
+    /// # Safety
+    /// `dst_gpu` must be a valid writable GPU buffer of at least `weight_nbytes(id)` bytes.
+    pub unsafe fn transfer_to_gpu(
+        &self,
+        id: WeightId,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<u64> {
+        self.validate_ticket_ring(ticket_ring)?;
+        let backing = self.cache.lock().get_backing(id)?;
+        let nbytes = backing.nbytes();
+        if nbytes == 0 {
+            return Ok(0);
+        }
+        validate_gpu_range(dst_gpu, nbytes)?;
+
+        // SAFETY: Caller guarantees `[dst_gpu .. dst_gpu + nbytes)` is a valid GPU allocation.
+        if let Some(ticket) = unsafe {
+            self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring, cache_in_ram)?
+        } {
+            return Ok(ticket);
+        }
+
+        // Cache miss: apply 2-hit scan resistance when both tiers are full.
+        if !cache_in_ram || !self.cache.lock().should_admit(id, nbytes) {
+            // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
+            return unsafe { self.stream_uncached_to_gpu(&backing, dst_gpu, stream, ticket_ring) };
+        }
+
+        // Read payload outside the cache lock (multi-threaded NVMe I/O).
+        let mut staging = vec![0u8; nbytes];
+        self.read_backing_into(&backing, &mut staging)?;
+
+        let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> = {
+            let mut guard = self.cache.lock();
+            guard
+                .insert_after_disk_read(id, &staging, &self.runtime)?
+                .map(|src_host| {
+                    (
+                        PinnedCopy {
+                            id,
+                            dst_gpu,
+                            src_host,
+                            nbytes,
+                        },
+                        EntryReadPin::acquire(&self.cache, &mut guard, id),
+                    )
+                })
+        };
+
+        if let Some((copy, pin)) = pinned_dma {
+            // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` protects
+            // the pinned span until `submit_pinned_h2d_batch` attaches its lease.
+            return unsafe {
+                self.submit_pinned_h2d_batch(&[copy], vec![pin], stream, ticket_ring)
+            };
+        }
+        // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
+        unsafe { self.stream_slice_to_gpu(&staging, dst_gpu, stream, ticket_ring) }
+    }
+
+    /// Enqueue GPU transfers for every `(weight_id, dst_gpu)` pair in one call,
+    /// batching consecutive pinned hits under shared `TicketRing` stamps.
+    ///
+    /// If any item fails after earlier items were enqueued on `stream`, synchronizes
+    /// `stream` before returning `Err` so callers may safely free destination buffers.
+    ///
+    /// # Safety
+    /// Each `dst_gpu_ptrs[i]` must be a valid writable GPU buffer for `weight_nbytes(id)` bytes.
+    pub unsafe fn transfer_batch_to_gpu(
+        &self,
+        weight_ids: &[WeightId],
+        dst_gpu_ptrs: &[usize],
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<u64> {
+        if weight_ids.len() != dst_gpu_ptrs.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "transfer_batch_to_gpu length mismatch: {} weights vs {} dst_gpu_ptrs",
+                weight_ids.len(),
+                dst_gpu_ptrs.len()
+            )));
+        }
+        self.validate_ticket_ring(ticket_ring)?;
+        let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
+        let mut last_ticket = 0u64;
+        let mut i = 0usize;
+        while i < weight_ids.len() {
+            let mut copies: Vec<PinnedCopy> = Vec::new();
+            let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
+            {
+                let mut guard = self.cache.lock();
+                let limit = (i + MAX_PINNED_DMA_BATCH).min(weight_ids.len());
+                for (&wid, &dst_gpu) in weight_ids[i..limit].iter().zip(&dst_gpu_ptrs[i..limit]) {
+                    let Ok(nbytes) = guard.weight_nbytes(wid) else {
+                        break;
+                    };
+                    if nbytes == 0 || validate_gpu_range(dst_gpu, nbytes).is_err() {
+                        break;
+                    }
+                    let Some(src_host) = guard.lookup_pinned_hit(wid, nbytes, cache_in_ram) else {
+                        break;
+                    };
+                    // Reserve before constructing `EntryReadPin` so an allocation failure
+                    // cannot drop a live pin while `guard` is held.
+                    pins.reserve(1);
+                    copies.reserve(1);
+                    pins.push(EntryReadPin::acquire(&self.cache, &mut guard, wid));
+                    copies.push(PinnedCopy {
+                        id: wid,
+                        dst_gpu,
+                        src_host,
+                        nbytes,
+                    });
+                }
+            }
+            if !copies.is_empty() {
+                let count = copies.len();
+                // SAFETY: Every `PinnedCopy` passed `validate_gpu_range`, targets caller's
+                // valid GPU buffer, and is protected by a matching `EntryReadPin` in `pins`.
+                let t =
+                    unsafe { self.submit_pinned_h2d_batch(&copies, pins, stream, ticket_ring)? };
+                if t != 0 {
+                    sync_guard.arm();
+                    last_ticket = last_ticket.max(t);
+                }
+                i += count;
+                continue;
+            }
+
+            // SAFETY: Caller guarantees `dst_gpu_ptrs[i]` is valid for `weight_ids[i]`'s size.
+            let t = unsafe {
+                self.transfer_to_gpu(
+                    weight_ids[i],
+                    dst_gpu_ptrs[i],
+                    stream,
+                    ticket_ring,
+                    cache_in_ram,
+                )?
+            };
+            if t != 0 {
+                sync_guard.arm();
+                last_ticket = last_ticket.max(t);
+            }
+            i += 1;
+        }
+        sync_guard.disarm();
+        Ok(last_ticket)
+    }
+
+    /// Transfer `(weight_id, byte_offset)` targets into a caller-owned contiguous GPU
+    /// allocation `[dst_gpu .. dst_gpu + dst_nbytes)`.
+    ///
+    /// Consecutive pinned hits stream zero-copy from pinned slabs under batched
+    /// `TicketRing` stamps. Adjacent non-pinned targets (pageable hits or disk misses)
+    /// are coalesced across small alignment/size-class gaps (up to 64 KiB) into
+    /// `<= BounceRing::slot_bytes` chunks, filled in parallel via `IoPool`, optionally
+    /// admitted or promoted into pinned/pageable RAM when `cache_in_ram` is `true`
+    /// (subject to 2-hit scan resistance), and pipelined through `BounceRing` (or a
+    /// reused pageable buffer when pinned memory is disabled). If any error occurs
+    /// after earlier DMAs were enqueued, `stream` is synchronized before returning `Err`.
+    ///
+    /// # Safety
+    /// `[dst_gpu .. dst_gpu + dst_nbytes)` must be a valid, exclusively writable
+    /// GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
+    pub unsafe fn transfer_region_to_gpu(
+        &self,
+        dst_gpu: usize,
+        dst_nbytes: usize,
+        targets: &[(WeightId, usize)],
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<u64> {
+        self.validate_ticket_ring(ticket_ring)?;
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let resolved = self.resolve_sorted_gpu_targets(dst_nbytes, targets)?;
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        validate_gpu_range(dst_gpu, dst_nbytes)?;
+
+        // RAII guard guarantees `stream` is synchronized on both `Err` and panic unwind
+        // once any DMA has been enqueued, so callers can safely release destination VRAM.
+        let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
+        let mut last_ticket = 0u64;
+
+        let needs_staging = resolved.iter().any(|it| !it.is_pinned);
+        let bounce = if needs_staging {
+            self.get_or_init_bounce()?
+        } else {
+            None
+        };
+        let chunk_cap = bounce.as_ref().map_or_else(
+            || self.bounce_slot_bytes_cfg.max(SPAN_ALIGNMENT),
+            |b| b.slot_bytes(),
+        );
+        let mut pageable_buf: Vec<u8> = Vec::new();
+        let mut rel_targets: Vec<(WeightId, usize)> = Vec::new();
+
+        let mut i = 0usize;
+        while i < resolved.len() {
+            let first = resolved[i];
+            if first.is_pinned {
+                let mut j = i + 1;
+                while j < resolved.len() && j - i < MAX_PINNED_DMA_BATCH && resolved[j].is_pinned {
+                    j += 1;
+                }
+                // SAFETY: Every item in `resolved[i..j]` lies within caller's verified
+                // GPU region and is non-overlapping with every other target.
+                let t = unsafe {
+                    self.transfer_pinned_region_run(
+                        &resolved[i..j],
+                        dst_gpu,
+                        stream,
+                        ticket_ring,
+                        cache_in_ram,
+                        &mut sync_guard,
+                    )?
+                };
+                last_ticket = last_ticket.max(t);
+                i = j;
+                continue;
+            }
+            if first.nbytes > chunk_cap {
+                // SAFETY: `[dst_gpu + first.offset .. +first.nbytes)` lies within
+                // caller's verified GPU region and is non-overlapping.
+                let t = unsafe {
+                    self.transfer_to_gpu(
+                        first.id,
+                        dst_gpu + first.offset,
+                        stream,
+                        ticket_ring,
+                        cache_in_ram,
+                    )?
+                };
+                if t != 0 {
+                    sync_guard.arm();
+                    last_ticket = last_ticket.max(t);
+                }
+                i += 1;
+                continue;
+            }
+
+            // Coalesce consecutive non-pinned items across small alignment/class padding gaps
+            // into one <= chunk_cap GPU transfer. Stopping before any pinned or oversized item
+            // guarantees zero-filled gaps never overwrite another target.
+            let batch_base = first.offset;
+            let mut batch_end = first.offset + first.nbytes;
+            let mut j = i + 1;
+            while j < resolved.len() {
+                let nxt = resolved[j];
+                if nxt.is_pinned || nxt.nbytes > chunk_cap {
+                    break;
+                }
+                let gap = nxt.offset - batch_end;
+                let cand_end = nxt.offset + nxt.nbytes;
+                if gap > MAX_GPU_COALESCE_GAP || cand_end - batch_base > chunk_cap {
+                    break;
+                }
+                batch_end = cand_end;
+                j += 1;
+            }
+
+            let batch_slice = &resolved[i..j];
+            let batch_len = batch_end - batch_base;
+            rel_targets.clear();
+            for it in batch_slice {
+                rel_targets.push((it.id, it.offset - batch_base));
+            }
+
+            // SAFETY: `[dst_gpu + batch_base .. +batch_len)` lies inside caller's
+            // verified GPU region.
+            let ticket = unsafe {
+                self.stage_chunk_to_gpu(
+                    bounce.as_deref(),
+                    &mut pageable_buf,
+                    batch_len,
+                    dst_gpu + batch_base,
+                    stream,
+                    ticket_ring,
+                    |buf| {
+                        let mut prev_end = 0usize;
+                        for it in batch_slice {
+                            let rel_start = it.offset - batch_base;
+                            if rel_start > prev_end {
+                                buf[prev_end..rel_start].fill(0);
+                            }
+                            prev_end = rel_start + it.nbytes;
+                        }
+                        self.read_cpu_region_inner(buf, &rel_targets, true)?;
+                        if cache_in_ram {
+                            let items: Vec<(WeightId, &[u8])> = batch_slice
+                                .iter()
+                                .map(|it| {
+                                    let s = it.offset - batch_base;
+                                    (it.id, &buf[s..s + it.nbytes])
+                                })
+                                .collect();
+                            self.cache
+                                .lock()
+                                .admit_or_promote_batch(&items, &self.runtime)?;
+                        }
+                        Ok(())
+                    },
+                )?
+            };
+            if ticket != 0 {
+                sync_guard.arm();
+                last_ticket = last_ticket.max(ticket);
+            }
+            i = j;
+        }
+
+        sync_guard.disarm();
+        Ok(last_ticket)
+    }
+
+    // --- Layer 3: GPU DMA & staging transport (lock-free during DMA/I/O) ----
+
+    fn validate_ticket_ring(&self, ticket_ring: &TicketRing) -> Result<()> {
+        let rt = ticket_ring.runtime();
+        if rt.backend() != self.runtime.backend() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "TicketRing backend {:?} does not match HostStore backend {:?}",
+                rt.backend(),
+                self.runtime.backend(),
+            )));
+        }
+        if self.runtime.backend() == GpuBackendKind::Fake && !Arc::ptr_eq(&self.runtime, rt) {
+            return Err(LoaderError::InvalidArgument(
+                "TicketRing and HostStore must share the same FakeGpuRuntime instance".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_or_init_bounce(&self) -> Result<Option<Arc<BounceRing>>> {
+        let mut bguard = self.bounce.lock();
+        if let Some(ref existing) = *bguard {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        if self.cache.lock().pinned_budget() == 0 {
+            return Ok(None);
+        }
+        let created = BounceRing::new(
+            self.bounce_slots_cfg,
+            self.bounce_slot_bytes_cfg,
+            self.runtime.clone(),
+        )?
+        .map(Arc::new);
+        *bguard = created.clone();
+        Ok(created)
+    }
+
+    fn try_release_idle_bounce(&self) -> Result<()> {
+        let mut bguard = self.bounce.lock();
+        if let Some(ref b) = *bguard
+            && Arc::strong_count(b) == 1
+            && b.is_idle()?
+        {
+            *bguard = None;
+        }
+        Ok(())
+    }
+
+    /// Stage one `chunk_len`-byte transfer into `dst_gpu` using `bounce` when pinned
+    /// bounce slots are available, or `pageable_buf` + sync H2D otherwise.
+    ///
+    /// # Safety
+    /// `[dst_gpu .. dst_gpu + chunk_len)` must be a valid writable GPU allocation on
+    /// `ticket_ring`'s bound device until the returned ticket completes.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn stage_chunk_to_gpu<F>(
+        &self,
+        bounce: Option<&BounceRing>,
+        pageable_buf: &mut Vec<u8>,
+        chunk_len: usize,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        fill_chunk: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(&mut [u8]) -> Result<()>,
+    {
+        if let Some(b) = bounce {
+            // SAFETY: `[dst_gpu .. dst_gpu + chunk_len)` is valid per caller contract.
+            unsafe { b.stream_chunk(chunk_len, dst_gpu, stream, ticket_ring, fill_chunk) }
+        } else {
+            if pageable_buf.len() < chunk_len {
+                pageable_buf.resize(chunk_len, 0);
+            }
+            fill_chunk(&mut pageable_buf[..chunk_len])?;
+            // SAFETY: `[dst_gpu .. dst_gpu + chunk_len)` is valid per caller contract,
+            // and `h2d_pageable_and_sync` drains GPU completion before returning.
+            unsafe {
+                h2d_pageable_and_sync(dst_gpu, &pageable_buf[..chunk_len], stream, ticket_ring)
+            }
+        }
+    }
+
+    /// Stream `total_len` bytes to `dst_gpu` in chunks using `BounceRing` if enabled,
+    /// or a chunked pageable staging buffer + sync H2D otherwise.
+    ///
+    /// # Safety
+    /// `[dst_gpu .. dst_gpu + total_len)` must be a valid writable GPU allocation on
+    /// `ticket_ring`'s bound device until the returned ticket completes.
+    unsafe fn stage_all_to_gpu<F>(
+        &self,
+        total_len: usize,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        mut fill_chunk: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(usize, &mut [u8]) -> Result<()>,
+    {
+        if let Some(bounce) = self.get_or_init_bounce()? {
+            // SAFETY: `[dst_gpu .. dst_gpu + total_len)` is valid per caller contract.
+            return unsafe {
+                bounce.stream_all(total_len, dst_gpu, stream, ticket_ring, fill_chunk)
+            };
+        }
+        let chunk_cap = self
+            .bounce_slot_bytes_cfg
+            .max(SPAN_ALIGNMENT)
+            .min(total_len);
+        let mut pageable_buf = vec![0u8; chunk_cap];
+        let mut pos = 0usize;
+        let mut last_ticket = 0u64;
+        while pos < total_len {
+            let chunk_len = (total_len - pos).min(chunk_cap);
+            // SAFETY: `[dst_gpu + pos .. +chunk_len)` lies inside caller's GPU buffer.
+            last_ticket = unsafe {
+                self.stage_chunk_to_gpu(
+                    None,
+                    &mut pageable_buf,
+                    chunk_len,
+                    dst_gpu + pos,
+                    stream,
+                    ticket_ring,
+                    |buf| fill_chunk(pos, buf),
+                )?
+            };
+            pos += chunk_len;
+        }
+        Ok(last_ticket)
+    }
+
+    /// Stream an existing host byte slice into `dst_gpu` via `BounceRing`, or directly
+    /// via `h2d_pageable_and_sync` (zero extra copy) when pinned memory is disabled.
+    ///
+    /// # Safety
+    /// `[dst_gpu .. dst_gpu + src.len())` must be a valid writable GPU allocation on
+    /// `ticket_ring`'s bound device until the returned ticket completes.
+    unsafe fn stream_slice_to_gpu(
+        &self,
+        src: &[u8],
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        if let Some(bounce) = self.get_or_init_bounce()? {
+            // SAFETY: `[dst_gpu .. dst_gpu + src.len())` is valid per caller contract.
+            unsafe {
+                bounce.stream_all(src.len(), dst_gpu, stream, ticket_ring, |pos, buf| {
+                    buf.copy_from_slice(&src[pos..pos + buf.len()]);
+                    Ok(())
+                })
+            }
+        } else {
+            // SAFETY: `[dst_gpu .. dst_gpu + src.len())` is valid per caller contract,
+            // and `h2d_pageable_and_sync` drains GPU completion before returning.
+            unsafe { h2d_pageable_and_sync(dst_gpu, src, stream, ticket_ring) }
+        }
+    }
+
+    /// Submit a batch of zero-copy pinned H2D copies under one `DeviceGuard` and one
+    /// `TicketRing::stamp`, then attach the completion lease and release all `pins`.
+    ///
+    /// `HostStore.cache` is never held across H2D DMA or `TicketRing::stamp`. Local
+    /// declaration order (`pins` -> `pin_sync` -> `guard`) guarantees LIFO unwind drops
+    /// `guard` (unlocks `cache`), then `pin_sync` (synchronizes `stream`), then `pins`
+    /// (releases `active_readers`), preventing both premature unpinning and self-deadlock.
+    ///
+    /// # Safety
+    /// Every `PinnedCopy` must target a valid writable GPU buffer on `ticket_ring`'s bound
+    /// device (disjoint from `HostStore` host slabs) and have a corresponding live
+    /// `EntryReadPin` in `pins`.
+    unsafe fn submit_pinned_h2d_batch(
+        &self,
+        copies: &[PinnedCopy],
+        pins: Vec<EntryReadPin<'_>>,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        if copies.is_empty() {
+            return Ok(0);
+        }
+        let mut pins = pins;
+        // Declared AFTER `pins` so LIFO drop synchronizes `stream` before any
+        // `EntryReadPin` releases on `Err` or panic unwind.
+        let mut pin_sync = StreamSyncGuard::new(ticket_ring, stream);
+        let ticket = {
+            let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), ticket_ring.device_id())?;
+            for copy in copies {
+                // SAFETY: Caller guarantees `copy.dst_gpu` is a valid writable GPU buffer
+                // disjoint from `HostStore` slabs, `copy.src_host` is protected by `pins`
+                // (`active_readers > 0`), and `pin_sync` synchronizes `stream` before
+                // `pins` drop on error or unwind.
+                unsafe {
+                    self.runtime.memcpy_h2d_async(
+                        copy.dst_gpu,
+                        copy.src_host,
+                        copy.nbytes,
+                        stream,
+                    )?;
+                }
+                pin_sync.arm();
+            }
+            ticket_ring.stamp(stream)?
+        };
+        // Declared AFTER `pin_sync`: on panic inside `record_lease`, `guard` unlocks
+        // first, then `pin_sync` syncs `stream`, then `pins` drop without self-deadlock.
+        let mut guard = self.cache.lock();
+        for copy in copies {
+            guard.record_lease(copy.id, ticket_ring, stream, ticket);
+        }
+        for pin in pins.drain(..) {
+            pin.release_locked(&mut guard);
+        }
+        drop(guard);
+        pin_sync.disarm();
+        Ok(ticket)
+    }
+
+    // --- Layer 4 internal helpers -------------------------------------------
+
+    /// Fast path: check pinned RAM hit or pageable hit/promotion, submitting DMA
+    /// outside `HostStore.cache` under `EntryReadPin`.
+    unsafe fn try_transfer_cached(
+        &self,
+        id: WeightId,
+        nbytes: usize,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<Option<u64>> {
+        let cached_hit: Option<CachedHit<'_>> = {
+            let mut guard = self.cache.lock();
+            guard
+                .lookup_or_promote_cached(id, nbytes, cache_in_ram, &self.runtime)?
+                .map(|hit_ptr| {
+                    let pin = EntryReadPin::acquire(&self.cache, &mut guard, id);
+                    match hit_ptr {
+                        CachedHitPtr::Pinned(src_host) => CachedHit::Pinned(
+                            PinnedCopy {
+                                id,
+                                dst_gpu,
+                                src_host,
+                                nbytes,
+                            },
+                            pin,
+                        ),
+                        CachedHitPtr::Pageable(src_host) => CachedHit::Pageable(src_host, pin),
+                    }
+                })
+        };
+
+        let Some(hit) = cached_hit else {
+            return Ok(None);
+        };
+        let ticket = match hit {
+            CachedHit::Pinned(copy, pin) => {
+                // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` holds
+                // `active_readers > 0` protecting `copy.src_host` until lease attachment.
+                unsafe { self.submit_pinned_h2d_batch(&[copy], vec![pin], stream, ticket_ring)? }
+            }
+            CachedHit::Pageable(src_ptr, _pin) => {
+                // SAFETY: `_pin` holds `active_readers > 0`, protecting `src_ptr`
+                // until `stream_slice_to_gpu` finishes reading it.
+                let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+                // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
+                unsafe { self.stream_slice_to_gpu(src_slice, dst_gpu, stream, ticket_ring)? }
+            }
+        };
+        Ok(Some(ticket))
+    }
+
+    unsafe fn stream_uncached_to_gpu(
+        &self,
+        backing: &WeightBacking,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+    ) -> Result<u64> {
+        self.cache.lock().record_stats(0, 0, 1);
+        match backing {
+            WeightBacking::File { fp, layout, nbytes } => {
+                // SAFETY: `[dst_gpu .. dst_gpu + *nbytes)` is valid per caller contract.
+                unsafe {
+                    self.stage_all_to_gpu(*nbytes, dst_gpu, stream, ticket_ring, |pos, buf| {
+                        self.reader.read_layout_range(fp, layout, pos, buf)
+                    })
+                }
+            }
+            WeightBacking::Memory(bytes) => {
+                // SAFETY: `[dst_gpu .. dst_gpu + bytes.len())` is valid per caller contract.
+                unsafe { self.stream_slice_to_gpu(bytes, dst_gpu, stream, ticket_ring) }
+            }
+            WeightBacking::PackedRecord { .. } => {
+                let mut tmp = vec![0u8; backing.nbytes()];
+                self.read_backing_into(backing, &mut tmp)?;
+                // SAFETY: `[dst_gpu .. dst_gpu + tmp.len())` is valid per caller contract.
+                unsafe { self.stream_slice_to_gpu(&tmp, dst_gpu, stream, ticket_ring) }
+            }
+        }
+    }
+
+    fn read_cpu_region_inner(
+        &self,
+        dst: &mut [u8],
+        targets: &[(WeightId, usize)],
+        count_cache_hits: bool,
+    ) -> Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
+        let mut cached_copies: Vec<(*const u8, usize, usize)> = Vec::new();
+        let mut misses: Vec<(WeightBacking, usize)> = Vec::new();
+        let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+        let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
+
+        {
+            let mut guard = self.cache.lock();
+            for &(id, dst_off) in targets {
+                let nbytes = guard.weight_nbytes(id)?;
+                let dst_end = dst_off.checked_add(nbytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument(
+                        "destination offset + weight size overflowed".into(),
+                    )
+                })?;
+                if dst_end > dst.len() {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "destination slice [{dst_off}..{dst_end}) exceeds buffer length {} (weight {nbytes}B)",
+                        dst.len(),
+                    )));
+                }
+                if nbytes == 0 {
+                    continue;
+                }
+                dst_ranges.push((dst_off, dst_end));
+                if let Some((tier, ptr)) = guard.lookup_any_cached(id) {
+                    if count_cache_hits {
+                        match tier {
+                            RamTier::Pinned => add_pinned_hits += 1,
+                            RamTier::Pageable => add_pageable_hits += 1,
+                        }
+                    }
+                    pins.reserve(1);
+                    cached_copies.reserve(1);
+                    pins.push(EntryReadPin::acquire(&self.cache, &mut guard, id));
+                    cached_copies.push((ptr, dst_off, nbytes));
+                } else {
+                    misses.push((guard.get_backing(id)?, dst_off));
+                }
+            }
+        }
+
+        check_disjoint_ranges(&mut dst_ranges, "read_cpu_region")?;
+
+        for &(src_ptr, dst_off, nbytes) in &cached_copies {
+            // SAFETY: `pins` hold `active_readers > 0` for every cached entry in
+            // `cached_copies`, preventing eviction/demotion/unregistration until copied.
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
+            dst[dst_off..dst_off + nbytes].copy_from_slice(src);
+        }
+        if !pins.is_empty() {
+            let mut guard = self.cache.lock();
+            for pin in pins {
+                pin.release_locked(&mut guard);
+            }
+            if misses.is_empty() && (add_pinned_hits > 0 || add_pageable_hits > 0) {
+                guard.record_stats(add_pinned_hits, add_pageable_hits, 0);
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok(());
+        }
+
+        let mut scatter_reads: Vec<ScatterRead> = Vec::with_capacity(misses.len());
+        let miss_count = misses.len() as u64;
+        for (backing, dst_off) in misses {
+            lower_backing_into(&backing, dst, dst_off, &mut scatter_reads)?;
+        }
+
+        self.reader.read_scatter_into(dst, &scatter_reads)?;
+        self.cache
+            .lock()
+            .record_stats(add_pinned_hits, add_pageable_hits, miss_count);
+        Ok(())
+    }
+
+    fn resolve_sorted_gpu_targets(
+        &self,
+        dst_nbytes: usize,
+        targets: &[(WeightId, usize)],
+    ) -> Result<Vec<ResolvedGpuItem>> {
+        let mut resolved: Vec<ResolvedGpuItem> = Vec::with_capacity(targets.len());
+        {
+            let guard = self.cache.lock();
+            for &(id, offset) in targets {
+                let nbytes = guard.weight_nbytes(id)?;
+                let end = offset.checked_add(nbytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument(
+                        "GPU target offset + weight size overflowed".into(),
+                    )
+                })?;
+                if end > dst_nbytes {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "GPU target range [{offset}..{end}) exceeds region length {dst_nbytes}"
+                    )));
+                }
+                if nbytes == 0 {
+                    continue;
+                }
+                resolved.push(ResolvedGpuItem {
+                    id,
+                    offset,
+                    nbytes,
+                    is_pinned: guard.is_pinned_cached(id),
+                });
+            }
+        }
+        if resolved.len() > 1 {
+            resolved.sort_unstable_by_key(|it| it.offset);
+            for pair in resolved.windows(2) {
+                if pair[0].offset + pair[0].nbytes > pair[1].offset {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "overlapping GPU region targets: [{}..{}) and [{}..{})",
+                        pair[0].offset,
+                        pair[0].offset + pair[0].nbytes,
+                        pair[1].offset,
+                        pair[1].offset + pair[1].nbytes,
+                    )));
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Transfer a run of expected pinned hits via `submit_pinned_h2d_batch`, falling back
+    /// cleanly to `transfer_to_gpu` if an item was concurrently demoted, evicted, or unregistered.
+    ///
+    /// # Safety
+    /// Every item's `[dst_gpu + offset .. +nbytes)` must lie in a valid, disjoint
+    /// writable GPU buffer on `ticket_ring`'s bound device.
+    unsafe fn transfer_pinned_region_run(
+        &self,
+        items: &[ResolvedGpuItem],
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+        outer_sync: &mut StreamSyncGuard<'_>,
+    ) -> Result<u64> {
+        let mut last_ticket = 0u64;
+        let mut copies: Vec<PinnedCopy> = Vec::with_capacity(items.len());
+        let mut pins: Vec<EntryReadPin<'_>> = Vec::with_capacity(items.len());
+        let mut fallbacks: Vec<ResolvedGpuItem> = Vec::new();
+        {
+            let mut guard = self.cache.lock();
+            for &it in items {
+                if let Some(src_host) = guard.lookup_pinned_hit(it.id, it.nbytes, cache_in_ram) {
+                    pins.push(EntryReadPin::acquire(&self.cache, &mut guard, it.id));
+                    copies.push(PinnedCopy {
+                        id: it.id,
+                        dst_gpu: dst_gpu + it.offset,
+                        src_host,
+                        nbytes: it.nbytes,
+                    });
+                } else {
+                    fallbacks.push(it);
+                }
+            }
+        }
+        if !copies.is_empty() {
+            // SAFETY: Every `PinnedCopy` lies in caller's verified disjoint GPU region and is
+            // guarded by a matching `EntryReadPin` in `pins`.
+            let t = unsafe { self.submit_pinned_h2d_batch(&copies, pins, stream, ticket_ring)? };
+            if t != 0 {
+                outer_sync.arm();
+                last_ticket = last_ticket.max(t);
+            }
+        }
+        for it in fallbacks {
+            // SAFETY: `[dst_gpu + it.offset .. +it.nbytes)` lies inside caller's GPU region.
+            let t = unsafe {
+                self.transfer_to_gpu(
+                    it.id,
+                    dst_gpu + it.offset,
+                    stream,
+                    ticket_ring,
+                    cache_in_ram,
+                )?
+            };
+            if t != 0 {
+                outer_sync.arm();
+                last_ticket = last_ticket.max(t);
+            }
+        }
+        Ok(last_ticket)
+    }
+
+    fn read_backing_into(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
+        let mut scatter_reads = Vec::new();
+        lower_backing_into(backing, dst, 0, &mut scatter_reads)?;
+        self.reader.read_scatter_into(dst, &scatter_reads)
+    }
+}
+
+/// One pinned host -> GPU copy descriptor guarded by a live `EntryReadPin`.
+#[derive(Clone, Copy)]
+struct PinnedCopy {
+    id: WeightId,
+    dst_gpu: usize,
+    src_host: *const u8,
+    nbytes: usize,
+}
+
+/// Cache lookup outcome with RAII read pin keeping the backing host span live.
+enum CachedHit<'a> {
+    Pinned(PinnedCopy, EntryReadPin<'a>),
+    Pageable(*const u8, EntryReadPin<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedGpuItem {
+    id: WeightId,
+    offset: usize,
+    nbytes: usize,
+    is_pinned: bool,
+}
+
+/// Copy in-memory fields, zero uncovered `PackedRecord` padding, and enqueue file-backed
+/// spans from `backing` targeting `dst[dst_off..dst_off + backing.nbytes()]`.
+fn lower_backing_into(
+    backing: &WeightBacking,
+    dst: &mut [u8],
+    dst_off: usize,
+    scatter_reads: &mut Vec<ScatterRead>,
+) -> Result<()> {
+    match backing {
+        WeightBacking::File { fp, layout, nbytes } => {
+            scatter_reads.push(ScatterRead {
+                fp: Arc::clone(fp),
+                layout: layout.clone(),
+                dst_offset: dst_off,
+                len: *nbytes,
+            });
+            Ok(())
+        }
+        WeightBacking::Memory(src) => {
+            let end = dst_off.checked_add(src.len()).ok_or_else(|| {
+                LoaderError::InvalidArgument("memory backing offset overflowed".into())
+            })?;
+            if end > dst.len() {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination slice [{dst_off}..{end}) exceeds buffer length {}",
+                    dst.len()
+                )));
+            }
+            dst[dst_off..end].copy_from_slice(src);
+            Ok(())
+        }
+        WeightBacking::PackedRecord {
+            record_stride,
+            fields,
+        } => {
+            let rec_end = dst_off.checked_add(*record_stride).ok_or_else(|| {
+                LoaderError::InvalidArgument("packed record offset overflowed".into())
+            })?;
+            if rec_end > dst.len() {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination slice [{dst_off}..{rec_end}) exceeds buffer length {}",
+                    dst.len()
+                )));
+            }
+            let rec_dst = &mut dst[dst_off..rec_end];
+            let (mut prev_end, mut sorted_disjoint) = (0usize, true);
+            for f in fields {
+                let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
+                    LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
+                })?;
+                if end > *record_stride {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "packed field range [{}..{end}) exceeds record_stride {record_stride}",
+                        f.record_offset
+                    )));
+                }
+                sorted_disjoint &= f.record_offset >= prev_end;
+                prev_end = prev_end.max(end);
+            }
+            if !sorted_disjoint {
+                rec_dst.fill(0);
+            }
+            let mut cursor = 0usize;
+            for f in fields {
+                if sorted_disjoint && f.record_offset > cursor {
+                    rec_dst[cursor..f.record_offset].fill(0);
+                }
+                let actual = match &f.source {
+                    PackedFieldSource::File { nbytes, .. } => *nbytes,
+                    PackedFieldSource::Memory(src) => src.len(),
+                };
+                if actual > f.nbytes {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "packed field {actual}B exceeds slot field {}B",
+                        f.nbytes
+                    )));
+                }
+                match &f.source {
+                    PackedFieldSource::File { fp, layout, nbytes } => {
+                        scatter_reads.push(ScatterRead {
+                            fp: Arc::clone(fp),
+                            layout: layout.clone(),
+                            dst_offset: dst_off + f.record_offset,
+                            len: *nbytes,
+                        });
+                    }
+                    PackedFieldSource::Memory(src) => {
+                        rec_dst[f.record_offset..f.record_offset + src.len()].copy_from_slice(src);
+                    }
+                }
+                if sorted_disjoint && actual < f.nbytes {
+                    rec_dst[f.record_offset + actual..f.record_offset + f.nbytes].fill(0);
+                }
+                cursor = f.record_offset + f.nbytes;
+            }
+            if sorted_disjoint && cursor < *record_stride {
+                rec_dst[cursor..].fill(0);
+            }
+            Ok(())
+        }
+    }
+}

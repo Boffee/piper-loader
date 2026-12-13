@@ -419,7 +419,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_weight_cache_cpu(tmp
     with torch.device("meta"):
         model = _MiniModel()
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     loader = ModelLoader(
         model,
         {k: opened[k] for k in ("l0.weight", "l1.weight", "norm.weight")},
@@ -476,7 +476,7 @@ def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Pat
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     for prefix, ref_gu, ref_dn in (("i8", ref_gu_i8, ref_dn_i8), ("tr", ref_gu_tr, ref_dn_tr)):
         y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), topk_ids, topk_w)
         exps: list[dict[str, Any]] = [
@@ -536,7 +536,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
             }
         )
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with ModelLoader(
         model,
         {
@@ -595,7 +595,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
     ckpt = tmp_path / "gpu_uniform_trellis.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     # 1. ModelLoader: direct ConvRotTrellisTensor F.linear AND transcode to ConvRotInt8Tensor parity.
     x_lin = torch.randn((4, 256), dtype=torch.bfloat16, device=device)

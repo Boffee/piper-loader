@@ -13,8 +13,8 @@ online LoRA hot-swapping for **Piper Engine**.
   `prepare_quantized_export()`, and `QuantizedSpec.narrow`/`split` for SP/TP/EP
   sharding) plus optional in-memory CPU tensor registration.
 - **Unified 3-tier `HostStore`** shared across models and 2–4 local GPUs:
-  - **Tier 2a:** Portable pre-pinned slab arena ranked by H2D transfer heat.
-  - **Tier 2b:** Private pageable slab arena using remaining system RAM
+  - **Pinned RAM:** Portable pre-pinned slab arena ranked by H2D transfer heat.
+  - **Pageable RAM:** OS-managed pageable slab arena using remaining system RAM
     (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
   - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
@@ -22,7 +22,7 @@ online LoRA hot-swapping for **Piper Engine**.
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
     pure dense/DiT `nn.Module` loader (`load(vram_bytes=...)`, `set_vram_bytes`,
     `unload`, `set_adapters`, typed `stats -> ModelLoaderStats`, overlapped
-    ping-pong streaming backed by `HostStore.transfer_batch`, no hidden
+    ping-pong streaming backed by `HostStore.transfer_batch_to_gpu`, no hidden
     `nn.Module` hooks).
   - `WeightCache` — read-only indexed weight bank (MoE experts, embeddings, LoRAs)
     backed by full VRAM when it fits or GPU-driven `piper_kernels.cache.SlotCache`

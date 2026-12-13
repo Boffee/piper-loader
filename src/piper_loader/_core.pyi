@@ -113,7 +113,7 @@ class HostStore:
         self,
         runtime: GpuRuntime,
         max_pinned_bytes: int | None = None,
-        max_private_bytes: int | None = None,
+        max_pageable_bytes: int | None = None,
         slab_bytes: int = 67108864,
         bounce_slots: int = 4,
         bounce_slot_bytes: int = 4194304,
@@ -129,34 +129,35 @@ class HostStore:
     ) -> int: ...
     def unregister_weight(self, weight_id: int) -> None: ...
     def read_cpu_bytes(self, weight_id: int) -> bytes: ...
-    def transfer_to_gpu(
-        self,
-        weight_id: int,
-        dst_ptr: int,
-        stream: int,
-        tickets: TicketRing,
-        cache_in_ram: bool = True,
-    ) -> int: ...
-    def transfer_batch(
-        self,
-        weight_ids: Sequence[int],
-        dst_ptrs: Sequence[int],
-        stream: int,
-        tickets: TicketRing,
-        cache_in_ram: bool = True,
-    ) -> int: ...
-    def populate_host_buffer(
+    def read_cpu_region(
         self,
         weight_ids: Sequence[int],
         dst_offsets: Sequence[int],
         dst_ptr: int,
         dst_nbytes: int,
     ) -> None: ...
-    def transfer_gpu_region(
+    def transfer_to_gpu(
+        self,
+        weight_id: int,
+        dst_gpu: int,
+        dst_nbytes: int,
+        stream: int,
+        tickets: TicketRing,
+        cache_in_ram: bool = True,
+    ) -> int: ...
+    def transfer_batch_to_gpu(
+        self,
+        weight_ids: Sequence[int],
+        dst_gpu_ptrs: Sequence[int],
+        stream: int,
+        tickets: TicketRing,
+        cache_in_ram: bool = True,
+    ) -> int: ...
+    def transfer_region_to_gpu(
         self,
         weight_ids: Sequence[int],
         dst_offsets: Sequence[int],
-        dst_ptr: int,
+        dst_gpu: int,
         dst_nbytes: int,
         stream: int,
         tickets: TicketRing,
@@ -165,7 +166,7 @@ class HostStore:
     def set_budgets(
         self,
         max_pinned_bytes: int,
-        max_private_bytes: int,
+        max_pageable_bytes: int,
     ) -> None: ...
     def clear_idle(self) -> None: ...
     def stats(self) -> dict[str, int]: ...

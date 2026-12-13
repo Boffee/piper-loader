@@ -424,9 +424,9 @@ class WeightCache:
         if not wids or self.device.type == "meta" or type(dst) is not torch.Tensor:
             return
         if self.device.type == "cpu":
-            self.host.populate_tensor(wids, dst, offsets)
+            self.host.read_cpu_region(wids, dst, offsets)
             return
-        ticket = self.host.populate_gpu_tensor(
+        ticket = self.host.transfer_region_to_gpu(
             wids,
             dst,
             offsets,
@@ -573,11 +573,11 @@ class WeightCache:
                 cache_in_ram=cache_in_ram,
             )
         if self.device.type != "meta" and type(h_fixed) is torch.Tensor:
-            self.host.populate_tensor(
+            self.host.read_cpu_region(
                 [self._fixed_wids[e] for e in host_items], h_fixed, [h * stride for h in range(total_host)]
             )
             for k, h_pay in enumerate(host_bufs[1:]):
-                self.host.populate_tensor(
+                self.host.read_cpu_region(
                     [self._payload_wids[e][k] for e in host_items], h_pay, host_pay_plans[k][0]
                 )
 
@@ -598,7 +598,7 @@ class WeightCache:
         """Allocate and populate VRAM (and pinned host RAM if `vram_bytes` requires offloading).
 
         When `cache_in_ram=True`, GPU-resident weights populated via `HostStore` are cached in
-        `HostStore` Tier 2a/2b RAM so `unload()`/`load()` reloads without re-reading from disk
+        `HostStore` pinned/pageable RAM so `unload()`/`load()` reloads without re-reading from disk
         and shares RAM LRU eviction with `ModelLoader`. Applies only to GPU transfers (`device`
         on CUDA/ROCm), not CPU caches or offloaded host slabs.
         """

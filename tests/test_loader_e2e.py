@@ -44,7 +44,7 @@ def test_safetensors_sharded_index_and_dim0_sharding(tmp_path: Path) -> None:
     torch.testing.assert_close(rank1.read_cpu(), w0[2:])
 
 
-def test_host_store_tier2a_tier2b_and_sp_multi_gpu_fanout(tmp_path: Path) -> None:
+def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> None:
     t0 = torch.randn(32, 32, dtype=torch.float32)  # 4096 bytes
     t1 = torch.randn(32, 32, dtype=torch.float32)  # 4096 bytes
     t2 = torch.randn(32, 32, dtype=torch.float32)  # 4096 bytes
@@ -54,7 +54,7 @@ def test_host_store_tier2a_tier2b_and_sp_multi_gpu_fanout(tmp_path: Path) -> Non
 
     rt, ring, host = _make_fake_host(
         max_pinned_bytes=4096,
-        max_private_bytes=8192,
+        max_pageable_bytes=8192,
         slab_bytes=4096,
     )
     w0 = host.register(idx["b0"])
@@ -64,27 +64,27 @@ def test_host_store_tier2a_tier2b_and_sp_multi_gpu_fanout(tmp_path: Path) -> Non
     # Simulate SP=2 (two GPUs fanning out from ONE shared HostStore copy!).
     gpu0_dst = torch.empty_like(t0)
     gpu1_dst = torch.empty_like(t0)
-    host.transfer_to_tensor(w0, gpu0_dst, stream=1, tickets=ring, cache_in_ram=True)
-    host.transfer_to_tensor(w0, gpu1_dst, stream=2, tickets=ring, cache_in_ram=True)
+    host.transfer_to_gpu(w0, gpu0_dst, stream=1, tickets=ring, cache_in_ram=True)
+    host.transfer_to_gpu(w0, gpu1_dst, stream=2, tickets=ring, cache_in_ram=True)
     torch.testing.assert_close(gpu0_dst, t0)
     torch.testing.assert_close(gpu1_dst, t0)
     assert host.stats.disk_reads == 1
-    assert host.stats.tier2a_hits == 1
+    assert host.stats.pinned_hits == 1
 
-    # Loading w1 demotes w0 to Tier 2b private RAM; reloading w0 promotes back with 0 disk reads.
+    # Loading w1 demotes w0 to pageable RAM; reloading w0 promotes back with 0 disk reads.
     dst = torch.empty_like(t1)
-    host.transfer_to_tensor(w1, dst, stream=1, tickets=ring, cache_in_ram=True)
+    host.transfer_to_gpu(w1, dst, stream=1, tickets=ring, cache_in_ram=True)
     torch.testing.assert_close(dst, t1)
     assert host.stats.demotions == 1
 
     reads_before = host.stats.disk_reads
-    host.transfer_to_tensor(w0, dst, stream=1, tickets=ring, cache_in_ram=True)
+    host.transfer_to_gpu(w0, dst, stream=1, tickets=ring, cache_in_ram=True)
     torch.testing.assert_close(dst, t0)
     assert host.stats.disk_reads == reads_before
     assert host.stats.promotions == 1
 
-    # cache_in_ram=False streams via bounce ring without evicting Tier 2a/2b.
-    host.transfer_to_tensor(w2, dst, stream=1, tickets=ring, cache_in_ram=False)
+    # cache_in_ram=False streams via bounce ring without evicting pinned/pageable.
+    host.transfer_to_gpu(w2, dst, stream=1, tickets=ring, cache_in_ram=False)
     torch.testing.assert_close(dst, t2)
     assert rt.fake_stats()["h2d_calls"] >= 5
 
@@ -176,7 +176,7 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
 
     reads_before = host.stats.disk_reads
     loader.set_adapters([adapter], [strengths])
-    assert host.stats.disk_reads == reads_before  # zero disk reloads — served from Tier 2a!
+    assert host.stats.disk_reads == reads_before  # zero disk reloads — served from pinned RAM!
     torch.testing.assert_close(_run_model(shell, x, loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Swap back to no adapter -> restores exact pristine base weights!
@@ -224,7 +224,7 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
 
     rt = GpuRuntime.auto()
     ring = TicketRing(rt, device=device)
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     shell = _MiniDit(dim=32, num_blocks=3)
     loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,), tickets=ring)

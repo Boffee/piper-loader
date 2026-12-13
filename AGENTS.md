@@ -15,8 +15,9 @@ contracts; keep guides concise and single-owner.
 Match rigor to blast radius across three layers:
 
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
-  (`crates/piper-loader-core/src/{safetensors,direct_io,gpu_ffi,host_memory,host_store,ticket_ring}.rs`,
-  `src/lib.rs`, `Cargo.toml`, `pyproject.toml`): enforce single-boundary
+  (`crates/piper-loader-core/src/{safetensors,direct_io,gpu_ffi,host_memory,ticket_ring}.rs`,
+  `crates/piper-loader-core/src/host_store/`, `src/lib.rs`, `Cargo.toml`,
+  `pyproject.toml`): enforce single-boundary
   validation on untrusted checkpoints (header size, JSON depth, path/symlink
   containment, `FileFingerprint` mutation checks), document exact safety
   invariants on every `unsafe` block, release/unpin/free host memory only after
@@ -60,8 +61,8 @@ Pause and discuss tradeoffs with the user before:
   toolkits at compile time. Preserve Rust MSRV `1.88` (`edition = "2024"`).
 - **DMA & slot lifetimes:** Never overwrite a GPU slot until its
   `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
-  free a Tier 2a/2b slab or `MappedHostBuffer` while any GPU kernel or async H2D
-  DMA referencing it may still be in flight.
+  free a pinned/pageable host slab or `MappedHostBuffer` while any GPU kernel
+  or async H2D DMA referencing it may still be in flight.
 - **CUDA/HIP Graph safety:** `WeightCache.fetch()` / `rebalance()`,
   `PageCache.put()` / `fetch()`, and full-VRAM `ModelLoader` paths must perform
   zero host syncs or cross-stream event waits during forward. Never call

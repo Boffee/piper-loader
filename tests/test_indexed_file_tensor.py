@@ -309,7 +309,7 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
         tmp_path, num_shards=6, row_shape=(32,), dtype=torch.float32, seed=41
     )
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=1 << 20, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     ring = TicketRing(rt)
 
     with pytest.raises(ValueError, match="real GpuRuntime"):
@@ -435,7 +435,7 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
     ref_fp8, slices_fp8 = _write_sharded_table(
         tmp_path / "fp8", num_shards=8, row_shape=(128,), dtype=torch.float8_e4m3fn, seed=59
     )
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
 
     # Reject mismatched runtime/device TicketRing combinations before touching GPU FFI.
     for dev_arg, bad_ring, match in (
@@ -568,7 +568,7 @@ def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> 
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=6, row_shape=(64,), dtype=torch.bfloat16, seed=71
     )
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
 
     try:
         torch.cuda.set_device(1)
