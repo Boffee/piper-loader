@@ -1,7 +1,6 @@
 """Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, GPU WeightCache, and PageCache."""
 
 from ._core import CheckpointError, MappedHostBuffer
-from ._packing import Budgetable, split_vram_budget
 from .adapters import (
     Adapter,
     AdapterStrength,
@@ -40,7 +39,6 @@ __all__ = [
     "PIPER_QUANT_METADATA_KEY",
     "Adapter",
     "AdapterStrength",
-    "Budgetable",
     "CheckpointError",
     "CheckpointValue",
     "CollectiveGroup",
@@ -71,7 +69,6 @@ __all__ = [
     "prepare_quantized_export",
     "resolve_device",
     "resolve_path_strength",
-    "split_vram_budget",
     "stream",
     "use",
 ]

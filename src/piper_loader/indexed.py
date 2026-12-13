@@ -360,6 +360,10 @@ class IndexedFileTensor:
     def is_closed(self) -> bool:
         return bool(self._raw.stats()["closed"])
 
+    def clear_idle(self) -> None:
+        """Clear cached rows and release idle pinned staging buffers while keeping shard files open."""
+        self._raw.clear_idle()
+
     def close(self) -> None:
         self._raw.close()
 

@@ -21,7 +21,6 @@ from piper_loader import (
     SafetensorsIndex,
     TicketRing,
     WeightCache,
-    split_vram_budget,
 )
 from tests._helpers import (
     GPU,
@@ -157,15 +156,13 @@ def test_weight_cache_offloaded_planning_and_multitier_fake_cuda() -> None:
                     bank.unload()
             bank.close()
 
-    # Verify dispatch, rebalance, reset_scores, and split_vram_budget exact-min compliance on multi-tier.
+    # Verify dispatch, rebalance, reset_scores, and exact-min compliance on multi-tier.
     b0 = WeightCache(host, tr_exps, max_active=2, device="cuda:0", tickets=ring)
     b1 = WeightCache(host, asym_tr, max_active=2, device="cuda:0", tickets=ring)
-    combined_min = b0.min_vram_bytes + b1.min_vram_bytes
     with FakeTensorMode():
-        budgets = split_vram_budget([b0, b1], vram_bytes=combined_min)
-        b0.load(vram_bytes=budgets[0])
-        b1.load(vram_bytes=budgets[1])
-        assert b0.vram_bytes + b1.vram_bytes <= combined_min
+        b0.load(vram_bytes=b0.min_vram_bytes)
+        b1.load(vram_bytes=b1.min_vram_bytes)
+        assert b0.vram_bytes <= b0.min_vram_bytes and b1.vram_bytes <= b1.min_vram_bytes
         assert isinstance(b0.views["gate_up"], ConvRotTrellisTensor)
 
         ids = torch.tensor([0, 1, 6, 7], dtype=torch.int32, device="cuda:0")
@@ -246,29 +243,15 @@ def test_weight_cache_boundary_validation_and_atomic_load() -> None:
         tiny.load(vram_bytes=tiny.min_vram_bytes - 1)
     tiny.close()
 
-    # split_vram_budget validation (tuple arity, custom Budgetable bounds, empty targets)
-    # + HostStore.transfer_region_to_gpu device-type guard.
-    class _BadBudgetable:
-        min_vram_bytes = -1
-        full_vram_bytes = 64
-
-    with pytest.raises(ValueError, match="Budget bound tuple"):
-        split_vram_budget([(1, 2, 3)], 10)  # type: ignore[list-item]
-    with pytest.raises(ValueError, match="min_vram_bytes"):
-        split_vram_budget([_BadBudgetable()], 64)
-    with pytest.raises(ValueError, match="vram_bytes"):
-        split_vram_budget([], -1)
-    with pytest.raises(TypeError, match="vram_bytes"):
-        split_vram_budget([], True)  # type: ignore[arg-type]
-    assert split_vram_budget([], 0) == []
+    # HostStore.transfer_region_to_gpu device-type guard.
     with FakeTensorMode():
         fake_cuda = torch.empty((64,), dtype=torch.uint8, device="cuda:0")
         with pytest.raises(ValueError, match="must live on cpu"):
             host.transfer_region_to_gpu([], fake_cuda, [], stream=0, tickets=ring)
 
 
-def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Path) -> None:
-    """Verify uniform ModelLoader + WeightCache + PageCache budgeting via split_vram_budget."""
+def test_uniform_load_lifecycle_across_loader_weight_cache_and_page_cache_cpu(tmp_path: Path) -> None:
+    """Verify uniform ModelLoader + WeightCache + PageCache bounds and load/close contracts."""
     torch.manual_seed(13)
 
     class _HybridNet(nn.Module):
@@ -315,28 +298,15 @@ def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Pat
     kv = PageCache(kv_specs, max_active=2, device="cpu")
     targets = [loader, *caches, kv]
 
-    # None -> all-VRAM; exact combined_min -> minimum offloaded; 0 or < combined_min -> ValueError.
-    assert split_vram_budget(targets, None) == [None, None, None, None]
-    combined_min = sum(t.min_vram_bytes for t in targets)
-    combined_full = sum(t.full_vram_bytes for t in targets)
-    assert split_vram_budget(targets, combined_min) == [t.min_vram_bytes for t in targets]
-    with pytest.raises(ValueError, match="combined min_vram_bytes"):
-        split_vram_budget(targets, 0)
-    with pytest.raises(ValueError, match="combined min_vram_bytes"):
-        split_vram_budget(targets, combined_min - 1)
-    mid = (combined_min + combined_full) // 2
-    mid_split = split_vram_budget(targets, mid)
-    assert all(b is not None for b in mid_split)
-    assert sum(b for b in mid_split if b is not None) == mid
-
-    # Uniform load() across all three primitives + WeightCache context manager / is_closed contract.
-    for b, t in zip(split_vram_budget(targets, None), targets, strict=True):
-        assert t.load(vram_bytes=b) is t
+    for t in targets:
+        assert 0 < t.min_vram_bytes <= t.full_vram_bytes
+        assert t.load(vram_bytes=None) is t
     assert loader.is_loaded and not loader.is_offloaded and loader.vram_bytes == loader.full_vram_bytes
     assert kv.is_loaded and not kv.is_offloaded and kv.vram_bytes == kv.full_vram_bytes
     assert caches[0].fetch(torch.tensor([0, 3], dtype=torch.int32)).tolist() == [0, 3]
     torch.testing.assert_close(caches[0].views["up"][3], raw["layers.0.experts.3.up"])
-    kv.unload()
+    kv.close()
+    assert kv.is_closed and not kv.is_loaded
     for c in caches:
         with c:
             assert not c.is_closed
@@ -367,11 +337,6 @@ def test_weight_cache_coarse_tier_bucketing_varrow_and_fileslice(tmp_path: Path)
     assert bank.min_vram_bytes < bank.full_vram_bytes // 2
     bank_exact.close()
 
-    bank2 = WeightCache(host, var_exps, max_active=8, device="cuda:0", tickets=ring)
-    half_total = (bank.full_vram_bytes + bank2.full_vram_bytes) // 2
-    b0, b1 = split_vram_budget([bank, bank2], vram_bytes=half_total)
-    assert b0 is not None and b1 is not None and b0 + b1 == half_total
-
     with FakeTensorMode():
         for budget in (
             bank.min_vram_bytes,
@@ -391,7 +356,6 @@ def test_weight_cache_coarse_tier_bucketing_varrow_and_fileslice(tmp_path: Path)
                 bank.rebalance(max_swaps=2)
             bank.unload()
     bank.close()
-    bank2.close()
 
     # 2. FileSlice-backed variable-row Trellis loads tightly in all-VRAM on CPU with byte-exact bitstreams.
     raw_fs = {
@@ -854,7 +818,6 @@ def test_weight_cache_pinned_items_validation_and_all_pinned() -> None:
             assert b_dense.host_bytes == 6 * 16 * 16 * 4  # only 6 unpinned items on host
 
         assert b_all.min_vram_bytes == b_all.full_vram_bytes
-        assert split_vram_budget([b_all], b_all.full_vram_bytes) == [None]
         with pytest.raises(ValueError, match="below minimum required"):
             b_all.load(vram_bytes=b_all.full_vram_bytes - 1)
         b_all.load(vram_bytes=b_all.full_vram_bytes)
@@ -1030,8 +993,8 @@ def test_gpu_weight_cache_offloaded_compile_and_graph_replay() -> None:
 
 
 @GPU
-def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path) -> None:
-    """Verify dense-first ModelLoader + split_vram_budget across offloaded WeightCaches and PageCache on GPU."""
+def test_gpu_dense_first_offloaded_weight_and_page_caches(tmp_path: Path) -> None:
+    """Verify dense-first ModelLoader alongside offloaded WeightCaches and PageCache on GPU."""
     device = torch.device("cuda:0")
     torch.manual_seed(71)
 
@@ -1066,16 +1029,15 @@ def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path
     kv_specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
     kv = PageCache(kv_specs, max_active=2, device=device)
 
-    combined_min = sum(c.min_vram_bytes for c in caches) + kv.min_vram_bytes
-    combined_full = sum(c.full_vram_bytes for c in caches) + kv.full_vram_bytes
-    rem_budget = (combined_min + combined_full) // 2
-    b0, b1, b_kv = split_vram_budget([caches[0], caches[1], kv], rem_budget)
+    b0 = (caches[0].min_vram_bytes + caches[0].full_vram_bytes) // 2
+    b1 = (caches[1].min_vram_bytes + caches[1].full_vram_bytes) // 2
+    b_kv = (kv.min_vram_bytes + kv.full_vram_bytes) // 2
 
     caches[0].load(vram_bytes=b0)
     caches[1].load(vram_bytes=b1)
     kv.load(vram_bytes=b_kv)
     assert caches[0].is_offloaded and caches[1].is_offloaded and kv.is_offloaded
-    assert caches[0].vram_bytes + caches[1].vram_bytes + kv.vram_bytes <= rem_budget
+    assert caches[0].vram_bytes <= b0 and caches[1].vram_bytes <= b1 and kv.vram_bytes <= b_kv
 
     with torch.inference_mode():
         slots = caches[0].fetch(torch.tensor([0, 7], dtype=torch.int32, device=device)).to(torch.int64)
@@ -1092,7 +1054,7 @@ def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path
         s = caches[1].fetch(torch.tensor([5], dtype=torch.int32, device=device))
         torch.testing.assert_close(caches[1].views["w"][int(s[0].item())].cpu(), raw["L1.experts.5.w"])
 
-    kv.unload()
+    kv.close()
     for c in caches:
         c.close()
     loader.unload()

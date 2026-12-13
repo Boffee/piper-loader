@@ -162,6 +162,16 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
         assert torch.equal(table.index_select(hot), ref[hot])
         assert table.stats.disk_reads == reads_before_hot
 
+        # clear_idle() drops cached rows while keeping shard FDs open and capacity intact.
+        table.clear_idle()
+        assert table.stats.cache_cached_rows == 0
+        assert table.stats.cache_capacity_rows == cap
+        assert table.stats.open_files == 8
+        reads_after_clear = table.stats.disk_reads
+        assert torch.equal(table.index_select(hot[:2]), ref[hot[:2]])
+        assert table.stats.disk_reads == reads_after_clear + 2
+        assert table.stats.cache_cached_rows == 2
+
 
 def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path) -> None:
     t0 = torch.randn(6, 16, dtype=torch.bfloat16)
@@ -380,6 +390,42 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
             pass
 
 
+def test_indexed_file_tensor_clear_idle_fake_gpu(tmp_path: Path) -> None:
+    ref, slices = _write_sharded_table(
+        tmp_path, num_shards=4, row_shape=(32,), dtype=torch.float32, seed=44
+    )
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt)
+    table = IndexedFileTensor(
+        slices,
+        device="cpu",
+        tickets=ring,
+        direct_io=True,
+        cache_bytes=8192,
+        staging_bytes=4 * 32 * 4,
+    )
+    assert rt.fake_stats()["registered_regions"] == 2
+    assert torch.equal(table.wait(table.index_select_async([0, 1, 2, 3])), ref[[0, 1, 2, 3]])
+    assert table.stats.cache_cached_rows > 0
+
+    # clear_idle() drops cached rows AND unpins staging, then recovers lazily on next gather.
+    table.clear_idle()
+    assert table.stats.cache_cached_rows == 0
+    assert rt.fake_stats()["registered_regions"] == 0
+    assert not table.is_closed
+    table.clear_idle()  # idempotent
+
+    tk_after = table.index_select_async([0, 2, 5])
+    assert torch.equal(table.wait(tk_after), ref[[0, 2, 5]])
+    assert rt.fake_stats()["registered_regions"] == 2
+    assert table.stats.cache_cached_rows == 3
+
+    table.close()
+    assert rt.fake_stats()["registered_regions"] == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        table.clear_idle()
+
+
 def test_indexed_file_tensor_cpu_async_rejection_and_context_manager(tmp_path: Path) -> None:
     _, slices = _write_sharded_table(
         tmp_path, num_shards=2, row_shape=(16,), dtype=torch.float32, seed=42
@@ -540,6 +586,15 @@ def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> 
             torch.cuda.synchronize(device)
             assert torch.equal(out.cpu(), ref[warm_ids])
         assert table.stats.io_ops <= table.stats.disk_reads
+
+        # Live GPU clear_idle() releases cached rows & pinned staging, then recovers cleanly.
+        assert table.stats.cache_cached_rows > 0
+        table.clear_idle()
+        assert table.stats.cache_cached_rows == 0
+        table.wait(table.index_select_async(warm_ids, out=out))
+        torch.cuda.synchronize(device)
+        assert torch.equal(out.cpu(), ref[warm_ids])
+        assert table.stats.cache_cached_rows > 0
 
 
 @GPU

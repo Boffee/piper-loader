@@ -324,7 +324,7 @@ impl Drop for TicketTransitionGuard<'_> {
     }
 }
 
-struct AsyncRequest {
+struct GatherRequest {
     job: Option<Arc<GatherJob>>,
     indices: Vec<u64>,
     dst_ptr: usize,
@@ -332,7 +332,7 @@ struct AsyncRequest {
     prev_compute_ticket: u64,
 }
 
-impl Drop for AsyncRequest {
+impl Drop for GatherRequest {
     fn drop(&mut self) {
         // Completes queued or active requests if the runner ever unwinds unexpectedly.
         if let Some(job) = self.job.take() {
@@ -343,17 +343,77 @@ impl Drop for AsyncRequest {
     }
 }
 
+enum AsyncCommand {
+    Gather(GatherRequest),
+    ClearIdle(mpsc::Sender<Result<()>>),
+}
+
 struct StagingSlot {
     region: AlignedRegion,
     busy_ticket: u64,
 }
 
+fn allocate_staging_slots(ring: &Arc<TicketRing>, slot_bytes: usize) -> Result<[StagingSlot; 2]> {
+    let rt = ring.runtime();
+    let _dev = DeviceGuard::enter_optional(rt.as_ref(), ring.device_id())?;
+    Ok([
+        StagingSlot {
+            region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(rt))?,
+            busy_ticket: 0,
+        },
+        StagingSlot {
+            region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(rt))?,
+            busy_ticket: 0,
+        },
+    ])
+}
+
 /// Runner-owned double-buffered pinned staging with safe GPU-quiesced Drop.
 struct StagingPool {
     tickets: Arc<TicketRing>,
+    slot_bytes: usize,
     slots: Option<[StagingSlot; 2]>,
     cursor: usize,
     poisoned: bool,
+}
+
+impl StagingPool {
+    fn new(tickets: Arc<TicketRing>, slot_bytes: usize) -> Result<Self> {
+        let slots = allocate_staging_slots(&tickets, slot_bytes)?;
+        Ok(Self {
+            tickets,
+            slot_bytes,
+            slots: Some(slots),
+            cursor: 0,
+            poisoned: false,
+        })
+    }
+
+    fn ensure_slots(&mut self) -> Result<()> {
+        if self.slots.is_none() {
+            let slots = allocate_staging_slots(&self.tickets, self.slot_bytes)?;
+            self.slots = Some(slots);
+            self.cursor = 0;
+        }
+        Ok(())
+    }
+
+    fn release_idle(&mut self) -> Result<()> {
+        let Some(ref mut slots) = self.slots else {
+            return Ok(());
+        };
+        for slot in slots.iter_mut() {
+            if slot.busy_ticket != 0 {
+                self.tickets.sync_host(slot.busy_ticket)?;
+                slot.busy_ticket = 0;
+            }
+        }
+        let rt = self.tickets.runtime();
+        let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id())?;
+        self.slots = None;
+        self.cursor = 0;
+        Ok(())
+    }
 }
 
 impl Drop for StagingPool {
@@ -378,7 +438,7 @@ impl Drop for StagingPool {
 
 struct GpuAsync {
     tickets: Arc<TicketRing>,
-    tx: Mutex<Option<mpsc::Sender<AsyncRequest>>>,
+    tx: Mutex<Option<mpsc::Sender<AsyncCommand>>>,
     runner: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -409,45 +469,65 @@ fn quiesce_stream_or_poison(
     dev_ok
 }
 
+fn run_guarded<T>(
+    pool: &mut StagingPool,
+    on_panic: impl FnOnce(&mut StagingPool),
+    f: impl FnOnce(&mut StagingPool) -> Result<T>,
+) -> Result<T> {
+    if pool.poisoned {
+        return Err(LoaderError::State(
+            "IndexedFileTensor async runner is poisoned after GPU sync failure; close() required"
+                .into(),
+        ));
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(pool))) {
+        Ok(r) => r,
+        Err(_) => {
+            on_panic(pool);
+            Err(LoaderError::State("async gather runner panicked".into()))
+        }
+    }
+}
+
 fn async_runner_loop(
-    rx: mpsc::Receiver<AsyncRequest>,
+    rx: mpsc::Receiver<AsyncCommand>,
     engine: Arc<GatherEngine>,
-    tickets: Arc<TicketRing>,
-    slots: [StagingSlot; 2],
+    mut pool: StagingPool,
     staging_rows: usize,
 ) {
-    let mut pool = StagingPool {
-        tickets,
-        slots: Some(slots),
-        cursor: 0,
-        poisoned: false,
-    };
-    while let Ok(mut req) = rx.recv() {
-        let result = if pool.poisoned {
-            Err(LoaderError::State(
-                "IndexedFileTensor async runner is poisoned after GPU sync failure; close() required"
-                    .into(),
-            ))
-        } else {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_async_gpu_job(&req, &engine, &mut pool, staging_rows)
-            })) {
-                Ok(r) => r,
-                Err(_) => {
-                    let tickets = Arc::clone(&pool.tickets);
-                    quiesce_stream_or_poison(&tickets, req.copy_stream, &mut pool.poisoned);
-                    Err(LoaderError::State("async gather runner panicked".into()))
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            AsyncCommand::Gather(mut req) => {
+                let copy_stream = req.copy_stream;
+                let result = run_guarded(
+                    &mut pool,
+                    |p| {
+                        let tickets = Arc::clone(&p.tickets);
+                        quiesce_stream_or_poison(&tickets, copy_stream, &mut p.poisoned);
+                    },
+                    |p| run_async_gpu_job(&req, &engine, p, staging_rows),
+                );
+                if let Some(job) = req.job.take() {
+                    job.complete(result);
                 }
             }
-        };
-        if let Some(job) = req.job.take() {
-            job.complete(result);
+            AsyncCommand::ClearIdle(ack) => {
+                let result = run_guarded(
+                    &mut pool,
+                    |p| p.poisoned = true,
+                    |p| {
+                        engine.cache.lock().clear();
+                        p.release_idle()
+                    },
+                );
+                let _ = ack.send(result);
+            }
         }
     }
 }
 
 fn run_async_gpu_job(
-    req: &AsyncRequest,
+    req: &GatherRequest,
     engine: &GatherEngine,
     pool: &mut StagingPool,
     staging_rows: usize,
@@ -460,6 +540,7 @@ fn run_async_gpu_job(
     let mut touched = [false; 2];
 
     let res: Result<u64> = (|| {
+        pool.ensure_slots()?;
         let slots = pool.slots.as_mut().expect("staging alive");
         let total = req.indices.len();
         let mut offset_rows = 0usize;
@@ -674,26 +755,13 @@ impl IndexedFileTensor {
         });
 
         let gpu = if let Some(ring) = tickets {
-            let rt = ring.runtime();
-            let slots = {
-                let _dev = DeviceGuard::enter_optional(rt.as_ref(), ring.device_id())?;
-                [
-                    StagingSlot {
-                        region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(rt))?,
-                        busy_ticket: 0,
-                    },
-                    StagingSlot {
-                        region: AlignedRegion::allocate_pinned(slot_bytes, Arc::clone(rt))?,
-                        busy_ticket: 0,
-                    },
-                ]
-            };
+            let pool = StagingPool::new(Arc::clone(&ring), slot_bytes)?;
             let (tx, rx) = mpsc::channel();
             let runner = {
-                let (eng, r) = (Arc::clone(&engine), Arc::clone(&ring));
+                let eng = Arc::clone(&engine);
                 thread::Builder::new()
                     .name("piper-idx-async".into())
-                    .spawn(move || async_runner_loop(rx, eng, r, slots, staging_rows))?
+                    .spawn(move || async_runner_loop(rx, eng, pool, staging_rows))?
             };
             Some(GpuAsync {
                 tickets: ring,
@@ -811,13 +879,13 @@ impl IndexedFileTensor {
             .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
         let prev_compute_ticket = gpu.tickets.stamp(compute_stream)?;
         let job = Arc::new(GatherJob::new(self.id));
-        tx.send(AsyncRequest {
+        tx.send(AsyncCommand::Gather(GatherRequest {
             job: Some(Arc::clone(&job)),
             indices: validated,
             dst_ptr,
             copy_stream,
             prev_compute_ticket,
-        })
+        }))
         .map_err(|_| LoaderError::State("IndexedFileTensor async runner exited".into()))?;
         Ok(Some(job))
     }
@@ -874,6 +942,36 @@ impl IndexedFileTensor {
             }
             transition.commit();
         }
+        Ok(())
+    }
+
+    /// Clear cached rows and release idle pinned GPU staging buffers while keeping
+    /// open shard file descriptors and the async runner ready for subsequent gathers.
+    pub fn clear_idle(&self) -> Result<()> {
+        if let Some(ref gpu) = self.gpu {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            {
+                let guard = self.engine.read();
+                if guard.is_none() {
+                    return Err(LoaderError::State("IndexedFileTensor is closed".into()));
+                }
+                let tx_guard = gpu.tx.lock();
+                let tx = tx_guard
+                    .as_ref()
+                    .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+                tx.send(AsyncCommand::ClearIdle(ack_tx)).map_err(|_| {
+                    LoaderError::State("IndexedFileTensor async runner exited".into())
+                })?;
+            }
+            return ack_rx
+                .recv()
+                .map_err(|_| LoaderError::State("IndexedFileTensor async runner exited".into()))?;
+        }
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+        engine.cache.lock().clear();
         Ok(())
     }
 
@@ -1230,5 +1328,147 @@ mod tests {
         assert_eq!(&dst3[..row_bytes], &payload[13 * row_bytes..14 * row_bytes]);
         t.close().unwrap();
         assert_eq!(fake.stats().registered_regions, 0);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
+    #[test]
+    fn clear_idle_releases_row_cache_and_pinned_staging_then_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let row_bytes = 64usize;
+        let payload: Vec<u8> = (0..(16 * row_bytes))
+            .map(|i| ((i * 29 + 7) & 0xFF) as u8)
+            .collect();
+        let p = dir.path().join("idle.safetensors");
+        write_st(&p, "U8", &[16, row_bytes], &payload);
+        let idx = SafetensorsIndex::open(&p, false).unwrap();
+        let sl = idx.get("w").unwrap().clone();
+        let fp = idx.file(sl.file_id).unwrap().clone();
+
+        // 1. CPU-only IndexedFileTensor: clear_idle drops cached rows and re-warms cleanly.
+        let cpu_t = IndexedFileTensor::new(
+            vec![(fp.clone(), sl.clone())],
+            None,
+            IndexedFileTensorConfig {
+                direct_io: false,
+                cache_bytes: 4096,
+                staging_bytes: 4 * row_bytes,
+            },
+        )
+        .unwrap();
+        let mut cpu_dst = vec![0u8; 3 * row_bytes];
+        cpu_t.index_select_cpu(&[0, 5, 11], &mut cpu_dst).unwrap();
+        assert_eq!(cpu_t.stats().cache.cached_rows, 3);
+        cpu_t.clear_idle().unwrap();
+        assert_eq!(cpu_t.stats().cache.cached_rows, 0);
+        assert!(cpu_t.stats().cache.capacity_rows > 0);
+        assert_eq!(cpu_t.stats().open_files, 1);
+        // Re-gather after clear_idle re-reads from disk and re-populates cache.
+        let reads_before = cpu_t.stats().disk_reads;
+        cpu_t.index_select_cpu(&[0, 5, 11], &mut cpu_dst).unwrap();
+        assert_eq!(cpu_t.stats().disk_reads, reads_before + 3);
+        assert_eq!(cpu_t.stats().cache.cached_rows, 3);
+        cpu_t.close().unwrap();
+        assert!(cpu_t.clear_idle().is_err());
+
+        // 2. Async GPU IndexedFileTensor: clear_idle drains in-flight work, unpins staging,
+        // clears row cache, is idempotent, and lazily re-pins staging on the next async gather.
+        let fake = Arc::new(FakeGpuRuntime::new());
+        let rt: Arc<dyn GpuRuntime> = fake.clone();
+        let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
+        let gpu_t = IndexedFileTensor::new(
+            vec![(fp, sl)],
+            Some(ring),
+            IndexedFileTensorConfig {
+                direct_io: true,
+                cache_bytes: 4096,
+                staging_bytes: 4 * row_bytes,
+            },
+        )
+        .unwrap();
+        assert_eq!(fake.stats().registered_regions, 2);
+
+        let mut dst_inflight = vec![0u8; 6 * row_bytes];
+        let q_inflight = [1i64, 3, 5, 7, 9, 15];
+        // Submit an async gather and call clear_idle() BEFORE wait(): FIFO queue ordering
+        // completes the gather and host-syncs DMA before unpinning staging!
+        // SAFETY: `dst_inflight` stays live until after `wait()` completes below.
+        let job = unsafe {
+            gpu_t.index_select_async(
+                &q_inflight,
+                dst_inflight.as_mut_ptr() as usize,
+                dst_inflight.len(),
+                StreamHandle(2),
+                StreamHandle(1),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        gpu_t.clear_idle().unwrap();
+        assert_eq!(fake.stats().registered_regions, 0);
+        assert_eq!(gpu_t.stats().cache.cached_rows, 0);
+        assert_eq!(gpu_t.stats().open_files, 1);
+        gpu_t.wait(&job, StreamHandle(1)).unwrap();
+        for (pos, &r) in q_inflight.iter().enumerate() {
+            assert_eq!(
+                &dst_inflight[pos * row_bytes..(pos + 1) * row_bytes],
+                &payload[(r as usize) * row_bytes..(r as usize + 1) * row_bytes]
+            );
+        }
+
+        // Second clear_idle() is an idempotent no-op.
+        gpu_t.clear_idle().unwrap();
+        assert_eq!(fake.stats().registered_regions, 0);
+
+        // If staging re-pinning fails after clear_idle(), the error propagates cleanly
+        // without poisoning the runner, and subsequent gathers recover once pinning succeeds.
+        fake.set_fail_host_register(true);
+        let mut dst_fail = vec![0u8; 2 * row_bytes];
+        // SAFETY: `dst_fail` stays live until after `wait()` completes below.
+        let job_fail = unsafe {
+            gpu_t.index_select_async(
+                &[0, 1],
+                dst_fail.as_mut_ptr() as usize,
+                dst_fail.len(),
+                StreamHandle(2),
+                StreamHandle(1),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert!(gpu_t.wait(&job_fail, StreamHandle(1)).is_err());
+        assert_eq!(fake.stats().registered_regions, 0);
+        fake.set_fail_host_register(false);
+
+        // Next async gather lazily re-allocates pinned staging slots and re-populates cache.
+        let mut dst_after = vec![0u8; 3 * row_bytes];
+        let q_after = [2i64, 8, 14];
+        // SAFETY: `dst_after` stays live until after `wait()` completes below.
+        let job2 = unsafe {
+            gpu_t.index_select_async(
+                &q_after,
+                dst_after.as_mut_ptr() as usize,
+                dst_after.len(),
+                StreamHandle(2),
+                StreamHandle(1),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        gpu_t.wait(&job2, StreamHandle(1)).unwrap();
+        assert_eq!(fake.stats().registered_regions, 2);
+        assert_eq!(gpu_t.stats().cache.cached_rows, 3);
+        for (pos, &r) in q_after.iter().enumerate() {
+            assert_eq!(
+                &dst_after[pos * row_bytes..(pos + 1) * row_bytes],
+                &payload[(r as usize) * row_bytes..(r as usize + 1) * row_bytes]
+            );
+        }
+
+        gpu_t.close().unwrap();
+        assert_eq!(fake.stats().registered_regions, 0);
+        assert!(gpu_t.clear_idle().is_err());
     }
 }

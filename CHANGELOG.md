@@ -4,6 +4,26 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Added `PageCache.close()` and `PageCache.is_closed`, matching `WeightCache` and
+  `IndexedFileTensor` lifecycle conventions (and `PageCache.__exit__` now calls `close()`).
+- Added `IndexedFileTensor.clear_idle()`, dropping cached rows in `S3FifoRowCache` (returning
+  backing RAM to the allocator) and releasing idle pinned GPU staging buffers while keeping open
+  shard descriptors and the async runner ready for subsequent gathers.
+
+### Changed
+
+- **Non-destructive `PageCache.unload()`:** `PageCache.unload()` now parks live pages into
+  pageable (non-pinned) CPU RAM before freeing all VRAM and pinned host slabs, and subsequent
+  `PageCache.load(vram_bytes=...)` restores parked pages transparently across all-VRAM and
+  offloaded modes. `PageCache.reset()` now also works while unloaded to discard parked CPU pages.
+
+### Removed
+
+- **Breaking:** Removed `split_vram_budget()` and `Budgetable` from the public API; callers
+  budget each `ModelLoader`, `WeightCache`, and `PageCache` directly via `vram_bytes=`.
+
 ## [0.2.0rc3] - 2026-12-13
 
 ### Added

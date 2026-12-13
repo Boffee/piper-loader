@@ -979,6 +979,11 @@ impl PyIndexedFileTensor {
         py.detach(move || table.abandon(&job)).map_err(to_py_err)
     }
 
+    fn clear_idle(&self, py: Python<'_>) -> PyResult<()> {
+        let table = self.inner.clone();
+        py.detach(move || table.clear_idle()).map_err(to_py_err)
+    }
+
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let table = self.inner.clone();
         py.detach(move || table.close()).map_err(to_py_err)
