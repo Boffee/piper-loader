@@ -160,6 +160,7 @@ class HostStore:
         dst_nbytes: int,
         stream: int,
         tickets: TicketRing,
+        cache_in_ram: bool = True,
     ) -> int: ...
     def set_budgets(
         self,

@@ -68,7 +68,7 @@ class GpuRuntime:
 class HostStore:
   def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_private_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
   def clear_idle(self) -> None
-  def populate_gpu_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing) -> int
+  def populate_gpu_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
   def populate_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int]) -> None
   def read_cpu_tensor(self, weight_id: int, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor
   def register(self, source: WeightSource) -> int
@@ -228,7 +228,7 @@ class WeightCache:
   def close(self) -> None
   def fetch(self, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None) -> torch.Tensor
   def iter_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None, wave_buf: torch.Tensor | None = None, double_buffer: bool = False) -> Iterator[tuple[torch.Tensor, bool]]
-  def load(self, *, vram_bytes: int | None = None) -> Self
+  def load(self, *, vram_bytes: int | None = None, cache_in_ram: bool = True) -> Self
   def plan_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None) -> WavePlan | None
   def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None
   def reset_scores(self) -> None

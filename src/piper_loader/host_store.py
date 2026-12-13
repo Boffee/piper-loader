@@ -389,8 +389,9 @@ class HostStore:
         *,
         stream: int,
         tickets: TicketRing,
+        cache_in_ram: bool = True,
     ) -> int:
-        """Populate registered weights in parallel into a contiguous GPU byte buffer via BounceRing."""
+        """Populate registered weights in parallel into a contiguous GPU byte buffer."""
         expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
         _validate_dst_tensor(dst, expected_dev, "populate_gpu_tensor")
         return self._raw.transfer_gpu_region(
@@ -400,6 +401,7 @@ class HostStore:
             int(dst.nbytes),
             stream,
             tickets._raw,
+            cache_in_ram,
         )
 
     def set_budgets(

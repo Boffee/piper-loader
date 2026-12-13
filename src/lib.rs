@@ -689,6 +689,7 @@ impl PyHostStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (weight_ids, dst_offsets, dst_ptr, dst_nbytes, stream, tickets, cache_in_ram = true))]
     fn transfer_gpu_region(
         &self,
         py: Python<'_>,
@@ -698,6 +699,7 @@ impl PyHostStore {
         dst_nbytes: usize,
         stream: usize,
         tickets: &PyTicketRing,
+        cache_in_ram: bool,
     ) -> PyResult<u64> {
         let targets = zip_weight_targets(weight_ids, dst_offsets)?;
         let host = self.inner.clone();
@@ -711,6 +713,7 @@ impl PyHostStore {
                 &targets,
                 StreamHandle(stream),
                 &ring,
+                cache_in_ram,
             )
         })
         .map_err(to_py_err)
