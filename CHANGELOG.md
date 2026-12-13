@@ -6,13 +6,30 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
-- Added `cache_in_ram: bool = True` to `WeightCache.load()` and `HostStore.populate_gpu_tensor()`
-  (and Rust `HostStore::transfer_weights_into_gpu_region()`), admitting bulk GPU region loads into
-  `HostStore` Tier 2a/2b RAM (with Tier 2b → Tier 2a promotion) and unifying zero-copy pinned H2D
-  DMA batching (`TicketRing` stamping without holding `HostStore`'s mutex across H2D DMA or
-  `TicketRing::stamp`) across `transfer_to_gpu`, `transfer_batch` (`ModelLoader`), and
-  `transfer_weights_into_gpu_region` (`WeightCache`) so `WeightCache.unload()`/`load()` shares
-  unified RAM LRU eviction with `ModelLoader`.
+- Added `cache_in_ram: bool = True` to `WeightCache.load()` and
+  `HostStore.transfer_region_to_gpu()`, admitting bulk GPU region loads into `HostStore`
+  pinned/pageable RAM (with pageable → pinned promotion) and unifying zero-copy pinned H2D
+  DMA batching (`TicketRing` stamping without holding `HostStore`'s cache mutex across H2D
+  DMA or `TicketRing::stamp`) across `transfer_to_gpu`, `transfer_batch_to_gpu`
+  (`ModelLoader`), and `transfer_region_to_gpu` (`WeightCache`) so
+  `WeightCache.unload()`/`load()` shares unified RAM LRU eviction with `ModelLoader`.
+
+### Changed
+
+- **Breaking (`HostStore` naming & layered Rust core):**
+  - Standardized RAM tier terminology to `pinned` / `pageable` across `HostStore` config,
+    `set_budgets()`, `HostStoreStats` (`max_pageable_bytes`, `pageable_used_bytes`,
+    `pageable_reserved_bytes`, `pinned_entries`, `pageable_entries`, `pinned_hits`,
+    `pageable_hits`), and Rust `HostStoreConfig`/`HostStoreStats`.
+  - Aligned `HostStore` read/transfer verbs 1:1 across Python, PyO3 (`_core`), and Rust:
+    `read_cpu_tensor`/`read_cpu_bytes`, `read_cpu_region` (formerly `populate_tensor` /
+    `populate_host_buffer` / `populate_weights_into_slice`), `transfer_to_gpu` (formerly
+    Python `transfer_to_tensor`), `transfer_batch_to_gpu` (formerly `transfer_batch`), and
+    `transfer_region_to_gpu` (formerly `populate_gpu_tensor` / `transfer_gpu_region` /
+    `transfer_weights_into_gpu_region`).
+  - Split `crates/piper-loader-core/src/host_store.rs` into compiler-enforced modules
+    (`host_store/{slab_arena, bounce_ring, ram_cache, mod, tests}.rs`) and unified
+    `BounceRing`-vs-pageable staging fallback paths.
 
 ## [0.2.0rc2] - 2026-12-11
 

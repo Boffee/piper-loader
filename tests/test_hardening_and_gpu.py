@@ -27,7 +27,7 @@ from piper_loader import (
 from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_stack, save_file
 
 
-def test_adapter_routes_file_backed_lora_through_host_store_tier2a(tmp_path: Path) -> None:
+def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Path) -> None:
     torch.manual_seed(1)
     base_w = torch.randn(16, 16)
     lora_a = torch.randn(4, 16) * 0.1
@@ -65,15 +65,15 @@ def test_adapter_routes_file_backed_lora_through_host_store_tier2a(tmp_path: Pat
     expected = base_w + (lora_b @ lora_a)
     torch.testing.assert_close(mod.lin.weight.data, expected, rtol=1e-5, atol=1e-5)
     reads_after_first = host.stats.disk_reads
-    assert reads_after_first == 3  # base + lora_A + lora_B read once into Tier 2a!
+    assert reads_after_first == 3  # base + lora_A + lora_B read once into pinned RAM!
 
-    # Repeated hot-swaps (1.0 -> 0.5 -> 1.0) hit Tier 2a with 0 additional disk reads!
+    # Repeated hot-swaps (1.0 -> 0.5 -> 1.0) hit pinned RAM with 0 additional disk reads!
     loader.set_adapters([adapter], [0.5])
     torch.testing.assert_close(mod.lin.weight.data, base_w + 0.5 * (lora_b @ lora_a), rtol=1e-5, atol=1e-5)
     loader.set_adapters([adapter], [1.0])
     torch.testing.assert_close(mod.lin.weight.data, expected, rtol=1e-5, atol=1e-5)
     assert host.stats.disk_reads == reads_after_first
-    assert host.stats.tier2a_hits >= 6
+    assert host.stats.pinned_hits >= 6
 
 
 def test_optional_meta_parameter_materialization_and_clear(tmp_path: Path) -> None:
@@ -126,19 +126,19 @@ def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: 
 
     _, ring, host = _fake_stack(
         max_pinned_bytes=8 * 1024 * 1024,
-        max_private_bytes=8 * 1024 * 1024,
+        max_pageable_bytes=8 * 1024 * 1024,
         slab_bytes=8 * 1024 * 1024,
     )
     wid = host.register(idx["big"])
     dst = torch.empty_like(big)
-    host.transfer_to_tensor(wid, dst, stream=1, tickets=ring, cache_in_ram=True)
+    host.transfer_to_gpu(wid, dst, stream=1, tickets=ring, cache_in_ram=True)
     torch.testing.assert_close(dst, big)
 
     # Shrink budgets to 0 -> demotes/evicts cleanly and subsequent read still succeeds via bounce/direct!
     host.set_budgets(0, 0)
-    assert host.stats.tier2a_entries == 0 and host.stats.tier2b_entries == 0
+    assert host.stats.pinned_entries == 0 and host.stats.pageable_entries == 0
     dst2 = torch.empty_like(big)
-    host.transfer_to_tensor(wid, dst2, stream=1, tickets=ring, cache_in_ram=False)
+    host.transfer_to_gpu(wid, dst2, stream=1, tickets=ring, cache_in_ram=False)
     torch.testing.assert_close(dst2, big)
 
 
@@ -153,12 +153,12 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
     wid = host.register(idx["block.w"])
     # Warm once then fan out concurrently across 4 simulated GPU streams.
     warm = torch.empty_like(w)
-    host.transfer_to_tensor(wid, warm, stream=1, tickets=ring, cache_in_ram=True)
+    host.transfer_to_gpu(wid, warm, stream=1, tickets=ring, cache_in_ram=True)
     torch.testing.assert_close(warm, w)
 
     def _copy(rank: int) -> torch.Tensor:
         out = torch.empty_like(w)
-        host.transfer_to_tensor(wid, out, stream=10 + rank, tickets=ring, cache_in_ram=True)
+        host.transfer_to_gpu(wid, out, stream=10 + rank, tickets=ring, cache_in_ram=True)
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -166,7 +166,7 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
     for out in results:
         torch.testing.assert_close(out, w)
     assert host.stats.disk_reads == 1
-    assert host.stats.tier2a_hits == 4
+    assert host.stats.pinned_hits == 4
 
 
 def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path: Path) -> None:
@@ -279,7 +279,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
 
     rt = GpuRuntime.auto()
     ring = TicketRing(rt, device=device)
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _QuantModel(nn.Module):
         def __init__(self) -> None:
@@ -345,7 +345,7 @@ def test_gpu_weight_cache_resident_and_offloaded_graph(tmp_path: Path) -> None:
 
     rt = GpuRuntime.auto()
     ring = TicketRing(rt)
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     items = [{"up": idx[f"L0.e{eid}.up"], "scale": idx[f"L0.e{eid}.scale"]} for eid in range(8)]
 
     # Both all-VRAM and offloaded modes execute identical Graph-captured fetch() + gather!
@@ -391,7 +391,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     rt = GpuRuntime.auto()
     ring0 = TicketRing(rt, device="cuda:0")
     ring1 = TicketRing(rt, device="cuda:1")
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     wid = host.register(idx["block.w"])
 
     d0 = torch.device("cuda:0")
@@ -404,8 +404,8 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     # Deliberately keep thread current device pinned to cuda:0; ring1's Rust
     # DeviceGuard must handle cuda:1 DMA + event recording transparently.
     with torch.cuda.device(d0):
-        tk0 = host.transfer_to_tensor(wid, t0, stream=s0, tickets=ring0, cache_in_ram=True)
-        tk1 = host.transfer_to_tensor(wid, t1, stream=s1, tickets=ring1, cache_in_ram=True)
+        tk0 = host.transfer_to_gpu(wid, t0, stream=s0, tickets=ring0, cache_in_ram=True)
+        tk1 = host.transfer_to_gpu(wid, t1, stream=s1, tickets=ring1, cache_in_ram=True)
         assert torch.cuda.current_device() == 0
 
     ring0.sync_host(tk0)
@@ -413,7 +413,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     torch.testing.assert_close(t0.cpu(), w)
     torch.testing.assert_close(t1.cpu(), w)
     assert host.stats.disk_reads == 1
-    assert host.stats.tier2a_hits == 1
+    assert host.stats.pinned_hits == 1
 
 
 def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
@@ -429,18 +429,30 @@ def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
     assert store.read_cpu_bytes(wid) == b""
 
 
-def test_transfer_to_tensor_validates_dst_and_model_loader_resets_budget() -> None:
+def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     _, ring, host = _fake_stack()
     src = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     wid = host.register(src)
 
     non_contig = torch.empty((4, 4), dtype=torch.float32).t()
     with pytest.raises(ValueError, match="contiguous"):
-        host.transfer_to_tensor(wid, non_contig, stream=1, tickets=ring)
+        host.transfer_to_gpu(wid, non_contig, stream=1, tickets=ring)
 
     grad_dst = torch.empty((4, 4), dtype=torch.float32, requires_grad=True)
     with pytest.raises(ValueError, match="gradients"):
-        host.transfer_to_tensor(wid, grad_dst, stream=1, tickets=ring)
+        host.transfer_to_gpu(wid, grad_dst, stream=1, tickets=ring)
+
+    undersized_dst = torch.empty((2, 4), dtype=torch.float32)
+    with pytest.raises(ValueError, match="smaller than weight"):
+        host.transfer_to_gpu(wid, undersized_dst, stream=1, tickets=ring)
+
+    other_ring = TicketRing(GpuRuntime.fake(), capacity=8)
+    valid_dst = torch.empty((4, 4), dtype=torch.float32)
+    with pytest.raises(ValueError, match="FakeGpuRuntime"):
+        host.transfer_to_gpu(wid, valid_dst, stream=1, tickets=other_ring)
+
+    with pytest.raises(ValueError, match="record_stride"):
+        host._raw.register_packed_record(1 << 63, [], [])
 
     # ModelLoader validates streaming_slots_per_layout in __init__, enforces strict vram_bytes
     # even without offload blocks, and unloads cleanly on context-manager exit.

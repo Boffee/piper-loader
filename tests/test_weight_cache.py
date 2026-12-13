@@ -36,7 +36,7 @@ from tests._helpers import (
 
 
 def _fake_host() -> tuple[GpuRuntime, TicketRing, HostStore]:
-    return make_fake_host(max_private_bytes=0)
+    return make_fake_host(max_pageable_bytes=0)
 
 
 def _make_distinct_varrow_trellis_experts(
@@ -72,7 +72,7 @@ def test_weight_cache_all_vram_plain_and_quantized_cpu(tmp_path: Path) -> None:
     torch.manual_seed(1)
     _, ring, host = _fake_host()
 
-    # Plain FileSlice items via parallel HostStore.populate_tensor.
+    # Plain FileSlice items via parallel HostStore.read_cpu_region.
     raw = {f"e{i}.w": torch.randn((4, 8), dtype=torch.float32) for i in range(6)}
     ckpt = tmp_path / "plain.safetensors"
     save_file(raw, ckpt)
@@ -247,7 +247,7 @@ def test_weight_cache_boundary_validation_and_atomic_load() -> None:
     tiny.close()
 
     # split_vram_budget validation (tuple arity, custom Budgetable bounds, empty targets)
-    # + HostStore.populate_gpu_tensor device-type guard.
+    # + HostStore.transfer_region_to_gpu device-type guard.
     class _BadBudgetable:
         min_vram_bytes = -1
         full_vram_bytes = 64
@@ -264,7 +264,7 @@ def test_weight_cache_boundary_validation_and_atomic_load() -> None:
     with FakeTensorMode():
         fake_cuda = torch.empty((64,), dtype=torch.uint8, device="cuda:0")
         with pytest.raises(ValueError, match="must live on cpu"):
-            host.populate_gpu_tensor([], fake_cuda, [], stream=0, tickets=ring)
+            host.transfer_region_to_gpu([], fake_cuda, [], stream=0, tickets=ring)
 
 
 def test_split_vram_budget_across_weight_caches_and_page_cache_cpu(tmp_path: Path) -> None:
@@ -929,7 +929,7 @@ def test_gpu_weight_cache_offloaded_moe_ffn_parity_and_rebalance(mode: str, kind
 
     ref_gu_dev = ref_gu.to(device)
     ref_dn_dev = ref_dn.to(device)
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     # Offloaded hybrid budget (~50% between min_vram_bytes and full_vram_bytes) + pure-scratch min budget.
     bank = WeightCache(host, exps, max_active=2, device=device, mode=mode)  # type: ignore[arg-type]
@@ -983,7 +983,7 @@ def test_gpu_weight_cache_offloaded_compile_and_graph_replay() -> None:
     ref_gu_dev = ref_gu.to(device)
     ref_dn_dev = ref_dn.to(device)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     bank = WeightCache(host, exps, max_active=2, device=device)
     mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
     bank.load(vram_bytes=mid)
@@ -1055,7 +1055,7 @@ def test_gpu_dense_first_split_vram_budget_weight_and_page_caches(tmp_path: Path
 
     with torch.device("meta"):
         model = _MiniMoE()
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     loader = ModelLoader(model, idx, host=host, device=device, offload=(model.blocks,))
     loader.load(vram_bytes=None)
 
@@ -1107,7 +1107,7 @@ def test_gpu_weight_cache_distinct_varrow_trellis_moe_ffn_parity(mode: str) -> N
     ref_gu, ref_dn, exps = _make_distinct_varrow_trellis_experts(num_routed=35, include_shared_outlier=True, seed=121)
     ref_gu_dev = ref_gu.to(device)
     ref_dn_dev = ref_dn.to(device)
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     bank = WeightCache(host, exps, max_active=8, device=device, mode=mode)  # type: ignore[arg-type]
     assert bank.min_vram_bytes < bank.full_vram_bytes // 2
@@ -1194,7 +1194,7 @@ def test_gpu_weight_cache_mixed_tiers_prefill_waves_and_decode() -> None:
     ref_gu, ref_dn, exps = _make_mixed_gu_dn_experts(seed=141)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     bank = WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0)
     assert bank.num_tiers == 3  # 3 exact 0%-padded (gu, dn) tiers sharing 1 SlotCache + 2 payload slabs
     mid = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
@@ -1261,7 +1261,7 @@ def test_gpu_weight_cache_mixed_tiers_waves_compile_and_graph() -> None:
     ref_gu, ref_dn, exps = _make_mixed_gu_dn_experts(seed=146)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     bank = WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0)
     bank.load(vram_bytes=(bank.min_vram_bytes + bank.full_vram_bytes) // 2)
     x_dec = torch.randn((1, 256), dtype=torch.bfloat16, device=device)
@@ -1344,7 +1344,7 @@ def test_gpu_weight_cache_coalesced_large_tiers_and_proportional_residency() -> 
     ref_gu, ref_dn, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=166)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with WeightCache(host, exps, max_active=2, device=device, mode="exclusive") as bank:
         assert bank.num_tiers == 2
         budget = bank.min_vram_bytes + int(0.25 * (bank.full_vram_bytes - bank.min_vram_bytes))
@@ -1428,7 +1428,7 @@ def test_gpu_weight_cache_ping_pong_wave_overlap_and_graph() -> None:
     ref_gu, ref_dn, exps = _make_mixed_gu_dn_experts(seed=171)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with WeightCache(host, exps, max_active=4, device=device, mode="exclusive", tier_tolerance=0.0) as bank:
         bank.load(vram_bytes=(bank.min_vram_bytes + bank.full_vram_bytes) // 2)
         bank.clear_scratch()
@@ -1532,7 +1532,7 @@ def test_gpu_weight_cache_pinned_items_never_evicted_and_parity() -> None:
     ref_gu, ref_dn, exps = _make_custom_varrow_trellis_experts(gu_w, dn_w, seed=179)
     ref_gu_dev, ref_dn_dev = ref_gu.to(device), ref_dn.to(device)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with WeightCache(host, exps, max_active=4, device=device, mode="exclusive", pinned_items=range(32, 38)) as bank:
         assert bank.num_tiers == 2
         budget = bank.min_vram_bytes + (bank.full_vram_bytes - bank.min_vram_bytes) // 4
@@ -1646,8 +1646,8 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
         WeightCache(host, [u_exps[0], var_exps[0]], device="cpu", tickets=ring)
 
 
-def test_populate_gpu_tensor_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -> None:
-    """HostStore.populate_gpu_tensor caches/promotes in RAM when cache_in_ram=True and validates bools."""
+def test_transfer_region_to_gpu_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -> None:
+    """HostStore.transfer_region_to_gpu caches/promotes in RAM when cache_in_ram=True and validates bools."""
     torch.manual_seed(301)
     n_items = 6
     raw = {f"w{i}": torch.randn((32, 32), dtype=torch.bfloat16) for i in range(n_items)}
@@ -1661,7 +1661,7 @@ def test_populate_gpu_tensor_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -
     host = HostStore(
         rt,
         max_pinned_bytes=n_items * 4096,
-        max_private_bytes=n_items * 4096,
+        max_pageable_bytes=n_items * 4096,
         slab_bytes=16 * 4096,
         direct_io=False,
     )
@@ -1669,44 +1669,44 @@ def test_populate_gpu_tensor_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -
     offsets = [i * stride for i in range(n_items)]
     expected = torch.cat([raw[f"w{i}"].view(torch.uint8).reshape(-1) for i in range(n_items)])
 
-    # 1. cache_in_ram=False streams via BounceRing without populating Tier 2a/2b.
+    # 1. cache_in_ram=False streams via BounceRing without populating pinned/pageable.
     dst = torch.empty((n_items * stride,), dtype=torch.uint8)
-    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring, cache_in_ram=False)
+    tk = host.transfer_region_to_gpu(wids, dst, offsets, stream=1, tickets=ring, cache_in_ram=False)
     ring.sync_host(tk)
     assert torch.equal(dst, expected)
-    assert host.stats.tier2a_entries == 0 and host.stats.tier2b_entries == 0
+    assert host.stats.pinned_entries == 0 and host.stats.pageable_entries == 0
     assert host.stats.disk_reads == n_items
 
-    # 2. Default cache_in_ram=True admits all items into Tier 2a; reload has 0 new disk reads.
+    # 2. Default cache_in_ram=True admits all items into pinned RAM; reload has 0 new disk reads.
     dst.zero_()
-    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring)
+    tk = host.transfer_region_to_gpu(wids, dst, offsets, stream=1, tickets=ring)
     ring.sync_host(tk)
     assert torch.equal(dst, expected)
-    assert host.stats.tier2a_entries == n_items
+    assert host.stats.pinned_entries == n_items
     reads_after_cold = host.stats.disk_reads
 
     dst.zero_()
-    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring)
+    tk = host.transfer_region_to_gpu(wids, dst, offsets, stream=1, tickets=ring)
     ring.sync_host(tk)
     assert torch.equal(dst, expected)
     assert host.stats.disk_reads == reads_after_cold
-    assert host.stats.tier2a_hits == n_items
+    assert host.stats.pinned_hits == n_items
 
-    # 3. Competing model demotes region weights to Tier 2b; reload serves from Tier 2b & promotes back.
+    # 3. Competing model demotes region weights to pageable RAM; reload serves from pageable RAM & promotes back.
     rivals = [host.register(torch.randn((32, 32), dtype=torch.bfloat16)) for _ in range(n_items)]
     rival_dst = torch.empty((32, 32), dtype=torch.bfloat16)
     for rid in rivals:
-        rtk = host.transfer_to_tensor(rid, rival_dst, stream=1, tickets=ring, cache_in_ram=True)
+        rtk = host.transfer_to_gpu(rid, rival_dst, stream=1, tickets=ring, cache_in_ram=True)
         ring.sync_host(rtk)
-    assert host.stats.demotions > 0 and host.stats.tier2b_entries > 0
+    assert host.stats.demotions > 0 and host.stats.pageable_entries > 0
     reads_after_rival = host.stats.disk_reads
 
     dst.zero_()
-    tk = host.populate_gpu_tensor(wids, dst, offsets, stream=1, tickets=ring, cache_in_ram=True)
+    tk = host.transfer_region_to_gpu(wids, dst, offsets, stream=1, tickets=ring, cache_in_ram=True)
     ring.sync_host(tk)
     assert torch.equal(dst, expected)
     assert host.stats.disk_reads == reads_after_rival
-    assert host.stats.tier2b_hits > 0 and host.stats.promotions > 0
+    assert host.stats.pageable_hits > 0 and host.stats.promotions > 0
 
     # 4. Atomic cache_in_ram type validation on WeightCache.load() leaves loaded cache intact.
     with WeightCache(host, [{"w": idx["w0"]}], device="cpu", tickets=ring) as bank:
@@ -1718,7 +1718,7 @@ def test_populate_gpu_tensor_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -
 
 @GPU
 def test_gpu_weight_cache_unload_reload_shares_host_store_ram_cache(tmp_path: Path) -> None:
-    """Live GPU: WeightCache.unload()/load() reuses HostStore Tier 2a/2b LRU alongside ModelLoader."""
+    """Live GPU: WeightCache.unload()/load() reuses HostStore pinned/pageable LRU alongside ModelLoader."""
     device = torch.device("cuda:0")
     torch.manual_seed(307)
     n_experts = 8
@@ -1734,11 +1734,11 @@ def test_gpu_weight_cache_unload_reload_shares_host_store_ram_cache(tmp_path: Pa
     wc_idx, ml_idx = SafetensorsIndex.open(wc_ckpt), SafetensorsIndex.open(ml_ckpt)
 
     # 128 KiB pinned fits one model (8x16 KiB experts or 4x32 KiB rival layers), forcing the rival
-    # ModelLoader to demote idle experts into Tier 2b private RAM.
+    # ModelLoader to demote idle experts into pageable RAM.
     rt = GpuRuntime.auto()
     ring = TicketRing(rt, device=device)
     host = HostStore(
-        rt, max_pinned_bytes=128 * 1024, max_private_bytes=256 * 1024, slab_bytes=64 * 1024, direct_io=False
+        rt, max_pinned_bytes=128 * 1024, max_pageable_bytes=256 * 1024, slab_bytes=64 * 1024, direct_io=False
     )
     items = [{"up": wc_idx[f"e{i}.up"], "down": wc_idx[f"e{i}.down"]} for i in range(n_experts)]
     with torch.device("meta"):
@@ -1750,42 +1750,43 @@ def test_gpu_weight_cache_unload_reload_shares_host_store_ram_cache(tmp_path: Pa
         WeightCache(host, items, max_active=2, device=device, tickets=ring) as bank,
         ModelLoader(rival, ml_idx, host=host, device=device, tickets=ring) as rival_loader,
     ):
-        # 1. Cold all-VRAM load caches in Tier 2a; unload -> reload hits Tier 2a (0 disk reads).
+        # 1. Cold all-VRAM load caches in pinned RAM; unload -> reload hits pinned RAM (0 disk reads).
         bank.load()
         st1 = host.stats
-        assert st1.tier2a_entries == n_experts and st1.disk_reads == n_experts and torch.equal(bank.views["up"], ref_up)
+        assert st1.pinned_entries == n_experts and st1.disk_reads == n_experts and torch.equal(bank.views["up"], ref_up)
         bank.unload()
         bank.load()
-        assert host.stats.disk_reads == st1.disk_reads and host.stats.tier2a_hits == n_experts
+        assert host.stats.disk_reads == st1.disk_reads and host.stats.pinned_hits == n_experts
         assert torch.equal(bank.views["up"], ref_up)
 
-        # 2. Competing ModelLoader demotes experts to Tier 2b; reload reads Tier 2b (0 disk reads) & promotes.
+        # 2. Competing ModelLoader demotes experts to pageable RAM; reload reads pageable RAM (0 disk reads) & promotes.
         bank.unload()
         rival_loader.load()
         rival_loader.unload()
         st_rival = host.stats
-        assert st_rival.demotions > 0 and st_rival.tier2b_entries > 0
+        assert st_rival.demotions > 0 and st_rival.pageable_entries > 0
         bank.load()
-        assert host.stats.disk_reads == st_rival.disk_reads and host.stats.tier2b_hits > 0 and host.stats.promotions > 0
+        assert host.stats.disk_reads == st_rival.disk_reads
+        assert host.stats.pageable_hits > 0 and host.stats.promotions > 0
         assert torch.equal(bank.views["up"], ref_up)
 
-        # 3. cache_in_ram=False after clear_idle() bypasses Tier 2a/2b admission.
+        # 3. cache_in_ram=False after clear_idle() bypasses pinned/pageable admission.
         bank.unload()
         host.clear_idle()
         bank.load(cache_in_ram=False)
         assert (
-            host.stats.tier2a_entries == 0
-            and host.stats.tier2b_entries == 0
+            host.stats.pinned_entries == 0
+            and host.stats.pageable_entries == 0
             and torch.equal(bank.views["up"], ref_up)
         )
 
-        # 4. Offloaded mode caches resident GPU items in Tier 2a without double-caching host slabs.
+        # 4. Offloaded mode caches resident GPU items in pinned RAM without double-caching host slabs.
         bank.unload()
         host.clear_idle()
         mid_budget = (bank.min_vram_bytes + bank.full_vram_bytes) // 2
         bank.load(vram_bytes=mid_budget, cache_in_ram=True)
-        res_cached, reads_before = host.stats.tier2a_entries, host.stats.disk_reads
+        res_cached, reads_before = host.stats.pinned_entries, host.stats.disk_reads
         assert bank.is_offloaded and 0 < res_cached < n_experts
         bank.unload()
         bank.load(vram_bytes=mid_budget, cache_in_ram=True)
-        assert host.stats.tier2a_hits >= res_cached and host.stats.disk_reads < reads_before + n_experts
+        assert host.stats.pinned_hits >= res_cached and host.stats.disk_reads < reads_before + n_experts

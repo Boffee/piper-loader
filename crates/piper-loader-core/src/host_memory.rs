@@ -45,22 +45,22 @@ pub const fn align_down(size: usize, align: usize) -> usize {
     size & !(align - 1)
 }
 
-/// Discover default `(tier2a_pinned_bytes, tier2b_private_bytes)` budgets for this host.
+/// Discover default `(max_pinned_bytes, max_pageable_bytes)` budgets for this host.
 ///
-/// - Linux: 70% pinned / 10% private of available memory (bounded by cgroup limit).
-/// - Windows: 45% pinned / 30% private of physical RAM (leaving WDDM commit headroom).
+/// - Linux: 70% pinned / 10% pageable of available memory (bounded by cgroup limit).
+/// - Windows: 45% pinned / 30% pageable of physical RAM (leaving WDDM commit headroom).
 #[must_use]
 pub fn default_host_budgets() -> (usize, usize) {
     let page = os_page_size().max(4096);
     let total = available_host_ram_bytes().unwrap_or(0);
     #[cfg(windows)]
-    let (pin_pct, priv_pct) = (45usize, 30usize);
+    let (pin_pct, page_pct) = (45usize, 30usize);
     #[cfg(not(windows))]
-    let (pin_pct, priv_pct) = (70usize, 10usize);
+    let (pin_pct, page_pct) = (70usize, 10usize);
 
     let pinned = align_down(((total as u128) * (pin_pct as u128) / 100) as usize, page);
-    let private = align_down(((total as u128) * (priv_pct as u128) / 100) as usize, page);
-    (pinned, private)
+    let pageable = align_down(((total as u128) * (page_pct as u128) / 100) as usize, page);
+    (pinned, pageable)
 }
 
 #[cfg(target_os = "linux")]
@@ -424,9 +424,9 @@ mod tests {
     #[test]
     fn default_budgets_are_page_aligned() {
         let page = os_page_size();
-        let (pin, priv_b) = default_host_budgets();
-        assert_eq!(pin % page, 0);
-        assert_eq!(priv_b % page, 0);
+        let (pinned, pageable) = default_host_budgets();
+        assert_eq!(pinned % page, 0);
+        assert_eq!(pageable % page, 0);
     }
 
     #[test]

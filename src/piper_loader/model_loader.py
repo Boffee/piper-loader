@@ -670,7 +670,7 @@ class ModelLoader:
                 wids.extend(unit.flat_weight_ids)
                 ptrs.extend(slot.raw_ptrs)
 
-            ticket = self.host.transfer_batch(
+            ticket = self.host.transfer_batch_to_gpu(
                 wids, ptrs, stream=stream, tickets=self.tickets, cache_in_ram=cache_in_ram
             )
             if ticket != 0:
@@ -877,7 +877,7 @@ class ModelLoader:
         with self._device_ctx():
             stream = self._compute_stream()
             if wids:
-                ticket = self.host.transfer_batch(
+                ticket = self.host.transfer_batch_to_gpu(
                     wids, ptrs, stream=stream, tickets=self.tickets, cache_in_ram=cache_in_ram
                 )
                 if ticket != 0:
@@ -976,7 +976,7 @@ class ModelLoader:
             raise
 
         try:
-            self.host.transfer_batch(
+            self.host.transfer_batch_to_gpu(
                 unit.flat_weight_ids,
                 slot.raw_ptrs,
                 stream=copy_s,

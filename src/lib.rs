@@ -473,7 +473,7 @@ impl PyHostStore {
     #[pyo3(signature = (
         runtime,
         max_pinned_bytes = None,
-        max_private_bytes = None,
+        max_pageable_bytes = None,
         slab_bytes = DEFAULT_SLAB_BYTES,
         bounce_slots = DEFAULT_BOUNCE_SLOTS,
         bounce_slot_bytes = DEFAULT_BOUNCE_SLOT_BYTES,
@@ -482,16 +482,16 @@ impl PyHostStore {
     fn new(
         runtime: &PyGpuRuntime,
         max_pinned_bytes: Option<usize>,
-        max_private_bytes: Option<usize>,
+        max_pageable_bytes: Option<usize>,
         slab_bytes: usize,
         bounce_slots: usize,
         bounce_slot_bytes: usize,
         direct_io: bool,
     ) -> PyResult<Self> {
-        let (def_pin, def_priv) = default_host_budgets();
+        let (def_pin, def_page) = default_host_budgets();
         let cfg = HostStoreConfig {
             max_pinned_bytes: max_pinned_bytes.unwrap_or(def_pin),
-            max_private_bytes: max_private_bytes.unwrap_or(def_priv),
+            max_pageable_bytes: max_pageable_bytes.unwrap_or(def_page),
             slab_bytes,
             bounce_slots,
             bounce_slot_bytes,
@@ -552,6 +552,9 @@ impl PyHostStore {
         )>,
         mem_fields: Vec<(usize, Vec<u8>)>,
     ) -> PyResult<u64> {
+        if record_stride > isize::MAX as usize {
+            return Err(PyValueError::new_err("record_stride exceeds isize::MAX"));
+        }
         let mut fields = Vec::with_capacity(file_fields.len() + mem_fields.len());
         for (record_offset, idx, sl) in file_fields {
             let nbytes = usize::try_from(sl.inner.nbytes).map_err(|_| {
@@ -620,38 +623,41 @@ impl PyHostStore {
         Ok(PyBytes::new(py, &data))
     }
 
-    #[pyo3(signature = (weight_id, dst_ptr, stream, tickets, cache_in_ram = true))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (weight_id, dst_gpu, dst_nbytes, stream, tickets, cache_in_ram = true))]
     fn transfer_to_gpu(
         &self,
         py: Python<'_>,
         weight_id: u64,
-        dst_ptr: usize,
+        dst_gpu: usize,
+        dst_nbytes: usize,
         stream: usize,
         tickets: &PyTicketRing,
         cache_in_ram: bool,
     ) -> PyResult<u64> {
         let host = self.inner.clone();
         let ring = tickets.inner.clone();
-        // SAFETY: Python caller passes a live destination GPU allocation of sufficient size
-        // for `weight_id` and a valid stream handle belonging to `tickets`'s device.
-        py.detach(move || unsafe {
-            host.transfer_to_gpu(
-                WeightId(weight_id),
-                dst_ptr,
-                StreamHandle(stream),
-                &ring,
-                cache_in_ram,
-            )
+        let wid = WeightId(weight_id);
+        py.detach(move || {
+            let required = host.weight_nbytes(wid)?;
+            if dst_nbytes < required {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination buffer ({dst_nbytes}B) is smaller than weight ({required}B)"
+                )));
+            }
+            // SAFETY: Python caller passes a live destination GPU allocation of `dst_nbytes`
+            // bytes (`>= required` verified above) and a valid stream handle on `tickets`'s device.
+            unsafe { host.transfer_to_gpu(wid, dst_gpu, StreamHandle(stream), &ring, cache_in_ram) }
         })
         .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (weight_ids, dst_ptrs, stream, tickets, cache_in_ram = true))]
-    fn transfer_batch(
+    #[pyo3(signature = (weight_ids, dst_gpu_ptrs, stream, tickets, cache_in_ram = true))]
+    fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
         weight_ids: Vec<u64>,
-        dst_ptrs: Vec<usize>,
+        dst_gpu_ptrs: Vec<usize>,
         stream: usize,
         tickets: &PyTicketRing,
         cache_in_ram: bool,
@@ -662,12 +668,18 @@ impl PyHostStore {
         // SAFETY: Python caller passes live destination GPU allocations of sufficient size
         // for each weight in `wids` and a valid stream handle belonging to `tickets`'s device.
         py.detach(move || unsafe {
-            host.transfer_batch(&wids, &dst_ptrs, StreamHandle(stream), &ring, cache_in_ram)
+            host.transfer_batch_to_gpu(
+                &wids,
+                &dst_gpu_ptrs,
+                StreamHandle(stream),
+                &ring,
+                cache_in_ram,
+            )
         })
         .map_err(to_py_err)
     }
 
-    fn populate_host_buffer(
+    fn read_cpu_region(
         &self,
         py: Python<'_>,
         weight_ids: Vec<u64>,
@@ -681,21 +693,21 @@ impl PyHostStore {
         py.detach(move || {
             // SAFETY: `dst_ptr` points to a valid writable contiguous CPU buffer of
             // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-            // `populate_weights_into_slice` validates every target bound and disjointness.
+            // `read_cpu_region` validates every target bound and disjointness.
             let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            host.populate_weights_into_slice(dst, &targets)
+            host.read_cpu_region(dst, &targets)
         })
         .map_err(to_py_err)
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (weight_ids, dst_offsets, dst_ptr, dst_nbytes, stream, tickets, cache_in_ram = true))]
-    fn transfer_gpu_region(
+    #[pyo3(signature = (weight_ids, dst_offsets, dst_gpu, dst_nbytes, stream, tickets, cache_in_ram = true))]
+    fn transfer_region_to_gpu(
         &self,
         py: Python<'_>,
         weight_ids: Vec<u64>,
         dst_offsets: Vec<usize>,
-        dst_ptr: usize,
+        dst_gpu: usize,
         dst_nbytes: usize,
         stream: usize,
         tickets: &PyTicketRing,
@@ -704,11 +716,11 @@ impl PyHostStore {
         let targets = zip_weight_targets(weight_ids, dst_offsets)?;
         let host = self.inner.clone();
         let ring = tickets.inner.clone();
-        // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_ptr, dst_ptr + dst_nbytes)`
-        // and a valid stream handle; `transfer_weights_into_gpu_region` validates target bounds and disjointness.
+        // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_gpu, dst_gpu + dst_nbytes)`
+        // and a valid stream handle; `transfer_region_to_gpu` validates target bounds and disjointness.
         py.detach(move || unsafe {
-            host.transfer_weights_into_gpu_region(
-                dst_ptr,
+            host.transfer_region_to_gpu(
+                dst_gpu,
                 dst_nbytes,
                 &targets,
                 StreamHandle(stream),
@@ -723,10 +735,10 @@ impl PyHostStore {
         &self,
         py: Python<'_>,
         max_pinned_bytes: usize,
-        max_private_bytes: usize,
+        max_pageable_bytes: usize,
     ) -> PyResult<()> {
         let host = self.inner.clone();
-        py.detach(move || host.set_budgets(max_pinned_bytes, max_private_bytes))
+        py.detach(move || host.set_budgets(max_pinned_bytes, max_pageable_bytes))
             .map_err(to_py_err)
     }
 
@@ -740,15 +752,15 @@ impl PyHostStore {
         let d = PyDict::new(py);
         d.set_item("pinned_used_bytes", st.pinned_used_bytes)?;
         d.set_item("pinned_reserved_bytes", st.pinned_reserved_bytes)?;
-        d.set_item("private_used_bytes", st.private_used_bytes)?;
-        d.set_item("private_reserved_bytes", st.private_reserved_bytes)?;
+        d.set_item("pageable_used_bytes", st.pageable_used_bytes)?;
+        d.set_item("pageable_reserved_bytes", st.pageable_reserved_bytes)?;
         d.set_item("bounce_bytes", st.bounce_bytes)?;
         d.set_item("max_pinned_bytes", st.max_pinned_bytes)?;
-        d.set_item("max_private_bytes", st.max_private_bytes)?;
-        d.set_item("tier2a_entries", st.tier2a_entries)?;
-        d.set_item("tier2b_entries", st.tier2b_entries)?;
-        d.set_item("tier2a_hits", st.tier2a_hits)?;
-        d.set_item("tier2b_hits", st.tier2b_hits)?;
+        d.set_item("max_pageable_bytes", st.max_pageable_bytes)?;
+        d.set_item("pinned_entries", st.pinned_entries)?;
+        d.set_item("pageable_entries", st.pageable_entries)?;
+        d.set_item("pinned_hits", st.pinned_hits)?;
+        d.set_item("pageable_hits", st.pageable_hits)?;
         d.set_item("disk_reads", st.disk_reads)?;
         d.set_item("promotions", st.promotions)?;
         d.set_item("demotions", st.demotions)?;

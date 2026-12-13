@@ -1,7 +1,7 @@
 //! Stateful property tests for Tier-1 `piper-loader-core` state machines:
 //! - `TensorSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
 //! - `S3FifoRowCache` insert / lookup / eviction / backward-shift deletion
-//! - `HostStore` Tier 2a/2b eviction, promotion, budget resizing, `clear_idle`, and `unregister`
+//! - `HostStore` pinned/pageable eviction, promotion, budget resizing, `clear_idle`, and `unregister`
 //! - `TicketRing` monotonic ticketing, cross-stream waits, out-of-order completion, and wraparound
 
 use std::collections::HashMap;
@@ -353,7 +353,7 @@ fn row_payload(key: u64, row_bytes: usize) -> Vec<u8> {
 }
 
 // ============================================================================
-// 3. HostStore stateful Tier 2a/2b/bounce/budget oracle
+// 3. HostStore stateful pinned/pageable/bounce/budget oracle
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -381,7 +381,7 @@ enum HostOp {
     },
     SetBudgets {
         max_pinned: usize,
-        max_private: usize,
+        max_pageable: usize,
     },
     ClearIdle,
     SyncAll,
@@ -434,9 +434,9 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
             prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
             prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
         )
-            .prop_map(|(max_pinned, max_private)| HostOp::SetBudgets {
+            .prop_map(|(max_pinned, max_pageable)| HostOp::SetBudgets {
                 max_pinned,
-                max_private,
+                max_pageable,
             }),
         2 => Just(HostOp::ClearIdle),
         2 => Just(HostOp::SyncAll),
@@ -454,12 +454,12 @@ fn weight_bytes(seed: usize, len: usize, salt: u8) -> Vec<u8> {
 fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> {
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
-    prop_assert!(st.private_used_bytes <= st.private_reserved_bytes);
-    if st.tier2a_entries == 0 {
+    prop_assert!(st.pageable_used_bytes <= st.pageable_reserved_bytes);
+    if st.pinned_entries == 0 {
         prop_assert_eq!(st.pinned_used_bytes, 0);
     }
-    if st.tier2b_entries == 0 {
-        prop_assert_eq!(st.private_used_bytes, 0);
+    if st.pageable_entries == 0 {
+        prop_assert_eq!(st.pageable_used_bytes, 0);
     }
     Ok(())
 }
@@ -528,7 +528,7 @@ fn run_host_op(
             // `FakeGpuRuntime` completes every memcpy synchronously before returning, so
             // `sync_now == false` safely retains in-flight leases without dangling writes.
             let ticket = unsafe {
-                store.transfer_batch(
+                store.transfer_batch_to_gpu(
                     &batch_ids,
                     &ptrs,
                     StreamHandle(*stream),
@@ -536,7 +536,7 @@ fn run_host_op(
                     *cache_in_ram,
                 )
             }
-            .expect("transfer_batch");
+            .expect("transfer_batch_to_gpu");
             if *sync_now && ticket != 0 {
                 ring.sync_host(ticket).expect("sync_host");
             }
@@ -570,7 +570,7 @@ fn run_host_op(
             // (`0` only when `region.is_empty()`, which short-circuits before dereferencing);
             // `FakeGpuRuntime` completes every memcpy synchronously before returning.
             let ticket = unsafe {
-                store.transfer_weights_into_gpu_region(
+                store.transfer_region_to_gpu(
                     ptr,
                     region.len(),
                     &targets,
@@ -579,7 +579,7 @@ fn run_host_op(
                     *cache_in_ram,
                 )
             }
-            .expect("transfer_weights_into_gpu_region");
+            .expect("transfer_region_to_gpu");
             if *sync_now && ticket != 0 {
                 ring.sync_host(ticket).expect("sync_host");
             }
@@ -594,14 +594,14 @@ fn run_host_op(
         }
         HostOp::SetBudgets {
             max_pinned,
-            max_private,
+            max_pageable,
         } => {
             store
-                .set_budgets(*max_pinned, *max_private)
+                .set_budgets(*max_pinned, *max_pageable)
                 .expect("set_budgets");
             let st = store.stats();
             prop_assert_eq!(st.max_pinned_bytes, *max_pinned);
-            prop_assert_eq!(st.max_private_bytes, *max_private);
+            prop_assert_eq!(st.max_pageable_bytes, *max_pageable);
         }
         HostOp::ClearIdle => {
             store.clear_idle().expect("clear_idle");
@@ -760,7 +760,7 @@ proptest! {
     #[test]
     fn prop_host_store_stateful_transfers_budgets_and_teardown(
         max_pinned in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
-        max_private in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
+        max_pageable in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
         slab_bytes in prop_oneof![Just(4096usize), Just(8192)],
         bounce_slots in 1usize..=3,
         bounce_slot_bytes in prop_oneof![Just(4096usize), Just(8192)],
@@ -779,7 +779,7 @@ proptest! {
             rt,
             HostStoreConfig {
                 max_pinned_bytes: max_pinned,
-                max_private_bytes: max_private,
+                max_pageable_bytes: max_pageable,
                 slab_bytes,
                 bounce_slots,
                 bounce_slot_bytes,
@@ -807,12 +807,12 @@ proptest! {
         ring.sync_all().expect("sync_all");
         store.clear_idle().expect("clear_idle");
         let st = store.stats();
-        prop_assert_eq!(st.tier2a_entries, 0);
-        prop_assert_eq!(st.tier2b_entries, 0);
+        prop_assert_eq!(st.pinned_entries, 0);
+        prop_assert_eq!(st.pageable_entries, 0);
         prop_assert_eq!(st.pinned_used_bytes, 0);
         prop_assert_eq!(st.pinned_reserved_bytes, 0);
-        prop_assert_eq!(st.private_used_bytes, 0);
-        prop_assert_eq!(st.private_reserved_bytes, 0);
+        prop_assert_eq!(st.pageable_used_bytes, 0);
+        prop_assert_eq!(st.pageable_reserved_bytes, 0);
         prop_assert_eq!(st.bounce_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {

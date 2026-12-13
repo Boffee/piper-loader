@@ -66,35 +66,35 @@ class GpuRuntime:
   def stream_query(self, stream: int) -> bool
   property backend -> str
 class HostStore:
-  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_private_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
   def clear_idle(self) -> None
-  def populate_gpu_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
-  def populate_tensor(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int]) -> None
+  def read_cpu_region(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int]) -> None
   def read_cpu_tensor(self, weight_id: int, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor
   def register(self, source: WeightSource) -> int
   def register_cached(self, source: WeightSource) -> int
   def register_packed_record(self, record_stride: int, fields: Sequence[tuple[int, WeightSource]]) -> int
-  def set_budgets(self, max_pinned_bytes: int, max_private_bytes: int) -> None
-  def transfer_batch(self, weight_ids: Sequence[int], dst_ptrs: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
-  def transfer_to_tensor(self, weight_id: int, dst: torch.Tensor, *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
+  def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
+  def transfer_batch_to_gpu(self, weight_ids: Sequence[int], dst_gpu_ptrs: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
+  def transfer_region_to_gpu(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
+  def transfer_to_gpu(self, weight_id: int, dst: torch.Tensor, *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
   def unregister(self, weight_id: int) -> None
   property stats -> HostStoreStats
 class HostStoreStats:
-  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, private_used_bytes: int, private_reserved_bytes: int, bounce_bytes: int, max_pinned_bytes: int, max_private_bytes: int, tier2a_entries: int, tier2b_entries: int, tier2a_hits: int, tier2b_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
+  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, bounce_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, pinned_entries: int, pageable_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
   field bounce_bytes: int
   field demotions: int
   field disk_reads: int
+  field max_pageable_bytes: int
   field max_pinned_bytes: int
-  field max_private_bytes: int
+  field pageable_entries: int
+  field pageable_hits: int
+  field pageable_reserved_bytes: int
+  field pageable_used_bytes: int
+  field pinned_entries: int
+  field pinned_hits: int
   field pinned_reserved_bytes: int
   field pinned_used_bytes: int
-  field private_reserved_bytes: int
-  field private_used_bytes: int
   field promotions: int
-  field tier2a_entries: int
-  field tier2a_hits: int
-  field tier2b_entries: int
-  field tier2b_hits: int
 class IndexedFileTensor:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None

@@ -69,7 +69,7 @@ def save_file(
 def make_fake_host(
     *,
     max_pinned_bytes: int = 32 * 1024 * 1024,
-    max_private_bytes: int = 32 * 1024 * 1024,
+    max_pageable_bytes: int = 32 * 1024 * 1024,
     slab_bytes: int = 64 * 1024,
     bounce_slots: int = 2,
     bounce_slot_bytes: int = 64 * 1024,
@@ -81,7 +81,7 @@ def make_fake_host(
     host = HostStore(
         rt,
         max_pinned_bytes=max_pinned_bytes,
-        max_private_bytes=max_private_bytes,
+        max_pageable_bytes=max_pageable_bytes,
         slab_bytes=slab_bytes,
         bounce_slots=bounce_slots,
         bounce_slot_bytes=bounce_slot_bytes,

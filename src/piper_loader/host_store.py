@@ -16,7 +16,7 @@ from .checkpoint import FileSlice, WeightSource, bytes_to_cpu_tensor
 
 
 def default_host_budgets() -> tuple[int, int]:
-    """Return OS/cgroup/WDDM-derived `(max_pinned_bytes, max_private_bytes)`."""
+    """Return OS/cgroup/WDDM-derived `(max_pinned_bytes, max_pageable_bytes)`."""
     return _core.py_default_host_budgets()
 
 
@@ -35,6 +35,20 @@ def _validate_dst_tensor(dst: torch.Tensor, expected_dev: str, op: str) -> None:
         raise ValueError(f"{op} destination must not require gradients.")
     if not dst.is_contiguous():
         raise ValueError(f"{op} destination must be contiguous.")
+
+
+def _validate_gpu_dst(
+    dst: torch.Tensor, expected_dev: str, tickets: TicketRing, op: str
+) -> None:
+    _validate_dst_tensor(dst, expected_dev, op)
+    if (
+        dst.device.type == "cuda"
+        and tickets.device_id is not None
+        and dst.device.index != tickets.device_id
+    ):
+        raise ValueError(
+            f"{op} destination lives on {dst.device}, but TicketRing is bound to cuda:{tickets.device_id}."
+        )
 
 
 def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
@@ -197,15 +211,15 @@ class TicketRing:
 class HostStoreStats:
     pinned_used_bytes: int
     pinned_reserved_bytes: int
-    private_used_bytes: int
-    private_reserved_bytes: int
+    pageable_used_bytes: int
+    pageable_reserved_bytes: int
     bounce_bytes: int
     max_pinned_bytes: int
-    max_private_bytes: int
-    tier2a_entries: int
-    tier2b_entries: int
-    tier2a_hits: int
-    tier2b_hits: int
+    max_pageable_bytes: int
+    pinned_entries: int
+    pageable_entries: int
+    pinned_hits: int
+    pageable_hits: int
     disk_reads: int
     promotions: int
     demotions: int
@@ -223,7 +237,7 @@ def _evict_cached_source(
 
 
 class HostStore:
-    """Unified Tier 2a (portable pinned) + Tier 2b (private) + NVMe Bounce store.
+    """Unified pinned RAM + pageable RAM + NVMe bounce store.
 
     One `HostStore` instance can be shared across multiple models (DiTs, LLMs,
     MoEs, LoRAs) and 1-4 local GPUs (SP/TP/EP) on a single node.
@@ -234,7 +248,7 @@ class HostStore:
         runtime: GpuRuntime | None = None,
         *,
         max_pinned_bytes: int | None = None,
-        max_private_bytes: int | None = None,
+        max_pageable_bytes: int | None = None,
         slab_bytes: int = 64 * 1024 * 1024,
         bounce_slots: int = 4,
         bounce_slot_bytes: int = 4 * 1024 * 1024,
@@ -245,7 +259,7 @@ class HostStore:
         self._raw = _core.HostStore(
             resolved_rt._raw,
             max_pinned_bytes,
-            max_private_bytes,
+            max_pageable_bytes,
             slab_bytes,
             bounce_slots,
             bounce_slot_bytes,
@@ -328,7 +342,22 @@ class HostStore:
         raw = self._raw.read_cpu_bytes(weight_id)
         return bytes_to_cpu_tensor(raw, dtype=dtype, shape=shape)
 
-    def transfer_to_tensor(
+    def read_cpu_region(
+        self,
+        weight_ids: Sequence[int],
+        dst: torch.Tensor,
+        dst_offsets: Sequence[int],
+    ) -> None:
+        """Read registered weights in parallel into a contiguous writable CPU byte buffer."""
+        _validate_dst_tensor(dst, "cpu", "read_cpu_region")
+        self._raw.read_cpu_region(
+            weight_ids,
+            dst_offsets,
+            int(dst.data_ptr()),
+            int(dst.nbytes),
+        )
+
+    def transfer_to_gpu(
         self,
         weight_id: int,
         dst: torch.Tensor,
@@ -337,51 +366,37 @@ class HostStore:
         tickets: TicketRing,
         cache_in_ram: bool = True,
     ) -> int:
-        """Asynchronously transfer `weight_id` into `dst`'s data pointer."""
+        """Asynchronously transfer `weight_id` into `dst`'s GPU data pointer."""
         expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
-        _validate_dst_tensor(dst, expected_dev, "transfer_to_tensor")
+        _validate_gpu_dst(dst, expected_dev, tickets, "transfer_to_gpu")
         return self._raw.transfer_to_gpu(
             weight_id,
             int(dst.data_ptr()),
-            stream,
-            tickets._raw,
-            cache_in_ram,
-        )
-
-    def transfer_batch(
-        self,
-        weight_ids: Sequence[int],
-        dst_ptrs: Sequence[int],
-        *,
-        stream: int,
-        tickets: TicketRing,
-        cache_in_ram: bool = True,
-    ) -> int:
-        """Asynchronously DMA all `(weight_id, dst_ptr)` pairs in one GIL-released batch."""
-        return self._raw.transfer_batch(
-            weight_ids,
-            dst_ptrs,
-            stream,
-            tickets._raw,
-            cache_in_ram,
-        )
-
-    def populate_tensor(
-        self,
-        weight_ids: Sequence[int],
-        dst: torch.Tensor,
-        dst_offsets: Sequence[int],
-    ) -> None:
-        """Populate registered weights in parallel into a contiguous writable CPU byte buffer."""
-        _validate_dst_tensor(dst, "cpu", "populate_tensor")
-        self._raw.populate_host_buffer(
-            weight_ids,
-            dst_offsets,
-            int(dst.data_ptr()),
             int(dst.nbytes),
+            stream,
+            tickets._raw,
+            cache_in_ram,
         )
 
-    def populate_gpu_tensor(
+    def transfer_batch_to_gpu(
+        self,
+        weight_ids: Sequence[int],
+        dst_gpu_ptrs: Sequence[int],
+        *,
+        stream: int,
+        tickets: TicketRing,
+        cache_in_ram: bool = True,
+    ) -> int:
+        """Asynchronously DMA all `(weight_id, dst_gpu_ptr)` pairs in one GIL-released batch."""
+        return self._raw.transfer_batch_to_gpu(
+            weight_ids,
+            dst_gpu_ptrs,
+            stream,
+            tickets._raw,
+            cache_in_ram,
+        )
+
+    def transfer_region_to_gpu(
         self,
         weight_ids: Sequence[int],
         dst: torch.Tensor,
@@ -391,10 +406,10 @@ class HostStore:
         tickets: TicketRing,
         cache_in_ram: bool = True,
     ) -> int:
-        """Populate registered weights in parallel into a contiguous GPU byte buffer."""
+        """Asynchronously transfer registered weights into a contiguous GPU byte buffer."""
         expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
-        _validate_dst_tensor(dst, expected_dev, "populate_gpu_tensor")
-        return self._raw.transfer_gpu_region(
+        _validate_gpu_dst(dst, expected_dev, tickets, "transfer_region_to_gpu")
+        return self._raw.transfer_region_to_gpu(
             weight_ids,
             dst_offsets,
             int(dst.data_ptr()),
@@ -407,9 +422,9 @@ class HostStore:
     def set_budgets(
         self,
         max_pinned_bytes: int,
-        max_private_bytes: int,
+        max_pageable_bytes: int,
     ) -> None:
-        self._raw.set_budgets(max_pinned_bytes, max_private_bytes)
+        self._raw.set_budgets(max_pinned_bytes, max_pageable_bytes)
 
     def clear_idle(self) -> None:
         self._raw.clear_idle()

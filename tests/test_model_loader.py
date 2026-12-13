@@ -146,7 +146,7 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     assert shell.double_blocks[0].fc1.weight.device.type == "meta"
     torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
 
-    # 3) Grow back to all-resident from Tier 2a RAM with 0 additional disk reads!
+    # 3) Grow back to all-resident from pinned RAM RAM with 0 additional disk reads!
     reads_before = host.stats.disk_reads
     loader.set_vram_bytes(None)
     assert not loader.is_offloaded
@@ -384,14 +384,14 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     # the staging slot as a cache hit or evict it, and unload() must reject as active.
     started = threading.Event()
     release = threading.Event()
-    orig_transfer_batch = host.transfer_batch
+    orig_transfer_batch = host.transfer_batch_to_gpu
 
     def blocking_transfer_batch(*args, **kwargs):
         started.set()
         assert release.wait(timeout=5.0)
         return orig_transfer_batch(*args, **kwargs)
 
-    host.transfer_batch = blocking_transfer_batch  # type: ignore[method-assign]
+    host.transfer_batch_to_gpu = blocking_transfer_batch  # type: ignore[method-assign]
     prefetch_err: list[BaseException] = []
 
     def run_prefetch() -> None:
@@ -418,7 +418,7 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     finally:
         release.set()
         t.join(timeout=5.0)
-        host.transfer_batch = orig_transfer_batch  # type: ignore[method-assign]
+        host.transfer_batch_to_gpu = orig_transfer_batch  # type: ignore[method-assign]
 
     assert not prefetch_err
     # Once prefetch finishes, entering block 0 hits the completed slot cleanly!
@@ -565,7 +565,7 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
 
 def test_ticket_ring_device_mismatch_rejected() -> None:
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=1024 * 1024, max_pageable_bytes=0)
     ring1 = TicketRing(rt, device=1)
     mod = nn.Linear(4, 4, bias=False).requires_grad_(False)
     with pytest.raises(ValueError, match="bound to cuda:1"):
@@ -601,7 +601,7 @@ def test_register_cached_distinguishes_reopened_and_distinct_files_and_gc_tensor
     w2 = host.register_cached(idx2["w"])
     assert w2 != w1a  # Distinct file at identical offset never collides on recycled Python id()!
     dst = torch.empty_like(t2)
-    host.transfer_to_tensor(w2, dst, stream=1, tickets=ring)
+    host.transfer_to_gpu(w2, dst, stream=1, tickets=ring)
     torch.testing.assert_close(dst, t2)
 
     # GC'd CPU tensor evicts its weakref-finalized cache entry automatically.
@@ -831,7 +831,7 @@ def test_gpu_torch_compile_fullgraph_dynamic_zero_recompiles_on_ping_pong(
     torch.cuda.empty_cache()
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _CompileDit()
 
@@ -912,7 +912,7 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
     """Two ModelLoaders on cuda:0 & cuda:1 sharing one HostStore while active device stays cuda:0."""
     ref, idx, adapter, x_cpu, expected, expected_lora = _make_mgpu_reference(tmp_path)
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     d0, d1 = torch.device("cuda:0"), torch.device("cuda:1")
 
     with torch.cuda.device(d0):
@@ -1018,7 +1018,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     ]
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=8 << 20, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     # 1. Every malformed direct-execution Trellis weight must fail closed on resident & streamed load.
     for tag, bad_ro, nbytes, match in bad_cases:
@@ -1125,7 +1125,7 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     x = torch.randn(2, 16)
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=4 << 20, max_private_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _DualLayoutModel(n_blocks=4)
@@ -1186,7 +1186,7 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
     ref = _DualLayoutModel(n_blocks=4)
     weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     x = torch.randn(2, 16)
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell2 = _DualLayoutModel(n_blocks=4)
@@ -1221,7 +1221,7 @@ def test_use_prefetch_sequence_validation() -> None:
     """`use(..., prefetch=...)` rejects ModuleList, generators, non-modules, and foreign modules."""
     ref = _DualLayoutModel()
     weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_private_bytes=0)
+    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _DualLayoutModel()
     loader = ModelLoader(
