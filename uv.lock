@@ -432,7 +432,7 @@ wheels = [
 
 [[package]]
 name = "piper-loader"
-version = "0.2.0rc3"
+version = "0.2.0rc4"
 source = { editable = "." }
 dependencies = [
     { name = "piper-kernels" },
