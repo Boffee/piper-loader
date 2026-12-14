@@ -2193,6 +2193,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
     #[test]
     fn cat_chained_dim1_narrow_and_strided_overlap_rejection() {
         let dir = tempfile::tempdir().unwrap();

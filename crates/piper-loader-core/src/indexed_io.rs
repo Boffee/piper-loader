@@ -2092,6 +2092,10 @@ mod tests {
         assert_eq!(fake.stats().registered_regions, 0);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
     #[test]
     fn core_indexed_file_tensor_expands_multi_segment_cat_slices() {
         let dir = tempfile::tempdir().unwrap();

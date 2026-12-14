@@ -1407,6 +1407,7 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
     assert_eq!(store.stats().pinned_entries, 0);
 }
 
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
 fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     let dir = tempfile::tempdir().unwrap();
