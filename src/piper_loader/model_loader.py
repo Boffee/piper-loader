@@ -279,8 +279,7 @@ def _sources_equivalent(a: CheckpointValue | None, b: CheckpointValue | None) ->
         return True
     if isinstance(a, FileSlice) and isinstance(b, FileSlice):
         return (
-            a.index._raw.file_identity(a.file_id) == b.index._raw.file_identity(b.file_id)
-            and a._raw.layout_key() == b._raw.layout_key()
+            a._identity_key() == b._identity_key()
             and a.shape == b.shape
             and a.dtype == b.dtype
         )

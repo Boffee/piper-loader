@@ -30,6 +30,7 @@ class CollectiveGroup:
   property world_size -> int
 type CollectiveTransportSelection = Literal['auto', 'p2p_push', 'host_mapped']
 class FileSlice:
+  classmethod cat(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice
   def __init__(self) -> None
   def narrow(self, dim: int, start: int, length: int) -> FileSlice
   def numel(self) -> int
@@ -37,9 +38,9 @@ class FileSlice:
   def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor
   def reshape(self, *shape: int | Sequence[int]) -> FileSlice
   def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileSlice, ...]
-  field index: SafetensorsIndex
+  def unbind(self, dim: int = 0) -> tuple[FileSlice, ...]
   property dtype -> torch.dtype
-  property file_id -> int
+  property files -> tuple[Path, ...]
   property is_contiguous -> bool
   property nbytes -> int
   property ndim -> int
@@ -186,10 +187,16 @@ class PageStaging:
   field slab: torch.Tensor
   field views: Mapping[str, torch.Tensor]
 class QuantizedSpec:
+  classmethod cat(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec
+  classmethod from_weight(cls, weight: QuantizedWeight, *, active_type: type[torch.Tensor] | None = None) -> QuantizedSpec
   def __init__(self, wrapper_type: type[QuantizedWeight], storage: Mapping[str, WeightSource], metadata: Mapping[str, object], active_type: type[torch.Tensor] | None = None) -> None
+  def align_storage_layout(self, target: QuantizedSpec | QuantizedWeight) -> QuantizedSpec
   def narrow(self, dim: int, start: int, length: int) -> QuantizedSpec
   def numel(self) -> int
+  def read_cpu(self, *, max_bytes: int | None = None) -> QuantizedWeight
   def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedSpec, ...]
+  def to_meta(self) -> QuantizedWeight
+  def unbind(self, dim: int = 0) -> tuple[QuantizedSpec, ...]
   field active_type: type[torch.Tensor] | None
   field metadata: Mapping[str, object]
   field storage: Mapping[str, WeightSource]

@@ -37,8 +37,15 @@ fn py_default_host_budgets() -> (usize, usize) {
 #[pyclass(name = "SliceLayoutKey", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PySliceLayoutKey {
-    layout: SliceLayout,
-    nbytes: u64,
+    entries: Vec<(SliceLayout, u64)>,
+}
+
+type FileIdTuple = (u64, u64, u64, i128);
+
+#[pyclass(name = "SliceIdentity", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PySliceIdentity {
+    entries: Vec<(FileIdTuple, SliceLayout, u64)>,
 }
 
 #[pyclass(name = "TensorSlice", frozen, eq, hash)]
@@ -50,8 +57,8 @@ struct PyTensorSlice {
 #[pymethods]
 impl PyTensorSlice {
     #[getter]
-    fn file_id(&self) -> u32 {
-        self.inner.file_id
+    fn files(&self) -> Vec<PathBuf> {
+        self.inner.files()
     }
 
     #[getter]
@@ -95,9 +102,58 @@ impl PyTensorSlice {
 
     fn layout_key(&self) -> PySliceLayoutKey {
         PySliceLayoutKey {
-            layout: self.inner.layout.clone(),
-            nbytes: self.inner.nbytes,
+            entries: self
+                .inner
+                .segments
+                .iter()
+                .map(|seg| (seg.layout.clone(), seg.nbytes))
+                .collect(),
         }
+    }
+
+    /// Canonical segment-level identity for deduplicating slices across indices/files.
+    fn identity(&self) -> PySliceIdentity {
+        PySliceIdentity {
+            entries: self
+                .inner
+                .segments
+                .iter()
+                .map(|seg| {
+                    (
+                        (
+                            seg.fp.identity_hi,
+                            seg.fp.identity_lo,
+                            seg.fp.len,
+                            seg.fp.modified_ns,
+                        ),
+                        seg.layout.clone(),
+                        seg.nbytes,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (parts, dim = 0))]
+    fn cat(parts: Vec<PyRef<'_, PyTensorSlice>>, dim: isize) -> PyResult<Self> {
+        let refs: Vec<&TensorSlice> = parts.iter().map(|sl| &sl.inner).collect();
+        TensorSlice::cat(&refs, dim)
+            .map(|inner| Self { inner })
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (max_bytes = None))]
+    fn read_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let sl = self.inner.clone();
+        let data = py
+            .detach(move || sl.read_bytes_bounded(max_bytes))
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &data))
     }
 
     fn reshape(&self, shape: Vec<isize>) -> PyResult<Self> {
@@ -201,31 +257,6 @@ impl PySafetensorsIndex {
             .get(name)
             .cloned()
             .map(|inner| PyTensorSlice { inner })
-    }
-
-    /// Stable OS file identity tuple `(identity_hi, identity_lo, len, modified_ns)`
-    /// for deduplicating `FileSlice` registrations without relying on Python `id()`.
-    fn file_identity(&self, file_id: u32) -> PyResult<(u64, u64, u64, i128)> {
-        let fp = self
-            .inner
-            .file(file_id)
-            .ok_or_else(|| PyValueError::new_err("invalid file_id for SafetensorsIndex"))?;
-        Ok((fp.identity_hi, fp.identity_lo, fp.len, fp.modified_ns))
-    }
-
-    #[pyo3(signature = (slice, max_bytes = None))]
-    fn read_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        slice: &PyTensorSlice,
-        max_bytes: Option<u64>,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        let idx = self.inner.clone();
-        let sl = slice.inner.clone();
-        let data = py
-            .detach(move || idx.read_slice_bytes_bounded(&sl, max_bytes))
-            .map_err(to_py_err)?;
-        Ok(PyBytes::new(py, &data))
     }
 }
 
@@ -503,23 +534,53 @@ impl PyHostStore {
         })
     }
 
-    fn register_file_slice(
-        &self,
-        index: &PySafetensorsIndex,
-        slice: &PyTensorSlice,
-    ) -> PyResult<u64> {
-        let fp = index
-            .inner
-            .file(slice.inner.file_id)
-            .ok_or_else(|| PyValueError::new_err("invalid file_id for SafetensorsIndex"))?;
+    fn register_file_slice(&self, slice: &PyTensorSlice) -> PyResult<u64> {
         let nbytes = usize::try_from(slice.inner.nbytes)
             .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
-        let id = self.inner.register_weight(WeightBacking::File {
-            fp: Arc::new(fp.clone()),
-            layout: slice.inner.layout.clone(),
-            nbytes,
-        });
-        Ok(id.0)
+        if nbytes > isize::MAX as usize {
+            return Err(PyValueError::new_err("slice nbytes exceeds isize::MAX"));
+        }
+        match slice.inner.segments.as_ref() {
+            [] => Err(PyValueError::new_err("empty TensorSlice segments")),
+            [only] => {
+                let id = self.inner.register_weight(WeightBacking::File {
+                    fp: Arc::clone(&only.fp),
+                    layout: only.layout.clone(),
+                    nbytes,
+                });
+                Ok(id.0)
+            }
+            segs => {
+                let mut fields = Vec::with_capacity(segs.len());
+                let mut cursor = 0usize;
+                for seg in segs {
+                    let seg_bytes = usize::try_from(seg.nbytes).map_err(|_| {
+                        PyValueError::new_err("slice nbytes exceeds addressable memory")
+                    })?;
+                    let next = cursor
+                        .checked_add(seg_bytes)
+                        .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
+                    if next > nbytes {
+                        return Err(PyValueError::new_err("packed segment exceeds slice nbytes"));
+                    }
+                    fields.push(PackedField {
+                        record_offset: cursor,
+                        nbytes: seg_bytes,
+                        source: PackedFieldSource::File {
+                            fp: Arc::clone(&seg.fp),
+                            layout: seg.layout.clone(),
+                            nbytes: seg_bytes,
+                        },
+                    });
+                    cursor = next;
+                }
+                let id = self.inner.register_weight(WeightBacking::PackedRecord {
+                    record_stride: nbytes,
+                    fields,
+                });
+                Ok(id.0)
+            }
+        }
     }
 
     fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, nbytes: usize) -> PyResult<u64> {
@@ -540,23 +601,19 @@ impl PyHostStore {
 
     /// Register a 1-DMA packed record.
     ///
-    /// `file_fields`: list of `(record_offset, index, slice)`.
+    /// `file_fields`: list of `(record_offset, slice)`.
     /// `mem_fields`: list of `(record_offset, bytes)`.
     fn register_packed_record(
         &self,
         record_stride: usize,
-        file_fields: Vec<(
-            usize,
-            PyRef<'_, PySafetensorsIndex>,
-            PyRef<'_, PyTensorSlice>,
-        )>,
+        file_fields: Vec<(usize, PyRef<'_, PyTensorSlice>)>,
         mem_fields: Vec<(usize, Vec<u8>)>,
     ) -> PyResult<u64> {
         if record_stride > isize::MAX as usize {
             return Err(PyValueError::new_err("record_stride exceeds isize::MAX"));
         }
         let mut fields = Vec::with_capacity(file_fields.len() + mem_fields.len());
-        for (record_offset, idx, sl) in file_fields {
+        for (record_offset, sl) in file_fields {
             let nbytes = usize::try_from(sl.inner.nbytes).map_err(|_| {
                 PyValueError::new_err("packed field nbytes exceeds addressable memory")
             })?;
@@ -566,19 +623,28 @@ impl PyHostStore {
             {
                 return Err(PyValueError::new_err("packed field exceeds record_stride"));
             }
-            let fp = idx
-                .inner
-                .file(sl.inner.file_id)
-                .ok_or_else(|| PyValueError::new_err("invalid file_id in packed field"))?;
-            fields.push(PackedField {
-                record_offset,
-                nbytes,
-                source: PackedFieldSource::File {
-                    fp: Arc::new(fp.clone()),
-                    layout: sl.inner.layout.clone(),
-                    nbytes,
-                },
-            });
+            let mut cursor = record_offset;
+            for seg in sl.inner.segments.iter() {
+                let seg_bytes = usize::try_from(seg.nbytes).map_err(|_| {
+                    PyValueError::new_err("packed field nbytes exceeds addressable memory")
+                })?;
+                let next = cursor
+                    .checked_add(seg_bytes)
+                    .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride"))?;
+                if next > record_offset + nbytes {
+                    return Err(PyValueError::new_err("packed segment exceeds field nbytes"));
+                }
+                fields.push(PackedField {
+                    record_offset: cursor,
+                    nbytes: seg_bytes,
+                    source: PackedFieldSource::File {
+                        fp: Arc::clone(&seg.fp),
+                        layout: seg.layout.clone(),
+                        nbytes: seg_bytes,
+                    },
+                });
+                cursor = next;
+            }
         }
         for (record_offset, data) in mem_fields {
             let nbytes = data.len();
@@ -889,29 +955,21 @@ impl PyIndexedFileTensor {
     ))]
     fn new(
         py: Python<'_>,
-        fields: Vec<Vec<(Py<PySafetensorsIndex>, Py<PyTensorSlice>)>>,
+        fields: Vec<Vec<Py<PyTensorSlice>>>,
         tickets: Option<&PyTicketRing>,
         direct_io: bool,
         cache_bytes: usize,
         staging_bytes: usize,
     ) -> PyResult<Self> {
-        let mut resolved_fields = Vec::with_capacity(fields.len());
-        for shards in fields {
-            let mut resolved = Vec::with_capacity(shards.len());
-            for (idx_obj, sl_obj) in shards {
-                let idx = idx_obj.borrow(py);
-                let sl = sl_obj.borrow(py);
-                let fp = idx
-                    .inner
-                    .file(sl.inner.file_id)
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!("invalid file_id {}", sl.inner.file_id))
-                    })?
-                    .clone();
-                resolved.push((fp, sl.inner.clone()));
-            }
-            resolved_fields.push(resolved);
-        }
+        let resolved_fields: Vec<Vec<TensorSlice>> = fields
+            .into_iter()
+            .map(|shards| {
+                shards
+                    .into_iter()
+                    .map(|sl| sl.borrow(py).inner.clone())
+                    .collect()
+            })
+            .collect();
         let ring = tickets.map(|t| t.inner.clone());
         let cfg = IndexedFileTensorConfig {
             direct_io,
@@ -1057,6 +1115,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
     m.add_function(wrap_pyfunction!(py_default_host_budgets, m)?)?;
     m.add_class::<PySliceLayoutKey>()?;
+    m.add_class::<PySliceIdentity>()?;
     m.add_class::<PyTensorSlice>()?;
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;

@@ -39,7 +39,7 @@ def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torc
     if target_type is spec.wrapper_type:
         return target_type, raw_bytes
     try:
-        shell = spec._build_meta_shell()
+        shell = spec.to_meta()
         with torch.inference_mode(False):
             active = shell.empty_active(target_type, device="meta")
         if isinstance(active, QuantizedWeight):
@@ -88,14 +88,7 @@ def register_quantized_tensor(
     active_type: type[torch.Tensor] | None = None,
 ) -> RegisteredQuantized:
     """Register an in-memory `piper_kernels.weights.QuantizedWeight` instance in `host`."""
-    storage_map, metadata = weight.as_storage()
-    spec = QuantizedSpec(
-        wrapper_type=type(weight),
-        storage=storage_map,
-        metadata=metadata,
-        active_type=active_type,
-    )
-    return register_quantized(host, spec)
+    return register_quantized(host, QuantizedSpec.from_weight(weight, active_type=active_type))
 
 
 def allocate_quantized_buffers(

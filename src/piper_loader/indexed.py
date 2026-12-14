@@ -249,7 +249,7 @@ def _inspect_quantized_shard(
     if spec.ndim < 1 or spec.shape[0] <= 0:
         raise ValueError(f"QuantizedSpec shards must have ndim >= 1 and >= 1 row; got shape {spec.shape}.")
     shard_rows = int(spec.shape[0])
-    shell = spec._build_meta_shell()
+    shell = spec.to_meta()
     cpu_slots = spec._validate_cpu_slots()
     plan0 = shell.row_slice_plan(0, 1, cpu_slots=cpu_slots or None)
     plan1 = shell.row_slice_plan(1, 2, cpu_slots=cpu_slots or None) if shard_rows >= 2 else None
@@ -309,7 +309,7 @@ def _inspect_quantized_shard(
 def _parse_quantized_shards(
     specs: Sequence[QuantizedSpec],
 ) -> tuple[
-    list[list[tuple[_core.SafetensorsIndex, _core.TensorSlice]]],
+    list[list[_core.TensorSlice]],
     tuple[int, ...],
     torch.dtype,
     type[QuantizedWeight],
@@ -342,7 +342,7 @@ def _parse_quantized_shards(
             per_field_shards[f.name].append(s_i[f.name])
         total_rows += int(sp.shape[0])
 
-    raw_fields = [[(s.index._raw, s._raw) for s in per_field_shards[f.name]] for f in fields0]
+    raw_fields = [[s._raw for s in per_field_shards[f.name]] for f in fields0]
     return raw_fields, (total_rows, *logical_row_shape), logical_dtype, wrapper_type, meta0, tuple(fields0), shared_cpu
 
 
@@ -470,7 +470,7 @@ class IndexedFileTensor:
         else:
             f_slices = [s for s in raw_list if isinstance(s, FileSlice)]
             self._raw = _core.IndexedFileTensor(
-                [[(s.index._raw, s._raw) for s in f_slices]],
+                [[s._raw for s in f_slices]],
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
                 cache_bytes=cb,

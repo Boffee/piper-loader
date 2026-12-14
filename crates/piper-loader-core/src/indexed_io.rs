@@ -780,17 +780,16 @@ struct ParsedField {
 }
 
 fn parse_field_shards(
-    shards: &[(FileFingerprint, TensorSlice)],
+    shards: &[TensorSlice],
     direct_io: bool,
     file_map: &mut HashMap<FileFingerprint, u32>,
     opened_files: &mut Vec<OpenedShardFile>,
 ) -> Result<ParsedField> {
-    if shards.is_empty() {
+    let Some(first) = shards.first() else {
         return Err(LoaderError::InvalidArgument(
             "IndexedFileTensor requires non-empty slices and staging_bytes > 0".into(),
         ));
-    }
-    let first = &shards[0].1;
+    };
     if first.shape.is_empty() {
         return Err(LoaderError::InvalidArgument(
             "slices must have ndim >= 1".into(),
@@ -806,65 +805,84 @@ fn parse_field_shards(
 
     let mut shard_entries: Vec<ShardEntry> = Vec::new();
     let mut total_rows = 0u64;
-    for (i, (fp, slice)) in shards.iter().enumerate() {
+    for (i, slice) in shards.iter().enumerate() {
         if slice.shape.is_empty() || slice.dtype != dtype || slice.shape[1..] != row_shape[..] {
             return Err(LoaderError::InvalidArgument(format!(
                 "shard {i} dtype/trailing shape does not match shard 0"
             )));
         }
-        let rows = slice.shape[0] as u64;
-        let (base_offset, row_stride_bytes) = match &slice.layout {
-            SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
-            SliceLayout::Strided2D {
-                offset,
-                chunk_bytes,
-                stride_bytes,
-                num_chunks,
-            } if *chunk_bytes == row_bytes && *num_chunks == slice.shape[0] => {
-                (*offset, *stride_bytes)
-            }
-            _ => {
+        let mut seg_rows_sum = 0u64;
+        for seg in slice.segments.iter() {
+            if !seg.nbytes.is_multiple_of(row_bytes as u64) {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "shard {i} must be row-contiguous (contiguous or dim-1 strided 2-D)"
+                    "shard {i} segments must align to whole dim-0 rows"
                 )));
             }
-        };
-        if rows > 0 {
-            let last_off = (rows - 1)
-                .checked_mul(row_stride_bytes)
-                .and_then(|d| base_offset.checked_add(d))
-                .and_then(|o| o.checked_add(row_bytes as u64))
-                .ok_or_else(|| LoaderError::InvalidArgument("shard offset overflowed".into()))?;
-            if last_off > fp.len {
-                return Err(LoaderError::Checkpoint(format!(
-                    "shard {i} end {last_off} exceeds file length {}",
-                    fp.len
-                )));
+            let seg_rows = seg.nbytes / (row_bytes as u64);
+            seg_rows_sum = seg_rows_sum
+                .checked_add(seg_rows)
+                .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
+            let (base_offset, row_stride_bytes) = match &seg.layout {
+                SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
+                SliceLayout::Strided2D {
+                    offset,
+                    chunk_bytes,
+                    stride_bytes,
+                    num_chunks,
+                } if *chunk_bytes == row_bytes && *num_chunks as u64 == seg_rows => {
+                    (*offset, *stride_bytes)
+                }
+                _ => {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "shard {i} must be row-contiguous (contiguous or dim-1 strided 2-D)"
+                    )));
+                }
+            };
+            if seg_rows > 0 {
+                let last_off = (seg_rows - 1)
+                    .checked_mul(row_stride_bytes)
+                    .and_then(|d| base_offset.checked_add(d))
+                    .and_then(|o| o.checked_add(row_bytes as u64))
+                    .ok_or_else(|| {
+                        LoaderError::InvalidArgument("shard offset overflowed".into())
+                    })?;
+                if last_off > seg.fp.len {
+                    return Err(LoaderError::Checkpoint(format!(
+                        "shard {i} end {last_off} exceeds file length {}",
+                        seg.fp.len
+                    )));
+                }
+            }
+            let file_idx = match file_map.get(seg.fp.as_ref()) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = u32::try_from(opened_files.len())
+                        .map_err(|_| LoaderError::InvalidArgument("too many shard files".into()))?;
+                    opened_files.push(OpenedShardFile::open(seg.fp.as_ref().clone(), direct_io)?);
+                    file_map.insert(seg.fp.as_ref().clone(), idx);
+                    idx
+                }
+            };
+            if seg_rows > 0 {
+                let end_row = total_rows
+                    .checked_add(seg_rows)
+                    .filter(|&r| usize::try_from(r).is_ok())
+                    .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
+                shard_entries.push(ShardEntry {
+                    start_row: total_rows,
+                    end_row,
+                    file_idx,
+                    base_offset,
+                    row_stride_bytes,
+                });
+                total_rows = end_row;
             }
         }
-        let file_idx = match file_map.get(fp) {
-            Some(&idx) => idx,
-            None => {
-                let idx = u32::try_from(opened_files.len())
-                    .map_err(|_| LoaderError::InvalidArgument("too many shard files".into()))?;
-                opened_files.push(OpenedShardFile::open(fp.clone(), direct_io)?);
-                file_map.insert(fp.clone(), idx);
-                idx
-            }
-        };
-        if rows > 0 {
-            let end_row = total_rows
-                .checked_add(rows)
-                .filter(|&r| usize::try_from(r).is_ok())
-                .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
-            shard_entries.push(ShardEntry {
-                start_row: total_rows,
-                end_row,
-                file_idx,
-                base_offset,
-                row_stride_bytes,
-            });
-            total_rows = end_row;
+        if seg_rows_sum != slice.shape[0] as u64 {
+            return Err(LoaderError::InvalidArgument(format!(
+                "shard {i} segment row sum ({seg_rows_sum}) != slice rows ({})",
+                slice.shape[0]
+            )));
         }
     }
     Ok(ParsedField {
@@ -894,7 +912,7 @@ pub struct IndexedFileTensor {
 
 impl IndexedFileTensor {
     pub fn new(
-        shards: Vec<(FileFingerprint, TensorSlice)>,
+        shards: Vec<TensorSlice>,
         tickets: Option<Arc<TicketRing>>,
         config: IndexedFileTensorConfig,
     ) -> Result<Self> {
@@ -902,7 +920,7 @@ impl IndexedFileTensor {
     }
 
     pub fn new_fields(
-        field_shards: Vec<Vec<(FileFingerprint, TensorSlice)>>,
+        field_shards: Vec<Vec<TensorSlice>>,
         tickets: Option<Arc<TicketRing>>,
         config: IndexedFileTensorConfig,
     ) -> Result<Self> {
@@ -1449,8 +1467,7 @@ mod tests {
             let p = dir.path().join(format!("s_{s:03}.safetensors"));
             write_st(&p, "U8", &[rows, row_bytes], &payload);
             let idx = SafetensorsIndex::open(&p, false).unwrap();
-            let sl = idx.get("w").unwrap().clone();
-            shards.push((idx.file(sl.file_id).unwrap().clone(), sl));
+            shards.push(idx.get("w").unwrap().clone());
         }
         let total = expected_rows.len();
 
@@ -1513,11 +1530,10 @@ mod tests {
         write_st(&p, "U8", &[nrows, row_bytes], &payload);
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let sl = idx.get("w").unwrap().clone();
-        let fp = idx.file(sl.file_id).unwrap().clone();
 
         for direct_io in [true, false] {
             let t = IndexedFileTensor::new(
-                vec![(fp.clone(), sl.clone())],
+                vec![sl.clone()],
                 None,
                 IndexedFileTensorConfig {
                     direct_io,
@@ -1578,10 +1594,9 @@ mod tests {
         write_st(&p, "U8", &[nrows, row_bytes], &payload);
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let sl = idx.get("w").unwrap().clone();
-        let fp = idx.file(sl.file_id).unwrap().clone();
 
         let t = IndexedFileTensor::new(
-            vec![(fp, sl)],
+            vec![sl],
             None,
             IndexedFileTensorConfig {
                 direct_io: true,
@@ -1625,13 +1640,12 @@ mod tests {
         write_st(&p, "U8", &[20, row_bytes], &payload);
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let sl = idx.get("w").unwrap().clone();
-        let fp = idx.file(sl.file_id).unwrap().clone();
 
         let fake = Arc::new(FakeGpuRuntime::new());
         let rt: Arc<dyn GpuRuntime> = fake.clone();
         let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
         let t = IndexedFileTensor::new(
-            vec![(fp, sl)],
+            vec![sl],
             Some(ring),
             IndexedFileTensorConfig {
                 direct_io: true,
@@ -1723,11 +1737,10 @@ mod tests {
         write_st(&p, "U8", &[16, row_bytes], &payload);
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let sl = idx.get("w").unwrap().clone();
-        let fp = idx.file(sl.file_id).unwrap().clone();
 
         // 1. CPU-only IndexedFileTensor: clear_idle drops cached rows and re-warms cleanly.
         let cpu_t = IndexedFileTensor::new(
-            vec![(fp.clone(), sl.clone())],
+            vec![sl.clone()],
             None,
             IndexedFileTensorConfig {
                 direct_io: false,
@@ -1757,7 +1770,7 @@ mod tests {
         let rt: Arc<dyn GpuRuntime> = fake.clone();
         let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
         let gpu_t = IndexedFileTensor::new(
-            vec![(fp, sl)],
+            vec![sl],
             Some(ring),
             IndexedFileTensorConfig {
                 direct_io: true,
@@ -1892,8 +1905,7 @@ mod tests {
                 .collect()
         };
         let mut ref_fields = [Vec::new(), Vec::new(), Vec::new()];
-        let mut field_shards: [Vec<(FileFingerprint, TensorSlice)>; 3] =
-            [Vec::new(), Vec::new(), Vec::new()];
+        let mut field_shards: [Vec<TensorSlice>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
         for (s_idx, &nrows) in shard_rows.iter().enumerate() {
             let p = dir.path().join(format!("shard_{s_idx}.safetensors"));
@@ -1911,9 +1923,7 @@ mod tests {
             let idx = SafetensorsIndex::open(&p, false).unwrap();
             for (fi, (name, bytes)) in [("f0", b0), ("f1", b1), ("f2", b2)].into_iter().enumerate()
             {
-                let sl = idx.get(name).unwrap().clone();
-                let fp = idx.file(sl.file_id).unwrap().clone();
-                field_shards[fi].push((fp, sl));
+                field_shards[fi].push(idx.get(name).unwrap().clone());
                 ref_fields[fi].extend_from_slice(&bytes);
             }
         }
@@ -2080,5 +2090,40 @@ mod tests {
 
         t.close().unwrap();
         assert_eq!(fake.stats().registered_regions, 0);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
+    #[test]
+    fn core_indexed_file_tensor_expands_multi_segment_cat_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("s1.safetensors");
+        let p2 = dir.path().join("s2.safetensors");
+        let a_bytes: Vec<u8> = (0..6 * 8).map(|x| x as u8).collect();
+        let b_bytes: Vec<u8> = (100..100 + 4 * 8).map(|x| x as u8).collect();
+        write_st(&p1, "U8", &[6, 8], &a_bytes);
+        write_st(&p2, "U8", &[4, 8], &b_bytes);
+        let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
+        let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
+        let cat = TensorSlice::cat(&[idx1.get("w").unwrap(), idx2.get("w").unwrap()], 0).unwrap();
+
+        let table =
+            IndexedFileTensor::new(vec![cat.clone()], None, IndexedFileTensorConfig::default())
+                .unwrap();
+        let mut out = vec![0u8; 3 * 8];
+        table.index_select_cpu(&[0, 5, 9], &mut out).unwrap();
+        assert_eq!(&out[0..8], &a_bytes[0..8]);
+        assert_eq!(&out[8..16], &a_bytes[5 * 8..6 * 8]);
+        assert_eq!(&out[16..24], &b_bytes[3 * 8..4 * 8]);
+
+        let only_b = cat.narrow(0, 6, 4).unwrap();
+        let table_b =
+            IndexedFileTensor::new(vec![only_b], None, IndexedFileTensorConfig::default()).unwrap();
+        let mut out_b = vec![0u8; 2 * 8];
+        table_b.index_select_cpu(&[0, 3], &mut out_b).unwrap();
+        assert_eq!(&out_b[0..8], &b_bytes[0..8]);
+        assert_eq!(&out_b[8..16], &b_bytes[3 * 8..4 * 8]);
     }
 }

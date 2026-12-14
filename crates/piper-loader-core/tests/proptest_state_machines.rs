@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DType, FakeGpuRuntime, GpuRuntime, HostStore, HostStoreConfig, LoaderError, S3FifoRowCache,
-    SliceLayout, StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId,
+    DType, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime, HostStore, HostStoreConfig,
+    LoaderError, S3FifoRowCache, SliceLayout, StreamHandle, TensorSlice, TicketRing, WeightBacking,
+    WeightId,
 };
 use proptest::prelude::*;
 
@@ -97,9 +98,8 @@ fn arb_slice_op() -> impl Strategy<Value = SliceOp> {
     ]
 }
 
-fn materialize_layout(file_buf: &[u8], slice: &TensorSlice) -> Vec<u8> {
-    let nbytes = slice.nbytes as usize;
-    match &slice.layout {
+fn materialize_single_layout(file_buf: &[u8], layout: &SliceLayout, nbytes: usize) -> Vec<u8> {
+    match layout {
         SliceLayout::Contiguous { offset } => {
             let off = *offset as usize;
             file_buf[off..off + nbytes].to_vec()
@@ -143,6 +143,20 @@ fn materialize_layout(file_buf: &[u8], slice: &TensorSlice) -> Vec<u8> {
             out
         }
     }
+}
+
+fn materialize_slice(file_bufs: &[Vec<u8>], slice: &TensorSlice) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.nbytes as usize);
+    for seg in slice.segments.iter() {
+        let fidx = seg.fp.identity_lo as usize;
+        out.extend_from_slice(&materialize_single_layout(
+            &file_bufs[fidx],
+            &seg.layout,
+            seg.nbytes as usize,
+        ));
+    }
+    assert_eq!(out.len(), slice.nbytes as usize);
+    out
 }
 
 fn oracle_narrow(
@@ -664,16 +678,27 @@ proptest! {
             .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
             .collect();
 
+        let fp = Arc::new(FileFingerprint {
+            path: std::path::PathBuf::from("single.safetensors"),
+            len: file_buf.len() as u64,
+            modified_ns: 0,
+            identity_hi: 1,
+            identity_lo: 0,
+        });
         let mut cur_slice = TensorSlice {
-            file_id: 0,
-            layout: SliceLayout::Contiguous {
-                offset: base_offset as u64,
-            },
+            segments: Arc::from([FileSegment {
+                fp,
+                layout: SliceLayout::Contiguous {
+                    offset: base_offset as u64,
+                },
+                nbytes: nbytes as u64,
+            }]),
             nbytes: nbytes as u64,
             dtype,
             shape: shape.clone(),
         };
         let mut cur_data = file_buf[base_offset..base_offset + nbytes].to_vec();
+        let file_bufs = [file_buf];
         let mut cur_shape = shape;
 
         for op in &ops {
@@ -682,7 +707,63 @@ proptest! {
             prop_assert_eq!(&cur_slice.shape, &cur_shape);
             prop_assert_eq!(cur_slice.nbytes as usize, expected_nbytes);
             prop_assert_eq!(cur_data.len(), expected_nbytes);
-            let actual = materialize_layout(&file_buf, &cur_slice);
+            let actual = materialize_slice(&file_bufs, &cur_slice);
+            prop_assert_eq!(actual.as_slice(), cur_data.as_slice());
+        }
+    }
+
+    #[test]
+    fn prop_multi_segment_cat_chained_ops_match_dense_oracle(
+        dtype in arb_dtype(),
+        tail in prop::collection::vec(1usize..=4, 0..=3),
+        dim0_parts in prop::collection::vec(1usize..=4, 2..=3),
+        ops in prop::collection::vec(arb_slice_op(), 1..=10),
+    ) {
+        let eb = dtype.elem_bytes();
+        let tail_elems: usize = tail.iter().product();
+        let mut file_bufs = Vec::with_capacity(dim0_parts.len());
+        let mut part_slices = Vec::with_capacity(dim0_parts.len());
+        let mut cur_data = Vec::new();
+        for (i, &r) in dim0_parts.iter().enumerate() {
+            let base = (i * 11) % 24;
+            let nb = r * tail_elems * eb;
+            let buf: Vec<u8> = (0..base + nb + 8)
+                .map(|j| ((j.wrapping_mul(29 + i * 7) ^ (j >> 2) ^ i) & 0xff) as u8)
+                .collect();
+            cur_data.extend_from_slice(&buf[base..base + nb]);
+            let fp = Arc::new(FileFingerprint {
+                path: std::path::PathBuf::from(format!("shard_{i}.safetensors")),
+                len: buf.len() as u64,
+                modified_ns: i as i128,
+                identity_hi: 1,
+                identity_lo: i as u64,
+            });
+            let mut sh = Vec::with_capacity(1 + tail.len());
+            sh.push(r);
+            sh.extend_from_slice(&tail);
+            part_slices.push(TensorSlice {
+                segments: Arc::from([FileSegment {
+                    fp,
+                    layout: SliceLayout::Contiguous { offset: base as u64 },
+                    nbytes: nb as u64,
+                }]),
+                nbytes: nb as u64,
+                dtype,
+                shape: sh,
+            });
+            file_bufs.push(buf);
+        }
+        let cat_inputs: Vec<&TensorSlice> = part_slices.iter().collect();
+        let mut cur_slice = TensorSlice::cat(&cat_inputs, 0).unwrap();
+        let mut cur_shape = cur_slice.shape.clone();
+
+        for op in &ops {
+            apply_slice_op(&mut cur_slice, &mut cur_data, &mut cur_shape, op)?;
+            let expected_nbytes = cur_shape.iter().product::<usize>() * eb;
+            prop_assert_eq!(&cur_slice.shape, &cur_shape);
+            prop_assert_eq!(cur_slice.nbytes as usize, expected_nbytes);
+            prop_assert_eq!(cur_data.len(), expected_nbytes);
+            let actual = materialize_slice(&file_bufs, &cur_slice);
             prop_assert_eq!(actual.as_slice(), cur_data.as_slice());
         }
     }

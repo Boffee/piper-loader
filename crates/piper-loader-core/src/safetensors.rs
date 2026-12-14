@@ -343,27 +343,179 @@ fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
     })
 }
 
-/// Handle-free byte-layout descriptor pointing into an indexed checkpoint file.
+/// One physical file segment inside a concatenated [`TensorSlice`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileSegment {
+    pub fp: Arc<FileFingerprint>,
+    pub layout: SliceLayout,
+    pub nbytes: u64,
+}
+
+fn coalesce_segments(
+    segs: Vec<FileSegment>,
+    fallback_fp: Arc<FileFingerprint>,
+    fallback_offset: u64,
+) -> Arc<[FileSegment]> {
+    let mut merged: Vec<FileSegment> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        if seg.nbytes == 0 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.fp == seg.fp
+            && let (
+                SliceLayout::Contiguous { offset: last_off },
+                SliceLayout::Contiguous { offset: seg_off },
+            ) = (&last.layout, &seg.layout)
+            && last_off.checked_add(last.nbytes) == Some(*seg_off)
+            && let Some(new_len) = last.nbytes.checked_add(seg.nbytes)
+        {
+            last.nbytes = new_len;
+            continue;
+        }
+        merged.push(seg);
+    }
+    if merged.is_empty() {
+        Arc::from([FileSegment {
+            fp: fallback_fp,
+            layout: SliceLayout::Contiguous {
+                offset: fallback_offset,
+            },
+            nbytes: 0,
+        }])
+    } else {
+        Arc::from(merged)
+    }
+}
+
+fn slice_single_layout_contiguous(
+    layout: &SliceLayout,
+    start_b: u64,
+    len_b: u64,
+) -> Result<SliceLayout> {
+    match layout {
+        SliceLayout::Contiguous { offset } => Ok(SliceLayout::Contiguous {
+            offset: add_u64(*offset, start_b)?,
+        }),
+        SliceLayout::Strided2D {
+            offset,
+            chunk_bytes,
+            stride_bytes,
+            ..
+        } => {
+            if len_b == 0 {
+                Ok(SliceLayout::Contiguous { offset: *offset })
+            } else {
+                let cb = *chunk_bytes as u64;
+                if cb == 0 || !start_b.is_multiple_of(cb) || !len_b.is_multiple_of(cb) {
+                    return Err(LoaderError::InvalidArgument(
+                        "cannot slice across non-contiguous strided chunk boundaries".into(),
+                    ));
+                }
+                let new_off = add_u64(*offset, mul_u64(start_b / cb, *stride_bytes)?)?;
+                Ok(SliceLayout::strided_2d(
+                    new_off,
+                    *chunk_bytes,
+                    *stride_bytes,
+                    to_usize(len_b / cb)?,
+                ))
+            }
+        }
+        SliceLayout::Gather { spans } => {
+            if len_b == 0 {
+                Ok(SliceLayout::Contiguous {
+                    offset: layout.first_offset(),
+                })
+            } else {
+                let mut pos = 0u64;
+                let end_b = add_u64(start_b, len_b)?;
+                let mut out = Vec::new();
+                for &(sp_off, sp_len) in spans.iter() {
+                    let sp_end = add_u64(pos, sp_len as u64)?;
+                    if sp_end > start_b && pos < end_b {
+                        let lo = start_b.max(pos);
+                        let hi = end_b.min(sp_end);
+                        out.push((add_u64(sp_off, lo - pos)?, to_usize(hi - lo)?));
+                    }
+                    pos = sp_end;
+                }
+                Ok(SliceLayout::gather(layout.first_offset(), out))
+            }
+        }
+    }
+}
+
+fn slice_segments_contiguous(
+    segs: &[FileSegment],
+    start_b: u64,
+    len_b: u64,
+) -> Result<Vec<FileSegment>> {
+    if len_b == 0 {
+        return Ok(Vec::new());
+    }
+    let end_b = add_u64(start_b, len_b)?;
+    let mut pos = 0u64;
+    let mut out = Vec::new();
+    for seg in segs {
+        let seg_end = add_u64(pos, seg.nbytes)?;
+        if seg_end > start_b && pos < end_b {
+            let lo = start_b.max(pos);
+            let hi = end_b.min(seg_end);
+            let take_b = hi - lo;
+            out.push(FileSegment {
+                fp: Arc::clone(&seg.fp),
+                layout: slice_single_layout_contiguous(&seg.layout, lo - pos, take_b)?,
+                nbytes: take_b,
+            });
+        }
+        pos = seg_end;
+        if pos >= end_b {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Handle-free byte-layout descriptor pointing into one or more indexed checkpoint files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TensorSlice {
-    pub file_id: u32,
-    pub layout: SliceLayout,
+    pub segments: Arc<[FileSegment]>,
     pub nbytes: u64,
     pub dtype: DType,
     pub shape: Vec<usize>,
 }
 
 impl TensorSlice {
+    fn first_segment(&self) -> Result<&FileSegment> {
+        self.segments
+            .first()
+            .ok_or_else(|| LoaderError::InvalidArgument("empty TensorSlice segments".into()))
+    }
+
     /// Starting byte offset of this slice's first span.
     #[must_use]
     pub fn offset(&self) -> u64 {
-        self.layout.first_offset()
+        self.segments
+            .first()
+            .map_or(0, |seg| seg.layout.first_offset())
     }
 
-    /// Whether this slice maps to a single contiguous byte range on disk.
+    /// Whether this slice maps to a single contiguous byte range in one file.
     #[must_use]
-    pub const fn is_contiguous(&self) -> bool {
-        self.layout.is_contiguous()
+    pub fn is_contiguous(&self) -> bool {
+        matches!(self.segments.as_ref(), [only] if only.layout.is_contiguous())
+    }
+
+    /// Unique backing file paths referenced by this slice in segment order.
+    #[must_use]
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::with_capacity(self.segments.len());
+        for seg in self.segments.iter() {
+            if !out.contains(&seg.fp.path) {
+                out.push(seg.fp.path.clone());
+            }
+        }
+        out
     }
 
     /// Logical element count across all dimensions.
@@ -372,14 +524,87 @@ impl TensorSlice {
         self.shape.iter().copied().product()
     }
 
-    fn with_layout(&self, layout: SliceLayout, nbytes: u64, shape: Vec<usize>) -> Self {
+    fn with_segments(&self, segments: Arc<[FileSegment]>, nbytes: u64, shape: Vec<usize>) -> Self {
         Self {
-            file_id: self.file_id,
-            layout,
+            segments,
             nbytes,
             dtype: self.dtype,
             shape,
         }
+    }
+
+    fn with_empty(&self, fallback_offset: u64, shape: Vec<usize>) -> Result<Self> {
+        let first = self.first_segment()?;
+        Ok(self.with_segments(
+            Arc::from([FileSegment {
+                fp: Arc::clone(&first.fp),
+                layout: SliceLayout::Contiguous {
+                    offset: fallback_offset,
+                },
+                nbytes: 0,
+            }]),
+            0,
+            shape,
+        ))
+    }
+
+    /// Zero-read concatenation of slices along `dim=0` across one or more checkpoint files.
+    pub fn cat(parts: &[&TensorSlice], dim: isize) -> Result<Self> {
+        let Some(&first) = parts.first() else {
+            return Err(LoaderError::InvalidArgument(
+                "TensorSlice::cat requires a non-empty sequence of slices".into(),
+            ));
+        };
+        let d = normalize_dim(dim, first.shape.len())?;
+        if d != 0 {
+            return Err(LoaderError::InvalidArgument(format!(
+                "TensorSlice::cat only supports dim=0; got dim={dim}"
+            )));
+        }
+        let first_seg = first.first_segment()?;
+        let tail = &first.shape[1..];
+        let mut total_dim0 = 0usize;
+        let mut total_nbytes = 0u64;
+        let mut raw_segs: Vec<FileSegment> = Vec::with_capacity(parts.len());
+        for (idx, &sl) in parts.iter().enumerate() {
+            if sl.dtype != first.dtype {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "TensorSlice::cat entry {idx} dtype {:?} != entry 0 dtype {:?}",
+                    sl.dtype, first.dtype
+                )));
+            }
+            if sl.shape.len() != first.shape.len() || sl.shape[1..] != *tail {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "TensorSlice::cat entry {idx} shape {:?} incompatible with entry 0 shape {:?}",
+                    sl.shape, first.shape
+                )));
+            }
+            if sl.segments.is_empty() {
+                return Err(LoaderError::InvalidArgument(
+                    "empty TensorSlice segments".into(),
+                ));
+            }
+            total_dim0 = total_dim0.checked_add(sl.shape[0]).ok_or_else(|| {
+                LoaderError::InvalidArgument("concatenated dim0 size overflowed".into())
+            })?;
+            if total_dim0 as u64 > i64::MAX as u64 {
+                return Err(LoaderError::InvalidArgument(
+                    "concatenated dim0 size exceeds i64::MAX".into(),
+                ));
+            }
+            total_nbytes = add_u64(total_nbytes, sl.nbytes)?;
+            raw_segs.extend(sl.segments.iter().cloned());
+        }
+        let mut out_shape = Vec::with_capacity(first.shape.len());
+        out_shape.push(total_dim0);
+        out_shape.extend_from_slice(tail);
+        let segs = coalesce_segments(raw_segs, Arc::clone(&first_seg.fp), first.offset());
+        Ok(Self {
+            segments: segs,
+            nbytes: total_nbytes,
+            dtype: first.dtype,
+            shape: out_shape,
+        })
     }
 
     /// Metadata-only reshape preserving exact physical bytes (supports one `-1` dim).
@@ -430,7 +655,7 @@ impl TensorSlice {
             )));
         }
 
-        Ok(self.with_layout(self.layout.clone(), self.nbytes, resolved))
+        Ok(self.with_segments(Arc::clone(&self.segments), self.nbytes, resolved))
     }
 
     /// Zero-read narrow along `dim` (`[start .. start + len]`, supporting negative dims).
@@ -448,20 +673,23 @@ impl TensorSlice {
         let mut new_shape = self.shape.clone();
         new_shape[d] = len;
         if start == 0 && len == dim_size && self.nbytes > 0 {
-            return Ok(self.with_layout(self.layout.clone(), self.nbytes, new_shape));
+            return Ok(self.clone());
         }
 
         let outer = checked_prod_u64(&self.shape[..d])?;
         let inner = checked_prod_u64(&self.shape[d + 1..])?;
         if outer == 0 || len == 0 || inner == 0 {
-            let off = match &self.layout {
-                SliceLayout::Contiguous { offset } if outer > 0 => {
-                    let eb = self.dtype.elem_bytes() as u64;
-                    add_u64(*offset, mul_u64(mul_u64(start as u64, inner)?, eb)?)?
-                }
-                _ => self.layout.first_offset(),
+            let off = match self.segments.as_ref() {
+                [only] if outer > 0 => match only.layout {
+                    SliceLayout::Contiguous { offset } => {
+                        let eb = self.dtype.elem_bytes() as u64;
+                        add_u64(offset, mul_u64(mul_u64(start as u64, inner)?, eb)?)?
+                    }
+                    _ => self.offset(),
+                },
+                _ => self.offset(),
             };
-            return Ok(self.with_layout(SliceLayout::Contiguous { offset: off }, 0, new_shape));
+            return self.with_empty(off, new_shape);
         }
         if outer == 1 {
             self.slice_contiguous_elems(to_usize(mul_u64(start as u64, inner)?)?, new_shape)
@@ -508,60 +736,23 @@ impl TensorSlice {
                 "contiguous element span [{offset_elems}, {end_elems}) exceeds tensor numel {total}"
             )));
         }
+        let first = self.first_segment()?;
         let eb = self.dtype.elem_bytes() as u64;
         let start_b = mul_u64(offset_elems as u64, eb)?;
         let len_b = mul_u64(len_elems, eb)?;
-        let layout = match &self.layout {
-            SliceLayout::Contiguous { offset } => SliceLayout::Contiguous {
-                offset: add_u64(*offset, start_b)?,
-            },
-            SliceLayout::Strided2D {
-                offset,
-                chunk_bytes,
-                stride_bytes,
-                ..
-            } => {
-                if len_b == 0 {
-                    SliceLayout::Contiguous { offset: *offset }
-                } else {
-                    let cb = *chunk_bytes as u64;
-                    if cb == 0 || !start_b.is_multiple_of(cb) || !len_b.is_multiple_of(cb) {
-                        return Err(LoaderError::InvalidArgument(
-                            "cannot slice across non-contiguous strided chunk boundaries".into(),
-                        ));
-                    }
-                    let new_off = add_u64(*offset, mul_u64(start_b / cb, *stride_bytes)?)?;
-                    SliceLayout::strided_2d(
-                        new_off,
-                        *chunk_bytes,
-                        *stride_bytes,
-                        to_usize(len_b / cb)?,
-                    )
-                }
-            }
-            SliceLayout::Gather { spans } => {
-                if len_b == 0 {
-                    SliceLayout::Contiguous {
-                        offset: self.layout.first_offset(),
-                    }
-                } else {
-                    let mut pos = 0u64;
-                    let end_b = add_u64(start_b, len_b)?;
-                    let mut out = Vec::new();
-                    for &(sp_off, sp_len) in spans.iter() {
-                        let sp_end = add_u64(pos, sp_len as u64)?;
-                        if sp_end > start_b && pos < end_b {
-                            let lo = start_b.max(pos);
-                            let hi = end_b.min(sp_end);
-                            out.push((add_u64(sp_off, lo - pos)?, to_usize(hi - lo)?));
-                        }
-                        pos = sp_end;
-                    }
-                    SliceLayout::gather(self.layout.first_offset(), out)
-                }
-            }
-        };
-        Ok(self.with_layout(layout, len_b, shape))
+        if len_b == 0 {
+            let off = match self.segments.as_ref() {
+                [only] => match only.layout {
+                    SliceLayout::Contiguous { offset } => add_u64(offset, start_b)?,
+                    _ => self.offset(),
+                },
+                _ => self.offset(),
+            };
+            return self.with_empty(off, shape);
+        }
+        let raw = slice_segments_contiguous(&self.segments, start_b, len_b)?;
+        let merged = coalesce_segments(raw, Arc::clone(&first.fp), self.offset());
+        Ok(self.with_segments(merged, len_b, shape))
     }
 
     /// Slice a regular 2-D strided flattened C-order element span (`StridedSlotSpan`).
@@ -579,6 +770,11 @@ impl TensorSlice {
         if shape_elems != span_elems {
             return Err(LoaderError::InvalidArgument(format!(
                 "strided span elements ({span_elems}) do not match shape {shape:?} ({shape_elems})"
+            )));
+        }
+        if num_chunks > 1 && chunk_elems > 0 && stride_elems < chunk_elems {
+            return Err(LoaderError::InvalidArgument(format!(
+                "strided slice stride ({stride_elems}) must be >= chunk ({chunk_elems})"
             )));
         }
         let off_u64 = offset_elems as u64;
@@ -600,50 +796,112 @@ impl TensorSlice {
             )));
         }
 
+        let first = self.first_segment()?;
         let eb = self.dtype.elem_bytes() as u64;
         let new_nbytes = mul_u64(span_elems, eb)?;
         let off_b = mul_u64(off_u64, eb)?;
         if new_nbytes == 0 {
-            let off = match &self.layout {
-                SliceLayout::Contiguous { offset } if num_chunks > 0 => add_u64(*offset, off_b)?,
-                _ => self.layout.first_offset(),
+            let off = match self.segments.as_ref() {
+                [only] if num_chunks > 0 => match only.layout {
+                    SliceLayout::Contiguous { offset } => add_u64(offset, off_b)?,
+                    _ => self.offset(),
+                },
+                _ => self.offset(),
             };
-            return Ok(self.with_layout(SliceLayout::Contiguous { offset: off }, 0, shape));
+            return self.with_empty(off, shape);
         }
 
         let chunk_b_u64 = mul_u64(chunk_elems as u64, eb)?;
         let chunk_b = to_usize(chunk_b_u64)?;
         let stride_b = mul_u64(stride_elems as u64, eb)?;
-        let layout = match &self.layout {
-            SliceLayout::Contiguous { offset } => {
-                SliceLayout::strided_2d(add_u64(*offset, off_b)?, chunk_b, stride_b, num_chunks)
+        if let [only] = self.segments.as_ref() {
+            let layout = match &only.layout {
+                SliceLayout::Contiguous { offset } => {
+                    SliceLayout::strided_2d(add_u64(*offset, off_b)?, chunk_b, stride_b, num_chunks)
+                }
+                SliceLayout::Strided2D {
+                    offset: base_off,
+                    chunk_bytes: base_chunk,
+                    stride_bytes: base_stride,
+                    num_chunks: base_num,
+                } if num_chunks == *base_num
+                    && stride_b == *base_chunk as u64
+                    && add_u64(off_b, chunk_b_u64)? <= *base_chunk as u64 =>
+                {
+                    SliceLayout::strided_2d(
+                        add_u64(*base_off, off_b)?,
+                        chunk_b,
+                        *base_stride,
+                        num_chunks,
+                    )
+                }
+                _ => {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "cannot strided-slice non-contiguous slice whose shape {:?} does not align with its chunks",
+                        self.shape
+                    )));
+                }
+            };
+            let seg = FileSegment {
+                fp: Arc::clone(&only.fp),
+                layout,
+                nbytes: new_nbytes,
+            };
+            return Ok(self.with_segments(Arc::from([seg]), new_nbytes, shape));
+        }
+
+        let total_b = mul_u64(total, eb)?;
+        let aligned_segments = stride_b > 0
+            && add_u64(off_b, chunk_b_u64)? <= stride_b
+            && mul_u64(num_chunks as u64, stride_b)? == total_b
+            && self.segments.iter().all(|s| match &s.layout {
+                SliceLayout::Contiguous { .. } => s.nbytes.is_multiple_of(stride_b),
+                SliceLayout::Strided2D { chunk_bytes, .. } => *chunk_bytes as u64 == stride_b,
+                SliceLayout::Gather { .. } => false,
+            });
+        let raw_segs = if aligned_segments {
+            let mut out = Vec::with_capacity(self.segments.len());
+            for seg in self.segments.iter() {
+                let (layout, seg_chunks) = match &seg.layout {
+                    SliceLayout::Contiguous { offset: base } => {
+                        let c = to_usize(seg.nbytes / stride_b)?;
+                        (
+                            SliceLayout::strided_2d(add_u64(*base, off_b)?, chunk_b, stride_b, c),
+                            c,
+                        )
+                    }
+                    SliceLayout::Strided2D {
+                        offset: base,
+                        stride_bytes: base_stride,
+                        num_chunks: c,
+                        ..
+                    } => (
+                        SliceLayout::strided_2d(add_u64(*base, off_b)?, chunk_b, *base_stride, *c),
+                        *c,
+                    ),
+                    SliceLayout::Gather { .. } => unreachable!(),
+                };
+                out.push(FileSegment {
+                    fp: Arc::clone(&seg.fp),
+                    layout,
+                    nbytes: mul_u64(seg_chunks as u64, chunk_b_u64)?,
+                });
             }
-            SliceLayout::Strided2D {
-                offset: base_off,
-                chunk_bytes: base_chunk,
-                stride_bytes: base_stride,
-                num_chunks: base_num,
-            } if num_chunks == *base_num
-                && stride_b == *base_chunk as u64
-                && off_b
-                    .checked_add(chunk_b_u64)
-                    .is_some_and(|end| end <= *base_chunk as u64) =>
-            {
-                SliceLayout::strided_2d(
-                    add_u64(*base_off, off_b)?,
-                    chunk_b,
-                    *base_stride,
-                    num_chunks,
-                )
+            out
+        } else {
+            let mut out = Vec::new();
+            for i in 0..num_chunks {
+                let c_start = add_u64(off_b, mul_u64(i as u64, stride_b)?)?;
+                out.extend(slice_segments_contiguous(
+                    &self.segments,
+                    c_start,
+                    chunk_b_u64,
+                )?);
             }
-            _ => {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "cannot strided-slice non-contiguous slice whose shape {:?} does not align with its chunks",
-                    self.shape
-                )));
-            }
+            out
         };
-        Ok(self.with_layout(layout, new_nbytes, shape))
+        let merged = coalesce_segments(raw_segs, Arc::clone(&first.fp), self.offset());
+        Ok(self.with_segments(merged, new_nbytes, shape))
     }
 
     /// Slice variable-length flattened C-order element spans (`GatherSlotSpan`).
@@ -663,14 +921,9 @@ impl TensorSlice {
         let total = checked_prod_u64(&self.shape)?;
         let shape_elems = checked_prod_u64(&shape)?;
         let eb = self.dtype.elem_bytes() as u64;
-        let SliceLayout::Contiguous { offset } = self.layout else {
-            return Err(LoaderError::InvalidArgument(
-                "slice_gather_elems requires a contiguous base slice".into(),
-            ));
-        };
 
         let mut sum_elems = 0u64;
-        let mut raw_spans = Vec::with_capacity(offsets_elems.len());
+        let mut validated = Vec::with_capacity(offsets_elems.len());
         for (&off, &len) in offsets_elems.iter().zip(lengths_elems) {
             if off < 0 || len < 0 {
                 return Err(LoaderError::InvalidArgument(format!(
@@ -686,10 +939,7 @@ impl TensorSlice {
             }
             sum_elems = add_u64(sum_elems, len_u)?;
             if len_u > 0 {
-                raw_spans.push((
-                    add_u64(offset, mul_u64(off_u, eb)?)?,
-                    to_usize(mul_u64(len_u, eb)?)?,
-                ));
+                validated.push((mul_u64(off_u, eb)?, mul_u64(len_u, eb)?));
             }
         }
         if sum_elems != shape_elems {
@@ -697,15 +947,118 @@ impl TensorSlice {
                 "gather total elements ({sum_elems}) do not match shape {shape:?} ({shape_elems})"
             )));
         }
+        let first = self.first_segment()?;
         let new_nbytes = mul_u64(sum_elems, eb)?;
-        Ok(self.with_layout(SliceLayout::gather(offset, raw_spans), new_nbytes, shape))
+        if new_nbytes == 0 {
+            return self.with_empty(self.offset(), shape);
+        }
+        if let [only] = self.segments.as_ref() {
+            let SliceLayout::Contiguous { offset } = only.layout else {
+                return Err(LoaderError::InvalidArgument(
+                    "slice_gather_elems requires a contiguous base slice".into(),
+                ));
+            };
+            let mut raw_spans = Vec::with_capacity(validated.len());
+            for (off_b, len_b) in validated {
+                raw_spans.push((add_u64(offset, off_b)?, to_usize(len_b)?));
+            }
+            let seg = FileSegment {
+                fp: Arc::clone(&only.fp),
+                layout: SliceLayout::gather(offset, raw_spans),
+                nbytes: new_nbytes,
+            };
+            return Ok(self.with_segments(Arc::from([seg]), new_nbytes, shape));
+        }
+        let mut raw = Vec::new();
+        for (off_b, len_b) in validated {
+            raw.extend(slice_segments_contiguous(&self.segments, off_b, len_b)?);
+        }
+        let merged = coalesce_segments(raw, Arc::clone(&first.fp), self.offset());
+        Ok(self.with_segments(merged, new_nbytes, shape))
+    }
+
+    /// Read this slice's exact bytes into a new CPU buffer after verifying file identity.
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        self.read_bytes_bounded(None)
+    }
+
+    /// Read this slice's exact bytes, rejecting slices exceeding `max_bytes`
+    /// before touching disk or allocating the destination buffer.
+    pub fn read_bytes_bounded(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
+        if let Some(limit) = max_bytes
+            && self.nbytes > limit
+        {
+            return Err(LoaderError::InvalidArgument(format!(
+                "slice byte size ({}) exceeds max_bytes limit ({limit})",
+                self.nbytes
+            )));
+        }
+        let nbytes = usize::try_from(self.nbytes).map_err(|_| {
+            LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+        })?;
+        if nbytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "slice nbytes exceeds isize::MAX".into(),
+            ));
+        }
+        match self.segments.as_ref() {
+            [] => Err(LoaderError::InvalidArgument(
+                "empty TensorSlice segments".into(),
+            )),
+            [only] => {
+                if only.nbytes != self.nbytes {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "segment byte sum ({}) != slice nbytes ({nbytes})",
+                        only.nbytes
+                    )));
+                }
+                let mut buf = vec![0u8; nbytes];
+                if nbytes > 0 {
+                    DirectFileReader::new(false).read_layout(&only.fp, &only.layout, &mut buf)?;
+                }
+                Ok(buf)
+            }
+            segs => {
+                let mut reads = Vec::with_capacity(segs.len());
+                let mut dst_off = 0usize;
+                for seg in segs {
+                    let seg_len = usize::try_from(seg.nbytes).map_err(|_| {
+                        LoaderError::InvalidArgument(
+                            "slice nbytes exceeds addressable memory".into(),
+                        )
+                    })?;
+                    let next_off = dst_off.checked_add(seg_len).ok_or_else(|| {
+                        LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
+                    })?;
+                    if next_off > nbytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "segment byte sum ({next_off}) exceeds slice nbytes ({nbytes})"
+                        )));
+                    }
+                    if seg_len > 0 {
+                        reads.push((seg.fp.as_ref(), &seg.layout, 0, dst_off, seg_len, true));
+                    }
+                    dst_off = next_off;
+                }
+                if dst_off != nbytes {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "segment byte sum ({dst_off}) != slice nbytes ({nbytes})"
+                    )));
+                }
+                let mut buf = vec![0u8; nbytes];
+                if !reads.is_empty() {
+                    DirectFileReader::new(false).read_scatter_ranges(&mut buf, &reads)?;
+                }
+                Ok(buf)
+            }
+        }
     }
 }
 
 /// Handle-free index over one `.safetensors` file or a sharded `*.safetensors.index.json`.
 #[derive(Debug, Clone)]
 pub struct SafetensorsIndex {
-    files: Vec<FileFingerprint>,
+    files: Vec<Arc<FileFingerprint>>,
     tensors: BTreeMap<String, TensorSlice>,
     shard_metadata: Vec<BTreeMap<String, String>>,
     /// Merged `__metadata__` across shards (populated only when `shard_metadata.len() > 1`).
@@ -740,7 +1093,7 @@ impl SafetensorsIndex {
             let mut files = Vec::with_capacity(1);
             let mut tensors = BTreeMap::new();
             let mut metadata = BTreeMap::new();
-            parse_single_safetensors(path, 0, &mut files, &mut tensors, &mut metadata)?;
+            parse_single_safetensors(path, &mut files, &mut tensors, &mut metadata)?;
             Ok(Self {
                 files,
                 tensors,
@@ -803,20 +1156,14 @@ impl SafetensorsIndex {
             Vec::with_capacity(shard_paths.len());
         let mut shard_metadata: Vec<BTreeMap<String, String>> =
             Vec::with_capacity(shard_paths.len());
-        for (idx, shard_rel) in shard_paths.iter().enumerate() {
+        for shard_rel in &shard_paths {
             let shard_path = parent_dir.join(shard_rel);
             if let Some(root) = canonical_root {
                 check_within_dir(&shard_path, root)?;
             }
             let mut shard_map = BTreeMap::new();
             let mut shard_meta = BTreeMap::new();
-            parse_single_safetensors(
-                &shard_path,
-                idx as u32,
-                &mut files,
-                &mut shard_map,
-                &mut shard_meta,
-            )?;
+            parse_single_safetensors(&shard_path, &mut files, &mut shard_map, &mut shard_meta)?;
             shard_metadata.push(shard_meta);
             all_shard_tensors.push(shard_map);
         }
@@ -873,13 +1220,13 @@ impl SafetensorsIndex {
     }
 
     #[must_use]
-    pub fn files(&self) -> &[FileFingerprint] {
+    pub fn files(&self) -> &[Arc<FileFingerprint>] {
         &self.files
     }
 
     #[must_use]
     pub fn file(&self, file_id: u32) -> Option<&FileFingerprint> {
-        self.files.get(file_id as usize)
+        self.files.get(file_id as usize).map(Arc::as_ref)
     }
 
     #[must_use]
@@ -898,7 +1245,7 @@ impl SafetensorsIndex {
     /// Read a tensor slice's exact bytes into a new CPU buffer after verifying
     /// file identity.
     pub fn read_slice_bytes(&self, slice: &TensorSlice) -> Result<Vec<u8>> {
-        self.read_slice_bytes_bounded(slice, None)
+        slice.read_bytes()
     }
 
     /// Read a tensor slice's exact bytes, rejecting slices exceeding `max_bytes`
@@ -908,23 +1255,7 @@ impl SafetensorsIndex {
         slice: &TensorSlice,
         max_bytes: Option<u64>,
     ) -> Result<Vec<u8>> {
-        if let Some(limit) = max_bytes
-            && slice.nbytes > limit
-        {
-            return Err(LoaderError::InvalidArgument(format!(
-                "slice byte size ({}) exceeds max_bytes limit ({limit})",
-                slice.nbytes
-            )));
-        }
-        let fp = self.file(slice.file_id).ok_or_else(|| {
-            LoaderError::InvalidArgument(format!("unknown file_id {}", slice.file_id))
-        })?;
-        let nbytes = usize::try_from(slice.nbytes).map_err(|_| {
-            LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
-        })?;
-        let mut buf = vec![0u8; nbytes];
-        DirectFileReader::new(false).read_layout(fp, &slice.layout, &mut buf)?;
-        Ok(buf)
+        slice.read_bytes_bounded(max_bytes)
     }
 }
 
@@ -1104,13 +1435,12 @@ fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
 
 fn parse_single_safetensors(
     path: &Path,
-    file_id: u32,
-    files: &mut Vec<FileFingerprint>,
+    files: &mut Vec<Arc<FileFingerprint>>,
     out_tensors: &mut BTreeMap<String, TensorSlice>,
     out_metadata: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let mut file = open_regular_file(path)?;
-    let fp = FileFingerprint::from_open_file(path.to_path_buf(), &file)?;
+    let fp = Arc::new(FileFingerprint::from_open_file(path.to_path_buf(), &file)?);
     if fp.len < 8 {
         return Err(LoaderError::Checkpoint(format!(
             "safetensors file too small (< 8 bytes): {}",
@@ -1199,10 +1529,13 @@ fn parse_single_safetensors(
         out_tensors.insert(
             name,
             TensorSlice {
-                file_id,
-                layout: SliceLayout::Contiguous {
-                    offset: data_base + rel_start,
-                },
+                segments: Arc::from([FileSegment {
+                    fp: Arc::clone(&fp),
+                    layout: SliceLayout::Contiguous {
+                        offset: data_base + rel_start,
+                    },
+                    nbytes: actual_bytes,
+                }]),
                 nbytes: actual_bytes,
                 dtype,
                 shape,
@@ -1323,8 +1656,8 @@ mod tests {
         // Metadata-only reshape (including -1 inference and error checks).
         let r3d = w.reshape(&[2, -1, 3]).unwrap();
         assert_eq!(r3d.shape, vec![2, 4, 3]);
-        assert_eq!(r3d.layout, w.layout);
-        assert_eq!(idx.read_slice_bytes(&r3d).unwrap(), payload);
+        assert_eq!(r3d.segments, w.segments);
+        assert_eq!(r3d.read_bytes().unwrap(), payload);
         assert!(w.reshape(&[5, 5]).is_err());
         assert!(w.reshape(&[-1, -1]).is_err());
         assert!(w.reshape(&[-2, 12]).is_err());
@@ -1344,7 +1677,7 @@ mod tests {
         let d1_half = w.narrow(-1, 0, 3).unwrap();
         assert_eq!(d0_half.offset(), d1_half.offset());
         assert_eq!(d0_half.nbytes, d1_half.nbytes);
-        assert_ne!(d0_half.layout, d1_half.layout);
+        assert_ne!(d0_half.segments, d1_half.segments);
 
         let read_u16s = |sl: &TensorSlice| -> Vec<u16> {
             idx.read_slice_bytes(sl)
@@ -1366,7 +1699,7 @@ mod tests {
         let r_then_c = w.narrow(0, 1, 2).unwrap().narrow(1, 2, 4).unwrap();
         assert_eq!(read_u16s(&c_then_r), vec![12, 13, 14, 15, 22, 23, 24, 25]);
         assert_eq!(read_u16s(&c_then_r), read_u16s(&r_then_c));
-        assert_eq!(c_then_r.layout, r_then_c.layout);
+        assert_eq!(c_then_r.segments, r_then_c.segments);
 
         let sub_col = cols[1].narrow(1, 1, 2).unwrap();
         assert_eq!(read_u16s(&sub_col), vec![3, 4, 13, 14, 23, 24, 33, 34]);
@@ -1450,11 +1783,11 @@ mod tests {
         let sp_unif_gather = w
             .slice_gather_elems(&[2, 8, 14, 20], &[3, 3, 3, 3], vec![4, 3])
             .unwrap();
-        assert_eq!(sp_unif_gather.layout, sp_strided.layout);
+        assert_eq!(sp_unif_gather.segments, sp_strided.segments);
 
         // Full-axis no-op on Gather preserves layout.
         let g_noop = sp_gather.narrow(0, 0, 7).unwrap();
-        assert_eq!(g_noop.layout, sp_gather.layout);
+        assert_eq!(g_noop.segments, sp_gather.segments);
     }
 
     #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
@@ -1858,5 +2191,49 @@ mod tests {
                 Err(LoaderError::Checkpoint(_))
             ));
         }
+    }
+
+    #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
+    #[test]
+    fn cat_chained_dim1_narrow_and_strided_overlap_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("a.safetensors");
+        let p2 = dir.path().join("b.safetensors");
+        let a_bytes: Vec<u8> = (0..4 * 16).map(|x| x as u8).collect();
+        let b_bytes: Vec<u8> = (100..100 + 4 * 16).map(|x| x as u8).collect();
+        write_test_safetensors(&p1, &[("a", "U8", &[4, 16], &a_bytes)]);
+        write_test_safetensors(&p2, &[("b", "U8", &[4, 16], &b_bytes)]);
+        let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
+        let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
+        let sa = idx1.get("a").unwrap();
+        let sb = idx2.get("b").unwrap();
+
+        // Chained dim=1 narrowing on concatenated multi-file slice matches dense oracle.
+        let cat = TensorSlice::cat(&[sa, sb], 0).unwrap();
+        assert_eq!(TensorSlice::cat(&[sa], 0).unwrap(), *sa);
+        assert_eq!(cat.narrow(0, 4, 4).unwrap(), *sb);
+        assert_eq!(cat.files(), vec![p1.clone(), p2.clone()]);
+        assert_eq!(cat.narrow(0, 4, 4).unwrap().files(), vec![p2.clone()]);
+        let chained = cat.narrow(1, 2, 10).unwrap().narrow(1, 3, 4).unwrap();
+        assert_eq!(chained.shape, vec![8, 4]);
+        let mut expected = Vec::new();
+        for r in 0..4 {
+            expected.extend_from_slice(&a_bytes[r * 16 + 5..r * 16 + 9]);
+        }
+        for r in 0..4 {
+            expected.extend_from_slice(&b_bytes[r * 16 + 5..r * 16 + 9]);
+        }
+        assert_eq!(chained.read_bytes().unwrap(), expected);
+
+        // Overlapping / zero-stride strided slice amplification must be rejected upfront.
+        let tiny = sa.narrow(0, 0, 1).unwrap().narrow(1, 0, 1).unwrap();
+        assert!(matches!(
+            tiny.slice_strided_elems(0, 1, 0, 4, vec![4]),
+            Err(LoaderError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sa.slice_strided_elems(0, 4, 2, 3, vec![12]),
+            Err(LoaderError::InvalidArgument(_))
+        ));
     }
 }

@@ -858,9 +858,9 @@ impl HostStore {
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
-        self.cache.lock().record_stats(0, 0, 1);
         match backing {
             WeightBacking::File { fp, layout, nbytes } => {
+                self.cache.lock().record_stats(0, 0, 1);
                 // SAFETY: `[dst_gpu .. dst_gpu + *nbytes)` is valid per caller contract.
                 unsafe {
                     self.stage_all_to_gpu(*nbytes, dst_gpu, stream, ticket_ring, |pos, buf| {
@@ -869,16 +869,73 @@ impl HostStore {
                 }
             }
             WeightBacking::Memory(bytes) => {
+                self.cache.lock().record_stats(0, 0, 1);
                 // SAFETY: `[dst_gpu .. dst_gpu + bytes.len())` is valid per caller contract.
                 unsafe { self.stream_slice_to_gpu(bytes, dst_gpu, stream, ticket_ring) }
             }
-            WeightBacking::PackedRecord { .. } => {
-                let mut tmp = vec![0u8; backing.nbytes()];
-                self.read_backing_into(backing, &mut tmp)?;
-                // SAFETY: `[dst_gpu .. dst_gpu + tmp.len())` is valid per caller contract.
-                unsafe { self.stream_slice_to_gpu(&tmp, dst_gpu, stream, ticket_ring) }
+            WeightBacking::PackedRecord {
+                record_stride,
+                fields,
+            } => {
+                let (_, full_tight_cover) = validate_packed_fields(*record_stride, fields)?;
+                self.cache.lock().record_stats(0, 0, 1);
+                // SAFETY: `[dst_gpu .. dst_gpu + *record_stride)` is valid per caller contract.
+                unsafe {
+                    self.stage_all_to_gpu(
+                        *record_stride,
+                        dst_gpu,
+                        stream,
+                        ticket_ring,
+                        |pos, buf| {
+                            self.read_packed_record_range(fields, full_tight_cover, pos, buf)
+                        },
+                    )
+                }
             }
         }
+    }
+
+    fn read_packed_record_range(
+        &self,
+        fields: &[PackedField],
+        full_tight_cover: bool,
+        pos: usize,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let win_end = pos.checked_add(buf.len()).ok_or_else(|| {
+            LoaderError::InvalidArgument("packed record window overflowed".into())
+        })?;
+        if !full_tight_cover {
+            buf.fill(0);
+        }
+        let mut file_reads = Vec::new();
+        for f in fields {
+            let actual = packed_field_actual_len(f);
+            if actual == 0 {
+                continue;
+            }
+            let f_start = f.record_offset;
+            let f_end = f_start + actual;
+            if f_end > pos && f_start < win_end {
+                let lo = pos.max(f_start);
+                let hi = win_end.min(f_end);
+                let take = hi - lo;
+                let in_field = lo - f_start;
+                let in_buf = lo - pos;
+                match &f.source {
+                    PackedFieldSource::Memory(src) => {
+                        buf[in_buf..in_buf + take].copy_from_slice(&src[in_field..in_field + take]);
+                    }
+                    PackedFieldSource::File { fp, layout, .. } => {
+                        file_reads.push((fp.as_ref(), layout, in_field, in_buf, take, false));
+                    }
+                }
+            }
+        }
+        if !file_reads.is_empty() {
+            self.reader.read_scatter_ranges(buf, &file_reads)?;
+        }
+        Ok(())
     }
 
     fn read_cpu_region_inner(
@@ -1109,6 +1166,59 @@ struct ResolvedGpuItem {
     is_pinned: bool,
 }
 
+fn packed_field_actual_len(field: &PackedField) -> usize {
+    match &field.source {
+        PackedFieldSource::File { nbytes, .. } => *nbytes,
+        PackedFieldSource::Memory(src) => src.len(),
+    }
+}
+
+/// Validate all `PackedField` ranges against `record_stride` and reject overlaps.
+/// Returns `(sorted_disjoint, full_tight_cover)`.
+fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Result<(bool, bool)> {
+    let (mut prev_end, mut sorted_disjoint, mut full_tight_cover) = (0usize, true, true);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for f in fields {
+        let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
+            LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
+        })?;
+        if end > record_stride {
+            return Err(LoaderError::InvalidArgument(format!(
+                "packed field range [{}..{end}) exceeds record_stride {record_stride}",
+                f.record_offset
+            )));
+        }
+        let actual = packed_field_actual_len(f);
+        if actual > f.nbytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "packed field {actual}B exceeds slot field {}B",
+                f.nbytes
+            )));
+        }
+        if f.record_offset < prev_end {
+            sorted_disjoint = false;
+        }
+        full_tight_cover &= f.record_offset == prev_end && actual == f.nbytes;
+        prev_end = prev_end.max(end);
+        if actual > 0 {
+            ranges.push((f.record_offset, f.record_offset + actual));
+        }
+    }
+    full_tight_cover &= sorted_disjoint && prev_end == record_stride;
+    if !sorted_disjoint && ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for w in ranges.windows(2) {
+            if w[0].1 > w[1].0 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "overlapping packed field ranges [{}..{}) and [{}..{})",
+                    w[0].0, w[0].1, w[1].0, w[1].1
+                )));
+            }
+        }
+    }
+    Ok((sorted_disjoint, full_tight_cover))
+}
+
 /// Copy in-memory fields, zero uncovered `PackedRecord` padding, and enqueue file-backed
 /// spans from `backing` targeting `dst[dst_off..dst_off + backing.nbytes()]`.
 fn lower_backing_into(
@@ -1153,21 +1263,8 @@ fn lower_backing_into(
                     dst.len()
                 )));
             }
+            let (sorted_disjoint, _) = validate_packed_fields(*record_stride, fields)?;
             let rec_dst = &mut dst[dst_off..rec_end];
-            let (mut prev_end, mut sorted_disjoint) = (0usize, true);
-            for f in fields {
-                let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
-                    LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
-                })?;
-                if end > *record_stride {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "packed field range [{}..{end}) exceeds record_stride {record_stride}",
-                        f.record_offset
-                    )));
-                }
-                sorted_disjoint &= f.record_offset >= prev_end;
-                prev_end = prev_end.max(end);
-            }
             if !sorted_disjoint {
                 rec_dst.fill(0);
             }
@@ -1176,24 +1273,17 @@ fn lower_backing_into(
                 if sorted_disjoint && f.record_offset > cursor {
                     rec_dst[cursor..f.record_offset].fill(0);
                 }
-                let actual = match &f.source {
-                    PackedFieldSource::File { nbytes, .. } => *nbytes,
-                    PackedFieldSource::Memory(src) => src.len(),
-                };
-                if actual > f.nbytes {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "packed field {actual}B exceeds slot field {}B",
-                        f.nbytes
-                    )));
-                }
+                let actual = packed_field_actual_len(f);
                 match &f.source {
                     PackedFieldSource::File { fp, layout, nbytes } => {
-                        scatter_reads.push(ScatterRead {
-                            fp: Arc::clone(fp),
-                            layout: layout.clone(),
-                            dst_offset: dst_off + f.record_offset,
-                            len: *nbytes,
-                        });
+                        if *nbytes > 0 {
+                            scatter_reads.push(ScatterRead {
+                                fp: Arc::clone(fp),
+                                layout: layout.clone(),
+                                dst_offset: dst_off + f.record_offset,
+                                len: *nbytes,
+                            });
+                        }
                     }
                     PackedFieldSource::Memory(src) => {
                         rec_dst[f.record_offset..f.record_offset + src.len()].copy_from_slice(src);
