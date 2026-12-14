@@ -946,28 +946,6 @@ impl PyIndexedFileTensor {
         self.inner.staging_rows()
     }
 
-    fn index_select_cpu_packed(
-        &self,
-        py: Python<'_>,
-        indices_ptr: usize,
-        num_indices: usize,
-        dst_ptr: usize,
-        dst_nbytes: usize,
-        field_dst_offs: Vec<usize>,
-    ) -> PyResult<()> {
-        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
-        let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
-        let table = self.inner.clone();
-        py.detach(move || {
-            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU tensor of
-            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-            // `indices` was already copied into a separate `Vec<i64>` (no aliasing UB).
-            let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            table.index_select_cpu_packed(&indices, dst, &field_dst_offs)
-        })
-        .map_err(to_py_err)
-    }
-
     fn index_select_cpu_fields(
         &self,
         py: Python<'_>,

@@ -6,6 +6,7 @@ use std::thread::{self, JoinHandle};
 use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::async_page_io::{AsyncPageReader, MissTask, OpenedShardFile, plan_read_ops};
+use crate::direct_io::check_disjoint_ranges;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, StreamHandle, validate_gpu_range};
 use crate::host_memory::{AlignedRegion, os_page_size};
@@ -40,15 +41,7 @@ fn validate_disjoint_ranges(ranges: &[(usize, usize)]) -> Result<()> {
             .ok_or_else(|| LoaderError::InvalidArgument("destination range overflowed".into()))?;
         spans.push((start, end));
     }
-    spans.sort_unstable_by_key(|&(start, _)| start);
-    for pair in spans.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(LoaderError::InvalidArgument(
-                "overlapping destination field buffers".into(),
-            ));
-        }
-    }
-    Ok(())
+    check_disjoint_ranges(&mut spans, "indexed_gather")
 }
 
 static NEXT_TABLE_UID: AtomicU64 = AtomicU64::new(1);
@@ -890,7 +883,7 @@ pub struct IndexedFileTensor {
     id: u64,
     dtype: DType,
     row_shape: Vec<usize>,
-    field_row_bytes: Vec<usize>,
+    num_fields: usize,
     row_bytes: usize,
     total_rows: u64,
     staging_rows: usize,
@@ -938,7 +931,6 @@ impl IndexedFileTensor {
         let mut file_map: HashMap<FileFingerprint, u32> = HashMap::new();
         let mut opened_files: Vec<OpenedShardFile> = Vec::new();
         let mut fields: Vec<FieldSpec> = Vec::with_capacity(field_shards.len());
-        let mut field_row_bytes: Vec<usize> = Vec::with_capacity(field_shards.len());
         let mut first_dtype: Option<DType> = None;
         let mut first_row_shape: Option<Vec<usize>> = None;
         let mut expected_total_rows: Option<u64> = None;
@@ -968,7 +960,6 @@ impl IndexedFileTensor {
                 .ok_or_else(|| {
                     LoaderError::InvalidArgument("combined field row bytes overflowed".into())
                 })?;
-            field_row_bytes.push(parsed.row_bytes);
             fields.push(FieldSpec {
                 row_bytes: parsed.row_bytes,
                 cache_offset,
@@ -976,9 +967,10 @@ impl IndexedFileTensor {
             });
         }
 
+        let num_fields = fields.len();
         let total_rows = expected_total_rows.unwrap_or(0);
         let page = os_page_size().max(4096);
-        let pad_budget = (fields.len() - 1) * FIELD_ALIGN;
+        let pad_budget = (num_fields - 1) * FIELD_ALIGN;
         let staging_rows = (config.staging_bytes.saturating_sub(pad_budget) / record_bytes).max(1);
         let slot_bytes = staging_rows
             .checked_mul(record_bytes)
@@ -1026,7 +1018,7 @@ impl IndexedFileTensor {
             id: NEXT_TABLE_UID.fetch_add(1, Ordering::Relaxed),
             dtype: first_dtype.expect("at least one field"),
             row_shape: first_row_shape.expect("at least one field"),
-            field_row_bytes,
+            num_fields,
             row_bytes: record_bytes,
             total_rows,
             staging_rows,
@@ -1045,12 +1037,8 @@ impl IndexedFileTensor {
         &self.row_shape
     }
     #[must_use]
-    pub fn num_fields(&self) -> usize {
-        self.field_row_bytes.len()
-    }
-    #[must_use]
-    pub fn field_row_bytes(&self) -> &[usize] {
-        &self.field_row_bytes
+    pub const fn num_fields(&self) -> usize {
+        self.num_fields
     }
     #[must_use]
     pub const fn row_bytes(&self) -> usize {
@@ -1073,42 +1061,13 @@ impl IndexedFileTensor {
     }
 
     pub fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
-        if self.field_row_bytes.len() != 1 {
+        if self.num_fields != 1 {
             return Err(LoaderError::InvalidArgument(
-                "index_select_cpu requires a single-field IndexedFileTensor; use index_select_cpu_packed or index_select_cpu_fields"
+                "index_select_cpu requires a single-field IndexedFileTensor; use index_select_cpu_fields"
                     .into(),
             ));
         }
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
-        let validated = engine.validate_indices(indices)?;
-        let expected = validated
-            .len()
-            .checked_mul(self.row_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
-        if dst.len() != expected {
-            return Err(LoaderError::InvalidArgument(format!(
-                "destination buffer size {} != expected {expected}",
-                dst.len()
-            )));
-        }
-        engine.gather_packed(&validated, dst, &[0])
-    }
-
-    pub fn index_select_cpu_packed(
-        &self,
-        indices: &[i64],
-        dst: &mut [u8],
-        field_dst_offs: &[usize],
-    ) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
-        let validated = engine.validate_indices(indices)?;
-        engine.gather_packed(&validated, dst, field_dst_offs)
+        self.index_select_cpu_fields(indices, &mut [dst])
     }
 
     pub fn index_select_cpu_fields(&self, indices: &[i64], dsts: &mut [&mut [u8]]) -> Result<()> {
@@ -1184,7 +1143,7 @@ impl IndexedFileTensor {
         copy_stream: StreamHandle,
         compute_stream: StreamHandle,
     ) -> Result<Option<Arc<GatherJob>>> {
-        if self.field_row_bytes.len() != 1 {
+        if self.num_fields != 1 {
             return Err(LoaderError::InvalidArgument(
                 "index_select_async requires a single-field IndexedFileTensor; use index_select_async_fields"
                     .into(),
@@ -1985,7 +1944,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.num_fields(), 3);
-        assert_eq!(t.field_row_bytes(), &f_bytes);
         assert_eq!(t.row_bytes(), record_bytes);
         assert_eq!(t.total_rows(), total_rows as u64);
         assert_eq!(t.staging_rows(), 4);

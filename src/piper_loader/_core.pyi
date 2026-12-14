@@ -205,14 +205,6 @@ class IndexedFileTensor:
     def row_bytes(self) -> int: ...
     @property
     def staging_rows(self) -> int: ...
-    def index_select_cpu_packed(
-        self,
-        indices_ptr: int,
-        num_indices: int,
-        dst_ptr: int,
-        dst_nbytes: int,
-        field_dst_offs: Sequence[int],
-    ) -> None: ...
     def index_select_cpu_fields(
         self,
         indices_ptr: int,

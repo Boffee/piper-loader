@@ -835,11 +835,28 @@ def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None
         with pytest.raises(ValueError, match="inference tensor"):
             q_table.index_select([0, 1], out=inf_out)
 
+        # Shared slot aliasing bytes of a writable per-row field (e.g. act_per_tensor_scale = scale[0, 0])
+        # must be rejected before either CPU copy or GPU DMA can overwrite it!
+        aliased_scale = torch.tensor([[0.5]], dtype=torch.float32)
+        aliased_out = ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": torch.zeros((1, 128), dtype=torch.uint8),
+                "block_scales": torch.ones((1, 16), dtype=torch.uint8),
+                "scale": aliased_scale,
+                "act_per_tensor_scale": aliased_scale.view(()),
+            },
+            {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+        )
+        with pytest.raises(ValueError, match="overlaps writable"):
+            q_table.index_select([0], out=aliased_out)
+
     # Shared tensor packed inside 64B alignment gap of user-supplied out= must NOT be overwritten
-    # by single_dma on FakeGpuRuntime!
+    # by single_dma on FakeGpuRuntime, while aliasing a writable field is rejected!
     rt = GpuRuntime.fake()
     ring = TicketRing(rt)
     with IndexedFileTensor(tr_ok, device="cpu", tickets=ring) as g_table:
+        with pytest.raises(ValueError, match="overlaps writable"):
+            g_table.index_select_async([0], out=aliased_out)
         # 1-row offsets: bitstreams [0..128), block_scales [128..144), gap [144..192), scale [192..196).
         arena = torch.zeros((196,), dtype=torch.uint8)
         gap_act = arena[144:148].view(torch.float32).view(())
