@@ -246,6 +246,22 @@ impl DirectFileReader {
         )
     }
 
+    /// Execute a batch of ranged file-backed reads into disjoint ranges of `dst` in parallel.
+    pub(crate) fn read_scatter_ranges<'a>(
+        &self,
+        dst: &mut [u8],
+        reads: &[(
+            &'a FileFingerprint,
+            &'a SliceLayout,
+            usize,
+            usize,
+            usize,
+            bool,
+        )],
+    ) -> Result<()> {
+        self.read_scatter_inner(dst, reads.iter().copied())
+    }
+
     fn read_scatter_inner<'a, I>(&self, dst: &mut [u8], reads: I) -> Result<()>
     where
         I: IntoIterator<

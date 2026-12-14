@@ -249,7 +249,7 @@ def _inspect_quantized_shard(
     if spec.ndim < 1 or spec.shape[0] <= 0:
         raise ValueError(f"QuantizedSpec shards must have ndim >= 1 and >= 1 row; got shape {spec.shape}.")
     shard_rows = int(spec.shape[0])
-    shell = spec._build_meta_shell()
+    shell = spec.to_meta()
     cpu_slots = spec._validate_cpu_slots()
     plan0 = shell.row_slice_plan(0, 1, cpu_slots=cpu_slots or None)
     plan1 = shell.row_slice_plan(1, 2, cpu_slots=cpu_slots or None) if shard_rows >= 2 else None

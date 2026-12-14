@@ -1406,3 +1406,122 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
     store.unregister_weight(w).unwrap();
     assert_eq!(store.stats().pinned_entries, 0);
 }
+
+#[test]
+fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1_bytes: Vec<u8> = (0..5000usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let f2_bytes: Vec<u8> = (0..4500usize)
+        .map(|i| ((i * 13 + 11) % 241) as u8)
+        .collect();
+    let p1 = dir.path().join("s1.bin");
+    let p2 = dir.path().join("s2.bin");
+    std::fs::write(&p1, &f1_bytes).unwrap();
+    std::fs::write(&p2, &f2_bytes).unwrap();
+    let fp1 = Arc::new(FileFingerprint::from_path(&p1).unwrap());
+    let fp2 = Arc::new(FileFingerprint::from_path(&p2).unwrap());
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let ring = Arc::new(TicketRing::new(gpu.clone(), 32).unwrap());
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: 8192,
+            max_pageable_bytes: 0,
+            slab_bytes: 8192,
+            bounce_slots: 2,
+            bounce_slot_bytes: 2048,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    // 1. Tight-cover multi-file concatenation (9500B > 2048B bounce slot).
+    let concat_id = store.register_weight(WeightBacking::PackedRecord {
+        record_stride: 9500,
+        fields: vec![
+            PackedField {
+                record_offset: 0,
+                nbytes: 5000,
+                source: PackedFieldSource::File {
+                    fp: Arc::clone(&fp1),
+                    layout: SliceLayout::Contiguous { offset: 0 },
+                    nbytes: 5000,
+                },
+            },
+            PackedField {
+                record_offset: 5000,
+                nbytes: 4500,
+                source: PackedFieldSource::File {
+                    fp: Arc::clone(&fp2),
+                    layout: SliceLayout::Contiguous { offset: 0 },
+                    nbytes: 4500,
+                },
+            },
+        ],
+    });
+    let mut dst = vec![0xAAu8; 9500];
+    let tk = transfer_into(&store, concat_id, &mut dst, StreamHandle(1), &ring, false).unwrap();
+    ring.sync_host(tk).unwrap();
+    assert_eq!(&dst[..5000], &f1_bytes[..]);
+    assert_eq!(&dst[5000..], &f2_bytes[..]);
+    assert_eq!(store.stats().pinned_entries, 0);
+
+    // 2. Padded record with zeroed gap and in-memory tail spanning bounce boundaries.
+    let mem_tail: Vec<u8> = (0..1000usize).map(|i| ((i * 5 + 1) % 256) as u8).collect();
+    let padded_id = store.register_weight(WeightBacking::PackedRecord {
+        record_stride: 6000,
+        fields: vec![
+            PackedField {
+                record_offset: 0,
+                nbytes: 3000,
+                source: PackedFieldSource::File {
+                    fp: Arc::clone(&fp1),
+                    layout: SliceLayout::Contiguous { offset: 100 },
+                    nbytes: 3000,
+                },
+            },
+            PackedField {
+                record_offset: 4000,
+                nbytes: 1000,
+                source: PackedFieldSource::Memory(Arc::new(mem_tail.clone())),
+            },
+        ],
+    });
+    let mut dst2 = vec![0xCCu8; 6000];
+    let tk2 = transfer_into(&store, padded_id, &mut dst2, StreamHandle(1), &ring, false).unwrap();
+    ring.sync_host(tk2).unwrap();
+    assert_eq!(&dst2[..3000], &f1_bytes[100..3100]);
+    assert!(dst2[3000..4000].iter().all(|&b| b == 0));
+    assert_eq!(&dst2[4000..5000], &mem_tail[..]);
+    assert!(dst2[5000..].iter().all(|&b| b == 0));
+
+    // 3. Overlapping fields spanning bounce chunk >= 1 must fail before any DMA touches dst.
+    let overlap_id = store.register_weight(WeightBacking::PackedRecord {
+        record_stride: 6000,
+        fields: vec![
+            PackedField {
+                record_offset: 0,
+                nbytes: 3000,
+                source: PackedFieldSource::File {
+                    fp: Arc::clone(&fp1),
+                    layout: SliceLayout::Contiguous { offset: 0 },
+                    nbytes: 3000,
+                },
+            },
+            PackedField {
+                record_offset: 2500,
+                nbytes: 1000,
+                source: PackedFieldSource::Memory(Arc::new(mem_tail)),
+            },
+        ],
+    });
+    let mut dst3 = vec![0xDDu8; 6000];
+    let reads_before = store.stats().disk_reads;
+    assert!(matches!(
+        transfer_into(&store, overlap_id, &mut dst3, StreamHandle(1), &ring, false),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(dst3.iter().all(|&b| b == 0xDD));
+    assert_eq!(store.stats().disk_reads, reads_before);
+}

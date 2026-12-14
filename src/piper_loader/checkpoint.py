@@ -11,9 +11,12 @@ from typing import NoReturn
 
 import torch
 from piper_kernels.weights import (
+    ConcatSlotSpan,
     GatherSlotSpan,
     QuantizedWeight,
+    SliceSpan,
     SlotSpan,
+    StoragePlan,
     StridedSlotSpan,
     WeightMetadataSpec,
     decode_weight_metadata,
@@ -118,7 +121,7 @@ def _apply_tensor_span(
     return (torch.cat(pieces, dim=0) if pieces else flat.new_empty((0,))).reshape(span.shape)
 
 
-def _apply_slot_span(src: WeightSource, span: object) -> WeightSource:
+def _apply_slot_span(src: WeightSource, span: SliceSpan) -> WeightSource:
     """Apply a `piper_kernels.weights` slice plan span to a `FileSlice` or CPU `Tensor`."""
     if span is None:
         return src
@@ -137,6 +140,30 @@ def _apply_slot_span(src: WeightSource, span: object) -> WeightSource:
         lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
         raw = src._raw.slice_gather_elems(offs, lens, list(span.shape))
     return FileSlice._create(src.index, raw)
+
+
+def _concat_weight_sources(parts: Sequence[WeightSource], *, shape: tuple[int, ...]) -> WeightSource:
+    """Concatenate slot sources along `dim=0` (zero-I/O when all parts are `FileSlice`s)."""
+    if all(isinstance(p, FileSlice) for p in parts):
+        file_parts = [p for p in parts if isinstance(p, FileSlice)]
+        return FileSlice.cat(file_parts, dim=0).reshape(shape)
+    cpu_parts = [
+        p.read_cpu() if isinstance(p, FileSlice) else p.detach().to("cpu").contiguous()
+        for p in parts
+    ]
+    return (
+        cpu_parts[0].clone(memory_format=torch.contiguous_format)
+        if len(cpu_parts) == 1
+        else torch.cat(cpu_parts, dim=0)
+    ).reshape(shape)
+
+
+def _source_cache_key(src: WeightSource) -> object:
+    if isinstance(src, FileSlice):
+        return ("file", src._identity_key(), src.shape, src.dtype)
+    if src.device.type != "meta" and src.numel() > 0:
+        return ("tensor", src.device, int(src.data_ptr()), tuple(src.shape), src.dtype)
+    return ("tensor", id(src))
 
 
 def bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
@@ -168,7 +195,7 @@ def read_bounded_cpu_slot(
 
 @dataclass(frozen=True, slots=True, init=False)
 class FileSlice:
-    """Handle-free byte-layout slice into an opened :class:`SafetensorsIndex`."""
+    """Handle-free byte-layout slice into one or more opened :class:`SafetensorsIndex` files."""
 
     index: SafetensorsIndex
     _raw: _core.TensorSlice
@@ -183,8 +210,12 @@ class FileSlice:
         object.__setattr__(inst, "_raw", raw)
         return inst
 
+    def _identity_key(self) -> _core.SliceIdentity:
+        return self.index._raw.slice_identity(self._raw)
+
     @property
     def file_id(self) -> int:
+        """Index-local file ID of the primary segment (for single-index slices)."""
         return self._raw.file_id
 
     @property
@@ -213,6 +244,20 @@ class FileSlice:
 
     def numel(self) -> int:
         return self._raw.numel()
+
+    @classmethod
+    def cat(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:
+        """Zero-read concatenation of :class:`FileSlice`s along ``dim=0`` (across shards/files)."""
+        if isinstance(slices, (str, bytes)) or not isinstance(slices, Sequence) or not slices:
+            raise ValueError("FileSlice.cat() expects a non-empty sequence of FileSlice.")
+        for idx, sl in enumerate(slices):
+            if not isinstance(sl, FileSlice):
+                raise TypeError(
+                    f"FileSlice.cat() entry {idx} must be a FileSlice; got {type(sl).__name__}."
+                )
+        d = _require_int(dim, "dim")
+        raw = _core.TensorSlice.cat([(sl.index._raw, sl._raw) for sl in slices], d)
+        return cls._create(slices[0].index, raw)
 
     def reshape(self, *shape: int | Sequence[int]) -> FileSlice:
         """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
@@ -245,6 +290,14 @@ class FileSlice:
         resolved = _resolve_split_sizes(sizes, self.shape[norm_dim])
         return tuple(
             FileSlice._create(self.index, s) for s in self._raw.split(resolved, norm_dim)
+        )
+
+    def unbind(self, dim: int = 0) -> tuple[FileSlice, ...]:
+        """Zero-read unbind along ``dim`` (removes ``dim``, matching ``torch.Tensor.unbind``)."""
+        norm_dim = _normalize_dim(dim, self.ndim)
+        out_shape = (*self.shape[:norm_dim], *self.shape[norm_dim + 1 :])
+        return tuple(
+            self.narrow(norm_dim, idx, 1).reshape(out_shape) for idx in range(self.shape[norm_dim])
         )
 
     def read_bytes(self, *, max_bytes: int | None = None) -> bytes:
@@ -334,10 +387,28 @@ class QuantizedSpec:
     def _resolve_logical_meta(self) -> tuple[tuple[int, ...], torch.dtype]:
         cached = self._logical_meta
         if cached is None:
-            shell = self._build_meta_shell()
+            shell = self.to_meta()
             cached = (tuple(int(d) for d in shell.shape), shell.dtype)
             object.__setattr__(self, "_logical_meta", cached)
         return cached
+
+    @classmethod
+    def from_weight(
+        cls,
+        weight: QuantizedWeight,
+        *,
+        active_type: type[torch.Tensor] | None = None,
+    ) -> QuantizedSpec:
+        """Build a :class:`QuantizedSpec` zero-copy around an in-memory :class:`QuantizedWeight`."""
+        if not isinstance(weight, QuantizedWeight):
+            raise TypeError(f"weight must be a QuantizedWeight; got {type(weight).__name__}.")
+        storage, metadata = weight.as_storage()
+        return cls(
+            wrapper_type=type(weight),
+            storage=storage,
+            metadata=dict(metadata),
+            active_type=active_type,
+        )
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -366,15 +437,24 @@ class QuantizedSpec:
     def needs_transcode(self) -> bool:
         return self.resolved_active_type is not self.wrapper_type
 
-    def _build_meta_shell(self) -> QuantizedWeight:
-        """Construct a zero-VRAM, zero-I/O `meta` wrapper shell."""
+    def _to_meta_cached(self, shared: dict[object, torch.Tensor] | None = None) -> QuantizedWeight:
         with torch.inference_mode(False):
-            meta_slots = {
-                name: torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
-                for name, src in self.storage.items()
-            }
-            shell = self.wrapper_type.from_storage(meta_slots, dict(self.metadata))
-        return shell
+            meta_slots: dict[str, torch.Tensor] = {}
+            for name, src in self.storage.items():
+                if shared is None:
+                    meta_slots[name] = torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
+                else:
+                    key = _source_cache_key(src)
+                    buf = shared.get(key)
+                    if buf is None:
+                        buf = torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
+                        shared[key] = buf
+                    meta_slots[name] = buf
+            return self.wrapper_type.from_storage(meta_slots, dict(self.metadata))
+
+    def to_meta(self) -> QuantizedWeight:
+        """Construct a zero-VRAM, zero-I/O ``meta`` :class:`QuantizedWeight` shell."""
+        return self._to_meta_cached()
 
     def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
@@ -392,9 +472,78 @@ class QuantizedSpec:
         """Validate required untrusted host metadata slots via an all-`meta` shell."""
         resolved = self._read_cpu_slots() if cpu_slots is None else dict(cpu_slots)
         if resolved:
-            shell = self._build_meta_shell()
-            shell.validate_cpu_slots(resolved)
+            self.to_meta().validate_cpu_slots(resolved)
         return resolved or {}
+
+    def read_cpu(self, *, max_bytes: int | None = None) -> QuantizedWeight:
+        """Read all storage slots to CPU, validate CPU metadata slots, and wrap zero-copy."""
+        limit = None if max_bytes is None else _require_nonneg_int(max_bytes, "max_bytes")
+        total_bytes = sum(src.nbytes for src in self.storage.values())
+        if limit is not None and total_bytes > limit:
+            raise ValueError(
+                f"{self.wrapper_type.__name__} storage byte size ({total_bytes}) exceeds "
+                f"max_bytes limit ({limit})."
+            )
+        with torch.inference_mode(False):
+            cpu_slots = self._validate_cpu_slots()
+            bufs: dict[str, torch.Tensor] = {}
+            for name, src in self.storage.items():
+                if name in cpu_slots:
+                    bufs[name] = cpu_slots[name]
+                elif isinstance(src, FileSlice):
+                    bufs[name] = src.read_cpu(max_bytes=limit)
+                else:
+                    detached = src.detach()
+                    bufs[name] = (
+                        detached
+                        if detached.device.type == "cpu" and detached.is_contiguous()
+                        else detached.to("cpu").contiguous()
+                    )
+            return self.wrapper_type.from_storage(bufs, dict(self.metadata))
+
+    @classmethod
+    def _materialize_plan(
+        cls,
+        specs: Sequence[QuantizedSpec],
+        plan: StoragePlan,
+        *,
+        active_type: type[torch.Tensor] | None,
+    ) -> QuantizedSpec:
+        with torch.inference_mode(False):
+            new_storage: dict[str, WeightSource] = {}
+            wname = specs[0].wrapper_type.__name__
+            for name, slot_spec in plan.slots.items():
+                if isinstance(slot_spec, torch.Tensor):
+                    new_storage[name] = slot_spec
+                elif isinstance(slot_spec, ConcatSlotSpan):
+                    parts: list[WeightSource] = []
+                    for idx, span in slot_spec.parts:
+                        if name not in specs[idx].storage:
+                            raise RuntimeError(
+                                f"{wname} storage plan referenced unknown slot {name!r} on input {idx}."
+                            )
+                        parts.append(_apply_slot_span(specs[idx].storage[name], span))
+                    new_storage[name] = _concat_weight_sources(parts, shape=slot_spec.shape)
+                else:
+                    if name not in specs[0].storage:
+                        raise RuntimeError(
+                            f"{wname} storage plan referenced unknown slot {name!r}."
+                        )
+                    new_storage[name] = _apply_slot_span(specs[0].storage[name], slot_spec)
+            # Keep all in-memory tensor slots on a consistent device (never mix CPU + CUDA).
+            if any(
+                isinstance(v, torch.Tensor) and v.device.type == "cpu"
+                for v in new_storage.values()
+            ):
+                for name, val in new_storage.items():
+                    if isinstance(val, torch.Tensor) and val.device.type != "cpu":
+                        new_storage[name] = val.detach().to("cpu").contiguous()
+            return cls(
+                wrapper_type=specs[0].wrapper_type,
+                storage=new_storage,
+                metadata=dict(plan.metadata),
+                active_type=active_type,
+            )
 
     def _apply_slice_plan(
         self,
@@ -411,25 +560,13 @@ class QuantizedSpec:
             plan = shell.col_slice_plan(start, end, cpu_slots=cpu_slots)
         else:
             raise ValueError(f"QuantizedSpec slicing only supports dim 0 or 1; got dim={norm_dim}.")
-        new_storage: dict[str, WeightSource] = {}
-        for name, span in plan.slots.items():
-            if name not in self.storage:
-                raise RuntimeError(
-                    f"{self.wrapper_type.__name__} slice plan referenced unknown slot {name!r}."
-                )
-            new_storage[name] = _apply_slot_span(self.storage[name], span)
-        return QuantizedSpec(
-            wrapper_type=self.wrapper_type,
-            storage=new_storage,
-            metadata=dict(plan.metadata),
-            active_type=self.active_type,
-        )
+        return QuantizedSpec._materialize_plan((self,), plan, active_type=self.active_type)
 
     def narrow(self, dim: int, start: int, length: int) -> QuantizedSpec:
         """Format-agnostic row (`dim=0`) or column (`dim=1`) shard via `piper-kernels` slice plans."""
         s = _require_nonneg_int(start, "start")
         ln = _require_nonneg_int(length, "length")
-        shell = self._build_meta_shell()
+        shell = self.to_meta()
         norm_dim = _normalize_dim(dim, int(shell.ndim))
         if norm_dim not in (0, 1):
             raise ValueError(f"QuantizedSpec.narrow() only supports dim 0 or 1; got dim={dim}.")
@@ -438,7 +575,7 @@ class QuantizedSpec:
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedSpec, ...]:
         """Format-agnostic split along `dim=0` or `dim=1`, reading any CPU metadata slot once."""
-        shell = self._build_meta_shell()
+        shell = self.to_meta()
         norm_dim = _normalize_dim(dim, int(shell.ndim))
         if norm_dim not in (0, 1):
             raise ValueError(f"QuantizedSpec.split() only supports dim 0 or 1; got dim={dim}.")
@@ -455,6 +592,75 @@ class QuantizedSpec:
             parts.append(self._apply_slice_plan(shell, cpu_slots, norm_dim, cursor, sz))
             cursor += sz
         return tuple(parts)
+
+    def unbind(self, dim: int = 0) -> tuple[QuantizedSpec, ...]:
+        """Format-agnostic zero-payload-I/O 3-D→2-D unbind along ``dim=0`` via ``slot_slice_plans``."""
+        shell = self.to_meta()
+        norm_dim = _normalize_dim(dim, int(shell.ndim))
+        if norm_dim != 0:
+            raise ValueError(f"QuantizedSpec.unbind() only supports dim=0; got dim={dim}.")
+        if shell.ndim != 3:
+            shell.slot_slice_plans()
+        cpu_slots = self._read_cpu_slots()
+        plans = shell.slot_slice_plans(cpu_slots=cpu_slots)
+        return tuple(
+            QuantizedSpec._materialize_plan((self,), plan, active_type=self.active_type)
+            for plan in plans
+        )
+
+    def align_storage_layout(self, target: QuantizedSpec | QuantizedWeight) -> QuantizedSpec:
+        """Align storage layout to ``target`` with zero payload I/O (returns ``self`` if matching)."""
+        if isinstance(target, QuantizedSpec):
+            target_meta = target.to_meta()
+        elif isinstance(target, QuantizedWeight):
+            target_meta = target
+        else:
+            raise TypeError(
+                f"target must be a QuantizedSpec or QuantizedWeight; got {type(target).__name__}."
+            )
+        with torch.inference_mode(False):
+            plan = self.to_meta().align_storage_layout_plan(target_meta)
+            if plan is None:
+                return self
+            return QuantizedSpec._materialize_plan(
+                (self,), plan, active_type=self.active_type
+            )
+
+    @classmethod
+    def cat(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec:
+        """Format-agnostic concatenation of 2-D :class:`QuantizedSpec`s along ``dim=0``.
+
+        Zero-payload-I/O when all inputs are file-backed; mixed file/tensor inputs materialize
+        their concatenated slot on CPU.
+        """
+        if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence) or not specs:
+            raise ValueError("QuantizedSpec.cat() expects a non-empty sequence of QuantizedSpec.")
+        for idx, sp in enumerate(specs):
+            if not isinstance(sp, QuantizedSpec):
+                raise TypeError(
+                    f"QuantizedSpec.cat() entry {idx} must be a QuantizedSpec; got {type(sp).__name__}."
+                )
+        d = _require_int(dim, "dim")
+        active_type = specs[0].active_type
+        for idx, sp in enumerate(specs[1:], start=1):
+            if sp.active_type is not active_type:
+                raise ValueError(
+                    f"QuantizedSpec.cat() entry {idx} active_type {sp.active_type!r} "
+                    f"!= entry 0 active_type {active_type!r}."
+                )
+        shared_meta: dict[object, torch.Tensor] = {}
+        shells = [sp._to_meta_cached(shared_meta) for sp in specs]
+        # Fail fast on obvious cross-format/rank mismatches before reading any CPU metadata slots.
+        if (
+            any(sp.wrapper_type is not specs[0].wrapper_type for sp in specs[1:])
+            or any(sh.ndim != 2 for sh in shells)
+            or d not in (-2, 0)
+        ):
+            QuantizedWeight.cat_plan(shells, dim=d)
+        with torch.inference_mode(False):
+            cpu_slots = [sp._read_cpu_slots() for sp in specs]
+            plan = QuantizedWeight.cat_plan(shells, dim=d, cpu_slots=cpu_slots)
+            return cls._materialize_plan(specs, plan, active_type=active_type)
 
 
 CheckpointValue = WeightSource | QuantizedSpec

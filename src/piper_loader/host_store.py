@@ -278,8 +278,7 @@ class HostStore:
     def register_cached(self, source: WeightSource) -> int:
         """Idempotently register `source` (reusing its `weight_id` across shared loaders/adapters)."""
         if isinstance(source, FileSlice):
-            file_ident = source.index._raw.file_identity(source.file_id)
-            key: tuple[object, ...] = ("file", file_ident, source._raw.layout_key())
+            key: tuple[object, ...] = ("file", source._identity_key())
             with self._source_cache_lock:
                 wid = self._source_cache.get(key)
                 if wid is None:

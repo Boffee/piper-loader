@@ -27,5 +27,7 @@ pub use indexed_io::{
 };
 pub use io_pool::{IoPool, WorkerScratch};
 pub use row_cache::{RowCacheStats, S3FifoRowCache};
-pub use safetensors::{DType, FileFingerprint, SafetensorsIndex, SliceLayout, TensorSlice};
+pub use safetensors::{
+    DType, FileFingerprint, FileSegment, SafetensorsIndex, SliceLayout, TensorSlice,
+};
 pub use ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};

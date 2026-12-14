@@ -225,8 +225,7 @@ def _require_plain(value: object, label: str) -> WeightSource:
 
 def _normalize_quantized(value: object, label: str) -> QuantizedSpec:
     if isinstance(value, QuantizedWeight):
-        storage_map, metadata = value.as_storage()
-        return QuantizedSpec(wrapper_type=type(value), storage=storage_map, metadata=dict(metadata))
+        return QuantizedSpec.from_weight(value)
     if not isinstance(value, QuantizedSpec):
         raise TypeError(f"{label} expected QuantizedSpec or QuantizedWeight; got {type(value).__name__}.")
     if value.active_type is not None and value.active_type is not value.wrapper_type:

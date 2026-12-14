@@ -4,6 +4,21 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Added zero-read `FileSlice.unbind(dim=0)` and multi-segment `FileSlice.cat(slices, dim=0)`
+  (owned in Rust `TensorSlice` with adjacent-segment coalescing, zero CPU RAM copies, and direct
+  bounce-ring/scatter streaming), plus zero-payload-I/O format-agnostic `QuantizedSpec` methods
+  `unbind(dim=0)`, `cat(specs, dim=0)`, `align_storage_layout(target)`, `read_cpu(max_bytes=None)`,
+  `to_meta()`, and `from_weight(weight, active_type=None)` so MoE and projection-fusing callers
+  can slice, concatenate, and align weights on SSD bookmarks without importing format-specific
+  `piper-kernels` weight subclasses (#60).
+
+### Changed
+
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc7,<0.11` (adopting unified
+  `StoragePlan`, `QuantizedWeight.cat_plan()`, and `QuantizedWeight.align_storage_layout_plan()`).
+
 ## [0.2.0rc4] - 2026-12-13
 
 ### Added

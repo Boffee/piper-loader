@@ -779,6 +779,73 @@ struct ParsedField {
     shards: Vec<ShardEntry>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_shard_segment(
+    shard_idx: usize,
+    fp: &FileFingerprint,
+    layout: &SliceLayout,
+    rows: u64,
+    row_bytes: usize,
+    direct_io: bool,
+    file_map: &mut HashMap<FileFingerprint, u32>,
+    opened_files: &mut Vec<OpenedShardFile>,
+    shard_entries: &mut Vec<ShardEntry>,
+    total_rows: &mut u64,
+) -> Result<()> {
+    let (base_offset, row_stride_bytes) = match layout {
+        SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
+        SliceLayout::Strided2D {
+            offset,
+            chunk_bytes,
+            stride_bytes,
+            num_chunks,
+        } if *chunk_bytes == row_bytes && *num_chunks as u64 == rows => (*offset, *stride_bytes),
+        _ => {
+            return Err(LoaderError::InvalidArgument(format!(
+                "shard {shard_idx} must be row-contiguous (contiguous or dim-1 strided 2-D)"
+            )));
+        }
+    };
+    if rows > 0 {
+        let last_off = (rows - 1)
+            .checked_mul(row_stride_bytes)
+            .and_then(|d| base_offset.checked_add(d))
+            .and_then(|o| o.checked_add(row_bytes as u64))
+            .ok_or_else(|| LoaderError::InvalidArgument("shard offset overflowed".into()))?;
+        if last_off > fp.len {
+            return Err(LoaderError::Checkpoint(format!(
+                "shard {shard_idx} end {last_off} exceeds file length {}",
+                fp.len
+            )));
+        }
+    }
+    let file_idx = match file_map.get(fp) {
+        Some(&idx) => idx,
+        None => {
+            let idx = u32::try_from(opened_files.len())
+                .map_err(|_| LoaderError::InvalidArgument("too many shard files".into()))?;
+            opened_files.push(OpenedShardFile::open(fp.clone(), direct_io)?);
+            file_map.insert(fp.clone(), idx);
+            idx
+        }
+    };
+    if rows > 0 {
+        let end_row = (*total_rows)
+            .checked_add(rows)
+            .filter(|&r| usize::try_from(r).is_ok())
+            .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
+        shard_entries.push(ShardEntry {
+            start_row: *total_rows,
+            end_row,
+            file_idx,
+            base_offset,
+            row_stride_bytes,
+        });
+        *total_rows = end_row;
+    }
+    Ok(())
+}
+
 fn parse_field_shards(
     shards: &[(FileFingerprint, TensorSlice)],
     direct_io: bool,
@@ -812,59 +879,50 @@ fn parse_field_shards(
                 "shard {i} dtype/trailing shape does not match shard 0"
             )));
         }
-        let rows = slice.shape[0] as u64;
-        let (base_offset, row_stride_bytes) = match &slice.layout {
-            SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
-            SliceLayout::Strided2D {
-                offset,
-                chunk_bytes,
-                stride_bytes,
-                num_chunks,
-            } if *chunk_bytes == row_bytes && *num_chunks == slice.shape[0] => {
-                (*offset, *stride_bytes)
+        if let Some(segs) = &slice.segments {
+            let mut seg_rows_sum = 0u64;
+            for seg in segs.iter() {
+                if !seg.nbytes.is_multiple_of(row_bytes as u64) {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "shard {i} multi-segment FileSlice segments must align to whole dim-0 rows"
+                    )));
+                }
+                let seg_rows = seg.nbytes / (row_bytes as u64);
+                seg_rows_sum = seg_rows_sum
+                    .checked_add(seg_rows)
+                    .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
+                push_shard_segment(
+                    i,
+                    seg.fp.as_ref(),
+                    &seg.layout,
+                    seg_rows,
+                    row_bytes,
+                    direct_io,
+                    file_map,
+                    opened_files,
+                    &mut shard_entries,
+                    &mut total_rows,
+                )?;
             }
-            _ => {
+            if seg_rows_sum != slice.shape[0] as u64 {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "shard {i} must be row-contiguous (contiguous or dim-1 strided 2-D)"
+                    "shard {i} segment row sum ({seg_rows_sum}) != slice rows ({})",
+                    slice.shape[0]
                 )));
             }
-        };
-        if rows > 0 {
-            let last_off = (rows - 1)
-                .checked_mul(row_stride_bytes)
-                .and_then(|d| base_offset.checked_add(d))
-                .and_then(|o| o.checked_add(row_bytes as u64))
-                .ok_or_else(|| LoaderError::InvalidArgument("shard offset overflowed".into()))?;
-            if last_off > fp.len {
-                return Err(LoaderError::Checkpoint(format!(
-                    "shard {i} end {last_off} exceeds file length {}",
-                    fp.len
-                )));
-            }
-        }
-        let file_idx = match file_map.get(fp) {
-            Some(&idx) => idx,
-            None => {
-                let idx = u32::try_from(opened_files.len())
-                    .map_err(|_| LoaderError::InvalidArgument("too many shard files".into()))?;
-                opened_files.push(OpenedShardFile::open(fp.clone(), direct_io)?);
-                file_map.insert(fp.clone(), idx);
-                idx
-            }
-        };
-        if rows > 0 {
-            let end_row = total_rows
-                .checked_add(rows)
-                .filter(|&r| usize::try_from(r).is_ok())
-                .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
-            shard_entries.push(ShardEntry {
-                start_row: total_rows,
-                end_row,
-                file_idx,
-                base_offset,
-                row_stride_bytes,
-            });
-            total_rows = end_row;
+        } else {
+            push_shard_segment(
+                i,
+                fp,
+                &slice.layout,
+                slice.shape[0] as u64,
+                row_bytes,
+                direct_io,
+                file_map,
+                opened_files,
+                &mut shard_entries,
+                &mut total_rows,
+            )?;
         }
     }
     Ok(ParsedField {
@@ -2080,5 +2138,52 @@ mod tests {
 
         t.close().unwrap();
         assert_eq!(fake.stats().registered_regions, 0);
+    }
+
+    #[test]
+    fn core_indexed_file_tensor_expands_multi_segment_cat_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("s1.safetensors");
+        let p2 = dir.path().join("s2.safetensors");
+        let a_bytes: Vec<u8> = (0..6 * 8).map(|x| x as u8).collect();
+        let b_bytes: Vec<u8> = (100..100 + 4 * 8).map(|x| x as u8).collect();
+        write_st(&p1, "U8", &[6, 8], &a_bytes);
+        write_st(&p2, "U8", &[4, 8], &b_bytes);
+        let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
+        let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
+        let fp1 = idx1.file(0).unwrap().clone();
+        let cat = TensorSlice::cat(
+            &[
+                (&idx1, idx1.get("w").unwrap()),
+                (&idx2, idx2.get("w").unwrap()),
+            ],
+            0,
+        )
+        .unwrap();
+
+        let table = IndexedFileTensor::new(
+            vec![(fp1.clone(), cat.clone())],
+            None,
+            IndexedFileTensorConfig::default(),
+        )
+        .unwrap();
+        let mut out = vec![0u8; 3 * 8];
+        table.index_select_cpu(&[0, 5, 9], &mut out).unwrap();
+        assert_eq!(&out[0..8], &a_bytes[0..8]);
+        assert_eq!(&out[8..16], &a_bytes[5 * 8..6 * 8]);
+        assert_eq!(&out[16..24], &b_bytes[3 * 8..4 * 8]);
+
+        // Also narrowed exclusively into the second file while carrying fp1 as outer fp.
+        let only_b = cat.narrow(0, 6, 4).unwrap();
+        let table_b = IndexedFileTensor::new(
+            vec![(fp1, only_b)],
+            None,
+            IndexedFileTensorConfig::default(),
+        )
+        .unwrap();
+        let mut out_b = vec![0u8; 2 * 8];
+        table_b.index_select_cpu(&[0, 3], &mut out_b).unwrap();
+        assert_eq!(&out_b[0..8], &b_bytes[0..8]);
+        assert_eq!(&out_b[8..16], &b_bytes[3 * 8..4 * 8]);
     }
 }
