@@ -328,30 +328,43 @@ impl S3FifoRowCache {
     }
 
     #[inline]
-    pub fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
-        debug_assert_eq!(dst.len(), self.row_bytes);
+    pub fn get_slice(&mut self, key: u64) -> Option<&[u8]> {
         if self.capacity == 0 {
-            return false;
+            return None;
         }
         let Some(st) = self.storage.as_mut() else {
             self.misses += 1;
-            return false;
+            return None;
         };
         if let Some(slot) = st.lookup(key, self.hash_seed) {
             let s = slot as usize;
             st.freq[s] = (st.freq[s] + 1).min(3);
             let off = s * self.row_bytes;
-            dst.copy_from_slice(&st.slab[off..off + self.row_bytes]);
             self.hits += 1;
-            true
+            Some(&st.slab[off..off + self.row_bytes])
         } else {
             self.misses += 1;
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
+        debug_assert_eq!(dst.len(), self.row_bytes);
+        if let Some(src) = self.get_slice(key) {
+            dst.copy_from_slice(src);
+            true
+        } else {
             false
         }
     }
 
     pub fn insert(&mut self, key: u64, src: &[u8]) {
-        debug_assert_eq!(src.len(), self.row_bytes);
+        assert_eq!(src.len(), self.row_bytes);
+        self.insert_with(key, |dst| dst.copy_from_slice(src));
+    }
+
+    pub fn insert_with(&mut self, key: u64, fill: impl FnOnce(&mut [u8])) {
         if self.capacity == 0 {
             return;
         }
@@ -397,17 +410,28 @@ impl S3FifoRowCache {
             )
         };
 
+        // Guard against a panicking `fill` leaving a popped/allocated slot orphaned.
+        struct UnwindReset<'a>(&'a mut S3FifoRowCache);
+        impl Drop for UnwindReset<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let guard = UnwindReset(self);
         let s = slot as usize;
-        let off = s * self.row_bytes;
-        st.slab[off..off + self.row_bytes].copy_from_slice(src);
+        let off = s * guard.0.row_bytes;
+        let row_bytes = guard.0.row_bytes;
+        let st = guard.0.storage.as_mut().expect("storage initialized");
+        fill(&mut st.slab[off..off + row_bytes]);
         st.keys[s] = key;
         st.freq[s] = 0;
-        st.insert_bucket(key, slot, self.hash_seed);
-        if self.small_cap == 0 {
+        st.insert_bucket(key, slot, guard.0.hash_seed);
+        if guard.0.small_cap == 0 {
             st.main.push_back(slot);
         } else {
             st.small.push_back(slot);
         }
+        std::mem::forget(guard);
     }
 
     #[must_use]
@@ -574,5 +598,15 @@ mod tests {
             assert!(cache.get_copy(k, &mut buf));
             assert_eq!(buf, row_data(k, 32).as_slice());
         }
+
+        // A panic inside `insert_with` resets storage cleanly instead of corrupting invariants.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.insert_with(99, |_| panic!("boom"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(cache.stats().cached_rows, 0);
+        assert!(cache.storage.is_none());
+        cache.insert(42, &row_data(42, 32));
+        assert!(cache.get_copy(42, &mut buf) && buf == row_data(42, 32).as_slice());
     }
 }

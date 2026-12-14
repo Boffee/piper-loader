@@ -6,6 +6,11 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- `IndexedFileTensor` now accepts single or dim-0 sharded fixed-row `QuantizedSpec`s (such as
+  uniform-bitrate `ConvRotTrellisTensor` and `ConvRotInt8Tensor`) format-agnostically via
+  `QuantizedWeight.row_slice_plan()`, gathering all per-row storage slots through one unified
+  multi-field Rust `io_uring`/IOCP/`S3FifoRowCache` engine with single-DMA H2D into contiguous
+  packed `QuantizedWeight` outputs (including static `out=` reuse for split CUDA/HIP Graphs).
 - Added `PageCache.close()` and `PageCache.is_closed`, matching `WeightCache` and
   `IndexedFileTensor` lifecycle conventions (and `PageCache.__exit__` now calls `close()`).
 - Added `IndexedFileTensor.clear_idle()`, dropping cached rows in `S3FifoRowCache` (returning

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from piper_loader import (
     CheckpointError,
@@ -17,8 +18,11 @@ from piper_loader import (
     HostStore,
     IndexedFileTensor,
     IndexedFileTensorStats,
+    QuantizedSpec,
     SafetensorsIndex,
     TicketRing,
+    open_checkpoint,
+    prepare_quantized_export,
 )
 from tests._helpers import GPU, MULTI_GPU, save_file
 
@@ -651,3 +655,295 @@ def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> 
         t1.close()
     finally:
         torch.cuda.set_device(0)
+
+
+def _save_quantized_shards(
+    tmp_path: Path,
+    weights: list[ConvRotTrellisTensor | ConvRotInt8Tensor],
+    name: str = "ple",
+) -> list[QuantizedSpec]:
+    specs: list[QuantizedSpec] = []
+    for i, w in enumerate(weights):
+        flat, meta = prepare_quantized_export({name: w})
+        ckpt = tmp_path / f"{name}_shard_{i}.safetensors"
+        save_file(flat, ckpt, metadata=meta)
+        folded = open_checkpoint(ckpt)
+        sp = folded[name]
+        assert isinstance(sp, QuantizedSpec)
+        specs.append(sp)
+    return specs
+
+
+def _make_uniform_trellis(
+    rows: int,
+    *,
+    blocks: int = 16,
+    bytes_per_block: int = 8,
+    seed: int = 0,
+    act_scale: float | None = None,
+) -> ConvRotTrellisTensor:
+    gen = torch.Generator().manual_seed(seed)
+    storage: dict[str, torch.Tensor] = {
+        "bitstreams": torch.randint(0, 256, (rows, blocks * bytes_per_block), dtype=torch.uint8, generator=gen),
+        "block_scales": torch.randint(1, 200, (rows, blocks), dtype=torch.uint8, generator=gen),
+        "scale": torch.rand((rows, 1), dtype=torch.float32, generator=gen) * 0.1 + 0.01,
+    }
+    if act_scale is not None:
+        storage["act_per_tensor_scale"] = torch.tensor(act_scale, dtype=torch.float32)
+    return ConvRotTrellisTensor.from_storage(
+        storage,
+        {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+    )
+
+
+def _make_convrot_int8(rows: int, cols: int = 256, *, seed: int = 0) -> ConvRotInt8Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    return ConvRotInt8Tensor.from_storage(
+        {
+            "qdata": torch.randint(-120, 120, (rows, cols), dtype=torch.int8, generator=gen),
+            "scale": torch.rand((rows, 1), dtype=torch.float32, generator=gen) * 0.05 + 0.01,
+        },
+        {"group_size": 16, "dtype": torch.bfloat16},
+    )
+
+
+def test_indexed_file_tensor_quantized_trellis_and_int8_cpu_and_fake_gpu(tmp_path: Path) -> None:
+    """Uniform sharded ConvRotTrellisTensor + ConvRotInt8Tensor gather via single-DMA FakeGPU & CPU."""
+    tr_shards = [
+        _make_uniform_trellis(5, seed=71, act_scale=0.25),
+        _make_uniform_trellis(7, seed=72, act_scale=0.25),
+    ]
+    tr_specs = _save_quantized_shards(tmp_path / "tr", tr_shards, name="ple")
+    ref_tr_deq = torch.cat([w.dequantize() for w in tr_shards], dim=0)
+
+    # 1. CPU sharded uniform Trellis with shared act_per_tensor_scale.
+    with IndexedFileTensor(tr_specs, device="cpu", cache_bytes=8192) as table:
+        assert table.shape == (12, 256) and table.dtype is torch.bfloat16 and table.ndim == 2
+        assert table.numel() == 12 * 256
+        assert table.row_bytes == 128 + 16 + 4
+        assert table.stats.open_files == 2  # shared FDs deduped across all 3 fields
+
+        q = [11, 0, 5, 0, 4, 11, 8]
+        got = table.index_select(q)
+        assert isinstance(got, ConvRotTrellisTensor)
+        assert torch.equal(got.dequantize(), ref_tr_deq[q])
+
+        # Empty index_select returns valid 0-row ConvRotTrellisTensor.
+        empty = table.index_select([])
+        assert isinstance(empty, ConvRotTrellisTensor) and empty.shape == (0, 256)
+
+        # User-supplied separate-storage out= works cleanly on CPU.
+        custom_out = _make_uniform_trellis(len(q), seed=99, act_scale=0.25)
+        assert table.index_select(q, out=custom_out) is custom_out
+        assert torch.equal(custom_out.dequantize(), ref_tr_deq[q])
+
+    # 2. FakeGpuRuntime async: packed single-DMA (h2d_calls == 1) on out=None & reused out=.
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt)
+    with IndexedFileTensor(
+        tr_specs,
+        device="cpu",
+        tickets=ring,
+        cache_bytes=8192,
+        staging_bytes=4 * (128 + 16 + 4) + 128,
+    ) as gpu_table:
+        assert gpu_table.staging_rows == 4
+        h2d_before = rt.fake_stats()["h2d_calls"]
+        static_q = gpu_table.wait(gpu_table.index_select_async([11, 5, 0]))
+        assert isinstance(static_q, ConvRotTrellisTensor)
+        assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
+        assert torch.equal(static_q.dequantize(), ref_tr_deq[[11, 5, 0]])
+
+        # Reusing returned QuantizedWeight as out= still hits single-DMA fast path!
+        h2d_reuse = rt.fake_stats()["h2d_calls"]
+        assert gpu_table.wait(gpu_table.index_select_async([2, 7, 9], out=static_q)) is static_q
+        assert rt.fake_stats()["h2d_calls"] - h2d_reuse == 1
+        assert torch.equal(static_q.dequantize(), ref_tr_deq[[2, 7, 9]])
+
+        # Multi-chunk (> staging_rows=4) & clear_idle recovery.
+        big_q = [11, 0, 5, 2, 8, 10, 1]
+        big_got = gpu_table.wait(gpu_table.index_select_async(big_q))
+        assert torch.equal(big_got.dequantize(), ref_tr_deq[big_q])
+        gpu_table.clear_idle()
+        assert gpu_table.stats.cache_cached_rows == 0 and rt.fake_stats()["registered_regions"] == 0
+        assert torch.equal(gpu_table.wait(gpu_table.index_select_async([0, 6])).dequantize(), ref_tr_deq[[0, 6]])
+
+    # 3. ConvRotInt8Tensor works identically through the same format-agnostic row_slice_plan path.
+    i8_shards = [_make_convrot_int8(4, seed=81), _make_convrot_int8(6, seed=82)]
+    i8_specs = _save_quantized_shards(tmp_path / "i8", i8_shards, name="emb")
+    ref_i8_deq = torch.cat([w.dequantize() for w in i8_shards], dim=0)
+    with IndexedFileTensor(i8_specs, device="cpu", cache_bytes=4096) as i8_table:
+        got_i8 = i8_table.index_select([9, 3, 4, 0, 9])
+        assert isinstance(got_i8, ConvRotInt8Tensor)
+        assert torch.equal(got_i8.dequantize(), ref_i8_deq[[9, 3, 4, 0, 9]])
+
+
+def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None:
+    tr_ok = _save_quantized_shards(
+        tmp_path / "ok", [_make_uniform_trellis(4, seed=1, act_scale=0.5)], name="ple"
+    )[0]
+    tr_diff_shared = _save_quantized_shards(
+        tmp_path / "diff", [_make_uniform_trellis(4, seed=2, act_scale=0.75)], name="ple"
+    )[0]
+    i8_spec = _save_quantized_shards(tmp_path / "i8", [_make_convrot_int8(4, seed=3)], name="emb")[0]
+
+    # Variable-row Trellis (with row_offsets) must be rejected cleanly up front.
+    var_trellis = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": torch.zeros((28 * 16,), dtype=torch.uint8),
+            "block_scales": torch.ones((4, 16), dtype=torch.uint8),
+            "scale": torch.ones((4, 1), dtype=torch.float32),
+            "row_offsets": torch.tensor([0, 8, 12, 20, 28], dtype=torch.int32),
+        },
+        {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+    )
+    var_spec = _save_quantized_shards(tmp_path / "var", [var_trellis], name="var")[0]
+    with pytest.raises(ValueError, match="fixed-row"):
+        IndexedFileTensor(var_spec)
+
+    # Reject mixed FileSlice/QuantizedSpec, active_type transcode, mismatched shards, and bad out=.
+    raw_slice = tr_ok.storage["bitstreams"]
+    assert isinstance(raw_slice, FileSlice)
+    with pytest.raises(ValueError, match="cannot mix"):
+        IndexedFileTensor([raw_slice, tr_ok])  # type: ignore[list-item]
+    transcode_spec = QuantizedSpec(
+        wrapper_type=tr_ok.wrapper_type,
+        storage=tr_ok.storage,
+        metadata=tr_ok.metadata,
+        active_type=torch.Tensor,
+    )
+    with pytest.raises(ValueError, match="zero-copy"):
+        IndexedFileTensor(transcode_spec)
+    with pytest.raises(ValueError, match="shared slot"):
+        IndexedFileTensor([tr_ok, tr_diff_shared])
+    with pytest.raises(ValueError, match="does not match"):
+        IndexedFileTensor([tr_ok, i8_spec])
+
+    with IndexedFileTensor(tr_ok) as q_table, IndexedFileTensor(raw_slice) as p_table:
+        with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
+            q_table.index_select([0, 1], out=torch.empty((2, 256), dtype=torch.bfloat16))
+        with pytest.raises(TypeError, match=r"dense torch\.Tensor"):
+            p_table.index_select([0, 1], out=_make_uniform_trellis(2, act_scale=0.5))
+        with pytest.raises(ValueError, match="shared slot"):
+            q_table.index_select([0, 1], out=_make_uniform_trellis(2, act_scale=0.9))
+        # Outer QuantizedWeight requires_grad and inference_mode guards.
+        grad_out = _make_uniform_trellis(2, act_scale=0.5).detach().requires_grad_(True)
+        with pytest.raises(ValueError, match="gradients"):
+            q_table.index_select([0, 1], out=grad_out)
+        with torch.inference_mode():
+            inf_out = _make_uniform_trellis(2, act_scale=0.5)
+        with pytest.raises(ValueError, match="inference tensor"):
+            q_table.index_select([0, 1], out=inf_out)
+
+        # Shared slot aliasing bytes of a writable per-row field (e.g. act_per_tensor_scale = scale[0, 0])
+        # must be rejected before either CPU copy or GPU DMA can overwrite it!
+        aliased_scale = torch.tensor([[0.5]], dtype=torch.float32)
+        aliased_out = ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": torch.zeros((1, 128), dtype=torch.uint8),
+                "block_scales": torch.ones((1, 16), dtype=torch.uint8),
+                "scale": aliased_scale,
+                "act_per_tensor_scale": aliased_scale.view(()),
+            },
+            {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+        )
+        with pytest.raises(ValueError, match="overlaps writable"):
+            q_table.index_select([0], out=aliased_out)
+
+    # Shared tensor packed inside 64B alignment gap of user-supplied out= must NOT be overwritten
+    # by single_dma on FakeGpuRuntime, while aliasing a writable field is rejected!
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt)
+    with IndexedFileTensor(tr_ok, device="cpu", tickets=ring) as g_table:
+        with pytest.raises(ValueError, match="overlaps writable"):
+            g_table.index_select_async([0], out=aliased_out)
+        # 1-row offsets: bitstreams [0..128), block_scales [128..144), gap [144..192), scale [192..196).
+        arena = torch.zeros((196,), dtype=torch.uint8)
+        gap_act = arena[144:148].view(torch.float32).view(())
+        gap_act.fill_(0.5)
+        packed_with_gap = ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": arena[0:128].view(1, 128),
+                "block_scales": arena[128:144].view(1, 16),
+                "scale": arena[192:196].view(torch.float32).view(1, 1),
+                "act_per_tensor_scale": gap_act,
+            },
+            {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+        )
+        # Warm staging with non-zero bytes first, then gather into packed_with_gap.
+        _ = g_table.index_select([0, 1])
+        h2d_before = rt.fake_stats()["h2d_calls"]
+        g_table.wait(g_table.index_select_async([2], out=packed_with_gap))
+        # Must fall back to per-field DMAs (3 calls) rather than overwriting gap_act!
+        assert rt.fake_stats()["h2d_calls"] - h2d_before == 3
+        assert float(gap_act.item()) == 0.5
+
+
+@GPU
+def test_gpu_indexed_file_tensor_quantized_trellis_and_int8_split_graph(tmp_path: Path) -> None:
+    """Live CUDA/ROCm sharded uniform Trellis + Int8 gather, multi-chunk prefill, and split Graph A/B."""
+    device = torch.device("cuda:0")
+    tr_shards = [
+        _make_uniform_trellis(10, seed=91, act_scale=0.25),
+        _make_uniform_trellis(14, seed=92, act_scale=0.25),
+    ]
+    tr_specs = _save_quantized_shards(tmp_path / "gpu_tr", tr_shards, name="ple")
+    ref_tr = torch.cat([w.dequantize() for w in tr_shards], dim=0)
+
+    i8_spec = _save_quantized_shards(tmp_path / "gpu_i8", [_make_convrot_int8(12, seed=93)], name="emb")[0]
+    ref_i8 = _make_convrot_int8(12, seed=93).dequantize()
+
+    with IndexedFileTensor(i8_spec, device=device, cache_bytes=16 * 1024) as i8_table:
+        got_i8 = i8_table.index_select([11, 0, 5, 11])
+        assert isinstance(got_i8, ConvRotInt8Tensor) and got_i8.device == device
+        assert torch.equal(got_i8.dequantize().cpu(), ref_i8[[11, 0, 5, 11]])
+
+    with IndexedFileTensor(
+        tr_specs,
+        device=device,
+        direct_io=True,
+        cache_bytes=32 * 1024,
+        staging_bytes=8 * (128 + 16 + 4) + 128,
+    ) as table:
+        assert table.staging_rows == 8
+        # Multi-chunk overlapped prefill (> staging_rows=8).
+        q_pre = [(i * 5) % 24 for i in range(19)]
+        got_pre = table.wait(table.index_select_async(q_pre))
+        assert isinstance(got_pre, ConvRotTrellisTensor) and got_pre.device == device
+        assert torch.equal(got_pre.dequantize().cpu(), ref_tr[q_pre])
+
+        # Split CUDA Graph A/B reusing static packed ConvRotTrellisTensor as out=!
+        static_q = table.index_select([0] * 6)
+        static_x = torch.randn((6, 256), dtype=torch.bfloat16, device=device)
+        static_w = torch.randn((256, 256), dtype=torch.bfloat16, device=device) * 0.05
+        static_out = torch.empty((6, 256), dtype=torch.bfloat16, device=device)
+
+        cap_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(cap_stream):
+            h_mid = static_x @ static_w
+            static_out.copy_(h_mid + static_q.dequantize())
+        torch.cuda.synchronize(device)
+
+        graph_a = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_a, stream=cap_stream):
+            h_mid.copy_(static_x @ static_w)
+        graph_b = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_b, stream=cap_stream):
+            static_out.copy_(h_mid + static_q.dequantize())
+        torch.cuda.synchronize(device)
+
+        expected_mid = (static_x @ static_w).cpu()
+        for step in range(3):
+            step_ids = [(step * 7 + k) % 24 for k in range(6)]
+            with torch.cuda.stream(cap_stream):
+                tk = table.index_select_async(step_ids, out=static_q)
+                graph_a.replay()
+                table.wait(tk)
+                graph_b.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(static_out.cpu(), expected_mid + ref_tr[step_ids])
+
+        # clear_idle() + recovery on live GPU.
+        table.clear_idle()
+        assert table.stats.cache_cached_rows == 0
+        assert torch.equal(table.index_select([23, 0]).dequantize().cpu(), ref_tr[[23, 0]])
