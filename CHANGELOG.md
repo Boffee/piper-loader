@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc5] - 2026-12-14
+
 ### Added
 
 - Added zero-read `FileSlice.unbind(dim=0)` and multi-segment `FileSlice.cat(slices, dim=0)`
