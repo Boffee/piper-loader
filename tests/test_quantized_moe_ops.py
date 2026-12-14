@@ -226,20 +226,20 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
 
     expected = torch.cat((t_a, t_b, t_c), dim=0)
     cat_sl = FileSlice.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)
-    assert cat_sl.shape == expected.shape
-    assert cat_sl.dtype is expected.dtype
-    assert cat_sl.nbytes == expected.nbytes
-    assert not cat_sl.is_contiguous
+    assert cat_sl.shape == expected.shape and cat_sl.dtype is expected.dtype and cat_sl.nbytes == expected.nbytes
+    assert cat_sl.files == (p1, p2) and not cat_sl.is_contiguous
+    assert FileSlice.cat((idx1["a"],), dim=0) == idx1["a"]
     assert torch.equal(cat_sl.read_cpu(), expected)
 
     # Chained reshape, dim=0 narrow/split/unbind, and dim=1 narrow across files.
     assert torch.equal(cat_sl.reshape(8, 5, 32).read_cpu(), expected.reshape(8, 5, 32))
     assert torch.equal(cat_sl.narrow(0, 10, 14).read_cpu(), expected.narrow(0, 10, 14))
-    assert torch.equal(cat_sl.narrow(0, 0, 6).read_cpu(), expected.narrow(0, 0, 6))
-    assert cat_sl.narrow(0, 0, 6).is_contiguous
-    # Narrowing exclusively into the second file (idx2) still resolves idx2's backing file!
+    assert cat_sl.narrow(0, 0, 6).is_contiguous and torch.equal(
+        cat_sl.narrow(0, 0, 6).read_cpu(), expected.narrow(0, 0, 6)
+    )
+    # Narrowing exclusively into the second file (idx2) resolves back to exact idx2["b"]!
     second_file_only = cat_sl.narrow(0, 12, 20)
-    assert second_file_only.is_contiguous
+    assert second_file_only == idx2["b"] and second_file_only.files == (p2,) and second_file_only.is_contiguous
     assert torch.equal(second_file_only.read_cpu(), t_b)
     assert torch.equal(cat_sl.narrow(1, 8, 16).read_cpu(), expected.narrow(1, 8, 16))
     assert torch.equal(
@@ -253,10 +253,9 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="max_bytes"):
         cat_sl.read_bytes(max_bytes=cat_sl.nbytes - 1)
 
-    # Adjacent same-file slices coalesce back into a single contiguous segment and deduplicate in HostStore.
+    # Adjacent same-file slices coalesce back into exact original FileSlice & deduplicate in HostStore.
     rejoined_b = FileSlice.cat(idx2["b"].split(10, dim=0), dim=0)
-    assert rejoined_b.is_contiguous
-    assert torch.equal(rejoined_b.read_cpu(), t_b)
+    assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
     # IndexedFileTensor accepts concatenated multi-file FileSlice directly.
     with IndexedFileTensor(cat_sl) as table:
@@ -332,7 +331,7 @@ def test_quantized_spec_cat_sharded_same_offset_no_aliasing(tmp_path: Path) -> N
     gate_s, up_s = _as_spec(ckpt["w_01"]), _as_spec(ckpt["w_02"])
     g_q, u_q = gate_s.storage["qdata"], up_s.storage["qdata"]
     assert isinstance(g_q, FileSlice) and isinstance(u_q, FileSlice)
-    assert g_q.file_id != u_q.file_id
+    assert g_q.files != u_q.files
     assert g_q._raw.layout_key() == u_q._raw.layout_key()
 
     combined = QuantizedSpec.cat((gate_s, up_s), dim=0)

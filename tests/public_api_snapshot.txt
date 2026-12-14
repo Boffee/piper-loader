@@ -39,9 +39,8 @@ class FileSlice:
   def reshape(self, *shape: int | Sequence[int]) -> FileSlice
   def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileSlice, ...]
   def unbind(self, dim: int = 0) -> tuple[FileSlice, ...]
-  field index: SafetensorsIndex
   property dtype -> torch.dtype
-  property file_id -> int
+  property files -> tuple[Path, ...]
   property is_contiguous -> bool
   property nbytes -> int
   property ndim -> int

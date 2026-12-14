@@ -139,7 +139,7 @@ def _apply_slot_span(src: WeightSource, span: SliceSpan) -> WeightSource:
         offs: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
         lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
         raw = src._raw.slice_gather_elems(offs, lens, list(span.shape))
-    return FileSlice._create(src.index, raw)
+    return FileSlice._create(raw)
 
 
 def _concat_weight_sources(parts: Sequence[WeightSource], *, shape: tuple[int, ...]) -> WeightSource:
@@ -195,28 +195,26 @@ def read_bounded_cpu_slot(
 
 @dataclass(frozen=True, slots=True, init=False)
 class FileSlice:
-    """Handle-free byte-layout slice into one or more opened :class:`SafetensorsIndex` files."""
+    """Self-contained, handle-free byte-layout slice into one or more `.safetensors` files."""
 
-    index: SafetensorsIndex
     _raw: _core.TensorSlice
 
     def __init__(self) -> None:
         raise TypeError("Obtain FileSlice from SafetensorsIndex or open_checkpoint()")
 
     @classmethod
-    def _create(cls, index: SafetensorsIndex, raw: _core.TensorSlice) -> FileSlice:
+    def _create(cls, raw: _core.TensorSlice) -> FileSlice:
         inst = object.__new__(cls)
-        object.__setattr__(inst, "index", index)
         object.__setattr__(inst, "_raw", raw)
         return inst
 
     def _identity_key(self) -> _core.SliceIdentity:
-        return self.index._raw.slice_identity(self._raw)
+        return self._raw.identity()
 
     @property
-    def file_id(self) -> int:
-        """Index-local file ID of the primary segment (for single-index slices)."""
-        return self._raw.file_id
+    def files(self) -> tuple[Path, ...]:
+        """Unique backing checkpoint file paths referenced by this slice in segment order."""
+        return tuple(self._raw.files)
 
     @property
     def offset(self) -> int:
@@ -256,8 +254,7 @@ class FileSlice:
                     f"FileSlice.cat() entry {idx} must be a FileSlice; got {type(sl).__name__}."
                 )
         d = _require_int(dim, "dim")
-        raw = _core.TensorSlice.cat([(sl.index._raw, sl._raw) for sl in slices], d)
-        return cls._create(slices[0].index, raw)
+        return cls._create(_core.TensorSlice.cat([sl._raw for sl in slices], d))
 
     def reshape(self, *shape: int | Sequence[int]) -> FileSlice:
         """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
@@ -275,22 +272,20 @@ class FileSlice:
             dims = [_require_int(d, "shape dim") for d in shape[0]]
         else:
             dims = [_require_int(d, "shape dim") for d in shape]
-        return FileSlice._create(self.index, self._raw.reshape(dims))
+        return FileSlice._create(self._raw.reshape(dims))
 
     def narrow(self, dim: int, start: int, length: int) -> FileSlice:
         """Zero-read slice along ``dim`` (supports ``dim=0``, ``dim=1``, and negative dims)."""
         d = _require_int(dim, "dim")
         s = _require_nonneg_int(start, "start")
         ln = _require_nonneg_int(length, "length")
-        return FileSlice._create(self.index, self._raw.narrow(d, s, ln))
+        return FileSlice._create(self._raw.narrow(d, s, ln))
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileSlice, ...]:
         """Split along ``dim`` into :class:`FileSlice` parts (section sizes or chunk size)."""
         norm_dim = _normalize_dim(dim, self.ndim)
         resolved = _resolve_split_sizes(sizes, self.shape[norm_dim])
-        return tuple(
-            FileSlice._create(self.index, s) for s in self._raw.split(resolved, norm_dim)
-        )
+        return tuple(FileSlice._create(s) for s in self._raw.split(resolved, norm_dim))
 
     def unbind(self, dim: int = 0) -> tuple[FileSlice, ...]:
         """Zero-read unbind along ``dim`` (removes ``dim``, matching ``torch.Tensor.unbind``)."""
@@ -307,7 +302,7 @@ class FileSlice:
             if max_bytes is None
             else min(_require_nonneg_int(max_bytes, "max_bytes"), (1 << 64) - 1)
         )
-        return self.index._raw.read_bytes(self._raw, limit)
+        return self._raw.read_bytes(limit)
 
     def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
         """Read exact bytes from disk into a fresh resizable CPU tensor."""
@@ -362,11 +357,11 @@ class SafetensorsIndex:
         sl = self._raw.get(key)
         if sl is None:
             raise KeyError(key)
-        return FileSlice._create(self, sl)
+        return FileSlice._create(sl)
 
     def get(self, key: str) -> FileSlice | None:
         sl = self._raw.get(key)
-        return None if sl is None else FileSlice._create(self, sl)
+        return None if sl is None else FileSlice._create(sl)
 
 
 WeightSource = torch.Tensor | FileSlice

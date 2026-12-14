@@ -271,7 +271,7 @@ class HostStore:
     def register(self, source: WeightSource) -> int:
         """Register a :class:`FileSlice` or frozen CPU `torch.Tensor` and return its `weight_id`."""
         if isinstance(source, FileSlice):
-            return self._raw.register_file_slice(source.index._raw, source._raw)
+            return self._raw.register_file_slice(source._raw)
         contig = _validate_frozen_cpu_tensor(source)
         return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
 
@@ -315,11 +315,11 @@ class HostStore:
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
         """Register a 1-DMA packed record assembled at exact byte offsets."""
-        file_fields: list[tuple[int, _core.SafetensorsIndex, _core.TensorSlice]] = []
+        file_fields: list[tuple[int, _core.TensorSlice]] = []
         mem_fields: list[tuple[int, bytes]] = []
         for offset, src in fields:
             if isinstance(src, FileSlice):
-                file_fields.append((offset, src.index._raw, src._raw))
+                file_fields.append((offset, src._raw))
             else:
                 mem_fields.append((offset, tensor_to_bytes(src)))
         return self._raw.register_packed_record(record_stride, file_fields, mem_fields)

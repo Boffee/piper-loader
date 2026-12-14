@@ -16,6 +16,12 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Breaking (`FileSlice`):** Made `FileSlice` (and Rust `TensorSlice`) self-contained over
+  unified `FileSegment` lists (`Arc<[FileSegment]>`), replacing `FileSlice.index` and
+  `FileSlice.file_id` with `FileSlice.files -> tuple[Path, ...]` (the unique backing checkpoint
+  file paths in segment order) so cross-file `cat()`/`narrow()` slices always report truthful
+  file ownership, compare equal when canonicalized, and no longer keep their parent
+  `SafetensorsIndex` alive.
 - Bumped minimum `piper-kernels` dependency to `>=0.10.0rc7,<0.11` (adopting unified
   `StoragePlan`, `QuantizedWeight.cat_plan()`, and `QuantizedWeight.align_storage_layout_plan()`).
 
