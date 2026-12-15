@@ -1011,28 +1011,6 @@ class ModelLoader:
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         release_adapter_plan(plan, self.host)
 
-    def _build_raw_adapter_plan(
-        self,
-        adapters: Sequence[Adapter],
-        strengths: Sequence[AdapterStrength] | None,
-    ) -> AdapterPlan:
-        if self._table_param_names:
-            for adapter in adapters:
-                if adapter.allow_partial_targets:
-                    continue
-                for param_name in adapter._targets:
-                    canonical = self._param_aliases.get(param_name, param_name)
-                    if canonical in self._table_param_names:
-                        raise ValueError(
-                            f"Cannot apply adapter to offload_tables parameter {param_name!r}."
-                        )
-        return build_adapter_plan(
-            adapters,
-            strengths,
-            known_params=frozenset(self._known_params),
-            aliases=self._param_aliases,
-        )
-
     def _prepare_target_plan(
         self,
         adapters: Sequence[Adapter] | None,
@@ -1041,7 +1019,13 @@ class ModelLoader:
         old_plan = self._adapter_plan
         if adapters is None:
             return old_plan, False
-        raw_plan = self._build_raw_adapter_plan(adapters, strengths)
+        raw_plan = build_adapter_plan(
+            adapters,
+            strengths,
+            known_params=frozenset(self._known_params),
+            aliases=self._param_aliases,
+            offload_table_params=frozenset(self._table_param_names),
+        )
         if raw_plan.epoch == old_plan.epoch:
             return old_plan, False
         return prepare_adapter_plan(raw_plan, self.host), True
@@ -1070,10 +1054,8 @@ class ModelLoader:
         self._require_idle("load")
 
         old_plan = self._adapter_plan
-        target_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
         k = self._choose_pinned_count(budget)
-        if self._loaded:
-            self._cleanup_gpu_state()
+        target_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
 
         overflow = self._offload_units[k:]
         to_load = (
@@ -1081,6 +1063,8 @@ class ModelLoader:
         ) + self._offload_units[:k]
 
         try:
+            if self._loaded:
+                self._cleanup_gpu_state()
             self._validate_units_cpu_slots((*to_load, *overflow))
             if to_load:
                 self._load_resident_units(to_load, plan=target_plan, cache_in_ram=cache_in_ram)
@@ -1089,10 +1073,11 @@ class ModelLoader:
             self._setup_overflow_slots(overflow)
             self._restore_tables_meta()
         except BaseException:
-            self._cleanup_gpu_state()
             if new_plan_created:
                 with contextlib.suppress(BaseException):
                     release_adapter_plan(target_plan, self.host)
+            with contextlib.suppress(BaseException):
+                self._cleanup_gpu_state()
             raise
 
         self._adapter_plan = target_plan
@@ -1290,9 +1275,9 @@ class ModelLoader:
         if not new_plan_created and not self._dirty_resident_params:
             return
         had_stager = self._loaded and self._graph_stager is not None
-        if had_stager:
-            self._close_graph_stager()
         try:
+            if had_stager:
+                self._close_graph_stager()
             if self._loaded and self._resident_slots:
                 dirty_params = (
                     old_plan.affected_params | new_plan.affected_params | self._dirty_resident_params

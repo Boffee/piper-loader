@@ -1841,6 +1841,125 @@ def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
     ldr.close()
 
 
+def test_model_loader_offload_tables_allows_zero_strength_adapter_targets(tmp_path: Path) -> None:
+    """Zero effective strength on an `offload_tables` target must not raise in `set_adapters` or `load`."""
+    torch.manual_seed(215)
+    ref = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    ckpt = tmp_path / "ple_zero_strength.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    loader = ModelLoader(
+        shell,
+        idx,
+        host=host,
+        device="cpu",
+        offload=(shell.layers,),
+        offload_tables=[layer.ple for layer in shell.layers],
+        tickets=ring,
+        streaming_slots_per_layout=1,
+    )
+    delta = torch.full((64, 64), 0.25)
+    combo = Adapter.from_state_dict(
+        {"layers.0.proj.weight": delta, "layers.0.ple.weight": torch.ones(16, 64)}
+    )
+
+    loader.load(vram_bytes=loader.min_vram_bytes, adapters=[combo], strengths=[0.0])
+    x = torch.randn(2, 64)
+    with use(shell.layers[0], loader):
+        torch.testing.assert_close(shell.layers[0].proj(x), ref.layers[0].proj(x))
+
+    loader.set_adapters([combo], [{"layers.0.proj": 1.0}])
+    with use(shell.layers[0], loader):
+        expected = torch.nn.functional.linear(x, ref.layers[0].proj.weight + delta)
+        torch.testing.assert_close(shell.layers[0].proj(x), expected)
+
+    loader.load(vram_bytes=loader.min_vram_bytes, adapters=[combo], strengths=[{"": 1.0, "layers.0.ple": 0.0}])
+    with use(shell.layers[0], loader):
+        torch.testing.assert_close(shell.layers[0].proj(x), expected)
+
+    with pytest.raises(ValueError, match="offload_tables"):
+        loader.set_adapters([combo], [1.0])
+    with pytest.raises(ValueError, match="offload_tables"):
+        loader.set_adapters([combo], [{"layers.0.ple": 0.5}])
+    loader.close()
+
+
+def test_model_loader_load_failure_does_not_leak_adapter_wids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`load()` must validate VRAM budget before registering adapter weights and release on cleanup error."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+    from piper_loader.checkpoint import WeightSource
+
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    q_spec = QuantizedSpec.from_weight(
+        ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
+    )
+    q_adapter = Adapter.from_state_dict({"blocks.0.weight": q_spec})
+
+    with torch.device("meta"):
+        shell = _ThreeBlockLinear(in_f=64, rows=16)
+    ldr = ModelLoader(
+        shell,
+        {
+            "blocks.0.weight": torch.randn((16, 64)),
+            "blocks.1.weight": torch.randn((16, 64)),
+            "blocks.2.weight": torch.randn((16, 64)),
+        },
+        host=host,
+        device="cpu",
+        offload=(shell.blocks,),
+        tickets=ring,
+        streaming_slots_per_layout=1,
+    )
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
+
+    registered: list[int] = []
+    unregistered: list[int] = []
+    orig_reg = host.register
+    orig_unreg = host.unregister
+
+    def _track_reg(src: WeightSource) -> int:
+        wid = orig_reg(src)
+        registered.append(wid)
+        return wid
+
+    def _track_unreg(wid: int) -> None:
+        unregistered.append(wid)
+        orig_unreg(wid)
+
+    monkeypatch.setattr(host, "register", _track_reg)
+    monkeypatch.setattr(host, "unregister", _track_unreg)
+
+    with pytest.raises(ValueError, match="vram_bytes"):
+        ldr.load(vram_bytes=0, adapters=[q_adapter], strengths=[1.0])
+    assert registered == []
+    assert unregistered == []
+
+    orig_cleanup = ldr._cleanup_gpu_state
+    failed_once = False
+
+    def _boom_cleanup() -> None:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("boom during cleanup")
+        orig_cleanup()
+
+    monkeypatch.setattr(ldr, "_cleanup_gpu_state", _boom_cleanup)
+    with pytest.raises(RuntimeError, match="boom during cleanup"):
+        ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[q_adapter], strengths=[1.0])
+    assert len(registered) > 0
+    assert set(registered).issubset(set(unregistered))
+    ldr.close()
+
+
 @GPU
 def test_live_gpu_model_loader_no_false_hits_after_replay_or_set_adapters(tmp_path: Path) -> None:
     """P0 #1/#2: Eager prefetch or set_adapters A->B->A across graph.replay() never causes false hits."""
