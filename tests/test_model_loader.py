@@ -1254,7 +1254,7 @@ def test_use_prefetch_sequence_validation() -> None:
 
 
 def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(tmp_path: Path) -> None:
-    """#62: close() unregisters private CPU IDs without touching shared FileSlice IDs & drops refs."""
+    """#62: close() frees private CPU HostStore entries, preserves shared FileSlice IDs, and drops refs."""
     import gc
     import weakref
 
@@ -1315,38 +1315,59 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
         tickets=ring,
     )
 
-    owned_wids_1 = list(loader1._owned_mem_wids)
-    assert len(owned_wids_1) >= 2
     loader1.load()
-    loader2.load()
     assert torch.equal(m1.file_lin.weight, w_file)
+    assert host.stats.pinned_entries == 4  # 1 shared file + 1 mem + 2 private quantized slots
+    loader2.load()
+    st_both = host.stats
+    assert st_both.pinned_entries == 7  # +2 file-backed quant slots + 1 private mem slot
 
+    # Close loader1: its 3 private CPU entries disappear from HostStore; shared FileSlice stays warm!
     loader1.close()
     assert loader1.is_closed and not loader1.is_loaded
-    scratch = torch.empty(16, dtype=torch.uint8)
-    for wid in owned_wids_1:
-        with pytest.raises((KeyError, ValueError, RuntimeError)):
-            host.read_cpu_region([wid], scratch, [0])
+    assert host.stats.pinned_entries == 4 and host.stats.pinned_used_bytes < st_both.pinned_used_bytes
     for op in (loader1.load, lambda: loader1.set_vram_bytes(None), lambda: loader1.set_adapters([])):
         with pytest.raises(RuntimeError, match="closed"):
             op()
 
+    reads_before = host.stats.disk_reads
     loader2.unload()
     loader2.load()
+    assert host.stats.disk_reads == reads_before
     assert torch.equal(m2.file_lin.weight, w_file) and torch.equal(m2.mem_lin.weight, w_mem)
     assert isinstance(m2.quant_lin.weight, ConvRotInt8Tensor)
     loader2.close()
+    assert host.stats.pinned_entries == 3  # only the 3 shared FileSlice entries remain
 
+
+def test_model_loader_partial_init_rollback_unregisters_private_memory() -> None:
+    """#62: Atomic partial-init rollback unregisters early private Memory IDs on later failure."""
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+
+    class _Pair(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(16, 16, bias=False)
+            self.b = nn.Linear(16, 16, bias=False)
+
+    probe = torch.zeros(1, dtype=torch.float32)
+    wid_before = host.register(probe)
     with torch.device("meta"):
-        m3 = _Mini()
-    pinned_before = host.stats.pinned_entries
+        shell = _Pair()
     with pytest.raises((TypeError, ValueError), match="CPU"):
         ModelLoader(
-            m3,
-            {"file_lin.weight": w_mem.clone(), "mem_lin.weight": torch.empty((16, 16), device="meta")},
+            shell,
+            {"a.weight": torch.randn(16, 16), "b.weight": torch.empty((16, 16), device="meta")},
             host=host,
             device="cpu",
             tickets=ring,
         )
-    gc.collect()
-    assert host.stats.pinned_entries == pinned_before
+    wid_after = host.register(probe)
+    assert wid_after > wid_before + 1
+    scratch = torch.empty(16, dtype=torch.uint8)
+    for leaked_wid in range(wid_before + 1, wid_after):
+        with pytest.raises((KeyError, ValueError, RuntimeError)):
+            host.read_cpu_region([leaked_wid], scratch, [0])
+    host.unregister(wid_before)
+    host.unregister(wid_after)
