@@ -41,20 +41,20 @@ fn validate_disjoint_ranges(ranges: &[(usize, usize)]) -> Result<()> {
             .ok_or_else(|| LoaderError::InvalidArgument("destination range overflowed".into()))?;
         spans.push((start, end));
     }
-    check_disjoint_ranges(&mut spans, "indexed_gather")
+    check_disjoint_ranges(&mut spans, "row_table_gather")
 }
 
 static NEXT_TABLE_UID: AtomicU64 = AtomicU64::new(1);
 
-/// Configuration for [`IndexedFileTensor`].
+/// Configuration for [`RowTable`].
 #[derive(Debug, Clone, Copy)]
-pub struct IndexedFileTensorConfig {
+pub struct RowTableConfig {
     pub direct_io: bool,
     pub cache_bytes: usize,
     pub staging_bytes: usize,
 }
 
-impl Default for IndexedFileTensorConfig {
+impl Default for RowTableConfig {
     fn default() -> Self {
         Self {
             direct_io: true,
@@ -64,9 +64,9 @@ impl Default for IndexedFileTensorConfig {
     }
 }
 
-/// Observable runtime counters for [`IndexedFileTensor`].
+/// Observable runtime counters for [`RowTable`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct IndexedFileTensorStats {
+pub struct RowTableStats {
     pub total_rows: u64,
     pub row_bytes: usize,
     pub open_files: usize,
@@ -382,7 +382,7 @@ enum JobState {
     Consumed,
 }
 
-/// Handle to an in-flight asynchronous gather + H2D transfer submitted to [`IndexedFileTensor`].
+/// Handle to an in-flight asynchronous gather + H2D transfer submitted to [`RowTable`].
 pub struct GatherJob {
     table_id: u64,
     state: Mutex<JobState>,
@@ -611,8 +611,7 @@ fn run_guarded<T>(
 ) -> Result<T> {
     if pool.poisoned {
         return Err(LoaderError::State(
-            "IndexedFileTensor async runner is poisoned after GPU sync failure; close() required"
-                .into(),
+            "RowTable async runner is poisoned after GPU sync failure; close() required".into(),
         ));
     }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(pool))) {
@@ -769,7 +768,7 @@ fn run_async_gpu_job(
     res
 }
 
-// --- Public IndexedFileTensor -----------------------------------------------
+// --- Public RowTable -----------------------------------------------
 
 struct ParsedField {
     dtype: DType,
@@ -787,7 +786,7 @@ fn parse_field_shards(
 ) -> Result<ParsedField> {
     let Some(first) = shards.first() else {
         return Err(LoaderError::InvalidArgument(
-            "IndexedFileTensor requires non-empty slices and staging_bytes > 0".into(),
+            "RowTable requires non-empty slices and staging_bytes > 0".into(),
         ));
     };
     if first.shape.is_empty() {
@@ -897,7 +896,7 @@ fn parse_field_shards(
 /// Disk-backed `dim=0` `index_select` engine over one or many sharded `FileSlice` fields,
 /// with coalesced high-QD async page reads (`io_uring` / Windows IOCP / `IoPool`),
 /// optional bounded `O(1)` S3-FIFO row cache, and async `TicketRing` H2D overlap.
-pub struct IndexedFileTensor {
+pub struct RowTable {
     id: u64,
     dtype: DType,
     row_shape: Vec<usize>,
@@ -910,11 +909,11 @@ pub struct IndexedFileTensor {
     gpu: Option<GpuAsync>,
 }
 
-impl IndexedFileTensor {
+impl RowTable {
     pub fn new(
         shards: Vec<TensorSlice>,
         tickets: Option<Arc<TicketRing>>,
-        config: IndexedFileTensorConfig,
+        config: RowTableConfig,
     ) -> Result<Self> {
         Self::new_fields(vec![shards], tickets, config)
     }
@@ -922,16 +921,16 @@ impl IndexedFileTensor {
     pub fn new_fields(
         field_shards: Vec<Vec<TensorSlice>>,
         tickets: Option<Arc<TicketRing>>,
-        config: IndexedFileTensorConfig,
+        config: RowTableConfig,
     ) -> Result<Self> {
         if field_shards.is_empty() || config.staging_bytes == 0 {
             return Err(LoaderError::InvalidArgument(
-                "IndexedFileTensor requires non-empty slices and staging_bytes > 0".into(),
+                "RowTable requires non-empty slices and staging_bytes > 0".into(),
             ));
         }
         if field_shards.len() > MAX_FIELDS {
             return Err(LoaderError::InvalidArgument(format!(
-                "IndexedFileTensor supports at most {MAX_FIELDS} fields; got {}",
+                "RowTable supports at most {MAX_FIELDS} fields; got {}",
                 field_shards.len()
             )));
         }
@@ -1081,7 +1080,7 @@ impl IndexedFileTensor {
     pub fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
         if self.num_fields != 1 {
             return Err(LoaderError::InvalidArgument(
-                "index_select_cpu requires a single-field IndexedFileTensor; use index_select_cpu_fields"
+                "index_select_cpu requires a single-field RowTable; use index_select_cpu_fields"
                     .into(),
             ));
         }
@@ -1092,7 +1091,7 @@ impl IndexedFileTensor {
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowTable is closed".into()))?;
         if dsts.len() != engine.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "destination field count {} != expected {}",
@@ -1163,7 +1162,7 @@ impl IndexedFileTensor {
     ) -> Result<Option<Arc<GatherJob>>> {
         if self.num_fields != 1 {
             return Err(LoaderError::InvalidArgument(
-                "index_select_async requires a single-field IndexedFileTensor; use index_select_async_fields"
+                "index_select_async requires a single-field RowTable; use index_select_async_fields"
                     .into(),
             ));
         }
@@ -1196,10 +1195,10 @@ impl IndexedFileTensor {
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowTable is closed".into()))?;
         let gpu = self.gpu.as_ref().ok_or_else(|| {
             LoaderError::InvalidArgument(
-                "index_select_async requires IndexedFileTensor initialized with a GPU device or TicketRing"
+                "index_select_async requires RowTable initialized with a GPU device or TicketRing"
                     .into(),
             )
         })?;
@@ -1261,8 +1260,7 @@ impl IndexedFileTensor {
         };
         if capturing {
             return Err(LoaderError::State(
-                "cannot submit IndexedFileTensor.index_select_async while stream is capturing"
-                    .into(),
+                "cannot submit RowTable.index_select_async while stream is capturing".into(),
             ));
         }
 
@@ -1271,7 +1269,7 @@ impl IndexedFileTensor {
         let tx_guard = gpu.tx.lock();
         let tx = tx_guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowTable is closed".into()))?;
         let prev_compute_ticket = gpu.tickets.stamp(compute_stream)?;
         let job = Arc::new(GatherJob::new(self.id));
         tx.send(AsyncCommand::Gather(GatherRequest {
@@ -1282,18 +1280,18 @@ impl IndexedFileTensor {
             copy_stream,
             prev_compute_ticket,
         }))
-        .map_err(|_| LoaderError::State("IndexedFileTensor async runner exited".into()))?;
+        .map_err(|_| LoaderError::State("RowTable async runner exited".into()))?;
         Ok(Some(job))
     }
 
     pub fn wait(&self, job: &GatherJob, compute_stream: StreamHandle) -> Result<()> {
         if job.table_id != self.id {
             return Err(LoaderError::InvalidArgument(
-                "gather job does not belong to this IndexedFileTensor".into(),
+                "gather job does not belong to this RowTable".into(),
             ));
         }
         let gpu = self.gpu.as_ref().ok_or_else(|| {
-            LoaderError::InvalidArgument("wait requires GPU async IndexedFileTensor".into())
+            LoaderError::InvalidArgument("wait requires GPU async RowTable".into())
         })?;
         let capturing = {
             let rt = gpu.tickets.runtime();
@@ -1302,7 +1300,7 @@ impl IndexedFileTensor {
         };
         if capturing {
             return Err(LoaderError::State(
-                "cannot call IndexedFileTensor.wait while stream is capturing".into(),
+                "cannot call RowTable.wait while stream is capturing".into(),
             ));
         }
         let gpu_ticket = job.take_ticket().ok_or_else(|| {
@@ -1322,7 +1320,7 @@ impl IndexedFileTensor {
     pub fn abandon(&self, job: &GatherJob) -> Result<()> {
         if job.table_id != self.id {
             return Err(LoaderError::InvalidArgument(
-                "gather job does not belong to this IndexedFileTensor".into(),
+                "gather job does not belong to this RowTable".into(),
             ));
         }
         let Some(gpu) = self.gpu.as_ref() else {
@@ -1349,24 +1347,23 @@ impl IndexedFileTensor {
             {
                 let guard = self.engine.read();
                 if guard.is_none() {
-                    return Err(LoaderError::State("IndexedFileTensor is closed".into()));
+                    return Err(LoaderError::State("RowTable is closed".into()));
                 }
                 let tx_guard = gpu.tx.lock();
                 let tx = tx_guard
                     .as_ref()
-                    .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
-                tx.send(AsyncCommand::ClearIdle(ack_tx)).map_err(|_| {
-                    LoaderError::State("IndexedFileTensor async runner exited".into())
-                })?;
+                    .ok_or_else(|| LoaderError::State("RowTable is closed".into()))?;
+                tx.send(AsyncCommand::ClearIdle(ack_tx))
+                    .map_err(|_| LoaderError::State("RowTable async runner exited".into()))?;
             }
             return ack_rx
                 .recv()
-                .map_err(|_| LoaderError::State("IndexedFileTensor async runner exited".into()))?;
+                .map_err(|_| LoaderError::State("RowTable async runner exited".into()))?;
         }
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("IndexedFileTensor is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowTable is closed".into()))?;
         engine.cache.lock().clear();
         Ok(())
     }
@@ -1391,10 +1388,10 @@ impl IndexedFileTensor {
     }
 
     #[must_use]
-    pub fn stats(&self) -> IndexedFileTensorStats {
+    pub fn stats(&self) -> RowTableStats {
         let guard = self.engine.read();
         match guard.as_ref() {
-            Some(eng) => IndexedFileTensorStats {
+            Some(eng) => RowTableStats {
                 total_rows: self.total_rows,
                 row_bytes: self.row_bytes,
                 open_files: eng.files.len(),
@@ -1404,7 +1401,7 @@ impl IndexedFileTensor {
                 deduped_rows: eng.deduped_rows.load(Ordering::Relaxed),
                 closed: false,
             },
-            None => IndexedFileTensorStats {
+            None => RowTableStats {
                 total_rows: self.total_rows,
                 row_bytes: self.row_bytes,
                 open_files: 0,
@@ -1418,7 +1415,7 @@ impl IndexedFileTensor {
     }
 }
 
-impl Drop for IndexedFileTensor {
+impl Drop for RowTable {
     fn drop(&mut self) {
         let _ = self.close();
     }
@@ -1472,10 +1469,10 @@ mod tests {
         let total = expected_rows.len();
 
         for direct_io in [true, false] {
-            let t = IndexedFileTensor::new(
+            let t = RowTable::new(
                 shards.clone(),
                 None,
-                IndexedFileTensorConfig {
+                RowTableConfig {
                     direct_io,
                     cache_bytes: 16 * 1024,
                     staging_bytes: 16 * row_bytes,
@@ -1532,10 +1529,10 @@ mod tests {
         let sl = idx.get("w").unwrap().clone();
 
         for direct_io in [true, false] {
-            let t = IndexedFileTensor::new(
+            let t = RowTable::new(
                 vec![sl.clone()],
                 None,
-                IndexedFileTensorConfig {
+                RowTableConfig {
                     direct_io,
                     cache_bytes: 0,
                     staging_bytes: 64 * 1024,
@@ -1595,10 +1592,10 @@ mod tests {
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let sl = idx.get("w").unwrap().clone();
 
-        let t = IndexedFileTensor::new(
+        let t = RowTable::new(
             vec![sl],
             None,
-            IndexedFileTensorConfig {
+            RowTableConfig {
                 direct_io: true,
                 cache_bytes: 0,
                 staging_bytes: 64 * 1024,
@@ -1644,10 +1641,10 @@ mod tests {
         let fake = Arc::new(FakeGpuRuntime::new());
         let rt: Arc<dyn GpuRuntime> = fake.clone();
         let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
-        let t = IndexedFileTensor::new(
+        let t = RowTable::new(
             vec![sl],
             Some(ring),
-            IndexedFileTensorConfig {
+            RowTableConfig {
                 direct_io: true,
                 cache_bytes: 4096,
                 staging_bytes: 4 * row_bytes,
@@ -1738,11 +1735,11 @@ mod tests {
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let sl = idx.get("w").unwrap().clone();
 
-        // 1. CPU-only IndexedFileTensor: clear_idle drops cached rows and re-warms cleanly.
-        let cpu_t = IndexedFileTensor::new(
+        // 1. CPU-only RowTable: clear_idle drops cached rows and re-warms cleanly.
+        let cpu_t = RowTable::new(
             vec![sl.clone()],
             None,
-            IndexedFileTensorConfig {
+            RowTableConfig {
                 direct_io: false,
                 cache_bytes: 4096,
                 staging_bytes: 4 * row_bytes,
@@ -1764,15 +1761,15 @@ mod tests {
         cpu_t.close().unwrap();
         assert!(cpu_t.clear_idle().is_err());
 
-        // 2. Async GPU IndexedFileTensor: clear_idle drains in-flight work, unpins staging,
+        // 2. Async GPU RowTable: clear_idle drains in-flight work, unpins staging,
         // clears row cache, is idempotent, and lazily re-pins staging on the next async gather.
         let fake = Arc::new(FakeGpuRuntime::new());
         let rt: Arc<dyn GpuRuntime> = fake.clone();
         let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
-        let gpu_t = IndexedFileTensor::new(
+        let gpu_t = RowTable::new(
             vec![sl],
             Some(ring),
-            IndexedFileTensorConfig {
+            RowTableConfig {
                 direct_io: true,
                 cache_bytes: 4096,
                 staging_bytes: 4 * row_bytes,
@@ -1930,10 +1927,10 @@ mod tests {
 
         // Mismatched row counts across fields must fail cleanly.
         assert!(
-            IndexedFileTensor::new_fields(
+            RowTable::new_fields(
                 vec![field_shards[0].clone(), vec![field_shards[1][0].clone()]],
                 None,
-                IndexedFileTensorConfig::default(),
+                RowTableConfig::default(),
             )
             .is_err()
         );
@@ -1943,10 +1940,10 @@ mod tests {
         let ring = Arc::new(TicketRing::new(rt, 64).unwrap());
         let record_bytes: usize = f_bytes.iter().sum();
         // staging_rows = 4 (4 * 100 + 2 * 64 = 528 bytes)
-        let t = IndexedFileTensor::new_fields(
+        let t = RowTable::new_fields(
             field_shards.to_vec(),
             Some(ring),
-            IndexedFileTensorConfig {
+            RowTableConfig {
                 direct_io: true,
                 cache_bytes: 8192,
                 staging_bytes: 4 * record_bytes + 2 * FIELD_ALIGN,
@@ -2097,7 +2094,7 @@ mod tests {
         ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
     )]
     #[test]
-    fn core_indexed_file_tensor_expands_multi_segment_cat_slices() {
+    fn core_row_table_expands_multi_segment_cat_slices() {
         let dir = tempfile::tempdir().unwrap();
         let p1 = dir.path().join("s1.safetensors");
         let p2 = dir.path().join("s2.safetensors");
@@ -2109,9 +2106,7 @@ mod tests {
         let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
         let cat = TensorSlice::cat(&[idx1.get("w").unwrap(), idx2.get("w").unwrap()], 0).unwrap();
 
-        let table =
-            IndexedFileTensor::new(vec![cat.clone()], None, IndexedFileTensorConfig::default())
-                .unwrap();
+        let table = RowTable::new(vec![cat.clone()], None, RowTableConfig::default()).unwrap();
         let mut out = vec![0u8; 3 * 8];
         table.index_select_cpu(&[0, 5, 9], &mut out).unwrap();
         assert_eq!(&out[0..8], &a_bytes[0..8]);
@@ -2119,8 +2114,7 @@ mod tests {
         assert_eq!(&out[16..24], &b_bytes[3 * 8..4 * 8]);
 
         let only_b = cat.narrow(0, 6, 4).unwrap();
-        let table_b =
-            IndexedFileTensor::new(vec![only_b], None, IndexedFileTensorConfig::default()).unwrap();
+        let table_b = RowTable::new(vec![only_b], None, RowTableConfig::default()).unwrap();
         let mut out_b = vec![0u8; 2 * 8];
         table_b.index_select_cpu(&[0, 3], &mut out_b).unwrap();
         assert_eq!(&out_b[0..8], &b_bytes[0..8]);

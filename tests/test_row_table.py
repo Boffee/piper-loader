@@ -1,4 +1,4 @@
-"""Unit and live GPU tests for disk-backed `IndexedFileTensor` batched/async `index_select`."""
+"""Unit and live GPU tests for disk-backed `RowTable` batched/async `index_select`."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from piper_loader import (
     GatherTicket,
     GpuRuntime,
     HostStore,
-    IndexedFileTensor,
-    IndexedFileTensorStats,
+    RowTable,
+    RowTableStats,
     QuantizedSpec,
     SafetensorsIndex,
     TicketRing,
@@ -55,7 +55,7 @@ def _write_sharded_table(
     return torch.cat(chunks, dim=0), slices
 
 
-def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_path: Path) -> None:
+def test_row_table_single_multi_shard_strided_and_direct_modes(tmp_path: Path) -> None:
     # 40 distinct shard files (>32 handle cap) with BF16 256-byte rows (128 dims, Qwen4 PLE row size).
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=40, row_shape=(128,), dtype=torch.bfloat16, seed=17
@@ -64,7 +64,7 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
 
     # Single-shard and multi-shard across both direct_io=True and direct_io=False.
     for direct_io in (True, False):
-        with IndexedFileTensor(
+        with RowTable(
             slices,
             direct_io=direct_io,
             cache_bytes=0,
@@ -74,7 +74,7 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
             assert table.ndim == 2
             assert table.row_bytes == 256
             assert table.numel() == total_rows * 128
-            assert isinstance(table.stats, IndexedFileTensorStats)
+            assert isinstance(table.stats, RowTableStats)
             assert table.stats.open_files == 40
 
             # Duplicate, out-of-order, cross-shard indices (both Tensor and Python list).
@@ -98,8 +98,8 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
     ref_6 = ref[: sum(s.shape[0] for s in slices[:6])]
     q = torch.tensor([0, 7, 15, 7, ref_6.shape[0] - 1], dtype=torch.int64)
     with (
-        IndexedFileTensor(tp_left_slices, direct_io=True) as t_left,
-        IndexedFileTensor(tp_right_slices, direct_io=False) as t_right,
+        RowTable(tp_left_slices, direct_io=True) as t_left,
+        RowTable(tp_right_slices, direct_io=False) as t_right,
     ):
         assert torch.equal(t_left.index_select(q), torch.index_select(ref_6[:, :64], 0, q))
         assert torch.equal(t_right.index_select(q), torch.index_select(ref_6[:, 64:], 0, q))
@@ -108,7 +108,7 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
     ref_3d, slices_3d = _write_sharded_table(
         tmp_path / "fp8", num_shards=1, row_shape=(4, 32), dtype=torch.float8_e4m3fn, seed=23
     )
-    with IndexedFileTensor(slices_3d[0], direct_io=True) as t3:
+    with RowTable(slices_3d[0], direct_io=True) as t3:
         assert t3.shape == tuple(ref_3d.shape) and t3.dtype is torch.float8_e4m3fn and t3.ndim == 3
         got3 = t3.index_select([ref_3d.shape[0] - 1, 0, 1])
         assert torch.equal(got3.view(torch.uint8), ref_3d[[ref_3d.shape[0] - 1, 0, 1]].view(torch.uint8))
@@ -116,25 +116,25 @@ def test_indexed_file_tensor_single_multi_shard_strided_and_direct_modes(tmp_pat
     i64_table = torch.tensor([100, 200, 300, 400, 500], dtype=torch.int64)
     i64_ckpt = tmp_path / "i64.safetensors"
     save_file({"vals": i64_table}, i64_ckpt)
-    with IndexedFileTensor(SafetensorsIndex.open(i64_ckpt)["vals"]) as ti64:
+    with RowTable(SafetensorsIndex.open(i64_ckpt)["vals"]) as ti64:
         aliased = torch.tensor([4, 1, 3, 1, 0], dtype=torch.int64)
         expected_i64 = i64_table[aliased.clone()]
         assert ti64.index_select(aliased, out=aliased) is aliased
         assert torch.equal(aliased, expected_i64)
 
 
-def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: Path) -> None:
+def test_row_table_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: Path) -> None:
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=8, row_shape=(64,), dtype=torch.bfloat16, seed=31
     )
     row_bytes = 64 * 2
 
     # Tiny budget smaller than 1 row + metadata cleanly disables caching instead of overshooting.
-    with IndexedFileTensor(slices, direct_io=True, cache_bytes=row_bytes) as tiny:
+    with RowTable(slices, direct_io=True, cache_bytes=row_bytes) as tiny:
         assert tiny.stats.cache_capacity_rows == 0
 
     # Strict RAM budget (~3200 B holds ~21 128-B rows including compact flat index + queues).
-    with IndexedFileTensor(
+    with RowTable(
         slices,
         direct_io=True,
         cache_bytes=3200,
@@ -177,7 +177,7 @@ def test_indexed_file_tensor_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: 
         assert table.stats.cache_cached_rows == 2
 
 
-def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path) -> None:
+def test_row_table_validation_errors_and_file_mutation(tmp_path: Path) -> None:
     t0 = torch.randn(6, 16, dtype=torch.bfloat16)
     t_bad_dtype = torch.randn(6, 16, dtype=torch.float32)
     t_bad_shape = torch.randn(6, 8, dtype=torch.bfloat16)
@@ -201,15 +201,15 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
         (gather_sl, "row-contiguous"),
     ):
         with pytest.raises(ValueError, match=match):
-            IndexedFileTensor(bad_args)
+            RowTable(bad_args)
     with pytest.raises(ValueError, match="cache_bytes"):
-        IndexedFileTensor(idx["ok"], cache_bytes=-1)
+        RowTable(idx["ok"], cache_bytes=-1)
     with pytest.raises(ValueError, match="staging_bytes"):
-        IndexedFileTensor(idx["ok"], staging_bytes=0)
+        RowTable(idx["ok"], staging_bytes=0)
     with pytest.raises(TypeError, match="direct_io"):
-        IndexedFileTensor(idx["ok"], direct_io=1)  # type: ignore[arg-type]
+        RowTable(idx["ok"], direct_io=1)  # type: ignore[arg-type]
 
-    with IndexedFileTensor(idx["ok"]) as table:
+    with RowTable(idx["ok"]) as table:
         with pytest.raises(ValueError, match="out of bounds"):
             table.index_select([-1])
         with pytest.raises(ValueError, match="out of bounds"):
@@ -228,7 +228,7 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
             table.index_select([0, 1], out=torch.empty((2, 16), dtype=torch.bfloat16, requires_grad=True))
 
         rt_fake = GpuRuntime.fake()
-        with IndexedFileTensor(idx["ok"], tickets=TicketRing(rt_fake)) as other:
+        with RowTable(idx["ok"], tickets=TicketRing(rt_fake)) as other:
             tk = other.index_select_async([0, 1])
             with pytest.raises(ValueError, match="does not belong"):
                 table.wait(tk)
@@ -243,15 +243,15 @@ def test_indexed_file_tensor_validation_errors_and_file_mutation(tmp_path: Path)
     # File mutation after indexing is caught on open via FileFingerprint.
     ckpt.write_bytes(b"short")
     with pytest.raises(CheckpointError):
-        IndexedFileTensor(idx["ok"])
+        RowTable(idx["ok"])
 
 
-def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
+def test_row_table_out_view_hygiene(tmp_path: Path) -> None:
     t0 = torch.randn(6, 16, dtype=torch.bfloat16)
     ckpt = tmp_path / "views.safetensors"
     save_file({"ok": t0}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    with IndexedFileTensor(idx["ok"]) as table:
+    with RowTable(idx["ok"]) as table:
         neg_view = torch._neg_view(torch.empty((2, 16), dtype=torch.bfloat16))
         with pytest.raises(ValueError, match="negated or conjugated"):
             table.index_select([0, 1], out=neg_view)
@@ -317,7 +317,7 @@ def test_indexed_file_tensor_out_view_hygiene(tmp_path: Path) -> None:
             assert torch.equal(table.index_select([0, 1], out=inf_out), t0[[0, 1]])
 
 
-def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path: Path) -> None:
+def test_row_table_async_fake_gpu_double_buffer_and_lifecycle(tmp_path: Path) -> None:
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=6, row_shape=(32,), dtype=torch.float32, seed=41
     )
@@ -326,11 +326,11 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
     ring = TicketRing(rt)
 
     with pytest.raises(ValueError, match="real GpuRuntime"):
-        IndexedFileTensor(slices, device="cuda:0", tickets=ring)
+        RowTable(slices, device="cuda:0", tickets=ring)
 
     # staging_bytes = 4 rows forces multi-chunk double-buffered H2D for 13-row batch.
     row_bytes = 32 * 4
-    table = IndexedFileTensor(
+    table = RowTable(
         slices,
         host=host,
         device="cpu",
@@ -393,13 +393,13 @@ def test_indexed_file_tensor_async_fake_gpu_double_buffer_and_lifecycle(tmp_path
             pass
 
 
-def test_indexed_file_tensor_clear_idle_fake_gpu(tmp_path: Path) -> None:
+def test_row_table_clear_idle_fake_gpu(tmp_path: Path) -> None:
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=4, row_shape=(32,), dtype=torch.float32, seed=44
     )
     rt = GpuRuntime.fake()
     ring = TicketRing(rt)
-    table = IndexedFileTensor(
+    table = RowTable(
         slices,
         device="cpu",
         tickets=ring,
@@ -429,11 +429,11 @@ def test_indexed_file_tensor_clear_idle_fake_gpu(tmp_path: Path) -> None:
         table.clear_idle()
 
 
-def test_indexed_file_tensor_cpu_async_rejection_and_context_manager(tmp_path: Path) -> None:
+def test_row_table_cpu_async_rejection_and_context_manager(tmp_path: Path) -> None:
     _, slices = _write_sharded_table(
         tmp_path, num_shards=2, row_shape=(16,), dtype=torch.float32, seed=42
     )
-    with IndexedFileTensor(slices, device="cpu", direct_io=False) as cpu_table:
+    with RowTable(slices, device="cpu", direct_io=False) as cpu_table:
         assert not cpu_table.is_closed
         with pytest.raises(ValueError, match="index_select_async"):
             cpu_table.index_select_async([0, 2])
@@ -443,7 +443,7 @@ def test_indexed_file_tensor_cpu_async_rejection_and_context_manager(tmp_path: P
             pass
 
 
-def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: Path) -> None:
+def test_row_table_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: Path) -> None:
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=6, row_shape=(32,), dtype=torch.float32, seed=43
     )
@@ -453,7 +453,7 @@ def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: 
 
     # S3-FIFO RAM cache deduplicates repeated rows across chunks so each unique row reads once
     # from disk, and GC teardown without explicit close() cleanly unpins staging via __del__.
-    gc_table = IndexedFileTensor(
+    gc_table = RowTable(
         slices,
         device="cpu",
         tickets=ring,
@@ -475,7 +475,7 @@ def test_indexed_file_tensor_cached_cross_chunk_dedup_and_gc_teardown(tmp_path: 
 
 
 @GPU
-def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path: Path) -> None:
+def test_gpu_row_table_async_overlap_chunked_and_split_graph(tmp_path: Path) -> None:
     """Verify live CUDA/ROCm async gather, multi-chunk prefill, reused dst, and split Graph A/B."""
     device = torch.device("cuda:0")
     ref_bf16, slices_bf16 = _write_sharded_table(
@@ -493,10 +493,10 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
         ("cpu", TicketRing(host.runtime, device=device), "FakeGpuRuntime"),
     ):
         with pytest.raises(ValueError, match=match):
-            IndexedFileTensor(slices_bf16, host=host, device=dev_arg, tickets=bad_ring)
+            RowTable(slices_bf16, host=host, device=dev_arg, tickets=bad_ring)
 
     # 1. FP8 synchronous & async GPU parity (128 B rows, Qwen4 PLE FP8 size).
-    with IndexedFileTensor(
+    with RowTable(
         slices_fp8,
         host=host,
         device=device,
@@ -514,7 +514,7 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
         )
 
     # 2. BF16 overlapped prefill chunking (25 rows > staging_rows=8) + split CUDA/HIP Graph A/B!
-    with IndexedFileTensor(
+    with RowTable(
         slices_bf16,
         host=host,
         device=device,
@@ -569,13 +569,13 @@ def test_gpu_indexed_file_tensor_async_overlap_chunked_and_split_graph(tmp_path:
 
 
 @GPU
-def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> None:
+def test_gpu_row_table_cpu_indices_only_and_io_ops(tmp_path: Path) -> None:
     """Live GPU strict CPU-only indices contract and coalesced `io_ops` accounting."""
     device = torch.device("cuda:0")
     ref, slices = _write_sharded_table(
         tmp_path / "cpu_idx", num_shards=4, row_shape=(128,), dtype=torch.bfloat16, seed=67
     )
-    with IndexedFileTensor(
+    with RowTable(
         slices, device=device, direct_io=True, cache_bytes=64 * 1024, staging_bytes=8 * 256
     ) as table:
         q_gpu = torch.tensor([0, 1, 2], dtype=torch.int64, device=device)
@@ -601,13 +601,13 @@ def test_gpu_indexed_file_tensor_cpu_indices_only_and_io_ops(tmp_path: Path) -> 
 
 
 @GPU
-def test_gpu_indexed_file_tensor_gc_teardown(tmp_path: Path) -> None:
+def test_gpu_row_table_gc_teardown(tmp_path: Path) -> None:
     """Live CUDA GC teardown without explicit close() joins runner before destroying copy stream."""
     device = torch.device("cuda:0")
     ref_bf16, slices_bf16 = _write_sharded_table(
         tmp_path / "gc_gpu", num_shards=4, row_shape=(128,), dtype=torch.bfloat16, seed=61
     )
-    gc_gpu = IndexedFileTensor(
+    gc_gpu = RowTable(
         slices_bf16,
         device=device,
         direct_io=True,
@@ -621,8 +621,8 @@ def test_gpu_indexed_file_tensor_gc_teardown(tmp_path: Path) -> None:
 
 
 @MULTI_GPU
-def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> None:
-    """Two IndexedFileTensors on cuda:0 and cuda:1 stay isolated under opposite global devices."""
+def test_multi_gpu_row_table_strict_device_scoping(tmp_path: Path) -> None:
+    """Two RowTables on cuda:0 and cuda:1 stay isolated under opposite global devices."""
     ref, slices = _write_sharded_table(
         tmp_path, num_shards=6, row_shape=(64,), dtype=torch.bfloat16, seed=71
     )
@@ -630,9 +630,9 @@ def test_multi_gpu_indexed_file_tensor_strict_device_scoping(tmp_path: Path) -> 
 
     try:
         torch.cuda.set_device(1)
-        t0 = IndexedFileTensor(slices, host=host, device="cuda:0", staging_bytes=8 * 128)
+        t0 = RowTable(slices, host=host, device="cuda:0", staging_bytes=8 * 128)
         torch.cuda.set_device(0)
-        t1 = IndexedFileTensor(slices, host=host, device="cuda:1", staging_bytes=8 * 128)
+        t1 = RowTable(slices, host=host, device="cuda:1", staging_bytes=8 * 128)
 
         q0 = [0, 3, 7, 11]
         q1 = [1, 4, 8, 12]
@@ -706,7 +706,7 @@ def _make_convrot_int8(rows: int, cols: int = 256, *, seed: int = 0) -> ConvRotI
     )
 
 
-def test_indexed_file_tensor_quantized_trellis_and_int8_cpu_and_fake_gpu(tmp_path: Path) -> None:
+def test_row_table_quantized_trellis_and_int8_cpu_and_fake_gpu(tmp_path: Path) -> None:
     """Uniform sharded ConvRotTrellisTensor + ConvRotInt8Tensor gather via single-DMA FakeGPU & CPU."""
     tr_shards = [
         _make_uniform_trellis(5, seed=71, act_scale=0.25),
@@ -716,7 +716,7 @@ def test_indexed_file_tensor_quantized_trellis_and_int8_cpu_and_fake_gpu(tmp_pat
     ref_tr_deq = torch.cat([w.dequantize() for w in tr_shards], dim=0)
 
     # 1. CPU sharded uniform Trellis with shared act_per_tensor_scale.
-    with IndexedFileTensor(tr_specs, device="cpu", cache_bytes=8192) as table:
+    with RowTable(tr_specs, device="cpu", cache_bytes=8192) as table:
         assert table.shape == (12, 256) and table.dtype is torch.bfloat16 and table.ndim == 2
         assert table.numel() == 12 * 256
         assert table.row_bytes == 128 + 16 + 4
@@ -739,7 +739,7 @@ def test_indexed_file_tensor_quantized_trellis_and_int8_cpu_and_fake_gpu(tmp_pat
     # 2. FakeGpuRuntime async: packed single-DMA (h2d_calls == 1) on out=None & reused out=.
     rt = GpuRuntime.fake()
     ring = TicketRing(rt)
-    with IndexedFileTensor(
+    with RowTable(
         tr_specs,
         device="cpu",
         tickets=ring,
@@ -771,13 +771,13 @@ def test_indexed_file_tensor_quantized_trellis_and_int8_cpu_and_fake_gpu(tmp_pat
     i8_shards = [_make_convrot_int8(4, seed=81), _make_convrot_int8(6, seed=82)]
     i8_specs = _save_quantized_shards(tmp_path / "i8", i8_shards, name="emb")
     ref_i8_deq = torch.cat([w.dequantize() for w in i8_shards], dim=0)
-    with IndexedFileTensor(i8_specs, device="cpu", cache_bytes=4096) as i8_table:
+    with RowTable(i8_specs, device="cpu", cache_bytes=4096) as i8_table:
         got_i8 = i8_table.index_select([9, 3, 4, 0, 9])
         assert isinstance(got_i8, ConvRotInt8Tensor)
         assert torch.equal(got_i8.dequantize(), ref_i8_deq[[9, 3, 4, 0, 9]])
 
 
-def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None:
+def test_row_table_quantized_validation_errors(tmp_path: Path) -> None:
     tr_ok = _save_quantized_shards(
         tmp_path / "ok", [_make_uniform_trellis(4, seed=1, act_scale=0.5)], name="ple"
     )[0]
@@ -798,13 +798,13 @@ def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None
     )
     var_spec = _save_quantized_shards(tmp_path / "var", [var_trellis], name="var")[0]
     with pytest.raises(ValueError, match="fixed-row"):
-        IndexedFileTensor(var_spec)
+        RowTable(var_spec)
 
     # Reject mixed FileSlice/QuantizedSpec, active_type transcode, mismatched shards, and bad out=.
     raw_slice = tr_ok.storage["bitstreams"]
     assert isinstance(raw_slice, FileSlice)
     with pytest.raises(ValueError, match="cannot mix"):
-        IndexedFileTensor([raw_slice, tr_ok])  # type: ignore[list-item]
+        RowTable([raw_slice, tr_ok])  # type: ignore[list-item]
     transcode_spec = QuantizedSpec(
         wrapper_type=tr_ok.wrapper_type,
         storage=tr_ok.storage,
@@ -812,13 +812,13 @@ def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None
         active_type=torch.Tensor,
     )
     with pytest.raises(ValueError, match="zero-copy"):
-        IndexedFileTensor(transcode_spec)
+        RowTable(transcode_spec)
     with pytest.raises(ValueError, match="shared slot"):
-        IndexedFileTensor([tr_ok, tr_diff_shared])
+        RowTable([tr_ok, tr_diff_shared])
     with pytest.raises(ValueError, match="does not match"):
-        IndexedFileTensor([tr_ok, i8_spec])
+        RowTable([tr_ok, i8_spec])
 
-    with IndexedFileTensor(tr_ok) as q_table, IndexedFileTensor(raw_slice) as p_table:
+    with RowTable(tr_ok) as q_table, RowTable(raw_slice) as p_table:
         with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
             q_table.index_select([0, 1], out=torch.empty((2, 256), dtype=torch.bfloat16))
         with pytest.raises(TypeError, match=r"dense torch\.Tensor"):
@@ -853,7 +853,7 @@ def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None
     # by single_dma on FakeGpuRuntime, while aliasing a writable field is rejected!
     rt = GpuRuntime.fake()
     ring = TicketRing(rt)
-    with IndexedFileTensor(tr_ok, device="cpu", tickets=ring) as g_table:
+    with RowTable(tr_ok, device="cpu", tickets=ring) as g_table:
         with pytest.raises(ValueError, match="overlaps writable"):
             g_table.index_select_async([0], out=aliased_out)
         # 1-row offsets: bitstreams [0..128), block_scales [128..144), gap [144..192), scale [192..196).
@@ -879,7 +879,7 @@ def test_indexed_file_tensor_quantized_validation_errors(tmp_path: Path) -> None
 
 
 @GPU
-def test_gpu_indexed_file_tensor_quantized_trellis_and_int8_split_graph(tmp_path: Path) -> None:
+def test_gpu_row_table_quantized_trellis_and_int8_split_graph(tmp_path: Path) -> None:
     """Live CUDA/ROCm sharded uniform Trellis + Int8 gather, multi-chunk prefill, and split Graph A/B."""
     device = torch.device("cuda:0")
     tr_shards = [
@@ -892,12 +892,12 @@ def test_gpu_indexed_file_tensor_quantized_trellis_and_int8_split_graph(tmp_path
     i8_spec = _save_quantized_shards(tmp_path / "gpu_i8", [_make_convrot_int8(12, seed=93)], name="emb")[0]
     ref_i8 = _make_convrot_int8(12, seed=93).dequantize()
 
-    with IndexedFileTensor(i8_spec, device=device, cache_bytes=16 * 1024) as i8_table:
+    with RowTable(i8_spec, device=device, cache_bytes=16 * 1024) as i8_table:
         got_i8 = i8_table.index_select([11, 0, 5, 11])
         assert isinstance(got_i8, ConvRotInt8Tensor) and got_i8.device == device
         assert torch.equal(got_i8.dequantize().cpu(), ref_i8[[11, 0, 5, 11]])
 
-    with IndexedFileTensor(
+    with RowTable(
         tr_specs,
         device=device,
         direct_io=True,
@@ -948,14 +948,14 @@ def test_gpu_indexed_file_tensor_quantized_trellis_and_int8_split_graph(tmp_path
         assert torch.equal(table.index_select([23, 0]).dequantize().cpu(), ref_tr[[23, 0]])
 
 
-def test_indexed_file_tensor_alloc_staging_materialize_gather_wait_lazy_and_meta(tmp_path: Path) -> None:
+def test_row_table_alloc_staging_materialize_gather_wait_lazy_and_meta(tmp_path: Path) -> None:
     """Verify alloc_staging (zero I/O), ticket.wait(), materialize(), gather(), lazy shared_dev, and meta."""
     ring = TicketRing(GpuRuntime.fake())
 
     ref_dense, dense_slices = _write_sharded_table(
         tmp_path / "dense", num_shards=4, row_shape=(8,), dtype=torch.bfloat16
     )
-    with IndexedFileTensor(dense_slices, direct_io=False, tickets=ring) as table:
+    with RowTable(dense_slices, direct_io=False, tickets=ring) as table:
         staging = table.alloc_staging(4)
         assert staging.shape == (4, 8) and staging.dtype == torch.bfloat16 and table.stats.disk_reads == 0
         assert table.index_select_async([11, 0, 5, 2], out=staging).wait() is staging
@@ -971,7 +971,7 @@ def test_indexed_file_tensor_alloc_staging_materialize_gather_wait_lazy_and_meta
     q_tr = _make_uniform_trellis(12, seed=105)
     q_spec = _save_quantized_shards(tmp_path / "qtr", [q_tr], name="emb")[0]
     ref_q = q_tr.dequantize()
-    with IndexedFileTensor(q_spec, direct_io=False, tickets=ring) as q_table:
+    with RowTable(q_spec, direct_io=False, tickets=ring) as q_table:
         assert q_table.vram_bytes == 0
         q_staging = q_table.alloc_staging(3)
         assert isinstance(q_staging, ConvRotTrellisTensor) and q_staging.shape == (3, 256)
@@ -985,9 +985,9 @@ def test_indexed_file_tensor_alloc_staging_materialize_gather_wait_lazy_and_meta
         q_table.clear_idle()
         assert q_table.vram_bytes == 0
 
-    with IndexedFileTensor(dense_slices, device="meta", direct_io=False) as meta_t:
+    with RowTable(dense_slices, device="meta", direct_io=False) as meta_t:
         assert meta_t.alloc_staging(3).device.type == "meta" and meta_t.gather([0, 1]).device.type == "meta"
-    with IndexedFileTensor(q_spec, device="meta", direct_io=False) as meta_q:
+    with RowTable(q_spec, device="meta", direct_io=False) as meta_q:
         assert meta_q.vram_bytes == 0
         ms = meta_q.alloc_staging(2)
         assert isinstance(ms, ConvRotTrellisTensor) and ms.device.type == "meta"
@@ -1002,7 +1002,7 @@ def test_indexed_file_tensor_alloc_staging_materialize_gather_wait_lazy_and_meta
         act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
     )
     q_shared_spec = _save_quantized_shards(tmp_path / "qshared", [q_shared], name="emb")[0]
-    with IndexedFileTensor(q_shared_spec, device="meta", direct_io=False) as meta_qs:
+    with RowTable(q_shared_spec, device="meta", direct_io=False) as meta_qs:
         st_m = meta_qs.alloc_staging(2)
         assert meta_qs.index_select([0, 3], out=st_m) is st_m
         assert meta_qs.index_select_async([1, 2], out=st_m).wait() is st_m

@@ -20,18 +20,19 @@ PKG_DIR = REPO_ROOT / "src" / "piper_loader"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "public_api_snapshot.txt"
 
 # Explicit acyclic layering for `src/piper_loader/*.py`.
-# Sibling top-level subsystems (model_loader, weight_cache, page_cache, indexed, collectives)
-# must never cross-import each other; lower layers must never import upward.
+# Lower layers (`checkpoint`, `host_store`, `row_table`, `quantized`, `adapters`) must never
+# import upward; sibling top-level subsystems (`model_loader`, `weight_cache`, `page_cache`,
+# `collectives`) must never cross-import each other.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "checkpoint": frozenset({"_core"}),
     "host_store": frozenset({"_core", "checkpoint"}),
     "_packing": frozenset({"checkpoint"}),
+    "row_table": frozenset({"_core", "checkpoint", "host_store"}),
     "quantized": frozenset({"checkpoint", "host_store"}),
     "adapters": frozenset({"checkpoint", "host_store", "quantized"}),
-    "model_loader": frozenset({"adapters", "checkpoint", "host_store", "quantized"}),
+    "model_loader": frozenset({"_core", "adapters", "checkpoint", "host_store", "quantized", "row_table"}),
     "weight_cache": frozenset({"_packing", "checkpoint", "host_store"}),
     "page_cache": frozenset({"_packing", "host_store"}),
-    "indexed": frozenset({"_core", "checkpoint", "host_store"}),
     "collectives": frozenset({"_core", "host_store"}),
     "__init__": frozenset(
         {
@@ -41,9 +42,9 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "checkpoint",
             "collectives",
             "host_store",
-            "indexed",
             "model_loader",
             "page_cache",
+            "row_table",
             "weight_cache",
         }
     ),
@@ -296,7 +297,7 @@ def test_public_api_signatures_are_self_contained() -> None:
     [
         (piper_loader.Adapter, "Adapter.from_state_dict"),
         (piper_loader.FileSlice, "SafetensorsIndex"),
-        (piper_loader.GatherTicket, "IndexedFileTensor.index_select_async"),
+        (piper_loader.GatherTicket, "RowTable.index_select_async"),
         (piper_loader.GpuRuntime, "GpuRuntime.auto"),
         (piper_loader.SafetensorsIndex, "SafetensorsIndex.open"),
     ],

@@ -153,9 +153,11 @@ def transcode_staged_on_stream(
     active_target: torch.Tensor,
     *,
     host: HostStore,
+    validate_cpu: bool = True,
 ) -> None:
     """Validate required CPU metadata slots and run `piper-kernels` GPU transcode if needed."""
-    validate_cpu_slots_if_required(host, reg)
+    if validate_cpu:
+        validate_cpu_slots_if_required(host, reg)
     if not reg.spec.needs_transcode:
         return
     staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))

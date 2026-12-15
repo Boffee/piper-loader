@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use piper_loader_core::{
     DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_RING_CAPACITY, DEFAULT_SLAB_BYTES,
     DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob, GpuBackendKind,
-    GpuRuntime, GraphStager, HostBufferSpan, HostStore, HostStoreConfig, IndexedFileTensor,
-    IndexedFileTensorConfig, IndexedTableSpec, LoaderError, MappedHostBuffer, PackedField,
-    PackedFieldSource, SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, TicketRing,
-    WeightBacking, WeightId, default_host_budgets,
+    GpuRuntime, GraphStager, HostBufferSpan, HostStore, HostStoreConfig, IndexedTableSpec,
+    LoaderError, MappedHostBuffer, PackedField, PackedFieldSource, RowTable, RowTableConfig,
+    SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId,
+    default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -948,20 +948,20 @@ unsafe fn host_slice_mut<'a>(ptr: usize, nbytes: usize) -> &'a mut [u8] {
     }
 }
 
-// --- IndexedFileTensor ------------------------------------------------------
+// --- RowTable ---------------------------------------------------------------
 
 #[pyclass(name = "GatherJob")]
 struct PyGatherJob {
     inner: Arc<GatherJob>,
 }
 
-#[pyclass(name = "IndexedFileTensor")]
-struct PyIndexedFileTensor {
-    inner: Arc<IndexedFileTensor>,
+#[pyclass(name = "RowTable")]
+struct PyRowTable {
+    inner: Arc<RowTable>,
 }
 
 #[pymethods]
-impl PyIndexedFileTensor {
+impl PyRowTable {
     #[new]
     #[pyo3(signature = (
         fields,
@@ -988,13 +988,13 @@ impl PyIndexedFileTensor {
             })
             .collect();
         let ring = tickets.map(|t| t.inner.clone());
-        let cfg = IndexedFileTensorConfig {
+        let cfg = RowTableConfig {
             direct_io,
             cache_bytes,
             staging_bytes,
         };
         let inner = py
-            .detach(move || IndexedFileTensor::new_fields(resolved_fields, ring, cfg))
+            .detach(move || RowTable::new_fields(resolved_fields, ring, cfg))
             .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -1363,6 +1363,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHostStore>()?;
     m.add_class::<PyGraphStager>()?;
     m.add_class::<PyGatherJob>()?;
-    m.add_class::<PyIndexedFileTensor>()?;
+    m.add_class::<PyRowTable>()?;
     Ok(())
 }

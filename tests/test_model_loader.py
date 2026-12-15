@@ -19,6 +19,7 @@ from piper_loader import (
     HostStore,
     ModelLoader,
     QuantizedSpec,
+    RowTable,
     SafetensorsIndex,
     TicketRing,
     stream,
@@ -1371,3 +1372,573 @@ def test_model_loader_partial_init_rollback_unregisters_private_memory() -> None
             host.read_cpu_region([leaked_wid], scratch, [0])
     host.unregister(wid_before)
     host.unregister(wid_after)
+
+
+class _LayerWithPle(nn.Module):
+    def __init__(self, dim: int = 32, vocab: int = 16) -> None:
+        super().__init__()
+        self.proj = nn.Linear(dim, dim, bias=False)
+        self.ple = nn.Embedding(vocab, dim)
+
+
+class _HybridPleModel(nn.Module):
+    def __init__(self, n_layers: int = 3, dim: int = 32, vocab: int = 16) -> None:
+        super().__init__()
+        self.stem = nn.Linear(dim, dim, bias=False)
+        self.layers = nn.ModuleList([_LayerWithPle(dim=dim, vocab=vocab) for _ in range(n_layers)])
+
+
+def _assert_offload_table_validation(opened: dict[str, object], host: HostStore) -> None:
+    with torch.device("meta"):
+        s_bad = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    with pytest.raises(ValueError, match="contained in offload_tables"):
+        ModelLoader(
+            s_bad,
+            opened,  # type: ignore[arg-type]
+            host=host,
+            device="cpu",
+            offload=(s_bad.layers[0].ple,),
+            offload_tables=(s_bad.layers[0],),
+        )
+    with pytest.raises(ValueError, match="exactly 1 bound weight"):
+        ModelLoader(
+            s_bad,
+            opened,  # type: ignore[arg-type]
+            host=host,
+            device="cpu",
+            offload_tables=(s_bad.layers[0],),
+        )
+    mem_w = dict(opened.items())
+    mem_w["layers.0.ple.weight"] = torch.randn(16, 64)
+    with pytest.raises(ValueError, match="disk-backed"):
+        ModelLoader(
+            s_bad,
+            mem_w,  # type: ignore[arg-type]
+            host=host,
+            device="cpu",
+            offload_tables=(s_bad.layers[0].ple,),
+        )
+    s_bad.layers[1].ple.weight = s_bad.layers[0].ple.weight
+    with pytest.raises(ValueError, match="cannot cross an offload boundary"):
+        ModelLoader(
+            s_bad,
+            opened,  # type: ignore[arg-type]
+            host=host,
+            device="cpu",
+            offload_tables=(s_bad.layers[0].ple,),
+        )
+
+
+def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp_path: Path) -> None:
+    """`offload_tables` auto-excludes tables from `offload`, returns `RowTable`, and cleans up on unload/close."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+    from piper_loader import open_checkpoint, prepare_quantized_export
+
+    torch.manual_seed(204)
+    ref = _HybridPleModel(n_layers=3, dim=64, vocab=16)
+    q_ple = ConvRotInt8Tensor.from_hp(ref.layers[1].ple.weight.detach().to(torch.bfloat16), group_size=64)
+    raw_weights: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    raw_weights["layers.1.ple.weight"] = q_ple
+    flat, meta = prepare_quantized_export(raw_weights)
+    save_file(flat, tmp_path / "ple_model.safetensors", metadata=meta)
+    opened = open_checkpoint(tmp_path / "ple_model.safetensors")
+
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _HybridPleModel(n_layers=3, dim=64, vocab=16)
+    loader = ModelLoader(
+        shell,
+        opened,
+        host=host,
+        device="cpu",
+        offload=(shell.layers,),
+        offload_tables=[layer.ple for layer in shell.layers],
+        tickets=ring,
+        streaming_slots_per_layout=1,
+    )
+
+    proj_bytes = ref.layers[0].proj.weight.nbytes
+    assert loader.resident_bytes == ref.stem.weight.nbytes
+    assert loader.full_vram_bytes == ref.stem.weight.nbytes + 3 * proj_bytes
+    assert loader.min_vram_bytes == ref.stem.weight.nbytes + proj_bytes
+    assert all(f"layers.{i}.ple.weight" in loader.bound_names for i in range(3))
+
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    ids = torch.tensor([0, 5, 11], dtype=torch.int64)
+    for i, layer in enumerate(shell.layers):
+        assert layer.ple.weight.device.type == "meta"
+        tbl = loader.table(layer.ple)
+        assert isinstance(tbl, RowTable)
+        got = tbl.gather(ids)
+        if i == 1:
+            assert isinstance(tbl.index_select(ids), ConvRotInt8Tensor)
+            torch.testing.assert_close(got, q_ple.dequantize()[ids])
+        else:
+            assert torch.equal(got, ref.layers[i].ple.weight[ids])
+
+    x = torch.randn(2, 64)
+    h, h_ref = shell.stem(x), ref.stem(x)
+    for layer, ref_layer in zip(stream(shell.layers, loader), ref.layers, strict=True):
+        h, h_ref = layer.proj(h), ref_layer.proj(h_ref)
+    torch.testing.assert_close(h, h_ref)
+
+    with pytest.raises(ValueError, match="offload_tables"):
+        loader.set_adapters([Adapter.from_state_dict({"layers.0.ple.weight": torch.zeros(16, 64)})], [1.0])
+    loader.set_adapters(
+        [Adapter.from_state_dict({"layers.0.ple.weight": torch.zeros(16, 64)}, allow_partial_targets=True)],
+        [1.0],
+    )
+    with pytest.raises(ValueError, match="not registered in offload_tables"):
+        loader.table(shell.stem)
+
+    tbl0 = loader.table(shell.layers[0].ple)
+    loader.unload()
+    assert not tbl0.is_closed
+    loader.close()
+    assert tbl0.is_closed
+    with pytest.raises(RuntimeError, match="closed"):
+        loader.table(shell.layers[0].ple)
+    _assert_offload_table_validation(dict(opened.items()), host)
+
+
+def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) -> None:
+    """CPU FakeGpuRuntime exercises graphed ModelLoader offload, LoRA staging, and eager interleave."""
+    torch.manual_seed(205)
+    dim = 32
+    ref = _ThreeBlockLinear(in_f=dim, rows=dim)
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, tmp_path / "three_lin.safetensors")
+    idx = SafetensorsIndex.open(tmp_path / "three_lin.safetensors")
+
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(
+        rt, max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, slab_bytes=32 * 1024
+    )
+
+    with torch.device("meta"):
+        shell = _ThreeBlockLinear(in_f=dim, rows=dim)
+    loader = ModelLoader(
+        shell, idx, host=host, device="cpu", offload=(shell.blocks,), tickets=ring, streaming_slots_per_layout=2
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    assert loader.is_offloaded
+
+    x = torch.randn(4, dim)
+    expected = ref.blocks[2](ref.blocks[1](ref.blocks[0](x)))
+
+    def forward_stream() -> torch.Tensor:
+        h = x
+        for blk in stream(shell.blocks, loader):
+            h = blk(h)
+        return h
+
+    torch.testing.assert_close(forward_stream(), expected)
+    rt._raw.fake_set_capturing(True)
+    hf_before = rt.fake_stats()["host_func_calls"]
+    y_cap = forward_stream()
+    rt._raw.fake_set_capturing(False)
+    torch.testing.assert_close(y_cap, expected)
+    assert rt.fake_stats()["host_func_calls"] > hf_before
+    torch.testing.assert_close(forward_stream(), expected)
+
+    lora_a, lora_b = torch.randn(4, dim) * 0.1, torch.randn(dim, 4) * 0.1
+    ad = Adapter.from_state_dict({"blocks.1.lora_A.weight": lora_a, "blocks.1.lora_B.weight": lora_b})
+    loader.set_adapters([ad], [0.5])
+    w1_lora = ref.blocks[1].weight + 0.5 * (lora_b @ lora_a)
+    expected_lora = ref.blocks[2](torch.nn.functional.linear(ref.blocks[0](x), w1_lora))
+
+    rt._raw.fake_set_capturing(True)
+    hf_before = rt.fake_stats()["host_func_calls"]
+    y_lora = forward_stream()
+    rt._raw.fake_set_capturing(False)
+    torch.testing.assert_close(y_lora, expected_lora, atol=1e-5, rtol=1e-5)
+    assert rt.fake_stats()["host_func_calls"] > hf_before
+    loader.close()
+
+    rt._raw.fake_set_supports_host_func(False)
+    with torch.device("meta"):
+        shell2 = _ThreeBlockLinear(in_f=dim, rows=dim)
+    ldr2 = ModelLoader(shell2, idx, host=host, device="cpu", offload=(shell2.blocks,), tickets=ring)
+    ldr2.load(vram_bytes=ldr2.min_vram_bytes)
+    rt._raw.fake_set_capturing(True)
+    with pytest.raises(RuntimeError, match="supports_host_func"):
+        for blk in stream(shell2.blocks, ldr2):
+            _ = blk(x)
+    rt._raw.fake_set_capturing(False)
+    rt._raw.fake_set_supports_host_func(True)
+    ldr2.close()
+
+
+class _StemAndBlocks(nn.Module):
+    def __init__(self, n_blocks: int = 4, dim: int = 512) -> None:
+        super().__init__()
+        self.stem = nn.Linear(dim, dim, bias=False)
+        self.blocks = nn.ModuleList([nn.Linear(dim, dim, bias=False) for _ in range(n_blocks)])
+
+
+def _capture_stream_graph(
+    model: _StemAndBlocks, loader: ModelLoader, x_gpu: torch.Tensor, out_gpu: torch.Tensor
+) -> torch.cuda.CUDAGraph:
+    def step() -> None:
+        h = model.stem(x_gpu)
+        for blk in stream(model.blocks, loader):
+            h = blk(h)
+        out_gpu.copy_(h)
+
+    step()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    torch.cuda.synchronize()
+    return graph
+
+
+def _replay_stream_graph(
+    graph: torch.cuda.CUDAGraph, out_gpu: torch.Tensor, expected: torch.Tensor, count: int = 3
+) -> None:
+    out_gpu.zero_()
+    for _ in range(count):
+        graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_gpu, expected, atol=1e-4, rtol=1e-4)
+
+
+@GPU
+def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp_path: Path) -> None:
+    """Capture ONE offloaded ModelLoader CUDA Graph and replay across Pinned -> Pageable -> Direct NVMe + LoRA."""
+    rt = GpuRuntime.auto()
+    assert rt.supports_host_func is True
+
+    torch.manual_seed(206)
+    dim = 512  # 1 MiB per float32 linear
+    ref = _StemAndBlocks(n_blocks=4, dim=dim)
+    ckpt_a, ckpt_b = tmp_path / "model_a.safetensors", tmp_path / "rival_b.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt_a)
+    rival = torch.randn((2048, dim), dtype=torch.float32)  # 4 MiB rival to evict pinned RAM
+    save_file({"rival": rival}, ckpt_b)
+
+    host = HostStore(
+        rt,
+        max_pinned_bytes=4 * 1024 * 1024,
+        max_pageable_bytes=8 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        direct_io=True,
+    )
+    ring = TicketRing(rt, device="cuda:0")
+    idx_a, idx_b = SafetensorsIndex.open(ckpt_a), SafetensorsIndex.open(ckpt_b)
+    wid_rival = host.register(idx_b["rival"])
+
+    with torch.device("meta"):
+        shell = _StemAndBlocks(n_blocks=4, dim=dim)
+    loader = ModelLoader(
+        shell, idx_a, host=host, device="cuda:0", offload=(shell.blocks,), tickets=ring, streaming_slots_per_layout=2
+    )
+    loader.load(vram_bytes=loader.resident_bytes + 3 * (dim * dim * 4))
+    assert loader.pinned_block_count == 1 and loader.streamed_block_count == 3
+
+    x_gpu, out_gpu = torch.randn((4, dim), dtype=torch.float32, device="cuda:0"), torch.empty((4, dim), device="cuda:0")
+    ref_gpu = ref.cuda()
+    expected = ref_gpu.stem(x_gpu)
+    for b in ref_gpu.blocks:
+        expected = b(expected)
+
+    graph = _capture_stream_graph(shell, loader, x_gpu, out_gpu)
+
+    # Tier 1: Pinned RAM -> Tier 2: Rival eviction to Pageable RAM -> Tier 3: Direct NVMe O_DIRECT.
+    p0 = host.stats.pinned_hits
+    _replay_stream_graph(graph, out_gpu, expected)
+    assert host.stats.pinned_hits > p0
+
+    cur_s = int(torch.cuda.current_stream().cuda_stream)
+    ring.sync_host(
+        host.transfer_to_gpu(wid_rival, torch.empty_like(rival, device="cuda:0"), stream=cur_s, tickets=ring)
+    )
+    pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
+    _replay_stream_graph(graph, out_gpu, expected)
+    assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
+
+    host.set_budgets(0, 0)
+    host.clear_idle()
+    d0 = host.stats.disk_reads
+    _replay_stream_graph(graph, out_gpu, expected)
+    assert host.stats.disk_reads > d0
+
+    # Async replay immediately followed by eager stream() without explicit sync (no race / false hit).
+    graph.replay()
+    h_eager = shell.stem(x_gpu)
+    for blk in stream(shell.blocks, loader):
+        h_eager = blk(h_eager)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(h_eager, expected, atol=1e-4, rtol=1e-4)
+
+    # Online LoRA merge inside captured offloaded CUDA Graph.
+    del graph
+    lora_a, lora_b = torch.randn((8, dim)) * 0.05, torch.randn((dim, 8)) * 0.05
+    loader.set_adapters(
+        [Adapter.from_state_dict({"blocks.2.lora_A.weight": lora_a, "blocks.2.lora_B.weight": lora_b})],
+        [1.0],
+    )
+    expected_lora = ref_gpu.blocks[3](
+        torch.nn.functional.linear(
+            ref_gpu.blocks[1](ref_gpu.blocks[0](ref_gpu.stem(x_gpu))),
+            ref_gpu.blocks[2].weight + lora_b.cuda() @ lora_a.cuda(),
+        )
+    )
+    _replay_stream_graph(_capture_stream_graph(shell, loader, x_gpu, out_gpu), out_gpu, expected_lora)
+    loader.close()
+
+
+@GPU
+def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path) -> None:
+    """Live GPU test for ModelLoader(offload_tables=...) returning RowTable for dense and quantized tables."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+    from piper_loader import open_checkpoint, prepare_quantized_export
+
+    rt = GpuRuntime.auto()
+    torch.manual_seed(207)
+    ref = _HybridPleModel(n_layers=2, dim=64, vocab=32)
+    q_ple = ConvRotInt8Tensor.from_hp(ref.layers[1].ple.weight.detach().to(torch.bfloat16), group_size=64)
+    raw_weights: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    raw_weights["layers.1.ple.weight"] = q_ple
+    flat, meta = prepare_quantized_export(raw_weights)
+    ckpt = tmp_path / "gpu_ple.safetensors"
+    save_file(flat, ckpt, metadata=meta)
+    opened = open_checkpoint(ckpt)
+
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    ring = TicketRing(rt, device="cuda:0")
+    with torch.device("meta"):
+        shell = _HybridPleModel(n_layers=2, dim=64, vocab=32)
+    loader = ModelLoader(
+        shell,
+        opened,
+        host=host,
+        device="cuda:0",
+        offload=(shell.layers,),
+        offload_tables=[layer.ple for layer in shell.layers],
+        tickets=ring,
+        streaming_slots_per_layout=1,
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    ids = torch.tensor([1, 7, 19, 31], dtype=torch.int64)
+
+    t_dense = loader.table(shell.layers[0].ple)
+    st_d = t_dense.alloc_staging(len(ids))
+    t_dense.index_select_async(ids, out=st_d).wait()
+    got_d = t_dense.materialize(st_d)
+    assert got_d.device == torch.device("cuda:0")
+    assert torch.equal(got_d.cpu(), ref.layers[0].ple.weight[ids])
+
+    t_quant = loader.table(shell.layers[1].ple)
+    st_q = t_quant.alloc_staging(len(ids))
+    t_quant.index_select_async(ids, out=st_q).wait()
+    assert isinstance(st_q, ConvRotInt8Tensor)
+    got_q = t_quant.materialize(st_q)
+    assert got_q.device == torch.device("cuda:0") and got_q.dtype == torch.bfloat16
+    torch.testing.assert_close(got_q.cpu(), q_ple.dequantize()[ids])
+
+    loader.unload()
+    assert loader.vram_bytes == 0 and t_dense.vram_bytes == 0 and t_quant.vram_bytes == 0
+    loader.close()
+    assert t_dense.is_closed and t_quant.is_closed
+
+
+def test_model_loader_unload_after_close_and_resident_capture_without_host_func(tmp_path: Path) -> None:
+    """P1 #5 + P2 #9: unload() after close(), externally closed RowTable, and resident capture w/o host_func."""
+    torch.manual_seed(208)
+    ref = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    ckpt = tmp_path / "ple_close.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        s1 = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    with ModelLoader(
+        s1, idx, host=host, device="cpu", offload=(s1.layers,), offload_tables=[s1.layers[0].ple], tickets=ring
+    ) as ldr1:
+        ldr1.load(vram_bytes=ldr1.min_vram_bytes)
+        ldr1.close()
+    assert ldr1.is_closed and not ldr1.is_loaded
+    ldr1.unload()
+
+    with torch.device("meta"):
+        s2 = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    ldr2 = ModelLoader(
+        s2, idx, host=host, device="cpu", offload=(s2.layers,), offload_tables=[s2.layers[0].ple], tickets=ring
+    )
+    ldr2.load(vram_bytes=ldr2.min_vram_bytes)
+    ldr2.table(s2.layers[0].ple).close()
+    ldr2.unload()
+    assert not ldr2.is_loaded
+    ldr2.close()
+
+    rt._raw.fake_set_supports_host_func(False)
+    with torch.device("meta"):
+        s3 = _HybridPleModel(n_layers=2, dim=64, vocab=16)
+    ldr3 = ModelLoader(s3, idx, host=host, device="cpu", offload=(s3.layers,), tickets=ring)
+    ldr3.load(vram_bytes=ldr3.min_vram_bytes)
+    rt._raw.fake_set_capturing(True)
+    with use(s3.stem, ldr3):
+        _ = s3.stem(torch.randn(1, 64))
+    rt._raw.fake_set_capturing(False)
+    rt._raw.fake_set_supports_host_func(True)
+    ldr3.close()
+
+
+def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #6: QuantizedSpec meta adapter registers/validates once at step boundary (zero leak & capture I/O)."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    valid_ro = torch.arange(0, 17 * 24, 24, dtype=torch.int32)
+    t_spec = _make_direct_trellis_spec(valid_ro, int(valid_ro[-1].item()), tmp_path / "meta_tr.safetensors")
+    q_spec = QuantizedSpec.from_weight(
+        ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
+    )
+    with torch.device("meta"):
+        m_meta = _ThreeBlockLinear(in_f=64, rows=16)
+    ldr = ModelLoader(
+        m_meta,
+        {"blocks.0.weight": None, "blocks.1.weight": None, "blocks.2.weight": t_spec},
+        host=host,
+        device="cpu",
+        offload=(m_meta.blocks,),
+        tickets=ring,
+        streaming_slots_per_layout=1,
+    )
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
+
+    read_calls = 0
+    orig_read = host.read_cpu_tensor
+
+    def _cnt_read(wid: int, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(wid, dtype=dtype, shape=shape)
+
+    monkeypatch.setattr(host, "read_cpu_tensor", _cnt_read)
+    ldr.set_adapters([Adapter.from_state_dict({"blocks.0.weight": q_spec, "blocks.1.weight": t_spec})], [1.0])
+    assert read_calls == 1
+    wid_mark = host.register(torch.zeros(1))
+    host.unregister(wid_mark)
+
+    rt._raw.fake_set_capturing(True)
+    for _ in range(3):
+        for blk in stream(m_meta.blocks, ldr):
+            assert blk.weight is not None
+    rt._raw.fake_set_capturing(False)
+    assert read_calls == 1
+    wid_after = host.register(torch.zeros(1))
+    host.unregister(wid_after)
+    assert wid_after == wid_mark + 1
+    ldr.close()
+
+
+@GPU
+def test_live_gpu_model_loader_no_false_hits_after_replay_or_set_adapters(tmp_path: Path) -> None:
+    """P0 #1/#2: Eager prefetch or set_adapters A->B->A across graph.replay() never causes false hits."""
+    rt = GpuRuntime.auto()
+    torch.manual_seed(209)
+    dim = 128
+    ref = _StemAndBlocks(n_blocks=4, dim=dim)
+    ckpt = tmp_path / "reg_gpu_p0.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    ring = TicketRing(rt, device="cuda:0")
+
+    with torch.device("meta"):
+        shell = _StemAndBlocks(n_blocks=4, dim=dim)
+    loader = ModelLoader(
+        shell, idx, host=host, device="cuda:0", offload=(shell.blocks,), tickets=ring, streaming_slots_per_layout=2
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    x_gpu, out_gpu = torch.randn((2, dim), device="cuda:0"), torch.empty((2, dim), device="cuda:0")
+    ref_gpu = ref.cuda()
+    graph = _capture_stream_graph(shell, loader, x_gpu, out_gpu)
+
+    # P0 #1: Stale eager prefetch before `graph.replay()` must NEVER cause a false hit after replay.
+    with use(shell.blocks[0], loader, prefetch=shell.blocks[1]):
+        _ = shell.blocks[0](x_gpu)
+    graph.replay()
+    torch.cuda.synchronize()
+    with use(shell.blocks[1], loader):
+        got_b1 = shell.blocks[1](x_gpu)
+    torch.testing.assert_close(got_b1, ref_gpu.blocks[1](x_gpu), atol=1e-4, rtol=1e-4)
+
+    # P0 #2: `set_adapters` A -> B -> A after `graph.replay()` must invalidate slot residency.
+    with use(shell.blocks[0], loader):
+        _ = shell.blocks[0](x_gpu)
+    graph.replay()
+    torch.cuda.synchronize()
+    ad = Adapter.from_state_dict(
+        {"blocks.3.lora_A.weight": torch.zeros((4, dim)), "blocks.3.lora_B.weight": torch.zeros((dim, 4))}
+    )
+    loader.set_adapters([ad], [1.0])
+    loader.set_adapters([], [])
+    with use(shell.blocks[0], loader):
+        got_b0 = shell.blocks[0](x_gpu)
+    torch.testing.assert_close(got_b0, ref_gpu.blocks[0](x_gpu), atol=1e-4, rtol=1e-4)
+    del graph
+    loader.close()
+
+
+@GPU
+def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_recovery(tmp_path: Path) -> None:
+    """P1 #3/#4: Unconsumed prefetch/next/early-break capture cleanly; capture-invalidation still releases slots."""
+    rt = GpuRuntime.auto()
+    torch.manual_seed(210)
+    dim = 128
+    ref = _StemAndBlocks(n_blocks=4, dim=dim)
+    ckpt = tmp_path / "reg_gpu_p1.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    ring = TicketRing(rt, device="cuda:0")
+
+    with torch.device("meta"):
+        shell = _StemAndBlocks(n_blocks=4, dim=dim)
+    loader = ModelLoader(
+        shell, idx, host=host, device="cuda:0", offload=(shell.blocks,), tickets=ring, streaming_slots_per_layout=2
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    x_gpu, out_gpu = torch.randn((2, dim), device="cuda:0"), torch.empty((2, dim), device="cuda:0")
+    ref_gpu = ref.cuda()
+
+    for mode in ("use_prefetch", "stream_next", "early_break"):
+        g_case = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_case):
+            if mode == "use_prefetch":
+                with use(shell.blocks[0], loader, prefetch=shell.blocks[1]):
+                    out_gpu.copy_(shell.blocks[0](x_gpu))
+            elif mode == "stream_next":
+                h = x_gpu
+                for blk in stream(shell.blocks[:2], loader, next=shell.blocks[2]):
+                    h = blk(h)
+                out_gpu.copy_(h)
+            else:
+                for blk in stream(shell.blocks, loader):
+                    out_gpu.copy_(blk(x_gpu))
+                    break
+        g_case.replay()
+        torch.cuda.synchronize()
+        exp_case = ref_gpu.blocks[1](ref_gpu.blocks[0](x_gpu)) if mode == "stream_next" else ref_gpu.blocks[0](x_gpu)
+        torch.testing.assert_close(out_gpu, exp_case, atol=1e-4, rtol=1e-4)
+        del g_case
+
+    # Capture-invalidating CUDA error inside `use()` must still release `slot.in_use` so unload/close succeed.
+    g_bad = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError):
+        with torch.cuda.graph(g_bad):
+            with use(shell.blocks[0], loader):
+                torch.cuda.synchronize()
+    del g_bad
+    loader.unload()
+    loader.close()

@@ -31,9 +31,9 @@ from .host_store import (
     default_host_budgets,
     resolve_device,
 )
-from .indexed import GatherTicket, IndexedFileTensor, IndexedFileTensorStats
 from .model_loader import ModelLoader, ModelLoaderStats, WeightMapping, stream, use
 from .page_cache import PageCache, PageStaging
+from .row_table import GatherTicket, RowTable, RowTableStats
 from .weight_cache import WeightCache
 
 __all__ = [
@@ -50,14 +50,14 @@ __all__ = [
     "GpuRuntime",
     "HostStore",
     "HostStoreStats",
-    "IndexedFileTensor",
-    "IndexedFileTensorStats",
     "MappedHostBuffer",
     "ModelLoader",
     "ModelLoaderStats",
     "PageCache",
     "PageStaging",
     "QuantizedSpec",
+    "RowTable",
+    "RowTableStats",
     "SafetensorsIndex",
     "TicketRing",
     "WeightCache",

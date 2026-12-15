@@ -27,7 +27,7 @@ _FIELD_ALIGN = 64
 
 
 @dataclass(frozen=True, slots=True)
-class IndexedFileTensorStats:
+class RowTableStats:
     total_rows: int
     row_bytes: int
     open_files: int
@@ -98,7 +98,7 @@ def _validate_dense_out(
 ) -> None:
     _check_strided_storage(tensor, label)
     if tensor.dtype is not expected_dtype:
-        raise ValueError(f"{label} dtype {tensor.dtype} != IndexedFileTensor dtype {expected_dtype}.")
+        raise ValueError(f"{label} dtype {tensor.dtype} != RowTable dtype {expected_dtype}.")
     if tuple(tensor.shape) != expected_shape:
         raise ValueError(f"{label} shape {tuple(tensor.shape)} != expected {expected_shape}.")
     if not tensor.is_contiguous():
@@ -114,12 +114,12 @@ def _validate_dense_out(
     if tensor.device.type == "cuda":
         if device.type != "cuda" or tensor.device != device:
             raise ValueError(
-                f"{label} device {tensor.device} does not match IndexedFileTensor device {device}."
+                f"{label} device {tensor.device} does not match RowTable device {device}."
             )
     elif tensor.device.type == "meta":
         if device.type != "meta":
             raise ValueError(
-                f"{label} device {tensor.device} does not match IndexedFileTensor device {device}."
+                f"{label} device {tensor.device} does not match RowTable device {device}."
             )
     elif tensor.device.type != "cpu":
         raise ValueError(f"Unsupported {label} tensor device: {tensor.device}.")
@@ -153,30 +153,30 @@ def _normalize_indices(indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
     return torch.tensor([_require_int(x, "index") for x in indices], dtype=torch.int64, device="cpu")
 
 
-def _resolve_indexed_tickets(
+def _resolve_row_table_tickets(
     device: torch.device,
     host: HostStore | None,
     tickets: TicketRing | None,
 ) -> TicketRing | None:
     if device.type == "cuda":
         if host is not None and host.runtime.backend == "fake":
-            raise ValueError("CUDA/HIP IndexedFileTensor requires a real GpuRuntime.")
+            raise ValueError("CUDA/HIP RowTable requires a real GpuRuntime.")
         if tickets is not None:
             if tickets.runtime.backend == "fake":
-                raise ValueError("CUDA/HIP IndexedFileTensor requires a real GpuRuntime TicketRing.")
+                raise ValueError("CUDA/HIP RowTable requires a real GpuRuntime TicketRing.")
             if tickets.device_id != device.index:
                 raise ValueError(
-                    f"CUDA/HIP IndexedFileTensor requires TicketRing bound to {device}; "
+                    f"CUDA/HIP RowTable requires TicketRing bound to {device}; "
                     f"got device_id={tickets.device_id}."
                 )
             return tickets
         rt = host.runtime if host is not None else GpuRuntime.auto()
         if rt.backend == "fake":
-            raise ValueError("CUDA/HIP IndexedFileTensor requires a real GpuRuntime.")
+            raise ValueError("CUDA/HIP RowTable requires a real GpuRuntime.")
         return TicketRing(rt, device=device)
     if tickets is not None:
         if tickets.runtime.backend != "fake":
-            raise ValueError("CPU IndexedFileTensor only accepts a FakeGpuRuntime TicketRing.")
+            raise ValueError("CPU RowTable only accepts a FakeGpuRuntime TicketRing.")
         return tickets
     if host is not None and host.runtime.backend == "fake":
         return TicketRing(host.runtime, device=device)
@@ -248,7 +248,7 @@ def _inspect_quantized_shard(
     if spec.needs_transcode:
         raise ValueError(
             f"QuantizedSpec specifies active_type={spec.resolved_active_type.__name__} != "
-            f"wrapper_type={spec.wrapper_type.__name__}; IndexedFileTensor wraps weights zero-copy."
+            f"wrapper_type={spec.wrapper_type.__name__}; RowTable wraps weights zero-copy."
         )
     if spec.ndim < 1 or spec.shape[0] <= 0:
         raise ValueError(f"QuantizedSpec shards must have ndim >= 1 and >= 1 row; got shape {spec.shape}.")
@@ -260,7 +260,7 @@ def _inspect_quantized_shard(
     if plan1 is not None and (
         plan1.slots.keys() != plan0.slots.keys() or dict(plan1.metadata) != dict(plan0.metadata)
     ):
-        raise ValueError("IndexedFileTensor only supports fixed-row QuantizedSpec with uniform metadata.")
+        raise ValueError("RowTable only supports fixed-row QuantizedSpec with uniform metadata.")
 
     fields: list[_QuantizedFieldLayout] = []
     slices: dict[str, FileSlice] = {}
@@ -278,22 +278,22 @@ def _inspect_quantized_shard(
             continue
         if not isinstance(span0, SlotSpan) or span0.offset != 0 or not span0.shape or span0.shape[0] != 1:
             raise ValueError(
-                f"IndexedFileTensor only supports fixed-row QuantizedSpec (slot {slot_name!r} is not fixed-row)."
+                f"RowTable only supports fixed-row QuantizedSpec (slot {slot_name!r} is not fixed-row)."
             )
         slot_row_shape = tuple(int(d) for d in span0.shape[1:])
         slot_row_elems = math.prod(slot_row_shape)
         if plan1 is not None and plan1.slots.get(slot_name) != SlotSpan(slot_row_elems, span0.shape):
             raise ValueError(
-                f"IndexedFileTensor only supports fixed-row QuantizedSpec (slot {slot_name!r} has variable stride)."
+                f"RowTable only supports fixed-row QuantizedSpec (slot {slot_name!r} has variable stride)."
             )
         if not isinstance(src, FileSlice):
             raise ValueError(
-                f"IndexedFileTensor requires disk-backed FileSlice for per-row slot {slot_name!r}; "
+                f"RowTable requires disk-backed FileSlice for per-row slot {slot_name!r}; "
                 f"got {type(src).__name__}."
             )
         if tuple(src.shape) != (shard_rows, *slot_row_shape):
             raise ValueError(
-                f"IndexedFileTensor only supports fixed-row QuantizedSpec (slot {slot_name!r} shape "
+                f"RowTable only supports fixed-row QuantizedSpec (slot {slot_name!r} shape "
                 f"{tuple(src.shape)} != expected {(shard_rows, *slot_row_shape)})."
             )
         fields.append(
@@ -351,7 +351,7 @@ def _parse_quantized_shards(
 
 
 class GatherTicket:
-    """In-flight handle returned by :meth:`IndexedFileTensor.index_select_async`.
+    """In-flight handle returned by :meth:`RowTable.index_select_async`.
 
     Keeps `out` alive across background disk I/O and async H2D DMA; if dropped
     unawaited, drains the job and host-syncs the DMA before releasing `out`.
@@ -359,18 +359,18 @@ class GatherTicket:
 
     __slots__ = ("_job", "_out", "_table", "_waited")
 
-    _table: IndexedFileTensor
+    _table: RowTable
     _job: _core.GatherJob | None
     _out: torch.Tensor
     _waited: bool
 
     def __init__(self) -> None:
-        raise TypeError("Obtain GatherTicket from IndexedFileTensor.index_select_async()")
+        raise TypeError("Obtain GatherTicket from RowTable.index_select_async()")
 
     @classmethod
     def _create(
         cls,
-        table: IndexedFileTensor,
+        table: RowTable,
         job: _core.GatherJob | None,
         out: torch.Tensor,
     ) -> GatherTicket:
@@ -403,7 +403,7 @@ class GatherTicket:
                 pass
 
 
-class IndexedFileTensor:
+class RowTable:
     """Disk-backed virtual tensor supporting fast parallel and async `index_select(dim=0)`.
 
     Accepts single or dim-0 sharded :class:`FileSlice`s or fixed-row :class:`QuantizedSpec`s.
@@ -439,10 +439,10 @@ class IndexedFileTensor:
 
         self.device: torch.device = torch.device("cpu") if device is None else resolve_device(device)
         if self.device.type not in ("cpu", "cuda", "meta"):
-            raise ValueError(f"Unsupported IndexedFileTensor device: {self.device}.")
+            raise ValueError(f"Unsupported RowTable device: {self.device}.")
 
         self.host = host
-        self.tickets = _resolve_indexed_tickets(self.device, host, tickets)
+        self.tickets = _resolve_row_table_tickets(self.device, host, tickets)
         if self.device.type == "cuda":
             with self._device_ctx():
                 self._copy_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
@@ -458,7 +458,7 @@ class IndexedFileTensor:
             )
             with torch.inference_mode(False):
                 shared_cpu_clean = {k: v.detach().to(device="cpu", copy=True) for k, v in shared_cpu.items()}
-            self._raw = _core.IndexedFileTensor(
+            self._raw = _core.RowTable(
                 raw_fields,
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
@@ -476,7 +476,7 @@ class IndexedFileTensor:
             self._dtype: torch.dtype = logical_dtype
         else:
             f_slices = [s for s in raw_list if isinstance(s, FileSlice)]
-            self._raw = _core.IndexedFileTensor(
+            self._raw = _core.RowTable(
                 [[s._raw for s in f_slices]],
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
@@ -625,7 +625,7 @@ class IndexedFileTensor:
                 or tuple(st.shape) != tuple(ref_cpu.shape)
                 or (out_dev.type != "meta" and not torch.equal(st.detach().cpu(), ref_cpu))
             ):
-                raise ValueError(f"out.{sname} does not match IndexedFileTensor shared slot.")
+                raise ValueError(f"out.{sname} does not match RowTable shared slot.")
             if st.device != out_dev:
                 raise ValueError(f"out.{sname} device {st.device} != out field device {out_dev}.")
         _check_shared_disjoint_from_fields(f_list, shared_out)
@@ -640,7 +640,7 @@ class IndexedFileTensor:
     def _prepare_out(self, num_rows: int, out: torch.Tensor | None) -> _PreparedOut:
         q = self._quant
         if self.is_closed:
-            raise RuntimeError("IndexedFileTensor is closed")
+            raise RuntimeError("RowTable is closed")
         if q is not None:
             return self._prepare_quantized_out(q, num_rows, out)
         expected_shape = (num_rows, *self._row_shape)
@@ -704,7 +704,7 @@ class IndexedFileTensor:
     ) -> torch.Tensor:
         """Dequantize a staged `QuantizedWeight` (or return a dense staging tensor zero-copy)."""
         if self.is_closed:
-            raise RuntimeError("IndexedFileTensor is closed")
+            raise RuntimeError("RowTable is closed")
         q = self._quant
         if q is not None:
             if type(staging) is not q.wrapper_type:
@@ -796,7 +796,7 @@ class IndexedFileTensor:
     def wait(self, ticket: GatherTicket) -> torch.Tensor:
         """Wait for an async gather to enqueue and order `compute_stream` after H2D."""
         if not isinstance(ticket, GatherTicket) or ticket._table is not self:
-            raise ValueError("ticket does not belong to this IndexedFileTensor.")
+            raise ValueError("ticket does not belong to this RowTable.")
         if ticket._waited or ticket._job is None:
             return ticket._out
         comp_s = self._compute_stream_handle()
@@ -808,8 +808,8 @@ class IndexedFileTensor:
         self._raw.abandon(job)
 
     @property
-    def stats(self) -> IndexedFileTensorStats:
-        return IndexedFileTensorStats(**self._raw.stats())
+    def stats(self) -> RowTableStats:
+        return RowTableStats(**self._raw.stats())
 
     @property
     def is_closed(self) -> bool:
@@ -842,7 +842,7 @@ class IndexedFileTensor:
 
     def __enter__(self) -> Self:
         if self.is_closed:
-            raise RuntimeError("IndexedFileTensor has been closed.")
+            raise RuntimeError("RowTable has been closed.")
         return self
 
     def __exit__(
