@@ -937,56 +937,48 @@ mod tests {
     use crate::safetensors::{FileFingerprint, SliceLayout};
 
     fn make_store(fake: &Arc<FakeGpuRuntime>, pinned: usize, pageable: usize) -> Arc<HostStore> {
+        let (slab, bounce) = if cfg!(miri) {
+            (4 * 1024, 4 * 1024)
+        } else {
+            (64 * 1024, 16 * 1024)
+        };
         let cfg = HostStoreConfig {
             max_pinned_bytes: pinned,
             max_pageable_bytes: pageable,
-            slab_bytes: 64 * 1024,
+            slab_bytes: slab,
             bounce_slots: 2,
-            bounce_slot_bytes: 16 * 1024,
+            bounce_slot_bytes: bounce,
             direct_io: false,
         };
         Arc::new(HostStore::new(fake.clone(), cfg).expect("HostStore::new"))
     }
 
     #[test]
-    fn graph_stager_indexed_memory_file_zero_miss_and_error_latching() {
+    fn graph_stager_indexed_memory_zero_miss_and_error_latching() {
         let fake = Arc::new(FakeGpuRuntime::new());
-        let store = make_store(&fake, 0, 256 * 1024);
-        let dir = std::env::temp_dir().join(format!("piper_stager_indexed_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let fpath: PathBuf = dir.join("w.bin");
-        let file_bytes: Vec<u8> = (0..(16 * 1024))
-            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
-            .collect();
-        std::fs::write(&fpath, &file_bytes).expect("write");
-        let fp = Arc::new(FileFingerprint::from_path(&fpath).expect("fp"));
+        let store = make_store(&fake, 0, if cfg!(miri) { 16 * 1024 } else { 256 * 1024 });
 
-        let fixed_blobs: Vec<Vec<u8>> = (0..4).map(|e| vec![(0xA0 + e) as u8; 128]).collect();
+        let fixed_stride = if cfg!(miri) { 32usize } else { 128usize };
+        let fixed_blobs: Vec<Vec<u8>> = (0..4)
+            .map(|e| vec![(0xA0 + e) as u8; fixed_stride])
+            .collect();
         let fixed_wids: Vec<WeightId> = fixed_blobs
             .iter()
             .map(|b| store.register_weight(WeightBacking::Memory(Arc::new(b.clone()))))
             .collect();
-        let pay_sizes = [4096usize, 6144, 4096, 8192];
+        let pay_sizes = if cfg!(miri) {
+            [64usize, 96, 64, 128]
+        } else {
+            [4096usize, 6144, 4096, 8192]
+        };
+        let pay_stride = pay_sizes[3];
         let mut pay_wids = Vec::new();
         let mut expected_pay = Vec::new();
         for (i, &sz) in pay_sizes.iter().enumerate() {
-            let (wid, exp) = if i < 2 {
-                let d: Vec<u8> = (0..sz).map(|k| ((k + i * 17) & 0xFF) as u8).collect();
-                (
-                    store.register_weight(WeightBacking::Memory(Arc::new(d.clone()))),
-                    d,
-                )
-            } else {
-                let off = (i - 2) * 8192;
-                let w = store.register_weight(WeightBacking::File {
-                    fp: Arc::clone(&fp),
-                    layout: SliceLayout::Contiguous { offset: off as u64 },
-                    nbytes: sz,
-                });
-                (w, file_bytes[off..off + sz].to_vec())
-            };
+            let d: Vec<u8> = (0..sz).map(|k| ((k + i * 17) & 0xFF) as u8).collect();
+            let wid = store.register_weight(WeightBacking::Memory(Arc::new(d.clone())));
             pay_wids.push(wid);
-            expected_pay.push(exp);
+            expected_pay.push(d);
         }
 
         let miss_items = Box::new([
@@ -996,8 +988,8 @@ mod tests {
             AtomicI32::new(-1),
         ]);
         let num_misses = Box::new(AtomicI32::new(3));
-        let (mut bf0, mut bf1) = (vec![0u8; 256], vec![0u8; 256]);
-        let (mut bp0, mut bp1) = (vec![0u8; 2 * 8192], vec![0u8; 2 * 8192]);
+        let (mut bf0, mut bf1) = (vec![0u8; 2 * fixed_stride], vec![0u8; 2 * fixed_stride]);
+        let (mut bp0, mut bp1) = (vec![0u8; 2 * pay_stride], vec![0u8; 2 * pay_stride]);
         let (p_bf0, p_bf1, p_bp0, p_bp1) = (
             bf0.as_mut_ptr(),
             bf1.as_mut_ptr(),
@@ -1018,29 +1010,29 @@ mod tests {
                     vec![
                         IndexedTableSpec {
                             wids: fixed_wids,
-                            bounce_stride: 128,
+                            bounce_stride: fixed_stride,
                             bounce_slots: [
                                 HostBufferSpan {
                                     ptr: p_bf0,
-                                    nbytes: 256,
+                                    nbytes: 2 * fixed_stride,
                                 },
                                 HostBufferSpan {
                                     ptr: p_bf1,
-                                    nbytes: 256,
+                                    nbytes: 2 * fixed_stride,
                                 },
                             ],
                         },
                         IndexedTableSpec {
                             wids: pay_wids,
-                            bounce_stride: 8192,
+                            bounce_stride: pay_stride,
                             bounce_slots: [
                                 HostBufferSpan {
                                     ptr: p_bp0,
-                                    nbytes: 2 * 8192,
+                                    nbytes: 2 * pay_stride,
                                 },
                                 HostBufferSpan {
                                     ptr: p_bp1,
-                                    nbytes: 2 * 8192,
+                                    nbytes: 2 * pay_stride,
                                 },
                             ],
                         },
@@ -1062,25 +1054,31 @@ mod tests {
         stager.check_error().expect("no error");
         // SAFETY: Synchronous fake callbacks finished; raw reads preserve provenance.
         unsafe {
-            assert_eq!(std::slice::from_raw_parts(p_bf0, 128), &fixed_blobs[3][..]);
             assert_eq!(
-                std::slice::from_raw_parts(p_bf0.add(128), 128),
+                std::slice::from_raw_parts(p_bf0, fixed_stride),
+                &fixed_blobs[3][..]
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(p_bf0.add(fixed_stride), fixed_stride),
                 &fixed_blobs[0][..]
             );
-            assert_eq!(std::slice::from_raw_parts(p_bf1, 128), &fixed_blobs[2][..]);
+            assert_eq!(
+                std::slice::from_raw_parts(p_bf1, fixed_stride),
+                &fixed_blobs[2][..]
+            );
             assert_eq!(
                 std::slice::from_raw_parts(p_bp0, pay_sizes[3]),
                 &expected_pay[3][..]
             );
             assert_eq!(
-                std::slice::from_raw_parts(p_bp0.add(8192), pay_sizes[0]),
+                std::slice::from_raw_parts(p_bp0.add(pay_stride), pay_sizes[0]),
                 &expected_pay[0][..]
             );
             assert_eq!(
                 std::slice::from_raw_parts(p_bp1, pay_sizes[2]),
                 &expected_pay[2][..]
             );
-            std::ptr::write_bytes(p_bf0, 0x55, 256);
+            std::ptr::write_bytes(p_bf0, 0x55, 2 * fixed_stride);
         }
 
         // Zero-miss no-op and negative / OOB control validation.
@@ -1093,7 +1091,7 @@ mod tests {
                 .expect("0-miss")
         };
         // SAFETY: Synchronous fake callback completed.
-        let untouched = unsafe { std::slice::from_raw_parts(p_bf0, 256) };
+        let untouched = unsafe { std::slice::from_raw_parts(p_bf0, 2 * fixed_stride) };
         assert!(untouched.iter().all(|&b| b == 0x55));
 
         for (cnt, id, needle) in [
@@ -1114,21 +1112,23 @@ mod tests {
         stager.close().expect("close");
         stager.close().expect("idempotent close");
         assert!(stager.is_closed() && stager.is_synced());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn graph_stager_batch_chunking_dedup_overlap_and_partial_failure() {
         let fake = Arc::new(FakeGpuRuntime::new());
         let store = make_store(&fake, 0, 0);
-        let w0_data: Vec<u8> = (0..(100 * 1024)).map(|i| (i % 251) as u8).collect();
-        let w1_data: Vec<u8> = (0..(700 * 1024))
-            .map(|i| ((i * 7 + 1) % 251) as u8)
-            .collect();
+        let (w0_len, w1_len, bounce_len, small_len) = if cfg!(miri) {
+            (4 * 1024, 12 * 1024, 2 * 1024, 1024)
+        } else {
+            (100 * 1024, 700 * 1024, 64 * 1024, 16 * 1024)
+        };
+        let w0_data: Vec<u8> = (0..w0_len).map(|i| (i % 251) as u8).collect();
+        let w1_data: Vec<u8> = (0..w1_len).map(|i| ((i * 7 + 1) % 251) as u8).collect();
         let w0 = store.register_weight(WeightBacking::Memory(Arc::new(w0_data.clone())));
         let w1 = store.register_weight(WeightBacking::Memory(Arc::new(w1_data.clone())));
         let (mut dst0, mut dst1) = (vec![0u8; w0_data.len()], vec![0u8; w1_data.len()]);
-        let (mut b0, mut b1) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+        let (mut b0, mut b1) = (vec![0u8; bounce_len], vec![0u8; bounce_len]);
         let bounce = [
             HostBufferSpan {
                 ptr: b0.as_mut_ptr(),
@@ -1158,11 +1158,11 @@ mod tests {
         let small_bounce = [
             HostBufferSpan {
                 ptr: b0.as_mut_ptr(),
-                nbytes: 16 * 1024,
+                nbytes: small_len,
             },
             HostBufferSpan {
                 ptr: b1.as_mut_ptr(),
-                nbytes: 16 * 1024,
+                nbytes: small_len,
             },
         ];
         // SAFETY: Disjoint initialized sub-slices outlive `stager.close()`.
@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!(stager.inner.state.lock().batch_tasks.len(), 2);
 
         // Overlapping dst ranges rejected; mid-loop H2D error syncs streams.
-        let mut overlap_dst = vec![0u8; 200 * 1024];
+        let mut overlap_dst = vec![0u8; w0_len * 2];
         let overlap_res =
             // SAFETY: Pointers lie in `overlap_dst`; rejected by disjointness check.
             unsafe {
@@ -1185,7 +1185,7 @@ mod tests {
                     &[w0, w0],
                     &[
                         overlap_dst.as_mut_ptr() as usize,
-                        overlap_dst.as_mut_ptr().add(1024) as usize,
+                        overlap_dst.as_mut_ptr().add(512) as usize,
                     ],
                     bounce,
                 )
@@ -1215,9 +1215,10 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_drain_retry_sync_and_ranged_pinned_pageable_packed() {
+    fn lifecycle_drain_and_retry_sync() {
         let fake = Arc::new(FakeGpuRuntime::new());
-        for _ in 0..16 {
+        let iters = if cfg!(miri) { 4 } else { 16 };
+        for _ in 0..iters {
             let lc = Arc::new(StageLifecycle::new());
             let bar = Arc::new(Barrier::new(2));
             let (lc_bg, bar_bg) = (Arc::clone(&lc), Arc::clone(&bar));
@@ -1243,8 +1244,14 @@ mod tests {
         fake.set_fail_device_sync(false);
         lc.close_locked(fake.as_ref(), 0).expect("retry ok");
         assert!(lc.is_synced());
+    }
 
-        // Ranged read_cpu_ranges across Pinned -> Pageable -> PackedRecord (>= 512 KiB parallel memcpy).
+    #[test]
+    #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+    fn read_cpu_ranges_and_indexed_file_pinned_pageable_packed() {
+        let fake = Arc::new(FakeGpuRuntime::new());
+        // Ranged read_cpu_ranges across Pinned -> Pageable -> PackedRecord (>= 512 KiB parallel memcpy)
+        // plus file-backed GraphStager::register_indexed.
         let cfg = HostStoreConfig {
             max_pinned_bytes: 1024 * 1024,
             max_pageable_bytes: 1024 * 1024,
@@ -1259,7 +1266,7 @@ mod tests {
         );
         let dir = std::env::temp_dir().join(format!("piper_ranged_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let fpath = dir.join("big.bin");
+        let fpath: PathBuf = dir.join("big.bin");
         let len = 640 * 1024usize;
         let data_a: Vec<u8> = (0..len).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
         let data_b: Vec<u8> = (0..len).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
@@ -1363,6 +1370,51 @@ mod tests {
         assert_eq!(store.stats().pageable_hits, page_before + 1);
         assert_eq!(store.stats().disk_reads, disk_before);
         assert_eq!(&sub[..], &data_a[12345..12345 + 4096]);
+
+        // Cold file-backed indexed staging via GraphStager.
+        let wid_cold = store.register_weight(WeightBacking::File {
+            fp: Arc::clone(&fp),
+            layout: SliceLayout::Contiguous { offset: 8192 },
+            nbytes: 4096,
+        });
+        let miss_items = Box::new([AtomicI32::new(0)]);
+        let num_misses = Box::new(AtomicI32::new(1));
+        let (mut b0, mut b1) = (vec![0u8; 4096], vec![0u8; 4096]);
+        let stager = GraphStager::new(Arc::clone(&store), Some(0)).expect("stager");
+        // SAFETY: All buffers remain live until `stager.close()`.
+        let gid = unsafe {
+            stager
+                .register_indexed(
+                    1,
+                    miss_items.as_ptr().cast::<i32>(),
+                    1,
+                    num_misses.as_ptr().cast::<i32>(),
+                    vec![IndexedTableSpec {
+                        wids: vec![wid_cold],
+                        bounce_stride: 4096,
+                        bounce_slots: [
+                            HostBufferSpan {
+                                ptr: b0.as_mut_ptr(),
+                                nbytes: 4096,
+                            },
+                            HostBufferSpan {
+                                ptr: b1.as_mut_ptr(),
+                                nbytes: 4096,
+                            },
+                        ],
+                    }],
+                )
+                .expect("register file indexed")
+        };
+        // SAFETY: Valid fake stream handles.
+        unsafe {
+            stager
+                .stage_indexed_chunk(StreamHandle(1), StreamHandle(2), gid, 0, 0, 1)
+                .expect("stage cold file")
+        };
+        stager.check_error().expect("no error");
+        stager.close().expect("close");
+        assert_eq!(&b0[..], &data_a[8192..8192 + 4096]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
