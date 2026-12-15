@@ -869,6 +869,11 @@ impl HostStore {
                     match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
                         Ok(region) => {
                             let excess = self.cache.lock().install_pinned_slab(region);
+                            if excess.is_some() {
+                                // Budget shrank concurrently (or page rounding exceeded budget);
+                                // stop allocating new pinned slabs to guarantee termination.
+                                allow_new_pinned = false;
+                            }
                             drop(excess);
                         }
                         Err(_) => {

@@ -2,7 +2,7 @@
 //! and pageable host RAM arenas.
 
 use crate::error::Result;
-use crate::host_memory::{AlignedRegion, align_down, align_up};
+use crate::host_memory::{AlignedRegion, align_down, align_up, os_page_size};
 
 pub(super) const SPAN_ALIGNMENT: usize = 4096;
 
@@ -159,16 +159,22 @@ impl SlabArena {
     /// Compute the capacity of a fresh slab if `max_bytes - reserved_bytes` can fit `nbytes`.
     pub(super) fn planned_new_slab_cap(&self, nbytes: usize) -> Option<usize> {
         let aligned_len = checked_align_span(nbytes)?;
-        if aligned_len > self.max_bytes {
+        let page = os_page_size().max(SPAN_ALIGNMENT);
+        let max_len = (isize::MAX as usize) - (page - 1);
+        if aligned_len > max_len {
+            return None;
+        }
+        let min_slab = align_up(aligned_len, page);
+        if min_slab > self.max_bytes {
             return None;
         }
         let remaining = self.max_bytes.saturating_sub(self.reserved_bytes);
-        if remaining < aligned_len {
+        if remaining < min_slab {
             return None;
         }
         Some(align_down(
-            self.slab_bytes.max(aligned_len).min(remaining),
-            SPAN_ALIGNMENT,
+            self.slab_bytes.max(min_slab).min(remaining),
+            page,
         ))
     }
 
