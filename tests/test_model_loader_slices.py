@@ -211,10 +211,9 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
 def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify cross-layer pooling, multi-pool proportional budgeting, `set_vram_bytes`, and zero WID leaks."""
+    """Verify observable multi-schema loading, budget ordering, `set_vram_bytes`, and zero WID leaks."""
     torch.manual_seed(302)
     ref = _HybridMoeModel(n_layers=3, num_experts=10, hidden=64, inter=64, vocab=8, dtype=torch.float32)
-    # Give layer 2 a distinct expert shape so it auto-splits into a second _SlicePool.
     ref.layers[2].experts = _MoeExperts(10, 64, 96, dtype=torch.float32)
     ckpt = tmp_path / "multi_pool.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
@@ -223,74 +222,67 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
 
     packed_registered: list[int] = []
     unregistered: list[int] = []
-    orig_reg_packed = host.register_packed_record
-    orig_unreg = host.unregister
+    orig_reg_packed, orig_unreg = host.register_packed_record, host.unregister
+    monkeypatch.setattr(
+        host,
+        "register_packed_record",
+        lambda stride, fields: (packed_registered.append(wid := orig_reg_packed(stride, fields)), wid)[1],
+    )
+    monkeypatch.setattr(host, "unregister", lambda wid: (unregistered.append(wid), orig_unreg(wid))[1])
 
-    def _track_packed(stride: int, fields: object) -> int:
-        wid = orig_reg_packed(stride, fields)  # type: ignore[arg-type]
-        packed_registered.append(wid)
-        return wid
-
-    def _track_unreg(wid: int) -> None:
-        unregistered.append(wid)
-        orig_unreg(wid)
-
-    monkeypatch.setattr(host, "register_packed_record", _track_packed)
-    monkeypatch.setattr(host, "unregister", _track_unreg)
+    # Observable per-module loaded values on CPU across matching and distinct slice schemas.
+    with torch.device("meta"):
+        cpu_shell = _HybridMoeModel(n_layers=3, num_experts=10, hidden=64, inter=64, vocab=8, dtype=torch.float32)
+        cpu_shell.layers[2].experts = _MoeExperts(10, 64, 96, dtype=torch.float32)
+    with ModelLoader(
+        cpu_shell, idx, host=host, device="cpu", offload=(cpu_shell.layers,),
+        offload_slices=[layer.experts for layer in cpu_shell.layers],
+        offload_tables=[layer.ple for layer in cpu_shell.layers],
+        max_active=4, pinned_slices=(9,), tickets=ring, streaming_slots_per_layout=1,
+    ).load() as cpu_ldr:
+        assert not cpu_ldr.is_offloaded
+        for i in range(3):
+            torch.testing.assert_close(cpu_shell.layers[i].experts.gate_up, ref.layers[i].experts.gate_up)
+            torch.testing.assert_close(cpu_shell.layers[i].experts.down, ref.layers[i].experts.down)
+    packed_registered.clear()
+    unregistered.clear()
 
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers=3, num_experts=10, hidden=64, inter=64, vocab=8, dtype=torch.float32)
         shell.layers[2].experts = _MoeExperts(10, 64, 96, dtype=torch.float32)
-
     loader = ModelLoader(
-        shell,
-        idx,
-        host=host,
-        device="meta",
-        offload=(shell.layers,),
+        shell, idx, host=host, device="meta", offload=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
         offload_tables=[layer.ple for layer in shell.layers],
-        max_active=4,
-        pinned_slices=(9,),
-        tickets=ring,
-        streaming_slots_per_layout=1,
+        max_active=4, pinned_slices=(9,), tickets=ring, streaming_slots_per_layout=1,
     )
-    assert len(loader._slice_pools) == 2
-    assert loader._slice_pools[0].num_items == 20  # layers 0 & 1 pooled
-    assert loader._slice_pools[1].num_items == 10  # layer 2 separate schema
     assert loader.min_vram_bytes < loader.full_vram_bytes
-
     with pytest.raises(ValueError, match="vram_bytes"):
         loader.load(vram_bytes=loader.min_vram_bytes - 1)
 
-    # Tight budget: blocks & slices offloaded within cap.
+    # Tight budget: blocks & slices offloaded; matching layers share compacted slab, distinct schema splits.
     loader.load(vram_bytes=loader.min_vram_bytes)
-    assert loader.is_offloaded
-    assert loader.pinned_block_count == 0
+    assert loader.is_offloaded and loader.pinned_block_count == 0
     assert loader.vram_bytes <= loader.min_vram_bytes
+    assert shell.layers[0].experts.gate_up.shape == shell.layers[1].experts.gate_up.shape
+    assert shell.layers[0].experts.gate_up.shape[1:] != shell.layers[2].experts.gate_up.shape[1:]
 
     # Mid budget: whole blocks promote BEFORE slice pools consume surplus.
-    blocks_full_plus_min_slices = (
-        loader.resident_bytes
-        + sum(u.gpu_bytes for u in loader._offload_units)
-        + sum(p.min_vram_bytes for p in loader._slice_pools)
-    )
+    block_bytes = sum(p.nbytes for p in ref.layers[0].attn.parameters())
+    blocks_full_plus_min_slices = loader.min_vram_bytes + 2 * block_bytes
     loader.set_vram_bytes(blocks_full_plus_min_slices)
-    assert loader.pinned_block_count == 3
-    assert loader.streamed_block_count == 0
-    assert loader.is_offloaded  # slices still offloaded
-    assert loader.vram_bytes <= blocks_full_plus_min_slices
+    assert loader.pinned_block_count == 3 and loader.streamed_block_count == 0
+    assert loader.is_offloaded and loader.vram_bytes <= blocks_full_plus_min_slices
 
-    # Larger budget distributes surplus across both slice pools; None loads full VRAM.
+    # Larger budget grows slice residency within cap; None loads full VRAM.
     mid_slice = (blocks_full_plus_min_slices + loader.full_vram_bytes) // 2
     loader.set_vram_bytes(mid_slice)
     assert loader.vram_bytes <= mid_slice
     loader.set_vram_bytes(None)
-    assert not loader.is_offloaded
-    assert loader.vram_bytes <= loader.full_vram_bytes
+    assert not loader.is_offloaded and loader.vram_bytes <= loader.full_vram_bytes
 
     loader.close()
-    assert len(packed_registered) == 30  # 30 fixed packed records registered
+    assert len(packed_registered) == 30
     assert set(packed_registered).issubset(set(unregistered))
 
 
@@ -387,23 +379,23 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
         streaming_slots_per_layout=1,
     )
     m_ldr.load(vram_bytes=m_ldr.min_vram_bytes)
-    pool_state_before = m_ldr._slice_pools[0]._state
-    all_blocks_budget = (
-        m_ldr.resident_bytes
-        + sum(u.gpu_bytes for u in m_ldr._offload_units)
-        + m_ldr._slice_pools[0].min_vram_bytes
+    slice_param_before = s_meta.layers[0].experts.gate_up
+    block_bytes = sum(
+        p.nbytes for n, p in ref.layers[0].named_parameters() if not n.startswith("experts.")
     )
-    m_ldr.set_vram_bytes(all_blocks_budget)
+    m_ldr.set_vram_bytes(m_ldr.min_vram_bytes + block_bytes)
     assert m_ldr.pinned_block_count == 2
-    assert m_ldr._slice_pools[0]._state is pool_state_before
+    assert s_meta.layers[0].experts.gate_up is slice_param_before
     # Both decode and wave passes work on offloaded device="meta" without touching host .item().
     meta_ids = torch.empty((4,), dtype=torch.int32, device="meta")
     assert len(list(stream_slices(s_meta.layers[0].experts, m_ldr, meta_ids))) == 3
     m_ldr.close()
 
 
-def test_offload_slices_incremental_heterogeneous_pool_resize(tmp_path: Path) -> None:
-    """Resizing only one heterogeneous slice pool preserves the unchanged pool's state."""
+def test_offload_slices_incremental_heterogeneous_pool_resize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resizing one heterogeneous slice group preserves the unchanged group and tolerates unload errors."""
     torch.manual_seed(306)
     _, ring, host = make_fake_host()
     het_m = nn.ModuleDict(
@@ -431,31 +423,22 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(tmp_path: Path) ->
         max_active=2,
         tickets=ring,
     )
-    assert len(het_ldr._slice_pools) == 2
     het_ldr.load(vram_bytes=het_ldr.min_vram_bytes)
-    p0_before = het_ldr._slice_pools[0]._state
-    p1_before = het_ldr._slice_pools[1]._state
-    small_slot = het_ldr._slice_pools[0].schema.record_stride + 4
-    het_ldr.set_vram_bytes(het_ldr.min_vram_bytes + small_slot * 2)
-    same_count = int(het_ldr._slice_pools[0]._state is p0_before) + int(
-        het_ldr._slice_pools[1]._state is p1_before
-    )
-    assert same_count >= 1
+    small_before = het_meta["small"].gate_up
+    large_before = het_meta["large"].gate_up
+    small_expert_bytes = sum(p.nbytes // 4 for p in het_m["small"].parameters())
+    het_ldr.set_vram_bytes(het_ldr.min_vram_bytes + small_expert_bytes * 2)
+    assert (het_meta["small"].gate_up is small_before) or (het_meta["large"].gate_up is large_before)
 
-    # If one pool's unload() raises, unload() still tears down remaining pools and clears is_loaded.
-    orig_unload = het_ldr._slice_pools[0].unload
-
-    def _failing_unload() -> None:
-        orig_unload()
-        raise RuntimeError("injected pool unload failure")
-
-    het_ldr._slice_pools[0].unload = _failing_unload  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="injected pool unload failure"):
+    # If quiescing fails during unload(), remaining slice pools still tear down and restore meta.
+    orig_sync = ring.sync_all
+    monkeypatch.setattr(ring, "sync_all", lambda: (_ for _ in ()).throw(RuntimeError("injected sync failure")))
+    with pytest.raises(RuntimeError, match="injected sync failure"):
         het_ldr.unload()
+    monkeypatch.setattr(ring, "sync_all", orig_sync)
     assert not het_ldr.is_loaded
-    assert het_ldr._slice_pools[1]._state is None
+    assert het_meta["small"].gate_up.device.type == "meta"
     assert het_meta["large"].gate_up.device.type == "meta"
-    het_ldr._slice_pools[0].unload = orig_unload  # type: ignore[method-assign]
     het_ldr.close()
 
 
@@ -801,13 +784,12 @@ def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypat
         for _ in range(4):
             _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
 
-    pool = loader._slice_pools[0]
-    monkeypatch.setattr(pool, "_populate_slots", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(
+        host, "transfer_region_to_gpu", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
     with pytest.raises(RuntimeError, match="boom"):
         loader.rebalance(max_promotions=1, hysteresis=1.0)
-    assert pool._state is not None and pool._state.offload is not None
     # Pinned slice stays mapped and produces exact reference output after rollback.
-    assert int(pool._state.offload.directory.item_to_slot[pinned_idx].item()) >= 0
     ref_gpu = ref.to(device)
     with torch.inference_mode():
         got = _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
