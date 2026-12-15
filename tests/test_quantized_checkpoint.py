@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 import torch
@@ -28,12 +27,13 @@ from piper_loader import (
     RowTable,
     SafetensorsIndex,
     TicketRing,
-    WeightCache,
     decode_checkpoint_quantization,
     encode_checkpoint_quantization,
     fold_quantized_checkpoint,
     open_checkpoint,
     prepare_quantized_export,
+    stack_checkpoint_values,
+    stream_slices,
 )
 from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
 from tests._helpers import (
@@ -433,21 +433,32 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_weight_cache_cpu(tmp
     assert model.norm.weight.shape == (64,)
     loader.unload()
 
-    # 2. WeightCache consumes folded INT8 and Trellis experts directly.
+    # 2. ModelLoader(offload_slices=...) consumes stacked INT8 and Trellis experts directly.
+    class _ExpertsShell(nn.Module):
+        def __init__(self, n_e: int, hidden: int, inter: int) -> None:
+            super().__init__()
+            self.gate_up = nn.Parameter(torch.empty((n_e, 2 * inter, hidden), dtype=torch.bfloat16))
+            self.down = nn.Parameter(torch.empty((n_e, hidden, inter), dtype=torch.bfloat16))
+
     for prefix, expected_cls in (("moe_i8", ConvRotInt8Tensor), ("moe_tr", ConvRotTrellisTensor)):
-        exps: list[dict[str, Any]] = [
-            {"gate_up": opened[f"{prefix}.e{e}.gate_up"], "down": opened[f"{prefix}.e{e}.down"]}
-            for e in range(2)
-        ]
-        bank = WeightCache(host, exps, device="cpu", tickets=TicketRing(rt)).load()
-        assert isinstance(bank.views["gate_up"], expected_cls)
-        assert isinstance(bank.views["down"], expected_cls)
-        bank.close()
+        with torch.device("meta"):
+            exp_shell = _ExpertsShell(2, 64, 64)
+        exp_weights: dict[str, CheckpointValue] = {
+            "gate_up": stack_checkpoint_values([opened[f"{prefix}.e{e}.gate_up"] for e in range(2)]),
+            "down": stack_checkpoint_values([opened[f"{prefix}.e{e}.down"] for e in range(2)]),
+        }
+        with ModelLoader(
+            exp_shell, exp_weights, host=host, device="cpu", offload_slices=(exp_shell,), tickets=TicketRing(rt)
+        ) as exp_ldr:
+            exp_ldr.load()
+            assert isinstance(exp_shell.gate_up, expected_cls)
+            assert isinstance(exp_shell.down, expected_cls)
+            exp_ldr.close()
 
 
 @GPU
-def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Path) -> None:
-    """End-to-end prepare_quantized_export -> safetensors -> open_checkpoint -> WeightCache -> moe_ffn."""
+def test_gpu_export_open_checkpoint_slice_loader_moe_ffn_bit_exact(tmp_path: Path) -> None:
+    """End-to-end prepare_quantized_export -> open_checkpoint -> ModelLoader(offload_slices) -> moe_ffn."""
     device = torch.device("cuda:0")
     torch.manual_seed(43)
     num_e, hidden, inter = 4, 256, 256
@@ -476,19 +487,28 @@ def test_gpu_export_open_checkpoint_weight_cache_moe_ffn_bit_exact(tmp_path: Pat
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
 
+    class _ExpertsMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up = nn.Parameter(torch.empty((num_e, 2 * inter, hidden), dtype=torch.bfloat16))
+            self.down = nn.Parameter(torch.empty((num_e, hidden, inter), dtype=torch.bfloat16))
+
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     for prefix, ref_gu, ref_dn in (("i8", ref_gu_i8, ref_dn_i8), ("tr", ref_gu_tr, ref_dn_tr)):
         y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), topk_ids, topk_w)
-        exps: list[dict[str, Any]] = [
-            {"gate_up": opened[f"{prefix}.e{e}.gate_up"], "down": opened[f"{prefix}.e{e}.down"]}
-            for e in range(num_e)
-        ]
-        bank = WeightCache(host, exps, device=device).load()
+        with torch.device("meta"):
+            mod = _ExpertsMod()
+        weights: dict[str, CheckpointValue] = {
+            "gate_up": stack_checkpoint_values([opened[f"{prefix}.e{e}.gate_up"] for e in range(num_e)]),
+            "down": stack_checkpoint_values([opened[f"{prefix}.e{e}.down"] for e in range(num_e)]),
+        }
+        ldr = ModelLoader(mod, weights, host=host, device=device, offload_slices=(mod,)).load()
         with torch.inference_mode():
-            slot_ids = bank.fetch(topk_ids)
-            y = moe_ffn(x, bank.views["gate_up"], bank.views["down"], slot_ids, topk_w)
-        assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> WeightCache -> moe_ffn mismatch"
-        bank.close()
+            y = torch.empty_like(x)
+            for views, ids_p, smap, acc in stream_slices(mod, ldr, topk_ids):
+                moe_ffn(x, views["gate_up"], views["down"], ids_p, topk_w, expert_to_slot=smap, out=y, accumulate=acc)
+        assert torch.equal(y, y_ref), f"{prefix} v3 checkpoint -> ModelLoader(offload_slices) -> moe_ffn mismatch"
+        ldr.close()
 
 
 def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) -> None:
@@ -573,11 +593,57 @@ def test_uniform_trellis_fold_rejects_1d_bitstreams_without_row_offsets() -> Non
         )
 
 
+def _run_slice_moe_ffn(
+    x: torch.Tensor,
+    mod: nn.Module,
+    ldr: ModelLoader,
+    ids: torch.Tensor,
+    w: torch.Tensor,
+    *,
+    double_buffer: bool = True,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for views, ids_p, smap, acc in stream_slices(mod, ldr, ids, double_buffer=double_buffer):
+        moe_ffn(x, views["gate_up"], views["down"], ids_p, w, expert_to_slot=smap, out=out, accumulate=acc)
+    return out
+
+
+def _assert_uniform_trellis_linear_parity(
+    q_lin: ConvRotTrellisTensor,
+    lin_spec: QuantizedSpec,
+    host: HostStore,
+    device: torch.device,
+) -> None:
+    x_lin = torch.randn((4, 256), dtype=torch.bfloat16, device=device)
+    lin_ref = torch.nn.functional.linear(x_lin, q_lin.to(device))
+    lin_transcode_spec = QuantizedSpec(
+        wrapper_type=lin_spec.wrapper_type,
+        storage=lin_spec.storage,
+        metadata=lin_spec.metadata,
+        active_type=ConvRotInt8Tensor,
+    )
+    with torch.device("meta"):
+        lin_model = nn.ModuleDict(
+            {
+                "direct": nn.Linear(256, 64, bias=False, dtype=torch.bfloat16),
+                "transcoded": nn.Linear(256, 64, bias=False, dtype=torch.bfloat16),
+            }
+        )
+    with ModelLoader(
+        lin_model, {"direct.weight": lin_spec, "transcoded.weight": lin_transcode_spec}, host=host, device=device
+    ).load():
+        assert isinstance(lin_model["direct"].weight, ConvRotTrellisTensor)
+        assert isinstance(lin_model["transcoded"].weight, ConvRotInt8Tensor)
+        with torch.inference_mode():
+            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["direct"].weight), lin_ref)
+            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["transcoded"].weight), lin_ref)
+
+
 @GPU
-def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_moe_ffn(
+def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_moe_ffn(
     tmp_path: Path,
 ) -> None:
-    """End-to-end uniform Trellis checkpoint -> ModelLoader (direct + transcode) & WeightCache -> moe_ffn."""
+    """End-to-end uniform Trellis checkpoint -> ModelLoader (direct, transcode, offload_slices) -> moe_ffn."""
     device = torch.device("cuda:0")
     torch.manual_seed(59)
     num_e, hidden, inter = 6, 256, 256
@@ -585,7 +651,6 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
     ref_gu, ref_dn, u_exps = _make_uniform_trellis_experts(
         num_e, hidden_size=hidden, intermediate_size=inter, bytes_per_block=112, seed=61
     )
-
     export_state: dict[str, torch.Tensor] = {
         "lin.weight": q_lin,
         **{f"moe.e{e}.{p}": u_exps[e][p] for e in range(num_e) for p in ("gate_up", "down")},
@@ -597,76 +662,45 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_weight_cache_
     opened = open_checkpoint(ckpt)
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
-    # 1. ModelLoader: direct ConvRotTrellisTensor F.linear AND transcode to ConvRotInt8Tensor parity.
-    x_lin = torch.randn((4, 256), dtype=torch.bfloat16, device=device)
-    lin_ref = torch.nn.functional.linear(x_lin, q_lin.to(device))
     lin_spec = opened["lin.weight"]
     assert isinstance(lin_spec, QuantizedSpec)
-    lin_transcode_spec = QuantizedSpec(
-        wrapper_type=lin_spec.wrapper_type,
-        storage=lin_spec.storage,
-        metadata=lin_spec.metadata,
-        active_type=ConvRotInt8Tensor,
-    )
+    _assert_uniform_trellis_linear_parity(q_lin, lin_spec, host, device)
 
+    # 2. ModelLoader(offload_slices=...) uniform Trellis: single fixed slab, full-VRAM & offloaded waves.
     with torch.device("meta"):
-        lin_model = nn.ModuleDict(
-            {
-                "direct": nn.Linear(256, 64, bias=False, dtype=torch.bfloat16),
-                "transcoded": nn.Linear(256, 64, bias=False, dtype=torch.bfloat16),
-            }
-        )
-    with ModelLoader(
-        lin_model,
-        {"direct.weight": lin_spec, "transcoded.weight": lin_transcode_spec},
-        host=host,
-        device=device,
-    ).load():
-        assert isinstance(lin_model["direct"].weight, ConvRotTrellisTensor)
-        assert isinstance(lin_model["transcoded"].weight, ConvRotInt8Tensor)
-        with torch.inference_mode():
-            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["direct"].weight), lin_ref)
-            assert torch.equal(torch.nn.functional.linear(x_lin, lin_model["transcoded"].weight), lin_ref)
-
-    # 2. WeightCache: single fixed slab (0 offset tables, 0 payload arenas), full-VRAM AND offloaded double-buffer.
-    exps: list[dict[str, CheckpointValue]] = [
-        {"gate_up": opened[f"moe.e{e}.gate_up"], "down": opened[f"moe.e{e}.down"]}
-        for e in range(num_e)
-    ]
+        u_mod = nn.Module()
+        u_mod.register_parameter("gate_up", nn.Parameter(torch.empty((num_e, 2 * inter, hidden), dtype=torch.bfloat16)))
+        u_mod.register_parameter("down", nn.Parameter(torch.empty((num_e, hidden, inter), dtype=torch.bfloat16)))
+    u_weights: dict[str, CheckpointValue] = {
+        p: stack_checkpoint_values([opened[f"moe.e{e}.{p}"] for e in range(num_e)]) for p in ("gate_up", "down")
+    }
     x = torch.randn((2, hidden), dtype=torch.bfloat16, device=device) * 1e-3
     ids = torch.tensor([[0, 3], [5, 2]], dtype=torch.int32, device=device)
     w = torch.full((2, 2), 0.5, dtype=torch.bfloat16, device=device)
     y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), ids, w)
-
-    with WeightCache(host, exps, max_active=2, device=device, pinned_items=(5,)) as bank:
-        assert bank.num_tiers == 2  # routed tier + pinned tier
-        bank.load()
-        assert not bank.is_offloaded and bank.vram_bytes <= bank.full_vram_bytes
-        assert all(
-            "row_offsets" not in bank.views[p].as_storage()[0]
-            and "slot_offsets" not in bank.views[p].as_storage()[0]
-            for p in ("gate_up", "down")
-        )
+    ldr = ModelLoader(
+        u_mod, u_weights, host=host, device=device, offload_slices=(u_mod,), max_active=2, pinned_slices=(5,)
+    )
+    try:
+        ldr.load()
+        assert not ldr.is_offloaded and ldr.vram_bytes <= ldr.full_vram_bytes
+        assert isinstance(u_mod.gate_up, ConvRotTrellisTensor) and isinstance(u_mod.down, ConvRotTrellisTensor)
+        assert all("row_offsets" not in t.as_storage()[0] for t in (u_mod.gate_up, u_mod.down))
         with torch.inference_mode():
-            assert torch.equal(moe_ffn(x, bank.views["gate_up"], bank.views["down"], bank.fetch(ids), w), y_ref)
-        bank.unload()
-        bank.load(vram_bytes=bank.min_vram_bytes)
-        assert bank.is_offloaded
-        ids_fetch = torch.tensor([[0, 5], [2, 5]], dtype=torch.int32, device=device)
-        y_fetch_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), ids_fetch, w)
+            assert torch.equal(_run_slice_moe_ffn(x, u_mod, ldr, ids, w), y_ref)
+        ldr.unload()
+        ldr.load(vram_bytes=ldr.min_vram_bytes)
+        assert ldr.is_offloaded
+        ids_f = torch.tensor([[0, 5]], dtype=torch.int32, device=device)
+        w_f = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
         with torch.inference_mode():
             assert torch.equal(
-                moe_ffn(x, bank.views["gate_up"], bank.views["down"], bank.fetch(ids_fetch), w),
-                y_fetch_ref,
+                _run_slice_moe_ffn(x[:1], u_mod, ldr, ids_f, w_f),
+                moe_ffn(x[:1], ref_gu.to(device), ref_dn.to(device), ids_f, w_f),
             )
-            bank.clear_scratch()
-            out_wave = torch.empty_like(x)
-            for smap, accum in bank.iter_waves(ids, update_stats=False, double_buffer=True):
-                moe_ffn(
-                    x, bank.views["gate_up"], bank.views["down"], ids, w,
-                    expert_to_slot=smap, out=out_wave, accumulate=accum,
-                )
-            torch.testing.assert_close(out_wave, y_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(_run_slice_moe_ffn(x, u_mod, ldr, ids, w), y_ref, rtol=2e-2, atol=2e-2)
+    finally:
+        ldr.close()
 
 
 def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> None:

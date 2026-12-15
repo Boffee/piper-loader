@@ -20,18 +20,20 @@ PKG_DIR = REPO_ROOT / "src" / "piper_loader"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "public_api_snapshot.txt"
 
 # Explicit acyclic layering for `src/piper_loader/*.py`.
-# Lower layers (`checkpoint`, `host_store`, `row_table`, `quantized`, `adapters`) must never
-# import upward; sibling top-level subsystems (`model_loader`, `weight_cache`, `page_cache`,
-# `collectives`) must never cross-import each other.
+# Lower layers (`checkpoint`, `host_store`, `row_table`, `quantized`, `adapters`, `_packing`,
+# `_slice_pool`) must never import upward; sibling top-level subsystems (`model_loader`,
+# `page_cache`, `collectives`) must never cross-import each other.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "checkpoint": frozenset({"_core"}),
     "host_store": frozenset({"_core", "checkpoint"}),
     "_packing": frozenset({"checkpoint"}),
+    "_slice_pool": frozenset({"_core", "_packing", "checkpoint", "host_store"}),
     "row_table": frozenset({"_core", "checkpoint", "host_store"}),
     "quantized": frozenset({"checkpoint", "host_store"}),
     "adapters": frozenset({"checkpoint", "host_store", "quantized"}),
-    "model_loader": frozenset({"_core", "adapters", "checkpoint", "host_store", "quantized", "row_table"}),
-    "weight_cache": frozenset({"_packing", "checkpoint", "host_store"}),
+    "model_loader": frozenset(
+        {"_core", "_packing", "_slice_pool", "adapters", "checkpoint", "host_store", "quantized", "row_table"}
+    ),
     "page_cache": frozenset({"_packing", "host_store"}),
     "collectives": frozenset({"_core", "host_store"}),
     "__init__": frozenset(
@@ -45,7 +47,6 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "model_loader",
             "page_cache",
             "row_table",
-            "weight_cache",
         }
     ),
 }

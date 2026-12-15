@@ -20,9 +20,9 @@ from piper_loader import (
     QuantizedSpec,
     SafetensorsIndex,
     TicketRing,
-    WeightCache,
     resolve_device,
     resolve_path_strength,
+    stream_slices,
 )
 from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_stack, save_file
 
@@ -212,17 +212,22 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
     assert resolve_path_strength("blocks.0.attn.q", {"blocks": 0.5, "blocks.0.attn": 1.25}) == 1.25
 
 
-def test_weight_cache_populate_and_fetch_cpu() -> None:
+def test_model_loader_offload_slices_populate_and_stream_cpu() -> None:
     torch.manual_seed(4)
     _, ring, host = _fake_stack(ring_capacity=4)
-    experts = [{"w": torch.full((8,), float(i))} for i in range(6)]
-    bank = WeightCache(host, experts, device="cpu", tickets=ring).load()
-    ids = torch.tensor([0, 3, 5, -1, 99], dtype=torch.int32)
-    slots = bank.fetch(ids)
-    assert slots.tolist() == [0, 3, 5, -1, -1]
+    w = torch.stack([torch.full((8,), float(i)) for i in range(6)])
+    with torch.device("meta"):
+        mod = nn.Module()
+        mod.register_buffer("w", torch.empty((6, 8)))
+    ldr = ModelLoader(mod, {"w": w}, host=host, device="cpu", offload_slices=(mod,), tickets=ring).load()
+    ids = torch.tensor([0, 3, 5], dtype=torch.int32)
+    passes = list(stream_slices(mod, ldr, ids))
+    assert len(passes) == 1
+    views, out_ids, smap, acc = passes[0]
+    assert smap is None and acc is False and out_ids.tolist() == [0, 3, 5]
     for eid in (0, 3, 5):
-        torch.testing.assert_close(bank.views["w"][eid], torch.full((8,), float(eid)))
-    bank.close()
+        torch.testing.assert_close(views["w"][eid], torch.full((8,), float(eid)))
+    ldr.close()
 
 
 # --- Real GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -331,37 +336,53 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
 
 
 @GPU
-def test_gpu_weight_cache_resident_and_offloaded_graph(tmp_path: Path) -> None:
+def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: Path) -> None:
     torch.manual_seed(77)
     device = torch.device("cuda")
 
-    raw: dict[str, torch.Tensor] = {}
-    for eid in range(8):
-        raw[f"L0.e{eid}.up"] = torch.randint(0, 255, (256,), dtype=torch.uint8)
-        raw[f"L0.e{eid}.scale"] = torch.randn(8, dtype=torch.float32)
+    up = torch.randint(0, 255, (8, 256), dtype=torch.uint8)
+    scale = torch.randn((8, 8), dtype=torch.float32)
     ckpt = tmp_path / "gpu_moe.safetensors"
-    save_file(raw, ckpt)
+    save_file({"experts.up": up, "experts.scale": scale}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
     ring = TicketRing(rt)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
-    items = [{"up": idx[f"L0.e{eid}.up"], "scale": idx[f"L0.e{eid}.scale"]} for eid in range(8)]
 
-    # Both all-VRAM and offloaded modes execute identical Graph-captured fetch() + gather!
-    bank_all = WeightCache(host, items, max_active=2, device=device, tickets=ring).load(vram_bytes=None)
-    assert not bank_all.is_offloaded
-    mid_budget = (bank_all.min_vram_bytes + bank_all.full_vram_bytes) // 2
-    bank_off = WeightCache(host, items, max_active=2, device=device, tickets=ring).load(vram_bytes=mid_budget)
-    assert bank_off.is_offloaded
+    class _SliceHost(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.experts = nn.Module()
+            self.experts.register_buffer("up", torch.empty((8, 256), dtype=torch.uint8))
+            self.experts.register_buffer("scale", torch.empty((8, 8), dtype=torch.float32))
 
-    for bank in (bank_all, bank_off):
+    # Both all-VRAM and offloaded modes execute identical Graph-captured stream_slices() + gather!
+    with torch.device("meta"):
+        m_all = _SliceHost()
+        m_off = _SliceHost()
+    ldr_all = ModelLoader(
+        m_all, idx, host=host, device=device, offload_slices=(m_all.experts,), max_active=2, tickets=ring
+    ).load(vram_bytes=None)
+    assert not ldr_all.is_offloaded
+    mid_budget = (ldr_all.min_vram_bytes + ldr_all.full_vram_bytes) // 2
+    ldr_off = ModelLoader(
+        m_off, idx, host=host, device=device, offload_slices=(m_off.experts,), max_active=2, tickets=ring
+    ).load(vram_bytes=mid_budget)
+    assert ldr_off.is_offloaded
+
+    for mod, ldr in ((m_all.experts, ldr_all), (m_off.experts, ldr_off)):
         idx_buf = torch.tensor([0, 7], dtype=torch.int32, device=device)
         out_buf = torch.empty((2, 8), dtype=torch.float32, device=device)
 
-        def _step(b: WeightCache = bank, ib: torch.Tensor = idx_buf, ob: torch.Tensor = out_buf) -> None:
-            slots = b.fetch(ib).to(torch.int64)
-            ob.copy_(b.views["scale"].index_select(0, slots))
+        def _step(
+            m: nn.Module = mod,
+            loader: ModelLoader = ldr,
+            ib: torch.Tensor = idx_buf,
+            ob: torch.Tensor = out_buf,
+        ) -> None:
+            for views, slots, _, _ in stream_slices(m, loader, ib):
+                ob.copy_(views["scale"].index_select(0, slots.to(torch.int64)))
 
         with torch.inference_mode():
             _step()
@@ -374,9 +395,9 @@ def test_gpu_weight_cache_resident_and_offloaded_graph(tmp_path: Path) -> None:
                 idx_buf.copy_(torch.tensor(pair, dtype=torch.int32, device=device))
                 graph.replay()
                 torch.cuda.synchronize(device)
-                expected = torch.stack([raw[f"L0.e{e}.scale"] for e in pair]).to(device)
+                expected = scale[pair].to(device)
                 torch.testing.assert_close(out_buf, expected, rtol=1e-5, atol=1e-5)
-        bank.close()
+        ldr.close()
 
 
 @MULTI_GPU

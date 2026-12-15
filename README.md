@@ -20,25 +20,20 @@ online LoRA hot-swapping for **Piper Engine**.
     (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
   - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
-- **Three simple GPU memory primitives on one deli-ticket event ring:**
-  - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
-    dense/DiT `nn.Module` loader (`load(vram_bytes=...)`, `set_vram_bytes`,
-    `unload`, `close`, `set_adapters`, `offload_tables` / `table()` returning
-    disk-backed `RowTable`, typed `stats -> ModelLoaderStats`, overlapped
-    ping-pong streaming over `HostStore` with CUDA/HIP Graph capture support,
-    no hidden `nn.Module` hooks).
-  - `WeightCache` — read-only indexed weight bank (MoE experts, embeddings, LoRAs)
-    backed by full VRAM when it fits or GPU-driven `piper_kernels.cache.SlotCache`
-    (`mode="exclusive"`, `policy="ewma"`, persistent inclusive scratch, optional
-    resident-only `pinned_items`) when offloaded. Exposes one zero-copy `views` dict
-    (`QuantizedWeight.from_storage()` or plain tensors), Graph/compile-safe
-    `fetch(ids) -> slot_ids`, `rebalance()`, `reset_scores()`, and wave streaming
-    (`plan_waves()`, `stage_wave(..., double_buffer=...)`,
-    `iter_waves(..., double_buffer=...)`, `clear_scratch()`) with zero
-    `if offloaded:` branching in models.
+- **Two unified GPU memory primitives on one deli-ticket event ring:**
+  - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` /
+    `stream_slices(module, loader, ids)` — unified `nn.Module` weight loader
+    covering resident weights, whole-block `offload`, GPU-indexed EWMA
+    `offload_slices` (auto-grouped by schema with `max_active`, optional
+    resident-only `pinned_slices`, `rebalance()`, `reset_scores()`, and
+    double-buffered prefill wave streaming over `HostStore` + `GraphStager` +
+    `piper_kernels.cache.SlotDirectory`), and 0-VRAM disk-backed `offload_tables`
+    / `table()` returning `RowTable`. Supports a single `vram_bytes` budget,
+    `set_vram_bytes`, `unload`, `close`, `set_adapters`, `torch.compile(fullgraph=True)`,
+    and CUDA/HIP Graph capture with zero hidden `nn.Module` hooks.
   - `PageCache` — format- and attention-agnostic read/write fixed-size paged
     cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents) backed by
-    full VRAM or GPU-driven `SlotCache` (`mode="inclusive"`, `policy="s3_fifo"`).
+    full VRAM or GPU-driven `SlotCache` (`policy="s3_fifo"`).
     Packs all fields of each page into one contiguous 64B-aligned `TieredSlab`
     for single-burst PCIe UVA transfers, exposing `load(vram_bytes=...)`,
     non-destructive `unload()` (parks live pages in pageable CPU RAM for

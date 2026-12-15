@@ -1,4 +1,4 @@
-"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, WeightCache)."""
+"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, stream_slices)."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from piper_loader import (
     ModelLoaderStats,
     SafetensorsIndex,
     TicketRing,
-    WeightCache,
     stream,
+    stream_slices,
     use,
 )
 from tests._helpers import GPU, make_fake_host as _make_fake_host, save_file
@@ -184,33 +184,41 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
 
-def test_weight_cache_variable_plain_fields_and_reload(tmp_path: Path) -> None:
+def test_model_loader_offload_slices_plain_and_reload(tmp_path: Path) -> None:
     torch.manual_seed(11)
-
-    raw_tensors: dict[str, torch.Tensor] = {}
-    for eid in range(4):
-        raw_tensors[f"L0.e{eid}.up"] = torch.randint(0, 255, (96 + 8 * eid,), dtype=torch.uint8)
-        raw_tensors[f"L0.e{eid}.scale"] = torch.randn(8, dtype=torch.float32)
+    up = torch.randint(0, 255, (4, 128), dtype=torch.uint8)
+    scale = torch.randn(4, 8, dtype=torch.float32)
     ckpt = tmp_path / "moe.safetensors"
-    save_file(raw_tensors, ckpt)
+    save_file({"experts.up": up, "experts.scale": scale}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
+    class _SliceMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.experts = nn.Module()
+            self.experts.register_buffer("up", torch.empty((4, 128), dtype=torch.uint8))
+            self.experts.register_buffer("scale", torch.empty((4, 8), dtype=torch.float32))
+
     _, ring, host = _make_fake_host()
-    items = [{"up": idx[f"L0.e{eid}.up"], "scale": idx[f"L0.e{eid}.scale"]} for eid in range(4)]
-    bank = WeightCache(host, items, device="cpu", tickets=ring).load()
-    assert not bank.is_offloaded
-    slots = bank.fetch(torch.tensor([0, 1, 2, 3], dtype=torch.int32))
-    assert slots.tolist() == [0, 1, 2, 3]
-    for eid in range(4):
-        expected_up = raw_tensors[f"L0.e{eid}.up"]
-        torch.testing.assert_close(bank.views["up"][eid, : expected_up.nbytes], expected_up)
-        torch.testing.assert_close(bank.views["scale"][eid], raw_tensors[f"L0.e{eid}.scale"])
-    bank.unload()
-    assert not bank.is_loaded and not bank.is_closed
-    bank.load()
-    assert bank.is_loaded
-    bank.close()
-    assert bank.is_closed
+    with torch.device("meta"):
+        shell = _SliceMod()
+    loader = ModelLoader(
+        shell, idx, host=host, device="cpu", offload_slices=(shell.experts,), tickets=ring
+    ).load()
+    assert not loader.is_offloaded
+    ids = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    passes = list(stream_slices(shell.experts, loader, ids))
+    assert len(passes) == 1
+    views, out_ids, smap, acc = passes[0]
+    assert smap is None and acc is False and out_ids.tolist() == [0, 1, 2, 3]
+    torch.testing.assert_close(views["up"], up)
+    torch.testing.assert_close(views["scale"], scale)
+    loader.unload()
+    assert not loader.is_loaded and not loader.is_closed
+    loader.load()
+    assert loader.is_loaded
+    loader.close()
+    assert loader.is_closed
 
 
 @GPU

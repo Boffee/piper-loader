@@ -38,7 +38,7 @@ Pause and discuss tradeoffs with the user before:
 
 - re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
   Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
-- widening `HostStore`, `ModelLoader`, `WeightCache`, `PageCache`, or
+- widening `HostStore`, `ModelLoader`, `PageCache`, or
   `CollectiveGroup` to accommodate one architecture's quirk,
 - adding dual runtime implementations or duplicating validation already owned by
   `piper-kernels` or PyTorch,
@@ -63,15 +63,16 @@ Pause and discuss tradeoffs with the user before:
   `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
   free a pinned/pageable host slab or `MappedHostBuffer` while any GPU kernel
   or async H2D DMA referencing it may still be in flight.
-- **CUDA/HIP Graph safety:** `WeightCache.fetch()` / `rebalance()`,
-  `PageCache.put()` / `fetch()`, and full-VRAM `ModelLoader` paths must perform
-  zero host syncs or cross-stream event waits during forward. Never call
-  `stream_query` or drop `MappedHostBuffer` handles while a stream is
-  capturing (`hipHostFree`/`cudaFreeHost` invalidates capture).
-- **Step-boundary mutations:** `WeightCache.unload()` / `WeightCache.load()`,
-  `PageCache.unload()` / `PageCache.load()`, `HostStore.set_budgets()`, and
-  `CollectiveGroup.reset()` are step-boundary operations that synchronize
-  in-flight GPU work before mutating or freeing backing buffers.
+- **CUDA/HIP Graph safety:** `stream_slices()`, `PageCache.put()` / `fetch()`,
+  and `ModelLoader` `stream()` / `use()` capture paths must perform zero host
+  syncs during capture/replay. Never call `stream_query` or drop
+  `MappedHostBuffer` handles while a stream is capturing
+  (`hipHostFree`/`cudaFreeHost` invalidates capture).
+- **Step-boundary mutations:** `ModelLoader.unload()` / `load()` /
+  `set_vram_bytes()` / `rebalance()` / `reset_scores()`, `PageCache.unload()` /
+  `PageCache.load()`, `HostStore.set_budgets()`, and `CollectiveGroup.reset()`
+  are step-boundary operations that synchronize in-flight GPU work before
+  mutating or freeing backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.

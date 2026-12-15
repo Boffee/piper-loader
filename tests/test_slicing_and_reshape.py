@@ -776,10 +776,10 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
 
-    from piper_loader import TicketRing, WeightCache
+    from piper_loader._packing import infer_and_validate_items
 
     with pytest.raises(ValueError, match="exceeds max_bytes"):
-        WeightCache(host, [{"w": spec}], device="cpu", tickets=TicketRing(rt))
+        infer_and_validate_items([{"w": spec}])
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.
     bad_alpha_ckpt = tmp_path / "bad_alpha.safetensors"
