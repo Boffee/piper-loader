@@ -2,32 +2,84 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import Self
 
 import torch
-from piper_kernels.cache import SlotCache, TieredSlab, cache_fetch_, cache_put_
+from piper_kernels.cache import (
+    SlotCache,
+    TieredSlab,
+    cache_fetch_,
+    cache_put_,
+    slot_cache_storage_specs,
+)
 
 from ._packing import (
-    PackedLayout,
-    alloc_host_slab,
+    FIELD_ALIGN,
+    PackedField,
+    align_up,
     allocated_device_bytes,
-    identity_fetch,
+    make_strided_view,
     require_bool,
     require_nonneg_int,
     require_pos_int,
-    slot_cache_dir_bytes,
     sync_if_live_cuda,
     validate_id_tensor,
 )
 from .host_store import resolve_device
 
 
+@dataclass(frozen=True, slots=True)
+class _PackedLayout:
+    """Contiguous 64B-aligned byte layout for fixed-size multi-field pages."""
+
+    fields: tuple[PackedField, ...]
+    field_by_name: Mapping[str, PackedField]
+    record_stride: int
+
+    @classmethod
+    def from_item_specs(
+        cls, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]]
+    ) -> _PackedLayout:
+        if not specs:
+            raise ValueError("specs must contain at least one field.")
+        fields: list[PackedField] = []
+        offset = 0
+        for name, (raw_shape, dtype) in specs.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"Field name must be a non-empty str; got {name!r}.")
+            if not isinstance(dtype, torch.dtype):
+                raise TypeError(f"Field {name!r} dtype must be a torch.dtype; got {dtype!r}.")
+            shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape)
+            nbytes = math.prod(shape) * dtype.itemsize
+            fields.append(PackedField(name, dtype, shape, nbytes, offset))
+            offset = align_up(offset + nbytes)
+        stride = max(FIELD_ALIGN, align_up(offset))
+        return cls(tuple(fields), MappingProxyType({f.name: f for f in fields}), stride)
+
+    def make_views(self, slab_u8: torch.Tensor) -> Mapping[str, torch.Tensor]:
+        return MappingProxyType({f.name: make_strided_view(slab_u8, f) for f in self.fields})
+
+
+def _slot_cache_dir_bytes(num_items: int, num_resident: int, num_scratch: int) -> int:
+    specs = slot_cache_storage_specs(
+        num_items=num_items, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
+    )
+    return sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
+
+
+def _alloc_host_slab(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    if device.type == "meta":
+        return torch.empty(shape, dtype=torch.uint8, device="meta")
+    return torch.empty(shape, dtype=torch.uint8, pin_memory=True)
+
+
 def _extract_page_specs(
     specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
-) -> tuple[int, PackedLayout]:
+) -> tuple[int, _PackedLayout]:
     if not specs:
         raise ValueError("specs must contain at least one field.")
     max_pages: int | None = None
@@ -44,14 +96,12 @@ def _extract_page_specs(
             )
         per_page[name] = (tuple(shape[1:]), dtype)
     assert max_pages is not None
-    return max_pages, PackedLayout.from_item_specs(per_page)
+    return max_pages, _PackedLayout.from_item_specs(per_page)
 
 
 def _page_budget_bounds(max_pages: int, num_scratch: int, record_stride: int) -> tuple[int, int]:
     full = (max_pages + 1) * record_stride + max_pages * 4
-    min_offload = num_scratch * record_stride + slot_cache_dir_bytes(
-        max_pages, 0, num_scratch, "s3_fifo"
-    )
+    min_offload = num_scratch * record_stride + _slot_cache_dir_bytes(max_pages, 0, num_scratch)
     return min(min_offload, full), full
 
 
@@ -61,8 +111,8 @@ def _plan_resident_slots(
     lo, hi, best_r = 0, max_pages - 1, 0
     while lo <= hi:
         mid = (lo + hi) // 2
-        needed = (mid + num_scratch) * record_stride + slot_cache_dir_bytes(
-            max_pages, mid, num_scratch, "s3_fifo"
+        needed = (mid + num_scratch) * record_stride + _slot_cache_dir_bytes(
+            max_pages, mid, num_scratch
         )
         if needed <= vram_bytes:
             best_r, lo = mid, mid + 1
@@ -146,7 +196,7 @@ class PageCache:
     def _load_offloaded(self, num_resident: int) -> _LoadedPageState:
         stride = self._layout.record_stride
         with torch.inference_mode(False):
-            host_slab = alloc_host_slab((self._max_pages, stride), self.device)
+            host_slab = _alloc_host_slab((self._max_pages, stride), self.device)
             dev_slab = torch.empty(
                 (num_resident + self._max_active, stride), dtype=torch.uint8, device=self.device
             )
@@ -166,7 +216,7 @@ class PageCache:
             slot_cache=slot_cache,
             views=views,
             slot_map=slot_cache.item_to_slot,
-            vram_bytes=allocated_device_bytes((dev_slab,), (slot_cache,)),
+            vram_bytes=allocated_device_bytes((dev_slab, *slot_cache.directory_tensors())),
         )
 
     def load(self, *, vram_bytes: int | None = None) -> Self:
@@ -327,7 +377,7 @@ class PageCache:
         validate_id_tensor(page_ids, self.device, "page_ids")
         if st.slot_cache is not None:
             return cache_fetch_(page_ids, st.slot_cache)
-        return identity_fetch(page_ids, self._max_pages)
+        return torch.where((page_ids >= 0) & (page_ids < self._max_pages), page_ids, -1).to(torch.int32)
 
     def reset(self) -> None:
         """Clear logical session state (resets active directory if loaded; discards parked CPU pages)."""

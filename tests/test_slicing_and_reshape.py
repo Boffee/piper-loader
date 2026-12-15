@@ -90,7 +90,7 @@ def test_fileslice_reshape_metadata_only(tmp_path: Path) -> None:
     assert r2.shape == (16, 4)
     assert r3.shape == (64,)
     assert r1.offset == sl.offset and r1.nbytes == sl.nbytes and r1.is_contiguous
-    assert r1._raw.layout_key() == sl._raw.layout_key()
+    assert r1._raw.identity() == sl._raw.identity()
     assert torch.equal(r1.read_cpu(), t.reshape(16, 4))
     assert torch.equal(r2.read_cpu(), t.reshape(16, 4))
     assert torch.equal(r3.read_cpu(), t.reshape(-1))
@@ -155,7 +155,7 @@ def test_fileslice_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> No
     # Chaining dim=0 <-> dim=1 and dim=1 -> dim=1.
     a = w2.narrow(1, 4, 12).narrow(0, 2, 6)
     b = w2.narrow(0, 2, 6).narrow(1, 4, 12)
-    assert a._raw.layout_key() == b._raw.layout_key()
+    assert a._raw.identity() == b._raw.identity()
     assert torch.equal(a.read_cpu(), bf16[2:8, 4:16])
     assert torch.equal(b.read_cpu(), bf16[2:8, 4:16])
     sub = w2.narrow(1, 4, 12).narrow(1, 3, 5)
@@ -197,7 +197,8 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     d0 = idx["small"].narrow(0, 0, 8)
     d1 = idx["small"].narrow(1, 0, 8)
     assert d0.offset == d1.offset and d0.nbytes == d1.nbytes
-    assert d0._raw.layout_key() != d1._raw.layout_key()
+    assert d0.is_contiguous and not d1.is_contiguous
+    assert d0._raw.identity() != d1._raw.identity()
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)

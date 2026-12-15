@@ -910,14 +910,6 @@ pub struct RowTable {
 }
 
 impl RowTable {
-    pub fn new(
-        shards: Vec<TensorSlice>,
-        tickets: Option<Arc<TicketRing>>,
-        config: RowTableConfig,
-    ) -> Result<Self> {
-        Self::new_fields(vec![shards], tickets, config)
-    }
-
     pub fn new_fields(
         field_shards: Vec<Vec<TensorSlice>>,
         tickets: Option<Arc<TicketRing>>,
@@ -1078,16 +1070,6 @@ impl RowTable {
         s
     }
 
-    pub fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
-        if self.num_fields != 1 {
-            return Err(LoaderError::InvalidArgument(
-                "index_select_cpu requires a single-field RowTable; use index_select_cpu_fields"
-                    .into(),
-            ));
-        }
-        self.index_select_cpu_fields(indices, &mut [dst])
-    }
-
     pub fn index_select_cpu_fields(&self, indices: &[i64], dsts: &mut [&mut [u8]]) -> Result<()> {
         let guard = self.engine.read();
         let engine = guard
@@ -1148,35 +1130,6 @@ impl RowTable {
             offset_rows += chunk_rows;
         }
         Ok(())
-    }
-
-    /// # Safety
-    /// `dst_ptr` must point to a valid writable GPU (or fake-runtime) buffer of
-    /// `indices.len() * row_bytes` bytes that stays alive until `wait`/`abandon`/`close`.
-    pub unsafe fn index_select_async(
-        &self,
-        indices: &[i64],
-        dst_ptr: usize,
-        dst_nbytes: usize,
-        copy_stream: StreamHandle,
-        compute_stream: StreamHandle,
-    ) -> Result<Option<Arc<GatherJob>>> {
-        if self.num_fields != 1 {
-            return Err(LoaderError::InvalidArgument(
-                "index_select_async requires a single-field RowTable; use index_select_async_fields"
-                    .into(),
-            ));
-        }
-        // SAFETY: Same precondition as `index_select_async_fields` for 1 field.
-        unsafe {
-            self.index_select_async_fields(
-                indices,
-                &[(dst_ptr, dst_nbytes)],
-                None,
-                copy_stream,
-                compute_stream,
-            )
-        }
     }
 
     /// # Safety
@@ -1427,6 +1380,40 @@ mod tests {
     use super::*;
     use crate::gpu_ffi::{FakeGpuRuntime, GpuRuntime};
     use crate::safetensors::SafetensorsIndex;
+
+    impl RowTable {
+        fn new(
+            shards: Vec<TensorSlice>,
+            tickets: Option<Arc<TicketRing>>,
+            config: RowTableConfig,
+        ) -> Result<Self> {
+            Self::new_fields(vec![shards], tickets, config)
+        }
+
+        fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
+            self.index_select_cpu_fields(indices, &mut [dst])
+        }
+
+        unsafe fn index_select_async(
+            &self,
+            indices: &[i64],
+            dst_ptr: usize,
+            dst_nbytes: usize,
+            copy_stream: StreamHandle,
+            compute_stream: StreamHandle,
+        ) -> Result<Option<Arc<GatherJob>>> {
+            // SAFETY: Single-field wrapper delegating directly to `index_select_async_fields`.
+            unsafe {
+                self.index_select_async_fields(
+                    indices,
+                    &[(dst_ptr, dst_nbytes)],
+                    None,
+                    copy_stream,
+                    compute_stream,
+                )
+            }
+        }
+    }
     use std::fs::File;
     use std::io::Write;
 

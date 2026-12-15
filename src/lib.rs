@@ -35,12 +35,6 @@ fn py_default_host_budgets() -> (usize, usize) {
 
 // --- SafetensorsIndex & TensorSlice -----------------------------------------
 
-#[pyclass(name = "SliceLayoutKey", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PySliceLayoutKey {
-    entries: Vec<(SliceLayout, u64)>,
-}
-
 type FileIdTuple = (u64, u64, u64, i128);
 
 #[pyclass(name = "SliceIdentity", frozen, eq, hash)]
@@ -99,17 +93,6 @@ impl PyTensorSlice {
 
     fn numel(&self) -> usize {
         self.inner.numel()
-    }
-
-    fn layout_key(&self) -> PySliceLayoutKey {
-        PySliceLayoutKey {
-            entries: self
-                .inner
-                .segments
-                .iter()
-                .map(|seg| (seg.layout.clone(), seg.nbytes))
-                .collect(),
-        }
     }
 
     /// Canonical segment-level identity for deduplicating slices across indices/files.
@@ -396,11 +379,6 @@ impl PyGpuRuntime {
         Ok(())
     }
 
-    fn fake_set_fail_host_func(&self, fail: bool) -> PyResult<()> {
-        self.require_fake()?.set_fail_host_func(fail);
-        Ok(())
-    }
-
     fn fake_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.require_fake()?.stats();
         let d = PyDict::new(py);
@@ -569,28 +547,7 @@ impl PyHostStore {
             }
             segs => {
                 let mut fields = Vec::with_capacity(segs.len());
-                let mut cursor = 0usize;
-                for seg in segs {
-                    let seg_bytes = usize::try_from(seg.nbytes).map_err(|_| {
-                        PyValueError::new_err("slice nbytes exceeds addressable memory")
-                    })?;
-                    let next = cursor
-                        .checked_add(seg_bytes)
-                        .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
-                    if next > nbytes {
-                        return Err(PyValueError::new_err("packed segment exceeds slice nbytes"));
-                    }
-                    fields.push(PackedField {
-                        record_offset: cursor,
-                        nbytes: seg_bytes,
-                        source: PackedFieldSource::File {
-                            fp: Arc::clone(&seg.fp),
-                            layout: seg.layout.clone(),
-                            nbytes: seg_bytes,
-                        },
-                    });
-                    cursor = next;
-                }
+                push_slice_segments(&mut fields, 0, nbytes, &slice.inner)?;
                 let id = self.inner.register_weight(WeightBacking::PackedRecord {
                     record_stride: nbytes,
                     fields,
@@ -634,34 +591,11 @@ impl PyHostStore {
             let nbytes = usize::try_from(sl.inner.nbytes).map_err(|_| {
                 PyValueError::new_err("packed field nbytes exceeds addressable memory")
             })?;
-            if record_offset
+            let end = record_offset
                 .checked_add(nbytes)
-                .is_none_or(|end| end > record_stride)
-            {
-                return Err(PyValueError::new_err("packed field exceeds record_stride"));
-            }
-            let mut cursor = record_offset;
-            for seg in sl.inner.segments.iter() {
-                let seg_bytes = usize::try_from(seg.nbytes).map_err(|_| {
-                    PyValueError::new_err("packed field nbytes exceeds addressable memory")
-                })?;
-                let next = cursor
-                    .checked_add(seg_bytes)
-                    .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride"))?;
-                if next > record_offset + nbytes {
-                    return Err(PyValueError::new_err("packed segment exceeds field nbytes"));
-                }
-                fields.push(PackedField {
-                    record_offset: cursor,
-                    nbytes: seg_bytes,
-                    source: PackedFieldSource::File {
-                        fp: Arc::clone(&seg.fp),
-                        layout: seg.layout.clone(),
-                        nbytes: seg_bytes,
-                    },
-                });
-                cursor = next;
-            }
+                .filter(|&e| e <= record_stride)
+                .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride"))?;
+            push_slice_segments(&mut fields, record_offset, end, &sl.inner)?;
         }
         for (record_offset, data) in mem_fields {
             let nbytes = data.len();
@@ -849,6 +783,36 @@ impl PyHostStore {
         d.set_item("demotions", st.demotions)?;
         Ok(d)
     }
+}
+
+fn push_slice_segments(
+    fields: &mut Vec<PackedField>,
+    start_offset: usize,
+    limit_offset: usize,
+    slice: &TensorSlice,
+) -> PyResult<()> {
+    let mut cursor = start_offset;
+    for seg in slice.segments.iter() {
+        let seg_bytes = usize::try_from(seg.nbytes)
+            .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
+        let next = cursor
+            .checked_add(seg_bytes)
+            .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
+        if next > limit_offset {
+            return Err(PyValueError::new_err("packed segment exceeds field nbytes"));
+        }
+        fields.push(PackedField {
+            record_offset: cursor,
+            nbytes: seg_bytes,
+            source: PackedFieldSource::File {
+                fp: Arc::clone(&seg.fp),
+                layout: seg.layout.clone(),
+                nbytes: seg_bytes,
+            },
+        });
+        cursor = next;
+    }
+    Ok(())
 }
 
 fn copy_indices_from_ptr(indices_ptr: usize, num_indices: usize) -> PyResult<Vec<i64>> {
@@ -1335,10 +1299,6 @@ impl PyGraphStager {
         self.inner.check_error().map_err(to_py_err)
     }
 
-    fn take_error(&self) -> Option<String> {
-        self.inner.take_error()
-    }
-
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let stager = Arc::clone(&self.inner);
         let res = py.detach(move || stager.close());
@@ -1353,7 +1313,6 @@ impl PyGraphStager {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
     m.add_function(wrap_pyfunction!(py_default_host_budgets, m)?)?;
-    m.add_class::<PySliceLayoutKey>()?;
     m.add_class::<PySliceIdentity>()?;
     m.add_class::<PyTensorSlice>()?;
     m.add_class::<PySafetensorsIndex>()?;

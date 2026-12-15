@@ -1241,22 +1241,6 @@ impl SafetensorsIndex {
     pub fn shard_metadata(&self) -> &[BTreeMap<String, String>] {
         &self.shard_metadata
     }
-
-    /// Read a tensor slice's exact bytes into a new CPU buffer after verifying
-    /// file identity.
-    pub fn read_slice_bytes(&self, slice: &TensorSlice) -> Result<Vec<u8>> {
-        slice.read_bytes()
-    }
-
-    /// Read a tensor slice's exact bytes, rejecting slices exceeding `max_bytes`
-    /// before touching disk or allocating the destination buffer.
-    pub fn read_slice_bytes_bounded(
-        &self,
-        slice: &TensorSlice,
-        max_bytes: Option<u64>,
-    ) -> Result<Vec<u8>> {
-        slice.read_bytes_bounded(max_bytes)
-    }
 }
 
 /// JSON object deserializer that rejects duplicate keys instead of silently
@@ -1626,15 +1610,15 @@ mod tests {
         let w = idx.get("w").unwrap();
         assert_eq!(w.shape, vec![4, 3]);
         assert_eq!(w.nbytes, 48);
-        assert_eq!(idx.read_slice_bytes(w).unwrap(), payload);
+        assert_eq!(w.read_bytes().unwrap(), payload);
 
         let parts = w.split(&[1, 3], 0).unwrap();
         assert_eq!(parts[0].shape, vec![1, 3]);
         assert_eq!(parts[1].shape, vec![3, 3]);
         assert!(parts[0].is_contiguous());
         assert!(parts[1].is_contiguous());
-        assert_eq!(idx.read_slice_bytes(&parts[0]).unwrap(), payload[..12]);
-        assert_eq!(idx.read_slice_bytes(&parts[1]).unwrap(), payload[12..]);
+        assert_eq!(parts[0].read_bytes().unwrap(), payload[..12]);
+        assert_eq!(parts[1].read_bytes().unwrap(), payload[12..]);
     }
 
     #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
@@ -1680,7 +1664,7 @@ mod tests {
         assert_ne!(d0_half.segments, d1_half.segments);
 
         let read_u16s = |sl: &TensorSlice| -> Vec<u16> {
-            idx.read_slice_bytes(sl)
+            sl.read_bytes()
                 .unwrap()
                 .as_chunks::<2>()
                 .0
@@ -1747,7 +1731,7 @@ mod tests {
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let w = idx.get("w").unwrap();
         let read_u16s = |sl: &TensorSlice| -> Vec<u16> {
-            idx.read_slice_bytes(sl)
+            sl.read_bytes()
                 .unwrap()
                 .as_chunks::<2>()
                 .0
@@ -1814,14 +1798,8 @@ mod tests {
 
         let idx = SafetensorsIndex::open(&idx_path, false).unwrap();
         assert_eq!(idx.len(), 2);
-        assert_eq!(
-            idx.read_slice_bytes(idx.get("a").unwrap()).unwrap(),
-            &[1, 2, 3, 4]
-        );
-        assert_eq!(
-            idx.read_slice_bytes(idx.get("b").unwrap()).unwrap(),
-            &[5, 6, 7, 8]
-        );
+        assert_eq!(idx.get("a").unwrap().read_bytes().unwrap(), &[1, 2, 3, 4]);
+        assert_eq!(idx.get("b").unwrap().read_bytes().unwrap(), &[5, 6, 7, 8]);
 
         // Reject traversal path in weight_map.
         let bad = dir.path().join("bad.safetensors.index.json");
@@ -1840,9 +1818,9 @@ mod tests {
         write_test_safetensors(&p, &[("w", "U8", &[4], &[9, 8, 7, 6])]);
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let slice = idx.get("w").unwrap().clone();
-        // Truncate/mutate the file on disk -> read_slice_bytes must fail.
+        // Truncate/mutate the file on disk -> read_bytes must fail.
         std::fs::write(&p, b"short").unwrap();
-        assert!(idx.read_slice_bytes(&slice).is_err());
+        assert!(slice.read_bytes().is_err());
     }
 
     #[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
@@ -1901,13 +1879,10 @@ mod tests {
         );
 
         let a = idx.get("a").unwrap();
-        assert_eq!(
-            idx.read_slice_bytes_bounded(a, Some(4)).unwrap(),
-            &[1, 2, 3, 4]
-        );
+        assert_eq!(a.read_bytes_bounded(Some(4)).unwrap(), &[1, 2, 3, 4]);
         // Exceeding max_bytes rejects before touching disk (even after removing the file).
         std::fs::remove_file(&s0).unwrap();
-        let err = idx.read_slice_bytes_bounded(a, Some(3)).unwrap_err();
+        let err = a.read_bytes_bounded(Some(3)).unwrap_err();
         assert!(matches!(err, LoaderError::InvalidArgument(_)));
     }
 
@@ -2088,7 +2063,7 @@ mod tests {
         std::fs::write(&upper_idx, r#"{"weight_map":{"w":"SHARD.SAFETENSORS"}}"#).unwrap();
         let opened = SafetensorsIndex::open(&upper_idx, false).unwrap();
         assert_eq!(
-            opened.read_slice_bytes(opened.get("w").unwrap()).unwrap(),
+            opened.get("w").unwrap().read_bytes().unwrap(),
             vec![1, 2, 3, 4]
         );
 

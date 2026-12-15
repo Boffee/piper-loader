@@ -26,13 +26,6 @@ class RegisteredQuantized:
     gpu_bytes: int
     owned_mem_weight_ids: tuple[int, ...] = ()
 
-    @property
-    def total_storage_bytes(self) -> int:
-        return sum(
-            dt.itemsize * math.prod(sh)
-            for dt, sh in zip(self.slot_dtypes, self.slot_shapes, strict=True)
-        )
-
 
 def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torch.Tensor], int]:
     """Resolve active target type and GPU slot bytes using a zero-VRAM `meta` shell when transcoding."""

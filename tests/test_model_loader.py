@@ -448,7 +448,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
     ctx_entered = threading.Event()
     ctx_release = threading.Event()
-    orig_device_ctx = loader._device_ctx
+    orig_device_ctx = loader._blocks._device_ctx
     block_prefetch_thread = threading.local()
 
     def gating_device_ctx():
@@ -457,7 +457,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
             assert ctx_release.wait(timeout=5.0)
         return orig_device_ctx()
 
-    loader._device_ctx = gating_device_ctx  # type: ignore[method-assign]
+    loader._blocks._device_ctx = gating_device_ctx  # type: ignore[method-assign]
     racer_err: list[BaseException] = []
 
     def run_paused_prefetch() -> None:
@@ -481,7 +481,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     finally:
         ctx_release.set()
         racer.join(timeout=5.0)
-        loader._device_ctx = orig_device_ctx  # type: ignore[method-assign]
+        loader._blocks._device_ctx = orig_device_ctx  # type: ignore[method-assign]
     assert not racer_err
 
 
@@ -1003,7 +1003,6 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
 ) -> None:
     """Direct 4-bit ConvRotTrellisTensor execution validates row_offsets and catches disk mutation."""
     from piper_kernels.weights import ConvRotTrellisTensor
-    from piper_loader.adapters import apply_terms_in_place, build_adapter_plan
 
     rows, in_f = 16, 64
     valid_ro = torch.arange(0, (rows + 1) * 24, 24, dtype=torch.int32)
@@ -1023,12 +1022,14 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
 
     # 1. Every malformed direct-execution Trellis weight must fail closed on resident & streamed load.
     for tag, bad_ro, nbytes, match in bad_cases:
-        good_spec = _make_direct_trellis_spec(valid_ro, valid_bytes, tmp_path / f"{tag}_good.safetensors")
-        bad_spec = _make_direct_trellis_spec(bad_ro, nbytes, tmp_path / f"{tag}_bad.safetensors")
+        good_spec, bad_spec = (
+            _make_direct_trellis_spec(valid_ro, valid_bytes, tmp_path / f"{tag}_good.safetensors"),
+            _make_direct_trellis_spec(bad_ro, nbytes, tmp_path / f"{tag}_bad.safetensors"),
+        )
         for offloaded in (False, True):
             with torch.device("meta"):
                 shell = _ThreeBlockLinear(in_f, rows)
-            loader = ModelLoader(
+            with ModelLoader(
                 shell,
                 {
                     "blocks.0.weight": good_spec,
@@ -1039,33 +1040,36 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
                 device="cpu",
                 offload=shell.blocks,
                 streaming_slots_per_layout=1,
-            )
-            assert not offloaded or loader.min_vram_bytes < loader.full_vram_bytes
-            with pytest.raises(ValueError, match=match):
-                loader.load(vram_bytes=loader.min_vram_bytes if offloaded else None)
-            assert not loader.is_loaded
+            ) as loader:
+                assert not offloaded or loader.min_vram_bytes < loader.full_vram_bytes
+                with pytest.raises(ValueError, match=match):
+                    loader.load(vram_bytes=loader.min_vram_bytes if offloaded else None)
+                assert not loader.is_loaded
 
-        # Direct host=None quantized meta materialization fallback must also validate row_offsets.
-        ad_plan = build_adapter_plan(
-            [Adapter.from_state_dict({"blocks.2.weight": bad_spec})],
-            [1.0],
-            known_params=frozenset({"blocks.2.weight"}),
-        )
-        with pytest.raises(ValueError, match=match):
-            apply_terms_in_place(
-                torch.empty((rows, in_f), dtype=torch.bfloat16, device="meta"),
-                ad_plan.per_param["blocks.2.weight"],
-                is_meta_target=True,
-                device=torch.device("cpu"),
-                host=None,
-                tickets=None,
-                stream=1,
-            )
+        # Malformed quantized meta adapter must also fail closed when materialized on load().
+        with torch.device("meta"):
+            ad_shell = _ThreeBlockLinear(in_f, rows)
+        with ModelLoader(
+            ad_shell,
+            {"blocks.0.weight": good_spec, "blocks.1.weight": good_spec, "blocks.2.weight": None},
+            host=host,
+            device="cpu",
+            offload=ad_shell.blocks,
+            streaming_slots_per_layout=1,
+        ) as ad_ldr:
+            with pytest.raises(ValueError, match=match):
+                ad_ldr.load(
+                    vram_bytes=None,
+                    adapters=[Adapter.from_state_dict({"blocks.2.weight": bad_spec})],
+                )
+            assert not ad_ldr.is_loaded
 
     # 2. Valid resident load validates once per weight and performs zero CPU reads during forward.
     p0, p1 = tmp_path / "valid_0.safetensors", tmp_path / "valid_1.safetensors"
-    s0 = _make_direct_trellis_spec(valid_ro, valid_bytes, p0)
-    s1 = _make_direct_trellis_spec(valid_ro, valid_bytes, p1)
+    s0, s1 = (
+        _make_direct_trellis_spec(valid_ro, valid_bytes, p0),
+        _make_direct_trellis_spec(valid_ro, valid_bytes, p1),
+    )
     read_calls = 0
     orig_read = host.read_cpu_tensor
 
