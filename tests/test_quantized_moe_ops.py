@@ -15,9 +15,9 @@ from piper_loader import (
     FileSlice,
     GpuRuntime,
     HostStore,
-    IndexedFileTensor,
     ModelLoader,
     QuantizedSpec,
+    RowTable,
     SafetensorsIndex,
     TicketRing,
     WeightCache,
@@ -217,7 +217,7 @@ def test_quantized_spec_cat_and_align_int8(tmp_path: Path) -> None:
 
 
 def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None:
-    """FileSlice.cat stays pure zero-I/O across files, supports slicing/HostStore/IndexedFileTensor."""
+    """FileSlice.cat stays pure zero-I/O across files, supports slicing/HostStore/RowTable."""
     t_a = torch.arange(12 * 32, dtype=torch.bfloat16).reshape(12, 32)
     t_b = torch.arange(1000, 1000 + 20 * 32, dtype=torch.bfloat16).reshape(20, 32)
     t_c = torch.arange(5000, 5000 + 8 * 32, dtype=torch.bfloat16).reshape(8, 32)
@@ -259,8 +259,8 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     rejoined_b = FileSlice.cat(idx2["b"].split(10, dim=0), dim=0)
     assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
-    # IndexedFileTensor accepts concatenated multi-file FileSlice directly.
-    with IndexedFileTensor(cat_sl) as table:
+    # RowTable accepts concatenated multi-file FileSlice directly.
+    with RowTable(cat_sl) as table:
         rows = table.index_select([0, 11, 12, 31, 32, 39])
         assert torch.equal(rows, expected[[0, 11, 12, 31, 32, 39]])
 

@@ -13,12 +13,16 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
+from . import _core
 from .adapters import (
     Adapter,
     AdapterPlan,
     AdapterStrength,
+    StageBatchFn,
     apply_terms_in_place,
     build_adapter_plan,
+    prepare_adapter_plan,
+    release_adapter_plan,
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
 from .host_store import (
@@ -35,11 +39,14 @@ from .quantized import (
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
+from .row_table import RowTable
 
 WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
 _ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 
 _DEFAULT_STREAMING_SLOTS_PER_LAYOUT = 2
+_GRAPH_BOUNCE_MAX_BYTES = 4 * 1024 * 1024
+_GRAPH_BOUNCE_MIN_BYTES = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,10 +91,21 @@ class _Slot:
     raw_ptrs: tuple[int, ...]
     active_tensors: list[torch.Tensor]
     resident: tuple[int, int] | None = None
-    ready_ticket: int = 0
-    reader_ticket: int = 0
     in_use: bool = False
     last_use: int = 0
+    has_reader: bool = False
+    ready_event: torch.cuda.Event | None = None
+    reader_event: torch.cuda.Event | None = None
+
+
+@dataclass(slots=True)
+class _TableBinding:
+    module: nn.Module
+    param_name: str
+    targets: tuple[_ParamTarget, ...]
+    placeholder_shape: tuple[int, ...]
+    placeholder_dtype: torch.dtype
+    table: RowTable
 
 
 def _unwrap_module(mod: nn.Module) -> nn.Module:
@@ -182,7 +200,7 @@ def _streaming_bytes(units: Sequence[_Unit], slots_per_layout: int) -> int:
     return sum(min(slots_per_layout, len(grp)) * grp[0].gpu_bytes for grp in by_layout.values())
 
 
-def _allocate_slot(unit: _Unit, device: torch.device) -> _Slot:
+def _allocate_slot(unit: _Unit, device: torch.device, *, create_events: bool = False) -> _Slot:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     raw_ptrs: list[int] = []
     active_tensors: list[torch.Tensor] = []
@@ -202,7 +220,19 @@ def _allocate_slot(unit: _Unit, device: torch.device) -> _Slot:
                 raw_by_weight.append((buf,))
                 raw_ptrs.append(int(buf.data_ptr()))
                 active_tensors.append(buf)
-    return _Slot(raw_by_weight=raw_by_weight, raw_ptrs=tuple(raw_ptrs), active_tensors=active_tensors)
+    ready_ev: torch.cuda.Event | None = None
+    reader_ev: torch.cuda.Event | None = None
+    if create_events and device.type == "cuda":
+        with torch.cuda.device(device):
+            ready_ev = torch.cuda.Event(enable_timing=False)
+            reader_ev = torch.cuda.Event(enable_timing=False)
+    return _Slot(
+        raw_by_weight=raw_by_weight,
+        raw_ptrs=tuple(raw_ptrs),
+        active_tensors=active_tensors,
+        ready_event=ready_ev,
+        reader_event=reader_ev,
+    )
 
 
 def _bind_weight(
@@ -257,22 +287,24 @@ def _bind_weight(
     )
 
 
-def _expand_offload(
-    offload: Sequence[nn.Module],
+def _expand_module_groups(
+    entries: Sequence[nn.Module],
     mod_to_path: Mapping[int, str],
+    *,
+    label: str,
 ) -> tuple[list[tuple[nn.Module, str]], dict[int, int]]:
     expanded: list[tuple[nn.Module, str]] = []
     owner_map: dict[int, int] = {}
     seen_roots: set[int] = set()
-    for entry in offload:
+    for entry in entries:
         raw = _unwrap_module(entry)
         if id(raw) not in mod_to_path:
             raise ValueError(
-                f"Offload entry {type(raw).__name__} is not a registered submodule of model."
+                f"{label} entry {type(raw).__name__} is not a registered submodule of model."
             )
         if id(raw) in seen_roots:
             raise ValueError(
-                f"Duplicate offload entry for submodule {mod_to_path[id(raw)]!r}."
+                f"Duplicate {label} entry for submodule {mod_to_path[id(raw)]!r}."
             )
         seen_roots.add(id(raw))
         for child in raw if isinstance(raw, nn.ModuleList) else (raw,):
@@ -280,13 +312,13 @@ def _expand_offload(
             blk_path = mod_to_path.get(id(blk))
             if blk_path is None:
                 raise ValueError(
-                    f"Offload block {type(blk).__name__} is not a registered submodule of model."
+                    f"{label} block {type(blk).__name__} is not a registered submodule of model."
                 )
             blk_idx = len(expanded)
             for _, sub in _iter_unwrapped_modules(blk):
                 if (prev := owner_map.get(id(sub))) is not None:
                     raise ValueError(
-                        f"Overlapping offload subtrees: {blk_path!r} overlaps with "
+                        f"Overlapping {label} subtrees: {blk_path!r} overlaps with "
                         f"{expanded[prev][1]!r}."
                     )
                 owner_map[id(sub)] = blk_idx
@@ -384,14 +416,17 @@ class ModelLoader:
     in `weights` (plus `{key: None}` for adapter-materialized `meta` slots) with
     zero hidden `nn.Module` hooks or `ContextVar` state:
 
-    - Parameters/buffers outside `offload` stay resident while loaded.
+    - Parameters/buffers outside `offload` and `offload_tables` stay resident while loaded.
     - Offloaded blocks pin in order up to `vram_bytes` and stream only the
       overflow through reusable per-layout ping-pong GPU slots via :func:`stream`
-      and :func:`use`.
-    - `load(vram_bytes=None)` pins every weight onto `device` with zero
+      and :func:`use` (including CUDA/HIP Graph capture via `GraphStager`).
+    - Modules in `offload_tables` bind 0-VRAM disk-backed :class:`RowTable`s
+      (auto-excluded from enclosing `offload` blocks) retrieved via :meth:`table`.
+    - `load(vram_bytes=None)` pins every non-table weight onto `device` with zero
       per-block forward overhead (100% CUDA/HIP Graph safe).
-    - `unload()` frees all GPU weight buffers and restores `meta` placeholders
-      while keeping registered records warm in `HostStore` RAM.
+    - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
+      and restores `meta` placeholders while keeping registered records warm in
+      `HostStore` RAM.
     - Each `ModelLoader` owns one `nn.Module` instance; for single-process
       multi-GPU execution, create one `ModelLoader` per GPU replica sharing one
       :class:`HostStore`.
@@ -405,6 +440,7 @@ class ModelLoader:
         host: HostStore,
         device: torch.device | str = "cuda",
         offload: Sequence[nn.Module] = (),
+        offload_tables: Sequence[nn.Module] = (),
         tickets: TicketRing | None = None,
         streaming_slots_per_layout: int = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT,
     ) -> None:
@@ -416,11 +452,19 @@ class ModelLoader:
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
                 self._copy_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
+                self._host_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
+                self._capture_fork_event: torch.cuda.Event | None = torch.cuda.Event(
+                    enable_timing=False
+                )
         else:
             self._copy_stream_obj = None
+            self._host_stream_obj = None
+            self._capture_fork_event = None
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
+        self._tables_by_mod_id: dict[int, _TableBinding] = {}
+        self._table_param_names: set[str] = set()
         self._known_model_mods: frozenset[int] = frozenset()
         self._known_params: set[str] = set()
         self._param_aliases: dict[str, str] = {}
@@ -431,36 +475,45 @@ class ModelLoader:
         self._streamed_by_mod_id: dict[int, _Unit] = {}
         self._pinned_count = 0
 
+        self._graph_stager: _core.GraphStager | None = None
+        self._graph_bounce: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._graph_captured = False
+        self._was_capturing = False
+
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._dirty_resident_params: set[str] = set()
         self._loaded = False
         self._closed = False
         self._slot_lock = threading.Lock()
         self._active_stream_depth = 0
+        self._stream_scope_depth = 0
         self._stream_seq = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
         try:
-            self._bind_model(weights, offload)
+            self._bind_model(weights, offload, offload_tables)
         except BaseException:
-            self._unregister_owned_mem()
+            with contextlib.suppress(BaseException):
+                self._close_tables_best_effort()
+            with contextlib.suppress(BaseException):
+                self._unregister_owned_mem()
             self._closed = True
             raise
 
-    def _bind_model(
-        self,
-        weights: WeightMapping,
-        offload: Sequence[nn.Module],
-    ) -> None:
-        named_mods = list(_iter_unwrapped_modules(self.model))
-        mod_to_path = {id(mod): path for path, mod in named_mods}
-        self._known_model_mods = frozenset(mod_to_path)
-        expanded, owner_map = _expand_offload(offload, mod_to_path)
-
+    @staticmethod
+    def _collect_model_attrs(
+        named_mods: Sequence[tuple[str, nn.Module]],
+        owner_map: Mapping[int, int],
+        table_owner_map: Mapping[int, int],
+    ) -> tuple[
+        list[tuple[nn.Module, str, bool, str, int, torch.Tensor]],
+        dict[int, list[tuple[nn.Module, str, bool, str, int]]],
+    ]:
         attrs: list[tuple[nn.Module, str, bool, str, int, torch.Tensor]] = []
         by_tid: dict[int, list[tuple[nn.Module, str, bool, str, int]]] = {}
         for mod_path, mod in named_mods:
-            owner = owner_map.get(id(mod), -1)
+            tbl_idx = table_owner_map.get(id(mod))
+            owner = -(tbl_idx + 2) if tbl_idx is not None else owner_map.get(id(mod), -1)
             for is_param, mapping in ((True, mod._parameters), (False, mod._buffers)):
                 for leaf, tensor in mapping.items():
                     if tensor is None:
@@ -468,9 +521,34 @@ class ModelLoader:
                     full_name = f"{mod_path}.{leaf}" if mod_path else leaf
                     attrs.append((mod, leaf, is_param, full_name, owner, tensor))
                     by_tid.setdefault(id(tensor), []).append((mod, leaf, is_param, full_name, owner))
+        return attrs, by_tid
 
+    def _bind_model(
+        self,
+        weights: WeightMapping,
+        offload: Sequence[nn.Module],
+        offload_tables: Sequence[nn.Module],
+    ) -> None:
+        named_mods = list(_iter_unwrapped_modules(self.model))
+        mod_to_path = {id(mod): path for path, mod in named_mods}
+        self._known_model_mods = frozenset(mod_to_path)
+        expanded, owner_map = _expand_module_groups(offload, mod_to_path, label="offload")
+        expanded_tables, table_owner_map = _expand_module_groups(
+            offload_tables, mod_to_path, label="offload_tables"
+        )
+        for blk, blk_path in expanded:
+            if (tbl_idx := table_owner_map.get(id(blk))) is not None:
+                raise ValueError(
+                    f"Offload block {blk_path!r} cannot be contained in offload_tables entry "
+                    f"{expanded_tables[tbl_idx][1]!r}."
+                )
+
+        attrs, by_tid = self._collect_model_attrs(named_mods, owner_map, table_owner_map)
         resident_weights: list[_BoundWeight] = []
         block_weights: list[list[_BoundWeight]] = [[] for _ in expanded]
+        table_entries: list[
+            list[tuple[str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
+        ] = [[] for _ in expanded_tables]
         consumed: set[tuple[int, str, bool]] = set()
 
         for mod, leaf, is_param, full_name, owner, tensor in attrs:
@@ -486,6 +564,9 @@ class ModelLoader:
                 consumed,
                 self._param_aliases,
             )
+            if owner <= -2:
+                table_entries[-owner - 2].append((full_name, targets, tensor, src))
+                continue
             self._known_params.add(full_name)
             prefix = "" if owner < 0 else expanded[owner][1] + "."
             rel_name = full_name.removeprefix(prefix) if prefix else full_name
@@ -500,6 +581,7 @@ class ModelLoader:
             self._owned_mem_wids.extend(bound.owned_mem_wids)
             (resident_weights if owner < 0 else block_weights[owner]).append(bound)
 
+        self._bind_tables(expanded_tables, table_entries)
         next_uid = 0
         if resident_weights:
             self._resident_unit = self._make_unit(next_uid, self.model, resident_weights)
@@ -508,6 +590,36 @@ class ModelLoader:
             if wlist:
                 self._offload_units.append(self._make_unit(next_uid, blk, wlist))
                 next_uid += 1
+
+    def _bind_tables(
+        self,
+        expanded_tables: Sequence[tuple[nn.Module, str]],
+        table_entries: Sequence[
+            Sequence[tuple[str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
+        ],
+    ) -> None:
+        for (tbl_mod, tbl_path), entries in zip(expanded_tables, table_entries, strict=True):
+            if len(entries) != 1:
+                raise ValueError(
+                    f"offload_tables module {tbl_path!r} must have exactly 1 bound weight in "
+                    f"weights; found {len(entries)}."
+                )
+            full_name, targets, tensor, src = entries[0]
+            if not isinstance(src, (FileSlice, QuantizedSpec)):
+                raise ValueError(
+                    f"offload_tables module {tbl_path!r} weight {full_name!r} must be a "
+                    f"disk-backed FileSlice or QuantizedSpec; got {type(src).__name__}."
+                )
+            row_table = RowTable(src, host=self.host, device=self.device, tickets=self.tickets)
+            self._tables_by_mod_id[id(tbl_mod)] = _TableBinding(
+                module=tbl_mod,
+                param_name=full_name,
+                targets=targets,
+                placeholder_shape=tuple(tensor.shape),
+                placeholder_dtype=tensor.dtype,
+                table=row_table,
+            )
+            self._table_param_names.add(full_name)
 
     @staticmethod
     def _make_unit(uid: int, module: nn.Module, weights: Sequence[_BoundWeight]) -> _Unit:
@@ -543,9 +655,10 @@ class ModelLoader:
 
     @property
     def vram_bytes(self) -> int:
+        table_vram = sum(b.table.vram_bytes for b in self._tables_by_mod_id.values())
         if not self._loaded:
-            return 0
-        return self._vram_for(self._pinned_count)
+            return table_vram
+        return self._vram_for(self._pinned_count) + table_vram
 
     @property
     def is_loaded(self) -> bool:
@@ -573,7 +686,18 @@ class ModelLoader:
 
     @property
     def bound_names(self) -> frozenset[str]:
-        return frozenset(self._known_params)
+        return frozenset(self._known_params | self._table_param_names)
+
+    def table(self, module: nn.Module) -> RowTable:
+        """Return the :class:`RowTable` backing a module registered in `offload_tables`."""
+        self._require_open("table")
+        raw = _unwrap_module(module)
+        binding = self._tables_by_mod_id.get(id(raw))
+        if binding is None:
+            raise ValueError(
+                f"Module {type(raw).__name__} is not registered in offload_tables."
+            )
+        return binding.table
 
     # --- Device, stream, and slot helpers -----------------------------------
 
@@ -586,6 +710,9 @@ class ModelLoader:
 
     def _copy_stream(self) -> int:
         return int(self._copy_stream_obj.cuda_stream) if self._copy_stream_obj is not None else 2
+
+    def _host_stream(self) -> int:
+        return int(self._host_stream_obj.cuda_stream) if self._host_stream_obj is not None else 3
 
     def _compute_stream(self) -> int:
         return current_stream_handle(self.device) if self.device.type == "cuda" else 1
@@ -631,11 +758,15 @@ class ModelLoader:
         slot: _Slot,
         plan: AdapterPlan,
         stream: int,
+        *,
+        stage_fn: StageBatchFn | None = None,
     ) -> None:
         active = slot.active_tensors[idx]
         if w.quantized is not None:
             raw_map = dict(zip(w.quantized.slot_names, slot.raw_by_weight[idx], strict=True))
-            transcode_staged_on_stream(w.quantized, raw_map, active, host=self.host)
+            transcode_staged_on_stream(
+                w.quantized, raw_map, active, host=self.host, validate_cpu=False
+            )
         terms = plan.per_param.get(w.full_name)
         if terms:
             target = (
@@ -649,6 +780,7 @@ class ModelLoader:
                 tickets=self.tickets,
                 stream=stream,
                 device=self.device,
+                stage_fn=stage_fn,
             )
         elif w.is_meta and active.device.type != "meta":
             slot.active_tensors[idx] = torch.empty(w.shape, dtype=w.dtype, device="meta")
@@ -660,6 +792,7 @@ class ModelLoader:
         stream: int,
         *,
         plan: AdapterPlan | None = None,
+        stage_fn: StageBatchFn | None = None,
     ) -> None:
         eff_plan = self._adapter_plan if plan is None else plan
         stream_ctx: contextlib.AbstractContextManager[object] = (
@@ -669,7 +802,7 @@ class ModelLoader:
         )
         with torch.inference_mode(False), self._device_ctx(), stream_ctx:
             for idx, w in enumerate(unit.weights):
-                self._apply_weight_post_copy(w, idx, slot, eff_plan, stream)
+                self._apply_weight_post_copy(w, idx, slot, eff_plan, stream, stage_fn=stage_fn)
 
     @staticmethod
     def _install_slot(unit: _Unit, slot: _Slot) -> None:
@@ -712,6 +845,71 @@ class ModelLoader:
                 self._resident_slots[unit.unit_id] = (unit, slot)
             self._sync_compute_stream()
 
+    def _setup_graph_stager(self, overflow: Sequence[_Unit]) -> None:
+        if not overflow or not self.host.runtime.supports_host_func:
+            return
+        max_bytes = max((u.gpu_bytes for u in overflow), default=0)
+        slot_bytes = max(_GRAPH_BOUNCE_MIN_BYTES, min(_GRAPH_BOUNCE_MAX_BYTES, max_bytes))
+        pin = self.device.type == "cuda"
+        dev_id = (
+            int(self.device.index)
+            if self.device.type == "cuda" and self.device.index is not None
+            else 0
+        )
+        with torch.inference_mode(False):
+            b0 = torch.empty((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
+            b1 = torch.empty((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
+        self._graph_stager = _core.GraphStager(self.host._raw, dev_id)
+        self._graph_bounce = (b0, b1)
+
+    def _invalidate_idle_slots(self, *, clear_readers: bool = False) -> None:
+        with self._slot_lock:
+            for pool in self._slots_by_layout.values():
+                for s in pool:
+                    if not s.in_use:
+                        s.resident = None
+                        if clear_readers:
+                            s.has_reader = False
+
+    def _close_graph_stager(self) -> None:
+        stager = self._graph_stager
+        self._graph_stager = None
+        self._graph_bounce = None
+        try:
+            if stager is not None:
+                stager.close()
+        finally:
+            self._invalidate_idle_slots(clear_readers=True)
+            with self._slot_lock:
+                self._graph_captured = False
+                self._was_capturing = False
+
+    def _graph_stage_batch(
+        self,
+        wids: Sequence[int],
+        ptrs: Sequence[int],
+        stream: int,
+    ) -> None:
+        if not wids:
+            return
+        stager = self._graph_stager
+        bounce = self._graph_bounce
+        if stager is None or bounce is None:
+            raise RuntimeError(
+                "CUDA/HIP Graph capture of offloaded ModelLoader requires "
+                "GpuRuntime.supports_host_func."
+            )
+        b0, b1 = bounce
+        stager.stage_batch(
+            stream,
+            self._host_stream(),
+            list(wids),
+            list(ptrs),
+            (int(b0.data_ptr()), int(b1.data_ptr())),
+            (int(b0.nbytes), int(b1.nbytes)),
+            [b0, b1],
+        )
+
     def _setup_overflow_slots(self, overflow: Sequence[_Unit]) -> None:
         for unit in overflow:
             _restore_unit_meta(unit)
@@ -725,17 +923,35 @@ class ModelLoader:
             for key, grp in by_layout.items():
                 count = min(self._streaming_slots_per_layout, len(grp))
                 self._slots_by_layout[key] = [
-                    _allocate_slot(grp[0], self.device) for _ in range(count)
+                    _allocate_slot(grp[0], self.device, create_events=True) for _ in range(count)
                 ]
+        self._setup_graph_stager(overflow)
+
+    def _restore_tables_meta(self) -> None:
+        if not self._tables_by_mod_id:
+            return
+        with torch.inference_mode(False):
+            for binding in self._tables_by_mod_id.values():
+                _set_targets(
+                    binding.targets,
+                    torch.empty(
+                        binding.placeholder_shape,
+                        dtype=binding.placeholder_dtype,
+                        device="meta",
+                    ),
+                )
 
     def _quiesce_gpu(self) -> None:
-        # Sync compute_stream, copy_stream, and tickets: all-resident forwards stamp
-        # zero tickets, and failed copy-stream staging may leave unstamped work.
+        # Close GraphStager first (device-synchronizes & drains Host-Node callbacks),
+        # then sync streams and tickets before freeing streaming slots.
+        self._close_graph_stager()
         with self._device_ctx():
             if self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
                 if self._copy_stream_obj is not None:
                     self._copy_stream_obj.synchronize()
+                if self._host_stream_obj is not None:
+                    self._host_stream_obj.synchronize()
             self.tickets.sync_all()
         self._slots_by_layout.clear()
 
@@ -749,11 +965,33 @@ class ModelLoader:
             _restore_unit_meta(self._resident_unit)
         for unit in self._offload_units:
             _restore_unit_meta(unit)
+        self._restore_tables_meta()
         self._loaded = False
+        first_err: BaseException | None = None
+        for binding in self._tables_by_mod_id.values():
+            if not binding.table.is_closed:
+                try:
+                    binding.table.clear_idle()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def _require_open(self, op: str) -> None:
         if self._closed:
             raise RuntimeError(f"ModelLoader is closed; cannot call {op}().")
+
+    def _close_tables_best_effort(self) -> None:
+        first_err: BaseException | None = None
+        for binding in self._tables_by_mod_id.values():
+            try:
+                binding.table.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def _unregister_owned_mem(self) -> None:
         first_err: BaseException | None = None
@@ -767,6 +1005,36 @@ class ModelLoader:
                     first_err = exc
         if first_err is not None:
             raise first_err
+
+    def _release_current_adapter_plan(self) -> None:
+        plan = self._adapter_plan
+        self._adapter_plan = AdapterPlan(epoch=0, per_param={})
+        release_adapter_plan(plan, self.host)
+
+    def _prepare_target_plan(
+        self,
+        adapters: Sequence[Adapter] | None,
+        strengths: Sequence[AdapterStrength] | None,
+    ) -> tuple[AdapterPlan, bool]:
+        old_plan = self._adapter_plan
+        if adapters is None:
+            return old_plan, False
+        raw_plan = build_adapter_plan(
+            adapters,
+            strengths,
+            known_params=frozenset(self._known_params),
+            aliases=self._param_aliases,
+            offload_table_params=frozenset(self._table_param_names),
+        )
+        if raw_plan.epoch == old_plan.epoch:
+            return old_plan, False
+        return prepare_adapter_plan(raw_plan, self.host), True
+
+    def _validate_units_cpu_slots(self, units: Sequence[_Unit]) -> None:
+        for unit in units:
+            for w in unit.weights:
+                if w.quantized is not None:
+                    validate_cpu_slots_if_required(self.host, w.quantized)
 
     # --- Public lifecycle API -----------------------------------------------
 
@@ -785,19 +1053,9 @@ class ModelLoader:
             raise ValueError("strengths requires adapters to be provided.")
         self._require_idle("load")
 
-        target_plan = (
-            self._adapter_plan
-            if adapters is None
-            else build_adapter_plan(
-                adapters,
-                strengths,
-                known_params=frozenset(self._known_params),
-                aliases=self._param_aliases,
-            )
-        )
+        old_plan = self._adapter_plan
         k = self._choose_pinned_count(budget)
-        if self._loaded:
-            self._cleanup_gpu_state()
+        target_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
 
         overflow = self._offload_units[k:]
         to_load = (
@@ -805,20 +1063,26 @@ class ModelLoader:
         ) + self._offload_units[:k]
 
         try:
-            for unit in overflow:
-                for w in unit.weights:
-                    if w.quantized is not None:
-                        validate_cpu_slots_if_required(self.host, w.quantized)
+            if self._loaded:
+                self._cleanup_gpu_state()
+            self._validate_units_cpu_slots((*to_load, *overflow))
             if to_load:
                 self._load_resident_units(to_load, plan=target_plan, cache_in_ram=cache_in_ram)
             elif overflow:
                 self._sync_compute_stream()
             self._setup_overflow_slots(overflow)
+            self._restore_tables_meta()
         except BaseException:
-            self._cleanup_gpu_state()
+            if new_plan_created:
+                with contextlib.suppress(BaseException):
+                    release_adapter_plan(target_plan, self.host)
+            with contextlib.suppress(BaseException):
+                self._cleanup_gpu_state()
             raise
 
         self._adapter_plan = target_plan
+        if new_plan_created:
+            release_adapter_plan(old_plan, self.host)
         self._dirty_resident_params.clear()
         self._pinned_count = k
         self._streamed_by_mod_id = {id(u.module): u for u in overflow}
@@ -866,41 +1130,78 @@ class ModelLoader:
         self._streamed_by_mod_id = {id(u.module): u for u in new_overflow}
 
     def unload(self) -> None:
-        """Free all GPU weight buffers and restore `meta` placeholders."""
+        """Free all GPU weight buffers, release idle table staging/VRAM, and restore `meta`."""
+        if self._closed:
+            return
         self._require_idle("unload")
         if self._loaded:
             self._cleanup_gpu_state()
+        else:
+            for binding in self._tables_by_mod_id.values():
+                if not binding.table.is_closed:
+                    binding.table.clear_idle()
 
     def close(self) -> None:
-        """Unload GPU buffers and unregister private CPU weight IDs from `HostStore`."""
+        """Unload GPU buffers, close `offload_tables`, and unregister private CPU weight IDs."""
         self._require_idle("close")
+        first_err: BaseException | None = None
         if self._loaded:
-            self._cleanup_gpu_state()
+            try:
+                self._cleanup_gpu_state()
+            except BaseException as exc:
+                first_err = exc
         if not self._closed:
-            self._unregister_owned_mem()
+            for cleanup in (
+                self._close_graph_stager,
+                self._close_tables_best_effort,
+                self._release_current_adapter_plan,
+                self._unregister_owned_mem,
+            ):
+                try:
+                    cleanup()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
             self._closed = True
+        if first_err is not None:
+            raise first_err
 
     def __del__(self) -> None:
         if getattr(self, "_closed", True):
             return
         self._closed = True
         # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
+        stager = getattr(self, "_graph_stager", None)
+        if stager is not None:
+            self._graph_stager = None
+            try:  # noqa: SIM105
+                stager.close()
+            except Exception:
+                pass
         tickets = getattr(self, "tickets", None)
         if getattr(self, "_loaded", False) and tickets is not None:
             try:  # noqa: SIM105
                 tickets.sync_all()
             except Exception:
                 pass
+        for binding in list(getattr(self, "_tables_by_mod_id", {}).values()):
+            try:  # noqa: SIM105
+                binding.table.close()
+            except Exception:
+                pass
         host = getattr(self, "host", None)
+        if host is None:
+            return
+        plan = getattr(self, "_adapter_plan", None)
         owned = getattr(self, "_owned_mem_wids", None)
-        if host is not None and owned:
-            wids = list(owned)
+        wids = list(getattr(plan, "owned_mem_wids", ())) + (list(owned) if owned else [])
+        if owned:
             owned.clear()
-            for wid in wids:
-                try:  # noqa: SIM105
-                    host.unregister(wid)
-                except Exception:
-                    pass
+        for wid in wids:
+            try:  # noqa: SIM105
+                host.unregister(wid)
+            except Exception:
+                pass
 
     def __enter__(self) -> Self:
         self._require_open("__enter__")
@@ -915,31 +1216,9 @@ class ModelLoader:
         del exc_type, exc, tb
         self.unload()
 
-    def set_adapters(
-        self,
-        adapters: Sequence[Adapter] = (),
-        strengths: Sequence[AdapterStrength] | None = None,
-        *,
-        cache_in_ram: bool = True,
-    ) -> None:
-        """Hot-swap active adapters across resident and streamed weights at a step boundary."""
-        self._require_open("set_adapters")
-        self._require_idle("set_adapters")
-        old_affected = self._adapter_plan.affected_params
-        new_plan = build_adapter_plan(
-            adapters,
-            strengths,
-            known_params=frozenset(self._known_params),
-            aliases=self._param_aliases,
-        )
-        if new_plan.epoch == self._adapter_plan.epoch and not self._dirty_resident_params:
-            return
-        if not self._loaded or not self._resident_slots:
-            self._adapter_plan = new_plan
-            self._dirty_resident_params.clear()
-            return
-
-        dirty_params = old_affected | new_plan.affected_params | self._dirty_resident_params
+    def _collect_dirty_resident_units(
+        self, dirty_params: frozenset[str] | set[str]
+    ) -> tuple[list[int], list[int], list[tuple[_Unit, _Slot, list[int]]]]:
         wids: list[int] = []
         ptrs: list[int] = []
         dirty_units: list[tuple[_Unit, _Slot, list[int]]] = []
@@ -954,7 +1233,16 @@ class ModelLoader:
                     ptrs.append(int(buf.data_ptr()))
             if dirty_idxs:
                 dirty_units.append((unit, slot, dirty_idxs))
+        return wids, ptrs, dirty_units
 
+    def _refresh_resident_adapters(
+        self,
+        new_plan: AdapterPlan,
+        dirty_params: frozenset[str] | set[str],
+        *,
+        cache_in_ram: bool,
+    ) -> None:
+        wids, ptrs, dirty_units = self._collect_dirty_resident_units(dirty_params)
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
         with torch.inference_mode(False), self._device_ctx():
@@ -972,8 +1260,41 @@ class ModelLoader:
                     _set_targets(w.targets, slot.active_tensors[idx])
             self._sync_compute_stream()
 
-        self._adapter_plan = new_plan
-        self._dirty_resident_params.clear()
+    def set_adapters(
+        self,
+        adapters: Sequence[Adapter] = (),
+        strengths: Sequence[AdapterStrength] | None = None,
+        *,
+        cache_in_ram: bool = True,
+    ) -> None:
+        """Hot-swap active adapters across resident and streamed weights at a step boundary."""
+        self._require_open("set_adapters")
+        self._require_idle("set_adapters")
+        old_plan = self._adapter_plan
+        new_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
+        if not new_plan_created and not self._dirty_resident_params:
+            return
+        had_stager = self._loaded and self._graph_stager is not None
+        try:
+            if had_stager:
+                self._close_graph_stager()
+            if self._loaded and self._resident_slots:
+                dirty_params = (
+                    old_plan.affected_params | new_plan.affected_params | self._dirty_resident_params
+                )
+                self._refresh_resident_adapters(new_plan, dirty_params, cache_in_ram=cache_in_ram)
+            self._adapter_plan = new_plan
+            self._dirty_resident_params.clear()
+            if new_plan_created:
+                release_adapter_plan(old_plan, self.host)
+        except BaseException:
+            if new_plan_created and self._adapter_plan is not new_plan:
+                with contextlib.suppress(BaseException):
+                    release_adapter_plan(new_plan, self.host)
+            raise
+        finally:
+            if had_stager and self._loaded and self._graph_stager is None:
+                self._setup_graph_stager(list(self._streamed_by_mod_id.values()))
 
     # --- Streaming primitives backing `use()` and `stream()` ----------------
 
@@ -987,7 +1308,69 @@ class ModelLoader:
             )
         return None
 
-    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_Slot, bool, int]:
+    def _begin_capture_if_needed(self, copy_s: int) -> None:
+        new_capture = (
+            not self.host.runtime.is_stream_capturing(copy_s)
+            if self._copy_stream_obj is not None
+            else not self._was_capturing
+        )
+        if not new_capture:
+            return
+        self._invalidate_idle_slots(clear_readers=True)
+        with self._slot_lock:
+            self._graph_captured = True
+            self._was_capturing = True
+        if self._copy_stream_obj is not None and self._capture_fork_event is not None:
+            self._capture_fork_event.record(torch.cuda.current_stream(self.device))
+            self._copy_stream_obj.wait_event(self._capture_fork_event)
+
+    def _enter_stream_scope(self) -> None:
+        with self._slot_lock:
+            outermost = self._stream_scope_depth == 0
+            self._stream_scope_depth += 1
+        if not outermost:
+            return
+        with self._device_ctx():
+            capturing = self.host.runtime.is_stream_capturing(self._compute_stream())
+        if capturing:
+            if self._copy_stream_obj is None:
+                self._was_capturing = False
+        elif self._graph_captured:
+            self._invalidate_idle_slots(clear_readers=True)
+
+    def _exit_stream_scope(self, *, exc_active: bool) -> None:
+        with self._slot_lock:
+            self._stream_scope_depth -= 1
+            outermost = self._stream_scope_depth == 0
+        if not outermost:
+            return
+        copy_capturing = False
+        if self._copy_stream_obj is not None:
+            with self._device_ctx():
+                copy_capturing = self.host.runtime.is_stream_capturing(self._copy_stream())
+                if copy_capturing:
+                    # Join any unconsumed lookahead prefetch (e.g. early `break`) back onto `comp_s`.
+                    comp_obj = torch.cuda.current_stream(self.device)
+                    with self._slot_lock:
+                        pending = [
+                            s
+                            for pool in self._slots_by_layout.values()
+                            for s in pool
+                            if not s.in_use and s.resident is not None and s.ready_event is not None
+                        ]
+                    for s in pending:
+                        assert s.ready_event is not None
+                        if exc_active:
+                            with contextlib.suppress(BaseException):
+                                comp_obj.wait_event(s.ready_event)
+                        else:
+                            comp_obj.wait_event(s.ready_event)
+        if self._graph_captured:
+            # Keep `has_reader` intact while still inside an active capture so sequential
+            # `stream()` loops sharing a layout still wait for prior readers on `comp_s`.
+            self._invalidate_idle_slots(clear_readers=not copy_capturing)
+
+    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_Slot, bool]:
         """Atomically claim a cache hit or reserve an idle slot for staging."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
@@ -997,24 +1380,22 @@ class ModelLoader:
                 self._stream_seq += 1
                 hit.last_use = self._stream_seq
                 self._stats["hits"] += 1
-                return hit, True, hit.ready_ticket
+                return hit, True
             chosen = _pick_idle_slot(pool)
             if chosen is None:
                 raise RuntimeError(
                     f"No idle GPU streaming slot available for block {unit.unit_id}."
                 )
             chosen.in_use = True
-            prev_reader = chosen.reader_ticket
             self._stats["misses"] += 1
             if chosen.resident is not None:
                 self._stats["evictions"] += 1
             chosen.resident = None
-            chosen.ready_ticket = 0
-            return chosen, False, prev_reader
+            return chosen, False
 
     def _claim_slot_for_prefetch(
         self, unit: _Unit, key: tuple[int, int], *, protected: set[int]
-    ) -> tuple[_Slot, int] | None:
+    ) -> _Slot | None:
         """Atomically reserve an idle slot for best-effort prefetch, or return `None`."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
@@ -1026,74 +1407,83 @@ class ModelLoader:
             if slot is None:
                 return None
             slot.in_use = True
-            prev_reader = slot.reader_ticket
             if slot.resident is not None:
                 self._stats["evictions"] += 1
             self._stats["prefetches"] += 1
             slot.resident = None
-            slot.ready_ticket = 0
             protected.add(id(slot))
-            return slot, prev_reader
+            return slot
 
     def _stage_slot(
         self,
         slot: _Slot,
         unit: _Unit,
         key: tuple[int, int],
-        prev_reader: int,
         copy_s: int,
-        comp_s: int | None,
         *,
+        wait_compute: bool,
         cache_in_ram: bool,
         mark_in_use: bool,
+        capturing: bool,
     ) -> None:
-        # `slot` is already exclusively reserved (`in_use=True`, `resident=None`) by
-        # `_claim_slot_*`. Order `copy_s` behind `prev_reader` first so a wait error
-        # releases `in_use` without clobbering the live compute-stream `reader_ticket`.
+        # `slot` is exclusively reserved (`in_use=True`, `resident=None`) by `_claim_slot_*`.
         try:
-            if prev_reader != 0:
-                self.tickets.wait_on_stream(copy_s, prev_reader)
+            if self._copy_stream_obj is not None:
+                if slot.has_reader and slot.reader_event is not None:
+                    self._copy_stream_obj.wait_event(slot.reader_event)
+                if not capturing and self._graph_captured and self._capture_fork_event is not None:
+                    self._capture_fork_event.record(torch.cuda.current_stream(self.device))
+                    self._copy_stream_obj.wait_event(self._capture_fork_event)
+            if capturing:
+                self._graph_stage_batch(unit.flat_weight_ids, slot.raw_ptrs, copy_s)
+                self._run_post_copy_ops(unit, slot, copy_s, stage_fn=self._graph_stage_batch)
+            else:
+                self.host.transfer_batch_to_gpu(
+                    unit.flat_weight_ids,
+                    slot.raw_ptrs,
+                    stream=copy_s,
+                    tickets=self.tickets,
+                    cache_in_ram=cache_in_ram,
+                )
+                self._run_post_copy_ops(unit, slot, copy_s)
+            if self._copy_stream_obj is not None and slot.ready_event is not None:
+                slot.ready_event.record(self._copy_stream_obj)
+                if wait_compute:
+                    torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
         except BaseException:
             with self._slot_lock:
-                slot.in_use = False
-            raise
-
-        try:
-            self.host.transfer_batch_to_gpu(
-                unit.flat_weight_ids,
-                slot.raw_ptrs,
-                stream=copy_s,
-                tickets=self.tickets,
-                cache_in_ram=cache_in_ram,
-            )
-            self._run_post_copy_ops(unit, slot, copy_s)
-            ready = self.tickets.stamp(copy_s)
-            if comp_s is not None:
-                self.tickets.wait_on_stream(comp_s, ready)
-        except BaseException:
-            drain = prev_reader
-            with contextlib.suppress(Exception):
-                drain = self.tickets.stamp(copy_s)
-            with self._slot_lock:
-                slot.reader_ticket = drain
-                slot.ready_ticket = 0
                 slot.resident = None
                 slot.in_use = False
             raise
         with self._slot_lock:
             self._stream_seq += 1
-            slot.ready_ticket = ready
             slot.last_use = self._stream_seq
             slot.resident = key
             slot.in_use = mark_in_use
 
-    def _release_slot(self, slot: _Slot, comp_s: int) -> None:
-        ticket = self.tickets.stamp(comp_s)
-        with self._slot_lock:
-            slot.reader_ticket = ticket
-            slot.in_use = False
+    def _release_slot(self, slot: _Slot, *, suppress_errors: bool = False) -> None:
+        recorded = False
+        try:
+            with self._device_ctx():
+                if self._copy_stream_obj is not None and slot.reader_event is not None:
+                    slot.reader_event.record(torch.cuda.current_stream(self.device))
+                    recorded = True
+        except BaseException:
+            if not suppress_errors:
+                raise
+        finally:
+            with self._slot_lock:
+                if recorded:
+                    slot.has_reader = True
+                slot.in_use = False
 
-    def _prefetch_units(self, next_units: Sequence[_Unit], *, cache_in_ram: bool) -> None:
+    def _prefetch_units(
+        self,
+        next_units: Sequence[_Unit],
+        *,
+        cache_in_ram: bool,
+        capturing: bool = False,
+    ) -> None:
         if not next_units:
             return
         epoch = self._adapter_plan.epoch
@@ -1102,19 +1492,18 @@ class ModelLoader:
             copy_s = self._copy_stream()
             for next_unit in next_units:
                 key = (next_unit.unit_id, epoch)
-                claimed = self._claim_slot_for_prefetch(next_unit, key, protected=protected)
-                if claimed is None:
+                slot = self._claim_slot_for_prefetch(next_unit, key, protected=protected)
+                if slot is None:
                     continue
-                slot, prev_reader = claimed
                 self._stage_slot(
                     slot,
                     next_unit,
                     key,
-                    prev_reader,
                     copy_s,
-                    None,
+                    wait_compute=False,
                     cache_in_ram=cache_in_ram,
                     mark_in_use=False,
+                    capturing=capturing,
                 )
 
     def _resolve_prefetch_units(
@@ -1136,6 +1525,34 @@ class ModelLoader:
                 units.append(p_unit)
         return tuple(units)
 
+    def _prepare_enter(
+        self,
+        unit: _Unit | None,
+        prefetch_units: tuple[_Unit, ...],
+        *,
+        copy_s: int,
+        capturing: bool,
+        allow_capture_prefetch: bool,
+    ) -> tuple[_Unit, ...]:
+        if self._graph_stager is not None:
+            self._graph_stager.check_error()
+        if not capturing:
+            self._was_capturing = False
+            if self._graph_captured and self._stream_scope_depth == 0:
+                self._invalidate_idle_slots(clear_readers=True)
+                return ()
+            return prefetch_units
+        eff_prefetch = prefetch_units if allow_capture_prefetch else ()
+        if unit is None and not eff_prefetch:
+            return ()
+        if self._graph_stager is None or self._graph_bounce is None:
+            raise RuntimeError(
+                "CUDA/HIP Graph capture of offloaded ModelLoader requires "
+                "GpuRuntime.supports_host_func."
+            )
+        self._begin_capture_if_needed(copy_s)
+        return eff_prefetch
+
     @contextlib.contextmanager
     def _enter_module(
         self,
@@ -1143,6 +1560,7 @@ class ModelLoader:
         *,
         prefetch_mods: tuple[nn.Module, ...] = (),
         cache_in_ram: bool = True,
+        allow_capture_prefetch: bool = False,
     ) -> Iterator[None]:
         self._require_open("use")
         if not self._loaded:
@@ -1152,22 +1570,31 @@ class ModelLoader:
             return
 
         unit = self._resolve_streamed_unit(module)
-        prefetch_units = self._resolve_prefetch_units(
+        raw_prefetch = self._resolve_prefetch_units(
             prefetch_mods, skip_unit_id=None if unit is None else unit.unit_id
         )
-        if unit is None:
-            self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram)
-            yield
-            return
-
-        key = (unit.unit_id, self._adapter_plan.epoch)
         with self._device_ctx():
             comp_s = self._compute_stream()
             copy_s = self._copy_stream()
-            slot, is_hit, ticket = self._claim_slot_for_enter(unit, key)
+            capturing = self.host.runtime.is_stream_capturing(comp_s)
+            prefetch_units = self._prepare_enter(
+                unit,
+                raw_prefetch,
+                copy_s=copy_s,
+                capturing=capturing,
+                allow_capture_prefetch=allow_capture_prefetch,
+            )
+            if unit is None:
+                self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram, capturing=capturing)
+                yield
+                return
+
+            key = (unit.unit_id, self._adapter_plan.epoch)
+            slot, is_hit = self._claim_slot_for_enter(unit, key)
             if is_hit:
                 try:
-                    self.tickets.wait_on_stream(comp_s, ticket)
+                    if self._copy_stream_obj is not None and slot.ready_event is not None:
+                        torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
                 except BaseException:
                     with self._slot_lock:
                         slot.in_use = False
@@ -1177,29 +1604,31 @@ class ModelLoader:
                     slot,
                     unit,
                     key,
-                    ticket,
                     copy_s,
-                    comp_s,
+                    wait_compute=True,
                     cache_in_ram=cache_in_ram,
                     mark_in_use=True,
+                    capturing=capturing,
                 )
-
             try:
                 self._install_slot(unit, slot)
-                self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram)
+                self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram, capturing=capturing)
             except BaseException:
-                self._release_slot(slot, comp_s)
+                self._release_slot(slot, suppress_errors=True)
                 raise
 
         with self._slot_lock:
             self._active_stream_depth += 1
+        exc_active = False
         try:
             yield
+        except BaseException:
+            exc_active = True
+            raise
         finally:
             with self._slot_lock:
                 self._active_stream_depth -= 1
-            with self._device_ctx():
-                self._release_slot(slot, self._compute_stream())
+            self._release_slot(slot, suppress_errors=exc_active)
 
     @property
     def stats(self) -> ModelLoaderStats:
@@ -1303,8 +1732,22 @@ def stream[T: nn.Module](
 
     mod_list = list(blocks)
     last = len(mod_list) - 1
-    for i, blk in enumerate(mod_list):
-        prefetch_mod: nn.Module | None = mod_list[i + 1] if i < last else tail_prefetch
-        prefetch_mods = (prefetch_mod,) if prefetch_mod is not None else ()
-        with loader._enter_module(blk, prefetch_mods=prefetch_mods, cache_in_ram=cache_in_ram):
-            yield blk
+    loader._enter_stream_scope()
+    exc_active = False
+    try:
+        for i, blk in enumerate(mod_list):
+            has_internal_next = i < last
+            prefetch_mod: nn.Module | None = mod_list[i + 1] if has_internal_next else tail_prefetch
+            prefetch_mods = (prefetch_mod,) if prefetch_mod is not None else ()
+            with loader._enter_module(
+                blk,
+                prefetch_mods=prefetch_mods,
+                cache_in_ram=cache_in_ram,
+                allow_capture_prefetch=has_internal_next,
+            ):
+                yield blk
+    except BaseException:
+        exc_active = True
+        raise
+    finally:
+        loader._exit_stream_scope(exc_active=exc_active)

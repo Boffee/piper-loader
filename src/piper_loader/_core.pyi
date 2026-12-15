@@ -218,7 +218,7 @@ class GraphStager:
 
 class GatherJob: ...
 
-class _IndexedStatsDict(TypedDict):
+class _RowTableStatsDict(TypedDict):
     total_rows: int
     row_bytes: int
     open_files: int
@@ -233,7 +233,7 @@ class _IndexedStatsDict(TypedDict):
     closed: bool
 
 
-class IndexedFileTensor:
+class RowTable:
     def __init__(
         self,
         fields: Sequence[Sequence[TensorSlice]],
@@ -271,4 +271,4 @@ class IndexedFileTensor:
     def abandon(self, job: GatherJob) -> None: ...
     def clear_idle(self) -> None: ...
     def close(self) -> None: ...
-    def stats(self) -> _IndexedStatsDict: ...
+    def stats(self) -> _RowTableStatsDict: ...

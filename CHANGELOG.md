@@ -6,6 +6,13 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Added `ModelLoader(offload_tables=...)` and `ModelLoader.table(module) -> RowTable` (0-VRAM
+  disk-backed row tables auto-excluded from enclosing `offload` blocks, cleared on `unload()`,
+  and closed on `close()`) (#64).
+- Added CUDA/HIP Graph capture support for offloaded `ModelLoader` (`stream()` / `use()`,
+  including quantized transcode and online LoRA merges) backed by `GraphStager.stage_batch` so
+  one captured graph replays across Pinned RAM, Pageable RAM, and Direct NVMe eviction without
+  recapture (#64).
 - Added `GpuRuntime.supports_host_func` (`cudaLaunchHostFunc` / `hipLaunchHostFunc` dynamic
   loader), lock-free slab pin/unpin outside `HostStore` cache locks, `HostStore::read_cpu_ranges`,
   and the internal `_core.GraphStager` CUDA/HIP Graph Host-Node ping-pong staging engine for
@@ -26,6 +33,9 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Breaking (`RowTable`):** Renamed `IndexedFileTensor` / `IndexedFileTensorStats` (and module
+  `indexed.py` / `indexed_io.rs`) to `RowTable` / `RowTableStats` (`row_table.py` / `row_table.rs`)
+  to align with `ModelLoader(offload_tables=...)` and `ModelLoader.table(module)` (#64).
 - Bumped minimum `piper-kernels` dependency to `>=0.10.0rc8,<0.11` (adopting unconditional fused
   scratch clearing in `cache_plan_waves_` and 3-D `dim=0` `QuantizedWeight.cat_plan()` /
   `stack_plan()`).

@@ -22,10 +22,11 @@ online LoRA hot-swapping for **Piper Engine**.
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
 - **Three simple GPU memory primitives on one deli-ticket event ring:**
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` —
-    pure dense/DiT `nn.Module` loader (`load(vram_bytes=...)`, `set_vram_bytes`,
-    `unload`, `set_adapters`, typed `stats -> ModelLoaderStats`, overlapped
-    ping-pong streaming backed by `HostStore.transfer_batch_to_gpu`, no hidden
-    `nn.Module` hooks).
+    dense/DiT `nn.Module` loader (`load(vram_bytes=...)`, `set_vram_bytes`,
+    `unload`, `close`, `set_adapters`, `offload_tables` / `table()` returning
+    disk-backed `RowTable`, typed `stats -> ModelLoaderStats`, overlapped
+    ping-pong streaming over `HostStore` with CUDA/HIP Graph capture support,
+    no hidden `nn.Module` hooks).
   - `WeightCache` — read-only indexed weight bank (MoE experts, embeddings, LoRAs)
     backed by full VRAM when it fits or GPU-driven `piper_kernels.cache.SlotCache`
     (`mode="exclusive"`, `policy="ewma"`, persistent inclusive scratch, optional

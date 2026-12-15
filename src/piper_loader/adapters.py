@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -13,7 +14,15 @@ from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
-from .quantized import allocate_quantized_buffers, register_quantized, transcode_staged_on_stream
+from .quantized import (
+    RegisteredQuantized,
+    allocate_quantized_buffers,
+    register_quantized,
+    transcode_staged_on_stream,
+    validate_cpu_slots_if_required,
+)
+
+StageBatchFn = Callable[[Sequence[int], Sequence[int], int], None]
 
 AdapterStrength = float | Mapping[str, float]
 
@@ -182,6 +191,7 @@ class PlannedTerm:
     strength: float
     lora: LoRAPair | None
     dense: CheckpointValue | None
+    registered_dense: RegisteredQuantized | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,10 +200,71 @@ class AdapterPlan:
 
     epoch: int
     per_param: Mapping[str, tuple[PlannedTerm, ...]]
+    owned_mem_wids: tuple[int, ...] = ()
 
     @property
     def affected_params(self) -> frozenset[str]:
         return frozenset(self.per_param.keys())
+
+
+def prepare_adapter_plan(plan: AdapterPlan, host: HostStore) -> AdapterPlan:
+    """Pre-register and CPU-validate quantized adapter specs once at a step boundary."""
+    if not plan.per_param:
+        return plan
+    new_per_param: dict[str, tuple[PlannedTerm, ...]] = {}
+    owned_wids: list[int] = list(plan.owned_mem_wids)
+    newly_registered: list[int] = []
+    changed = False
+    try:
+        for param_name, terms in plan.per_param.items():
+            if (
+                len(terms) == 1
+                and terms[0].lora is None
+                and isinstance(terms[0].dense, QuantizedSpec)
+                and terms[0].registered_dense is None
+            ):
+                if terms[0].strength != 1.0:
+                    raise ValueError("Quantized meta materialization requires strength == 1.0.")
+                reg = register_quantized(host, terms[0].dense)
+                newly_registered.extend(reg.owned_mem_weight_ids)
+                validate_cpu_slots_if_required(host, reg)
+                owned_wids.extend(reg.owned_mem_weight_ids)
+                new_per_param[param_name] = (
+                    PlannedTerm(
+                        strength=terms[0].strength,
+                        lora=None,
+                        dense=terms[0].dense,
+                        registered_dense=reg,
+                    ),
+                )
+                changed = True
+            else:
+                new_per_param[param_name] = terms
+    except BaseException:
+        for wid in newly_registered:
+            with contextlib.suppress(BaseException):
+                host.unregister(wid)
+        raise
+    if not changed:
+        return plan
+    return AdapterPlan(
+        epoch=plan.epoch,
+        per_param=new_per_param,
+        owned_mem_wids=tuple(owned_wids),
+    )
+
+
+def release_adapter_plan(plan: AdapterPlan, host: HostStore) -> None:
+    """Unregister private CPU weight IDs owned by `plan` from `host`."""
+    first_err: BaseException | None = None
+    for wid in plan.owned_mem_wids:
+        try:
+            host.unregister(wid)
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def build_adapter_plan(
@@ -202,6 +273,7 @@ def build_adapter_plan(
     *,
     known_params: frozenset[str],
     aliases: Mapping[str, str] | None = None,
+    offload_table_params: frozenset[str] = frozenset(),
 ) -> AdapterPlan:
     """Validate and resolve ordered adapter contributions into a deterministic :class:`AdapterPlan`."""
     resolved_strengths: Sequence[AdapterStrength] = (
@@ -220,9 +292,13 @@ def build_adapter_plan(
             if eff == 0.0:
                 continue
             canonical = aliases.get(param_name, param_name) if aliases else param_name
-            if canonical not in known_params:
+            if canonical in offload_table_params or canonical not in known_params:
                 if adapter.allow_partial_targets:
                     continue
+                if canonical in offload_table_params:
+                    raise ValueError(
+                        f"Cannot apply adapter to offload_tables parameter {param_name!r}."
+                    )
                 raise KeyError(f"Adapter target {param_name!r} does not exist in model.")
             per_param.setdefault(canonical, []).append(
                 PlannedTerm(strength=eff, lora=contrib.lora, dense=contrib.dense)
@@ -244,14 +320,19 @@ def _load_source_to_device(
     host: HostStore | None = None,
     tickets: TicketRing | None = None,
     stream: int = 0,
+    stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
-    if host is not None and tickets is not None:
+    if host is not None and (stage_fn is not None or tickets is not None):
         shape = tuple(src.shape)
         src_dtype = src.dtype
         wid = host.register_cached(src)
         with torch.inference_mode(False):
             buf = torch.empty(shape, dtype=src_dtype, device=device)
-        host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
+        if stage_fn is not None:
+            stage_fn((wid,), (int(buf.data_ptr()),), stream)
+        else:
+            assert tickets is not None
+            host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
         return buf if buf.dtype is dtype else buf.to(dtype=dtype)
     cpu = src.read_cpu() if isinstance(src, FileSlice) else src.detach()
     return cpu.to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
@@ -274,12 +355,13 @@ def apply_terms_in_place(
     tickets: TicketRing | None = None,
     stream: int = 0,
     device: torch.device | None = None,
+    stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
     """Apply ordered LoRA / dense / broadcast / quantized terms in place onto `target`.
 
-    Routes adapter sources through `HostStore` pinned slabs whenever
-    `host` and `tickets` are supplied. Returns the resulting active tensor (may
-    allocate a concrete tensor when `is_meta_target=True`).
+    Routes adapter sources through `HostStore` (via `stage_fn` when capturing a
+    CUDA/HIP Graph, or pinned slabs via `tickets` otherwise). Returns the resulting
+    active tensor (may allocate a concrete tensor when `is_meta_target=True`).
     """
     if not terms:
         return target
@@ -293,13 +375,25 @@ def apply_terms_in_place(
             else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
         return _materialize_meta_target(
-            target, terms, device=eff_dev, host=host, tickets=tickets, stream=stream
+            target,
+            terms,
+            device=eff_dev,
+            host=host,
+            tickets=tickets,
+            stream=stream,
+            stage_fn=stage_fn,
         )
 
     # Quantized `piper_kernels.weights.QuantizedWeight` targets.
     if isinstance(target, QuantizedWeight):
         return _apply_quantized_terms(
-            target, terms, caps=target.capabilities, host=host, tickets=tickets, stream=stream
+            target,
+            terms,
+            caps=target.capabilities,
+            host=host,
+            tickets=tickets,
+            stream=stream,
+            stage_fn=stage_fn,
         )
 
     if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -313,10 +407,22 @@ def apply_terms_in_place(
         for term in terms:
             if term.lora is not None:
                 a = _load_source_to_device(
-                    term.lora.lora_a, eff_device, dtype, host=host, tickets=tickets, stream=stream
+                    term.lora.lora_a,
+                    eff_device,
+                    dtype,
+                    host=host,
+                    tickets=tickets,
+                    stream=stream,
+                    stage_fn=stage_fn,
                 )
                 b = _load_source_to_device(
-                    term.lora.lora_b, eff_device, dtype, host=host, tickets=tickets, stream=stream
+                    term.lora.lora_b,
+                    eff_device,
+                    dtype,
+                    host=host,
+                    tickets=tickets,
+                    stream=stream,
+                    stage_fn=stage_fn,
                 )
                 scale = term.strength * term.lora.scale
                 update_shape = (b.shape[0], a.shape[1])
@@ -330,7 +436,13 @@ def apply_terms_in_place(
                 if isinstance(term.dense, QuantizedSpec):
                     raise ValueError("Cannot add a quantized adapter entry onto a plain FP weight.")
                 d = _load_source_to_device(
-                    term.dense, eff_device, dtype, host=host, tickets=tickets, stream=stream
+                    term.dense,
+                    eff_device,
+                    dtype,
+                    host=host,
+                    tickets=tickets,
+                    stream=stream,
+                    stage_fn=stage_fn,
                 )
                 _check_broadcast_no_expand(tuple(d.shape), target_shape)
                 target.add_(d, alpha=term.strength)
@@ -345,6 +457,7 @@ def _apply_quantized_terms(
     host: HostStore | None,
     tickets: TicketRing | None,
     stream: int,
+    stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
     device = target.device
     target_shape = tuple(target.shape)
@@ -362,6 +475,7 @@ def _apply_quantized_terms(
                     host=host,
                     tickets=tickets,
                     stream=stream,
+                    stage_fn=stage_fn,
                 )
                 b = _load_source_to_device(
                     term.lora.lora_b,
@@ -370,6 +484,7 @@ def _apply_quantized_terms(
                     host=host,
                     tickets=tickets,
                     stream=stream,
+                    stage_fn=stage_fn,
                 )
                 if (b.shape[0], a.shape[1]) != target_shape:
                     raise ValueError(
@@ -388,6 +503,7 @@ def _apply_quantized_terms(
                     host=host,
                     tickets=tickets,
                     stream=stream,
+                    stage_fn=stage_fn,
                 )
                 if tuple(d.shape) != target_shape:
                     raise ValueError(
@@ -405,20 +521,33 @@ def _materialize_meta_target(
     host: HostStore | None,
     tickets: TicketRing | None,
     stream: int,
+    stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
     # Handle quantized adapter populating an optional meta parameter at strength == 1.0.
     if len(terms) == 1 and terms[0].lora is None and isinstance(terms[0].dense, QuantizedSpec):
         if terms[0].strength != 1.0:
             raise ValueError("Quantized meta materialization requires strength == 1.0.")
         spec = terms[0].dense
-        if host is not None and tickets is not None:
-            reg = register_quantized(host, spec)
+        if host is not None and (stage_fn is not None or tickets is not None):
+            if terms[0].registered_dense is not None:
+                reg = terms[0].registered_dense
+            else:
+                reg = register_quantized(host, spec)
+                validate_cpu_slots_if_required(host, reg)
             raw_bufs, active = allocate_quantized_buffers(reg, device)
-            for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
-                host.transfer_to_gpu(
-                    wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
+            if stage_fn is not None:
+                stage_fn(
+                    reg.slot_weight_ids,
+                    [int(raw_bufs[name].data_ptr()) for name in reg.slot_names],
+                    stream,
                 )
-            transcode_staged_on_stream(reg, raw_bufs, active, host=host)
+            else:
+                assert tickets is not None
+                for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
+                    host.transfer_to_gpu(
+                        wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
+                    )
+            transcode_staged_on_stream(reg, raw_bufs, active, host=host, validate_cpu=False)
             return active
         cpu_slots = spec._validate_cpu_slots()
         bufs = {
@@ -434,5 +563,12 @@ def _materialize_meta_target(
     with torch.inference_mode(False):
         out = torch.zeros(template.shape, dtype=template.dtype, device=device)
         return apply_terms_in_place(
-            out, terms, is_meta_target=False, host=host, tickets=tickets, stream=stream, device=device
+            out,
+            terms,
+            is_meta_target=False,
+            host=host,
+            tickets=tickets,
+            stream=stream,
+            device=device,
+            stage_fn=stage_fn,
         )

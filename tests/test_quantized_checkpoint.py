@@ -23,9 +23,9 @@ from piper_loader import (
     FileSlice,
     GpuRuntime,
     HostStore,
-    IndexedFileTensor,
     ModelLoader,
     QuantizedSpec,
+    RowTable,
     SafetensorsIndex,
     TicketRing,
     WeightCache,
@@ -703,7 +703,7 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
     )
 
     for direct_io in (True, False):
-        with IndexedFileTensor(bs_slices, direct_io=direct_io, cache_bytes=1024) as table:
+        with RowTable(bs_slices, direct_io=direct_io, cache_bytes=1024) as table:
             bs_rows = table.index_select(idx)
             assert bs_rows.shape == (9, 80) and table.row_bytes == 80 and table.stats.deduped_rows == 1
             assert torch.equal(bs_rows, ref_bs[idx])

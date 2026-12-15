@@ -96,41 +96,6 @@ class HostStoreStats:
   field pinned_reserved_bytes: int
   field pinned_used_bytes: int
   field promotions: int
-class IndexedFileTensor:
-  def __enter__(self) -> Self
-  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, slices: FileSlice | QuantizedSpec | Sequence[FileSlice] | Sequence[QuantizedSpec], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
-  def alloc_staging(self, n_rows: int) -> torch.Tensor
-  def clear_idle(self) -> None
-  def close(self) -> None
-  def gather(self, indices: Sequence[int] | torch.Tensor) -> torch.Tensor
-  def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
-  def index_select_async(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> GatherTicket
-  def materialize(self, staging: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
-  def numel(self) -> int
-  def wait(self, ticket: GatherTicket) -> torch.Tensor
-  property dtype -> torch.dtype
-  property is_closed -> bool
-  property ndim -> int
-  property row_bytes -> int
-  property shape -> tuple[int, ...]
-  property staging_rows -> int
-  property stats -> IndexedFileTensorStats
-  property vram_bytes -> int
-class IndexedFileTensorStats:
-  def __init__(self, total_rows: int, row_bytes: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int, closed: bool) -> None
-  field cache_cached_rows: int
-  field cache_capacity_rows: int
-  field cache_evictions: int
-  field cache_hits: int
-  field cache_misses: int
-  field closed: bool
-  field deduped_rows: int
-  field disk_reads: int
-  field io_ops: int
-  field open_files: int
-  field row_bytes: int
-  field total_rows: int
 class MappedHostBuffer:
   attr host_ptr: getset_descriptor
   attr is_closed: getset_descriptor
@@ -141,11 +106,12 @@ class MappedHostBuffer:
 class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
   def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
+  def table(self, module: nn.Module) -> RowTable
   def unload(self) -> None
   property adapter_epoch -> int
   property bound_names -> frozenset[str]
@@ -216,6 +182,41 @@ class QuantizedSpec:
   property needs_transcode -> bool
   property resolved_active_type -> type[torch.Tensor]
   property shape -> tuple[int, ...]
+class RowTable:
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
+  def __init__(self, slices: FileSlice | QuantizedSpec | Sequence[FileSlice] | Sequence[QuantizedSpec], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
+  def alloc_staging(self, n_rows: int) -> torch.Tensor
+  def clear_idle(self) -> None
+  def close(self) -> None
+  def gather(self, indices: Sequence[int] | torch.Tensor) -> torch.Tensor
+  def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
+  def index_select_async(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> GatherTicket
+  def materialize(self, staging: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
+  def numel(self) -> int
+  def wait(self, ticket: GatherTicket) -> torch.Tensor
+  property dtype -> torch.dtype
+  property is_closed -> bool
+  property ndim -> int
+  property row_bytes -> int
+  property shape -> tuple[int, ...]
+  property staging_rows -> int
+  property stats -> RowTableStats
+  property vram_bytes -> int
+class RowTableStats:
+  def __init__(self, total_rows: int, row_bytes: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int, closed: bool) -> None
+  field cache_cached_rows: int
+  field cache_capacity_rows: int
+  field cache_evictions: int
+  field cache_hits: int
+  field cache_misses: int
+  field closed: bool
+  field deduped_rows: int
+  field disk_reads: int
+  field io_ops: int
+  field open_files: int
+  field row_bytes: int
+  field total_rows: int
 class SafetensorsIndex:
   classmethod open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex
   def __contains__(self, key: object) -> bool
