@@ -31,6 +31,7 @@ class CollectiveGroup:
 type CollectiveTransportSelection = Literal['auto', 'p2p_push', 'host_mapped']
 class FileSlice:
   classmethod cat(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice
+  classmethod stack(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice
   def __init__(self) -> None
   def narrow(self, dim: int, start: int, length: int) -> FileSlice
   def numel(self) -> int
@@ -48,6 +49,7 @@ class FileSlice:
   property shape -> tuple[int, ...]
 class GatherTicket:
   def __init__(self) -> None
+  def wait(self) -> torch.Tensor
   property out -> torch.Tensor
 class GpuRuntime:
   classmethod auto(cls) -> GpuRuntime
@@ -97,10 +99,13 @@ class IndexedFileTensor:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
   def __init__(self, slices: FileSlice | QuantizedSpec | Sequence[FileSlice] | Sequence[QuantizedSpec], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
+  def alloc_staging(self, n_rows: int) -> torch.Tensor
   def clear_idle(self) -> None
   def close(self) -> None
+  def gather(self, indices: Sequence[int] | torch.Tensor) -> torch.Tensor
   def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
   def index_select_async(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> GatherTicket
+  def materialize(self, staging: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
   def numel(self) -> int
   def wait(self, ticket: GatherTicket) -> torch.Tensor
   property dtype -> torch.dtype
@@ -110,6 +115,7 @@ class IndexedFileTensor:
   property shape -> tuple[int, ...]
   property staging_rows -> int
   property stats -> IndexedFileTensorStats
+  property vram_bytes -> int
 class IndexedFileTensorStats:
   def __init__(self, total_rows: int, row_bytes: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int, closed: bool) -> None
   field cache_cached_rows: int
@@ -135,6 +141,7 @@ class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
   def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
+  def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
   def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
@@ -142,6 +149,7 @@ class ModelLoader:
   property adapter_epoch -> int
   property bound_names -> frozenset[str]
   property full_vram_bytes -> int
+  property is_closed -> bool
   property is_loaded -> bool
   property is_offloaded -> bool
   property min_vram_bytes -> int
@@ -189,6 +197,7 @@ class PageStaging:
 class QuantizedSpec:
   classmethod cat(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec
   classmethod from_weight(cls, weight: QuantizedWeight, *, active_type: type[torch.Tensor] | None = None) -> QuantizedSpec
+  classmethod stack(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec
   def __init__(self, wrapper_type: type[QuantizedWeight], storage: Mapping[str, WeightSource], metadata: Mapping[str, object], active_type: type[torch.Tensor] | None = None) -> None
   def align_storage_layout(self, target: QuantizedSpec | QuantizedWeight) -> QuantizedSpec
   def narrow(self, dim: int, start: int, length: int) -> QuantizedSpec
@@ -256,6 +265,7 @@ class WeightCache:
   property vram_bytes -> int
 type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
+def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
 def default_host_budgets() -> tuple[int, int]
 def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | WeightMetadataSpec]) -> str
@@ -264,5 +274,6 @@ def open_checkpoint(source: str | Path | SafetensorsIndex, *, allow_external_sym
 def prepare_quantized_export(state: Mapping[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict[str, str]]
 def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
+def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
 def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]

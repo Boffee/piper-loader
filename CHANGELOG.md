@@ -4,6 +4,28 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Added `ModelLoader.close()` and `ModelLoader.is_closed`: `close()` unloads GPU buffers and
+  unregisters private CPU `WeightBacking::Memory` weight IDs from `HostStore` without touching
+  shared file-backed `register_cached()` entries; `WeightCache` and dense `RegisteredQuantized`
+  also drop caller CPU tensor references immediately after `HostStore` registration (#62).
+- Added zero-I/O `FileSlice.stack(slices, dim=0)`, 3-D `dim=0` `QuantizedSpec.cat()` and
+  2-D → 3-D `QuantizedSpec.stack()`, and format-agnostic `cat_checkpoint_values()` /
+  `stack_checkpoint_values()` helpers.
+- Added automatic uniform → variable-row Trellis storage alignment in `WeightCache` so uniform
+  routed experts and variable-row shared experts pack into one shared bank seamlessly.
+- Added `GatherTicket.wait()`, zero-I/O `IndexedFileTensor.alloc_staging(n_rows)`,
+  `IndexedFileTensor.materialize(staging, *, out=None)`, `IndexedFileTensor.gather(indices)`,
+  `IndexedFileTensor.vram_bytes` (with lazy quantized `shared_dev` freed by `clear_idle()`/`close()`),
+  and `device="meta"` support on `IndexedFileTensor`.
+
+### Changed
+
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc8,<0.11` (adopting unconditional fused
+  scratch clearing in `cache_plan_waves_` and 3-D `dim=0` `QuantizedWeight.cat_plan()` /
+  `stack_plan()`).
+
 ## [0.2.0rc5] - 2026-12-14
 
 ### Added

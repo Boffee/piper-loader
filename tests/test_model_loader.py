@@ -1251,3 +1251,102 @@ def test_use_prefetch_sequence_validation() -> None:
         with use(shell.stem, loader, prefetch=[shell.a_blocks[0], foreign]):
             pass
     loader.unload()
+
+
+def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(tmp_path: Path) -> None:
+    """#62: close() unregisters private CPU IDs without touching shared FileSlice IDs & drops refs."""
+    import gc
+    import weakref
+
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    from piper_loader import open_checkpoint, prepare_quantized_export
+
+    class _Mini(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.file_lin = nn.Linear(16, 16, bias=False)
+            self.mem_lin = nn.Linear(16, 16, bias=False)
+            self.quant_lin = nn.Linear(64, 16, bias=False, dtype=torch.bfloat16)
+
+    torch.manual_seed(620)
+    w_file, w_mem = torch.randn(16, 16), torch.randn(16, 16)
+    q_w = ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
+    flat, meta = prepare_quantized_export({"file_lin.weight": w_file, "quant_lin.weight": q_w})
+    save_file(flat, tmp_path / "shared_62.safetensors", metadata=meta)
+    opened = open_checkpoint(tmp_path / "shared_62.safetensors")
+
+    rt = GpuRuntime.fake()
+    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    def _make_loader1() -> tuple[ModelLoader, _Mini, weakref.ref[torch.Tensor]]:
+        local_q = ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
+        qdata_ref = weakref.ref(local_q.as_storage()[0]["qdata"])
+        with torch.device("meta"):
+            m1 = _Mini()
+        ldr = ModelLoader(
+            m1,
+            {
+                "file_lin.weight": opened["file_lin.weight"],
+                "mem_lin.weight": w_mem.clone(),
+                "quant_lin.weight": local_q,
+            },
+            host=host,
+            device="cpu",
+            tickets=ring,
+        )
+        return ldr, m1, qdata_ref
+
+    loader1, m1, qdata_ref = _make_loader1()
+    gc.collect()
+    assert qdata_ref() is None
+
+    with torch.device("meta"):
+        m2 = _Mini()
+    loader2 = ModelLoader(
+        m2,
+        {
+            "file_lin.weight": opened["file_lin.weight"],
+            "mem_lin.weight": w_mem.clone(),
+            "quant_lin.weight": opened["quant_lin.weight"],
+        },
+        host=host,
+        device="cpu",
+        tickets=ring,
+    )
+
+    owned_wids_1 = list(loader1._owned_mem_wids)
+    assert len(owned_wids_1) >= 2
+    loader1.load()
+    loader2.load()
+    assert torch.equal(m1.file_lin.weight, w_file)
+
+    loader1.close()
+    assert loader1.is_closed and not loader1.is_loaded
+    scratch = torch.empty(16, dtype=torch.uint8)
+    for wid in owned_wids_1:
+        with pytest.raises((KeyError, ValueError, RuntimeError)):
+            host.read_cpu_region([wid], scratch, [0])
+    for op in (loader1.load, lambda: loader1.set_vram_bytes(None), lambda: loader1.set_adapters([])):
+        with pytest.raises(RuntimeError, match="closed"):
+            op()
+
+    loader2.unload()
+    loader2.load()
+    assert torch.equal(m2.file_lin.weight, w_file) and torch.equal(m2.mem_lin.weight, w_mem)
+    assert isinstance(m2.quant_lin.weight, ConvRotInt8Tensor)
+    loader2.close()
+
+    with torch.device("meta"):
+        m3 = _Mini()
+    pinned_before = host.stats.pinned_entries
+    with pytest.raises((TypeError, ValueError), match="CPU"):
+        ModelLoader(
+            m3,
+            {"file_lin.weight": w_mem.clone(), "mem_lin.weight": torch.empty((16, 16), device="meta")},
+            host=host,
+            device="cpu",
+            tickets=ring,
+        )
+    gc.collect()
+    assert host.stats.pinned_entries == pinned_before

@@ -21,8 +21,10 @@ from piper_loader import (
     SafetensorsIndex,
     TicketRing,
     WeightCache,
+    cat_checkpoint_values,
     open_checkpoint,
     prepare_quantized_export,
+    stack_checkpoint_values,
 )
 from tests._helpers import (
     GPU,
@@ -740,3 +742,81 @@ def test_inference_mode_and_shared_storage_tensor_cat(tmp_path: Path) -> None:
         assert all(
             isinstance(v, torch.Tensor) and v.device.type == "cpu" for v in c_cat.storage.values()
         )
+
+
+def test_file_slice_stack_and_checkpoint_value_helpers(tmp_path: Path) -> None:
+    """Zero-I/O FileSlice.stack and format-agnostic cat_checkpoint_values / stack_checkpoint_values."""
+    t0 = torch.arange(24, dtype=torch.bfloat16).reshape(4, 6)
+    t1 = torch.arange(24, 48, dtype=torch.bfloat16).reshape(4, 6)
+    save_file({"a": t0}, tmp_path / "st0.safetensors")
+    save_file({"b": t1}, tmp_path / "st1.safetensors")
+    s0 = SafetensorsIndex.open(tmp_path / "st0.safetensors")["a"]
+    s1 = SafetensorsIndex.open(tmp_path / "st1.safetensors")["b"]
+
+    stacked_fs = FileSlice.stack([s0, s1], dim=0)
+    assert isinstance(stacked_fs, FileSlice) and stacked_fs.shape == (2, 4, 6)
+    assert torch.equal(stacked_fs.read_cpu(), torch.stack([t0, t1], dim=0))
+    assert torch.equal(FileSlice.stack([s0, s1], dim=-3).read_cpu(), torch.stack([t0, t1], dim=0))
+    with pytest.raises(ValueError, match="dim=0"):
+        FileSlice.stack([s0, s1], dim=1)
+    with pytest.raises(ValueError, match="non-empty"):
+        FileSlice.stack([])
+
+    assert isinstance(stack_checkpoint_values([s0, s1], dim=0), FileSlice)
+    assert isinstance(cat_checkpoint_values([s0, s1], dim=0), FileSlice)
+    mixed_dense = stack_checkpoint_values([s0, t1], dim=0)
+    assert isinstance(mixed_dense, torch.Tensor) and torch.equal(mixed_dense, torch.stack([t0, t1], dim=0))
+    with pytest.raises(ValueError, match="non-empty"):
+        stack_checkpoint_values([])
+
+
+def test_3d_quantized_cat_stack_and_checkpoint_helpers(tmp_path: Path) -> None:
+    """Zero-I/O 3-D QuantizedSpec.cat/stack for uniform+varrow Trellis and INT8 + helpers."""
+    hidden, inter = 256, 256
+    routed_u, _, _ = make_uniform_trellis_experts(3, hidden_size=hidden, intermediate_size=inter, seed=91)
+    shared_v_3d, _, _ = make_varrow_trellis_experts(1, hidden_size=hidden, intermediate_size=inter, seed=92)
+    shared_v_2d = QuantizedSpec.from_weight(shared_v_3d).unbind(0)[0].read_cpu()
+    routed_i8, _, _ = make_int8_experts(2, hidden_size=hidden, intermediate_size=inter, seed=93)
+    shared_i8 = QuantizedSpec.from_weight(routed_i8).unbind(0)[0].read_cpu()
+
+    ckpt = _save_quantized_ckpt(
+        tmp_path / "moe_stack_cat.safetensors",
+        {"routed_u": routed_u, "shared_v": shared_v_2d, "routed_i8": routed_i8, "shared_i8": shared_i8},
+    )
+    sp_routed_u, sp_shared_v = _as_spec(ckpt["routed_u"]), _as_spec(ckpt["shared_v"])
+    sp_routed_i8, sp_shared_i8 = _as_spec(ckpt["routed_i8"]), _as_spec(ckpt["shared_i8"])
+
+    shared_v_3d_spec = QuantizedSpec.stack([sp_shared_v], dim=0)
+    assert shared_v_3d_spec.shape == (1, 2 * inter, hidden)
+    assert isinstance(shared_v_3d_spec.storage["bitstreams"], FileSlice)
+
+    combined_trellis = QuantizedSpec.cat([sp_routed_u, shared_v_3d_spec], dim=0)
+    assert combined_trellis.shape == (4, 2 * inter, hidden)
+    assert isinstance(combined_trellis.storage["bitstreams"], FileSlice)
+    assert torch.equal(
+        combined_trellis.read_cpu().dequantize(),
+        torch.cat([routed_u.dequantize(), shared_v_2d.dequantize().unsqueeze(0)], dim=0),
+    )
+    unbound = combined_trellis.unbind(0)
+    assert len(unbound) == 4 and torch.equal(unbound[3].read_cpu().dequantize(), shared_v_2d.dequantize())
+
+    stacked_i8 = QuantizedSpec.stack([sp_shared_i8, sp_shared_i8], dim=0)
+    assert stacked_i8.shape == (2, 2 * inter, hidden) and isinstance(stacked_i8.storage["qdata"], FileSlice)
+    cat_i8 = QuantizedSpec.cat([sp_routed_i8, stacked_i8], dim=-3)
+    assert cat_i8.shape == (4, 2 * inter, hidden)
+
+    with pytest.raises(NotImplementedError, match="dim=0"):
+        QuantizedSpec.cat([sp_routed_i8, stacked_i8], dim=1)
+    with pytest.raises(NotImplementedError, match="2-D"):
+        QuantizedSpec.stack([sp_routed_i8], dim=0)
+    with pytest.raises(ValueError, match=r"same rank|ndim"):
+        QuantizedSpec.cat([sp_routed_i8, sp_shared_i8], dim=0)
+
+    qw_stacked = stack_checkpoint_values([shared_i8, shared_i8], dim=0)
+    assert isinstance(qw_stacked, ConvRotInt8Tensor) and qw_stacked.shape == (2, 2 * inter, hidden)
+    qw_cat = cat_checkpoint_values([routed_i8, qw_stacked], dim=0)
+    assert isinstance(qw_cat, ConvRotInt8Tensor) and qw_cat.shape == (4, 2 * inter, hidden)
+    mixed_q = cat_checkpoint_values([sp_routed_u, shared_v_2d.unsqueeze(0)], dim=0)
+    assert isinstance(mixed_q, QuantizedSpec) and mixed_q.shape == (4, 2 * inter, hidden)
+    with pytest.raises(TypeError, match="mix quantized and dense"):
+        cat_checkpoint_values([sp_routed_i8, torch.zeros((4, 6))], dim=0)

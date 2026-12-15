@@ -336,6 +336,41 @@ def _validate_quantized_column_items(
                 shell.validate_cpu_slots(cpu_slots)
 
 
+def _align_quantized_column(name: str, specs: Sequence[QuantizedSpec]) -> list[QuantizedSpec]:
+    """Validate format/metadata parity and auto-align mixed storage layouts (e.g. uniform + variable-row)."""
+    wtype, meta = specs[0].wrapper_type, dict(specs[0].metadata)
+    if not (isinstance(wtype, type) and issubclass(wtype, QuantizedWeight)) or not specs[0].storage:
+        raise TypeError(f"Projection {name!r} must use a QuantizedWeight subclass with non-empty storage.")
+    for idx, sp in enumerate(specs[1:], start=1):
+        if sp.wrapper_type is not wtype or sp.metadata != meta:
+            raise ValueError(f"Item {idx} projection {name!r} is incompatible with item 0.")
+
+    var_map = dict(wtype.variable_storage_slots)
+    target = next(
+        (
+            sp
+            for sp in specs
+            if any(sn in var_map and len(sp.storage[sn].shape) == 1 for sn in sp.storage)
+        ),
+        specs[0],
+    )
+    target_keys = target.storage.keys()
+    aligned_list: list[QuantizedSpec] = []
+    for idx, sp in enumerate(specs):
+        aligned = sp
+        if aligned.storage.keys() != target_keys:
+            try:
+                aligned = aligned.align_storage_layout(target)
+            except (NotImplementedError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Item {idx} projection {name!r} storage layout is incompatible with item 0: {exc}"
+                ) from exc
+            if aligned.storage.keys() != target_keys:
+                raise ValueError(f"Item {idx} projection {name!r} is incompatible with item 0.")
+        aligned_list.append(aligned)
+    return aligned_list
+
+
 def _process_quantized_column(
     name: str,
     specs: Sequence[QuantizedSpec],
@@ -344,18 +379,14 @@ def _process_quantized_column(
     item_fixed: list[list[tuple[int, WeightSource]]],
     item_vars: list[list[WeightSource]],
 ) -> tuple[QuantizedProjectionLayout, int, int]:
-    wtype, meta, slot_keys = specs[0].wrapper_type, dict(specs[0].metadata), tuple(specs[0].storage)
-    if not (isinstance(wtype, type) and issubclass(wtype, QuantizedWeight)) or not slot_keys:
-        raise TypeError(f"Projection {name!r} must use a QuantizedWeight subclass with non-empty storage.")
-    for idx, sp in enumerate(specs[1:], start=1):
-        if sp.wrapper_type is not wtype or sp.storage.keys() != specs[0].storage.keys() or sp.metadata != meta:
-            raise ValueError(f"Item {idx} projection {name!r} is incompatible with item 0.")
+    aligned = _align_quantized_column(name, specs)
+    wtype, meta, slot_keys = aligned[0].wrapper_type, dict(aligned[0].metadata), tuple(aligned[0].storage)
 
     var_map = dict(wtype.variable_storage_slots)
     fixed_fields: list[tuple[str, PackedField]] = []
     var_slots: list[tuple[str, str, int]] = []
     for sn in slot_keys:
-        col = [sp.storage[sn] for sp in specs]
+        col = [sp.storage[sn] for sp in aligned]
         # Only 1-D ragged variable-byte slots (e.g. variable-row Trellis bitstreams) need a
         # secondary payload arena + slot_offsets table; fixed-shape N-D slots (e.g. uniform
         # 2-D Trellis [out, row_bytes] bitstreams) pack directly into the 1-DMA fixed slab.
@@ -375,7 +406,7 @@ def _process_quantized_column(
             for i, s in enumerate(col):
                 item_fixed[i].append((fspec.offset, s))
 
-    _validate_quantized_column_items(name, wtype, meta, specs, fixed_fields, var_slots)
+    _validate_quantized_column_items(name, wtype, meta, aligned, fixed_fields, var_slots)
     layout = QuantizedProjectionLayout(
         name, wtype, MappingProxyType(meta), tuple(fixed_fields), tuple(var_slots)
     )
