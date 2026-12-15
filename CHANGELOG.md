@@ -45,9 +45,9 @@ All notable changes to Piper Loader are documented here.
 - **Breaking (`RowTable`):** Renamed `IndexedFileTensor` / `IndexedFileTensorStats` (and module
   `indexed.py` / `indexed_io.rs`) to `RowTable` / `RowTableStats` (`row_table.py` / `row_table.rs`)
   to align with `ModelLoader(offload_tables=...)` and `ModelLoader.table(module)` (#64).
-- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc8,<0.11` (adopting unconditional fused
-  scratch clearing in `cache_plan_waves_` and 3-D `dim=0` `QuantizedWeight.cat_plan()` /
-  `stack_plan()`).
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc9,<0.11` (adopting host-less
+  `SlotDirectory`, `cache_plan_fetch_`, `cache_plan_waves_`, `cache_build_wave_map_`, and
+  `cache_scatter_slabs_`).
 
 ## [0.2.0rc5] - 2026-12-14
 
