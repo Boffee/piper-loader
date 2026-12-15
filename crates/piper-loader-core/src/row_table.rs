@@ -997,7 +997,8 @@ impl RowTable {
                 LoaderError::InvalidArgument("staging slot byte size overflowed".into())
             })?;
 
-        let cache = S3FifoRowCache::try_new(record_bytes, config.cache_bytes)?;
+        let max_rows = usize::try_from(total_rows).unwrap_or(usize::MAX);
+        let cache = S3FifoRowCache::try_new(record_bytes, config.cache_bytes, max_rows)?;
         let cache_enabled = cache.is_enabled();
         let files: Arc<[OpenedShardFile]> = Arc::from(opened_files);
         let async_reader = AsyncPageReader::new(&files);
@@ -2119,5 +2120,40 @@ mod tests {
         table_b.index_select_cpu(&[0, 3], &mut out_b).unwrap();
         assert_eq!(&out_b[0..8], &b_bytes[0..8]);
         assert_eq!(&out_b[8..16], &b_bytes[3 * 8..4 * 8]);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
+    #[test]
+    fn row_table_clamps_cache_capacity_to_total_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tiny.safetensors");
+        let rows = 8usize;
+        let row_bytes = 64usize;
+        let payload: Vec<u8> = (0..rows * row_bytes).map(|x| (x & 0xFF) as u8).collect();
+        write_st(&p, "U8", &[rows, row_bytes], &payload);
+        let idx = SafetensorsIndex::open(&p, false).unwrap();
+
+        let table = RowTable::new(
+            vec![idx.get("w").unwrap().clone()],
+            None,
+            RowTableConfig {
+                direct_io: false,
+                cache_bytes: 1 << 20,
+                staging_bytes: 4096,
+            },
+        )
+        .unwrap();
+        assert_eq!(table.stats().cache.capacity_rows, rows);
+        let mut out = vec![0u8; rows * row_bytes];
+        let all_ids: Vec<i64> = (0..rows as i64).collect();
+        table.index_select_cpu(&all_ids, &mut out).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(table.stats().disk_reads, rows as u64);
+        table.index_select_cpu(&all_ids, &mut out).unwrap();
+        assert_eq!(table.stats().disk_reads, rows as u64);
+        assert_eq!(table.stats().cache.hits, rows as u64);
     }
 }

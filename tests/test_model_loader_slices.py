@@ -512,6 +512,73 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
         )
 
 
+def test_offload_slices_meta_scales_decay_per_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each slice pool scales its EWMA decay to `0.99 ** (1 / num_modules)` on both decode and wave paths."""
+    import piper_loader._slice_pool as sp_mod
+
+    torch.manual_seed(308)
+    m_ref = nn.ModuleDict(
+        {
+            "a0": _MoeExperts(4, 32, 32, dtype=torch.float32),
+            "a1": _MoeExperts(4, 32, 32, dtype=torch.float32),
+            "a2": _MoeExperts(4, 32, 32, dtype=torch.float32),
+            "b0": _MoeExperts(4, 32, 64, dtype=torch.float32),
+            "b1": _MoeExperts(4, 32, 64, dtype=torch.float32),
+        }
+    )
+    ckpt = tmp_path / "decay_scale.safetensors"
+    save_file({k: v.detach().clone() for k, v in m_ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    _, ring, host = make_fake_host()
+
+    seen_fetch: list[float] = []
+    seen_waves: list[float] = []
+    orig_fetch = sp_mod.cache_plan_fetch_
+    orig_waves = sp_mod.cache_plan_waves_
+
+    def _spy_fetch(*args: object, **kwargs: object) -> object:
+        seen_fetch.append(float(kwargs["decay"]))  # type: ignore[arg-type]
+        return orig_fetch(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_waves(*args: object, **kwargs: object) -> object:
+        seen_waves.append(float(kwargs["decay"]))  # type: ignore[arg-type]
+        return orig_waves(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sp_mod, "cache_plan_fetch_", _spy_fetch)
+    monkeypatch.setattr(sp_mod, "cache_plan_waves_", _spy_waves)
+
+    with torch.device("meta"):
+        shell = nn.ModuleDict(
+            {
+                "a0": _MoeExperts(4, 32, 32, dtype=torch.float32),
+                "a1": _MoeExperts(4, 32, 32, dtype=torch.float32),
+                "a2": _MoeExperts(4, 32, 32, dtype=torch.float32),
+                "b0": _MoeExperts(4, 32, 64, dtype=torch.float32),
+                "b1": _MoeExperts(4, 32, 64, dtype=torch.float32),
+            }
+        )
+    with ModelLoader(
+        shell,
+        idx,
+        host=host,
+        device="meta",
+        offload_slices=(shell["a0"], shell["a1"], shell["a2"], shell["b0"], shell["b1"]),
+        max_active=2,
+        tickets=ring,
+    ) as ldr:
+        ldr.load(vram_bytes=ldr.min_vram_bytes)
+        dec_ids = torch.empty((2,), dtype=torch.int32, device="meta")
+        wave_ids = torch.empty((4,), dtype=torch.int32, device="meta")
+        for key in ("a0", "b0"):
+            list(stream_slices(shell[key], ldr, dec_ids))
+            list(stream_slices(shell[key], ldr, wave_ids))
+
+    assert seen_fetch == pytest.approx([0.99 ** (1.0 / 3), 0.99 ** (1.0 / 2)])
+    assert seen_waves == pytest.approx([0.99 ** (1.0 / 3), 0.99 ** (1.0 / 2)])
+
+
 # --- Live GPU (RTX 5090 / CUDA / ROCm) tests --------------------------------
 
 
@@ -875,3 +942,59 @@ def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypat
         _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
     assert loader.rebalance(max_promotions=1, hysteresis=0.0) == 1
     loader.close()
+
+
+@GPU
+def test_gpu_offload_slices_cross_layer_decay_no_layer_bias(tmp_path: Path) -> None:
+    """A 20-layer shared pool decays at ~0.99 per full pass without biasing later layers over earlier ones."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(350)
+    n_layers, num_e, hidden, inter = 20, 3, 128, 128
+    pinned_idx = num_e - 1
+    ref = nn.ModuleList([_MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16) for _ in range(n_layers)])
+    ckpt = tmp_path / "decay_20l.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = nn.ModuleList([_MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16) for _ in range(n_layers)])
+    with ModelLoader(
+        shell,
+        idx,
+        host=host,
+        device=device,
+        offload_slices=(shell,),
+        max_active=4,
+        pinned_slices=(pinned_idx,),
+    ) as loader:
+        mid_budget = (loader.min_vram_bytes + loader.full_vram_bytes) // 2
+        loader.load(vram_bytes=mid_budget)
+        assert loader.is_offloaded
+
+        ids_equal = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        ids_warm_4x = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device)
+        ids_pinned_only = torch.tensor([pinned_idx], dtype=torch.int32, device=device)
+        ids_single_hot = torch.tensor([0], dtype=torch.int32, device=device)
+
+        with torch.inference_mode():
+            # 1. Equal hit rates across all 20 layers must NOT bias late layers over early resident layers.
+            for _ in range(5):
+                for mod in shell:
+                    list(stream_slices(mod, loader, ids_equal, promote=False))
+            assert loader.rebalance(max_promotions=4, hysteresis=1.05) == 0
+
+            # 2. Per-pass decay stays ~0.99 (not 0.99**20): 4-hit resident experts survive 10 idle passes
+            # against a 1-hit newcomer, while a 5-hit newcomer still promotes cleanly.
+            loader.reset_scores()
+            for mod in shell[:-1]:
+                list(stream_slices(mod, loader, ids_warm_4x, promote=False))
+            for _ in range(10):
+                for mod in shell:
+                    list(stream_slices(mod, loader, ids_pinned_only, promote=False))
+            list(stream_slices(shell[-1], loader, ids_single_hot, promote=False))
+            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 0
+
+            for _ in range(4):
+                list(stream_slices(shell[-1], loader, ids_single_hot, promote=False))
+            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 1

@@ -124,7 +124,11 @@ impl RowCacheStorage {
             keys: try_vec(capacity, 0u64, "keys")?,
             freq: try_vec(capacity, 0u8, "freq")?,
             buckets: try_vec(num_buckets, EMPTY_SLOT, "index")?,
-            small: try_deque(small_cap.saturating_add(1), "small queue")?,
+            small: if small_cap == 0 {
+                VecDeque::new()
+            } else {
+                try_deque(small_cap.saturating_add(1), "small queue")?
+            },
             main: try_deque(main_cap.saturating_add(1), "main queue")?,
         })
     }
@@ -272,9 +276,11 @@ pub struct S3FifoRowCache {
 }
 
 impl S3FifoRowCache {
-    /// Create a row cache whose total RAM footprint (payload + metadata) fits in `max_bytes`.
-    pub fn try_new(row_bytes: usize, max_bytes: usize) -> Result<Self> {
-        if row_bytes == 0 || max_bytes == 0 {
+    /// Create a row cache holding at most `max_rows` rows whose total RAM footprint
+    /// (payload + metadata) fits in `max_bytes`.
+    pub fn try_new(row_bytes: usize, max_bytes: usize, max_rows: usize) -> Result<Self> {
+        let cap_limit = MAX_CAPACITY.min(max_rows);
+        if row_bytes == 0 || max_bytes == 0 || cap_limit == 0 {
             return Ok(Self {
                 row_bytes,
                 ..Self::default()
@@ -284,7 +290,7 @@ impl S3FifoRowCache {
         // `estimated_total_bytes(c, r) > c * (r + MIN_META_BYTES_PER_ROW)` for all `c >= 1`,
         // so this upper bound reaches the exact maximum capacity in <= 2 steps.
         let per_row_lb = row_bytes.saturating_add(MIN_META_BYTES_PER_ROW);
-        let mut capacity = (max_bytes / per_row_lb).min(MAX_CAPACITY);
+        let mut capacity = (max_bytes / per_row_lb).min(cap_limit);
         while capacity > 0
             && estimated_total_bytes(capacity, row_bytes).is_none_or(|b| b > max_bytes)
         {
@@ -297,7 +303,11 @@ impl S3FifoRowCache {
             });
         }
 
-        let (small_cap, main_cap) = split_capacities(capacity);
+        let (small_cap, main_cap) = if capacity == max_rows {
+            (0, capacity)
+        } else {
+            split_capacities(capacity)
+        };
         let storage = RowCacheStorage::try_new(row_bytes, capacity, small_cap, main_cap)?;
         Ok(Self {
             row_bytes,
@@ -459,19 +469,25 @@ mod tests {
 
     #[test]
     fn disabled_single_slot_budget_and_scan_resistance() {
-        let mut off = S3FifoRowCache::try_new(16, 0).unwrap();
+        let mut off = S3FifoRowCache::try_new(16, 0, usize::MAX).unwrap();
         let mut buf = [0u8; 16];
         off.insert(0, &row_data(0, 16));
         assert!(!off.is_enabled() && !off.get_copy(0, &mut buf));
 
+        // Zero max_rows cleanly disables caching; finite max_rows clamps capacity below budget.
+        let zero_rows = S3FifoRowCache::try_new(128, 64 * 1024, 0).unwrap();
+        assert!(!zero_rows.is_enabled());
+        let clamped = S3FifoRowCache::try_new(128, 64 * 1024, 5).unwrap();
+        assert_eq!(clamped.stats().capacity_rows, 5);
+
         // Tiny budget smaller than 1 row + metadata disables cleanly instead of overshooting.
-        let too_small = S3FifoRowCache::try_new(128, 128).unwrap();
+        let too_small = S3FifoRowCache::try_new(128, 128, usize::MAX).unwrap();
         assert!(!too_small.is_enabled());
 
         // Strict RAM budget: capacity is the exact maximum whose footprint fits in max_bytes,
         // and compact flat index uses <= 20 B/row metadata on 128-B rows (>85% payload density).
         let budget = 64 * 1024;
-        let bounded = S3FifoRowCache::try_new(128, budget).unwrap();
+        let bounded = S3FifoRowCache::try_new(128, budget, usize::MAX).unwrap();
         let cap = bounded.stats().capacity_rows;
         assert!(cap > 430);
         assert!(estimated_total_bytes(cap, 128).unwrap() <= budget);
@@ -479,7 +495,7 @@ mod tests {
 
         // Single-slot cache.
         let one_budget = estimated_total_bytes(1, 16).unwrap();
-        let mut one = S3FifoRowCache::try_new(16, one_budget).unwrap();
+        let mut one = S3FifoRowCache::try_new(16, one_budget, usize::MAX).unwrap();
         assert_eq!(one.stats().capacity_rows, 1);
         one.insert(7, &row_data(7, 16));
         assert!(one.get_copy(7, &mut buf) && buf == row_data(7, 16).as_slice());
@@ -488,7 +504,7 @@ mod tests {
 
         // 12 slots -> small=3 (25%), main=9 (75%).
         let twelve_budget = estimated_total_bytes(12, 32).unwrap();
-        let mut cache = S3FifoRowCache::try_new(32, twelve_budget).unwrap();
+        let mut cache = S3FifoRowCache::try_new(32, twelve_budget, usize::MAX).unwrap();
         assert_eq!(cache.stats().capacity_rows, 12);
         assert_eq!((cache.small_cap, cache.main_cap), (3, 9));
 
@@ -531,7 +547,7 @@ mod tests {
         // Exercise heavy churn and wrap-around backward-shift deletes across small & medium sizes.
         for target_cap in [1usize, 2, 3, 5, 16, 64] {
             let budget = estimated_total_bytes(target_cap, 16).unwrap();
-            let mut cache = S3FifoRowCache::try_new(16, budget).unwrap();
+            let mut cache = S3FifoRowCache::try_new(16, budget, usize::MAX).unwrap();
             assert_eq!(cache.stats().capacity_rows, target_cap);
             let init_buckets_cap = cache.storage.as_ref().unwrap().buckets.capacity();
             let mut ref_data: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -565,12 +581,12 @@ mod tests {
 
     #[test]
     fn clear_releases_storage_and_repopulates_cleanly() {
-        let mut disabled = S3FifoRowCache::try_new(16, 0).unwrap();
+        let mut disabled = S3FifoRowCache::try_new(16, 0, usize::MAX).unwrap();
         disabled.clear();
         assert!(!disabled.is_enabled());
 
         let budget = estimated_total_bytes(8, 32).unwrap();
-        let mut cache = S3FifoRowCache::try_new(32, budget).unwrap();
+        let mut cache = S3FifoRowCache::try_new(32, budget, usize::MAX).unwrap();
         let mut buf = [0u8; 32];
         // Hit each inserted key once so Small promotes hot entries into Main.
         for k in 0..6u64 {

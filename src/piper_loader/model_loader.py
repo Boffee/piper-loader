@@ -439,6 +439,29 @@ def _pick_idle_slot(
     return best_lru
 
 
+def _table_disk_bytes(src: FileSlice | QuantizedSpec) -> int:
+    if isinstance(src, FileSlice):
+        return src.nbytes
+    return sum(s.nbytes for s in src.storage.values() if isinstance(s, FileSlice))
+
+
+def _plan_table_cache_budgets(weights: Sequence[int], total_bytes: int) -> list[int]:
+    n = len(weights)
+    if n == 0 or total_bytes == 0:
+        return [0] * n
+    if n == 1:
+        return [total_bytes]
+    total_w = sum(weights)
+    if total_w <= 0:
+        return [0] * n
+    alloc = [(total_bytes * w) // total_w for w in weights]
+    rem = total_bytes - sum(alloc)
+    if rem > 0:
+        for i in sorted(range(n), key=lambda idx: (-weights[idx], idx))[:rem]:
+            alloc[i] += 1
+    return alloc
+
+
 class ModelLoader:
     """Module-first weight loader with hybrid VRAM residency, `vram_bytes`, and `unload()`.
 
@@ -455,7 +478,9 @@ class ModelLoader:
       slice pools (auto-excluded from enclosing `offload` blocks) backed by
       `HostStore` + `GraphStager` + `SlotDirectory`, accessed via :func:`stream_slices`.
     - Modules in `offload_tables` bind 0-VRAM disk-backed :class:`RowTable`s
-      (auto-excluded from enclosing `offload` blocks) retrieved via :meth:`table`.
+      (auto-excluded from enclosing `offload` blocks) retrieved via :meth:`table`,
+      with optional total S3-FIFO host RAM row cache budget `table_cache_bytes`
+      distributed proportionally by table disk size and cleared on `unload()`.
     - `load(vram_bytes=None)` pins every non-table weight onto `device` with zero
       per-block forward overhead (100% CUDA/HIP Graph safe).
     - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
@@ -478,12 +503,16 @@ class ModelLoader:
         offload_tables: Sequence[nn.Module] = (),
         max_active: int = 8,
         pinned_slices: Sequence[int] = (),
+        table_cache_bytes: int = 0,
         tickets: TicketRing | None = None,
         streaming_slots_per_layout: int = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT,
     ) -> None:
         self._streaming_slots_per_layout = _validate_streaming_slots(streaming_slots_per_layout)
-        resolved_max_active = require_pos_int(max_active, "max_active")
-        resolved_pinned = validate_pinned_slices(pinned_slices)
+        resolved_max_active, resolved_pinned, resolved_table_cache = (
+            require_pos_int(max_active, "max_active"),
+            validate_pinned_slices(pinned_slices),
+            require_nonneg_int(table_cache_bytes, "table_cache_bytes"),
+        )
         self.model = _unwrap_module(model)
         self.host = host
         self.device = resolve_device(device)
@@ -532,6 +561,7 @@ class ModelLoader:
                 offload_tables,
                 max_active=resolved_max_active,
                 pinned_slices=resolved_pinned,
+                table_cache_bytes=resolved_table_cache,
             )
         except BaseException:
             with contextlib.suppress(BaseException):
@@ -615,6 +645,7 @@ class ModelLoader:
         *,
         max_active: int,
         pinned_slices: tuple[int, ...],
+        table_cache_bytes: int,
     ) -> None:
         named_mods = list(_iter_unwrapped_modules(self.model))
         mod_to_path = {id(mod): path for path, mod in named_mods}
@@ -628,6 +659,8 @@ class ModelLoader:
         )
         if pinned_slices and not expanded_slices:
             raise ValueError("pinned_slices requires offload_slices to be non-empty.")
+        if table_cache_bytes and not expanded_tables:
+            raise ValueError("table_cache_bytes requires offload_tables to be non-empty.")
         self._validate_offload_overlaps(
             expanded, expanded_slices, slice_owner_map, expanded_tables, table_owner_map
         )
@@ -691,7 +724,7 @@ class ModelLoader:
             max_active=max_active,
             pinned_slices=pinned_slices,
         )
-        self._bind_tables(expanded_tables, table_entries)
+        self._bind_tables(expanded_tables, table_entries, table_cache_bytes=table_cache_bytes)
         next_uid = 0
         if resident_weights:
             self._resident_unit = self._make_unit(next_uid, self.model, resident_weights)
@@ -707,7 +740,12 @@ class ModelLoader:
         table_entries: Sequence[
             Sequence[tuple[str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
         ],
+        *,
+        table_cache_bytes: int,
     ) -> None:
+        validated: list[
+            tuple[nn.Module, str, tuple[_ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
+        ] = []
         for (tbl_mod, tbl_path), entries in zip(expanded_tables, table_entries, strict=True):
             if len(entries) != 1:
                 raise ValueError(
@@ -720,7 +758,15 @@ class ModelLoader:
                     f"offload_tables module {tbl_path!r} weight {full_name!r} must be a "
                     f"disk-backed FileSlice or QuantizedSpec; got {type(src).__name__}."
                 )
-            row_table = RowTable(src, host=self.host, device=self.device, tickets=self.tickets)
+            validated.append((tbl_mod, full_name, targets, tensor, src))
+
+        budgets = _plan_table_cache_budgets(
+            [_table_disk_bytes(src) for _, _, _, _, src in validated], table_cache_bytes
+        )
+        for (tbl_mod, full_name, targets, tensor, src), budget in zip(validated, budgets, strict=True):
+            row_table = RowTable(
+                src, host=self.host, device=self.device, cache_bytes=budget, tickets=self.tickets
+            )
             self._tables_by_mod_id[id(tbl_mod)] = _TableBinding(
                 module=tbl_mod,
                 param_name=full_name,

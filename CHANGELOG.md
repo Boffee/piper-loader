@@ -12,9 +12,10 @@ All notable changes to Piper Loader are documented here.
   `cache_scatter_slabs_` for 1-pass decode, double-buffered prefill waves, mixed-bitrate
   Trellis, `torch.compile(fullgraph=True)`, and unbroken CUDA/HIP Graphs over 4-tier
   VRAM → Pinned RAM → Pageable RAM → Direct NVMe storage (#64).
-- Added `ModelLoader(offload_tables=...)` and `ModelLoader.table(module) -> RowTable` (0-VRAM
-  disk-backed row tables auto-excluded from enclosing `offload` blocks, cleared on `unload()`,
-  and closed on `close()`) (#64).
+- Added `ModelLoader(offload_tables=..., table_cache_bytes=0)` and
+  `ModelLoader.table(module) -> RowTable` (0-VRAM disk-backed row tables auto-excluded from
+  enclosing `offload` blocks, with optional total S3-FIFO host RAM row cache budget split
+  proportionally by table disk size, cleared on `unload()`, and closed on `close()`) (#64, #70).
 - Added CUDA/HIP Graph capture support for offloaded `ModelLoader` (`stream()` / `use()`,
   including quantized transcode and online LoRA merges) backed by `GraphStager.stage_batch` so
   one captured graph replays across Pinned RAM, Pageable RAM, and Direct NVMe eviction without
@@ -48,6 +49,15 @@ All notable changes to Piper Loader are documented here.
 - Bumped minimum `piper-kernels` dependency to `>=0.10.0rc9,<0.11` (adopting host-less
   `SlotDirectory`, `cache_plan_fetch_`, `cache_plan_waves_`, `cache_build_wave_map_`, and
   `cache_scatter_slabs_`).
+
+### Fixed
+
+- Scaled `ModelLoader(offload_slices=...)` per-pool EWMA decay to `0.99 ** (1 / num_modules)`
+  so cross-layer shared pools decay at ~0.99 per full forward pass without biasing later
+  layers over earlier ones (#70).
+- Clamped `RowTable` S3-FIFO row cache capacity to `total_rows` (using direct Main fill with
+  zero cold-scan eviction when the full table fits in `cache_bytes`) and skipped host row
+  cache, pinned staging, and ticket allocation on `device="meta"` (#70).
 
 ## [0.2.0rc5] - 2026-12-14
 

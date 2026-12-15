@@ -307,11 +307,13 @@ class _SlicePool:
         max_active: int,
         pinned_ids: Sequence[int] = (),
         max_module_items: int | None = None,
+        num_modules: int = 1,
         tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
     ) -> None:
         self._pool_id = next(_POOL_ID_COUNTER)
         self.host, self.device, self.tickets, self.schema = host, device, tickets, schema
         self.num_items = len(validated)
+        self._decay = _DEFAULT_DECAY ** (1.0 / require_pos_int(num_modules, "num_modules"))
         self._max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
         self._max_ctrl_items = max(
             self._max_active,
@@ -852,7 +854,7 @@ class _SlicePool:
         lo, hi = span.item_offset, span.item_offset + span.item_count
         plan = cache_plan_waves_(
             ids, rt.directory, item_offset=lo, item_count=span.item_count,
-            update_stats=True, decay=_DEFAULT_DECAY,
+            update_stats=True, decay=self._decay,
             out_miss_items=rt.miss_items_gpu, out_num_misses=rt.num_misses_gpu,
         )
         max_misses = min(int(ids.numel()), span.offloadable_count)
@@ -932,7 +934,7 @@ class _SlicePool:
             if ids.numel() <= self._max_active:
                 plan = cache_plan_fetch_(
                     ids, rt.directory, item_offset=span.item_offset, item_count=span.item_count,
-                    promote=promote, max_promote=_DEFAULT_MAX_PROMOTE, decay=_DEFAULT_DECAY,
+                    promote=promote, max_promote=_DEFAULT_MAX_PROMOTE, decay=self._decay,
                     hysteresis=_DEFAULT_HYSTERESIS, out_miss_items=rt.miss_items_gpu,
                     out_dst_slots=rt.dst_slots_gpu, out_num_misses=rt.num_misses_gpu,
                 )
@@ -1121,6 +1123,7 @@ def build_slice_pools(
             pool = _SlicePool(
                 host, group_schema, pool_validated, device=device, tickets=tickets,
                 max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,
+                num_modules=len(mod_group),
             )
             pools.append(pool)
             for sl_mod, span, mod_rel_targets in mod_records:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -158,6 +159,8 @@ def _resolve_row_table_tickets(
     host: HostStore | None,
     tickets: TicketRing | None,
 ) -> TicketRing | None:
+    if device.type == "meta":
+        return None
     if device.type == "cuda":
         if host is not None and host.runtime.backend == "fake":
             raise ValueError("CUDA/HIP RowTable requires a real GpuRuntime.")
@@ -434,6 +437,8 @@ class RowTable:
         sb = _require_int(staging_bytes, "staging_bytes")
         if cb < 0:
             raise ValueError(f"cache_bytes must be >= 0; got {cb}.")
+        if cb > sys.maxsize:
+            raise ValueError("cache_bytes exceeds isize::MAX")
         if sb <= 0:
             raise ValueError(f"staging_bytes must be > 0; got {sb}.")
 
@@ -451,6 +456,7 @@ class RowTable:
 
         self._quant: _QuantizedTableLayout | None = None
         self._shared_dev: Mapping[str, torch.Tensor] | None = None
+        eff_cache_bytes = 0 if self.device.type == "meta" else cb
         if is_quant:
             q_specs = [s for s in raw_list if isinstance(s, QuantizedSpec)]
             raw_fields, logical_shape, logical_dtype, wtype, meta0, q_fields, shared_cpu = (
@@ -462,7 +468,7 @@ class RowTable:
                 raw_fields,
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
-                cache_bytes=cb,
+                cache_bytes=eff_cache_bytes,
                 staging_bytes=sb,
             )
             self._quant = _QuantizedTableLayout(
@@ -480,7 +486,7 @@ class RowTable:
                 [[s._raw for s in f_slices]],
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
-                cache_bytes=cb,
+                cache_bytes=eff_cache_bytes,
                 staging_bytes=sb,
             )
             self._shape = tuple(self._raw.shape)
