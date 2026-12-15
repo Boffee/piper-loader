@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import struct
+import sys
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,10 @@ def test_row_table_bounded_s3_fifo_cache_hits_and_evictions(tmp_path: Path) -> N
         tmp_path, num_shards=8, row_shape=(64,), dtype=torch.bfloat16, seed=31
     )
     row_bytes = 64 * 2
+
+    # Oversized cache_bytes clamps capacity_rows to total_rows instead of allocating unused slots.
+    with RowTable(slices, direct_io=False, cache_bytes=1 << 20) as clamped:
+        assert clamped.stats.cache_capacity_rows == ref.shape[0]
 
     # Tiny budget smaller than 1 row + metadata cleanly disables caching instead of overshooting.
     with RowTable(slices, direct_io=True, cache_bytes=row_bytes) as tiny:
@@ -985,8 +990,11 @@ def test_row_table_alloc_staging_materialize_gather_wait_lazy_and_meta(tmp_path:
         q_table.clear_idle()
         assert q_table.vram_bytes == 0
 
-    with RowTable(dense_slices, device="meta", direct_io=False) as meta_t:
+    with RowTable(dense_slices, device="meta", direct_io=False, cache_bytes=1 << 20) as meta_t:
+        assert meta_t.stats.cache_capacity_rows == 0
         assert meta_t.alloc_staging(3).device.type == "meta" and meta_t.gather([0, 1]).device.type == "meta"
+    with pytest.raises(ValueError, match="cache_bytes"):
+        RowTable(dense_slices, device="meta", cache_bytes=-1)
     with RowTable(q_spec, device="meta", direct_io=False) as meta_q:
         assert meta_q.vram_bytes == 0
         ms = meta_q.alloc_staging(2)
@@ -1006,3 +1014,44 @@ def test_row_table_alloc_staging_materialize_gather_wait_lazy_and_meta(tmp_path:
         st_m = meta_qs.alloc_staging(2)
         assert meta_qs.index_select([0, 3], out=st_m) is st_m
         assert meta_qs.index_select_async([1, 2], out=st_m).wait() is st_m
+
+
+def test_row_table_meta_skips_staging_and_validates_bounds(tmp_path: Path) -> None:
+    """`device='meta'` never allocates pinned staging/tickets and validates `cache_bytes <= isize::MAX`."""
+    _, dense_slices = _write_sharded_table(
+        tmp_path / "meta_bounds", num_shards=2, row_shape=(8,), dtype=torch.bfloat16
+    )
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt)
+    host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+
+    regs_before = rt.fake_stats()["registered_regions"]
+    with RowTable(
+        dense_slices,
+        device="meta",
+        direct_io=False,
+        cache_bytes=1 << 20,
+        host=host,
+        tickets=ring,
+    ) as meta_t:
+        assert meta_t.tickets is None
+        assert meta_t.stats.cache_capacity_rows == 0
+        assert rt.fake_stats()["registered_regions"] == regs_before
+
+    with pytest.raises(ValueError, match="isize::MAX"):
+        RowTable(dense_slices, device="meta", cache_bytes=sys.maxsize + 1)
+
+    if torch.cuda.is_available():
+        gpu_rt = GpuRuntime.auto()
+        gpu_host = HostStore(gpu_rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+        gpu_ring = TicketRing(gpu_rt, device="cuda:0")
+        with RowTable(
+            dense_slices,
+            device="meta",
+            direct_io=False,
+            cache_bytes=1 << 20,
+            host=gpu_host,
+            tickets=gpu_ring,
+        ) as meta_gpu:
+            assert meta_gpu.tickets is None
+            assert meta_gpu.stats.cache_capacity_rows == 0

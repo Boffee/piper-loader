@@ -786,7 +786,8 @@ proptest! {
             1..=140,
         ),
     ) {
-        let mut cache = S3FifoRowCache::try_new(row_bytes, max_bytes).expect("try_new");
+        let mut cache =
+            S3FifoRowCache::try_new(row_bytes, max_bytes, key_space as usize).expect("try_new");
         let cap = cache.stats().capacity_rows;
         prop_assert_eq!(cache.is_enabled(), cap > 0);
         let mut prev_evictions = 0u64;

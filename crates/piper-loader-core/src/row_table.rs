@@ -910,14 +910,6 @@ pub struct RowTable {
 }
 
 impl RowTable {
-    pub fn new(
-        shards: Vec<TensorSlice>,
-        tickets: Option<Arc<TicketRing>>,
-        config: RowTableConfig,
-    ) -> Result<Self> {
-        Self::new_fields(vec![shards], tickets, config)
-    }
-
     pub fn new_fields(
         field_shards: Vec<Vec<TensorSlice>>,
         tickets: Option<Arc<TicketRing>>,
@@ -997,7 +989,8 @@ impl RowTable {
                 LoaderError::InvalidArgument("staging slot byte size overflowed".into())
             })?;
 
-        let cache = S3FifoRowCache::try_new(record_bytes, config.cache_bytes)?;
+        let max_rows = usize::try_from(total_rows).unwrap_or(usize::MAX);
+        let cache = S3FifoRowCache::try_new(record_bytes, config.cache_bytes, max_rows)?;
         let cache_enabled = cache.is_enabled();
         let files: Arc<[OpenedShardFile]> = Arc::from(opened_files);
         let async_reader = AsyncPageReader::new(&files);
@@ -1077,16 +1070,6 @@ impl RowTable {
         s
     }
 
-    pub fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
-        if self.num_fields != 1 {
-            return Err(LoaderError::InvalidArgument(
-                "index_select_cpu requires a single-field RowTable; use index_select_cpu_fields"
-                    .into(),
-            ));
-        }
-        self.index_select_cpu_fields(indices, &mut [dst])
-    }
-
     pub fn index_select_cpu_fields(&self, indices: &[i64], dsts: &mut [&mut [u8]]) -> Result<()> {
         let guard = self.engine.read();
         let engine = guard
@@ -1147,35 +1130,6 @@ impl RowTable {
             offset_rows += chunk_rows;
         }
         Ok(())
-    }
-
-    /// # Safety
-    /// `dst_ptr` must point to a valid writable GPU (or fake-runtime) buffer of
-    /// `indices.len() * row_bytes` bytes that stays alive until `wait`/`abandon`/`close`.
-    pub unsafe fn index_select_async(
-        &self,
-        indices: &[i64],
-        dst_ptr: usize,
-        dst_nbytes: usize,
-        copy_stream: StreamHandle,
-        compute_stream: StreamHandle,
-    ) -> Result<Option<Arc<GatherJob>>> {
-        if self.num_fields != 1 {
-            return Err(LoaderError::InvalidArgument(
-                "index_select_async requires a single-field RowTable; use index_select_async_fields"
-                    .into(),
-            ));
-        }
-        // SAFETY: Same precondition as `index_select_async_fields` for 1 field.
-        unsafe {
-            self.index_select_async_fields(
-                indices,
-                &[(dst_ptr, dst_nbytes)],
-                None,
-                copy_stream,
-                compute_stream,
-            )
-        }
     }
 
     /// # Safety
@@ -1426,6 +1380,40 @@ mod tests {
     use super::*;
     use crate::gpu_ffi::{FakeGpuRuntime, GpuRuntime};
     use crate::safetensors::SafetensorsIndex;
+
+    impl RowTable {
+        fn new(
+            shards: Vec<TensorSlice>,
+            tickets: Option<Arc<TicketRing>>,
+            config: RowTableConfig,
+        ) -> Result<Self> {
+            Self::new_fields(vec![shards], tickets, config)
+        }
+
+        fn index_select_cpu(&self, indices: &[i64], dst: &mut [u8]) -> Result<()> {
+            self.index_select_cpu_fields(indices, &mut [dst])
+        }
+
+        unsafe fn index_select_async(
+            &self,
+            indices: &[i64],
+            dst_ptr: usize,
+            dst_nbytes: usize,
+            copy_stream: StreamHandle,
+            compute_stream: StreamHandle,
+        ) -> Result<Option<Arc<GatherJob>>> {
+            // SAFETY: Single-field wrapper delegating directly to `index_select_async_fields`.
+            unsafe {
+                self.index_select_async_fields(
+                    indices,
+                    &[(dst_ptr, dst_nbytes)],
+                    None,
+                    copy_stream,
+                    compute_stream,
+                )
+            }
+        }
+    }
     use std::fs::File;
     use std::io::Write;
 
@@ -2119,5 +2107,40 @@ mod tests {
         table_b.index_select_cpu(&[0, 3], &mut out_b).unwrap();
         assert_eq!(&out_b[0..8], &b_bytes[0..8]);
         assert_eq!(&out_b[8..16], &b_bytes[3 * 8..4 * 8]);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
+    #[test]
+    fn row_table_clamps_cache_capacity_to_total_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tiny.safetensors");
+        let rows = 8usize;
+        let row_bytes = 64usize;
+        let payload: Vec<u8> = (0..rows * row_bytes).map(|x| (x & 0xFF) as u8).collect();
+        write_st(&p, "U8", &[rows, row_bytes], &payload);
+        let idx = SafetensorsIndex::open(&p, false).unwrap();
+
+        let table = RowTable::new(
+            vec![idx.get("w").unwrap().clone()],
+            None,
+            RowTableConfig {
+                direct_io: false,
+                cache_bytes: 1 << 20,
+                staging_bytes: 4096,
+            },
+        )
+        .unwrap();
+        assert_eq!(table.stats().cache.capacity_rows, rows);
+        let mut out = vec![0u8; rows * row_bytes];
+        let all_ids: Vec<i64> = (0..rows as i64).collect();
+        table.index_select_cpu(&all_ids, &mut out).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(table.stats().disk_reads, rows as u64);
+        table.index_select_cpu(&all_ids, &mut out).unwrap();
+        assert_eq!(table.stats().disk_reads, rows as u64);
+        assert_eq!(table.stats().cache.hits, rows as u64);
     }
 }

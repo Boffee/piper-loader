@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import torch
 from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
+from ._packing import require_finite_float
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
 from .quantized import (
@@ -46,15 +47,6 @@ class TargetContribution:
     dense: CheckpointValue | None = None
 
 
-def _validate_strength_value(val: object) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise TypeError(f"Adapter strength must be a finite real number; got {val!r}.")
-    fval = float(val)
-    if not math.isfinite(fval):
-        raise ValueError(f"Adapter strength must be finite; got {val!r}.")
-    return fval
-
-
 def _validate_strength_path(path: str) -> None:
     if path == "":
         return
@@ -66,12 +58,12 @@ def _validate_strength_path(path: str) -> None:
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float:
     """Resolve effective strength for `param_name` via longest `.`-segment prefix match."""
     if not isinstance(strength, Mapping):
-        return _validate_strength_value(strength)
+        return require_finite_float(strength, "Adapter strength")
     best_len = -1
     best_val = 0.0
     for prefix, raw_val in strength.items():
         _validate_strength_path(prefix)
-        fval = _validate_strength_value(raw_val)
+        fval = require_finite_float(raw_val, "Adapter strength")
         if prefix == "":
             if best_len < 0:
                 best_len = 0
@@ -318,25 +310,21 @@ def _load_source_to_device(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    host: HostStore | None = None,
-    tickets: TicketRing | None = None,
-    stream: int = 0,
+    host: HostStore,
+    tickets: TicketRing,
+    stream: int,
     stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
-    if host is not None and (stage_fn is not None or tickets is not None):
-        shape = tuple(src.shape)
-        src_dtype = src.dtype
-        wid = host.register_cached(src)
-        with torch.inference_mode(False):
-            buf = torch.empty(shape, dtype=src_dtype, device=device)
-        if stage_fn is not None:
-            stage_fn((wid,), (int(buf.data_ptr()),), stream)
-        else:
-            assert tickets is not None
-            host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
-        return buf if buf.dtype is dtype else buf.to(dtype=dtype)
-    cpu = src.read_cpu() if isinstance(src, FileSlice) else src.detach()
-    return cpu.to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
+    shape = tuple(src.shape)
+    src_dtype = src.dtype
+    wid = host.register_cached(src)
+    with torch.inference_mode(False):
+        buf = torch.empty(shape, dtype=src_dtype, device=device)
+    if stage_fn is not None:
+        stage_fn((wid,), (int(buf.data_ptr()),), stream)
+    else:
+        host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
+    return buf if buf.dtype is dtype else buf.to(dtype=dtype)
 
 
 def _check_broadcast_no_expand(update_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> None:
@@ -352,10 +340,10 @@ def apply_terms_in_place(
     terms: Sequence[PlannedTerm],
     *,
     is_meta_target: bool = False,
-    host: HostStore | None = None,
-    tickets: TicketRing | None = None,
-    stream: int = 0,
-    device: torch.device | None = None,
+    host: HostStore,
+    tickets: TicketRing,
+    stream: int,
+    device: torch.device,
     stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
     """Apply ordered LoRA / dense / broadcast / quantized terms in place onto `target`.
@@ -370,15 +358,10 @@ def apply_terms_in_place(
     # Optional `meta` parameter materialization must run before capability dispatch
     # so previously-materialized quantized slots cleanly re-materialize from scratch.
     if is_meta_target or target.device.type == "meta":
-        eff_dev = (
-            device
-            if device is not None
-            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        )
         return _materialize_meta_target(
             target,
             terms,
-            device=eff_dev,
+            device=device,
             host=host,
             tickets=tickets,
             stream=stream,
@@ -455,8 +438,8 @@ def _apply_quantized_terms(
     terms: Sequence[PlannedTerm],
     *,
     caps: WeightCapabilities,
-    host: HostStore | None,
-    tickets: TicketRing | None,
+    host: HostStore,
+    tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
@@ -519,8 +502,8 @@ def _materialize_meta_target(
     terms: Sequence[PlannedTerm],
     *,
     device: torch.device,
-    host: HostStore | None,
-    tickets: TicketRing | None,
+    host: HostStore,
+    tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
 ) -> torch.Tensor:
@@ -528,38 +511,22 @@ def _materialize_meta_target(
     if len(terms) == 1 and terms[0].lora is None and isinstance(terms[0].dense, QuantizedSpec):
         if terms[0].strength != 1.0:
             raise ValueError("Quantized meta materialization requires strength == 1.0.")
-        spec = terms[0].dense
-        if host is not None and (stage_fn is not None or tickets is not None):
-            if terms[0].registered_dense is not None:
-                reg = terms[0].registered_dense
-            else:
-                reg = register_quantized(host, spec)
-                validate_cpu_slots_if_required(host, reg)
-            raw_bufs, active = allocate_quantized_buffers(reg, device)
-            if stage_fn is not None:
-                stage_fn(
-                    reg.slot_weight_ids,
-                    [int(raw_bufs[name].data_ptr()) for name in reg.slot_names],
-                    stream,
+        reg = terms[0].registered_dense
+        assert reg is not None, "prepare_adapter_plan() must run before materializing quantized adapters."
+        raw_bufs, active = allocate_quantized_buffers(reg, device)
+        if stage_fn is not None:
+            stage_fn(
+                reg.slot_weight_ids,
+                [int(raw_bufs[name].data_ptr()) for name in reg.slot_names],
+                stream,
+            )
+        else:
+            for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
+                host.transfer_to_gpu(
+                    wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
                 )
-            else:
-                assert tickets is not None
-                for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
-                    host.transfer_to_gpu(
-                        wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
-                    )
-            transcode_staged_on_stream(reg, raw_bufs, active, host=host, validate_cpu=False)
-            return active
-        cpu_slots = spec._validate_cpu_slots()
-        bufs = {
-            k: (
-                cpu_slots[k]
-                if k in cpu_slots
-                else (v.read_cpu() if isinstance(v, FileSlice) else v.detach().clone())
-            ).to(device)
-            for k, v in spec.storage.items()
-        }
-        return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
+        transcode_staged_on_stream(reg, raw_bufs, active, host=host, validate_cpu=False)
+        return active
 
     with torch.inference_mode(False):
         out = torch.zeros(template.shape, dtype=template.dtype, device=device)

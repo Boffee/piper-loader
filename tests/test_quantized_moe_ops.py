@@ -334,7 +334,8 @@ def test_quantized_spec_cat_sharded_same_offset_no_aliasing(tmp_path: Path) -> N
     g_q, u_q = gate_s.storage["qdata"], up_s.storage["qdata"]
     assert isinstance(g_q, FileSlice) and isinstance(u_q, FileSlice)
     assert g_q.files != u_q.files
-    assert g_q._raw.layout_key() == u_q._raw.layout_key()
+    assert g_q.offset == u_q.offset and g_q.nbytes == u_q.nbytes and g_q.is_contiguous and u_q.is_contiguous
+    assert g_q._raw.identity() != u_q._raw.identity()
 
     combined = QuantizedSpec.cat((gate_s, up_s), dim=0)
     torch.testing.assert_close(

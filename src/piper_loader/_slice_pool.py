@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import math
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,25 +18,29 @@ from piper_kernels.cache import (
     cache_plan_fetch_,
     cache_plan_waves_,
     cache_scatter_slabs_,
+    slot_directory_storage_specs,
 )
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from . import _core
 from ._packing import (
+    FIELD_ALIGN,
     PackedField,
-    QuantizedProjectionLayout,
-    ValidatedWeightItem,
-    WeightRecordSchema,
+    align_up,
     allocated_device_bytes,
-    infer_and_validate_items,
-    make_weight_views,
+    make_strided_view,
     require_nonneg_int,
     require_pos_int,
-    slot_directory_dir_bytes,
     sync_if_live_cuda,
 )
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
+from .checkpoint import (
+    CheckpointValue,
+    FileSlice,
+    QuantizedSpec,
+    WeightSource,
+    read_bounded_cpu_slot,
+)
 from .host_store import HostStore, TicketRing, current_stream_handle
 
 _DEFAULT_TIER_TOLERANCE = 0.15
@@ -51,6 +56,308 @@ _ACTIVE_POOLS: weakref.WeakValueDictionary[int, _SlicePool] = weakref.WeakValueD
 _ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 _SliceTarget = tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype]
 _SliceEntry = tuple[str, str, tuple[str, ...], tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]
+
+
+def _slot_directory_dir_bytes(
+    num_items: int,
+    num_resident: int,
+    num_scratch: int,
+    *,
+    has_item_tier: bool = False,
+    num_tiers: int = 1,
+) -> int:
+    specs = slot_directory_storage_specs(
+        num_items=num_items, num_resident=num_resident, num_scratch=num_scratch, policy="ewma"
+    )
+    base = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
+    tier_bytes = (num_items * 4 if has_item_tier else 0) + (8 * num_tiers if num_tiers > 1 else 0)
+    return base + tier_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _QuantizedProjectionLayout:
+    """Packed metadata + optional variable-byte arena layout for one `QuantizedWeight` field."""
+
+    name: str
+    wrapper_type: type[QuantizedWeight]
+    metadata: Mapping[str, object]
+    fixed_slot_fields: tuple[tuple[str, PackedField], ...]
+    variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_idx)
+
+
+@dataclass(frozen=True, slots=True)
+class _WeightRecordSchema:
+    """Inferred packed layout across plain and `QuantizedWeight` fields for an `offload_slices` pool."""
+
+    entries: tuple[PackedField | _QuantizedProjectionLayout, ...]
+    record_stride: int
+    num_offset_tables: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedWeightItem:
+    """Validated packed fixed fields and per-table variable payload fields for one item."""
+
+    fixed_fields: tuple[tuple[int, WeightSource], ...]
+    payload_sources: tuple[WeightSource, ...]
+    payload_strides: tuple[int, ...]
+
+
+def _require_plain(value: object, label: str) -> WeightSource:
+    if isinstance(value, FileSlice) or (
+        isinstance(value, torch.Tensor) and not isinstance(value, QuantizedWeight)
+    ):
+        return value
+    raise TypeError(f"{label} expected Tensor or FileSlice; got {type(value).__name__}.")
+
+
+def _normalize_quantized(value: object, label: str) -> QuantizedSpec:
+    if isinstance(value, QuantizedWeight):
+        return QuantizedSpec.from_weight(value)
+    if not isinstance(value, QuantizedSpec):
+        raise TypeError(f"{label} expected QuantizedSpec or QuantizedWeight; got {type(value).__name__}.")
+    if value.active_type is not None and value.active_type is not value.wrapper_type:
+        raise ValueError(
+            f"{label} specifies active_type={value.active_type.__name__} != "
+            f"wrapper_type={value.wrapper_type.__name__}; offload_slices wraps weights zero-copy."
+        )
+    return value
+
+
+def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) -> PackedField:
+    dt0, sh0 = sources[0].dtype, tuple(sources[0].shape)
+    max_len = sh0[0] if len(sh0) == 1 else 0
+    same = True
+    for idx, src in enumerate(sources[1:], start=1):
+        dt, sh = src.dtype, tuple(src.shape)
+        if dt is not dt0:
+            raise ValueError(f"Item {idx} field {name!r} dtype {dt} != item 0 dtype {dt0}.")
+        if sh != sh0:
+            same = False
+            if dt0 is not torch.uint8 or len(sh0) != 1 or len(sh) != 1 or sh[0] <= 0:
+                raise ValueError(
+                    f"Field {name!r} has inconsistent shapes (first={sh0}, dtype={dt0}); "
+                    "only 1-D uint8 fields may vary in byte length."
+                )
+            max_len = max(max_len, sh[0])
+    shape = sh0 if same else (max_len,)
+    if any(d <= 0 for d in shape):
+        raise ValueError(f"Field {name!r} shape dims must be > 0; got {shape}.")
+    return PackedField(name, dt0, shape, math.prod(shape) * dt0.itemsize, offset)
+
+
+def _wrap_quantized_slab(
+    slab_u8: torch.Tensor,
+    proj: _QuantizedProjectionLayout,
+    *,
+    payload_arenas: Sequence[torch.Tensor] = (),
+    slot_offsets: Sequence[torch.Tensor] = (),
+) -> QuantizedWeight:
+    tensors: dict[str, torch.Tensor] = {
+        sn: make_strided_view(slab_u8, fspec) for sn, fspec in proj.fixed_slot_fields
+    }
+    if proj.variable_slots:
+        if not payload_arenas or not slot_offsets:
+            raise ValueError(f"Projection {proj.name!r} requires payload_arenas and slot_offsets.")
+        for payload_slot, offset_slot, table_idx in proj.variable_slots:
+            tensors[payload_slot] = payload_arenas[table_idx]
+            tensors[offset_slot] = slot_offsets[table_idx]
+    return proj.wrapper_type.from_storage(tensors, proj.metadata)
+
+
+def _make_weight_views(
+    slab_u8: torch.Tensor,
+    schema: _WeightRecordSchema,
+    *,
+    payload_arenas: Sequence[torch.Tensor] = (),
+    slot_offsets: Sequence[torch.Tensor] = (),
+) -> Mapping[str, torch.Tensor]:
+    return MappingProxyType(
+        {
+            e.name: (
+                make_strided_view(slab_u8, e)
+                if isinstance(e, PackedField)
+                else _wrap_quantized_slab(
+                    slab_u8, e, payload_arenas=payload_arenas, slot_offsets=slot_offsets
+                )
+            )
+            for e in schema.entries
+        }
+    )
+
+
+def _validate_quantized_column_items(
+    name: str,
+    wtype: type[QuantizedWeight],
+    meta: dict[str, object],
+    specs: Sequence[QuantizedSpec],
+    fixed_fields: Sequence[tuple[str, PackedField]],
+    var_slots: Sequence[tuple[str, str, int]],
+) -> None:
+    cpu_names = tuple(wtype.cpu_validated_slots)
+    if not (var_slots or cpu_names):
+        return
+    with torch.inference_mode(False):
+        fixed_meta = {
+            sn: torch.empty(fs.shape, dtype=fs.dtype, device="meta") for sn, fs in fixed_fields
+        }
+    shells: dict[tuple[int, ...], QuantizedWeight] = {}
+    for sp in specs:
+        vlens = tuple(sp.storage[ps].nbytes for ps, _, _ in var_slots)
+        shell = shells.get(vlens)
+        if shell is None:
+            with torch.inference_mode(False):
+                mt = dict(fixed_meta)
+                for (ps, _, _), vl in zip(var_slots, vlens, strict=True):
+                    mt[ps] = torch.empty((vl,), dtype=torch.uint8, device="meta")
+                shell = wtype.from_storage(mt, meta)
+            shells[vlens] = shell
+        if cpu_names:
+            cpu_slots = {
+                sn: read_bounded_cpu_slot(
+                    sp.storage[sn], f"{name}.{sn}", require_frozen_cpu=True
+                )
+                for sn in cpu_names
+                if sn in sp.storage
+            }
+            if cpu_slots:
+                shell.validate_cpu_slots(cpu_slots)
+
+
+def _align_quantized_column(name: str, specs: Sequence[QuantizedSpec]) -> list[QuantizedSpec]:
+    """Validate format/metadata parity and auto-align mixed storage layouts (e.g. uniform + variable-row)."""
+    wtype, meta = specs[0].wrapper_type, dict(specs[0].metadata)
+    if not (isinstance(wtype, type) and issubclass(wtype, QuantizedWeight)) or not specs[0].storage:
+        raise TypeError(f"Projection {name!r} must use a QuantizedWeight subclass with non-empty storage.")
+    for idx, sp in enumerate(specs[1:], start=1):
+        if sp.wrapper_type is not wtype or sp.metadata != meta:
+            raise ValueError(f"Item {idx} projection {name!r} is incompatible with item 0.")
+
+    var_map = dict(wtype.variable_storage_slots)
+    target = next(
+        (
+            sp
+            for sp in specs
+            if any(sn in var_map and len(sp.storage[sn].shape) == 1 for sn in sp.storage)
+        ),
+        specs[0],
+    )
+    target_keys = target.storage.keys()
+    aligned_list: list[QuantizedSpec] = []
+    for idx, sp in enumerate(specs):
+        aligned = sp
+        if aligned.storage.keys() != target_keys:
+            try:
+                aligned = aligned.align_storage_layout(target)
+            except (NotImplementedError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Item {idx} projection {name!r} storage layout is incompatible with item 0: {exc}"
+                ) from exc
+            if aligned.storage.keys() != target_keys:
+                raise ValueError(f"Item {idx} projection {name!r} is incompatible with item 0.")
+        aligned_list.append(aligned)
+    return aligned_list
+
+
+def _process_quantized_column(
+    name: str,
+    specs: Sequence[QuantizedSpec],
+    offset: int,
+    num_tables: int,
+    item_fixed: list[list[tuple[int, WeightSource]]],
+    item_vars: list[list[WeightSource]],
+) -> tuple[_QuantizedProjectionLayout, int, int]:
+    aligned = _align_quantized_column(name, specs)
+    wtype, meta, slot_keys = aligned[0].wrapper_type, dict(aligned[0].metadata), tuple(aligned[0].storage)
+
+    var_map = dict(wtype.variable_storage_slots)
+    fixed_fields: list[tuple[str, PackedField]] = []
+    var_slots: list[tuple[str, str, int]] = []
+    for sn in slot_keys:
+        col = [sp.storage[sn] for sp in aligned]
+        if sn in var_map and len(col[0].shape) == 1:
+            for i, s in enumerate(col):
+                dt, sh = s.dtype, tuple(s.shape)
+                if dt is not torch.uint8 or len(sh) != 1 or sh[0] <= 0:
+                    raise ValueError(f"Item {i} variable slot {name}.{sn!r} must be non-empty 1-D uint8.")
+            var_slots.append((sn, var_map[sn], num_tables))
+            num_tables += 1
+            for i, s in enumerate(col):
+                item_vars[i].append(s)
+        else:
+            fspec = _infer_plain_field(f"{name}.{sn}", col, offset)
+            fixed_fields.append((sn, fspec))
+            offset = align_up(offset + fspec.nbytes)
+            for i, s in enumerate(col):
+                item_fixed[i].append((fspec.offset, s))
+
+    _validate_quantized_column_items(name, wtype, meta, aligned, fixed_fields, var_slots)
+    layout = _QuantizedProjectionLayout(
+        name, wtype, MappingProxyType(meta), tuple(fixed_fields), tuple(var_slots)
+    )
+    return layout, offset, num_tables
+
+
+def _infer_and_validate_items(
+    items: Sequence[Mapping[str, CheckpointValue]],
+) -> tuple[_WeightRecordSchema, list[_ValidatedWeightItem]]:
+    """Single-pass packed schema inference, `meta`/CPU slot validation, and item normalization."""
+    if not items:
+        raise ValueError("items must contain at least one item mapping.")
+    first_keys = tuple(items[0].keys())
+    if not first_keys:
+        raise ValueError("Item mappings must contain at least one field.")
+    for idx, item in enumerate(items[1:], start=1):
+        if item.keys() != items[0].keys():
+            raise ValueError(f"Item {idx} field keys {sorted(item)} != item 0 keys {sorted(first_keys)}.")
+
+    n = len(items)
+    item_fixed: list[list[tuple[int, WeightSource]]] = [[] for _ in range(n)]
+    item_vars: list[list[WeightSource]] = [[] for _ in range(n)]
+    entries: list[PackedField | _QuantizedProjectionLayout] = []
+    offset = 0
+    num_tables = 0
+
+    for name in first_keys:
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"Field name must be a non-empty str; got {name!r}.")
+        if isinstance(items[0][name], (QuantizedSpec, QuantizedWeight)):
+            specs = [_normalize_quantized(it[name], f"Item {i} field {name!r}") for i, it in enumerate(items)]
+            proj, offset, num_tables = _process_quantized_column(
+                name, specs, offset, num_tables, item_fixed, item_vars
+            )
+            entries.append(proj)
+        else:
+            plains = [_require_plain(it[name], f"Item {i} field {name!r}") for i, it in enumerate(items)]
+            fspec = _infer_plain_field(name, plains, offset)
+            offset = align_up(offset + fspec.nbytes)
+            for i, s in enumerate(plains):
+                item_fixed[i].append((fspec.offset, s))
+            entries.append(fspec)
+
+    stride = max(FIELD_ALIGN, align_up(offset))
+    schema = _WeightRecordSchema(tuple(entries), stride, num_tables)
+    with torch.inference_mode(False):
+        _make_weight_views(
+            torch.empty((2, stride), dtype=torch.uint8, device="meta"),
+            schema,
+            payload_arenas=tuple(
+                torch.empty((256,), dtype=torch.uint8, device="meta") for _ in range(num_tables)
+            ),
+            slot_offsets=tuple(
+                torch.empty((2,), dtype=torch.int64, device="meta") for _ in range(num_tables)
+            ),
+        )
+
+    validated = [
+        _ValidatedWeightItem(
+            tuple(fixed_raw),
+            tuple(vars_raw),
+            tuple(align_up(psrc.nbytes) for psrc in vars_raw),
+        )
+        for fixed_raw, vars_raw in zip(item_fixed, item_vars, strict=True)
+    ]
+    return schema, validated
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,13 +472,13 @@ def _unbind_slice_source(full_name: str, src: CheckpointValue | None) -> tuple[C
     return src.unbind(dim=0)
 
 
-def _schema_grouping_key(schema: WeightRecordSchema) -> tuple[object, ...]:
+def _schema_grouping_key(schema: _WeightRecordSchema) -> tuple[object, ...]:
     parts: list[object] = [schema.record_stride, schema.num_offset_tables]
     for e in schema.entries:
         if isinstance(e, PackedField):
             parts.append(("plain", e.name, e.dtype, e.shape, e.offset))
         else:
-            assert isinstance(e, QuantizedProjectionLayout)
+            assert isinstance(e, _QuantizedProjectionLayout)
             meta = tuple(sorted((k, repr(v)) for k, v in e.metadata.items()))
             fixed = tuple((sn, f.dtype, f.shape, f.offset) for sn, f in e.fixed_slot_fields)
             parts.append(("quant", e.name, e.wrapper_type, meta, fixed, e.variable_slots))
@@ -179,7 +486,7 @@ def _schema_grouping_key(schema: WeightRecordSchema) -> tuple[object, ...]:
 
 
 def _group_tiers(
-    validated: Sequence[ValidatedWeightItem], *, tolerance: float, pinned_ids: Sequence[int] = ()
+    validated: Sequence[_ValidatedWeightItem], *, tolerance: float, pinned_ids: Sequence[int] = ()
 ) -> tuple[_TierSpec, ...]:
     pinned_set = set(pinned_ids)
     exact_map: dict[tuple[int, ...], list[int]] = {}
@@ -299,12 +606,13 @@ class _SlicePool:
     def __init__(
         self,
         host: HostStore,
-        schema: WeightRecordSchema,
-        validated: Sequence[ValidatedWeightItem],
+        schema: _WeightRecordSchema,
+        validated: Sequence[_ValidatedWeightItem],
         *,
         device: torch.device,
         tickets: TicketRing,
         max_active: int,
+        num_modules: int,
         pinned_ids: Sequence[int] = (),
         max_module_items: int | None = None,
         tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
@@ -312,6 +620,7 @@ class _SlicePool:
         self._pool_id = next(_POOL_ID_COUNTER)
         self.host, self.device, self.tickets, self.schema = host, device, tickets, schema
         self.num_items = len(validated)
+        self._decay = _DEFAULT_DECAY ** (1.0 / require_pos_int(num_modules, "num_modules"))
         self._max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
         self._max_ctrl_items = max(
             self._max_active,
@@ -358,11 +667,10 @@ class _SlicePool:
         total_res = sum(res_counts)
         total_slots = total_res + self._max_active
         num_tables = self.schema.num_offset_tables
-        total = total_slots * self.schema.record_stride + slot_directory_dir_bytes(
+        total = total_slots * self.schema.record_stride + _slot_directory_dir_bytes(
             self.num_items,
             total_res,
             self._max_active,
-            policy="ewma",
             has_item_tier=self._has_item_tier(),
             num_tiers=len(self._tiers),
         )
@@ -503,7 +811,7 @@ class _SlicePool:
             dev_offsets = tuple(
                 torch.tensor(offs, dtype=torch.int64, device=self.device) for offs in dev_offsets_host
             )
-            views = make_weight_views(
+            views = _make_weight_views(
                 dev_fixed, self.schema, payload_arenas=dev_payloads, slot_offsets=dev_offsets
             )
         return [dev_fixed, *dev_payloads], dev_offsets, dev_offsets_host, views
@@ -645,8 +953,8 @@ class _SlicePool:
                 (
                     *dev_slabs, *dev_offsets, *(t for t in rt.item_bytes_gpu if t is not None),
                     rt.miss_items_gpu, rt.dst_slots_gpu, rt.num_misses_gpu, *rt.wave_maps,
-                ),
-                directories=(directory,),
+                    *directory.directory_tensors(), directory.item_tier,
+                )
             )
             return _LoadedSliceState(dev_slabs, dev_offsets, dev_offsets_host, views, rt, vram)
         except BaseException:
@@ -712,7 +1020,7 @@ class _SlicePool:
         compiling = torch.compiler.is_compiling()
         if st.offload is not None:
             base = (
-                make_weight_views(
+                _make_weight_views(
                     st.dev_slabs[0], self.schema, payload_arenas=st.dev_slabs[1:], slot_offsets=st.dev_offsets
                 )
                 if compiling
@@ -723,7 +1031,7 @@ class _SlicePool:
             base = (
                 st.views
                 if lo == 0 and hi == self.num_items and not compiling
-                else make_weight_views(
+                else _make_weight_views(
                     st.dev_slabs[0][lo:hi],
                     self.schema,
                     payload_arenas=st.dev_slabs[1:],
@@ -852,7 +1160,7 @@ class _SlicePool:
         lo, hi = span.item_offset, span.item_offset + span.item_count
         plan = cache_plan_waves_(
             ids, rt.directory, item_offset=lo, item_count=span.item_count,
-            update_stats=True, decay=_DEFAULT_DECAY,
+            update_stats=True, decay=self._decay,
             out_miss_items=rt.miss_items_gpu, out_num_misses=rt.num_misses_gpu,
         )
         max_misses = min(int(ids.numel()), span.offloadable_count)
@@ -932,7 +1240,7 @@ class _SlicePool:
             if ids.numel() <= self._max_active:
                 plan = cache_plan_fetch_(
                     ids, rt.directory, item_offset=span.item_offset, item_count=span.item_count,
-                    promote=promote, max_promote=_DEFAULT_MAX_PROMOTE, decay=_DEFAULT_DECAY,
+                    promote=promote, max_promote=_DEFAULT_MAX_PROMOTE, decay=self._decay,
                     hysteresis=_DEFAULT_HYSTERESIS, out_miss_items=rt.miss_items_gpu,
                     out_dst_slots=rt.dst_slots_gpu, out_num_misses=rt.num_misses_gpu,
                 )
@@ -1042,7 +1350,7 @@ def _validate_slice_module(
     entries: Sequence[_SliceEntry],
     pinned_slices: tuple[int, ...],
     param_names: set[str],
-) -> tuple[WeightRecordSchema, list[ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]:
+) -> tuple[_WeightRecordSchema, list[_ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]:
     if not entries:
         raise ValueError(f"offload_slices module {sl_path!r} must have at least 1 bound weight in weights.")
     per_field: list[tuple[str, tuple[CheckpointValue, ...]]] = []
@@ -1068,7 +1376,7 @@ def _validate_slice_module(
             raise ValueError(
                 f"pinned_slices entry ({idx}) out of range [0, {slice_count}) for offload_slices module {sl_path!r}."
             )
-    schema, mod_validated = infer_and_validate_items(
+    schema, mod_validated = _infer_and_validate_items(
         [{rel: slices[i] for rel, slices in per_field} for i in range(slice_count)]
     )
     return schema, mod_validated, tuple(rel_targets), tuple(aliases)
@@ -1091,8 +1399,8 @@ def build_slice_pools(
     grouped: dict[
         tuple[object, ...],
         tuple[
-            WeightRecordSchema,
-            list[tuple[nn.Module, list[ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]],
+            _WeightRecordSchema,
+            list[tuple[nn.Module, list[_ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]],
         ],
     ] = {}
     for (sl_mod, sl_path), entries in zip(expanded_slices, slice_entries, strict=True):
@@ -1107,7 +1415,7 @@ def build_slice_pools(
     bindings: dict[int, _SliceBinding] = {}
     try:
         for group_schema, mod_group in grouped.values():
-            pool_validated: list[ValidatedWeightItem] = []
+            pool_validated: list[_ValidatedWeightItem] = []
             pool_pinned: list[int] = []
             mod_records: list[tuple[nn.Module, _SliceModuleSpan, tuple[_SliceTarget, ...]]] = []
             max_mod_items = 0
@@ -1121,6 +1429,7 @@ def build_slice_pools(
             pool = _SlicePool(
                 host, group_schema, pool_validated, device=device, tickets=tickets,
                 max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,
+                num_modules=len(mod_group),
             )
             pools.append(pool)
             for sl_mod, span, mod_rel_targets in mod_records:

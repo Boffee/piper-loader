@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -266,6 +267,8 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     assert loader.vram_bytes <= loader.min_vram_bytes
     assert shell.layers[0].experts.gate_up.shape == shell.layers[1].experts.gate_up.shape
     assert shell.layers[0].experts.gate_up.shape[1:] != shell.layers[2].experts.gate_up.shape[1:]
+    for n in (2, 6):
+        assert list(stream_slices(shell.layers[0].experts, loader, torch.empty((n,), dtype=torch.int32, device="meta")))
 
     # Mid budget: whole blocks promote BEFORE slice pools consume surplus.
     block_bytes = sum(p.nbytes for p in ref.layers[0].attn.parameters())
@@ -875,3 +878,75 @@ def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypat
         _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
     assert loader.rebalance(max_promotions=1, hysteresis=0.0) == 1
     loader.close()
+
+
+@GPU
+def test_gpu_offload_slices_cross_layer_decay_no_layer_bias(tmp_path: Path) -> None:
+    """Shared pools scale EWMA decay per pool across decode and wave paths without layer bias."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(350)
+    num_e, pinned_idx = 3, 2
+
+    def _build() -> nn.ModuleDict:
+        return nn.ModuleDict(
+            {
+                "big": nn.ModuleList([_MoeExperts(num_e, 128, 128, dtype=torch.bfloat16) for _ in range(20)]),
+                "small": nn.ModuleList([_MoeExperts(num_e, 128, 192, dtype=torch.bfloat16) for _ in range(4)]),
+            }
+        )
+
+    ref = _build()
+    ckpt = tmp_path / "decay_multi_pool.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _build()
+    big, small = shell["big"], shell["small"]
+    assert isinstance(big, nn.ModuleList) and isinstance(small, nn.ModuleList)
+    with ModelLoader(
+        shell, idx, host=host, device=device, offload_slices=(big, small), max_active=2, pinned_slices=(pinned_idx,)
+    ) as loader:
+        loader.load(vram_bytes=(loader.min_vram_bytes + loader.full_vram_bytes) // 2)
+        assert loader.is_offloaded
+
+        ids_dec_equal = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        ids_wave_equal = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device)
+        ids_warm_4x = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device)
+        ids_pinned = torch.tensor([pinned_idx], dtype=torch.int32, device=device)
+        ids_e0 = torch.tensor([0], dtype=torch.int32, device=device)
+        ids_e1 = torch.tensor([1], dtype=torch.int32, device=device)
+
+        def _touch(mods: Iterable[nn.Module], ids: torch.Tensor, steps: int = 1) -> None:
+            for _ in range(steps):
+                for mod in mods:
+                    list(stream_slices(mod, loader, ids, promote=False))
+
+        with torch.inference_mode():
+            # 1. Equal hit rates across all 20 layers produce zero layer bias on both decode and wave paths.
+            for ids_eq in (ids_dec_equal, ids_wave_equal):
+                loader.reset_scores()
+                _touch(big, ids_eq, steps=5)
+                assert loader.rebalance(max_promotions=4, hysteresis=1.05) == 0
+
+            # 2. 20-layer pool decays at ~0.99 per pass (not 0.99**20): 4-hit residents survive 10 idle passes
+            # against a 1-hit newcomer, while a 5-hit newcomer promotes cleanly.
+            loader.reset_scores()
+            _touch(big[:-1], ids_warm_4x)
+            _touch(big, ids_pinned, steps=10)
+            _touch((big[-1],), ids_e0)
+            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 0
+            _touch((big[-1],), ids_e0, steps=4)
+            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 1
+
+            # 3. Distinct 4-layer pool scales by its own num_modules=4 (neither unscaled 0.99 nor big's 20):
+            # 2-hit residents survive 40 idle passes (~1.33 vs 1.0) and yield after 80 idle passes (~0.89 vs 1.0).
+            loader.reset_scores()
+            _touch(small[:-1], ids_dec_equal, steps=2)
+            _touch(small, ids_pinned, steps=40)
+            _touch((small[-1],), ids_e0)
+            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 0
+            _touch(small, ids_pinned, steps=40)
+            _touch((small[-1],), ids_e1)
+            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -13,6 +14,7 @@ import torch
 from piper_kernels.weights import QuantizedWeight, SlotSpan
 
 from . import _core
+from ._packing import align_up, require_bool, require_int, require_nonneg_int, require_pos_int
 from .checkpoint import FileSlice, QuantizedSpec, read_bounded_cpu_slot, torch_dtype_from_name
 from .host_store import (
     GpuRuntime,
@@ -23,7 +25,6 @@ from .host_store import (
 )
 
 _DEFAULT_STAGING_BYTES = 4 * 1024 * 1024
-_FIELD_ALIGN = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,12 +69,6 @@ class _PreparedOut:
 _INT_INDEX_DTYPES: frozenset[torch.dtype] = frozenset(
     {torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8}
 )
-
-
-def _require_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int; got {type(value).__name__}.")
-    return value
 
 
 def _check_strided_storage(tensor: torch.Tensor, name: str) -> None:
@@ -150,7 +145,7 @@ def _normalize_indices(indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
         return idx
     if isinstance(indices, (str, bytes, bytearray)) or not isinstance(indices, Sequence):
         raise TypeError("indices must be a 1-D CPU integer Tensor or Sequence[int].")
-    return torch.tensor([_require_int(x, "index") for x in indices], dtype=torch.int64, device="cpu")
+    return torch.tensor([require_int(x, "index") for x in indices], dtype=torch.int64, device="cpu")
 
 
 def _resolve_row_table_tickets(
@@ -158,6 +153,8 @@ def _resolve_row_table_tickets(
     host: HostStore | None,
     tickets: TicketRing | None,
 ) -> TicketRing | None:
+    if device.type == "meta":
+        return None
     if device.type == "cuda":
         if host is not None and host.runtime.backend == "fake":
             raise ValueError("CUDA/HIP RowTable requires a real GpuRuntime.")
@@ -189,7 +186,7 @@ def _packed_field_offsets(fields: Sequence[_QuantizedFieldLayout], num_rows: int
     for i, f in enumerate(fields):
         offs.append(cursor)
         end = cursor + num_rows * f.row_bytes
-        cursor = (end + _FIELD_ALIGN - 1) & ~(_FIELD_ALIGN - 1) if i + 1 < len(fields) else end
+        cursor = align_up(end) if i + 1 < len(fields) else end
     return tuple(offs), cursor
 
 
@@ -428,14 +425,11 @@ class RowTable:
             raise ValueError(
                 "slices must contain only FileSlice or only QuantizedSpec items (cannot mix types)."
             )
-        if not isinstance(direct_io, bool):
-            raise TypeError(f"direct_io must be a bool; got {type(direct_io).__name__}.")
-        cb = _require_int(cache_bytes, "cache_bytes")
-        sb = _require_int(staging_bytes, "staging_bytes")
-        if cb < 0:
-            raise ValueError(f"cache_bytes must be >= 0; got {cb}.")
-        if sb <= 0:
-            raise ValueError(f"staging_bytes must be > 0; got {sb}.")
+        require_bool(direct_io, "direct_io")
+        cb = require_nonneg_int(cache_bytes, "cache_bytes")
+        if cb > sys.maxsize:
+            raise ValueError("cache_bytes exceeds isize::MAX")
+        sb = require_pos_int(staging_bytes, "staging_bytes")
 
         self.device: torch.device = torch.device("cpu") if device is None else resolve_device(device)
         if self.device.type not in ("cpu", "cuda", "meta"):
@@ -451,6 +445,7 @@ class RowTable:
 
         self._quant: _QuantizedTableLayout | None = None
         self._shared_dev: Mapping[str, torch.Tensor] | None = None
+        eff_cache_bytes = 0 if self.device.type == "meta" else cb
         if is_quant:
             q_specs = [s for s in raw_list if isinstance(s, QuantizedSpec)]
             raw_fields, logical_shape, logical_dtype, wtype, meta0, q_fields, shared_cpu = (
@@ -462,7 +457,7 @@ class RowTable:
                 raw_fields,
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
-                cache_bytes=cb,
+                cache_bytes=eff_cache_bytes,
                 staging_bytes=sb,
             )
             self._quant = _QuantizedTableLayout(
@@ -480,7 +475,7 @@ class RowTable:
                 [[s._raw for s in f_slices]],
                 tickets=None if self.tickets is None else self.tickets._raw,
                 direct_io=direct_io,
-                cache_bytes=cb,
+                cache_bytes=eff_cache_bytes,
                 staging_bytes=sb,
             )
             self._shape = tuple(self._raw.shape)
@@ -691,9 +686,7 @@ class RowTable:
 
     def alloc_staging(self, n_rows: int) -> torch.Tensor:
         """Allocate a reusable output staging buffer (`QuantizedWeight` if quantized, dense `Tensor` otherwise)."""
-        count = _require_int(n_rows, "n_rows")
-        if count < 0:
-            raise ValueError(f"n_rows must be >= 0; got {count}.")
+        count = require_nonneg_int(n_rows, "n_rows")
         return self._prepare_out(count, None).out
 
     def materialize(

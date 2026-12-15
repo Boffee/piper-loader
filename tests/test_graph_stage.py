@@ -74,8 +74,6 @@ def test_graph_stager_cpu_indexed_keep_alive_and_error_latching(tmp_path: Path) 
     stager.stage_indexed_chunk(1, 2, gid, 0, 0, 2)
     with pytest.raises(RuntimeError, match="out of range"):
         stager.check_error()
-    assert stager.take_error() is not None
-    stager.check_error()
 
     del b0, b1
     gc.collect()

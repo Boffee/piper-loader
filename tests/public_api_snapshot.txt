@@ -106,7 +106,7 @@ class MappedHostBuffer:
 class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), table_cache_bytes: int = 0, tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int

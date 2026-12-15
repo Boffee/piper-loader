@@ -24,6 +24,8 @@ from piper_kernels.weights import (
 )
 
 from . import _core
+from ._packing import require_int as _require_int
+from ._packing import require_nonneg_int as _require_nonneg_int
 
 # Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
 # Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
@@ -59,19 +61,6 @@ def torch_dtype_from_name(name: str) -> torch.dtype:
         return _DTYPE_BY_NAME[name]
     except KeyError as exc:
         raise ValueError(f"Unsupported torch dtype name: {name!r}") from exc
-
-
-def _require_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int; got {type(value).__name__}.")
-    return value
-
-
-def _require_nonneg_int(value: object, name: str) -> int:
-    iv = _require_int(value, name)
-    if iv < 0:
-        raise ValueError(f"{name} must be >= 0; got {iv}.")
-    return iv
 
 
 def _normalize_dim(dim: int, ndim: int) -> int:
