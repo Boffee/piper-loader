@@ -21,6 +21,7 @@ const MAX_GAP_BYTES: u64 = 64 * 1024;
 const MAX_CACHED_HANDLES: usize = 32;
 
 /// One file-backed read target inside [`DirectFileReader::read_scatter_into`].
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ScatterRead {
     pub(crate) fp: Arc<FileFingerprint>,
@@ -237,6 +238,7 @@ impl DirectFileReader {
     /// Execute a batch of file-backed reads into disjoint ranges of `dst` in parallel
     /// via [`IoPool::global()`], sorting and coalescing nearby spans per shard while
     /// opening and verifying each unique shard at most once per batch.
+    #[cfg(test)]
     pub(crate) fn read_scatter_into(&self, dst: &mut [u8], reads: &[ScatterRead]) -> Result<()> {
         self.read_scatter_inner(
             dst,

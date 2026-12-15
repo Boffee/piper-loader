@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
     DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_RING_CAPACITY, DEFAULT_SLAB_BYTES,
     DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob, GpuBackendKind,
-    GpuRuntime, HostStore, HostStoreConfig, IndexedFileTensor, IndexedFileTensorConfig,
-    LoaderError, MappedHostBuffer, PackedField, PackedFieldSource, SafetensorsIndex, SliceLayout,
-    StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
+    GpuRuntime, GraphStager, HostBufferSpan, HostStore, HostStoreConfig, IndexedFileTensor,
+    IndexedFileTensorConfig, IndexedTableSpec, LoaderError, MappedHostBuffer, PackedField,
+    PackedFieldSource, SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, TicketRing,
+    WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -324,6 +325,11 @@ impl PyGpuRuntime {
         }
     }
 
+    #[getter]
+    fn supports_host_func(&self) -> bool {
+        self.inner.supports_host_func()
+    }
+
     fn is_stream_capturing(&self, stream: usize) -> PyResult<bool> {
         self.inner
             .is_stream_capturing(StreamHandle(stream))
@@ -385,6 +391,16 @@ impl PyGpuRuntime {
         Ok(())
     }
 
+    fn fake_set_supports_host_func(&self, supported: bool) -> PyResult<()> {
+        self.require_fake()?.set_supports_host_func(supported);
+        Ok(())
+    }
+
+    fn fake_set_fail_host_func(&self, fail: bool) -> PyResult<()> {
+        self.require_fake()?.set_fail_host_func(fail);
+        Ok(())
+    }
+
     fn fake_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.require_fake()?.stats();
         let d = PyDict::new(py);
@@ -403,6 +419,7 @@ impl PyGpuRuntime {
         d.set_item("mapped_frees", st.mapped_frees)?;
         d.set_item("live_mapped_allocs", st.live_mapped_allocs)?;
         d.set_item("enabled_peer_pairs", st.enabled_peer_pairs)?;
+        d.set_item("host_func_calls", st.host_func_calls)?;
         Ok(d)
     }
 }
@@ -1110,6 +1127,228 @@ impl PyIndexedFileTensor {
     }
 }
 
+// --- Unified CUDA/HIP Graph Host-Node Stager --------------------------------
+
+type PyIndexedTableArg = (Vec<u64>, usize, (usize, usize), (usize, usize));
+
+#[pyclass(name = "GraphStager")]
+struct PyGraphStager {
+    inner: Arc<GraphStager>,
+    keep_alive: Mutex<(HashSet<usize>, Vec<Py<PyAny>>)>,
+}
+
+impl PyGraphStager {
+    fn retain(&self, objs: Vec<Py<PyAny>>) {
+        if self.inner.is_synced() {
+            return;
+        }
+        let mut guard = self
+            .keep_alive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.is_synced() {
+            return;
+        }
+        for obj in objs {
+            if guard.0.insert(obj.as_ptr() as usize) {
+                guard.1.push(obj);
+            }
+        }
+    }
+
+    fn release_keep_alive(&self) {
+        let dropped = {
+            let mut guard = self
+                .keep_alive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0.clear();
+            std::mem::take(&mut guard.1)
+        };
+        drop(dropped);
+    }
+}
+
+impl Drop for PyGraphStager {
+    fn drop(&mut self) {
+        if self.inner.is_synced() {
+            return;
+        }
+        let stager = Arc::clone(&self.inner);
+        let res = Python::try_attach(|py| py.detach(move || stager.close()))
+            .unwrap_or_else(|| self.inner.close());
+        if res.is_err() {
+            // Tier-1 leak-over-UAF: if GPU sync failed on Drop, retain stager + buffers.
+            std::mem::forget(Arc::clone(&self.inner));
+            let leaked = {
+                let mut guard = self
+                    .keep_alive
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.0.clear();
+                std::mem::take(&mut guard.1)
+            };
+            std::mem::forget(leaked);
+        }
+    }
+}
+
+#[pymethods]
+impl PyGraphStager {
+    #[new]
+    #[pyo3(signature = (host, device_id = None))]
+    fn new(host: &PyHostStore, device_id: Option<i32>) -> PyResult<Self> {
+        let inner = GraphStager::new(Arc::clone(&host.inner), device_id).map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+            keep_alive: Mutex::new((HashSet::new(), Vec::new())),
+        })
+    }
+
+    #[getter]
+    fn device_id(&self) -> i32 {
+        self.inner.device_id()
+    }
+
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_indexed(
+        &self,
+        num_items: usize,
+        miss_items_ptr: usize,
+        miss_items_len: usize,
+        num_misses_ptr: usize,
+        tables: Vec<PyIndexedTableArg>,
+        keep_alive: Vec<Py<PyAny>>,
+    ) -> PyResult<usize> {
+        let specs = tables
+            .into_iter()
+            .map(
+                |(wids, bounce_stride, (ptr0, ptr1), (nbytes0, nbytes1))| IndexedTableSpec {
+                    wids: wids.into_iter().map(WeightId).collect(),
+                    bounce_stride,
+                    bounce_slots: [
+                        HostBufferSpan {
+                            ptr: ptr0 as *mut u8,
+                            nbytes: nbytes0,
+                        },
+                        HostBufferSpan {
+                            ptr: ptr1 as *mut u8,
+                            nbytes: nbytes1,
+                        },
+                    ],
+                },
+            )
+            .collect();
+        // SAFETY: Python caller passes initialized backing pinned/host tensors in `keep_alive`,
+        // retained inside `PyGraphStager` until `close()` synchronizes GPU work and drains callbacks.
+        let gid = unsafe {
+            self.inner
+                .register_indexed(
+                    num_items,
+                    miss_items_ptr as *const i32,
+                    miss_items_len,
+                    num_misses_ptr as *const i32,
+                    specs,
+                )
+                .map_err(to_py_err)?
+        };
+        self.retain(keep_alive);
+        Ok(gid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_indexed_chunk(
+        &self,
+        py: Python<'_>,
+        stream: usize,
+        host_stream: usize,
+        group_id: usize,
+        chunk_idx: usize,
+        miss_start: usize,
+        miss_len: usize,
+    ) -> PyResult<()> {
+        let stager = Arc::clone(&self.inner);
+        // SAFETY: Python caller passes valid streams on `device_id` and keeps captured graphs idle before close.
+        py.detach(move || unsafe {
+            stager.stage_indexed_chunk(
+                StreamHandle(stream),
+                StreamHandle(host_stream),
+                group_id,
+                chunk_idx,
+                miss_start,
+                miss_len,
+            )
+        })
+        .map_err(to_py_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_batch(
+        &self,
+        py: Python<'_>,
+        stream: usize,
+        host_stream: usize,
+        weight_ids: Vec<u64>,
+        dst_gpu_ptrs: Vec<usize>,
+        bounce_ptrs: (usize, usize),
+        bounce_nbytes: (usize, usize),
+        keep_alive: Vec<Py<PyAny>>,
+    ) -> PyResult<()> {
+        if self.inner.is_closed() {
+            return Err(PyRuntimeError::new_err("GraphStager is closed"));
+        }
+        // Retain bounce buffers BEFORE detaching GIL so concurrent `close()` (while GPU sync is
+        // still pending or failed) or partial mid-loop failures can never drop them prematurely.
+        self.retain(keep_alive);
+        let stager = Arc::clone(&self.inner);
+        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
+        // SAFETY: Bounce buffers are retained on `PyGraphStager` until `close()` succeeds (or
+        // leaked on sync failure in `Drop`); caller passes live GPU destination pointers.
+        py.detach(move || unsafe {
+            let bounce = [
+                HostBufferSpan {
+                    ptr: bounce_ptrs.0 as *mut u8,
+                    nbytes: bounce_nbytes.0,
+                },
+                HostBufferSpan {
+                    ptr: bounce_ptrs.1 as *mut u8,
+                    nbytes: bounce_nbytes.1,
+                },
+            ];
+            stager.stage_batch(
+                StreamHandle(stream),
+                StreamHandle(host_stream),
+                &wids,
+                &dst_gpu_ptrs,
+                bounce,
+            )
+        })
+        .map_err(to_py_err)
+    }
+
+    fn check_error(&self) -> PyResult<()> {
+        self.inner.check_error().map_err(to_py_err)
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.inner.take_error()
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let stager = Arc::clone(&self.inner);
+        let res = py.detach(move || stager.close());
+        if res.is_ok() {
+            self.release_keep_alive();
+        }
+        res.map_err(to_py_err)
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
@@ -1122,6 +1361,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMappedHostBuffer>()?;
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
+    m.add_class::<PyGraphStager>()?;
     m.add_class::<PyGatherJob>()?;
     m.add_class::<PyIndexedFileTensor>()?;
     Ok(())

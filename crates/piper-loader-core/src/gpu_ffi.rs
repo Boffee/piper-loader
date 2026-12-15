@@ -38,6 +38,14 @@ pub enum GpuBackendKind {
     Fake,
 }
 
+/// C ABI callback signature for `cudaLaunchHostFunc` and `hipLaunchHostFunc`.
+///
+/// Targets 64-bit Linux and 64-bit Windows (`x86_64` / `aarch64`), where `"C"` matches both
+/// `CUDART_CB` (`__stdcall` on x64 is the unified Microsoft x64 ABI) and `hipHostFn_t`.
+/// Callbacks MUST NOT invoke any CUDA/HIP runtime or driver API functions and MUST NOT
+/// unwind across the C FFI boundary.
+pub type HostFuncCallback = unsafe extern "C" fn(*mut c_void);
+
 /// Minimal stream/event/DMA runtime contract shared across CUDA, ROCm/HIP, and
 /// the deterministic CPU `FakeGpuRuntime`.
 ///
@@ -116,6 +124,26 @@ pub trait GpuRuntime: Send + Sync {
     /// # Safety
     /// `host_ptr` must be a live allocation returned by `host_alloc_mapped`.
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize>;
+
+    /// Whether this runtime resolved `{cuda,hip}LaunchHostFunc` (always `true` for
+    /// [`FakeGpuRuntime`] unless disabled in tests).
+    fn supports_host_func(&self) -> bool;
+
+    /// Enqueue a native host callback on `stream` (capturable as a CUDA/HIP Graph Host Node).
+    ///
+    /// # Safety
+    /// - `stream` must be `0` or a live stream handle on the active device.
+    /// - `callback` must never call any CUDA/HIP runtime or driver API and must never unwind
+    ///   across the C FFI boundary.
+    /// - `user_data` must remain valid for every execution of `callback` (including repeated
+    ///   CUDA/HIP Graph replays) until all streams and graphs referencing this launch have been
+    ///   synchronized or destroyed.
+    unsafe fn launch_host_func(
+        &self,
+        stream: StreamHandle,
+        callback: HostFuncCallback,
+        user_data: *mut c_void,
+    ) -> Result<()>;
 }
 
 /// Minimum alignment required by `piper_kernels.collectives.CollectiveMailbox` (128 bytes).
@@ -288,6 +316,7 @@ type FnStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) 
 type FnStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnStreamQuery = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnStreamIsCapturing = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnLaunchHostFunc = unsafe extern "C" fn(*mut c_void, HostFuncCallback, *mut c_void) -> c_int;
 type FnGetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
 type FnSetDevice = unsafe extern "C" fn(c_int) -> c_int;
 type FnDeviceSynchronize = unsafe extern "C" fn() -> c_int;
@@ -312,6 +341,7 @@ struct GpuSymbols {
     stream_synchronize: FnStreamSynchronize,
     stream_query: FnStreamQuery,
     stream_is_capturing: Option<FnStreamIsCapturing>,
+    launch_host_func: Option<FnLaunchHostFunc>,
     get_device: FnGetDevice,
     set_device: FnSetDevice,
     device_synchronize: FnDeviceSynchronize,
@@ -536,6 +566,7 @@ unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> 
             stream_synchronize: load_sym(lib, prefix, "StreamSynchronize")?,
             stream_query: load_sym(lib, prefix, "StreamQuery")?,
             stream_is_capturing: load_sym(lib, prefix, "StreamIsCapturing").ok(),
+            launch_host_func: load_sym(lib, prefix, "LaunchHostFunc").ok(),
             get_device: load_sym(lib, prefix, "GetDevice")?,
             set_device: load_sym(lib, prefix, "SetDevice")?,
             device_synchronize: load_sym(lib, prefix, "DeviceSynchronize")?,
@@ -793,6 +824,28 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.check_and_clear(code, "HostGetDevicePointer")?;
         Ok(dev_ptr as usize)
     }
+
+    fn supports_host_func(&self) -> bool {
+        self.syms.launch_host_func.is_some()
+    }
+
+    unsafe fn launch_host_func(
+        &self,
+        stream: StreamHandle,
+        callback: HostFuncCallback,
+        user_data: *mut c_void,
+    ) -> Result<()> {
+        let Some(func) = self.syms.launch_host_func else {
+            return Err(LoaderError::Gpu(format!(
+                "{:?} LaunchHostFunc symbol is unavailable on this runtime",
+                self.kind
+            )));
+        };
+        // SAFETY: Caller guarantees `stream` is valid on the active device, `callback` never calls
+        // any CUDA/HIP API or unwinds across FFI, and `user_data` outlives all invocations.
+        let code = unsafe { func(stream.0 as *mut c_void, callback, user_data) };
+        self.check_and_clear(code, "LaunchHostFunc")
+    }
 }
 
 // --- Deterministic CPU FakeGpuRuntime (for unit & integration tests) --------
@@ -814,6 +867,7 @@ pub struct FakeGpuStats {
     pub mapped_frees: u64,
     pub live_mapped_allocs: usize,
     pub enabled_peer_pairs: usize,
+    pub host_func_calls: u64,
 }
 
 struct FakeEventState {
@@ -833,11 +887,14 @@ pub struct FakeGpuRuntime {
     fail_host_unregister: AtomicBool,
     fail_enable_peer: AtomicBool,
     fail_device_sync: AtomicBool,
+    supports_host_func: AtomicBool,
+    fail_host_func: AtomicBool,
     fail_h2d_countdown: AtomicU64,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
     last_h2d_device: AtomicI32,
     last_event_device: AtomicI32,
     last_unregister_device: AtomicI32,
+    last_host_func_device: AtomicI32,
     next_event_id: AtomicUsize,
     h2d_calls: AtomicU64,
     h2d_bytes: AtomicU64,
@@ -851,6 +908,7 @@ pub struct FakeGpuRuntime {
     device_syncs: AtomicU64,
     mapped_allocs: AtomicU64,
     mapped_frees: AtomicU64,
+    host_func_calls: AtomicU64,
     events: Mutex<HashMap<EventHandle, FakeEventState>>,
     registered: Mutex<HashSet<usize>>,
     mapped_live: Mutex<HashMap<usize, usize>>,
@@ -874,11 +932,14 @@ impl FakeGpuRuntime {
             fail_host_unregister: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
             fail_device_sync: AtomicBool::new(false),
+            supports_host_func: AtomicBool::new(true),
+            fail_host_func: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
             current_devices: Mutex::new(HashMap::new()),
             last_h2d_device: AtomicI32::new(-1),
             last_event_device: AtomicI32::new(-1),
             last_unregister_device: AtomicI32::new(-1),
+            last_host_func_device: AtomicI32::new(-1),
             next_event_id: AtomicUsize::new(1),
             h2d_calls: AtomicU64::new(0),
             h2d_bytes: AtomicU64::new(0),
@@ -892,6 +953,7 @@ impl FakeGpuRuntime {
             device_syncs: AtomicU64::new(0),
             mapped_allocs: AtomicU64::new(0),
             mapped_frees: AtomicU64::new(0),
+            host_func_calls: AtomicU64::new(0),
             events: Mutex::new(HashMap::new()),
             registered: Mutex::new(HashSet::new()),
             mapped_live: Mutex::new(HashMap::new()),
@@ -913,6 +975,11 @@ impl FakeGpuRuntime {
     #[must_use]
     pub fn last_unregister_device(&self) -> i32 {
         self.last_unregister_device.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn last_host_func_device(&self) -> i32 {
+        self.last_host_func_device.load(Ordering::Acquire)
     }
 
     fn thread_device(&self) -> i32 {
@@ -958,6 +1025,14 @@ impl FakeGpuRuntime {
         self.fail_device_sync.store(fail, Ordering::Release);
     }
 
+    pub fn set_supports_host_func(&self, supported: bool) {
+        self.supports_host_func.store(supported, Ordering::Release);
+    }
+
+    pub fn set_fail_host_func(&self, fail: bool) {
+        self.fail_host_func.store(fail, Ordering::Release);
+    }
+
     /// Inject a one-shot failure on the `call_index`-th subsequent `memcpy_h2d_async`
     /// (`0` disables injection, `1` fails the very next H2D, `2` succeeds once then fails).
     pub fn set_fail_h2d_on_call(&self, call_index: u64) {
@@ -985,6 +1060,7 @@ impl FakeGpuRuntime {
             mapped_frees: self.mapped_frees.load(Ordering::Relaxed),
             live_mapped_allocs,
             enabled_peer_pairs,
+            host_func_calls: self.host_func_calls.load(Ordering::Relaxed),
         }
     }
 }
@@ -1247,6 +1323,33 @@ impl GpuRuntime for FakeGpuRuntime {
         }
         Ok(addr)
     }
+
+    fn supports_host_func(&self) -> bool {
+        self.supports_host_func.load(Ordering::Acquire)
+    }
+
+    unsafe fn launch_host_func(
+        &self,
+        _stream: StreamHandle,
+        callback: HostFuncCallback,
+        user_data: *mut c_void,
+    ) -> Result<()> {
+        if !self.supports_host_func.load(Ordering::Acquire) {
+            return Err(LoaderError::Gpu(
+                "fake runtime host_func support disabled".into(),
+            ));
+        }
+        if self.fail_host_func.load(Ordering::Acquire) {
+            return Err(LoaderError::Gpu("injected launch_host_func failure".into()));
+        }
+        self.last_host_func_device
+            .store(self.thread_device(), Ordering::Release);
+        self.host_func_calls.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller guarantees `callback` and `user_data` uphold the `launch_host_func`
+        // contract; executing synchronously models immediate completion on the fake CPU stream.
+        unsafe { callback(user_data) };
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1321,6 +1424,59 @@ mod tests {
 
         assert!(fake.stream_query(StreamHandle(0)).expect("query"));
         assert_eq!(fake.stats().stream_queries, 1);
+    }
+
+    #[test]
+    fn fake_launch_host_func_executes_and_respects_support_and_error_flags() {
+        unsafe extern "C" fn bump(ctx: *mut c_void) {
+            // SAFETY: Test passes a valid `&AtomicUsize` pointer.
+            let counter = unsafe { &*(ctx.cast::<AtomicUsize>()) };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let fake = FakeGpuRuntime::new();
+        assert!(fake.supports_host_func());
+        fake.set_device(2).expect("set_device");
+        let hits = AtomicUsize::new(0);
+        // SAFETY: `bump` never calls GPU APIs or unwinds, and `hits` lives on this stack frame.
+        unsafe {
+            fake.launch_host_func(
+                StreamHandle(7),
+                bump,
+                std::ptr::from_ref(&hits).cast::<c_void>().cast_mut(),
+            )
+            .expect("launch_host_func");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.stats().host_func_calls, 1);
+        assert_eq!(fake.last_host_func_device(), 2);
+
+        fake.set_fail_host_func(true);
+        let res_fail =
+            // SAFETY: Same valid callback/data as above; runtime injects error before invoking.
+            unsafe {
+                fake.launch_host_func(
+                    StreamHandle(7),
+                    bump,
+                    std::ptr::from_ref(&hits).cast::<c_void>().cast_mut(),
+                )
+            };
+        assert!(res_fail.is_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        fake.set_fail_host_func(false);
+        fake.set_supports_host_func(false);
+        assert!(!fake.supports_host_func());
+        let res_unsup =
+            // SAFETY: Same valid callback/data as above; unsupported returns error.
+            unsafe {
+                fake.launch_host_func(
+                    StreamHandle(7),
+                    bump,
+                    std::ptr::from_ref(&hits).cast::<c_void>().cast_mut(),
+                )
+            };
+        assert!(res_unsup.is_err());
     }
 
     #[test]

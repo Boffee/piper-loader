@@ -6,6 +6,10 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Added `GpuRuntime.supports_host_func` (`cudaLaunchHostFunc` / `hipLaunchHostFunc` dynamic
+  loader), lock-free slab pin/unpin outside `HostStore` cache locks, `HostStore::read_cpu_ranges`,
+  and the internal `_core.GraphStager` CUDA/HIP Graph Host-Node ping-pong staging engine for
+  4-tier `HostStore` offload (#64).
 - Added `ModelLoader.close()` and `ModelLoader.is_closed`: `close()` unloads GPU buffers and
   unregisters private CPU `WeightBacking::Memory` weight IDs from `HostStore` without touching
   shared file-backed `register_cached()` entries; `WeightCache` and dense `RegisteredQuantized`

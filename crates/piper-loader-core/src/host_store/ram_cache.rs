@@ -15,8 +15,15 @@ use super::bounce_ring::TicketLease;
 use super::slab_arena::{SlabArena, SlabSpan, checked_align_span};
 use super::{HostStoreConfig, HostStoreStats, WeightBacking, WeightId};
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{GpuRuntime, StreamHandle};
+use crate::gpu_ffi::StreamHandle;
+use crate::host_memory::AlignedRegion;
 use crate::ticket_ring::TicketRing;
+
+/// Step outcome for `RamCache` mutations that may require pinning a new slab outside `cache.lock()`.
+pub(super) enum CacheStep<T> {
+    Done(T),
+    NeedPinnedSlab(usize),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RamTier {
@@ -144,6 +151,7 @@ pub(super) struct RamCache {
     seen_once: HashMap<WeightId, u64>, // 2-hit scan-resistance probation table
     pinned: SlabArena,
     pageable: SlabArena,
+    retired_slabs: Vec<AlignedRegion>,
     pinned_hits: u64,
     pageable_hits: u64,
     disk_reads: u64,
@@ -161,6 +169,7 @@ impl RamCache {
             seen_once: HashMap::new(),
             pinned: SlabArena::new(true, cfg.max_pinned_bytes, aligned_slab_bytes),
             pageable: SlabArena::new(false, cfg.max_pageable_bytes, aligned_slab_bytes),
+            retired_slabs: Vec::new(),
             pinned_hits: 0,
             pageable_hits: 0,
             disk_reads: 0,
@@ -171,6 +180,16 @@ impl RamCache {
 
     pub(super) const fn pinned_budget(&self) -> usize {
         self.pinned.max_bytes()
+    }
+
+    /// Install an externally pinned slab, returning `Some(region)` if budget shrank concurrently.
+    pub(super) fn install_pinned_slab(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
+        self.pinned.install_slab(region)
+    }
+
+    /// Take detached empty slabs so the caller drops them (`host_unregister`) outside `cache.lock()`.
+    pub(super) fn take_retired_slabs(&mut self) -> Vec<AlignedRegion> {
+        std::mem::take(&mut self.retired_slabs)
     }
 
     pub(super) fn register(&mut self, backing: WeightBacking) -> WeightId {
@@ -273,19 +292,20 @@ impl RamCache {
     /// Look up a cached hit in pinned or pageable RAM, promoting idle pageable
     /// hits to pinned RAM when `cache_in_ram` is true.
     ///
-    /// Caller must immediately acquire an `EntryReadPin` for `Some(_)` before unlocking.
+    /// Caller must immediately acquire an `EntryReadPin` for `CacheStep::Done(Some(_))`
+    /// before unlocking.
     pub(super) fn lookup_or_promote_cached(
         &mut self,
         id: WeightId,
         expected_nbytes: usize,
         cache_in_ram: bool,
-        runtime: &Arc<dyn GpuRuntime>,
-    ) -> Result<Option<CachedHitPtr>> {
+        allow_new_pinned: bool,
+    ) -> Result<CacheStep<Option<CachedHitPtr>>> {
         if !self.registry.contains_key(&id) {
-            return Ok(None);
+            return Ok(CacheStep::Done(None));
         }
         if let Some(src_host) = self.lookup_pinned_hit(id, expected_nbytes, cache_in_ram) {
-            return Ok(Some(CachedHitPtr::Pinned(src_host)));
+            return Ok(CacheStep::Done(Some(CachedHitPtr::Pinned(src_host))));
         }
         let Some(src_span) = self
             .cached
@@ -293,16 +313,25 @@ impl RamCache {
             .filter(|e| e.tier == RamTier::Pageable && e.nbytes == expected_nbytes)
             .map(|e| e.span)
         else {
-            return Ok(None);
+            return Ok(CacheStep::Done(None));
         };
-        self.pageable_hits += 1;
         if cache_in_ram {
-            self.touch_cached(id);
-            if let Some(src_host) = self.promote_pageable_to_pinned(id, None, runtime, &[id])? {
-                return Ok(Some(CachedHitPtr::Pinned(src_host)));
+            match self.promote_pageable_to_pinned(id, None, allow_new_pinned, &[id])? {
+                CacheStep::NeedPinnedSlab(cap) => return Ok(CacheStep::NeedPinnedSlab(cap)),
+                CacheStep::Done(Some(src_host)) => {
+                    self.pageable_hits += 1;
+                    self.touch_cached(id);
+                    return Ok(CacheStep::Done(Some(CachedHitPtr::Pinned(src_host))));
+                }
+                CacheStep::Done(None) => {
+                    self.touch_cached(id);
+                }
             }
         }
-        Ok(Some(CachedHitPtr::Pageable(self.pageable.ptr(src_span))))
+        self.pageable_hits += 1;
+        Ok(CacheStep::Done(Some(CachedHitPtr::Pageable(
+            self.pageable.ptr(src_span),
+        ))))
     }
 
     /// 2-hit scan-resistance admission filter used when both RAM tiers are full.
@@ -327,25 +356,34 @@ impl RamCache {
     /// Record a disk read and admit `src` into pinned (or pageable) RAM unless
     /// `id` was concurrently unregistered or cached.
     ///
-    /// Returns `Some(pinned_ptr)` if `id` is now resident in pinned RAM; caller
-    /// must immediately acquire an `EntryReadPin` before unlocking.
+    /// Returns `CacheStep::Done(Some(pinned_ptr))` if `id` is now resident in pinned RAM;
+    /// caller must immediately acquire an `EntryReadPin` before unlocking.
     pub(super) fn insert_after_disk_read(
         &mut self,
         id: WeightId,
         src: &[u8],
-        runtime: &Arc<dyn GpuRuntime>,
-    ) -> Result<Option<*const u8>> {
-        self.disk_reads += 1;
+        allow_new_pinned: bool,
+    ) -> Result<CacheStep<Option<*const u8>>> {
         if !self.registry.contains_key(&id) {
-            return Ok(None);
+            self.disk_reads += 1;
+            return Ok(CacheStep::Done(None));
         }
         if let Some(existing) = self.cached.get(&id) {
-            return Ok((existing.tier == RamTier::Pinned).then(|| self.pinned.ptr(existing.span)));
+            self.disk_reads += 1;
+            return Ok(CacheStep::Done(
+                (existing.tier == RamTier::Pinned).then(|| self.pinned.ptr(existing.span)),
+            ));
         }
-        Ok(self
-            .insert_cached(id, src, runtime, &[])?
-            .filter(|(tier, _)| *tier == RamTier::Pinned)
-            .map(|(_, ptr)| ptr))
+        match self.insert_cached(id, src, allow_new_pinned, &[])? {
+            CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+            CacheStep::Done(res) => {
+                self.disk_reads += 1;
+                Ok(CacheStep::Done(
+                    res.filter(|(tier, _)| *tier == RamTier::Pinned)
+                        .map(|(_, ptr)| ptr),
+                ))
+            }
+        }
     }
 
     /// Admit freshly staged region items (subject to 2-hit scan resistance) or
@@ -353,13 +391,22 @@ impl RamCache {
     pub(super) fn admit_or_promote_batch(
         &mut self,
         items: &[(WeightId, &[u8])],
-        runtime: &Arc<dyn GpuRuntime>,
-    ) -> Result<()> {
+        cursor: &mut usize,
+        admitted_cur: &mut bool,
+        allow_new_pinned: bool,
+    ) -> Result<CacheStep<()>> {
         let batch_ids: Vec<WeightId> = items.iter().map(|&(id, _)| id).collect();
-        for &(id, src) in items {
-            self.admit_or_promote(id, src, runtime, &batch_ids)?;
+        while *cursor < items.len() {
+            let (id, src) = items[*cursor];
+            match self.admit_or_promote(id, src, admitted_cur, allow_new_pinned, &batch_ids)? {
+                CacheStep::NeedPinnedSlab(cap) => return Ok(CacheStep::NeedPinnedSlab(cap)),
+                CacheStep::Done(()) => {
+                    *cursor += 1;
+                    *admitted_cur = false;
+                }
+            }
         }
-        Ok(())
+        Ok(CacheStep::Done(()))
     }
 
     pub(super) fn record_lease(
@@ -384,7 +431,6 @@ impl RamCache {
         &mut self,
         max_pinned_bytes: usize,
         max_pageable_bytes: usize,
-        runtime: &Arc<dyn GpuRuntime>,
     ) -> Result<()> {
         self.pinned.set_max_bytes(max_pinned_bytes);
         self.pageable.set_max_bytes(max_pageable_bytes);
@@ -393,7 +439,7 @@ impl RamCache {
             let Some(victim) = self.pick_victim(RamTier::Pinned, &[])? else {
                 break;
             };
-            self.evict_one(RamTier::Pinned, victim, runtime, &[])?;
+            self.evict_one(RamTier::Pinned, victim, &[])?;
         }
         while self.pageable.used_bytes() > max_pageable_bytes {
             let Some(victim) = self.pick_victim(RamTier::Pageable, &[])? else {
@@ -401,8 +447,8 @@ impl RamCache {
             };
             self.drop_cached(victim);
         }
-        self.pinned.trim_empty_slabs();
-        self.pageable.trim_empty_slabs();
+        self.pinned.trim_empty_slabs(&mut self.retired_slabs);
+        self.pageable.trim_empty_slabs(&mut self.retired_slabs);
         Ok(())
     }
 
@@ -418,8 +464,8 @@ impl RamCache {
             }
         }
         self.seen_once.clear();
-        self.pinned.trim_empty_slabs();
-        self.pageable.trim_empty_slabs();
+        self.pinned.trim_empty_slabs(&mut self.retired_slabs);
+        self.pageable.trim_empty_slabs(&mut self.retired_slabs);
         Ok(())
     }
 
@@ -502,9 +548,9 @@ impl RamCache {
         &mut self,
         id: WeightId,
         src_override: Option<&[u8]>,
-        runtime: &Arc<dyn GpuRuntime>,
+        allow_new_pinned: bool,
         exclude: &[WeightId],
-    ) -> Result<Option<*const u8>> {
+    ) -> Result<CacheStep<Option<*const u8>>> {
         assert!(
             exclude.contains(&id),
             "promote_pageable_to_pinned requires target WeightId in exclude"
@@ -517,7 +563,7 @@ impl RamCache {
             })
             .map(|e| (e.span, e.nbytes))
         else {
-            return Ok(None);
+            return Ok(CacheStep::Done(None));
         };
         if let Some(buf) = src_override {
             assert_eq!(
@@ -526,9 +572,10 @@ impl RamCache {
                 "promote_pageable_to_pinned src_override length mismatch"
             );
         }
-        let Some(dst_span) = self.alloc_with_eviction(RamTier::Pinned, nbytes, runtime, exclude)?
-        else {
-            return Ok(None);
+        let dst_span = match self.alloc_pinned_with_eviction(nbytes, allow_new_pinned, exclude)? {
+            CacheStep::NeedPinnedSlab(cap) => return Ok(CacheStep::NeedPinnedSlab(cap)),
+            CacheStep::Done(Some(span)) => span,
+            CacheStep::Done(None) => return Ok(CacheStep::Done(None)),
         };
         let src_ptr = match src_override {
             Some(buf) => buf.as_ptr(),
@@ -544,7 +591,7 @@ impl RamCache {
         e.tier = RamTier::Pinned;
         e.span = dst_span;
         self.promotions += 1;
-        Ok(Some(dst_ptr as *const u8))
+        Ok(CacheStep::Done(Some(dst_ptr as *const u8)))
     }
 
     /// Insert freshly read bytes into pinned RAM (falling back to pageable RAM)
@@ -553,25 +600,24 @@ impl RamCache {
         &mut self,
         id: WeightId,
         src: &[u8],
-        runtime: &Arc<dyn GpuRuntime>,
+        allow_new_pinned: bool,
         exclude: &[WeightId],
-    ) -> Result<Option<(RamTier, *const u8)>> {
+    ) -> Result<CacheStep<Option<(RamTier, *const u8)>>> {
         assert!(
             !self.cached.contains_key(&id),
             "insert_cached called for already-cached WeightId"
         );
         let nbytes = src.len();
         let seq = self.next_seq();
-        let allocated = if let Some(span) =
-            self.alloc_with_eviction(RamTier::Pinned, nbytes, runtime, exclude)?
-        {
-            Some((RamTier::Pinned, span))
-        } else {
-            self.alloc_with_eviction(RamTier::Pageable, nbytes, runtime, exclude)?
-                .map(|span| (RamTier::Pageable, span))
+        let allocated = match self.alloc_pinned_with_eviction(nbytes, allow_new_pinned, exclude)? {
+            CacheStep::NeedPinnedSlab(cap) => return Ok(CacheStep::NeedPinnedSlab(cap)),
+            CacheStep::Done(Some(span)) => Some((RamTier::Pinned, span)),
+            CacheStep::Done(None) => self
+                .alloc_pageable_with_eviction(nbytes, exclude)?
+                .map(|span| (RamTier::Pageable, span)),
         };
         let Some((tier, span)) = allocated else {
-            return Ok(None);
+            return Ok(CacheStep::Done(None));
         };
         let dst_ptr = self.arena_mut(tier).mut_ptr(span);
         // SAFETY: `src` is a live `nbytes`-byte slice disjoint from freshly allocated
@@ -579,32 +625,43 @@ impl RamCache {
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, nbytes) };
         self.cached
             .insert(id, CachedWeight::new(tier, span, nbytes, seq));
-        Ok(Some((tier, dst_ptr as *const u8)))
+        Ok(CacheStep::Done(Some((tier, dst_ptr as *const u8))))
     }
 
     fn admit_or_promote(
         &mut self,
         id: WeightId,
         src: &[u8],
-        runtime: &Arc<dyn GpuRuntime>,
+        admitted_cur: &mut bool,
+        allow_new_pinned: bool,
         exclude: &[WeightId],
-    ) -> Result<()> {
+    ) -> Result<CacheStep<()>> {
         let nbytes = src.len();
         if nbytes == 0 || !self.registry.contains_key(&id) {
-            return Ok(());
+            return Ok(CacheStep::Done(()));
         }
         if self.cached.contains_key(&id) {
-            self.touch_cached(id);
-            let _ = self.promote_pageable_to_pinned(id, Some(src), runtime, exclude)?;
-            return Ok(());
+            match self.promote_pageable_to_pinned(id, Some(src), allow_new_pinned, exclude)? {
+                CacheStep::NeedPinnedSlab(cap) => return Ok(CacheStep::NeedPinnedSlab(cap)),
+                CacheStep::Done(_) => {
+                    self.touch_cached(id);
+                    return Ok(CacheStep::Done(()));
+                }
+            }
         }
-        if (self.pinned.max_bytes() == 0 && self.pageable.max_bytes() == 0)
-            || !self.should_admit(id, nbytes)
-        {
-            return Ok(());
+        if self.pinned.max_bytes() == 0 && self.pageable.max_bytes() == 0 {
+            return Ok(CacheStep::Done(()));
         }
-        let _ = self.insert_cached(id, src, runtime, exclude)?;
-        Ok(())
+        if !*admitted_cur {
+            if !self.should_admit(id, nbytes) {
+                return Ok(CacheStep::Done(()));
+            }
+            *admitted_cur = true;
+        }
+        match self.insert_cached(id, src, allow_new_pinned, exclude)? {
+            CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+            CacheStep::Done(_) => Ok(CacheStep::Done(())),
+        }
     }
 
     fn drop_cached(&mut self, id: WeightId) {
@@ -637,7 +694,6 @@ impl RamCache {
         &mut self,
         tier: RamTier,
         victim_id: WeightId,
-        runtime: &Arc<dyn GpuRuntime>,
         exclude: &[WeightId],
     ) -> Result<()> {
         if tier == RamTier::Pageable {
@@ -656,7 +712,7 @@ impl RamCache {
         // never leaks `entry_span` in pinned RAM (`victim_id` is pinned, so
         // pageable eviction cannot select it).
         let demote_span = if self.pageable.max_bytes() >= entry_span.alloc_len() {
-            self.alloc_with_eviction(RamTier::Pageable, entry_nbytes, runtime, exclude)?
+            self.alloc_pageable_with_eviction(entry_nbytes, exclude)?
         } else {
             None
         };
@@ -692,41 +748,75 @@ impl RamCache {
         Ok(())
     }
 
-    fn alloc_with_eviction(
+    fn alloc_pageable_with_eviction(
         &mut self,
-        tier: RamTier,
         nbytes: usize,
-        runtime: &Arc<dyn GpuRuntime>,
         exclude: &[WeightId],
     ) -> Result<Option<SlabSpan>> {
         let Some(aligned) = checked_align_span(nbytes) else {
             return Ok(None);
         };
-        if aligned > self.arena(tier).max_bytes() {
+        if aligned > self.pageable.max_bytes() {
             return Ok(None);
         }
-        if let Some(span) = self.arena_mut(tier).try_alloc(nbytes, runtime)? {
+        if let Some(span) = self.pageable.try_alloc_pageable(nbytes)? {
             return Ok(Some(span));
         }
-        if self.arena(tier).reserved_bytes().saturating_add(aligned) > self.arena(tier).max_bytes()
-        {
-            self.arena_mut(tier).trim_empty_slabs();
-            if let Some(span) = self.arena_mut(tier).try_alloc(nbytes, runtime)? {
+        if self.pageable.reserved_bytes().saturating_add(aligned) > self.pageable.max_bytes() {
+            self.pageable.trim_empty_slabs(&mut self.retired_slabs);
+            if let Some(span) = self.pageable.try_alloc_pageable(nbytes)? {
                 return Ok(Some(span));
             }
         }
-        while let Some(victim) = self.pick_victim(tier, exclude)? {
-            self.evict_one(tier, victim, runtime, exclude)?;
-            if self.arena(tier).reserved_bytes().saturating_add(aligned)
-                > self.arena(tier).max_bytes()
-            {
-                self.arena_mut(tier).trim_empty_slabs();
+        while let Some(victim) = self.pick_victim(RamTier::Pageable, exclude)? {
+            self.evict_one(RamTier::Pageable, victim, exclude)?;
+            if self.pageable.reserved_bytes().saturating_add(aligned) > self.pageable.max_bytes() {
+                self.pageable.trim_empty_slabs(&mut self.retired_slabs);
             }
-            if let Some(span) = self.arena_mut(tier).try_alloc(nbytes, runtime)? {
+            if let Some(span) = self.pageable.try_alloc_pageable(nbytes)? {
                 return Ok(Some(span));
             }
         }
         Ok(None)
+    }
+
+    fn alloc_pinned_with_eviction(
+        &mut self,
+        nbytes: usize,
+        allow_new_pinned: bool,
+        exclude: &[WeightId],
+    ) -> Result<CacheStep<Option<SlabSpan>>> {
+        let Some(aligned) = checked_align_span(nbytes) else {
+            return Ok(CacheStep::Done(None));
+        };
+        if aligned > self.pinned.max_bytes() {
+            return Ok(CacheStep::Done(None));
+        }
+        if let Some(span) = self.pinned.try_alloc_existing(nbytes) {
+            return Ok(CacheStep::Done(Some(span)));
+        }
+        if allow_new_pinned && let Some(cap) = self.pinned.planned_new_slab_cap(nbytes) {
+            return Ok(CacheStep::NeedPinnedSlab(cap));
+        }
+        if self.pinned.reserved_bytes().saturating_add(aligned) > self.pinned.max_bytes() {
+            self.pinned.trim_empty_slabs(&mut self.retired_slabs);
+            if allow_new_pinned && let Some(cap) = self.pinned.planned_new_slab_cap(nbytes) {
+                return Ok(CacheStep::NeedPinnedSlab(cap));
+            }
+        }
+        while let Some(victim) = self.pick_victim(RamTier::Pinned, exclude)? {
+            self.evict_one(RamTier::Pinned, victim, exclude)?;
+            if let Some(span) = self.pinned.try_alloc_existing(nbytes) {
+                return Ok(CacheStep::Done(Some(span)));
+            }
+            if self.pinned.reserved_bytes().saturating_add(aligned) > self.pinned.max_bytes() {
+                self.pinned.trim_empty_slabs(&mut self.retired_slabs);
+            }
+            if allow_new_pinned && let Some(cap) = self.pinned.planned_new_slab_cap(nbytes) {
+                return Ok(CacheStep::NeedPinnedSlab(cap));
+            }
+        }
+        Ok(CacheStep::Done(None))
     }
 }
 
