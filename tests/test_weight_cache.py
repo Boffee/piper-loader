@@ -1592,7 +1592,7 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
             assert bank_meta.is_offloaded and bank_meta.vram_bytes <= bank_meta.min_vram_bytes
             _assert_uniform_views(bank_meta)
 
-    # 3. Negative guards: mixed uniform rates across experts & mixing uniform with variable-row fail closed.
+    # 3. Mixed uniform + variable-row auto-aligns onto variable-row; mismatched uniform rates / types fail.
     diff_rate = _make_uniform_trellis(
         rows=2 * inter, cols=hidden, block_size=256, group_size=64, bytes_per_block=80, seed=212
     )
@@ -1603,9 +1603,17 @@ def test_weight_cache_uniform_trellis_single_slab_no_offset_tables_cpu(tmp_path:
             device="cpu",
             tickets=ring,
         )
-    _, _, var_exps = _make_varrow_trellis_experts(1, hidden_size=hidden, intermediate_size=inter, seed=213)
+    var_ref_gu, _, var_exps = _make_varrow_trellis_experts(
+        1, hidden_size=hidden, intermediate_size=inter, seed=213
+    )
+    with WeightCache(host, [u_exps[0], var_exps[0]], device="cpu", tickets=ring) as aligned_bank:
+        aligned_bank.load()
+        deq = aligned_bank.views["gate_up"].dequantize()
+        assert torch.equal(deq[0], u_exps[0]["gate_up"].dequantize())
+        assert torch.equal(deq[1], var_ref_gu.dequantize()[0])
+    _, _, int8_exps = _make_int8_experts(1, hidden_size=hidden, intermediate_size=inter, seed=214)
     with pytest.raises(ValueError, match="incompatible with item 0"):
-        WeightCache(host, [u_exps[0], var_exps[0]], device="cpu", tickets=ring)
+        WeightCache(host, [u_exps[0], int8_exps[0]], device="cpu", tickets=ring)
 
 
 def test_transfer_region_to_gpu_and_weight_cache_cache_in_ram_cpu(tmp_path: Path) -> None:
@@ -1752,3 +1760,24 @@ def test_gpu_weight_cache_unload_reload_shares_host_store_ram_cache(tmp_path: Pa
         bank.unload()
         bank.load(vram_bytes=mid_budget, cache_in_ram=True)
         assert host.stats.pinned_hits >= res_cached and host.stats.disk_reads < reads_before + n_experts
+
+
+def test_weight_cache_drops_caller_cpu_tensor_refs_after_registration() -> None:
+    """#62: WeightCache drops raw CPU WeightSource refs once registered in HostStore."""
+    import gc
+    import weakref
+
+    _, ring, host = _fake_host()
+
+    def _build() -> tuple[WeightCache, weakref.ref[torch.Tensor]]:
+        t = torch.randn((16, 16), dtype=torch.bfloat16)
+        ref = weakref.ref(t)
+        wc = WeightCache(host, [{"w": t}], max_active=1, device="cpu", tickets=ring)
+        return wc, ref
+
+    wc, ref = _build()
+    gc.collect()
+    assert ref() is None
+    wc.load()
+    assert wc.views["w"].shape == (1, 16, 16)
+    wc.close()

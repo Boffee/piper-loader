@@ -56,7 +56,6 @@ class _QuantizedTableLayout:
     metadata: Mapping[str, object]
     fields: tuple[_QuantizedFieldLayout, ...]
     shared_cpu: Mapping[str, torch.Tensor]
-    shared_dev: Mapping[str, torch.Tensor]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +113,11 @@ def _validate_dense_out(
         )
     if tensor.device.type == "cuda":
         if device.type != "cuda" or tensor.device != device:
+            raise ValueError(
+                f"{label} device {tensor.device} does not match IndexedFileTensor device {device}."
+            )
+    elif tensor.device.type == "meta":
+        if device.type != "meta":
             raise ValueError(
                 f"{label} device {tensor.device} does not match IndexedFileTensor device {device}."
             )
@@ -221,7 +225,7 @@ def _check_shared_disjoint_from_fields(
     f_list: Sequence[torch.Tensor],
     shared_slots: Mapping[str, torch.Tensor],
 ) -> None:
-    if not shared_slots:
+    if not shared_slots or (f_list and f_list[0].device.type == "meta"):
         return
     field_ranges = [(int(t.data_ptr()), int(t.data_ptr()) + int(t.nbytes)) for t in f_list if t.nbytes > 0]
     if not field_ranges:
@@ -381,6 +385,10 @@ class GatherTicket:
     def out(self) -> torch.Tensor:
         return self._out
 
+    def wait(self) -> torch.Tensor:
+        """Wait for the async gather to enqueue and order `compute_stream` after H2D."""
+        return self._table.wait(self)
+
     def __del__(self) -> None:
         if getattr(self, "_waited", True):
             return
@@ -430,7 +438,7 @@ class IndexedFileTensor:
             raise ValueError(f"staging_bytes must be > 0; got {sb}.")
 
         self.device: torch.device = torch.device("cpu") if device is None else resolve_device(device)
-        if self.device.type not in ("cpu", "cuda"):
+        if self.device.type not in ("cpu", "cuda", "meta"):
             raise ValueError(f"Unsupported IndexedFileTensor device: {self.device}.")
 
         self.host = host
@@ -442,14 +450,14 @@ class IndexedFileTensor:
             self._copy_stream_obj = None
 
         self._quant: _QuantizedTableLayout | None = None
+        self._shared_dev: Mapping[str, torch.Tensor] | None = None
         if is_quant:
             q_specs = [s for s in raw_list if isinstance(s, QuantizedSpec)]
             raw_fields, logical_shape, logical_dtype, wtype, meta0, q_fields, shared_cpu = (
                 _parse_quantized_shards(q_specs)
             )
-            with torch.inference_mode(False), self._device_ctx():
+            with torch.inference_mode(False):
                 shared_cpu_clean = {k: v.detach().to(device="cpu", copy=True) for k, v in shared_cpu.items()}
-                shared_dev = {k: v.to(device=self.device, copy=True) for k, v in shared_cpu_clean.items()}
             self._raw = _core.IndexedFileTensor(
                 raw_fields,
                 tickets=None if self.tickets is None else self.tickets._raw,
@@ -462,7 +470,6 @@ class IndexedFileTensor:
                 metadata=MappingProxyType(meta0),
                 fields=q_fields,
                 shared_cpu=MappingProxyType(shared_cpu_clean),
-                shared_dev=MappingProxyType(shared_dev),
             )
             self._shape: tuple[int, ...] = logical_shape
             self._row_shape: tuple[int, ...] = logical_shape[1:]
@@ -509,8 +516,38 @@ class IndexedFileTensor:
     def staging_rows(self) -> int:
         return self._raw.staging_rows
 
+    @property
+    def vram_bytes(self) -> int:
+        if self._shared_dev is None or self.device.type not in ("cuda", "meta"):
+            return 0
+        return sum(int(v.nbytes) for v in self._shared_dev.values())
+
     def numel(self) -> int:
         return math.prod(self._shape)
+
+    def _ensure_shared_dev(self) -> Mapping[str, torch.Tensor]:
+        if self._shared_dev is not None:
+            return self._shared_dev
+        assert self._quant is not None
+        with torch.inference_mode(False), self._device_ctx():
+            if self.device.type == "meta":
+                shared_dev = {
+                    k: torch.empty(tuple(v.shape), dtype=v.dtype, device="meta")
+                    for k, v in self._quant.shared_cpu.items()
+                }
+            else:
+                shared_dev = {
+                    k: v.to(device=self.device, copy=True) for k, v in self._quant.shared_cpu.items()
+                }
+                if (
+                    self.device.type == "cuda"
+                    and shared_dev
+                    and type(next(iter(shared_dev.values()))) is torch.Tensor
+                    and torch.cuda.is_available()
+                ):
+                    torch.cuda.current_stream(self.device).synchronize()
+        self._shared_dev = MappingProxyType(shared_dev)
+        return self._shared_dev
 
     def _alloc_quantized_out(
         self,
@@ -519,6 +556,7 @@ class IndexedFileTensor:
         offs: tuple[int, ...],
         total_packed: int,
     ) -> _PreparedOut:
+        shared_dev = self._ensure_shared_dev()
         with torch.inference_mode(False), self._device_ctx():
             backing = torch.empty((total_packed,), dtype=torch.uint8, device=self.device)
             views: dict[str, torch.Tensor] = {}
@@ -532,9 +570,9 @@ class IndexedFileTensor:
                 )
                 views[f.name] = v
                 f_list.append(v)
-            views.update(q.shared_dev)
+            views.update(shared_dev)
             wrapped = q.wrapper_type.from_storage(views, q.metadata)
-        single_dma = total_packed if (num_rows > 0 and len(f_list) > 1) else None
+        single_dma = total_packed if (num_rows > 0 and len(f_list) > 1 and self.device.type != "meta") else None
         return _PreparedOut(wrapped, tuple(f_list), single_dma)
 
     def _prepare_quantized_out(
@@ -547,6 +585,7 @@ class IndexedFileTensor:
         if out is None:
             return self._alloc_quantized_out(q, num_rows, offs, total_packed)
 
+        shared_dev = self._ensure_shared_dev()
         if type(out) is not q.wrapper_type:
             raise TypeError(f"out must be a {q.wrapper_type.__name__}; got {type(out).__name__}.")
         if out.requires_grad:
@@ -558,7 +597,7 @@ class IndexedFileTensor:
         out_storage, out_meta = out.as_storage()
         if dict(out_meta) != dict(q.metadata):
             raise ValueError(f"out metadata {dict(out_meta)} != expected {dict(q.metadata)}.")
-        expected_keys = {f.name for f in q.fields} | set(q.shared_dev)
+        expected_keys = {f.name for f in q.fields} | set(shared_dev)
         if set(out_storage) != expected_keys:
             raise ValueError(f"out storage keys {sorted(out_storage)} != expected {sorted(expected_keys)}.")
 
@@ -576,15 +615,15 @@ class IndexedFileTensor:
         out_dev = f_list[0].device
         if any(t.device != out_dev for t in f_list[1:]):
             raise ValueError("All per-row field tensors in out must reside on the same device.")
-        shared_out = {sname: out_storage[sname] for sname in q.shared_dev}
-        for sname, ref_dev in q.shared_dev.items():
+        shared_out = {sname: out_storage[sname] for sname in shared_dev}
+        for sname, ref_dev in shared_dev.items():
             st = shared_out[sname]
             ref_cpu = q.shared_cpu[sname]
             if st is not ref_dev and (
                 st.device != out_dev
                 or st.dtype is not ref_cpu.dtype
                 or tuple(st.shape) != tuple(ref_cpu.shape)
-                or not torch.equal(st.detach().cpu(), ref_cpu)
+                or (out_dev.type != "meta" and not torch.equal(st.detach().cpu(), ref_cpu))
             ):
                 raise ValueError(f"out.{sname} does not match IndexedFileTensor shared slot.")
             if st.device != out_dev:
@@ -592,7 +631,7 @@ class IndexedFileTensor:
         _check_shared_disjoint_from_fields(f_list, shared_out)
 
         single_dma = (
-            _detect_exact_packed_nbytes(f_list, out_storage, tuple(q.shared_dev), offs, total_packed, num_rows)
+            _detect_exact_packed_nbytes(f_list, out_storage, tuple(shared_dev), offs, total_packed, num_rows)
             if self._use_gpu_dma(f_list[0])
             else None
         )
@@ -620,6 +659,8 @@ class IndexedFileTensor:
 
     def _submit_async(self, idx_cpu: torch.Tensor, prep: _PreparedOut) -> GatherTicket:
         first_field = prep.field_tensors[0]
+        if first_field.device.type == "meta":
+            return GatherTicket._create(self, None, prep.out)
         if not self._use_gpu_dma(first_field):
             raise ValueError(
                 "index_select_async requires a GPU destination or FakeGpuRuntime TicketRing."
@@ -648,16 +689,89 @@ class IndexedFileTensor:
                 self._abandon(job)
             raise
 
+    def alloc_staging(self, n_rows: int) -> torch.Tensor:
+        """Allocate a reusable output staging buffer (`QuantizedWeight` if quantized, dense `Tensor` otherwise)."""
+        count = _require_int(n_rows, "n_rows")
+        if count < 0:
+            raise ValueError(f"n_rows must be >= 0; got {count}.")
+        return self._prepare_out(count, None).out
+
+    def materialize(
+        self,
+        staging: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Dequantize a staged `QuantizedWeight` (or return a dense staging tensor zero-copy)."""
+        if self.is_closed:
+            raise RuntimeError("IndexedFileTensor is closed")
+        q = self._quant
+        if q is not None:
+            if type(staging) is not q.wrapper_type:
+                raise TypeError(
+                    f"staging must be a {q.wrapper_type.__name__}; got {type(staging).__name__}."
+                )
+            decoded = (
+                torch.empty(tuple(int(d) for d in staging.shape), dtype=self._dtype, device="meta")
+                if staging.device.type == "meta"
+                else staging.dequantize()
+            )
+            if out is None:
+                return decoded
+            _validate_dense_out(
+                out,
+                expected_shape=tuple(int(d) for d in decoded.shape),
+                expected_dtype=self._dtype,
+                device=staging.device,
+                label="out",
+            )
+            if out.device.type != "meta":
+                out.copy_(decoded)
+            return out
+
+        if not isinstance(staging, torch.Tensor) or isinstance(staging, QuantizedWeight):
+            raise TypeError(f"staging must be a dense torch.Tensor; got {type(staging).__name__}.")
+        if staging.dtype is not self._dtype:
+            raise ValueError(f"staging dtype {staging.dtype} != table dtype {self._dtype}.")
+        if staging.ndim != self.ndim or tuple(int(d) for d in staging.shape[1:]) != self._row_shape:
+            raise ValueError(
+                f"staging shape {tuple(staging.shape)} does not match table row shape {self._row_shape}."
+            )
+        if out is None:
+            return staging
+        _validate_dense_out(
+            out,
+            expected_shape=tuple(int(d) for d in staging.shape),
+            expected_dtype=self._dtype,
+            device=staging.device,
+            label="out",
+        )
+        same_buffer = out is staging or (
+            not torch.compiler.is_compiling()
+            and staging.is_contiguous()
+            and out.numel() > 0
+            and int(out.data_ptr()) == int(staging.data_ptr())
+        )
+        if out.device.type != "meta" and not same_buffer:
+            out.copy_(staging)
+        return out
+
+    def gather(self, indices: Sequence[int] | torch.Tensor) -> torch.Tensor:
+        """Synchronously gather `indices` onto `self.device` and dequantize if quantized."""
+        return self.materialize(self.index_select(indices))
+
     def index_select(
         self,
         indices: Sequence[int] | torch.Tensor,
         *,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Synchronously gather rows at `indices` along `dim=0` into CPU or GPU storage."""
+        """Synchronously gather rows at `indices` along `dim=0` into CPU, GPU, or `meta` storage."""
         idx_cpu = _normalize_indices(indices)
         n = int(idx_cpu.numel())
         prep = self._prepare_out(n, out)
+        if prep.field_tensors[0].device.type == "meta":
+            return prep.out
         if self._use_gpu_dma(prep.field_tensors[0]):
             return self.wait(self._submit_async(idx_cpu, prep))
         self._raw.index_select_cpu_fields(
@@ -703,9 +817,17 @@ class IndexedFileTensor:
 
     def clear_idle(self) -> None:
         """Clear cached rows and release idle pinned staging buffers while keeping shard files open."""
+        if self._shared_dev is not None:
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(self.device)
+            self._shared_dev = None
         self._raw.clear_idle()
 
     def close(self) -> None:
+        if self._shared_dev is not None:
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(self.device)
+            self._shared_dev = None
         self._raw.close()
         self._quant = None
 

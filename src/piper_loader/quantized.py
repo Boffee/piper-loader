@@ -24,6 +24,7 @@ class RegisteredQuantized:
     slot_dtypes: tuple[torch.dtype, ...]
     resolved_active_type: type[torch.Tensor]
     gpu_bytes: int
+    owned_mem_weight_ids: tuple[int, ...] = ()
 
     @property
     def total_storage_bytes(self) -> int:
@@ -55,40 +56,50 @@ def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torc
 def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuantized:
     """Register every storage slot of a :class:`QuantizedSpec` in `host`."""
     names = tuple(spec.storage.keys())
-    wids: list[int] = []
-    shapes: list[tuple[int, ...]] = []
-    dtypes: list[torch.dtype] = []
-    for name in names:
-        src = spec.storage[name]
-        wid = host.register_cached(src) if isinstance(src, FileSlice) else host.register(src)
-        wids.append(wid)
-        shapes.append(tuple(src.shape))
-        dtypes.append(src.dtype)
-    shapes_t = tuple(shapes)
-    dtypes_t = tuple(dtypes)
+    shapes_t = tuple(tuple(spec.storage[name].shape) for name in names)
+    dtypes_t = tuple(spec.storage[name].dtype for name in names)
     raw_bytes = sum(
         dt.itemsize * math.prod(sh) for dt, sh in zip(dtypes_t, shapes_t, strict=True)
     )
+    # Probe active target before HostStore registration so probe errors leak zero weight IDs.
     resolved_active, gpu_bytes = _probe_active_target(spec, raw_bytes)
+    # Build a pure-meta shell spec so RegisteredQuantized drops caller CPU slot references (#62).
+    with torch.inference_mode(False):
+        meta_spec = QuantizedSpec(
+            spec.wrapper_type,
+            {
+                name: torch.empty(shape, dtype=dtype, device="meta")
+                for name, shape, dtype in zip(names, shapes_t, dtypes_t, strict=True)
+            },
+            spec.metadata,
+            active_type=spec.active_type,
+        )
+
+    wids: list[int] = []
+    owned_mem_wids: list[int] = []
+    try:
+        for name in names:
+            src = spec.storage[name]
+            if isinstance(src, FileSlice):
+                wid = host.register_cached(src)
+            else:
+                wid = host.register(src)
+                owned_mem_wids.append(wid)
+            wids.append(wid)
+    except BaseException:
+        for wid in owned_mem_wids:
+            host.unregister(wid)
+        raise
     return RegisteredQuantized(
-        spec=spec,
+        spec=meta_spec,
         slot_names=names,
         slot_weight_ids=tuple(wids),
         slot_shapes=shapes_t,
         slot_dtypes=dtypes_t,
         resolved_active_type=resolved_active,
         gpu_bytes=gpu_bytes,
+        owned_mem_weight_ids=tuple(owned_mem_wids),
     )
-
-
-def register_quantized_tensor(
-    host: HostStore,
-    weight: QuantizedWeight,
-    *,
-    active_type: type[torch.Tensor] | None = None,
-) -> RegisteredQuantized:
-    """Register an in-memory `piper_kernels.weights.QuantizedWeight` instance in `host`."""
-    return register_quantized(host, QuantizedSpec.from_weight(weight, active_type=active_type))
 
 
 def allocate_quantized_buffers(

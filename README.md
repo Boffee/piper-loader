@@ -8,10 +8,11 @@ online LoRA hot-swapping for **Piper Engine**.
   runtime dynamic loading of `cudart` / `amdhip64` (no build-time GPU SDK).
 - **Disk-native `.safetensors` ingestion** (single + sharded index, file-identity
   fingerprinting, metadata-only `FileSlice.reshape()`, zero-read `dim=0`/`dim=1`
-  `narrow`/`split`/`unbind`/`cat` with windowed sequential NVMe reads, format-agnostic
-  `piper_quantization` v3 checkpoint folding/export via `open_checkpoint()` and
-  `prepare_quantized_export()`, and `QuantizedSpec` `narrow`/`split`/`unbind`/`cat`/
-  `align_storage_layout`/`read_cpu`/`to_meta` for SP/TP/EP sharding and MoE banks)
+  `narrow`/`split`/`unbind`/`cat`/`stack` with windowed sequential NVMe reads,
+  format-agnostic `piper_quantization` v3 checkpoint folding/export via
+  `open_checkpoint()` and `prepare_quantized_export()`, `QuantizedSpec`
+  `narrow`/`split`/`unbind`/`cat`/`stack`/`align_storage_layout`/`read_cpu`/`to_meta`,
+  and format-agnostic `cat_checkpoint_values()` / `stack_checkpoint_values()`)
   plus optional in-memory CPU tensor registration.
 - **Unified 3-tier `HostStore`** shared across models and 2–4 local GPUs:
   - **Pinned RAM:** Portable pre-pinned slab arena ranked by H2D transfer heat.

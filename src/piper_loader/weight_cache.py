@@ -147,7 +147,7 @@ def _pack_tier_offsets(
     counts: Sequence[int],
     table_idx: int,
     *,
-    items: Sequence[ValidatedWeightItem] = (),
+    item_payload_strides: Sequence[tuple[int, ...]] = (),
     tail_count: int = 0,
     tail_stride: int = 0,
 ) -> tuple[list[int], int]:
@@ -156,7 +156,7 @@ def _pack_tier_offsets(
         if cnt <= 0:
             continue
         if tier.pinned:
-            strides.extend(items[e].payload_strides[table_idx] for e in tier.item_ids[:cnt])
+            strides.extend(item_payload_strides[e][table_idx] for e in tier.item_ids[:cnt])
         else:
             strides.extend([tier.payload_strides[table_idx]] * cnt)
     strides.extend([tail_stride] * tail_count)
@@ -207,8 +207,10 @@ class WeightCache:
 
         schema, validated = infer_and_validate_items(items)
         self._schema: WeightRecordSchema = schema
-        self._items = tuple(validated)
         self._num_items = len(validated)
+        self._item_payload_strides: tuple[tuple[int, ...], ...] = tuple(
+            it.payload_strides for it in validated
+        )
         self._max_active = min(require_pos_int(max_active, "max_active"), self._num_items)
         pinned_ids = _validate_pinned_items(pinned_items, self._num_items)
         self._tiers = _group_tiers(validated, tolerance=self._tier_tolerance, pinned_ids=pinned_ids)
@@ -216,7 +218,7 @@ class WeightCache:
         self._fixed_wids: list[int] = []
         self._payload_wids: list[list[int]] = []
         try:
-            for item in self._items:
+            for item in validated:
                 self._fixed_wids.append(host.register_packed_record(schema.record_stride, item.fixed_fields))
                 if schema.num_offset_tables:
                     pwids: list[int] = []
@@ -231,7 +233,7 @@ class WeightCache:
         self._closed = False
         self._full_vram_bytes = (
             self._num_items * schema.record_stride
-            + sum(sum(it.payload_strides) for it in self._items)
+            + sum(sum(strides) for strides in self._item_payload_strides)
             + schema.num_offset_tables * self._num_items * 8
             + self._num_items * 4
         )
@@ -439,7 +441,7 @@ class WeightCache:
     def _load_all_vram(self, *, cache_in_ram: bool) -> _LoadedState:
         stride, num_tables = self._schema.record_stride, self._schema.num_offset_tables
         table_plans = [
-            list(itertools.accumulate((it.payload_strides[k] for it in self._items), initial=0))
+            list(itertools.accumulate((strides[k] for strides in self._item_payload_strides), initial=0))
             for k in range(num_tables)
         ]
 
@@ -493,7 +495,7 @@ class WeightCache:
                 self._tiers,
                 res_counts,
                 k,
-                items=self._items,
+                item_payload_strides=self._item_payload_strides,
                 tail_count=self._max_active,
                 tail_stride=scr_strides[k],
             )
@@ -581,6 +583,14 @@ class WeightCache:
                     [self._payload_wids[e][k] for e in host_items], h_pay, host_pay_plans[k][0]
                 )
 
+        if (
+            self.device.type == "cuda"
+            and not res_items
+            and type(dev_fixed) is torch.Tensor
+            and torch.cuda.is_available()
+        ):
+            with torch.cuda.device(self.device):
+                torch.cuda.current_stream(self.device).synchronize()
         actual_vram = allocated_device_bytes((dev_fixed, *dev_payloads, *dev_offsets), (sc,))
         return _LoadedState(
             dev_fixed,

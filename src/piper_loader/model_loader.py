@@ -32,7 +32,6 @@ from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
     register_quantized,
-    register_quantized_tensor,
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
@@ -64,6 +63,7 @@ class _BoundWeight:
     placeholder_dtype: torch.dtype
     gpu_bytes: int
     weight_ids: tuple[int, ...]
+    owned_mem_wids: tuple[int, ...] = ()
     quantized: RegisteredQuantized | None = None
     is_meta: bool = False
 
@@ -223,18 +223,38 @@ def _bind_weight(
         if isinstance(src, QuantizedSpec):
             reg, sh, dt = register_quantized(host, src), ph_shape, torch.uint8
         else:
-            reg, sh, dt = register_quantized_tensor(host, src), tuple(src.shape), src.dtype
+            reg, sh, dt = (
+                register_quantized(host, QuantizedSpec.from_weight(src)),
+                tuple(src.shape),
+                src.dtype,
+            )
         return _BoundWeight(
-            full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype,
-            reg.gpu_bytes, reg.slot_weight_ids, quantized=reg,
+            full_name,
+            rel_name,
+            targets,
+            sh,
+            dt,
+            ph_shape,
+            ph_dtype,
+            reg.gpu_bytes,
+            reg.slot_weight_ids,
+            owned_mem_wids=reg.owned_mem_weight_ids,
+            quantized=reg,
         )
     sh, dt, nb = (
         (src.shape, src.dtype, src.nbytes)
         if isinstance(src, FileSlice)
         else (tuple(src.shape), src.dtype, src.nbytes)
     )
-    wid = host.register_cached(src) if isinstance(src, FileSlice) else host.register(src)
-    return _BoundWeight(full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,))
+    if isinstance(src, FileSlice):
+        wid = host.register_cached(src)
+        owned: tuple[int, ...] = ()
+    else:
+        wid = host.register(src)
+        owned = (wid,)
+    return _BoundWeight(
+        full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,), owned_mem_wids=owned
+    )
 
 
 def _expand_offload(
@@ -404,6 +424,7 @@ class ModelLoader:
         self._known_model_mods: frozenset[int] = frozenset()
         self._known_params: set[str] = set()
         self._param_aliases: dict[str, str] = {}
+        self._owned_mem_wids: list[int] = []
 
         self._resident_slots: dict[int, tuple[_Unit, _Slot]] = {}
         self._slots_by_layout: dict[tuple[object, ...], list[_Slot]] = {}
@@ -413,12 +434,18 @@ class ModelLoader:
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._dirty_resident_params: set[str] = set()
         self._loaded = False
+        self._closed = False
         self._slot_lock = threading.Lock()
         self._active_stream_depth = 0
         self._stream_seq = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
-        self._bind_model(weights, offload)
+        try:
+            self._bind_model(weights, offload)
+        except BaseException:
+            self._unregister_owned_mem()
+            self._closed = True
+            raise
 
     def _bind_model(
         self,
@@ -470,6 +497,7 @@ class ModelLoader:
                 cur_tensor=tensor,
                 src=src,
             )
+            self._owned_mem_wids.extend(bound.owned_mem_wids)
             (resident_weights if owner < 0 else block_weights[owner]).append(bound)
 
         next_uid = 0
@@ -522,6 +550,10 @@ class ModelLoader:
     @property
     def is_loaded(self) -> bool:
         return self._loaded
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     @property
     def is_offloaded(self) -> bool:
@@ -654,7 +686,7 @@ class ModelLoader:
     ) -> None:
         if not units:
             return
-        with self._device_ctx():
+        with torch.inference_mode(False), self._device_ctx():
             stream = self._compute_stream()
             wids: list[int] = []
             ptrs: list[int] = []
@@ -719,6 +751,23 @@ class ModelLoader:
             _restore_unit_meta(unit)
         self._loaded = False
 
+    def _require_open(self, op: str) -> None:
+        if self._closed:
+            raise RuntimeError(f"ModelLoader is closed; cannot call {op}().")
+
+    def _unregister_owned_mem(self) -> None:
+        first_err: BaseException | None = None
+        wids = list(self._owned_mem_wids)
+        self._owned_mem_wids.clear()
+        for wid in wids:
+            try:
+                self.host.unregister(wid)
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+
     # --- Public lifecycle API -----------------------------------------------
 
     def load(
@@ -730,6 +779,7 @@ class ModelLoader:
         cache_in_ram: bool = True,
     ) -> Self:
         """Load bound weights onto `self.device` according to `vram_bytes`."""
+        self._require_open("load")
         budget = _validate_vram_bytes(vram_bytes)
         if adapters is None and strengths is not None:
             raise ValueError("strengths requires adapters to be provided.")
@@ -777,6 +827,7 @@ class ModelLoader:
 
     def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None:
         """Adjust VRAM cap at a step boundary, keeping already-pinned blocks intact."""
+        self._require_open("set_vram_bytes")
         budget = _validate_vram_bytes(vram_bytes)
         self._require_idle("set_vram_bytes")
         if not self._loaded:
@@ -820,7 +871,39 @@ class ModelLoader:
         if self._loaded:
             self._cleanup_gpu_state()
 
+    def close(self) -> None:
+        """Unload GPU buffers and unregister private CPU weight IDs from `HostStore`."""
+        self._require_idle("close")
+        if self._loaded:
+            self._cleanup_gpu_state()
+        if not self._closed:
+            self._unregister_owned_mem()
+            self._closed = True
+
+    def __del__(self) -> None:
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
+        # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
+        tickets = getattr(self, "tickets", None)
+        if getattr(self, "_loaded", False) and tickets is not None:
+            try:  # noqa: SIM105
+                tickets.sync_all()
+            except Exception:
+                pass
+        host = getattr(self, "host", None)
+        owned = getattr(self, "_owned_mem_wids", None)
+        if host is not None and owned:
+            wids = list(owned)
+            owned.clear()
+            for wid in wids:
+                try:  # noqa: SIM105
+                    host.unregister(wid)
+                except Exception:
+                    pass
+
     def __enter__(self) -> Self:
+        self._require_open("__enter__")
         return self
 
     def __exit__(
@@ -840,6 +923,7 @@ class ModelLoader:
         cache_in_ram: bool = True,
     ) -> None:
         """Hot-swap active adapters across resident and streamed weights at a step boundary."""
+        self._require_open("set_adapters")
         self._require_idle("set_adapters")
         old_affected = self._adapter_plan.affected_params
         new_plan = build_adapter_plan(
@@ -873,7 +957,7 @@ class ModelLoader:
 
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
-        with self._device_ctx():
+        with torch.inference_mode(False), self._device_ctx():
             stream = self._compute_stream()
             if wids:
                 ticket = self.host.transfer_batch_to_gpu(
@@ -1060,6 +1144,7 @@ class ModelLoader:
         prefetch_mods: tuple[nn.Module, ...] = (),
         cache_in_ram: bool = True,
     ) -> Iterator[None]:
+        self._require_open("use")
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
         if not self.is_offloaded:
@@ -1209,6 +1294,7 @@ def stream[T: nn.Module](
     if loader is None:
         yield from blocks
         return
+    loader._require_open("stream")
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
     if not loader.is_offloaded:

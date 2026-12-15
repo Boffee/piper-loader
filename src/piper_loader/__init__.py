@@ -14,11 +14,13 @@ from .checkpoint import (
     QuantizedSpec,
     SafetensorsIndex,
     WeightSource,
+    cat_checkpoint_values,
     decode_checkpoint_quantization,
     encode_checkpoint_quantization,
     fold_quantized_checkpoint,
     open_checkpoint,
     prepare_quantized_export,
+    stack_checkpoint_values,
 )
 from .collectives import CollectiveGroup, CollectiveTransportSelection
 from .host_store import (
@@ -61,6 +63,7 @@ __all__ = [
     "WeightCache",
     "WeightMapping",
     "WeightSource",
+    "cat_checkpoint_values",
     "decode_checkpoint_quantization",
     "default_host_budgets",
     "encode_checkpoint_quantization",
@@ -69,6 +72,7 @@ __all__ = [
     "prepare_quantized_export",
     "resolve_device",
     "resolve_path_strength",
+    "stack_checkpoint_values",
     "stream",
     "use",
 ]

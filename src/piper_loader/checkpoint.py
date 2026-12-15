@@ -256,6 +256,30 @@ class FileSlice:
         d = _require_int(dim, "dim")
         return cls._create(_core.TensorSlice.cat([sl._raw for sl in slices], d))
 
+    @classmethod
+    def stack(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:
+        """Zero-read stacking of matching :class:`FileSlice`s along a new leading ``dim=0``."""
+        if isinstance(slices, (str, bytes)) or not isinstance(slices, Sequence) or not slices:
+            raise ValueError("FileSlice.stack() expects a non-empty sequence of FileSlice.")
+        for idx, sl in enumerate(slices):
+            if not isinstance(sl, FileSlice):
+                raise TypeError(
+                    f"FileSlice.stack() entry {idx} must be a FileSlice; got {type(sl).__name__}."
+                )
+        first = slices[0]
+        if _normalize_dim(dim, first.ndim + 1) != 0:
+            raise ValueError(f"FileSlice.stack() only supports dim=0; got dim={dim}.")
+        for idx, sl in enumerate(slices[1:], start=1):
+            if sl.shape != first.shape:
+                raise ValueError(
+                    f"FileSlice.stack() entry {idx} shape {sl.shape} != entry 0 shape {first.shape}."
+                )
+            if sl.dtype is not first.dtype:
+                raise ValueError(
+                    f"FileSlice.stack() entry {idx} dtype {sl.dtype} != entry 0 dtype {first.dtype}."
+                )
+        return cls.cat([sl.reshape((1, *sl.shape)) for sl in slices], dim=0)
+
     def reshape(self, *shape: int | Sequence[int]) -> FileSlice:
         """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
 
@@ -622,43 +646,122 @@ class QuantizedSpec:
             )
 
     @classmethod
-    def cat(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec:
-        """Format-agnostic concatenation of 2-D :class:`QuantizedSpec`s along ``dim=0``.
-
-        Zero-payload-I/O when all inputs are file-backed; mixed file/tensor inputs materialize
-        their concatenated slot on CPU.
-        """
+    def _merge_specs(
+        cls,
+        specs: Sequence[QuantizedSpec],
+        dim: int,
+        *,
+        stack: bool,
+    ) -> QuantizedSpec:
+        op = "stack" if stack else "cat"
         if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence) or not specs:
-            raise ValueError("QuantizedSpec.cat() expects a non-empty sequence of QuantizedSpec.")
+            raise ValueError(f"QuantizedSpec.{op}() expects a non-empty sequence of QuantizedSpec.")
         for idx, sp in enumerate(specs):
             if not isinstance(sp, QuantizedSpec):
                 raise TypeError(
-                    f"QuantizedSpec.cat() entry {idx} must be a QuantizedSpec; got {type(sp).__name__}."
+                    f"QuantizedSpec.{op}() entry {idx} must be a QuantizedSpec; got {type(sp).__name__}."
                 )
         d = _require_int(dim, "dim")
         active_type = specs[0].active_type
         for idx, sp in enumerate(specs[1:], start=1):
             if sp.active_type is not active_type:
                 raise ValueError(
-                    f"QuantizedSpec.cat() entry {idx} active_type {sp.active_type!r} "
+                    f"QuantizedSpec.{op}() entry {idx} active_type {sp.active_type!r} "
                     f"!= entry 0 active_type {active_type!r}."
                 )
         shared_meta: dict[object, torch.Tensor] = {}
         shells = [sp._to_meta_cached(shared_meta) for sp in specs]
+        plan_fn = QuantizedWeight.stack_plan if stack else QuantizedWeight.cat_plan
         # Fail fast on obvious cross-format/rank mismatches before reading any CPU metadata slots.
-        if (
-            any(sp.wrapper_type is not specs[0].wrapper_type for sp in specs[1:])
-            or any(sh.ndim != 2 for sh in shells)
-            or d not in (-2, 0)
-        ):
-            QuantizedWeight.cat_plan(shells, dim=d)
+        ndim0 = int(shells[0].ndim)
+        invalid_rank = (
+            any(int(sh.ndim) != 2 for sh in shells) or d not in (-3, 0)
+            if stack
+            else ndim0 not in (2, 3) or any(int(sh.ndim) != ndim0 for sh in shells[1:]) or d not in (-ndim0, 0)
+        )
+        if any(sp.wrapper_type is not specs[0].wrapper_type for sp in specs[1:]) or invalid_rank:
+            plan_fn(shells, dim=d)
         with torch.inference_mode(False):
             cpu_slots = [sp._read_cpu_slots() for sp in specs]
-            plan = QuantizedWeight.cat_plan(shells, dim=d, cpu_slots=cpu_slots)
+            plan = plan_fn(shells, dim=d, cpu_slots=cpu_slots)
             return cls._materialize_plan(specs, plan, active_type=active_type)
+
+    @classmethod
+    def cat(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec:
+        """Format-agnostic concatenation of 2-D or 3-D :class:`QuantizedSpec`s along ``dim=0``.
+
+        Zero-payload-I/O when all inputs are file-backed; mixed file/tensor inputs materialize
+        their concatenated slot on CPU.
+        """
+        return cls._merge_specs(specs, dim, stack=False)
+
+    @classmethod
+    def stack(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec:
+        """Format-agnostic stacking of 2-D :class:`QuantizedSpec`s into 3-D along ``dim=0``.
+
+        Zero-payload-I/O when all inputs are file-backed; covers both multi-expert stacking and
+        1-slot 2-D→3-D promotion (`QuantizedSpec.stack([spec])`).
+        """
+        return cls._merge_specs(specs, dim, stack=True)
 
 
 CheckpointValue = WeightSource | QuantizedSpec
+
+
+def _merge_checkpoint_values(
+    values: Sequence[CheckpointValue],
+    dim: int,
+    *,
+    stack: bool,
+) -> CheckpointValue:
+    op = "stack_checkpoint_values" if stack else "cat_checkpoint_values"
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
+        raise ValueError(f"{op}() expects a non-empty sequence of CheckpointValue.")
+    d = _require_int(dim, "dim")
+    for idx, v in enumerate(values):
+        if not isinstance(v, (FileSlice, QuantizedSpec, torch.Tensor)):
+            raise TypeError(
+                f"{op}() entry {idx} must be a Tensor, FileSlice, or QuantizedSpec; "
+                f"got {type(v).__name__}."
+            )
+    has_quant = any(isinstance(v, (QuantizedSpec, QuantizedWeight)) for v in values)
+    if has_quant:
+        if not all(isinstance(v, (QuantizedSpec, QuantizedWeight)) for v in values):
+            raise TypeError(f"{op}() cannot mix quantized and dense checkpoint values.")
+        if all(isinstance(v, QuantizedWeight) for v in values):
+            q_weights = tuple(v for v in values if isinstance(v, QuantizedWeight))
+            with torch.inference_mode(False):
+                return torch.stack(q_weights, dim=d) if stack else torch.cat(q_weights, dim=d)
+        q_specs = [
+            v if isinstance(v, QuantizedSpec) else QuantizedSpec.from_weight(v)
+            for v in values
+            if isinstance(v, (QuantizedSpec, QuantizedWeight))
+        ]
+        return QuantizedSpec.stack(q_specs, dim=d) if stack else QuantizedSpec.cat(q_specs, dim=d)
+
+    if all(isinstance(v, FileSlice) for v in values):
+        f_slices = [v for v in values if isinstance(v, FileSlice)]
+        return FileSlice.stack(f_slices, dim=d) if stack else FileSlice.cat(f_slices, dim=d)
+
+    with torch.inference_mode(False):
+        tensors = [
+            v.read_cpu() if isinstance(v, FileSlice) else v
+            for v in values
+            if isinstance(v, (FileSlice, torch.Tensor))
+        ]
+        if any(isinstance(v, FileSlice) for v in values):
+            tensors = [t.detach().to("cpu").contiguous() for t in tensors]
+        return torch.stack(tensors, dim=d) if stack else torch.cat(tensors, dim=d)
+
+
+def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue:
+    """Format-agnostic concatenation across :class:`FileSlice`, :class:`QuantizedSpec`, and `Tensor`."""
+    return _merge_checkpoint_values(values, dim, stack=False)
+
+
+def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue:
+    """Format-agnostic stacking across :class:`FileSlice`, :class:`QuantizedSpec`, and `Tensor`."""
+    return _merge_checkpoint_values(values, dim, stack=True)
 
 
 def _strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

@@ -946,3 +946,63 @@ def test_gpu_indexed_file_tensor_quantized_trellis_and_int8_split_graph(tmp_path
         table.clear_idle()
         assert table.stats.cache_cached_rows == 0
         assert torch.equal(table.index_select([23, 0]).dequantize().cpu(), ref_tr[[23, 0]])
+
+
+def test_indexed_file_tensor_alloc_staging_materialize_gather_wait_lazy_and_meta(tmp_path: Path) -> None:
+    """Verify alloc_staging (zero I/O), ticket.wait(), materialize(), gather(), lazy shared_dev, and meta."""
+    ring = TicketRing(GpuRuntime.fake())
+
+    ref_dense, dense_slices = _write_sharded_table(
+        tmp_path / "dense", num_shards=4, row_shape=(8,), dtype=torch.bfloat16
+    )
+    with IndexedFileTensor(dense_slices, direct_io=False, tickets=ring) as table:
+        staging = table.alloc_staging(4)
+        assert staging.shape == (4, 8) and staging.dtype == torch.bfloat16 and table.stats.disk_reads == 0
+        assert table.index_select_async([11, 0, 5, 2], out=staging).wait() is staging
+        assert torch.equal(staging, ref_dense[[11, 0, 5, 2]])
+        assert table.materialize(staging) is staging and table.materialize(staging, out=staging) is staging
+        dst = torch.empty_like(staging)
+        assert table.materialize(staging, out=dst) is dst and torch.equal(dst, ref_dense[[11, 0, 5, 2]])
+        assert torch.equal(table.gather([3, 9]), ref_dense[[3, 9]])
+        assert table.alloc_staging(0).shape == (0, 8)
+        with pytest.raises(ValueError, match="n_rows"):
+            table.alloc_staging(-1)
+
+    q_tr = _make_uniform_trellis(12, seed=105)
+    q_spec = _save_quantized_shards(tmp_path / "qtr", [q_tr], name="emb")[0]
+    ref_q = q_tr.dequantize()
+    with IndexedFileTensor(q_spec, direct_io=False, tickets=ring) as q_table:
+        assert q_table.vram_bytes == 0
+        q_staging = q_table.alloc_staging(3)
+        assert isinstance(q_staging, ConvRotTrellisTensor) and q_staging.shape == (3, 256)
+        assert q_table.stats.disk_reads == 0
+        q_table.index_select_async([11, 2, 7], out=q_staging).wait()
+        mat = q_table.materialize(q_staging)
+        assert type(mat) is torch.Tensor and torch.equal(mat, ref_q[[11, 2, 7]])
+        out_mat = torch.empty_like(mat)
+        assert q_table.materialize(q_staging, out=out_mat) is out_mat
+        assert torch.equal(out_mat, ref_q[[11, 2, 7]]) and torch.equal(q_table.gather([4, 1]), ref_q[[4, 1]])
+        q_table.clear_idle()
+        assert q_table.vram_bytes == 0
+
+    with IndexedFileTensor(dense_slices, device="meta", direct_io=False) as meta_t:
+        assert meta_t.alloc_staging(3).device.type == "meta" and meta_t.gather([0, 1]).device.type == "meta"
+    with IndexedFileTensor(q_spec, device="meta", direct_io=False) as meta_q:
+        assert meta_q.vram_bytes == 0
+        ms = meta_q.alloc_staging(2)
+        assert isinstance(ms, ConvRotTrellisTensor) and ms.device.type == "meta"
+        assert meta_q.materialize(ms).device.type == "meta"
+        meta_q.clear_idle()
+        assert meta_q.vram_bytes == 0
+
+    # Quantized table with non-empty shared slot (act_per_tensor_scale) reusing meta staging via out=.
+    q_shared = ConvRotInt8Tensor.from_hp(
+        torch.randn((8, 128), dtype=torch.bfloat16),
+        group_size=64,
+        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+    )
+    q_shared_spec = _save_quantized_shards(tmp_path / "qshared", [q_shared], name="emb")[0]
+    with IndexedFileTensor(q_shared_spec, device="meta", direct_io=False) as meta_qs:
+        st_m = meta_qs.alloc_staging(2)
+        assert meta_qs.index_select([0, 3], out=st_m) is st_m
+        assert meta_qs.index_select_async([1, 2], out=st_m).wait() is st_m
