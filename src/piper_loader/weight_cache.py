@@ -583,7 +583,12 @@ class WeightCache:
                     [self._payload_wids[e][k] for e in host_items], h_pay, host_pay_plans[k][0]
                 )
 
-        if self.device.type == "cuda" and not res_items:
+        if (
+            self.device.type == "cuda"
+            and not res_items
+            and type(dev_fixed) is torch.Tensor
+            and torch.cuda.is_available()
+        ):
             with torch.cuda.device(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
         actual_vram = allocated_device_bytes((dev_fixed, *dev_payloads, *dev_offsets), (sc,))

@@ -225,7 +225,7 @@ def _check_shared_disjoint_from_fields(
     f_list: Sequence[torch.Tensor],
     shared_slots: Mapping[str, torch.Tensor],
 ) -> None:
-    if not shared_slots:
+    if not shared_slots or (f_list and f_list[0].device.type == "meta"):
         return
     field_ranges = [(int(t.data_ptr()), int(t.data_ptr()) + int(t.nbytes)) for t in f_list if t.nbytes > 0]
     if not field_ranges:
@@ -539,7 +539,12 @@ class IndexedFileTensor:
                 shared_dev = {
                     k: v.to(device=self.device, copy=True) for k, v in self._quant.shared_cpu.items()
                 }
-                if self.device.type == "cuda" and shared_dev:
+                if (
+                    self.device.type == "cuda"
+                    and shared_dev
+                    and type(next(iter(shared_dev.values()))) is torch.Tensor
+                    and torch.cuda.is_available()
+                ):
                     torch.cuda.current_stream(self.device).synchronize()
         self._shared_dev = MappingProxyType(shared_dev)
         return self._shared_dev

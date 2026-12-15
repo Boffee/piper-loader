@@ -994,3 +994,15 @@ def test_indexed_file_tensor_alloc_staging_materialize_gather_wait_lazy_and_meta
         assert meta_q.materialize(ms).device.type == "meta"
         meta_q.clear_idle()
         assert meta_q.vram_bytes == 0
+
+    # Quantized table with non-empty shared slot (act_per_tensor_scale) reusing meta staging via out=.
+    q_shared = ConvRotInt8Tensor.from_hp(
+        torch.randn((8, 128), dtype=torch.bfloat16),
+        group_size=64,
+        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+    )
+    q_shared_spec = _save_quantized_shards(tmp_path / "qshared", [q_shared], name="emb")[0]
+    with IndexedFileTensor(q_shared_spec, device="meta", direct_io=False) as meta_qs:
+        st_m = meta_qs.alloc_staging(2)
+        assert meta_qs.index_select([0, 3], out=st_m) is st_m
+        assert meta_qs.index_select_async([1, 2], out=st_m).wait() is st_m
