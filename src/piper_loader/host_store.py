@@ -151,6 +151,10 @@ class GpuRuntime:
     def backend(self) -> str:
         return self._raw.backend
 
+    @property
+    def supports_host_func(self) -> bool:
+        return self._raw.supports_host_func
+
     def is_stream_capturing(self, stream: int) -> bool:
         return self._raw.is_stream_capturing(stream)
 

@@ -5,15 +5,19 @@
 //!   scatter file reader.
 //! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine and
 //!   `EntryReadPin` refcounting with zero H2D DMA or file I/O under its mutex.
-//! - **Layer 3 (GPU DMA & staging transport below):** Single-owner pinned batch
-//!   H2D (`submit_pinned_h2d_batch`) and bounce-or-pageable staging helpers
-//!   (`stage_chunk_to_gpu`, `stage_all_to_gpu`, `stream_slice_to_gpu`).
+//! - **Layer 3 (GPU DMA & staging transport below + `graph_stage`):** Single-owner
+//!   pinned batch H2D (`submit_pinned_h2d_batch`), bounce-or-pageable staging helpers
+//!   (`stage_chunk_to_gpu`, `stage_all_to_gpu`, `stream_slice_to_gpu`), and CUDA/HIP
+//!   Graph Host-Node staging (`GraphStager`).
 //! - **Layer 4 (Public API below):** Single, batch, and bulk-region CPU/GPU
 //!   transfers composing Layers 2–3.
 
 mod bounce_ring;
+mod graph_stage;
 mod ram_cache;
 mod slab_arena;
+
+pub use self::graph_stage::{GraphStager, HostBufferSpan, IndexedTableSpec, PING_PONG_SLOTS};
 
 #[cfg(test)]
 mod tests;
@@ -24,19 +28,24 @@ use parking_lot::Mutex;
 
 use self::bounce_ring::{BounceRing, StreamSyncGuard, h2d_pageable_and_sync};
 use self::ram_cache::{
-    CachedHitPtr, EntryReadPin, RamCache, RamTier, ReadOrBacking, UnregisterStep,
+    CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, ReadOrBacking, UnregisterStep,
 };
 use self::slab_arena::{SPAN_ALIGNMENT, checked_align_span};
-use crate::direct_io::{DirectFileReader, ScatterRead, check_disjoint_ranges};
+use crate::direct_io::{DirectFileReader, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuBackendKind, GpuRuntime, StreamHandle, validate_gpu_range};
-use crate::host_memory::default_host_budgets;
+use crate::host_memory::{AlignedRegion, default_host_budgets};
+use crate::io_pool::{IoPool, SendMutPtr};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::TicketRing;
 
 pub const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_BOUNCE_SLOTS: usize = 4;
 pub const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum total host-to-host byte count before splitting `memcpy` work across `IoPool`.
+const PARALLEL_MEMCPY_THRESHOLD: usize = 512 * 1024;
+/// Per-task slice size when parallelizing large RAM copies across `IoPool` workers.
+const PARALLEL_MEMCPY_CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum alignment/size-class padding gap bridged when coalescing adjacent GPU
 /// targets inside one caller-owned contiguous GPU buffer.
 const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
@@ -47,6 +56,15 @@ const MAX_PINNED_DMA_BATCH: usize = 64;
 /// Opaque ID for a weight or packed expert record registered in `HostStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WeightId(pub u64);
+
+/// One ranged read target for [`HostStore::read_cpu_ranges`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuReadRange {
+    pub id: WeightId,
+    pub src_offset: usize,
+    pub dst_offset: usize,
+    pub len: usize,
+}
 
 /// One source field inside a contiguous 1-DMA packed record.
 #[derive(Debug, Clone)]
@@ -216,17 +234,33 @@ impl HostStore {
     }
 
     /// Read multiple `(weight_id, dst_offset)` targets into `dst` in parallel
-    /// via `DirectFileReader::read_scatter_into` without admitting copies into RAM.
+    /// via `DirectFileReader::read_scatter_ranges` without admitting copies into RAM.
     pub fn read_cpu_region(&self, dst: &mut [u8], targets: &[(WeightId, usize)]) -> Result<()> {
         self.read_cpu_region_inner(dst, targets, false)
+    }
+
+    /// Read ranged weight slices into `dst` from Pinned RAM, Pageable RAM, or Direct
+    /// NVMe without touching [`GpuRuntime`].
+    ///
+    /// Safe to invoke inside `{cuda,hip}LaunchHostFunc` callbacks: delegates to a free
+    /// function that takes only `(&Mutex<RamCache>, &DirectFileReader)`, enforcing at
+    /// compile time that zero CUDA/HIP APIs can ever be called.
+    pub fn read_cpu_ranges(&self, dst: &mut [u8], targets: &[CpuReadRange]) -> Result<()> {
+        read_ranges_gpu_api_free(&self.cache, &self.reader, dst, targets, true)
     }
 
     /// Adjust pinned and pageable RAM ceilings, evicting idle entries immediately
     /// down to the new budgets.
     pub fn set_budgets(&self, max_pinned_bytes: usize, max_pageable_bytes: usize) -> Result<()> {
-        self.cache
-            .lock()
-            .set_budgets(max_pinned_bytes, max_pageable_bytes, &self.runtime)?;
+        let (res, retired) = {
+            let mut guard = self.cache.lock();
+            let res = guard.set_budgets(max_pinned_bytes, max_pageable_bytes);
+            let retired = guard.take_retired_slabs();
+            (res, retired)
+        };
+        // Drop emptied slabs (`host_unregister`) strictly outside `self.cache.lock()`.
+        drop(retired);
+        res?;
         if max_pinned_bytes == 0 {
             self.try_release_idle_bounce()?;
         }
@@ -236,7 +270,15 @@ impl HostStore {
     /// Clear all idle pinned/pageable cached entries, trim empty slabs, and release
     /// the bounce ring if idle.
     pub fn clear_idle(&self) -> Result<()> {
-        self.cache.lock().clear_idle()?;
+        let (res, retired) = {
+            let mut guard = self.cache.lock();
+            let res = guard.clear_idle();
+            let retired = guard.take_retired_slabs();
+            (res, retired)
+        };
+        // Drop emptied slabs (`host_unregister`) strictly outside `self.cache.lock()`.
+        drop(retired);
+        res?;
         self.try_release_idle_bounce()?;
         self.reader.clear_handles();
         Ok(())
@@ -286,22 +328,23 @@ impl HostStore {
         let mut staging = vec![0u8; nbytes];
         self.read_backing_into(&backing, &mut staging)?;
 
-        let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> = {
-            let mut guard = self.cache.lock();
-            guard
-                .insert_after_disk_read(id, &staging, &self.runtime)?
-                .map(|src_host| {
-                    (
-                        PinnedCopy {
-                            id,
-                            dst_gpu,
-                            src_host,
-                            nbytes,
-                        },
-                        EntryReadPin::acquire(&self.cache, &mut guard, id),
-                    )
-                })
-        };
+        let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> =
+            self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+                match guard.insert_after_disk_read(id, &staging, allow_new_pinned)? {
+                    CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+                    CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|src_host| {
+                        (
+                            PinnedCopy {
+                                id,
+                                dst_gpu,
+                                src_host,
+                                nbytes,
+                            },
+                            EntryReadPin::acquire(&self.cache, guard, id),
+                        )
+                    }))),
+                }
+            })?;
 
         if let Some((copy, pin)) = pinned_dma {
             // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` protects
@@ -555,9 +598,16 @@ impl HostStore {
                                     (it.id, &buf[s..s + it.nbytes])
                                 })
                                 .collect();
-                            self.cache
-                                .lock()
-                                .admit_or_promote_batch(&items, &self.runtime)?;
+                            let mut cursor = 0usize;
+                            let mut admitted_cur = false;
+                            self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+                                guard.admit_or_promote_batch(
+                                    &items,
+                                    &mut cursor,
+                                    &mut admitted_cur,
+                                    allow_new_pinned,
+                                )
+                            })?;
                         }
                         Ok(())
                     },
@@ -797,6 +847,41 @@ impl HostStore {
         Ok(ticket)
     }
 
+    /// Execute a `RamCache` mutation loop that performs all `cudaHostRegister` /
+    /// `cudaHostUnregister` (`AlignedRegion::allocate_pinned` / `drop`) calls strictly
+    /// OUTSIDE `self.cache.lock()`, eliminating AB-BA lock inversion with Host-Node callbacks.
+    fn with_cache_pinned_alloc<R, F>(&self, mut op: F) -> Result<R>
+    where
+        F: FnMut(&mut RamCache, bool) -> Result<CacheStep<R>>,
+    {
+        let mut allow_new_pinned = true;
+        loop {
+            let (step, retired) = {
+                let mut guard = self.cache.lock();
+                let step = op(&mut guard, allow_new_pinned);
+                let retired = guard.take_retired_slabs();
+                (step, retired)
+            };
+            drop(retired);
+            match step? {
+                CacheStep::Done(val) => return Ok(val),
+                CacheStep::NeedPinnedSlab(cap) => {
+                    match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
+                        Ok(region) => {
+                            let excess = self.cache.lock().install_pinned_slab(region);
+                            drop(excess);
+                        }
+                        Err(_) => {
+                            // Driver pin quota exhausted; retry without allocating new pinned slabs
+                            // so `op` falls back gracefully to pageable RAM.
+                            allow_new_pinned = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // --- Layer 4 internal helpers -------------------------------------------
 
     /// Fast path: check pinned RAM hit or pageable hit/promotion, submitting DMA
@@ -810,26 +895,27 @@ impl HostStore {
         ticket_ring: &Arc<TicketRing>,
         cache_in_ram: bool,
     ) -> Result<Option<u64>> {
-        let cached_hit: Option<CachedHit<'_>> = {
-            let mut guard = self.cache.lock();
-            guard
-                .lookup_or_promote_cached(id, nbytes, cache_in_ram, &self.runtime)?
-                .map(|hit_ptr| {
-                    let pin = EntryReadPin::acquire(&self.cache, &mut guard, id);
-                    match hit_ptr {
-                        CachedHitPtr::Pinned(src_host) => CachedHit::Pinned(
-                            PinnedCopy {
-                                id,
-                                dst_gpu,
-                                src_host,
-                                nbytes,
-                            },
-                            pin,
-                        ),
-                        CachedHitPtr::Pageable(src_host) => CachedHit::Pageable(src_host, pin),
-                    }
-                })
-        };
+        let cached_hit: Option<CachedHit<'_>> =
+            self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+                match guard.lookup_or_promote_cached(id, nbytes, cache_in_ram, allow_new_pinned)? {
+                    CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+                    CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|hit_ptr| {
+                        let pin = EntryReadPin::acquire(&self.cache, guard, id);
+                        match hit_ptr {
+                            CachedHitPtr::Pinned(src_host) => CachedHit::Pinned(
+                                PinnedCopy {
+                                    id,
+                                    dst_gpu,
+                                    src_host,
+                                    nbytes,
+                                },
+                                pin,
+                            ),
+                            CachedHitPtr::Pageable(src_host) => CachedHit::Pageable(src_host, pin),
+                        }
+                    }))),
+                }
+            })?;
 
         let Some(hit) = cached_hit else {
             return Ok(None);
@@ -887,55 +973,34 @@ impl HostStore {
                         stream,
                         ticket_ring,
                         |pos, buf| {
-                            self.read_packed_record_range(fields, full_tight_cover, pos, buf)
+                            let len = buf.len();
+                            if pos.checked_add(len).is_none() {
+                                return Err(LoaderError::InvalidArgument(
+                                    "packed record window overflowed".into(),
+                                ));
+                            }
+                            let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
+                            lower_packed_fields_range(
+                                fields,
+                                full_tight_cover,
+                                pos,
+                                buf,
+                                0,
+                                len,
+                                &mut mem_copies,
+                                &mut file_reads,
+                            );
+                            // SAFETY: `fields` outlives `parallel_memcpy_into`; spans are disjoint.
+                            parallel_memcpy_into(buf, &mem_copies)?;
+                            if !file_reads.is_empty() {
+                                self.reader.read_scatter_ranges(buf, &file_reads)?;
+                            }
+                            Ok(())
                         },
                     )
                 }
             }
         }
-    }
-
-    fn read_packed_record_range(
-        &self,
-        fields: &[PackedField],
-        full_tight_cover: bool,
-        pos: usize,
-        buf: &mut [u8],
-    ) -> Result<()> {
-        let win_end = pos.checked_add(buf.len()).ok_or_else(|| {
-            LoaderError::InvalidArgument("packed record window overflowed".into())
-        })?;
-        if !full_tight_cover {
-            buf.fill(0);
-        }
-        let mut file_reads = Vec::new();
-        for f in fields {
-            let actual = packed_field_actual_len(f);
-            if actual == 0 {
-                continue;
-            }
-            let f_start = f.record_offset;
-            let f_end = f_start + actual;
-            if f_end > pos && f_start < win_end {
-                let lo = pos.max(f_start);
-                let hi = win_end.min(f_end);
-                let take = hi - lo;
-                let in_field = lo - f_start;
-                let in_buf = lo - pos;
-                match &f.source {
-                    PackedFieldSource::Memory(src) => {
-                        buf[in_buf..in_buf + take].copy_from_slice(&src[in_field..in_field + take]);
-                    }
-                    PackedFieldSource::File { fp, layout, .. } => {
-                        file_reads.push((fp.as_ref(), layout, in_field, in_buf, take, false));
-                    }
-                }
-            }
-        }
-        if !file_reads.is_empty() {
-            self.reader.read_scatter_ranges(buf, &file_reads)?;
-        }
-        Ok(())
     }
 
     fn read_cpu_region_inner(
@@ -947,82 +1012,21 @@ impl HostStore {
         if targets.is_empty() {
             return Ok(());
         }
-
-        let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
-        let mut cached_copies: Vec<(*const u8, usize, usize)> = Vec::new();
-        let mut misses: Vec<(WeightBacking, usize)> = Vec::new();
-        let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
-        let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
-
-        {
-            let mut guard = self.cache.lock();
-            for &(id, dst_off) in targets {
-                let nbytes = guard.weight_nbytes(id)?;
-                let dst_end = dst_off.checked_add(nbytes).ok_or_else(|| {
-                    LoaderError::InvalidArgument(
-                        "destination offset + weight size overflowed".into(),
-                    )
-                })?;
-                if dst_end > dst.len() {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "destination slice [{dst_off}..{dst_end}) exceeds buffer length {} (weight {nbytes}B)",
-                        dst.len(),
-                    )));
-                }
-                if nbytes == 0 {
-                    continue;
-                }
-                dst_ranges.push((dst_off, dst_end));
-                if let Some((tier, ptr)) = guard.lookup_any_cached(id) {
-                    if count_cache_hits {
-                        match tier {
-                            RamTier::Pinned => add_pinned_hits += 1,
-                            RamTier::Pageable => add_pageable_hits += 1,
-                        }
-                    }
-                    pins.reserve(1);
-                    cached_copies.reserve(1);
-                    pins.push(EntryReadPin::acquire(&self.cache, &mut guard, id));
-                    cached_copies.push((ptr, dst_off, nbytes));
-                } else {
-                    misses.push((guard.get_backing(id)?, dst_off));
-                }
+        let ranged = {
+            let guard = self.cache.lock();
+            let mut out = Vec::with_capacity(targets.len());
+            for &(id, dst_offset) in targets {
+                let len = guard.weight_nbytes(id)?;
+                out.push(CpuReadRange {
+                    id,
+                    src_offset: 0,
+                    dst_offset,
+                    len,
+                });
             }
-        }
-
-        check_disjoint_ranges(&mut dst_ranges, "read_cpu_region")?;
-
-        for &(src_ptr, dst_off, nbytes) in &cached_copies {
-            // SAFETY: `pins` hold `active_readers > 0` for every cached entry in
-            // `cached_copies`, preventing eviction/demotion/unregistration until copied.
-            let src = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
-            dst[dst_off..dst_off + nbytes].copy_from_slice(src);
-        }
-        if !pins.is_empty() {
-            let mut guard = self.cache.lock();
-            for pin in pins {
-                pin.release_locked(&mut guard);
-            }
-            if misses.is_empty() && (add_pinned_hits > 0 || add_pageable_hits > 0) {
-                guard.record_stats(add_pinned_hits, add_pageable_hits, 0);
-            }
-        }
-
-        if misses.is_empty() {
-            return Ok(());
-        }
-
-        let mut scatter_reads: Vec<ScatterRead> = Vec::with_capacity(misses.len());
-        let miss_count = misses.len() as u64;
-        for (backing, dst_off) in misses {
-            lower_backing_into(&backing, dst, dst_off, &mut scatter_reads)?;
-        }
-
-        self.reader.read_scatter_into(dst, &scatter_reads)?;
-        self.cache
-            .lock()
-            .record_stats(add_pinned_hits, add_pageable_hits, miss_count);
-        Ok(())
+            out
+        };
+        read_ranges_gpu_api_free(&self.cache, &self.reader, dst, &ranged, count_cache_hits)
     }
 
     fn resolve_sorted_gpu_targets(
@@ -1137,10 +1141,207 @@ impl HostStore {
     }
 
     fn read_backing_into(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
-        let mut scatter_reads = Vec::new();
-        lower_backing_into(backing, dst, 0, &mut scatter_reads)?;
-        self.reader.read_scatter_into(dst, &scatter_reads)
+        let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
+        lower_backing_range(
+            backing,
+            0,
+            dst,
+            0,
+            backing.nbytes(),
+            &mut mem_copies,
+            &mut file_reads,
+        )?;
+        // SAFETY: `backing` outlives `parallel_memcpy_into`; spans are validated disjoint.
+        unsafe { parallel_memcpy_into(dst, &mem_copies)? };
+        if !file_reads.is_empty() {
+            self.reader.read_scatter_ranges(dst, &file_reads)?;
+        }
+        Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct SendConstPtr(*const u8);
+
+// SAFETY: `SendConstPtr` is only used inside `parallel_memcpy_into`, where every source
+// pointer is kept live and immutable for the entire duration of `IoPool::parallel_for`
+// by live `EntryReadPin`s or cloned `Arc<Vec<u8>>` backings on the caller stack.
+unsafe impl Send for SendConstPtr {}
+// SAFETY: Same lifetime and immutability invariant as `Send` above.
+unsafe impl Sync for SendConstPtr {}
+
+#[derive(Clone, Copy)]
+struct MemCopySpan {
+    src: SendConstPtr,
+    dst_off: usize,
+    len: usize,
+}
+
+/// Copy strictly disjoint source spans into `dst`, parallelizing across `IoPool` when total
+/// copy bytes exceed `PARALLEL_MEMCPY_THRESHOLD`.
+///
+/// # Safety
+/// - Every `MemCopySpan` must have `src` readable for `len` bytes and live/immutable for the
+///   full duration of this call.
+/// - Every `[dst_off .. dst_off + len)` must lie within `dst` and be pairwise disjoint.
+unsafe fn parallel_memcpy_into(dst: &mut [u8], spans: &[MemCopySpan]) -> Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let total_bytes: usize = spans.iter().map(|s| s.len).sum();
+    if total_bytes < PARALLEL_MEMCPY_THRESHOLD || IoPool::global().num_workers() <= 1 {
+        for sp in spans {
+            // SAFETY: Caller guarantees valid readable `sp.src`, in-bounds non-overlapping `dst`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(sp.src.0, dst.as_mut_ptr().add(sp.dst_off), sp.len);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut chunks: Vec<MemCopySpan> =
+        Vec::with_capacity(spans.len() + total_bytes.div_ceil(PARALLEL_MEMCPY_CHUNK_BYTES));
+    for sp in spans {
+        let mut off = 0usize;
+        while off < sp.len {
+            let take = (sp.len - off).min(PARALLEL_MEMCPY_CHUNK_BYTES);
+            chunks.push(MemCopySpan {
+                // SAFETY: `off + take <= sp.len`, staying within the valid source span.
+                src: SendConstPtr(unsafe { sp.src.0.add(off) }),
+                dst_off: sp.dst_off + off,
+                len: take,
+            });
+            off += take;
+        }
+    }
+    let dst_base = SendMutPtr(dst.as_mut_ptr());
+    IoPool::global().parallel_for(chunks.len(), 1, |idx, _scratch| {
+        let base = dst_base;
+        let ch = chunks[idx];
+        // SAFETY: `ch.src` is valid and immutable until `parallel_for` joins all workers;
+        // every chunk's `[ch.dst_off .. ch.dst_off + ch.len)` is strictly disjoint and in bounds.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ch.src.0, base.0.add(ch.dst_off), ch.len);
+        }
+        Ok(())
+    })
+}
+
+/// Compile-time GPU-API-free ranged reader over `RamCache` (Pinned/Pageable) + `DirectFileReader`.
+///
+/// Never takes `&dyn GpuRuntime`, structurally guaranteeing zero CUDA/HIP runtime calls when
+/// invoked inside `{cuda,hip}LaunchHostFunc` callbacks.
+fn read_ranges_gpu_api_free(
+    cache: &Mutex<RamCache>,
+    reader: &DirectFileReader,
+    dst: &mut [u8],
+    targets: &[CpuReadRange],
+    count_cache_hits: bool,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
+    let mut mem_copies: Vec<MemCopySpan> = Vec::new();
+    let mut misses: Vec<(WeightBacking, usize, usize, usize)> = Vec::new();
+    let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
+
+    {
+        let mut guard = cache.lock();
+        for &t in targets {
+            let weight_len = guard.weight_nbytes(t.id)?;
+            let src_end = t.src_offset.checked_add(t.len).ok_or_else(|| {
+                LoaderError::InvalidArgument("source offset + length overflowed".into())
+            })?;
+            if src_end > weight_len {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "source slice [{}..{src_end}) exceeds weight length {weight_len}B",
+                    t.src_offset
+                )));
+            }
+            let dst_end = t.dst_offset.checked_add(t.len).ok_or_else(|| {
+                LoaderError::InvalidArgument("destination offset + length overflowed".into())
+            })?;
+            if dst_end > dst.len() {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "destination slice [{}..{dst_end}) exceeds buffer length {} (read {}B)",
+                    t.dst_offset,
+                    dst.len(),
+                    t.len,
+                )));
+            }
+            if t.len == 0 {
+                continue;
+            }
+            dst_ranges.push((t.dst_offset, dst_end));
+            if let Some((tier, ptr)) = guard.lookup_any_cached(t.id) {
+                if count_cache_hits {
+                    match tier {
+                        RamTier::Pinned => add_pinned_hits += 1,
+                        RamTier::Pageable => add_pageable_hits += 1,
+                    }
+                }
+                pins.reserve(1);
+                mem_copies.reserve(1);
+                pins.push(EntryReadPin::acquire(cache, &mut guard, t.id));
+                // SAFETY: `t.src_offset + t.len <= weight_len` was checked above and `ptr`
+                // points to a live cached span of `weight_len` bytes pinned by `EntryReadPin`.
+                let src = SendConstPtr(unsafe { ptr.add(t.src_offset) });
+                mem_copies.push(MemCopySpan {
+                    src,
+                    dst_off: t.dst_offset,
+                    len: t.len,
+                });
+            } else {
+                misses.push((guard.get_backing(t.id)?, t.src_offset, t.dst_offset, t.len));
+            }
+        }
+    }
+
+    check_disjoint_ranges(&mut dst_ranges, "read_cpu_ranges")?;
+
+    let mut file_reads: Vec<FileReadRange<'_>> = Vec::new();
+    for (backing, src_off, dst_off, len) in &misses {
+        lower_backing_range(
+            backing,
+            *src_off,
+            dst,
+            *dst_off,
+            *len,
+            &mut mem_copies,
+            &mut file_reads,
+        )?;
+    }
+
+    if !mem_copies.is_empty() {
+        // SAFETY: Every `MemCopySpan` is backed either by a live `EntryReadPin` in `pins` or an
+        // owned `Arc<Vec<u8>>` in `misses`, and `check_disjoint_ranges` + `validate_packed_fields`
+        // guarantee all destination ranges are in-bounds and pairwise disjoint.
+        unsafe { parallel_memcpy_into(dst, &mem_copies)? };
+    }
+    if !pins.is_empty() {
+        let mut guard = cache.lock();
+        for pin in pins {
+            pin.release_locked(&mut guard);
+        }
+        if misses.is_empty() && (add_pinned_hits > 0 || add_pageable_hits > 0) {
+            guard.record_stats(add_pinned_hits, add_pageable_hits, 0);
+        }
+    }
+
+    if misses.is_empty() {
+        return Ok(());
+    }
+    let miss_count = misses.len() as u64;
+    if !file_reads.is_empty() {
+        reader.read_scatter_ranges(dst, &file_reads)?;
+    }
+    cache
+        .lock()
+        .record_stats(add_pinned_hits, add_pageable_hits, miss_count);
+    Ok(())
 }
 
 /// One pinned host -> GPU copy descriptor guarded by a live `EntryReadPin`.
@@ -1219,85 +1420,126 @@ fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Resul
     Ok((sorted_disjoint, full_tight_cover))
 }
 
-/// Copy in-memory fields, zero uncovered `PackedRecord` padding, and enqueue file-backed
-/// spans from `backing` targeting `dst[dst_off..dst_off + backing.nbytes()]`.
-fn lower_backing_into(
-    backing: &WeightBacking,
+type FileReadRange<'a> = (
+    &'a FileFingerprint,
+    &'a SliceLayout,
+    usize,
+    usize,
+    usize,
+    bool,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn lower_packed_fields_range<'a>(
+    fields: &'a [PackedField],
+    full_tight_cover: bool,
+    src_off: usize,
     dst: &mut [u8],
     dst_off: usize,
-    scatter_reads: &mut Vec<ScatterRead>,
+    len: usize,
+    mem_copies: &mut Vec<MemCopySpan>,
+    file_reads: &mut Vec<FileReadRange<'a>>,
+) {
+    let win_end = src_off + len;
+    if !full_tight_cover {
+        dst[dst_off..dst_off + len].fill(0);
+    }
+    for f in fields {
+        let actual = packed_field_actual_len(f);
+        if actual == 0 {
+            continue;
+        }
+        let (f_start, f_end) = (f.record_offset, f.record_offset + actual);
+        if f_end > src_off && f_start < win_end {
+            let lo = src_off.max(f_start);
+            let hi = win_end.min(f_end);
+            let (take, in_field, in_dst) = (hi - lo, lo - f_start, dst_off + (lo - src_off));
+            match &f.source {
+                PackedFieldSource::Memory(src) => {
+                    // SAFETY: `in_field + take <= actual == src.len()`; `fields` outlives copy.
+                    let ptr = SendConstPtr(unsafe { src.as_ptr().add(in_field) });
+                    mem_copies.push(MemCopySpan {
+                        src: ptr,
+                        dst_off: in_dst,
+                        len: take,
+                    });
+                }
+                PackedFieldSource::File { fp, layout, .. } => {
+                    file_reads.push((fp.as_ref(), layout, in_field, in_dst, take, false));
+                }
+            }
+        }
+    }
+}
+
+/// Lower logical byte range `[src_off..src_off + len)` of `backing` into `mem_copies` and
+/// `file_reads` targeting `dst[dst_off..dst_off + len]`, zeroing uncovered `PackedRecord` padding.
+fn lower_backing_range<'a>(
+    backing: &'a WeightBacking,
+    src_off: usize,
+    dst: &mut [u8],
+    dst_off: usize,
+    len: usize,
+    mem_copies: &mut Vec<MemCopySpan>,
+    file_reads: &mut Vec<FileReadRange<'a>>,
 ) -> Result<()> {
+    let src_end = src_off
+        .checked_add(len)
+        .ok_or_else(|| LoaderError::InvalidArgument("backing source offset overflowed".into()))?;
+    if src_end > backing.nbytes() {
+        return Err(LoaderError::InvalidArgument(format!(
+            "source slice [{src_off}..{src_end}) exceeds backing length {}",
+            backing.nbytes()
+        )));
+    }
+    let dst_end = dst_off.checked_add(len).ok_or_else(|| {
+        LoaderError::InvalidArgument("backing destination offset overflowed".into())
+    })?;
+    if dst_end > dst.len() {
+        return Err(LoaderError::InvalidArgument(format!(
+            "destination slice [{dst_off}..{dst_end}) exceeds buffer length {}",
+            dst.len()
+        )));
+    }
+    if len == 0 {
+        return Ok(());
+    }
     match backing {
         WeightBacking::File { fp, layout, nbytes } => {
-            scatter_reads.push(ScatterRead {
-                fp: Arc::clone(fp),
-                layout: layout.clone(),
-                dst_offset: dst_off,
-                len: *nbytes,
-            });
-            Ok(())
+            file_reads.push((
+                fp.as_ref(),
+                layout,
+                src_off,
+                dst_off,
+                len,
+                src_off == 0 && len == *nbytes,
+            ));
         }
         WeightBacking::Memory(src) => {
-            let end = dst_off.checked_add(src.len()).ok_or_else(|| {
-                LoaderError::InvalidArgument("memory backing offset overflowed".into())
-            })?;
-            if end > dst.len() {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "destination slice [{dst_off}..{end}) exceeds buffer length {}",
-                    dst.len()
-                )));
-            }
-            dst[dst_off..end].copy_from_slice(src);
-            Ok(())
+            // SAFETY: `src_off + len <= src.len()` checked by caller; `backing` outlives copy.
+            let ptr = SendConstPtr(unsafe { src.as_ptr().add(src_off) });
+            mem_copies.push(MemCopySpan {
+                src: ptr,
+                dst_off,
+                len,
+            });
         }
         WeightBacking::PackedRecord {
             record_stride,
             fields,
         } => {
-            let rec_end = dst_off.checked_add(*record_stride).ok_or_else(|| {
-                LoaderError::InvalidArgument("packed record offset overflowed".into())
-            })?;
-            if rec_end > dst.len() {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "destination slice [{dst_off}..{rec_end}) exceeds buffer length {}",
-                    dst.len()
-                )));
-            }
-            let (sorted_disjoint, _) = validate_packed_fields(*record_stride, fields)?;
-            let rec_dst = &mut dst[dst_off..rec_end];
-            if !sorted_disjoint {
-                rec_dst.fill(0);
-            }
-            let mut cursor = 0usize;
-            for f in fields {
-                if sorted_disjoint && f.record_offset > cursor {
-                    rec_dst[cursor..f.record_offset].fill(0);
-                }
-                let actual = packed_field_actual_len(f);
-                match &f.source {
-                    PackedFieldSource::File { fp, layout, nbytes } => {
-                        if *nbytes > 0 {
-                            scatter_reads.push(ScatterRead {
-                                fp: Arc::clone(fp),
-                                layout: layout.clone(),
-                                dst_offset: dst_off + f.record_offset,
-                                len: *nbytes,
-                            });
-                        }
-                    }
-                    PackedFieldSource::Memory(src) => {
-                        rec_dst[f.record_offset..f.record_offset + src.len()].copy_from_slice(src);
-                    }
-                }
-                if sorted_disjoint && actual < f.nbytes {
-                    rec_dst[f.record_offset + actual..f.record_offset + f.nbytes].fill(0);
-                }
-                cursor = f.record_offset + f.nbytes;
-            }
-            if sorted_disjoint && cursor < *record_stride {
-                rec_dst[cursor..].fill(0);
-            }
-            Ok(())
+            let (_, full_tight_cover) = validate_packed_fields(*record_stride, fields)?;
+            lower_packed_fields_range(
+                fields,
+                full_tight_cover,
+                src_off,
+                dst,
+                dst_off,
+                len,
+                mem_copies,
+                file_reads,
+            );
         }
     }
+    Ok(())
 }

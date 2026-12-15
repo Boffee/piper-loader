@@ -65,6 +65,7 @@ class GpuRuntime:
   def is_stream_capturing(self, stream: int) -> bool
   def stream_query(self, stream: int) -> bool
   property backend -> str
+  property supports_host_func -> bool
 class HostStore:
   def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
   def clear_idle(self) -> None

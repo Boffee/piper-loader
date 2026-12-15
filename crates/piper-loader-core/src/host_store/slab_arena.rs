@@ -1,10 +1,7 @@
 //! Layer 1: Chunked page-aligned slab allocator backing `HostStore`'s pinned
 //! and pageable host RAM arenas.
 
-use std::sync::Arc;
-
 use crate::error::Result;
-use crate::gpu_ffi::GpuRuntime;
 use crate::host_memory::{AlignedRegion, align_down, align_up};
 
 pub(super) const SPAN_ALIGNMENT: usize = 4096;
@@ -138,62 +135,75 @@ impl SlabArena {
         self.max_bytes = max_bytes;
     }
 
-    pub(super) fn try_alloc(
-        &mut self,
-        nbytes: usize,
-        runtime: &Arc<dyn GpuRuntime>,
-    ) -> Result<Option<SlabSpan>> {
-        let Some(aligned_len) = checked_align_span(nbytes) else {
-            return Ok(None);
-        };
+    /// Allocate from already-reserved slabs without invoking any OS or GPU APIs.
+    pub(super) fn try_alloc_existing(&mut self, nbytes: usize) -> Option<SlabSpan> {
+        let aligned_len = checked_align_span(nbytes)?;
         if aligned_len > self.max_bytes {
-            return Ok(None);
+            return None;
         }
         for (idx, maybe_slab) in self.slabs.iter_mut().enumerate() {
             if let Some(slab) = maybe_slab
                 && let Some(off) = slab.alloc(aligned_len)
             {
                 self.used_bytes += aligned_len;
-                return Ok(Some(SlabSpan {
+                return Some(SlabSpan {
                     slab_idx: idx,
                     offset: off,
                     alloc_len: aligned_len,
-                }));
+                });
             }
+        }
+        None
+    }
+
+    /// Compute the capacity of a fresh slab if `max_bytes - reserved_bytes` can fit `nbytes`.
+    pub(super) fn planned_new_slab_cap(&self, nbytes: usize) -> Option<usize> {
+        let aligned_len = checked_align_span(nbytes)?;
+        if aligned_len > self.max_bytes {
+            return None;
         }
         let remaining = self.max_bytes.saturating_sub(self.reserved_bytes);
         if remaining < aligned_len {
-            return Ok(None);
+            return None;
         }
-        let new_cap = align_down(
+        Some(align_down(
             self.slab_bytes.max(aligned_len).min(remaining),
             SPAN_ALIGNMENT,
-        );
-        let region = if self.pinned {
-            match AlignedRegion::allocate_pinned(new_cap, runtime.clone()) {
-                Ok(r) => r,
-                Err(_) => return Ok(None), // Graceful fallback if driver pin quota exhausted.
-            }
-        } else {
-            AlignedRegion::allocate(new_cap)?
-        };
+        ))
+    }
+
+    /// Install an externally allocated (and possibly pinned) slab into this arena.
+    ///
+    /// Returns `Some(region)` if `max_bytes` shrank concurrently so the caller drops
+    /// `region` (`host_unregister`) strictly outside `HostStore.cache`.
+    pub(super) fn install_slab(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
         let actual_cap = region.len();
-        let mut slab = Slab::new(region);
-        let off = slab.alloc(aligned_len).expect("fresh slab fits span");
-        let idx = if let Some(empty_idx) = self.slabs.iter().position(Option::is_none) {
+        if self.reserved_bytes.saturating_add(actual_cap) > self.max_bytes {
+            return Some(region);
+        }
+        let slab = Slab::new(region);
+        if let Some(empty_idx) = self.slabs.iter().position(Option::is_none) {
             self.slabs[empty_idx] = Some(slab);
-            empty_idx
         } else {
             self.slabs.push(Some(slab));
-            self.slabs.len() - 1
-        };
+        }
         self.reserved_bytes += actual_cap;
-        self.used_bytes += aligned_len;
-        Ok(Some(SlabSpan {
-            slab_idx: idx,
-            offset: off,
-            alloc_len: aligned_len,
-        }))
+        None
+    }
+
+    /// Allocate a span in a pageable arena, creating a fresh OS-allocated slab if needed.
+    /// Never calls any GPU runtime API (`!self.pinned`).
+    pub(super) fn try_alloc_pageable(&mut self, nbytes: usize) -> Result<Option<SlabSpan>> {
+        debug_assert!(!self.pinned);
+        if let Some(span) = self.try_alloc_existing(nbytes) {
+            return Ok(Some(span));
+        }
+        let Some(new_cap) = self.planned_new_slab_cap(nbytes) else {
+            return Ok(None);
+        };
+        let region = AlignedRegion::allocate(new_cap)?;
+        let _ = self.install_slab(region);
+        Ok(self.try_alloc_existing(nbytes))
     }
 
     pub(super) fn free(&mut self, span: SlabSpan) {
@@ -203,13 +213,17 @@ impl SlabArena {
         }
     }
 
-    pub(super) fn trim_empty_slabs(&mut self) {
+    /// Detach all empty slabs into `retired` so callers drop them (`host_unregister`)
+    /// strictly outside `HostStore.cache`.
+    pub(super) fn trim_empty_slabs(&mut self, retired: &mut Vec<AlignedRegion>) {
         for slot in &mut self.slabs {
             if let Some(slab) = slot
                 && slab.used_bytes == 0
             {
                 self.reserved_bytes = self.reserved_bytes.saturating_sub(slab.region.len());
-                *slot = None;
+                if let Some(removed) = slot.take() {
+                    retired.push(removed.region);
+                }
             }
         }
     }
