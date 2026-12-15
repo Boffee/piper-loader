@@ -1,0 +1,1161 @@
+"""Internal GPU-indexed slice pool over `HostStore`, `GraphStager`, and `SlotDirectory`."""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import weakref
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+
+import torch
+from piper_kernels.cache import (
+    SlotDirectory,
+    WavePlan,
+    cache_build_wave_map_,
+    cache_plan_fetch_,
+    cache_plan_waves_,
+    cache_scatter_slabs_,
+)
+from piper_kernels.weights import QuantizedWeight
+from torch import nn
+
+from . import _core
+from ._packing import (
+    PackedField,
+    QuantizedProjectionLayout,
+    ValidatedWeightItem,
+    WeightRecordSchema,
+    allocated_device_bytes,
+    infer_and_validate_items,
+    make_weight_views,
+    require_nonneg_int,
+    require_pos_int,
+    slot_directory_dir_bytes,
+    sync_if_live_cuda,
+)
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
+from .host_store import HostStore, TicketRing, current_stream_handle
+
+_DEFAULT_TIER_TOLERANCE = 0.15
+_DEFAULT_MAX_PROMOTE = 2
+_DEFAULT_DECAY = 0.99
+_DEFAULT_HYSTERESIS = 1.05
+_SLICE_BOUNCE_TARGET_BYTES = 8 * 1024 * 1024
+_SLICE_PIPELINE_MIN_BYTES = 256 * 1024
+
+_POOL_ID_COUNTER = itertools.count(1)
+_ACTIVE_POOLS: weakref.WeakValueDictionary[int, _SlicePool] = weakref.WeakValueDictionary()
+
+_ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
+_SliceTarget = tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype]
+_SliceEntry = tuple[str, str, tuple[str, ...], tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _TierSpec:
+    item_ids: tuple[int, ...]
+    payload_strides: tuple[int, ...]
+    pinned: bool = False
+    pinned_payload_bytes: int = 0
+
+    @property
+    def count(self) -> int:
+        return len(self.item_ids)
+
+    @property
+    def total_payload_bytes(self) -> int:
+        return sum(self.payload_strides)
+
+
+@dataclass(frozen=True, slots=True)
+class _SliceModuleSpan:
+    item_offset: int
+    item_count: int
+    offloadable_count: int
+    aliases: tuple[tuple[str, str], ...] = ()  # (alias_rel_name, canonical_rel_name)
+
+
+@dataclass(slots=True)
+class _SliceBinding:
+    pool: _SlicePool
+    span: _SliceModuleSpan
+    rel_targets: tuple[_SliceTarget, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _WaveStreams:
+    copy_stream: torch.cuda.Stream
+    host_stream: torch.cuda.Stream
+    plan_ready: torch.cuda.Event
+    ctrl_d2h: torch.cuda.Event
+    copy_join: torch.cuda.Event
+    wave_ready: tuple[torch.cuda.Event, torch.cuda.Event]
+    wave_done: tuple[torch.cuda.Event, torch.cuda.Event]
+
+    @classmethod
+    def create(cls, device: torch.device) -> _WaveStreams:
+        def _ev() -> torch.cuda.Event:
+            return torch.cuda.Event(enable_timing=False)
+
+        with torch.cuda.device(device):
+            return cls(
+                torch.cuda.Stream(device=device),
+                torch.cuda.Stream(device=device),
+                _ev(),
+                _ev(),
+                _ev(),
+                (_ev(), _ev()),
+                (_ev(), _ev()),
+            )
+
+
+@dataclass(slots=True)
+class _OffloadRuntime:
+    directory: SlotDirectory
+    res_counts: tuple[int, ...]
+    item_bytes_gpu: tuple[torch.Tensor | None, ...]
+    slot_bytes: tuple[int, ...]
+    miss_items_gpu: torch.Tensor
+    dst_slots_gpu: torch.Tensor
+    num_misses_gpu: torch.Tensor
+    miss_items_host: torch.Tensor
+    num_misses_host: torch.Tensor
+    wave_maps: tuple[torch.Tensor, torch.Tensor]
+    bounce_slabs: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]
+    chunk_slots: int
+    group_id: int
+    stager: _core.GraphStager | None
+
+
+@dataclass(slots=True)
+class _LoadedSliceState:
+    dev_slabs: list[torch.Tensor]  # [dev_fixed, *dev_payloads]
+    dev_offsets: tuple[torch.Tensor, ...]
+    dev_offsets_host: tuple[tuple[int, ...], ...]
+    views: Mapping[str, torch.Tensor]
+    offload: _OffloadRuntime | None
+    vram_bytes: int
+
+
+def validate_pinned_slices(pinned_slices: Sequence[int]) -> tuple[int, ...]:
+    if isinstance(pinned_slices, (str, bytes)) or not isinstance(pinned_slices, Sequence):
+        raise TypeError(f"pinned_slices must be a sequence of ints; got {type(pinned_slices).__name__}.")
+    seen: set[int] = set()
+    for raw in pinned_slices:
+        idx = require_nonneg_int(raw, "pinned_slices entry")
+        if idx in seen:
+            raise ValueError(f"Duplicate pinned_slices entry: {idx}.")
+        seen.add(idx)
+    return tuple(sorted(seen))
+
+
+def _unbind_slice_source(full_name: str, src: CheckpointValue | None) -> tuple[CheckpointValue, ...]:
+    if src is None:
+        raise ValueError(f"offload_slices parameter {full_name!r} cannot be None (meta-only).")
+    if isinstance(src, (FileSlice, QuantizedSpec)):
+        return src.unbind(dim=0)
+    if isinstance(src, QuantizedWeight):
+        return QuantizedSpec.from_weight(src).unbind(dim=0)
+    if src.ndim < 1 or src.shape[0] < 1:
+        raise ValueError(
+            f"offload_slices parameter {full_name!r} must have non-empty dim 0; got shape {tuple(src.shape)}."
+        )
+    return src.unbind(dim=0)
+
+
+def _schema_grouping_key(schema: WeightRecordSchema) -> tuple[object, ...]:
+    parts: list[object] = [schema.record_stride, schema.num_offset_tables]
+    for e in schema.entries:
+        if isinstance(e, PackedField):
+            parts.append(("plain", e.name, e.dtype, e.shape, e.offset))
+        else:
+            assert isinstance(e, QuantizedProjectionLayout)
+            meta = tuple(sorted((k, repr(v)) for k, v in e.metadata.items()))
+            fixed = tuple((sn, f.dtype, f.shape, f.offset) for sn, f in e.fixed_slot_fields)
+            parts.append(("quant", e.name, e.wrapper_type, meta, fixed, e.variable_slots))
+    return tuple(parts)
+
+
+def _group_tiers(
+    validated: Sequence[ValidatedWeightItem], *, tolerance: float, pinned_ids: Sequence[int] = ()
+) -> tuple[_TierSpec, ...]:
+    pinned_set = set(pinned_ids)
+    exact_map: dict[tuple[int, ...], list[int]] = {}
+    for i, item in enumerate(validated):
+        if i not in pinned_set:
+            exact_map.setdefault(item.payload_strides, []).append(i)
+    exact = tuple(
+        _TierSpec(tuple(exact_map[k]), k)
+        for k in sorted(exact_map, key=lambda s: (sum(s), s))
+    )
+    if tolerance == 0.0 or len(exact) <= 1:
+        off_tiers = exact
+    else:
+        buckets: list[tuple[list[int], list[int], list[int]]] = []
+        for tier in exact:
+            lens = tier.payload_strides
+            for bids, lo, hi in buckets:
+                nlo = [min(a, b) for a, b in zip(lo, lens, strict=True)]
+                nhi = [max(a, b) for a, b in zip(hi, lens, strict=True)]
+                if all(mx - mn <= mn * tolerance for mn, mx in zip(nlo, nhi, strict=True)):
+                    bids.extend(tier.item_ids)
+                    lo[:], hi[:] = nlo, nhi
+                    break
+            else:
+                buckets.append((list(tier.item_ids), list(lens), list(lens)))
+        off_tiers = tuple(
+            sorted(
+                (_TierSpec(tuple(sorted(bids)), tuple(hi)) for bids, _, hi in buckets),
+                key=lambda t: (t.total_payload_bytes, t.payload_strides, t.item_ids),
+            )
+        )
+    if not pinned_ids:
+        return off_tiers
+    pinned = tuple(sorted(pinned_ids))
+    pinned_bytes = sum(sum(validated[i].payload_strides) for i in pinned)
+    return (*off_tiers, _TierSpec(pinned, (), pinned=True, pinned_payload_bytes=pinned_bytes))
+
+
+def _scratch_strides(tiers: Sequence[_TierSpec], res_counts: Sequence[int], num_tables: int) -> tuple[int, ...]:
+    return tuple(
+        max((t.payload_strides[k] for t, rc in zip(tiers, res_counts, strict=True) if rc < t.count), default=0)
+        for k in range(num_tables)
+    )
+
+
+def _pack_dev_offsets(
+    tiers: Sequence[_TierSpec],
+    res_counts: Sequence[int],
+    table_idx: int,
+    *,
+    item_payload_strides: Sequence[tuple[int, ...]],
+    tail_count: int,
+    tail_stride: int,
+) -> tuple[tuple[int, ...], int]:
+    strides: list[int] = []
+    for tier, cnt in zip(tiers, res_counts, strict=True):
+        if cnt > 0:
+            strides.extend(
+                (item_payload_strides[e][table_idx] for e in tier.item_ids[:cnt])
+                if tier.pinned
+                else [tier.payload_strides[table_idx]] * cnt
+            )
+    strides.extend([tail_stride] * tail_count)
+    offs = list(itertools.accumulate(strides, initial=0))
+    return tuple(offs[:-1]), offs[-1]
+
+
+def _choose_chunk_slots(max_active: int, max_item_bytes: int) -> int:
+    if max_item_bytes <= 0:
+        return max(1, max_active)
+    fit = max(1, _SLICE_BOUNCE_TARGET_BYTES // max_item_bytes)
+    if max_active >= 2 and max_active * max_item_bytes >= _SLICE_PIPELINE_MIN_BYTES:
+        return min(fit, max(1, (max_active + 2) // 4))
+    return min(fit, max_active)
+
+
+@torch.library.custom_op("piper_loader::stage_slices_", mutates_args=("dev_slabs",))
+def _stage_slices_op(
+    pool_id: int,
+    miss_items: torch.Tensor,
+    num_misses: torch.Tensor,
+    dst_slots: torch.Tensor | None,
+    dev_slabs: list[torch.Tensor],
+    range_start: int,
+    range_end: int,
+    dst_slot_base: int,
+    copy_ctrl_len: int,
+) -> None:
+    del dev_slabs
+    pool = _ACTIVE_POOLS.get(pool_id)
+    if pool is None:
+        raise RuntimeError("Slice pool is no longer active; ModelLoader may have been closed.")
+    pool._stage_slices(
+        miss_items, num_misses, dst_slots, range_start, range_end, dst_slot_base, copy_ctrl_len
+    )
+
+
+@_stage_slices_op.register_fake
+def _stage_slices_fake(
+    pool_id: int,
+    miss_items: torch.Tensor,
+    num_misses: torch.Tensor,
+    dst_slots: torch.Tensor | None,
+    dev_slabs: list[torch.Tensor],
+    range_start: int,
+    range_end: int,
+    dst_slot_base: int,
+    copy_ctrl_len: int,
+) -> None:
+    del pool_id, miss_items, num_misses, dst_slots, dev_slabs
+    del range_start, range_end, dst_slot_base, copy_ctrl_len
+
+
+class _SlicePool:
+    """Self-contained cross-layer GPU-indexed slice pool over `HostStore` + `SlotDirectory`."""
+
+    def __init__(
+        self,
+        host: HostStore,
+        schema: WeightRecordSchema,
+        validated: Sequence[ValidatedWeightItem],
+        *,
+        device: torch.device,
+        tickets: TicketRing,
+        max_active: int,
+        pinned_ids: Sequence[int] = (),
+        max_module_items: int | None = None,
+        tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
+    ) -> None:
+        self._pool_id = next(_POOL_ID_COUNTER)
+        self.host, self.device, self.tickets, self.schema = host, device, tickets, schema
+        self.num_items = len(validated)
+        self._max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
+        self._max_ctrl_items = max(
+            self._max_active,
+            self.num_items if max_module_items is None else min(max_module_items, self.num_items),
+        )
+        self._item_payload_strides = tuple(it.payload_strides for it in validated)
+        self._item_payload_nbytes = tuple(tuple(s.nbytes for s in it.payload_sources) for it in validated)
+        self._tiers = _group_tiers(validated, tolerance=tier_tolerance, pinned_ids=pinned_ids)
+        self._fixed_wids: list[int] = []
+        self._payload_wids: list[list[int]] = []
+        self._streams: _WaveStreams | None = None
+        self._state: _LoadedSliceState | None = None
+        self._closed = self._in_stream = False
+        try:
+            for item in validated:
+                self._fixed_wids.append(host.register_packed_record(schema.record_stride, item.fixed_fields))
+                if schema.num_offset_tables:
+                    pwids: list[int] = []
+                    self._payload_wids.append(pwids)
+                    for psrc in item.payload_sources:
+                        pwids.append(host.register(psrc))
+            self._full_vram_bytes = (
+                self.num_items * schema.record_stride
+                + sum(sum(s) for s in self._item_payload_strides)
+                + schema.num_offset_tables * self.num_items * 8
+            )
+            self._base_res_counts = self._compute_base_res_counts()
+            self._min_vram_bytes = (
+                self._full_vram_bytes
+                if all(r >= t.count for r, t in zip(self._base_res_counts, self._tiers, strict=True))
+                else min(self._offload_vram_bytes(self._base_res_counts), self._full_vram_bytes)
+            )
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                self._unregister_all()
+            self._closed = True
+            raise
+        _ACTIVE_POOLS[self._pool_id] = self
+
+    def _has_item_tier(self) -> bool:
+        return len(self._tiers) > 1 or any(t.pinned for t in self._tiers)
+
+    def _offload_vram_bytes(self, res_counts: Sequence[int]) -> int:
+        total_res = sum(res_counts)
+        total_slots = total_res + self._max_active
+        num_tables = self.schema.num_offset_tables
+        total = total_slots * self.schema.record_stride + slot_directory_dir_bytes(
+            self.num_items,
+            total_res,
+            self._max_active,
+            policy="ewma",
+            has_item_tier=self._has_item_tier(),
+            num_tiers=len(self._tiers),
+        )
+        total += 2 * self.num_items * 4 + (2 * self._max_ctrl_items + 1) * 4
+        if num_tables:
+            scr_strides = _scratch_strides(self._tiers, res_counts, num_tables)
+            total += sum(
+                t.pinned_payload_bytes if t.pinned else r * t.total_payload_bytes
+                for r, t in zip(res_counts, self._tiers, strict=True)
+            )
+            total += self._max_active * sum(scr_strides) + num_tables * (total_slots * 8 + self.num_items * 4)
+        return total
+
+    def _compute_base_res_counts(self) -> tuple[int, ...]:
+        res = [t.count if t.pinned else 0 for t in self._tiers]
+        if len(self._tiers) <= 1 or self.schema.num_offset_tables == 0:
+            return tuple(res)
+        # Auto-pin any giant tier whose full residency costs <= the scratch overhead it forces.
+        while True:
+            off_idxs = [i for i, t in enumerate(self._tiers) if not t.pinned and res[i] < t.count]
+            if len(off_idxs) <= 1:
+                break
+            best_i, best_cost = -1, self._offload_vram_bytes(res)
+            for i in off_idxs:
+                cand = list(res)
+                cand[i] = self._tiers[i].count
+                if (cost := self._offload_vram_bytes(cand)) < best_cost:
+                    best_i, best_cost = i, cost
+            if best_i < 0:
+                break
+            res[best_i] = self._tiers[best_i].count
+        return tuple(res)
+
+    def _fit_tier_surplus(self, res: list[int], off_idxs: list[int], budget: int) -> None:
+        surplus = budget - self._offload_vram_bytes(res)
+        if surplus <= 0:
+            return
+        total_w = sum(self._tiers[i].count for i in off_idxs)
+        for i in off_idxs:
+            t = self._tiers[i]
+            per_slot = self.schema.record_stride + t.total_payload_bytes + 8 * self.schema.num_offset_tables + 4
+            res[i] = min(t.count, res[i] + max(0, int((surplus * t.count / total_w) // per_slot)))
+        while self._offload_vram_bytes(res) > budget:
+            shrunk = next((i for i in reversed(off_idxs) if res[i] > self._base_res_counts[i]), -1)
+            if shrunk < 0:
+                break
+            res[shrunk] -= 1
+        while True:
+            progressed = False
+            for i in off_idxs:
+                if res[i] < self._tiers[i].count:
+                    res[i] += 1
+                    if self._offload_vram_bytes(res) <= budget:
+                        progressed = True
+                    else:
+                        res[i] -= 1
+            if not progressed:
+                break
+
+    def plan_res_counts(self, budget: int | None) -> tuple[int, ...] | None:
+        """Return per-tier resident counts for `budget`, or `None` when all-VRAM fits."""
+        if budget is None or budget >= self._full_vram_bytes:
+            return None
+        if budget < self._min_vram_bytes:
+            raise ValueError(
+                f"vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
+                f"max_active={self._max_active} scratch slots and SlotDirectory metadata."
+            )
+        res = list(self._base_res_counts)
+        off_idxs = [i for i, t in enumerate(self._tiers) if not t.pinned and res[i] < t.count]
+        if not off_idxs:
+            return None
+        self._fit_tier_surplus(res, off_idxs, budget)
+        return None if all(r >= t.count for r, t in zip(res, self._tiers, strict=True)) else tuple(res)
+
+    @property
+    def full_vram_bytes(self) -> int:
+        return self._full_vram_bytes
+
+    @property
+    def min_vram_bytes(self) -> int:
+        return self._min_vram_bytes
+
+    @property
+    def vram_bytes(self) -> int:
+        return 0 if self._state is None else self._state.vram_bytes
+
+    @property
+    def is_offloaded(self) -> bool:
+        return self._state is not None and self._state.offload is not None
+
+    @property
+    def current_res_counts(self) -> tuple[int, ...] | None:
+        return None if self._state is None or self._state.offload is None else self._state.offload.res_counts
+
+    def _populate_slots(
+        self,
+        dev_slabs: Sequence[torch.Tensor],
+        dev_offsets_host: Sequence[Sequence[int]],
+        item_ids: Sequence[int],
+        slot_indices: Sequence[int],
+        *,
+        cache_in_ram: bool,
+    ) -> None:
+        if not item_ids or self.device.type == "meta" or type(dev_slabs[0]) is not torch.Tensor:
+            return
+        stride = self.schema.record_stride
+        transfers: list[tuple[torch.Tensor, list[int], list[int]]] = [
+            (dev_slabs[0], [self._fixed_wids[e] for e in item_ids], [s * stride for s in slot_indices]),
+            *(
+                (
+                    dev_pay,
+                    [self._payload_wids[e][k] for e in item_ids],
+                    [dev_offsets_host[k][s] for s in slot_indices],
+                )
+                for k, dev_pay in enumerate(dev_slabs[1:])
+            ),
+        ]
+        for dst, wids, offsets in transfers:
+            if self.device.type == "cpu":
+                self.host.read_cpu_region(wids, dst, offsets)
+            else:
+                ticket = self.host.transfer_region_to_gpu(
+                    wids, dst, offsets, stream=current_stream_handle(self.device),
+                    tickets=self.tickets, cache_in_ram=cache_in_ram,
+                )
+                self.tickets.sync_host(ticket)
+
+    def _alloc_slabs(
+        self, num_slots: int, pay_plans: Sequence[tuple[tuple[int, ...], int]]
+    ) -> tuple[list[torch.Tensor], tuple[torch.Tensor, ...], tuple[tuple[int, ...], ...], Mapping[str, torch.Tensor]]:
+        dev_offsets_host = tuple(offs for offs, _ in pay_plans)
+        with torch.inference_mode(False):
+            dev_fixed = torch.empty((num_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device)
+            dev_payloads = tuple(
+                torch.empty((total_pay,), dtype=torch.uint8, device=self.device) for _, total_pay in pay_plans
+            )
+            dev_offsets = tuple(
+                torch.tensor(offs, dtype=torch.int64, device=self.device) for offs in dev_offsets_host
+            )
+            views = make_weight_views(
+                dev_fixed, self.schema, payload_arenas=dev_payloads, slot_offsets=dev_offsets
+            )
+        return [dev_fixed, *dev_payloads], dev_offsets, dev_offsets_host, views
+
+    def _load_all_vram(self, *, cache_in_ram: bool) -> _LoadedSliceState:
+        pay_plans = [
+            (tuple(offs[:-1]), offs[-1])
+            for k in range(self.schema.num_offset_tables)
+            for offs in (list(itertools.accumulate((s[k] for s in self._item_payload_strides), initial=0)),)
+        ]
+        dev_slabs, dev_offsets, dev_offsets_host, views = self._alloc_slabs(self.num_items, pay_plans)
+        all_ids = range(self.num_items)
+        self._populate_slots(dev_slabs, dev_offsets_host, all_ids, all_ids, cache_in_ram=cache_in_ram)
+        return _LoadedSliceState(
+            dev_slabs, dev_offsets, dev_offsets_host, views, None,
+            allocated_device_bytes((*dev_slabs, *dev_offsets)),
+        )
+
+    def _build_offload_runtime(
+        self,
+        res_counts: tuple[int, ...],
+        scr_strides: tuple[int, ...],
+        directory: SlotDirectory,
+        stager: _core.GraphStager | None,
+    ) -> _OffloadRuntime:
+        num_tables = self.schema.num_offset_tables
+        off_tiers = [t for t, rc in zip(self._tiers, res_counts, strict=True) if not t.pinned and rc < t.count]
+        off_items = {e for t in off_tiers for e in t.item_ids}
+        slot_bytes = (self.schema.record_stride, *scr_strides)
+        chunk_slots = _choose_chunk_slots(self._max_active, sum(slot_bytes))
+        pin, host_dev = self.device.type == "cuda", "meta" if self.device.type == "meta" else "cpu"
+
+        with torch.inference_mode(False):
+            item_bytes_gpu: tuple[torch.Tensor | None, ...] = (
+                None,
+                *(
+                    torch.tensor(
+                        [self._item_payload_nbytes[e][k] if e in off_items else 0 for e in range(self.num_items)],
+                        dtype=torch.int32, device=self.device,
+                    )
+                    for k in range(num_tables)
+                ),
+            )
+            miss_g = torch.empty((self._max_ctrl_items,), dtype=torch.int32, device=self.device)
+            dst_g = torch.empty((self._max_ctrl_items,), dtype=torch.int32, device=self.device)
+            num_g = torch.empty((1,), dtype=torch.int32, device=self.device)
+            wmaps = (
+                torch.empty((self.num_items,), dtype=torch.int32, device=self.device),
+                torch.empty((self.num_items,), dtype=torch.int32, device=self.device),
+            )
+            miss_h = torch.empty((self._max_ctrl_items,), dtype=torch.int32, device=host_dev, pin_memory=pin)
+            num_h = torch.empty((1,), dtype=torch.int32, device=host_dev, pin_memory=pin)
+            b0, b1 = (
+                tuple(
+                    torch.empty((chunk_slots, sb), dtype=torch.uint8, device=host_dev, pin_memory=pin)
+                    for sb in slot_bytes
+                )
+                for _ in range(2)
+            )
+
+        group_id = -1
+        if stager is not None and self.device.type != "meta":
+            first_off = next(t.item_ids[0] for t in off_tiers if t.item_ids)
+            all_wids = [
+                list(self._fixed_wids),
+                *(
+                    [
+                        self._payload_wids[e if e in off_items else first_off][k]
+                        for e in range(self.num_items)
+                    ]
+                    for k in range(num_tables)
+                ),
+            ]
+            table_specs = [
+                (wids, sb, (int(s0.data_ptr()), int(s1.data_ptr())), (int(s0.nbytes), int(s1.nbytes)))
+                for wids, sb, s0, s1 in zip(all_wids, slot_bytes, b0, b1, strict=True)
+            ]
+            group_id = stager.register_indexed(
+                self.num_items, int(miss_h.data_ptr()), int(miss_h.numel()), int(num_h.data_ptr()),
+                table_specs, [miss_h, num_h, *b0, *b1],
+            )
+        return _OffloadRuntime(
+            directory, res_counts, item_bytes_gpu, slot_bytes, miss_g, dst_g, num_g,
+            miss_h, num_h, wmaps, (b0, b1), chunk_slots, group_id, stager,
+        )
+
+    def _load_offloaded(self, res_counts: tuple[int, ...], *, cache_in_ram: bool) -> _LoadedSliceState:
+        if self.device.type not in ("cuda", "meta"):
+            raise ValueError(
+                f"Offloaded offload_slices requires a CUDA/ROCm GPU or meta device; got {self.device}."
+            )
+        stager: _core.GraphStager | None = None
+        if self.device.type == "cuda":
+            if not self.host.runtime.supports_host_func:
+                raise RuntimeError("Offloaded offload_slices requires GpuRuntime.supports_host_func.")
+            if self._streams is None:
+                self._streams = _WaveStreams.create(self.device)
+            dev_id = int(self.device.index) if self.device.index is not None else 0
+            stager = _core.GraphStager(self.host._raw, dev_id)
+
+        try:
+            num_tables = self.schema.num_offset_tables
+            total_res = sum(res_counts)
+            res_items = [e for t, rc in zip(self._tiers, res_counts, strict=True) for e in t.item_ids[:rc]]
+            scr_strides = _scratch_strides(self._tiers, res_counts, num_tables)
+            pay_plans = [
+                _pack_dev_offsets(
+                    self._tiers, res_counts, k,
+                    item_payload_strides=self._item_payload_strides,
+                    tail_count=self._max_active, tail_stride=scr_strides[k],
+                )
+                for k in range(num_tables)
+            ]
+            item_tier: list[int] | None = None
+            if self._has_item_tier():
+                item_tier = [-1] * self.num_items
+                for t_idx, (tier, rc) in enumerate(zip(self._tiers, res_counts, strict=True)):
+                    if not tier.pinned and rc < tier.count:
+                        for e in tier.item_ids:
+                            item_tier[e] = t_idx
+
+            dev_slabs, dev_offsets, dev_offsets_host, views = self._alloc_slabs(
+                total_res + self._max_active, pay_plans
+            )
+            with torch.inference_mode(False):
+                directory = SlotDirectory.empty(
+                    num_items=self.num_items, num_resident=total_res, num_scratch=self._max_active,
+                    policy="ewma", device=self.device, initial_resident_items=res_items,
+                    tier_resident_counts=res_counts if len(self._tiers) > 1 else None,
+                    item_tier=item_tier,
+                )
+            self._populate_slots(
+                dev_slabs, dev_offsets_host, res_items, range(total_res), cache_in_ram=cache_in_ram
+            )
+            rt = self._build_offload_runtime(res_counts, scr_strides, directory, stager)
+            if not res_items or num_tables > 0:
+                sync_if_live_cuda(self.device, dev_slabs[0])
+            vram = allocated_device_bytes(
+                (
+                    *dev_slabs, *dev_offsets, *(t for t in rt.item_bytes_gpu if t is not None),
+                    rt.miss_items_gpu, rt.dst_slots_gpu, rt.num_misses_gpu, *rt.wave_maps,
+                ),
+                directories=(directory,),
+            )
+            return _LoadedSliceState(dev_slabs, dev_offsets, dev_offsets_host, views, rt, vram)
+        except BaseException:
+            if stager is not None:
+                with contextlib.suppress(BaseException):
+                    stager.close()
+            raise
+
+    def load(self, res_counts: tuple[int, ...] | None, *, cache_in_ram: bool) -> None:
+        self.unload()
+        self._state = (
+            self._load_all_vram(cache_in_ram=cache_in_ram)
+            if res_counts is None
+            else self._load_offloaded(res_counts, cache_in_ram=cache_in_ram)
+        )
+
+    def sync_streams(self) -> None:
+        if self._streams is not None:
+            with torch.cuda.device(self.device):
+                self._streams.copy_stream.synchronize()
+                self._streams.host_stream.synchronize()
+
+    def unload(self) -> None:
+        st = self._state
+        self._state = None
+        if st is not None and st.offload is not None and st.offload.stager is not None:
+            st.offload.stager.close()
+
+    def close(self) -> None:
+        first_err: BaseException | None = None
+        try:
+            self.unload()
+        except BaseException as exc:
+            first_err = exc
+        if not self._closed:
+            self._closed = True
+            try:
+                self._unregister_all()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    def _unregister_all(self) -> None:
+        first_err: BaseException | None = None
+        wids = list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
+        self._fixed_wids.clear()
+        self._payload_wids.clear()
+        for wid in wids:
+            try:
+                self.host.unregister(wid)
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    def views_for(self, span: _SliceModuleSpan) -> Mapping[str, torch.Tensor]:
+        """Return zero-copy views for a module (`[span.item_count, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
+        st = self._state
+        assert st is not None
+        compiling = torch.compiler.is_compiling()
+        if st.offload is not None:
+            base = (
+                make_weight_views(
+                    st.dev_slabs[0], self.schema, payload_arenas=st.dev_slabs[1:], slot_offsets=st.dev_offsets
+                )
+                if compiling
+                else st.views
+            )
+        else:
+            lo, hi = span.item_offset, span.item_offset + span.item_count
+            base = (
+                st.views
+                if lo == 0 and hi == self.num_items and not compiling
+                else make_weight_views(
+                    st.dev_slabs[0][lo:hi],
+                    self.schema,
+                    payload_arenas=st.dev_slabs[1:],
+                    slot_offsets=tuple(off[lo:hi] for off in st.dev_offsets),
+                )
+            )
+        if not span.aliases:
+            return base
+        return MappingProxyType({**base, **{alias: base[canon] for alias, canon in span.aliases}})
+
+    @staticmethod
+    def _copy_ctrl_to_host(
+        rt: _OffloadRuntime, miss_items: torch.Tensor, num_misses: torch.Tensor, copy_len: int
+    ) -> None:
+        with torch.inference_mode(False):
+            rt.num_misses_host.copy_(num_misses, non_blocking=True)
+            rt.miss_items_host[:copy_len].copy_(miss_items[:copy_len], non_blocking=True)
+
+    def _stage_slices(
+        self,
+        miss_items: torch.Tensor,
+        num_misses: torch.Tensor,
+        dst_slots: torch.Tensor | None,
+        range_start: int,
+        range_end: int,
+        dst_slot_base: int,
+        copy_ctrl_len: int,
+    ) -> None:
+        st = self._state
+        if st is None or st.offload is None:
+            raise RuntimeError("Slice pool is not loaded in offloaded mode.")
+        rt = st.offload
+        if rt.stager is None:
+            return
+        rt.stager.check_error()
+        if copy_ctrl_len > 0:
+            self._copy_ctrl_to_host(rt, miss_items, num_misses, copy_ctrl_len)
+        if range_start >= range_end:
+            return
+        assert self._streams is not None
+        stream = current_stream_handle(self.device)
+        host_stream = int(self._streams.host_stream.cuda_stream)
+        dst_offs: list[torch.Tensor | None] = [None, *st.dev_offsets]
+        for c, start in enumerate(range(range_start, range_end, rt.chunk_slots)):
+            clen = min(rt.chunk_slots, range_end - start)
+            rt.stager.stage_indexed_chunk(stream, host_stream, rt.group_id, c, start, clen)
+            cache_scatter_slabs_(
+                rt.bounce_slabs[c & 1], st.dev_slabs,
+                num_items=num_misses, dst_offsets=dst_offs, slot_bytes=rt.slot_bytes,
+                item_ids=miss_items, item_bytes=rt.item_bytes_gpu, dst_slots=dst_slots,
+                dst_slot_start=0 if dst_slots is not None else dst_slot_base + c * rt.chunk_slots,
+                slice_start=start, slice_len=clen,
+            )
+
+    def _stage_wave(
+        self,
+        st: _LoadedSliceState,
+        rt: _OffloadRuntime,
+        plan: WavePlan,
+        wave: int,
+        slot_idx: int,
+        *,
+        wave_slots: int,
+        max_misses: int,
+        double_buffer: bool,
+        copy_ctrl_len: int = 0,
+    ) -> None:
+        cache_build_wave_map_(plan, rt.directory, wave, out=rt.wave_maps[slot_idx], double_buffer=double_buffer)
+        w_start = wave * wave_slots
+        _stage_slices_op(
+            self._pool_id, plan.miss_items, plan.num_misses, None, st.dev_slabs,
+            w_start, min(w_start + wave_slots, max_misses),
+            rt.directory.num_resident + (slot_idx * wave_slots if double_buffer else 0),
+            copy_ctrl_len,
+        )
+
+    def _resolve_num_waves(self, rt: _OffloadRuntime, *, capturing: bool, max_waves: int, wave_slots: int) -> int:
+        if capturing or self.device.type == "meta":
+            return max_waves
+        if self._streams is not None:
+            self._streams.ctrl_d2h.synchronize()
+        actual = int(rt.num_misses_host[0].item())
+        return 0 if actual <= 0 else min(max_waves, (actual + wave_slots - 1) // wave_slots)
+
+    def _stream_waves_single(
+        self,
+        st: _LoadedSliceState,
+        rt: _OffloadRuntime,
+        plan: WavePlan,
+        span: _SliceModuleSpan,
+        ids: torch.Tensor,
+        *,
+        compiling: bool,
+        capturing: bool,
+        wave_slots: int,
+        max_misses: int,
+        max_waves: int,
+    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        lo, hi = span.item_offset, span.item_offset + span.item_count
+        if not compiling:
+            self._copy_ctrl_to_host(rt, plan.miss_items, plan.num_misses, max_misses)
+            if not capturing and self._streams is not None:
+                self._streams.ctrl_d2h.record(torch.cuda.current_stream(self.device))
+        yield self.views_for(span), ids, rt.directory.item_to_slot[lo:hi], False
+        num_waves = (
+            max_waves
+            if compiling
+            else self._resolve_num_waves(rt, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots)
+        )
+        for w in range(num_waves):
+            self._stage_wave(
+                st, rt, plan, w, 0, wave_slots=wave_slots, max_misses=max_misses,
+                double_buffer=False, copy_ctrl_len=max_misses if (compiling and w == 0) else 0,
+            )
+            yield self.views_for(span), ids, rt.wave_maps[0][lo:hi], True
+
+    def _stream_waves(
+        self,
+        st: _LoadedSliceState,
+        rt: _OffloadRuntime,
+        span: _SliceModuleSpan,
+        ids: torch.Tensor,
+        *,
+        compiling: bool,
+    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        lo, hi = span.item_offset, span.item_offset + span.item_count
+        plan = cache_plan_waves_(
+            ids, rt.directory, item_offset=lo, item_count=span.item_count,
+            update_stats=True, decay=_DEFAULT_DECAY,
+            out_miss_items=rt.miss_items_gpu, out_num_misses=rt.num_misses_gpu,
+        )
+        max_misses = min(int(ids.numel()), span.offloadable_count)
+        if max_misses == 0:
+            yield self.views_for(span), ids, rt.directory.item_to_slot[lo:hi], False
+            return
+
+        streams = self._streams
+        n_scr = rt.directory.num_scratch
+        eff_db = not compiling and streams is not None and n_scr >= 2 and n_scr % 2 == 0
+        wave_slots = n_scr // 2 if eff_db else n_scr
+        max_waves = (max_misses + wave_slots - 1) // wave_slots
+        capturing = False if compiling else self.host.runtime.is_stream_capturing(current_stream_handle(self.device))
+        if not eff_db or streams is None:
+            yield from self._stream_waves_single(
+                st, rt, plan, span, ids, compiling=compiling, capturing=capturing,
+                wave_slots=wave_slots, max_misses=max_misses, max_waves=max_waves,
+            )
+            return
+
+        views = self.views_for(span)
+        compute_stream, copy_stream = torch.cuda.current_stream(self.device), streams.copy_stream
+        streams.plan_ready.record(compute_stream)
+        copy_stream.wait_event(streams.plan_ready)
+        exc_active = False
+        try:
+            with torch.cuda.stream(copy_stream):
+                self._copy_ctrl_to_host(rt, plan.miss_items, plan.num_misses, max_misses)
+                if not capturing:
+                    streams.ctrl_d2h.record(copy_stream)
+                self._stage_wave(st, rt, plan, 0, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=True)
+                streams.wave_ready[0].record(copy_stream)
+
+            yield views, ids, rt.directory.item_to_slot[lo:hi], False
+            num_waves = self._resolve_num_waves(rt, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots)
+            for w in range(num_waves):
+                slot_idx = w & 1
+                compute_stream.wait_event(streams.wave_ready[slot_idx])
+                if w + 1 < num_waves:
+                    next_idx = (w + 1) & 1
+                    if w >= 1:
+                        copy_stream.wait_event(streams.wave_done[next_idx])
+                    with torch.cuda.stream(copy_stream):
+                        self._stage_wave(
+                            st, rt, plan, w + 1, next_idx,
+                            wave_slots=wave_slots, max_misses=max_misses, double_buffer=True,
+                        )
+                        streams.wave_ready[next_idx].record(copy_stream)
+                yield views, ids, rt.wave_maps[slot_idx][lo:hi], True
+                streams.wave_done[slot_idx].record(compute_stream)
+        except BaseException:
+            exc_active = True
+            raise
+        finally:
+            try:
+                streams.copy_join.record(copy_stream)
+                compute_stream.wait_event(streams.copy_join)
+            except BaseException:
+                if not exc_active:
+                    raise
+
+    def stream_slices(
+        self, span: _SliceModuleSpan, ids: torch.Tensor, *, promote: bool = True
+    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        st = self._state
+        assert st is not None
+        compiling = torch.compiler.is_compiling()
+        if not compiling:
+            if self._in_stream:
+                raise RuntimeError("Cannot nest stream_slices() on the same offload_slices pool.")
+            self._in_stream = True
+        try:
+            if st.offload is None:
+                yield self.views_for(span), ids, None, False
+                return
+            rt = st.offload
+            if ids.numel() <= self._max_active:
+                plan = cache_plan_fetch_(
+                    ids, rt.directory, item_offset=span.item_offset, item_count=span.item_count,
+                    promote=promote, max_promote=_DEFAULT_MAX_PROMOTE, decay=_DEFAULT_DECAY,
+                    hysteresis=_DEFAULT_HYSTERESIS, out_miss_items=rt.miss_items_gpu,
+                    out_dst_slots=rt.dst_slots_gpu, out_num_misses=rt.num_misses_gpu,
+                )
+                max_misses = min(int(ids.numel()), span.offloadable_count)
+                if max_misses > 0:
+                    _stage_slices_op(
+                        self._pool_id, plan.miss_items, plan.num_misses, plan.dst_slots,
+                        st.dev_slabs, 0, max_misses, 0, max_misses,
+                    )
+                yield self.views_for(span), plan.slot_ids, None, False
+                return
+            yield from self._stream_waves(st, rt, span, ids, compiling=compiling)
+        finally:
+            if not compiling:
+                self._in_stream = False
+
+    def _select_rebalance_promotions(
+        self, rt: _OffloadRuntime, *, max_promotions: int, hysteresis: float
+    ) -> list[tuple[int, int]]:
+        directory = rt.directory
+        ewma = directory.ewma.detach().cpu().tolist()
+        slot_to_item = directory.slot_to_item.detach().cpu().tolist()
+        item_to_slot = directory.item_to_slot.detach().cpu().tolist()
+        total_res = directory.num_resident
+        candidates: list[tuple[float, int, int]] = []
+        res_lo = 0
+        for tier, rc in zip(self._tiers, rt.res_counts, strict=True):
+            res_hi = res_lo + rc
+            if not tier.pinned and 0 < rc < tier.count:
+                victims = sorted(
+                    (float("-inf"), s) if int(slot_to_item[s]) < 0 else (float(ewma[int(slot_to_item[s])]), s)
+                    for s in range(res_lo, res_hi)
+                )
+                non_res = sorted(
+                    ((float(ewma[e]), e) for e in tier.item_ids if not 0 <= int(item_to_slot[e]) < total_res),
+                    key=lambda pair: (-pair[0], pair[1]),
+                )
+                for (c_score, c_item), (v_score, v_slot) in zip(non_res, victims, strict=False):
+                    if c_score <= 0.0:
+                        break
+                    if v_score == float("-inf") or c_score > v_score * hysteresis:
+                        candidates.append((c_score, c_item, v_slot))
+                    else:
+                        break
+            res_lo = res_hi
+        candidates.sort(key=lambda t: (-t[0], t[1]))
+        return [(c_item, v_slot) for _, c_item, v_slot in candidates[:max_promotions]]
+
+    def rebalance(
+        self,
+        *,
+        max_promotions: int = _DEFAULT_MAX_PROMOTE,
+        hysteresis: float = _DEFAULT_HYSTERESIS,
+        cache_in_ram: bool = True,
+    ) -> int:
+        """Step-boundary 1-way EWMA resident promotion via `HostStore` + `commit_resident_()`."""
+        st = self._state
+        if st is None or st.offload is None or max_promotions <= 0:
+            return 0
+        rt = st.offload
+        if rt.directory.num_resident <= 0 or self.device.type == "meta":
+            return 0
+        sync_if_live_cuda(self.device, st.dev_slabs[0])
+        if rt.stager is not None:
+            rt.stager.check_error()
+        chosen = self._select_rebalance_promotions(rt, max_promotions=max_promotions, hysteresis=hysteresis)
+        if not chosen:
+            return 0
+        promo_items = [c_item for c_item, _ in chosen]
+        promo_slots = [v_slot for _, v_slot in chosen]
+        try:
+            self._populate_slots(
+                st.dev_slabs, st.dev_offsets_host, promo_items, promo_slots, cache_in_ram=cache_in_ram
+            )
+            with torch.inference_mode(False):
+                rt.directory.commit_resident_(promo_items, promo_slots)
+            sync_if_live_cuda(self.device, st.dev_slabs[0])
+        except BaseException:
+            # Fail closed on evictable tiers while restoring untouched pinned/auto-pinned tiers.
+            with contextlib.suppress(BaseException), torch.inference_mode(False):
+                sync_if_live_cuda(self.device, st.dev_slabs[0])
+                rt.directory.reset_()
+                locked_items: list[int] = []
+                locked_slots: list[int] = []
+                slot_lo = 0
+                for tier, rc in zip(self._tiers, rt.res_counts, strict=True):
+                    if rc > 0 and (tier.pinned or rc >= tier.count):
+                        locked_items.extend(tier.item_ids[:rc])
+                        locked_slots.extend(range(slot_lo, slot_lo + rc))
+                    slot_lo += rc
+                if locked_items:
+                    rt.directory.commit_resident_(locked_items, locked_slots)
+                    sync_if_live_cuda(self.device, st.dev_slabs[0])
+            raise
+        return len(chosen)
+
+    def reset_scores(self) -> None:
+        """Synchronize GPU and zero EWMA scores while keeping current residency intact."""
+        st = self._state
+        if st is not None and st.offload is not None:
+            sync_if_live_cuda(self.device, st.dev_slabs[0])
+            st.offload.directory.reset_scores_()
+
+
+def _validate_slice_module(
+    sl_path: str,
+    entries: Sequence[_SliceEntry],
+    pinned_slices: tuple[int, ...],
+    param_names: set[str],
+) -> tuple[WeightRecordSchema, list[ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]:
+    if not entries:
+        raise ValueError(f"offload_slices module {sl_path!r} must have at least 1 bound weight in weights.")
+    per_field: list[tuple[str, tuple[CheckpointValue, ...]]] = []
+    rel_targets: list[_SliceTarget] = []
+    aliases: list[tuple[str, str]] = []
+    slice_count: int | None = None
+    for full_name, rel_name, alias_rels, targets, tensor, src in entries:
+        unbound = _unbind_slice_source(full_name, src)
+        if slice_count is None:
+            slice_count = len(unbound)
+        elif len(unbound) != slice_count:
+            raise ValueError(
+                f"offload_slices module {sl_path!r} weight {full_name!r} has "
+                f"{len(unbound)} slices != expected {slice_count}."
+            )
+        per_field.append((rel_name, unbound))
+        rel_targets.append((rel_name, targets, tuple(tensor.shape), tensor.dtype))
+        aliases.extend((alias_rel, rel_name) for alias_rel in alias_rels)
+        param_names.add(full_name)
+    assert slice_count is not None
+    for idx in pinned_slices:
+        if idx >= slice_count:
+            raise ValueError(
+                f"pinned_slices entry ({idx}) out of range [0, {slice_count}) for offload_slices module {sl_path!r}."
+            )
+    schema, mod_validated = infer_and_validate_items(
+        [{rel: slices[i] for rel, slices in per_field} for i in range(slice_count)]
+    )
+    return schema, mod_validated, tuple(rel_targets), tuple(aliases)
+
+
+def build_slice_pools(
+    host: HostStore,
+    device: torch.device,
+    tickets: TicketRing,
+    expanded_slices: Sequence[tuple[nn.Module, str]],
+    slice_entries: Sequence[Sequence[_SliceEntry]],
+    *,
+    max_active: int,
+    pinned_slices: tuple[int, ...],
+) -> tuple[list[_SlicePool], dict[int, _SliceBinding], set[str]]:
+    """Validate, unbind, group by schema, and construct `_SlicePool`s + module bindings."""
+    if not expanded_slices:
+        return [], {}, set()
+    param_names: set[str] = set()
+    grouped: dict[
+        tuple[object, ...],
+        tuple[
+            WeightRecordSchema,
+            list[tuple[nn.Module, list[ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]],
+        ],
+    ] = {}
+    for (sl_mod, sl_path), entries in zip(expanded_slices, slice_entries, strict=True):
+        schema, mod_validated, rel_targets, aliases = _validate_slice_module(
+            sl_path, entries, pinned_slices, param_names
+        )
+        grouped.setdefault(_schema_grouping_key(schema), (schema, []))[1].append(
+            (sl_mod, mod_validated, rel_targets, aliases)
+        )
+
+    pools: list[_SlicePool] = []
+    bindings: dict[int, _SliceBinding] = {}
+    try:
+        for group_schema, mod_group in grouped.values():
+            pool_validated: list[ValidatedWeightItem] = []
+            pool_pinned: list[int] = []
+            mod_records: list[tuple[nn.Module, _SliceModuleSpan, tuple[_SliceTarget, ...]]] = []
+            max_mod_items = 0
+            for sl_mod, mod_validated, mod_rel_targets, aliases in mod_group:
+                offset, count = len(pool_validated), len(mod_validated)
+                max_mod_items = max(max_mod_items, count)
+                pool_validated.extend(mod_validated)
+                pool_pinned.extend(offset + p for p in pinned_slices)
+                span = _SliceModuleSpan(offset, count, count - len(pinned_slices), aliases)
+                mod_records.append((sl_mod, span, mod_rel_targets))
+            pool = _SlicePool(
+                host, group_schema, pool_validated, device=device, tickets=tickets,
+                max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,
+            )
+            pools.append(pool)
+            for sl_mod, span, mod_rel_targets in mod_records:
+                bindings[id(sl_mod)] = _SliceBinding(pool, span, mod_rel_targets)
+    except BaseException:
+        for pool in pools:
+            with contextlib.suppress(BaseException):
+                pool.close()
+        raise
+    return pools, bindings, param_names
+
+
+def plan_pool_budgets(pools: Sequence[_SlicePool], total_budget: int) -> list[tuple[int, ...] | None]:
+    """Distribute `total_budget` proportionally across slice pools and return per-pool resident plans."""
+    if not pools:
+        return []
+    alloc = [p.min_vram_bytes for p in pools]
+    surplus = max(0, total_budget - sum(alloc))
+    while surplus > 0:
+        headrooms = [max(0, p.full_vram_bytes - b) for p, b in zip(pools, alloc, strict=True)]
+        total_hr = sum(headrooms)
+        if total_hr == 0:
+            break
+        given = 0
+        for i, hr in enumerate(headrooms):
+            if hr > 0:
+                add = min(hr, (surplus * hr) // total_hr)
+                alloc[i] += add
+                given += add
+        if given == 0:
+            for i, hr in enumerate(headrooms):
+                if hr > 0 and surplus > 0:
+                    add = min(hr, surplus)
+                    alloc[i] += add
+                    surplus -= add
+            break
+        surplus -= given
+    return [p.plan_res_counts(b) for p, b in zip(pools, alloc, strict=True)]

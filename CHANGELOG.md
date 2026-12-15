@@ -6,6 +6,12 @@ All notable changes to Piper Loader are documented here.
 
 ### Added
 
+- Added unified slice offload to `ModelLoader` (`offload_slices`, `max_active`,
+  `pinned_slices`, `rebalance()`, `reset_scores()`, and `stream_slices()`), backed by
+  `HostStore` + `GraphStager` + `piper_kernels.cache.SlotDirectory` +
+  `cache_scatter_slabs_` for 1-pass decode, double-buffered prefill waves, mixed-bitrate
+  Trellis, `torch.compile(fullgraph=True)`, and unbroken CUDA/HIP Graphs over 4-tier
+  VRAM → Pinned RAM → Pageable RAM → Direct NVMe storage (#64).
 - Added `ModelLoader(offload_tables=...)` and `ModelLoader.table(module) -> RowTable` (0-VRAM
   disk-backed row tables auto-excluded from enclosing `offload` blocks, cleared on `unload()`,
   and closed on `close()`) (#64).
@@ -33,12 +39,15 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Breaking (Unified `ModelLoader`):** Removed `WeightCache` (replaced by
+  `ModelLoader(offload_slices=...)` + `stream_slices()` with zero private multi-GB pinned
+  host slabs) and updated `PageCache` for `piper-kernels` inclusive-only `SlotCache` (#64).
 - **Breaking (`RowTable`):** Renamed `IndexedFileTensor` / `IndexedFileTensorStats` (and module
   `indexed.py` / `indexed_io.rs`) to `RowTable` / `RowTableStats` (`row_table.py` / `row_table.rs`)
   to align with `ModelLoader(offload_tables=...)` and `ModelLoader.table(module)` (#64).
-- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc8,<0.11` (adopting unconditional fused
-  scratch clearing in `cache_plan_waves_` and 3-D `dim=0` `QuantizedWeight.cat_plan()` /
-  `stack_plan()`).
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0rc9,<0.11` (adopting host-less
+  `SlotDirectory`, `cache_plan_fetch_`, `cache_plan_waves_`, `cache_build_wave_map_`, and
+  `cache_scatter_slabs_`).
 
 ## [0.2.0rc5] - 2026-12-14
 

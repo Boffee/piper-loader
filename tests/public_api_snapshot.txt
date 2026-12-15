@@ -106,9 +106,11 @@ class MappedHostBuffer:
 class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
+  def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int
+  def reset_scores(self) -> None
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
   def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
   def table(self, module: nn.Module) -> RowTable
@@ -238,33 +240,6 @@ class TicketRing:
   def sync_host(self, ticket: int) -> None
   def wait_on_stream(self, stream: int, ticket: int) -> None
   property device_id -> int | None
-class WeightCache:
-  def __enter__(self) -> Self
-  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, host: HostStore, items: Sequence[Mapping[str, CheckpointValue]], *, max_active: int = 8, device: torch.device | str = 'cuda', tickets: TicketRing | None = None, mode: CacheMode = 'exclusive', decay: float = 0.99, hysteresis: float = 1.05, max_promote: int = 2, tier_tolerance: float = 0.15, pinned_items: Sequence[int] | None = None) -> None
-  def clear_scratch(self) -> None
-  def close(self) -> None
-  def fetch(self, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None) -> torch.Tensor
-  def iter_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None, wave_buf: torch.Tensor | None = None, double_buffer: bool = False) -> Iterator[tuple[torch.Tensor, bool]]
-  def load(self, *, vram_bytes: int | None = None, cache_in_ram: bool = True) -> Self
-  def plan_waves(self, ids: torch.Tensor, *, update_stats: bool = True, decay: float | None = None) -> WavePlan | None
-  def rebalance(self, *, max_swaps: int = 2, hysteresis: float | None = None) -> None
-  def reset_scores(self) -> None
-  def stage_wave(self, plan: WavePlan, wave: int, *, out: torch.Tensor | None = None, double_buffer: bool = False) -> torch.Tensor
-  def unload(self) -> None
-  property full_vram_bytes -> int
-  property host_bytes -> int
-  property is_closed -> bool
-  property is_loaded -> bool
-  property is_offloaded -> bool
-  property max_active -> int
-  property min_vram_bytes -> int
-  property num_items -> int
-  property num_tiers -> int
-  property slot_map -> torch.Tensor
-  property view_names -> tuple[str, ...]
-  property views -> Mapping[str, torch.Tensor]
-  property vram_bytes -> int
 type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
@@ -278,4 +253,5 @@ def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
 def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
+def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
 def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]

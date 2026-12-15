@@ -20,11 +20,11 @@ from piper_loader import (
     RowTable,
     SafetensorsIndex,
     TicketRing,
-    WeightCache,
     cat_checkpoint_values,
     open_checkpoint,
     prepare_quantized_export,
     stack_checkpoint_values,
+    stream_slices,
 )
 from tests._helpers import (
     GPU,
@@ -465,37 +465,34 @@ def _can_fuse_shared_generic(
     )
 
 
-def _build_fused_moe_items(ckpt: dict[str, CheckpointValue]) -> list[dict[str, CheckpointValue]]:
+def _build_fused_moe_weights(ckpt: dict[str, CheckpointValue]) -> dict[str, CheckpointValue]:
     routed_gu, routed_dn = ckpt["routed_gu"], ckpt["routed_dn"]
     sh_gate, sh_up, sh_dn = ckpt["sh_gate"], ckpt["sh_up"], ckpt["sh_dn"]
     assert _can_fuse_shared_generic(routed_gu, routed_dn, sh_gate, sh_up, sh_dn)
-
-    routed_gu_items = routed_gu.unbind(0)
-    routed_dn_items = routed_dn.unbind(0)
-    items: list[dict[str, CheckpointValue]] = [
-        {"gate_up": gu, "down": dn}
-        for gu, dn in zip(routed_gu_items, routed_dn_items, strict=True)
-    ]
+    sh_gu = cat_checkpoint_values((sh_gate, sh_up), dim=0)
     if isinstance(routed_gu, QuantizedSpec):
         assert isinstance(routed_dn, QuantizedSpec)
-        assert isinstance(sh_gate, QuantizedSpec) and isinstance(sh_up, QuantizedSpec)
-        assert isinstance(sh_dn, QuantizedSpec)
-        shared_item: dict[str, CheckpointValue] = {
-            "gate_up": QuantizedSpec.cat((sh_gate, sh_up), dim=0).align_storage_layout(routed_gu),
-            "down": sh_dn.align_storage_layout(routed_dn),
-        }
-    elif isinstance(sh_gate, FileSlice) and isinstance(sh_up, FileSlice):
-        shared_item = {"gate_up": FileSlice.cat((sh_gate, sh_up), dim=0), "down": sh_dn}
-    else:
-        g_cpu = sh_gate.read_cpu() if isinstance(sh_gate, FileSlice) else sh_gate
-        u_cpu = sh_up.read_cpu() if isinstance(sh_up, FileSlice) else sh_up
-        shared_item = {"gate_up": torch.cat((g_cpu, u_cpu), dim=0), "down": sh_dn}
-    items.append(shared_item)
-    return items
+        assert isinstance(sh_gu, QuantizedSpec) and isinstance(sh_dn, QuantizedSpec)
+        sh_gu = sh_gu.align_storage_layout(routed_gu)
+        sh_dn = sh_dn.align_storage_layout(routed_dn)
+    return {
+        "gate_up": stack_checkpoint_values((*routed_gu.unbind(0), sh_gu)),
+        "down": stack_checkpoint_values((*routed_dn.unbind(0), sh_dn)),
+    }
+
+
+def _make_moe_shell(num_slots: int, hidden: int, inter: int) -> torch.nn.Module:
+    with torch.device("meta"):
+        mod = torch.nn.Module()
+        gu = torch.nn.Parameter(torch.empty((num_slots, 2 * inter, hidden), dtype=torch.bfloat16))
+        dn = torch.nn.Parameter(torch.empty((num_slots, hidden, inter), dtype=torch.bfloat16))
+        mod.register_parameter("gate_up", gu)
+        mod.register_parameter("down", dn)
+    return mod
 
 
 @pytest.mark.parametrize("mode", ["int8", "trellis_uniform", "trellis_varrow_plus_uniform_shared"])
-def test_e2e_format_agnostic_moe_weight_cache_fake(tmp_path: Path, mode: str) -> None:
+def test_e2e_format_agnostic_moe_slice_loader_fake(tmp_path: Path, mode: str) -> None:
     hidden, inter, num_routed = 256, 256, 3
     if mode == "int8":
         r_gu, r_dn, _ = make_int8_experts(num_routed, hidden_size=hidden, intermediate_size=inter, seed=41)
@@ -528,14 +525,17 @@ def test_e2e_format_agnostic_moe_weight_cache_fake(tmp_path: Path, mode: str) ->
         tmp_path / f"moe_{mode}.safetensors",
         {"routed_gu": r_gu, "routed_dn": r_dn, "sh_gate": sh_g, "sh_up": sh_u, "sh_dn": sh_d},
     )
-    items = _build_fused_moe_items(ckpt)
-    assert len(items) == num_routed + 1
+    weights = _build_fused_moe_weights(ckpt)
+    mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
     _, ring, host = make_fake_host()
-    cache = WeightCache(host, items, device="cpu", pinned_items=[num_routed], tickets=ring)
-    cache.load()
+    loader = ModelLoader(
+        mod, weights, host=host, device="cpu", offload_slices=(mod,), pinned_slices=(num_routed,), tickets=ring
+    )
+    loader.load()
     try:
-        views = cache.views
+        passes = list(stream_slices(mod, loader, torch.tensor([0, 1, 2, num_routed], dtype=torch.int32)))
+        views = passes[0][0]
         assert tuple(views["gate_up"].shape) == (num_routed + 1, 2 * inter, hidden)
         assert tuple(views["down"].shape) == (num_routed + 1, hidden, inter)
         gu_deq = views["gate_up"].dequantize()  # type: ignore[operator]
@@ -547,7 +547,7 @@ def test_e2e_format_agnostic_moe_weight_cache_fake(tmp_path: Path, mode: str) ->
         )
         torch.testing.assert_close(dn_deq[num_routed], sh_d.dequantize(), rtol=0, atol=0)
     finally:
-        cache.close()
+        loader.close()
 
 
 def _as_single_slot_3d(w: QuantizedWeight) -> QuantizedWeight:
@@ -557,7 +557,7 @@ def _as_single_slot_3d(w: QuantizedWeight) -> QuantizedWeight:
 
 @GPU
 @pytest.mark.parametrize("mode", ["int8", "trellis_varrow_plus_uniform_shared"])
-def test_e2e_format_agnostic_moe_weight_cache_gpu_parity(tmp_path: Path, mode: str) -> None:
+def test_e2e_format_agnostic_moe_slice_loader_gpu_parity(tmp_path: Path, mode: str) -> None:
     hidden, inter, num_routed = 256, 256, 3
     if mode == "int8":
         r_gu, r_dn, _ = make_int8_experts(num_routed, hidden_size=hidden, intermediate_size=inter, seed=61)
@@ -583,45 +583,49 @@ def test_e2e_format_agnostic_moe_weight_cache_gpu_parity(tmp_path: Path, mode: s
         tmp_path / f"moe_gpu_{mode}.safetensors",
         {"routed_gu": r_gu, "routed_dn": r_dn, "sh_gate": sh_g, "sh_up": sh_u, "sh_dn": sh_d},
     )
-    items = _build_fused_moe_items(ckpt)
+    weights = _build_fused_moe_weights(ckpt)
+    mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
     rt = GpuRuntime.auto()
     ring = TicketRing(rt, capacity=64)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
-    cache = WeightCache(host, items, device="cuda", pinned_items=[num_routed], tickets=ring)
-    cache.load()
+    loader = ModelLoader(
+        mod, weights, host=host, device="cuda", offload_slices=(mod,), pinned_slices=(num_routed,), tickets=ring
+    )
+    loader.load()
     try:
-        views = cache.views
         x = torch.randn((2, hidden), device="cuda", dtype=torch.bfloat16) * 0.1
-        # 1. Bit-exact parity for routed experts through WeightCache.fetch().
         routed_ids = torch.tensor([[0], [2]], device="cuda", dtype=torch.int32)
         routed_w = torch.tensor([[0.6], [0.4]], device="cuda", dtype=torch.bfloat16)
-        # 2. Combined routed + pinned shared expert slot in a single moe_ffn call.
         topk_ids = torch.tensor([[0, num_routed], [2, num_routed]], device="cuda", dtype=torch.int32)
         topk_weights = torch.tensor([[0.6, 1.0], [0.4, 1.0]], device="cuda", dtype=torch.bfloat16)
+
+        def _run_moe(ids_t: torch.Tensor, w_t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for views, ids_p, smap, acc in stream_slices(mod, loader, ids_t):
+                moe_ffn(x, views["gate_up"], views["down"], ids_p, w_t, expert_to_slot=smap, out=out, accumulate=acc)
+            return out
+
         with torch.inference_mode():
-            routed_cached = moe_ffn(x, views["gate_up"], views["down"], cache.fetch(routed_ids), routed_w)
+            routed_cached = _run_moe(routed_ids, routed_w)
             routed_ref = moe_ffn(x, r_gu.to("cuda"), r_dn.to("cuda"), routed_ids, routed_w)
             assert torch.equal(routed_cached, routed_ref)
 
-            # Bit-exact parity for the pinned shared expert slot via WeightCache vs standalone 1-slot moe_ffn.
             sh_gu_2d = torch.cat((sh_g, sh_u), dim=0)
             sh_gu_1s = _as_single_slot_3d(sh_gu_2d).to("cuda")
             sh_dn_1s = _as_single_slot_3d(sh_d).to("cuda")
             sh_ids = torch.full((2, 1), num_routed, device="cuda", dtype=torch.int32)
             sh_w = torch.ones((2, 1), device="cuda", dtype=torch.bfloat16)
-            sh_cached = moe_ffn(x, views["gate_up"], views["down"], cache.fetch(sh_ids), sh_w)
+            sh_cached = _run_moe(sh_ids, sh_w)
             sh_ref = moe_ffn(x, sh_gu_1s, sh_dn_1s, torch.zeros_like(sh_ids), sh_w)
             assert torch.equal(sh_cached, sh_ref)
 
-            # Combined routed + pinned shared expert executes in a single moe_ffn call.
-            # Separate BF16 outputs round each term before summing, so bound error by operand magnitude.
-            fused_out = moe_ffn(x, views["gate_up"], views["down"], cache.fetch(topk_ids), topk_weights)
+            fused_out = _run_moe(topk_ids, topk_weights)
             ref_sum = routed_ref.float() + sh_ref.float()
             tol = 0.02 * (routed_ref.float().abs() + sh_ref.float().abs()) + 1e-2
             assert bool(((fused_out.float() - ref_sum).abs() <= tol).all())
     finally:
-        cache.close()
+        loader.close()
 
 
 def test_model_loader_concat_unload_evicts_all_host_ram(tmp_path: Path) -> None:

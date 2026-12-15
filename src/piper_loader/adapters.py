@@ -273,7 +273,7 @@ def build_adapter_plan(
     *,
     known_params: frozenset[str],
     aliases: Mapping[str, str] | None = None,
-    offload_table_params: frozenset[str] = frozenset(),
+    unsupported_params: Mapping[str, str] | None = None,
 ) -> AdapterPlan:
     """Validate and resolve ordered adapter contributions into a deterministic :class:`AdapterPlan`."""
     resolved_strengths: Sequence[AdapterStrength] = (
@@ -292,12 +292,13 @@ def build_adapter_plan(
             if eff == 0.0:
                 continue
             canonical = aliases.get(param_name, param_name) if aliases else param_name
-            if canonical in offload_table_params or canonical not in known_params:
+            unsupported_kind = unsupported_params.get(canonical) if unsupported_params else None
+            if unsupported_kind is not None or canonical not in known_params:
                 if adapter.allow_partial_targets:
                     continue
-                if canonical in offload_table_params:
+                if unsupported_kind is not None:
                     raise ValueError(
-                        f"Cannot apply adapter to offload_tables parameter {param_name!r}."
+                        f"Cannot apply adapter to {unsupported_kind} parameter {param_name!r}."
                     )
                 raise KeyError(f"Adapter target {param_name!r} does not exist in model.")
             per_param.setdefault(canonical, []).append(

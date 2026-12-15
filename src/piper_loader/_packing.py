@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
-from piper_kernels.cache import CacheMode, CachePolicy, SlotCache, slot_cache_storage_specs
+from piper_kernels.cache import (
+    CachePolicy,
+    SlotCache,
+    SlotDirectory,
+    slot_cache_storage_specs,
+    slot_directory_storage_specs,
+)
 from piper_kernels.weights import QuantizedWeight
 
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource, read_bounded_cpu_slot
@@ -66,8 +72,9 @@ def require_finite_float(
 def allocated_device_bytes(
     tensors: Iterable[torch.Tensor | None],
     caches: Iterable[SlotCache] = (),
+    directories: Iterable[SlotDirectory] = (),
 ) -> int:
-    """Sum exact byte sizes of unique device-side tensors owned by a cache."""
+    """Sum exact byte sizes of unique device-side tensors owned by a cache or directory."""
     seen: set[int] = set()
     total = 0
 
@@ -86,20 +93,43 @@ def allocated_device_bytes(
             _add(slab.device)
             _add(slab.device_offsets)
             _add(slab.host_offsets)
+    for directory in directories:
+        for dt in directory.directory_tensors():
+            _add(dt)
+        _add(directory.item_tier)
     return total
 
 
 def slot_cache_dir_bytes(
-    num_items: int, num_resident: int, num_scratch: int, mode: CacheMode, policy: CachePolicy
+    num_items: int, num_resident: int, num_scratch: int, policy: CachePolicy = "s3_fifo"
 ) -> int:
     specs = slot_cache_storage_specs(
         num_items=num_items,
         num_resident=num_resident,
         num_scratch=num_scratch,
-        mode=mode,
         policy=policy,
     )
     return sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
+
+
+def slot_directory_dir_bytes(
+    num_items: int,
+    num_resident: int,
+    num_scratch: int,
+    *,
+    policy: CachePolicy = "ewma",
+    has_item_tier: bool = False,
+    num_tiers: int = 1,
+) -> int:
+    specs = slot_directory_storage_specs(
+        num_items=num_items,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        policy=policy,
+    )
+    base = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
+    tier_bytes = (num_items * 4 if has_item_tier else 0) + (8 * num_tiers if num_tiers > 1 else 0)
+    return base + tier_bytes
 
 
 def alloc_host_slab(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
@@ -108,8 +138,10 @@ def alloc_host_slab(shape: tuple[int, ...], device: torch.device) -> torch.Tenso
     return torch.empty(shape, dtype=torch.uint8, pin_memory=True)
 
 
-def validate_id_tensor(ids: torch.Tensor, device: torch.device, name: str) -> None:
-    if ids.device != device:
+def validate_id_tensor(ids: torch.Tensor, device: torch.device | None, name: str) -> None:
+    if not isinstance(ids, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor; got {type(ids).__name__}.")
+    if device is not None and ids.device != device:
         raise ValueError(f"{name} must be on {device}; got {ids.device}.")
     if ids.dtype not in (torch.int32, torch.int64):
         raise ValueError(f"{name} must have dtype int32 or int64; got {ids.dtype}.")
@@ -198,7 +230,7 @@ class QuantizedProjectionLayout:
 
 @dataclass(frozen=True, slots=True)
 class WeightRecordSchema:
-    """Inferred packed layout across plain and `QuantizedWeight` fields for a `WeightCache`."""
+    """Inferred packed layout across plain and `QuantizedWeight` fields for an `offload_slices` pool."""
 
     entries: tuple[PackedField | QuantizedProjectionLayout, ...]
     record_stride: int
@@ -231,7 +263,7 @@ def _normalize_quantized(value: object, label: str) -> QuantizedSpec:
     if value.active_type is not None and value.active_type is not value.wrapper_type:
         raise ValueError(
             f"{label} specifies active_type={value.active_type.__name__} != "
-            f"wrapper_type={value.wrapper_type.__name__}; WeightCache wraps weights zero-copy."
+            f"wrapper_type={value.wrapper_type.__name__}; offload_slices wraps weights zero-copy."
         )
     return value
 
@@ -253,7 +285,7 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
                 )
             max_len = max(max_len, sh[0])
     shape = sh0 if same else (max_len,)
-    if not shape or any(d <= 0 for d in shape):
+    if any(d <= 0 for d in shape):
         raise ValueError(f"Field {name!r} shape dims must be > 0; got {shape}.")
     return PackedField(name, dt0, shape, math.prod(shape) * dt0.itemsize, offset)
 

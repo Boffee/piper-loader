@@ -82,7 +82,7 @@ def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int |
     if dev.type == "cuda":
         assert dev.index is not None
         return int(dev.index)
-    if dev.type == "cpu":
+    if dev.type in ("cpu", "meta"):
         return None
     raise ValueError(f"Unsupported device type for TicketRing: {dev}.")
 

@@ -50,7 +50,7 @@ def _extract_page_specs(
 def _page_budget_bounds(max_pages: int, num_scratch: int, record_stride: int) -> tuple[int, int]:
     full = (max_pages + 1) * record_stride + max_pages * 4
     min_offload = num_scratch * record_stride + slot_cache_dir_bytes(
-        max_pages, 0, num_scratch, "inclusive", "s3_fifo"
+        max_pages, 0, num_scratch, "s3_fifo"
     )
     return min(min_offload, full), full
 
@@ -62,7 +62,7 @@ def _plan_resident_slots(
     while lo <= hi:
         mid = (lo + hi) // 2
         needed = (mid + num_scratch) * record_stride + slot_cache_dir_bytes(
-            max_pages, mid, num_scratch, "inclusive", "s3_fifo"
+            max_pages, mid, num_scratch, "s3_fifo"
         )
         if needed <= vram_bytes:
             best_r, lo = mid, mid + 1
@@ -155,7 +155,6 @@ class PageCache:
                 num_items=self._max_pages,
                 num_resident=num_resident,
                 num_scratch=self._max_active,
-                mode="inclusive",
                 policy="s3_fifo",
             )
             views = self._layout.make_views(dev_slab)
