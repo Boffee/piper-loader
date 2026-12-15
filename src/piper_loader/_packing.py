@@ -138,8 +138,10 @@ def alloc_host_slab(shape: tuple[int, ...], device: torch.device) -> torch.Tenso
     return torch.empty(shape, dtype=torch.uint8, pin_memory=True)
 
 
-def validate_id_tensor(ids: torch.Tensor, device: torch.device, name: str) -> None:
-    if ids.device != device:
+def validate_id_tensor(ids: torch.Tensor, device: torch.device | None, name: str) -> None:
+    if not isinstance(ids, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor; got {type(ids).__name__}.")
+    if device is not None and ids.device != device:
         raise ValueError(f"{name} must be on {device}; got {ids.device}.")
     if ids.dtype not in (torch.int32, torch.int64):
         raise ValueError(f"{name} must have dtype int32 or int64; got {ids.dtype}.")
@@ -283,7 +285,7 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
                 )
             max_len = max(max_len, sh[0])
     shape = sh0 if same else (max_len,)
-    if not shape or any(d <= 0 for d in shape):
+    if any(d <= 0 for d in shape):
         raise ValueError(f"Field {name!r} shape dims must be > 0; got {shape}.")
     return PackedField(name, dt0, shape, math.prod(shape) * dt0.itemsize, offset)
 

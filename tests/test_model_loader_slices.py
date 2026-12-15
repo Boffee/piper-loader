@@ -442,6 +442,76 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(
     het_ldr.close()
 
 
+def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
+    """Preserve per-module tied aliases in views, accept 1-D per-slice params, and validate ids/promote."""
+    torch.manual_seed(307)
+
+    class _TiedSliceMod(nn.Module):
+        def __init__(self, n: int, *, with_aliases: bool) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn((n, 4, 4), dtype=torch.float32))
+            self.scale = nn.Parameter(torch.randn((n,), dtype=torch.float32))  # 1-D per-slice scalar
+            if with_aliases:
+                self.alias_w = self.w
+                self.sub = nn.Module()
+                self.sub.nested_w = self.w
+
+    m_ref = nn.ModuleDict({"tied": _TiedSliceMod(4, with_aliases=True), "plain": _TiedSliceMod(4, with_aliases=False)})
+    weights = {
+        "tied.w": m_ref["tied"].w.detach().clone(),
+        "tied.scale": m_ref["tied"].scale.detach().clone(),
+        "plain.w": m_ref["plain"].w.detach().clone(),
+        "plain.scale": m_ref["plain"].scale.detach().clone(),
+    }
+    _, ring, host = make_fake_host()
+
+    # Validate ids & promote consistently even when loader=None.
+    with pytest.raises(TypeError, match="promote"):
+        list(stream_slices(m_ref["tied"], None, torch.tensor([0], dtype=torch.int32), promote="yes"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"torch\.Tensor"):
+        list(stream_slices(m_ref["tied"], None, [0, 1]))  # type: ignore[arg-type]
+
+    # CPU all-VRAM & offloaded meta both preserve flat + nested aliases on `tied` without leaking onto `plain`.
+    for dev in ("cpu", "meta"):
+        with torch.device("meta"):
+            shell = nn.ModuleDict(
+                {"tied": _TiedSliceMod(4, with_aliases=True), "plain": _TiedSliceMod(4, with_aliases=False)}
+            )
+        with ModelLoader(
+            shell, weights, host=host, device=dev, offload_slices=(shell["tied"], shell["plain"]),
+            max_active=2, tickets=ring,
+        ) as ldr:
+            ldr.load(vram_bytes=ldr.min_vram_bytes if dev == "meta" else None)
+            ids_t = (
+                torch.empty((2,), dtype=torch.int64, device=dev)
+                if dev == "meta"
+                else torch.tensor([0, 2], dtype=torch.int64)
+            )
+            v_tied = next(iter(stream_slices(shell["tied"], ldr, ids_t)))[0]
+            v_plain = next(iter(stream_slices(shell["plain"], ldr, ids_t)))[0]
+            assert set(v_tied) == {"w", "scale", "alias_w", "sub.nested_w"}
+            assert v_tied["alias_w"] is v_tied["w"] and v_tied["sub.nested_w"] is v_tied["w"]
+            assert set(v_plain) == {"w", "scale"} and v_tied["scale"].ndim == 1
+            if dev == "cpu":
+                torch.testing.assert_close(v_tied["scale"], m_ref["tied"].scale)
+                assert len(list(stream_slices(shell["tied"], ldr, torch.empty((0,), dtype=torch.int32)))) == 1
+                assert len(list(stream_slices(shell["tied"], ldr, torch.tensor(1, dtype=torch.int32)))) == 1
+                with pytest.raises(TypeError, match=r"torch\.Tensor"):
+                    list(stream_slices(shell["tied"], ldr, [0]))  # type: ignore[arg-type]
+                with pytest.raises(ValueError, match="offload_slices"):
+                    ldr.set_adapters([Adapter.from_state_dict({"tied.alias_w": torch.zeros(4, 4, 4)})])
+
+    # Cross-boundary tie between two offload_slices modules is rejected.
+    with torch.device("meta"):
+        bad = nn.ModuleDict({"a": _TiedSliceMod(4, with_aliases=False), "b": _TiedSliceMod(4, with_aliases=False)})
+        bad["b"].w = bad["a"].w
+    with pytest.raises(ValueError, match="cannot cross an offload boundary"):
+        ModelLoader(
+            bad, {"a.w": weights["tied.w"], "a.scale": weights["tied.scale"], "b.scale": weights["plain.scale"]},
+            host=host, device="cpu", offload_slices=(bad["a"], bad["b"]), tickets=ring,
+        )
+
+
 # --- Live GPU (RTX 5090 / CUDA / ROCm) tests --------------------------------
 
 
@@ -795,4 +865,13 @@ def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypat
         got = _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
         exp = moe_ffn(x, ref_gpu.gate_up, ref_gpu.down, hot_ids, w)
         torch.testing.assert_close(got, exp, rtol=2e-2, atol=2e-2)
+
+    # Verify rebalance(hysteresis=0.0) promotes monotonically (never flips to hysteresis=1.0).
+    monkeypatch.undo()
+    res_ids = torch.tensor([[0, pinned_idx]], dtype=torch.int32, device=device)
+    with torch.inference_mode():
+        for _ in range(6):
+            _run_slice_moe(x, mod, loader, res_ids, w, promote=False)
+        _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
+    assert loader.rebalance(max_promotions=1, hysteresis=0.0) == 1
     loader.close()

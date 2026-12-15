@@ -776,10 +776,24 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
 
-    from piper_loader._packing import infer_and_validate_items
-
+    spec_3d = QuantizedSpec(
+        ConvRotTrellisTensor,
+        {
+            "bitstreams": big_idx["bitstreams"],
+            "block_scales": big_idx["block_scales"].reshape(1, rows, 1),
+            "scale": big_idx["scale"].reshape(1, rows, 1),
+            "row_offsets": big_idx["row_offsets"].reshape(1, rows + 1),
+            "slot_offsets": torch.zeros((1,), dtype=torch.int64),
+        },
+        {"block_size": 256, "group_size": 64, "dtype": torch.bfloat16},
+    )
+    with torch.device("meta"):
+        slice_mod = nn.Module()
+        slice_mod.register_parameter("w", nn.Parameter(torch.empty((1, rows, 256), dtype=torch.bfloat16)))
     with pytest.raises(ValueError, match="exceeds max_bytes"):
-        infer_and_validate_items([{"w": spec}])
+        ModelLoader(
+            slice_mod, {"w": spec_3d}, host=host, device="cpu", offload_slices=(slice_mod,), tickets=TicketRing(rt)
+        )
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.
     bad_alpha_ckpt = tmp_path / "bad_alpha.safetensors"

@@ -380,8 +380,8 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
     assert isinstance(folded["b.w"], QuantizedSpec) and folded["b.w"].shape == (64, 256)
 
 
-def test_end_to_end_export_open_checkpoint_model_loader_and_weight_cache_cpu(tmp_path: Path) -> None:
-    """Export dense + INT8 + Trellis ModelLoader & MoE WeightCache -> open_checkpoint -> load."""
+def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path: Path) -> None:
+    """Export dense + INT8 + Trellis ModelLoader & offload_slices -> open_checkpoint -> load."""
     torch.manual_seed(29)
     q_lin_i8 = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
     q_lin_tr = _make_2d_trellis(out_features=64, in_features=256, seed=30)

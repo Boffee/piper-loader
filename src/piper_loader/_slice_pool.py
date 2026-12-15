@@ -7,6 +7,7 @@ import itertools
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import torch
 from piper_kernels.cache import (
@@ -29,12 +30,10 @@ from ._packing import (
     allocated_device_bytes,
     infer_and_validate_items,
     make_weight_views,
-    require_bool,
     require_nonneg_int,
     require_pos_int,
     slot_directory_dir_bytes,
     sync_if_live_cuda,
-    validate_id_tensor,
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
 from .host_store import HostStore, TicketRing, current_stream_handle
@@ -51,7 +50,7 @@ _ACTIVE_POOLS: weakref.WeakValueDictionary[int, _SlicePool] = weakref.WeakValueD
 
 _ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 _SliceTarget = tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype]
-_SliceEntry = tuple[str, str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]
+_SliceEntry = tuple[str, str, tuple[str, ...], tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +74,7 @@ class _SliceModuleSpan:
     item_offset: int
     item_count: int
     offloadable_count: int
+    aliases: tuple[tuple[str, str], ...] = ()  # (alias_rel_name, canonical_rel_name)
 
 
 @dataclass(slots=True)
@@ -638,10 +638,9 @@ class _SlicePool:
             self._populate_slots(
                 dev_slabs, dev_offsets_host, res_items, range(total_res), cache_in_ram=cache_in_ram
             )
-            if not res_items:
-                sync_if_live_cuda(self.device, dev_slabs[0])
-
             rt = self._build_offload_runtime(res_counts, scr_strides, directory, stager)
+            if not res_items or num_tables > 0:
+                sync_if_live_cuda(self.device, dev_slabs[0])
             vram = allocated_device_bytes(
                 (
                     *dev_slabs, *dev_offsets, *(t for t in rt.item_bytes_gpu if t is not None),
@@ -712,18 +711,28 @@ class _SlicePool:
         assert st is not None
         compiling = torch.compiler.is_compiling()
         if st.offload is not None:
-            if not compiling:
-                return st.views
-            return make_weight_views(
-                st.dev_slabs[0], self.schema, payload_arenas=st.dev_slabs[1:], slot_offsets=st.dev_offsets
+            base = (
+                make_weight_views(
+                    st.dev_slabs[0], self.schema, payload_arenas=st.dev_slabs[1:], slot_offsets=st.dev_offsets
+                )
+                if compiling
+                else st.views
             )
-        lo, hi = span.item_offset, span.item_offset + span.item_count
-        if lo == 0 and hi == self.num_items and not compiling:
-            return st.views
-        return make_weight_views(
-            st.dev_slabs[0][lo:hi], self.schema, payload_arenas=st.dev_slabs[1:],
-            slot_offsets=tuple(off[lo:hi] for off in st.dev_offsets),
-        )
+        else:
+            lo, hi = span.item_offset, span.item_offset + span.item_count
+            base = (
+                st.views
+                if lo == 0 and hi == self.num_items and not compiling
+                else make_weight_views(
+                    st.dev_slabs[0][lo:hi],
+                    self.schema,
+                    payload_arenas=st.dev_slabs[1:],
+                    slot_offsets=tuple(off[lo:hi] for off in st.dev_offsets),
+                )
+            )
+        if not span.aliases:
+            return base
+        return MappingProxyType({**base, **{alias: base[canon] for alias, canon in span.aliases}})
 
     @staticmethod
     def _copy_ctrl_to_host(
@@ -864,6 +873,7 @@ class _SlicePool:
             )
             return
 
+        views = self.views_for(span)
         compute_stream, copy_stream = torch.cuda.current_stream(self.device), streams.copy_stream
         streams.plan_ready.record(compute_stream)
         copy_stream.wait_event(streams.plan_ready)
@@ -876,7 +886,7 @@ class _SlicePool:
                 self._stage_wave(st, rt, plan, 0, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=True)
                 streams.wave_ready[0].record(copy_stream)
 
-            yield st.views, ids, rt.directory.item_to_slot[lo:hi], False
+            yield views, ids, rt.directory.item_to_slot[lo:hi], False
             num_waves = self._resolve_num_waves(rt, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots)
             for w in range(num_waves):
                 slot_idx = w & 1
@@ -891,7 +901,7 @@ class _SlicePool:
                             wave_slots=wave_slots, max_misses=max_misses, double_buffer=True,
                         )
                         streams.wave_ready[next_idx].record(copy_stream)
-                yield st.views, ids, rt.wave_maps[slot_idx][lo:hi], True
+                yield views, ids, rt.wave_maps[slot_idx][lo:hi], True
                 streams.wave_done[slot_idx].record(compute_stream)
         except BaseException:
             exc_active = True
@@ -909,8 +919,6 @@ class _SlicePool:
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
         st = self._state
         assert st is not None
-        validate_id_tensor(ids, self.device, "ids")
-        require_bool(promote, "promote")
         compiling = torch.compiler.is_compiling()
         if not compiling:
             if self._in_stream:
@@ -965,8 +973,7 @@ class _SlicePool:
                 for (c_score, c_item), (v_score, v_slot) in zip(non_res, victims, strict=False):
                     if c_score <= 0.0:
                         break
-                    thresh = v_score * hysteresis if hysteresis > 0.0 else v_score
-                    if v_score == float("-inf") or c_score > thresh:
+                    if v_score == float("-inf") or c_score > v_score * hysteresis:
                         candidates.append((c_score, c_item, v_slot))
                     else:
                         break
@@ -1035,13 +1042,14 @@ def _validate_slice_module(
     entries: Sequence[_SliceEntry],
     pinned_slices: tuple[int, ...],
     param_names: set[str],
-) -> tuple[WeightRecordSchema, list[ValidatedWeightItem], tuple[_SliceTarget, ...]]:
+) -> tuple[WeightRecordSchema, list[ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]:
     if not entries:
         raise ValueError(f"offload_slices module {sl_path!r} must have at least 1 bound weight in weights.")
     per_field: list[tuple[str, tuple[CheckpointValue, ...]]] = []
     rel_targets: list[_SliceTarget] = []
+    aliases: list[tuple[str, str]] = []
     slice_count: int | None = None
-    for full_name, rel_name, targets, tensor, src in entries:
+    for full_name, rel_name, alias_rels, targets, tensor, src in entries:
         unbound = _unbind_slice_source(full_name, src)
         if slice_count is None:
             slice_count = len(unbound)
@@ -1052,6 +1060,7 @@ def _validate_slice_module(
             )
         per_field.append((rel_name, unbound))
         rel_targets.append((rel_name, targets, tuple(tensor.shape), tensor.dtype))
+        aliases.extend((alias_rel, rel_name) for alias_rel in alias_rels)
         param_names.add(full_name)
     assert slice_count is not None
     for idx in pinned_slices:
@@ -1062,7 +1071,7 @@ def _validate_slice_module(
     schema, mod_validated = infer_and_validate_items(
         [{rel: slices[i] for rel, slices in per_field} for i in range(slice_count)]
     )
-    return schema, mod_validated, tuple(rel_targets)
+    return schema, mod_validated, tuple(rel_targets), tuple(aliases)
 
 
 def build_slice_pools(
@@ -1081,11 +1090,18 @@ def build_slice_pools(
     param_names: set[str] = set()
     grouped: dict[
         tuple[object, ...],
-        tuple[WeightRecordSchema, list[tuple[nn.Module, list[ValidatedWeightItem], tuple[_SliceTarget, ...]]]],
+        tuple[
+            WeightRecordSchema,
+            list[tuple[nn.Module, list[ValidatedWeightItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]],
+        ],
     ] = {}
     for (sl_mod, sl_path), entries in zip(expanded_slices, slice_entries, strict=True):
-        schema, mod_validated, rel_targets = _validate_slice_module(sl_path, entries, pinned_slices, param_names)
-        grouped.setdefault(_schema_grouping_key(schema), (schema, []))[1].append((sl_mod, mod_validated, rel_targets))
+        schema, mod_validated, rel_targets, aliases = _validate_slice_module(
+            sl_path, entries, pinned_slices, param_names
+        )
+        grouped.setdefault(_schema_grouping_key(schema), (schema, []))[1].append(
+            (sl_mod, mod_validated, rel_targets, aliases)
+        )
 
     pools: list[_SlicePool] = []
     bindings: dict[int, _SliceBinding] = {}
@@ -1095,14 +1111,13 @@ def build_slice_pools(
             pool_pinned: list[int] = []
             mod_records: list[tuple[nn.Module, _SliceModuleSpan, tuple[_SliceTarget, ...]]] = []
             max_mod_items = 0
-            for sl_mod, mod_validated, mod_rel_targets in mod_group:
+            for sl_mod, mod_validated, mod_rel_targets, aliases in mod_group:
                 offset, count = len(pool_validated), len(mod_validated)
                 max_mod_items = max(max_mod_items, count)
                 pool_validated.extend(mod_validated)
                 pool_pinned.extend(offset + p for p in pinned_slices)
-                mod_records.append(
-                    (sl_mod, _SliceModuleSpan(offset, count, count - len(pinned_slices)), mod_rel_targets)
-                )
+                span = _SliceModuleSpan(offset, count, count - len(pinned_slices), aliases)
+                mod_records.append((sl_mod, span, mod_rel_targets))
             pool = _SlicePool(
                 host, group_schema, pool_validated, device=device, tickets=tickets,
                 max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,

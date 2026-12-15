@@ -19,9 +19,11 @@ from ._packing import (
     require_finite_float,
     require_nonneg_int,
     require_pos_int,
+    validate_id_tensor,
 )
 from ._slice_pool import (
     _SliceBinding,
+    _SliceEntry,
     _SlicePool,
     build_slice_pools,
     plan_pool_budgets,
@@ -635,9 +637,7 @@ class ModelLoader:
         )
         resident_weights: list[_BoundWeight] = []
         block_weights: list[list[_BoundWeight]] = [[] for _ in expanded]
-        slice_entries: list[
-            list[tuple[str, str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
-        ] = [[] for _ in expanded_slices]
+        slice_entries: list[list[_SliceEntry]] = [[] for _ in expanded_slices]
         table_entries: list[
             list[tuple[str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
         ] = [[] for _ in expanded_tables]
@@ -661,7 +661,13 @@ class ModelLoader:
                 continue
             if kind == "slice":
                 prefix = expanded_slices[idx][1] + "." if expanded_slices[idx][1] else ""
-                slice_entries[idx].append((full_name, full_name.removeprefix(prefix), targets, tensor, src))
+                alias_rels = tuple(
+                    (f"{mod_to_path[id(t_mod)]}.{t_leaf}" if mod_to_path[id(t_mod)] else t_leaf).removeprefix(prefix)
+                    for t_mod, t_leaf, _ in targets[1:]
+                )
+                slice_entries[idx].append(
+                    (full_name, full_name.removeprefix(prefix), alias_rels, targets, tensor, src)
+                )
                 continue
             self._known_params.add(full_name)
             prefix = "" if kind == "res" else expanded[idx][1] + "."
@@ -1998,19 +2004,23 @@ def stream_slices(
     """Yield `(views, ids, slot_map, accumulate)` passes for an `offload_slices` module.
 
     - `loader is None`: yields 1 pass over `module`'s live parameters/buffers with `slot_map=None`.
-    - All-VRAM resident: yields 1 pass with `(views, ids, None, False)`.
+    - All-VRAM resident: yields 1 pass with `(views, ids, None, False)` containing the module's
+      bound slice weights (including tied aliases; unbound buffers stay directly on `module`).
     - Offloaded & `ids.numel() <= max_active` (decode): 1 pass via `cache_plan_fetch_` +
       `GraphStager` + `cache_scatter_slabs_`, yielding `(views, slot_ids, None, False)`.
     - Offloaded & `ids.numel() > max_active` (prefill / large batch): `cache_plan_waves_` +
       Pass 0 resident followed by transient waves (automatically double-buffered when even
       `max_active >= 2` outside `torch.compile`), CUDA/HIP Graph and `torch.compile(fullgraph=True)` safe.
     """
+    require_bool(promote, "promote")
     if loader is None:
+        validate_id_tensor(ids, None, "ids")
         yield _module_slice_views(module), ids, None, False
         return
     loader._require_open("stream_slices")
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    validate_id_tensor(ids, loader.device, "ids")
     raw = _unwrap_module(module)
     binding = loader._slices_by_mod_id.get(id(raw))
     if binding is None:
