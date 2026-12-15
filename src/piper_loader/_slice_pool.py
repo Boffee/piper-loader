@@ -612,9 +612,9 @@ class _SlicePool:
         device: torch.device,
         tickets: TicketRing,
         max_active: int,
+        num_modules: int,
         pinned_ids: Sequence[int] = (),
         max_module_items: int | None = None,
-        num_modules: int = 1,
         tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
     ) -> None:
         self._pool_id = next(_POOL_ID_COUNTER)
