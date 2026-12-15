@@ -599,11 +599,9 @@ def _run_slice_moe_ffn(
     ldr: ModelLoader,
     ids: torch.Tensor,
     w: torch.Tensor,
-    *,
-    double_buffer: bool = True,
 ) -> torch.Tensor:
     out = torch.empty_like(x)
-    for views, ids_p, smap, acc in stream_slices(mod, ldr, ids, double_buffer=double_buffer):
+    for views, ids_p, smap, acc in stream_slices(mod, ldr, ids):
         moe_ffn(x, views["gate_up"], views["down"], ids_p, w, expert_to_slot=smap, out=out, accumulate=acc)
     return out
 

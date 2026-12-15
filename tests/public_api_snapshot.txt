@@ -109,7 +109,7 @@ class ModelLoader:
   def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
-  def rebalance(self, *, max_swaps: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> None
+  def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int
   def reset_scores(self) -> None
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
   def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
@@ -253,5 +253,5 @@ def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
 def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
-def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True, max_promote: int | None = None, double_buffer: bool = True, decay: float = 0.99, hysteresis: float = 1.05) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
+def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
 def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]

@@ -15,15 +15,18 @@ from torch import nn
 
 from . import _core
 from ._packing import (
-    ValidatedWeightItem,
-    WeightRecordSchema,
-    infer_and_validate_items,
     require_bool,
     require_finite_float,
     require_nonneg_int,
     require_pos_int,
 )
-from ._slice_pool import _SliceModuleSpan, _SlicePool, schema_grouping_key
+from ._slice_pool import (
+    _SliceBinding,
+    _SlicePool,
+    build_slice_pools,
+    plan_pool_budgets,
+    validate_pinned_slices,
+)
 from .adapters import (
     Adapter,
     AdapterPlan,
@@ -118,42 +121,19 @@ class _TableBinding:
     table: RowTable
 
 
-@dataclass(slots=True)
-class _SliceBinding:
-    pool: _SlicePool
-    span: _SliceModuleSpan
-    rel_targets: tuple[tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype], ...]
-
-
 _OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tbl", idx)
 
 
-def _validate_pinned_slices(pinned_slices: Sequence[int]) -> tuple[int, ...]:
-    if isinstance(pinned_slices, (str, bytes)) or not isinstance(pinned_slices, Sequence):
-        raise TypeError(
-            f"pinned_slices must be a sequence of ints; got {type(pinned_slices).__name__}."
-        )
-    seen: set[int] = set()
-    for raw in pinned_slices:
-        idx = require_nonneg_int(raw, "pinned_slices entry")
-        if idx in seen:
-            raise ValueError(f"Duplicate pinned_slices entry: {idx}.")
-        seen.add(idx)
-    return tuple(sorted(seen))
-
-
-def _unbind_slice_source(full_name: str, src: CheckpointValue | None) -> tuple[CheckpointValue, ...]:
-    if src is None:
-        raise ValueError(f"offload_slices parameter {full_name!r} cannot be None (meta-only).")
-    if isinstance(src, (FileSlice, QuantizedSpec)):
-        return src.unbind(dim=0)
-    if isinstance(src, QuantizedWeight):
-        return QuantizedSpec.from_weight(src).unbind(dim=0)
-    if src.ndim < 1 or src.shape[0] < 1:
-        raise ValueError(
-            f"offload_slices parameter {full_name!r} must have non-empty dim 0; got shape {tuple(src.shape)}."
-        )
-    return src.unbind(dim=0)
+def _close_all_best_effort(objs: Iterable[_SlicePool | RowTable]) -> None:
+    first_err: BaseException | None = None
+    for obj in objs:
+        try:
+            obj.close()
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def _unwrap_module(mod: nn.Module) -> nn.Module:
@@ -484,21 +464,6 @@ class ModelLoader:
       :class:`HostStore`.
     """
 
-    def _init_cuda_streams(self) -> None:
-        if self.device.type == "cuda":
-            with torch.cuda.device(self.device):
-                self._copy_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
-                self._host_stream_obj: torch.cuda.Stream | None = torch.cuda.Stream(device=self.device)
-                self._capture_fork_event: torch.cuda.Event | None = torch.cuda.Event(
-                    enable_timing=False
-                )
-        else:
-            self._copy_stream_obj = None
-            self._host_stream_obj = None
-            self._capture_fork_event = None
-        self._slice_copy_stream_obj: torch.cuda.Stream | None = None
-        self._slice_host_stream_obj: torch.cuda.Stream | None = None
-
     def __init__(  # noqa: PLR0913 - unified ModelLoader front-door configuration
         self,
         model: nn.Module,
@@ -516,12 +481,19 @@ class ModelLoader:
     ) -> None:
         self._streaming_slots_per_layout = _validate_streaming_slots(streaming_slots_per_layout)
         resolved_max_active = require_pos_int(max_active, "max_active")
-        resolved_pinned = _validate_pinned_slices(pinned_slices)
+        resolved_pinned = validate_pinned_slices(pinned_slices)
         self.model = _unwrap_module(model)
         self.host = host
         self.device = resolve_device(device)
         self.tickets = resolve_ticket_ring(host, self.device, tickets)
-        self._init_cuda_streams()
+        self._copy_stream_obj: torch.cuda.Stream | None = None
+        self._host_stream_obj: torch.cuda.Stream | None = None
+        self._capture_fork_event: torch.cuda.Event | None = None
+        if self.device.type == "cuda":
+            with torch.cuda.device(self.device):
+                self._copy_stream_obj = torch.cuda.Stream(device=self.device)
+                self._host_stream_obj = torch.cuda.Stream(device=self.device)
+                self._capture_fork_event = torch.cuda.Event(enable_timing=False)
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
@@ -542,7 +514,6 @@ class ModelLoader:
 
         self._graph_stager: _core.GraphStager | None = None
         self._graph_bounce: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._slice_stager: _core.GraphStager | None = None
         self._graph_captured = self._was_capturing = False
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._dirty_resident_params: set[str] = set()
@@ -560,18 +531,13 @@ class ModelLoader:
                 max_active=resolved_max_active,
                 pinned_slices=resolved_pinned,
             )
-            if self._slice_pools and self.device.type == "cuda":
-                with torch.cuda.device(self.device):
-                    self._slice_copy_stream_obj = torch.cuda.Stream(device=self.device)
-                    self._slice_host_stream_obj = torch.cuda.Stream(device=self.device)
         except BaseException:
-            for cleanup in (
-                self._close_slice_pools_best_effort,
-                self._close_tables_best_effort,
-                self._unregister_owned_mem,
-            ):
-                with contextlib.suppress(BaseException):
-                    cleanup()
+            with contextlib.suppress(BaseException):
+                _close_all_best_effort(self._slice_pools)
+            with contextlib.suppress(BaseException):
+                _close_all_best_effort(b.table for b in self._tables_by_mod_id.values())
+            with contextlib.suppress(BaseException):
+                self._unregister_owned_mem()
             self._closed = True
             raise
 
@@ -710,7 +676,15 @@ class ModelLoader:
             self._owned_mem_wids.extend(bound.owned_mem_wids)
             (resident_weights if kind == "res" else block_weights[idx]).append(bound)
 
-        self._bind_slices(expanded_slices, slice_entries, max_active=max_active, pinned_slices=pinned_slices)
+        self._slice_pools, self._slices_by_mod_id, self._slice_param_names = build_slice_pools(
+            self.host,
+            self.device,
+            self.tickets,
+            expanded_slices,
+            slice_entries,
+            max_active=max_active,
+            pinned_slices=pinned_slices,
+        )
         self._bind_tables(expanded_tables, table_entries)
         next_uid = 0
         if resident_weights:
@@ -720,109 +694,6 @@ class ModelLoader:
             if wlist:
                 self._offload_units.append(self._make_unit(next_uid, blk, wlist))
                 next_uid += 1
-
-    def _bind_slices(
-        self,
-        expanded_slices: Sequence[tuple[nn.Module, str]],
-        slice_entries: Sequence[
-            Sequence[tuple[str, str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
-        ],
-        *,
-        max_active: int,
-        pinned_slices: tuple[int, ...],
-    ) -> None:
-        if not expanded_slices:
-            return
-        grouped: dict[
-            tuple[object, ...],
-            tuple[
-                WeightRecordSchema,
-                list[
-                    tuple[
-                        nn.Module,
-                        list[ValidatedWeightItem],
-                        tuple[tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype], ...],
-                    ]
-                ],
-            ],
-        ] = {}
-        for (sl_mod, sl_path), entries in zip(expanded_slices, slice_entries, strict=True):
-            if not entries:
-                raise ValueError(
-                    f"offload_slices module {sl_path!r} must have at least 1 bound weight in weights."
-                )
-            per_field_slices: list[tuple[str, tuple[CheckpointValue, ...]]] = []
-            rel_targets: list[tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype]] = []
-            slice_count: int | None = None
-            for full_name, rel_name, targets, tensor, src in entries:
-                unbound = _unbind_slice_source(full_name, src)
-                if slice_count is None:
-                    slice_count = len(unbound)
-                elif len(unbound) != slice_count:
-                    raise ValueError(
-                        f"offload_slices module {sl_path!r} weight {full_name!r} has "
-                        f"{len(unbound)} slices != expected {slice_count}."
-                    )
-                per_field_slices.append((rel_name, unbound))
-                rel_targets.append((rel_name, targets, tuple(tensor.shape), tensor.dtype))
-                self._slice_param_names.add(full_name)
-            assert slice_count is not None
-            for idx in pinned_slices:
-                if idx >= slice_count:
-                    raise ValueError(
-                        f"pinned_slices entry ({idx}) out of range [0, {slice_count}) for "
-                        f"offload_slices module {sl_path!r}."
-                    )
-            mod_items: list[dict[str, CheckpointValue]] = [
-                {rel: slices[i] for rel, slices in per_field_slices}
-                for i in range(slice_count)
-            ]
-            schema, mod_validated = infer_and_validate_items(mod_items)
-            gkey = schema_grouping_key(schema)
-            if gkey not in grouped:
-                grouped[gkey] = (schema, [])
-            grouped[gkey][1].append((sl_mod, mod_validated, tuple(rel_targets)))
-
-        for group_schema, mod_group in grouped.values():
-            pool_validated: list[ValidatedWeightItem] = []
-            pool_pinned: list[int] = []
-            mod_records: list[
-                tuple[
-                    nn.Module,
-                    _SliceModuleSpan,
-                    tuple[tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype], ...],
-                ]
-            ] = []
-            max_mod_items = 0
-            for sl_mod, mod_validated, mod_rel_targets in mod_group:
-                offset = len(pool_validated)
-                count = len(mod_validated)
-                max_mod_items = max(max_mod_items, count)
-                pool_validated.extend(mod_validated)
-                pool_pinned.extend(offset + p for p in pinned_slices)
-                span = _SliceModuleSpan(
-                    item_offset=offset,
-                    item_count=count,
-                    offloadable_count=count - len(pinned_slices),
-                )
-                mod_records.append((sl_mod, span, mod_rel_targets))
-            pool = _SlicePool(
-                self.host,
-                group_schema,
-                pool_validated,
-                device=self.device,
-                tickets=self.tickets,
-                max_active=max_active,
-                pinned_ids=pool_pinned,
-                max_module_items=max_mod_items,
-            )
-            self._slice_pools.append(pool)
-            for sl_mod, span, mod_rel_targets in mod_records:
-                self._slices_by_mod_id[id(sl_mod)] = _SliceBinding(
-                    pool=pool,
-                    span=span,
-                    rel_targets=mod_rel_targets,
-                )
 
     def _bind_tables(
         self,
@@ -955,13 +826,6 @@ class ModelLoader:
     def _host_stream(self) -> int:
         return int(self._host_stream_obj.cuda_stream) if self._host_stream_obj is not None else 3
 
-    def _slice_host_stream(self) -> int:
-        return (
-            int(self._slice_host_stream_obj.cuda_stream)
-            if self._slice_host_stream_obj is not None
-            else 4
-        )
-
     def _compute_stream(self) -> int:
         return current_stream_handle(self.device) if self.device.type == "cuda" else 1
 
@@ -980,34 +844,6 @@ class ModelLoader:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
         if slice_active:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_slices() is active.")
-
-    def _distribute_slice_budgets(self, total_budget: int) -> list[tuple[int, ...] | None]:
-        pools = self._slice_pools
-        if not pools:
-            return []
-        alloc = [p.min_vram_bytes for p in pools]
-        surplus = max(0, total_budget - sum(alloc))
-        while surplus > 0:
-            headrooms = [max(0, p.full_vram_bytes - b) for p, b in zip(pools, alloc, strict=True)]
-            total_hr = sum(headrooms)
-            if total_hr == 0:
-                break
-            given = 0
-            for i, hr in enumerate(headrooms):
-                if hr <= 0:
-                    continue
-                add = min(hr, (surplus * hr) // total_hr)
-                alloc[i] += add
-                given += add
-            if given == 0:
-                for i, hr in enumerate(headrooms):
-                    if hr > 0 and surplus > 0:
-                        add = min(hr, surplus)
-                        alloc[i] += add
-                        surplus -= add
-                break
-            surplus -= given
-        return [p.plan_res_counts(b) for p, b in zip(pools, alloc, strict=True)]
 
     def _plan_vram_budget(
         self, vram_bytes: int | None
@@ -1038,8 +874,7 @@ class ModelLoader:
                 ):
                     k = cand
                     break
-        slice_budget = vram_bytes - self._vram_for(k)
-        pool_plans = self._distribute_slice_budgets(slice_budget)
+        pool_plans = plan_pool_budgets(self._slice_pools, vram_bytes - self._vram_for(k))
         if any(plan is not None for plan in pool_plans):
             if self.device.type not in ("cuda", "meta"):
                 raise ValueError(
@@ -1229,47 +1064,36 @@ class ModelLoader:
                 ]
         self._setup_graph_stager(overflow)
 
-    def _close_slice_stager(self) -> None:
-        stager = self._slice_stager
-        self._slice_stager = None
-        if stager is not None:
-            stager.close()
-
     def _load_slice_pools(
         self,
         pool_plans: Sequence[tuple[int, ...] | None],
         *,
         cache_in_ram: bool,
+        pool_indices: Sequence[int] | None = None,
     ) -> None:
         if not self._slice_pools:
             return
-        any_offloaded = any(plan is not None for plan in pool_plans)
-        if any_offloaded and self.device.type == "cuda":
-            if not self.host.runtime.supports_host_func:
-                raise RuntimeError(
-                    "Offloaded offload_slices requires GpuRuntime.supports_host_func."
-                )
-            dev_id = int(self.device.index) if self.device.index is not None else 0
-            self._slice_stager = _core.GraphStager(self.host._raw, dev_id)
-        for pool, plan in zip(self._slice_pools, pool_plans, strict=True):
-            pool.load(
-                plan,
-                stager=self._slice_stager,
-                host_stream=self._slice_host_stream(),
-                copy_stream_obj=self._slice_copy_stream_obj,
-                cache_in_ram=cache_in_ram,
-            )
+        idxs = range(len(self._slice_pools)) if pool_indices is None else pool_indices
+        loaded_pools: set[int] = set()
+        for i in idxs:
+            pool = self._slice_pools[i]
+            pool.load(pool_plans[i], cache_in_ram=cache_in_ram)
+            loaded_pools.add(id(pool))
         with torch.inference_mode(False):
             for binding in self._slices_by_mod_id.values():
+                if id(binding.pool) not in loaded_pools:
+                    continue
                 views = binding.pool.views_for(binding.span)
                 for rel_name, targets, _, _ in binding.rel_targets:
                     _set_targets(targets, views[rel_name])
 
-    def _restore_slices_meta(self) -> None:
+    def _restore_slices_meta(self, pool_ids: set[int] | None = None) -> None:
         if not self._slices_by_mod_id:
             return
         with torch.inference_mode(False):
             for binding in self._slices_by_mod_id.values():
+                if pool_ids is not None and id(binding.pool) not in pool_ids:
+                    continue
                 for _, targets, shape, dtype in binding.rel_targets:
                     _set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
@@ -1287,34 +1111,37 @@ class ModelLoader:
                     ),
                 )
 
-    def _quiesce_gpu(self, *, close_slice_stager: bool = True) -> None:
-        # Close GraphStagers first (device-synchronizes & drains Host-Node callbacks),
+    def _quiesce_gpu(self) -> None:
+        # Close GraphStager first (device-synchronizes & drains Host-Node callbacks),
         # then sync streams and tickets before freeing streaming slots.
         self._close_graph_stager()
-        if close_slice_stager:
-            self._close_slice_stager()
         with self._device_ctx():
             if self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
-                for stream_obj in (
-                    self._copy_stream_obj,
-                    self._host_stream_obj,
-                    self._slice_copy_stream_obj,
-                    self._slice_host_stream_obj,
-                ):
+                for stream_obj in (self._copy_stream_obj, self._host_stream_obj):
                     if stream_obj is not None:
                         stream_obj.synchronize()
+                for pool in self._slice_pools:
+                    pool.sync_streams()
             self.tickets.sync_all()
         self._slots_by_layout.clear()
 
     def _cleanup_gpu_state(self) -> None:
-        self._quiesce_gpu()
+        first_err: BaseException | None = None
+        try:
+            self._quiesce_gpu()
+        except BaseException as exc:
+            first_err = exc
         self._resident_slots.clear()
         self._streamed_by_mod_id.clear()
         self._dirty_resident_params.clear()
         self._pinned_count = 0
         for pool in self._slice_pools:
-            pool.unload()
+            try:
+                pool.unload()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
         if self._resident_unit is not None:
             _restore_unit_meta(self._resident_unit)
         for unit in self._offload_units:
@@ -1322,7 +1149,6 @@ class ModelLoader:
         self._restore_slices_meta()
         self._restore_tables_meta()
         self._loaded = False
-        first_err: BaseException | None = None
         for binding in self._tables_by_mod_id.values():
             if not binding.table.is_closed:
                 try:
@@ -1336,28 +1162,6 @@ class ModelLoader:
     def _require_open(self, op: str) -> None:
         if self._closed:
             raise RuntimeError(f"ModelLoader is closed; cannot call {op}().")
-
-    def _close_slice_pools_best_effort(self) -> None:
-        first_err: BaseException | None = None
-        for pool in self._slice_pools:
-            try:
-                pool.close()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
-
-    def _close_tables_best_effort(self) -> None:
-        first_err: BaseException | None = None
-        for binding in self._tables_by_mod_id.values():
-            try:
-                binding.table.close()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
 
     def _unregister_owned_mem(self) -> None:
         first_err: BaseException | None = None
@@ -1470,27 +1274,28 @@ class ModelLoader:
 
         old_k = self._pinned_count
         new_k, new_pool_plans = self._plan_vram_budget(budget)
-        slices_same = all(
-            p.current_res_counts == np
-            for p, np in zip(self._slice_pools, new_pool_plans, strict=True)
-        )
-        if new_k == old_k and slices_same:
+        changed_pools = [
+            i
+            for i, (p, np) in enumerate(zip(self._slice_pools, new_pool_plans, strict=True))
+            if p.current_res_counts != np
+        ]
+        if new_k == old_k and not changed_pools:
             return
 
         prealloc: dict[int, _Slot] = {}
-        if new_k > old_k and slices_same:
+        if new_k > old_k and not changed_pools:
             with self._device_ctx():
                 for unit in self._offload_units[old_k:new_k]:
                     prealloc[unit.unit_id] = _allocate_slot(unit, self.device)
 
         new_overflow = self._offload_units[new_k:]
         try:
-            self._quiesce_gpu(close_slice_stager=not slices_same)
-            if not slices_same:
-                # Free old slice VRAM before allocating new blocks or slice pools (no 2x peak OOM).
-                for pool in self._slice_pools:
-                    pool.unload()
-                self._restore_slices_meta()
+            self._quiesce_gpu()
+            if changed_pools:
+                # Free changed slice VRAM before allocating new blocks or slice pools (no 2x peak OOM).
+                for i in changed_pools:
+                    self._slice_pools[i].unload()
+                self._restore_slices_meta({id(self._slice_pools[i]) for i in changed_pools})
             if new_k < old_k:
                 for unit in self._offload_units[new_k:old_k]:
                     self._resident_slots.pop(unit.unit_id, None)
@@ -1502,8 +1307,10 @@ class ModelLoader:
                     cache_in_ram=cache_in_ram,
                 )
             self._setup_overflow_slots(new_overflow)
-            if not slices_same:
-                self._load_slice_pools(new_pool_plans, cache_in_ram=cache_in_ram)
+            if changed_pools:
+                self._load_slice_pools(
+                    new_pool_plans, cache_in_ram=cache_in_ram, pool_indices=changed_pools
+                )
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
@@ -1515,22 +1322,26 @@ class ModelLoader:
     def rebalance(
         self,
         *,
-        max_swaps: int = 2,
+        max_promotions: int = 2,
         hysteresis: float = 1.05,
         cache_in_ram: bool = True,
-    ) -> None:
+    ) -> int:
         """Step-boundary 1-way EWMA resident promotion across offloaded `offload_slices` pools."""
         self._require_open("rebalance")
         self._require_idle("rebalance")
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before rebalance().")
-        rem = require_nonneg_int(max_swaps, "max_swaps")
+        rem = require_nonneg_int(max_promotions, "max_promotions")
         eff_hyst = require_finite_float(hysteresis, "hysteresis", ge=0.0)
         require_bool(cache_in_ram, "cache_in_ram")
+        promoted = 0
         for pool in self._slice_pools:
             if rem <= 0:
                 break
-            rem -= pool.rebalance(max_swaps=rem, hysteresis=eff_hyst, cache_in_ram=cache_in_ram)
+            n = pool.rebalance(max_promotions=rem, hysteresis=eff_hyst, cache_in_ram=cache_in_ram)
+            promoted += n
+            rem -= n
+        return promoted
 
     def reset_scores(self) -> None:
         """Zero EWMA hotness scores across `offload_slices` pools while keeping residency intact."""
@@ -1563,9 +1374,8 @@ class ModelLoader:
         if not self._closed:
             for cleanup in (
                 self._close_graph_stager,
-                self._close_slice_stager,
-                self._close_slice_pools_best_effort,
-                self._close_tables_best_effort,
+                lambda: _close_all_best_effort(self._slice_pools),
+                lambda: _close_all_best_effort(b.table for b in self._tables_by_mod_id.values()),
                 self._release_current_adapter_plan,
                 self._unregister_owned_mem,
             ):
@@ -1584,12 +1394,11 @@ class ModelLoader:
         self._closed = True
         # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
         closables = [
-            *(getattr(self, a, None) for a in ("_graph_stager", "_slice_stager")),
+            getattr(self, "_graph_stager", None),
             *list(getattr(self, "_slice_pools", ())),
             *(b.table for b in list(getattr(self, "_tables_by_mod_id", {}).values())),
         ]
         self._graph_stager = None
-        self._slice_stager = None
         tickets = getattr(self, "tickets", None)
         if getattr(self, "_loaded", False) and tickets is not None:
             try:  # noqa: SIM105
@@ -2185,10 +1994,6 @@ def stream_slices(
     ids: torch.Tensor,
     *,
     promote: bool = True,
-    max_promote: int | None = None,
-    double_buffer: bool = True,
-    decay: float = 0.99,
-    hysteresis: float = 1.05,
 ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
     """Yield `(views, ids, slot_map, accumulate)` passes for an `offload_slices` module.
 
@@ -2197,8 +2002,8 @@ def stream_slices(
     - Offloaded & `ids.numel() <= max_active` (decode): 1 pass via `cache_plan_fetch_` +
       `GraphStager` + `cache_scatter_slabs_`, yielding `(views, slot_ids, None, False)`.
     - Offloaded & `ids.numel() > max_active` (prefill / large batch): `cache_plan_waves_` +
-      Pass 0 resident followed by transient waves (double-buffered when even `max_active >= 2`),
-      CUDA/HIP Graph and `torch.compile(fullgraph=True)` safe.
+      Pass 0 resident followed by transient waves (automatically double-buffered when even
+      `max_active >= 2` outside `torch.compile`), CUDA/HIP Graph and `torch.compile(fullgraph=True)` safe.
     """
     if loader is None:
         yield _module_slice_views(module), ids, None, False
@@ -2211,28 +2016,12 @@ def stream_slices(
     if binding is None:
         raise ValueError(f"Module {type(raw).__name__} is not registered in offload_slices.")
     if torch.compiler.is_compiling():
-        yield from binding.pool.stream_slices(
-            binding.span,
-            ids,
-            promote=promote,
-            max_promote=max_promote,
-            double_buffer=double_buffer,
-            decay=decay,
-            hysteresis=hysteresis,
-        )
+        yield from binding.pool.stream_slices(binding.span, ids, promote=promote)
         return
     with loader._slot_lock:
         loader._active_slice_depth += 1
     try:
-        yield from binding.pool.stream_slices(
-            binding.span,
-            ids,
-            promote=promote,
-            max_promote=max_promote,
-            double_buffer=double_buffer,
-            decay=decay,
-            hysteresis=hysteresis,
-        )
+        yield from binding.pool.stream_slices(binding.span, ids, promote=promote)
     finally:
         with loader._slot_lock:
             loader._active_slice_depth -= 1

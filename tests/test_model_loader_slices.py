@@ -81,19 +81,10 @@ def _run_slice_moe(
     ids: torch.Tensor,
     weights: torch.Tensor,
     *,
-    double_buffer: bool = True,
     promote: bool = True,
-    max_promote: int | None = None,
 ) -> torch.Tensor:
     out = torch.empty_like(x)
-    for views, ids_p, smap, acc in stream_slices(
-        experts,
-        loader,
-        ids,
-        double_buffer=double_buffer,
-        promote=promote,
-        max_promote=max_promote,
-    ):
+    for views, ids_p, smap, acc in stream_slices(experts, loader, ids, promote=promote):
         moe_ffn(
             x,
             views["gate_up"],
@@ -405,7 +396,67 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
     m_ldr.set_vram_bytes(all_blocks_budget)
     assert m_ldr.pinned_block_count == 2
     assert m_ldr._slice_pools[0]._state is pool_state_before
+    # Both decode and wave passes work on offloaded device="meta" without touching host .item().
+    meta_ids = torch.empty((4,), dtype=torch.int32, device="meta")
+    assert len(list(stream_slices(s_meta.layers[0].experts, m_ldr, meta_ids))) == 3
     m_ldr.close()
+
+
+def test_offload_slices_incremental_heterogeneous_pool_resize(tmp_path: Path) -> None:
+    """Resizing only one heterogeneous slice pool preserves the unchanged pool's state."""
+    torch.manual_seed(306)
+    _, ring, host = make_fake_host()
+    het_m = nn.ModuleDict(
+        {
+            "small": _MoeExperts(4, 32, 32, dtype=torch.float32),
+            "large": _MoeExperts(8, 64, 64, dtype=torch.float32),
+        }
+    )
+    het_ckpt = tmp_path / "het_preserve.safetensors"
+    save_file({k: v.detach().clone() for k, v in het_m.state_dict().items()}, het_ckpt)
+    het_idx = SafetensorsIndex.open(het_ckpt)
+    with torch.device("meta"):
+        het_meta = nn.ModuleDict(
+            {
+                "small": _MoeExperts(4, 32, 32, dtype=torch.float32),
+                "large": _MoeExperts(8, 64, 64, dtype=torch.float32),
+            }
+        )
+    het_ldr = ModelLoader(
+        het_meta,
+        het_idx,
+        host=host,
+        device="meta",
+        offload_slices=(het_meta["small"], het_meta["large"]),
+        max_active=2,
+        tickets=ring,
+    )
+    assert len(het_ldr._slice_pools) == 2
+    het_ldr.load(vram_bytes=het_ldr.min_vram_bytes)
+    p0_before = het_ldr._slice_pools[0]._state
+    p1_before = het_ldr._slice_pools[1]._state
+    small_slot = het_ldr._slice_pools[0].schema.record_stride + 4
+    het_ldr.set_vram_bytes(het_ldr.min_vram_bytes + small_slot * 2)
+    same_count = int(het_ldr._slice_pools[0]._state is p0_before) + int(
+        het_ldr._slice_pools[1]._state is p1_before
+    )
+    assert same_count >= 1
+
+    # If one pool's unload() raises, unload() still tears down remaining pools and clears is_loaded.
+    orig_unload = het_ldr._slice_pools[0].unload
+
+    def _failing_unload() -> None:
+        orig_unload()
+        raise RuntimeError("injected pool unload failure")
+
+    het_ldr._slice_pools[0].unload = _failing_unload  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="injected pool unload failure"):
+        het_ldr.unload()
+    assert not het_ldr.is_loaded
+    assert het_ldr._slice_pools[1]._state is None
+    assert het_meta["large"].gate_up.device.type == "meta"
+    het_ldr._slice_pools[0].unload = orig_unload  # type: ignore[method-assign]
+    het_ldr.close()
 
 
 # --- Live GPU (RTX 5090 / CUDA / ROCm) tests --------------------------------
@@ -417,13 +468,11 @@ def _run_hybrid_model(
     x: torch.Tensor,
     ids: torch.Tensor,
     w: torch.Tensor,
-    *,
-    db: bool = True,
 ) -> torch.Tensor:
     h = model.stem(x)
     for layer in stream(model.layers, loader):
         h = layer.attn(h)
-        h = _run_slice_moe(h, layer.experts, loader, ids, w, double_buffer=db)
+        h = _run_slice_moe(h, layer.experts, loader, ids, w)
     return h
 
 
@@ -482,10 +531,9 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
             got = _run_hybrid_model(shell, loader, x_dec, ids_dec, w_dec)
             torch.testing.assert_close(got, ref_dec, rtol=2e-2, atol=2e-2)
         ref_pre = _run_hybrid_model(ref_gpu, None, x_pre, ids_pre, w_pre)
-        for db in (True, False):
-            got_p = _run_hybrid_model(shell, loader, x_pre, ids_pre, w_pre, db=db)
-            torch.testing.assert_close(got_p, ref_pre, rtol=2e-2, atol=2e-2)
-        for _ in stream_slices(shell.layers[0].experts, loader, ids_pre, double_buffer=True):
+        got_p = _run_hybrid_model(shell, loader, x_pre, ids_pre, w_pre)
+        torch.testing.assert_close(got_p, ref_pre, rtol=2e-2, atol=2e-2)
+        for _ in stream_slices(shell.layers[0].experts, loader, ids_pre):
             break
         ple_ids = torch.tensor([0, 3, 7], dtype=torch.int64)
         torch.testing.assert_close(
@@ -494,10 +542,12 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
 
     loader.set_vram_bytes(mid_budget)
     with torch.inference_mode():
+        # Layer 2's experts start non-resident at mid_budget, so warming them triggers real promotions.
         hot_ids = torch.tensor([[9, 10], [9, 10]], dtype=torch.int32, device=device)
         for _ in range(5):
-            _run_slice_moe(x_dec, shell.layers[0].experts, loader, hot_ids, w_dec, promote=False)
-    loader.rebalance(max_swaps=2, hysteresis=1.0)
+            _run_slice_moe(x_dec, shell.layers[2].experts, loader, hot_ids, w_dec, promote=False)
+    promoted = loader.rebalance(max_promotions=2, hysteresis=1.0)
+    assert promoted == 2
     loader.reset_scores()
     with torch.inference_mode():
         torch.testing.assert_close(
@@ -539,19 +589,11 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
         "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp.align_storage_layout(r_gu_sp))),
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp.align_storage_layout(r_dn_sp))),
     }
-
-    rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(
-        mod,
-        weights,
-        host=host,
-        device=device,
-        offload_slices=(mod,),
-        max_active=2,
-        pinned_slices=(num_routed,),
+        mod, weights, host=host, device=device, offload_slices=(mod,), max_active=2, pinned_slices=(num_routed,)
     )
     x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
     ids_dec = torch.tensor([[0, num_routed]], dtype=torch.int32, device=device)
@@ -559,7 +601,6 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
     ids_pre = torch.tensor([[0, 2], [3, 5], [1, num_routed]], dtype=torch.int32, device=device)
     w_pre = torch.full((3, 2), 0.5, dtype=torch.bfloat16, device=device)
 
-    # Full-VRAM reference from the same fused weights (including exact per-expert sum for wave tolerance).
     loader.load(vram_bytes=None)
     with torch.inference_mode():
         ref_dec = _run_slice_moe(x[:1], mod, loader, ids_dec, w_dec)
@@ -571,26 +612,33 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
             for k in range(2)
         )
 
+    def _assert_wave_close(got: torch.Tensor) -> None:
+        assert bool(((got.float() - ref_pre.float()).abs() <= 0.02 * ref_pre_abs + 1e-2).all())
+
     # Min VRAM (0 evictable resident slots + pinned shared expert!) -> decode + double-buffered waves.
     loader.set_vram_bytes(loader.min_vram_bytes)
     assert loader.is_offloaded
     with torch.inference_mode():
-        got_dec = _run_slice_moe(x[:1], mod, loader, ids_dec, w_dec)
-        assert torch.equal(got_dec, ref_dec)
-        got_pre = _run_slice_moe(x, mod, loader, ids_pre, w_pre, double_buffer=True)
-        got_pre_sb = _run_slice_moe(x, mod, loader, ids_pre, w_pre, double_buffer=False)
-        assert torch.equal(got_pre, got_pre_sb)
-        assert bool(((got_pre.float() - ref_pre.float()).abs() <= 0.02 * ref_pre_abs + 1e-2).all())
+        assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_dec, w_dec), ref_dec)
+        _assert_wave_close(_run_slice_moe(x, mod, loader, ids_pre, w_pre))
+
+    # Odd max_active=3 automatically exercises single-buffered waves and matches reference.
+    with torch.device("meta"):
+        mod_sb = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
+    with ModelLoader(
+        mod_sb, weights, host=host, device=device, offload_slices=(mod_sb,), max_active=3, pinned_slices=(num_routed,)
+    ) as sb_loader, torch.inference_mode():
+        sb_loader.load(vram_bytes=sb_loader.min_vram_bytes)
+        _assert_wave_close(_run_slice_moe(x, mod_sb, sb_loader, ids_pre, w_pre))
 
     # Mid VRAM -> rebalance promotes hot mixed-bitrate experts cleanly.
     loader.set_vram_bytes((loader.min_vram_bytes + loader.full_vram_bytes) // 2)
     with torch.inference_mode():
-        _run_slice_moe(x, mod, loader, ids_pre, w_pre, double_buffer=True)
-    loader.rebalance(max_swaps=2, hysteresis=1.0)
+        _run_slice_moe(x, mod, loader, ids_pre, w_pre)
+    assert loader.rebalance(max_promotions=2, hysteresis=1.0) >= 0
     with torch.inference_mode():
         assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_dec, w_dec), ref_dec)
-        got_reb = _run_slice_moe(x, mod, loader, ids_pre, w_pre, double_buffer=True)
-        assert bool(((got_reb.float() - ref_pre.float()).abs() <= 0.02 * ref_pre_abs + 1e-2).all())
+        _assert_wave_close(_run_slice_moe(x, mod, loader, ids_pre, w_pre))
     loader.close()
 
 
@@ -690,7 +738,7 @@ def test_gpu_offload_slices_torch_compile_fullgraph(tmp_path: Path) -> None:
     @torch.compile(fullgraph=True)
     def _compiled_step(x: torch.Tensor, ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(x)
-        for views, ids_p, smap, acc in stream_slices(mod, loader, ids, double_buffer=True):
+        for views, ids_p, smap, acc in stream_slices(mod, loader, ids):
             moe_ffn(
                 x, views["gate_up"], views["down"], ids_p, w, expert_to_slot=smap, out=out, accumulate=acc
             )
@@ -714,4 +762,55 @@ def test_gpu_offload_slices_torch_compile_fullgraph(tmp_path: Path) -> None:
             exp = moe_ffn(x_pre, ref_gpu.gate_up, ref_gpu.down, ids, w_pre)
             torch.testing.assert_close(got, exp, rtol=2e-2, atol=2e-2)
 
+        # Captured waves bound worst-case wave count by min(ids.numel(), offloadable_count).
+        ids_mid = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32, device=device)
+        passes_captured = 0
+        g_bound = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_bound):
+            for _ in stream_slices(mod, loader, ids_mid):
+                passes_captured += 1
+        assert passes_captured == 1 + (ids_mid.numel() + 1) // 2  # 1 resident + ceil(6 / 2) = 4 (< 5)
+        del g_bound
+
+    loader.close()
+
+
+@GPU
+def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mid-rebalance failure resets evictable slots while keeping untouched pinned slices mapped."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(345)
+    num_e, hidden, inter = 6, 128, 128
+    pinned_idx = num_e - 1
+    ref = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
+    ckpt = tmp_path / "reb_fail.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    with torch.device("meta"):
+        mod = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
+    loader = ModelLoader(
+        mod, idx, host=host, device=device, offload_slices=(mod,), max_active=2, pinned_slices=(pinned_idx,)
+    )
+    loader.load(vram_bytes=(loader.min_vram_bytes + loader.full_vram_bytes) // 2)
+    x = torch.randn((1, hidden), dtype=torch.bfloat16, device=device) * 0.1
+    w = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
+    hot_ids = torch.tensor([[num_e - 2, pinned_idx]], dtype=torch.int32, device=device)
+    with torch.inference_mode():
+        for _ in range(4):
+            _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
+
+    pool = loader._slice_pools[0]
+    monkeypatch.setattr(pool, "_populate_slots", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        loader.rebalance(max_promotions=1, hysteresis=1.0)
+    assert pool._state is not None and pool._state.offload is not None
+    # Pinned slice stays mapped and produces exact reference output after rollback.
+    assert int(pool._state.offload.directory.item_to_slot[pinned_idx].item()) >= 0
+    ref_gpu = ref.to(device)
+    with torch.inference_mode():
+        got = _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
+        exp = moe_ffn(x, ref_gpu.gate_up, ref_gpu.down, hot_ids, w)
+        torch.testing.assert_close(got, exp, rtol=2e-2, atol=2e-2)
     loader.close()

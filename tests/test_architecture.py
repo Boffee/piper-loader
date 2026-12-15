@@ -237,7 +237,6 @@ def test_public_api_signatures_are_self_contained() -> None:
     allowed_external = {
         "AbstractContextManager",
         "BaseException",
-        "CacheMode",
         "CollectiveCapabilities",
         "CollectiveMailbox",
         "CollectiveMailboxSpecs",
@@ -260,7 +259,6 @@ def test_public_api_signatures_are_self_contained() -> None:
         "Tensor",
         "TracebackType",
         "True",
-        "WavePlan",
         "WeightMetadataSpec",
     }
     private_type_leaks: list[str] = []
