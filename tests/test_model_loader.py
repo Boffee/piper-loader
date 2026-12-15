@@ -1912,7 +1912,7 @@ def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_reco
     x_gpu, out_gpu = torch.randn((2, dim), device="cuda:0"), torch.empty((2, dim), device="cuda:0")
     ref_gpu = ref.cuda()
 
-    for mode in ("use_prefetch", "stream_next", "early_break"):
+    for mode in ("use_prefetch", "stream_next", "early_break", "two_streams"):
         g_case = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_case):
             if mode == "use_prefetch":
@@ -1923,13 +1923,26 @@ def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_reco
                 for blk in stream(shell.blocks[:2], loader, next=shell.blocks[2]):
                     h = blk(h)
                 out_gpu.copy_(h)
+            elif mode == "two_streams":
+                h = x_gpu
+                for blk in stream(shell.blocks[:2], loader):
+                    h = blk(h)
+                for blk in stream(shell.blocks[2:], loader):
+                    h = blk(h)
+                out_gpu.copy_(h)
             else:
                 for blk in stream(shell.blocks, loader):
                     out_gpu.copy_(blk(x_gpu))
                     break
         g_case.replay()
         torch.cuda.synchronize()
-        exp_case = ref_gpu.blocks[1](ref_gpu.blocks[0](x_gpu)) if mode == "stream_next" else ref_gpu.blocks[0](x_gpu)
+        exp_case = x_gpu
+        for b in (
+            ref_gpu.blocks
+            if mode == "two_streams"
+            else (ref_gpu.blocks[:2] if mode == "stream_next" else ref_gpu.blocks[:1])
+        ):
+            exp_case = b(exp_case)
         torch.testing.assert_close(out_gpu, exp_case, atol=1e-4, rtol=1e-4)
         del g_case
 

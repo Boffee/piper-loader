@@ -91,13 +91,9 @@ class _Slot:
     raw_ptrs: tuple[int, ...]
     active_tensors: list[torch.Tensor]
     resident: tuple[int, int] | None = None
-    ready_ticket: int = 0
-    reader_ticket: int = 0
     in_use: bool = False
     last_use: int = 0
-    from_stream_prefetch: bool = False
-    capture_prefetched: tuple[int, int] | None = None
-    has_capture_reader: bool = False
+    has_reader: bool = False
     ready_event: torch.cuda.Event | None = None
     reader_event: torch.cuda.Event | None = None
 
@@ -400,17 +396,13 @@ def _collect_tied_targets(
 
 
 def _pick_idle_slot(
-    pool: Sequence[_Slot],
-    *,
-    exclude: frozenset[int] | set[int] = frozenset(),
-    capturing: bool = False,
+    pool: Sequence[_Slot], *, exclude: frozenset[int] | set[int] = frozenset()
 ) -> _Slot | None:
     best_lru: _Slot | None = None
     for s in pool:
         if s.in_use or id(s) in exclude:
             continue
-        is_free = s.capture_prefetched is None if capturing else s.resident is None
-        if is_free:
+        if s.resident is None:
             return s
         if best_lru is None or s.last_use < best_lru.last_use:
             best_lru = s
@@ -870,6 +862,15 @@ class ModelLoader:
         self._graph_stager = _core.GraphStager(self.host._raw, dev_id)
         self._graph_bounce = (b0, b1)
 
+    def _invalidate_idle_slots(self, *, clear_readers: bool = False) -> None:
+        with self._slot_lock:
+            for pool in self._slots_by_layout.values():
+                for s in pool:
+                    if not s.in_use:
+                        s.resident = None
+                        if clear_readers:
+                            s.has_reader = False
+
     def _close_graph_stager(self) -> None:
         stager = self._graph_stager
         self._graph_stager = None
@@ -878,13 +879,8 @@ class ModelLoader:
             if stager is not None:
                 stager.close()
         finally:
+            self._invalidate_idle_slots(clear_readers=True)
             with self._slot_lock:
-                for pool in self._slots_by_layout.values():
-                    for s in pool:
-                        s.resident = None
-                        s.from_stream_prefetch = False
-                        s.capture_prefetched = None
-                        s.has_capture_reader = False
                 self._graph_captured = False
                 self._was_capturing = False
 
@@ -1335,13 +1331,8 @@ class ModelLoader:
         )
         if not new_capture:
             return
+        self._invalidate_idle_slots(clear_readers=True)
         with self._slot_lock:
-            for pool in self._slots_by_layout.values():
-                for s in pool:
-                    s.capture_prefetched = None
-                    s.has_capture_reader = False
-                    s.resident = None
-                    s.from_stream_prefetch = False
             self._graph_captured = True
             self._was_capturing = True
         if self._copy_stream_obj is not None and self._capture_fork_event is not None:
@@ -1352,8 +1343,15 @@ class ModelLoader:
         with self._slot_lock:
             outermost = self._stream_scope_depth == 0
             self._stream_scope_depth += 1
-        if outermost and self._copy_stream_obj is None:
-            self._was_capturing = False
+        if not outermost:
+            return
+        with self._device_ctx():
+            capturing = self.host.runtime.is_stream_capturing(self._compute_stream())
+        if capturing:
+            if self._copy_stream_obj is None:
+                self._was_capturing = False
+        elif self._graph_captured:
+            self._invalidate_idle_slots(clear_readers=True)
 
     def _exit_stream_scope(self, *, exc_active: bool) -> None:
         with self._slot_lock:
@@ -1361,249 +1359,137 @@ class ModelLoader:
             outermost = self._stream_scope_depth == 0
         if not outermost:
             return
-        # If caller broke out of `stream()` early during CUDA Graph capture, join any
-        # lookahead prefetch on `copy_s` back onto `comp_s` to prevent unjoined capture error.
+        copy_capturing = False
         if self._copy_stream_obj is not None:
             with self._device_ctx():
-                copy_s = self._copy_stream()
-                if self.host.runtime.is_stream_capturing(copy_s):
+                copy_capturing = self.host.runtime.is_stream_capturing(self._copy_stream())
+                if copy_capturing:
+                    # Join any unconsumed lookahead prefetch (e.g. early `break`) back onto `comp_s`.
                     comp_obj = torch.cuda.current_stream(self.device)
                     with self._slot_lock:
-                        dangling = [
+                        pending = [
                             s
                             for pool in self._slots_by_layout.values()
                             for s in pool
-                            if s.capture_prefetched is not None
+                            if not s.in_use and s.resident is not None and s.ready_event is not None
                         ]
-                        for s in dangling:
-                            s.capture_prefetched = None
-                    for s in dangling:
-                        if s.ready_event is not None:
-                            if exc_active:
-                                with contextlib.suppress(BaseException):
-                                    comp_obj.wait_event(s.ready_event)
-                            else:
+                    for s in pending:
+                        assert s.ready_event is not None
+                        if exc_active:
+                            with contextlib.suppress(BaseException):
                                 comp_obj.wait_event(s.ready_event)
-        with self._slot_lock:
-            if self._graph_captured:
-                for pool in self._slots_by_layout.values():
-                    for s in pool:
-                        if not s.in_use:
-                            s.resident = None
-                            s.from_stream_prefetch = False
+                        else:
+                            comp_obj.wait_event(s.ready_event)
+        if self._graph_captured:
+            # Keep `has_reader` intact while still inside an active capture so sequential
+            # `stream()` loops sharing a layout still wait for prior readers on `comp_s`.
+            self._invalidate_idle_slots(clear_readers=not copy_capturing)
 
-    def _claim_slot_for_enter(
-        self, unit: _Unit, key: tuple[int, int], *, capturing: bool = False
-    ) -> tuple[_Slot, bool, int]:
+    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_Slot, bool]:
         """Atomically claim a cache hit or reserve an idle slot for staging."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
-            if capturing:
-                hit = next(
-                    (s for s in pool if not s.in_use and s.capture_prefetched == key),
-                    None,
-                )
-            elif self._graph_captured:
-                hit = (
-                    next(
-                        (
-                            s
-                            for s in pool
-                            if not s.in_use and s.resident == key and s.from_stream_prefetch
-                        ),
-                        None,
-                    )
-                    if self._stream_scope_depth > 0
-                    else None
-                )
-            else:
-                hit = next((s for s in pool if not s.in_use and s.resident == key), None)
+            hit = next((s for s in pool if not s.in_use and s.resident == key), None)
             if hit is not None:
                 hit.in_use = True
-                if capturing:
-                    hit.capture_prefetched = None
-                else:
-                    hit.from_stream_prefetch = False
                 self._stream_seq += 1
                 hit.last_use = self._stream_seq
                 self._stats["hits"] += 1
-                return hit, True, 0 if capturing else hit.ready_ticket
-            chosen = _pick_idle_slot(pool, capturing=capturing)
+                return hit, True
+            chosen = _pick_idle_slot(pool)
             if chosen is None:
                 raise RuntimeError(
                     f"No idle GPU streaming slot available for block {unit.unit_id}."
                 )
             chosen.in_use = True
             self._stats["misses"] += 1
-            if capturing:
-                if chosen.capture_prefetched is not None:
-                    self._stats["evictions"] += 1
-                chosen.capture_prefetched = None
-                return chosen, False, 0
-            prev_reader = chosen.reader_ticket
             if chosen.resident is not None:
                 self._stats["evictions"] += 1
             chosen.resident = None
-            chosen.from_stream_prefetch = False
-            chosen.ready_ticket = 0
-            return chosen, False, prev_reader
+            return chosen, False
 
     def _claim_slot_for_prefetch(
-        self,
-        unit: _Unit,
-        key: tuple[int, int],
-        *,
-        protected: set[int],
-        capturing: bool = False,
-    ) -> tuple[_Slot, int] | None:
+        self, unit: _Unit, key: tuple[int, int], *, protected: set[int]
+    ) -> _Slot | None:
         """Atomically reserve an idle slot for best-effort prefetch, or return `None`."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
             for s in pool:
-                already_staged = (
-                    s.capture_prefetched == key
-                    if capturing
-                    else (
-                        s.resident == key
-                        and (
-                            not self._graph_captured
-                            or (self._stream_scope_depth > 0 and s.from_stream_prefetch)
-                        )
-                    )
-                )
-                if already_staged:
+                if s.resident == key:
                     protected.add(id(s))
                     return None
-            slot = _pick_idle_slot(pool, exclude=protected, capturing=capturing)
+            slot = _pick_idle_slot(pool, exclude=protected)
             if slot is None:
                 return None
             slot.in_use = True
-            self._stats["prefetches"] += 1
-            protected.add(id(slot))
-            if capturing:
-                if slot.capture_prefetched is not None:
-                    self._stats["evictions"] += 1
-                slot.capture_prefetched = None
-                return slot, 0
-            prev_reader = slot.reader_ticket
             if slot.resident is not None:
                 self._stats["evictions"] += 1
+            self._stats["prefetches"] += 1
             slot.resident = None
-            slot.from_stream_prefetch = False
-            slot.ready_ticket = 0
-            return slot, prev_reader
+            protected.add(id(slot))
+            return slot
 
     def _stage_slot(
         self,
         slot: _Slot,
         unit: _Unit,
         key: tuple[int, int],
-        prev_reader: int,
         copy_s: int,
-        comp_s: int | None,
         *,
+        wait_compute: bool,
         cache_in_ram: bool,
         mark_in_use: bool,
+        capturing: bool,
     ) -> None:
-        # `slot` is already exclusively reserved (`in_use=True`, `resident=None`) by
-        # `_claim_slot_*`. Order `copy_s` behind `prev_reader` (and `comp_s` if a prior
-        # captured graph may still be replaying asynchronously on `comp_s`).
+        # `slot` is exclusively reserved (`in_use=True`, `resident=None`) by `_claim_slot_*`.
         try:
-            if prev_reader != 0:
-                self.tickets.wait_on_stream(copy_s, prev_reader)
-            if self._graph_captured:
-                gate = self.tickets.stamp(self._compute_stream())
-                self.tickets.wait_on_stream(copy_s, gate)
-        except BaseException:
-            with self._slot_lock:
-                slot.in_use = False
-            raise
-
-        try:
-            self.host.transfer_batch_to_gpu(
-                unit.flat_weight_ids,
-                slot.raw_ptrs,
-                stream=copy_s,
-                tickets=self.tickets,
-                cache_in_ram=cache_in_ram,
-            )
-            self._run_post_copy_ops(unit, slot, copy_s)
-            ready = self.tickets.stamp(copy_s)
-            if comp_s is not None:
-                self.tickets.wait_on_stream(comp_s, ready)
-        except BaseException:
-            drain = prev_reader
-            with contextlib.suppress(Exception):
-                drain = self.tickets.stamp(copy_s)
-            with self._slot_lock:
-                slot.reader_ticket = drain
-                slot.ready_ticket = 0
-                slot.resident = None
-                slot.from_stream_prefetch = False
-                slot.in_use = False
-            raise
-        with self._slot_lock:
-            self._stream_seq += 1
-            slot.ready_ticket = ready
-            slot.last_use = self._stream_seq
-            slot.resident = key
-            slot.from_stream_prefetch = (not mark_in_use) and (self._stream_scope_depth > 0)
-            slot.in_use = mark_in_use
-
-    def _stage_slot_captured(
-        self,
-        slot: _Slot,
-        unit: _Unit,
-        key: tuple[int, int],
-        copy_s: int,
-        comp_s: int | None,
-        *,
-        mark_in_use: bool,
-    ) -> None:
-        try:
-            if (
-                self._copy_stream_obj is not None
-                and slot.has_capture_reader
-                and slot.reader_event is not None
-            ):
-                self._copy_stream_obj.wait_event(slot.reader_event)
-            self._graph_stage_batch(unit.flat_weight_ids, slot.raw_ptrs, copy_s)
-            self._run_post_copy_ops(unit, slot, copy_s, stage_fn=self._graph_stage_batch)
+            if self._copy_stream_obj is not None:
+                if slot.has_reader and slot.reader_event is not None:
+                    self._copy_stream_obj.wait_event(slot.reader_event)
+                if not capturing and self._graph_captured and self._capture_fork_event is not None:
+                    self._capture_fork_event.record(torch.cuda.current_stream(self.device))
+                    self._copy_stream_obj.wait_event(self._capture_fork_event)
+            if capturing:
+                self._graph_stage_batch(unit.flat_weight_ids, slot.raw_ptrs, copy_s)
+                self._run_post_copy_ops(unit, slot, copy_s, stage_fn=self._graph_stage_batch)
+            else:
+                self.host.transfer_batch_to_gpu(
+                    unit.flat_weight_ids,
+                    slot.raw_ptrs,
+                    stream=copy_s,
+                    tickets=self.tickets,
+                    cache_in_ram=cache_in_ram,
+                )
+                self._run_post_copy_ops(unit, slot, copy_s)
             if self._copy_stream_obj is not None and slot.ready_event is not None:
                 slot.ready_event.record(self._copy_stream_obj)
-                if comp_s is not None:
+                if wait_compute:
                     torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
         except BaseException:
             with self._slot_lock:
-                slot.capture_prefetched = None
+                slot.resident = None
                 slot.in_use = False
             raise
         with self._slot_lock:
             self._stream_seq += 1
             slot.last_use = self._stream_seq
-            slot.capture_prefetched = None if mark_in_use else key
+            slot.resident = key
             slot.in_use = mark_in_use
 
-    def _release_slot(self, slot: _Slot, comp_s: int) -> None:
-        ticket = 0
-        try:
-            ticket = self.tickets.stamp(comp_s)
-        finally:
-            with self._slot_lock:
-                if ticket != 0:
-                    slot.reader_ticket = ticket
-                slot.in_use = False
-
-    def _release_slot_captured(self, slot: _Slot) -> None:
+    def _release_slot(self, slot: _Slot, *, suppress_errors: bool = False) -> None:
         recorded = False
         try:
-            if self._copy_stream_obj is not None and slot.reader_event is not None:
-                slot.reader_event.record(torch.cuda.current_stream(self.device))
-                recorded = True
+            with self._device_ctx():
+                if self._copy_stream_obj is not None and slot.reader_event is not None:
+                    slot.reader_event.record(torch.cuda.current_stream(self.device))
+                    recorded = True
+        except BaseException:
+            if not suppress_errors:
+                raise
         finally:
             with self._slot_lock:
                 if recorded:
-                    slot.has_capture_reader = True
+                    slot.has_reader = True
                 slot.in_use = False
 
     def _prefetch_units(
@@ -1621,25 +1507,19 @@ class ModelLoader:
             copy_s = self._copy_stream()
             for next_unit in next_units:
                 key = (next_unit.unit_id, epoch)
-                claimed = self._claim_slot_for_prefetch(
-                    next_unit, key, protected=protected, capturing=capturing
-                )
-                if claimed is None:
+                slot = self._claim_slot_for_prefetch(next_unit, key, protected=protected)
+                if slot is None:
                     continue
-                slot, prev_reader = claimed
-                if capturing:
-                    self._stage_slot_captured(slot, next_unit, key, copy_s, None, mark_in_use=False)
-                else:
-                    self._stage_slot(
-                        slot,
-                        next_unit,
-                        key,
-                        prev_reader,
-                        copy_s,
-                        None,
-                        cache_in_ram=cache_in_ram,
-                        mark_in_use=False,
-                    )
+                self._stage_slot(
+                    slot,
+                    next_unit,
+                    key,
+                    copy_s,
+                    wait_compute=False,
+                    cache_in_ram=cache_in_ram,
+                    mark_in_use=False,
+                    capturing=capturing,
+                )
 
     def _resolve_prefetch_units(
         self,
@@ -1660,71 +1540,7 @@ class ModelLoader:
                 units.append(p_unit)
         return tuple(units)
 
-    def _enter_slot_body(
-        self,
-        unit: _Unit,
-        prefetch_units: tuple[_Unit, ...],
-        *,
-        comp_s: int,
-        copy_s: int,
-        cache_in_ram: bool,
-        capturing: bool,
-    ) -> _Slot:
-        key = (unit.unit_id, self._adapter_plan.epoch)
-        slot, is_hit, ticket = self._claim_slot_for_enter(unit, key, capturing=capturing)
-        if is_hit:
-            try:
-                if capturing:
-                    if self._copy_stream_obj is not None and slot.ready_event is not None:
-                        torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
-                else:
-                    self.tickets.wait_on_stream(comp_s, ticket)
-            except BaseException:
-                with self._slot_lock:
-                    slot.in_use = False
-                raise
-        elif capturing:
-            self._stage_slot_captured(slot, unit, key, copy_s, comp_s, mark_in_use=True)
-        else:
-            self._stage_slot(
-                slot,
-                unit,
-                key,
-                ticket,
-                copy_s,
-                comp_s,
-                cache_in_ram=cache_in_ram,
-                mark_in_use=True,
-            )
-
-        try:
-            self._install_slot(unit, slot)
-            self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram, capturing=capturing)
-        except BaseException:
-            with contextlib.suppress(BaseException):
-                if capturing:
-                    self._release_slot_captured(slot)
-                else:
-                    self._release_slot(slot, comp_s)
-            raise
-        return slot
-
-    def _release_slot_on_exit(
-        self, slot: _Slot, *, capturing: bool, suppress_errors: bool
-    ) -> None:
-        with self._device_ctx():
-            if suppress_errors:
-                with contextlib.suppress(BaseException):
-                    if capturing:
-                        self._release_slot_captured(slot)
-                    else:
-                        self._release_slot(slot, self._compute_stream())
-            elif capturing:
-                self._release_slot_captured(slot)
-            else:
-                self._release_slot(slot, self._compute_stream())
-
-    def _prepare_enter_capture(
+    def _prepare_enter(
         self,
         unit: _Unit | None,
         prefetch_units: tuple[_Unit, ...],
@@ -1737,6 +1553,9 @@ class ModelLoader:
             self._graph_stager.check_error()
         if not capturing:
             self._was_capturing = False
+            if self._graph_captured and self._stream_scope_depth == 0:
+                self._invalidate_idle_slots(clear_readers=True)
+                return ()
             return prefetch_units
         eff_prefetch = prefetch_units if allow_capture_prefetch else ()
         if unit is None and not eff_prefetch:
@@ -1773,7 +1592,7 @@ class ModelLoader:
             comp_s = self._compute_stream()
             copy_s = self._copy_stream()
             capturing = self.host.runtime.is_stream_capturing(comp_s)
-            prefetch_units = self._prepare_enter_capture(
+            prefetch_units = self._prepare_enter(
                 unit,
                 raw_prefetch,
                 copy_s=copy_s,
@@ -1784,14 +1603,34 @@ class ModelLoader:
                 self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram, capturing=capturing)
                 yield
                 return
-            slot = self._enter_slot_body(
-                unit,
-                prefetch_units,
-                comp_s=comp_s,
-                copy_s=copy_s,
-                cache_in_ram=cache_in_ram,
-                capturing=capturing,
-            )
+
+            key = (unit.unit_id, self._adapter_plan.epoch)
+            slot, is_hit = self._claim_slot_for_enter(unit, key)
+            if is_hit:
+                try:
+                    if self._copy_stream_obj is not None and slot.ready_event is not None:
+                        torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
+                except BaseException:
+                    with self._slot_lock:
+                        slot.in_use = False
+                    raise
+            else:
+                self._stage_slot(
+                    slot,
+                    unit,
+                    key,
+                    copy_s,
+                    wait_compute=True,
+                    cache_in_ram=cache_in_ram,
+                    mark_in_use=True,
+                    capturing=capturing,
+                )
+            try:
+                self._install_slot(unit, slot)
+                self._prefetch_units(prefetch_units, cache_in_ram=cache_in_ram, capturing=capturing)
+            except BaseException:
+                self._release_slot(slot, suppress_errors=True)
+                raise
 
         with self._slot_lock:
             self._active_stream_depth += 1
@@ -1804,7 +1643,7 @@ class ModelLoader:
         finally:
             with self._slot_lock:
                 self._active_stream_depth -= 1
-            self._release_slot_on_exit(slot, capturing=capturing, suppress_errors=exc_active)
+            self._release_slot(slot, suppress_errors=exc_active)
 
     @property
     def stats(self) -> ModelLoaderStats:
