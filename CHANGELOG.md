@@ -4,6 +4,18 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (`PageCache`):** Changed `PageCache.unload(*, preserve: bool = False)` to free VRAM,
+  pinned-host, and any previously saved CPU buffers with zero CPU allocation or copy by default
+  (matching `ModelLoader.unload()`), while keeping opt-in pageable CPU preservation via
+  `unload(preserve=True)` for seamless restore across `load()` calls, and removed redundant
+  `PageCache.close()` / `PageCache.is_closed` (`__exit__` now calls `unload()`) (#74).
+- Optimized live `PageCache.load(vram_bytes=...)` resizes to no-op when the layout is unchanged,
+  reuse the existing pinned host slab across offloaded resizes, and transfer directly between VRAM
+  and pinned host RAM across all-VRAM ↔ offloaded transitions without a 2× pageable CPU bounce
+  (#74).
+
 ## [0.2.0rc6] - 2026-12-15
 
 ### Added

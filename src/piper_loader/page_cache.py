@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -18,7 +20,6 @@ from piper_kernels.cache import (
 )
 
 from ._packing import (
-    FIELD_ALIGN,
     PackedField,
     align_up,
     allocated_device_bytes,
@@ -37,15 +38,16 @@ class _PackedLayout:
     """Contiguous 64B-aligned byte layout for fixed-size multi-field pages."""
 
     fields: tuple[PackedField, ...]
-    field_by_name: Mapping[str, PackedField]
+    field_names: frozenset[str]
     record_stride: int
 
     @classmethod
-    def from_item_specs(
+    def from_page_specs(
         cls, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]]
-    ) -> _PackedLayout:
+    ) -> tuple[int, Self]:
         if not specs:
             raise ValueError("specs must contain at least one field.")
+        max_pages: int | None = None
         fields: list[PackedField] = []
         offset = 0
         for name, (raw_shape, dtype) in specs.items():
@@ -53,12 +55,21 @@ class _PackedLayout:
                 raise ValueError(f"Field name must be a non-empty str; got {name!r}.")
             if not isinstance(dtype, torch.dtype):
                 raise TypeError(f"Field {name!r} dtype must be a torch.dtype; got {dtype!r}.")
-            shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape)
+            if not raw_shape:
+                raise ValueError(f"Spec field {name!r} must have leading max_pages dim; got shape=().")
+            lead = require_pos_int(raw_shape[0], f"Spec field {name!r} leading dim")
+            if max_pages is None:
+                max_pages = lead
+            elif lead != max_pages:
+                raise ValueError(
+                    f"Spec field {name!r} leading dim ({lead}) != expected max_pages ({max_pages})."
+                )
+            shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape[1:])
             nbytes = math.prod(shape) * dtype.itemsize
             fields.append(PackedField(name, dtype, shape, nbytes, offset))
             offset = align_up(offset + nbytes)
-        stride = max(FIELD_ALIGN, align_up(offset))
-        return cls(tuple(fields), MappingProxyType({f.name: f for f in fields}), stride)
+        assert max_pages is not None
+        return max_pages, cls(tuple(fields), frozenset(f.name for f in fields), offset)
 
     def make_views(self, slab_u8: torch.Tensor) -> Mapping[str, torch.Tensor]:
         return MappingProxyType({f.name: make_strided_view(slab_u8, f) for f in self.fields})
@@ -71,32 +82,28 @@ def _slot_cache_dir_bytes(num_items: int, num_resident: int, num_scratch: int) -
     return sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
 
 
+def _is_live_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.device.type != "meta" and type(tensor) is torch.Tensor
+
+
+def _copy_if_live(dst: torch.Tensor, source: torch.Tensor | None) -> None:
+    if source is not None and _is_live_tensor(dst) and _is_live_tensor(source):
+        dst.copy_(source, non_blocking=False)
+
+
+def _copy_to_pageable_cpu(source: torch.Tensor) -> torch.Tensor | None:
+    if not _is_live_tensor(source):
+        return None
+    with torch.inference_mode(False):
+        saved = torch.empty(source.shape, dtype=torch.uint8, device="cpu")
+        saved.copy_(source, non_blocking=False)
+        return saved
+
+
 def _alloc_host_slab(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
     if device.type == "meta":
         return torch.empty(shape, dtype=torch.uint8, device="meta")
     return torch.empty(shape, dtype=torch.uint8, pin_memory=True)
-
-
-def _extract_page_specs(
-    specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
-) -> tuple[int, _PackedLayout]:
-    if not specs:
-        raise ValueError("specs must contain at least one field.")
-    max_pages: int | None = None
-    per_page: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
-    for name, (shape, dtype) in specs.items():
-        if not shape:
-            raise ValueError(f"Spec field {name!r} must have leading max_pages dim; got shape=().")
-        lead = require_pos_int(shape[0], f"Spec field {name!r} leading dim")
-        if max_pages is None:
-            max_pages = lead
-        elif lead != max_pages:
-            raise ValueError(
-                f"Spec field {name!r} leading dim ({lead}) != expected max_pages ({max_pages})."
-            )
-        per_page[name] = (tuple(shape[1:]), dtype)
-    assert max_pages is not None
-    return max_pages, _PackedLayout.from_item_specs(per_page)
 
 
 def _page_budget_bounds(max_pages: int, num_scratch: int, record_stride: int) -> tuple[int, int]:
@@ -156,7 +163,7 @@ class PageCache:
         max_active: int = 64,
         device: torch.device | str = "cuda",
     ) -> None:
-        max_pages, layout = _extract_page_specs(specs)
+        max_pages, layout = _PackedLayout.from_page_specs(specs)
         num_scratch = min(require_pos_int(max_active, "max_active"), max_pages)
 
         self.device = resolve_device(device)
@@ -168,21 +175,16 @@ class PageCache:
         )
 
         self._state: _LoadedPageState | None = None
-        self._parked_host: torch.Tensor | None = None
-        self._closed = False
+        self._saved_host: torch.Tensor | None = None
 
-    def _restore_parked(self, dst: torch.Tensor) -> None:
-        if self._parked_host is not None and self.device.type != "meta" and type(dst) is torch.Tensor:
-            dst.copy_(self._parked_host, non_blocking=False)
-
-    def _load_all_vram(self) -> _LoadedPageState:
+    def _build_all_vram(self, source: torch.Tensor | None) -> _LoadedPageState:
         stride = self._layout.record_stride
         with torch.inference_mode(False):
             backing = torch.empty((self._max_pages + 1, stride), dtype=torch.uint8, device=self.device)
             dev_slab = backing[: self._max_pages]
             slot_map = torch.arange(self._max_pages, dtype=torch.int32, device=self.device)
             views = self._layout.make_views(dev_slab)
-            self._restore_parked(dev_slab)
+            _copy_if_live(dev_slab, source)
         return _LoadedPageState(
             dev_backing=backing,
             dev_slab=dev_slab,
@@ -193,13 +195,20 @@ class PageCache:
             vram_bytes=allocated_device_bytes((backing, slot_map)),
         )
 
-    def _load_offloaded(self, num_resident: int) -> _LoadedPageState:
+    def _build_offloaded(
+        self,
+        num_resident: int,
+        *,
+        host_slab: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
+    ) -> _LoadedPageState:
         stride = self._layout.record_stride
         with torch.inference_mode(False):
-            host_slab = _alloc_host_slab((self._max_pages, stride), self.device)
             dev_slab = torch.empty(
                 (num_resident + self._max_active, stride), dtype=torch.uint8, device=self.device
             )
+            if host_slab is None:
+                host_slab = _alloc_host_slab((self._max_pages, stride), self.device)
             slot_cache = SlotCache.empty(
                 slabs=(TieredSlab(host=host_slab, device=dev_slab),),
                 num_items=self._max_pages,
@@ -208,7 +217,7 @@ class PageCache:
                 policy="s3_fifo",
             )
             views = self._layout.make_views(dev_slab)
-            self._restore_parked(host_slab)
+            _copy_if_live(host_slab, source)
         return _LoadedPageState(
             dev_backing=None,
             dev_slab=dev_slab,
@@ -220,8 +229,7 @@ class PageCache:
         )
 
     def load(self, *, vram_bytes: int | None = None) -> Self:
-        """Allocate VRAM (and pinned host RAM if `vram_bytes` requires offloading), restoring parked pages."""
-        self._require_open("load")
+        """Allocate VRAM (and pinned host RAM if `vram_bytes` requires offloading), restoring saved pages."""
         budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
         num_resident: int | None = None
         if budget is not None and budget < self._full_vram_bytes:
@@ -240,18 +248,46 @@ class PageCache:
                 record_stride=self._layout.record_stride,
                 vram_bytes=budget,
             )
-        if self._state is not None:
-            self.unload()
-        self._state = self._load_all_vram() if num_resident is None else self._load_offloaded(num_resident)
-        self._parked_host = None
+
+        st = self._state
+        if st is None:
+            self._state = (
+                self._build_all_vram(self._saved_host)
+                if num_resident is None
+                else self._build_offloaded(num_resident, source=self._saved_host)
+            )
+            self._saved_host = None
+            return self
+
+        target_slots = self._max_pages if num_resident is None else num_resident + self._max_active
+        if (st.slot_cache is None) is (num_resident is None) and int(st.dev_slab.shape[0]) == target_slots:
+            return self
+
+        sync_if_live_cuda(self.device, st.dev_slab)
+        host_slab = st.host_slab
+        if host_slab is None:
+            with torch.inference_mode(False):
+                host_slab = _alloc_host_slab((self._max_pages, self._layout.record_stride), self.device)
+                _copy_if_live(host_slab, st.dev_slab)
+
+        self._state = None
+        del st
+        try:
+            self._state = (
+                self._build_all_vram(host_slab)
+                if num_resident is None
+                else self._build_offloaded(num_resident, host_slab=host_slab)
+            )
+        except BaseException as exc:
+            with contextlib.suppress(BaseException):
+                self._saved_host = _copy_to_pageable_cpu(host_slab)
+            if exc.__traceback__ is not None and exc.__traceback__.tb_next is not None:
+                traceback.clear_frames(exc.__traceback__.tb_next)
+            del host_slab
+            raise
         return self
 
-    def _require_open(self, op: str) -> None:
-        if self._closed:
-            raise RuntimeError(f"PageCache is closed; cannot call {op}().")
-
     def _require_loaded(self, op: str) -> _LoadedPageState:
-        self._require_open(op)
         if self._state is None:
             raise RuntimeError(f"PageCache is not loaded; call load() before {op}().")
         return self._state
@@ -259,10 +295,6 @@ class PageCache:
     @property
     def is_loaded(self) -> bool:
         return self._state is not None
-
-    @property
-    def is_closed(self) -> bool:
-        return self._closed
 
     @property
     def is_offloaded(self) -> bool:
@@ -296,7 +328,7 @@ class PageCache:
     def host_bytes(self) -> int:
         if self._state is not None:
             return 0 if self._state.host_slab is None else int(self._state.host_slab.nbytes)
-        return 0 if self._parked_host is None else int(self._parked_host.nbytes)
+        return 0 if self._saved_host is None else int(self._saved_host.nbytes)
 
     @property
     def num_vram_slots(self) -> int:
@@ -333,9 +365,9 @@ class PageCache:
             if slab.device != self.device or slab.dtype is not torch.uint8 or tuple(slab.shape) != expected:
                 raise ValueError(f"PageStaging slab must be uint8 {expected} on {self.device}.")
             return slab
-        if sources.keys() != self._layout.field_by_name.keys():
+        if sources.keys() != self._layout.field_names:
             raise ValueError(
-                f"sources keys {sorted(sources)} != cache fields {sorted(self._layout.field_by_name)}."
+                f"sources keys {sorted(sources)} != cache fields {sorted(self._layout.field_names)}."
             )
         buf = torch.empty(expected, dtype=torch.uint8, device=self.device)
         dst_views = self._layout.make_views(buf)
@@ -380,43 +412,35 @@ class PageCache:
         return torch.where((page_ids >= 0) & (page_ids < self._max_pages), page_ids, -1).to(torch.int32)
 
     def reset(self) -> None:
-        """Clear logical session state (resets active directory if loaded; discards parked CPU pages)."""
-        self._require_open("reset")
+        """Clear logical session state (resets active directory if loaded; discards saved CPU pages)."""
         if self._state is not None and self._state.slot_cache is not None:
             self._state.slot_cache.reset_()
-        self._parked_host = None
+        self._saved_host = None
 
-    def unload(self) -> None:
-        """Park live pages in pageable CPU RAM and free all VRAM and pinned-host buffers.
+    def unload(self, *, preserve: bool = False) -> None:
+        """Free all VRAM and pinned-host buffers, optionally preserving live pages in pageable CPU RAM.
 
-        A subsequent :meth:`load` restores parked pages transparently into either all-VRAM
-        or offloaded mode. Call :meth:`reset` while unloaded to discard parked CPU pages,
-        or :meth:`close` to permanently release all memory without parking.
+        When `preserve=False` (default), VRAM, pinned-host, and any previously saved CPU buffers
+        are freed immediately with zero CPU allocation or copy (matching `ModelLoader.unload()`).
+        When `preserve=True`, live pages are saved to pageable CPU RAM before freeing VRAM and
+        pinned-host slabs, and a subsequent :meth:`load` restores them transparently into either
+        all-VRAM or offloaded mode.
         """
+        require_bool(preserve, "preserve")
         st = self._state
         if st is None:
+            if not preserve:
+                self._saved_host = None
             return
         sync_if_live_cuda(self.device, st.dev_slab)
-        parked: torch.Tensor | None = None
-        source = st.host_slab if st.host_slab is not None else st.dev_slab
-        if self.device.type != "meta" and type(source) is torch.Tensor:
-            with torch.inference_mode(False):
-                parked = torch.empty(source.shape, dtype=torch.uint8, device="cpu")
-                parked.copy_(source, non_blocking=False)
+        saved: torch.Tensor | None = None
+        if preserve:
+            source = st.host_slab if st.host_slab is not None else st.dev_slab
+            saved = _copy_to_pageable_cpu(source)
         self._state = None
-        self._parked_host = parked
-
-    def close(self) -> None:
-        """Synchronize GPU (if live) and permanently free all VRAM, pinned-host, and parked CPU buffers."""
-        if self._state is not None:
-            sync_if_live_cuda(self.device, self._state.dev_slab)
-            self._state = None
-        self._parked_host = None
-        self._closed = True
+        self._saved_host = saved
 
     def __enter__(self) -> Self:
-        if self._closed:
-            raise RuntimeError("PageCache has been closed.")
         return self
 
     def __exit__(
@@ -426,4 +450,4 @@ class PageCache:
         tb: TracebackType | None,
     ) -> None:
         del exc_type, exc, tb
-        self.close()
+        self.unload()
