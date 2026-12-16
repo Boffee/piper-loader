@@ -194,7 +194,7 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
     lora_b = torch.randn(16, 4) * 0.1
     bias0 = torch.randn(16) * 0.2
     bias3 = torch.randn(16) * 0.3
-    adapter = Adapter.from_state_dict(
+    adapter = Adapter(
         {
             "embed.lora_A.weight": lora_a,
             "embed.lora_B.weight": lora_b,
@@ -317,17 +317,17 @@ def test_tied_state_dict_coalescing_and_alias_adapters() -> None:
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
 
     delta = torch.ones_like(w_emb)
-    sd_loader.set_adapters([Adapter.from_state_dict({"embed.weight": delta})], [0.5])
+    sd_loader.set_adapters([Adapter({"embed.weight": delta})], [0.5])
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
     torch.testing.assert_close(sd_shell.lm_head.weight.data, w_emb + 0.5 * delta)
 
     # Secondary tied alias (`lm_head.weight`) resolves under both strict & partial adapters.
-    sd_loader.set_adapters([Adapter.from_state_dict({"lm_head.weight": delta})], [0.75])
+    sd_loader.set_adapters([Adapter({"lm_head.weight": delta})], [0.75])
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
     torch.testing.assert_close(sd_shell.embed.weight.data, w_emb + 0.75 * delta)
 
     sd_loader.set_adapters(
-        [Adapter.from_state_dict({"lm_head.weight": delta}, allow_partial_targets=True)],
+        [Adapter({"lm_head.weight": delta}, allow_partial_targets=True)],
         [{"lm_head": 0.25}],
     )
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
@@ -547,7 +547,7 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
     _ = ref(x, loader=loader)
 
     # Simulate failed post-copy staging (bad LoRA shape) -> abort_staging must NOT wedge streamer!
-    bad_adapter = Adapter.from_state_dict(
+    bad_adapter = Adapter(
         {
             "double_blocks.0.fc1.lora_A.weight": torch.randn(4, 99),
             "double_blocks.0.fc1.lora_B.weight": torch.randn(32, 4),
@@ -723,15 +723,15 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
     #    re-materialize instead of routing into _apply_quantized_terms!
     qa = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 7, dtype=torch.uint8)}, {})
     qb = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 9, dtype=torch.uint8)}, {})
-    loader.set_adapters([Adapter.from_state_dict({"opt.weight": qa})], [1.0])
+    loader.set_adapters([Adapter(values={"opt.weight": qa})], [1.0])
     assert isinstance(m.opt.weight, _FakeQuantWrapper)
     assert int(m.opt.weight.packed[0].item()) == 7
-    loader.set_adapters([Adapter.from_state_dict({"opt.weight": qb})], [1.0])
+    loader.set_adapters([Adapter(values={"opt.weight": qb})], [1.0])
     assert isinstance(m.opt.weight, _FakeQuantWrapper)
     assert int(m.opt.weight.packed[0].item()) == 9
 
     # 3) Failed resident set_adapters must NOT commit the failed plan (retrying still raises, recovery works!).
-    bad = Adapter.from_state_dict({"opt.weight": torch.randn(3, 3)})
+    bad = Adapter({"opt.weight": torch.randn(3, 3)})
     with pytest.raises((ValueError, RuntimeError)):
         loader.set_adapters([bad], [1.0])
     # Retrying the same bad adapter must still raise (not silently short-circuit on cached epoch!).
@@ -891,7 +891,7 @@ def _make_mgpu_reference(
 
     lora_a = torch.randn(4, 32) * 0.05
     lora_b = torch.randn(32, 4) * 0.05
-    adapter = Adapter.from_state_dict(
+    adapter = Adapter(
         {
             "embed.lora_A.weight": lora_a,
             "embed.lora_B.weight": lora_b,
@@ -1060,7 +1060,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
             with pytest.raises(ValueError, match=match):
                 ad_ldr.load(
                     vram_bytes=None,
-                    adapters=[Adapter.from_state_dict({"blocks.2.weight": bad_spec})],
+                    adapters=[Adapter(values={"blocks.2.weight": bad_spec})],
                 )
             assert not ad_ldr.is_loaded
 
@@ -1489,9 +1489,9 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     torch.testing.assert_close(h, h_ref)
 
     with pytest.raises(ValueError, match="offload_tables"):
-        loader.set_adapters([Adapter.from_state_dict({"layers.0.ple.weight": torch.zeros(16, 64)})], [1.0])
+        loader.set_adapters([Adapter({"layers.0.ple.weight": torch.zeros(16, 64)})], [1.0])
     loader.set_adapters(
-        [Adapter.from_state_dict({"layers.0.ple.weight": torch.zeros(16, 64)}, allow_partial_targets=True)],
+        [Adapter({"layers.0.ple.weight": torch.zeros(16, 64)}, allow_partial_targets=True)],
         [1.0],
     )
     with pytest.raises(ValueError, match="not registered in offload_tables"):
@@ -1666,7 +1666,7 @@ def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) 
     torch.testing.assert_close(forward_stream(), expected)
 
     lora_a, lora_b = torch.randn(4, dim) * 0.1, torch.randn(dim, 4) * 0.1
-    ad = Adapter.from_state_dict({"blocks.1.lora_A.weight": lora_a, "blocks.1.lora_B.weight": lora_b})
+    ad = Adapter({"blocks.1.lora_A.weight": lora_a, "blocks.1.lora_B.weight": lora_b})
     loader.set_adapters([ad], [0.5])
     w1_lora = ref.blocks[1].weight + 0.5 * (lora_b @ lora_a)
     expected_lora = ref.blocks[2](torch.nn.functional.linear(ref.blocks[0](x), w1_lora))
@@ -1800,7 +1800,7 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
     del graph
     lora_a, lora_b = torch.randn((8, dim)) * 0.05, torch.randn((dim, 8)) * 0.05
     loader.set_adapters(
-        [Adapter.from_state_dict({"blocks.2.lora_A.weight": lora_a, "blocks.2.lora_B.weight": lora_b})],
+        [Adapter({"blocks.2.lora_A.weight": lora_a, "blocks.2.lora_B.weight": lora_b})],
         [1.0],
     )
     expected_lora = ref_gpu.blocks[3](
@@ -1947,7 +1947,7 @@ def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
         return orig_read(wid, dtype=dtype, shape=shape)
 
     monkeypatch.setattr(host, "read_cpu_tensor", _cnt_read)
-    ldr.set_adapters([Adapter.from_state_dict({"blocks.0.weight": q_spec, "blocks.1.weight": t_spec})], [1.0])
+    ldr.set_adapters([Adapter(values={"blocks.0.weight": q_spec, "blocks.1.weight": t_spec})], [1.0])
     assert read_calls == 1
     wid_mark = host.register(torch.zeros(1))
     host.unregister(wid_mark)
@@ -1987,7 +1987,7 @@ def test_model_loader_offload_tables_allows_zero_strength_adapter_targets(tmp_pa
         streaming_slots_per_layout=1,
     )
     delta = torch.full((64, 64), 0.25)
-    combo = Adapter.from_state_dict(
+    combo = Adapter(
         {"layers.0.proj.weight": delta, "layers.0.ple.weight": torch.ones(16, 64)}
     )
 
@@ -2024,14 +2024,14 @@ def test_model_loader_load_failure_does_not_leak_adapter_wids(
     q_spec = QuantizedSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
-    q_adapter = Adapter.from_state_dict({"blocks.0.weight": q_spec})
+    q_adapter = Adapter(values={"blocks.0.weight": q_spec})
 
     with torch.device("meta"):
         shell = _ThreeBlockLinear(in_f=64, rows=16)
     ldr = ModelLoader(
         shell,
         {
-            "blocks.0.weight": torch.randn((16, 64)),
+            "blocks.0.weight": None,
             "blocks.1.weight": torch.randn((16, 64)),
             "blocks.2.weight": torch.randn((16, 64)),
         },
@@ -2120,7 +2120,7 @@ def test_live_gpu_model_loader_no_false_hits_after_replay_or_set_adapters(tmp_pa
         _ = shell.blocks[0](x_gpu)
     graph.replay()
     torch.cuda.synchronize()
-    ad = Adapter.from_state_dict(
+    ad = Adapter(
         {"blocks.3.lora_A.weight": torch.zeros((4, dim)), "blocks.3.lora_B.weight": torch.zeros((dim, 4))}
     )
     loader.set_adapters([ad], [1.0])

@@ -117,13 +117,14 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
 
     base_out = _run_model(ref, x)
 
-    # Build LoRA with per-path strength map + dense bias/delta + broadcast update.
+    # Build file-backed LoRA with per-path strength map + full-rank broadcast delta.
     lora_a0 = torch.randn(4, 16) * 0.1
     lora_b0 = torch.randn(16, 4) * 0.1
     lora_a2 = torch.randn(4, 16) * 0.1
     lora_b2 = torch.randn(16, 4) * 0.1
     row_bcast = torch.randn(1, 16) * 0.05  # broadcasts onto (16, 16)
-    adapter = Adapter.from_state_dict(
+    lora_ckpt = tmp_path / "mini_dit_lora.safetensors"
+    save_file(
         {
             "blocks.0.lora_A.weight": lora_a0,
             "blocks.0.lora_B.weight": lora_b0,
@@ -131,8 +132,11 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
             "blocks.2.lora_A.weight": lora_a2,
             "blocks.2.lora_B.weight": lora_b2,
             "head.weight": row_bcast,
-        }
+        },
+        lora_ckpt,
     )
+    lora_idx = SafetensorsIndex.open(lora_ckpt)
+    adapter = Adapter({k: lora_idx[k] for k in lora_idx})
     strengths = {"": 1.0, "blocks.0": 0.5, "blocks.2": 0.0}
 
     # Exact reference with adapter applied.

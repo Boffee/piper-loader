@@ -1,6 +1,5 @@
 class Adapter:
-  classmethod from_state_dict(cls, state_dict: Mapping[str, CheckpointValue], *, allow_partial_targets: bool = False, name: str = '') -> Adapter
-  def __init__(self) -> None
+  def __init__(self, deltas: Mapping[str, WeightSource] | None = None, *, values: Mapping[str, CheckpointValue] | None = None, allow_partial_targets: bool = False, name: str = '') -> None
   field allow_partial_targets: bool
   field name: str
 type AdapterStrength = float | Mapping[str, float]

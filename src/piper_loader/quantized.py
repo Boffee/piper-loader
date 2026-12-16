@@ -27,21 +27,29 @@ class RegisteredQuantized:
     owned_mem_weight_ids: tuple[int, ...] = ()
 
 
+def tensor_storage_bytes(tensor: torch.Tensor) -> int:
+    """Return GPU/host storage byte size for a plain `Tensor` or `QuantizedWeight`."""
+    if isinstance(tensor, QuantizedWeight):
+        storage_map, _ = tensor.as_storage()
+        return sum(int(t.numel() * t.element_size()) for t in storage_map.values())
+    return int(tensor.numel() * tensor.element_size())
+
+
+def meta_active_for_spec(spec: QuantizedSpec) -> torch.Tensor:
+    """Construct the zero-VRAM `meta` tensor matching `spec.resolved_active_type`."""
+    with torch.inference_mode(False):
+        shell = spec.to_meta()
+        target_type = spec.resolved_active_type
+        return shell if target_type is type(shell) else shell.empty_active(target_type, device="meta")
+
+
 def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torch.Tensor], int]:
     """Resolve active target type and GPU slot bytes using a zero-VRAM `meta` shell when transcoding."""
     target_type = spec.resolved_active_type
     if target_type is spec.wrapper_type:
         return target_type, raw_bytes
     try:
-        shell = spec.to_meta()
-        with torch.inference_mode(False):
-            active = shell.empty_active(target_type, device="meta")
-        if isinstance(active, QuantizedWeight):
-            storage_map, _ = active.as_storage()
-            active_bytes = sum(int(t.numel() * t.element_size()) for t in storage_map.values())
-        else:
-            active_bytes = int(active.numel() * active.element_size())
-        return target_type, raw_bytes + active_bytes
+        return target_type, raw_bytes + tensor_storage_bytes(meta_active_for_spec(spec))
     except (NotImplementedError, RuntimeError, TypeError, ValueError):
         return target_type, raw_bytes
 

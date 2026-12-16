@@ -1,4 +1,4 @@
-"""Online adapter / LoRA hot-swapping: multi-LoRA, per-path strengths, meta, broadcast, quantized."""
+"""Online adapter hot-swapping: LoRA pairs, full-rank deltas, complete values, and quantized weights."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
-from piper_kernels.weights import QuantizedWeight, WeightCapabilities
+from piper_kernels.weights import QuantizedWeight
 
-from ._packing import require_finite_float
+from ._packing import require_bool, require_finite_float
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
 from .host_store import HostStore, TicketRing
 from .quantized import (
@@ -32,6 +32,16 @@ _ADAPTER_UID_COUNTER = itertools.count(1)
 _LORA_A_SUFFIX = ".lora_A.weight"
 _LORA_B_SUFFIX = ".lora_B.weight"
 _ALPHA_SUFFIX = ".alpha"
+_LORA_SUFFIXES = (_LORA_A_SUFFIX, _LORA_B_SUFFIX, _ALPHA_SUFFIX)
+
+_SCALABLE_FLOAT_DTYPES: frozenset[torch.dtype] = frozenset(
+    {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+)
+
+
+def _require_additive_dtype(dtype: torch.dtype) -> None:
+    if dtype.is_floating_point and dtype not in _SCALABLE_FLOAT_DTYPES:
+        raise ValueError(f"Plain float target ({dtype}) does not support additive merges.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,14 +54,14 @@ class LoRAPair:
 @dataclass(frozen=True, slots=True)
 class TargetContribution:
     lora: LoRAPair | None = None
-    dense: CheckpointValue | None = None
+    delta: WeightSource | None = None
+    value: CheckpointValue | None = None
 
 
 def _validate_strength_path(path: str) -> None:
     if path == "":
         return
-    segments = path.split(".")
-    if any(not seg or seg.strip() != seg for seg in segments):
+    if any(not seg or seg.strip() != seg for seg in path.split(".")):
         raise ValueError(f"Invalid adapter strength path: {path!r}")
 
 
@@ -90,66 +100,117 @@ def _read_scalar_float(src: WeightSource) -> float:
     return val
 
 
+def _validate_value_strength(param_name: str, val: CheckpointValue, strength: float) -> None:
+    if strength == 1.0:
+        return
+    if isinstance(val, QuantizedSpec):
+        raise ValueError(
+            f"Quantized complete-value adapter entry for {param_name!r} requires strength == 1.0; "
+            f"got {strength}."
+        )
+    if val.dtype not in _SCALABLE_FLOAT_DTYPES:
+        raise ValueError(
+            f"Complete-value adapter entry for {param_name!r} with dtype {val.dtype} "
+            f"requires strength == 1.0; got {strength}."
+        )
+
+
+def _parse_deltas(
+    deltas: Mapping[str, WeightSource] | None,
+) -> tuple[
+    dict[str, WeightSource],
+    dict[str, WeightSource],
+    dict[str, WeightSource],
+    dict[str, WeightSource],
+]:
+    lora_a_map: dict[str, WeightSource] = {}
+    lora_b_map: dict[str, WeightSource] = {}
+    alpha_map: dict[str, WeightSource] = {}
+    delta_map: dict[str, WeightSource] = {}
+    if deltas is None:
+        return lora_a_map, lora_b_map, alpha_map, delta_map
+    if not isinstance(deltas, Mapping):
+        raise TypeError(f"deltas must be a Mapping or None; got {type(deltas).__name__}.")
+    for key, val in deltas.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"Adapter delta keys must be non-empty strings; got {key!r}.")
+        if isinstance(val, (QuantizedSpec, QuantizedWeight)):
+            raise ValueError(
+                f"Additive adapter entry {key!r} cannot be quantized; pass quantized weights via values=."
+            )
+        if not isinstance(val, (FileSlice, torch.Tensor)):
+            raise TypeError(
+                f"Adapter delta {key!r} must be a Tensor or FileSlice; got {type(val).__name__}."
+            )
+        if key.endswith(_LORA_A_SUFFIX):
+            lora_a_map[key[: -len(_LORA_A_SUFFIX)] + ".weight"] = val
+        elif key.endswith(_LORA_B_SUFFIX):
+            lora_b_map[key[: -len(_LORA_B_SUFFIX)] + ".weight"] = val
+        elif key.endswith(_ALPHA_SUFFIX):
+            alpha_map[key[: -len(_ALPHA_SUFFIX)] + ".weight"] = val
+        else:
+            delta_map[key] = val
+    return lora_a_map, lora_b_map, alpha_map, delta_map
+
+
+def _parse_values(
+    values: Mapping[str, CheckpointValue] | None,
+    delta_map: Mapping[str, WeightSource],
+) -> dict[str, CheckpointValue]:
+    value_map: dict[str, CheckpointValue] = {}
+    if values is None:
+        return value_map
+    if not isinstance(values, Mapping):
+        raise TypeError(f"values must be a Mapping or None; got {type(values).__name__}.")
+    for key, val in values.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"Adapter value keys must be non-empty strings; got {key!r}.")
+        if key.endswith(_LORA_SUFFIXES):
+            raise ValueError(
+                f"Adapter value key {key!r} cannot use a LoRA suffix; pass LoRA entries via deltas=."
+            )
+        if key in delta_map:
+            raise ValueError(f"Adapter target {key!r} cannot appear in both deltas and values.")
+        if isinstance(val, QuantizedWeight):
+            value_map[key] = QuantizedSpec.from_weight(val)
+        elif isinstance(val, (FileSlice, QuantizedSpec, torch.Tensor)):
+            value_map[key] = val
+        else:
+            raise TypeError(
+                f"Adapter value {key!r} must be a Tensor, FileSlice, or QuantizedSpec; "
+                f"got {type(val).__name__}."
+            )
+    return value_map
+
+
 class Adapter:
-    """Immutable reusable host adapter (LoRA pairs, full-rank deltas, or quantized `meta` weights)."""
+    """Immutable reusable host adapter (LoRA pairs, full-rank deltas, and complete parameter values)."""
 
     _uid: int
     _targets: dict[str, TargetContribution]
     allow_partial_targets: bool
     name: str
 
-    def __init__(self) -> None:
-        raise TypeError("Construct Adapter via Adapter.from_state_dict()")
-
-    @classmethod
-    def _create(
-        cls,
-        targets: Mapping[str, TargetContribution],
+    def __init__(
+        self,
+        deltas: Mapping[str, WeightSource] | None = None,
         *,
+        values: Mapping[str, CheckpointValue] | None = None,
         allow_partial_targets: bool = False,
         name: str = "",
-    ) -> Adapter:
-        inst = object.__new__(cls)
-        inst._uid = next(_ADAPTER_UID_COUNTER)
-        inst._targets = dict(targets)
-        inst.allow_partial_targets = allow_partial_targets
-        inst.name = name
-        return inst
+    ) -> None:
+        """Parse and validate additive `deltas` and complete-value `values` without reading file payloads."""
+        require_bool(allow_partial_targets, "allow_partial_targets")
+        if not isinstance(name, str):
+            raise TypeError(f"name must be a str; got {type(name).__name__}.")
 
-    @classmethod
-    def from_state_dict(
-        cls,
-        state_dict: Mapping[str, CheckpointValue],
-        *,
-        allow_partial_targets: bool = False,
-        name: str = "",
-    ) -> Adapter:
-        """Parse and validate a remapped adapter state dict without reading file payloads."""
-        lora_a_map: dict[str, WeightSource] = {}
-        lora_b_map: dict[str, WeightSource] = {}
-        alpha_map: dict[str, WeightSource] = {}
-        dense_map: dict[str, CheckpointValue] = {}
-
-        for key, val in state_dict.items():
-            if key.endswith(_LORA_A_SUFFIX):
-                if isinstance(val, QuantizedSpec):
-                    raise ValueError(f"LoRA factor {key!r} cannot be quantized.")
-                lora_a_map[key[: -len(_LORA_A_SUFFIX)] + ".weight"] = val
-            elif key.endswith(_LORA_B_SUFFIX):
-                if isinstance(val, QuantizedSpec):
-                    raise ValueError(f"LoRA factor {key!r} cannot be quantized.")
-                lora_b_map[key[: -len(_LORA_B_SUFFIX)] + ".weight"] = val
-            elif key.endswith(_ALPHA_SUFFIX):
-                if isinstance(val, QuantizedSpec):
-                    raise ValueError(f"LoRA alpha {key!r} cannot be quantized.")
-                alpha_map[key[: -len(_ALPHA_SUFFIX)] + ".weight"] = val
-            else:
-                dense_map[key] = val
+        lora_a_map, lora_b_map, alpha_map, delta_map = _parse_deltas(deltas)
+        value_map = _parse_values(values, delta_map)
 
         all_lora_targets = set(lora_a_map) | set(lora_b_map) | set(alpha_map)
         targets: dict[str, TargetContribution] = {}
 
-        for target_name in sorted(all_lora_targets | set(dense_map)):
+        for target_name in sorted(all_lora_targets | set(delta_map) | set(value_map)):
             lora_pair: LoRAPair | None = None
             if target_name in all_lora_targets:
                 a = lora_a_map.get(target_name)
@@ -158,32 +219,57 @@ class Adapter:
                     raise ValueError(
                         f"Incomplete LoRA pair for {target_name!r}: requires both lora_A and lora_B."
                     )
-                sa = tuple(a.shape)
-                sb = tuple(b.shape)
+                sa, sb = tuple(a.shape), tuple(b.shape)
                 if len(sa) != 2 or len(sb) != 2 or sa[0] != sb[1] or sa[0] == 0:
                     raise ValueError(
                         f"Incompatible LoRA shapes for {target_name!r}: A={sa}, B={sb}."
                     )
-                rank = sa[0]
                 scale = (
-                    _read_scalar_float(alpha_map[target_name]) / rank
+                    _read_scalar_float(alpha_map[target_name]) / sa[0]
                     if target_name in alpha_map
                     else 1.0
                 )
                 lora_pair = LoRAPair(lora_a=a, lora_b=b, scale=scale)
             targets[target_name] = TargetContribution(
                 lora=lora_pair,
-                dense=dense_map.get(target_name),
+                delta=delta_map.get(target_name),
+                value=value_map.get(target_name),
             )
-        return cls._create(targets, allow_partial_targets=allow_partial_targets, name=name)
+
+        self._uid = next(_ADAPTER_UID_COUNTER)
+        self._targets = targets
+        self.allow_partial_targets = allow_partial_targets
+        self.name = name
 
 
 @dataclass(frozen=True, slots=True)
-class PlannedTerm:
+class PlannedValue:
     strength: float
-    lora: LoRAPair | None
-    dense: CheckpointValue | None
-    registered_dense: RegisteredQuantized | None = None
+    source: CheckpointValue
+    wid: int | None = None
+    quantized: RegisteredQuantized | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedLoRA:
+    alpha: float
+    lora_a: WeightSource
+    lora_b: WeightSource
+    a_wid: int
+    b_wid: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedDelta:
+    strength: float
+    source: WeightSource
+    wid: int
+
+
+@dataclass(frozen=True, slots=True)
+class ParamPlan:
+    value: PlannedValue | None = None
+    updates: tuple[PlannedLoRA | PlannedDelta, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +277,7 @@ class AdapterPlan:
     """Resolved per-parameter adapter schedule with deterministic `adapter_epoch`."""
 
     epoch: int
-    per_param: Mapping[str, tuple[PlannedTerm, ...]]
+    per_param: Mapping[str, ParamPlan]
     owned_mem_wids: tuple[int, ...] = ()
 
     @property
@@ -199,51 +285,143 @@ class AdapterPlan:
         return frozenset(self.per_param.keys())
 
 
-def prepare_adapter_plan(plan: AdapterPlan, host: HostStore) -> AdapterPlan:
-    """Pre-register and CPU-validate quantized adapter specs once at a step boundary."""
-    if not plan.per_param:
-        return plan
-    new_per_param: dict[str, tuple[PlannedTerm, ...]] = {}
-    owned_wids: list[int] = list(plan.owned_mem_wids)
-    newly_registered: list[int] = []
-    changed = False
-    try:
-        for param_name, terms in plan.per_param.items():
-            if (
-                len(terms) == 1
-                and terms[0].lora is None
-                and isinstance(terms[0].dense, QuantizedSpec)
-                and terms[0].registered_dense is None
-            ):
-                if terms[0].strength != 1.0:
-                    raise ValueError("Quantized meta materialization requires strength == 1.0.")
-                reg = register_quantized(host, terms[0].dense)
-                newly_registered.extend(reg.owned_mem_weight_ids)
-                validate_cpu_slots_if_required(host, reg)
-                owned_wids.extend(reg.owned_mem_weight_ids)
-                new_per_param[param_name] = (
-                    PlannedTerm(
-                        strength=terms[0].strength,
-                        lora=None,
-                        dense=terms[0].dense,
-                        registered_dense=reg,
-                    ),
+def _register_source(host: HostStore, src: WeightSource, owned_wids: list[int]) -> int:
+    if isinstance(src, FileSlice):
+        return host.register_cached(src)
+    wid = host.register(src)
+    owned_wids.append(wid)
+    return wid
+
+
+def _register_param_plan(
+    host: HostStore,
+    raw_value: tuple[float, CheckpointValue] | None,
+    raw_updates: Sequence[tuple[float, LoRAPair | None, WeightSource | None]],
+    owned_wids: list[int],
+) -> ParamPlan:
+    planned_val: PlannedValue | None = None
+    if raw_value is not None:
+        strength, src = raw_value
+        if isinstance(src, QuantizedSpec):
+            reg = register_quantized(host, src)
+            owned_wids.extend(reg.owned_mem_weight_ids)
+            validate_cpu_slots_if_required(host, reg)
+            planned_val = PlannedValue(strength=strength, source=src, quantized=reg)
+        else:
+            wid = _register_source(host, src, owned_wids)
+            planned_val = PlannedValue(strength=strength, source=src, wid=wid)
+
+    updates: list[PlannedLoRA | PlannedDelta] = []
+    for eff, lora, delta in raw_updates:
+        if lora is not None:
+            a_wid = _register_source(host, lora.lora_a, owned_wids)
+            b_wid = _register_source(host, lora.lora_b, owned_wids)
+            updates.append(
+                PlannedLoRA(
+                    alpha=eff * lora.scale,
+                    lora_a=lora.lora_a,
+                    lora_b=lora.lora_b,
+                    a_wid=a_wid,
+                    b_wid=b_wid,
                 )
-                changed = True
-            else:
-                new_per_param[param_name] = terms
+            )
+        if delta is not None:
+            d_wid = _register_source(host, delta, owned_wids)
+            updates.append(PlannedDelta(strength=eff, source=delta, wid=d_wid))
+    return ParamPlan(value=planned_val, updates=tuple(updates))
+
+
+def _resolve_canonical_param(
+    param_name: str,
+    *,
+    allow_partial: bool,
+    known_params: frozenset[str],
+    aliases: Mapping[str, str] | None,
+    unsupported_params: Mapping[str, str] | None,
+) -> str | None:
+    canonical = aliases.get(param_name, param_name) if aliases else param_name
+    unsupported_kind = unsupported_params.get(canonical) if unsupported_params else None
+    if unsupported_kind is not None or canonical not in known_params:
+        if allow_partial:
+            return None
+        if unsupported_kind is not None:
+            raise ValueError(
+                f"Cannot apply adapter to {unsupported_kind} parameter {param_name!r}."
+            )
+        raise KeyError(f"Adapter target {param_name!r} does not exist in model.")
+    return canonical
+
+
+def plan_adapters(
+    adapters: Sequence[Adapter],
+    strengths: Sequence[AdapterStrength] | None,
+    *,
+    host: HostStore,
+    known_params: frozenset[str],
+    aliases: Mapping[str, str] | None = None,
+    unsupported_params: Mapping[str, str] | None = None,
+    validate_value: Callable[[str, CheckpointValue], None] | None = None,
+    current_plan: AdapterPlan | None = None,
+) -> tuple[AdapterPlan, bool]:
+    """Validate, deduplicate by epoch, and pre-register all adapter sources in one step."""
+    resolved_strengths: Sequence[AdapterStrength] = (
+        tuple(1.0 for _ in adapters) if strengths is None else strengths
+    )
+    if len(resolved_strengths) != len(adapters):
+        raise ValueError("strengths length must match adapters length.")
+
+    raw_values: dict[str, tuple[float, CheckpointValue]] = {}
+    raw_updates: dict[str, list[tuple[float, LoRAPair | None, WeightSource | None]]] = {}
+    hasher = hashlib.blake2b(digest_size=8)
+
+    for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
+        hasher.update(f"a:{idx}:{adapter._uid}:".encode())
+        for param_name, contrib in sorted(adapter._targets.items()):
+            eff = resolve_path_strength(param_name, strength)
+            if eff == 0.0:
+                continue
+            canonical = _resolve_canonical_param(
+                param_name,
+                allow_partial=adapter.allow_partial_targets,
+                known_params=known_params,
+                aliases=aliases,
+                unsupported_params=unsupported_params,
+            )
+            if canonical is None:
+                continue
+            if contrib.value is not None:
+                if canonical in raw_values:
+                    raise ValueError(
+                        f"Conflicting active complete-value adapter entries for parameter {canonical!r}."
+                    )
+                _validate_value_strength(canonical, contrib.value, eff)
+                if validate_value is not None:
+                    validate_value(canonical, contrib.value)
+                raw_values[canonical] = (eff, contrib.value)
+            if contrib.lora is not None or contrib.delta is not None:
+                raw_updates.setdefault(canonical, []).append((eff, contrib.lora, contrib.delta))
+            hasher.update(f"{param_name}->{canonical}={eff:.12g};".encode())
+
+    all_params = sorted(set(raw_values) | set(raw_updates))
+    epoch = 0 if not all_params else (int.from_bytes(hasher.digest(), "little") or 1)
+    if current_plan is not None and epoch == current_plan.epoch:
+        return current_plan, False
+
+    owned_wids: list[int] = []
+    try:
+        per_param = {
+            param_name: _register_param_plan(
+                host, raw_values.get(param_name), raw_updates.get(param_name, ()), owned_wids
+            )
+            for param_name in all_params
+        }
     except BaseException:
-        for wid in newly_registered:
+        for wid in owned_wids:
             with contextlib.suppress(BaseException):
                 host.unregister(wid)
         raise
-    if not changed:
-        return plan
-    return AdapterPlan(
-        epoch=plan.epoch,
-        per_param=new_per_param,
-        owned_mem_wids=tuple(owned_wids),
-    )
+
+    return AdapterPlan(epoch=epoch, per_param=per_param, owned_mem_wids=tuple(owned_wids)), True
 
 
 def release_adapter_plan(plan: AdapterPlan, host: HostStore) -> None:
@@ -259,260 +437,39 @@ def release_adapter_plan(plan: AdapterPlan, host: HostStore) -> None:
         raise first_err
 
 
-def build_adapter_plan(
-    adapters: Sequence[Adapter],
-    strengths: Sequence[AdapterStrength] | None,
-    *,
-    known_params: frozenset[str],
-    aliases: Mapping[str, str] | None = None,
-    unsupported_params: Mapping[str, str] | None = None,
-) -> AdapterPlan:
-    """Validate and resolve ordered adapter contributions into a deterministic :class:`AdapterPlan`."""
-    resolved_strengths: Sequence[AdapterStrength] = (
-        tuple(1.0 for _ in adapters) if strengths is None else strengths
-    )
-    if len(resolved_strengths) != len(adapters):
-        raise ValueError("strengths length must match adapters length.")
-
-    per_param: dict[str, list[PlannedTerm]] = {}
-    hasher = hashlib.blake2b(digest_size=8)
-
-    for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
-        hasher.update(f"a:{idx}:{adapter._uid}:".encode())
-        for param_name, contrib in sorted(adapter._targets.items()):
-            eff = resolve_path_strength(param_name, strength)
-            if eff == 0.0:
-                continue
-            canonical = aliases.get(param_name, param_name) if aliases else param_name
-            unsupported_kind = unsupported_params.get(canonical) if unsupported_params else None
-            if unsupported_kind is not None or canonical not in known_params:
-                if adapter.allow_partial_targets:
-                    continue
-                if unsupported_kind is not None:
-                    raise ValueError(
-                        f"Cannot apply adapter to {unsupported_kind} parameter {param_name!r}."
-                    )
-                raise KeyError(f"Adapter target {param_name!r} does not exist in model.")
-            per_param.setdefault(canonical, []).append(
-                PlannedTerm(strength=eff, lora=contrib.lora, dense=contrib.dense)
-            )
-            hasher.update(f"{param_name}->{canonical}={eff:.12g};".encode())
-
-    epoch = 0 if not per_param else (int.from_bytes(hasher.digest(), "little") or 1)
-    return AdapterPlan(
-        epoch=epoch,
-        per_param={k: tuple(v) for k, v in per_param.items()},
-    )
-
-
 def _load_source_to_device(
     src: WeightSource,
     device: torch.device,
     dtype: torch.dtype,
     *,
+    wid: int,
     host: HostStore,
     tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
+    cache_in_ram: bool = True,
 ) -> torch.Tensor:
-    shape = tuple(src.shape)
-    src_dtype = src.dtype
-    wid = host.register_cached(src)
     with torch.inference_mode(False):
-        buf = torch.empty(shape, dtype=src_dtype, device=device)
+        buf = torch.empty(tuple(src.shape), dtype=src.dtype, device=device)
     if stage_fn is not None:
         stage_fn((wid,), (int(buf.data_ptr()),), stream)
     else:
-        host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=True)
+        host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=cache_in_ram)
     return buf if buf.dtype is dtype else buf.to(dtype=dtype)
 
 
-def _check_broadcast_no_expand(update_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> None:
-    bcast = tuple(torch.broadcast_shapes(update_shape, target_shape))
-    if bcast != target_shape:
-        raise ValueError(
-            f"Adapter update shape {update_shape} would expand target shape {target_shape}."
-        )
-
-
-def apply_terms_in_place(
-    target: torch.Tensor,
-    terms: Sequence[PlannedTerm],
-    *,
-    is_meta_target: bool = False,
-    host: HostStore,
-    tickets: TicketRing,
-    stream: int,
-    device: torch.device,
-    stage_fn: StageBatchFn | None = None,
-) -> torch.Tensor:
-    """Apply ordered LoRA / dense / broadcast / quantized terms in place onto `target`.
-
-    Routes adapter sources through `HostStore` (via `stage_fn` when capturing a
-    CUDA/HIP Graph, or pinned slabs via `tickets` otherwise). Returns the resulting
-    active tensor (may allocate a concrete tensor when `is_meta_target=True`).
-    """
-    if not terms:
-        return target
-
-    # Optional `meta` parameter materialization must run before capability dispatch
-    # so previously-materialized quantized slots cleanly re-materialize from scratch.
-    if is_meta_target or target.device.type == "meta":
-        return _materialize_meta_target(
-            target,
-            terms,
-            device=device,
-            host=host,
-            tickets=tickets,
-            stream=stream,
-            stage_fn=stage_fn,
-        )
-
-    # Quantized `piper_kernels.weights.QuantizedWeight` targets.
-    if isinstance(target, QuantizedWeight):
-        return _apply_quantized_terms(
-            target,
-            terms,
-            caps=target.capabilities,
-            host=host,
-            tickets=tickets,
-            stream=stream,
-            stage_fn=stage_fn,
-        )
-
-    if target.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        raise ValueError(f"Plain float8 target ({target.dtype}) does not support additive merges.")
-
-    eff_device = target.device
-    dtype = target.dtype
-    target_shape = tuple(target.shape)
-
-    with torch.inference_mode(False), torch.no_grad():
-        for term in terms:
-            if term.lora is not None:
-                a = _load_source_to_device(
-                    term.lora.lora_a,
-                    eff_device,
-                    dtype,
-                    host=host,
-                    tickets=tickets,
-                    stream=stream,
-                    stage_fn=stage_fn,
-                )
-                b = _load_source_to_device(
-                    term.lora.lora_b,
-                    eff_device,
-                    dtype,
-                    host=host,
-                    tickets=tickets,
-                    stream=stream,
-                    stage_fn=stage_fn,
-                )
-                scale = term.strength * term.lora.scale
-                update_shape = (b.shape[0], a.shape[1])
-                _check_broadcast_no_expand(update_shape, target_shape)
-                if update_shape == target_shape and target.ndim == 2:
-                    target.addmm_(b, a, alpha=scale)
-                else:
-                    delta = torch.mm(b, a).mul_(scale)
-                    target.add_(delta)
-            if term.dense is not None:
-                if isinstance(term.dense, QuantizedSpec):
-                    raise ValueError("Cannot add a quantized adapter entry onto a plain FP weight.")
-                d = _load_source_to_device(
-                    term.dense,
-                    eff_device,
-                    dtype,
-                    host=host,
-                    tickets=tickets,
-                    stream=stream,
-                    stage_fn=stage_fn,
-                )
-                _check_broadcast_no_expand(tuple(d.shape), target_shape)
-                target.add_(d, alpha=term.strength)
-    return target
-
-
-def _apply_quantized_terms(
-    target: QuantizedWeight,
-    terms: Sequence[PlannedTerm],
-    *,
-    caps: WeightCapabilities,
-    host: HostStore,
-    tickets: TicketRing,
-    stream: int,
-    stage_fn: StageBatchFn | None = None,
-) -> torch.Tensor:
-    device = target.device
-    target_shape = tuple(target.shape)
-    with torch.inference_mode(False), torch.no_grad():
-        for term in terms:
-            if term.lora is not None:
-                if not caps.addmm_update:
-                    raise ValueError(
-                        f"Quantized weight {type(target).__name__} does not support LoRA merge."
-                    )
-                a = _load_source_to_device(
-                    term.lora.lora_a,
-                    device,
-                    torch.bfloat16,
-                    host=host,
-                    tickets=tickets,
-                    stream=stream,
-                    stage_fn=stage_fn,
-                )
-                b = _load_source_to_device(
-                    term.lora.lora_b,
-                    device,
-                    torch.bfloat16,
-                    host=host,
-                    tickets=tickets,
-                    stream=stream,
-                    stage_fn=stage_fn,
-                )
-                if (b.shape[0], a.shape[1]) != target_shape:
-                    raise ValueError(
-                        f"Quantized LoRA shape {(b.shape[0], a.shape[1])} must exactly match {target_shape}."
-                    )
-                target.addmm_(b, a, alpha=term.strength * term.lora.scale)
-            if term.dense is not None:
-                if isinstance(term.dense, QuantizedSpec) or not caps.add_update:
-                    raise ValueError(
-                        f"Quantized weight {type(target).__name__} does not support dense merge."
-                    )
-                d = _load_source_to_device(
-                    term.dense,
-                    device,
-                    torch.bfloat16,
-                    host=host,
-                    tickets=tickets,
-                    stream=stream,
-                    stage_fn=stage_fn,
-                )
-                if tuple(d.shape) != target_shape:
-                    raise ValueError(
-                        f"Quantized dense delta shape {tuple(d.shape)} must exactly match {target_shape}."
-                    )
-                target.add_(d, alpha=term.strength)
-    return target
-
-
-def _materialize_meta_target(
-    template: torch.Tensor,
-    terms: Sequence[PlannedTerm],
+def _materialize_value(
+    val: PlannedValue,
     *,
     device: torch.device,
     host: HostStore,
     tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
+    cache_in_ram: bool = True,
 ) -> torch.Tensor:
-    # Handle quantized adapter populating an optional meta parameter at strength == 1.0.
-    if len(terms) == 1 and terms[0].lora is None and isinstance(terms[0].dense, QuantizedSpec):
-        if terms[0].strength != 1.0:
-            raise ValueError("Quantized meta materialization requires strength == 1.0.")
-        reg = terms[0].registered_dense
-        assert reg is not None, "prepare_adapter_plan() must run before materializing quantized adapters."
+    if val.quantized is not None:
+        reg = val.quantized
         raw_bufs, active = allocate_quantized_buffers(reg, device)
         if stage_fn is not None:
             stage_fn(
@@ -523,20 +480,151 @@ def _materialize_meta_target(
         else:
             for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
                 host.transfer_to_gpu(
-                    wid, raw_bufs[name], stream=stream, tickets=tickets, cache_in_ram=True
+                    wid,
+                    raw_bufs[name],
+                    stream=stream,
+                    tickets=tickets,
+                    cache_in_ram=cache_in_ram,
                 )
         transcode_staged_on_stream(reg, raw_bufs, active, host=host, validate_cpu=False)
         return active
 
-    with torch.inference_mode(False):
-        out = torch.zeros(template.shape, dtype=template.dtype, device=device)
-        return apply_terms_in_place(
-            out,
-            terms,
-            is_meta_target=False,
+    assert not isinstance(val.source, QuantizedSpec)
+    assert val.wid is not None
+    out = _load_source_to_device(
+        val.source,
+        device,
+        val.source.dtype,
+        wid=val.wid,
+        host=host,
+        tickets=tickets,
+        stream=stream,
+        stage_fn=stage_fn,
+        cache_in_ram=cache_in_ram,
+    )
+    if val.strength != 1.0:
+        with torch.inference_mode(False), torch.no_grad():
+            out.mul_(val.strength)
+    return out
+
+
+def _check_update_shape(
+    label: str, update_shape: tuple[int, ...], target_shape: tuple[int, ...], *, is_quant: bool
+) -> None:
+    if is_quant:
+        if update_shape != target_shape:
+            raise ValueError(
+                f"Quantized {label} shape {update_shape} must exactly match {target_shape}."
+            )
+    elif tuple(torch.broadcast_shapes(update_shape, target_shape)) != target_shape:
+        raise ValueError(
+            f"Adapter update shape {update_shape} would expand target shape {target_shape}."
+        )
+
+
+def _apply_updates(
+    target: torch.Tensor,
+    updates: Sequence[PlannedLoRA | PlannedDelta],
+    *,
+    host: HostStore,
+    tickets: TicketRing,
+    stream: int,
+    stage_fn: StageBatchFn | None = None,
+    cache_in_ram: bool = True,
+) -> torch.Tensor:
+    is_quant = isinstance(target, QuantizedWeight)
+    caps = target.capabilities if is_quant else None
+    if not is_quant:
+        _require_additive_dtype(target.dtype)
+
+    device = target.device
+    load_dtype = torch.bfloat16 if is_quant else target.dtype
+    target_shape = tuple(target.shape)
+
+    def _load(src: WeightSource, wid: int) -> torch.Tensor:
+        return _load_source_to_device(
+            src,
+            device,
+            load_dtype,
+            wid=wid,
             host=host,
             tickets=tickets,
             stream=stream,
-            device=device,
             stage_fn=stage_fn,
+            cache_in_ram=cache_in_ram,
         )
+
+    with torch.inference_mode(False), torch.no_grad():
+        for upd in updates:
+            if isinstance(upd, PlannedLoRA):
+                if caps is not None and not caps.addmm_update:
+                    raise ValueError(
+                        f"Quantized weight {type(target).__name__} does not support LoRA merge."
+                    )
+                a, b = _load(upd.lora_a, upd.a_wid), _load(upd.lora_b, upd.b_wid)
+                update_shape = (b.shape[0], a.shape[1])
+                _check_update_shape("LoRA", update_shape, target_shape, is_quant=is_quant)
+                if is_quant or (update_shape == target_shape and target.ndim == 2):
+                    target.addmm_(b, a, alpha=upd.alpha)
+                else:
+                    target.add_(torch.mm(b, a).mul_(upd.alpha))
+            else:
+                if caps is not None and not caps.add_update:
+                    raise ValueError(
+                        f"Quantized weight {type(target).__name__} does not support full-rank delta merge."
+                    )
+                d = _load(upd.source, upd.wid)
+                _check_update_shape("delta", tuple(d.shape), target_shape, is_quant=is_quant)
+                target.add_(d, alpha=upd.strength)
+    return target
+
+
+def apply_param_plan(
+    target: torch.Tensor,
+    param_plan: ParamPlan,
+    *,
+    value_prestaged: bool = False,
+    host: HostStore,
+    tickets: TicketRing,
+    stream: int,
+    device: torch.device,
+    stage_fn: StageBatchFn | None = None,
+    cache_in_ram: bool = True,
+) -> torch.Tensor:
+    """Apply a resolved :class:`ParamPlan` (`value` first, then additive updates) onto `target`."""
+    val = param_plan.value
+    if val is not None:
+        out = (
+            target
+            if value_prestaged
+            else _materialize_value(
+                val,
+                device=device,
+                host=host,
+                tickets=tickets,
+                stream=stream,
+                stage_fn=stage_fn,
+                cache_in_ram=cache_in_ram,
+            )
+        )
+        if value_prestaged and val.strength != 1.0:
+            with torch.inference_mode(False), torch.no_grad():
+                out.mul_(val.strength)
+    elif target.device.type == "meta":
+        _require_additive_dtype(target.dtype)
+        with torch.inference_mode(False):
+            out = torch.zeros(target.shape, dtype=target.dtype, device=device)
+    else:
+        out = target
+
+    if not param_plan.updates:
+        return out
+    return _apply_updates(
+        out,
+        param_plan.updates,
+        host=host,
+        tickets=tickets,
+        stream=stream,
+        stage_fn=stage_fn,
+        cache_in_ram=cache_in_ram,
+    )
