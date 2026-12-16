@@ -809,7 +809,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     a_idx = SafetensorsIndex.open(bad_alpha_ckpt)
     bad_alpha_ckpt.unlink()
     with pytest.raises(ValueError, match="1-element scalar"):
-        Adapter.from_state_dict(
+        Adapter(
             {
                 "m.lora_A.weight": a_idx["m.lora_A.weight"],
                 "m.lora_B.weight": a_idx["m.lora_B.weight"],
@@ -817,7 +817,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
             }
         )
     with pytest.raises(ValueError, match="finite"):
-        Adapter.from_state_dict(
+        Adapter(
             {
                 "m.lora_A.weight": torch.zeros(2, 4, dtype=torch.float32),
                 "m.lora_B.weight": torch.zeros(4, 2, dtype=torch.float32),

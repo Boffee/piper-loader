@@ -43,7 +43,7 @@ def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Pat
     )
     base_idx = SafetensorsIndex.open(tmp_path / "base.safetensors")
     lora_idx = SafetensorsIndex.open(tmp_path / "lora.safetensors")
-    adapter = Adapter.from_state_dict(
+    adapter = Adapter(
         {
             "lin.lora_A.weight": lora_idx["lin.lora_A.weight"],
             "lin.lora_B.weight": lora_idx["lin.lora_B.weight"],
@@ -106,7 +106,7 @@ def test_optional_meta_parameter_materialization_and_clear(tmp_path: Path) -> No
     loader.load()
     assert mod.lin.bias.device.type == "meta"
 
-    adapter = Adapter.from_state_dict({"lin.bias": extra_bias})
+    adapter = Adapter({"lin.bias": extra_bias})
     loader.set_adapters([adapter], [1.0])
     assert mod.lin.bias.device.type == "cpu"
     torch.testing.assert_close(mod.lin.bias.data, extra_bias)
@@ -319,7 +319,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     # Apply LoRA in-place onto BOTH direct ConvRotInt8 and transcoded Trellis->ConvRotInt8!
     lora_a = torch.randn(4, 64, dtype=torch.bfloat16) * 0.05
     lora_b = torch.randn(64, 4, dtype=torch.bfloat16) * 0.05
-    adapter = Adapter.from_state_dict(
+    adapter = Adapter(
         {
             "l0.lora_A.weight": lora_a,
             "l0.lora_B.weight": lora_b,

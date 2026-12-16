@@ -186,7 +186,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
         list(stream_slices(s.stem, loader, ids))
 
     # Active adapter targeting offload_slices raises; zero-strength and allow_partial_targets pass.
-    ad = Adapter.from_state_dict(
+    ad = Adapter(
         {
             "layers.0.attn.weight": torch.zeros(64, 64),
             "layers.0.experts.gate_up": torch.zeros(6, 128, 64),
@@ -196,7 +196,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
         loader.set_adapters([ad], [1.0])
     loader.set_adapters([ad], [{"layers.0.attn": 1.0}])
     loader.set_adapters([ad], [0.0])
-    ad_partial = Adapter.from_state_dict(
+    ad_partial = Adapter(
         {"layers.0.experts.gate_up": torch.zeros(6, 128, 64)}, allow_partial_targets=True
     )
     loader.set_adapters([ad_partial], [1.0])
@@ -502,7 +502,7 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
                 with pytest.raises(TypeError, match=r"torch\.Tensor"):
                     list(stream_slices(shell["tied"], ldr, [0]))  # type: ignore[arg-type]
                 with pytest.raises(ValueError, match="offload_slices"):
-                    ldr.set_adapters([Adapter.from_state_dict({"tied.alias_w": torch.zeros(4, 4, 4)})])
+                    ldr.set_adapters([Adapter({"tied.alias_w": torch.zeros(4, 4, 4)})])
 
     # Cross-boundary tie between two offload_slices modules is rejected.
     with torch.device("meta"):

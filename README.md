@@ -40,8 +40,10 @@ online LoRA hot-swapping for **Piper Engine**.
     seamless restore across VRAM/offload modes), `close()`, `views`,
     `slot_map`, `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
-  `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / dense /
-  per-path strength / `meta` / broadcast merge with `adapter_epoch` hot-swap.
+  `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / delta /
+  complete-value (`Adapter(deltas=..., values=...)`, including arbitrary-shape
+  and quantized resident replacement) / per-path strength / `meta` / broadcast
+  merge with `adapter_epoch` hot-swap.
 - **Single-process multi-GPU `CollectiveGroup`:** bridges dynamic `cudart` /
   `amdhip64` FFI (full-mesh P2P enablement, RAII mapped coherent pinned host
   buffers, and Windows WDDM stream flushes) with `piper_kernels.collectives`

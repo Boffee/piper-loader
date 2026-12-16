@@ -41,8 +41,7 @@ from .adapters import (
     Adapter,
     AdapterPlan,
     AdapterStrength,
-    build_adapter_plan,
-    prepare_adapter_plan,
+    plan_adapters,
     release_adapter_plan,
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
@@ -697,13 +696,9 @@ class ModelLoader:
         self._blocks.close_graph_stager()
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
-                torch.cuda.current_stream(self.device).synchronize()
-                self._blocks.sync_streams()
                 for pool in self._slice_pools:
                     pool.sync_streams()
-                self.tickets.sync_all()
-        else:
-            self.tickets.sync_all()
+        self._blocks.quiesce_streams()
         self._blocks.clear_streaming_slots()
 
     def _cleanup_gpu_state(self) -> None:
@@ -742,23 +737,22 @@ class ModelLoader:
         adapters: Sequence[Adapter] | None,
         strengths: Sequence[AdapterStrength] | None,
     ) -> tuple[AdapterPlan, bool]:
-        old_plan = self._adapter_plan
         if adapters is None:
-            return old_plan, False
+            return self._adapter_plan, False
         unsupported: dict[str, str] = {
             **dict.fromkeys(self._table_param_names, "offload_tables"),
             **dict.fromkeys(self._slice_param_names, "offload_slices"),
         }
-        raw_plan = build_adapter_plan(
+        return plan_adapters(
             adapters,
             strengths,
+            host=self.host,
             known_params=frozenset(self._known_params),
             aliases=self._param_aliases,
             unsupported_params=unsupported or None,
+            validate_value=self._blocks.validate_value_target,
+            current_plan=self._adapter_plan,
         )
-        if raw_plan.epoch == old_plan.epoch:
-            return old_plan, False
-        return prepare_adapter_plan(raw_plan, self.host), True
 
     # --- Public lifecycle API -----------------------------------------------
 
@@ -822,7 +816,7 @@ class ModelLoader:
             return
 
         prealloc: dict[int, _Slot] = (
-            self._blocks.prealloc_resident_range(old_k, new_k)
+            self._blocks.prealloc_resident_range(old_k, new_k, plan=self._adapter_plan)
             if new_k > old_k and not changed_pools
             else {}
         )
@@ -900,6 +894,8 @@ class ModelLoader:
         try:
             if had_stager:
                 self._blocks.close_graph_stager()
+            elif self._loaded and self._blocks.is_offloaded:
+                self._blocks.quiesce_streams(invalidate_slots=True)
             if self._loaded and self._blocks.has_resident_slots:
                 self._blocks.refresh_resident_adapters(
                     new_plan,

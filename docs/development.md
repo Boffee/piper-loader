@@ -58,7 +58,7 @@ uvx --from twine==7.0.0 twine check --strict /tmp/piper-loader-dist/*
 | PyO3 extension | 1 | GIL-released Rust↔Python boundary (`_core`) and type stubs | `src/lib.rs`, `src/piper_loader/_core.pyi` |
 | Unified model loader | 2 | `ModelLoader` (`load`, `set_vram_bytes`, `unload`, `close`, `set_adapters`, `rebalance`, `reset_scores`, `offload` / `stream` / `use`, `offload_slices` / `stream_slices` over `SlotDirectory` + `GraphStager` + `cache_scatter_slabs_`, `offload_tables` / `table` with `table_cache_bytes`) over `HostStore` + `TicketRing` + `GraphStager` | `src/piper_loader/{model_loader,_block_pool,_slice_pool}.py` |
 | GPU page cache & packing | 2 | `PageCache` (attention-agnostic read/write paged cache: all-VRAM or inclusive `SlotCache` S3-FIFO with zero-copy `PageStaging`, pageable CPU park/restore on `unload()`, and `close()`) and shared 64B-aligned record packing | `src/piper_loader/{_packing,page_cache}.py` |
-| Quantized & adapters | 2 | `piper-kernels` `QuantizedWeight` transcoding bridge and online multi-LoRA/dense merge | `src/piper_loader/{quantized,adapters}.py` |
+| Quantized & adapters | 2 | `piper-kernels` `QuantizedWeight` transcoding bridge and online multi-LoRA / delta / complete-value merge | `src/piper_loader/{quantized,adapters}.py` |
 | Multi-GPU collectives | 2 | `CollectiveGroup` P2P/`host_mapped` allocation, warmup, WDDM flush, poison/reset lifecycle | `src/piper_loader/collectives.py` |
 | Tests | 3 | Deterministic CPU (`FakeGpuRuntime`) and live CUDA/ROCm GPU contract suites | `tests/test_*.py` |
 

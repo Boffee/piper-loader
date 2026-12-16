@@ -40,6 +40,14 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Breaking (`Adapter`):** Replaced `Adapter.from_state_dict(...)` with direct
+  `Adapter(deltas=None, *, values=None, allow_partial_targets=False, name="")` construction,
+  separating additive `deltas` (LoRA pairs and full-rank non-quantized deltas) from complete
+  parameter `values` (plain tensors, `FileSlice`, or `QuantizedSpec`) with order-independent
+  composition (`values` materialized first, then additive `deltas` broadcast on top), arbitrary
+  shape/dtype/quantized replacement on resident parameters with 1× VRAM lazy base allocation,
+  in-place slot staging for matching-shape/dtype concrete offloaded weights, and truthful live
+  `ModelLoader.vram_bytes` (#71).
 - **Breaking (Unified `ModelLoader`):** Removed `WeightCache` (replaced by
   `ModelLoader(offload_slices=...)` + `stream_slices()` with zero private multi-GB pinned
   host slabs) and updated `PageCache` for `piper-kernels` inclusive-only `SlotCache` (#64).

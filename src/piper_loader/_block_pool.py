@@ -12,13 +12,15 @@ from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from . import _core
-from .adapters import AdapterPlan, StageBatchFn, apply_terms_in_place
+from .adapters import AdapterPlan, StageBatchFn, apply_param_plan
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
 from .host_store import HostStore, TicketRing, current_stream_handle
 from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
+    meta_active_for_spec,
     register_quantized,
+    tensor_storage_bytes,
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
@@ -59,6 +61,7 @@ class _Unit:
 class _Slot:
     raw_by_weight: list[tuple[torch.Tensor, ...]]
     raw_ptrs: tuple[int, ...]
+    base_active_tensors: list[torch.Tensor | None]
     active_tensors: list[torch.Tensor]
     resident: tuple[int, int] | None = None
     in_use: bool = False
@@ -90,13 +93,14 @@ def set_targets(targets: Sequence[_ParamTarget], value: torch.Tensor) -> None:
             parent._buffers[leaf] = value
 
 
+def _placeholder_meta(w: _BoundWeight) -> torch.Tensor:
+    return torch.empty(w.placeholder_shape, dtype=w.placeholder_dtype, device="meta")
+
+
 def _restore_unit_meta(unit: _Unit) -> None:
     with torch.inference_mode(False):
         for w in unit.weights:
-            set_targets(
-                w.targets,
-                torch.empty(w.placeholder_shape, dtype=w.placeholder_dtype, device="meta"),
-            )
+            set_targets(w.targets, _placeholder_meta(w))
 
 
 def _layout_key(weights: Sequence[_BoundWeight]) -> tuple[object, ...]:
@@ -126,26 +130,69 @@ def _streaming_bytes(units: Sequence[_Unit], slots_per_layout: int) -> int:
     return sum(min(slots_per_layout, len(grp)) * grp[0].gpu_bytes for grp in by_layout.values())
 
 
-def _allocate_slot(unit: _Unit, device: torch.device, *, create_events: bool = False) -> _Slot:
+def _alloc_base_weight(
+    w: _BoundWeight, device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    if w.quantized is not None:
+        raw_map, active = allocate_quantized_buffers(w.quantized, device)
+        raws = tuple(raw_map[name] for name in w.quantized.slot_names)
+        return raws, active
+    if w.is_meta:
+        return (), torch.empty(w.shape, dtype=w.dtype, device="meta")
+    buf = torch.empty(w.shape, dtype=w.dtype, device=device)
+    return (buf,), buf
+
+
+def _meta_tensor_for_value(val: CheckpointValue) -> torch.Tensor:
+    if isinstance(val, QuantizedSpec):
+        return meta_active_for_spec(val)
+    return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
+
+
+def _slot_gpu_bytes(unit: _Unit, slot: _Slot, *, is_meta_device: bool) -> int:
+    total = 0
+    for w, base_active, active in zip(
+        unit.weights, slot.base_active_tensors, slot.active_tensors, strict=True
+    ):
+        if base_active is not None:
+            if w.is_meta:
+                if active.device.type != "meta":
+                    total += tensor_storage_bytes(active)
+            else:
+                total += w.gpu_bytes
+        elif is_meta_device or active.device.type != "meta":
+            total += tensor_storage_bytes(active)
+    return total
+
+
+def _allocate_slot(
+    unit: _Unit,
+    device: torch.device,
+    *,
+    create_events: bool = False,
+    plan: AdapterPlan | None = None,
+) -> _Slot:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     raw_ptrs: list[int] = []
+    base_active_tensors: list[torch.Tensor | None] = []
     active_tensors: list[torch.Tensor] = []
     with torch.inference_mode(False):
         for w in unit.weights:
-            if w.quantized is not None:
-                raw_map, active = allocate_quantized_buffers(w.quantized, device)
-                raws = tuple(raw_map[name] for name in w.quantized.slot_names)
+            pp = plan.per_param.get(w.full_name) if plan is not None else None
+            if pp is not None and pp.value is not None:
+                raw_by_weight.append(())
+                base_active_tensors.append(None)
+                active_tensors.append(
+                    _meta_tensor_for_value(pp.value.source)
+                    if device.type == "meta"
+                    else torch.empty((), dtype=w.dtype, device="meta")
+                )
+            else:
+                raws, active = _alloc_base_weight(w, device)
                 raw_by_weight.append(raws)
                 raw_ptrs.extend(int(t.data_ptr()) for t in raws)
+                base_active_tensors.append(active)
                 active_tensors.append(active)
-            elif w.is_meta:
-                raw_by_weight.append(())
-                active_tensors.append(torch.empty(w.shape, dtype=w.dtype, device="meta"))
-            else:
-                buf = torch.empty(w.shape, dtype=w.dtype, device=device)
-                raw_by_weight.append((buf,))
-                raw_ptrs.append(int(buf.data_ptr()))
-                active_tensors.append(buf)
     ready_ev: torch.cuda.Event | None = None
     reader_ev: torch.cuda.Event | None = None
     if create_events and device.type == "cuda":
@@ -155,6 +202,7 @@ def _allocate_slot(unit: _Unit, device: torch.device, *, create_events: bool = F
     return _Slot(
         raw_by_weight=raw_by_weight,
         raw_ptrs=tuple(raw_ptrs),
+        base_active_tensors=base_active_tensors,
         active_tensors=active_tensors,
         ready_event=ready_ev,
         reader_event=reader_ev,
@@ -265,6 +313,7 @@ class _BlockPool:
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
+        self._offload_weights_by_name: dict[str, _BoundWeight] = {}
         self._known_model_mods: frozenset[int] = frozenset()
         self._owned_mem_wids: list[int] = []
 
@@ -296,8 +345,30 @@ class _BlockPool:
             next_uid += 1
         for blk, wlist in offload_blocks:
             if wlist:
-                self._offload_units.append(_make_unit(next_uid, blk, wlist))
+                unit = _make_unit(next_uid, blk, wlist)
+                self._offload_units.append(unit)
+                for w in unit.weights:
+                    self._offload_weights_by_name[w.full_name] = w
                 next_uid += 1
+
+    def validate_value_target(self, param_name: str, val: CheckpointValue) -> None:
+        """Fail fast on adapter `value` entries incompatible with offloaded block layouts."""
+        w = self._offload_weights_by_name.get(param_name)
+        if w is None or w.is_meta:
+            return
+        if w.quantized is not None or isinstance(val, QuantizedSpec):
+            raise ValueError(
+                f"Complete-value adapter entry for offloaded concrete parameter {param_name!r} "
+                "cannot replace or introduce a quantized weight; keep the parameter resident "
+                "(outside offload=) or bind it as a meta (`None`) placeholder."
+            )
+        if tuple(val.shape) != w.shape or val.dtype is not w.dtype:
+            raise ValueError(
+                f"Complete-value adapter entry for offloaded concrete parameter {param_name!r} "
+                f"must match base shape {w.shape} and dtype {w.dtype}; got shape "
+                f"{tuple(val.shape)} and dtype {val.dtype}. Keep the parameter resident "
+                "(outside offload=) for shape- or dtype-changing replacements."
+            )
 
     def track_owned_mem(self, wids: Iterable[int]) -> None:
         self._owned_mem_wids.extend(wids)
@@ -325,7 +396,14 @@ class _BlockPool:
 
     @property
     def current_vram_bytes(self) -> int:
-        return self.vram_for(self._pinned_count)
+        is_meta_dev = self.device.type == "meta"
+        resident_and_pinned = sum(
+            _slot_gpu_bytes(unit, slot, is_meta_device=is_meta_dev)
+            for unit, slot in self._resident_slots.values()
+        )
+        return resident_and_pinned + _streaming_bytes(
+            self._offload_units[self._pinned_count :], self._streaming_slots_per_layout
+        )
 
     @property
     def is_offloaded(self) -> bool:
@@ -410,30 +488,33 @@ class _BlockPool:
         stream: int,
         *,
         stage_fn: StageBatchFn | None = None,
+        cache_in_ram: bool = True,
+        value_prestaged: bool = False,
     ) -> None:
-        active = slot.active_tensors[idx]
-        if w.quantized is not None:
-            raw_map = dict(zip(w.quantized.slot_names, slot.raw_by_weight[idx], strict=True))
-            transcode_staged_on_stream(
-                w.quantized, raw_map, active, host=self.host, validate_cpu=False
-            )
-        terms = plan.per_param.get(w.full_name)
-        if terms:
-            target = (
-                torch.empty(w.shape, dtype=w.dtype, device="meta") if w.is_meta else active
-            )
-            slot.active_tensors[idx] = apply_terms_in_place(
+        pp = plan.per_param.get(w.full_name)
+        if pp is None or pp.value is None:
+            base_active = slot.base_active_tensors[idx]
+            assert base_active is not None, f"Missing base active buffer for {w.full_name!r}."
+            slot.active_tensors[idx] = base_active
+            if w.quantized is not None:
+                raw_map = dict(zip(w.quantized.slot_names, slot.raw_by_weight[idx], strict=True))
+                transcode_staged_on_stream(
+                    w.quantized, raw_map, base_active, host=self.host, validate_cpu=False
+                )
+        if pp is not None:
+            target = slot.base_active_tensors[idx] if value_prestaged else slot.active_tensors[idx]
+            assert target is not None
+            slot.active_tensors[idx] = apply_param_plan(
                 target,
-                terms,
-                is_meta_target=w.is_meta,
+                pp,
+                value_prestaged=value_prestaged,
                 host=self.host,
                 tickets=self.tickets,
                 stream=stream,
                 device=self.device,
                 stage_fn=stage_fn,
+                cache_in_ram=cache_in_ram,
             )
-        elif w.is_meta and active.device.type != "meta":
-            slot.active_tensors[idx] = torch.empty(w.shape, dtype=w.dtype, device="meta")
 
     def _run_post_copy_ops(
         self,
@@ -443,6 +524,8 @@ class _BlockPool:
         *,
         plan: AdapterPlan,
         stage_fn: StageBatchFn | None = None,
+        cache_in_ram: bool = True,
+        prestaged_value_idxs: frozenset[int] | set[int] = frozenset(),
     ) -> None:
         stream_ctx: contextlib.AbstractContextManager[object] = (
             torch.cuda.stream(self._copy_stream_obj)
@@ -451,7 +534,16 @@ class _BlockPool:
         )
         with torch.inference_mode(False), self._device_ctx(), stream_ctx:
             for idx, w in enumerate(unit.weights):
-                self._apply_weight_post_copy(w, idx, slot, plan, stream, stage_fn=stage_fn)
+                self._apply_weight_post_copy(
+                    w,
+                    idx,
+                    slot,
+                    plan,
+                    stream,
+                    stage_fn=stage_fn,
+                    cache_in_ram=cache_in_ram,
+                    value_prestaged=idx in prestaged_value_idxs,
+                )
 
     @staticmethod
     def _install_slot(unit: _Unit, slot: _Slot) -> None:
@@ -477,13 +569,18 @@ class _BlockPool:
                 slot = (
                     preallocated[unit.unit_id]
                     if preallocated is not None and unit.unit_id in preallocated
-                    else _allocate_slot(unit, self.device)
+                    else _allocate_slot(unit, self.device, plan=plan)
                 )
                 allocated.append((unit, slot))
-                wids.extend(unit.flat_weight_ids)
-                ptrs.extend(slot.raw_ptrs)
+                for idx, w in enumerate(unit.weights):
+                    raws = slot.raw_by_weight[idx]
+                    if not raws:
+                        continue
+                    for wid, buf in zip(w.weight_ids, raws, strict=True):
+                        wids.append(wid)
+                        ptrs.append(int(buf.data_ptr()))
 
-            if self.device.type != "meta":
+            if self.device.type != "meta" and wids:
                 ticket = self.host.transfer_batch_to_gpu(
                     wids, ptrs, stream=stream, tickets=self.tickets, cache_in_ram=cache_in_ram
                 )
@@ -491,7 +588,9 @@ class _BlockPool:
                     self.tickets.sync_host(ticket)
             for unit, slot in allocated:
                 if self.device.type != "meta":
-                    self._run_post_copy_ops(unit, slot, stream, plan=plan)
+                    self._run_post_copy_ops(
+                        unit, slot, stream, plan=plan, cache_in_ram=cache_in_ram
+                    )
                 self._install_slot(unit, slot)
                 self._resident_slots[unit.unit_id] = (unit, slot)
             self._sync_compute_stream()
@@ -513,7 +612,7 @@ class _BlockPool:
         self._graph_stager = _core.GraphStager(self.host._raw, dev_id)
         self._graph_bounce = (b0, b1)
 
-    def _invalidate_idle_slots(self, *, clear_readers: bool = False) -> None:
+    def invalidate_idle_slots(self, *, clear_readers: bool = False) -> None:
         with self._slot_lock:
             for pool in self._slots_by_layout.values():
                 for s in pool:
@@ -530,7 +629,7 @@ class _BlockPool:
             if stager is not None:
                 stager.close()
         finally:
-            self._invalidate_idle_slots(clear_readers=True)
+            self.invalidate_idle_slots(clear_readers=True)
             with self._slot_lock:
                 self._graph_captured = False
                 self._was_capturing = False
@@ -611,11 +710,13 @@ class _BlockPool:
         self._pinned_count = pinned_count
         self._streamed_by_mod_id = {id(u.module): u for u in self._offload_units[pinned_count:]}
 
-    def prealloc_resident_range(self, old_k: int, new_k: int) -> dict[int, _Slot]:
+    def prealloc_resident_range(
+        self, old_k: int, new_k: int, *, plan: AdapterPlan
+    ) -> dict[int, _Slot]:
         prealloc: dict[int, _Slot] = {}
         with self._device_ctx():
             for unit in self._offload_units[old_k:new_k]:
-                prealloc[unit.unit_id] = _allocate_slot(unit, self.device)
+                prealloc[unit.unit_id] = _allocate_slot(unit, self.device, plan=plan)
         return prealloc
 
     def resize_units(
@@ -639,11 +740,16 @@ class _BlockPool:
             )
         self._setup_overflow_slots(self._offload_units[new_k:])
 
-    def sync_streams(self) -> None:
+    def quiesce_streams(self, *, invalidate_slots: bool = False) -> None:
         with self._device_ctx():
-            for stream_obj in (self._copy_stream_obj, self._host_stream_obj):
-                if stream_obj is not None:
-                    stream_obj.synchronize()
+            if self.device.type == "cuda":
+                torch.cuda.current_stream(self.device).synchronize()
+                for stream_obj in (self._copy_stream_obj, self._host_stream_obj):
+                    if stream_obj is not None:
+                        stream_obj.synchronize()
+            self.tickets.sync_all()
+        if invalidate_slots:
+            self.invalidate_idle_slots(clear_readers=True)
 
     def clear_streaming_slots(self) -> None:
         self._slots_by_layout.clear()
@@ -680,9 +786,12 @@ class _BlockPool:
             owned.clear()
         return stager, wids
 
-    def _collect_dirty_resident_units(
-        self, dirty_params: frozenset[str] | set[str]
+    def _prepare_dirty_resident_units(
+        self,
+        new_plan: AdapterPlan,
+        dirty_params: frozenset[str] | set[str],
     ) -> tuple[list[int], list[int], list[tuple[_Unit, _Slot, list[int]]]]:
+        is_meta_dev = self.device.type == "meta"
         wids: list[int] = []
         ptrs: list[int] = []
         dirty_units: list[tuple[_Unit, _Slot, list[int]]] = []
@@ -692,6 +801,30 @@ class _BlockPool:
                 if w.full_name not in dirty_params:
                     continue
                 dirty_idxs.append(idx)
+                pp = new_plan.per_param.get(w.full_name)
+                if pp is not None and pp.value is not None:
+                    # Release unused base/prior GPU buffers before materializing the replacement.
+                    ph = _meta_tensor_for_value(pp.value.source) if is_meta_dev else _placeholder_meta(w)
+                    slot.raw_by_weight[idx] = ()
+                    slot.base_active_tensors[idx] = None
+                    slot.active_tensors[idx] = ph
+                    set_targets(w.targets, ph)
+                    continue
+                base_active = slot.base_active_tensors[idx]
+                if base_active is None:
+                    # Drop the outgoing replacement tensor before lazily restoring base storage.
+                    meta_ph = _placeholder_meta(w)
+                    slot.active_tensors[idx] = meta_ph
+                    set_targets(w.targets, meta_ph)
+                    raws, base_active = _alloc_base_weight(w, self.device)
+                    slot.raw_by_weight[idx] = raws
+                    slot.base_active_tensors[idx] = base_active
+                    slot.active_tensors[idx] = base_active
+                elif is_meta_dev:
+                    slot.active_tensors[idx] = base_active
+                if is_meta_dev:
+                    set_targets(w.targets, slot.active_tensors[idx])
+                    continue
                 for wid, buf in zip(w.weight_ids, slot.raw_by_weight[idx], strict=True):
                     wids.append(wid)
                     ptrs.append(int(buf.data_ptr()))
@@ -707,10 +840,12 @@ class _BlockPool:
         cache_in_ram: bool,
     ) -> None:
         dirty_params = affected_params | self._dirty_resident_params
-        wids, ptrs, dirty_units = self._collect_dirty_resident_units(dirty_params)
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
         with torch.inference_mode(False), self._device_ctx():
+            wids, ptrs, dirty_units = self._prepare_dirty_resident_units(new_plan, dirty_params)
+            if self.device.type == "meta":
+                return
             stream = self._compute_stream()
             if wids:
                 ticket = self.host.transfer_batch_to_gpu(
@@ -721,7 +856,9 @@ class _BlockPool:
             for unit, slot, dirty_idxs in dirty_units:
                 for idx in dirty_idxs:
                     w = unit.weights[idx]
-                    self._apply_weight_post_copy(w, idx, slot, new_plan, stream)
+                    self._apply_weight_post_copy(
+                        w, idx, slot, new_plan, stream, cache_in_ram=cache_in_ram
+                    )
                     set_targets(w.targets, slot.active_tensors[idx])
             self._sync_compute_stream()
 
@@ -748,7 +885,7 @@ class _BlockPool:
         )
         if not new_capture:
             return
-        self._invalidate_idle_slots(clear_readers=True)
+        self.invalidate_idle_slots(clear_readers=True)
         with self._slot_lock:
             self._graph_captured = True
             self._was_capturing = True
@@ -769,7 +906,7 @@ class _BlockPool:
                 with self._slot_lock:
                     self._was_capturing = False
         elif self._graph_captured:
-            self._invalidate_idle_slots(clear_readers=True)
+            self.invalidate_idle_slots(clear_readers=True)
 
     def exit_stream_scope(self, *, exc_active: bool) -> None:
         with self._slot_lock:
@@ -802,7 +939,7 @@ class _BlockPool:
         if self._graph_captured:
             # Keep `has_reader` intact while still inside an active capture so sequential
             # `stream()` loops sharing a layout still wait for prior readers on `comp_s`.
-            self._invalidate_idle_slots(clear_readers=not copy_capturing)
+            self.invalidate_idle_slots(clear_readers=not copy_capturing)
 
     def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_Slot, bool]:
         """Atomically claim a cache hit or reserve an idle slot for staging."""
@@ -848,6 +985,35 @@ class _BlockPool:
             protected.add(id(slot))
             return slot
 
+    def _build_stage_batch(
+        self, unit: _Unit, slot: _Slot, plan: AdapterPlan
+    ) -> tuple[Sequence[int], Sequence[int], set[int]]:
+        if not plan.per_param:
+            return unit.flat_weight_ids, slot.raw_ptrs, set()
+        wids: list[int] = []
+        ptrs: list[int] = []
+        prestaged: set[int] = set()
+        changed = False
+        for idx, w in enumerate(unit.weights):
+            raws = slot.raw_by_weight[idx]
+            if not raws:
+                continue
+            pp = plan.per_param.get(w.full_name)
+            if pp is not None and pp.value is not None:
+                assert pp.value.wid is not None
+                assert len(raws) == 1
+                wids.append(pp.value.wid)
+                ptrs.append(int(raws[0].data_ptr()))
+                prestaged.add(idx)
+                changed = True
+            else:
+                for wid, buf in zip(w.weight_ids, raws, strict=True):
+                    wids.append(wid)
+                    ptrs.append(int(buf.data_ptr()))
+        if not changed:
+            return unit.flat_weight_ids, slot.raw_ptrs, set()
+        return wids, ptrs, prestaged
+
     def _stage_slot(
         self,
         slot: _Slot,
@@ -869,20 +1035,26 @@ class _BlockPool:
                 if not capturing and self._graph_captured and self._capture_fork_event is not None:
                     self._capture_fork_event.record(torch.cuda.current_stream(self.device))
                     self._copy_stream_obj.wait_event(self._capture_fork_event)
+            stage_wids, stage_ptrs, prestaged = self._build_stage_batch(unit, slot, plan)
             if capturing:
-                self._graph_stage_batch(unit.flat_weight_ids, slot.raw_ptrs, copy_s)
-                self._run_post_copy_ops(
-                    unit, slot, copy_s, plan=plan, stage_fn=self._graph_stage_batch
-                )
-            else:
+                self._graph_stage_batch(stage_wids, stage_ptrs, copy_s)
+            elif stage_wids:
                 self.host.transfer_batch_to_gpu(
-                    unit.flat_weight_ids,
-                    slot.raw_ptrs,
+                    stage_wids,
+                    stage_ptrs,
                     stream=copy_s,
                     tickets=self.tickets,
                     cache_in_ram=cache_in_ram,
                 )
-                self._run_post_copy_ops(unit, slot, copy_s, plan=plan)
+            self._run_post_copy_ops(
+                unit,
+                slot,
+                copy_s,
+                plan=plan,
+                stage_fn=self._graph_stage_batch if capturing else None,
+                cache_in_ram=cache_in_ram,
+                prestaged_value_idxs=prestaged,
+            )
             if self._copy_stream_obj is not None and slot.ready_event is not None:
                 slot.ready_event.record(self._copy_stream_obj)
                 if wait_compute:
@@ -979,7 +1151,7 @@ class _BlockPool:
                 self._was_capturing = False
                 outside_scope = self._graph_captured and self._stream_scope_depth == 0
             if outside_scope:
-                self._invalidate_idle_slots(clear_readers=True)
+                self.invalidate_idle_slots(clear_readers=True)
                 return ()
             return prefetch_units
         eff_prefetch = prefetch_units if allow_capture_prefetch else ()
