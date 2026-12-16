@@ -36,9 +36,10 @@ online LoRA hot-swapping for **Piper Engine**.
     full VRAM or GPU-driven `SlotCache` (`policy="s3_fifo"`).
     Packs all fields of each page into one contiguous 64B-aligned `TieredSlab`
     for single-burst PCIe UVA transfers, exposing `load(vram_bytes=...)`,
-    non-destructive `unload()` (parks live pages in pageable CPU RAM for
-    seamless restore across VRAM/offload modes), `close()`, `views`,
-    `slot_map`, `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
+    `unload(preserve=False)` (frees all GPU/CPU buffers directly by default, or
+    saves live pages in pageable CPU RAM with `preserve=True` for seamless
+    restore across VRAM/offload modes), `views`, `slot_map`,
+    `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / delta /
   complete-value (`Adapter(deltas=..., values=...)`, including arbitrary-shape

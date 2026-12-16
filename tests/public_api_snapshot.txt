@@ -139,15 +139,13 @@ class PageCache:
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
   def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, device: torch.device | str = 'cuda') -> None
   def allocate_staging(self, num_pages: int = 1) -> PageStaging
-  def close(self) -> None
   def fetch(self, page_ids: torch.Tensor) -> torch.Tensor
   def load(self, *, vram_bytes: int | None = None) -> Self
   def put(self, page_ids: torch.Tensor, sources: PageStaging | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
   def reset(self) -> None
-  def unload(self) -> None
+  def unload(self, *, preserve: bool = False) -> None
   property full_vram_bytes -> int
   property host_bytes -> int
-  property is_closed -> bool
   property is_loaded -> bool
   property is_offloaded -> bool
   property max_active -> int
