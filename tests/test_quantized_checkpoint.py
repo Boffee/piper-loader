@@ -24,12 +24,12 @@ from piper_loader import (
     HostStore,
     ModelLoader,
     QuantizedSpec,
-    RowTable,
     SafetensorsIndex,
     TicketRing,
     decode_checkpoint_quantization,
     encode_checkpoint_quantization,
     fold_quantized_checkpoint,
+    lookup_rows,
     open_checkpoint,
     prepare_quantized_export,
     stack_checkpoint_values,
@@ -734,10 +734,27 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
         else None
     )
 
+    rt = GpuRuntime.fake()
+    ring = TicketRing(rt, device="cpu")
+    cat_bs = FileSlice.cat(bs_slices, dim=0)
     for direct_io in (True, False):
-        with RowTable(bs_slices, direct_io=direct_io, cache_bytes=1024) as table:
-            bs_rows = table.index_select(idx)
-            assert bs_rows.shape == (9, 80) and table.row_bytes == 80 and table.stats.deduped_rows == 1
+        host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0, direct_io=direct_io)
+        with torch.device("meta"):
+            emb = nn.Module()
+            emb.register_buffer("weight", torch.empty((128, 80), dtype=torch.uint8, device="meta"))
+        with ModelLoader(
+            emb,
+            {"weight": cat_bs},
+            host=host,
+            device="cpu",
+            offload_tables=(emb,),
+            table_cache_bytes=1024,
+            tickets=ring,
+        ) as loader:
+            loader.load(vram_bytes=loader.min_vram_bytes)
+            bs_rows = lookup_rows(emb, loader, idx)
+            tstats = loader.table_stats
+            assert tstats is not None and bs_rows.shape == (9, 80) and tstats.deduped_rows == 1
             assert torch.equal(bs_rows, ref_bs[idx])
             gathered = ConvRotTrellisTensor.from_storage(
                 {"bitstreams": bs_rows, "block_scales": all_bscales[idx], "scale": all_scales[idx]},
@@ -746,4 +763,5 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
             assert gathered.shape == (9, 128) and "row_offsets" not in gathered.as_storage()[0]
             if ref_deq is not None:
                 assert torch.equal(gathered.to("cuda").dequantize(), ref_deq)
+            loader.close()
 

@@ -19,10 +19,12 @@ from piper_loader import (
     HostStore,
     ModelLoader,
     QuantizedSpec,
-    RowTable,
     SafetensorsIndex,
+    TableStats,
     TicketRing,
+    lookup_rows,
     stream,
+    stream_rows,
     use,
 )
 from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_host, save_file
@@ -1434,7 +1436,7 @@ def _assert_offload_table_validation(opened: dict[str, object], host: HostStore)
 
 
 def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp_path: Path) -> None:
-    """`offload_tables` auto-excludes tables from `offload`, returns `RowTable`, and cleans up on unload/close."""
+    """`offload_tables` auto-excludes tables from `offload`, participates in `vram_bytes`, and cleans up."""
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader import open_checkpoint, prepare_quantized_export
 
@@ -1464,23 +1466,35 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     )
 
     proj_bytes = ref.layers[0].proj.weight.nbytes
-    assert loader.resident_bytes == ref.stem.weight.nbytes
-    assert loader.full_vram_bytes == ref.stem.weight.nbytes + 3 * proj_bytes
-    assert loader.min_vram_bytes == ref.stem.weight.nbytes + proj_bytes
+    q_ple_bytes = sum(t.nbytes for t in q_ple.as_storage()[0].values())
+    tables_full = ref.layers[0].ple.weight.nbytes + q_ple_bytes + ref.layers[2].ple.weight.nbytes
+    assert (loader.resident_bytes, loader.min_vram_bytes, loader.full_vram_bytes) == (
+        ref.stem.weight.nbytes,
+        ref.stem.weight.nbytes + proj_bytes,
+        ref.stem.weight.nbytes + 3 * proj_bytes + tables_full,
+    )
     assert all(f"layers.{i}.ple.weight" in loader.bound_names for i in range(3))
 
     loader.load(vram_bytes=loader.min_vram_bytes)
+    tstats = loader.table_stats
+    assert isinstance(tstats, TableStats) and (tstats.num_tables, tstats.pinned_tables, tstats.streamed_tables) == (
+        3,
+        0,
+        3,
+    )
     ids = torch.tensor([0, 5, 11], dtype=torch.int64)
-    for i, layer in enumerate(shell.layers):
+    ples = [layer.ple for layer in shell.layers]
+    refs = [ref.layers[0].ple.weight[ids], q_ple.dequantize()[ids], ref.layers[2].ple.weight[ids]]
+    for layer, ple, expected in zip(shell.layers, stream_rows(ples, loader, ids), refs, strict=True):
         assert layer.ple.weight.device.type == "meta"
-        tbl = loader.table(layer.ple)
-        assert isinstance(tbl, RowTable)
-        got = tbl.gather(ids)
-        if i == 1:
-            assert isinstance(tbl.index_select(ids), ConvRotInt8Tensor)
-            torch.testing.assert_close(got, q_ple.dequantize()[ids])
-        else:
-            assert torch.equal(got, ref.layers[i].ple.weight[ids])
+        torch.testing.assert_close(ple, expected)
+
+    loader.set_vram_bytes(None)
+    assert not loader.is_offloaded and loader.table_stats is not None
+    assert (loader.table_stats.pinned_tables, loader.table_stats.streamed_tables) == (3, 0)
+    assert isinstance(shell.layers[1].ple.weight, ConvRotInt8Tensor)
+    for ple, expected in zip(stream_rows(ples, loader, ids), refs, strict=True):
+        torch.testing.assert_close(ple, expected)
 
     x = torch.randn(2, 64)
     h, h_ref = shell.stem(x), ref.stem(x)
@@ -1491,19 +1505,17 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     with pytest.raises(ValueError, match="offload_tables"):
         loader.set_adapters([Adapter({"layers.0.ple.weight": torch.zeros(16, 64)})], [1.0])
     loader.set_adapters(
-        [Adapter({"layers.0.ple.weight": torch.zeros(16, 64)}, allow_partial_targets=True)],
-        [1.0],
+        [Adapter({"layers.0.ple.weight": torch.zeros(16, 64)}, allow_partial_targets=True)], [1.0]
     )
-    with pytest.raises(ValueError, match="not registered in offload_tables"):
-        loader.table(shell.stem)
+    with pytest.raises(ValueError, match="does not belong"):
+        lookup_rows(nn.Embedding(4, 4), loader, ids[:1])
 
-    tbl0 = loader.table(shell.layers[0].ple)
     loader.unload()
-    assert not tbl0.is_closed
+    assert shell.layers[0].ple.weight.device.type == "meta" and loader.table_stats is not None
+    assert loader.table_stats.pinned_tables == 0
     loader.close()
-    assert tbl0.is_closed
     with pytest.raises(RuntimeError, match="closed"):
-        loader.table(shell.layers[0].ple)
+        lookup_rows(shell.layers[0].ple, loader, ids)
     _assert_offload_table_validation(dict(opened.items()), host)
 
 
@@ -1547,20 +1559,25 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
     with ModelLoader(
         s_one, idx, host=host, device="cpu", offload_tables=(s_one.big_tbl,), table_cache_bytes=8192, tickets=ring
     ) as ldr_one:
-        ldr_one.load()
-        tbl = ldr_one.table(s_one.big_tbl)
-        cap = tbl.stats.cache_capacity_rows
+        ldr_one.load(vram_bytes=ldr_one.min_vram_bytes)
+        st = ldr_one.table_stats
+        assert st is not None
+        cap = st.cache_capacity_rows
         assert 0 < cap < 256
         q = torch.tensor([0, 3, 7, 15], dtype=torch.int64)
-        assert torch.equal(tbl.gather(q), ref.big_tbl.weight[q])
-        assert tbl.stats.disk_reads == 4
-        assert torch.equal(tbl.gather(q), ref.big_tbl.weight[q])
-        assert tbl.stats.disk_reads == 4 and tbl.stats.cache_hits == 4
+        assert torch.equal(lookup_rows(s_one.big_tbl, ldr_one, q), ref.big_tbl.weight[q])
+        assert ldr_one.table_stats is not None and ldr_one.table_stats.disk_reads == 4
+        assert torch.equal(lookup_rows(s_one.big_tbl, ldr_one, q), ref.big_tbl.weight[q])
+        st2 = ldr_one.table_stats
+        assert st2 is not None and st2.disk_reads == 4 and st2.cache_hits == 4
         ldr_one.unload()
-        assert tbl.stats.cache_cached_rows == 0 and tbl.stats.cache_capacity_rows == cap
-        ldr_one.load()
-        assert torch.equal(tbl.gather(q[:2]), ref.big_tbl.weight[q[:2]])
-        assert tbl.stats.disk_reads == 6 and tbl.stats.cache_cached_rows == 2
+        st3 = ldr_one.table_stats
+        assert st3 is not None and st3.cache_cached_rows == 0 and st3.cache_capacity_rows == cap
+        ldr_one.load(vram_bytes=ldr_one.min_vram_bytes)
+        assert torch.equal(lookup_rows(s_one.big_tbl, ldr_one, q[:2]), ref.big_tbl.weight[q[:2]])
+        st4 = ldr_one.table_stats
+        assert st4 is not None and st4.disk_reads == 6 and st4.cache_cached_rows == 2
+        ldr_one.close()
 
     # Meta device validates table_cache_bytes without eagerly allocating RAM or pinned staging.
     with torch.device("meta"):
@@ -1570,12 +1587,13 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
         s_meta, idx, host=host, device="meta",
         offload_tables=(s_meta.big_tbl,), table_cache_bytes=512 << 20, tickets=ring,
     ) as ldr_meta:
-        assert ldr_meta.table(s_meta.big_tbl).stats.cache_capacity_rows == 0
+        assert ldr_meta.table_stats is not None and ldr_meta.table_stats.cache_capacity_rows == 0
         assert rt.fake_stats()["registered_regions"] == regs_before
+        ldr_meta.close()
 
 
-def test_model_loader_table_cache_bytes_proportional_split_dense_and_quantized(tmp_path: Path) -> None:
-    """Multi-table `table_cache_bytes` splits proportionally by disk size for dense and quantized tables."""
+def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path: Path) -> None:
+    """Same-`row_bytes` tables share one unified cache; distinct `row_bytes` groups split proportionally."""
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader import open_checkpoint, prepare_quantized_export
 
@@ -1596,11 +1614,20 @@ def test_model_loader_table_cache_bytes_proportional_split_dense_and_quantized(t
         offload_tables=(s_two.big_tbl, s_two.small_tbl),
         table_cache_bytes=total_budget, tickets=ring,
     ) as ldr_two:
-        big_cap = ldr_two.table(s_two.big_tbl).stats.cache_capacity_rows
-        small_cap = ldr_two.table(s_two.small_tbl).stats.cache_capacity_rows
-        assert big_cap > 0 and small_cap > 0
-        assert 3.5 <= big_cap / small_cap <= 4.5
-        assert (big_cap + small_cap) * 128 < total_budget
+        ldr_two.load(vram_bytes=ldr_two.min_vram_bytes)
+        st_two = ldr_two.table_stats
+        assert st_two is not None and st_two.open_files == 1
+        assert 0 < st_two.cache_capacity_rows * 128 < total_budget
+        q = torch.tensor([0, 5, 11], dtype=torch.int64)
+        outs = list(stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q))
+        assert torch.equal(outs[0], ref.big_tbl.weight[q])
+        assert torch.equal(outs[1], ref.small_tbl.weight[q])
+        # Repeat hits the shared unified cache for both tables.
+        outs2 = list(stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q))
+        assert torch.equal(outs2[0], ref.big_tbl.weight[q])
+        assert torch.equal(outs2[1], ref.small_tbl.weight[q])
+        assert ldr_two.table_stats is not None and ldr_two.table_stats.cache_hits == 6
+        ldr_two.close()
 
     q_big = ConvRotInt8Tensor.from_hp(ref.big_tbl.weight.detach(), group_size=64)
     q_weights: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
@@ -1616,14 +1643,15 @@ def test_model_loader_table_cache_bytes_proportional_split_dense_and_quantized(t
         offload_tables=(s_q.big_tbl, s_q.small_tbl),
         table_cache_bytes=8192, tickets=ring,
     ) as ldr_q:
-        ldr_q.load()
-        t_q, t_d = ldr_q.table(s_q.big_tbl), ldr_q.table(s_q.small_tbl)
-        assert t_q.stats.cache_capacity_rows > 0 and t_d.stats.cache_capacity_rows > 0
+        ldr_q.load(vram_bytes=ldr_q.min_vram_bytes)
+        assert ldr_q.table_stats is not None and ldr_q.table_stats.cache_capacity_rows > 0
         q_ids = torch.tensor([1, 4], dtype=torch.int64)
-        torch.testing.assert_close(t_q.gather(q_ids), q_big.dequantize()[q_ids])
-        reads_q = t_q.stats.disk_reads
-        torch.testing.assert_close(t_q.gather(q_ids), q_big.dequantize()[q_ids])
-        assert t_q.stats.disk_reads == reads_q and t_q.stats.cache_hits == 2
+        torch.testing.assert_close(lookup_rows(s_q.big_tbl, ldr_q, q_ids), q_big.dequantize()[q_ids])
+        reads_q = ldr_q.table_stats.disk_reads
+        torch.testing.assert_close(lookup_rows(s_q.big_tbl, ldr_q, q_ids), q_big.dequantize()[q_ids])
+        st_q = ldr_q.table_stats
+        assert st_q is not None and st_q.disk_reads == reads_q and st_q.cache_hits == 2
+        ldr_q.close()
 
 
 def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) -> None:
@@ -1815,7 +1843,7 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
 
 @GPU
 def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path) -> None:
-    """Live GPU test for ModelLoader(offload_tables=...) returning RowTable for dense and quantized tables."""
+    """Live GPU test for ModelLoader(offload_tables=...) with stream_rows and lookup_rows."""
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader import open_checkpoint, prepare_quantized_export
 
@@ -1847,29 +1875,25 @@ def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path
     loader.load(vram_bytes=loader.min_vram_bytes)
     ids = torch.tensor([1, 7, 19, 31], dtype=torch.int64)
 
-    t_dense = loader.table(shell.layers[0].ple)
-    st_d = t_dense.alloc_staging(len(ids))
-    t_dense.index_select_async(ids, out=st_d).wait()
-    got_d = t_dense.materialize(st_d)
+    got_list = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
+    got_d, got_q = got_list
     assert got_d.device == torch.device("cuda:0")
     assert torch.equal(got_d.cpu(), ref.layers[0].ple.weight[ids])
-
-    t_quant = loader.table(shell.layers[1].ple)
-    st_q = t_quant.alloc_staging(len(ids))
-    t_quant.index_select_async(ids, out=st_q).wait()
-    assert isinstance(st_q, ConvRotInt8Tensor)
-    got_q = t_quant.materialize(st_q)
     assert got_q.device == torch.device("cuda:0") and got_q.dtype == torch.bfloat16
     torch.testing.assert_close(got_q.cpu(), q_ple.dequantize()[ids])
 
+    got_d2 = lookup_rows(shell.layers[0].ple, loader, ids.to("cuda:0"))
+    got_q2 = lookup_rows(shell.layers[1].ple, loader, ids.to("cuda:0"))
+    assert torch.equal(got_d2.cpu(), ref.layers[0].ple.weight[ids])
+    torch.testing.assert_close(got_q2.cpu(), q_ple.dequantize()[ids])
+
     loader.unload()
-    assert loader.vram_bytes == 0 and t_dense.vram_bytes == 0 and t_quant.vram_bytes == 0
+    assert loader.vram_bytes == 0
     loader.close()
-    assert t_dense.is_closed and t_quant.is_closed
 
 
 def test_model_loader_unload_after_close_and_resident_capture_without_host_func(tmp_path: Path) -> None:
-    """P1 #5 + P2 #9: unload() after close(), externally closed RowTable, and resident capture w/o host_func."""
+    """unload() after close() and resident capture without host_func stay safe."""
     torch.manual_seed(208)
     ref = _HybridPleModel(n_layers=2, dim=64, vocab=16)
     ckpt = tmp_path / "ple_close.safetensors"
@@ -1887,17 +1911,6 @@ def test_model_loader_unload_after_close_and_resident_capture_without_host_func(
         ldr1.close()
     assert ldr1.is_closed and not ldr1.is_loaded
     ldr1.unload()
-
-    with torch.device("meta"):
-        s2 = _HybridPleModel(n_layers=2, dim=64, vocab=16)
-    ldr2 = ModelLoader(
-        s2, idx, host=host, device="cpu", offload=(s2.layers,), offload_tables=[s2.layers[0].ple], tickets=ring
-    )
-    ldr2.load(vram_bytes=ldr2.min_vram_bytes)
-    ldr2.table(s2.layers[0].ple).close()
-    ldr2.unload()
-    assert not ldr2.is_loaded
-    ldr2.close()
 
     rt._raw.fake_set_supports_host_func(False)
     with torch.device("meta"):

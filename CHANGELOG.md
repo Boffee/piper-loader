@@ -6,6 +6,27 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Breaking (`offload_tables` / `RowTable`):** Replaced standalone `RowTable`,
+  `RowTableStats`, `GatherTicket`, and `ModelLoader.table(module)` with a
+  unified internal `_TablePool` (`TablePool` in Rust + `GraphStager.stage_table`
+  Host Nodes) and symmetric high-level helpers `stream_rows(tables, loader, ids)`,
+  `lookup_rows(table, loader, ids)`, and `ModelLoader.table_stats -> TableStats | None`
+  (#77):
+  - All `offload_tables` share one `AsyncPageReader`, one deduplicated shard FD
+    map, unified per-`row_bytes` `S3FifoRowCache` pools (proportional split across
+    distinct `row_bytes` groups), and one shared `GraphStager` Host-Node engine
+    driving both eager 1-ahead prefetch and monolithic CUDA/HIP Graph capture
+    through a single 2-slot pinned bounce pair (zero per-table threads, `io_uring`
+    rings, or duplicate pinned staging buffers).
+  - `offload_tables` now participate in `ModelLoader`'s single `vram_bytes`
+    budget (`load(vram_bytes=None)` pins tables GPU-resident; tighter budgets
+    spill tables first before blocks and `offload_slices`; `set_vram_bytes()`
+    transitions smoothly in both directions).
+  - Offloaded dense and fixed-row quantized (`ConvRotInt8Tensor`, uniform
+    `ConvRotTrellisTensor`) tables capture natively inside one monolithic
+    CUDA/HIP Graph via `GraphStager` Host Nodes with 1-DMA H2D per captured shape
+    and captured `dequantize()`, supporting dynamic GPU `ids` across replays
+    without recapture.
 - **Breaking (`PageCache`):** Changed `PageCache.unload(*, preserve: bool = False)` to free VRAM,
   pinned-host, and any previously saved CPU buffers with zero CPU allocation or copy by default
   (matching `ModelLoader.unload()`), while keeping opt-in pageable CPU preservation via

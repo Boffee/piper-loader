@@ -16,17 +16,19 @@ from torch import nn
 from ._block_pool import (
     _BlockPool,
     _BoundWeight,
-    _ParamTarget,
     _Slot,
     bind_weight,
-    set_targets,
     unwrap_module,
+)
+from ._packing import (
+    ParamTarget as _ParamTarget,
 )
 from ._packing import (
     require_bool,
     require_finite_float,
     require_nonneg_int,
     require_pos_int,
+    set_targets,
     validate_id_tensor,
 )
 from ._slice_pool import (
@@ -37,6 +39,13 @@ from ._slice_pool import (
     plan_pool_budgets,
     validate_pinned_slices,
 )
+from ._table_pool import (
+    TableStats,
+    _TableEntry,
+    _TablePool,
+    eval_standalone_table_module,
+    validate_table_ids,
+)
 from .adapters import (
     Adapter,
     AdapterPlan,
@@ -46,7 +55,6 @@ from .adapters import (
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
 from .host_store import HostStore, TicketRing, resolve_device, resolve_ticket_ring
-from .row_table import RowTable
 
 WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
 _OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tbl", idx)
@@ -64,17 +72,7 @@ class ModelLoaderStats:
     evictions: int
 
 
-@dataclass(slots=True)
-class _TableBinding:
-    module: nn.Module
-    param_name: str
-    targets: tuple[_ParamTarget, ...]
-    placeholder_shape: tuple[int, ...]
-    placeholder_dtype: torch.dtype
-    table: RowTable
-
-
-def _close_all_best_effort(objs: Iterable[_SlicePool | RowTable]) -> None:
+def _close_all_best_effort(objs: Iterable[_SlicePool | _TablePool]) -> None:
     first_err: BaseException | None = None
     for obj in objs:
         try:
@@ -208,29 +206,6 @@ def _collect_tied_targets(
     return tuple(targets)
 
 
-def _table_disk_bytes(src: FileSlice | QuantizedSpec) -> int:
-    if isinstance(src, FileSlice):
-        return src.nbytes
-    return sum(s.nbytes for s in src.storage.values() if isinstance(s, FileSlice))
-
-
-def _plan_table_cache_budgets(weights: Sequence[int], total_bytes: int) -> list[int]:
-    n = len(weights)
-    if n == 0 or total_bytes == 0:
-        return [0] * n
-    if n == 1:
-        return [total_bytes]
-    total_w = sum(weights)
-    if total_w <= 0:
-        return [0] * n
-    alloc = [(total_bytes * w) // total_w for w in weights]
-    rem = total_bytes - sum(alloc)
-    if rem > 0:
-        for i in sorted(range(n), key=lambda idx: (-weights[idx], idx))[:rem]:
-            alloc[i] += 1
-    return alloc
-
-
 class ModelLoader:
     """Module-first weight loader with hybrid VRAM residency, `vram_bytes`, and `unload()`.
 
@@ -246,12 +221,13 @@ class ModelLoader:
     - Modules in `offload_slices` auto-group by schema into GPU-indexed EWMA
       slice pools (auto-excluded from enclosing `offload` blocks) backed by
       `HostStore` + `GraphStager` + `SlotDirectory`, accessed via :func:`stream_slices`.
-    - Modules in `offload_tables` bind 0-VRAM disk-backed :class:`RowTable`s
-      (auto-excluded from enclosing `offload` blocks) retrieved via :meth:`table`,
-      with optional total S3-FIFO host RAM row cache budget `table_cache_bytes`
-      distributed proportionally by table disk size and cleared on `unload()`.
-    - `load(vram_bytes=None)` pins every non-table weight onto `device` with zero
-      per-block forward overhead (100% CUDA/HIP Graph safe).
+    - Modules in `offload_tables` bind a unified multi-table pool (auto-excluded
+      from enclosing `offload` blocks) participating in `vram_bytes` (pinning
+      resident onto GPU when budget allows, spilling tables first to shared
+      `S3FifoRowCache` / Direct NVMe + `GraphStager` streaming when tight),
+      accessed via :func:`stream_rows` and :func:`lookup_rows`.
+    - `load(vram_bytes=None)` pins every weight (including `offload_tables`) onto
+      `device` with zero forward offload overhead (100% CUDA/HIP Graph safe).
     - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
       and restores `meta` placeholders while keeping registered records warm in
       `HostStore` RAM.
@@ -298,8 +274,9 @@ class ModelLoader:
         self._slice_pools: list[_SlicePool] = []
         self._slices_by_mod_id: dict[int, _SliceBinding] = {}
         self._slice_param_names: set[str] = set()
-        self._tables_by_mod_id: dict[int, _TableBinding] = {}
+        self._table_pool: _TablePool | None = None
         self._table_param_names: set[str] = set()
+        self._known_model_mods: frozenset[int] = frozenset()
         self._known_params: set[str] = set()
         self._param_aliases: dict[str, str] = {}
 
@@ -322,7 +299,8 @@ class ModelLoader:
             with contextlib.suppress(BaseException):
                 _close_all_best_effort(self._slice_pools)
             with contextlib.suppress(BaseException):
-                _close_all_best_effort(b.table for b in self._tables_by_mod_id.values())
+                if self._table_pool is not None:
+                    self._table_pool.close()
             with contextlib.suppress(BaseException):
                 self._blocks.unregister_owned_mem()
             self._closed = True
@@ -478,12 +456,13 @@ class ModelLoader:
             max_active=max_active,
             pinned_slices=pinned_slices,
         )
+        self._known_model_mods = frozenset(mod_to_path)
         self._bind_tables(expanded_tables, table_entries, table_cache_bytes=table_cache_bytes)
         self._blocks.configure_units(
             self.model,
             resident_weights,
             [(blk, wlist) for (blk, _), wlist in zip(expanded, block_weights, strict=True)],
-            known_model_mods=frozenset(mod_to_path),
+            known_model_mods=self._known_model_mods,
         )
 
     def _bind_tables(
@@ -495,6 +474,8 @@ class ModelLoader:
         *,
         table_cache_bytes: int,
     ) -> None:
+        if not expanded_tables:
+            return
         validated: list[
             tuple[nn.Module, str, tuple[_ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
         ] = []
@@ -512,28 +493,16 @@ class ModelLoader:
                 )
             validated.append((tbl_mod, full_name, targets, tensor, src))
 
-        budgets = _plan_table_cache_budgets(
-            [_table_disk_bytes(src) for _, _, _, _, src in validated], table_cache_bytes
+        pool = _TablePool(
+            self.host,
+            self.device,
+            self.tickets,
+            validated,
+            table_cache_bytes=table_cache_bytes,
+            direct_io=self.host._direct_io,
         )
-        for (tbl_mod, full_name, targets, tensor, src), cache_bytes in zip(
-            validated, budgets, strict=True
-        ):
-            row_table = RowTable(
-                src,
-                host=self.host,
-                device=self.device,
-                cache_bytes=cache_bytes,
-                tickets=self.tickets,
-            )
-            self._tables_by_mod_id[id(tbl_mod)] = _TableBinding(
-                module=tbl_mod,
-                param_name=full_name,
-                targets=targets,
-                placeholder_shape=tuple(tensor.shape),
-                placeholder_dtype=tensor.dtype,
-                table=row_table,
-            )
-            self._table_param_names.add(full_name)
+        self._table_pool = pool
+        self._table_param_names = set(pool.param_names)
 
     # --- Pre-load sizing and status properties ------------------------------
 
@@ -543,21 +512,28 @@ class ModelLoader:
 
     @property
     def full_vram_bytes(self) -> int:
-        return self._blocks.full_vram_bytes + sum(p.full_vram_bytes for p in self._slice_pools)
+        return (
+            self._blocks.full_vram_bytes
+            + sum(p.full_vram_bytes for p in self._slice_pools)
+            + (0 if self._table_pool is None else self._table_pool.full_vram_bytes)
+        )
 
     @property
     def min_vram_bytes(self) -> int:
-        return self._blocks.min_vram_bytes + sum(p.min_vram_bytes for p in self._slice_pools)
+        return (
+            self._blocks.min_vram_bytes
+            + sum(p.min_vram_bytes for p in self._slice_pools)
+            + (0 if self._table_pool is None else self._table_pool.min_vram_bytes)
+        )
 
     @property
     def vram_bytes(self) -> int:
-        table_vram = sum(b.table.vram_bytes for b in self._tables_by_mod_id.values())
         if not self._loaded:
-            return table_vram
+            return 0
         return (
             self._blocks.current_vram_bytes
             + sum(p.vram_bytes for p in self._slice_pools)
-            + table_vram
+            + (0 if self._table_pool is None else self._table_pool.vram_bytes)
         )
 
     @property
@@ -570,7 +546,11 @@ class ModelLoader:
 
     @property
     def is_offloaded(self) -> bool:
-        return self._blocks.is_offloaded or any(p.is_offloaded for p in self._slice_pools)
+        return (
+            self._blocks.is_offloaded
+            or any(p.is_offloaded for p in self._slice_pools)
+            or (self._table_pool is not None and self._table_pool.is_offloaded)
+        )
 
     @property
     def pinned_block_count(self) -> int:
@@ -592,16 +572,11 @@ class ModelLoader:
     def stats(self) -> ModelLoaderStats:
         return ModelLoaderStats(**self._blocks.snapshot_stats())
 
-    def table(self, module: nn.Module) -> RowTable:
-        """Return the :class:`RowTable` backing a module registered in `offload_tables`."""
-        self._require_open("table")
-        raw = unwrap_module(module)
-        binding = self._tables_by_mod_id.get(id(raw))
-        if binding is None:
-            raise ValueError(
-                f"Module {type(raw).__name__} is not registered in offload_tables."
-            )
-        return binding.table
+    @property
+    def table_stats(self) -> TableStats | None:
+        """Aggregate runtime statistics for `offload_tables` (or `None` if none configured)."""
+        self._require_open("table_stats")
+        return None if self._table_pool is None else self._table_pool.stats
 
     # --- Internal coordination helpers --------------------------------------
 
@@ -616,22 +591,28 @@ class ModelLoader:
             slice_active = self._active_slice_depth > 0
         if slice_active:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_slices() is active.")
+        if self._table_pool is not None and self._table_pool.has_active_stream:
+            raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_rows() is active.")
 
     def _plan_vram_budget(
         self, vram_bytes: int | None
-    ) -> tuple[int, list[tuple[int, ...] | None]]:
+    ) -> tuple[int, list[tuple[int, ...] | None], int]:
+        tp = self._table_pool
+        all_tables = 0 if tp is None else tp.num_tables
         if vram_bytes is None or vram_bytes >= self.full_vram_bytes:
-            return self._blocks.num_offload_units, [None] * len(self._slice_pools)
+            return self._blocks.num_offload_units, [None] * len(self._slice_pools), all_tables
         min_bytes = self.min_vram_bytes
         if vram_bytes < min_bytes:
             raise ValueError(
                 f"vram_bytes ({vram_bytes}) is below minimum required ({min_bytes}) for "
-                f"resident weights, offload_slices, and "
+                f"resident weights, offload_slices, offload_tables, and "
                 f"streaming_slots_per_layout={self._streaming_slots_per_layout}."
             )
         slices_min = sum(p.min_vram_bytes for p in self._slice_pools)
-        k = self._blocks.plan_pinned_count(vram_bytes - slices_min)
-        pool_plans = plan_pool_budgets(self._slice_pools, vram_bytes - self._blocks.vram_for(k))
+        tables_min = 0 if tp is None else tp.min_vram_bytes
+        k = self._blocks.plan_pinned_count(vram_bytes - slices_min - tables_min)
+        rem_after_blocks = vram_bytes - self._blocks.vram_for(k) - tables_min
+        pool_plans = plan_pool_budgets(self._slice_pools, rem_after_blocks)
         if any(plan is not None for plan in pool_plans):
             if self.device.type not in ("cuda", "meta"):
                 raise ValueError(
@@ -641,7 +622,15 @@ class ModelLoader:
                 raise RuntimeError(
                     "Offloaded offload_slices requires GpuRuntime.supports_host_func."
                 )
-        return k, pool_plans
+        slice_used = sum(
+            p.vram_for(plan) for p, plan in zip(self._slice_pools, pool_plans, strict=True)
+        )
+        t_k = (
+            0
+            if tp is None
+            else tp.plan_pinned_count(vram_bytes - self._blocks.vram_for(k) - slice_used)
+        )
+        return k, pool_plans, t_k
 
     def _load_slice_pools(
         self,
@@ -676,24 +665,13 @@ class ModelLoader:
                 for _, targets, shape, dtype in binding.rel_targets:
                     set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
-    def _restore_tables_meta(self) -> None:
-        if not self._tables_by_mod_id:
-            return
-        with torch.inference_mode(False):
-            for binding in self._tables_by_mod_id.values():
-                set_targets(
-                    binding.targets,
-                    torch.empty(
-                        binding.placeholder_shape,
-                        dtype=binding.placeholder_dtype,
-                        device="meta",
-                    ),
-                )
-
     def _quiesce_gpu(self) -> None:
-        # Close GraphStager first (device-synchronizes & drains Host-Node callbacks),
+        # Close GraphStagers first (device-synchronizes & drains Host-Node callbacks),
         # then sync streams and tickets before freeing streaming slots.
         self._blocks.close_graph_stager()
+        if self._table_pool is not None:
+            self._table_pool.close_graph_stager()
+            self._table_pool.clear_idle_staging()
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
                 for pool in self._slice_pools:
@@ -715,15 +693,13 @@ class ModelLoader:
                 if first_err is None:
                     first_err = exc
         self._restore_slices_meta()
-        self._restore_tables_meta()
+        if self._table_pool is not None:
+            try:
+                self._table_pool.unload()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
         self._loaded = False
-        for binding in self._tables_by_mod_id.values():
-            if not binding.table.is_closed:
-                try:
-                    binding.table.clear_idle()
-                except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
         if first_err is not None:
             raise first_err
 
@@ -772,7 +748,7 @@ class ModelLoader:
         self._require_idle("load")
 
         old_plan = self._adapter_plan
-        k, pool_plans = self._plan_vram_budget(budget)
+        k, pool_plans, t_k = self._plan_vram_budget(budget)
         target_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
 
         try:
@@ -781,7 +757,8 @@ class ModelLoader:
             self._blocks.validate_all_cpu_slots()
             self._blocks.load_units(k, plan=target_plan, cache_in_ram=cache_in_ram)
             self._load_slice_pools(pool_plans, cache_in_ram=cache_in_ram)
-            self._restore_tables_meta()
+            if self._table_pool is not None:
+                self._table_pool.load(t_k, cache_in_ram=cache_in_ram)
         except BaseException:
             if new_plan_created:
                 with contextlib.suppress(BaseException):
@@ -806,24 +783,27 @@ class ModelLoader:
             raise RuntimeError("ModelLoader is not loaded; call load() first.")
 
         old_k = self._blocks.pinned_block_count
-        new_k, new_pool_plans = self._plan_vram_budget(budget)
+        old_t_k = 0 if self._table_pool is None else self._table_pool.pinned_table_count
+        new_k, new_pool_plans, new_t_k = self._plan_vram_budget(budget)
         changed_pools = [
             i
             for i, (p, np) in enumerate(zip(self._slice_pools, new_pool_plans, strict=True))
             if p.current_res_counts != np
         ]
-        if new_k == old_k and not changed_pools:
+        if new_k == old_k and not changed_pools and new_t_k == old_t_k:
             return
 
         prealloc: dict[int, _Slot] = (
             self._blocks.prealloc_resident_range(old_k, new_k, plan=self._adapter_plan)
-            if new_k > old_k and not changed_pools
+            if new_k > old_k and not changed_pools and new_t_k >= old_t_k
             else {}
         )
         try:
             self._quiesce_gpu()
+            # Free shrinking resident tables & changed slices first (avoid 2x peak OOM).
+            if self._table_pool is not None and new_t_k < old_t_k:
+                self._table_pool.resize(old_t_k, new_t_k, cache_in_ram=cache_in_ram)
             if changed_pools:
-                # Free changed slice VRAM before allocating new blocks or slice pools (no 2x peak OOM).
                 for i in changed_pools:
                     self._slice_pools[i].unload()
                 self._restore_slices_meta({id(self._slice_pools[i]) for i in changed_pools})
@@ -838,6 +818,10 @@ class ModelLoader:
                 self._load_slice_pools(
                     new_pool_plans, cache_in_ram=cache_in_ram, pool_indices=changed_pools
                 )
+            if self._table_pool is not None and new_t_k > old_t_k:
+                self._table_pool.resize(old_t_k, new_t_k, cache_in_ram=cache_in_ram)
+            elif self._table_pool is not None and new_t_k == old_t_k:
+                self._table_pool.restore_graph_stager_if_needed()
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
@@ -922,25 +906,25 @@ class ModelLoader:
         self._require_idle("unload")
         if self._loaded:
             self._cleanup_gpu_state()
-        else:
-            for binding in self._tables_by_mod_id.values():
-                if not binding.table.is_closed:
-                    binding.table.clear_idle()
+        elif self._table_pool is not None:
+            self._table_pool.unload()
 
     def close(self) -> None:
         """Unload GPU buffers, close `offload_tables`, and unregister private CPU weight IDs."""
         self._require_idle("close")
         first_err: BaseException | None = None
-        if self._loaded:
+        was_loaded = self._loaded
+        if was_loaded:
             try:
                 self._cleanup_gpu_state()
             except BaseException as exc:
                 first_err = exc
         if not self._closed:
+            table_pool = self._table_pool
             for cleanup in (
                 self._blocks.close_graph_stager,
                 lambda: _close_all_best_effort(self._slice_pools),
-                lambda: _close_all_best_effort(b.table for b in self._tables_by_mod_id.values()),
+                lambda: table_pool.close(already_unloaded=was_loaded) if table_pool is not None else None,
                 self._release_current_adapter_plan,
                 self._blocks.unregister_owned_mem,
             ):
@@ -962,10 +946,15 @@ class ModelLoader:
         block_stager, block_wids = (
             blocks.take_gc_cleanup() if blocks is not None else (None, [])
         )
+        tpool = getattr(self, "_table_pool", None)
+        table_stager, table_raw, table_wids = (
+            tpool.take_gc_cleanup() if tpool is not None else (None, None, [])
+        )
         closables = [
             block_stager,
+            table_stager,
             *list(getattr(self, "_slice_pools", ())),
-            *(b.table for b in list(getattr(self, "_tables_by_mod_id", {}).values())),
+            table_raw,
         ]
         tickets = getattr(self, "tickets", None)
         if getattr(self, "_loaded", False) and tickets is not None:
@@ -983,7 +972,7 @@ class ModelLoader:
         if host is None:
             return
         plan = getattr(self, "_adapter_plan", None)
-        for wid in list(getattr(plan, "owned_mem_wids", ())) + block_wids:
+        for wid in list(getattr(plan, "owned_mem_wids", ())) + block_wids + table_wids:
             try:  # noqa: SIM105
                 host.unregister(wid)
             except Exception:
@@ -1195,3 +1184,80 @@ def stream_slices(
     finally:
         with loader._slice_lock:
             loader._active_slice_depth -= 1
+
+
+def _resolve_table_target(
+    loader: ModelLoader, module: nn.Module
+) -> tuple[_TableEntry | None, nn.Module]:
+    raw = unwrap_module(module)
+    if loader._table_pool is not None:
+        try:
+            return loader._table_pool.resolve_entry(raw), raw
+        except ValueError:
+            pass
+    if id(raw) not in loader._known_model_mods:
+        raise ValueError(
+            f"Module {type(raw).__name__} does not belong to this ModelLoader's model."
+        )
+    return None, raw
+
+
+def stream_rows(
+    tables: Iterable[nn.Module],
+    loader: ModelLoader | None,
+    ids: torch.Tensor,
+) -> Iterator[torch.Tensor]:
+    """Yield materialized row lookups for `tables` in order, pipelining offloaded tables.
+
+    Works identically across GPU-resident and disk/RAM-offloaded tables, dense and quantized
+    (`ConvRotInt8Tensor` / `ConvRotTrellisTensor`) tables, eager prefill, and monolithic
+    CUDA/HIP Graph capture (`GraphStager` Host Nodes):
+
+    - `loader is None` or resident tables outside `offload_tables`: evaluates each module's
+      weight directly on `ids`.
+    - `offload_tables` pinned resident by `vram_bytes`: evaluates the GPU-resident table
+      directly with zero disk I/O or Host Nodes.
+    - `offload_tables` spilled to disk/RAM: prefetches the next table asynchronously on a
+      side stream into 2 shared ping-pong GPU slots (1-DMA H2D per batch size, captured
+      `dequantize()` inside CUDA/HIP Graphs) and yields plain floating-point/dense tensors.
+    """
+    mod_list = list(tables)
+    validate_table_ids(ids)
+    if loader is None:
+        for mod in mod_list:
+            yield eval_standalone_table_module(unwrap_module(mod), ids)
+        return
+    loader._require_open("stream_rows")
+    if not loader.is_loaded:
+        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    if not mod_list:
+        return
+
+    resolved = [_resolve_table_target(loader, mod) for mod in mod_list]
+    if loader._table_pool is not None and any(entry is not None for entry, _ in resolved):
+        items: list[_TableEntry | nn.Module] = [
+            entry if entry is not None else raw for entry, raw in resolved
+        ]
+        yield from loader._table_pool.stream_rows(items, ids)
+        return
+
+    for _, raw in resolved:
+        yield eval_standalone_table_module(raw, ids)
+
+
+def lookup_rows(
+    table: nn.Module,
+    loader: ModelLoader | None,
+    ids: torch.Tensor,
+) -> torch.Tensor:
+    """Materialize a single table's rows (resident or `offload_tables`, eager or CUDA Graph)."""
+    if loader is None:
+        return eval_standalone_table_module(unwrap_module(table), ids)
+    loader._require_open("lookup_rows")
+    if not loader.is_loaded:
+        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    entry, raw = _resolve_table_target(loader, table)
+    if entry is None:
+        return eval_standalone_table_module(raw, ids)
+    assert loader._table_pool is not None
+    return loader._table_pool.lookup_rows(entry, ids)

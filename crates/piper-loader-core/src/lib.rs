@@ -6,8 +6,8 @@ pub mod host_memory;
 pub mod host_store;
 pub mod io_pool;
 pub mod row_cache;
-pub mod row_table;
 pub mod safetensors;
+pub mod table_pool;
 pub mod ticket_ring;
 
 pub use direct_io::DirectFileReader;
@@ -20,12 +20,12 @@ pub use host_memory::{AlignedRegion, align_down, align_up, default_host_budgets,
 pub use host_store::{
     CpuReadRange, DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_SLAB_BYTES, GraphStager,
     HostBufferSpan, HostStore, HostStoreConfig, HostStoreStats, IndexedTableSpec, PING_PONG_SLOTS,
-    PackedField, PackedFieldSource, WeightBacking, WeightId,
+    PackedField, PackedFieldSource, TableIdsSource, WeightBacking, WeightId,
 };
 pub use io_pool::{IoPool, WorkerScratch};
 pub use row_cache::{RowCacheStats, S3FifoRowCache};
-pub use row_table::{DEFAULT_STAGING_BYTES, GatherJob, RowTable, RowTableConfig, RowTableStats};
 pub use safetensors::{
     DType, FileFingerprint, FileSegment, SafetensorsIndex, SliceLayout, TensorSlice,
 };
+pub use table_pool::{TablePool, TablePoolConfig, TablePoolStats};
 pub use ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};

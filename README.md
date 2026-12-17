@@ -22,15 +22,18 @@ online LoRA hot-swapping for **Piper Engine**.
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
 - **Two unified GPU memory primitives on one deli-ticket event ring:**
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` /
-    `stream_slices(module, loader, ids)` — unified `nn.Module` weight loader
+    `stream_slices(module, loader, ids)` / `stream_rows(tables, loader, ids)` /
+    `lookup_rows(table, loader, ids)` — unified `nn.Module` weight loader
     covering resident weights, whole-block `offload`, GPU-indexed EWMA
     `offload_slices` (auto-grouped by schema with `max_active`, optional
     resident-only `pinned_slices`, `rebalance()`, `reset_scores()`, and
     double-buffered prefill wave streaming over `HostStore` + `GraphStager` +
-    `piper_kernels.cache.SlotDirectory`), and 0-VRAM disk-backed `offload_tables`
-    / `table()` returning `RowTable`. Supports a single `vram_bytes` budget,
+    `piper_kernels.cache.SlotDirectory`), and unified `offload_tables`
+    participating in `vram_bytes` (GPU-resident when budget allows, spilling
+    tables first to shared `S3FifoRowCache` / Direct NVMe + `GraphStager`
+    streaming when tight). Supports a single `vram_bytes` budget,
     `set_vram_bytes`, `unload`, `close`, `set_adapters`, `torch.compile(fullgraph=True)`,
-    and CUDA/HIP Graph capture with zero hidden `nn.Module` hooks.
+    and monolithic CUDA/HIP Graph capture with zero hidden `nn.Module` hooks.
   - `PageCache` — format- and attention-agnostic read/write fixed-size paged
     cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents) backed by
     full VRAM or GPU-driven `SlotCache` (`policy="s3_fifo"`).

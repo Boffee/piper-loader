@@ -31,9 +31,18 @@ from .host_store import (
     default_host_budgets,
     resolve_device,
 )
-from .model_loader import ModelLoader, ModelLoaderStats, WeightMapping, stream, stream_slices, use
+from .model_loader import (
+    ModelLoader,
+    ModelLoaderStats,
+    TableStats,
+    WeightMapping,
+    lookup_rows,
+    stream,
+    stream_rows,
+    stream_slices,
+    use,
+)
 from .page_cache import PageCache, PageStaging
-from .row_table import GatherTicket, RowTable, RowTableStats
 
 __all__ = [
     "PIPER_QUANT_FORMAT_VERSION",
@@ -45,7 +54,6 @@ __all__ = [
     "CollectiveGroup",
     "CollectiveTransportSelection",
     "FileSlice",
-    "GatherTicket",
     "GpuRuntime",
     "HostStore",
     "HostStoreStats",
@@ -55,9 +63,8 @@ __all__ = [
     "PageCache",
     "PageStaging",
     "QuantizedSpec",
-    "RowTable",
-    "RowTableStats",
     "SafetensorsIndex",
+    "TableStats",
     "TicketRing",
     "WeightMapping",
     "WeightSource",
@@ -66,12 +73,14 @@ __all__ = [
     "default_host_budgets",
     "encode_checkpoint_quantization",
     "fold_quantized_checkpoint",
+    "lookup_rows",
     "open_checkpoint",
     "prepare_quantized_export",
     "resolve_device",
     "resolve_path_strength",
     "stack_checkpoint_values",
     "stream",
+    "stream_rows",
     "stream_slices",
     "use",
 ]

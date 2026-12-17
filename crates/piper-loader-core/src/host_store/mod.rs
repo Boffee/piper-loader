@@ -17,7 +17,9 @@ mod graph_stage;
 mod ram_cache;
 mod slab_arena;
 
-pub use self::graph_stage::{GraphStager, HostBufferSpan, IndexedTableSpec, PING_PONG_SLOTS};
+pub use self::graph_stage::{
+    GraphStager, HostBufferSpan, IndexedTableSpec, PING_PONG_SLOTS, TableIdsSource,
+};
 
 #[cfg(test)]
 mod tests;

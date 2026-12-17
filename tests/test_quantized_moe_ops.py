@@ -17,10 +17,10 @@ from piper_loader import (
     HostStore,
     ModelLoader,
     QuantizedSpec,
-    RowTable,
     SafetensorsIndex,
     TicketRing,
     cat_checkpoint_values,
+    lookup_rows,
     open_checkpoint,
     prepare_quantized_export,
     stack_checkpoint_values,
@@ -217,7 +217,7 @@ def test_quantized_spec_cat_and_align_int8(tmp_path: Path) -> None:
 
 
 def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None:
-    """FileSlice.cat stays pure zero-I/O across files, supports slicing/HostStore/RowTable."""
+    """FileSlice.cat stays pure zero-I/O across files, supports slicing/HostStore/offload_tables."""
     t_a = torch.arange(12 * 32, dtype=torch.bfloat16).reshape(12, 32)
     t_b = torch.arange(1000, 1000 + 20 * 32, dtype=torch.bfloat16).reshape(20, 32)
     t_c = torch.arange(5000, 5000 + 8 * 32, dtype=torch.bfloat16).reshape(8, 32)
@@ -259,15 +259,21 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     rejoined_b = FileSlice.cat(idx2["b"].split(10, dim=0), dim=0)
     assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
-    # RowTable accepts concatenated multi-file FileSlice directly.
-    with RowTable(cat_sl) as table:
-        rows = table.index_select([0, 11, 12, 31, 32, 39])
-        assert torch.equal(rows, expected[[0, 11, 12, 31, 32, 39]])
+    # ModelLoader(offload_tables=...) accepts concatenated multi-file FileSlice directly.
+    rt, ring, host = make_fake_host(
+        max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, bounce_slot_bytes=512
+    )
+    with torch.device("meta"):
+        tbl_mod = torch.nn.Embedding(40, 32, dtype=torch.bfloat16)
+    with ModelLoader(
+        tbl_mod, {"weight": cat_sl}, host=host, device="cpu", offload_tables=(tbl_mod,), tickets=ring
+    ) as tbl_loader:
+        tbl_loader.load(vram_bytes=tbl_loader.min_vram_bytes)
+        q_idx = torch.tensor([0, 11, 12, 31, 32, 39], dtype=torch.int64)
+        assert torch.equal(lookup_rows(tbl_mod, tbl_loader, q_idx), expected[q_idx])
+        tbl_loader.close()
 
     # HostStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
-    rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, bounce_slot_bytes=512)
-    ring = TicketRing(rt)
     wid = host.register_cached(cat_sl)
     assert host.register_cached(FileSlice.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)) == wid
     assert host.register_cached(rejoined_b) == host.register_cached(idx2["b"])
