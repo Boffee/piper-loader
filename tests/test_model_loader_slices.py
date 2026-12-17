@@ -19,6 +19,7 @@ from piper_loader import (
     QuantizedSpec,
     SafetensorsIndex,
     TicketRing,
+    lookup_rows,
     open_checkpoint,
     prepare_quantized_export,
     stack_checkpoint_values,
@@ -593,7 +594,8 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
             break
         ple_ids = torch.tensor([0, 3, 7], dtype=torch.int64)
         torch.testing.assert_close(
-            loader.table(shell.layers[1].ple).gather(ple_ids), ref_gpu.layers[1].ple.weight[ple_ids.to(device)]
+            lookup_rows(shell.layers[1].ple, loader, ple_ids),
+            ref_gpu.layers[1].ple.weight[ple_ids.to(device)],
         )
 
     loader.set_vram_bytes(mid_budget)

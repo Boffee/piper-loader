@@ -754,6 +754,9 @@ class _SlicePool:
     def min_vram_bytes(self) -> int:
         return self._min_vram_bytes
 
+    def vram_for(self, plan: Sequence[int] | None) -> int:
+        return self._full_vram_bytes if plan is None else self._offload_vram_bytes(plan)
+
     @property
     def vram_bytes(self) -> int:
         return 0 if self._state is None else self._state.vram_bytes

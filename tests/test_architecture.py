@@ -20,33 +20,41 @@ PKG_DIR = REPO_ROOT / "src" / "piper_loader"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "public_api_snapshot.txt"
 
 # Explicit acyclic layering for `src/piper_loader/*.py`.
-# Lower layers (`_packing`, `checkpoint`, `host_store`, `row_table`, `quantized`, `adapters`,
-# `_block_pool`, `_slice_pool`) must never import upward; sibling top-level subsystems
-# (`model_loader`, `page_cache`, `collectives`) must never cross-import each other.
+# Lower layers (`_packing`, `checkpoint`, `host_store`, `quantized`, `adapters`,
+# `_block_pool`, `_slice_pool`, `_table_pool`) must never import upward; sibling top-level
+# subsystems (`model_loader`, `page_cache`, `collectives`) must never cross-import each other.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "_packing": frozenset(),
     "checkpoint": frozenset({"_core", "_packing"}),
     "host_store": frozenset({"_core", "checkpoint"}),
     "_slice_pool": frozenset({"_core", "_packing", "checkpoint", "host_store"}),
-    "row_table": frozenset({"_core", "_packing", "checkpoint", "host_store"}),
     "quantized": frozenset({"checkpoint", "host_store"}),
+    "_table_pool": frozenset({"_core", "_packing", "checkpoint", "host_store", "quantized"}),
     "adapters": frozenset({"_packing", "checkpoint", "host_store", "quantized"}),
-    "_block_pool": frozenset({"_core", "adapters", "checkpoint", "host_store", "quantized"}),
+    "_block_pool": frozenset({"_core", "_packing", "adapters", "checkpoint", "host_store", "quantized"}),
     "model_loader": frozenset(
-        {"_block_pool", "_packing", "_slice_pool", "adapters", "checkpoint", "host_store", "row_table"}
+        {
+            "_block_pool",
+            "_packing",
+            "_slice_pool",
+            "_table_pool",
+            "adapters",
+            "checkpoint",
+            "host_store",
+        }
     ),
     "page_cache": frozenset({"_packing", "host_store"}),
     "collectives": frozenset({"_core", "host_store"}),
     "__init__": frozenset(
         {
             "_core",
+            "_table_pool",
             "adapters",
             "checkpoint",
             "collectives",
             "host_store",
             "model_loader",
             "page_cache",
-            "row_table",
         }
     ),
 }
@@ -295,7 +303,6 @@ def test_public_api_signatures_are_self_contained() -> None:
     ("cls", "expected_factory"),
     [
         (piper_loader.FileSlice, "SafetensorsIndex"),
-        (piper_loader.GatherTicket, "RowTable.index_select_async"),
         (piper_loader.GpuRuntime, "GpuRuntime.auto"),
         (piper_loader.SafetensorsIndex, "SafetensorsIndex.open"),
     ],

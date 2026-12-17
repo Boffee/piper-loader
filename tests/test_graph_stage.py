@@ -153,6 +153,104 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
     assert weak_b0() is None
 
 
+def test_graph_stager_cpu_table_gather_keep_alive_and_error_latching(tmp_path: Path) -> None:
+    ckpt = tmp_path / "table_stage.safetensors"
+    f0 = torch.arange(32 * 16, dtype=torch.int16).reshape(32, 16)
+    f1 = torch.arange(32 * 4, dtype=torch.float32).reshape(32, 4)
+    save_file({"f0": f0, "f1": f1}, ckpt)
+    idx = open_checkpoint(ckpt)
+
+    rt, _ring, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0)
+    pool = _core.TablePool(
+        [[idx["f0"]._raw, idx["f1"]._raw]],
+        direct_io=False,
+        cache_bytes=4096,
+    )
+    stager = _core.GraphStager(host._raw, 0)
+    ids_host = torch.tensor([31, 0, 7, 15, 7], dtype=torch.int32)
+    # Packed 64B-aligned single-DMA backing: 5*32 = 160 -> align 192; f1 at [192..192+80) -> 272 B.
+    backing = torch.zeros((272,), dtype=torch.uint8)
+    dst0 = backing[: 5 * 32].view(torch.int16).view(5, 16)
+    dst1 = backing[192 : 192 + 5 * 16].view(torch.float32).view(5, 4)
+    b0 = torch.zeros((512,), dtype=torch.uint8)
+    b1 = torch.zeros((512,), dtype=torch.uint8)
+    weak_b0 = weakref.ref(b0)
+
+    stager.stage_table(
+        1,
+        2,
+        pool,
+        0,
+        int(ids_host.data_ptr()),
+        True,
+        False,
+        5,
+        [int(dst0.data_ptr()), int(dst1.data_ptr())],
+        272,
+        (int(b0.data_ptr()), int(b1.data_ptr())),
+        (int(b0.nbytes), int(b1.nbytes)),
+        [ids_host, b0, b1, pool, backing],
+    )
+    stager.check_error()
+    q = ids_host.to(torch.int64)
+    assert torch.equal(dst0, f0[q]) and torch.equal(dst1, f1[q])
+    assert rt.fake_stats()["host_func_calls"] == 1
+
+    # Eager owned CPU int64 ids: rejects ids_is_i32=True and validates OOB synchronously.
+    bad_cpu = torch.tensor([0, 99], dtype=torch.int64)
+    with pytest.raises(ValueError, match="ids_owned_cpu"):
+        stager.stage_table(
+            1, 2, pool, 0, int(ids_host.data_ptr()), True, True, 2,
+            [int(dst0.data_ptr()), int(dst1.data_ptr())], None,
+            (int(b0.data_ptr()), int(b1.data_ptr())), (int(b0.nbytes), int(b1.nbytes)),
+            [b0, b1, pool],
+        )
+    with pytest.raises(ValueError, match="out of bounds"):
+        stager.stage_table(
+            1,
+            2,
+            pool,
+            0,
+            int(bad_cpu.data_ptr()),
+            False,
+            True,
+            2,
+            [int(dst0.data_ptr()), int(dst1.data_ptr())],
+            None,
+            (int(b0.data_ptr()), int(b1.data_ptr())),
+            (int(b0.nbytes), int(b1.nbytes)),
+            [b0, b1, pool],
+        )
+
+    # OOB row id in HostPtr Host Node latches cleanly without panicking.
+    ids_host[2] = 99
+    stager.stage_table(
+        1,
+        2,
+        pool,
+        0,
+        int(ids_host.data_ptr()),
+        True,
+        False,
+        5,
+        [int(dst0.data_ptr()), int(dst1.data_ptr())],
+        272,
+        (int(b0.data_ptr()), int(b1.data_ptr())),
+        (int(b0.nbytes), int(b1.nbytes)),
+        [ids_host, b0, b1, pool, backing],
+    )
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        stager.check_error()
+
+    del b0, b1
+    gc.collect()
+    assert weak_b0() is not None
+    stager.close()
+    pool.close()
+    gc.collect()
+    assert weak_b0() is None
+
+
 # --- Live CUDA / ROCm Hardware Graph Tests ----------------------------------
 
 

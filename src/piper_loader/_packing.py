@@ -3,16 +3,48 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
+from torch import nn
 
 FIELD_ALIGN = 64
+
+ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 
 
 def align_up(n: int, align: int = FIELD_ALIGN) -> int:
     return (n + align - 1) & ~(align - 1)
+
+
+def packed_field_offsets(
+    field_row_bytes: Sequence[int], num_rows: int
+) -> tuple[tuple[int, ...], int]:
+    """Return 64B-aligned byte offsets and total packed byte size for `num_rows` across fields."""
+    offs: list[int] = []
+    cursor = 0
+    for i, rb in enumerate(field_row_bytes):
+        offs.append(cursor)
+        end = cursor + num_rows * rb
+        cursor = align_up(end) if i + 1 < len(field_row_bytes) else end
+    return tuple(offs), cursor
+
+
+def set_targets(targets: Sequence[ParamTarget], value: torch.Tensor) -> None:
+    """Install `value` onto every bound parameter/buffer target (preserving shared tied params)."""
+    param_val: nn.Parameter | None = None
+    for parent, leaf, is_param in targets:
+        if is_param:
+            if param_val is None:
+                param_val = (
+                    value
+                    if isinstance(value, nn.Parameter)
+                    else nn.Parameter(value, requires_grad=False)
+                )
+            parent._parameters[leaf] = param_val
+        else:
+            parent._buffers[leaf] = value
 
 
 def require_int(value: object, name: str) -> int:

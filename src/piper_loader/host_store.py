@@ -260,6 +260,7 @@ class HostStore:
     ) -> None:
         resolved_rt = GpuRuntime.auto() if runtime is None else runtime
         self.runtime = resolved_rt
+        self._direct_io = bool(direct_io)
         self._raw = _core.HostStore(
             resolved_rt._raw,
             max_pinned_bytes,

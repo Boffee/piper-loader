@@ -29,6 +29,7 @@ use super::{CpuReadRange, HostStore, WeightId};
 use crate::direct_io::check_disjoint_ranges;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, EventHandle, GpuRuntime, StreamHandle, validate_gpu_range};
+use crate::table_pool::{TablePool, compute_packed_field_offsets};
 
 /// Number of ping-pong bounce slots used to overlap host staging with GPU consumption.
 pub const PING_PONG_SLOTS: usize = 2;
@@ -281,19 +282,19 @@ impl Drop for StageEvents {
     }
 }
 
-fn validate_i32_ptr(ptr: *const i32, len: usize, label: &str) -> Result<(usize, usize)> {
+fn validate_typed_ptr<T>(ptr: *const T, len: usize, label: &str) -> Result<(usize, usize)> {
+    let elem_size = std::mem::size_of::<T>();
+    let elem_align = std::mem::align_of::<T>();
     let byte_len = len
-        .checked_mul(std::mem::size_of::<i32>())
+        .checked_mul(elem_size)
         .filter(|&b| b <= isize::MAX as usize)
         .ok_or_else(|| LoaderError::InvalidArgument(format!("{label} byte length overflowed")))?;
     let addr = ptr as usize;
     if len > 0
-        && (addr == 0
-            || !addr.is_multiple_of(std::mem::align_of::<i32>())
-            || addr.checked_add(byte_len).is_none())
+        && (addr == 0 || !addr.is_multiple_of(elem_align) || addr.checked_add(byte_len).is_none())
     {
         return Err(LoaderError::InvalidArgument(format!(
-            "{label} pointer must be non-null, 4-byte aligned, and non-wrapping"
+            "{label} pointer must be non-null, {elem_align}-byte aligned, and non-wrapping"
         )));
     }
     Ok((addr, addr + byte_len))
@@ -328,6 +329,27 @@ struct BatchH2dCopy {
     nbytes: usize,
 }
 
+struct ValidatedTableRanges {
+    field_total_bytes: Vec<usize>,
+    single_dma: Option<(Vec<usize>, usize)>,
+}
+
+/// Source of row indices for [`GraphStager::stage_table`].
+#[derive(Clone)]
+pub enum TableIdsSource {
+    /// Live host pointer read via `read_volatile` inside the Host Node callback (pinned D2H
+    /// buffer updated by GPU kernels; supported in both captured graphs and eager GPU-ids calls).
+    HostPtr { ptr: *const u8, is_i32: bool },
+    /// Pre-validated owned `u64` row indices (eager one-shot CPU-ids path; rejected during capture).
+    Owned(Arc<[u64]>),
+}
+
+// SAFETY: `HostPtr` points to pinned host memory retained until `GraphStager::close()` drains
+// callbacks; `Owned` is an immutable `Arc<[u64]>`.
+unsafe impl Send for TableIdsSource {}
+// SAFETY: `TableIdsSource` is immutable after construction.
+unsafe impl Sync for TableIdsSource {}
+
 enum StageTaskKind {
     Indexed {
         group: Arc<IndexedGroup>,
@@ -340,6 +362,30 @@ enum StageTaskKind {
         targets: Vec<CpuReadRange>,
         h2d_copies: Vec<BatchH2dCopy>,
     },
+    TableGather {
+        pool: Arc<TablePool>,
+        table_id: usize,
+        ids: TableIdsSource,
+        row_start: usize,
+        chunk_rows: usize,
+        bounce: HostBufferSpan,
+        field_offs: Vec<usize>,
+        h2d_copies: Vec<BatchH2dCopy>,
+    },
+}
+
+impl StageTaskKind {
+    fn h2d_transfer(&self) -> Option<(HostBufferSpan, &[BatchH2dCopy])> {
+        match self {
+            Self::Batch {
+                bounce, h2d_copies, ..
+            }
+            | Self::TableGather {
+                bounce, h2d_copies, ..
+            } => Some((*bounce, h2d_copies)),
+            Self::Indexed { .. } => None,
+        }
+    }
 }
 
 struct StageTask {
@@ -356,12 +402,23 @@ unsafe impl Sync for StageTask {}
 
 type IndexedTaskKey = (usize, usize, usize, usize);
 type BatchCacheKey = (Vec<WeightId>, Vec<usize>, [(usize, usize); PING_PONG_SLOTS]);
+type TableTaskKey = (
+    u64,
+    usize,
+    usize,
+    bool,
+    usize,
+    Vec<usize>,
+    Option<usize>,
+    [(usize, usize); PING_PONG_SLOTS],
+);
 
 #[derive(Default)]
 struct StagerState {
     indexed_groups: Vec<Arc<IndexedGroup>>,
     indexed_tasks: HashMap<IndexedTaskKey, Arc<StageTask>>,
     batch_tasks: HashMap<BatchCacheKey, Vec<Arc<StageTask>>>,
+    table_tasks: HashMap<TableTaskKey, Vec<Arc<StageTask>>>,
 }
 
 struct GraphStagerInner {
@@ -461,12 +518,12 @@ impl GraphStager {
         }
 
         let mut all_ranges = Vec::with_capacity(2 + tables.len() * PING_PONG_SLOTS);
-        all_ranges.push(validate_i32_ptr(
+        all_ranges.push(validate_typed_ptr(
             miss_items_ptr,
             miss_items_len,
             "miss_items",
         )?);
-        all_ranges.push(validate_i32_ptr(num_misses_ptr, 1, "num_misses")?);
+        all_ranges.push(validate_typed_ptr(num_misses_ptr, 1, "num_misses")?);
 
         let mut validated_tables = Vec::with_capacity(tables.len());
         for (t_idx, spec) in tables.into_iter().enumerate() {
@@ -597,6 +654,87 @@ impl GraphStager {
             .emit_chunk_after(stream, host_stream, slot)
     }
 
+    /// Submit ping-pong `HostNode (host_stream) -> memcpy_h2d_async (stream)` chunks for
+    /// [`Self::stage_batch`] (cached) and [`Self::stage_table`] (cached when capturing, one-shot
+    /// when eager).
+    ///
+    /// # Safety
+    /// - Caller must hold `self.inner.lifecycle.op_lock` and have entered `DeviceGuard` for
+    ///   `self.inner.device_id`.
+    /// - When `oneshot` is `false`, every task in `tasks` must be retained inside
+    ///   `self.inner.state` until [`GraphStager::close`] drains GPU work and callbacks.
+    /// - All `bounce` and `dst_gpu` spans in `tasks` must satisfy the caller's validity contract.
+    unsafe fn submit_h2d_tasks(
+        &self,
+        stream: StreamHandle,
+        host_stream: StreamHandle,
+        tasks: &[Arc<StageTask>],
+        oneshot: bool,
+        known_capturing: Option<bool>,
+    ) -> Result<()> {
+        let rt = self.inner.host.runtime();
+        let mut submitted_any = false;
+        let run = (|| -> Result<()> {
+            for (chunk_idx, task) in tasks.iter().enumerate() {
+                let slot = chunk_idx % PING_PONG_SLOTS;
+                self.inner
+                    .events
+                    .emit_chunk_before(stream, host_stream, chunk_idx)?;
+                if oneshot {
+                    let task_ptr = Arc::into_raw(Arc::clone(task)).cast::<c_void>().cast_mut();
+                    // SAFETY: `graph_stage_oneshot_callback` reclaims ownership via `Arc::from_raw`
+                    // on completion; on launch error we reclaim immediately below.
+                    let launch = unsafe {
+                        rt.launch_host_func(host_stream, graph_stage_oneshot_callback, task_ptr)
+                    };
+                    if let Err(err) = launch {
+                        // SAFETY: `launch_host_func` failed, so CUDA/HIP will never invoke callback.
+                        unsafe {
+                            drop(Arc::from_raw(task_ptr.cast::<StageTask>()));
+                        }
+                        return Err(err);
+                    }
+                } else {
+                    let task_ptr = Arc::as_ptr(task).cast::<c_void>().cast_mut();
+                    // SAFETY: Caller guarantees `task` is retained in `self.inner.state` until `close()`.
+                    unsafe {
+                        rt.launch_host_func(host_stream, graph_stage_callback, task_ptr)?;
+                    }
+                }
+                submitted_any = true;
+                self.inner
+                    .events
+                    .emit_chunk_after(stream, host_stream, slot)?;
+                if let Some((bounce, h2d_copies)) = task.kind.h2d_transfer() {
+                    for cp in h2d_copies {
+                        // SAFETY: `bounce.ptr + cp.bounce_offset` was populated by the Host Node
+                        // above and `cp.dst_gpu` is valid per caller contract.
+                        unsafe {
+                            rt.memcpy_h2d_async(
+                                cp.dst_gpu,
+                                bounce.ptr.add(cp.bounce_offset),
+                                cp.nbytes,
+                                stream,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if run.is_err()
+            && submitted_any
+            && !known_capturing.unwrap_or_else(|| rt.is_stream_capturing(stream).unwrap_or(true))
+        {
+            if host_stream != stream {
+                let _ = rt.stream_synchronize(host_stream);
+            }
+            let _ = rt.stream_synchronize(stream);
+        }
+        run
+    }
+
     /// Stage a static batch of `wids` into `dst_gpu_ptrs` through two disjoint ping-pong
     /// `bounce_slots` using an overlapped `HostNode (host_stream) -> memcpy_h2d_async (stream)`
     /// DAG.
@@ -635,52 +773,10 @@ impl GraphStager {
             return Ok(());
         }
 
-        let rt = self.inner.host.runtime();
-        let _dev = DeviceGuard::enter(rt.as_ref(), self.inner.device_id)?;
-        let mut submitted_any = false;
-        let run = (|| -> Result<()> {
-            for (chunk_idx, task) in tasks.iter().enumerate() {
-                let slot = chunk_idx % PING_PONG_SLOTS;
-                self.inner
-                    .events
-                    .emit_chunk_before(stream, host_stream, chunk_idx)?;
-                let task_ptr = Arc::as_ptr(task).cast::<c_void>().cast_mut();
-                // SAFETY: `task` is retained in `self.inner.state.batch_tasks` until `close()`.
-                unsafe {
-                    rt.launch_host_func(host_stream, graph_stage_callback, task_ptr)?;
-                }
-                submitted_any = true;
-                self.inner
-                    .events
-                    .emit_chunk_after(stream, host_stream, slot)?;
-                if let StageTaskKind::Batch {
-                    bounce, h2d_copies, ..
-                } = &task.kind
-                {
-                    for cp in h2d_copies {
-                        // SAFETY: `bounce.ptr + cp.bounce_offset` was populated by the Host Node
-                        // above and `cp.dst_gpu` is valid per caller contract.
-                        unsafe {
-                            rt.memcpy_h2d_async(
-                                cp.dst_gpu,
-                                bounce.ptr.add(cp.bounce_offset),
-                                cp.nbytes,
-                                stream,
-                            )?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        if run.is_err() && submitted_any && !rt.is_stream_capturing(stream).unwrap_or(true) {
-            if host_stream != stream {
-                let _ = rt.stream_synchronize(host_stream);
-            }
-            let _ = rt.stream_synchronize(stream);
-        }
-        run
+        let _dev = DeviceGuard::enter(self.inner.host.runtime().as_ref(), self.inner.device_id)?;
+        // SAFETY: `_op` and `_dev` are held, `tasks` are cached in `batch_tasks` until `close()`,
+        // and caller upholds stream/bounce/dst validity.
+        unsafe { self.submit_h2d_tasks(stream, host_stream, &tasks, false, None) }
     }
 
     fn get_or_plan_batch_tasks(
@@ -779,6 +875,315 @@ impl GraphStager {
         Ok(tasks)
     }
 
+    /// Stage `num_rows` gathered rows for `table_id` from `pool` into `dst_ptrs` through two
+    /// disjoint ping-pong `bounce_slots` using an overlapped
+    /// `HostNode (host_stream) -> memcpy_h2d_async (stream)` DAG.
+    ///
+    /// Serves both CUDA/HIP Graph capture (caches tasks until [`GraphStager::close`] for zero-cost
+    /// replay) and eager async execution (launches one-shot tasks that self-free on callback exit,
+    /// avoiding unbounded cache growth across varying prefill shapes).
+    ///
+    /// # Safety
+    /// - `stream` and `host_stream` must be valid stream handles on `self.device_id()`; callers
+    ///   must reuse a consistent `(stream, host_stream)` pair (or synchronize the prior stream
+    ///   before switching) and must never replay captured graphs concurrently on different streams.
+    /// - When `ids` is [`TableIdsSource::HostPtr`], `ptr` (`num_rows` `i32`s if `is_i32` else
+    ///   `i64`s) must point to live, initialized, interior-mutable/externally-written (e.g. pinned
+    ///   D2H-updated) host memory, and `bounce_slots` must point to live, initialized, mutually
+    ///   disjoint host buffers (pinned on CUDA/ROCm); both must stay valid until all referencing
+    ///   work/captured graphs finish and [`GraphStager::close`] completes.
+    /// - Each `dst_ptrs[f]` must be a valid writable GPU buffer of `num_rows * field_row_bytes[f]`
+    ///   bytes (and `[dst_ptrs[0] .. +single_dma_nbytes)` if `single_dma_nbytes` is `Some`),
+    ///   disjoint from `ids` (`HostPtr`) and `bounce_slots`, kept alive until GPU completion.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stage_table(
+        &self,
+        stream: StreamHandle,
+        host_stream: StreamHandle,
+        pool: Arc<TablePool>,
+        table_id: usize,
+        ids: TableIdsSource,
+        num_rows: usize,
+        dst_ptrs: &[usize],
+        single_dma_nbytes: Option<usize>,
+        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+    ) -> Result<()> {
+        let _op = self.inner.lifecycle.op_lock.lock();
+        if self.is_closed() {
+            return Err(LoaderError::State("GraphStager is closed".into()));
+        }
+        self.check_error()?;
+        if num_rows == 0 {
+            return Ok(());
+        }
+
+        let rt = self.inner.host.runtime();
+        let _dev = DeviceGuard::enter(rt.as_ref(), self.inner.device_id)?;
+        let capturing = rt.is_stream_capturing(stream)?;
+        if !capturing && host_stream != stream && rt.is_stream_capturing(host_stream)? {
+            return Err(LoaderError::InvalidArgument(
+                "host_stream is capturing while stream is not".into(),
+            ));
+        }
+        if capturing && matches!(ids, TableIdsSource::Owned(_)) {
+            return Err(LoaderError::InvalidArgument(
+                "captured GraphStager::stage_table requires TableIdsSource::HostPtr".into(),
+            ));
+        }
+
+        let tasks = self.plan_table_tasks(
+            pool,
+            table_id,
+            ids,
+            num_rows,
+            dst_ptrs,
+            single_dma_nbytes,
+            bounce_slots,
+            capturing,
+        )?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+
+        // SAFETY: `_op` and `_dev` are held; when `capturing`, `tasks` are cached in `table_tasks`
+        // until `close()`, otherwise one-shot callbacks reclaim their cloned `Arc<StageTask>`.
+        unsafe { self.submit_h2d_tasks(stream, host_stream, &tasks, !capturing, Some(capturing)) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_table_stage_ranges(
+        field_row_bytes: &[usize],
+        table_id: usize,
+        ids: &TableIdsSource,
+        num_rows: usize,
+        dst_ptrs: &[usize],
+        single_dma_nbytes: Option<usize>,
+        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+    ) -> Result<ValidatedTableRanges> {
+        if dst_ptrs.len() != field_row_bytes.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "table {table_id} dst_ptrs length ({}) != expected fields ({})",
+                dst_ptrs.len(),
+                field_row_bytes.len()
+            )));
+        }
+        let mut ranges = Vec::with_capacity(2 + PING_PONG_SLOTS + dst_ptrs.len());
+        match ids {
+            TableIdsSource::HostPtr { ptr, is_i32 } => {
+                ranges.push(if *is_i32 {
+                    validate_typed_ptr(ptr.cast::<i32>(), num_rows, "table ids")?
+                } else {
+                    validate_typed_ptr(ptr.cast::<i64>(), num_rows, "table ids")?
+                });
+            }
+            TableIdsSource::Owned(owned) => {
+                if owned.len() != num_rows {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "owned ids length ({}) != num_rows ({num_rows})",
+                        owned.len()
+                    )));
+                }
+            }
+        }
+        for (idx, slot) in bounce_slots.iter().enumerate() {
+            slot.validate(&format!("stage_table bounce slot {idx}"))?;
+            if slot.nbytes == 0 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "stage_table bounce slot {idx} must be non-empty"
+                )));
+            }
+            let addr = slot.ptr as usize;
+            ranges.push((addr, addr + slot.nbytes));
+        }
+
+        let mut field_total_bytes = Vec::with_capacity(field_row_bytes.len());
+        for (&dst_gpu, &rb) in dst_ptrs.iter().zip(field_row_bytes.iter()) {
+            let total = num_rows
+                .checked_mul(rb)
+                .filter(|&b| b <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("table dst byte size overflowed".into())
+                })?;
+            validate_gpu_range(dst_gpu, total)?;
+            field_total_bytes.push(total);
+        }
+
+        let validated_single_dma = if let Some(backing_nbytes) = single_dma_nbytes {
+            let (packed_offs, packed_total) =
+                compute_packed_field_offsets(field_row_bytes, num_rows)?;
+            if packed_total > backing_nbytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "single_dma backing size {backing_nbytes} < required {packed_total}"
+                )));
+            }
+            for (f, &off) in packed_offs.iter().enumerate() {
+                if dst_ptrs[0].checked_add(off) != Some(dst_ptrs[f]) {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "field {f} pointer does not match packed offset {off}"
+                    )));
+                }
+            }
+            validate_gpu_range(dst_ptrs[0], packed_total)?;
+            if packed_total > 0 {
+                // Check the full contiguous single-DMA span (including inter-field alignment
+                // padding) against `ids` (`HostPtr`) and `bounce_slots`.
+                ranges.push((dst_ptrs[0], dst_ptrs[0] + packed_total));
+            }
+            Some((packed_offs, packed_total))
+        } else {
+            for (&dst_gpu, &total) in dst_ptrs.iter().zip(field_total_bytes.iter()) {
+                if total > 0 {
+                    ranges.push((dst_gpu, dst_gpu + total));
+                }
+            }
+            None
+        };
+        check_disjoint_ranges(&mut ranges, "GraphStager table dst/bounce/ids ranges")?;
+        Ok(ValidatedTableRanges {
+            field_total_bytes,
+            single_dma: validated_single_dma,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_table_tasks(
+        &self,
+        pool: Arc<TablePool>,
+        table_id: usize,
+        ids: TableIdsSource,
+        num_rows: usize,
+        dst_ptrs: &[usize],
+        single_dma_nbytes: Option<usize>,
+        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+        cache_tasks: bool,
+    ) -> Result<Vec<Arc<StageTask>>> {
+        let field_row_bytes = pool.table_field_row_bytes(table_id)?;
+        let ValidatedTableRanges {
+            field_total_bytes,
+            single_dma: validated_single_dma,
+        } = Self::validate_table_stage_ranges(
+            &field_row_bytes,
+            table_id,
+            &ids,
+            num_rows,
+            dst_ptrs,
+            single_dma_nbytes,
+            bounce_slots,
+        )?;
+
+        let chunk_cap = bounce_slots[0].nbytes.min(bounce_slots[1].nbytes);
+        let (_, min_slot) = compute_packed_field_offsets(&field_row_bytes, 1)?;
+        if chunk_cap < min_slot {
+            return Err(LoaderError::InvalidArgument(format!(
+                "stage_table bounce slot ({chunk_cap}B) < single-row requirement ({min_slot}B)"
+            )));
+        }
+        let record_bytes: usize = field_row_bytes.iter().copied().sum();
+        let mut max_chunk_rows = (chunk_cap / record_bytes).max(1);
+        while max_chunk_rows > 1
+            && !compute_packed_field_offsets(&field_row_bytes, max_chunk_rows)
+                .is_ok_and(|(_, total)| total <= chunk_cap)
+        {
+            max_chunk_rows -= 1;
+        }
+
+        let single_dma = validated_single_dma.filter(|(_, total)| *total <= chunk_cap);
+
+        let cache_key = if cache_tasks {
+            if let TableIdsSource::HostPtr { ptr, is_i32 } = ids {
+                let key: TableTaskKey = (
+                    pool.id(),
+                    table_id,
+                    ptr as usize,
+                    is_i32,
+                    num_rows,
+                    dst_ptrs.to_vec(),
+                    single_dma_nbytes,
+                    [
+                        (bounce_slots[0].ptr as usize, bounce_slots[0].nbytes),
+                        (bounce_slots[1].ptr as usize, bounce_slots[1].nbytes),
+                    ],
+                );
+                if let Some(existing) = self.inner.state.lock().table_tasks.get(&key) {
+                    return Ok(existing.clone());
+                }
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut tasks = Vec::new();
+        if let Some((single_dma_offs, single_dma_total)) = single_dma {
+            tasks.push(Arc::new(StageTask {
+                stager: Arc::as_ptr(&self.inner),
+                kind: StageTaskKind::TableGather {
+                    pool,
+                    table_id,
+                    ids,
+                    row_start: 0,
+                    chunk_rows: num_rows,
+                    bounce: bounce_slots[0],
+                    field_offs: single_dma_offs,
+                    h2d_copies: vec![BatchH2dCopy {
+                        bounce_offset: 0,
+                        dst_gpu: dst_ptrs[0],
+                        nbytes: single_dma_total,
+                    }],
+                },
+            }));
+        } else {
+            let mut row_start = 0usize;
+            let mut chunk_idx = 0usize;
+            while row_start < num_rows {
+                let chunk_rows = (num_rows - row_start).min(max_chunk_rows);
+                let (field_offs, _) = compute_packed_field_offsets(&field_row_bytes, chunk_rows)?;
+                let mut h2d_copies = Vec::with_capacity(field_row_bytes.len());
+                for (f, &rb) in field_row_bytes.iter().enumerate() {
+                    let dst_off = row_start.checked_mul(rb).ok_or_else(|| {
+                        LoaderError::InvalidArgument("table GPU offset overflowed".into())
+                    })?;
+                    let dst_gpu = dst_ptrs[f].checked_add(dst_off).ok_or_else(|| {
+                        LoaderError::InvalidArgument("table GPU pointer overflowed".into())
+                    })?;
+                    let nbytes = chunk_rows * rb;
+                    debug_assert!(dst_off + nbytes <= field_total_bytes[f]);
+                    h2d_copies.push(BatchH2dCopy {
+                        bounce_offset: field_offs[f],
+                        dst_gpu,
+                        nbytes,
+                    });
+                }
+                tasks.push(Arc::new(StageTask {
+                    stager: Arc::as_ptr(&self.inner),
+                    kind: StageTaskKind::TableGather {
+                        pool: Arc::clone(&pool),
+                        table_id,
+                        ids: ids.clone(),
+                        row_start,
+                        chunk_rows,
+                        bounce: bounce_slots[chunk_idx % PING_PONG_SLOTS],
+                        field_offs,
+                        h2d_copies,
+                    },
+                }));
+                row_start += chunk_rows;
+                chunk_idx += 1;
+            }
+        }
+
+        if let Some(key) = cache_key {
+            self.inner
+                .state
+                .lock()
+                .table_tasks
+                .insert(key, tasks.clone());
+        }
+        Ok(tasks)
+    }
+
     /// Synchronize the bound GPU device, disarm future callbacks, wait for all in-flight
     /// callbacks to finish, and clear cached tasks (retries GPU sync if a prior call failed).
     pub fn close(&self) -> Result<()> {
@@ -789,6 +1194,7 @@ impl GraphStager {
         let mut st = self.inner.state.lock();
         st.indexed_tasks.clear();
         st.batch_tasks.clear();
+        st.table_tasks.clear();
         st.indexed_groups.clear();
         Ok(())
     }
@@ -804,6 +1210,31 @@ impl Drop for GraphStager {
     }
 }
 
+fn run_stage_task(task: &StageTask) {
+    // SAFETY: `task.stager` points to the owning `GraphStagerInner` alive for the task's lifetime.
+    let stager = unsafe { &*task.stager };
+    let Some(_guard) = stager.lifecycle.try_enter() else {
+        return;
+    };
+    match catch_unwind(AssertUnwindSafe(|| execute_task(stager, &task.kind))) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => stager.lifecycle.record_error(err.to_string()),
+        Err(payload) => {
+            stager
+                .lifecycle
+                .record_error("host-node staging callback panicked".into());
+            let mut slot = Some(payload);
+            if catch_unwind(AssertUnwindSafe(|| {
+                let _ = slot.take();
+            }))
+            .is_err()
+            {
+                std::mem::forget(slot);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn graph_stage_callback(user_data: *mut c_void) {
     if user_data.is_null() {
         return;
@@ -812,28 +1243,20 @@ unsafe extern "C" fn graph_stage_callback(user_data: *mut c_void) {
         // SAFETY: `user_data` was produced by `Arc::as_ptr` on a `StageTask` retained in
         // `GraphStagerInner.state` until `close()` synchronizes GPU work and drains callbacks.
         let task = unsafe { &*(user_data.cast::<StageTask>()) };
-        // SAFETY: `task.stager` points to the owning `GraphStagerInner` alive for the task's lifetime.
-        let stager = unsafe { &*task.stager };
-        let Some(_guard) = stager.lifecycle.try_enter() else {
-            return;
-        };
-        match catch_unwind(AssertUnwindSafe(|| execute_task(stager, &task.kind))) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => stager.lifecycle.record_error(err.to_string()),
-            Err(payload) => {
-                stager
-                    .lifecycle
-                    .record_error("host-node staging callback panicked".into());
-                let mut slot = Some(payload);
-                if catch_unwind(AssertUnwindSafe(|| {
-                    let _ = slot.take();
-                }))
-                .is_err()
-                {
-                    std::mem::forget(slot);
-                }
-            }
-        }
+        run_stage_task(task);
+    }));
+}
+
+unsafe extern "C" fn graph_stage_oneshot_callback(user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `user_data` was produced by `Arc::into_raw` on a one-shot eager `StageTask`
+        // and is invoked at most once by the runtime; reclaiming here drops it deterministically.
+        let task = unsafe { Arc::from_raw(user_data.cast::<StageTask>()) };
+        run_stage_task(&task);
+        drop(task);
     }));
 }
 
@@ -852,6 +1275,65 @@ fn execute_task(stager: &GraphStagerInner, kind: &StageTaskKind) -> Result<()> {
             miss_len,
             bounce_slot,
         } => execute_indexed_chunk(stager, group, *miss_start, *miss_len, *bounce_slot),
+        StageTaskKind::TableGather {
+            pool,
+            table_id,
+            ids,
+            row_start,
+            chunk_rows,
+            bounce,
+            field_offs,
+            ..
+        } => execute_table_gather(
+            pool,
+            *table_id,
+            ids,
+            *row_start,
+            *chunk_rows,
+            *bounce,
+            field_offs,
+        ),
+    }
+}
+
+fn execute_table_gather(
+    pool: &TablePool,
+    table_id: usize,
+    ids: &TableIdsSource,
+    row_start: usize,
+    chunk_rows: usize,
+    bounce: HostBufferSpan,
+    field_offs: &[usize],
+) -> Result<()> {
+    // SAFETY: `bounce` is initialized and exclusively owned by this chunk until `chunk_ready`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(bounce.ptr, bounce.nbytes) };
+    match ids {
+        TableIdsSource::Owned(owned) => pool.gather_packed(
+            table_id,
+            &owned[row_start..row_start + chunk_rows],
+            dst,
+            field_offs,
+        ),
+        TableIdsSource::HostPtr { ptr, is_i32 } => {
+            let mut raw_ids = Vec::new();
+            raw_ids.try_reserve_exact(chunk_rows).map_err(|_| {
+                LoaderError::InvalidArgument("Host-Node table indices allocation failed".into())
+            })?;
+            for i in 0..chunk_rows {
+                let idx = row_start + i;
+                let raw_id: i64 = if *is_i32 {
+                    // SAFETY: `ptr` points to live aligned `i32` host memory covering `num_rows`
+                    // elements until `GraphStager::close()` drains callbacks.
+                    i64::from(unsafe { std::ptr::read_volatile(ptr.cast::<i32>().add(idx)) })
+                } else {
+                    // SAFETY: `ptr` points to live aligned `i64` host memory covering `num_rows`
+                    // elements until `GraphStager::close()` drains callbacks.
+                    unsafe { std::ptr::read_volatile(ptr.cast::<i64>().add(idx)) }
+                };
+                raw_ids.push(raw_id);
+            }
+            pool.gather_packed_i64(table_id, &raw_ids, dst, field_offs)
+        }
     }
 }
 
@@ -1416,5 +1898,201 @@ mod tests {
         stager.close().expect("close");
         assert_eq!(&b0[..], &data_a[8192..8192 + 4096]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+    )]
+    #[test]
+    fn graph_stager_table_gather_single_dma_chunking_i32_and_oob_latch() {
+        use crate::safetensors::SafetensorsIndex;
+        use crate::table_pool::{FIELD_ALIGN, TablePoolConfig};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let f0_rb = 80usize;
+        let f1_rb = 16usize;
+        let nrows = 10usize;
+        let b0_ref: Vec<u8> = (0..nrows * f0_rb)
+            .map(|i| ((i * 19) & 0xFF) as u8)
+            .collect();
+        let b1_ref: Vec<u8> = (0..nrows * f1_rb)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let p = dir.path().join("tbl_stage.safetensors");
+        let hdr = serde_json::json!({
+            "f0": {"dtype": "U8", "shape": [nrows, f0_rb], "data_offsets": [0, b0_ref.len()]},
+            "f1": {"dtype": "U8", "shape": [nrows, f1_rb], "data_offsets": [b0_ref.len(), b0_ref.len() + b1_ref.len()]},
+        });
+        let hb = serde_json::to_vec(&hdr).unwrap();
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hb).unwrap();
+        f.write_all(&b0_ref).unwrap();
+        f.write_all(&b1_ref).unwrap();
+        drop(f);
+
+        let idx = SafetensorsIndex::open(&p, false).unwrap();
+        let pool = Arc::new(
+            TablePool::new(
+                vec![vec![
+                    idx.get("f0").unwrap().clone(),
+                    idx.get("f1").unwrap().clone(),
+                ]],
+                TablePoolConfig {
+                    direct_io: false,
+                    cache_bytes: 8192,
+                },
+            )
+            .unwrap(),
+        );
+
+        let fake = Arc::new(FakeGpuRuntime::new());
+        let store = make_store(&fake, 0, 64 * 1024);
+        let stager = GraphStager::new(Arc::clone(&store), Some(0)).unwrap();
+
+        // 1. Packed single-DMA gather with i64 ids (interior-mutable AtomicI64 for provenance) -> 1 host_func + 1 H2D!
+        let ids64 = Box::new([
+            std::sync::atomic::AtomicI64::new(9),
+            std::sync::atomic::AtomicI64::new(0),
+            std::sync::atomic::AtomicI64::new(4),
+        ]);
+        let ids64_ptr = ids64.as_ptr().cast::<u8>();
+        let (offs, packed_total) = compute_packed_field_offsets(&[f0_rb, f1_rb], 3).unwrap();
+        let mut dst_packed = vec![0u8; packed_total];
+        let base_ptr = dst_packed.as_mut_ptr();
+        let base = base_ptr as usize;
+        // Bounce slots large enough for 3 rows (single-DMA), small enough to force chunking on 7 rows.
+        let bounce_len = 3 * (f0_rb + f1_rb) + FIELD_ALIGN;
+        let (mut bn0, mut bn1) = (vec![0u8; bounce_len], vec![0u8; bounce_len]);
+        let bounce = [
+            HostBufferSpan {
+                ptr: bn0.as_mut_ptr(),
+                nbytes: bn0.len(),
+            },
+            HostBufferSpan {
+                ptr: bn1.as_mut_ptr(),
+                nbytes: bn1.len(),
+            },
+        ];
+        let run_stage = |src: TableIdsSource, n: usize, dsts: &[usize], sdma: Option<usize>| {
+            // SAFETY: Buffers live until `stager.close()` (or validation fails before deref).
+            unsafe {
+                stager.stage_table(
+                    StreamHandle(1),
+                    StreamHandle(2),
+                    Arc::clone(&pool),
+                    0,
+                    src,
+                    n,
+                    dsts,
+                    sdma,
+                    bounce,
+                )
+            }
+        };
+        let packed_dsts = [base + offs[0], base + offs[1]];
+
+        // Negative check: `ids_ptr` lying inside inter-field alignment padding must be rejected.
+        let pad_ids_ptr = base_ptr.wrapping_add(3 * f0_rb).cast_const();
+        assert!(offs[1] > 3 * f0_rb);
+        assert!(
+            run_stage(
+                TableIdsSource::HostPtr {
+                    ptr: pad_ids_ptr,
+                    is_i32: true
+                },
+                1,
+                &packed_dsts,
+                Some(packed_total),
+            )
+            .is_err()
+        );
+
+        // Captured mode caches task in `table_tasks`; owned ids rejected during capture.
+        fake.set_capturing(true);
+        assert!(
+            run_stage(
+                TableIdsSource::Owned(Arc::from([0u64, 1, 2])),
+                3,
+                &packed_dsts,
+                Some(packed_total),
+            )
+            .is_err()
+        );
+        let (h2d0, hf0) = (fake.stats().h2d_calls, fake.stats().host_func_calls);
+        run_stage(
+            TableIdsSource::HostPtr {
+                ptr: ids64_ptr,
+                is_i32: false,
+            },
+            3,
+            &packed_dsts,
+            Some(packed_total),
+        )
+        .unwrap();
+        fake.set_capturing(false);
+        stager.check_error().unwrap();
+        assert_eq!(
+            (
+                fake.stats().host_func_calls - hf0,
+                fake.stats().h2d_calls - h2d0
+            ),
+            (1, 1)
+        );
+        assert_eq!(stager.inner.state.lock().table_tasks.len(), 1);
+        // SAFETY: FakeGpuRuntime executed synchronously; reading via raw pointer preserves provenance.
+        let packed_view = unsafe { std::slice::from_raw_parts(base_ptr, packed_total) };
+        for (pos, r) in [9usize, 0, 4].into_iter().enumerate() {
+            assert_eq!(
+                &packed_view[offs[0] + pos * f0_rb..offs[0] + (pos + 1) * f0_rb],
+                &b0_ref[r * f0_rb..(r + 1) * f0_rb]
+            );
+            assert_eq!(
+                &packed_view[offs[1] + pos * f1_rb..offs[1] + (pos + 1) * f1_rb],
+                &b1_ref[r * f1_rb..(r + 1) * f1_rb]
+            );
+        }
+
+        // 2. Eager one-shot multi-chunk gather with Owned ids (7 rows > 3-row bounce capacity).
+        let owned_ids: Arc<[u64]> = Arc::from([8u64, 1, 7, 2, 6, 3, 5]);
+        let (mut d0, mut d1) = (vec![0u8; 7 * f0_rb], vec![0u8; 7 * f1_rb]);
+        run_stage(
+            TableIdsSource::Owned(Arc::clone(&owned_ids)),
+            7,
+            &[d0.as_mut_ptr() as usize, d1.as_mut_ptr() as usize],
+            None,
+        )
+        .unwrap();
+        stager.check_error().unwrap();
+        assert_eq!(stager.inner.state.lock().table_tasks.len(), 1);
+        for (pos, &r) in owned_ids.iter().enumerate() {
+            let ru = r as usize;
+            assert_eq!(
+                &d0[pos * f0_rb..(pos + 1) * f0_rb],
+                &b0_ref[ru * f0_rb..(ru + 1) * f0_rb]
+            );
+            assert_eq!(
+                &d1[pos * f1_rb..(pos + 1) * f1_rb],
+                &b1_ref[ru * f1_rb..(ru + 1) * f1_rb]
+            );
+        }
+
+        // 3. Eager HostPtr OOB row index latches callback error cleanly without panicking.
+        ids64[1].store(99, Ordering::Relaxed);
+        run_stage(
+            TableIdsSource::HostPtr {
+                ptr: ids64_ptr,
+                is_i32: false,
+            },
+            3,
+            &packed_dsts,
+            Some(packed_total),
+        )
+        .unwrap();
+        assert!(stager.check_error().is_err());
+        stager.close().unwrap();
+        pool.close();
     }
 }

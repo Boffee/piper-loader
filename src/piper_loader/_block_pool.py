@@ -12,6 +12,8 @@ from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from . import _core
+from ._packing import ParamTarget as _ParamTarget
+from ._packing import set_targets
 from .adapters import AdapterPlan, StageBatchFn, apply_param_plan
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
 from .host_store import HostStore, TicketRing, current_stream_handle
@@ -24,8 +26,6 @@ from .quantized import (
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
-
-_ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
 
 _GRAPH_BOUNCE_MAX_BYTES = 4 * 1024 * 1024
 _GRAPH_BOUNCE_MIN_BYTES = 4096
@@ -76,21 +76,6 @@ def unwrap_module(mod: nn.Module) -> nn.Module:
     while isinstance(orig := getattr(cur, "_orig_mod", None), nn.Module):
         cur = orig
     return cur
-
-
-def set_targets(targets: Sequence[_ParamTarget], value: torch.Tensor) -> None:
-    param_val: nn.Parameter | None = None
-    for parent, leaf, is_param in targets:
-        if is_param:
-            if param_val is None:
-                param_val = (
-                    value
-                    if isinstance(value, nn.Parameter)
-                    else nn.Parameter(value, requires_grad=False)
-                )
-            parent._parameters[leaf] = param_val
-        else:
-            parent._buffers[leaf] = value
 
 
 def _placeholder_meta(w: _BoundWeight) -> torch.Tensor:

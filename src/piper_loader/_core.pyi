@@ -209,14 +209,27 @@ class GraphStager:
         bounce_nbytes: tuple[int, int],
         keep_alive: Sequence[object],
     ) -> None: ...
+    def stage_table(
+        self,
+        stream: int,
+        host_stream: int,
+        pool: TablePool,
+        table_id: int,
+        ids_ptr: int,
+        ids_is_i32: bool,
+        ids_owned_cpu: bool,
+        num_rows: int,
+        dst_gpu_ptrs: Sequence[int],
+        single_dma_nbytes: int | None,
+        bounce_ptrs: tuple[int, int],
+        bounce_nbytes: tuple[int, int],
+        keep_alive: Sequence[object],
+    ) -> None: ...
     def check_error(self) -> None: ...
     def close(self) -> None: ...
 
-class GatherJob: ...
-
-class _RowTableStatsDict(TypedDict):
-    total_rows: int
-    row_bytes: int
+class _TablePoolStatsDict(TypedDict):
+    num_tables: int
     open_files: int
     cache_capacity_rows: int
     cache_cached_rows: int
@@ -228,43 +241,22 @@ class _RowTableStatsDict(TypedDict):
     deduped_rows: int
     closed: bool
 
-
-class RowTable:
+class TablePool:
     def __init__(
         self,
-        fields: Sequence[Sequence[TensorSlice]],
-        tickets: TicketRing | None = None,
+        tables: Sequence[Sequence[TensorSlice]],
         direct_io: bool = True,
         cache_bytes: int = 0,
-        staging_bytes: int = 4194304,
     ) -> None: ...
-    @property
-    def shape(self) -> list[int]: ...
-    @property
-    def dtype(self) -> str: ...
-    @property
-    def row_bytes(self) -> int: ...
-    @property
-    def staging_rows(self) -> int: ...
-    def index_select_cpu_fields(
+    def gather_packed_i64(
         self,
+        table_id: int,
         indices_ptr: int,
         num_indices: int,
-        dst_ptrs: Sequence[int],
-        dst_nbytes: Sequence[int],
+        dst_ptr: int,
+        dst_nbytes: int,
+        field_dst_offs: Sequence[int],
     ) -> None: ...
-    def index_select_async_fields(
-        self,
-        indices_ptr: int,
-        num_indices: int,
-        dst_ptrs: Sequence[int],
-        dst_nbytes: Sequence[int],
-        single_dma_nbytes: int | None,
-        copy_stream: int,
-        compute_stream: int,
-    ) -> GatherJob | None: ...
-    def wait(self, job: GatherJob, compute_stream: int) -> None: ...
-    def abandon(self, job: GatherJob) -> None: ...
     def clear_idle(self) -> None: ...
     def close(self) -> None: ...
-    def stats(self) -> _RowTableStatsDict: ...
+    def stats(self) -> _TablePoolStatsDict: ...

@@ -4,11 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
     DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_RING_CAPACITY, DEFAULT_SLAB_BYTES,
-    DEFAULT_STAGING_BYTES, DynamicGpuRuntime, FakeGpuRuntime, GatherJob, GpuBackendKind,
-    GpuRuntime, GraphStager, HostBufferSpan, HostStore, HostStoreConfig, IndexedTableSpec,
-    LoaderError, MappedHostBuffer, PackedField, PackedFieldSource, RowTable, RowTableConfig,
-    SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, TicketRing, WeightBacking, WeightId,
-    default_host_budgets,
+    DynamicGpuRuntime, FakeGpuRuntime, GpuBackendKind, GpuRuntime, GraphStager, HostBufferSpan,
+    HostStore, HostStoreConfig, IndexedTableSpec, LoaderError, MappedHostBuffer, PackedField,
+    PackedFieldSource, SafetensorsIndex, SliceLayout, StreamHandle, TableIdsSource, TablePool,
+    TablePoolConfig, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -869,35 +868,6 @@ fn validate_host_ptr_range(ptr: usize, nbytes: usize) -> PyResult<()> {
     Ok(())
 }
 
-fn zip_and_validate_ptr_ranges(
-    ptrs: Vec<usize>,
-    nbytes_list: Vec<usize>,
-) -> PyResult<Vec<(usize, usize)>> {
-    if ptrs.len() != nbytes_list.len() {
-        return Err(PyValueError::new_err(
-            "dst_ptrs and dst_nbytes must have the same length",
-        ));
-    }
-    let mut out = Vec::with_capacity(ptrs.len());
-    let mut spans = Vec::with_capacity(ptrs.len());
-    for (ptr, nbytes) in ptrs.into_iter().zip(nbytes_list) {
-        validate_host_ptr_range(ptr, nbytes)?;
-        if nbytes > 0 {
-            spans.push((ptr, ptr + nbytes));
-        }
-        out.push((ptr, nbytes));
-    }
-    spans.sort_unstable_by_key(|&(start, _)| start);
-    for pair in spans.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(PyValueError::new_err(
-                "overlapping destination field buffers",
-            ));
-        }
-    }
-    Ok(out)
-}
-
 /// Construct a mutable byte slice from a validated non-null, non-wrapping raw host pointer.
 ///
 /// # Safety
@@ -912,171 +882,82 @@ unsafe fn host_slice_mut<'a>(ptr: usize, nbytes: usize) -> &'a mut [u8] {
     }
 }
 
-// --- RowTable ---------------------------------------------------------------
+// --- TablePool --------------------------------------------------------------
 
-#[pyclass(name = "GatherJob")]
-struct PyGatherJob {
-    inner: Arc<GatherJob>,
-}
-
-#[pyclass(name = "RowTable")]
-struct PyRowTable {
-    inner: Arc<RowTable>,
+#[pyclass(name = "TablePool")]
+struct PyTablePool {
+    inner: Arc<TablePool>,
 }
 
 #[pymethods]
-impl PyRowTable {
+impl PyTablePool {
     #[new]
-    #[pyo3(signature = (
-        fields,
-        tickets = None,
-        direct_io = true,
-        cache_bytes = 0,
-        staging_bytes = DEFAULT_STAGING_BYTES
-    ))]
+    #[pyo3(signature = (tables, direct_io = true, cache_bytes = 0))]
     fn new(
         py: Python<'_>,
-        fields: Vec<Vec<Py<PyTensorSlice>>>,
-        tickets: Option<&PyTicketRing>,
+        tables: Vec<Vec<Py<PyTensorSlice>>>,
         direct_io: bool,
         cache_bytes: usize,
-        staging_bytes: usize,
     ) -> PyResult<Self> {
-        let resolved_fields: Vec<Vec<TensorSlice>> = fields
+        let resolved: Vec<Vec<TensorSlice>> = tables
             .into_iter()
-            .map(|shards| {
-                shards
+            .map(|fields| {
+                fields
                     .into_iter()
                     .map(|sl| sl.borrow(py).inner.clone())
                     .collect()
             })
             .collect();
-        let ring = tickets.map(|t| t.inner.clone());
-        let cfg = RowTableConfig {
+        let cfg = TablePoolConfig {
             direct_io,
             cache_bytes,
-            staging_bytes,
         };
         let inner = py
-            .detach(move || RowTable::new_fields(resolved_fields, ring, cfg))
+            .detach(move || TablePool::new(resolved, cfg))
             .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
     }
 
-    #[getter]
-    fn shape(&self) -> Vec<usize> {
-        self.inner.shape()
-    }
-
-    #[getter]
-    fn dtype(&self) -> &'static str {
-        self.inner.dtype().torch_name()
-    }
-
-    #[getter]
-    fn row_bytes(&self) -> usize {
-        self.inner.row_bytes()
-    }
-
-    #[getter]
-    fn staging_rows(&self) -> usize {
-        self.inner.staging_rows()
-    }
-
-    fn index_select_cpu_fields(
+    #[allow(clippy::too_many_arguments)]
+    fn gather_packed_i64(
         &self,
         py: Python<'_>,
+        table_id: usize,
         indices_ptr: usize,
         num_indices: usize,
-        dst_ptrs: Vec<usize>,
-        dst_nbytes: Vec<usize>,
+        dst_ptr: usize,
+        dst_nbytes: usize,
+        field_dst_offs: Vec<usize>,
     ) -> PyResult<()> {
-        let ranges = zip_and_validate_ptr_ranges(dst_ptrs, dst_nbytes)?;
+        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
-        let table = self.inner.clone();
+        let pool = self.inner.clone();
         py.detach(move || {
-            // SAFETY: `ranges` were validated non-null, non-wrapping, `<= isize::MAX`, and
-            // pairwise disjoint above; caller keeps all backing CPU tensors alive across this
-            // synchronous call, and `indices` was already copied into a separate `Vec<i64>`.
-            let mut slices: Vec<&mut [u8]> = ranges
-                .iter()
-                .map(|&(ptr, nbytes)| unsafe { host_slice_mut(ptr, nbytes) })
-                .collect();
-            table.index_select_cpu_fields(&indices, &mut slices)
+            // SAFETY: `validate_host_ptr_range` checked non-null, non-wrapping, `<= isize::MAX`;
+            // caller keeps the initialized contiguous CPU buffer alive across this call.
+            let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
+            pool.gather_packed_i64(table_id, &indices, dst, &field_dst_offs)
         })
         .map_err(to_py_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn index_select_async_fields(
-        &self,
-        py: Python<'_>,
-        indices_ptr: usize,
-        num_indices: usize,
-        dst_ptrs: Vec<usize>,
-        dst_nbytes: Vec<usize>,
-        single_dma_nbytes: Option<usize>,
-        copy_stream: usize,
-        compute_stream: usize,
-    ) -> PyResult<Option<PyGatherJob>> {
-        let ranges = zip_and_validate_ptr_ranges(dst_ptrs, dst_nbytes)?;
-        if let Some(nbytes) = single_dma_nbytes
-            && let Some(&(base_ptr, _)) = ranges.first()
-        {
-            validate_host_ptr_range(base_ptr, nbytes)?;
-        }
-        let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
-        let table = self.inner.clone();
-        let job = py
-            .detach(move || {
-                // SAFETY: Each pointer in `ranges` (and `[base_ptr..+single_dma_nbytes)` if
-                // set) points to target tensor storage kept alive by Python `GatherTicket`
-                // until `wait()`/`abandon()`/`close()` completes.
-                unsafe {
-                    table.index_select_async_fields(
-                        &indices,
-                        &ranges,
-                        single_dma_nbytes,
-                        StreamHandle(copy_stream),
-                        StreamHandle(compute_stream),
-                    )
-                }
-            })
-            .map_err(to_py_err)?;
-        Ok(job.map(|inner| PyGatherJob { inner }))
-    }
-
-    fn wait(&self, py: Python<'_>, job: &PyGatherJob, compute_stream: usize) -> PyResult<()> {
-        let table = self.inner.clone();
-        let job = Arc::clone(&job.inner);
-        py.detach(move || table.wait(&job, StreamHandle(compute_stream)))
-            .map_err(to_py_err)
-    }
-
-    fn abandon(&self, py: Python<'_>, job: &PyGatherJob) -> PyResult<()> {
-        let table = self.inner.clone();
-        let job = Arc::clone(&job.inner);
-        py.detach(move || table.abandon(&job)).map_err(to_py_err)
-    }
-
     fn clear_idle(&self, py: Python<'_>) -> PyResult<()> {
-        let table = self.inner.clone();
-        py.detach(move || table.clear_idle()).map_err(to_py_err)
+        let pool = self.inner.clone();
+        py.detach(move || pool.clear_idle()).map_err(to_py_err)
     }
 
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let table = self.inner.clone();
-        py.detach(move || table.close()).map_err(to_py_err)
+    fn close(&self, py: Python<'_>) {
+        let pool = self.inner.clone();
+        py.detach(move || pool.close());
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let table = self.inner.clone();
-        let st = py.detach(move || table.stats());
+        let pool = self.inner.clone();
+        let st = py.detach(move || pool.stats());
         let d = PyDict::new(py);
-        d.set_item("total_rows", st.total_rows)?;
-        d.set_item("row_bytes", st.row_bytes)?;
+        d.set_item("num_tables", st.num_tables)?;
         d.set_item("open_files", st.open_files)?;
         d.set_item("cache_capacity_rows", st.cache.capacity_rows)?;
         d.set_item("cache_cached_rows", st.cache.cached_rows)?;
@@ -1295,6 +1176,76 @@ impl PyGraphStager {
         .map_err(to_py_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn stage_table(
+        &self,
+        py: Python<'_>,
+        stream: usize,
+        host_stream: usize,
+        pool: &PyTablePool,
+        table_id: usize,
+        ids_ptr: usize,
+        ids_is_i32: bool,
+        ids_owned_cpu: bool,
+        num_rows: usize,
+        dst_gpu_ptrs: Vec<usize>,
+        single_dma_nbytes: Option<usize>,
+        bounce_ptrs: (usize, usize),
+        bounce_nbytes: (usize, usize),
+        keep_alive: Vec<Py<PyAny>>,
+    ) -> PyResult<()> {
+        if self.inner.is_closed() {
+            return Err(PyRuntimeError::new_err("GraphStager is closed"));
+        }
+        let table_pool = Arc::clone(&pool.inner);
+        let ids_source = if ids_owned_cpu {
+            if ids_is_i32 {
+                return Err(PyValueError::new_err(
+                    "ids_owned_cpu=True requires int64 ids (ids_is_i32=False)",
+                ));
+            }
+            let raw_ids = copy_indices_from_ptr(ids_ptr, num_rows)?;
+            let validated = table_pool
+                .validate_i64_indices(table_id, &raw_ids)
+                .map_err(to_py_err)?;
+            TableIdsSource::Owned(Arc::from(validated))
+        } else {
+            TableIdsSource::HostPtr {
+                ptr: ids_ptr as *const u8,
+                is_i32: ids_is_i32,
+            }
+        };
+        // Retain bounce buffers (and `ids_host` / captured slots when applicable) BEFORE detaching.
+        self.retain(keep_alive);
+        let stager = Arc::clone(&self.inner);
+        // SAFETY: `bounce` (and `HostPtr` `ids_ptr` / captured slots) are retained in `keep_alive`
+        // until `close()` synchronizes GPU work and drains callbacks; `dst_gpu_ptrs` are live.
+        py.detach(move || unsafe {
+            let bounce = [
+                HostBufferSpan {
+                    ptr: bounce_ptrs.0 as *mut u8,
+                    nbytes: bounce_nbytes.0,
+                },
+                HostBufferSpan {
+                    ptr: bounce_ptrs.1 as *mut u8,
+                    nbytes: bounce_nbytes.1,
+                },
+            ];
+            stager.stage_table(
+                StreamHandle(stream),
+                StreamHandle(host_stream),
+                table_pool,
+                table_id,
+                ids_source,
+                num_rows,
+                &dst_gpu_ptrs,
+                single_dma_nbytes,
+                bounce,
+            )
+        })
+        .map_err(to_py_err)
+    }
+
     fn check_error(&self) -> PyResult<()> {
         self.inner.check_error().map_err(to_py_err)
     }
@@ -1321,7 +1272,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
     m.add_class::<PyGraphStager>()?;
-    m.add_class::<PyGatherJob>()?;
-    m.add_class::<PyRowTable>()?;
+    m.add_class::<PyTablePool>()?;
     Ok(())
 }

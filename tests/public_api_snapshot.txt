@@ -46,10 +46,6 @@ class FileSlice:
   property ndim -> int
   property offset -> int
   property shape -> tuple[int, ...]
-class GatherTicket:
-  def __init__(self) -> None
-  def wait(self) -> torch.Tensor
-  property out -> torch.Tensor
 class GpuRuntime:
   classmethod auto(cls) -> GpuRuntime
   classmethod cuda(cls) -> GpuRuntime
@@ -112,7 +108,6 @@ class ModelLoader:
   def reset_scores(self) -> None
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
   def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
-  def table(self, module: nn.Module) -> RowTable
   def unload(self) -> None
   property adapter_epoch -> int
   property bound_names -> frozenset[str]
@@ -125,6 +120,7 @@ class ModelLoader:
   property resident_bytes -> int
   property stats -> ModelLoaderStats
   property streamed_block_count -> int
+  property table_stats -> TableStats | None
   property vram_bytes -> int
 class ModelLoaderStats:
   def __init__(self, hits: int, misses: int, prefetches: int, evictions: int) -> None
@@ -181,41 +177,6 @@ class QuantizedSpec:
   property needs_transcode -> bool
   property resolved_active_type -> type[torch.Tensor]
   property shape -> tuple[int, ...]
-class RowTable:
-  def __enter__(self) -> Self
-  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, slices: FileSlice | QuantizedSpec | Sequence[FileSlice] | Sequence[QuantizedSpec], *, host: HostStore | None = None, device: torch.device | str | None = None, direct_io: bool = True, cache_bytes: int = 0, staging_bytes: int = 4194304, tickets: TicketRing | None = None) -> None
-  def alloc_staging(self, n_rows: int) -> torch.Tensor
-  def clear_idle(self) -> None
-  def close(self) -> None
-  def gather(self, indices: Sequence[int] | torch.Tensor) -> torch.Tensor
-  def index_select(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
-  def index_select_async(self, indices: Sequence[int] | torch.Tensor, *, out: torch.Tensor | None = None) -> GatherTicket
-  def materialize(self, staging: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor
-  def numel(self) -> int
-  def wait(self, ticket: GatherTicket) -> torch.Tensor
-  property dtype -> torch.dtype
-  property is_closed -> bool
-  property ndim -> int
-  property row_bytes -> int
-  property shape -> tuple[int, ...]
-  property staging_rows -> int
-  property stats -> RowTableStats
-  property vram_bytes -> int
-class RowTableStats:
-  def __init__(self, total_rows: int, row_bytes: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int, closed: bool) -> None
-  field cache_cached_rows: int
-  field cache_capacity_rows: int
-  field cache_evictions: int
-  field cache_hits: int
-  field cache_misses: int
-  field closed: bool
-  field deduped_rows: int
-  field disk_reads: int
-  field io_ops: int
-  field open_files: int
-  field row_bytes: int
-  field total_rows: int
 class SafetensorsIndex:
   classmethod open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex
   def __contains__(self, key: object) -> bool
@@ -229,6 +190,20 @@ class SafetensorsIndex:
   def metadata(self) -> dict[str, str]
   def shard_metadata(self) -> dict[Path, dict[str, str]]
   def values(self) -> list[FileSlice]
+class TableStats:
+  def __init__(self, num_tables: int, pinned_tables: int, streamed_tables: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int) -> None
+  field cache_cached_rows: int
+  field cache_capacity_rows: int
+  field cache_evictions: int
+  field cache_hits: int
+  field cache_misses: int
+  field deduped_rows: int
+  field disk_reads: int
+  field io_ops: int
+  field num_tables: int
+  field open_files: int
+  field pinned_tables: int
+  field streamed_tables: int
 class TicketRing:
   def __init__(self, runtime: GpuRuntime, *, capacity: int = 256, device: torch.device | str | int | None = None) -> None
   def is_complete(self, ticket: int) -> bool
@@ -244,11 +219,13 @@ def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
 def default_host_budgets() -> tuple[int, int]
 def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | WeightMetadataSpec]) -> str
 def fold_quantized_checkpoint(state: Mapping[str, CheckpointValue], quantized: Mapping[str, WeightMetadataSpec]) -> dict[str, CheckpointValue]
+def lookup_rows(table: nn.Module, loader: ModelLoader | None, ids: torch.Tensor) -> torch.Tensor
 def open_checkpoint(source: str | Path | SafetensorsIndex, *, allow_external_symlinks: bool = True) -> dict[str, CheckpointValue]
 def prepare_quantized_export(state: Mapping[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict[str, str]]
 def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
 def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
+def stream_rows(tables: Iterable[nn.Module], loader: ModelLoader | None, ids: torch.Tensor) -> Iterator[torch.Tensor]
 def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
 def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]
