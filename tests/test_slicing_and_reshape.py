@@ -244,24 +244,24 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     wid_big = host._register_cached_file(big_col)
     dst_big = torch.empty(big_col.shape, dtype=big_col.dtype)
     h2d_before = rt.fake_stats()["h2d_calls"]
-    transfer_one(host, wid_big, dst_big, stream=1, cache_in_ram=True)
+    transfer_one(host, wid_big, dst_big, stream=1)
     assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(dst_big, big[:, 512:1536])
 
-    # Uncached bounce transfer on strided FileSlice (cache_in_ram=False) does not add pinned RAM entry.
+    # Strided FileSlice transfer compacts cleanly into pinned RAM in 1 H2D DMA.
     pinned_before = host.stats.num_pinned_entries
-    wid_uncached = host._register(idx["small"].narrow(1, 8, 8))
-    dst_uncached = torch.empty((16, 8), dtype=torch.int16)
-    transfer_one(host, wid_uncached, dst_uncached, stream=1, cache_in_ram=False)
-    assert torch.equal(dst_uncached, small[:, 8:])
-    assert host.stats.num_pinned_entries == pinned_before
+    wid_strided = host._register(idx["small"].narrow(1, 8, 8))
+    dst_strided = torch.empty((16, 8), dtype=torch.int16)
+    transfer_one(host, wid_strided, dst_strided, stream=1)
+    assert torch.equal(dst_strided, small[:, 8:])
+    assert host.stats.num_pinned_entries == pinned_before + 1
 
     # PackedRecord with a strided FileSlice field transfers in 1 single H2D DMA.
     col_slice = idx["small"].narrow(1, 4, 8)  # 16 * 8 * 2 = 256 bytes
     rec_id = host._register_packed_record(512, [(0, col_slice), (256, d0)])
     rec_dst = torch.empty(512, dtype=torch.uint8)
     h2d_before = rt.fake_stats()["h2d_calls"]
-    transfer_one(host, rec_id, rec_dst, stream=1, cache_in_ram=True)
+    transfer_one(host, rec_id, rec_dst, stream=1)
     assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(rec_dst[:256].view(torch.int16).reshape(16, 8), small[:, 4:12])
     assert torch.equal(rec_dst[256:].view(torch.int16).reshape(8, 16), small[:8, :])
@@ -408,7 +408,7 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
         wid = host._register_cached_file(sl)
         dst = torch.empty(sl.shape, dtype=sl.dtype)
         before = rt.fake_stats()["h2d_calls"]
-        transfer_one(host, wid, dst, stream=1, cache_in_ram=True)
+        transfer_one(host, wid, dst, stream=1)
         assert rt.fake_stats()["h2d_calls"] - before == 1
         assert torch.equal(dst, ref)
 

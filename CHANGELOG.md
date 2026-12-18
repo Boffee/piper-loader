@@ -4,6 +4,33 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (`WeightStore` & `ModelLoader` RAM Cache Policy):** Replaced
+  `WeightStore`'s 2-hit scan-resistant LRU + manual `cache_in_ram` toggles with
+  a unified frequency-gated LRU (`freq: 0..=7`, periodic halving) and implicit
+  resident/unload cooling (#84):
+  - Removed `cache_in_ram` from `ModelLoader.load()`, `set_vram_bytes()`,
+    `rebalance()`, `set_adapters()`, `stream_blocks()`, `use_block()`, and
+    internal `WeightStore` transfer APIs.
+  - `ModelLoader` automatically cools VRAM-resident weights right after loading
+    and cools all model weights on `unload()`, allowing resident copies to stay
+    warm in RAM when headroom exists while yielding on Step 1 under pressure
+    (fitting `VRAM + RAM` combined capacity and enabling Step-1 model switches
+    with `pinned -> pageable` demotion).
+  - Cyclic dense loops larger than `pinned` or total RAM no longer thrash
+    `pinned <-> pageable` or `RAM <-> Disk`, while hot weights (`incoming >=
+    victim + 2`) promote cleanly into pinned RAM with lossless `pinned <->
+    pageable` swap.
+  - `GraphStager` Host-Node callbacks (`stream_slices`, captured `stream_blocks`)
+    now update frequency counters and admit full-weight misses directly into
+    pre-reserved pinned slabs or pageable RAM with zero GPU API calls;
+    `ModelLoader.load()` and `set_vram_bytes()` automatically pre-grow pinned
+    slabs when offloaded blocks or slices exist.
+  - Raised default `WeightStore(..., chunk_bytes=...)` from 64 MiB to 256 MiB
+    and updated Linux `default_ram_budgets()` from 70% pinned / 10% pageable to
+    80% pinned / 0% pageable (Windows remains 45% pinned / 30% pageable).
+
 ## [0.2.0rc9] - 2026-12-17
 
 ### Changed

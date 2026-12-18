@@ -679,7 +679,7 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     q_ldr.close()
 
 
-def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak(
+def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from piper_kernels.weights import ConvRotInt8Tensor
@@ -722,11 +722,11 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
         offload_tables=(shell.table_mod,),
     )
 
-    # 1) cache_in_ram=False forwards through value transfers (0 pinned/pageable entries admitted).
+    # 1) Value adapter replaces resident weight shape cleanly and stays cached/cooled in RAM.
     ad_val = Adapter(values={"head.weight": val_idx["head.weight"]})
-    loader.load(vram_bytes=None, adapters=[ad_val], cache_in_ram=False)
+    loader.load(vram_bytes=None, adapters=[ad_val])
     assert shell.head.weight.shape == (2, 16, 64)
-    assert host.stats.num_pinned_entries == 0 and host.stats.num_pageable_entries == 0
+    assert host.stats.num_pinned_entries >= 1
 
     # 2) offload_slices and offload_tables reject active `values` unless disabled or partial.
     ad_slice = Adapter(values={"experts.up": torch.zeros((4, 32), dtype=torch.uint8)})
@@ -993,4 +993,39 @@ def test_gpu_cuda_graph_streamed_concrete_value_and_resident_bank(tmp_path: Path
             torch.testing.assert_close(out_buf, ref_gpu(fresh), rtol=2e-2, atol=2e-2)
 
     del graph
+    loader.close()
+
+
+def test_resident_value_adapter_cooled_for_step1_eviction(tmp_path: Path) -> None:
+    """Resident complete-value and replaced FileSlice adapters are cooled for Step-1 eviction."""
+    torch.manual_seed(8404)
+    w_base = torch.randn(32, 32, dtype=torch.float32)  # 4096 B
+    w_val = torch.randn(32, 32, dtype=torch.float32)  # 4096 B
+    w_rival = torch.randn(32, 32, dtype=torch.float32)  # 4096 B
+    save_file({"weight": w_base}, tmp_path / "base.safetensors")
+    save_file({"weight": w_val}, tmp_path / "val.safetensors")
+    save_file({"rival": w_rival}, tmp_path / "rival.safetensors")
+    idx_base = SafetensorsIndex.open(tmp_path / "base.safetensors")
+    idx_val = SafetensorsIndex.open(tmp_path / "val.safetensors")
+    idx_rival = SafetensorsIndex.open(tmp_path / "rival.safetensors")
+
+    # Pinned holds 1 weight (4096 B), pageable holds 1 weight (4096 B).
+    _, host = _fake_host(
+        max_pinned_bytes=4096, max_pageable_bytes=4096, chunk_bytes=4096, io_buffer_bytes=4096
+    )
+    wid_rival = host._register(idx_rival["rival"])
+    with torch.device("meta"):
+        shell = nn.Linear(32, 32, bias=False)
+    loader = ModelLoader(shell, idx_base, store=host, device="cpu")
+    loader.load(vram_bytes=None, adapters=[Adapter(values={"weight": idx_val["weight"]})])
+    torch.testing.assert_close(shell.weight, w_val)
+    assert host.stats.num_pinned_entries == 1
+
+    # Because `w_val` was cooled after materializing in VRAM, `w_rival` demotes it on Step 1!
+    dst = torch.empty_like(w_rival)
+    host._sync_ticket(
+        host._transfer_batch_to_gpu((wid_rival,), (int(dst.data_ptr()),), stream=1, device=dst.device)
+    )
+    assert host.stats.demotions == 1
+    assert host.stats.num_pageable_entries == 1
     loader.close()

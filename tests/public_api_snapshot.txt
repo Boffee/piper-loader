@@ -79,11 +79,11 @@ class ModelLoader[M: Module = Module]:
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
   def __init__(self, model: M, weights: WeightMapping, *, store: WeightStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
   def close(self) -> None
-  def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
-  def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int
+  def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None) -> Self
+  def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05) -> int
   def reset_scores(self) -> None
-  def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None, *, cache_in_ram: bool = True) -> None
-  def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
+  def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None) -> None
+  def set_vram_bytes(self, vram_bytes: int | None) -> None
   def unload(self) -> None
   property adapter_epoch -> int
   property block_stats -> BlockStats
@@ -177,7 +177,7 @@ class TableStats:
 type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
 class WeightStore:
-  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 67108864, num_io_buffers: int = 4, io_buffer_bytes: int = 4194304, direct_io: bool = True) -> None
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 268435456, num_io_buffers: int = 4, io_buffer_bytes: int = 4194304, direct_io: bool = True) -> None
   def clear_idle(self) -> None
   def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
   property stats -> WeightStoreStats
@@ -208,7 +208,7 @@ def prepare_quantized_export(state: Mapping[str, torch.Tensor]) -> tuple[dict[st
 def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
 def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
-def stream_blocks(blocks: Iterable[T], loader: ModelLoader | None, *, prefetch: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
+def stream_blocks(blocks: Iterable[T], loader: ModelLoader | None, *, prefetch: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None) -> Iterator[T]
 def stream_rows(tables: Iterable[nn.Module], loader: ModelLoader | None, ids: torch.Tensor) -> Iterator[torch.Tensor]
 def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
-def use_block(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]
+def use_block(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None) -> Iterator[None]

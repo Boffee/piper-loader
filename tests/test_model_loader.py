@@ -1243,28 +1243,28 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
         device="cpu",
         offload_blocks=shell.blocks,
     )
-    loader.load(vram_bytes=None, cache_in_ram=False)
+    loader.load(vram_bytes=None)
     assert read_calls == 2
     for blk in shell.blocks[:2]:
         with use_block(blk, loader):
             assert isinstance(blk.weight, ConvRotTrellisTensor)
     assert read_calls == 2
     loader.unload()
+    host.clear_idle()
 
-    # 3. Mutating row_offsets in place between unload/reload with cache_in_ram=False fails closed
+    # 3. Mutating row_offsets in place between unload/reload (with cold RAM) fails closed
     # both when mtime is preserved (same-tick overwrite -> ValueError) and when mtime changes
     # (cached DirectFileReader handle -> CheckpointError).
     st_orig = p1.stat()
     _make_direct_trellis_spec(torch.zeros(rows + 1, dtype=torch.int32), valid_bytes, p1)
-    os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
-    with pytest.raises(ValueError, match="multiples of 4"):
-        loader.load(vram_bytes=None, cache_in_ram=False)
-    assert not loader.is_loaded
-
-    os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns + 1_000_000_000))
-    with pytest.raises(CheckpointError, match="changed on disk"):
-        loader.load(vram_bytes=None, cache_in_ram=False)
-    assert not loader.is_loaded
+    for dt_ns, exc_type, msg in (
+        (0, ValueError, "multiples of 4"),
+        (1_000_000_000, CheckpointError, "changed on disk"),
+    ):
+        os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns + dt_ns))
+        with pytest.raises(exc_type, match=msg):
+            loader.load(vram_bytes=None)
+        assert not loader.is_loaded
 
 
 class _DualLayoutModel(nn.Module):
@@ -1946,11 +1946,14 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
 
     graph = _capture_stream_graph(shell, loader, x_gpu, out_gpu)
 
-    # Tier 1: Pinned RAM -> Tier 2: Rival eviction to Pageable RAM -> Tier 3: Direct NVMe O_DIRECT.
+    # Tier 1: Pinned RAM -> Tier 2: Demote to Pageable RAM -> Tier 3: Direct NVMe O_DIRECT.
     p0 = host.stats.pinned_hits
     _replay_stream_graph(graph, out_gpu, expected)
     assert host.stats.pinned_hits > p0
 
+    # Shrink pinned budget to 0 to demote Model A's active offloaded blocks into Pageable RAM
+    # without recapturing the CUDA Graph, then verify rival loads without affecting replay.
+    host.set_budgets(0, 8 * 1024 * 1024)
     cur_s = int(torch.cuda.current_stream().cuda_stream)
     host._sync_ticket(
         transfer_one(host, wid_rival, torch.empty_like(rival, device="cuda:0"), stream=cur_s),
@@ -2397,3 +2400,200 @@ def test_model_loader_generic_model_property_and_type_params() -> None:
     with w_loader.load():
         torch.testing.assert_close(w_loader.model(torch.ones(1, 4)), torch.ones(1, 4))
     w_loader.close()
+
+
+def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) -> None:
+    """Resident cooling lets VRAM + RAM fit models larger than RAM alone, yet keeps them warm if RAM fits."""
+    torch.manual_seed(8401)
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
+    ref.requires_grad_(False)
+    ckpt = tmp_path / "m5.safetensors"
+    save_file(ref.state_dict(), ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    x = torch.randn(2, 32)
+    ref_out = x
+    for blk in ref.blocks:
+        ref_out = blk(ref_out)
+
+    # 1. Tight RAM: 5 blocks (20 KiB total), VRAM holds 2 resident + 2 streaming slots (16 KiB),
+    #    RAM holds ONLY 3 blocks (12 KiB < 20 KiB model!). Cooling resident blocks on load lets
+    #    the 3 offloaded blocks evict them on Step 1 -> 0 disk reads on Steps 2..5!
+    rt = GpuRuntime.fake()
+    store_tight = WeightStore(
+        rt, max_pinned_bytes=3 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
+    )
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
+    loader = ModelLoader(shell, idx, store=store_tight, device="cpu", offload_blocks=shell.blocks)
+    loader.load(vram_bytes=4 * 4096)
+    assert loader.num_resident_blocks == 2 and loader.num_streamed_blocks == 3
+    assert store_tight.stats.pinned_reserved_bytes == 3 * 4096
+
+    def _run(m: nn.Module, ldr: ModelLoader[nn.Module]) -> torch.Tensor:
+        h = x
+        for blk in stream_blocks(m.blocks, ldr):  # type: ignore[arg-type]
+            h = blk(h)
+        return h
+
+    torch.testing.assert_close(_run(shell, loader), ref_out)
+    reads_after_step1 = store_tight.stats.disk_reads
+    for _ in range(4):
+        torch.testing.assert_close(_run(shell, loader), ref_out)
+    assert store_tight.stats.disk_reads == reads_after_step1
+    loader.close()
+
+    # 2. Plentiful RAM: cooled resident weights stay warm -> unload + reload hits RAM with 0 disk reads.
+    store_big = WeightStore(
+        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
+    )
+    with torch.device("meta"):
+        shell2 = nn.Module()
+        shell2.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
+    loader2 = ModelLoader(shell2, idx, store=store_big, device="cpu", offload_blocks=shell2.blocks)
+    loader2.load(vram_bytes=None)
+    reads_first = store_big.stats.disk_reads
+    loader2.unload()
+    loader2.load(vram_bytes=None)
+    assert store_big.stats.disk_reads == reads_first
+    loader2.close()
+
+
+def test_model_loader_auto_pinned_reserve_tables_and_all_vram_skip(tmp_path: Path) -> None:
+    """Auto pinned pre-growth skips RowStore-only offload_tables and all-VRAM models."""
+    rt = GpuRuntime.fake()
+    store_tbl = WeightStore(
+        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
+    )
+    save_file({"weight": torch.randn(16, 32)}, tmp_path / "emb.safetensors")
+    emb_idx = SafetensorsIndex.open(tmp_path / "emb.safetensors")
+    with torch.device("meta"):
+        emb = nn.Embedding(16, 32)
+    tbl_loader = ModelLoader(emb, emb_idx, store=store_tbl, device="cpu", offload_tables=(emb,))
+    tbl_loader.load(vram_bytes=tbl_loader.min_vram_bytes)
+    assert store_tbl.stats.pinned_reserved_bytes == 0
+    tbl_loader.close()
+
+    # All-VRAM blocks (`vram_bytes=None`): only the transferred weights use slabs (no extra reserve).
+    store_all = WeightStore(
+        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
+    )
+    save_file({"blocks.0.weight": torch.randn(32, 32)}, tmp_path / "one.safetensors")
+    one_idx = SafetensorsIndex.open(tmp_path / "one.safetensors")
+    with torch.device("meta"):
+        one_mod = nn.Module()
+        one_mod.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False)])
+    all_loader = ModelLoader(
+        one_mod, one_idx, store=store_all, device="cpu", offload_blocks=one_mod.blocks
+    )
+    all_loader.load(vram_bytes=None)
+    assert store_all.stats.pinned_reserved_bytes == 4096
+    all_loader.close()
+
+
+@GPU
+def test_live_gpu_offload_slices_auto_pinned_reserve_and_host_node_caching(tmp_path: Path) -> None:
+    """Offloaded slices auto-reserve pinned slabs on load and cache Host-Node misses with 0 disk re-reads."""
+    from piper_loader import stream_slices
+
+    torch.manual_seed(8403)
+    rt = GpuRuntime.auto()
+    store = WeightStore(
+        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
+    )
+    w_cpu = torch.randn(4, 32, 32, dtype=torch.float32)  # 4 slices × 4096 B
+    save_file({"w": w_cpu}, tmp_path / "experts.safetensors")
+    exp_idx = SafetensorsIndex.open(tmp_path / "experts.safetensors")
+    with torch.device("meta"):
+        exp_mod = nn.Module()
+        exp_mod.register_buffer("w", torch.empty(4, 32, 32, dtype=torch.float32))
+    loader = ModelLoader(
+        exp_mod, exp_idx, store=store, device="cuda:0", offload_slices=(exp_mod,), max_active_slices=1
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    # 4 slices × 4096 B = 16384 B pre-reserved BEFORE any slice is streamed!
+    assert store.stats.pinned_reserved_bytes == 4 * 4096
+
+    # Stream all 4 slices one at a time (1 VRAM slot -> forces miss every call):
+    # pass 1 reads each slice from NVMe and admits it into the pre-reserved pinned slabs!
+    for sid in range(4):
+        ids = torch.tensor([sid], dtype=torch.int32, device="cuda:0")
+        for views, slots, _, _ in stream_slices(exp_mod, loader, ids):
+            torch.testing.assert_close(views["w"][slots[0]].cpu(), w_cpu[sid])
+    torch.cuda.synchronize()
+    reads_after_pass1 = store.stats.disk_reads
+    assert store.stats.num_pinned_entries == 4
+
+    # Pass 2 misses VRAM every call (1 slot), yet hits pinned RAM with ZERO disk re-reads!
+    for sid in range(4):
+        ids = torch.tensor([sid], dtype=torch.int32, device="cuda:0")
+        for views, slots, _, _ in stream_slices(exp_mod, loader, ids):
+            torch.testing.assert_close(views["w"][slots[0]].cpu(), w_cpu[sid])
+    torch.cuda.synchronize()
+    assert store.stats.disk_reads == reads_after_pass1
+    assert store.stats.pinned_hits >= 4
+    loader.close()
+
+
+def test_model_loader_model_switch_unload_cools_into_pageable_and_admits_model_b_step1(
+    tmp_path: Path,
+) -> None:
+    """Model A unload() cools weights so Model B enters pinned on Step 1 and demotes A to pageable."""
+    torch.manual_seed(8402)
+    wa = {f"blocks.{i}.weight": torch.randn(32, 32) for i in range(4)}
+    wb = {f"blocks.{i}.weight": torch.randn(32, 32) for i in range(4)}
+    save_file(wa, tmp_path / "ma.safetensors")
+    save_file(wb, tmp_path / "mb.safetensors")
+    idx_a = SafetensorsIndex.open(tmp_path / "ma.safetensors")
+    idx_b = SafetensorsIndex.open(tmp_path / "mb.safetensors")
+
+    rt = GpuRuntime.fake()
+    store = WeightStore(
+        rt,
+        max_pinned_bytes=4 * 4096,
+        max_pageable_bytes=4 * 4096,
+        chunk_bytes=4096,
+        io_buffer_bytes=4096,
+    )
+    with torch.device("meta"):
+        mod_a = nn.Module()
+        mod_a.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(4)])
+        mod_b = nn.Module()
+        mod_b.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(4)])
+
+    la = ModelLoader(mod_a, idx_a, store=store, device="cpu", offload_blocks=mod_a.blocks)
+    lb = ModelLoader(mod_b, idx_b, store=store, device="cpu", offload_blocks=mod_b.blocks)
+
+    la.load(vram_bytes=None)
+    assert store.stats.num_pinned_entries == 4
+    la.unload()
+
+    # Loading B on Step 1 immediately enters pinned and demotes cooled A into pageable!
+    lb.load(vram_bytes=None)
+    assert store.stats.num_pinned_entries == 4
+    assert store.stats.num_pageable_entries == 4
+    assert store.stats.demotions == 4
+    lb.unload()
+
+    # Reloading A hits pageable (0 new disk reads) and promotes A back to pinned!
+    reads_before = store.stats.disk_reads
+    la.load(vram_bytes=None)
+    assert store.stats.disk_reads == reads_before
+    assert store.stats.promotions == 4
+    for i in range(4):
+        torch.testing.assert_close(mod_a.blocks[i].weight, wa[f"blocks.{i}.weight"])
+    la.close()
+    lb.close()
+
+
+def test_default_ram_budgets_linux_zero_pageable() -> None:
+    """On Linux, default_ram_budgets() allocates 80% pinned and 0 pageable."""
+    import sys
+
+    from piper_loader import default_ram_budgets
+
+    pinned, pageable = default_ram_budgets()
+    assert pinned > 0
+    if sys.platform == "linux":
+        assert pageable == 0

@@ -1,18 +1,18 @@
 //! Unified 3-tier Host Weight Store (`WeightStore`):
 //!
-//! - **Layer 1 (`chunk_arena`, `io_ring`, `DirectFileReader`):** Page-aligned
-//!   pinned/pageable slab allocator, sticky pre-pinned bounce ring, and direct
-//!   scatter file reader.
-//! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine and
-//!   `EntryReadPin` refcounting with zero H2D DMA or file I/O under its mutex.
+//! - **Layer 1 (`ram_cache::chunk_arena`, `io_ring`, `DirectFileReader`):** Page-aligned
+//!   pinned/pageable slab allocator (private to `ram_cache`), sticky pre-pinned bounce ring,
+//!   and direct scatter file reader.
+//! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine (3-bit decaying
+//!   frequency scoreboard on `RegisteredWeight` + O(1) LRU tiers + `EntryReadPin` refcounting)
+//!   with zero H2D DMA or file I/O under its mutex.
 //! - **Layer 3 (GPU DMA & staging transport below + `graph_stage`):** Single-owner
 //!   pinned batch H2D (`submit_pinned_h2d_batch`), bounce-or-pageable staging helpers
-//!   (`stage_chunk_to_gpu`, `stage_all_to_gpu`, `stream_slice_to_gpu`), and CUDA/HIP
+//!   (`stage_chunk_to_gpu`, `stage_all_with_bounce`, `stream_slice_to_gpu`), and CUDA/HIP
 //!   Graph Host-Node staging (`GraphStager`).
 //! - **Layer 4 (Public API below):** Single, batch, and bulk-region CPU/GPU
 //!   transfers composing Layers 2–3.
 
-mod chunk_arena;
 mod graph_stage;
 mod io_ring;
 mod ram_cache;
@@ -29,11 +29,13 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use self::chunk_arena::{SPAN_ALIGNMENT, checked_align_span};
 use self::io_ring::{IoBufferRing, StreamSyncGuard, h2d_pageable_and_sync};
 #[cfg(test)]
 use self::ram_cache::ReadOrBacking;
-use self::ram_cache::{CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, UnregisterStep};
+use self::ram_cache::{
+    CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, SPAN_ALIGNMENT, UnregisterStep,
+    checked_align_span,
+};
 use crate::direct_io::{DirectFileReader, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle, validate_gpu_range};
@@ -42,7 +44,7 @@ use crate::io_pool::{IoPool, SendMutPtr};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 
-pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_NUM_IO_BUFFERS: usize = 4;
 pub const DEFAULT_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum total host-to-host byte count before splitting `memcpy` work across `IoPool`.
@@ -114,12 +116,13 @@ impl WeightBacking {
     }
 }
 
-/// Validated registry entry storing precomputed packed-record tightness so hot-path
-/// reads never re-validate or allocate field-overlap tables.
+/// Validated registry entry storing precomputed packed-record tightness and
+/// decaying 3-bit access frequency (`0..=7`, agnostic to `pinned`, `pageable`, or Disk).
 #[derive(Clone)]
 struct RegisteredWeight {
     backing: WeightBacking,
     packed_full_tight_cover: bool,
+    freq: u8,
 }
 
 impl RegisteredWeight {
@@ -140,6 +143,7 @@ impl RegisteredWeight {
         Ok(Self {
             backing,
             packed_full_tight_cover,
+            freq: 0,
         })
     }
 
@@ -195,9 +199,9 @@ pub struct WeightStoreStats {
 
 /// Unified 3-tier Host Weight Store shared across models and 1–4 local GPUs.
 ///
-/// - **Pinned RAM:** Portable pre-pinned slabs ranked by H2D transfer heat.
-/// - **Pageable RAM:** OS-managed pageable slabs holding overflow & paused models (WDDM safe).
-/// - **Bounce Ring:** Sticky pre-pinned ring for cold or `cache_in_ram=false` sweeps.
+/// - **Pinned RAM:** Portable pre-pinned slabs gated by decaying 3-bit frequency + LRU.
+/// - **Pageable RAM:** OS-managed pageable overflow slabs (Windows WDDM & testing).
+/// - **Bounce Ring:** Sticky pre-pinned ring for streaming uncached or pageable sweeps.
 pub struct WeightStore {
     runtime: Arc<dyn GpuRuntime>,
     reader: DirectFileReader,
@@ -332,20 +336,72 @@ impl WeightStore {
         Ok(out)
     }
 
+    /// Cool `ids` in the frequency scoreboard (`freq = 0`) without evicting cached bytes.
+    pub fn cool_weights(&self, ids: &[WeightId]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.cache.lock().cool_weights(ids);
+    }
+
+    /// Best-effort pre-reservation of pinned RAM slabs sized for `ids` (clamped to
+    /// `max_pinned_bytes`, deduplicating repeated `WeightId`s) so `GraphStager` Host-Node
+    /// callbacks can cache misses without invoking `host_register`.
+    pub fn reserve_pinned_for(&self, ids: &[WeightId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let (target_bytes, min_chunk_bytes) = self.cache.lock().reserve_bounds(ids);
+        self.reserve_pinned_bytes(target_bytes, min_chunk_bytes);
+    }
+
+    fn reserve_pinned_bytes(&self, target_bytes: usize, min_chunk_bytes: usize) {
+        if target_bytes == 0 {
+            return;
+        }
+        loop {
+            let cap = {
+                let guard = self.cache.lock();
+                guard.planned_reserve_pinned_cap(target_bytes, min_chunk_bytes)
+            };
+            let Some(cap) = cap else {
+                return;
+            };
+            match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
+                Ok(region) => {
+                    let excess = self.cache.lock().install_pinned_chunk(region);
+                    let stop = excess.is_some();
+                    drop(excess);
+                    if stop {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Read multiple `(weight_id, dst_offset)` targets into `dst` in parallel
     /// via `DirectFileReader::read_scatter_ranges` without admitting copies into RAM.
     pub fn read_cpu_region(&self, dst: &mut [u8], targets: &[(WeightId, usize)]) -> Result<()> {
-        self.read_cpu_region_inner(dst, targets, false)
+        self.read_cpu_region_inner(dst, targets, CpuReadMode::ReadOnly)
     }
 
     /// Read ranged weight slices into `dst` from Pinned RAM, Pageable RAM, or Direct
-    /// NVMe without touching [`GpuRuntime`].
+    /// NVMe without touching [`GpuRuntime`], updating frequency/LRU and admitting
+    /// full-weight misses into existing pinned slabs or pageable RAM.
     ///
     /// Safe to invoke inside `{cuda,hip}LaunchHostFunc` callbacks: delegates to a free
     /// function that takes only `(&Mutex<RamCache>, &DirectFileReader)`, enforcing at
     /// compile time that zero CUDA/HIP APIs can ever be called.
     fn read_cpu_ranges(&self, dst: &mut [u8], targets: &[CpuReadRange]) -> Result<()> {
-        read_ranges_gpu_api_free(&self.cache, &self.reader, dst, targets, true)
+        read_ranges_gpu_api_free(
+            &self.cache,
+            &self.reader,
+            dst,
+            targets,
+            CpuReadMode::HostCallbackCache,
+        )
     }
 
     /// Adjust pinned and pageable RAM ceilings, evicting idle entries immediately
@@ -403,12 +459,11 @@ impl WeightStore {
         dst_gpu: usize,
         stream: StreamHandle,
         device_id: Option<i32>,
-        cache_in_ram: bool,
     ) -> Result<u64> {
         let ticket_ring = self.ticket_ring(device_id)?;
         // SAFETY: `[dst_gpu .. dst_gpu + weight_nbytes(id))` and `stream` belong to `device_id`
         // until the returned ticket completes per caller contract.
-        unsafe { self.transfer_to_gpu_with_ring(id, dst_gpu, stream, &ticket_ring, cache_in_ram) }
+        unsafe { self.transfer_to_gpu_with_ring(id, dst_gpu, stream, &ticket_ring) }
     }
 
     /// Enqueue GPU transfers for every `(weight_id, dst_gpu)` pair in one call,
@@ -427,7 +482,6 @@ impl WeightStore {
         dst_gpu_ptrs: &[usize],
         stream: StreamHandle,
         device_id: Option<i32>,
-        cache_in_ram: bool,
     ) -> Result<u64> {
         if weight_ids.len() != dst_gpu_ptrs.len() {
             return Err(LoaderError::InvalidArgument(format!(
@@ -457,7 +511,7 @@ impl WeightStore {
                     if nbytes == 0 || validate_gpu_range(dst_gpu, nbytes).is_err() {
                         break;
                     }
-                    let Some(src_host) = guard.lookup_pinned_hit(wid, nbytes, cache_in_ram) else {
+                    let Some(src_host) = guard.lookup_pinned_hit(wid, nbytes) else {
                         break;
                     };
                     // Reserve before constructing `EntryReadPin` so an allocation failure
@@ -494,7 +548,6 @@ impl WeightStore {
                     dst_gpu_ptrs[i],
                     stream,
                     &ticket_ring,
-                    cache_in_ram,
                 )?
             };
             if t != 0 {
@@ -513,11 +566,11 @@ impl WeightStore {
     /// Consecutive pinned hits stream zero-copy from pinned slabs under batched
     /// `TicketRing` stamps. Adjacent non-pinned targets (pageable hits or disk misses)
     /// are coalesced across small alignment/size-class gaps (up to 64 KiB) into
-    /// `<= IoBufferRing::buffer_bytes` chunks, filled in parallel via `IoPool`, optionally
-    /// admitted or promoted into pinned/pageable RAM when `cache_in_ram` is `true`
-    /// (subject to 2-hit scan resistance), and pipelined through `IoBufferRing` (or a
-    /// reused pageable buffer when pinned memory is disabled). If any error occurs
-    /// after earlier DMAs were enqueued, `stream` is synchronized before returning `Err`.
+    /// `<= IoBufferRing::buffer_bytes` chunks, filled in parallel via `IoPool`, admitted
+    /// or promoted into pinned/pageable RAM per frequency-gated LRU rules, and pipelined
+    /// through `IoBufferRing` (or a reused pageable buffer when pinned memory is disabled).
+    /// If any error occurs after earlier DMAs were enqueued, `stream` is synchronized
+    /// before returning `Err`.
     ///
     /// # Safety
     /// `[dst_gpu .. dst_gpu + dst_nbytes)` must be a valid, exclusively writable
@@ -530,7 +583,6 @@ impl WeightStore {
         targets: &[(WeightId, usize)],
         stream: StreamHandle,
         device_id: Option<i32>,
-        cache_in_ram: bool,
     ) -> Result<u64> {
         let dev = self.resolve_device_id(device_id)?;
         if targets.is_empty() {
@@ -577,7 +629,6 @@ impl WeightStore {
                         dst_gpu,
                         stream,
                         &ticket_ring,
-                        cache_in_ram,
                         &mut sync_guard,
                     )?
                 };
@@ -594,7 +645,6 @@ impl WeightStore {
                         dst_gpu + first.offset,
                         stream,
                         &ticket_ring,
-                        cache_in_ram,
                     )?
                 };
                 if t != 0 {
@@ -651,26 +701,18 @@ impl WeightStore {
                             }
                             prev_end = rel_start + it.nbytes;
                         }
-                        self.read_cpu_region_inner(buf, &rel_targets, true)?;
-                        if cache_in_ram {
-                            let items: Vec<(WeightId, &[u8])> = batch_slice
-                                .iter()
-                                .map(|it| {
-                                    let s = it.offset - batch_base;
-                                    (it.id, &buf[s..s + it.nbytes])
-                                })
-                                .collect();
-                            let mut cursor = 0usize;
-                            let mut admitted_cur = false;
-                            self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
-                                guard.admit_or_promote_batch(
-                                    &items,
-                                    &mut cursor,
-                                    &mut admitted_cur,
-                                    allow_new_pinned,
-                                )
-                            })?;
-                        }
+                        self.read_cpu_region_inner(buf, &rel_targets, CpuReadMode::CountStatsOnly)?;
+                        let items: Vec<(WeightId, &[u8])> = batch_slice
+                            .iter()
+                            .map(|it| {
+                                let s = it.offset - batch_base;
+                                (it.id, &buf[s..s + it.nbytes])
+                            })
+                            .collect();
+                        let mut cursor = 0usize;
+                        self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+                            guard.admit_or_promote_batch(&items, &mut cursor, allow_new_pinned)
+                        })?;
                         Ok(())
                     },
                 )?
@@ -694,23 +736,28 @@ impl WeightStore {
         dst_gpu: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
-        cache_in_ram: bool,
     ) -> Result<u64> {
-        let reg = self.cache.lock().get_backing(id)?;
+        let reg = {
+            let mut guard = self.cache.lock();
+            let reg = guard.get_backing(id)?;
+            let nbytes = reg.nbytes();
+            if nbytes == 0 {
+                return Ok(0);
+            }
+            validate_gpu_range(dst_gpu, nbytes)?;
+            guard.record_access(id, nbytes);
+            reg
+        };
         let nbytes = reg.nbytes();
-        if nbytes == 0 {
-            return Ok(0);
-        }
-        validate_gpu_range(dst_gpu, nbytes)?;
         // SAFETY: Caller guarantees `[dst_gpu .. dst_gpu + nbytes)` is a valid GPU allocation.
-        if let Some(ticket) = unsafe {
-            self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring, cache_in_ram)?
-        } {
+        let cached_ticket =
+            unsafe { self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring)? };
+        if let Some(ticket) = cached_ticket {
             return Ok(ticket);
         }
 
-        // Cache miss: apply 2-hit scan resistance when both tiers are full.
-        if !cache_in_ram || !self.cache.lock().should_admit(id, nbytes) {
+        // Cache miss: check whether Door 1/2 would admit before allocating a full-weight staging Vec.
+        if !self.cache.lock().should_admit_miss(id, nbytes)? {
             // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
             return unsafe { self.stream_uncached_to_gpu(&reg, dst_gpu, stream, ticket_ring) };
         }
@@ -1008,11 +1055,10 @@ impl WeightStore {
         dst_gpu: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
-        cache_in_ram: bool,
     ) -> Result<Option<u64>> {
         let cached_hit: Option<CachedHit<'_>> =
             self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
-                match guard.lookup_or_promote_cached(id, nbytes, cache_in_ram, allow_new_pinned)? {
+                match guard.lookup_or_promote_cached(id, nbytes, allow_new_pinned)? {
                     CacheStep::NeedPinnedChunk(cap) => Ok(CacheStep::NeedPinnedChunk(cap)),
                     CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|hit_ptr| {
                         let pin = EntryReadPin::acquire(&self.cache, guard, id);
@@ -1082,7 +1128,7 @@ impl WeightStore {
         &self,
         dst: &mut [u8],
         targets: &[(WeightId, usize)],
-        count_cache_hits: bool,
+        mode: CpuReadMode,
     ) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
@@ -1101,7 +1147,7 @@ impl WeightStore {
             }
             out
         };
-        read_ranges_gpu_api_free(&self.cache, &self.reader, dst, &ranged, count_cache_hits)
+        read_ranges_gpu_api_free(&self.cache, &self.reader, dst, &ranged, mode)
     }
 
     fn resolve_sorted_gpu_targets(
@@ -1153,7 +1199,7 @@ impl WeightStore {
     }
 
     /// Transfer a run of expected pinned hits via `submit_pinned_h2d_batch`, falling back
-    /// cleanly to `transfer_to_gpu` if an item was concurrently demoted, evicted, or unregistered.
+    /// cleanly to `transfer_to_gpu_with_ring` if an item was concurrently demoted, evicted, or unregistered.
     ///
     /// # Safety
     /// Every item's `[dst_gpu + offset .. +nbytes)` must lie in a valid, disjoint
@@ -1164,7 +1210,6 @@ impl WeightStore {
         dst_gpu: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
-        cache_in_ram: bool,
         outer_sync: &mut StreamSyncGuard<'_>,
     ) -> Result<u64> {
         let mut last_ticket = 0u64;
@@ -1174,7 +1219,7 @@ impl WeightStore {
         {
             let mut guard = self.cache.lock();
             for &it in items {
-                if let Some(src_host) = guard.lookup_pinned_hit(it.id, it.nbytes, cache_in_ram) {
+                if let Some(src_host) = guard.lookup_pinned_hit(it.id, it.nbytes) {
                     pins.push(EntryReadPin::acquire(&self.cache, &mut guard, it.id));
                     copies.push(PinnedCopy {
                         id: it.id,
@@ -1199,13 +1244,7 @@ impl WeightStore {
         for it in fallbacks {
             // SAFETY: `[dst_gpu + it.offset .. +it.nbytes)` lies inside caller's GPU region.
             let t = unsafe {
-                self.transfer_to_gpu_with_ring(
-                    it.id,
-                    dst_gpu + it.offset,
-                    stream,
-                    ticket_ring,
-                    cache_in_ram,
-                )?
+                self.transfer_to_gpu_with_ring(it.id, dst_gpu + it.offset, stream, ticket_ring)?
             };
             if t != 0 {
                 outer_sync.arm();
@@ -1307,6 +1346,21 @@ unsafe fn parallel_memcpy_into(dst: &mut [u8], spans: &[MemCopySpan]) -> Result<
     })
 }
 
+/// Cache interaction mode for [`read_ranges_gpu_api_free`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuReadMode {
+    /// Pure CPU read (`WeightStore::read_cpu_region`): reads cached hits without modifying
+    /// stats, frequency, LRU, or admitting misses.
+    ReadOnly,
+    /// Coalesced GPU region staging (`transfer_region_to_gpu`): counts stats on hits/misses;
+    /// caller runs `admit_or_promote_batch` right after with pinned slab allocation allowed.
+    CountStatsOnly,
+    /// `GraphStager` Host-Node callback (`read_cpu_ranges`): counts stats, updates frequency
+    /// and LRU on hits/misses, and admits full-weight misses using existing pinned slabs or
+    /// pageable RAM with zero GPU API calls.
+    HostCallbackCache,
+}
+
 /// Compile-time GPU-API-free ranged reader over `RamCache` (Pinned/Pageable) + `DirectFileReader`.
 ///
 /// Never takes `&dyn GpuRuntime`, structurally guaranteeing zero CUDA/HIP runtime calls when
@@ -1316,15 +1370,19 @@ fn read_ranges_gpu_api_free(
     reader: &DirectFileReader,
     dst: &mut [u8],
     targets: &[CpuReadRange],
-    count_cache_hits: bool,
+    mode: CpuReadMode,
 ) -> Result<()> {
     if targets.is_empty() {
         return Ok(());
     }
 
+    let count_stats = mode != CpuReadMode::ReadOnly;
+    let update_cache = mode == CpuReadMode::HostCallbackCache;
+
     let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
     let mut mem_copies: Vec<MemCopySpan> = Vec::new();
-    let mut misses: Vec<(RegisteredWeight, usize, usize, usize)> = Vec::new();
+    // (weight_id, backing, src_off, dst_off, len, is_full_weight)
+    let mut misses: Vec<(WeightId, RegisteredWeight, usize, usize, usize, bool)> = Vec::new();
     let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
 
@@ -1356,8 +1414,13 @@ fn read_ranges_gpu_api_free(
                 continue;
             }
             dst_ranges.push((t.dst_offset, dst_end));
-            if let Some((tier, ptr)) = guard.lookup_any_cached(t.id) {
-                if count_cache_hits {
+            // Update frequency once per logical weight read (at src_offset == 0) for both
+            // coalesced GPU staging (`CountStatsOnly`) and Host-Node reads (`HostCallbackCache`).
+            if count_stats && t.src_offset == 0 {
+                guard.record_access(t.id, weight_len);
+            }
+            if let Some((tier, ptr)) = guard.lookup_any_cached(t.id, update_cache) {
+                if count_stats {
                     match tier {
                         RamTier::Pinned => add_pinned_hits += 1,
                         RamTier::Pageable => add_pageable_hits += 1,
@@ -1375,7 +1438,15 @@ fn read_ranges_gpu_api_free(
                     len: t.len,
                 });
             } else {
-                misses.push((guard.get_backing(t.id)?, t.src_offset, t.dst_offset, t.len));
+                let is_full = t.src_offset == 0 && t.len == weight_len;
+                misses.push((
+                    t.id,
+                    guard.get_backing(t.id)?,
+                    t.src_offset,
+                    t.dst_offset,
+                    t.len,
+                    is_full,
+                ));
             }
         }
     }
@@ -1383,7 +1454,7 @@ fn read_ranges_gpu_api_free(
     check_disjoint_ranges(&mut dst_ranges, "read_cpu_ranges")?;
 
     let mut file_reads: Vec<FileReadRange<'_>> = Vec::new();
-    for (reg, src_off, dst_off, len) in &misses {
+    for (_, reg, src_off, dst_off, len, _) in &misses {
         lower_backing_range(
             reg,
             *src_off,
@@ -1418,9 +1489,24 @@ fn read_ranges_gpu_api_free(
     if !file_reads.is_empty() {
         reader.read_scatter_ranges(dst, &file_reads)?;
     }
-    cache
-        .lock()
-        .record_stats(add_pinned_hits, add_pageable_hits, miss_count);
+    let retired = {
+        let mut guard = cache.lock();
+        if count_stats {
+            guard.record_stats(add_pinned_hits, add_pageable_hits, miss_count);
+        }
+        if update_cache {
+            let admit_items: Vec<(WeightId, &[u8])> = misses
+                .iter()
+                .filter(|(_, _, _, _, _, is_full)| *is_full)
+                .map(|&(id, _, _, dst_off, len, _)| (id, &dst[dst_off..dst_off + len]))
+                .collect();
+            guard.admit_from_host_callback(&admit_items);
+            guard.take_retired_pageable()
+        } else {
+            Vec::new()
+        }
+    };
+    drop(retired);
     Ok(())
 }
 

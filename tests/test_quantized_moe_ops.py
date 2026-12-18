@@ -279,13 +279,14 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     assert host._register_cached_file(rejoined_b) == host._register_cached_file(idx2["b"])
     assert host._register_cached_file(second_file_only) == host._register_cached_file(idx2["b"])
     dst = torch.empty(cat_sl.shape, dtype=cat_sl.dtype)
-    host._sync_ticket(transfer_one(host, wid, dst, stream=1, cache_in_ram=True))
+    host._sync_ticket(transfer_one(host, wid, dst, stream=1))
     assert torch.equal(dst, expected)
     host.clear_idle()
     assert host.stats.pinned_used_bytes == 0 and host.stats.pageable_used_bytes == 0
 
+    host.set_budgets(0, 0)
     dst_uncached = torch.empty(cat_sl.shape, dtype=cat_sl.dtype)
-    host._sync_ticket(transfer_one(host, wid, dst_uncached, stream=1, cache_in_ram=False))
+    host._sync_ticket(transfer_one(host, wid, dst_uncached, stream=1))
     assert torch.equal(dst_uncached, expected)
     assert host.stats.pinned_used_bytes == 0 and host.stats.pageable_used_bytes == 0
 

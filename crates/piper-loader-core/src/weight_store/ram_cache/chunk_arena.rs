@@ -4,11 +4,11 @@
 use crate::error::Result;
 use crate::host_memory::{AlignedRegion, align_down, align_up, os_page_size};
 
-pub(super) const SPAN_ALIGNMENT: usize = 4096;
+pub(in crate::weight_store) const SPAN_ALIGNMENT: usize = 4096;
 
 /// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
 /// overflow or exceed `isize::MAX`.
-pub(super) fn checked_align_span(nbytes: usize) -> Option<usize> {
+pub(in crate::weight_store) fn checked_align_span(nbytes: usize) -> Option<usize> {
     let max_span = (isize::MAX as usize) - (SPAN_ALIGNMENT - 1);
     let clamped = nbytes.max(1);
     (clamped <= max_span).then(|| align_up(clamped, SPAN_ALIGNMENT))
@@ -24,6 +24,10 @@ pub(super) struct ChunkSpan {
 impl ChunkSpan {
     pub(super) const fn alloc_len(self) -> usize {
         self.alloc_len
+    }
+
+    pub(super) const fn chunk_idx(self) -> usize {
+        self.chunk_idx
     }
 }
 
@@ -138,7 +142,7 @@ impl ChunkArena {
     /// Allocate from already-reserved chunks without invoking any OS or GPU APIs.
     pub(super) fn try_alloc_existing(&mut self, nbytes: usize) -> Option<ChunkSpan> {
         let aligned_len = checked_align_span(nbytes)?;
-        if aligned_len > self.max_bytes {
+        if self.used_bytes.saturating_add(aligned_len) > self.max_bytes {
             return None;
         }
         for (idx, maybe_chunk) in self.chunks.iter_mut().enumerate() {
@@ -154,6 +158,69 @@ impl ChunkArena {
             }
         }
         None
+    }
+
+    /// Whether any existing chunk already contains a contiguous free run of at least `aligned_len`.
+    pub(super) fn has_contiguous_free(&self, aligned_len: usize) -> bool {
+        self.chunks
+            .iter()
+            .flatten()
+            .any(|c| c.free_list.iter().any(|&(_, avail)| avail >= aligned_len))
+    }
+
+    /// Compute the capacity of the next chunk to grow `reserved_bytes` toward `target_bytes`
+    /// (clamped to `max_bytes`), using at least `min_chunk_bytes` when needed for oversized items.
+    pub(super) fn planned_reserve_chunk_cap(
+        &self,
+        target_bytes: usize,
+        min_chunk_bytes: usize,
+    ) -> Option<usize> {
+        let page = os_page_size().max(SPAN_ALIGNMENT);
+        let max_len = (isize::MAX as usize) - (page - 1);
+        let clamped_target = target_bytes.min(self.max_bytes).min(max_len);
+        if self.reserved_bytes >= clamped_target {
+            return None;
+        }
+        let remaining = self.max_bytes.saturating_sub(self.reserved_bytes);
+        let avail_aligned = align_down(remaining, page);
+        if avail_aligned == 0 {
+            return None;
+        }
+        let deficit = clamped_target - self.reserved_bytes;
+        let min_aligned = if min_chunk_bytes > 0 && min_chunk_bytes <= max_len {
+            align_up(min_chunk_bytes, page)
+        } else {
+            0
+        };
+        let step = self.chunk_bytes.max(min_aligned);
+        let desired = if min_aligned > 0 && !self.has_chunk_of_at_least(min_aligned) {
+            deficit.max(min_aligned).min(step)
+        } else {
+            deficit.min(self.chunk_bytes)
+        };
+        let cap = align_up(desired.min(max_len), page).min(avail_aligned);
+        (cap > 0).then_some(cap)
+    }
+
+    fn has_chunk_of_at_least(&self, min_len: usize) -> bool {
+        self.chunks
+            .iter()
+            .flatten()
+            .any(|c| c.region.len() >= min_len)
+    }
+
+    pub(super) fn chunk_len(&self, span: ChunkSpan) -> usize {
+        self.chunks
+            .get(span.chunk_idx)
+            .and_then(Option::as_ref)
+            .map_or(0, |c| c.region.len())
+    }
+
+    pub(super) fn chunk_free_bytes(&self, span: ChunkSpan) -> usize {
+        self.chunks
+            .get(span.chunk_idx)
+            .and_then(Option::as_ref)
+            .map_or(0, |c| c.region.len().saturating_sub(c.used_bytes))
     }
 
     /// Compute the capacity of a fresh chunk if `max_bytes - reserved_bytes` can fit `nbytes`.
@@ -184,7 +251,11 @@ impl ChunkArena {
     /// `region` (`host_unregister`) strictly outside `WeightStore.cache`.
     pub(super) fn install_chunk(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
         let actual_cap = region.len();
-        if self.reserved_bytes.saturating_add(actual_cap) > self.max_bytes {
+        if self
+            .reserved_bytes
+            .checked_add(actual_cap)
+            .is_none_or(|n| n > self.max_bytes)
+        {
             return Some(region);
         }
         let chunk = Chunk::new(region);

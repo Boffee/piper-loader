@@ -1784,13 +1784,7 @@ mod tests {
         // SAFETY: `tmp` is valid writable CPU buffer for `FakeGpuRuntime`.
         unsafe {
             store
-                .transfer_to_gpu(
-                    wid_a,
-                    tmp.as_mut_ptr() as usize,
-                    StreamHandle(0),
-                    Some(0),
-                    true,
-                )
+                .transfer_to_gpu(wid_a, tmp.as_mut_ptr() as usize, StreamHandle(0), Some(0))
                 .expect("warm a")
         };
         let mut out = vec![0xEEu8; len + 256];
@@ -1818,17 +1812,13 @@ mod tests {
         assert!(out[len + 16..len + 96].iter().all(|&b| b == 0));
         assert_eq!(&out[len + 96..len + 160], &data_a[16..80]);
 
-        // Demote `wid_a` to Pageable and read sub-range with 0 disk reads.
+        // Cool `wid_a` (simulating VRAM-resident load) so `wid_b` demotes `wid_a` to Pageable,
+        // then read a sub-range from Pageable with 0 disk reads.
+        store.cool_weights(&[wid_a]);
         // SAFETY: `tmp` is valid writable CPU buffer for `FakeGpuRuntime`.
         unsafe {
             store
-                .transfer_to_gpu(
-                    wid_b,
-                    tmp.as_mut_ptr() as usize,
-                    StreamHandle(0),
-                    Some(0),
-                    true,
-                )
+                .transfer_to_gpu(wid_b, tmp.as_mut_ptr() as usize, StreamHandle(0), Some(0))
                 .expect("warm b")
         };
         let (page_before, disk_before) = (store.stats().pageable_hits, store.stats().disk_reads);

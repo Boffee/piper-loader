@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use super::chunk_arena::SPAN_ALIGNMENT;
+use super::ram_cache::SPAN_ALIGNMENT;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
 use crate::host_memory::AlignedRegion;
@@ -98,6 +98,11 @@ impl TicketLease {
 
     pub(super) fn is_complete(&self) -> Result<bool> {
         self.ring.is_complete(self.ticket)
+    }
+
+    /// Pure atomic completion check with zero GPU API calls (safe in Host Nodes).
+    pub(super) fn is_known_complete(&self) -> bool {
+        self.ring.is_known_complete(self.ticket)
     }
 
     pub(super) fn sync_host(&self) -> Result<()> {

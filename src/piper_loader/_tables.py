@@ -551,9 +551,7 @@ class _TableLoader:
         bufs.append(buf)
         return buf
 
-    def _load_resident_entries(
-        self, entries: Sequence[_TableEntry], *, cache_in_ram: bool
-    ) -> None:
+    def _load_resident_entries(self, entries: Sequence[_TableEntry]) -> None:
         if not entries:
             return
         with torch.inference_mode(False), _device_ctx(self.device):
@@ -577,12 +575,13 @@ class _TableLoader:
                 bufs,
                 device=self.device,
                 stream=self._streams.compute_handle(),
-                cache_in_ram=cache_in_ram,
             )
             if ticket != 0:
                 self.store._sync_ticket(ticket, device=self.device)
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.current_stream(self.device).synchronize()
+            if wids:
+                self.store._cool_weights(wids)
             for entry, tensor in allocated:
                 entry.resident_tensor = tensor
                 set_targets(entry.targets, tensor)
@@ -666,18 +665,18 @@ class _TableLoader:
         with self._lock:
             self._eager_pairs.clear()
 
-    def load(self, pinned_count: int, *, cache_in_ram: bool = True) -> None:
+    def load(self, pinned_count: int) -> None:
         resident = self._entries[:pinned_count]
         offloaded = self._entries[pinned_count:]
         for entry in offloaded:
             self._restore_entry_meta(entry)
-        self._load_resident_entries(resident, cache_in_ram=cache_in_ram)
+        self._load_resident_entries(resident)
         self._init_offloaded_shared_dev(offloaded)
         self._setup_graph_stager(offloaded)
         self._num_resident = pinned_count
         self._loaded = True
 
-    def resize(self, old_k: int, new_k: int, *, cache_in_ram: bool = True) -> None:
+    def resize(self, old_k: int, new_k: int) -> None:
         if new_k == old_k:
             return
         self.close_graph_stager()
@@ -689,12 +688,21 @@ class _TableLoader:
         else:
             for entry in self._entries[old_k:new_k]:
                 entry.shared_dev = None
-            self._load_resident_entries(self._entries[old_k:new_k], cache_in_ram=cache_in_ram)
+            self._load_resident_entries(self._entries[old_k:new_k])
         offloaded = self._entries[new_k:]
         if not offloaded and not self._closed:
             self._raw.clear_idle()
         self._setup_graph_stager(offloaded)
         self._num_resident = new_k
+
+    def _resident_weight_ids(self) -> list[int]:
+        wids: list[int] = []
+        for entry in self._entries:
+            if entry.resident_wid is not None:
+                wids.append(entry.resident_wid)
+            if entry.resident_reg is not None:
+                wids.extend(entry.resident_reg.slot_weight_ids)
+        return wids
 
     def unload(self) -> None:
         def _reset_entries() -> None:
@@ -703,6 +711,8 @@ class _TableLoader:
                 entry.shared_dev = None
             self._num_resident = 0
             self._loaded = False
+            if self.device.type != "meta":
+                self.store._cool_weights(self._resident_weight_ids())
 
         steps = [self.close_graph_stager, self.clear_idle_staging, _reset_entries]
         if not self._closed:

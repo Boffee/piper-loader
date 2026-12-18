@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import itertools
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -289,6 +289,27 @@ class _AdapterPlan:
     def affected_params(self) -> frozenset[str]:
         return frozenset(self.per_param.keys())
 
+    def weight_ids(self, param_names: Iterable[str] | None = None) -> list[int]:
+        """Return all `WeightStore` IDs referenced by `param_names` (or the full plan)."""
+        names = self.per_param.keys() if param_names is None else param_names
+        wids: list[int] = []
+        for name in names:
+            pp = self.per_param.get(name)
+            if pp is None:
+                continue
+            if pp.value is not None:
+                if pp.value.wid is not None:
+                    wids.append(pp.value.wid)
+                if pp.value.quantized is not None:
+                    wids.extend(pp.value.quantized.slot_weight_ids)
+            for upd in pp.updates:
+                if isinstance(upd, _PlannedLoRA):
+                    wids.append(upd.a_wid)
+                    wids.append(upd.b_wid)
+                else:
+                    wids.append(upd.wid)
+        return wids
+
 
 def _register_param_plan(
     store: WeightStore,
@@ -435,7 +456,6 @@ def _load_source_to_device(
     stream: int,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
-    cache_in_ram: bool = True,
 ) -> torch.Tensor:
     with torch.inference_mode(False):
         buf = torch.empty(tuple(src.shape), dtype=src.dtype, device=device)
@@ -447,7 +467,6 @@ def _load_source_to_device(
         stream=stream,
         stage_fn=stage_fn,
         on_ticket=on_ticket,
-        cache_in_ram=cache_in_ram,
     )
     return buf if buf.dtype is dtype else buf.to(dtype=dtype)
 
@@ -460,7 +479,6 @@ def _materialize_value(
     stream: int,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
-    cache_in_ram: bool = True,
 ) -> torch.Tensor:
     if val.quantized is not None:
         reg = val.quantized
@@ -473,7 +491,6 @@ def _materialize_value(
             stream=stream,
             stage_fn=stage_fn,
             on_ticket=on_ticket,
-            cache_in_ram=cache_in_ram,
         )
         transcode_staged_on_stream(reg, raw_bufs, active)
         return active
@@ -489,7 +506,6 @@ def _materialize_value(
         stream=stream,
         stage_fn=stage_fn,
         on_ticket=on_ticket,
-        cache_in_ram=cache_in_ram,
     )
     if val.strength != 1.0:
         with torch.inference_mode(False), torch.no_grad():
@@ -519,7 +535,6 @@ def _apply_updates(
     stream: int,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
-    cache_in_ram: bool = True,
 ) -> torch.Tensor:
     is_quant = isinstance(target, QuantizedWeight)
     caps = target.capabilities if is_quant else None
@@ -540,7 +555,6 @@ def _apply_updates(
             stream=stream,
             stage_fn=stage_fn,
             on_ticket=on_ticket,
-            cache_in_ram=cache_in_ram,
         )
 
     with torch.inference_mode(False), torch.no_grad():
@@ -578,7 +592,6 @@ def _apply_param_plan(
     device: torch.device,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
-    cache_in_ram: bool = True,
 ) -> torch.Tensor:
     """Apply a resolved :class:`_ParamPlan` (`value` first, then additive updates) onto `target`."""
     val = param_plan.value
@@ -593,7 +606,6 @@ def _apply_param_plan(
                 stream=stream,
                 stage_fn=stage_fn,
                 on_ticket=on_ticket,
-                cache_in_ram=cache_in_ram,
             )
         )
         if value_prestaged and val.strength != 1.0:
@@ -615,5 +627,4 @@ def _apply_param_plan(
         stream=stream,
         stage_fn=stage_fn,
         on_ticket=on_ticket,
-        cache_in_ram=cache_in_ram,
     )

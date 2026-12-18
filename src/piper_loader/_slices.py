@@ -793,8 +793,6 @@ class _SliceLoader:
         dev_offsets_host: Sequence[Sequence[int]],
         item_ids: Sequence[int],
         slot_indices: Sequence[int],
-        *,
-        cache_in_ram: bool,
     ) -> None:
         if not item_ids or self.device.type == "meta" or type(dev_slabs[0]) is not torch.Tensor:
             return
@@ -810,15 +808,20 @@ class _SliceLoader:
                 for k, dev_pay in enumerate(dev_slabs[1:])
             ),
         ]
-        for dst, wids, offsets in transfers:
-            if self.device.type == "cpu":
-                self.store._read_cpu_region(wids, dst, offsets)
-            else:
-                ticket = self.store._transfer_region_to_gpu(
-                    wids, dst, offsets, stream=_current_stream_handle(self.device),
-                    cache_in_ram=cache_in_ram,
-                )
-                self.store._sync_ticket(ticket, device=self.device)
+        cooled: list[int] = []
+        try:
+            for dst, wids, offsets in transfers:
+                if self.device.type == "cpu":
+                    self.store._read_cpu_region(wids, dst, offsets)
+                else:
+                    ticket = self.store._transfer_region_to_gpu(
+                        wids, dst, offsets, stream=_current_stream_handle(self.device)
+                    )
+                    self.store._sync_ticket(ticket, device=self.device)
+                    cooled.extend(wids)
+        finally:
+            if cooled:
+                self.store._cool_weights(cooled)
 
     def _alloc_slabs(
         self, num_slots: int, pay_plans: Sequence[tuple[tuple[int, ...], int]]
@@ -840,7 +843,7 @@ class _SliceLoader:
             )
         return [dev_fixed, *dev_payloads], dev_offsets, dev_offsets_host, views
 
-    def _load_all_vram(self, *, cache_in_ram: bool) -> _LoadedSliceState:
+    def _load_all_vram(self) -> _LoadedSliceState:
         pay_plans = [
             (tuple(offs[:-1]), offs[-1])
             for k in range(self.schema.num_offset_tables)
@@ -848,7 +851,7 @@ class _SliceLoader:
         ]
         dev_slabs, dev_offsets, dev_offsets_host, views = self._alloc_slabs(self.num_items, pay_plans)
         all_ids = range(self.num_items)
-        self._populate_slots(dev_slabs, dev_offsets_host, all_ids, all_ids, cache_in_ram=cache_in_ram)
+        self._populate_slots(dev_slabs, dev_offsets_host, all_ids, all_ids)
         return _LoadedSliceState(
             dev_slabs, dev_offsets, dev_offsets_host, views, None,
             allocated_device_bytes((*dev_slabs, *dev_offsets)),
@@ -922,7 +925,7 @@ class _SliceLoader:
             miss_h, num_h, wmaps, (b0, b1), chunk_slots, group_id, stager,
         )
 
-    def _load_offloaded(self, res_counts: tuple[int, ...], *, cache_in_ram: bool) -> _LoadedSliceState:
+    def _load_offloaded(self, res_counts: tuple[int, ...]) -> _LoadedSliceState:
         self.validate_offload_device()
         stager: _core.GraphStager | None = None
         if self.device.type == "cuda":
@@ -962,9 +965,7 @@ class _SliceLoader:
                     tier_resident_counts=res_counts if len(self._tiers) > 1 else None,
                     item_tier=item_tier,
                 )
-            self._populate_slots(
-                dev_slabs, dev_offsets_host, res_items, range(total_res), cache_in_ram=cache_in_ram
-            )
+            self._populate_slots(dev_slabs, dev_offsets_host, res_items, range(total_res))
             rt = self._build_offload_runtime(res_counts, scr_strides, directory, stager)
             if not res_items or num_tables > 0:
                 sync_if_live_cuda(self.device, dev_slabs[0])
@@ -982,13 +983,16 @@ class _SliceLoader:
                     stager.close()
             raise
 
-    def load(self, res_counts: tuple[int, ...] | None, *, cache_in_ram: bool) -> None:
+    def load(self, res_counts: tuple[int, ...] | None) -> None:
         self.unload()
         self._state = (
-            self._load_all_vram(cache_in_ram=cache_in_ram)
+            self._load_all_vram()
             if res_counts is None
-            else self._load_offloaded(res_counts, cache_in_ram=cache_in_ram)
+            else self._load_offloaded(res_counts)
         )
+
+    def all_weight_ids(self) -> list[int]:
+        return list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
 
     def sync_streams(self) -> None:
         if self._streams is not None:
@@ -1001,6 +1005,8 @@ class _SliceLoader:
         if st is not None and st.offload is not None and st.offload.stager is not None:
             st.offload.stager.close()
         self._state = None
+        if not self._closed and self.device.type != "meta":
+            self.store._cool_weights(self.all_weight_ids())
 
     def close(self) -> None:
         steps = [self.unload]
@@ -1330,7 +1336,6 @@ class _SliceLoader:
         *,
         max_promotions: int = _DEFAULT_MAX_PROMOTE,
         hysteresis: float = _DEFAULT_HYSTERESIS,
-        cache_in_ram: bool = True,
     ) -> int:
         """Step-boundary 1-way EWMA resident promotion via `WeightStore` + `commit_resident_()`."""
         st = self._state
@@ -1348,9 +1353,7 @@ class _SliceLoader:
         promo_items = [c_item for c_item, _ in chosen]
         promo_slots = [v_slot for _, v_slot in chosen]
         try:
-            self._populate_slots(
-                st.dev_slabs, st.dev_offsets_host, promo_items, promo_slots, cache_in_ram=cache_in_ram
-            )
+            self._populate_slots(st.dev_slabs, st.dev_offsets_host, promo_items, promo_slots)
             with torch.inference_mode(False):
                 rt.directory.commit_resident_(promo_items, promo_slots)
             sync_if_live_cuda(self.device, st.dev_slabs[0])

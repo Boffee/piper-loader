@@ -9,18 +9,9 @@ fn transfer_into(
     dst: &mut [u8],
     stream: StreamHandle,
     device_id: Option<i32>,
-    cache_in_ram: bool,
 ) -> Result<u64> {
     // SAFETY: `dst` is a live writable CPU slice passed to `FakeGpuRuntime` in tests.
-    unsafe {
-        store.transfer_to_gpu(
-            id,
-            dst.as_mut_ptr() as usize,
-            stream,
-            device_id,
-            cache_in_ram,
-        )
-    }
+    unsafe { store.transfer_to_gpu(id, dst.as_mut_ptr() as usize, stream, device_id) }
 }
 
 fn transfer_region_into(
@@ -29,7 +20,6 @@ fn transfer_region_into(
     targets: &[(WeightId, usize)],
     stream: StreamHandle,
     device_id: Option<i32>,
-    cache_in_ram: bool,
 ) -> Result<u64> {
     // SAFETY: `dst` is a live writable CPU slice of `dst.len()` bytes passed to `FakeGpuRuntime`.
     unsafe {
@@ -39,7 +29,6 @@ fn transfer_region_into(
             targets,
             stream,
             device_id,
-            cache_in_ram,
         )
     }
 }
@@ -99,30 +88,41 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
     let mut dst = vec![0u8; 4096];
     let s = StreamHandle(1);
 
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
     assert_eq!(dst, payload_a);
     assert_eq!(store.stats().num_pinned_entries, 1);
 
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().pinned_hits, 1);
 
-    transfer_into(&store, wb, &mut dst, s, None, true).unwrap();
+    // Cool `wa` so `wb` (freq 1 > 0) demotes `wa` from pinned -> pageable on Step 1.
+    store.cool_weights(&[wa]);
+    transfer_into(&store, wb, &mut dst, s, None).unwrap();
     assert_eq!(dst, payload_b);
     assert_eq!(store.stats().demotions, 1);
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().num_pageable_entries, 1);
 
+    // Hitting `wa` from pageable incurs 0 disk reads; on the 3rd hit (`freq = 3 >= wb(1) + 2`),
+    // `wa` promotes back to pinned and demotes `wb` to pageable.
     let reads_before = store.stats().disk_reads;
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
+    for _ in 0..2 {
+        transfer_into(&store, wa, &mut dst, s, None).unwrap();
+        assert_eq!(dst, payload_a);
+        assert_eq!(store.stats().promotions, 0);
+    }
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
     assert_eq!(dst, payload_a);
     assert_eq!(store.stats().disk_reads, reads_before);
-    assert_eq!(store.stats().pageable_hits, 1);
+    assert_eq!(store.stats().pageable_hits, 3);
     assert_eq!(store.stats().promotions, 1);
+    assert_eq!(store.stats().demotions, 2);
 
-    transfer_into(&store, wc, &mut dst, s, None, false).unwrap();
+    // Cold `wc` (freq 1 < wa's freq 3) misses pinned and enters free pageable space directly.
+    transfer_into(&store, wc, &mut dst, s, None).unwrap();
     assert_eq!(dst, payload_c);
     assert_eq!(store.stats().num_pinned_entries, 1);
-    assert_eq!(store.stats().num_pageable_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 2);
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn packed_record_assembles_fields_into_single_dma() {
 
     let mut dst = vec![0u8; 128];
     let before = gpu.stats().h2d_calls;
-    transfer_into(&store, rec_id, &mut dst, StreamHandle(1), None, true).unwrap();
+    transfer_into(&store, rec_id, &mut dst, StreamHandle(1), None).unwrap();
     assert_eq!(gpu.stats().h2d_calls - before, 1);
     assert_eq!(&dst[0..16], &[0xAA; 16]);
     assert_eq!(&dst[64..96], &[0xBB; 32]);
@@ -199,12 +199,12 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     let mut dst0 = vec![0u8; 4096];
     let mut dst1 = vec![0u8; 4096];
 
-    let t0 = transfer_into(&store, wa, &mut dst0, StreamHandle(10), Some(0), true).unwrap();
+    let t0 = transfer_into(&store, wa, &mut dst0, StreamHandle(10), Some(0)).unwrap();
     assert!(!store.is_ticket_complete(Some(0), t0).unwrap());
     assert_eq!(store.stats().num_pinned_entries, 1);
 
-    for _ in 0..2 {
-        transfer_into(&store, wb, &mut dst1, StreamHandle(20), Some(1), true).unwrap();
+    for _ in 0..3 {
+        transfer_into(&store, wb, &mut dst1, StreamHandle(20), Some(1)).unwrap();
         assert_eq!(gpu.last_h2d_device(), 1);
         assert_eq!(gpu.get_device().unwrap(), 0);
     }
@@ -215,7 +215,7 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     assert!(store.stats().io_buffer_reserved_bytes > 0);
 
     let syncs_before = gpu.stats().event_syncs;
-    transfer_into(&store, wc, &mut dst0, StreamHandle(10), Some(0), false).unwrap();
+    transfer_into(&store, wc, &mut dst0, StreamHandle(10), Some(0)).unwrap();
     assert!(gpu.stats().event_syncs > syncs_before);
     assert_eq!(dst0, vec![0x33; 4096]);
 
@@ -251,17 +251,22 @@ fn pageable_promotion_under_full_pageable_never_evicts_itself() {
     let mut dst = vec![0u8; 4096];
     let s = StreamHandle(1);
 
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
-    transfer_into(&store, wb, &mut dst, s, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
+    store.cool_weights(&[wa]);
+    transfer_into(&store, wb, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().num_pageable_entries, 1);
 
+    store.cool_weights(&[wb]);
     dst.fill(0);
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
     assert_eq!(dst, vec![0xAA; 4096]);
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().pinned_used_bytes, 4096);
-    assert_eq!(store.stats().pageable_used_bytes, 0);
+    // `wb` cleanly swaps into `wa`'s vacated pageable slot rather than being dropped.
+    assert_eq!(store.stats().num_pageable_entries, 1);
+    assert_eq!(store.stats().pageable_used_bytes, 4096);
+    assert_eq!(store.read_cpu_bytes(wb).unwrap(), vec![0xBB; 4096]);
 }
 
 #[test]
@@ -289,8 +294,8 @@ fn cached_weight_tracks_distinct_streams_on_same_ring() {
     let s1 = StreamHandle(10);
     let s2 = StreamHandle(20);
 
-    transfer_into(&store, wa, &mut dst1, s1, None, true).unwrap();
-    transfer_into(&store, wa, &mut dst2, s2, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst1, s1, None).unwrap();
+    transfer_into(&store, wa, &mut dst2, s2, None).unwrap();
     gpu.stream_synchronize(s2).unwrap();
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
@@ -335,7 +340,6 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
                 &[d1.as_mut_ptr() as usize, d2.as_mut_ptr() as usize],
                 copy,
                 None,
-                true,
             )
             .unwrap()
     };
@@ -355,7 +359,6 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
                 &[d1.as_mut_ptr() as usize, d2.as_mut_ptr() as usize],
                 copy,
                 None,
-                true,
             )
             .unwrap()
     };
@@ -373,7 +376,6 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
             &[d1.as_mut_ptr() as usize, d2.as_mut_ptr() as usize],
             copy,
             None,
-            true,
         )
     };
     assert!(res.is_err());
@@ -410,14 +412,14 @@ fn alloc_with_eviction_trims_empty_slabs_for_oversized_weight() {
     let mut dst8 = vec![0u8; 8192];
     let s = StreamHandle(1);
 
-    transfer_into(&store, s1, &mut dst4, s, None, true).unwrap();
-    transfer_into(&store, s2, &mut dst4, s, None, true).unwrap();
+    transfer_into(&store, s1, &mut dst4, s, None).unwrap();
+    transfer_into(&store, s2, &mut dst4, s, None).unwrap();
     assert_eq!(store.stats().pinned_reserved_bytes, 8192);
 
-    // Two touches pass 2-hit scan resistance; on the 2nd touch, `big` evicts s1+s2,
+    // `big` climbs past `s1`/`s2` (`freq = 3 >= 1 + 2`) on the 3rd touch, evicts s1+s2,
     // trims the empty 4096B slabs, and caches in a fresh 8192B slab!
-    for _ in 0..2 {
-        transfer_into(&store, big, &mut dst8, s, None, true).unwrap();
+    for _ in 0..3 {
+        transfer_into(&store, big, &mut dst8, s, None).unwrap();
     }
     assert_eq!(dst8, vec![0x99; 8192]);
     assert_eq!(store.stats().num_pinned_entries, 1);
@@ -449,27 +451,30 @@ fn pageable_promotion_is_deferred_while_active_reader_holds_pin() {
     let mut dst = vec![0u8; 4096];
     let s = StreamHandle(1);
 
-    // Put `wa` in pageable RAM by loading `wa`, then `wb` (demotes `wa` to pageable RAM).
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
-    transfer_into(&store, wb, &mut dst, s, None, true).unwrap();
+    // Put `wa` in pageable RAM by cooling `wa`, then loading `wb` (demotes `wa` to pageable).
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
+    store.cool_weights(&[wa]);
+    transfer_into(&store, wb, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().num_pageable_entries, 1);
 
-    // Simulate an active pageable RAM bounce reader holding `EntryReadPin` outside `cache`.
+    // Cool `wb` so `wa` qualifies for immediate promotion, then hold an active `EntryReadPin`
+    // on `wa` outside `cache`.
+    store.cool_weights(&[wb]);
     let pin = {
         let mut g = store.cache.lock();
         EntryReadPin::acquire(&store.cache, &mut g, wa)
     };
     let promos_before = store.stats().promotions;
     dst.fill(0);
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
     // Must bounce-stream without promoting or freeing `wa`'s pageable RAM span!
     assert_eq!(dst, vec![0xAA; 4096]);
     assert_eq!(store.stats().promotions, promos_before);
     assert_eq!(store.stats().num_pageable_entries, 1);
 
-    // Once the active reader drops its pin, the next cached hit promotes cleanly.
+    // Once the active reader drops its pin, the next hit promotes cleanly.
     drop(pin);
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().promotions, promos_before + 1);
 }
 
@@ -554,20 +559,22 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
     // Cached strided transfer -> compacted into pinned RAM, 1 contiguous H2D DMA.
     let mut dst_s = vec![0u8; 64];
     let h2d_before = gpu.stats().h2d_calls;
-    transfer_into(&store, w_strided, &mut dst_s, s, None, true).unwrap();
+    transfer_into(&store, w_strided, &mut dst_s, s, None).unwrap();
     assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
     assert_eq!(dst_s, exp_strided);
 
-    // Uncached bounce transfer on gather layout -> exact bytes, does not populate pinned RAM.
+    // Gather layout -> compacted into pinned RAM, 1 contiguous H2D DMA.
     let mut dst_g = vec![0u8; 16];
-    transfer_into(&store, w_gather, &mut dst_g, s, None, false).unwrap();
+    let h2d_before = gpu.stats().h2d_calls;
+    transfer_into(&store, w_gather, &mut dst_g, s, None).unwrap();
+    assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
     assert_eq!(dst_g, exp_gather);
-    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 2);
 
     // PackedRecord combining strided + gather fields -> 1 contiguous H2D DMA.
     let mut dst_p = vec![0u8; 128];
     let h2d_before = gpu.stats().h2d_calls;
-    transfer_into(&store, w_packed, &mut dst_p, s, None, true).unwrap();
+    transfer_into(&store, w_packed, &mut dst_p, s, None).unwrap();
     assert_eq!(gpu.stats().h2d_calls - h2d_before, 1);
     assert_eq!(&dst_p[0..64], &exp_strided[..]);
     assert_eq!(&dst_p[64..80], &exp_gather[..]);
@@ -633,13 +640,13 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
 
         let mut dst_s = vec![0u8; 10_000];
         let before = gpu.stats().h2d_calls;
-        transfer_into(&store, ws, &mut dst_s, s, None, false).unwrap();
+        transfer_into(&store, ws, &mut dst_s, s, None).unwrap();
         assert_eq!(dst_s, exp_strided);
         assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(10000 / 4096) incremental chunks
 
         let mut dst_g = vec![0u8; 9500];
         let before = gpu.stats().h2d_calls;
-        transfer_into(&store, wg, &mut dst_g, s, None, false).unwrap();
+        transfer_into(&store, wg, &mut dst_g, s, None).unwrap();
         assert_eq!(dst_g, exp_gather);
         assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096) incremental chunks
         assert_eq!(store.stats().num_pinned_entries, 0);
@@ -719,7 +726,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
         let s = StreamHandle(1);
         // Warm `w_pinned` into pinned RAM (or pageable RAM when max_pinned == 0).
         let mut warm_buf = vec![0u8; 256];
-        transfer_into(&store, w_pinned, &mut warm_buf, s, None, true).unwrap();
+        transfer_into(&store, w_pinned, &mut warm_buf, s, None).unwrap();
 
         // Layout inside one contiguous GPU region with:
         // - items 0..16 placed with 32B alignment gaps (coalesced into 1 H2D!)
@@ -754,7 +761,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
         // while the > 64 KiB large gap stays untouched!
         let mut gpu_region = vec![0xCCu8; total_region];
         let h2d_before = gpu.stats().h2d_calls;
-        let t = transfer_region_into(&store, &mut gpu_region, &targets, s, None, false).unwrap();
+        let t = transfer_region_into(&store, &mut gpu_region, &targets, s, None).unwrap();
         store.sync_ticket(None, t).unwrap();
         let h2d_used = gpu.stats().h2d_calls - h2d_before;
         // 34 items total -> coalesced to <= 6 H2D calls (not 34)!
@@ -870,7 +877,6 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         &[(w1, 0), (w2, 2048)],
         StreamHandle(1),
         None,
-        false,
     )
     .unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
@@ -883,7 +889,6 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         &[(WeightId(999_999), 0)],
         StreamHandle(1),
         None,
-        false,
     )
     .unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
@@ -904,13 +909,12 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         &[(w1, 0), (w2, 4096)],
         StreamHandle(1),
         None,
-        false,
     )
     .unwrap_err();
     assert!(matches!(err, LoaderError::Checkpoint(_)));
     assert!(gpu.stats().stream_syncs > syncs_before);
 
-    // Pure Tier-2a bulk transfer must NOT eagerly allocate IoBufferRing.
+    // Pure pinned-hit bulk transfer must NOT eagerly allocate IoBufferRing.
     let gpu2 = Arc::new(FakeGpuRuntime::new());
     let store2 = WeightStore::new(
         gpu2.clone(),
@@ -928,18 +932,10 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         .register_weight(WeightBacking::Memory(Arc::new(vec![0x77u8; 256])))
         .unwrap();
     let mut tmp = vec![0u8; 256];
-    transfer_into(&store2, w_hot, &mut tmp, StreamHandle(1), None, true).unwrap();
+    transfer_into(&store2, w_hot, &mut tmp, StreamHandle(1), None).unwrap();
     assert_eq!(store2.stats().io_buffer_reserved_bytes, 0);
     let mut dst_hot = vec![0u8; 256];
-    transfer_region_into(
-        &store2,
-        &mut dst_hot,
-        &[(w_hot, 0)],
-        StreamHandle(1),
-        None,
-        false,
-    )
-    .unwrap();
+    transfer_region_into(&store2, &mut dst_hot, &[(w_hot, 0)], StreamHandle(1), None).unwrap();
     assert_eq!(dst_hot, vec![0x77u8; 256]);
     assert_eq!(store2.stats().io_buffer_reserved_bytes, 0);
 
@@ -965,7 +961,6 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         &[(w_ovf, 0)],
         StreamHandle(1),
         None,
-        false,
     )
     .unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
@@ -1010,8 +1005,8 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     let s = StreamHandle(1);
     let mut dst = vec![0u8; num_items * stride];
 
-    // 1. Cold load with cache_in_ram=true admits all 70 items into pinned RAM.
-    let t = transfer_region_into(&store, &mut dst, &targets, s, None, true).unwrap();
+    // 1. Cold load admits all 70 items into pinned RAM.
+    let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
     store.sync_ticket(None, t).unwrap();
     assert_eq!(dst, expected);
     let st1 = store.stats();
@@ -1022,7 +1017,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     // 2. Warm reload hits pinned RAM with 0 new disk_reads and batched TicketRing stamps (2, not 70!).
     dst.fill(0);
     let events_before = gpu.stats().events_recorded;
-    let t = transfer_region_into(&store, &mut dst, &targets, s, None, true).unwrap();
+    let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
     store.sync_ticket(None, t).unwrap();
     assert_eq!(dst, expected);
     let st2 = store.stats();
@@ -1030,8 +1025,10 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     assert_eq!(st2.pinned_hits, num_items as u64);
     assert_eq!(gpu.stats().events_recorded - events_before, 2);
 
-    // 3. Competing model weights demote region items from pinned -> pageable; reloading with
-    //    cache_in_ram=true serves from pageable RAM (0 disk_reads) and promotes back to pinned RAM.
+    // 3. Cool `ids` (simulating model unload); competing model weights demote `ids` from
+    //    pinned -> pageable; cooling rival and reloading `ids` serves from pageable (0 disk_reads)
+    //    and promotes all 70 back to pinned RAM.
+    store.cool_weights(&ids);
     let rival_ids: Vec<WeightId> = (0..num_items)
         .map(|i| {
             store
@@ -1046,27 +1043,28 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
         .collect();
     let mut rival_dst = vec![0u8; stride];
     for &rid in &rival_ids {
-        let rt = transfer_into(&store, rid, &mut rival_dst, s, None, true).unwrap();
+        let rt = transfer_into(&store, rid, &mut rival_dst, s, None).unwrap();
         store.sync_ticket(None, rt).unwrap();
     }
     let st_after_rival = store.stats();
-    assert!(st_after_rival.demotions > 0);
-    assert!(st_after_rival.num_pageable_entries > 0);
+    assert_eq!(st_after_rival.demotions, num_items as u64);
+    assert_eq!(st_after_rival.num_pageable_entries, num_items);
 
+    store.cool_weights(&rival_ids);
     dst.fill(0);
-    let t = transfer_region_into(&store, &mut dst, &targets, s, None, true).unwrap();
+    let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
     store.sync_ticket(None, t).unwrap();
     assert_eq!(dst, expected);
     let st3 = store.stats();
     assert_eq!(st3.disk_reads, st_after_rival.disk_reads);
-    assert!(st3.pageable_hits > 0);
-    assert!(st3.promotions > 0);
+    assert_eq!(st3.pageable_hits, num_items as u64);
+    assert_eq!(st3.promotions, num_items as u64);
     assert_eq!(st3.num_pinned_entries, num_items);
 
     // 4. Mid-batch H2D failure in transfer_pinned_region_run syncs stream and leaks zero pins.
     let syncs_before = gpu.stats().stream_syncs;
     gpu.set_fail_h2d_on_call(4);
-    let err = transfer_region_into(&store, &mut dst, &targets, s, None, true).unwrap_err();
+    let err = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
     assert!(gpu.stats().stream_syncs > syncs_before);
     // Zero leaked active_readers pins -> clear_idle() reclaims every cached entry!
@@ -1076,7 +1074,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
 }
 
 #[test]
-fn bulk_gpu_region_protects_pageable_siblings_scan_resistance_and_uncached_pageable() {
+fn bulk_gpu_region_protects_pageable_siblings_and_frequency_gates_misses() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     const SZ: usize = 4096;
     // pinned RAM fits 2 items (8 KiB), pageable RAM fits 2 items (8 KiB).
@@ -1111,58 +1109,46 @@ fn bulk_gpu_region_protects_pageable_siblings_scan_resistance_and_uncached_pagea
     let s = StreamHandle(1);
     let mut one = vec![0u8; SZ];
 
-    // Fill pageable RAM with [w0, w1] and pinned RAM with [h0, h1].
-    transfer_into(&store, w0, &mut one, s, None, true).unwrap();
-    transfer_into(&store, w1, &mut one, s, None, true).unwrap();
-    transfer_into(&store, h0, &mut one, s, None, true).unwrap();
-    transfer_into(&store, h1, &mut one, s, None, true).unwrap();
+    // Fill pinned RAM with [h0, h1] (freq 1) and pageable RAM with [w0, w1] (freq 1).
+    transfer_into(&store, h0, &mut one, s, None).unwrap();
+    transfer_into(&store, h1, &mut one, s, None).unwrap();
+    transfer_into(&store, w0, &mut one, s, None).unwrap();
+    transfer_into(&store, w1, &mut one, s, None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 2);
     assert_eq!(store.stats().num_pageable_entries, 2);
 
-    // 1. 2-hit scan resistance on bulk miss when both tiers are full: 1st miss stays out of RAM.
+    // 1. Frequency gating on bulk miss when both tiers hold active (freq=1) entries:
+    //    1st and 2nd touches (`freq=1, 2 < 1 + 2`) stay out of RAM; 3rd touch (`freq=3`) admits!
     let mut cold_dst = vec![0u8; SZ];
     let reads_before = store.stats().disk_reads;
-    transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None, true).unwrap();
+    for attempt in 1..=2 {
+        transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None).unwrap();
+        assert_eq!(cold_dst, vec![0xCC; SZ]);
+        assert_eq!(store.stats().disk_reads, reads_before + attempt);
+    }
+    cold_dst.fill(0);
+    transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None).unwrap();
     assert_eq!(cold_dst, vec![0xCC; SZ]);
-    assert_eq!(store.stats().disk_reads, reads_before + 1);
-    // `cold` was not admitted (still in `seen_once`), so a second read with cache_in_ram=false
-    // still reads from disk (and does not promote pageable RAM entries).
-    transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None, false).unwrap();
-    assert_eq!(store.stats().disk_reads, reads_before + 2);
+    assert_eq!(store.stats().disk_reads, reads_before + 3);
+    // Subsequent load of `cold` hits pinned RAM with 0 new disk reads.
+    cold_dst.fill(0);
+    transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None).unwrap();
+    assert_eq!(cold_dst, vec![0xCC; SZ]);
+    assert_eq!(store.stats().disk_reads, reads_before + 3);
 
-    // 2. cache_in_ram=false on pageable RAM hits serves from pageable RAM without promoting.
+    // 2. Within-batch sibling protection: cool pinned entries `[h1, cold]` so `[w0, w1]`
+    //    both qualify for promotion under 100% full pinned + pageable; promoting `w0` must NOT
+    //    evict sibling `w1` from pageable before `w1` promotes -> 0 disk reads and both promote!
+    store.cool_weights(&[h0, h1, cold]);
     let mut two = vec![0u8; 2 * SZ];
     let promos_before = store.stats().promotions;
-    let pageable_before = store.stats().pageable_hits;
     let reads_before = store.stats().disk_reads;
-    transfer_region_into(&store, &mut two, &[(w0, 0), (w1, SZ)], s, None, false).unwrap();
+    transfer_region_into(&store, &mut two, &[(w0, 0), (w1, SZ)], s, None).unwrap();
     assert_eq!(&two[..SZ], &[0x10; SZ]);
     assert_eq!(&two[SZ..], &[0x20; SZ]);
     assert_eq!(store.stats().disk_reads, reads_before);
-    assert_eq!(store.stats().pageable_hits, pageable_before + 2);
-    assert_eq!(store.stats().promotions, promos_before);
-
-    // 3. Within-batch sibling protection: promoting [w0, w1] together under 100% full
-    //    pinned + pageable must NOT evict sibling `w1` before promoting it -> both promote!
-    two.fill(0);
-    let promos_before = store.stats().promotions;
-    transfer_region_into(&store, &mut two, &[(w0, 0), (w1, SZ)], s, None, true).unwrap();
-    assert_eq!(&two[..SZ], &[0x10; SZ]);
-    assert_eq!(&two[SZ..], &[0x20; SZ]);
     assert_eq!(store.stats().promotions, promos_before + 2);
     assert_eq!(store.stats().num_pinned_entries, 2);
-
-    // 4. 2nd hit on `cold` (now in `seen_once`) admits into pinned RAM via bulk region transfer.
-    cold_dst.fill(0);
-    let reads_before = store.stats().disk_reads;
-    transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None, true).unwrap();
-    assert_eq!(cold_dst, vec![0xCC; SZ]);
-    assert_eq!(store.stats().disk_reads, reads_before + 1);
-    // Subsequent load of `cold` hits pinned RAM with 0 new disk reads.
-    cold_dst.fill(0);
-    transfer_region_into(&store, &mut cold_dst, &[(cold, 0)], s, None, true).unwrap();
-    assert_eq!(cold_dst, vec![0xCC; SZ]);
-    assert_eq!(store.stats().disk_reads, reads_before + 1);
 }
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
@@ -1216,7 +1202,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
         let mut region = vec![0xAAu8; 8192 + 12_288];
         let s = StreamHandle(1);
 
-        let t1 = transfer_region_into(&store, &mut region, &targets, s, None, true).unwrap();
+        let t1 = transfer_region_into(&store, &mut region, &targets, s, None).unwrap();
         store.sync_ticket(None, t1).unwrap();
         let st1 = store.stats();
         assert_eq!(st1.disk_reads, 3);
@@ -1230,7 +1216,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
         }
 
         region.fill(0x55);
-        let t2 = transfer_region_into(&store, &mut region, &targets, s, None, true).unwrap();
+        let t2 = transfer_region_into(&store, &mut region, &targets, s, None).unwrap();
         store.sync_ticket(None, t2).unwrap();
         let st2 = store.stats();
         assert_eq!(st2.disk_reads, 3); // 0 re-reads on warm reload
@@ -1272,11 +1258,11 @@ fn transfer_rejects_null_and_wrapping_gpu_pointers() {
     // zero-byte transfers never dereference `dst_gpu`.
     let (r_null, r_wrap, r_empty, r_reg_empty, r_reg_null) = unsafe {
         (
-            store.transfer_to_gpu(w, 0, s, None, true),
-            store.transfer_to_gpu(w, usize::MAX - 8, s, None, true),
-            store.transfer_to_gpu(w_empty, 0, s, None, true),
-            store.transfer_region_to_gpu(0, 0, &[(w_empty, 0)], s, None, true),
-            store.transfer_region_to_gpu(0, 64, &[(w, 0)], s, None, true),
+            store.transfer_to_gpu(w, 0, s, None),
+            store.transfer_to_gpu(w, usize::MAX - 8, s, None),
+            store.transfer_to_gpu(w_empty, 0, s, None),
+            store.transfer_region_to_gpu(0, 0, &[(w_empty, 0)], s, None),
+            store.transfer_region_to_gpu(0, 64, &[(w, 0)], s, None),
         )
     };
     assert!(matches!(r_null, Err(LoaderError::InvalidArgument(_))));
@@ -1316,7 +1302,7 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
 
     // 1. H2D failure right after cold pinned RAM insert leaves intact, idle cached bytes.
     gpu.set_fail_h2d_on_call(1);
-    let err = transfer_into(&store, wa, &mut dst, s, None, true).unwrap_err();
+    let err = transfer_into(&store, wa, &mut dst, s, None).unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.read_cpu_bytes(wa).unwrap(), vec![0x11; SZ]);
@@ -1325,11 +1311,13 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     assert_eq!(store.stats().num_pinned_entries, 0);
 
     // 2. H2D failure right after pageable -> pinned promotion leaves intact, idle bytes.
-    transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
-    transfer_into(&store, wb, &mut dst, s, None, true).unwrap(); // demotes `wa` to pageable RAM
+    transfer_into(&store, wa, &mut dst, s, None).unwrap();
+    store.cool_weights(&[wa]);
+    transfer_into(&store, wb, &mut dst, s, None).unwrap(); // demotes `wa` to pageable RAM
     assert_eq!(store.stats().num_pageable_entries, 1);
+    store.cool_weights(&[wb]);
     gpu.set_fail_h2d_on_call(1);
-    let err = transfer_into(&store, wa, &mut dst, s, None, true).unwrap_err();
+    let err = transfer_into(&store, wa, &mut dst, s, None).unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.read_cpu_bytes(wa).unwrap(), vec![0x11; SZ]);
@@ -1346,7 +1334,7 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     let mut b1 = vec![0u8; SZ];
     let mut b2 = vec![0u8; SZ];
     for (id, buf) in [(wa, &mut b0), (wb, &mut b1), (wc, &mut b2)] {
-        let t = transfer_into(&store, id, buf, s, None, true).unwrap();
+        let t = transfer_into(&store, id, buf, s, None).unwrap();
         store.sync_ticket(None, t).unwrap();
     }
     let syncs_before = gpu.stats().stream_syncs;
@@ -1357,8 +1345,7 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
         b2.as_mut_ptr() as usize,
     ];
     // SAFETY: `ptrs` point to live writable `FakeGpuRuntime` buffers of `SZ` bytes.
-    let err =
-        unsafe { store.transfer_batch_to_gpu(&[wa, wb, wc], &ptrs, s, None, true) }.unwrap_err();
+    let err = unsafe { store.transfer_batch_to_gpu(&[wa, wb, wc], &ptrs, s, None) }.unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
     assert!(gpu.stats().stream_syncs > syncs_before);
     store.clear_idle().unwrap();
@@ -1407,15 +1394,15 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
     // SAFETY: `transfer_*` rejects `Some(-1)` before dereferencing pointers.
     unsafe {
         assert!(matches!(
-            store.transfer_to_gpu(w_empty, 0, StreamHandle(1), Some(-1), true),
+            store.transfer_to_gpu(w_empty, 0, StreamHandle(1), Some(-1)),
             Err(LoaderError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.transfer_batch_to_gpu(&[], &[], StreamHandle(1), Some(-1), true),
+            store.transfer_batch_to_gpu(&[], &[], StreamHandle(1), Some(-1)),
             Err(LoaderError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.transfer_region_to_gpu(0, 0, &[], StreamHandle(1), Some(-1), true),
+            store.transfer_region_to_gpu(0, 0, &[], StreamHandle(1), Some(-1)),
             Err(LoaderError::InvalidArgument(_))
         ));
     }
@@ -1437,9 +1424,9 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
     drop((r0_a, r0_b, r_none_0, r1, r_none_1));
 
     // Per-ticket sync completes only the targeted ticket, leaving sibling/other-device tickets pending.
-    let t0_a = transfer_into(&store, w, &mut dst_a, StreamHandle(10), Some(0), true).unwrap();
-    let t0_b = transfer_into(&store, w, &mut dst_b, StreamHandle(11), Some(0), true).unwrap();
-    let t1 = transfer_into(&store, w, &mut dst_dev1, StreamHandle(20), Some(1), true).unwrap();
+    let t0_a = transfer_into(&store, w, &mut dst_a, StreamHandle(10), Some(0)).unwrap();
+    let t0_b = transfer_into(&store, w, &mut dst_b, StreamHandle(11), Some(0)).unwrap();
+    let t1 = transfer_into(&store, w, &mut dst_dev1, StreamHandle(20), Some(1)).unwrap();
     assert_eq!(t0_a, 1);
     assert_eq!(t0_b, 2);
     assert_eq!(t1, 1);
@@ -1451,7 +1438,7 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
     assert!(!store.is_ticket_complete(Some(0), t0_b).unwrap());
     assert!(!store.is_ticket_complete(Some(1), t1).unwrap());
 
-    let t0_c = transfer_into(&store, w, &mut dst_a, StreamHandle(10), Some(0), true).unwrap();
+    let t0_c = transfer_into(&store, w, &mut dst_a, StreamHandle(10), Some(0)).unwrap();
     assert_eq!(t0_c, 3);
 
     // Dropping WeightStore drains in-flight leases and destroys all created GPU events.
@@ -1500,8 +1487,8 @@ fn unaligned_budget_never_overruns_and_overflow_slab_bytes_rejected() {
     let mut dst = vec![0u8; 2048];
     let s = StreamHandle(1);
 
-    transfer_into(&store, w1, &mut dst, s, None, true).unwrap();
-    transfer_into(&store, w2, &mut dst, s, None, true).unwrap(); // demotes w1 to pageable
+    transfer_into(&store, w1, &mut dst, s, None).unwrap();
+    transfer_into(&store, w2, &mut dst, s, None).unwrap(); // enters pageable directly (equal freq)
     let st = store.stats();
     assert!(st.pinned_reserved_bytes <= st.max_pinned_bytes);
     assert!(st.pageable_reserved_bytes <= st.max_pageable_bytes);
@@ -1528,7 +1515,7 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
         .register_weight(WeightBacking::Memory(Arc::new(vec![0x77u8; 1024])))
         .unwrap();
     let mut dst = vec![0u8; 1024];
-    transfer_into(&store, w, &mut dst, StreamHandle(1), None, true).unwrap();
+    transfer_into(&store, w, &mut dst, StreamHandle(1), None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
 
     // Hold a live EntryReadPin while unregister removes `w` from `registry`:
@@ -1567,9 +1554,9 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     let store = WeightStore::new(
         gpu,
         WeightStoreConfig {
-            max_pinned_bytes: 8192,
+            max_pinned_bytes: 4096,
             max_pageable_bytes: 0,
-            chunk_bytes: 8192,
+            chunk_bytes: 4096,
             num_io_buffers: 2,
             io_buffer_bytes: 2048,
             direct_io: false,
@@ -1577,7 +1564,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     )
     .unwrap();
 
-    // 1. Tight-cover multi-file concatenation (9500B > 2048B bounce slot).
+    // 1. Tight-cover multi-file concatenation (9500B > 4096B RAM budget, > 2048B bounce slot).
     let concat_id = store
         .register_weight(WeightBacking::PackedRecord {
             record_stride: 9500,
@@ -1604,7 +1591,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         })
         .unwrap();
     let mut dst = vec![0xAAu8; 9500];
-    let tk = transfer_into(&store, concat_id, &mut dst, StreamHandle(1), None, false).unwrap();
+    let tk = transfer_into(&store, concat_id, &mut dst, StreamHandle(1), None).unwrap();
     store.sync_ticket(None, tk).unwrap();
     assert_eq!(&dst[..5000], &f1_bytes[..]);
     assert_eq!(&dst[5000..], &f2_bytes[..]);
@@ -1634,12 +1621,13 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         })
         .unwrap();
     let mut dst2 = vec![0xCCu8; 6000];
-    let tk2 = transfer_into(&store, padded_id, &mut dst2, StreamHandle(1), None, false).unwrap();
+    let tk2 = transfer_into(&store, padded_id, &mut dst2, StreamHandle(1), None).unwrap();
     store.sync_ticket(None, tk2).unwrap();
     assert_eq!(&dst2[..3000], &f1_bytes[100..3100]);
     assert!(dst2[3000..4000].iter().all(|&b| b == 0));
     assert_eq!(&dst2[4000..5000], &mem_tail[..]);
     assert!(dst2[5000..].iter().all(|&b| b == 0));
+    assert_eq!(store.stats().num_pinned_entries, 0);
 
     // 3. Invalid PackedRecord definitions fail fast at registration before any transfer.
     assert!(matches!(
@@ -1693,4 +1681,609 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         }),
         Err(LoaderError::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // 3 blocks fit in pinned, 3 blocks fit in pageable; working set is 5 blocks (> pinned, <= total).
+    let store = WeightStore::new(
+        gpu,
+        WeightStoreConfig {
+            max_pinned_bytes: 3 * SZ,
+            max_pageable_bytes: 3 * SZ,
+            chunk_bytes: 3 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let blocks: Vec<WeightId> = (0..5u8)
+        .map(|i| {
+            store
+                .register_weight(WeightBacking::Memory(Arc::new(vec![0x10 + i; SZ])))
+                .unwrap()
+        })
+        .collect();
+    let s = StreamHandle(1);
+    let mut dst = vec![0u8; SZ];
+
+    // Cycle 1: 3 blocks populate pinned, 2 blocks populate pageable.
+    for (i, &wid) in blocks.iter().enumerate() {
+        transfer_into(&store, wid, &mut dst, s, None).unwrap();
+        assert_eq!(dst, vec![0x10 + i as u8; SZ]);
+    }
+    let st1 = store.stats();
+    assert_eq!(st1.num_pinned_entries, 3);
+    assert_eq!(st1.num_pageable_entries, 2);
+    assert_eq!(st1.disk_reads, 5);
+    assert_eq!(st1.promotions, 0);
+    assert_eq!(st1.demotions, 0);
+
+    // 25 more full cycles (crossing multiple 8x-budget periodic halvings):
+    // must maintain 0 promotions, 0 demotions, and 0 new disk reads.
+    for _ in 0..25 {
+        for (i, &wid) in blocks.iter().enumerate() {
+            transfer_into(&store, wid, &mut dst, s, None).unwrap();
+            assert_eq!(dst[0], 0x10 + i as u8);
+        }
+    }
+    let st_end = store.stats();
+    assert_eq!(st_end.disk_reads, 5);
+    assert_eq!(st_end.promotions, 0);
+    assert_eq!(st_end.demotions, 0);
+    assert_eq!(st_end.pinned_hits, 25 * 3);
+    assert_eq!(st_end.pageable_hits, 25 * 2);
+}
+
+#[test]
+fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays() {
+    const SZ: usize = 4096;
+    // Test both 5 blocks (1.67x RAM) and 9 blocks (3.0x RAM) on 3-block RAM with 0 pageable.
+    for num_blocks in [5usize, 9usize] {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu,
+            WeightStoreConfig {
+                max_pinned_bytes: 3 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: 3 * SZ,
+                num_io_buffers: 2,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+
+        let blocks: Vec<WeightId> = (0..num_blocks)
+            .map(|i| {
+                store
+                    .register_weight(WeightBacking::Memory(Arc::new(vec![(i + 1) as u8; SZ])))
+                    .unwrap()
+            })
+            .collect();
+        let s = StreamHandle(1);
+        let mut dst = vec![0u8; SZ];
+
+        // Cycle 1 admits the first 3 blocks into pinned RAM.
+        for &wid in &blocks {
+            transfer_into(&store, wid, &mut dst, s, None).unwrap();
+        }
+        assert_eq!(store.stats().num_pinned_entries, 3);
+        assert_eq!(store.stats().disk_reads, num_blocks as u64);
+
+        // Next 15 cycles cross multiple periodic halvings; cached blocks must NEVER be
+        // evicted by equal-frequency cyclic siblings (exactly 3 pinned hits per cycle).
+        for cycle in 1..=15u64 {
+            for (i, &wid) in blocks.iter().enumerate() {
+                transfer_into(&store, wid, &mut dst, s, None).unwrap();
+                assert_eq!(dst[0], (i + 1) as u8);
+            }
+            let st = store.stats();
+            assert_eq!(
+                st.pinned_hits,
+                cycle * 3,
+                "thrashing detected on cycle {cycle} for {num_blocks} blocks"
+            );
+            assert_eq!(
+                st.disk_reads,
+                num_blocks as u64 + cycle * (num_blocks as u64 - 3)
+            );
+        }
+    }
+}
+
+#[test]
+fn hot_moe_expert_climbs_and_promotes_and_periodic_decay_ages_out_stale_weights() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = WeightStore::new(
+        gpu,
+        WeightStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 2 * SZ,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let e0 = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![0x10; SZ])))
+        .unwrap();
+    let e1 = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![0x20; SZ])))
+        .unwrap();
+    let e2 = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![0x30; SZ])))
+        .unwrap();
+    let e3 = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![0x40; SZ])))
+        .unwrap();
+    let e_new = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![0x50; SZ])))
+        .unwrap();
+    let s = StreamHandle(1);
+    let mut dst = vec![0u8; SZ];
+
+    // Fill pinned = [e0(1), e1(1)], pageable = [e2(1), e3(1)].
+    for &w in &[e0, e1, e2, e3] {
+        transfer_into(&store, w, &mut dst, s, None).unwrap();
+    }
+    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(store.stats().num_pageable_entries, 2);
+
+    // 1. Hot expert `e2` climbs in pageable: hit 1 (`freq=2`) stays in pageable;
+    //    hit 2 (`freq=3 >= e0(1) + 2`) promotes to pinned and demotes LRU `e0` to pageable.
+    let reads_before = store.stats().disk_reads;
+    transfer_into(&store, e2, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().promotions, 0);
+    transfer_into(&store, e2, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().promotions, 1);
+    assert_eq!(store.stats().demotions, 1);
+    assert_eq!(store.stats().disk_reads, reads_before);
+    assert_eq!(dst, vec![0x30; SZ]);
+
+    // 2. Saturate pinned residents `[e1, e2]` to `MAX_FREQ = 7`, then stop touching them.
+    //    Without calling `cool_weights`, repeated reads of `e_new` trigger periodic halvings
+    //    that age `[e1, e2]` down until `e_new` beats them and promotes into pinned RAM.
+    for _ in 0..8 {
+        transfer_into(&store, e1, &mut dst, s, None).unwrap();
+        transfer_into(&store, e2, &mut dst, s, None).unwrap();
+    }
+    let mut admitted_pinned = false;
+    for _ in 0..120 {
+        let pinned_before = store.stats().pinned_hits;
+        transfer_into(&store, e_new, &mut dst, s, None).unwrap();
+        assert_eq!(dst, vec![0x50; SZ]);
+        if store.stats().pinned_hits > pinned_before {
+            admitted_pinned = true;
+            break;
+        }
+    }
+    assert!(
+        admitted_pinned,
+        "periodic halving must eventually age out stale saturated weights"
+    );
+}
+
+#[test]
+fn cool_weights_enables_step1_eviction_model_switch_and_pageable_lru_demotion() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = WeightStore::new(
+        gpu,
+        WeightStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 2 * SZ,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |byte: u8| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![byte; SZ])))
+            .unwrap()
+    };
+    let (z0, z1) = (mk(0xA0), mk(0xA1));
+    let (a0, a1) = (mk(0xB0), mk(0xB1));
+    let (b0, b1) = (mk(0xC0), mk(0xC1));
+    let s = StreamHandle(1);
+    let mut dst = vec![0u8; SZ];
+
+    // Load Model Z -> pinned, then unload (cool).
+    transfer_into(&store, z0, &mut dst, s, None).unwrap();
+    transfer_into(&store, z1, &mut dst, s, None).unwrap();
+    store.cool_weights(&[z0, z1]);
+
+    // Load Model A -> Step 1 enters pinned, demoting cooled Z to pageable.
+    transfer_into(&store, a0, &mut dst, s, None).unwrap();
+    transfer_into(&store, a1, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().demotions, 2);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(store.stats().num_pageable_entries, 2);
+
+    // Saturate Model A to freq = 7, then unload (cool).
+    for _ in 0..8 {
+        transfer_into(&store, a0, &mut dst, s, None).unwrap();
+        transfer_into(&store, a1, &mut dst, s, None).unwrap();
+    }
+    store.cool_weights(&[a0, a1]);
+
+    // Load Model B -> Step 1 enters pinned immediately, demoting cooled A into pageable
+    // and evicting older cooled Z (`0 == 0` LRU tie-breaking on demotion).
+    transfer_into(&store, b0, &mut dst, s, None).unwrap();
+    transfer_into(&store, b1, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().demotions, 4);
+
+    // B hits pinned with 0 disk reads; A hits pageable with 0 disk reads; Z misses to disk.
+    let st_mid = store.stats();
+    transfer_into(&store, b0, &mut dst, s, None).unwrap();
+    assert_eq!(dst, vec![0xC0; SZ]);
+    transfer_into(&store, b1, &mut dst, s, None).unwrap();
+    assert_eq!(dst, vec![0xC1; SZ]);
+    assert_eq!(store.stats().pinned_hits, st_mid.pinned_hits + 2);
+    assert_eq!(store.stats().disk_reads, st_mid.disk_reads);
+
+    let st_before_a = store.stats();
+    transfer_into(&store, a0, &mut dst, s, None).unwrap();
+    assert_eq!(dst, vec![0xB0; SZ]);
+    transfer_into(&store, a1, &mut dst, s, None).unwrap();
+    assert_eq!(dst, vec![0xB1; SZ]);
+    assert_eq!(store.stats().pageable_hits, st_before_a.pageable_hits + 2);
+    assert_eq!(store.stats().disk_reads, st_before_a.disk_reads);
+
+    let st_before_z = store.stats();
+    transfer_into(&store, z0, &mut dst, s, None).unwrap();
+    assert_eq!(dst, vec![0xA0; SZ]);
+    assert_eq!(store.stats().disk_reads, st_before_z.disk_reads + 1);
+}
+
+#[test]
+fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero_gpu_api_calls() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    gpu.set_auto_ready(false);
+    let store = WeightStore::new(
+        gpu.clone(),
+        WeightStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 2 * SZ,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |byte: u8| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![byte; SZ])))
+            .unwrap()
+    };
+    // Pre-reserve the full 2-slot pinned slab before entering capture/Host-Node mode.
+    let w_done = mk(0x01);
+    let w_inflight = mk(0x02);
+    store.reserve_pinned_for(&[w_done, w_inflight]);
+    assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
+    assert_eq!(gpu.stats().registered_regions, 1);
+
+    let w_new1 = mk(0x11);
+    let w_new2 = mk(0x22);
+    let w_new3 = mk(0x33);
+    let w_climb = mk(0x44);
+
+    let s = StreamHandle(1);
+    let mut gpu_dst1 = vec![0u8; SZ];
+    let mut gpu_dst2 = vec![0u8; SZ];
+    // Put w_done (synced -> known complete) and w_inflight (still pending!) in pinned, cool both.
+    let t_done = transfer_into(&store, w_done, &mut gpu_dst1, s, None).unwrap();
+    store.sync_ticket(None, t_done).unwrap();
+    let _t_inflight = transfer_into(&store, w_inflight, &mut gpu_dst2, s, None).unwrap();
+    store.cool_weights(&[w_done, w_inflight]);
+
+    // Snapshot every GPU API counter; Host-Node `read_cpu_ranges` must invoke ZERO GPU APIs.
+    let before = gpu.stats();
+
+    // 1. Read w_new1, w_new2, w_new3 via Host-Node callback path:
+    //    - w_new1 evicts completed cooled `w_done` into the pre-reserved pinned slab (demoting
+    //      `w_done` to pageable) without touching in-flight `w_inflight`!
+    //    - w_new2 enters free pageable slot.
+    //    - w_new3 evicts cooled `w_done` (`freq=0`) in pageable and enters pageable.
+    let mut batch_buf = vec![0u8; 3 * SZ];
+    store
+        .read_cpu_ranges(
+            &mut batch_buf,
+            &[
+                CpuReadRange {
+                    id: w_new1,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w_new2,
+                    src_offset: 0,
+                    dst_offset: SZ,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w_new3,
+                    src_offset: 0,
+                    dst_offset: 2 * SZ,
+                    len: SZ,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(&batch_buf[0..SZ], &[0x11; SZ]);
+    assert_eq!(&batch_buf[SZ..2 * SZ], &[0x22; SZ]);
+    assert_eq!(&batch_buf[2 * SZ..3 * SZ], &[0x33; SZ]);
+    assert_eq!(store.stats().num_pinned_entries, 2); // w_inflight + w_new1
+    assert_eq!(store.stats().num_pageable_entries, 2); // w_new2 + w_new3
+
+    // 2. Replay w_new1 via `read_cpu_ranges` -> hits pinned RAM with 0 new disk reads!
+    let reads_before = store.stats().disk_reads;
+    let pin_hits_before = store.stats().pinned_hits;
+    let mut one_buf = vec![0u8; SZ];
+    store
+        .read_cpu_ranges(
+            &mut one_buf,
+            &[CpuReadRange {
+                id: w_new1,
+                src_offset: 0,
+                dst_offset: 0,
+                len: SZ,
+            }],
+        )
+        .unwrap();
+    assert_eq!(one_buf, vec![0x11; SZ]);
+    assert_eq!(store.stats().disk_reads, reads_before);
+    assert_eq!(store.stats().pinned_hits, pin_hits_before + 1);
+
+    // 3. Rejected misses still increment `freq` on every Host-Node read:
+    //    `w_climb` misses twice (`freq=1, 2 < 1+2`), then admits on the 3rd read (`freq=3`)
+    //    and hits RAM with 0 disk reads on the 4th read!
+    for _ in 0..3 {
+        one_buf.fill(0);
+        store
+            .read_cpu_ranges(
+                &mut one_buf,
+                &[CpuReadRange {
+                    id: w_climb,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(one_buf, vec![0x44; SZ]);
+    }
+    let reads_after_admit = store.stats().disk_reads;
+    one_buf.fill(0);
+    store
+        .read_cpu_ranges(
+            &mut one_buf,
+            &[CpuReadRange {
+                id: w_climb,
+                src_offset: 0,
+                dst_offset: 0,
+                len: SZ,
+            }],
+        )
+        .unwrap();
+    assert_eq!(one_buf, vec![0x44; SZ]);
+    assert_eq!(store.stats().disk_reads, reads_after_admit);
+
+    // Verify ZERO GPU API calls across all Host-Node operations above!
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+    assert_eq!(after.event_syncs, before.event_syncs);
+    assert_eq!(after.stream_syncs, before.stream_syncs);
+    assert_eq!(after.stream_queries, before.stream_queries);
+    assert_eq!(after.h2d_calls, before.h2d_calls);
+    assert_eq!(after.events_created, before.events_created);
+    assert_eq!(after.events_destroyed, before.events_destroyed);
+    assert_eq!(after.registered_regions, before.registered_regions);
+}
+
+#[test]
+fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and_reclaim() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = WeightStore::new(
+        gpu.clone(),
+        WeightStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: SZ,
+            num_io_buffers: 1,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let w1 = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![1u8; SZ])))
+        .unwrap();
+    let w2 = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![2u8; SZ])))
+        .unwrap();
+    let w_big = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![3u8; 3 * SZ])))
+        .unwrap();
+
+    // Small target grows only up to unique weights' bytes (deduping repeated IDs).
+    store.reserve_pinned_for(&[w1, w1, w2]);
+    assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
+    assert_eq!(gpu.stats().registered_regions, 2);
+
+    // clear_idle() reclaims empty pre-reserved slabs cleanly.
+    store.clear_idle().unwrap();
+    assert_eq!(store.stats().pinned_reserved_bytes, 0);
+    assert_eq!(gpu.stats().registered_regions, 0);
+
+    // Oversized weight allocates a single contiguous slab large enough to hold it.
+    store.reserve_pinned_for(&[w_big]);
+    assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+    assert_eq!(gpu.stats().registered_regions, 1);
+    store.clear_idle().unwrap();
+    assert_eq!(gpu.stats().registered_regions, 0);
+
+    // Best-effort under host_register failure: stops cleanly with 0 leaked regions.
+    gpu.set_fail_host_register(true);
+    store.reserve_pinned_for(&[w1, w2, w_big]);
+    assert_eq!(store.stats().pinned_reserved_bytes, 0);
+    assert_eq!(gpu.stats().registered_regions, 0);
+    gpu.set_fail_host_register(false);
+
+    // Oversized target clamps safely to max_pinned_bytes without overflow.
+    store.reserve_pinned_bytes(usize::MAX, SZ);
+    assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
+}
+
+#[test]
+fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bounds() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    gpu.set_auto_ready(false);
+    let store = WeightStore::new(
+        gpu.clone(),
+        WeightStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |byte: u8| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![byte; SZ])))
+            .unwrap()
+    };
+    let (w0, w1, w2, w3) = (mk(0x11), mk(0x22), mk(0x33), mk(0x44));
+    let s = StreamHandle(1);
+
+    // 1. Multi-ticket cold batch stamps tickets 1 and 2 on stream `s` and returns only `last_ticket` (2).
+    //    Syncing only `last_ticket` must complete BOTH tickets via stream FIFO so `cool_weights` +
+    //    Host-Node `read_cpu_ranges` can evict both `w0` and `w1` with ZERO GPU API calls!
+    let mut d0 = vec![0u8; SZ];
+    let mut d1 = vec![0u8; SZ];
+    // SAFETY: `d0` and `d1` are live writable CPU buffers passed to `FakeGpuRuntime`.
+    let last_tk = unsafe {
+        store
+            .transfer_batch_to_gpu(
+                &[w0, w1],
+                &[d0.as_mut_ptr() as usize, d1.as_mut_ptr() as usize],
+                s,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(last_tk, 2);
+    store.sync_ticket(None, last_tk).unwrap();
+    store.cool_weights(&[w0, w1]);
+
+    let before = gpu.stats();
+    let mut host_buf = vec![0u8; 2 * SZ];
+    store
+        .read_cpu_ranges(
+            &mut host_buf,
+            &[
+                CpuReadRange {
+                    id: w2,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w3,
+                    src_offset: 0,
+                    dst_offset: SZ,
+                    len: SZ,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(&host_buf[..SZ], &[0x33; SZ]);
+    assert_eq!(&host_buf[SZ..], &[0x44; SZ]);
+    let after = gpu.stats();
+    assert_eq!(after.event_queries, before.event_queries);
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+
+    // Verify both `w2` and `w3` actually admitted into pinned RAM (0 disk reads on replay!).
+    let reads_before = store.stats().disk_reads;
+    host_buf.fill(0);
+    store
+        .read_cpu_ranges(
+            &mut host_buf,
+            &[
+                CpuReadRange {
+                    id: w2,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w3,
+                    src_offset: 0,
+                    dst_offset: SZ,
+                    len: SZ,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(store.stats().disk_reads, reads_before);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    // 2. Shrinking `max_pinned_bytes` from 2*SZ -> SZ while an active `EntryReadPin` retains
+    //    the 2*SZ slab must NEVER allow new allocations to exceed `used_bytes <= max_pinned_bytes`.
+    let pin = {
+        let mut g = store.cache.lock();
+        EntryReadPin::acquire(&store.cache, &mut g, w2)
+    };
+    store.set_budgets(SZ, 0).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 1); // w3 evicted, w2 pinned by active reader
+    assert_eq!(store.stats().pinned_used_bytes, SZ);
+    assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ); // oversized slab retained
+
+    // Reading `w0` via Host-Node callback must NOT bypass `used_bytes <= max_pinned_bytes`
+    // by filling the free half of the retained 2*SZ slab!
+    let mut b0 = vec![0u8; SZ];
+    store
+        .read_cpu_ranges(
+            &mut b0,
+            &[CpuReadRange {
+                id: w0,
+                src_offset: 0,
+                dst_offset: 0,
+                len: SZ,
+            }],
+        )
+        .unwrap();
+    assert!(
+        store.stats().pinned_used_bytes <= store.stats().max_pinned_bytes,
+        "used_bytes {} exceeded shrunk max_pinned_bytes {}",
+        store.stats().pinned_used_bytes,
+        store.stats().max_pinned_bytes
+    );
+    drop(pin);
 }

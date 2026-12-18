@@ -39,6 +39,7 @@ impl Drop for ManagedEvent {
 
 struct RingEntry {
     event: Option<Arc<ManagedEvent>>,
+    stream: StreamHandle,
     ticket: u64,
     completed: bool,
 }
@@ -65,10 +66,18 @@ impl RingInner {
         entry.event.as_ref().map(Arc::clone)
     }
 
-    fn mark_completed(&mut self, ticket: u64) {
+    fn mark_completed(&mut self, ticket: u64, slot_completed: &[AtomicU64]) {
         let idx = self.idx(ticket);
         if self.entries[idx].ticket == ticket {
-            self.entries[idx].completed = true;
+            let stream = self.entries[idx].stream;
+            // CUDA/HIP streams are strictly FIFO: once `ticket` completes on `stream`,
+            // every earlier pending ticket stamped on the same `stream` is also complete.
+            for (i, entry) in self.entries.iter_mut().enumerate() {
+                if entry.ticket > 0 && entry.ticket <= ticket && entry.stream == stream {
+                    entry.completed = true;
+                    slot_completed[i].fetch_max(entry.ticket, Ordering::Release);
+                }
+            }
         }
         self.advance_completed_watermark();
     }
@@ -103,6 +112,9 @@ pub(crate) struct TicketRing {
     runtime: Arc<dyn GpuRuntime>,
     /// Lock-free mirror of `inner.completed_ticket` for fast already-complete checks.
     completed_watermark: AtomicU64,
+    /// Per-slot monotonic highest completed ticket, enabling lock-free completion checks
+    /// even when an unrelated stream holds an older incomplete ticket behind the watermark.
+    slot_completed: Vec<AtomicU64>,
     inner: Mutex<RingInner>,
 }
 
@@ -125,14 +137,17 @@ impl TicketRing {
         let entries = (0..capacity)
             .map(|_| RingEntry {
                 event: None,
+                stream: StreamHandle(0),
                 ticket: 0,
                 completed: true,
             })
             .collect();
+        let slot_completed = (0..capacity).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
             device_id,
             runtime,
             completed_watermark: AtomicU64::new(0),
+            slot_completed,
             inner: Mutex::new(RingInner {
                 entries,
                 next_ticket: 1,
@@ -156,6 +171,17 @@ impl TicketRing {
             .fetch_max(completed, Ordering::Release);
     }
 
+    /// Lock-free, GPU-API-free check whether `ticket` is already known complete
+    /// (safe inside `{cuda,hip}LaunchHostFunc` callbacks).
+    #[must_use]
+    pub(crate) fn is_known_complete(&self, ticket: u64) -> bool {
+        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+            return true;
+        }
+        let idx = (ticket as usize) % self.slot_completed.len();
+        self.slot_completed[idx].load(Ordering::Acquire) >= ticket
+    }
+
     /// Record a GPU event on `stream` and return its monotonic ticket number.
     pub(crate) fn stamp(&self, stream: StreamHandle) -> Result<u64> {
         let _dev = DeviceGuard::enter(self.runtime.as_ref(), self.device_id)?;
@@ -174,14 +200,14 @@ impl TicketRing {
                 && let Some(ev) = guard.entries[idx].event.clone()
             {
                 if self.runtime.event_query(ev.handle)? {
-                    guard.mark_completed(prev_ticket);
+                    guard.mark_completed(prev_ticket, &self.slot_completed);
                     self.publish_watermark(guard.completed_ticket);
                     break guard;
                 }
                 drop(guard);
                 self.runtime.event_synchronize(ev.handle)?;
                 let mut guard = self.inner.lock();
-                guard.mark_completed(prev_ticket);
+                guard.mark_completed(prev_ticket, &self.slot_completed);
                 self.publish_watermark(guard.completed_ticket);
                 continue;
             }
@@ -202,6 +228,7 @@ impl TicketRing {
         };
 
         self.runtime.event_record(event.handle, stream)?;
+        guard.entries[idx].stream = stream;
         guard.entries[idx].ticket = ticket;
         guard.entries[idx].completed = false;
         guard.next_ticket = ticket + 1;
@@ -210,7 +237,7 @@ impl TicketRing {
 
     /// Block the host thread until `ticket` has finished on the GPU.
     pub(crate) fn sync_host(&self, ticket: u64) -> Result<()> {
-        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+        if self.is_known_complete(ticket) {
             return Ok(());
         }
         let ev = {
@@ -225,14 +252,14 @@ impl TicketRing {
             self.runtime.event_synchronize(ev.handle)?;
         }
         let mut guard = self.inner.lock();
-        guard.mark_completed(ticket);
+        guard.mark_completed(ticket, &self.slot_completed);
         self.publish_watermark(guard.completed_ticket);
         Ok(())
     }
 
     /// Non-blocking check whether `ticket` has finished on the GPU.
     pub(crate) fn is_complete(&self, ticket: u64) -> Result<bool> {
-        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+        if self.is_known_complete(ticket) {
             return Ok(true);
         }
         let mut guard = self.inner.lock();
@@ -241,7 +268,7 @@ impl TicketRing {
         };
         let _dev = DeviceGuard::enter(self.runtime.as_ref(), self.device_id)?;
         if self.runtime.event_query(ev.handle)? {
-            guard.mark_completed(ticket);
+            guard.mark_completed(ticket, &self.slot_completed);
             self.publish_watermark(guard.completed_ticket);
             Ok(true)
         } else {
@@ -461,6 +488,12 @@ mod tests {
                             let oracle = *known_complete.get(&ticket).unwrap_or(&false);
                             if !auto_ready {
                                 prop_assert_eq!(
+                                    ring.is_known_complete(ticket),
+                                    oracle,
+                                    "lock-free is_known_complete drifted for ticket {}",
+                                    ticket
+                                );
+                                prop_assert_eq!(
                                     done,
                                     oracle,
                                     "ticket {} completion drifted from exact oracle",
@@ -490,5 +523,32 @@ mod tests {
             let rt_stats = fake.stats();
             prop_assert_eq!(rt_stats.events_created, rt_stats.events_destroyed);
         }
+    }
+
+    #[test]
+    fn ticket_ring_stream_fifo_and_lock_free_known_complete() {
+        let rt = Arc::new(FakeGpuRuntime::new());
+        rt.set_auto_ready(false);
+        let ring = TicketRing::new(rt, 4, 0).unwrap();
+
+        // 1. Multi-ticket batch on one stream: syncing ONLY the final ticket completes
+        //    all earlier tickets on that stream and advances `completed_watermark`.
+        let t1 = ring.stamp(StreamHandle(10)).unwrap();
+        let t2 = ring.stamp(StreamHandle(10)).unwrap();
+        let t3 = ring.stamp(StreamHandle(10)).unwrap();
+        ring.sync_host(t3).unwrap();
+        assert_eq!(ring.completed_watermark.load(Ordering::Acquire), t3);
+        assert!(ring.is_known_complete(t1));
+        assert!(ring.is_known_complete(t2));
+        assert!(ring.is_known_complete(t3));
+
+        // 2. Cross-stream out-of-order completion: syncing s1's later ticket makes it
+        //    lock-free `is_known_complete` without falsely completing s2's older ticket!
+        let s2_old = ring.stamp(StreamHandle(20)).unwrap();
+        let s1_new = ring.stamp(StreamHandle(10)).unwrap();
+        ring.sync_host(s1_new).unwrap();
+        assert!(ring.is_known_complete(s1_new));
+        assert!(!ring.is_known_complete(s2_old));
+        assert_eq!(ring.completed_watermark.load(Ordering::Acquire), t3);
     }
 }
