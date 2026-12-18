@@ -123,10 +123,29 @@ def _format_signature(obj: object) -> str:
     return f"({', '.join(parts)}){ret}"
 
 
+def _format_type_param(tp: object) -> str:
+    if isinstance(tp, typing.TypeVar):
+        out = tp.__name__
+        if tp.__bound__ is not None:
+            out += f": {_format_annotation(tp.__bound__)}"
+        if tp.has_default():
+            out += f" = {_format_annotation(tp.__default__)}"
+        return out
+    return repr(tp)
+
+
 def _render_class(name: str, cls: type) -> list[str]:
-    bases = [b.__name__ for b in cls.__bases__ if b is not object]
+    type_params = getattr(cls, "__type_params__", ())
+    tp_str = (
+        f"[{', '.join(_format_type_param(tp) for tp in type_params)}]" if type_params else ""
+    )
+    bases = [
+        b.__name__
+        for b in cls.__bases__
+        if b is not object and not (type_params and b is typing.Generic)
+    ]
     base_str = f"({', '.join(bases)})" if bases else ""
-    out = [f"class {name}{base_str}:"]
+    out = [f"class {name}{tp_str}{base_str}:"]
     annotations = {k: v for k, v in inspect.get_annotations(cls).items() if not k.startswith("_")}
     members: list[str] = [f"  field {k}: {_format_annotation(v)}" for k, v in annotations.items()]
 
@@ -227,6 +246,7 @@ def test_public_api_signatures_are_self_contained() -> None:
     private_param_leaks: list[str] = []
     for sym in sorted(piper_loader.__all__):
         obj = getattr(piper_loader, sym)
+        exported.update(tp.__name__ for tp in getattr(obj, "__type_params__", ()))
         for qname, fn in _public_callables(sym, obj):
             exported.update(tp.__name__ for tp in getattr(fn, "__type_params__", ()))
             try:

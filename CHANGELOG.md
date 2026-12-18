@@ -4,6 +4,13 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Parameterized `ModelLoader[M: nn.Module = nn.Module]` generically over its
+  bound module type and exposed `ModelLoader.model -> M` as a read-only
+  property (covariant in `M`, so `ModelLoader[SubModule]` stays assignable to
+  bare `ModelLoader` and all streaming helpers).
+
 ## [0.2.0rc8] - 2026-12-17
 
 ### Changed
