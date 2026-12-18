@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 
 use crate::direct_io::{
-    DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, open_file_maybe_direct,
-    pread_direct_some, pread_exact,
+    DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, check_disjoint_ranges,
+    open_file_maybe_direct, pread_direct_some, pread_exact,
 };
 use crate::error::{LoaderError, Result};
 use crate::host_memory::os_page_size;
@@ -324,14 +324,7 @@ fn verify_disjoint_dst_ranges(misses: &[MissTask]) -> Result<()> {
             })?;
             ranges.push((m.dst_offset, end));
         }
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        for pair in ranges.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(LoaderError::InvalidArgument(
-                    "overlapping miss destination ranges".into(),
-                ));
-            }
-        }
+        check_disjoint_ranges(&mut ranges, "async_page_io")?;
     }
     Ok(())
 }

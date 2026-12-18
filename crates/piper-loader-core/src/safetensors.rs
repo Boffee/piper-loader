@@ -135,7 +135,8 @@ pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
 
 impl FileFingerprint {
     /// Capture file metadata and OS identity for `path`.
-    pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path_ref = path.as_ref();
         let file = open_regular_file(path_ref)?;
         Self::from_open_file(path_ref.to_path_buf(), &file)
@@ -978,7 +979,8 @@ impl TensorSlice {
     }
 
     /// Read this slice's exact bytes into a new CPU buffer after verifying file identity.
-    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
         self.read_bytes_bounded(None)
     }
 
@@ -1001,57 +1003,41 @@ impl TensorSlice {
                 "slice nbytes exceeds isize::MAX".into(),
             ));
         }
-        match self.segments.as_ref() {
-            [] => Err(LoaderError::InvalidArgument(
+        let segs = self.segments.as_ref();
+        if segs.is_empty() {
+            return Err(LoaderError::InvalidArgument(
                 "empty TensorSlice segments".into(),
-            )),
-            [only] => {
-                if only.nbytes != self.nbytes {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "segment byte sum ({}) != slice nbytes ({nbytes})",
-                        only.nbytes
-                    )));
-                }
-                let mut buf = vec![0u8; nbytes];
-                if nbytes > 0 {
-                    DirectFileReader::new(false).read_layout(&only.fp, &only.layout, &mut buf)?;
-                }
-                Ok(buf)
-            }
-            segs => {
-                let mut reads = Vec::with_capacity(segs.len());
-                let mut dst_off = 0usize;
-                for seg in segs {
-                    let seg_len = usize::try_from(seg.nbytes).map_err(|_| {
-                        LoaderError::InvalidArgument(
-                            "slice nbytes exceeds addressable memory".into(),
-                        )
-                    })?;
-                    let next_off = dst_off.checked_add(seg_len).ok_or_else(|| {
-                        LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
-                    })?;
-                    if next_off > nbytes {
-                        return Err(LoaderError::InvalidArgument(format!(
-                            "segment byte sum ({next_off}) exceeds slice nbytes ({nbytes})"
-                        )));
-                    }
-                    if seg_len > 0 {
-                        reads.push((seg.fp.as_ref(), &seg.layout, 0, dst_off, seg_len, true));
-                    }
-                    dst_off = next_off;
-                }
-                if dst_off != nbytes {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "segment byte sum ({dst_off}) != slice nbytes ({nbytes})"
-                    )));
-                }
-                let mut buf = vec![0u8; nbytes];
-                if !reads.is_empty() {
-                    DirectFileReader::new(false).read_scatter_ranges(&mut buf, &reads)?;
-                }
-                Ok(buf)
-            }
+            ));
         }
+        let mut reads = Vec::with_capacity(segs.len());
+        let mut dst_off = 0usize;
+        for seg in segs {
+            let seg_len = usize::try_from(seg.nbytes).map_err(|_| {
+                LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+            })?;
+            let next_off = dst_off.checked_add(seg_len).ok_or_else(|| {
+                LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
+            })?;
+            if next_off > nbytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "segment byte sum ({next_off}) exceeds slice nbytes ({nbytes})"
+                )));
+            }
+            if seg_len > 0 {
+                reads.push((seg.fp.as_ref(), &seg.layout, 0, dst_off, seg_len, true));
+            }
+            dst_off = next_off;
+        }
+        if dst_off != nbytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "segment byte sum ({dst_off}) != slice nbytes ({nbytes})"
+            )));
+        }
+        let mut buf = vec![0u8; nbytes];
+        if !reads.is_empty() {
+            DirectFileReader::new(false).read_scatter_ranges(&mut buf, &reads)?;
+        }
+        Ok(buf)
     }
 }
 
@@ -1222,11 +1208,6 @@ impl SafetensorsIndex {
     #[must_use]
     pub fn files(&self) -> &[Arc<FileFingerprint>] {
         &self.files
-    }
-
-    #[must_use]
-    pub fn file(&self, file_id: u32) -> Option<&FileFingerprint> {
-        self.files.get(file_id as usize).map(Arc::as_ref)
     }
 
     #[must_use]

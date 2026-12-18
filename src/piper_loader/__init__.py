@@ -27,7 +27,6 @@ from .host_store import (
     GpuRuntime,
     HostStore,
     HostStoreStats,
-    TicketRing,
     default_host_budgets,
     resolve_device,
 )
@@ -65,7 +64,6 @@ __all__ = [
     "QuantizedSpec",
     "SafetensorsIndex",
     "TableStats",
-    "TicketRing",
     "WeightMapping",
     "WeightSource",
     "cat_checkpoint_values",

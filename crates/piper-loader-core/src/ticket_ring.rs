@@ -7,22 +7,20 @@ use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, EventHandle, GpuRuntime, StreamHandle};
 
 /// Default number of reusable GPU events in a `TicketRing`.
-pub const DEFAULT_RING_CAPACITY: usize = 256;
+pub(crate) const DEFAULT_RING_CAPACITY: usize = 256;
 
-static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
-
-/// RAII wrapper around one GPU event handle so concurrent `sync_host` /
-/// `sync_all` callers holding an `Arc<ManagedEvent>` never race with ring
-/// wraparound reuse or destruction.
+/// RAII wrapper around one GPU event handle so concurrent `sync_host` callers
+/// holding an `Arc<ManagedEvent>` never race with ring wraparound reuse or
+/// destruction.
 struct ManagedEvent {
     runtime: Arc<dyn GpuRuntime>,
-    device_id: Option<i32>,
+    device_id: i32,
     handle: EventHandle,
 }
 
 impl ManagedEvent {
-    fn create(runtime: &Arc<dyn GpuRuntime>, device_id: Option<i32>) -> Result<Self> {
-        let _dev = DeviceGuard::enter_optional(runtime.as_ref(), device_id)?;
+    fn create(runtime: &Arc<dyn GpuRuntime>, device_id: i32) -> Result<Self> {
+        let _dev = DeviceGuard::enter(runtime.as_ref(), device_id)?;
         let handle = runtime.event_create_disable_timing()?;
         Ok(Self {
             runtime: Arc::clone(runtime),
@@ -34,7 +32,7 @@ impl ManagedEvent {
 
 impl Drop for ManagedEvent {
     fn drop(&mut self) {
-        let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id).ok();
+        let _dev = DeviceGuard::enter(self.runtime.as_ref(), self.device_id).ok();
         let _ = self.runtime.event_destroy(self.handle);
     }
 }
@@ -42,7 +40,6 @@ impl Drop for ManagedEvent {
 struct RingEntry {
     event: Option<Arc<ManagedEvent>>,
     ticket: u64,
-    stream: StreamHandle,
     completed: bool,
 }
 
@@ -57,19 +54,15 @@ impl RingInner {
         (ticket as usize) % self.entries.len()
     }
 
-    fn lookup_pending(&self, ticket: u64) -> Option<(usize, StreamHandle, Arc<ManagedEvent>)> {
+    fn lookup_pending(&self, ticket: u64) -> Option<Arc<ManagedEvent>> {
         if ticket == 0 || ticket <= self.completed_ticket {
             return None;
         }
-        let idx = self.idx(ticket);
-        let entry = &self.entries[idx];
+        let entry = &self.entries[self.idx(ticket)];
         if entry.ticket != ticket || entry.completed {
             return None;
         }
-        entry
-            .event
-            .as_ref()
-            .map(|ev| (idx, entry.stream, Arc::clone(ev)))
+        entry.event.as_ref().map(Arc::clone)
     }
 
     fn mark_completed(&mut self, ticket: u64) {
@@ -96,19 +89,17 @@ impl RingInner {
     }
 }
 
-/// Monotonic "deli-ticket" GPU event ring.
+/// Monotonic "deli-ticket" GPU event ring bound to one GPU device.
 ///
-/// - Every completed transfer or compute wave calls `stamp(stream)` and gets a
-///   monotonic `u64` ticket (`0` means already complete / never used).
-/// - Consumers/writers call `wait_on_stream(stream, ticket)` or `sync_host(ticket)`.
+/// - Every async transfer calls `stamp(stream)` and gets a monotonic `u64`
+///   ticket (`0` means already complete / never used).
+/// - Callers query completion via `is_complete(ticket)` or block via `sync_host(ticket)`.
 /// - When the ring wraps around, the oldest uncompleted entry is host-synced
 ///   before reusing its GPU event handle.
-/// - When constructed with `device_id = Some(dev)`, every GPU event call runs
-///   under [`DeviceGuard`] so single-process multi-GPU loaders never mix device
-///   contexts.
-pub struct TicketRing {
-    id: u64,
-    device_id: Option<i32>,
+/// - Every GPU event call runs under [`DeviceGuard`] for `device_id` so
+///   single-process multi-GPU loaders never mix device contexts.
+pub(crate) struct TicketRing {
+    device_id: i32,
     runtime: Arc<dyn GpuRuntime>,
     /// Lock-free mirror of `inner.completed_ticket` for fast already-complete checks.
     completed_watermark: AtomicU64,
@@ -116,37 +107,29 @@ pub struct TicketRing {
 }
 
 impl TicketRing {
-    pub fn new(runtime: Arc<dyn GpuRuntime>, capacity: usize) -> Result<Self> {
-        Self::new_on_device(runtime, capacity, None)
-    }
-
-    pub fn new_on_device(
+    pub(crate) fn new(
         runtime: Arc<dyn GpuRuntime>,
         capacity: usize,
-        device_id: Option<i32>,
+        device_id: i32,
     ) -> Result<Self> {
         if capacity == 0 {
             return Err(LoaderError::InvalidArgument(
                 "TicketRing capacity must be > 0".into(),
             ));
         }
-        if let Some(dev) = device_id
-            && dev < 0
-        {
+        if device_id < 0 {
             return Err(LoaderError::InvalidArgument(format!(
-                "TicketRing device_id must be >= 0, got {dev}"
+                "TicketRing device_id must be >= 0, got {device_id}"
             )));
         }
         let entries = (0..capacity)
             .map(|_| RingEntry {
                 event: None,
                 ticket: 0,
-                stream: StreamHandle(0),
                 completed: true,
             })
             .collect();
         Ok(Self {
-            id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             device_id,
             runtime,
             completed_watermark: AtomicU64::new(0),
@@ -159,17 +142,12 @@ impl TicketRing {
     }
 
     #[must_use]
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    #[must_use]
-    pub fn device_id(&self) -> Option<i32> {
+    pub(crate) fn device_id(&self) -> i32 {
         self.device_id
     }
 
     #[must_use]
-    pub fn runtime(&self) -> &Arc<dyn GpuRuntime> {
+    pub(crate) fn runtime(&self) -> &Arc<dyn GpuRuntime> {
         &self.runtime
     }
 
@@ -179,24 +157,38 @@ impl TicketRing {
     }
 
     /// Record a GPU event on `stream` and return its monotonic ticket number.
-    pub fn stamp(&self, stream: StreamHandle) -> Result<u64> {
-        let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
-        let mut guard = self.inner.lock();
+    pub(crate) fn stamp(&self, stream: StreamHandle) -> Result<u64> {
+        let _dev = DeviceGuard::enter(self.runtime.as_ref(), self.device_id)?;
+        let mut guard = loop {
+            let mut guard = self.inner.lock();
+            let ticket = guard.next_ticket;
+            let idx = guard.idx(ticket);
+
+            // If this ring slot still holds an older uncompleted ticket, drain it first.
+            // Release `self.inner` before blocking `event_synchronize`: `RamCache` calls
+            // `is_complete()` under `HostStore::cache.lock()`, and a `GraphStager`
+            // Host-Node callback on `stream` acquires `HostStore::cache.lock()`.
+            let prev_ticket = guard.entries[idx].ticket;
+            if prev_ticket > guard.completed_ticket
+                && !guard.entries[idx].completed
+                && let Some(ev) = guard.entries[idx].event.clone()
+            {
+                if self.runtime.event_query(ev.handle)? {
+                    guard.mark_completed(prev_ticket);
+                    self.publish_watermark(guard.completed_ticket);
+                    break guard;
+                }
+                drop(guard);
+                self.runtime.event_synchronize(ev.handle)?;
+                let mut guard = self.inner.lock();
+                guard.mark_completed(prev_ticket);
+                self.publish_watermark(guard.completed_ticket);
+                continue;
+            }
+            break guard;
+        };
         let ticket = guard.next_ticket;
         let idx = guard.idx(ticket);
-
-        // If this ring slot still holds an older uncompleted ticket, drain it first.
-        let prev_ticket = guard.entries[idx].ticket;
-        if prev_ticket > guard.completed_ticket
-            && !guard.entries[idx].completed
-            && let Some(ev) = guard.entries[idx].event.clone()
-        {
-            if !self.runtime.event_query(ev.handle)? {
-                self.runtime.event_synchronize(ev.handle)?;
-            }
-            guard.mark_completed(prev_ticket);
-            self.publish_watermark(guard.completed_ticket);
-        }
 
         // Reuse the cached event if no concurrent waiter holds a reference; otherwise
         // allocate a fresh event so a concurrent `sync_host` never races `event_record`.
@@ -211,46 +203,24 @@ impl TicketRing {
 
         self.runtime.event_record(event.handle, stream)?;
         guard.entries[idx].ticket = ticket;
-        guard.entries[idx].stream = stream;
         guard.entries[idx].completed = false;
         guard.next_ticket = ticket + 1;
         Ok(ticket)
     }
 
-    /// Order `stream` after `ticket` without blocking the host.
-    pub fn wait_on_stream(&self, stream: StreamHandle, ticket: u64) -> Result<()> {
-        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut guard = self.inner.lock();
-        let Some((_, entry_stream, ev)) = guard.lookup_pending(ticket) else {
-            return Ok(());
-        };
-        if entry_stream == stream {
-            return Ok(());
-        }
-        let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
-        if self.runtime.event_query(ev.handle)? {
-            guard.mark_completed(ticket);
-            self.publish_watermark(guard.completed_ticket);
-            return Ok(());
-        }
-        self.runtime.stream_wait_event(stream, ev.handle)
-    }
-
     /// Block the host thread until `ticket` has finished on the GPU.
-    pub fn sync_host(&self, ticket: u64) -> Result<()> {
+    pub(crate) fn sync_host(&self, ticket: u64) -> Result<()> {
         if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
             return Ok(());
         }
         let ev = {
             let guard = self.inner.lock();
             match guard.lookup_pending(ticket) {
-                Some((_, _, ev)) => ev,
+                Some(ev) => ev,
                 None => return Ok(()),
             }
         };
-        let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
+        let _dev = DeviceGuard::enter(self.runtime.as_ref(), self.device_id)?;
         if !self.runtime.event_query(ev.handle)? {
             self.runtime.event_synchronize(ev.handle)?;
         }
@@ -261,15 +231,15 @@ impl TicketRing {
     }
 
     /// Non-blocking check whether `ticket` has finished on the GPU.
-    pub fn is_complete(&self, ticket: u64) -> Result<bool> {
+    pub(crate) fn is_complete(&self, ticket: u64) -> Result<bool> {
         if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
             return Ok(true);
         }
         let mut guard = self.inner.lock();
-        let Some((_, _, ev)) = guard.lookup_pending(ticket) else {
+        let Some(ev) = guard.lookup_pending(ticket) else {
             return Ok(true);
         };
-        let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
+        let _dev = DeviceGuard::enter(self.runtime.as_ref(), self.device_id)?;
         if self.runtime.event_query(ev.handle)? {
             guard.mark_completed(ticket);
             self.publish_watermark(guard.completed_ticket);
@@ -279,81 +249,44 @@ impl TicketRing {
         }
     }
 
-    /// Host-synchronize every stamped ticket up to the latest one.
-    pub fn sync_all(&self) -> Result<()> {
-        let live_events: Vec<(u64, Arc<ManagedEvent>)> = {
-            let guard = self.inner.lock();
-            if guard.next_ticket <= 1 {
-                return Ok(());
-            }
-            guard
-                .entries
-                .iter()
-                .filter(|e| e.ticket > guard.completed_ticket && !e.completed)
-                .filter_map(|e| e.event.as_ref().map(|ev| (e.ticket, Arc::clone(ev))))
-                .collect()
-        };
-        if !live_events.is_empty() {
-            let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id)?;
-            for (_, ev) in &live_events {
-                if !self.runtime.event_query(ev.handle)? {
-                    self.runtime.event_synchronize(ev.handle)?;
-                }
-            }
-            let mut guard = self.inner.lock();
-            for (ticket, _) in live_events {
-                let idx = guard.idx(ticket);
-                if guard.entries[idx].ticket == ticket {
-                    guard.entries[idx].completed = true;
-                }
-            }
-            guard.advance_completed_watermark();
-            self.publish_watermark(guard.completed_ticket);
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     #[must_use]
-    pub fn latest_ticket(&self) -> u64 {
-        self.inner.lock().next_ticket - 1
-    }
-
-    #[must_use]
-    pub fn completed_ticket(&self) -> u64 {
+    pub(crate) fn completed_ticket(&self) -> u64 {
         self.completed_watermark.load(Ordering::Acquire)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
     use super::*;
     use crate::gpu_ffi::FakeGpuRuntime;
 
     #[test]
-    fn ticket_ring_orders_cross_stream_and_wraps_cleanly() {
+    fn ticket_ring_wraps_cleanly() {
         let gpu = Arc::new(FakeGpuRuntime::new());
         gpu.set_auto_ready(false);
-        let ring = TicketRing::new(gpu.clone(), 4).unwrap();
+        let ring = TicketRing::new(gpu.clone(), 4, 0).unwrap();
         let copy_s = StreamHandle(10);
-        let compute_s = StreamHandle(20);
 
         let t1 = ring.stamp(copy_s).unwrap();
         assert_eq!(t1, 1);
         assert!(!ring.is_complete(t1).unwrap());
 
-        ring.wait_on_stream(copy_s, t1).unwrap();
-        assert_eq!(gpu.stats().stream_waits, 0);
-        ring.wait_on_stream(compute_s, t1).unwrap();
-        assert_eq!(gpu.stats().stream_waits, 1);
-
+        let mut last = t1;
         for _ in 0..4 {
-            ring.stamp(copy_s).unwrap();
+            last = ring.stamp(copy_s).unwrap();
         }
         assert!(gpu.stats().event_syncs >= 1);
         assert!(ring.is_complete(t1).unwrap());
 
-        ring.sync_all().unwrap();
-        assert_eq!(ring.completed_ticket(), ring.latest_ticket());
+        for t in 1..=last {
+            ring.sync_host(t).unwrap();
+        }
+        assert_eq!(ring.completed_ticket(), last);
         drop(ring);
         assert_eq!(gpu.stats().events_created, gpu.stats().events_destroyed);
     }
@@ -362,7 +295,7 @@ mod tests {
     fn ticket_ring_does_not_skip_older_incomplete_stream_ticket() {
         let gpu = Arc::new(FakeGpuRuntime::new());
         gpu.set_auto_ready(false);
-        let ring = TicketRing::new(gpu.clone(), 8).unwrap();
+        let ring = TicketRing::new(gpu.clone(), 8, 0).unwrap();
         let copy_s = StreamHandle(10);
         let compute_s = StreamHandle(20);
 
@@ -385,11 +318,12 @@ mod tests {
         let gpu = Arc::new(FakeGpuRuntime::new());
         gpu.set_device(0).unwrap();
 
-        let ring0 = TicketRing::new_on_device(gpu.clone(), 4, Some(0)).unwrap();
-        let ring1 = TicketRing::new_on_device(gpu.clone(), 4, Some(1)).unwrap();
-        assert_ne!(ring0.id(), ring1.id());
-        assert_eq!(ring1.device_id(), Some(1));
-        assert!(TicketRing::new_on_device(gpu.clone(), 4, Some(-1)).is_err());
+        let ring0 = TicketRing::new(gpu.clone(), 4, 0).unwrap();
+        let ring1 = TicketRing::new(gpu.clone(), 4, 1).unwrap();
+        assert_eq!(ring0.device_id(), 0);
+        assert_eq!(ring1.device_id(), 1);
+        assert!(TicketRing::new(gpu.clone(), 0, 0).is_err());
+        assert!(TicketRing::new(gpu.clone(), 4, -1).is_err());
 
         let t1 = ring1.stamp(StreamHandle(101)).unwrap();
         assert_eq!(gpu.last_event_device(), 1);
@@ -409,5 +343,152 @@ mod tests {
         drop(ring0);
         assert_eq!(gpu.get_device().unwrap(), 2);
         assert_eq!(gpu.stats().events_created, gpu.stats().events_destroyed);
+    }
+
+    #[test]
+    fn ticket_ring_concurrent_wraparound_never_deadlocks_or_loses_tickets() {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        gpu.set_auto_ready(false);
+        let ring = Arc::new(TicketRing::new(gpu.clone(), 2, 0).unwrap());
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for tid in 0..4usize {
+                let ring = Arc::clone(&ring);
+                handles.push(s.spawn(move || {
+                    let mut tickets = Vec::with_capacity(16);
+                    for i in 0..16usize {
+                        let tk = ring.stamp(StreamHandle(10 + (tid + i) % 3)).unwrap();
+                        tickets.push(tk);
+                        let _ = ring.is_complete(tk).unwrap();
+                    }
+                    tickets
+                }));
+            }
+            let mut all: Vec<u64> = handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, (1..=64u64).collect::<Vec<_>>());
+        });
+
+        for tk in 1..=64u64 {
+            ring.sync_host(tk).unwrap();
+            assert!(ring.is_complete(tk).unwrap());
+        }
+        drop(ring);
+        assert_eq!(gpu.stats().events_created, gpu.stats().events_destroyed);
+    }
+
+    #[derive(Debug, Clone)]
+    enum RingOp {
+        Stamp { stream: usize },
+        SyncHost { pick: usize },
+        IsComplete { pick: usize },
+    }
+
+    fn arb_ring_op() -> impl Strategy<Value = RingOp> {
+        prop_oneof![
+            5 => (1usize..=4).prop_map(|stream| RingOp::Stamp { stream }),
+            3 => (0usize..100).prop_map(|pick| RingOp::SyncHost { pick }),
+            3 => (0usize..100).prop_map(|pick| RingOp::IsComplete { pick }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: if cfg!(miri) { 4 } else { 96 },
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_ticket_ring_monotonic_completion_and_wraparound(
+            capacity in 1usize..=8,
+            auto_ready in any::<bool>(),
+            ops in prop::collection::vec(arb_ring_op(), 1..=64),
+        ) {
+            let fake = Arc::new(FakeGpuRuntime::new());
+            fake.set_auto_ready(auto_ready);
+            let rt: Arc<dyn GpuRuntime> = fake.clone();
+            let ring = TicketRing::new(rt, capacity, 0).expect("TicketRing");
+
+            prop_assert!(ring.is_complete(0).expect("is_complete(0)"));
+
+            let mut stamped: Vec<(usize, u64)> = Vec::new();
+            let mut known_complete: HashMap<u64, bool> = HashMap::new();
+            let mut expected_next = 1u64;
+
+            let mark_stream_done = |stamped: &[(usize, u64)],
+                                    known: &mut HashMap<u64, bool>,
+                                    stream: usize,
+                                    up_to_ticket: u64| {
+                for &(s, t) in stamped {
+                    if s == stream && t <= up_to_ticket {
+                        known.insert(t, true);
+                    }
+                }
+            };
+
+            for op in ops {
+                match op {
+                    RingOp::Stamp { stream } => {
+                        let ticket = ring.stamp(StreamHandle(stream)).expect("stamp");
+                        prop_assert_eq!(ticket, expected_next);
+                        expected_next += 1;
+                        if ticket > capacity as u64 {
+                            let displaced = ticket - capacity as u64;
+                            if let Some(&(s, _)) = stamped.get((displaced - 1) as usize) {
+                                mark_stream_done(&stamped, &mut known_complete, s, displaced);
+                            }
+                        }
+                        stamped.push((stream, ticket));
+                        known_complete.insert(ticket, false);
+                    }
+                    RingOp::SyncHost { pick } => {
+                        if !stamped.is_empty() {
+                            let (stream, ticket) = stamped[pick % stamped.len()];
+                            ring.sync_host(ticket).expect("sync_host");
+                            prop_assert!(ring.is_complete(ticket).expect("is_complete after sync"));
+                            mark_stream_done(&stamped, &mut known_complete, stream, ticket);
+                        }
+                    }
+                    RingOp::IsComplete { pick } => {
+                        if !stamped.is_empty() {
+                            let (_, ticket) = stamped[pick % stamped.len()];
+                            let done = ring.is_complete(ticket).expect("is_complete");
+                            let oracle = *known_complete.get(&ticket).unwrap_or(&false);
+                            if !auto_ready {
+                                prop_assert_eq!(
+                                    done,
+                                    oracle,
+                                    "ticket {} completion drifted from exact oracle",
+                                    ticket
+                                );
+                            } else if oracle {
+                                prop_assert!(done, "completed ticket {ticket} regressed to incomplete");
+                            }
+                            if done {
+                                known_complete.insert(ticket, true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (&ticket, &was_done) in &known_complete {
+                if was_done {
+                    prop_assert!(ring.is_complete(ticket).expect("final monotonicity check"));
+                }
+            }
+            for &(_, ticket) in &stamped {
+                ring.sync_host(ticket).expect("final sync_host");
+                prop_assert!(ring.is_complete(ticket).expect("all complete after final sync"));
+            }
+            drop(ring);
+            let rt_stats = fake.stats();
+            prop_assert_eq!(rt_stats.events_created, rt_stats.events_destroyed);
+        }
     }
 }

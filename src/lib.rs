@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
-    DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_RING_CAPACITY, DEFAULT_SLAB_BYTES,
-    DynamicGpuRuntime, FakeGpuRuntime, GpuBackendKind, GpuRuntime, GraphStager, HostBufferSpan,
-    HostStore, HostStoreConfig, IndexedTableSpec, LoaderError, MappedHostBuffer, PackedField,
+    DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_SLAB_BYTES, DynamicGpuRuntime,
+    FakeGpuRuntime, GpuBackendKind, GpuRuntime, GraphStager, HostBufferSpan, HostStore,
+    HostStoreConfig, IndexedTableSpec, LoaderError, MappedHostBuffer, PackedField,
     PackedFieldSource, SafetensorsIndex, SliceLayout, StreamHandle, TableIdsSource, TablePool,
-    TablePoolConfig, TensorSlice, TicketRing, WeightBacking, WeightId, default_host_budgets,
+    TablePoolConfig, TensorSlice, WeightBacking, WeightId, default_host_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -73,11 +73,6 @@ impl PyTensorSlice {
     #[getter]
     fn dtype(&self) -> &'static str {
         self.inner.dtype.torch_name()
-    }
-
-    #[getter]
-    fn elem_bytes(&self) -> usize {
-        self.inner.dtype.elem_bytes()
     }
 
     #[getter]
@@ -243,7 +238,7 @@ impl PySafetensorsIndex {
     }
 }
 
-// --- GpuRuntime & TicketRing ------------------------------------------------
+// --- GpuRuntime & MappedHostBuffer ------------------------------------------
 
 #[pyclass(name = "GpuRuntime")]
 #[derive(Clone)]
@@ -436,54 +431,6 @@ impl PyMappedHostBuffer {
     }
 }
 
-#[pyclass(name = "TicketRing")]
-#[derive(Clone)]
-struct PyTicketRing {
-    inner: Arc<TicketRing>,
-}
-
-#[pymethods]
-impl PyTicketRing {
-    #[new]
-    #[pyo3(signature = (runtime, capacity = DEFAULT_RING_CAPACITY, device_id = None))]
-    fn new(runtime: &PyGpuRuntime, capacity: usize, device_id: Option<i32>) -> PyResult<Self> {
-        let inner = TicketRing::new_on_device(runtime.inner.clone(), capacity, device_id)
-            .map_err(to_py_err)?;
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
-    }
-
-    #[getter]
-    fn device_id(&self) -> Option<i32> {
-        self.inner.device_id()
-    }
-
-    fn stamp(&self, stream: usize) -> PyResult<u64> {
-        self.inner.stamp(StreamHandle(stream)).map_err(to_py_err)
-    }
-
-    fn wait_on_stream(&self, stream: usize, ticket: u64) -> PyResult<()> {
-        self.inner
-            .wait_on_stream(StreamHandle(stream), ticket)
-            .map_err(to_py_err)
-    }
-
-    fn sync_host(&self, py: Python<'_>, ticket: u64) -> PyResult<()> {
-        let ring = self.inner.clone();
-        py.detach(move || ring.sync_host(ticket)).map_err(to_py_err)
-    }
-
-    fn sync_all(&self, py: Python<'_>) -> PyResult<()> {
-        let ring = self.inner.clone();
-        py.detach(move || ring.sync_all()).map_err(to_py_err)
-    }
-
-    fn is_complete(&self, ticket: u64) -> PyResult<bool> {
-        self.inner.is_complete(ticket).map_err(to_py_err)
-    }
-}
-
 // --- HostStore --------------------------------------------------------------
 
 #[pyclass(name = "HostStore")]
@@ -531,27 +478,27 @@ impl PyHostStore {
     fn register_file_slice(&self, slice: &PyTensorSlice) -> PyResult<u64> {
         let nbytes = usize::try_from(slice.inner.nbytes)
             .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
-        if nbytes > isize::MAX as usize {
-            return Err(PyValueError::new_err("slice nbytes exceeds isize::MAX"));
-        }
         match slice.inner.segments.as_ref() {
             [] => Err(PyValueError::new_err("empty TensorSlice segments")),
-            [only] => {
-                let id = self.inner.register_weight(WeightBacking::File {
+            [only] => self
+                .inner
+                .register_weight(WeightBacking::File {
                     fp: Arc::clone(&only.fp),
                     layout: only.layout.clone(),
                     nbytes,
-                });
-                Ok(id.0)
-            }
+                })
+                .map(|id| id.0)
+                .map_err(to_py_err),
             segs => {
                 let mut fields = Vec::with_capacity(segs.len());
                 push_slice_segments(&mut fields, 0, nbytes, &slice.inner)?;
-                let id = self.inner.register_weight(WeightBacking::PackedRecord {
-                    record_stride: nbytes,
-                    fields,
-                });
-                Ok(id.0)
+                self.inner
+                    .register_weight(WeightBacking::PackedRecord {
+                        record_stride: nbytes,
+                        fields,
+                    })
+                    .map(|id| id.0)
+                    .map_err(to_py_err)
             }
         }
     }
@@ -559,7 +506,7 @@ impl PyHostStore {
     fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, nbytes: usize) -> PyResult<u64> {
         validate_host_ptr_range(ptr, nbytes)?;
         let host = self.inner.clone();
-        Ok(py.detach(move || {
+        py.detach(move || {
             let data = if nbytes == 0 {
                 Vec::new()
             } else {
@@ -568,8 +515,9 @@ impl PyHostStore {
                 unsafe { std::slice::from_raw_parts(ptr as *const u8, nbytes) }.to_vec()
             };
             host.register_weight(WeightBacking::Memory(Arc::new(data)))
-                .0
-        }))
+                .map(|id| id.0)
+        })
+        .map_err(to_py_err)
     }
 
     /// Register a 1-DMA packed record.
@@ -582,9 +530,6 @@ impl PyHostStore {
         file_fields: Vec<(usize, PyRef<'_, PyTensorSlice>)>,
         mem_fields: Vec<(usize, Vec<u8>)>,
     ) -> PyResult<u64> {
-        if record_stride > isize::MAX as usize {
-            return Err(PyValueError::new_err("record_stride exceeds isize::MAX"));
-        }
         let mut fields = Vec::with_capacity(file_fields.len() + mem_fields.len());
         for (record_offset, sl) in file_fields {
             let nbytes = usize::try_from(sl.inner.nbytes).map_err(|_| {
@@ -592,33 +537,24 @@ impl PyHostStore {
             })?;
             let end = record_offset
                 .checked_add(nbytes)
-                .filter(|&e| e <= record_stride)
                 .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride"))?;
             push_slice_segments(&mut fields, record_offset, end, &sl.inner)?;
         }
         for (record_offset, data) in mem_fields {
             let nbytes = data.len();
-            if record_offset
-                .checked_add(nbytes)
-                .is_none_or(|end| end > record_stride)
-            {
-                return Err(PyValueError::new_err(
-                    "packed memory field exceeds record_stride",
-                ));
-            }
             fields.push(PackedField {
                 record_offset,
                 nbytes,
                 source: PackedFieldSource::Memory(Arc::new(data)),
             });
         }
-        Ok(self
-            .inner
+        self.inner
             .register_weight(WeightBacking::PackedRecord {
                 record_stride,
                 fields,
             })
-            .0)
+            .map(|id| id.0)
+            .map_err(to_py_err)
     }
 
     fn unregister_weight(&self, py: Python<'_>, weight_id: u64) -> PyResult<()> {
@@ -627,72 +563,36 @@ impl PyHostStore {
             .map_err(to_py_err)
     }
 
-    fn read_cpu_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        weight_id: u64,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        let host = self.inner.clone();
-        let data = py
-            .detach(move || host.read_cpu_bytes(WeightId(weight_id)))
-            .map_err(to_py_err)?;
-        Ok(PyBytes::new(py, &data))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (weight_id, dst_gpu, dst_nbytes, stream, tickets, cache_in_ram = true))]
-    fn transfer_to_gpu(
-        &self,
-        py: Python<'_>,
-        weight_id: u64,
-        dst_gpu: usize,
-        dst_nbytes: usize,
-        stream: usize,
-        tickets: &PyTicketRing,
-        cache_in_ram: bool,
-    ) -> PyResult<u64> {
-        let host = self.inner.clone();
-        let ring = tickets.inner.clone();
-        let wid = WeightId(weight_id);
-        py.detach(move || {
-            let required = host.weight_nbytes(wid)?;
-            if dst_nbytes < required {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "destination buffer ({dst_nbytes}B) is smaller than weight ({required}B)"
-                )));
-            }
-            // SAFETY: Python caller passes a live destination GPU allocation of `dst_nbytes`
-            // bytes (`>= required` verified above) and a valid stream handle on `tickets`'s device.
-            unsafe { host.transfer_to_gpu(wid, dst_gpu, StreamHandle(stream), &ring, cache_in_ram) }
-        })
-        .map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (weight_ids, dst_gpu_ptrs, stream, tickets, cache_in_ram = true))]
+    #[pyo3(signature = (weight_ids, dst_gpu_ptrs, stream, device_id = None, cache_in_ram = true))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
         weight_ids: Vec<u64>,
         dst_gpu_ptrs: Vec<usize>,
         stream: usize,
-        tickets: &PyTicketRing,
+        device_id: Option<i32>,
         cache_in_ram: bool,
     ) -> PyResult<u64> {
         let host = self.inner.clone();
-        let ring = tickets.inner.clone();
         let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
         // SAFETY: Python caller passes live destination GPU allocations of sufficient size
-        // for each weight in `wids` and a valid stream handle belonging to `tickets`'s device.
+        // for each weight in `wids` and a valid stream handle belonging to `device_id`.
         py.detach(move || unsafe {
             host.transfer_batch_to_gpu(
                 &wids,
                 &dst_gpu_ptrs,
                 StreamHandle(stream),
-                &ring,
+                device_id,
                 cache_in_ram,
             )
         })
         .map_err(to_py_err)
+    }
+
+    fn weight_nbytes(&self, weight_id: u64) -> PyResult<usize> {
+        self.inner
+            .weight_nbytes(WeightId(weight_id))
+            .map_err(to_py_err)
     }
 
     fn read_cpu_region(
@@ -707,9 +607,9 @@ impl PyHostStore {
         validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let host = self.inner.clone();
         py.detach(move || {
-            // SAFETY: `dst_ptr` points to a valid writable contiguous CPU buffer of
-            // `dst_nbytes <= isize::MAX` kept alive across this synchronous call, and
-            // `read_cpu_region` validates every target bound and disjointness.
+            // SAFETY: Caller passes a valid, initialized, exclusively writable contiguous
+            // CPU buffer of `dst_nbytes <= isize::MAX` kept alive across this synchronous
+            // call, and `read_cpu_region` validates every target bound and disjointness.
             let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
             host.read_cpu_region(dst, &targets)
         })
@@ -717,7 +617,7 @@ impl PyHostStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (weight_ids, dst_offsets, dst_gpu, dst_nbytes, stream, tickets, cache_in_ram = true))]
+    #[pyo3(signature = (weight_ids, dst_offsets, dst_gpu, dst_nbytes, stream, device_id = None, cache_in_ram = true))]
     fn transfer_region_to_gpu(
         &self,
         py: Python<'_>,
@@ -726,25 +626,31 @@ impl PyHostStore {
         dst_gpu: usize,
         dst_nbytes: usize,
         stream: usize,
-        tickets: &PyTicketRing,
+        device_id: Option<i32>,
         cache_in_ram: bool,
     ) -> PyResult<u64> {
         let targets = zip_weight_targets(weight_ids, dst_offsets)?;
         let host = self.inner.clone();
-        let ring = tickets.inner.clone();
         // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_gpu, dst_gpu + dst_nbytes)`
-        // and a valid stream handle; `transfer_region_to_gpu` validates target bounds and disjointness.
+        // and a valid stream handle on `device_id`; `transfer_region_to_gpu` validates target bounds and disjointness.
         py.detach(move || unsafe {
             host.transfer_region_to_gpu(
                 dst_gpu,
                 dst_nbytes,
                 &targets,
                 StreamHandle(stream),
-                &ring,
+                device_id,
                 cache_in_ram,
             )
         })
         .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (ticket, device_id = None))]
+    fn sync_ticket(&self, py: Python<'_>, ticket: u64, device_id: Option<i32>) -> PyResult<()> {
+        let host = self.inner.clone();
+        py.detach(move || host.sync_ticket(device_id, ticket))
+            .map_err(to_py_err)
     }
 
     fn set_budgets(
@@ -871,8 +777,8 @@ fn validate_host_ptr_range(ptr: usize, nbytes: usize) -> PyResult<()> {
 /// Construct a mutable byte slice from a validated non-null, non-wrapping raw host pointer.
 ///
 /// # Safety
-/// If `nbytes > 0`, `ptr` must point to a valid, exclusively writable contiguous host buffer of
-/// `nbytes <= isize::MAX` bytes for lifetime `'a`.
+/// If `nbytes > 0`, `ptr` must point to a valid, initialized, exclusively writable contiguous
+/// host buffer of `nbytes <= isize::MAX` bytes for lifetime `'a`.
 unsafe fn host_slice_mut<'a>(ptr: usize, nbytes: usize) -> &'a mut [u8] {
     if nbytes == 0 {
         &mut []
@@ -1269,7 +1175,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;
     m.add_class::<PyMappedHostBuffer>()?;
-    m.add_class::<PyTicketRing>()?;
     m.add_class::<PyHostStore>()?;
     m.add_class::<PyGraphStager>()?;
     m.add_class::<PyTablePool>()?;

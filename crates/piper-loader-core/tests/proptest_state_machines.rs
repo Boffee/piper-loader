@@ -1,16 +1,12 @@
-//! Stateful property tests for Tier-1 `piper-loader-core` state machines:
+//! Stateful property tests for Tier-1 `piper-loader-core` public state machines:
 //! - `TensorSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
-//! - `S3FifoRowCache` insert / lookup / eviction / backward-shift deletion
 //! - `HostStore` pinned/pageable eviction, promotion, budget resizing, `clear_idle`, and `unregister`
-//! - `TicketRing` monotonic ticketing, cross-stream waits, out-of-order completion, and wraparound
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use piper_loader_core::{
     DType, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime, HostStore, HostStoreConfig,
-    LoaderError, S3FifoRowCache, SliceLayout, StreamHandle, TensorSlice, TicketRing, WeightBacking,
-    WeightId,
+    LoaderError, SliceLayout, StreamHandle, TensorSlice, WeightBacking, WeightId,
 };
 use proptest::prelude::*;
 
@@ -346,46 +342,28 @@ fn apply_slice_op(
 }
 
 // ============================================================================
-// 2. S3FifoRowCache stateful oracle
-// ============================================================================
-
-#[derive(Debug, Clone)]
-enum RowCacheOp {
-    Get(u64),
-    Insert { key: u64, verify_immediate: bool },
-}
-
-fn row_payload(key: u64, row_bytes: usize) -> Vec<u8> {
-    (0..row_bytes)
-        .map(|i| {
-            let mixed = key
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add((i as u64).wrapping_mul(31));
-            ((mixed >> 8) ^ mixed) as u8
-        })
-        .collect()
-}
-
-// ============================================================================
-// 3. HostStore stateful pinned/pageable/bounce/budget oracle
+// 2. HostStore stateful pinned/pageable/bounce/budget oracle
 // ============================================================================
 
 #[derive(Debug, Clone)]
 enum HostOp {
-    Transfer {
+    TransferSingle {
         idx: usize,
+        device_id: Option<i32>,
         stream: usize,
         cache_in_ram: bool,
         sync_now: bool,
     },
     TransferBatch {
         indices: Vec<usize>,
+        device_id: Option<i32>,
         stream: usize,
         cache_in_ram: bool,
         sync_now: bool,
     },
     TransferRegion {
         indices: Vec<usize>,
+        device_id: Option<i32>,
         stream: usize,
         cache_in_ram: bool,
         sync_now: bool,
@@ -398,18 +376,23 @@ enum HostOp {
         max_pageable: usize,
     },
     ClearIdle,
-    SyncAll,
+    SyncPending,
     UnregisterAndReregister {
         idx: usize,
         salt: u8,
     },
 }
 
+fn arb_host_device() -> impl Strategy<Value = Option<i32>> {
+    prop_oneof![Just(None), Just(Some(0)), Just(Some(1))]
+}
+
 fn arb_host_op() -> impl Strategy<Value = HostOp> {
     prop_oneof![
-        6 => (0usize..12, 1usize..=3, any::<bool>(), any::<bool>()).prop_map(
-            |(idx, stream, cache_in_ram, sync_now)| HostOp::Transfer {
+        6 => (0usize..12, arb_host_device(), 1usize..=3, any::<bool>(), any::<bool>()).prop_map(
+            |(idx, device_id, stream, cache_in_ram, sync_now)| HostOp::TransferSingle {
                 idx,
+                device_id,
                 stream,
                 cache_in_ram,
                 sync_now,
@@ -417,13 +400,15 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
         ),
         3 => (
             prop::collection::vec(0usize..12, 0..=4),
+            arb_host_device(),
             1usize..=3,
             any::<bool>(),
             any::<bool>(),
         )
-            .prop_map(|(indices, stream, cache_in_ram, sync_now)| {
+            .prop_map(|(indices, device_id, stream, cache_in_ram, sync_now)| {
                 HostOp::TransferBatch {
                     indices,
+                    device_id,
                     stream,
                     cache_in_ram,
                     sync_now,
@@ -431,13 +416,15 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
             }),
         3 => (
             prop::collection::vec(0usize..12, 0..=5),
+            arb_host_device(),
             1usize..=3,
             any::<bool>(),
             any::<bool>(),
         )
-            .prop_map(|(indices, stream, cache_in_ram, sync_now)| {
+            .prop_map(|(indices, device_id, stream, cache_in_ram, sync_now)| {
                 HostOp::TransferRegion {
                     indices,
+                    device_id,
                     stream,
                     cache_in_ram,
                     sync_now,
@@ -453,7 +440,7 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
                 max_pageable,
             }),
         2 => Just(HostOp::ClearIdle),
-        2 => Just(HostOp::SyncAll),
+        2 => Just(HostOp::SyncPending),
         2 => (0usize..12, any::<u8>())
             .prop_map(|(idx, salt)| HostOp::UnregisterAndReregister { idx, salt }),
     ]
@@ -463,6 +450,14 @@ fn weight_bytes(seed: usize, len: usize, salt: u8) -> Vec<u8> {
     (0..len)
         .map(|i| ((i.wrapping_mul(17) ^ seed.wrapping_mul(31)) as u8).wrapping_add(salt))
         .collect()
+}
+
+fn read_weight_cpu(store: &HostStore, id: WeightId, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    store
+        .read_cpu_region(&mut out, &[(id, 0)])
+        .expect("read_cpu_region");
+    out
 }
 
 fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> {
@@ -478,17 +473,35 @@ fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> 
     Ok(())
 }
 
+fn record_or_sync_ticket(
+    store: &HostStore,
+    pending_tickets: &mut Vec<(Option<i32>, u64)>,
+    device_id: Option<i32>,
+    ticket: u64,
+    sync_now: bool,
+) {
+    if ticket == 0 {
+        return;
+    }
+    if sync_now {
+        store.sync_ticket(device_id, ticket).expect("sync_ticket");
+    } else {
+        pending_tickets.push((device_id, ticket));
+    }
+}
+
 fn run_host_op(
     store: &HostStore,
-    ring: &Arc<TicketRing>,
     ids: &mut [WeightId],
     payloads: &mut [Vec<u8>],
+    pending_tickets: &mut Vec<(Option<i32>, u64)>,
     op: &HostOp,
 ) -> Result<(), TestCaseError> {
     let n = ids.len();
     match op {
-        HostOp::Transfer {
+        HostOp::TransferSingle {
             idx,
+            device_id,
             stream,
             cache_in_ram,
             sync_now,
@@ -503,20 +516,25 @@ fn run_host_op(
             };
             // SAFETY: `dst` is a live writable buffer of `expected.len()` bytes matching
             // `ids[i]`'s registered size (`0` is passed only when `nbytes == 0`, which
-            // `transfer_to_gpu` short-circuits before dereferencing); `FakeGpuRuntime`
-            // completes the memcpy synchronously before returning, so leaving `ticket`
-            // unsynced when `sync_now == false` safely exercises in-flight lease retention.
+            // short-circuits before dereferencing); `FakeGpuRuntime` completes the memcpy
+            // synchronously before returning, so leaving `ticket` unsynced when
+            // `sync_now == false` safely exercises in-flight lease retention.
             let ticket = unsafe {
-                store.transfer_to_gpu(ids[i], dst_ptr, StreamHandle(*stream), ring, *cache_in_ram)
+                store.transfer_batch_to_gpu(
+                    &[ids[i]],
+                    &[dst_ptr],
+                    StreamHandle(*stream),
+                    *device_id,
+                    *cache_in_ram,
+                )
             }
-            .expect("transfer_to_gpu");
-            if *sync_now && ticket != 0 {
-                ring.sync_host(ticket).expect("sync_host");
-            }
+            .expect("transfer_batch_to_gpu (single)");
+            record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
             prop_assert_eq!(dst.as_slice(), expected.as_slice());
         }
         HostOp::TransferBatch {
             indices,
+            device_id,
             stream,
             cache_in_ram,
             sync_now,
@@ -546,20 +564,19 @@ fn run_host_op(
                     &batch_ids,
                     &ptrs,
                     StreamHandle(*stream),
-                    ring,
+                    *device_id,
                     *cache_in_ram,
                 )
             }
             .expect("transfer_batch_to_gpu");
-            if *sync_now && ticket != 0 {
-                ring.sync_host(ticket).expect("sync_host");
-            }
+            record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
             for (dst, &i) in dsts.iter().zip(&chosen) {
                 prop_assert_eq!(dst.as_slice(), payloads[i].as_slice());
             }
         }
         HostOp::TransferRegion {
             indices,
+            device_id,
             stream,
             cache_in_ram,
             sync_now,
@@ -589,21 +606,19 @@ fn run_host_op(
                     region.len(),
                     &targets,
                     StreamHandle(*stream),
-                    ring,
+                    *device_id,
                     *cache_in_ram,
                 )
             }
             .expect("transfer_region_to_gpu");
-            if *sync_now && ticket != 0 {
-                ring.sync_host(ticket).expect("sync_host");
-            }
+            record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
             for (&(start, len), &i) in ranges.iter().zip(&chosen) {
                 prop_assert_eq!(&region[start..start + len], payloads[i].as_slice());
             }
         }
         HostOp::ReadCpu { idx } => {
             let i = idx % n;
-            let got = store.read_cpu_bytes(ids[i]).expect("read_cpu_bytes");
+            let got = read_weight_cpu(store, ids[i], payloads[i].len());
             prop_assert_eq!(got.as_slice(), payloads[i].as_slice());
         }
         HostOp::SetBudgets {
@@ -620,41 +635,22 @@ fn run_host_op(
         HostOp::ClearIdle => {
             store.clear_idle().expect("clear_idle");
         }
-        HostOp::SyncAll => {
-            ring.sync_all().expect("sync_all");
+        HostOp::SyncPending => {
+            for (dev, ticket) in pending_tickets.drain(..) {
+                store.sync_ticket(dev, ticket).expect("sync_ticket");
+            }
         }
         HostOp::UnregisterAndReregister { idx, salt } => {
             let i = idx % n;
             store.unregister_weight(ids[i]).expect("unregister_weight");
             let fresh = weight_bytes(i, payloads[i].len(), *salt);
-            ids[i] = store.register_weight(WeightBacking::Memory(Arc::new(fresh.clone())));
+            ids[i] = store
+                .register_weight(WeightBacking::Memory(Arc::new(fresh.clone())))
+                .expect("register_weight");
             payloads[i] = fresh;
         }
     }
     assert_host_stats_invariants(store)
-}
-
-// ============================================================================
-// 4. TicketRing stateful ordering & wraparound oracle
-// ============================================================================
-
-#[derive(Debug, Clone)]
-enum RingOp {
-    Stamp { stream: usize },
-    Wait { stream: usize, pick: usize },
-    SyncHost { pick: usize },
-    IsComplete { pick: usize },
-    SyncAll,
-}
-
-fn arb_ring_op() -> impl Strategy<Value = RingOp> {
-    prop_oneof![
-        5 => (1usize..=4).prop_map(|stream| RingOp::Stamp { stream }),
-        3 => (1usize..=4, 0usize..100).prop_map(|(stream, pick)| RingOp::Wait { stream, pick }),
-        3 => (0usize..100).prop_map(|pick| RingOp::SyncHost { pick }),
-        3 => (0usize..100).prop_map(|pick| RingOp::IsComplete { pick }),
-        1 => Just(RingOp::SyncAll),
-    ]
 }
 
 // ============================================================================
@@ -769,77 +765,6 @@ proptest! {
     }
 
     #[test]
-    fn prop_s3_fifo_row_cache_preserves_bytes_and_capacity(
-        row_bytes in 1usize..=48,
-        max_bytes in prop_oneof![Just(0usize), 1usize..=256, 257usize..=4096],
-        key_space in 1u64..=32,
-        ops in prop::collection::vec(
-            prop_oneof![
-                3 => (0u64..64).prop_map(RowCacheOp::Get),
-                2 => (0u64..64, prop_oneof![3 => Just(false), 1 => Just(true)]).prop_map(
-                    |(key, verify_immediate)| RowCacheOp::Insert {
-                        key,
-                        verify_immediate,
-                    },
-                ),
-            ],
-            1..=140,
-        ),
-    ) {
-        let mut cache =
-            S3FifoRowCache::try_new(row_bytes, max_bytes, key_space as usize).expect("try_new");
-        let cap = cache.stats().capacity_rows;
-        prop_assert_eq!(cache.is_enabled(), cap > 0);
-        let mut prev_evictions = 0u64;
-        let mut prev_lookups = 0u64;
-        let mut dst = vec![0u8; row_bytes];
-
-        for op in ops {
-            match op {
-                RowCacheOp::Get(raw) => {
-                    let key = raw % key_space;
-                    let hit = cache.get_copy(key, &mut dst);
-                    if !cache.is_enabled() {
-                        prop_assert!(!hit);
-                    } else {
-                        prev_lookups += 1;
-                        if hit {
-                            prop_assert_eq!(&dst, &row_payload(key, row_bytes));
-                        }
-                    }
-                }
-                RowCacheOp::Insert {
-                    key: raw,
-                    verify_immediate,
-                } => {
-                    let key = raw % key_space;
-                    let before = cache.stats();
-                    let expected = row_payload(key, row_bytes);
-                    cache.insert(key, &expected);
-                    let after = cache.stats();
-                    if cache.is_enabled() {
-                        prop_assert!(after.cached_rows >= before.cached_rows);
-                        // Leave most inserts at freq=0 so Small cold-eviction is exercised,
-                        // while occasionally verifying immediate readback and Small->Main promotion.
-                        if verify_immediate {
-                            let hit = cache.get_copy(key, &mut dst);
-                            prev_lookups += 1;
-                            prop_assert!(hit);
-                            prop_assert_eq!(&dst, &expected);
-                        }
-                    }
-                }
-            }
-            let st = cache.stats();
-            prop_assert_eq!(st.capacity_rows, cap);
-            prop_assert!(st.cached_rows <= st.capacity_rows);
-            prop_assert!(st.evictions >= prev_evictions);
-            prev_evictions = st.evictions;
-            prop_assert_eq!(st.hits + st.misses, prev_lookups);
-        }
-    }
-
-    #[test]
     fn prop_host_store_stateful_transfers_budgets_and_teardown(
         max_pinned in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
         max_pageable in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
@@ -856,7 +781,6 @@ proptest! {
         let fake = Arc::new(FakeGpuRuntime::new());
         fake.set_auto_ready(auto_ready);
         let rt: Arc<dyn GpuRuntime> = fake.clone();
-        let ring = Arc::new(TicketRing::new(rt.clone(), 8).expect("TicketRing"));
         let store = HostStore::new(
             rt,
             HostStoreConfig {
@@ -877,16 +801,23 @@ proptest! {
             .collect();
         let mut ids: Vec<WeightId> = payloads
             .iter()
-            .map(|buf| store.register_weight(WeightBacking::Memory(Arc::new(buf.clone()))))
+            .map(|buf| {
+                store
+                    .register_weight(WeightBacking::Memory(Arc::new(buf.clone())))
+                    .expect("register_weight")
+            })
             .collect();
+        let mut pending_tickets: Vec<(Option<i32>, u64)> = Vec::new();
 
         for op in &ops {
-            run_host_op(&store, &ring, &mut ids, &mut payloads, op)?;
+            run_host_op(&store, &mut ids, &mut payloads, &mut pending_tickets, op)?;
         }
 
-        // Quiesce and clear_idle: every cached entry & slab must reclaim cleanly,
+        // Quiesce every stamped ticket and clear_idle: every cached entry & slab must reclaim cleanly,
         // and subsequent reads must still return exact payloads from backing storage.
-        ring.sync_all().expect("sync_all");
+        for (dev, ticket) in pending_tickets.drain(..) {
+            store.sync_ticket(dev, ticket).expect("sync_ticket");
+        }
         store.clear_idle().expect("clear_idle");
         let st = store.stats();
         prop_assert_eq!(st.pinned_entries, 0);
@@ -898,106 +829,12 @@ proptest! {
         prop_assert_eq!(st.bounce_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {
-            let got = store.read_cpu_bytes(*id).expect("read_cpu_bytes");
+            let got = read_weight_cpu(&store, *id, expected.len());
             prop_assert_eq!(got.as_slice(), expected.as_slice());
         }
         drop(store);
-        drop(ring);
         let rt_stats = fake.stats();
         prop_assert_eq!(rt_stats.registered_regions, 0);
-        prop_assert_eq!(rt_stats.events_created, rt_stats.events_destroyed);
-    }
-
-    #[test]
-    fn prop_ticket_ring_monotonic_completion_and_wraparound(
-        capacity in 1usize..=8,
-        auto_ready in any::<bool>(),
-        ops in prop::collection::vec(arb_ring_op(), 1..=64),
-    ) {
-        let fake = Arc::new(FakeGpuRuntime::new());
-        fake.set_auto_ready(auto_ready);
-        let rt: Arc<dyn GpuRuntime> = fake.clone();
-        let ring = TicketRing::new(rt, capacity).expect("TicketRing");
-
-        // Ticket 0 is always complete.
-        prop_assert!(ring.is_complete(0).expect("is_complete(0)"));
-
-        let mut stamped: Vec<u64> = Vec::new();
-        let mut known_complete: HashMap<u64, bool> = HashMap::new();
-        let mut expected_next = 1u64;
-
-        for op in ops {
-            match op {
-                RingOp::Stamp { stream } => {
-                    let ticket = ring.stamp(StreamHandle(stream)).expect("stamp");
-                    prop_assert_eq!(ticket, expected_next);
-                    expected_next += 1;
-                    // Wrapping around `capacity` drains the displaced slot's older ticket.
-                    if ticket > capacity as u64 {
-                        known_complete.insert(ticket - capacity as u64, true);
-                    }
-                    stamped.push(ticket);
-                    known_complete.insert(ticket, false);
-                }
-                RingOp::Wait { stream, pick } => {
-                    if !stamped.is_empty() {
-                        let ticket = stamped[pick % stamped.len()];
-                        ring.wait_on_stream(StreamHandle(stream), ticket)
-                            .expect("wait_on_stream");
-                    }
-                }
-                RingOp::SyncHost { pick } => {
-                    if !stamped.is_empty() {
-                        let ticket = stamped[pick % stamped.len()];
-                        ring.sync_host(ticket).expect("sync_host");
-                        prop_assert!(ring.is_complete(ticket).expect("is_complete after sync"));
-                        known_complete.insert(ticket, true);
-                    }
-                }
-                RingOp::IsComplete { pick } => {
-                    if !stamped.is_empty() {
-                        let ticket = stamped[pick % stamped.len()];
-                        let done = ring.is_complete(ticket).expect("is_complete");
-                        let oracle = *known_complete.get(&ticket).unwrap_or(&false);
-                        if !auto_ready {
-                            // Under deferred completion, watermark must never falsely complete
-                            // an older pending ticket when newer tickets finish out of order.
-                            prop_assert_eq!(
-                                done,
-                                oracle,
-                                "ticket {} completion drifted from exact oracle",
-                                ticket
-                            );
-                        } else if oracle {
-                            prop_assert!(done, "completed ticket {ticket} regressed to incomplete");
-                        }
-                        if done {
-                            known_complete.insert(ticket, true);
-                        }
-                    }
-                }
-                RingOp::SyncAll => {
-                    ring.sync_all().expect("sync_all");
-                    for &t in &stamped {
-                        prop_assert!(ring.is_complete(t).expect("is_complete after sync_all"));
-                        known_complete.insert(t, true);
-                    }
-                }
-            }
-        }
-
-        // Verify monotonicity for every ticket ever marked complete, then sync_all & drop.
-        for (&ticket, &was_done) in &known_complete {
-            if was_done {
-                prop_assert!(ring.is_complete(ticket).expect("final monotonicity check"));
-            }
-        }
-        ring.sync_all().expect("final sync_all");
-        for &ticket in &stamped {
-            prop_assert!(ring.is_complete(ticket).expect("all complete after final sync_all"));
-        }
-        drop(ring);
-        let rt_stats = fake.stats();
         prop_assert_eq!(rt_stats.events_created, rt_stats.events_destroyed);
     }
 }

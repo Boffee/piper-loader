@@ -18,7 +18,6 @@ from piper_loader import (
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    TicketRing,
     cat_checkpoint_values,
     lookup_rows,
     open_checkpoint,
@@ -35,6 +34,7 @@ from tests._helpers import (
     make_varrow_trellis,
     make_varrow_trellis_experts,
     save_file,
+    transfer_one,
 )
 
 
@@ -260,13 +260,13 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
     # ModelLoader(offload_tables=...) accepts concatenated multi-file FileSlice directly.
-    rt, ring, host = make_fake_host(
+    rt, host = make_fake_host(
         max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, bounce_slot_bytes=512
     )
     with torch.device("meta"):
         tbl_mod = torch.nn.Embedding(40, 32, dtype=torch.bfloat16)
     with ModelLoader(
-        tbl_mod, {"weight": cat_sl}, host=host, device="cpu", offload_tables=(tbl_mod,), tickets=ring
+        tbl_mod, {"weight": cat_sl}, host=host, device="cpu", offload_tables=(tbl_mod,)
     ) as tbl_loader:
         tbl_loader.load(vram_bytes=tbl_loader.min_vram_bytes)
         q_idx = torch.tensor([0, 11, 12, 31, 32, 39], dtype=torch.int64)
@@ -274,18 +274,18 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
         tbl_loader.close()
 
     # HostStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
-    wid = host.register_cached(cat_sl)
-    assert host.register_cached(FileSlice.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)) == wid
-    assert host.register_cached(rejoined_b) == host.register_cached(idx2["b"])
-    assert host.register_cached(second_file_only) == host.register_cached(idx2["b"])
+    wid = host._register_cached_file(cat_sl)
+    assert host._register_cached_file(FileSlice.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)) == wid
+    assert host._register_cached_file(rejoined_b) == host._register_cached_file(idx2["b"])
+    assert host._register_cached_file(second_file_only) == host._register_cached_file(idx2["b"])
     dst = torch.empty(cat_sl.shape, dtype=cat_sl.dtype)
-    ring.sync_host(host.transfer_to_gpu(wid, dst, stream=1, tickets=ring, cache_in_ram=True))
+    host._sync_ticket(transfer_one(host, wid, dst, stream=1, cache_in_ram=True))
     assert torch.equal(dst, expected)
     host.clear_idle()
     assert host.stats.pinned_used_bytes == 0 and host.stats.pageable_used_bytes == 0
 
     dst_uncached = torch.empty(cat_sl.shape, dtype=cat_sl.dtype)
-    ring.sync_host(host.transfer_to_gpu(wid, dst_uncached, stream=1, tickets=ring, cache_in_ram=False))
+    host._sync_ticket(transfer_one(host, wid, dst_uncached, stream=1, cache_in_ram=False))
     assert torch.equal(dst_uncached, expected)
     assert host.stats.pinned_used_bytes == 0 and host.stats.pageable_used_bytes == 0
 
@@ -535,9 +535,9 @@ def test_e2e_format_agnostic_moe_slice_loader_fake(tmp_path: Path, mode: str) ->
     weights = _build_fused_moe_weights(ckpt)
     mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
     loader = ModelLoader(
-        mod, weights, host=host, device="cpu", offload_slices=(mod,), pinned_slices=(num_routed,), tickets=ring
+        mod, weights, host=host, device="cpu", offload_slices=(mod,), pinned_slices=(num_routed,)
     )
     loader.load()
     try:
@@ -594,10 +594,9 @@ def test_e2e_format_agnostic_moe_slice_loader_gpu_parity(tmp_path: Path, mode: s
     mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
     rt = GpuRuntime.auto()
-    ring = TicketRing(rt, capacity=64)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
     loader = ModelLoader(
-        mod, weights, host=host, device="cuda", offload_slices=(mod,), pinned_slices=(num_routed,), tickets=ring
+        mod, weights, host=host, device="cuda", offload_slices=(mod,), pinned_slices=(num_routed,)
     )
     loader.load()
     try:
@@ -659,13 +658,12 @@ def test_model_loader_concat_unload_evicts_all_host_ram(tmp_path: Path) -> None:
         model.dense = torch.nn.Linear(64, 16, bias=False, dtype=torch.bfloat16)
         model.quant = torch.nn.Linear(128, 16, bias=False, dtype=torch.bfloat16)
 
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
     loader = ModelLoader(
         model,
         {"dense.weight": cat_dense, "quant.weight": cat_quant},
         host=host,
         device="cpu",
-        tickets=ring,
     )
     loader.load()
     assert torch.equal(model.dense.weight, torch.cat((dense_a, dense_b), dim=0))

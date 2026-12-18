@@ -874,6 +874,7 @@ struct FakeEventState {
     ready: bool,
     stream: Option<StreamHandle>,
     device_id: i32,
+    record_seq: u64,
 }
 
 /// CPU-backed deterministic GPU runtime for testing without a physical GPU.
@@ -1132,6 +1133,7 @@ impl GpuRuntime for FakeGpuRuntime {
                 ready: true,
                 stream: None,
                 device_id: dev,
+                record_seq: 0,
             },
         );
         self.events_created.fetch_add(1, Ordering::Relaxed);
@@ -1159,7 +1161,7 @@ impl GpuRuntime for FakeGpuRuntime {
         self.last_event_device.store(cur, Ordering::Release);
         st.ready = self.auto_ready.load(Ordering::Acquire);
         st.stream = Some(stream);
-        self.events_recorded.fetch_add(1, Ordering::Relaxed);
+        st.record_seq = self.events_recorded.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(())
     }
 
@@ -1173,10 +1175,21 @@ impl GpuRuntime for FakeGpuRuntime {
 
     fn event_synchronize(&self, event: EventHandle) -> Result<()> {
         let mut events = self.events.lock();
-        let st = events
-            .get_mut(&event)
-            .ok_or_else(|| LoaderError::Gpu("unknown fake event".into()))?;
-        st.ready = true;
+        let (dev, stream, seq) = {
+            let st = events
+                .get_mut(&event)
+                .ok_or_else(|| LoaderError::Gpu("unknown fake event".into()))?;
+            st.ready = true;
+            (st.device_id, st.stream, st.record_seq)
+        };
+        // FIFO stream semantics: syncing an event also completes all earlier events on the same stream.
+        if let Some(stream) = stream {
+            for st in events.values_mut() {
+                if st.device_id == dev && st.stream == Some(stream) && st.record_seq <= seq {
+                    st.ready = true;
+                }
+            }
+        }
         self.event_syncs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

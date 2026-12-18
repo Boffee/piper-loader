@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 from collections.abc import Iterator, Mapping, Sequence
@@ -155,12 +156,36 @@ def _source_cache_key(src: WeightSource) -> object:
     return ("tensor", id(src))
 
 
+def _validate_nonempty_seq(
+    items: object,
+    expected_type: type | tuple[type, ...],
+    *,
+    op: str,
+    type_label: str,
+    entry_label: str | None = None,
+) -> None:
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence) or not items:
+        raise ValueError(f"{op}() expects a non-empty sequence of {type_label}.")
+    elabel = type_label if entry_label is None else entry_label
+    for idx, item in enumerate(items):
+        if not isinstance(item, expected_type):
+            raise TypeError(f"{op}() entry {idx} must be a {elabel}; got {type(item).__name__}.")
+
+
 def bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
-    """Convert raw little-endian bytes into a fresh resizable CPU tensor."""
-    if not raw:
-        return torch.empty(shape, dtype=dtype)
-    buf = bytearray(raw)
-    return torch.frombuffer(buf, dtype=torch.uint8).clone().view(dtype).reshape(shape)
+    """Convert raw little-endian bytes into a fresh resizable CPU tensor (1-copy)."""
+    if not isinstance(raw, bytes):
+        raise TypeError(f"bytes_to_cpu_tensor expects bytes; got {type(raw).__name__}.")
+    expected = math.prod(shape) * dtype.itemsize
+    if len(raw) != expected:
+        raise ValueError(
+            f"Raw buffer size ({len(raw)}B) does not match shape {shape} and dtype {dtype} ({expected}B)."
+        )
+    with torch.inference_mode(False):
+        out = torch.empty(shape, dtype=dtype, device="cpu")
+    if expected > 0:
+        ctypes.memmove(int(out.data_ptr()), raw, expected)
+    return out
 
 
 def read_bounded_cpu_slot(
@@ -235,26 +260,14 @@ class FileSlice:
     @classmethod
     def cat(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:
         """Zero-read concatenation of :class:`FileSlice`s along ``dim=0`` (across shards/files)."""
-        if isinstance(slices, (str, bytes)) or not isinstance(slices, Sequence) or not slices:
-            raise ValueError("FileSlice.cat() expects a non-empty sequence of FileSlice.")
-        for idx, sl in enumerate(slices):
-            if not isinstance(sl, FileSlice):
-                raise TypeError(
-                    f"FileSlice.cat() entry {idx} must be a FileSlice; got {type(sl).__name__}."
-                )
+        _validate_nonempty_seq(slices, FileSlice, op="FileSlice.cat", type_label="FileSlice")
         d = _require_int(dim, "dim")
         return cls._create(_core.TensorSlice.cat([sl._raw for sl in slices], d))
 
     @classmethod
     def stack(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:
         """Zero-read stacking of matching :class:`FileSlice`s along a new leading ``dim=0``."""
-        if isinstance(slices, (str, bytes)) or not isinstance(slices, Sequence) or not slices:
-            raise ValueError("FileSlice.stack() expects a non-empty sequence of FileSlice.")
-        for idx, sl in enumerate(slices):
-            if not isinstance(sl, FileSlice):
-                raise TypeError(
-                    f"FileSlice.stack() entry {idx} must be a FileSlice; got {type(sl).__name__}."
-                )
+        _validate_nonempty_seq(slices, FileSlice, op="FileSlice.stack", type_label="FileSlice")
         first = slices[0]
         if _normalize_dim(dim, first.ndim + 1) != 0:
             raise ValueError(f"FileSlice.stack() only supports dim=0; got dim={dim}.")
@@ -643,13 +656,7 @@ class QuantizedSpec:
         stack: bool,
     ) -> QuantizedSpec:
         op = "stack" if stack else "cat"
-        if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence) or not specs:
-            raise ValueError(f"QuantizedSpec.{op}() expects a non-empty sequence of QuantizedSpec.")
-        for idx, sp in enumerate(specs):
-            if not isinstance(sp, QuantizedSpec):
-                raise TypeError(
-                    f"QuantizedSpec.{op}() entry {idx} must be a QuantizedSpec; got {type(sp).__name__}."
-                )
+        _validate_nonempty_seq(specs, QuantizedSpec, op=f"QuantizedSpec.{op}", type_label="QuantizedSpec")
         d = _require_int(dim, "dim")
         active_type = specs[0].active_type
         for idx, sp in enumerate(specs[1:], start=1):
@@ -704,15 +711,14 @@ def _merge_checkpoint_values(
     stack: bool,
 ) -> CheckpointValue:
     op = "stack_checkpoint_values" if stack else "cat_checkpoint_values"
-    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
-        raise ValueError(f"{op}() expects a non-empty sequence of CheckpointValue.")
+    _validate_nonempty_seq(
+        values,
+        (FileSlice, QuantizedSpec, torch.Tensor),
+        op=op,
+        type_label="CheckpointValue",
+        entry_label="Tensor, FileSlice, or QuantizedSpec",
+    )
     d = _require_int(dim, "dim")
-    for idx, v in enumerate(values):
-        if not isinstance(v, (FileSlice, QuantizedSpec, torch.Tensor)):
-            raise TypeError(
-                f"{op}() entry {idx} must be a Tensor, FileSlice, or QuantizedSpec; "
-                f"got {type(v).__name__}."
-            )
     has_quant = any(isinstance(v, (QuantizedSpec, QuantizedWeight)) for v in values)
     if has_quant:
         if not all(isinstance(v, (QuantizedSpec, QuantizedWeight)) for v in values):

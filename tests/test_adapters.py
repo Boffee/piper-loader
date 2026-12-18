@@ -17,7 +17,6 @@ from piper_loader import (
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    TicketRing,
     stream,
     use,
 )
@@ -146,11 +145,11 @@ def test_resident_value_replacement_shapes_dtypes_and_strength() -> None:
     dim = 16
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.bfloat16)
     base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.bfloat16)
-    loader = ModelLoader(shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), tickets=ring)
+    loader = ModelLoader(shell, base_sd, host=host, device="cpu", offload=(shell.blocks,))
     loader.load(vram_bytes=loader.min_vram_bytes)
 
     bank_w = torch.randn((4, dim, dim), dtype=torch.float32)
@@ -186,11 +185,11 @@ def test_resident_value_order_independent_composition_conflicts_and_tied_aliases
     dim = 16
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.bfloat16)
     base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.bfloat16)
-    loader = ModelLoader(shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), tickets=ring)
+    loader = ModelLoader(shell, base_sd, host=host, device="cpu", offload=(shell.blocks,))
     loader.load(vram_bytes=loader.min_vram_bytes)
 
     bank_w = torch.randn((4, dim, dim), dtype=torch.float32)
@@ -237,7 +236,7 @@ def test_resident_value_order_independent_composition_conflicts_and_tied_aliases
             self.requires_grad_(False)
 
     tied = _Tied()
-    tied_loader = ModelLoader(tied, {"embed.weight": torch.randn(8, 8)}, host=host, device="cpu", tickets=ring)
+    tied_loader = ModelLoader(tied, {"embed.weight": torch.randn(8, 8)}, host=host, device="cpu")
     tied_loader.load()
     ext_vocab = torch.randn(12, 8)
     tied_loader.set_adapters([Adapter(values={"lm_head.weight": ext_vocab})])
@@ -252,7 +251,7 @@ def test_resident_value_order_independent_composition_conflicts_and_tied_aliases
 
 def test_value_float8_nonfloat_and_strength_restrictions() -> None:
     torch.manual_seed(7102)
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
 
     class _MixedMod(nn.Module):
         def __init__(self) -> None:
@@ -280,7 +279,6 @@ def test_value_float8_nonfloat_and_strength_restrictions() -> None:
         },
         host=host,
         device="cpu",
-        tickets=ring,
     ).load()
 
     # 1) Replacing float8 base with bf16 value + additive delta succeeds!
@@ -393,7 +391,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
     torch.manual_seed(7103)
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
 
     class _HeadMod(nn.Module):
         def __init__(self) -> None:
@@ -409,7 +407,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     trellis_spec = _make_trellis_spec(tmp_path / "tr.safetensors")
 
     mod = _HeadMod()
-    loader = ModelLoader(mod, {"head.weight": base_bf16}, host=host, device="cpu", tickets=ring).load()
+    loader = ModelLoader(mod, {"head.weight": base_bf16}, host=host, device="cpu").load()
 
     with pytest.raises(ValueError, match=r"requires strength == 1\.0"):
         loader.set_adapters([Adapter(values={"head.weight": QuantizedSpec.from_weight(q_int8_1)})], [0.5])
@@ -445,7 +443,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     # Quantized base (Trellis) -> plain bf16 value + LoRA -> revert lazily to Trellis base!
     mod_q = _HeadMod()
     q_loader = ModelLoader(
-        mod_q, {"head.weight": trellis_spec}, host=host, device="cpu", tickets=ring
+        mod_q, {"head.weight": trellis_spec}, host=host, device="cpu"
     ).load(adapters=[Adapter(values={"head.weight": base_bf16}), ad_lora], strengths=[1.0, 1.0])
     torch.testing.assert_close(mod_q.head.weight.data, base_bf16 + (lora_b @ lora_a), rtol=1e-2, atol=1e-2)
     q_loader.set_adapters([])
@@ -477,10 +475,10 @@ def _setup_vram_lifecycle_fixture(
 def test_resident_1x_vram_lazy_base_allocation_and_vram_bytes(tmp_path: Path) -> None:
     torch.manual_seed(7104)
     ref, base_idx, ad_big, ad_small, big_bytes, small_w_bytes = _setup_vram_lifecycle_fixture(tmp_path)
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=16, n_blocks=2, dtype=torch.float32)
-    loader = ModelLoader(shell, base_idx, host=host, device="cpu", offload=(shell.blocks,), tickets=ring)
+    loader = ModelLoader(shell, base_idx, host=host, device="cpu", offload=(shell.blocks,))
     base_full_vram = loader.full_vram_bytes
     base_w_bytes, base_b_bytes = ref.proj_out.weight.nbytes, ref.proj_out.bias.nbytes
     expected_vram_big = base_full_vram - base_w_bytes - base_b_bytes + big_bytes
@@ -523,10 +521,10 @@ def test_resident_1x_vram_lazy_base_allocation_and_vram_bytes(tmp_path: Path) ->
 def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: Path) -> None:
     torch.manual_seed(7110)
     ref, base_idx, ad_big, _, big_bytes, _ = _setup_vram_lifecycle_fixture(tmp_path)
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=16, n_blocks=2, dtype=torch.float32)
-    loader = ModelLoader(shell, base_idx, host=host, device="cpu", offload=(shell.blocks,), tickets=ring)
+    loader = ModelLoader(shell, base_idx, host=host, device="cpu", offload=(shell.blocks,))
     base_full_vram = loader.full_vram_bytes
     expected_vram_big = (
         base_full_vram - ref.proj_out.weight.nbytes - ref.proj_out.bias.nbytes + big_bytes
@@ -560,7 +558,7 @@ def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: P
     with torch.device("meta"):
         meta_shell = _DitWithProjOut(dim=16, n_blocks=2, dtype=torch.float32)
     meta_ldr = ModelLoader(
-        meta_shell, base_idx, host=host, device="meta", offload=(meta_shell.blocks,), tickets=ring
+        meta_shell, base_idx, host=host, device="meta", offload=(meta_shell.blocks,)
     )
     meta_ldr.load(vram_bytes=None, adapters=[ad_big])
     assert meta_shell.proj_out.weight.device.type == "meta" and meta_shell.proj_out.weight.shape == (8, 16, 16)
@@ -590,7 +588,7 @@ def test_offloaded_concrete_value_slot_reuse_and_vram_resize(tmp_path: Path) -> 
     lora_b = torch.randn((dim, 4), dtype=torch.float32) * 0.1
     gate_val = torch.randn((dim, dim), dtype=torch.float32) * 0.2
 
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=3, dtype=torch.float32, opt_gate=True)
     loader = ModelLoader(
@@ -599,7 +597,6 @@ def test_offloaded_concrete_value_slot_reuse_and_vram_resize(tmp_path: Path) -> 
         host=host,
         device="cpu",
         offload=(shell.blocks,),
-        tickets=ring,
         streaming_slots_per_layout=1,  # All 3 blocks share ONE streaming slot!
     )
     ad_stream = Adapter(
@@ -635,12 +632,12 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     dim = 16
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     loader = ModelLoader(
-        shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), tickets=ring, streaming_slots_per_layout=1
+        shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), streaming_slots_per_layout=1
     )
     q_spec = QuantizedSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
@@ -675,7 +672,7 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     with torch.device("meta"):
         q_shell = _QBlk()
     q_ldr = ModelLoader(
-        q_shell, {"blocks.0.weight": q_spec}, host=host, device="cpu", offload=(q_shell.blocks,), tickets=ring
+        q_shell, {"blocks.0.weight": q_spec}, host=host, device="cpu", offload=(q_shell.blocks,)
     )
     with pytest.raises(ValueError, match="offloaded concrete parameter"):
         q_ldr.set_adapters([Adapter(values={"blocks.0.weight": torch.randn((16, 64), dtype=torch.bfloat16)})])
@@ -688,7 +685,7 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
     from piper_kernels.weights import ConvRotInt8Tensor
 
     torch.manual_seed(7108)
-    _, ring, host = _fake_host()
+    _, host = _fake_host()
 
     class _HybridKinds(nn.Module):
         def __init__(self) -> None:
@@ -723,7 +720,6 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
         device="cpu",
         offload_slices=(shell.experts,),
         offload_tables=(shell.table_mod,),
-        tickets=ring,
     )
 
     # 1) cache_in_ram=False forwards through value transfers (0 pinned/pageable entries admitted).
@@ -751,9 +747,9 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
     # 3) Both quantized AND plain CPU tensor values/deltas unregister all owned wids on swap/close.
     registered: list[int] = []
     unregistered: list[int] = []
-    orig_reg, orig_unreg = host.register, host.unregister
-    monkeypatch.setattr(host, "register", lambda src: (registered.append(w := orig_reg(src)) or w))
-    monkeypatch.setattr(host, "unregister", lambda wid: (unregistered.append(wid), orig_unreg(wid))[1])
+    orig_reg, orig_unreg = host._register, host._unregister
+    monkeypatch.setattr(host, "_register", lambda src: (registered.append(w := orig_reg(src)) or w))
+    monkeypatch.setattr(host, "_unregister", lambda wid: (unregistered.append(wid), orig_unreg(wid))[1])
 
     q_spec = QuantizedSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
@@ -782,7 +778,7 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
     assert set(registered) == set(unregistered)
     for leaked_wid in registered:
         with pytest.raises(ValueError, match="unknown WeightId"):
-            host.read_cpu_tensor(leaked_wid, dtype=torch.bfloat16, shape=(1,))
+            host._read_cpu_tensor(leaked_wid, dtype=torch.bfloat16, shape=(1,))
     loader.close()
 
 
@@ -790,7 +786,7 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     torch.manual_seed(7112)
     dim = 16
     rt = GpuRuntime.fake()
-    ring, host = TicketRing(rt, device="cpu"), HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
@@ -799,21 +795,21 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     loader = ModelLoader(
-        shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), tickets=ring, streaming_slots_per_layout=1
+        shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), streaming_slots_per_layout=1
     )
     loader.load(vram_bytes=loader.min_vram_bytes)
     loader.set_adapters([Adapter(values={"blocks.0.fc1.weight": rep_w})], [1.0])
 
     # Pre-registered plain CPU value performs ZERO HostStore registrations during capture!
-    wid_mark = host.register(torch.zeros(1))
-    host.unregister(wid_mark)
+    wid_mark = host._register(torch.zeros(1))
+    host._unregister(wid_mark)
     rt._raw.fake_set_capturing(True)
     x = torch.randn((2, dim), dtype=torch.float32)
     for _ in range(2):
         _ = shell(x, loader=loader)
     rt._raw.fake_set_capturing(False)
-    wid_after = host.register(torch.zeros(1))
-    host.unregister(wid_after)
+    wid_after = host._register(torch.zeros(1))
+    host._unregister(wid_after)
     assert wid_after == wid_mark + 1
     loader.close()
 
@@ -828,7 +824,6 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
             host=host,
             device="cpu",
             offload=(shell2.blocks,),
-            tickets=ring,
             streaming_slots_per_layout=1,
         )
         loader2.load(vram_bytes=loader2.min_vram_bytes)

@@ -1,18 +1,22 @@
-"""Unified 3-tier HostStore, GpuRuntime, and TicketRing Python facades."""
+"""Unified 3-tier HostStore, GpuRuntime, and internal transfer/staging helpers."""
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import math
 import threading
-import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
 
 from . import _core
 from ._core import MappedHostBuffer
-from .checkpoint import FileSlice, WeightSource, bytes_to_cpu_tensor
+from .checkpoint import FileSlice, WeightSource
+
+StageBatchFn = Callable[[Sequence[int], Sequence[int], int], None]
+OnTicketFn = Callable[[int], None]
 
 
 def default_host_budgets() -> tuple[int, int]:
@@ -37,20 +41,6 @@ def _validate_dst_tensor(dst: torch.Tensor, expected_dev: str, op: str) -> None:
         raise ValueError(f"{op} destination must be contiguous.")
 
 
-def _validate_gpu_dst(
-    dst: torch.Tensor, expected_dev: str, tickets: TicketRing, op: str
-) -> None:
-    _validate_dst_tensor(dst, expected_dev, op)
-    if (
-        dst.device.type == "cuda"
-        and tickets.device_id is not None
-        and dst.device.index != tickets.device_id
-    ):
-        raise ValueError(
-            f"{op} destination lives on {dst.device}, but TicketRing is bound to cuda:{tickets.device_id}."
-        )
-
-
 def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
     contig = _validate_frozen_cpu_tensor(tensor)
@@ -68,6 +58,13 @@ def resolve_device(device: torch.device | str) -> torch.device:
     return dev
 
 
+def device_ctx(
+    device: torch.device, *, enabled: bool = True
+) -> contextlib.AbstractContextManager[object]:
+    """Activate `device` when it is a live CUDA/HIP device and `enabled` is true."""
+    return torch.cuda.device(device) if enabled and device.type == "cuda" else contextlib.nullcontext()
+
+
 def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int | None:
     """Resolve an optional device specification into a concrete CUDA/HIP device index."""
     if device is None:
@@ -82,28 +79,9 @@ def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int |
     if dev.type == "cuda":
         assert dev.index is not None
         return int(dev.index)
-    if dev.type in ("cpu", "meta"):
+    if dev.type == "cpu":
         return None
-    raise ValueError(f"Unsupported device type for TicketRing: {dev}.")
-
-
-def resolve_ticket_ring(
-    host: HostStore,
-    device: torch.device,
-    tickets: TicketRing | None,
-) -> TicketRing:
-    """Create a device-bound :class:`TicketRing` or validate an explicit caller ring."""
-    if tickets is None:
-        return TicketRing(host.runtime, device=device)
-    if (
-        device.type == "cuda"
-        and tickets.device_id is not None
-        and tickets.device_id != device.index
-    ):
-        raise ValueError(
-            f"TicketRing is bound to cuda:{tickets.device_id}, but loader uses {device}."
-        )
-    return tickets
+    raise ValueError(f"Unsupported device type for HostStore: {dev}.")
 
 
 def current_stream_handle(device: torch.device) -> int:
@@ -177,40 +155,6 @@ class GpuRuntime:
         return self._raw.fake_stats()
 
 
-class TicketRing:
-    """Monotonic deli-ticket GPU event ring shared by one device's loaders."""
-
-    def __init__(
-        self,
-        runtime: GpuRuntime,
-        *,
-        capacity: int = 256,
-        device: torch.device | str | int | None = None,
-    ) -> None:
-        self.runtime = runtime
-        device_id = _resolve_cuda_device_index(device)
-        self._raw = _core.TicketRing(runtime._raw, capacity, device_id)
-
-    @property
-    def device_id(self) -> int | None:
-        return self._raw.device_id
-
-    def stamp(self, stream: int) -> int:
-        return self._raw.stamp(stream)
-
-    def wait_on_stream(self, stream: int, ticket: int) -> None:
-        self._raw.wait_on_stream(stream, ticket)
-
-    def sync_host(self, ticket: int) -> None:
-        self._raw.sync_host(ticket)
-
-    def sync_all(self) -> None:
-        self._raw.sync_all()
-
-    def is_complete(self, ticket: int) -> bool:
-        return self._raw.is_complete(ticket)
-
-
 @dataclass(frozen=True, slots=True)
 class HostStoreStats:
     pinned_used_bytes: int
@@ -227,17 +171,6 @@ class HostStoreStats:
     disk_reads: int
     promotions: int
     demotions: int
-
-
-def _evict_cached_source(
-    lock: threading.RLock,
-    cache: dict[tuple[object, ...], int],
-    key: tuple[object, ...],
-    expected_wid: int,
-) -> None:
-    with lock:
-        if cache.get(key) == expected_wid:
-            cache.pop(key, None)
 
 
 class HostStore:
@@ -270,56 +203,32 @@ class HostStore:
             bounce_slot_bytes,
             direct_io,
         )
-        self._source_cache_lock = threading.RLock()
-        self._source_cache: dict[tuple[object, ...], int] = {}
+        self._file_cache_lock = threading.RLock()
+        self._file_cache: dict[_core.SliceIdentity, int] = {}
+        self._wid_to_file_key: dict[int, _core.SliceIdentity] = {}
 
-    def register(self, source: WeightSource) -> int:
-        """Register a :class:`FileSlice` or frozen CPU `torch.Tensor` and return its `weight_id`."""
+    def _register(self, source: WeightSource) -> int:
         if isinstance(source, FileSlice):
             return self._raw.register_file_slice(source._raw)
         contig = _validate_frozen_cpu_tensor(source)
         return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
 
-    def register_cached(self, source: WeightSource) -> int:
-        """Idempotently register `source` (reusing its `weight_id` across shared loaders/adapters)."""
-        if isinstance(source, FileSlice):
-            key: tuple[object, ...] = ("file", source._identity_key())
-            with self._source_cache_lock:
-                wid = self._source_cache.get(key)
-                if wid is None:
-                    wid = self.register(source)
-                    self._source_cache[key] = wid
-                return wid
-
-        key = (
-            "mem",
-            id(source),
-            int(source.data_ptr()),
-            tuple(source.shape),
-            source.dtype,
-            tuple(source.stride()),
-        )
-        with self._source_cache_lock:
-            wid = self._source_cache.get(key)
+    def _register_cached_file(self, source: FileSlice) -> int:
+        """Deduplicate a `FileSlice` by OS identity (non-refcounted store-lifetime entry)."""
+        key = source._identity_key()
+        with self._file_cache_lock:
+            wid = self._file_cache.get(key)
             if wid is None:
-                wid = self.register(source)
-                self._source_cache[key] = wid
-                weakref.finalize(
-                    source,
-                    _evict_cached_source,
-                    self._source_cache_lock,
-                    self._source_cache,
-                    key,
-                    wid,
-                )
+                wid = self._register(source)
+                self._file_cache[key] = wid
+                self._wid_to_file_key[wid] = key
             return wid
 
-    def register_packed_record(
+    def _register_packed_record(
         self,
         record_stride: int,
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
-        """Register a 1-DMA packed record assembled at exact byte offsets."""
         file_fields: list[tuple[int, _core.TensorSlice]] = []
         mem_fields: list[tuple[int, bytes]] = []
         for offset, src in fields:
@@ -329,30 +238,41 @@ class HostStore:
                 mem_fields.append((offset, tensor_to_bytes(src)))
         return self._raw.register_packed_record(record_stride, file_fields, mem_fields)
 
-    def unregister(self, weight_id: int) -> None:
-        with self._source_cache_lock:
-            stale = [k for k, v in self._source_cache.items() if v == weight_id]
-            for k in stale:
-                self._source_cache.pop(k, None)
+    def _unregister(self, weight_id: int) -> None:
+        """Unregister `weight_id`; production callers only unregister private non-cached IDs."""
+        with self._file_cache_lock:
+            key = self._wid_to_file_key.pop(weight_id, None)
+            if key is not None and self._file_cache.get(key) == weight_id:
+                self._file_cache.pop(key, None)
         self._raw.unregister_weight(weight_id)
 
-    def read_cpu_tensor(
+    def _read_cpu_tensor(
         self,
         weight_id: int,
         *,
         dtype: torch.dtype,
         shape: tuple[int, ...],
     ) -> torch.Tensor:
-        raw = self._raw.read_cpu_bytes(weight_id)
-        return bytes_to_cpu_tensor(raw, dtype=dtype, shape=shape)
+        expected = math.prod(shape) * dtype.itemsize
+        actual = self._raw.weight_nbytes(weight_id)
+        if actual != expected:
+            raise ValueError(
+                f"Registered weight size ({actual}B) does not match shape {shape} "
+                f"and dtype {dtype} ({expected}B)."
+            )
+        with torch.inference_mode(False):
+            # Zero-init so Rust `&mut [u8]` never observes uninitialized host memory.
+            out = torch.zeros(shape, dtype=dtype, device="cpu")
+        if expected > 0:
+            self._read_cpu_region((weight_id,), out, (0,))
+        return out
 
-    def read_cpu_region(
+    def _read_cpu_region(
         self,
         weight_ids: Sequence[int],
         dst: torch.Tensor,
         dst_offsets: Sequence[int],
     ) -> None:
-        """Read registered weights in parallel into a contiguous writable CPU byte buffer."""
         _validate_dst_tensor(dst, "cpu", "read_cpu_region")
         self._raw.read_cpu_region(
             weight_ids,
@@ -361,67 +281,79 @@ class HostStore:
             int(dst.nbytes),
         )
 
-    def transfer_to_gpu(
+    def _resolve_gpu_device_id(
         self,
-        weight_id: int,
-        dst: torch.Tensor,
-        *,
-        stream: int,
-        tickets: TicketRing,
-        cache_in_ram: bool = True,
-    ) -> int:
-        """Asynchronously transfer `weight_id` into `dst`'s GPU data pointer."""
-        expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
-        _validate_gpu_dst(dst, expected_dev, tickets, "transfer_to_gpu")
-        return self._raw.transfer_to_gpu(
-            weight_id,
-            int(dst.data_ptr()),
-            int(dst.nbytes),
-            stream,
-            tickets._raw,
-            cache_in_ram,
-        )
+        device: torch.device | str | int | None,
+        op: str,
+    ) -> int | None:
+        if device is None:
+            if self.runtime.backend == "fake":
+                return None
+            return _resolve_cuda_device_index("cuda")
+        device_id = _resolve_cuda_device_index(device)
+        if self.runtime.backend == "fake":
+            if not isinstance(device, int) and device_id is not None:
+                raise ValueError(f"{op} cannot target CUDA/HIP device {device!r} on fake runtime.")
+            return device_id
+        if device_id is None:
+            raise ValueError(
+                f"{op} requires a CUDA/HIP device on {self.runtime.backend} "
+                f"runtime; got {device!r}."
+            )
+        return device_id
 
-    def transfer_batch_to_gpu(
+    def _transfer_batch_to_gpu(
         self,
         weight_ids: Sequence[int],
         dst_gpu_ptrs: Sequence[int],
         *,
         stream: int,
-        tickets: TicketRing,
+        device: torch.device | str | int | None = None,
         cache_in_ram: bool = True,
     ) -> int:
-        """Asynchronously DMA all `(weight_id, dst_gpu_ptr)` pairs in one GIL-released batch."""
+        device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
             weight_ids,
             dst_gpu_ptrs,
             stream,
-            tickets._raw,
+            device_id,
             cache_in_ram,
         )
 
-    def transfer_region_to_gpu(
+    def _transfer_region_to_gpu(
         self,
         weight_ids: Sequence[int],
         dst: torch.Tensor,
         dst_offsets: Sequence[int],
         *,
         stream: int,
-        tickets: TicketRing,
         cache_in_ram: bool = True,
     ) -> int:
-        """Asynchronously transfer registered weights into a contiguous GPU byte buffer."""
         expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
-        _validate_gpu_dst(dst, expected_dev, tickets, "transfer_region_to_gpu")
+        _validate_dst_tensor(dst, expected_dev, "transfer_region_to_gpu")
+        device_id = _resolve_cuda_device_index(dst.device)
         return self._raw.transfer_region_to_gpu(
             weight_ids,
             dst_offsets,
             int(dst.data_ptr()),
             int(dst.nbytes),
             stream,
-            tickets._raw,
+            device_id,
             cache_in_ram,
         )
+
+    def _sync_ticket(
+        self,
+        ticket: int,
+        *,
+        device: torch.device | str | int | None = None,
+    ) -> None:
+        if isinstance(ticket, bool) or not isinstance(ticket, int):
+            raise TypeError(f"ticket must be an int; got {type(ticket).__name__}.")
+        if ticket < 0:
+            raise ValueError(f"ticket must be >= 0; got {ticket}.")
+        device_id = self._resolve_gpu_device_id(device, "sync_ticket")
+        self._raw.sync_ticket(ticket, device_id)
 
     def set_budgets(
         self,
@@ -436,3 +368,184 @@ class HostStore:
     @property
     def stats(self) -> HostStoreStats:
         return HostStoreStats(**self._raw.stats())
+
+
+# --- Shared internal pool helpers -------------------------------------------
+
+
+def register_source(host: HostStore, src: WeightSource, owned_wids: list[int]) -> int:
+    """Register `FileSlice` (deduplicated) or CPU `Tensor` (tracked in `owned_wids`)."""
+    if isinstance(src, FileSlice):
+        return host._register_cached_file(src)
+    wid = host._register(src)
+    owned_wids.append(wid)
+    return wid
+
+
+def unregister_wids(host: HostStore, wids: Iterable[int]) -> None:
+    """Best-effort unregister every `weight_id`, re-raising the first exception."""
+    first_err: BaseException | None = None
+    for wid in wids:
+        try:
+            host._unregister(wid)
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
+
+
+def transfer_tensors(
+    host: HostStore,
+    wids: Sequence[int],
+    bufs: Sequence[torch.Tensor],
+    *,
+    device: torch.device,
+    stream: int,
+    ptrs: Sequence[int] | None = None,
+    stage_fn: StageBatchFn | None = None,
+    on_ticket: OnTicketFn | None = None,
+    cache_in_ram: bool = True,
+) -> int:
+    """Transfer `wids` into `bufs` via GraphStager, CPU host read, or batched GPU DMA."""
+    if not wids:
+        return 0
+    if stage_fn is not None:
+        resolved_ptrs = ptrs if ptrs is not None else [int(b.data_ptr()) for b in bufs]
+        stage_fn(wids, resolved_ptrs, stream)
+        return 0
+    if device.type == "cpu" and host.runtime.backend != "fake":
+        for wid, buf in zip(wids, bufs, strict=True):
+            actual = host._raw.weight_nbytes(wid)
+            if actual != int(buf.nbytes):
+                raise ValueError(
+                    f"Registered weight size ({actual}B) does not match destination buffer "
+                    f"size ({int(buf.nbytes)}B)."
+                )
+            if actual > 0:
+                buf.zero_()
+                host._read_cpu_region((wid,), buf, (0,))
+        return 0
+    resolved_ptrs = ptrs if ptrs is not None else [int(b.data_ptr()) for b in bufs]
+    ticket = host._transfer_batch_to_gpu(
+        wids,
+        resolved_ptrs,
+        stream=stream,
+        device=device,
+        cache_in_ram=cache_in_ram,
+    )
+    if on_ticket is not None and ticket != 0:
+        on_ticket(ticket)
+    return ticket
+
+
+class _StreamPair:
+    """Lazily initialized dedicated `(copy, host)` CUDA stream pair for one pool."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.copy: torch.cuda.Stream | None = None
+        self.host: torch.cuda.Stream | None = None
+        self.fork_event: torch.cuda.Event | None = None
+
+    def ensure_cuda(self) -> None:
+        if self.device.type == "cuda" and self.copy is None:
+            with torch.cuda.device(self.device):
+                self.copy = torch.cuda.Stream(device=self.device)
+                self.host = torch.cuda.Stream(device=self.device)
+                self.fork_event = torch.cuda.Event(enable_timing=False)
+
+    def compute_handle(self) -> int:
+        return current_stream_handle(self.device) if self.device.type == "cuda" else 1
+
+    def copy_handle(self) -> int:
+        return int(self.copy.cuda_stream) if self.copy is not None else 2
+
+    def host_handle(self) -> int:
+        return int(self.host.cuda_stream) if self.host is not None else 3
+
+    def fork_copy_from_compute(self) -> torch.cuda.Stream | None:
+        """Order `self.copy` after the current compute stream via `self.fork_event`."""
+        if self.copy is None or self.fork_event is None:
+            return None
+        comp = torch.cuda.current_stream(self.device)
+        self.fork_event.record(comp)
+        self.copy.wait_event(self.fork_event)
+        return comp
+
+    def sync_all(self) -> None:
+        if self.device.type == "cuda":
+            with torch.cuda.device(self.device):
+                torch.cuda.current_stream(self.device).synchronize()
+                for s in (self.copy, self.host):
+                    if s is not None:
+                        s.synchronize()
+
+
+class _BounceStager:
+    """Owns a `GraphStager` paired with zero-initialized 2-slot ping-pong bounce buffers."""
+
+    def __init__(self, host: HostStore, device: torch.device) -> None:
+        self.host = host
+        self.device = device
+        self.stager: _core.GraphStager | None = None
+        self.bounce: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.stager is not None and self.bounce is not None
+
+    def open(self, slot_bytes: int) -> bool:
+        if self.stager is not None:
+            return True
+        if not self.host.runtime.supports_host_func:
+            return False
+        pin = self.device.type == "cuda"
+        dev_id = (
+            int(self.device.index)
+            if self.device.type == "cuda" and self.device.index is not None
+            else 0
+        )
+        with torch.inference_mode(False):
+            # Zero-init bounce slots so Rust `&mut [u8]` slices and alignment padding
+            # never observe uninitialized memory.
+            b0 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
+            b1 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
+        self.stager = _core.GraphStager(self.host._raw, dev_id)
+        self.bounce = (b0, b1)
+        return True
+
+    def bounce_args(
+        self,
+    ) -> tuple[tuple[int, int], tuple[int, int], tuple[torch.Tensor, torch.Tensor]]:
+        assert self.bounce is not None
+        b0, b1 = self.bounce
+        return (
+            (int(b0.data_ptr()), int(b1.data_ptr())),
+            (int(b0.nbytes), int(b1.nbytes)),
+            (b0, b1),
+        )
+
+    def check_error(self) -> None:
+        if self.stager is not None:
+            self.stager.check_error()
+
+    def close(self) -> None:
+        stager = self.stager
+        if stager is not None:
+            # Synchronize and close stager before dropping bounce buffers so a failed
+            # close retains both for retry and never frees pinned memory during capture.
+            stager.close()
+        self.stager = None
+        self.bounce = None
+
+    def gc_close(self) -> None:
+        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
+        stager = getattr(self, "stager", None)
+        if stager is not None:
+            try:
+                stager.close()
+            except Exception:
+                return
+        self.stager = None
+        self.bounce = None

@@ -11,7 +11,7 @@ import pytest
 import torch
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
-from piper_loader import GpuRuntime, HostStore, QuantizedSpec, TicketRing
+from piper_loader import GpuRuntime, HostStore, QuantizedSpec
 from piper_loader.host_store import tensor_to_bytes
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
@@ -73,11 +73,9 @@ def make_fake_host(
     slab_bytes: int = 64 * 1024,
     bounce_slots: int = 2,
     bounce_slot_bytes: int = 64 * 1024,
-    ring_capacity: int = 128,
-) -> tuple[GpuRuntime, TicketRing, HostStore]:
-    """Create a deterministic CPU `FakeGpuRuntime` + `TicketRing` + `HostStore` stack."""
+) -> tuple[GpuRuntime, HostStore]:
+    """Create a deterministic CPU `FakeGpuRuntime` + `HostStore` stack."""
     rt = GpuRuntime.fake()
-    ring = TicketRing(rt, capacity=ring_capacity)
     host = HostStore(
         rt,
         max_pinned_bytes=max_pinned_bytes,
@@ -86,7 +84,25 @@ def make_fake_host(
         bounce_slots=bounce_slots,
         bounce_slot_bytes=bounce_slot_bytes,
     )
-    return rt, ring, host
+    return rt, host
+
+
+def transfer_one(
+    host: HostStore,
+    wid: int,
+    dst: torch.Tensor,
+    *,
+    stream: int,
+    cache_in_ram: bool = True,
+) -> int:
+    """Transfer a single registered weight into `dst` via HostStore's internal batch API."""
+    return host._transfer_batch_to_gpu(
+        (wid,),
+        (int(dst.data_ptr()),),
+        stream=stream,
+        device=dst.device,
+        cache_in_ram=cache_in_ram,
+    )
 
 
 def make_varrow_trellis(

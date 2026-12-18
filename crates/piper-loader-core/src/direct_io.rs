@@ -130,20 +130,14 @@ impl HandlePool {
 ///
 /// Retains at most 32 open handles in an LRU pool and verifies file identity
 /// on open so mutated/truncated checkpoints never feed corrupt bytes to DMA.
-pub struct DirectFileReader {
+pub(crate) struct DirectFileReader {
     enable_direct: bool,
     handles: Mutex<HandlePool>,
 }
 
-impl Default for DirectFileReader {
-    fn default() -> Self {
-        Self::new(true)
-    }
-}
-
 impl DirectFileReader {
     #[must_use]
-    pub fn new(enable_direct: bool) -> Self {
+    pub(crate) fn new(enable_direct: bool) -> Self {
         Self {
             enable_direct,
             handles: Mutex::new(HandlePool {
@@ -154,7 +148,7 @@ impl DirectFileReader {
     }
 
     /// Clear all cached OS file descriptors.
-    pub fn clear_handles(&self) {
+    pub(crate) fn clear_handles(&self) {
         let mut pool = self.handles.lock();
         pool.by_path.clear();
         pool.lru.clear();
@@ -208,31 +202,35 @@ impl DirectFileReader {
     }
 
     /// Read `dst.len()` exact bytes starting at `offset` from the fingerprinted file.
-    pub fn read_exact_at(&self, fp: &FileFingerprint, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.read_layout_range(fp, &SliceLayout::Contiguous { offset }, 0, dst)
+    #[cfg(test)]
+    pub(crate) fn read_exact_at(
+        &self,
+        fp: &FileFingerprint,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.read_scatter_inner(
+            dst,
+            [(
+                fp,
+                &SliceLayout::Contiguous { offset },
+                0,
+                0,
+                dst.len(),
+                false,
+            )],
+        )
     }
 
     /// Read a contiguous, 2-D strided, or gathered byte layout into `dst`.
-    pub fn read_layout(
+    #[cfg(test)]
+    pub(crate) fn read_layout(
         &self,
         fp: &FileFingerprint,
         layout: &SliceLayout,
         dst: &mut [u8],
     ) -> Result<()> {
         self.read_scatter_inner(dst, [(fp, layout, 0, 0, dst.len(), true)])
-    }
-
-    /// Read logical byte range `[start_byte, start_byte + dst.len())` of `layout`
-    /// into `dst`, enabling incremental bounce-slot streaming without allocating a
-    /// full-weight staging buffer.
-    pub fn read_layout_range(
-        &self,
-        fp: &FileFingerprint,
-        layout: &SliceLayout,
-        start_byte: usize,
-        dst: &mut [u8],
-    ) -> Result<()> {
-        self.read_scatter_inner(dst, [(fp, layout, start_byte, 0, dst.len(), false)])
     }
 
     /// Execute a batch of file-backed reads into disjoint ranges of `dst` in parallel

@@ -9,8 +9,8 @@ from dataclasses import dataclass
 import torch
 from piper_kernels.weights import QuantizedWeight
 
-from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, FileSlice, QuantizedSpec
-from .host_store import HostStore
+from .checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES, QuantizedSpec
+from .host_store import HostStore, register_source, unregister_wids
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,16 +80,9 @@ def register_quantized(host: HostStore, spec: QuantizedSpec) -> RegisteredQuanti
     owned_mem_wids: list[int] = []
     try:
         for name in names:
-            src = spec.storage[name]
-            if isinstance(src, FileSlice):
-                wid = host.register_cached(src)
-            else:
-                wid = host.register(src)
-                owned_mem_wids.append(wid)
-            wids.append(wid)
+            wids.append(register_source(host, spec.storage[name], owned_mem_wids))
     except BaseException:
-        for wid in owned_mem_wids:
-            host.unregister(wid)
+        unregister_wids(host, owned_mem_wids)
         raise
     return RegisteredQuantized(
         spec=meta_spec,
@@ -143,7 +136,7 @@ def validate_cpu_slots_if_required(host: HostStore, reg: RegisteredQuantized) ->
                     f"Quantized metadata slot {name!r} byte size ({nbytes}) exceeds "
                     f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
                 )
-            cpu_slots[name] = host.read_cpu_tensor(wid, dtype=dtype, shape=shape)
+            cpu_slots[name] = host._read_cpu_tensor(wid, dtype=dtype, shape=shape)
     if cpu_slots:
         reg.spec._validate_cpu_slots(cpu_slots)
 
@@ -152,13 +145,8 @@ def transcode_staged_on_stream(
     reg: RegisteredQuantized,
     raw_bufs: Mapping[str, torch.Tensor],
     active_target: torch.Tensor,
-    *,
-    host: HostStore,
-    validate_cpu: bool = True,
 ) -> None:
-    """Validate required CPU metadata slots and run `piper-kernels` GPU transcode if needed."""
-    if validate_cpu:
-        validate_cpu_slots_if_required(host, reg)
+    """Run `piper-kernels` GPU transcode if `reg` requires a distinct active type."""
     if not reg.spec.needs_transcode:
         return
     staged_wrapper = reg.spec.wrapper_type.from_storage(raw_bufs, dict(reg.spec.metadata))

@@ -14,7 +14,14 @@ from piper_kernels.weights import QuantizedWeight
 
 from ._packing import require_bool, require_finite_float
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
-from .host_store import HostStore, TicketRing
+from .host_store import (
+    HostStore,
+    OnTicketFn,
+    StageBatchFn,
+    register_source,
+    transfer_tensors,
+    unregister_wids,
+)
 from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
@@ -22,8 +29,6 @@ from .quantized import (
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
-
-StageBatchFn = Callable[[Sequence[int], Sequence[int], int], None]
 
 AdapterStrength = float | Mapping[str, float]
 
@@ -285,14 +290,6 @@ class AdapterPlan:
         return frozenset(self.per_param.keys())
 
 
-def _register_source(host: HostStore, src: WeightSource, owned_wids: list[int]) -> int:
-    if isinstance(src, FileSlice):
-        return host.register_cached(src)
-    wid = host.register(src)
-    owned_wids.append(wid)
-    return wid
-
-
 def _register_param_plan(
     host: HostStore,
     raw_value: tuple[float, CheckpointValue] | None,
@@ -308,14 +305,14 @@ def _register_param_plan(
             validate_cpu_slots_if_required(host, reg)
             planned_val = PlannedValue(strength=strength, source=src, quantized=reg)
         else:
-            wid = _register_source(host, src, owned_wids)
+            wid = register_source(host, src, owned_wids)
             planned_val = PlannedValue(strength=strength, source=src, wid=wid)
 
     updates: list[PlannedLoRA | PlannedDelta] = []
     for eff, lora, delta in raw_updates:
         if lora is not None:
-            a_wid = _register_source(host, lora.lora_a, owned_wids)
-            b_wid = _register_source(host, lora.lora_b, owned_wids)
+            a_wid = register_source(host, lora.lora_a, owned_wids)
+            b_wid = register_source(host, lora.lora_b, owned_wids)
             updates.append(
                 PlannedLoRA(
                     alpha=eff * lora.scale,
@@ -326,7 +323,7 @@ def _register_param_plan(
                 )
             )
         if delta is not None:
-            d_wid = _register_source(host, delta, owned_wids)
+            d_wid = register_source(host, delta, owned_wids)
             updates.append(PlannedDelta(strength=eff, source=delta, wid=d_wid))
     return ParamPlan(value=planned_val, updates=tuple(updates))
 
@@ -416,9 +413,8 @@ def plan_adapters(
             for param_name in all_params
         }
     except BaseException:
-        for wid in owned_wids:
-            with contextlib.suppress(BaseException):
-                host.unregister(wid)
+        with contextlib.suppress(BaseException):
+            unregister_wids(host, owned_wids)
         raise
 
     return AdapterPlan(epoch=epoch, per_param=per_param, owned_mem_wids=tuple(owned_wids)), True
@@ -426,15 +422,7 @@ def plan_adapters(
 
 def release_adapter_plan(plan: AdapterPlan, host: HostStore) -> None:
     """Unregister private CPU weight IDs owned by `plan` from `host`."""
-    first_err: BaseException | None = None
-    for wid in plan.owned_mem_wids:
-        try:
-            host.unregister(wid)
-        except BaseException as exc:
-            if first_err is None:
-                first_err = exc
-    if first_err is not None:
-        raise first_err
+    unregister_wids(host, plan.owned_mem_wids)
 
 
 def _load_source_to_device(
@@ -444,17 +432,23 @@ def _load_source_to_device(
     *,
     wid: int,
     host: HostStore,
-    tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
+    on_ticket: OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     with torch.inference_mode(False):
         buf = torch.empty(tuple(src.shape), dtype=src.dtype, device=device)
-    if stage_fn is not None:
-        stage_fn((wid,), (int(buf.data_ptr()),), stream)
-    else:
-        host.transfer_to_gpu(wid, buf, stream=stream, tickets=tickets, cache_in_ram=cache_in_ram)
+    transfer_tensors(
+        host,
+        (wid,),
+        (buf,),
+        device=device,
+        stream=stream,
+        stage_fn=stage_fn,
+        on_ticket=on_ticket,
+        cache_in_ram=cache_in_ram,
+    )
     return buf if buf.dtype is dtype else buf.to(dtype=dtype)
 
 
@@ -463,30 +457,25 @@ def _materialize_value(
     *,
     device: torch.device,
     host: HostStore,
-    tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
+    on_ticket: OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     if val.quantized is not None:
         reg = val.quantized
         raw_bufs, active = allocate_quantized_buffers(reg, device)
-        if stage_fn is not None:
-            stage_fn(
-                reg.slot_weight_ids,
-                [int(raw_bufs[name].data_ptr()) for name in reg.slot_names],
-                stream,
-            )
-        else:
-            for name, wid in zip(reg.slot_names, reg.slot_weight_ids, strict=True):
-                host.transfer_to_gpu(
-                    wid,
-                    raw_bufs[name],
-                    stream=stream,
-                    tickets=tickets,
-                    cache_in_ram=cache_in_ram,
-                )
-        transcode_staged_on_stream(reg, raw_bufs, active, host=host, validate_cpu=False)
+        transfer_tensors(
+            host,
+            reg.slot_weight_ids,
+            [raw_bufs[name] for name in reg.slot_names],
+            device=device,
+            stream=stream,
+            stage_fn=stage_fn,
+            on_ticket=on_ticket,
+            cache_in_ram=cache_in_ram,
+        )
+        transcode_staged_on_stream(reg, raw_bufs, active)
         return active
 
     assert not isinstance(val.source, QuantizedSpec)
@@ -497,9 +486,9 @@ def _materialize_value(
         val.source.dtype,
         wid=val.wid,
         host=host,
-        tickets=tickets,
         stream=stream,
         stage_fn=stage_fn,
+        on_ticket=on_ticket,
         cache_in_ram=cache_in_ram,
     )
     if val.strength != 1.0:
@@ -527,9 +516,9 @@ def _apply_updates(
     updates: Sequence[PlannedLoRA | PlannedDelta],
     *,
     host: HostStore,
-    tickets: TicketRing,
     stream: int,
     stage_fn: StageBatchFn | None = None,
+    on_ticket: OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     is_quant = isinstance(target, QuantizedWeight)
@@ -548,9 +537,9 @@ def _apply_updates(
             load_dtype,
             wid=wid,
             host=host,
-            tickets=tickets,
             stream=stream,
             stage_fn=stage_fn,
+            on_ticket=on_ticket,
             cache_in_ram=cache_in_ram,
         )
 
@@ -585,10 +574,10 @@ def apply_param_plan(
     *,
     value_prestaged: bool = False,
     host: HostStore,
-    tickets: TicketRing,
     stream: int,
     device: torch.device,
     stage_fn: StageBatchFn | None = None,
+    on_ticket: OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     """Apply a resolved :class:`ParamPlan` (`value` first, then additive updates) onto `target`."""
@@ -601,9 +590,9 @@ def apply_param_plan(
                 val,
                 device=device,
                 host=host,
-                tickets=tickets,
                 stream=stream,
                 stage_fn=stage_fn,
+                on_ticket=on_ticket,
                 cache_in_ram=cache_in_ram,
             )
         )
@@ -623,8 +612,8 @@ def apply_param_plan(
         out,
         param_plan.updates,
         host=host,
-        tickets=tickets,
         stream=stream,
         stage_fn=stage_fn,
+        on_ticket=on_ticket,
         cache_in_ram=cache_in_ram,
     )

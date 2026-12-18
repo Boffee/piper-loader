@@ -107,7 +107,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     ref = _PleModel(n_layers=4, dim=64, vocab=64, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="shared_fd.safetensors")
 
-    rt, ring, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    rt, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     regs_before = rt.fake_stats()["registered_regions"]
 
     with torch.device("meta"):
@@ -119,7 +119,6 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
         device="cpu",
         offload_tables=[layer.ple for layer in shell.layers],
         table_cache_bytes=16 * 1024,
-        tickets=ring,
     )
     # Construction allocates zero pinned staging regions (lazy eager worker).
     assert rt.fake_stats()["registered_regions"] == regs_before
@@ -167,7 +166,7 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     torch.manual_seed(12)
     ref = _PleModel(n_layers=3, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="budget.safetensors")
-    rt, ring, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    rt, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=3, dim=64, vocab=32, dtype=torch.bfloat16)
@@ -178,7 +177,6 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
         device="cpu",
         offload=(shell.layers,),
         offload_tables=[layer.ple for layer in shell.layers],
-        tickets=ring,
         streaming_slots_per_layout=1,
     )
     proj_bytes = ref.layers[0].proj.weight.nbytes
@@ -254,7 +252,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
             self.t3 = nn.Module()
             self.t3.register_parameter("weight", nn.Parameter(torch.empty((12, 4, 8), dtype=torch.float32)))
 
-    rt, ring, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    rt, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _M()
     with ModelLoader(
@@ -263,7 +261,6 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
         host=host,
         device="cpu",
         offload_tables=(shell.emb, shell.t3),
-        tickets=ring,
     ) as loader:
         loader.load(vram_bytes=loader.min_vram_bytes)
         q = torch.tensor([0, 15, 16, 31], dtype=torch.int64)
@@ -285,7 +282,6 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
         host=host,
         device="cpu",
         offload_tables=[layer.ple for layer in q_shell.layers],
-        tickets=ring,
     ) as q_loader:
         # Shared act_per_tensor_scale (4 bytes each) is accounted in min_vram_bytes!
         assert q_loader.min_vram_bytes == (
@@ -333,9 +329,9 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
             mod.register_parameter("weight", nn.Parameter(torch.empty((16,), dtype=torch.float32)))
             return mod
 
-    _rt, ring, host = make_fake_host(max_pinned_bytes=64 << 10, max_pageable_bytes=0)
+    _rt, host = make_fake_host(max_pinned_bytes=64 << 10, max_pageable_bytes=0)
     mod = _make_1d()
-    with ModelLoader(mod, ckpt, host=host, device="cpu", offload_tables=(mod,), tickets=ring) as loader:
+    with ModelLoader(mod, ckpt, host=host, device="cpu", offload_tables=(mod,)) as loader:
         loader.load(vram_bytes=None)
         res = lookup_rows(mod, loader, scalar_id)
         assert res.shape == () and torch.equal(res, w_1d[scalar_id])
@@ -361,7 +357,7 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
     torch.manual_seed(14)
     ref = _PleModel(n_layers=3, dim=64, vocab=16, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="guards.safetensors")
-    rt, ring, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    rt, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=3, dim=64, vocab=16, dtype=torch.bfloat16)
@@ -371,7 +367,6 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
         host=host,
         device="cpu",
         offload_tables=[layer.ple for layer in shell.layers],
-        tickets=ring,
     )
     # Before load(): stream_rows / lookup_rows fail clearly.
     with pytest.raises(RuntimeError, match="not loaded"):
@@ -435,7 +430,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     ckpt = tmp_path / "meta_gc.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    rt, ring, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    rt, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     regs_before = rt.fake_stats()["registered_regions"]
     with torch.device("meta"):
@@ -456,7 +451,6 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
         device="meta",
         offload_tables=(m_shell.t0, m_shell.t1, m_shell.t2),
         table_cache_bytes=128 << 20,
-        tickets=ring,
     ) as meta_loader:
         meta_loader.load(vram_bytes=meta_loader.min_vram_bytes)
         assert meta_loader.vram_bytes == 0
@@ -474,7 +468,6 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
         host=host,
         device="cpu",
         offload_tables=(pf_shell.t0, pf_shell.t2),  # t0=128 rows, t2=64 rows
-        tickets=ring,
     ) as pf_loader:
         pf_loader.load(vram_bytes=pf_loader.min_vram_bytes)
         oob_for_t2 = torch.tensor([0, 100], dtype=torch.int64)
@@ -497,7 +490,6 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
         device="cpu",
         offload_tables=(gc_shell.t0, gc_shell.t1),
         table_cache_bytes=4096,
-        tickets=ring,
     )
     gc_loader.load(vram_bytes=gc_loader.min_vram_bytes)
     _ = lookup_rows(gc_shell.t0, gc_loader, torch.tensor([0, 1], dtype=torch.int64))

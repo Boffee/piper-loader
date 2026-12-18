@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import itertools
 import math
+import threading
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -27,11 +28,14 @@ from . import _core
 from ._packing import (
     FIELD_ALIGN,
     PackedField,
+    ParamTarget,
     align_up,
     allocated_device_bytes,
     make_strided_view,
     require_nonneg_int,
     require_pos_int,
+    run_best_effort,
+    set_targets,
     sync_if_live_cuda,
 )
 from .checkpoint import (
@@ -41,7 +45,7 @@ from .checkpoint import (
     WeightSource,
     read_bounded_cpu_slot,
 )
-from .host_store import HostStore, TicketRing, current_stream_handle
+from .host_store import HostStore, current_stream_handle, device_ctx, unregister_wids
 
 _DEFAULT_TIER_TOLERANCE = 0.15
 _DEFAULT_MAX_PROMOTE = 2
@@ -53,9 +57,8 @@ _SLICE_PIPELINE_MIN_BYTES = 256 * 1024
 _POOL_ID_COUNTER = itertools.count(1)
 _ACTIVE_POOLS: weakref.WeakValueDictionary[int, _SlicePool] = weakref.WeakValueDictionary()
 
-_ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
-_SliceTarget = tuple[str, tuple[_ParamTarget, ...], tuple[int, ...], torch.dtype]
-_SliceEntry = tuple[str, str, tuple[str, ...], tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]
+_SliceTarget = tuple[str, tuple[ParamTarget, ...], tuple[int, ...], torch.dtype]
+_SliceEntry = tuple[str, str, tuple[str, ...], tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]
 
 
 def _slot_directory_dir_bytes(
@@ -116,9 +119,9 @@ def _normalize_quantized(value: object, label: str) -> QuantizedSpec:
         return QuantizedSpec.from_weight(value)
     if not isinstance(value, QuantizedSpec):
         raise TypeError(f"{label} expected QuantizedSpec or QuantizedWeight; got {type(value).__name__}.")
-    if value.active_type is not None and value.active_type is not value.wrapper_type:
+    if value.needs_transcode:
         raise ValueError(
-            f"{label} specifies active_type={value.active_type.__name__} != "
+            f"{label} specifies active_type={value.resolved_active_type.__name__} != "
             f"wrapper_type={value.wrapper_type.__name__}; offload_slices wraps weights zero-copy."
         )
     return value
@@ -610,7 +613,6 @@ class _SlicePool:
         validated: Sequence[_ValidatedWeightItem],
         *,
         device: torch.device,
-        tickets: TicketRing,
         max_active: int,
         num_modules: int,
         pinned_ids: Sequence[int] = (),
@@ -618,7 +620,7 @@ class _SlicePool:
         tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
     ) -> None:
         self._pool_id = next(_POOL_ID_COUNTER)
-        self.host, self.device, self.tickets, self.schema = host, device, tickets, schema
+        self.host, self.device, self.schema = host, device, schema
         self.num_items = len(validated)
         self._decay = _DEFAULT_DECAY ** (1.0 / require_pos_int(num_modules, "num_modules"))
         self._max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
@@ -633,15 +635,16 @@ class _SlicePool:
         self._payload_wids: list[list[int]] = []
         self._streams: _WaveStreams | None = None
         self._state: _LoadedSliceState | None = None
+        self._stream_lock = threading.Lock()
         self._closed = self._in_stream = False
         try:
             for item in validated:
-                self._fixed_wids.append(host.register_packed_record(schema.record_stride, item.fixed_fields))
+                self._fixed_wids.append(host._register_packed_record(schema.record_stride, item.fixed_fields))
                 if schema.num_offset_tables:
                     pwids: list[int] = []
                     self._payload_wids.append(pwids)
                     for psrc in item.payload_sources:
-                        pwids.append(host.register(psrc))
+                        pwids.append(host._register(psrc))
             self._full_vram_bytes = (
                 self.num_items * schema.record_stride
                 + sum(sum(s) for s in self._item_payload_strides)
@@ -766,6 +769,21 @@ class _SlicePool:
         return self._state is not None and self._state.offload is not None
 
     @property
+    def has_active_stream(self) -> bool:
+        with self._stream_lock:
+            return self._in_stream
+
+    def validate_offload_device(self) -> None:
+        if self.device.type not in ("cuda", "meta"):
+            raise ValueError(
+                f"Offloaded offload_slices requires a CUDA/ROCm GPU or meta device; got {self.device}."
+            )
+        if self.device.type == "cuda" and not self.host.runtime.supports_host_func:
+            raise RuntimeError(
+                "Offloaded offload_slices requires GpuRuntime.supports_host_func."
+            )
+
+    @property
     def current_res_counts(self) -> tuple[int, ...] | None:
         return None if self._state is None or self._state.offload is None else self._state.offload.res_counts
 
@@ -794,22 +812,25 @@ class _SlicePool:
         ]
         for dst, wids, offsets in transfers:
             if self.device.type == "cpu":
-                self.host.read_cpu_region(wids, dst, offsets)
+                self.host._read_cpu_region(wids, dst, offsets)
             else:
-                ticket = self.host.transfer_region_to_gpu(
+                ticket = self.host._transfer_region_to_gpu(
                     wids, dst, offsets, stream=current_stream_handle(self.device),
-                    tickets=self.tickets, cache_in_ram=cache_in_ram,
+                    cache_in_ram=cache_in_ram,
                 )
-                self.tickets.sync_host(ticket)
+                self.host._sync_ticket(ticket, device=self.device)
 
     def _alloc_slabs(
         self, num_slots: int, pay_plans: Sequence[tuple[tuple[int, ...], int]]
     ) -> tuple[list[torch.Tensor], tuple[torch.Tensor, ...], tuple[tuple[int, ...], ...], Mapping[str, torch.Tensor]]:
         dev_offsets_host = tuple(offs for offs, _ in pay_plans)
         with torch.inference_mode(False):
-            dev_fixed = torch.empty((num_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device)
+            # Zero-init CPU slabs so Rust `&mut [u8]` never observes uninitialized bytes
+            # (including inter-field alignment gaps) when `_read_cpu_region` runs.
+            alloc = torch.zeros if self.device.type == "cpu" else torch.empty
+            dev_fixed = alloc((num_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device)
             dev_payloads = tuple(
-                torch.empty((total_pay,), dtype=torch.uint8, device=self.device) for _, total_pay in pay_plans
+                alloc((total_pay,), dtype=torch.uint8, device=self.device) for _, total_pay in pay_plans
             )
             dev_offsets = tuple(
                 torch.tensor(offs, dtype=torch.int64, device=self.device) for offs in dev_offsets_host
@@ -902,14 +923,9 @@ class _SlicePool:
         )
 
     def _load_offloaded(self, res_counts: tuple[int, ...], *, cache_in_ram: bool) -> _LoadedSliceState:
-        if self.device.type not in ("cuda", "meta"):
-            raise ValueError(
-                f"Offloaded offload_slices requires a CUDA/ROCm GPU or meta device; got {self.device}."
-            )
+        self.validate_offload_device()
         stager: _core.GraphStager | None = None
         if self.device.type == "cuda":
-            if not self.host.runtime.supports_host_func:
-                raise RuntimeError("Offloaded offload_slices requires GpuRuntime.supports_host_func.")
             if self._streams is None:
                 self._streams = _WaveStreams.create(self.device)
             dev_id = int(self.device.index) if self.device.index is not None else 0
@@ -976,45 +992,60 @@ class _SlicePool:
 
     def sync_streams(self) -> None:
         if self._streams is not None:
-            with torch.cuda.device(self.device):
+            with device_ctx(self.device):
                 self._streams.copy_stream.synchronize()
                 self._streams.host_stream.synchronize()
 
     def unload(self) -> None:
         st = self._state
-        self._state = None
         if st is not None and st.offload is not None and st.offload.stager is not None:
             st.offload.stager.close()
+        self._state = None
 
     def close(self) -> None:
-        first_err: BaseException | None = None
-        try:
-            self.unload()
-        except BaseException as exc:
-            first_err = exc
+        steps = [self.unload]
         if not self._closed:
             self._closed = True
-            try:
-                self._unregister_all()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
+            steps.append(self._unregister_all)
+        run_best_effort(steps)
+
+    def gc_close(self) -> None:
+        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
+        st = getattr(self, "_state", None)
+        if st is not None:
+            offload = getattr(st, "offload", None)
+            stager = getattr(offload, "stager", None) if offload is not None else None
+            if stager is not None:
+                try:
+                    stager.close()
+                except Exception:
+                    return
+            self._state = None
+        if not getattr(self, "_closed", True):
+            self._closed = True
+            host = getattr(self, "host", None)
+            fixed = getattr(self, "_fixed_wids", None)
+            payloads = getattr(self, "_payload_wids", None)
+            wids: list[int] = []
+            if fixed:
+                wids.extend(fixed)
+                fixed.clear()
+            if payloads:
+                for row in payloads:
+                    wids.extend(row)
+                payloads.clear()
+            if host is not None:
+                for wid in wids:
+                    try:  # noqa: SIM105
+                        host._unregister(wid)
+                    except Exception:
+                        pass
 
     def _unregister_all(self) -> None:
-        first_err: BaseException | None = None
         wids = list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
         self._fixed_wids.clear()
         self._payload_wids.clear()
-        for wid in wids:
-            try:
-                self.host.unregister(wid)
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
+        unregister_wids(self.host, wids)
 
     def views_for(self, span: _SliceModuleSpan) -> Mapping[str, torch.Tensor]:
         """Return zero-copy views for a module (`[span.item_count, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
@@ -1232,9 +1263,10 @@ class _SlicePool:
         assert st is not None
         compiling = torch.compiler.is_compiling()
         if not compiling:
-            if self._in_stream:
-                raise RuntimeError("Cannot nest stream_slices() on the same offload_slices pool.")
-            self._in_stream = True
+            with self._stream_lock:
+                if self._in_stream:
+                    raise RuntimeError("Cannot nest stream_slices() on the same offload_slices pool.")
+                self._in_stream = True
         try:
             if st.offload is None:
                 yield self.views_for(span), ids, None, False
@@ -1258,7 +1290,8 @@ class _SlicePool:
             yield from self._stream_waves(st, rt, span, ids, compiling=compiling)
         finally:
             if not compiling:
-                self._in_stream = False
+                with self._stream_lock:
+                    self._in_stream = False
 
     def _select_rebalance_promotions(
         self, rt: _OffloadRuntime, *, max_promotions: int, hysteresis: float
@@ -1388,7 +1421,6 @@ def _validate_slice_module(
 def build_slice_pools(
     host: HostStore,
     device: torch.device,
-    tickets: TicketRing,
     expanded_slices: Sequence[tuple[nn.Module, str]],
     slice_entries: Sequence[Sequence[_SliceEntry]],
     *,
@@ -1430,7 +1462,7 @@ def build_slice_pools(
                 span = _SliceModuleSpan(offset, count, count - len(pinned_slices), aliases)
                 mod_records.append((sl_mod, span, mod_rel_targets))
             pool = _SlicePool(
-                host, group_schema, pool_validated, device=device, tickets=tickets,
+                host, group_schema, pool_validated, device=device,
                 max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,
                 num_modules=len(mod_group),
             )
@@ -1443,6 +1475,31 @@ def build_slice_pools(
                 pool.close()
         raise
     return pools, bindings, param_names
+
+
+def install_slice_views(
+    bindings: Iterable[_SliceBinding], pool_ids: set[int]
+) -> None:
+    """Install loaded slice views onto every module belonging to `pool_ids`."""
+    with torch.inference_mode(False):
+        for binding in bindings:
+            if id(binding.pool) not in pool_ids:
+                continue
+            views = binding.pool.views_for(binding.span)
+            for rel_name, targets, _, _ in binding.rel_targets:
+                set_targets(targets, views[rel_name])
+
+
+def restore_slice_meta(
+    bindings: Iterable[_SliceBinding], pool_ids: set[int] | None = None
+) -> None:
+    """Restore zero-VRAM `meta` placeholders for slice bindings matching `pool_ids`."""
+    with torch.inference_mode(False):
+        for binding in bindings:
+            if pool_ids is not None and id(binding.pool) not in pool_ids:
+                continue
+            for _, targets, shape, dtype in binding.rel_targets:
+                set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
 
 def plan_pool_budgets(pools: Sequence[_SlicePool], total_budget: int) -> list[tuple[int, ...] | None]:

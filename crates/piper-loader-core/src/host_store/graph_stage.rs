@@ -44,20 +44,7 @@ pub struct HostBufferSpan {
 impl HostBufferSpan {
     /// Validate non-null (when `nbytes > 0`), non-wrapping, and `nbytes <= isize::MAX`.
     pub fn validate(self, label: &str) -> Result<()> {
-        if self.nbytes > isize::MAX as usize {
-            return Err(LoaderError::InvalidArgument(format!(
-                "{label} length {} exceeds isize::MAX",
-                self.nbytes
-            )));
-        }
-        if self.nbytes > 0 {
-            let addr = self.ptr as usize;
-            if addr == 0 || addr.checked_add(self.nbytes).is_none() {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "{label} pointer must be non-null and non-wrapping"
-                )));
-            }
-        }
+        validate_typed_ptr::<u8>(self.ptr, self.nbytes, label)?;
         Ok(())
     }
 }
@@ -143,6 +130,7 @@ impl StageLifecycle {
         }
     }
 
+    #[cfg(test)]
     fn take_error(&self) -> Option<String> {
         let mut guard = self.first_error.lock();
         let err = guard.take();
@@ -448,15 +436,7 @@ impl GraphStager {
                 "GpuRuntime does not support LaunchHostFunc".into(),
             ));
         }
-        let resolved_dev = match device_id {
-            Some(d) if d < 0 => {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "device_id must be >= 0; got {d}"
-                )));
-            }
-            Some(d) => d,
-            None => host.runtime().get_device()?,
-        };
+        let resolved_dev = host.resolve_device_id(device_id)?;
         let events = StageEvents::new(Arc::clone(host.runtime()), resolved_dev)?;
         Ok(Self {
             inner: Arc::new(GraphStagerInner {
@@ -486,10 +466,6 @@ impl GraphStager {
 
     pub fn check_error(&self) -> Result<()> {
         self.inner.lifecycle.check_error()
-    }
-
-    pub fn take_error(&self) -> Option<String> {
-        self.inner.lifecycle.take_error()
     }
 
     /// Register a dynamic GPU-indexed table group and return its `group_id`.
@@ -1446,7 +1422,11 @@ mod tests {
             .collect();
         let fixed_wids: Vec<WeightId> = fixed_blobs
             .iter()
-            .map(|b| store.register_weight(WeightBacking::Memory(Arc::new(b.clone()))))
+            .map(|b| {
+                store
+                    .register_weight(WeightBacking::Memory(Arc::new(b.clone())))
+                    .unwrap()
+            })
             .collect();
         let pay_sizes = if cfg!(miri) {
             [64usize, 96, 64, 128]
@@ -1458,7 +1438,9 @@ mod tests {
         let mut expected_pay = Vec::new();
         for (i, &sz) in pay_sizes.iter().enumerate() {
             let d: Vec<u8> = (0..sz).map(|k| ((k + i * 17) & 0xFF) as u8).collect();
-            let wid = store.register_weight(WeightBacking::Memory(Arc::new(d.clone())));
+            let wid = store
+                .register_weight(WeightBacking::Memory(Arc::new(d.clone())))
+                .unwrap();
             pay_wids.push(wid);
             expected_pay.push(d);
         }
@@ -1589,7 +1571,13 @@ mod tests {
                     .stage_indexed_chunk(stream, host_s, gid, 0, 0, 2)
                     .expect("latched")
             };
-            assert!(stager.take_error().is_some_and(|m| m.contains(needle)));
+            assert!(
+                stager
+                    .inner
+                    .lifecycle
+                    .take_error()
+                    .is_some_and(|m| m.contains(needle))
+            );
         }
         stager.close().expect("close");
         stager.close().expect("idempotent close");
@@ -1607,8 +1595,12 @@ mod tests {
         };
         let w0_data: Vec<u8> = (0..w0_len).map(|i| (i % 251) as u8).collect();
         let w1_data: Vec<u8> = (0..w1_len).map(|i| ((i * 7 + 1) % 251) as u8).collect();
-        let w0 = store.register_weight(WeightBacking::Memory(Arc::new(w0_data.clone())));
-        let w1 = store.register_weight(WeightBacking::Memory(Arc::new(w1_data.clone())));
+        let w0 = store
+            .register_weight(WeightBacking::Memory(Arc::new(w0_data.clone())))
+            .unwrap();
+        let w1 = store
+            .register_weight(WeightBacking::Memory(Arc::new(w1_data.clone())))
+            .unwrap();
         let (mut dst0, mut dst1) = (vec![0u8; w0_data.len()], vec![0u8; w1_data.len()]);
         let (mut b0, mut b1) = (vec![0u8; bounce_len], vec![0u8; bounce_len]);
         let bounce = [
@@ -1743,9 +1735,6 @@ mod tests {
             direct_io: false,
         };
         let store = Arc::new(HostStore::new(fake.clone(), cfg).expect("store"));
-        let ring = Arc::new(
-            crate::ticket_ring::TicketRing::new_on_device(fake.clone(), 16, Some(0)).expect("ring"),
-        );
         let dir = std::env::temp_dir().join(format!("piper_ranged_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let fpath: PathBuf = dir.join("big.bin");
@@ -1755,35 +1744,41 @@ mod tests {
         std::fs::write(&fpath, [&data_a[..], &data_b[..]].concat()).expect("write");
         let fp = Arc::new(FileFingerprint::from_path(&fpath).expect("fp"));
 
-        let wid_a = store.register_weight(WeightBacking::File {
-            fp: Arc::clone(&fp),
-            layout: SliceLayout::Contiguous { offset: 0 },
-            nbytes: len,
-        });
-        let wid_b = store.register_weight(WeightBacking::File {
-            fp: Arc::clone(&fp),
-            layout: SliceLayout::Contiguous { offset: len as u64 },
-            nbytes: len,
-        });
-        let wid_p = store.register_weight(WeightBacking::PackedRecord {
-            record_stride: 256,
-            fields: vec![
-                PackedField {
-                    record_offset: 0,
-                    nbytes: 64,
-                    source: PackedFieldSource::Memory(Arc::new(vec![0x77u8; 48])),
-                },
-                PackedField {
-                    record_offset: 128,
-                    nbytes: 64,
-                    source: PackedFieldSource::File {
-                        fp: Arc::clone(&fp),
-                        layout: SliceLayout::Contiguous { offset: 16 },
+        let wid_a = store
+            .register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 0 },
+                nbytes: len,
+            })
+            .unwrap();
+        let wid_b = store
+            .register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: len as u64 },
+                nbytes: len,
+            })
+            .unwrap();
+        let wid_p = store
+            .register_weight(WeightBacking::PackedRecord {
+                record_stride: 256,
+                fields: vec![
+                    PackedField {
+                        record_offset: 0,
                         nbytes: 64,
+                        source: PackedFieldSource::Memory(Arc::new(vec![0x77u8; 48])),
                     },
-                },
-            ],
-        });
+                    PackedField {
+                        record_offset: 128,
+                        nbytes: 64,
+                        source: PackedFieldSource::File {
+                            fp: Arc::clone(&fp),
+                            layout: SliceLayout::Contiguous { offset: 16 },
+                            nbytes: 64,
+                        },
+                    },
+                ],
+            })
+            .unwrap();
 
         let mut tmp = vec![0u8; len];
         // SAFETY: `tmp` is valid writable CPU buffer for `FakeGpuRuntime`.
@@ -1793,7 +1788,7 @@ mod tests {
                     wid_a,
                     tmp.as_mut_ptr() as usize,
                     StreamHandle(0),
-                    &ring,
+                    Some(0),
                     true,
                 )
                 .expect("warm a")
@@ -1831,7 +1826,7 @@ mod tests {
                     wid_b,
                     tmp.as_mut_ptr() as usize,
                     StreamHandle(0),
-                    &ring,
+                    Some(0),
                     true,
                 )
                 .expect("warm b")
@@ -1854,11 +1849,13 @@ mod tests {
         assert_eq!(&sub[..], &data_a[12345..12345 + 4096]);
 
         // Cold file-backed indexed staging via GraphStager.
-        let wid_cold = store.register_weight(WeightBacking::File {
-            fp: Arc::clone(&fp),
-            layout: SliceLayout::Contiguous { offset: 8192 },
-            nbytes: 4096,
-        });
+        let wid_cold = store
+            .register_weight(WeightBacking::File {
+                fp: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 8192 },
+                nbytes: 4096,
+            })
+            .unwrap();
         let miss_items = Box::new([AtomicI32::new(0)]);
         let num_misses = Box::new(AtomicI32::new(1));
         let (mut b0, mut b1) = (vec![0u8; 4096], vec![0u8; 4096]);
