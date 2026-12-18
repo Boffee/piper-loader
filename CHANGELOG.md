@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc9] - 2026-12-17
+
 ### Changed
 
 - Parameterized `ModelLoader[M: nn.Module = nn.Module]` generically over its
