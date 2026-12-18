@@ -20,7 +20,7 @@ online LoRA hot-swapping for **Piper Engine**.
     (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
   - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
     `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
-- **Two unified GPU memory primitives on one deli-ticket event ring:**
+- **Two unified GPU memory primitives:**
   - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` /
     `stream_slices(module, loader, ids)` / `stream_rows(tables, loader, ids)` /
     `lookup_rows(table, loader, ids)` — unified `nn.Module` weight loader

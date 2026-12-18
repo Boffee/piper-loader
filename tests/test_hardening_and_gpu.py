@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import gc
 import threading
 from pathlib import Path
 
@@ -19,12 +18,11 @@ from piper_loader import (
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    TicketRing,
     resolve_device,
     resolve_path_strength,
     stream_slices,
 )
-from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_stack, save_file
+from tests._helpers import GPU, MULTI_GPU, make_fake_host as _fake_stack, save_file, transfer_one
 
 
 def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Path) -> None:
@@ -51,7 +49,7 @@ def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Pat
         }
     )
 
-    _, ring, host = _fake_stack()
+    _, host = _fake_stack()
 
     class _LinWrap(nn.Module):
         def __init__(self) -> None:
@@ -59,7 +57,7 @@ def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Pat
             self.lin = nn.Linear(16, 16, bias=False).requires_grad_(False)
 
     mod = _LinWrap()
-    loader = ModelLoader(mod, base_idx, host=host, device="cpu", tickets=ring)
+    loader = ModelLoader(mod, base_idx, host=host, device="cpu")
     loader.load(adapters=[adapter], strengths=[1.0])
 
     expected = base_w + (lora_b @ lora_a)
@@ -94,14 +92,13 @@ def test_optional_meta_parameter_materialization_and_clear(tmp_path: Path) -> No
             super().__init__()
             self.lin = _OptBiasLinear()
 
-    _, ring, host = _fake_stack()
+    _, host = _fake_stack()
     mod = _Wrap()
     loader = ModelLoader(
         mod,
         {"lin.weight": idx["lin.weight"], "lin.bias": None},
         host=host,
         device="cpu",
-        tickets=ring,
     )
     loader.load()
     assert mod.lin.bias.device.type == "meta"
@@ -124,21 +121,21 @@ def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: 
     save_file({"pad": prefix, "big": big}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    _, ring, host = _fake_stack(
+    _, host = _fake_stack(
         max_pinned_bytes=8 * 1024 * 1024,
         max_pageable_bytes=8 * 1024 * 1024,
         slab_bytes=8 * 1024 * 1024,
     )
-    wid = host.register(idx["big"])
+    wid = host._register(idx["big"])
     dst = torch.empty_like(big)
-    host.transfer_to_gpu(wid, dst, stream=1, tickets=ring, cache_in_ram=True)
+    transfer_one(host, wid, dst, stream=1, cache_in_ram=True)
     torch.testing.assert_close(dst, big)
 
     # Shrink budgets to 0 -> demotes/evicts cleanly and subsequent read still succeeds via bounce/direct!
     host.set_budgets(0, 0)
     assert host.stats.pinned_entries == 0 and host.stats.pageable_entries == 0
     dst2 = torch.empty_like(big)
-    host.transfer_to_gpu(wid, dst2, stream=1, tickets=ring, cache_in_ram=False)
+    transfer_one(host, wid, dst2, stream=1, cache_in_ram=False)
     torch.testing.assert_close(dst2, big)
 
 
@@ -149,16 +146,16 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
     save_file({"block.w": w}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    _, ring, host = _fake_stack()
-    wid = host.register(idx["block.w"])
+    _, host = _fake_stack()
+    wid = host._register(idx["block.w"])
     # Warm once then fan out concurrently across 4 simulated GPU streams.
     warm = torch.empty_like(w)
-    host.transfer_to_gpu(wid, warm, stream=1, tickets=ring, cache_in_ram=True)
+    transfer_one(host, wid, warm, stream=1, cache_in_ram=True)
     torch.testing.assert_close(warm, w)
 
     def _copy(rank: int) -> torch.Tensor:
         out = torch.empty_like(w)
-        host.transfer_to_gpu(wid, out, stream=10 + rank, tickets=ring, cache_in_ram=True)
+        transfer_one(host, wid, out, stream=10 + rank, cache_in_ram=True)
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -172,38 +169,69 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
 def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path: Path) -> None:
     torch.manual_seed(17)
     ckpt = tmp_path / "shared.safetensors"
-    save_file({"w": torch.randn(32, 32)}, ckpt)
+    save_file({f"w{i}": torch.randn(32, 32) for i in range(8)}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    fslice = idx["w"]
-    cpu_t = torch.randn(16, 16)
+    fslice = idx["w0"]
 
-    _, _, host = _fake_stack()
+    _, host = _fake_stack()
 
-    # 8 threads racing on the same FileSlice and CPU tensor must register only 1 weight_id each.
-    for src in (fslice, cpu_t):
-        bar = threading.Barrier(8)
+    # Public HostStore surface is strictly resource management (no low-level DMA/registration methods).
+    for private_name in (
+        "register",
+        "register_cached",
+        "register_packed_record",
+        "unregister",
+        "read_cpu_tensor",
+        "read_cpu_region",
+        "transfer_to_gpu",
+        "transfer_batch_to_gpu",
+        "transfer_region_to_gpu",
+        "sync_ticket",
+    ):
+        assert not hasattr(HostStore, private_name), f"HostStore should not expose {private_name}"
+    for public_name in ("set_budgets", "clear_idle", "stats"):
+        assert hasattr(HostStore, public_name)
 
-        def _reg(s: object = src, b: threading.Barrier = bar) -> int:
-            b.wait()
-            return host.register_cached(s)  # type: ignore[arg-type]
+    # 8 threads racing on the same FileSlice must register only 1 weight_id.
+    bar = threading.Barrier(8)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            wids = list(ex.map(lambda _: _reg(), range(8)))
-        assert len(set(wids)) == 1
+    def _reg() -> int:
+        bar.wait()
+        return host._register_cached_file(fslice)
 
-    # Concurrent register_cached + unregister + GC finalizers must never raise dict-mutation errors.
-    def _churn(tid: int) -> None:
-        for i in range(40):
-            t = torch.full((8, 8), float(tid * 100 + i))
-            wid = host.register_cached(t)
-            if i % 2 == 0:
-                host.unregister(wid)
-            del t
-            if i % 10 == 0:
-                gc.collect()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        wids = list(ex.map(lambda _: _reg(), range(8)))
+    assert len(set(wids)) == 1
+    expected_w0 = fslice.read_cpu()
+    host._unregister(wids[0])
+    with pytest.raises(ValueError, match="unknown WeightId"):
+        host._read_cpu_tensor(wids[0], dtype=fslice.dtype, shape=fslice.shape)
+    wid_re = host._register_cached_file(fslice)
+    assert wid_re != wids[0]
+    torch.testing.assert_close(
+        host._read_cpu_tensor(wid_re, dtype=fslice.dtype, shape=fslice.shape), expected_w0
+    )
+    host._unregister(wid_re)
+
+    # Concurrent _register_cached_file + _unregister across distinct slices remains usable.
+    def _churn(tid: int) -> int:
+        sl = idx[f"w{tid}"]
+        last_wid = 0
+        for _ in range(30):
+            last_wid = host._register_cached_file(sl)
+            host._unregister(last_wid)
+        return last_wid
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        list(ex.map(_churn, range(4)))
+        last_wids = list(ex.map(_churn, range(4)))
+    for tid, prev_wid in enumerate(last_wids):
+        sl = idx[f"w{tid}"]
+        fresh_wid = host._register_cached_file(sl)
+        assert fresh_wid != prev_wid
+        torch.testing.assert_close(
+            host._read_cpu_tensor(fresh_wid, dtype=sl.dtype, shape=sl.shape), sl.read_cpu()
+        )
+        host._unregister(fresh_wid)
 
     # Re-exported downstream ergonomics helpers are in __all__ and behave as expected.
     assert "resolve_device" in piper_loader.__all__
@@ -214,12 +242,12 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
 
 def test_model_loader_offload_slices_populate_and_stream_cpu() -> None:
     torch.manual_seed(4)
-    _, ring, host = _fake_stack(ring_capacity=4)
+    _, host = _fake_stack()
     w = torch.stack([torch.full((8,), float(i)) for i in range(6)])
     with torch.device("meta"):
         mod = nn.Module()
         mod.register_buffer("w", torch.empty((6, 8)))
-    ldr = ModelLoader(mod, {"w": w}, host=host, device="cpu", offload_slices=(mod,), tickets=ring).load()
+    ldr = ModelLoader(mod, {"w": w}, host=host, device="cpu", offload_slices=(mod,)).load()
     ids = torch.tensor([0, 3, 5], dtype=torch.int32)
     passes = list(stream_slices(mod, ldr, ids))
     assert len(passes) == 1
@@ -283,7 +311,6 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     )
 
     rt = GpuRuntime.auto()
-    ring = TicketRing(rt, device=device)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _QuantModel(nn.Module):
@@ -299,7 +326,6 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
         {"l0.weight": i8_spec, "l1.weight": tr_spec},
         host=host,
         device=device,
-        tickets=ring,
     )
     assert loader.resident_bytes == loader.full_vram_bytes
     # Transcoded Trellis->ConvRotInt8 accounts for both staging and active target bytes.
@@ -347,7 +373,6 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    ring = TicketRing(rt)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _SliceHost(nn.Module):
@@ -362,12 +387,12 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
         m_all = _SliceHost()
         m_off = _SliceHost()
     ldr_all = ModelLoader(
-        m_all, idx, host=host, device=device, offload_slices=(m_all.experts,), max_active=2, tickets=ring
+        m_all, idx, host=host, device=device, offload_slices=(m_all.experts,), max_active=2
     ).load(vram_bytes=None)
     assert not ldr_all.is_offloaded
     mid_budget = (ldr_all.min_vram_bytes + ldr_all.full_vram_bytes) // 2
     ldr_off = ModelLoader(
-        m_off, idx, host=host, device=device, offload_slices=(m_off.experts,), max_active=2, tickets=ring
+        m_off, idx, host=host, device=device, offload_slices=(m_off.experts,), max_active=2
     ).load(vram_bytes=mid_budget)
     assert ldr_off.is_offloaded
 
@@ -410,10 +435,8 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    ring0 = TicketRing(rt, device="cuda:0")
-    ring1 = TicketRing(rt, device="cuda:1")
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
-    wid = host.register(idx["block.w"])
+    wid = host._register(idx["block.w"])
 
     d0 = torch.device("cuda:0")
     d1 = torch.device("cuda:1")
@@ -422,19 +445,44 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     s0 = int(torch.cuda.current_stream(d0).cuda_stream)
     s1 = int(torch.cuda.current_stream(d1).cuda_stream)
 
-    # Deliberately keep thread current device pinned to cuda:0; ring1's Rust
-    # DeviceGuard must handle cuda:1 DMA + event recording transparently.
+    # Deliberately keep thread current device pinned to cuda:0; HostStore's per-device
+    # Rust DeviceGuard must handle cuda:1 DMA + event recording transparently.
     with torch.cuda.device(d0):
-        tk0 = host.transfer_to_gpu(wid, t0, stream=s0, tickets=ring0, cache_in_ram=True)
-        tk1 = host.transfer_to_gpu(wid, t1, stream=s1, tickets=ring1, cache_in_ram=True)
+        tk0 = transfer_one(host, wid, t0, stream=s0, cache_in_ram=True)
+        tk1 = transfer_one(host, wid, t1, stream=s1, cache_in_ram=True)
         assert torch.cuda.current_device() == 0
 
-    ring0.sync_host(tk0)
-    ring1.sync_host(tk1)
+    host._sync_ticket(tk0, device=d0)
+    host._sync_ticket(tk1, device=d1)
     torch.testing.assert_close(t0.cpu(), w)
     torch.testing.assert_close(t1.cpu(), w)
     assert host.stats.disk_reads == 1
     assert host.stats.pinned_hits == 1
+
+
+@GPU
+def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
+    """Verify default active-device _sync_ticket and CPU/meta rejection on real CUDA/ROCm."""
+    rt = GpuRuntime.auto()
+    host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    src = torch.randn((32, 32), dtype=torch.float32)
+    wid = host._register(src)
+
+    dst = torch.empty_like(src, device="cuda")
+    stream = int(torch.cuda.current_stream(dst.device).cuda_stream)
+    tk = transfer_one(host, wid, dst, stream=stream, cache_in_ram=True)
+    assert tk > 0
+    host._sync_ticket(tk)
+    torch.testing.assert_close(dst.cpu(), src)
+
+    with pytest.raises(ValueError, match="requires a CUDA/HIP device"):
+        host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=stream, device="cpu")
+    with pytest.raises(ValueError, match="Unsupported device type"):
+        host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=stream, device="meta")
+    with pytest.raises(ValueError, match="requires a CUDA/HIP device"):
+        host._sync_ticket(tk, device="cpu")
+    with pytest.raises(ValueError, match="Unsupported device type"):
+        host._sync_ticket(tk, device="meta")
 
 
 def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
@@ -447,33 +495,50 @@ def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
     with pytest.raises(ValueError, match="isize::MAX"):
         store.register_cpu_ptr(4096, (1 << 63))
     wid = store.register_cpu_ptr(0, 0)
-    assert store.read_cpu_bytes(wid) == b""
+    store.read_cpu_region([wid], [0], 0, 0)
 
 
 def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
-    _, ring, host = _fake_stack()
+    _, host = _fake_stack()
     src = torch.arange(16, dtype=torch.float32).reshape(4, 4)
-    wid = host.register(src)
+    wid = host._register(src)
 
     non_contig = torch.empty((4, 4), dtype=torch.float32).t()
     with pytest.raises(ValueError, match="contiguous"):
-        host.transfer_to_gpu(wid, non_contig, stream=1, tickets=ring)
+        host._transfer_region_to_gpu([wid], non_contig, [0], stream=1)
 
     grad_dst = torch.empty((4, 4), dtype=torch.float32, requires_grad=True)
     with pytest.raises(ValueError, match="gradients"):
-        host.transfer_to_gpu(wid, grad_dst, stream=1, tickets=ring)
+        host._transfer_region_to_gpu([wid], grad_dst, [0], stream=1)
 
     undersized_dst = torch.empty((2, 4), dtype=torch.float32)
-    with pytest.raises(ValueError, match="smaller than weight"):
-        host.transfer_to_gpu(wid, undersized_dst, stream=1, tickets=ring)
+    with pytest.raises(ValueError, match="exceeds region length"):
+        host._transfer_region_to_gpu([wid], undersized_dst, [0], stream=1)
 
-    other_ring = TicketRing(GpuRuntime.fake(), capacity=8)
-    valid_dst = torch.empty((4, 4), dtype=torch.float32)
-    with pytest.raises(ValueError, match="FakeGpuRuntime"):
-        host.transfer_to_gpu(wid, valid_dst, stream=1, tickets=other_ring)
+    with pytest.raises(TypeError, match="ticket must be an int"):
+        host._sync_ticket(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ticket must be >= 0"):
+        host._sync_ticket(-1)
+    with pytest.raises(TypeError, match="device must be"):
+        host._sync_ticket(0, device=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="device index must be >= 0"):
+        host._sync_ticket(0, device=-1)
+    with pytest.raises(ValueError, match="Unsupported device type"):
+        host._sync_ticket(0, device="mps")
+    with pytest.raises(ValueError, match="Unsupported device type"):
+        host._sync_ticket(0, device="meta")
+    with pytest.raises(OverflowError):
+        host._sync_ticket(0, device=1 << 40)
+    with pytest.raises(ValueError, match="device index must be >= 0"):
+        host._transfer_batch_to_gpu([], [], stream=1, device=-1)
+    with pytest.raises(ValueError, match="Unsupported device type"):
+        host._transfer_batch_to_gpu([], [], stream=1, device="meta")
 
-    with pytest.raises(ValueError, match="record_stride"):
+    with pytest.raises(ValueError, match="isize::MAX"):
         host._raw.register_packed_record(1 << 63, [], [])
+    # Single-boundary packed-record overlap rejection at registration time.
+    with pytest.raises(ValueError, match="overlap"):
+        host._register_packed_record(128, [(0, src), (32, src)])
 
     # ModelLoader validates streaming_slots_per_layout in __init__, enforces strict vram_bytes
     # even without offload blocks, and unloads cleanly on context-manager exit.
@@ -481,13 +546,13 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     m.requires_grad_(False)
     with pytest.raises(TypeError, match="streaming_slots_per_layout"):
         ModelLoader(
-            m, {"weight": src}, host=host, device="cpu", tickets=ring, streaming_slots_per_layout=True  # type: ignore[arg-type]
+            m, {"weight": src}, host=host, device="cpu", streaming_slots_per_layout=True  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError, match="streaming_slots_per_layout"):
         ModelLoader(
-            m, {"weight": src}, host=host, device="cpu", tickets=ring, streaming_slots_per_layout=0
+            m, {"weight": src}, host=host, device="cpu", streaming_slots_per_layout=0
         )
-    with ModelLoader(m, {"weight": src}, host=host, device="cpu", tickets=ring) as loader:
+    with ModelLoader(m, {"weight": src}, host=host, device="cpu") as loader:
         with pytest.raises(ValueError, match="below minimum required"):
             loader.load(vram_bytes=loader.min_vram_bytes - 1)
         assert not loader.is_loaded
@@ -530,8 +595,135 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
 
     from piper_loader.quantized import register_quantized
 
-    _, _, host = _fake_stack()
+    _, host = _fake_stack()
     with torch.inference_mode():
         reg = register_quantized(host, spec)
     assert reg.resolved_active_type is _Active
     assert reg.gpu_bytes == 32
+
+
+def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
+    from piper_loader.checkpoint import bytes_to_cpu_tensor
+    from piper_loader.host_store import _BounceStager, tensor_to_bytes
+
+    for dtype, shape in (
+        (torch.uint8, (0,)),
+        (torch.bfloat16, (4, 8)),
+        (torch.float32, (3, 5)),
+        (torch.int64, (2, 2)),
+    ):
+        src = (
+            torch.empty(shape, dtype=dtype)
+            if 0 in shape
+            else torch.arange(int(torch.tensor(shape).prod().item())).to(dtype).reshape(shape)
+        )
+        raw = tensor_to_bytes(src)
+        with torch.inference_mode():
+            out = bytes_to_cpu_tensor(raw, dtype=dtype, shape=shape)
+        assert not out.is_inference()
+        assert out.dtype == dtype and tuple(out.shape) == shape
+        assert torch.equal(out, src)
+
+    with pytest.raises(ValueError, match="does not match"):
+        bytes_to_cpu_tensor(b"\x00\x01", dtype=torch.float32, shape=(1,))
+    with pytest.raises(TypeError, match="expects bytes"):
+        bytes_to_cpu_tensor("abcd", dtype=torch.uint8, shape=(4,))  # type: ignore[arg-type]
+
+    rt, host = _fake_stack()
+    # _read_cpu_tensor rejects short/oversized weights instead of returning zero-padded tails.
+    wid_empty = host._register(torch.empty((0,), dtype=torch.uint8))
+    wid_short = host._register(torch.arange(4, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="does not match"):
+        host._read_cpu_tensor(wid_empty, dtype=torch.float32, shape=(1,))
+    with pytest.raises(ValueError, match="does not match"):
+        host._read_cpu_tensor(wid_short, dtype=torch.float32, shape=(2,))
+    # Fake runtime rejects CUDA device specs to prevent CPU copy onto VRAM pointers.
+    with pytest.raises(ValueError, match="fake runtime"):
+        host._transfer_batch_to_gpu([], [], stream=1, device="cuda:0")
+    with pytest.raises(ValueError, match="fake runtime"):
+        host._sync_ticket(0, device="cuda:0")
+    m = nn.Linear(4, 4, bias=False)
+    with pytest.raises(ValueError, match="fake HostStore"):
+        ModelLoader(m, {"weight": torch.zeros(4, 4)}, host=host, device="cuda:0")
+
+    # _BounceStager.close() keeps stager & bounce intact on sync failure for clean retry.
+    stager = _BounceStager(host, torch.device("cpu"))
+    assert stager.open(256) is True
+    assert stager.is_open
+    _, _, (b0, b1) = stager.bounce_args()
+    assert torch.all(b0 == 0) and torch.all(b1 == 0)
+    rt._raw.fake_set_fail_device_sync(True)
+    with pytest.raises(RuntimeError, match="device_synchronize"):
+        stager.close()
+    assert stager.is_open
+    rt._raw.fake_set_fail_device_sync(False)
+    stager.close()
+    assert not stager.is_open
+
+
+@GPU
+def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from piper_loader.host_store import _StreamPair
+
+    # Partial failure inside _StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
+    pair = _StreamPair(torch.device("cuda:0"))
+    orig_stream = torch.cuda.Stream
+    calls = 0
+
+    def _fail_second_stream(*args: object, **kwargs: object) -> torch.cuda.Stream:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected host stream creation failure")
+        return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch.cuda, "Stream", _fail_second_stream)
+    with pytest.raises(RuntimeError, match="injected host stream creation failure"):
+        pair.ensure_cuda()
+    assert pair.copy is None
+    monkeypatch.undo()
+    pair.ensure_cuda()
+    assert pair.copy is not None and pair.host_handle() != 3 and pair.fork_copy_from_compute() is not None
+
+    rt = GpuRuntime.auto()
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    class _SmallNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(3)])
+            self.emb = nn.Embedding(16, 32)
+            self.requires_grad_(False)
+
+    ref = _SmallNet()
+    ckpt = tmp_path / "lazy_streams.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    with torch.device("meta"):
+        shell = _SmallNet()
+
+    loader = ModelLoader(
+        shell,
+        idx,
+        host=host,
+        device="cuda:0",
+        offload=(shell.blocks,),
+        offload_tables=(shell.emb,),
+        streaming_slots_per_layout=1,
+    )
+    # All-resident load must not create unused CUDA copy/host streams.
+    loader.load(vram_bytes=None)
+    assert not loader.is_offloaded
+    assert loader._blocks._streams.copy is None
+    assert loader._table_pool._streams.copy is None
+
+    # Offloaded load creates streams lazily, and reloading back to resident/unloading stays clean.
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    assert loader.is_offloaded
+    assert loader._blocks._streams.copy is not None
+    assert loader._table_pool._streams.copy is not None
+    loader.load(vram_bytes=None)
+    assert not loader.is_offloaded
+    loader.close()

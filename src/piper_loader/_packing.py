@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -87,6 +87,19 @@ def require_finite_float(
     if ge is not None and not (val >= ge):
         raise ValueError(f"{name} must be >= {ge}; got {value!r}.")
     return val
+
+
+def run_best_effort(steps: Iterable[Callable[[], object]]) -> None:
+    """Execute every cleanup step, re-raising the first exception encountered."""
+    first_err: BaseException | None = None
+    for step in steps:
+        try:
+            step()
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def allocated_device_bytes(tensors: Iterable[torch.Tensor | None]) -> int:

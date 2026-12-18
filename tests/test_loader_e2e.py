@@ -15,12 +15,11 @@ from piper_loader import (
     ModelLoader,
     ModelLoaderStats,
     SafetensorsIndex,
-    TicketRing,
     stream,
     stream_slices,
     use,
 )
-from tests._helpers import GPU, make_fake_host as _make_fake_host, save_file
+from tests._helpers import GPU, make_fake_host as _make_fake_host, save_file, transfer_one
 
 
 def test_safetensors_sharded_index_and_dim0_sharding(tmp_path: Path) -> None:
@@ -52,20 +51,20 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
     save_file({"b0": t0, "b1": t1, "b2": t2}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt, ring, host = _make_fake_host(
+    rt, host = _make_fake_host(
         max_pinned_bytes=4096,
         max_pageable_bytes=8192,
         slab_bytes=4096,
     )
-    w0 = host.register(idx["b0"])
-    w1 = host.register(idx["b1"])
-    w2 = host.register(idx["b2"])
+    w0 = host._register(idx["b0"])
+    w1 = host._register(idx["b1"])
+    w2 = host._register(idx["b2"])
 
     # Simulate SP=2 (two GPUs fanning out from ONE shared HostStore copy!).
     gpu0_dst = torch.empty_like(t0)
     gpu1_dst = torch.empty_like(t0)
-    host.transfer_to_gpu(w0, gpu0_dst, stream=1, tickets=ring, cache_in_ram=True)
-    host.transfer_to_gpu(w0, gpu1_dst, stream=2, tickets=ring, cache_in_ram=True)
+    transfer_one(host, w0, gpu0_dst, stream=1, cache_in_ram=True)
+    transfer_one(host, w0, gpu1_dst, stream=2, cache_in_ram=True)
     torch.testing.assert_close(gpu0_dst, t0)
     torch.testing.assert_close(gpu1_dst, t0)
     assert host.stats.disk_reads == 1
@@ -73,18 +72,18 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
 
     # Loading w1 demotes w0 to pageable RAM; reloading w0 promotes back with 0 disk reads.
     dst = torch.empty_like(t1)
-    host.transfer_to_gpu(w1, dst, stream=1, tickets=ring, cache_in_ram=True)
+    transfer_one(host, w1, dst, stream=1, cache_in_ram=True)
     torch.testing.assert_close(dst, t1)
     assert host.stats.demotions == 1
 
     reads_before = host.stats.disk_reads
-    host.transfer_to_gpu(w0, dst, stream=1, tickets=ring, cache_in_ram=True)
+    transfer_one(host, w0, dst, stream=1, cache_in_ram=True)
     torch.testing.assert_close(dst, t0)
     assert host.stats.disk_reads == reads_before
     assert host.stats.promotions == 1
 
     # cache_in_ram=False streams via bounce ring without evicting pinned/pageable.
-    host.transfer_to_gpu(w2, dst, stream=1, tickets=ring, cache_in_ram=False)
+    transfer_one(host, w2, dst, stream=1, cache_in_ram=False)
     torch.testing.assert_close(dst, t2)
     assert rt.fake_stats()["h2d_calls"] >= 5
 
@@ -147,7 +146,7 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     lora_out = _run_model(ref_lora, x)
 
     # Bind shell model via module-first ModelLoader (embed & head stay resident; blocks stream).
-    _, ring, host = _make_fake_host()
+    _, host = _make_fake_host()
     shell = _MiniDit(dim=16, num_blocks=4)
     loader = ModelLoader(
         shell,
@@ -155,7 +154,6 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
         host=host,
         device="cpu",
         offload=(shell.blocks,),
-        tickets=ring,
     )
 
     # 1) Streaming mode (`vram_bytes=min_vram_bytes` pins embed+head resident, streams all 4 blocks).
@@ -203,11 +201,11 @@ def test_model_loader_offload_slices_plain_and_reload(tmp_path: Path) -> None:
             self.experts.register_buffer("up", torch.empty((4, 128), dtype=torch.uint8))
             self.experts.register_buffer("scale", torch.empty((4, 8), dtype=torch.float32))
 
-    _, ring, host = _make_fake_host()
+    _, host = _make_fake_host()
     with torch.device("meta"):
         shell = _SliceMod()
     loader = ModelLoader(
-        shell, idx, host=host, device="cpu", offload_slices=(shell.experts,), tickets=ring
+        shell, idx, host=host, device="cpu", offload_slices=(shell.experts,)
     ).load()
     assert not loader.is_offloaded
     ids = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
@@ -235,11 +233,10 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    ring = TicketRing(rt, device=device)
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     shell = _MiniDit(dim=32, num_blocks=3)
-    loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,), tickets=ring)
+    loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,))
     loader.load(vram_bytes=None)
 
     x_buf = torch.randn(2, 32, device=device)

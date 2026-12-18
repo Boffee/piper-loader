@@ -25,7 +25,6 @@ from piper_loader import (
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    TicketRing,
     decode_checkpoint_quantization,
     encode_checkpoint_quantization,
     fold_quantized_checkpoint,
@@ -425,7 +424,6 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
         {k: opened[k] for k in ("l0.weight", "l1.weight", "norm.weight")},
         host=host,
         device="cpu",
-        tickets=TicketRing(rt),
     )
     loader.load()
     assert isinstance(model.l0.weight, ConvRotInt8Tensor)
@@ -448,7 +446,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
             "down": stack_checkpoint_values([opened[f"{prefix}.e{e}.down"] for e in range(2)]),
         }
         with ModelLoader(
-            exp_shell, exp_weights, host=host, device="cpu", offload_slices=(exp_shell,), tickets=TicketRing(rt)
+            exp_shell, exp_weights, host=host, device="cpu", offload_slices=(exp_shell,)
         ) as exp_ldr:
             exp_ldr.load()
             assert isinstance(exp_shell.gate_up, expected_cls)
@@ -566,7 +564,6 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
         },
         host=host,
         device="cpu",
-        tickets=TicketRing(rt),
     ).load():
         for name, expected in (("full", ref_deq), ("row_s", ref_deq[5:22]), ("col_s", ref_deq[:, 256:512])):
             w_mod = model[name].weight
@@ -735,7 +732,6 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
     )
 
     rt = GpuRuntime.fake()
-    ring = TicketRing(rt, device="cpu")
     cat_bs = FileSlice.cat(bs_slices, dim=0)
     for direct_io in (True, False):
         host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0, direct_io=direct_io)
@@ -749,7 +745,6 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
             device="cpu",
             offload_tables=(emb,),
             table_cache_bytes=1024,
-            tickets=ring,
         ) as loader:
             loader.load(vram_bytes=loader.min_vram_bytes)
             bs_rows = lookup_rows(emb, loader, idx)

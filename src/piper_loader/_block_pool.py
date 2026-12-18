@@ -11,12 +11,20 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
-from . import _core
 from ._packing import ParamTarget as _ParamTarget
 from ._packing import set_targets
-from .adapters import AdapterPlan, StageBatchFn, apply_param_plan
+from .adapters import AdapterPlan, apply_param_plan
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
-from .host_store import HostStore, TicketRing, current_stream_handle
+from .host_store import (
+    HostStore,
+    StageBatchFn,
+    _BounceStager,
+    _StreamPair,
+    device_ctx,
+    register_source,
+    transfer_tensors,
+    unregister_wids,
+)
 from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
@@ -235,14 +243,10 @@ def bind_weight(
         if isinstance(src, FileSlice)
         else (tuple(src.shape), src.dtype, src.nbytes)
     )
-    if isinstance(src, FileSlice):
-        wid = host.register_cached(src)
-        owned: tuple[int, ...] = ()
-    else:
-        wid = host.register(src)
-        owned = (wid,)
+    owned: list[int] = []
+    wid = register_source(host, src, owned)
     return _BoundWeight(
-        full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,), owned_mem_wids=owned
+        full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,), owned_mem_wids=tuple(owned)
     )
 
 
@@ -278,23 +282,14 @@ class _BlockPool:
         self,
         host: HostStore,
         device: torch.device,
-        tickets: TicketRing,
         *,
         streaming_slots_per_layout: int,
     ) -> None:
         self.host = host
         self.device = device
-        self.tickets = tickets
         self._streaming_slots_per_layout = streaming_slots_per_layout
-
-        self._copy_stream_obj: torch.cuda.Stream | None = None
-        self._host_stream_obj: torch.cuda.Stream | None = None
-        self._capture_fork_event: torch.cuda.Event | None = None
-        if self.device.type == "cuda":
-            with torch.cuda.device(self.device):
-                self._copy_stream_obj = torch.cuda.Stream(device=self.device)
-                self._host_stream_obj = torch.cuda.Stream(device=self.device)
-                self._capture_fork_event = torch.cuda.Event(enable_timing=False)
+        self._streams = _StreamPair(device)
+        self._stager = _BounceStager(host, device)
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
@@ -307,11 +302,10 @@ class _BlockPool:
         self._streamed_by_mod_id: dict[int, _Unit] = {}
         self._pinned_count = 0
 
-        self._graph_stager: _core.GraphStager | None = None
-        self._graph_bounce: tuple[torch.Tensor, torch.Tensor] | None = None
         self._graph_captured = self._was_capturing = False
         self._dirty_resident_params: set[str] = set()
         self._slot_lock = threading.Lock()
+        self._pending_tickets: dict[int, int] = {}
         self._stream_scope_depth = self._stream_seq = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
@@ -407,16 +401,21 @@ class _BlockPool:
         return len(self._offload_units)
 
     @property
-    def has_dirty_resident_params(self) -> bool:
-        return bool(self._dirty_resident_params)
+    def needs_adapter_refresh(self) -> bool:
+        return bool(self._dirty_resident_params) or (
+            self.is_offloaded
+            and self.host.runtime.supports_host_func
+            and not self._stager.is_open
+        )
 
     @property
-    def has_graph_stager(self) -> bool:
-        return self._graph_stager is not None
-
-    @property
-    def has_resident_slots(self) -> bool:
-        return bool(self._resident_slots)
+    def has_unquiesced_state(self) -> bool:
+        with self._slot_lock:
+            return (
+                bool(self._pending_tickets)
+                or bool(self._slots_by_layout)
+                or self._stager.is_open
+            )
 
     def has_active_stream(self) -> bool:
         with self._slot_lock:
@@ -443,26 +442,40 @@ class _BlockPool:
 
     # --- Device, stream, and slot helpers -----------------------------------
 
-    def _device_ctx(self) -> contextlib.AbstractContextManager[object]:
-        return (
-            torch.cuda.device(self.device)
-            if self.device.type == "cuda"
-            else contextlib.nullcontext()
-        )
-
-    def _copy_stream(self) -> int:
-        return int(self._copy_stream_obj.cuda_stream) if self._copy_stream_obj is not None else 2
-
-    def _host_stream(self) -> int:
-        return int(self._host_stream_obj.cuda_stream) if self._host_stream_obj is not None else 3
-
-    def _compute_stream(self) -> int:
-        return current_stream_handle(self.device) if self.device.type == "cuda" else 1
-
     def _sync_compute_stream(self) -> None:
         if self.device.type == "cuda":
-            with self._device_ctx():
+            with device_ctx(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
+
+    def _record_ticket(self, stream: int, ticket: int) -> None:
+        if ticket == 0:
+            return
+        with self._slot_lock:
+            prev = self._pending_tickets.get(stream, 0)
+            if ticket > prev:
+                self._pending_tickets[stream] = ticket
+
+    def _drain_pending_tickets(self) -> None:
+        with self._slot_lock:
+            pending = list(self._pending_tickets.items())
+            self._pending_tickets.clear()
+        failed: list[tuple[int, int]] = []
+        first_err: BaseException | None = None
+        for stream, ticket in pending:
+            try:
+                self.host._sync_ticket(ticket, device=self.device)
+            except BaseException as exc:
+                failed.append((stream, ticket))
+                if first_err is None:
+                    first_err = exc
+        if failed:
+            with self._slot_lock:
+                for stream, ticket in failed:
+                    prev = self._pending_tickets.get(stream, 0)
+                    if ticket > prev:
+                        self._pending_tickets[stream] = ticket
+        if first_err is not None:
+            raise first_err
 
     def _apply_weight_post_copy(
         self,
@@ -483,9 +496,7 @@ class _BlockPool:
             slot.active_tensors[idx] = base_active
             if w.quantized is not None:
                 raw_map = dict(zip(w.quantized.slot_names, slot.raw_by_weight[idx], strict=True))
-                transcode_staged_on_stream(
-                    w.quantized, raw_map, base_active, host=self.host, validate_cpu=False
-                )
+                transcode_staged_on_stream(w.quantized, raw_map, base_active)
         if pp is not None:
             target = slot.base_active_tensors[idx] if value_prestaged else slot.active_tensors[idx]
             assert target is not None
@@ -494,10 +505,10 @@ class _BlockPool:
                 pp,
                 value_prestaged=value_prestaged,
                 host=self.host,
-                tickets=self.tickets,
                 stream=stream,
                 device=self.device,
                 stage_fn=stage_fn,
+                on_ticket=lambda tk: self._record_ticket(stream, tk),
                 cache_in_ram=cache_in_ram,
             )
 
@@ -512,12 +523,13 @@ class _BlockPool:
         cache_in_ram: bool = True,
         prestaged_value_idxs: frozenset[int] | set[int] = frozenset(),
     ) -> None:
+        copy_obj = self._streams.copy
         stream_ctx: contextlib.AbstractContextManager[object] = (
-            torch.cuda.stream(self._copy_stream_obj)
-            if self._copy_stream_obj is not None and stream == int(self._copy_stream_obj.cuda_stream)
+            torch.cuda.stream(copy_obj)
+            if copy_obj is not None and stream == int(copy_obj.cuda_stream)
             else contextlib.nullcontext()
         )
-        with torch.inference_mode(False), self._device_ctx(), stream_ctx:
+        with torch.inference_mode(False), device_ctx(self.device), stream_ctx:
             for idx, w in enumerate(unit.weights):
                 self._apply_weight_post_copy(
                     w,
@@ -535,6 +547,27 @@ class _BlockPool:
         for w, tensor in zip(unit.weights, slot.active_tensors, strict=True):
             set_targets(w.targets, tensor)
 
+    def _transfer_buffers(
+        self,
+        wids: Sequence[int],
+        bufs: Sequence[torch.Tensor],
+        *,
+        stream: int,
+        cache_in_ram: bool,
+        sync: bool,
+    ) -> None:
+        transfer_tensors(
+            self.host,
+            wids,
+            bufs,
+            device=self.device,
+            stream=stream,
+            on_ticket=lambda tk: self._record_ticket(stream, tk),
+            cache_in_ram=cache_in_ram,
+        )
+        if sync:
+            self._drain_pending_tickets()
+
     def _load_resident_units(
         self,
         units: Sequence[_Unit],
@@ -545,10 +578,10 @@ class _BlockPool:
     ) -> None:
         if not units:
             return
-        with torch.inference_mode(False), self._device_ctx():
-            stream = self._compute_stream()
+        with torch.inference_mode(False), device_ctx(self.device):
+            stream = self._streams.compute_handle()
             wids: list[int] = []
-            ptrs: list[int] = []
+            bufs: list[torch.Tensor] = []
             allocated: list[tuple[_Unit, _Slot]] = []
             for unit in units:
                 slot = (
@@ -563,14 +596,10 @@ class _BlockPool:
                         continue
                     for wid, buf in zip(w.weight_ids, raws, strict=True):
                         wids.append(wid)
-                        ptrs.append(int(buf.data_ptr()))
+                        bufs.append(buf)
 
-            if self.device.type != "meta" and wids:
-                ticket = self.host.transfer_batch_to_gpu(
-                    wids, ptrs, stream=stream, tickets=self.tickets, cache_in_ram=cache_in_ram
-                )
-                if ticket != 0:
-                    self.tickets.sync_host(ticket)
+            if self.device.type != "meta":
+                self._transfer_buffers(wids, bufs, stream=stream, cache_in_ram=cache_in_ram, sync=True)
             for unit, slot in allocated:
                 if self.device.type != "meta":
                     self._run_post_copy_ops(
@@ -578,24 +607,15 @@ class _BlockPool:
                     )
                 self._install_slot(unit, slot)
                 self._resident_slots[unit.unit_id] = (unit, slot)
+            self._drain_pending_tickets()
             self._sync_compute_stream()
 
     def _setup_graph_stager(self, overflow: Sequence[_Unit]) -> None:
-        if not overflow or self.device.type == "meta" or not self.host.runtime.supports_host_func:
+        if not overflow or self.device.type == "meta":
             return
         max_bytes = max((u.gpu_bytes for u in overflow), default=0)
         slot_bytes = max(_GRAPH_BOUNCE_MIN_BYTES, min(_GRAPH_BOUNCE_MAX_BYTES, max_bytes))
-        pin = self.device.type == "cuda"
-        dev_id = (
-            int(self.device.index)
-            if self.device.type == "cuda" and self.device.index is not None
-            else 0
-        )
-        with torch.inference_mode(False):
-            b0 = torch.empty((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
-            b1 = torch.empty((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
-        self._graph_stager = _core.GraphStager(self.host._raw, dev_id)
-        self._graph_bounce = (b0, b1)
+        self._stager.open(slot_bytes)
 
     def invalidate_idle_slots(self, *, clear_readers: bool = False) -> None:
         with self._slot_lock:
@@ -607,21 +627,13 @@ class _BlockPool:
                             s.has_reader = False
 
     def close_graph_stager(self) -> None:
-        stager = self._graph_stager
-        self._graph_stager = None
-        self._graph_bounce = None
         try:
-            if stager is not None:
-                stager.close()
+            self._stager.close()
         finally:
             self.invalidate_idle_slots(clear_readers=True)
             with self._slot_lock:
                 self._graph_captured = False
                 self._was_capturing = False
-
-    def restore_graph_stager_if_needed(self) -> None:
-        if self._graph_stager is None:
-            self._setup_graph_stager(list(self._streamed_by_mod_id.values()))
 
     def _graph_stage_batch(
         self,
@@ -631,21 +643,20 @@ class _BlockPool:
     ) -> None:
         if not wids:
             return
-        stager = self._graph_stager
-        bounce = self._graph_bounce
-        if stager is None or bounce is None:
+        if not self._stager.is_open:
             raise RuntimeError(
                 "CUDA/HIP Graph capture of offloaded ModelLoader requires "
                 "GpuRuntime.supports_host_func."
             )
-        b0, b1 = bounce
-        stager.stage_batch(
+        assert self._stager.stager is not None
+        b_ptrs, b_nbytes, (b0, b1) = self._stager.bounce_args()
+        self._stager.stager.stage_batch(
             stream,
-            self._host_stream(),
+            self._streams.host_handle(),
             list(wids),
             list(ptrs),
-            (int(b0.data_ptr()), int(b1.data_ptr())),
-            (int(b0.nbytes), int(b1.nbytes)),
+            b_ptrs,
+            b_nbytes,
             [b0, b1],
         )
 
@@ -655,10 +666,11 @@ class _BlockPool:
         self._slots_by_layout.clear()
         if not overflow:
             return
+        self._streams.ensure_cuda()
         by_layout: dict[tuple[object, ...], list[_Unit]] = {}
         for unit in overflow:
             by_layout.setdefault(unit.layout_key, []).append(unit)
-        with self._device_ctx():
+        with device_ctx(self.device):
             for key, grp in by_layout.items():
                 count = min(self._streaming_slots_per_layout, len(grp))
                 self._slots_by_layout[key] = [
@@ -699,7 +711,7 @@ class _BlockPool:
         self, old_k: int, new_k: int, *, plan: AdapterPlan
     ) -> dict[int, _Slot]:
         prealloc: dict[int, _Slot] = {}
-        with self._device_ctx():
+        with device_ctx(self.device):
             for unit in self._offload_units[old_k:new_k]:
                 prealloc[unit.unit_id] = _allocate_slot(unit, self.device, plan=plan)
         return prealloc
@@ -726,13 +738,8 @@ class _BlockPool:
         self._setup_overflow_slots(self._offload_units[new_k:])
 
     def quiesce_streams(self, *, invalidate_slots: bool = False) -> None:
-        with self._device_ctx():
-            if self.device.type == "cuda":
-                torch.cuda.current_stream(self.device).synchronize()
-                for stream_obj in (self._copy_stream_obj, self._host_stream_obj):
-                    if stream_obj is not None:
-                        stream_obj.synchronize()
-            self.tickets.sync_all()
+        self._streams.sync_all()
+        self._drain_pending_tickets()
         if invalidate_slots:
             self.invalidate_idle_slots(clear_readers=True)
 
@@ -750,35 +757,52 @@ class _BlockPool:
             _restore_unit_meta(unit)
 
     def unregister_owned_mem(self) -> None:
-        first_err: BaseException | None = None
         wids = list(self._owned_mem_wids)
         self._owned_mem_wids.clear()
-        for wid in wids:
-            try:
-                self.host.unregister(wid)
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
+        unregister_wids(self.host, wids)
 
-    def take_gc_cleanup(self) -> tuple[_core.GraphStager | None, list[int]]:
-        stager = getattr(self, "_graph_stager", None)
-        self._graph_stager = None
+    def gc_close(self) -> None:
+        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
+        stager = getattr(self, "_stager", None)
+        if stager is not None:
+            stager.gc_close()
+        host = getattr(self, "host", None)
+        raw_host = getattr(host, "_raw", None)
+        device = getattr(self, "device", None)
+        dev_id = (
+            device.index
+            if device is not None and getattr(device, "type", None) == "cuda"
+            else None
+        )
+        pending = getattr(self, "_pending_tickets", None)
+        if pending:
+            tickets = list(pending.values())
+            pending.clear()
+            if raw_host is not None:
+                for tk in tickets:
+                    try:  # noqa: SIM105
+                        raw_host.sync_ticket(tk, dev_id)
+                    except Exception:
+                        pass
         owned = getattr(self, "_owned_mem_wids", None)
-        wids = list(owned) if owned else []
         if owned:
+            wids = list(owned)
             owned.clear()
-        return stager, wids
+            if host is not None:
+                for wid in wids:
+                    try:  # noqa: SIM105
+                        host._unregister(wid)
+                    except Exception:
+                        pass
 
     def _prepare_dirty_resident_units(
         self,
         new_plan: AdapterPlan,
         dirty_params: frozenset[str] | set[str],
-    ) -> tuple[list[int], list[int], list[tuple[_Unit, _Slot, list[int]]]]:
+    ) -> tuple[list[int], list[torch.Tensor], list[tuple[_Unit, _Slot, list[int]]]]:
         is_meta_dev = self.device.type == "meta"
         wids: list[int] = []
-        ptrs: list[int] = []
+        bufs: list[torch.Tensor] = []
         dirty_units: list[tuple[_Unit, _Slot, list[int]]] = []
         for unit, slot in self._resident_slots.values():
             dirty_idxs: list[int] = []
@@ -812,12 +836,12 @@ class _BlockPool:
                     continue
                 for wid, buf in zip(w.weight_ids, slot.raw_by_weight[idx], strict=True):
                     wids.append(wid)
-                    ptrs.append(int(buf.data_ptr()))
+                    bufs.append(buf)
             if dirty_idxs:
                 dirty_units.append((unit, slot, dirty_idxs))
-        return wids, ptrs, dirty_units
+        return wids, bufs, dirty_units
 
-    def refresh_resident_adapters(
+    def _refresh_resident_adapters(
         self,
         new_plan: AdapterPlan,
         affected_params: frozenset[str] | set[str],
@@ -827,17 +851,12 @@ class _BlockPool:
         dirty_params = affected_params | self._dirty_resident_params
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
-        with torch.inference_mode(False), self._device_ctx():
-            wids, ptrs, dirty_units = self._prepare_dirty_resident_units(new_plan, dirty_params)
+        with torch.inference_mode(False), device_ctx(self.device):
+            wids, bufs, dirty_units = self._prepare_dirty_resident_units(new_plan, dirty_params)
             if self.device.type == "meta":
                 return
-            stream = self._compute_stream()
-            if wids:
-                ticket = self.host.transfer_batch_to_gpu(
-                    wids, ptrs, stream=stream, tickets=self.tickets, cache_in_ram=cache_in_ram
-                )
-                if ticket != 0:
-                    self.tickets.sync_host(ticket)
+            stream = self._streams.compute_handle()
+            self._transfer_buffers(wids, bufs, stream=stream, cache_in_ram=cache_in_ram, sync=True)
             for unit, slot, dirty_idxs in dirty_units:
                 for idx in dirty_idxs:
                     w = unit.weights[idx]
@@ -845,9 +864,33 @@ class _BlockPool:
                         w, idx, slot, new_plan, stream, cache_in_ram=cache_in_ram
                     )
                     set_targets(w.targets, slot.active_tensors[idx])
+            self._drain_pending_tickets()
             self._sync_compute_stream()
 
-    def clear_dirty_resident_params(self) -> None:
+    def apply_adapter_change(
+        self,
+        new_plan: AdapterPlan,
+        affected_params: frozenset[str] | set[str],
+        *,
+        loaded: bool,
+        cache_in_ram: bool,
+    ) -> None:
+        """Quiesce offloaded slots, refresh resident weights for `new_plan`, and restore stager."""
+        if not loaded:
+            self._dirty_resident_params.clear()
+            return
+        try:
+            if self._stager.is_open:
+                self.close_graph_stager()
+            elif self.is_offloaded:
+                self.quiesce_streams(invalidate_slots=True)
+            if self._resident_slots:
+                self._refresh_resident_adapters(
+                    new_plan, affected_params, cache_in_ram=cache_in_ram
+                )
+        finally:
+            if self.is_offloaded:
+                self._setup_graph_stager(list(self._streamed_by_mod_id.values()))
         self._dirty_resident_params.clear()
 
     # --- Streaming primitives backing `use()` and `stream()` ----------------
@@ -865,7 +908,7 @@ class _BlockPool:
     def _begin_capture_if_needed(self, copy_s: int) -> None:
         new_capture = (
             not self.host.runtime.is_stream_capturing(copy_s)
-            if self._copy_stream_obj is not None
+            if self._streams.copy is not None
             else not self._was_capturing
         )
         if not new_capture:
@@ -874,9 +917,7 @@ class _BlockPool:
         with self._slot_lock:
             self._graph_captured = True
             self._was_capturing = True
-        if self._copy_stream_obj is not None and self._capture_fork_event is not None:
-            self._capture_fork_event.record(torch.cuda.current_stream(self.device))
-            self._copy_stream_obj.wait_event(self._capture_fork_event)
+        self._streams.fork_copy_from_compute()
 
     def enter_stream_scope(self) -> None:
         with self._slot_lock:
@@ -884,10 +925,10 @@ class _BlockPool:
             self._stream_scope_depth += 1
         if not outermost:
             return
-        with self._device_ctx():
-            capturing = self.host.runtime.is_stream_capturing(self._compute_stream())
+        with device_ctx(self.device):
+            capturing = self.host.runtime.is_stream_capturing(self._streams.compute_handle())
         if capturing:
-            if self._copy_stream_obj is None:
+            if self._streams.copy is None:
                 with self._slot_lock:
                     self._was_capturing = False
         elif self._graph_captured:
@@ -900,9 +941,9 @@ class _BlockPool:
         if not outermost:
             return
         copy_capturing = False
-        if self._copy_stream_obj is not None:
-            with self._device_ctx():
-                copy_capturing = self.host.runtime.is_stream_capturing(self._copy_stream())
+        if self._streams.copy is not None:
+            with device_ctx(self.device):
+                copy_capturing = self.host.runtime.is_stream_capturing(self._streams.copy_handle())
                 if copy_capturing or self._graph_captured:
                     # Join any unconsumed lookahead prefetch (e.g. early `break` or tail
                     # prefetch) back onto `comp_s` before invalidating idle slots.
@@ -1014,23 +1055,29 @@ class _BlockPool:
     ) -> None:
         # `slot` is exclusively reserved (`in_use=True`, `resident=None`) by `_claim_slot_*`.
         try:
-            if self._copy_stream_obj is not None:
+            copy_obj = self._streams.copy
+            if copy_obj is not None:
                 if slot.has_reader and slot.reader_event is not None:
-                    self._copy_stream_obj.wait_event(slot.reader_event)
-                if not capturing and self._graph_captured and self._capture_fork_event is not None:
-                    self._capture_fork_event.record(torch.cuda.current_stream(self.device))
-                    self._copy_stream_obj.wait_event(self._capture_fork_event)
+                    copy_obj.wait_event(slot.reader_event)
+                if not capturing and self._graph_captured:
+                    self._streams.fork_copy_from_compute()
             stage_wids, stage_ptrs, prestaged = self._build_stage_batch(unit, slot, plan)
-            if capturing:
-                self._graph_stage_batch(stage_wids, stage_ptrs, copy_s)
-            elif stage_wids:
-                self.host.transfer_batch_to_gpu(
-                    stage_wids,
-                    stage_ptrs,
-                    stream=copy_s,
-                    tickets=self.tickets,
-                    cache_in_ram=cache_in_ram,
-                )
+            stage_bufs = (
+                [buf for raws in slot.raw_by_weight for buf in raws]
+                if not capturing and self.device.type == "cpu" and self.host.runtime.backend != "fake"
+                else ()
+            )
+            transfer_tensors(
+                self.host,
+                stage_wids,
+                stage_bufs,
+                device=self.device,
+                stream=copy_s,
+                ptrs=stage_ptrs,
+                stage_fn=self._graph_stage_batch if capturing else None,
+                on_ticket=lambda tk: self._record_ticket(copy_s, tk),
+                cache_in_ram=cache_in_ram,
+            )
             self._run_post_copy_ops(
                 unit,
                 slot,
@@ -1040,8 +1087,8 @@ class _BlockPool:
                 cache_in_ram=cache_in_ram,
                 prestaged_value_idxs=prestaged,
             )
-            if self._copy_stream_obj is not None and slot.ready_event is not None:
-                slot.ready_event.record(self._copy_stream_obj)
+            if copy_obj is not None and slot.ready_event is not None:
+                slot.ready_event.record(copy_obj)
                 if wait_compute:
                     torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
         except BaseException:
@@ -1058,8 +1105,8 @@ class _BlockPool:
     def _release_slot(self, slot: _Slot, *, suppress_errors: bool = False) -> None:
         recorded = False
         try:
-            with self._device_ctx():
-                if self._copy_stream_obj is not None and slot.reader_event is not None:
+            with device_ctx(self.device):
+                if self._streams.copy is not None and slot.reader_event is not None:
                     slot.reader_event.record(torch.cuda.current_stream(self.device))
                     recorded = True
         except BaseException:
@@ -1082,8 +1129,8 @@ class _BlockPool:
         if not next_units:
             return
         protected: set[int] = set()
-        with self._device_ctx():
-            copy_s = self._copy_stream()
+        with device_ctx(self.device):
+            copy_s = self._streams.copy_handle()
             for next_unit in next_units:
                 key = (next_unit.unit_id, plan.epoch)
                 slot = self._claim_slot_for_prefetch(next_unit, key, protected=protected)
@@ -1129,8 +1176,7 @@ class _BlockPool:
         capturing: bool,
         allow_capture_prefetch: bool,
     ) -> tuple[_Unit, ...]:
-        if self._graph_stager is not None:
-            self._graph_stager.check_error()
+        self._stager.check_error()
         if not capturing:
             with self._slot_lock:
                 self._was_capturing = False
@@ -1142,7 +1188,7 @@ class _BlockPool:
         eff_prefetch = prefetch_units if allow_capture_prefetch else ()
         if unit is None and not eff_prefetch:
             return ()
-        if self._graph_stager is None or self._graph_bounce is None:
+        if not self._stager.is_open:
             raise RuntimeError(
                 "CUDA/HIP Graph capture of offloaded ModelLoader requires "
                 "GpuRuntime.supports_host_func."
@@ -1169,9 +1215,9 @@ class _BlockPool:
             prefetch_mods, skip_unit_id=None if unit is None else unit.unit_id
         )
         slot: _Slot | None = None
-        with self._device_ctx():
-            comp_s = self._compute_stream()
-            copy_s = self._copy_stream()
+        with device_ctx(self.device):
+            comp_s = self._streams.compute_handle()
+            copy_s = self._streams.copy_handle()
             capturing = self.host.runtime.is_stream_capturing(comp_s)
             prefetch_units = self._prepare_enter(
                 unit,
@@ -1189,7 +1235,7 @@ class _BlockPool:
                 slot, is_hit = self._claim_slot_for_enter(unit, key)
                 if is_hit:
                     try:
-                        if self._copy_stream_obj is not None and slot.ready_event is not None:
+                        if self._streams.copy is not None and slot.ready_event is not None:
                             torch.cuda.current_stream(self.device).wait_event(slot.ready_event)
                     except BaseException:
                         with self._slot_lock:

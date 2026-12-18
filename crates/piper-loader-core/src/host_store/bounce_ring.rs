@@ -18,12 +18,12 @@ use crate::ticket_ring::TicketRing;
 ///
 /// # Safety
 /// - `dst_gpu` must be a valid writable device buffer of at least `nbytes` bytes
-///   on `ticket_ring`'s bound GPU (or active GPU when `device_id` is `None`).
+///   on `ticket_ring`'s bound GPU.
 /// - `src_host` must be readable for `nbytes` bytes and remain live and
 ///   immutable until the returned ticket completes on `ticket_ring` (or until
 ///   this function returns `Err` / unwinds, in which case `stream` has been synchronized).
 /// - `stream` must belong to `ticket_ring`'s GPU device.
-pub(super) unsafe fn h2d_and_stamp(
+unsafe fn h2d_and_stamp(
     dst_gpu: usize,
     src_host: *const u8,
     nbytes: usize,
@@ -31,7 +31,7 @@ pub(super) unsafe fn h2d_and_stamp(
     ticket_ring: &Arc<TicketRing>,
 ) -> Result<u64> {
     let runtime = ticket_ring.runtime();
-    let _dev = DeviceGuard::enter_optional(runtime.as_ref(), ticket_ring.device_id())?;
+    let _dev = DeviceGuard::enter(runtime.as_ref(), ticket_ring.device_id())?;
     let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
     // SAFETY: Caller guarantees `dst_gpu` and `src_host` are valid for `nbytes`
     // bytes on `ticket_ring`'s device, `DeviceGuard` activated that device, and
@@ -52,7 +52,7 @@ pub(super) unsafe fn h2d_and_stamp(
 ///
 /// # Safety
 /// - `dst_gpu` must be a valid writable device buffer of at least `src.len()`
-///   bytes on `ticket_ring`'s bound GPU (or active GPU when `device_id` is `None`).
+///   bytes on `ticket_ring`'s bound GPU.
 /// - `stream` must belong to `ticket_ring`'s GPU device.
 pub(super) unsafe fn h2d_pageable_and_sync(
     dst_gpu: usize,
@@ -89,7 +89,7 @@ impl TicketLease {
     }
 
     pub(super) fn matches(&self, ring: &Arc<TicketRing>, stream: StreamHandle) -> bool {
-        self.ring.id() == ring.id() && self.stream == stream
+        Arc::ptr_eq(&self.ring, ring) && self.stream == stream
     }
 
     pub(super) fn extend_ticket(&mut self, ticket: u64) {
@@ -135,7 +135,7 @@ impl Drop for StreamSyncGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let rt = self.tickets.runtime();
-            let _dev = DeviceGuard::enter_optional(rt.as_ref(), self.tickets.device_id()).ok();
+            let _dev = DeviceGuard::enter(rt.as_ref(), self.tickets.device_id()).ok();
             let _ = rt.stream_synchronize(self.stream);
         }
     }
@@ -264,42 +264,6 @@ impl BounceRing {
         let ticket = unsafe { h2d_and_stamp(dst_gpu, ptr, chunk_len, stream, ticket_ring)? };
         *slot = Some(TicketLease::new(ticket_ring, stream, ticket));
         Ok(ticket)
-    }
-
-    /// Stream `total_len` bytes to `dst_gpu` in `<= slot_bytes` chunks using
-    /// per-slot locks completely outside `HostStore.cache`.
-    ///
-    /// # Safety
-    /// `[dst_gpu .. dst_gpu + total_len)` must be a valid writable GPU allocation on
-    /// `ticket_ring`'s bound device until the returned ticket completes.
-    pub(super) unsafe fn stream_all<F>(
-        &self,
-        total_len: usize,
-        dst_gpu: usize,
-        stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
-        mut fill_chunk: F,
-    ) -> Result<u64>
-    where
-        F: FnMut(usize, &mut [u8]) -> Result<()>,
-    {
-        let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
-        let mut pos = 0usize;
-        let mut last_ticket = 0u64;
-        while pos < total_len {
-            let chunk_len = (total_len - pos).min(self.slot_bytes);
-            // SAFETY: `[dst_gpu + pos .. dst_gpu + pos + chunk_len)` lies inside
-            // caller's verified `[dst_gpu .. dst_gpu + total_len)` GPU buffer.
-            last_ticket = unsafe {
-                self.stream_chunk(chunk_len, dst_gpu + pos, stream, ticket_ring, |buf| {
-                    fill_chunk(pos, buf)
-                })?
-            };
-            sync_guard.arm();
-            pos += chunk_len;
-        }
-        sync_guard.disarm();
-        Ok(last_ticket)
     }
 }
 

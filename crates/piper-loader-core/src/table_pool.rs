@@ -15,7 +15,7 @@ pub(crate) const FIELD_ALIGN: usize = 64;
 const MAX_FIELDS: usize = 64;
 
 #[inline]
-pub(crate) fn align_up_64(n: usize) -> Option<usize> {
+fn align_up_64(n: usize) -> Option<usize> {
     n.checked_add(FIELD_ALIGN - 1)
         .map(|v| v & !(FIELD_ALIGN - 1))
 }

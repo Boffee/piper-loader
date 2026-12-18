@@ -24,22 +24,23 @@ pub use self::graph_stage::{
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use self::bounce_ring::{BounceRing, StreamSyncGuard, h2d_pageable_and_sync};
-use self::ram_cache::{
-    CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, ReadOrBacking, UnregisterStep,
-};
+#[cfg(test)]
+use self::ram_cache::ReadOrBacking;
+use self::ram_cache::{CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, UnregisterStep};
 use self::slab_arena::{SPAN_ALIGNMENT, checked_align_span};
 use crate::direct_io::{DirectFileReader, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, GpuBackendKind, GpuRuntime, StreamHandle, validate_gpu_range};
+use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle, validate_gpu_range};
 use crate::host_memory::{AlignedRegion, default_host_budgets};
 use crate::io_pool::{IoPool, SendMutPtr};
 use crate::safetensors::{FileFingerprint, SliceLayout};
-use crate::ticket_ring::TicketRing;
+use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 
 pub const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_BOUNCE_SLOTS: usize = 4;
@@ -61,11 +62,11 @@ pub struct WeightId(pub u64);
 
 /// One ranged read target for [`HostStore::read_cpu_ranges`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CpuReadRange {
-    pub id: WeightId,
-    pub src_offset: usize,
-    pub dst_offset: usize,
-    pub len: usize,
+struct CpuReadRange {
+    id: WeightId,
+    src_offset: usize,
+    dst_offset: usize,
+    len: usize,
 }
 
 /// One source field inside a contiguous 1-DMA packed record.
@@ -110,6 +111,41 @@ impl WeightBacking {
             Self::Memory(v) => v.len(),
             Self::PackedRecord { record_stride, .. } => *record_stride,
         }
+    }
+}
+
+/// Validated registry entry storing precomputed packed-record tightness so hot-path
+/// reads never re-validate or allocate field-overlap tables.
+#[derive(Clone)]
+struct RegisteredWeight {
+    backing: WeightBacking,
+    packed_full_tight_cover: bool,
+}
+
+impl RegisteredWeight {
+    fn validate(backing: WeightBacking) -> Result<Self> {
+        let nbytes = backing.nbytes();
+        if nbytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(format!(
+                "weight byte size ({nbytes}) exceeds isize::MAX"
+            )));
+        }
+        let packed_full_tight_cover = match &backing {
+            WeightBacking::PackedRecord {
+                record_stride,
+                fields,
+            } => validate_packed_fields(*record_stride, fields)?,
+            WeightBacking::File { .. } | WeightBacking::Memory(_) => false,
+        };
+        Ok(Self {
+            backing,
+            packed_full_tight_cover,
+        })
+    }
+
+    #[must_use]
+    fn nbytes(&self) -> usize {
+        self.backing.nbytes()
     }
 }
 
@@ -169,6 +205,7 @@ pub struct HostStore {
     bounce_slot_bytes_cfg: usize,
     bounce: Mutex<Option<Arc<BounceRing>>>,
     cache: Mutex<RamCache>,
+    ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
 
 impl HostStore {
@@ -185,6 +222,7 @@ impl HostStore {
             bounce_slot_bytes_cfg: cfg.bounce_slot_bytes,
             bounce: Mutex::new(None),
             cache: Mutex::new(cache),
+            ticket_rings: Mutex::new(HashMap::new()),
         })
     }
 
@@ -193,9 +231,67 @@ impl HostStore {
         &self.runtime
     }
 
-    /// Register a weight or packed expert record and return its opaque `WeightId`.
-    pub fn register_weight(&self, backing: WeightBacking) -> WeightId {
-        self.cache.lock().register(backing)
+    fn resolve_device_id(&self, device_id: Option<i32>) -> Result<i32> {
+        match device_id {
+            Some(d) if d < 0 => Err(LoaderError::InvalidArgument(format!(
+                "device_id must be >= 0, got {d}"
+            ))),
+            Some(d) => Ok(d),
+            None => self.runtime.get_device(),
+        }
+    }
+
+    /// Return (lazily creating and caching) this store's per-device `TicketRing`.
+    ///
+    /// When `device_id` is `None`, resolves to `runtime.get_device()`.
+    /// Rings live for the lifetime of `HostStore` (never dropped by `clear_idle`)
+    /// so ticket numbers stay strictly monotonic per device.
+    fn ticket_ring(&self, device_id: Option<i32>) -> Result<Arc<TicketRing>> {
+        let dev = self.resolve_device_id(device_id)?;
+        let mut rings = self.ticket_rings.lock();
+        if let Some(ring) = rings.get(&dev) {
+            return Ok(Arc::clone(ring));
+        }
+        let ring = Arc::new(TicketRing::new(
+            Arc::clone(&self.runtime),
+            DEFAULT_RING_CAPACITY,
+            dev,
+        )?);
+        rings.insert(dev, Arc::clone(&ring));
+        Ok(ring)
+    }
+
+    /// Block the host thread until `ticket` on `device_id` has finished on the GPU.
+    pub fn sync_ticket(&self, device_id: Option<i32>, ticket: u64) -> Result<()> {
+        let dev = self.resolve_device_id(device_id)?;
+        if ticket == 0 {
+            return Ok(());
+        }
+        let ring = self.ticket_rings.lock().get(&dev).cloned();
+        if let Some(ring) = ring {
+            ring.sync_host(ticket)?;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking check whether `ticket` on `device_id` has finished on the GPU.
+    #[cfg(test)]
+    fn is_ticket_complete(&self, device_id: Option<i32>, ticket: u64) -> Result<bool> {
+        let dev = self.resolve_device_id(device_id)?;
+        if ticket == 0 {
+            return Ok(true);
+        }
+        let ring = self.ticket_rings.lock().get(&dev).cloned();
+        match ring {
+            Some(ring) => ring.is_complete(ticket),
+            None => Ok(true),
+        }
+    }
+
+    /// Validate and register a weight or packed expert record and return its opaque `WeightId`.
+    pub fn register_weight(&self, backing: WeightBacking) -> Result<WeightId> {
+        let reg = RegisteredWeight::validate(backing)?;
+        Ok(self.cache.lock().register(reg))
     }
 
     /// Unregister a weight and release its cached span once all in-flight DMA
@@ -225,13 +321,14 @@ impl HostStore {
     }
 
     /// Read a registered weight's exact bytes into a CPU `Vec<u8>`.
-    pub fn read_cpu_bytes(&self, id: WeightId) -> Result<Vec<u8>> {
-        let backing = match self.cache.lock().read_or_get_backing(id)? {
+    #[cfg(test)]
+    fn read_cpu_bytes(&self, id: WeightId) -> Result<Vec<u8>> {
+        let reg = match self.cache.lock().read_or_get_backing(id)? {
             ReadOrBacking::Cached(bytes) => return Ok(bytes),
-            ReadOrBacking::Backing(backing) => backing,
+            ReadOrBacking::Backing(reg) => reg,
         };
-        let mut out = vec![0u8; backing.nbytes()];
-        self.read_backing_into(&backing, &mut out)?;
+        let mut out = vec![0u8; reg.nbytes()];
+        self.read_backing_range_into(&reg, 0, &mut out)?;
         Ok(out)
     }
 
@@ -247,7 +344,7 @@ impl HostStore {
     /// Safe to invoke inside `{cuda,hip}LaunchHostFunc` callbacks: delegates to a free
     /// function that takes only `(&Mutex<RamCache>, &DirectFileReader)`, enforcing at
     /// compile time that zero CUDA/HIP APIs can ever be called.
-    pub fn read_cpu_ranges(&self, dst: &mut [u8], targets: &[CpuReadRange]) -> Result<()> {
+    fn read_cpu_ranges(&self, dst: &mut [u8], targets: &[CpuReadRange]) -> Result<()> {
         read_ranges_gpu_api_free(&self.cache, &self.reader, dst, targets, true)
     }
 
@@ -296,67 +393,22 @@ impl HostStore {
     /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.
     ///
     /// # Safety
-    /// `dst_gpu` must be a valid writable GPU buffer of at least `weight_nbytes(id)` bytes.
-    pub unsafe fn transfer_to_gpu(
+    /// `dst_gpu` must be a valid writable GPU buffer of at least `weight_nbytes(id)` bytes
+    /// on `device_id` (or the active device when `device_id` is `None`) until the returned
+    /// ticket completes, and `stream` must belong to that device.
+    #[cfg(test)]
+    unsafe fn transfer_to_gpu(
         &self,
         id: WeightId,
         dst_gpu: usize,
         stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
+        device_id: Option<i32>,
         cache_in_ram: bool,
     ) -> Result<u64> {
-        self.validate_ticket_ring(ticket_ring)?;
-        let backing = self.cache.lock().get_backing(id)?;
-        let nbytes = backing.nbytes();
-        if nbytes == 0 {
-            return Ok(0);
-        }
-        validate_gpu_range(dst_gpu, nbytes)?;
-
-        // SAFETY: Caller guarantees `[dst_gpu .. dst_gpu + nbytes)` is a valid GPU allocation.
-        if let Some(ticket) = unsafe {
-            self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring, cache_in_ram)?
-        } {
-            return Ok(ticket);
-        }
-
-        // Cache miss: apply 2-hit scan resistance when both tiers are full.
-        if !cache_in_ram || !self.cache.lock().should_admit(id, nbytes) {
-            // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
-            return unsafe { self.stream_uncached_to_gpu(&backing, dst_gpu, stream, ticket_ring) };
-        }
-
-        // Read payload outside the cache lock (multi-threaded NVMe I/O).
-        let mut staging = vec![0u8; nbytes];
-        self.read_backing_into(&backing, &mut staging)?;
-
-        let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> =
-            self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
-                match guard.insert_after_disk_read(id, &staging, allow_new_pinned)? {
-                    CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
-                    CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|src_host| {
-                        (
-                            PinnedCopy {
-                                id,
-                                dst_gpu,
-                                src_host,
-                                nbytes,
-                            },
-                            EntryReadPin::acquire(&self.cache, guard, id),
-                        )
-                    }))),
-                }
-            })?;
-
-        if let Some((copy, pin)) = pinned_dma {
-            // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` protects
-            // the pinned span until `submit_pinned_h2d_batch` attaches its lease.
-            return unsafe {
-                self.submit_pinned_h2d_batch(&[copy], vec![pin], stream, ticket_ring)
-            };
-        }
-        // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
-        unsafe { self.stream_slice_to_gpu(&staging, dst_gpu, stream, ticket_ring) }
+        let ticket_ring = self.ticket_ring(device_id)?;
+        // SAFETY: `[dst_gpu .. dst_gpu + weight_nbytes(id))` and `stream` belong to `device_id`
+        // until the returned ticket completes per caller contract.
+        unsafe { self.transfer_to_gpu_with_ring(id, dst_gpu, stream, &ticket_ring, cache_in_ram) }
     }
 
     /// Enqueue GPU transfers for every `(weight_id, dst_gpu)` pair in one call,
@@ -366,13 +418,15 @@ impl HostStore {
     /// `stream` before returning `Err` so callers may safely free destination buffers.
     ///
     /// # Safety
-    /// Each `dst_gpu_ptrs[i]` must be a valid writable GPU buffer for `weight_nbytes(id)` bytes.
+    /// Each `dst_gpu_ptrs[i]` must be a valid writable GPU buffer for `weight_nbytes(id)` bytes
+    /// on `device_id` (or the active device when `device_id` is `None`) until the returned
+    /// ticket completes, and `stream` must belong to that device.
     pub unsafe fn transfer_batch_to_gpu(
         &self,
         weight_ids: &[WeightId],
         dst_gpu_ptrs: &[usize],
         stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
+        device_id: Option<i32>,
         cache_in_ram: bool,
     ) -> Result<u64> {
         if weight_ids.len() != dst_gpu_ptrs.len() {
@@ -382,8 +436,12 @@ impl HostStore {
                 dst_gpu_ptrs.len()
             )));
         }
-        self.validate_ticket_ring(ticket_ring)?;
-        let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
+        let dev = self.resolve_device_id(device_id)?;
+        if weight_ids.is_empty() {
+            return Ok(0);
+        }
+        let ticket_ring = self.ticket_ring(Some(dev))?;
+        let mut sync_guard = StreamSyncGuard::new(&ticket_ring, stream);
         let mut last_ticket = 0u64;
         let mut i = 0usize;
         while i < weight_ids.len() {
@@ -420,7 +478,7 @@ impl HostStore {
                 // SAFETY: Every `PinnedCopy` passed `validate_gpu_range`, targets caller's
                 // valid GPU buffer, and is protected by a matching `EntryReadPin` in `pins`.
                 let t =
-                    unsafe { self.submit_pinned_h2d_batch(&copies, pins, stream, ticket_ring)? };
+                    unsafe { self.submit_pinned_h2d_batch(&copies, pins, stream, &ticket_ring)? };
                 if t != 0 {
                     sync_guard.arm();
                     last_ticket = last_ticket.max(t);
@@ -431,11 +489,11 @@ impl HostStore {
 
             // SAFETY: Caller guarantees `dst_gpu_ptrs[i]` is valid for `weight_ids[i]`'s size.
             let t = unsafe {
-                self.transfer_to_gpu(
+                self.transfer_to_gpu_with_ring(
                     weight_ids[i],
                     dst_gpu_ptrs[i],
                     stream,
-                    ticket_ring,
+                    &ticket_ring,
                     cache_in_ram,
                 )?
             };
@@ -463,17 +521,18 @@ impl HostStore {
     ///
     /// # Safety
     /// `[dst_gpu .. dst_gpu + dst_nbytes)` must be a valid, exclusively writable
-    /// GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
+    /// GPU allocation on `device_id` (or the active device when `device_id` is `None`)
+    /// until the returned ticket completes, and `stream` must belong to that device.
     pub unsafe fn transfer_region_to_gpu(
         &self,
         dst_gpu: usize,
         dst_nbytes: usize,
         targets: &[(WeightId, usize)],
         stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
+        device_id: Option<i32>,
         cache_in_ram: bool,
     ) -> Result<u64> {
-        self.validate_ticket_ring(ticket_ring)?;
+        let dev = self.resolve_device_id(device_id)?;
         if targets.is_empty() {
             return Ok(0);
         }
@@ -482,10 +541,11 @@ impl HostStore {
             return Ok(0);
         }
         validate_gpu_range(dst_gpu, dst_nbytes)?;
+        let ticket_ring = self.ticket_ring(Some(dev))?;
 
         // RAII guard guarantees `stream` is synchronized on both `Err` and panic unwind
         // once any DMA has been enqueued, so callers can safely release destination VRAM.
-        let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
+        let mut sync_guard = StreamSyncGuard::new(&ticket_ring, stream);
         let mut last_ticket = 0u64;
 
         let needs_staging = resolved.iter().any(|it| !it.is_pinned);
@@ -516,7 +576,7 @@ impl HostStore {
                         &resolved[i..j],
                         dst_gpu,
                         stream,
-                        ticket_ring,
+                        &ticket_ring,
                         cache_in_ram,
                         &mut sync_guard,
                     )?
@@ -529,11 +589,11 @@ impl HostStore {
                 // SAFETY: `[dst_gpu + first.offset .. +first.nbytes)` lies within
                 // caller's verified GPU region and is non-overlapping.
                 let t = unsafe {
-                    self.transfer_to_gpu(
+                    self.transfer_to_gpu_with_ring(
                         first.id,
                         dst_gpu + first.offset,
                         stream,
-                        ticket_ring,
+                        &ticket_ring,
                         cache_in_ram,
                     )?
                 };
@@ -581,7 +641,7 @@ impl HostStore {
                     batch_len,
                     dst_gpu + batch_base,
                     stream,
-                    ticket_ring,
+                    &ticket_ring,
                     |buf| {
                         let mut prev_end = 0usize;
                         for it in batch_slice {
@@ -628,21 +688,64 @@ impl HostStore {
 
     // --- Layer 3: GPU DMA & staging transport (lock-free during DMA/I/O) ----
 
-    fn validate_ticket_ring(&self, ticket_ring: &TicketRing) -> Result<()> {
-        let rt = ticket_ring.runtime();
-        if rt.backend() != self.runtime.backend() {
-            return Err(LoaderError::InvalidArgument(format!(
-                "TicketRing backend {:?} does not match HostStore backend {:?}",
-                rt.backend(),
-                self.runtime.backend(),
-            )));
+    unsafe fn transfer_to_gpu_with_ring(
+        &self,
+        id: WeightId,
+        dst_gpu: usize,
+        stream: StreamHandle,
+        ticket_ring: &Arc<TicketRing>,
+        cache_in_ram: bool,
+    ) -> Result<u64> {
+        let reg = self.cache.lock().get_backing(id)?;
+        let nbytes = reg.nbytes();
+        if nbytes == 0 {
+            return Ok(0);
         }
-        if self.runtime.backend() == GpuBackendKind::Fake && !Arc::ptr_eq(&self.runtime, rt) {
-            return Err(LoaderError::InvalidArgument(
-                "TicketRing and HostStore must share the same FakeGpuRuntime instance".into(),
-            ));
+        validate_gpu_range(dst_gpu, nbytes)?;
+        // SAFETY: Caller guarantees `[dst_gpu .. dst_gpu + nbytes)` is a valid GPU allocation.
+        if let Some(ticket) = unsafe {
+            self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring, cache_in_ram)?
+        } {
+            return Ok(ticket);
         }
-        Ok(())
+
+        // Cache miss: apply 2-hit scan resistance when both tiers are full.
+        if !cache_in_ram || !self.cache.lock().should_admit(id, nbytes) {
+            // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
+            return unsafe { self.stream_uncached_to_gpu(&reg, dst_gpu, stream, ticket_ring) };
+        }
+
+        // Read payload outside the cache lock (multi-threaded NVMe I/O).
+        let mut staging = vec![0u8; nbytes];
+        self.read_backing_range_into(&reg, 0, &mut staging)?;
+
+        let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> =
+            self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+                match guard.insert_after_disk_read(id, &staging, allow_new_pinned)? {
+                    CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+                    CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|src_host| {
+                        (
+                            PinnedCopy {
+                                id,
+                                dst_gpu,
+                                src_host,
+                                nbytes,
+                            },
+                            EntryReadPin::acquire(&self.cache, guard, id),
+                        )
+                    }))),
+                }
+            })?;
+
+        if let Some((copy, pin)) = pinned_dma {
+            // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` protects
+            // the pinned span until `submit_pinned_h2d_batch` attaches its lease.
+            return unsafe {
+                self.submit_pinned_h2d_batch(&[copy], vec![pin], stream, ticket_ring)
+            };
+        }
+        // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
+        unsafe { self.stream_slice_to_gpu(&staging, dst_gpu, stream, ticket_ring) }
     }
 
     fn get_or_init_bounce(&self) -> Result<Option<Arc<BounceRing>>> {
@@ -710,14 +813,15 @@ impl HostStore {
         }
     }
 
-    /// Stream `total_len` bytes to `dst_gpu` in chunks using `BounceRing` if enabled,
+    /// Stream `total_len` bytes to `dst_gpu` in chunks using `bounce` when available,
     /// or a chunked pageable staging buffer + sync H2D otherwise.
     ///
     /// # Safety
     /// `[dst_gpu .. dst_gpu + total_len)` must be a valid writable GPU allocation on
     /// `ticket_ring`'s bound device until the returned ticket completes.
-    unsafe fn stage_all_to_gpu<F>(
+    unsafe fn stage_all_with_bounce<F>(
         &self,
+        bounce: Option<&BounceRing>,
         total_len: usize,
         dst_gpu: usize,
         stream: StreamHandle,
@@ -727,17 +831,16 @@ impl HostStore {
     where
         F: FnMut(usize, &mut [u8]) -> Result<()>,
     {
-        if let Some(bounce) = self.get_or_init_bounce()? {
-            // SAFETY: `[dst_gpu .. dst_gpu + total_len)` is valid per caller contract.
-            return unsafe {
-                bounce.stream_all(total_len, dst_gpu, stream, ticket_ring, fill_chunk)
-            };
-        }
-        let chunk_cap = self
-            .bounce_slot_bytes_cfg
-            .max(SPAN_ALIGNMENT)
-            .min(total_len);
-        let mut pageable_buf = vec![0u8; chunk_cap];
+        let chunk_cap = bounce.map_or_else(
+            || {
+                self.bounce_slot_bytes_cfg
+                    .max(SPAN_ALIGNMENT)
+                    .min(total_len)
+            },
+            BounceRing::slot_bytes,
+        );
+        let mut pageable_buf = Vec::new();
+        let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
         let mut pos = 0usize;
         let mut last_ticket = 0u64;
         while pos < total_len {
@@ -745,7 +848,7 @@ impl HostStore {
             // SAFETY: `[dst_gpu + pos .. +chunk_len)` lies inside caller's GPU buffer.
             last_ticket = unsafe {
                 self.stage_chunk_to_gpu(
-                    None,
+                    bounce,
                     &mut pageable_buf,
                     chunk_len,
                     dst_gpu + pos,
@@ -754,8 +857,10 @@ impl HostStore {
                     |buf| fill_chunk(pos, buf),
                 )?
             };
+            sync_guard.arm();
             pos += chunk_len;
         }
+        sync_guard.disarm();
         Ok(last_ticket)
     }
 
@@ -778,10 +883,17 @@ impl HostStore {
         if let Some(bounce) = self.get_or_init_bounce()? {
             // SAFETY: `[dst_gpu .. dst_gpu + src.len())` is valid per caller contract.
             unsafe {
-                bounce.stream_all(src.len(), dst_gpu, stream, ticket_ring, |pos, buf| {
-                    buf.copy_from_slice(&src[pos..pos + buf.len()]);
-                    Ok(())
-                })
+                self.stage_all_with_bounce(
+                    Some(&bounce),
+                    src.len(),
+                    dst_gpu,
+                    stream,
+                    ticket_ring,
+                    |pos, buf| {
+                        buf.copy_from_slice(&src[pos..pos + buf.len()]);
+                        Ok(())
+                    },
+                )
             }
         } else {
             // SAFETY: `[dst_gpu .. dst_gpu + src.len())` is valid per caller contract,
@@ -817,7 +929,7 @@ impl HostStore {
         // `EntryReadPin` releases on `Err` or panic unwind.
         let mut pin_sync = StreamSyncGuard::new(ticket_ring, stream);
         let ticket = {
-            let _dev = DeviceGuard::enter_optional(self.runtime.as_ref(), ticket_ring.device_id())?;
+            let _dev = DeviceGuard::enter(self.runtime.as_ref(), ticket_ring.device_id())?;
             for copy in copies {
                 // SAFETY: Caller guarantees `copy.dst_gpu` is a valid writable GPU buffer
                 // disjoint from `HostStore` slabs, `copy.src_host` is protected by `pins`
@@ -946,67 +1058,27 @@ impl HostStore {
 
     unsafe fn stream_uncached_to_gpu(
         &self,
-        backing: &WeightBacking,
+        reg: &RegisteredWeight,
         dst_gpu: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
-        match backing {
-            WeightBacking::File { fp, layout, nbytes } => {
-                self.cache.lock().record_stats(0, 0, 1);
-                // SAFETY: `[dst_gpu .. dst_gpu + *nbytes)` is valid per caller contract.
-                unsafe {
-                    self.stage_all_to_gpu(*nbytes, dst_gpu, stream, ticket_ring, |pos, buf| {
-                        self.reader.read_layout_range(fp, layout, pos, buf)
-                    })
-                }
-            }
-            WeightBacking::Memory(bytes) => {
-                self.cache.lock().record_stats(0, 0, 1);
-                // SAFETY: `[dst_gpu .. dst_gpu + bytes.len())` is valid per caller contract.
-                unsafe { self.stream_slice_to_gpu(bytes, dst_gpu, stream, ticket_ring) }
-            }
-            WeightBacking::PackedRecord {
-                record_stride,
-                fields,
-            } => {
-                let (_, full_tight_cover) = validate_packed_fields(*record_stride, fields)?;
-                self.cache.lock().record_stats(0, 0, 1);
-                // SAFETY: `[dst_gpu .. dst_gpu + *record_stride)` is valid per caller contract.
-                unsafe {
-                    self.stage_all_to_gpu(
-                        *record_stride,
-                        dst_gpu,
-                        stream,
-                        ticket_ring,
-                        |pos, buf| {
-                            let len = buf.len();
-                            if pos.checked_add(len).is_none() {
-                                return Err(LoaderError::InvalidArgument(
-                                    "packed record window overflowed".into(),
-                                ));
-                            }
-                            let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
-                            lower_packed_fields_range(
-                                fields,
-                                full_tight_cover,
-                                pos,
-                                buf,
-                                0,
-                                len,
-                                &mut mem_copies,
-                                &mut file_reads,
-                            );
-                            // SAFETY: `fields` outlives `parallel_memcpy_into`; spans are disjoint.
-                            parallel_memcpy_into(buf, &mem_copies)?;
-                            if !file_reads.is_empty() {
-                                self.reader.read_scatter_ranges(buf, &file_reads)?;
-                            }
-                            Ok(())
-                        },
-                    )
-                }
-            }
+        self.cache.lock().record_stats(0, 0, 1);
+        if let WeightBacking::Memory(bytes) = &reg.backing {
+            // SAFETY: `[dst_gpu .. dst_gpu + bytes.len())` is valid per caller contract.
+            return unsafe { self.stream_slice_to_gpu(bytes, dst_gpu, stream, ticket_ring) };
+        }
+        let bounce = self.get_or_init_bounce()?;
+        // SAFETY: `[dst_gpu .. dst_gpu + reg.nbytes())` is valid per caller contract.
+        unsafe {
+            self.stage_all_with_bounce(
+                bounce.as_deref(),
+                reg.nbytes(),
+                dst_gpu,
+                stream,
+                ticket_ring,
+                |pos, buf| self.read_backing_range_into(reg, pos, buf),
+            )
         }
     }
 
@@ -1131,7 +1203,7 @@ impl HostStore {
         for it in fallbacks {
             // SAFETY: `[dst_gpu + it.offset .. +it.nbytes)` lies inside caller's GPU region.
             let t = unsafe {
-                self.transfer_to_gpu(
+                self.transfer_to_gpu_with_ring(
                     it.id,
                     dst_gpu + it.offset,
                     stream,
@@ -1147,18 +1219,23 @@ impl HostStore {
         Ok(last_ticket)
     }
 
-    fn read_backing_into(&self, backing: &WeightBacking, dst: &mut [u8]) -> Result<()> {
+    fn read_backing_range_into(
+        &self,
+        reg: &RegisteredWeight,
+        src_off: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
         let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
         lower_backing_range(
-            backing,
-            0,
+            reg,
+            src_off,
             dst,
             0,
-            backing.nbytes(),
+            dst.len(),
             &mut mem_copies,
             &mut file_reads,
         )?;
-        // SAFETY: `backing` outlives `parallel_memcpy_into`; spans are validated disjoint.
+        // SAFETY: `reg` outlives `parallel_memcpy_into`; spans were validated disjoint at registration.
         unsafe { parallel_memcpy_into(dst, &mem_copies)? };
         if !file_reads.is_empty() {
             self.reader.read_scatter_ranges(dst, &file_reads)?;
@@ -1251,7 +1328,7 @@ fn read_ranges_gpu_api_free(
 
     let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
     let mut mem_copies: Vec<MemCopySpan> = Vec::new();
-    let mut misses: Vec<(WeightBacking, usize, usize, usize)> = Vec::new();
+    let mut misses: Vec<(RegisteredWeight, usize, usize, usize)> = Vec::new();
     let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
 
@@ -1310,9 +1387,9 @@ fn read_ranges_gpu_api_free(
     check_disjoint_ranges(&mut dst_ranges, "read_cpu_ranges")?;
 
     let mut file_reads: Vec<FileReadRange<'_>> = Vec::new();
-    for (backing, src_off, dst_off, len) in &misses {
+    for (reg, src_off, dst_off, len) in &misses {
         lower_backing_range(
-            backing,
+            reg,
             *src_off,
             dst,
             *dst_off,
@@ -1382,10 +1459,9 @@ fn packed_field_actual_len(field: &PackedField) -> usize {
 }
 
 /// Validate all `PackedField` ranges against `record_stride` and reject overlaps.
-/// Returns `(sorted_disjoint, full_tight_cover)`.
-fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Result<(bool, bool)> {
+/// Returns `true` iff sorted disjoint fields tightly cover `[0..record_stride)` with no gaps.
+fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Result<bool> {
     let (mut prev_end, mut sorted_disjoint, mut full_tight_cover) = (0usize, true, true);
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for f in fields {
         let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
             LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
@@ -1408,23 +1484,19 @@ fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Resul
         }
         full_tight_cover &= f.record_offset == prev_end && actual == f.nbytes;
         prev_end = prev_end.max(end);
-        if actual > 0 {
-            ranges.push((f.record_offset, f.record_offset + actual));
-        }
     }
     full_tight_cover &= sorted_disjoint && prev_end == record_stride;
-    if !sorted_disjoint && ranges.len() > 1 {
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        for w in ranges.windows(2) {
-            if w[0].1 > w[1].0 {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "overlapping packed field ranges [{}..{}) and [{}..{})",
-                    w[0].0, w[0].1, w[1].0, w[1].1
-                )));
-            }
-        }
+    if !sorted_disjoint {
+        let mut ranges: Vec<(usize, usize)> = fields
+            .iter()
+            .filter_map(|f| {
+                let actual = packed_field_actual_len(f);
+                (actual > 0).then_some((f.record_offset, f.record_offset + actual))
+            })
+            .collect();
+        check_disjoint_ranges(&mut ranges, "packed record fields")?;
     }
-    Ok((sorted_disjoint, full_tight_cover))
+    Ok(full_tight_cover)
 }
 
 type FileReadRange<'a> = (
@@ -1436,53 +1508,10 @@ type FileReadRange<'a> = (
     bool,
 );
 
-#[allow(clippy::too_many_arguments)]
-fn lower_packed_fields_range<'a>(
-    fields: &'a [PackedField],
-    full_tight_cover: bool,
-    src_off: usize,
-    dst: &mut [u8],
-    dst_off: usize,
-    len: usize,
-    mem_copies: &mut Vec<MemCopySpan>,
-    file_reads: &mut Vec<FileReadRange<'a>>,
-) {
-    let win_end = src_off + len;
-    if !full_tight_cover {
-        dst[dst_off..dst_off + len].fill(0);
-    }
-    for f in fields {
-        let actual = packed_field_actual_len(f);
-        if actual == 0 {
-            continue;
-        }
-        let (f_start, f_end) = (f.record_offset, f.record_offset + actual);
-        if f_end > src_off && f_start < win_end {
-            let lo = src_off.max(f_start);
-            let hi = win_end.min(f_end);
-            let (take, in_field, in_dst) = (hi - lo, lo - f_start, dst_off + (lo - src_off));
-            match &f.source {
-                PackedFieldSource::Memory(src) => {
-                    // SAFETY: `in_field + take <= actual == src.len()`; `fields` outlives copy.
-                    let ptr = SendConstPtr(unsafe { src.as_ptr().add(in_field) });
-                    mem_copies.push(MemCopySpan {
-                        src: ptr,
-                        dst_off: in_dst,
-                        len: take,
-                    });
-                }
-                PackedFieldSource::File { fp, layout, .. } => {
-                    file_reads.push((fp.as_ref(), layout, in_field, in_dst, take, false));
-                }
-            }
-        }
-    }
-}
-
-/// Lower logical byte range `[src_off..src_off + len)` of `backing` into `mem_copies` and
+/// Lower logical byte range `[src_off..src_off + len)` of `reg` into `mem_copies` and
 /// `file_reads` targeting `dst[dst_off..dst_off + len]`, zeroing uncovered `PackedRecord` padding.
 fn lower_backing_range<'a>(
-    backing: &'a WeightBacking,
+    reg: &'a RegisteredWeight,
     src_off: usize,
     dst: &mut [u8],
     dst_off: usize,
@@ -1493,10 +1522,10 @@ fn lower_backing_range<'a>(
     let src_end = src_off
         .checked_add(len)
         .ok_or_else(|| LoaderError::InvalidArgument("backing source offset overflowed".into()))?;
-    if src_end > backing.nbytes() {
+    if src_end > reg.nbytes() {
         return Err(LoaderError::InvalidArgument(format!(
             "source slice [{src_off}..{src_end}) exceeds backing length {}",
-            backing.nbytes()
+            reg.nbytes()
         )));
     }
     let dst_end = dst_off.checked_add(len).ok_or_else(|| {
@@ -1511,7 +1540,7 @@ fn lower_backing_range<'a>(
     if len == 0 {
         return Ok(());
     }
-    match backing {
+    match &reg.backing {
         WeightBacking::File { fp, layout, nbytes } => {
             file_reads.push((
                 fp.as_ref(),
@@ -1523,7 +1552,7 @@ fn lower_backing_range<'a>(
             ));
         }
         WeightBacking::Memory(src) => {
-            // SAFETY: `src_off + len <= src.len()` checked by caller; `backing` outlives copy.
+            // SAFETY: `src_off + len <= src.len()` checked by caller; `reg` outlives copy.
             let ptr = SendConstPtr(unsafe { src.as_ptr().add(src_off) });
             mem_copies.push(MemCopySpan {
                 src: ptr,
@@ -1531,21 +1560,37 @@ fn lower_backing_range<'a>(
                 len,
             });
         }
-        WeightBacking::PackedRecord {
-            record_stride,
-            fields,
-        } => {
-            let (_, full_tight_cover) = validate_packed_fields(*record_stride, fields)?;
-            lower_packed_fields_range(
-                fields,
-                full_tight_cover,
-                src_off,
-                dst,
-                dst_off,
-                len,
-                mem_copies,
-                file_reads,
-            );
+        WeightBacking::PackedRecord { fields, .. } => {
+            if !reg.packed_full_tight_cover {
+                dst[dst_off..dst_off + len].fill(0);
+            }
+            for f in fields {
+                let actual = packed_field_actual_len(f);
+                if actual == 0 {
+                    continue;
+                }
+                let (f_start, f_end) = (f.record_offset, f.record_offset + actual);
+                if f_end > src_off && f_start < src_end {
+                    let lo = src_off.max(f_start);
+                    let hi = src_end.min(f_end);
+                    let (take, in_field, in_dst) =
+                        (hi - lo, lo - f_start, dst_off + (lo - src_off));
+                    match &f.source {
+                        PackedFieldSource::Memory(src) => {
+                            // SAFETY: `in_field + take <= actual == src.len()`; `reg` outlives copy.
+                            let ptr = SendConstPtr(unsafe { src.as_ptr().add(in_field) });
+                            mem_copies.push(MemCopySpan {
+                                src: ptr,
+                                dst_off: in_dst,
+                                len: take,
+                            });
+                        }
+                        PackedFieldSource::File { fp, layout, .. } => {
+                            file_reads.push((fp.as_ref(), layout, in_field, in_dst, take, false));
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())

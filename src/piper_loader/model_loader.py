@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -28,7 +27,7 @@ from ._packing import (
     require_finite_float,
     require_nonneg_int,
     require_pos_int,
-    set_targets,
+    run_best_effort,
     validate_id_tensor,
 )
 from ._slice_pool import (
@@ -36,7 +35,9 @@ from ._slice_pool import (
     _SliceEntry,
     _SlicePool,
     build_slice_pools,
+    install_slice_views,
     plan_pool_budgets,
+    restore_slice_meta,
     validate_pinned_slices,
 )
 from ._table_pool import (
@@ -54,7 +55,7 @@ from .adapters import (
     release_adapter_plan,
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
-from .host_store import HostStore, TicketRing, resolve_device, resolve_ticket_ring
+from .host_store import HostStore, resolve_device
 
 WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
 _OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tbl", idx)
@@ -70,18 +71,6 @@ class ModelLoaderStats:
     misses: int
     prefetches: int
     evictions: int
-
-
-def _close_all_best_effort(objs: Iterable[_SlicePool | _TablePool]) -> None:
-    first_err: BaseException | None = None
-    for obj in objs:
-        try:
-            obj.close()
-        except BaseException as exc:
-            if first_err is None:
-                first_err = exc
-    if first_err is not None:
-        raise first_err
 
 
 def _iter_unwrapped_modules(root: nn.Module) -> Iterator[tuple[str, nn.Module]]:
@@ -249,7 +238,6 @@ class ModelLoader:
         max_active: int = 8,
         pinned_slices: Sequence[int] = (),
         table_cache_bytes: int = 0,
-        tickets: TicketRing | None = None,
         streaming_slots_per_layout: int = _DEFAULT_STREAMING_SLOTS_PER_LAYOUT,
     ) -> None:
         self._streaming_slots_per_layout = require_pos_int(
@@ -263,12 +251,14 @@ class ModelLoader:
         self.model = unwrap_module(model)
         self.host = host
         self.device = resolve_device(device)
-        self.tickets = resolve_ticket_ring(host, self.device, tickets)
+        if host.runtime.backend == "fake" and self.device.type == "cuda":
+            raise ValueError(
+                f"ModelLoader cannot target CUDA/HIP device {self.device} on a fake HostStore."
+            )
 
         self._blocks = _BlockPool(
             host,
             self.device,
-            self.tickets,
             streaming_slots_per_layout=self._streaming_slots_per_layout,
         )
         self._slice_pools: list[_SlicePool] = []
@@ -282,8 +272,6 @@ class ModelLoader:
 
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._loaded = self._closed = False
-        self._slice_lock = threading.Lock()
-        self._active_slice_depth = 0
 
         try:
             self._bind_model(
@@ -296,13 +284,12 @@ class ModelLoader:
                 table_cache_bytes=resolved_table_cache,
             )
         except BaseException:
+            steps = [p.close for p in self._slice_pools]
+            if self._table_pool is not None:
+                steps.append(self._table_pool.close)
+            steps.append(self._blocks.unregister_owned_mem)
             with contextlib.suppress(BaseException):
-                _close_all_best_effort(self._slice_pools)
-            with contextlib.suppress(BaseException):
-                if self._table_pool is not None:
-                    self._table_pool.close()
-            with contextlib.suppress(BaseException):
-                self._blocks.unregister_owned_mem()
+                run_best_effort(steps)
             self._closed = True
             raise
 
@@ -450,7 +437,6 @@ class ModelLoader:
         self._slice_pools, self._slices_by_mod_id, self._slice_param_names = build_slice_pools(
             self.host,
             self.device,
-            self.tickets,
             expanded_slices,
             slice_entries,
             max_active=max_active,
@@ -496,7 +482,6 @@ class ModelLoader:
         pool = _TablePool(
             self.host,
             self.device,
-            self.tickets,
             validated,
             table_cache_bytes=table_cache_bytes,
             direct_io=self.host._direct_io,
@@ -587,9 +572,7 @@ class ModelLoader:
     def _require_idle(self, op: str) -> None:
         if self._blocks.has_active_stream():
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
-        with self._slice_lock:
-            slice_active = self._active_slice_depth > 0
-        if slice_active:
+        if any(p.has_active_stream for p in self._slice_pools):
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_slices() is active.")
         if self._table_pool is not None and self._table_pool.has_active_stream:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_rows() is active.")
@@ -613,15 +596,10 @@ class ModelLoader:
         k = self._blocks.plan_pinned_count(vram_bytes - slices_min - tables_min)
         rem_after_blocks = vram_bytes - self._blocks.vram_for(k) - tables_min
         pool_plans = plan_pool_budgets(self._slice_pools, rem_after_blocks)
-        if any(plan is not None for plan in pool_plans):
-            if self.device.type not in ("cuda", "meta"):
-                raise ValueError(
-                    f"Offloaded offload_slices requires a CUDA/ROCm GPU or meta device; got {self.device}."
-                )
-            if self.device.type == "cuda" and not self.host.runtime.supports_host_func:
-                raise RuntimeError(
-                    "Offloaded offload_slices requires GpuRuntime.supports_host_func."
-                )
+        for pool, plan in zip(self._slice_pools, pool_plans, strict=True):
+            if plan is not None:
+                pool.validate_offload_device()
+                break
         slice_used = sum(
             p.vram_for(plan) for p, plan in zip(self._slice_pools, pool_plans, strict=True)
         )
@@ -647,61 +625,33 @@ class ModelLoader:
             pool = self._slice_pools[i]
             pool.load(pool_plans[i], cache_in_ram=cache_in_ram)
             loaded_pools.add(id(pool))
-        with torch.inference_mode(False):
-            for binding in self._slices_by_mod_id.values():
-                if id(binding.pool) not in loaded_pools:
-                    continue
-                views = binding.pool.views_for(binding.span)
-                for rel_name, targets, _, _ in binding.rel_targets:
-                    set_targets(targets, views[rel_name])
-
-    def _restore_slices_meta(self, pool_ids: set[int] | None = None) -> None:
-        if not self._slices_by_mod_id:
-            return
-        with torch.inference_mode(False):
-            for binding in self._slices_by_mod_id.values():
-                if pool_ids is not None and id(binding.pool) not in pool_ids:
-                    continue
-                for _, targets, shape, dtype in binding.rel_targets:
-                    set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
+        install_slice_views(self._slices_by_mod_id.values(), loaded_pools)
 
     def _quiesce_gpu(self) -> None:
         # Close GraphStagers first (device-synchronizes & drains Host-Node callbacks),
-        # then sync streams and tickets before freeing streaming slots.
-        self._blocks.close_graph_stager()
+        # then sync streams and tickets before freeing streaming slots. Isolate each
+        # independent sync step so one failure never skips pending-ticket draining.
+        steps = [self._blocks.close_graph_stager]
         if self._table_pool is not None:
-            self._table_pool.close_graph_stager()
-            self._table_pool.clear_idle_staging()
-        if self.device.type == "cuda":
-            with torch.cuda.device(self.device):
-                for pool in self._slice_pools:
-                    pool.sync_streams()
-        self._blocks.quiesce_streams()
-        self._blocks.clear_streaming_slots()
+            steps.extend((self._table_pool.close_graph_stager, self._table_pool.clear_idle_staging))
+        for pool in self._slice_pools:
+            steps.append(pool.sync_streams)
+        steps.append(self._blocks.quiesce_streams)
+        try:
+            run_best_effort(steps)
+        finally:
+            self._blocks.clear_streaming_slots()
 
     def _cleanup_gpu_state(self) -> None:
-        first_err: BaseException | None = None
-        try:
-            self._quiesce_gpu()
-        except BaseException as exc:
-            first_err = exc
-        self._blocks.unload_units()
-        for pool in self._slice_pools:
-            try:
-                pool.unload()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        self._restore_slices_meta()
+        steps = [self._quiesce_gpu, self._blocks.unload_units, *(p.unload for p in self._slice_pools)]
+        if self._slices_by_mod_id:
+            steps.append(lambda: restore_slice_meta(self._slices_by_mod_id.values()))
         if self._table_pool is not None:
-            try:
-                self._table_pool.unload()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        self._loaded = False
-        if first_err is not None:
-            raise first_err
+            steps.append(self._table_pool.unload)
+        try:
+            run_best_effort(steps)
+        finally:
+            self._loaded = False
 
     def _release_current_adapter_plan(self) -> None:
         plan = self._adapter_plan
@@ -806,7 +756,9 @@ class ModelLoader:
             if changed_pools:
                 for i in changed_pools:
                     self._slice_pools[i].unload()
-                self._restore_slices_meta({id(self._slice_pools[i]) for i in changed_pools})
+                restore_slice_meta(
+                    self._slices_by_mod_id.values(), {id(self._slice_pools[i]) for i in changed_pools}
+                )
             self._blocks.resize_units(
                 old_k,
                 new_k,
@@ -872,22 +824,16 @@ class ModelLoader:
         self._require_idle("set_adapters")
         old_plan = self._adapter_plan
         new_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
-        if not new_plan_created and not self._blocks.has_dirty_resident_params:
+        if not new_plan_created and not self._blocks.needs_adapter_refresh:
             return
-        had_stager = self._loaded and self._blocks.has_graph_stager
         try:
-            if had_stager:
-                self._blocks.close_graph_stager()
-            elif self._loaded and self._blocks.is_offloaded:
-                self._blocks.quiesce_streams(invalidate_slots=True)
-            if self._loaded and self._blocks.has_resident_slots:
-                self._blocks.refresh_resident_adapters(
-                    new_plan,
-                    old_plan.affected_params | new_plan.affected_params,
-                    cache_in_ram=cache_in_ram,
-                )
+            self._blocks.apply_adapter_change(
+                new_plan,
+                old_plan.affected_params | new_plan.affected_params,
+                loaded=self._loaded,
+                cache_in_ram=cache_in_ram,
+            )
             self._adapter_plan = new_plan
-            self._blocks.clear_dirty_resident_params()
             if new_plan_created:
                 release_adapter_plan(old_plan, self.host)
         except BaseException:
@@ -895,16 +841,13 @@ class ModelLoader:
                 with contextlib.suppress(BaseException):
                     release_adapter_plan(new_plan, self.host)
             raise
-        finally:
-            if had_stager and self._loaded:
-                self._blocks.restore_graph_stager_if_needed()
 
     def unload(self) -> None:
         """Free all GPU weight buffers, release idle table staging/VRAM, and restore `meta`."""
         if self._closed:
             return
         self._require_idle("unload")
-        if self._loaded:
+        if self._loaded or self._blocks.has_unquiesced_state:
             self._cleanup_gpu_state()
         elif self._table_pool is not None:
             self._table_pool.unload()
@@ -912,30 +855,18 @@ class ModelLoader:
     def close(self) -> None:
         """Unload GPU buffers, close `offload_tables`, and unregister private CPU weight IDs."""
         self._require_idle("close")
-        first_err: BaseException | None = None
-        was_loaded = self._loaded
-        if was_loaded:
-            try:
-                self._cleanup_gpu_state()
-            except BaseException as exc:
-                first_err = exc
+        cleaned_gpu = self._loaded or self._blocks.has_unquiesced_state
+        steps = [self._cleanup_gpu_state] if cleaned_gpu else []
         if not self._closed:
             table_pool = self._table_pool
-            for cleanup in (
-                self._blocks.close_graph_stager,
-                lambda: _close_all_best_effort(self._slice_pools),
-                lambda: table_pool.close(already_unloaded=was_loaded) if table_pool is not None else None,
-                self._release_current_adapter_plan,
-                self._blocks.unregister_owned_mem,
-            ):
-                try:
-                    cleanup()
-                except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
+            steps.extend((self._blocks.close_graph_stager, *(p.close for p in self._slice_pools)))
+            if table_pool is not None:
+                steps.append(lambda: table_pool.close(already_unloaded=cleaned_gpu))
+            steps.extend((self._release_current_adapter_plan, self._blocks.unregister_owned_mem))
+        try:
+            run_best_effort(steps)
+        finally:
             self._closed = True
-        if first_err is not None:
-            raise first_err
 
     def __del__(self) -> None:
         if getattr(self, "_closed", True):
@@ -943,40 +874,21 @@ class ModelLoader:
         self._closed = True
         # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
         blocks = getattr(self, "_blocks", None)
-        block_stager, block_wids = (
-            blocks.take_gc_cleanup() if blocks is not None else (None, [])
-        )
+        if blocks is not None:
+            blocks.gc_close()
         tpool = getattr(self, "_table_pool", None)
-        table_stager, table_raw, table_wids = (
-            tpool.take_gc_cleanup() if tpool is not None else (None, None, [])
-        )
-        closables = [
-            block_stager,
-            table_stager,
-            *list(getattr(self, "_slice_pools", ())),
-            table_raw,
-        ]
-        tickets = getattr(self, "tickets", None)
-        if getattr(self, "_loaded", False) and tickets is not None:
-            try:  # noqa: SIM105
-                tickets.sync_all()
-            except Exception:
-                pass
-        for obj in closables:
-            if obj is not None:
+        if tpool is not None:
+            tpool.gc_close()
+        for pool in list(getattr(self, "_slice_pools", ())):
+            pool.gc_close()
+        host = getattr(self, "host", None)
+        plan = getattr(self, "_adapter_plan", None)
+        if host is not None and plan is not None:
+            for wid in list(getattr(plan, "owned_mem_wids", ())):
                 try:  # noqa: SIM105
-                    obj.close()
+                    host._unregister(wid)
                 except Exception:
                     pass
-        host = getattr(self, "host", None)
-        if host is None:
-            return
-        plan = getattr(self, "_adapter_plan", None)
-        for wid in list(getattr(plan, "owned_mem_wids", ())) + block_wids + table_wids:
-            try:  # noqa: SIM105
-                host.unregister(wid)
-            except Exception:
-                pass
 
     def __enter__(self) -> Self:
         self._require_open("__enter__")
@@ -1013,57 +925,42 @@ class ModelLoader:
             yield
 
 
-def _normalize_prefetch(
-    prefetch: nn.Module | Sequence[nn.Module] | None,
+def _normalize_module_targets(
+    raw: nn.Module | nn.ModuleList | Sequence[nn.Module] | None,
+    *,
+    label: str,
+    allow_module_list: bool,
+    first_only: bool = False,
 ) -> tuple[nn.Module, ...]:
-    if prefetch is None:
+    if raw is None:
         return ()
-    if isinstance(prefetch, nn.ModuleList):
-        raise TypeError(
-            "use(..., prefetch=...) does not accept nn.ModuleList directly; pass a "
-            "list/tuple of modules (e.g. [blocks[0], other]) or use stream(..., next=blocks)."
-        )
-    if isinstance(prefetch, nn.Module):
-        return (prefetch,)
-    if isinstance(prefetch, Sequence) and not isinstance(prefetch, (str, bytes)):
+    if isinstance(raw, nn.ModuleList):
+        if not allow_module_list:
+            raise TypeError(
+                f"{label} does not accept nn.ModuleList directly; pass a "
+                "list/tuple of modules (e.g. [blocks[0], other]) or use stream(..., next=blocks)."
+            )
+        return (raw[0],) if len(raw) > 0 else ()
+    if isinstance(raw, nn.Module):
+        return (raw,)
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = raw[:1] if first_only else raw
         out: list[nn.Module] = []
-        for idx, item in enumerate(prefetch):
+        for idx, item in enumerate(items):
             if isinstance(item, nn.ModuleList) or not isinstance(item, nn.Module):
+                pos = "first item" if first_only else f"item {idx}"
                 raise TypeError(
-                    f"use(..., prefetch=...) item {idx} must be an nn.Module (not nn.ModuleList); "
+                    f"{label} {pos} must be an nn.Module (not nn.ModuleList); "
                     f"got {type(item).__name__}."
                 )
             out.append(item)
         return tuple(out)
-    raise TypeError(
-        "use(..., prefetch=...) requires an nn.Module or Sequence[nn.Module] "
-        f"(got {type(prefetch).__name__}); one-shot iterators are not allowed."
+    allowed = (
+        "an nn.Module, nn.ModuleList, or Sequence[nn.Module]"
+        if allow_module_list
+        else "an nn.Module or Sequence[nn.Module]"
     )
-
-
-def _resolve_next_target(
-    nxt: nn.Module | nn.ModuleList | Sequence[nn.Module] | None,
-) -> nn.Module | None:
-    if nxt is None:
-        return None
-    if isinstance(nxt, nn.ModuleList):
-        return nxt[0] if len(nxt) > 0 else None
-    if isinstance(nxt, nn.Module):
-        return nxt
-    if isinstance(nxt, Sequence) and not isinstance(nxt, (str, bytes)):
-        if len(nxt) == 0:
-            return None
-        first = nxt[0]
-        if isinstance(first, nn.ModuleList) or not isinstance(first, nn.Module):
-            raise TypeError(
-                "stream(..., next=...) first item must be an nn.Module (not nn.ModuleList); "
-                f"got {type(first).__name__}."
-            )
-        return first
-    raise TypeError(
-        "stream(..., next=...) requires an nn.Module, nn.ModuleList, or Sequence[nn.Module] "
-        f"(got {type(nxt).__name__}); one-shot iterators are not allowed."
-    )
+    raise TypeError(f"{label} requires {allowed} (got {type(raw).__name__}); one-shot iterators are not allowed.")
 
 
 @contextlib.contextmanager
@@ -1080,7 +977,9 @@ def use(
     of modules to best-effort prefetch in order without evicting earlier targets in the
     same call. `nn.ModuleList` is rejected to avoid ambiguity with `stream(..., next=...)`.
     """
-    prefetch_mods = _normalize_prefetch(prefetch)
+    prefetch_mods = _normalize_module_targets(
+        prefetch, label="use(..., prefetch=...)", allow_module_list=False
+    )
     if loader is None:
         yield
         return
@@ -1096,7 +995,10 @@ def stream[T: nn.Module](
     cache_in_ram: bool = True,
 ) -> Iterator[T]:
     """Yield `blocks` in order, staging non-resident blocks and prefetching the next."""
-    tail_prefetch = _resolve_next_target(next)
+    tail_targets = _normalize_module_targets(
+        next, label="stream(..., next=...)", allow_module_list=True, first_only=True
+    )
+    tail_prefetch = tail_targets[0] if tail_targets else None
     if loader is None:
         yield from blocks
         return
@@ -1174,27 +1076,15 @@ def stream_slices(
     binding = loader._slices_by_mod_id.get(id(raw))
     if binding is None:
         raise ValueError(f"Module {type(raw).__name__} is not registered in offload_slices.")
-    if torch.compiler.is_compiling():
-        yield from binding.pool.stream_slices(binding.span, ids, promote=promote)
-        return
-    with loader._slice_lock:
-        loader._active_slice_depth += 1
-    try:
-        yield from binding.pool.stream_slices(binding.span, ids, promote=promote)
-    finally:
-        with loader._slice_lock:
-            loader._active_slice_depth -= 1
+    yield from binding.pool.stream_slices(binding.span, ids, promote=promote)
 
 
 def _resolve_table_target(
     loader: ModelLoader, module: nn.Module
 ) -> tuple[_TableEntry | None, nn.Module]:
     raw = unwrap_module(module)
-    if loader._table_pool is not None:
-        try:
-            return loader._table_pool.resolve_entry(raw), raw
-        except ValueError:
-            pass
+    if loader._table_pool is not None and (entry := loader._table_pool.get_entry(raw)) is not None:
+        return entry, raw
     if id(raw) not in loader._known_model_mods:
         raise ValueError(
             f"Module {type(raw).__name__} does not belong to this ModelLoader's model."
@@ -1251,6 +1141,7 @@ def lookup_rows(
     ids: torch.Tensor,
 ) -> torch.Tensor:
     """Materialize a single table's rows (resident or `offload_tables`, eager or CUDA Graph)."""
+    validate_table_ids(ids)
     if loader is None:
         return eval_standalone_table_module(unwrap_module(table), ids)
     loader._require_open("lookup_rows")

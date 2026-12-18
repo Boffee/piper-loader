@@ -16,9 +16,23 @@ from piper_kernels.weights import QuantizedWeight, SlotSpan
 from torch import nn
 
 from . import _core
-from ._packing import ParamTarget, packed_field_offsets, require_nonneg_int, set_targets
+from ._packing import (
+    ParamTarget,
+    packed_field_offsets,
+    require_nonneg_int,
+    run_best_effort,
+    set_targets,
+)
 from .checkpoint import FileSlice, QuantizedSpec, read_bounded_cpu_slot
-from .host_store import HostStore, TicketRing, current_stream_handle
+from .host_store import (
+    HostStore,
+    _BounceStager,
+    _StreamPair,
+    device_ctx,
+    tensor_to_bytes,
+    transfer_tensors,
+    unregister_wids,
+)
 from .quantized import (
     RegisteredQuantized,
     allocate_quantized_buffers,
@@ -108,22 +122,11 @@ class _TableGpuSlot:
     has_reader: bool = False
 
 
-def _check_strided_storage(tensor: torch.Tensor, name: str) -> None:
-    if tensor.layout != torch.strided or tensor.is_nested:
-        raise ValueError(f"{name} tensor must be a dense strided tensor.")
-    if tensor.numel() > 0:
-        max_elem = tensor.storage_offset() + sum(
-            (dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride(), strict=True)
-        )
-        end_byte = (max_elem + 1) * tensor.element_size()
-        if end_byte > tensor.untyped_storage().nbytes():
-            raise ValueError(f"{name} tensor storage is smaller than its logical view.")
-
-
 def validate_table_ids(ids: object) -> torch.Tensor:
     if not isinstance(ids, torch.Tensor) or isinstance(ids, QuantizedWeight):
         raise TypeError(f"ids must be a plain integer torch.Tensor; got {type(ids).__name__}.")
-    _check_strided_storage(ids, "ids")
+    if ids.layout != torch.strided or ids.is_nested:
+        raise ValueError("ids tensor must be a dense strided tensor.")
     if ids.dtype not in _INT_INDEX_DTYPES:
         raise TypeError(f"ids must have an integer dtype; got {ids.dtype}.")
     return ids
@@ -138,6 +141,8 @@ def _normalize_cpu_ids_flat(ids: torch.Tensor) -> torch.Tensor:
         and not flat.is_neg()
         and (flat.nbytes == 0 or flat.data_ptr() % 8 == 0)
     ):
+        if flat.nbytes > 0 and flat.storage_offset() * 8 + flat.nbytes > flat.untyped_storage().nbytes():
+            raise ValueError("table ids tensor exceeds backing storage size.")
         return flat
     cpu = flat.to(device="cpu", dtype=torch.int64)
     if cpu.is_neg():
@@ -259,7 +264,6 @@ def eval_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tenso
 
 def eval_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> torch.Tensor:
     """Evaluate an unbound resident table module when `loader is None` or outside `offload_tables`."""
-    validate_table_ids(ids)
     if isinstance(module, nn.Embedding):
         return eval_resident_weight(module.weight, ids)
     tensors = [
@@ -278,12 +282,7 @@ def eval_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> torch.
 
 def _shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tuple[object, ...]:
     return tuple(
-        (
-            k,
-            str(v.dtype),
-            tuple(v.shape),
-            bytes(v.detach().cpu().contiguous().reshape(-1).view(torch.uint8).tolist()),
-        )
+        (k, str(v.dtype), tuple(v.shape), tensor_to_bytes(v))
         for k, v in sorted(shared_cpu.items())
     )
 
@@ -368,7 +367,6 @@ class _TablePool:
         self,
         host: HostStore,
         device: torch.device,
-        tickets: TicketRing | None,
         entries_spec: Sequence[
             tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
         ],
@@ -381,7 +379,6 @@ class _TablePool:
             raise ValueError("table_cache_bytes exceeds isize::MAX")
         self.host = host
         self.device = device
-        self.tickets = None if device.type == "meta" else tickets
 
         self._entries: list[_TableEntry] = []
         self._by_mod_id: dict[int, _TableEntry] = {}
@@ -403,20 +400,10 @@ class _TablePool:
         self._pinned_count = 0
         self._active_depth = 0
 
-        self._copy_stream_obj: torch.cuda.Stream | None = None
-        self._host_stream_obj: torch.cuda.Stream | None = None
-        self._capture_fork_event: torch.cuda.Event | None = None
+        self._streams = _StreamPair(device)
+        self._stager = _BounceStager(host, device)
         self._ids_host_done_event: torch.cuda.Event | None = None
         self._ids_host_has_work = False
-        if self.device.type == "cuda":
-            with torch.cuda.device(self.device):
-                self._copy_stream_obj = torch.cuda.Stream(device=self.device)
-                self._host_stream_obj = torch.cuda.Stream(device=self.device)
-                self._capture_fork_event = torch.cuda.Event(enable_timing=False)
-                self._ids_host_done_event = torch.cuda.Event(enable_timing=False)
-
-        self._graph_stager: _core.GraphStager | None = None
-        self._graph_bounce: tuple[torch.Tensor, torch.Tensor] | None = None
         self._graph_ids_host: torch.Tensor | None = None
         # At most 1 cached normal-allocator ping-pong pair per layout (<=4 MiB/pair); reused on
         # steady-state eager decode and promoted into `_captured_pairs` on warmup -> capture.
@@ -428,18 +415,6 @@ class _TablePool:
         ] = {}
         self._graph_private_slots: list[_TableGpuSlot] = []
         self._owned_mem_wids: list[int] = []
-
-    def _device_ctx(self) -> contextlib.AbstractContextManager[object]:
-        return torch.cuda.device(self.device) if self.device.type == "cuda" else contextlib.nullcontext()
-
-    def _compute_stream(self) -> int:
-        return current_stream_handle(self.device) if self.device.type == "cuda" else 1
-
-    def _copy_stream(self) -> int:
-        return int(self._copy_stream_obj.cuda_stream) if self._copy_stream_obj is not None else 2
-
-    def _host_stream(self) -> int:
-        return int(self._host_stream_obj.cuda_stream) if self._host_stream_obj is not None else 3
 
     def _use_graph_stager(self) -> bool:
         return self.device.type == "cuda" or (
@@ -534,13 +509,8 @@ class _TablePool:
             deduped_rows=raw["deduped_rows"],
         )
 
-    def resolve_entry(self, module: nn.Module) -> _TableEntry:
-        entry = self._by_mod_id.get(id(module))
-        if entry is None:
-            raise ValueError(
-                f"Module {type(module).__name__} is not registered in offload_tables."
-            )
-        return entry
+    def get_entry(self, module: nn.Module) -> _TableEntry | None:
+        return self._by_mod_id.get(id(module))
 
     # --- Resident / Offload Load, Resize, Unload, Close ---------------------
 
@@ -551,7 +521,7 @@ class _TablePool:
                 entry.resident_reg = reg
                 self._owned_mem_wids.extend(reg.owned_mem_weight_ids)
         elif entry.resident_wid is None:
-            entry.resident_wid = self.host.register_cached(entry.src)
+            entry.resident_wid = self.host._register_cached_file(entry.src)
 
     def _restore_entry_meta(self, entry: _TableEntry) -> None:
         entry.resident_tensor = None
@@ -564,7 +534,7 @@ class _TablePool:
             )
 
     def _alloc_resident_target(
-        self, entry: _TableEntry, wids: list[int], ptrs: list[int]
+        self, entry: _TableEntry, wids: list[int], bufs: list[torch.Tensor]
     ) -> torch.Tensor:
         self._ensure_resident_registered(entry)
         if entry.resident_reg is not None:
@@ -573,12 +543,12 @@ class _TablePool:
                 entry.resident_reg.slot_names, entry.resident_reg.slot_weight_ids, strict=True
             ):
                 wids.append(wid)
-                ptrs.append(int(raw_bufs[name].data_ptr()))
+                bufs.append(raw_bufs[name])
             return active
         assert entry.resident_wid is not None
         buf = torch.empty(entry.logical_shape, dtype=entry.dtype, device=self.device)
         wids.append(entry.resident_wid)
-        ptrs.append(int(buf.data_ptr()))
+        bufs.append(buf)
         return buf
 
     def _load_resident_entries(
@@ -586,7 +556,7 @@ class _TablePool:
     ) -> None:
         if not entries:
             return
-        with torch.inference_mode(False), self._device_ctx():
+        with torch.inference_mode(False), device_ctx(self.device):
             if self.device.type == "meta":
                 for entry in entries:
                     val: torch.Tensor = (
@@ -599,19 +569,18 @@ class _TablePool:
                 return
 
             wids: list[int] = []
-            ptrs: list[int] = []
-            allocated = [(entry, self._alloc_resident_target(entry, wids, ptrs)) for entry in entries]
-            if wids:
-                assert self.tickets is not None
-                ticket = self.host.transfer_batch_to_gpu(
-                    wids,
-                    ptrs,
-                    stream=self._compute_stream(),
-                    tickets=self.tickets,
-                    cache_in_ram=cache_in_ram,
-                )
-                if ticket != 0:
-                    self.tickets.sync_host(ticket)
+            bufs: list[torch.Tensor] = []
+            allocated = [(entry, self._alloc_resident_target(entry, wids, bufs)) for entry in entries]
+            ticket = transfer_tensors(
+                self.host,
+                wids,
+                bufs,
+                device=self.device,
+                stream=self._streams.compute_handle(),
+                cache_in_ram=cache_in_ram,
+            )
+            if ticket != 0:
+                self.host._sync_ticket(ticket, device=self.device)
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.current_stream(self.device).synchronize()
             for entry, tensor in allocated:
@@ -620,7 +589,7 @@ class _TablePool:
 
     def _init_offloaded_shared_dev(self, entries: Sequence[_TableEntry]) -> None:
         need_sync = False
-        with torch.inference_mode(False), self._device_ctx():
+        with torch.inference_mode(False), device_ctx(self.device):
             for entry in entries:
                 if entry.quant is None or not entry.quant.shared_cpu:
                     entry.shared_dev = MappingProxyType({})
@@ -645,9 +614,12 @@ class _TablePool:
                 torch.cuda.current_stream(self.device).synchronize()
 
     def _setup_graph_stager(self, offloaded: Sequence[_TableEntry]) -> None:
-        if not offloaded or not self._use_graph_stager() or not self.host.runtime.supports_host_func:
-            return
-        if self._graph_stager is not None:
+        if (
+            not offloaded
+            or not self._use_graph_stager()
+            or self._stager.is_open
+            or not self.host.runtime.supports_host_func
+        ):
             return
         max_single_row = max(
             packed_field_offsets([f.row_bytes for f in e.quant.fields], 1)[1]
@@ -660,39 +632,32 @@ class _TablePool:
             max_single_row,
             min(_GRAPH_BOUNCE_MAX_BYTES, max(_GRAPH_BOUNCE_MIN_BYTES, target_bytes)),
         )
+        # Allocate streams, events, and pinned ID buffer before opening `_stager` so a
+        # partial-init failure never leaves `_stager` open with `_graph_ids_host is None`.
+        self._streams.ensure_cuda()
+        if self.device.type == "cuda" and self._ids_host_done_event is None:
+            with torch.cuda.device(self.device):
+                self._ids_host_done_event = torch.cuda.Event(enable_timing=False)
         pin = self.device.type == "cuda"
-        dev_id = (
-            int(self.device.index)
-            if self.device.type == "cuda" and self.device.index is not None
-            else 0
-        )
         with torch.inference_mode(False):
-            # Zero-init bounce slots (once at load/resize) so Rust `&mut [u8]` slices and
-            # 64B alignment padding in single-DMA H2D never observe uninitialized memory.
-            b0 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
-            b1 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
             ids_host = torch.zeros((_GRAPH_IDS_CAPACITY,), dtype=torch.int64, pin_memory=pin)
-        self._graph_stager = _core.GraphStager(self.host._raw, dev_id)
-        self._graph_bounce = (b0, b1)
+        if not self._stager.open(slot_bytes):
+            return
         self._graph_ids_host = ids_host
         self._ids_host_has_work = False
 
     def close_graph_stager(self) -> None:
-        stager = self._graph_stager
-        self._graph_stager = None
-        self._graph_bounce = None
+        # Synchronize and close `_stager` before dropping `_graph_ids_host` and captured
+        # staging buffers so a failed close retains them for retry.
+        self._stager.close()
         self._graph_ids_host = None
         self._ids_host_has_work = False
-        try:
-            if stager is not None:
-                stager.close()
-        finally:
-            with self._lock:
-                self._captured_pairs.clear()
-                self._graph_private_slots.clear()
+        with self._lock:
+            self._captured_pairs.clear()
+            self._graph_private_slots.clear()
 
     def restore_graph_stager_if_needed(self) -> None:
-        if self._graph_stager is None and self._loaded:
+        if not self._stager.is_open and self._loaded:
             self._setup_graph_stager(self._entries[self._pinned_count :])
 
     def clear_idle_staging(self) -> None:
@@ -732,71 +697,63 @@ class _TablePool:
         self._pinned_count = new_k
 
     def unload(self) -> None:
-        first_err: BaseException | None = None
-        for step in (self.close_graph_stager, self.clear_idle_staging):
-            try:
-                step()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        for entry in self._entries:
-            self._restore_entry_meta(entry)
-            entry.shared_dev = None
-        self._pinned_count = 0
-        self._loaded = False
+        def _reset_entries() -> None:
+            for entry in self._entries:
+                self._restore_entry_meta(entry)
+                entry.shared_dev = None
+            self._pinned_count = 0
+            self._loaded = False
+
+        steps = [self.close_graph_stager, self.clear_idle_staging, _reset_entries]
         if not self._closed:
-            try:
-                self._raw.clear_idle()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
+            steps.append(self._raw.clear_idle)
+        run_best_effort(steps)
 
     def close(self, *, already_unloaded: bool = False) -> None:
         if self._closed:
             return
-        first_err: BaseException | None = None
         steps = (
             (self._raw.close, self._unregister_owned_mem)
             if already_unloaded
             else (self.unload, self._raw.close, self._unregister_owned_mem)
         )
-        for step in steps:
-            try:
-                step()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        self._closed = True
-        if first_err is not None:
-            raise first_err
+        try:
+            run_best_effort(steps)
+        finally:
+            self._closed = True
 
     def _unregister_owned_mem(self) -> None:
         wids = list(self._owned_mem_wids)
         self._owned_mem_wids.clear()
-        first_err: BaseException | None = None
-        for wid in wids:
-            try:
-                self.host.unregister(wid)
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
+        unregister_wids(self.host, wids)
 
-    def take_gc_cleanup(self) -> tuple[_core.GraphStager | None, _core.TablePool | None, list[int]]:
-        stager = self._graph_stager
-        self._graph_stager = None
-        raw = self._raw
-        wids = list(self._owned_mem_wids)
-        self._owned_mem_wids.clear()
-        return stager, raw, wids
+    def gc_close(self) -> None:
+        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
+        stager = getattr(self, "_stager", None)
+        if stager is not None:
+            stager.gc_close()
+        raw = getattr(self, "_raw", None)
+        if raw is not None:
+            try:  # noqa: SIM105
+                raw.close()
+            except Exception:
+                pass
+        host = getattr(self, "host", None)
+        owned = getattr(self, "_owned_mem_wids", None)
+        if owned:
+            wids = list(owned)
+            owned.clear()
+            if host is not None:
+                for wid in wids:
+                    try:  # noqa: SIM105
+                        host._unregister(wid)
+                    except Exception:
+                        pass
 
     # --- Unified GPU Staging Slot Allocation & Pool Management --------------
 
     def _alloc_gpu_slot(self, entry: _TableEntry, num_rows: int) -> _TableGpuSlot:
-        with torch.inference_mode(False), self._device_ctx():
+        with torch.inference_mode(False), device_ctx(self.device):
             ready_ev = torch.cuda.Event(enable_timing=False) if self.device.type == "cuda" else None
             reader_ev = torch.cuda.Event(enable_timing=False) if self.device.type == "cuda" else None
             q = entry.quant
@@ -922,7 +879,7 @@ class _TablePool:
     # --- Unified Execution: Eager 1-Ahead + Monolithic CUDA/HIP Graph -------
 
     def _eval_non_offloaded(self, item: _TableEntry | nn.Module, ids: torch.Tensor) -> torch.Tensor:
-        with self._device_ctx():
+        with device_ctx(self.device):
             if isinstance(item, _TableEntry):
                 assert item.resident_tensor is not None
                 return eval_resident_weight(item.resident_tensor, ids)
@@ -931,8 +888,8 @@ class _TablePool:
     def _prepare_staged_ids(
         self, ids: torch.Tensor, num_rows: int, *, capturing: bool
     ) -> tuple[torch.cuda.Stream | None, torch.Tensor, bool, bool]:
-        """Prepare `ids` for `GraphStager.stage_table` and fork `_copy_stream_obj` from `comp_obj`."""
-        with self._device_ctx():
+        """Prepare `ids` for `GraphStager.stage_table` and fork `self._streams.copy` from `comp_obj`."""
+        with device_ctx(self.device):
             comp_obj = (
                 torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
             )
@@ -963,12 +920,9 @@ class _TablePool:
                 ids_buf.copy_(ids_flat, non_blocking=(self.device.type == "cuda"))
                 ids_owned_cpu = False
 
-            # Always fork `_copy_stream_obj` AFTER slot allocation & `ids` D2H copy so H2D never
+            # Always fork `copy` AFTER slot allocation & `ids` D2H copy so H2D never
             # races with `CUDACachingAllocator` fresh-block reuse or `ids_buf.copy_` on `comp_obj`.
-            if self._copy_stream_obj is not None and self._capture_fork_event is not None:
-                assert comp_obj is not None
-                self._capture_fork_event.record(comp_obj)
-                self._copy_stream_obj.wait_event(self._capture_fork_event)
+            self._streams.fork_copy_from_compute()
             return comp_obj, ids_buf, ids_is_i32, ids_owned_cpu
 
     def _launch_stage(
@@ -985,24 +939,20 @@ class _TablePool:
         capturing: bool,
         wait_reader: bool,
     ) -> None:
-        stager, bounce, ids_owner = self._graph_stager, self._graph_bounce, self._graph_ids_host
+        stager, ids_owner = self._stager.stager, self._graph_ids_host
         assert stager is not None
-        assert bounce is not None
         assert ids_owner is not None
-        b0, b1 = bounce
+        b_ptrs, b_nbytes, (b0, b1) = self._stager.bounce_args()
         keep_alive: list[object] = [b0, b1, self._raw]
         if not ids_owned_cpu:
             keep_alive.append(ids_owner)
         if capturing:
             keep_alive.extend((slot.backing, slot.wrapped))
 
-        with self._device_ctx():
-            if (
-                self._copy_stream_obj is not None
-                and wait_reader
-                and slot.reader_event is not None
-            ):
-                self._copy_stream_obj.wait_event(slot.reader_event)
+        copy_obj = self._streams.copy
+        with device_ctx(self.device):
+            if copy_obj is not None and wait_reader and slot.reader_event is not None:
+                copy_obj.wait_event(slot.reader_event)
             stager.stage_table(
                 copy_s,
                 host_s,
@@ -1014,15 +964,15 @@ class _TablePool:
                 num_rows,
                 list(slot.field_ptrs),
                 slot.single_dma_nbytes,
-                (int(b0.data_ptr()), int(b1.data_ptr())),
-                (int(b0.nbytes), int(b1.nbytes)),
+                b_ptrs,
+                b_nbytes,
                 keep_alive,
             )
-            if self._copy_stream_obj is not None:
+            if copy_obj is not None:
                 if not capturing:
-                    slot.backing.record_stream(self._copy_stream_obj)
+                    slot.backing.record_stream(copy_obj)
                 if slot.ready_event is not None:
-                    slot.ready_event.record(self._copy_stream_obj)
+                    slot.ready_event.record(copy_obj)
 
     def _yield_staged_slot(
         self,
@@ -1038,7 +988,7 @@ class _TablePool:
         def _finish_reader() -> None:
             suppress = sys.exc_info()[0] is not None
             recorded = False
-            with self._device_ctx():
+            with device_ctx(self.device):
                 if comp_obj is not None:
                     cm = contextlib.suppress(BaseException) if suppress else contextlib.nullcontext()
                     with cm:
@@ -1052,7 +1002,7 @@ class _TablePool:
                 slot.has_reader = True
             used_in_scope.add(id(slot))
 
-        with self._device_ctx():
+        with device_ctx(self.device):
             if comp_obj is not None and slot.ready_event is not None:
                 comp_obj.wait_event(slot.ready_event)
             if entry.quant is not None or copy_dense_output:
@@ -1081,7 +1031,8 @@ class _TablePool:
         exc_active: bool,
     ) -> None:
         cm = contextlib.suppress(BaseException) if exc_active else contextlib.nullcontext()
-        with self._device_ctx():
+        copy_obj = self._streams.copy
+        with device_ctx(self.device):
             for pending_slot in staged_by_pos.values():
                 if comp_obj is not None and pending_slot.ready_event is not None:
                     with cm:
@@ -1089,11 +1040,11 @@ class _TablePool:
             if (
                 not capturing
                 and ids_host_used
-                and self._copy_stream_obj is not None
+                and copy_obj is not None
                 and self._ids_host_done_event is not None
             ):
                 with cm:
-                    self._ids_host_done_event.record(self._copy_stream_obj)
+                    self._ids_host_done_event.record(copy_obj)
                     self._ids_host_has_work = True
 
     def _stream_rows_cpu_fallback(
@@ -1141,9 +1092,9 @@ class _TablePool:
         capturing: bool,
         copy_dense_output: bool,
     ) -> Iterator[torch.Tensor]:
-        if self._graph_stager is None or self._graph_bounce is None or self._graph_ids_host is None:
+        if not self._stager.is_open or self._graph_ids_host is None:
             raise RuntimeError("Offloaded offload_tables requires GpuRuntime.supports_host_func.")
-        self._graph_stager.check_error()
+        self._stager.check_error()
 
         ids_shape, num_rows = tuple(int(d) for d in ids.shape), int(ids.numel())
         if capturing and num_rows > int(self._graph_ids_host.numel()):
@@ -1164,7 +1115,7 @@ class _TablePool:
                 ids, num_rows, capturing=capturing
             )
             ids_host_used = not ids_owned_cpu
-            copy_s, host_s = self._copy_stream(), self._host_stream()
+            copy_s, host_s = self._streams.copy_handle(), self._streams.host_handle()
             cursors, used_in_scope = dict.fromkeys(pairs, 0), set[int]()
 
             def _stage_pos(pos: int) -> None:
@@ -1214,7 +1165,6 @@ class _TablePool:
         *,
         copy_dense_output: bool = False,
     ) -> Generator[torch.Tensor]:
-        validate_table_ids(ids)
         if not items:
             return
         if self.device.type != "meta" and ids.device.type not in ("cpu", self.device.type):
@@ -1226,10 +1176,10 @@ class _TablePool:
                 f"ids device {ids.device} does not match ModelLoader device {self.device}."
             )
 
-        with self._device_ctx():
+        with device_ctx(self.device):
             capturing = (
                 self._use_graph_stager()
-                and self.host.runtime.is_stream_capturing(self._compute_stream())
+                and self.host.runtime.is_stream_capturing(self._streams.compute_handle())
             )
         with self._lock:
             if self._active_depth > 0:

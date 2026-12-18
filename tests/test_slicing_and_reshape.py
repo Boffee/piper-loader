@@ -26,10 +26,15 @@ from piper_loader import (
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    TicketRing,
 )
 from piper_loader.checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES
-from tests._helpers import GPU, MULTI_GPU, make_varrow_trellis as _make_varrow_trellis, save_file
+from tests._helpers import (
+    GPU,
+    MULTI_GPU,
+    make_varrow_trellis as _make_varrow_trellis,
+    save_file,
+    transfer_one,
+)
 
 
 def _spec_from_index(
@@ -52,9 +57,15 @@ def _spec_from_index(
 def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Tensor:
     bufs: dict[str, torch.Tensor] = {}
     for name, src in spec.storage.items():
-        wid = host.register_cached(src)
-        shape = src.shape if isinstance(src, FileSlice) else tuple(src.shape)
-        bufs[name] = host.read_cpu_tensor(wid, dtype=src.dtype, shape=shape)
+        if isinstance(src, FileSlice):
+            wid = host._register_cached_file(src)
+            bufs[name] = host._read_cpu_tensor(wid, dtype=src.dtype, shape=src.shape)
+        else:
+            wid = host._register(src)
+            try:
+                bufs[name] = host._read_cpu_tensor(wid, dtype=src.dtype, shape=tuple(src.shape))
+            finally:
+                host._unregister(wid)
     return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
 
 
@@ -202,15 +213,14 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)
-    tickets = TicketRing(rt)
 
-    wid0 = host.register_cached(d0)
-    wid1 = host.register_cached(d1)
+    wid0 = host._register_cached_file(d0)
+    wid1 = host._register_cached_file(d1)
     assert wid0 != wid1
-    assert torch.equal(host.read_cpu_tensor(wid0, dtype=d0.dtype, shape=d0.shape), small[:8, :])
-    assert torch.equal(host.read_cpu_tensor(wid1, dtype=d1.dtype, shape=d1.shape), small[:, :8])
-    wid_empty = host.register_cached(idx["small"].narrow(1, 0, 0))
-    empty_t = host.read_cpu_tensor(wid_empty, dtype=torch.int16, shape=(16, 0))
+    assert torch.equal(host._read_cpu_tensor(wid0, dtype=d0.dtype, shape=d0.shape), small[:8, :])
+    assert torch.equal(host._read_cpu_tensor(wid1, dtype=d1.dtype, shape=d1.shape), small[:, :8])
+    wid_empty = host._register_cached_file(idx["small"].narrow(1, 0, 0))
+    empty_t = host._read_cpu_tensor(wid_empty, dtype=torch.int16, shape=(16, 0))
     assert empty_t.shape == (16, 0) and empty_t.dtype == torch.int16
 
     # Tied-weight equivalence must reject dim=0 vs dim=1 reshaped to the same shape.
@@ -231,27 +241,27 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
 
     # Multi-window (> 4 MiB) strided transfer: 1 contiguous H2D DMA after compacting into pinned RAM!
     big_col = idx["big"].narrow(1, 512, 1024)
-    wid_big = host.register_cached(big_col)
+    wid_big = host._register_cached_file(big_col)
     dst_big = torch.empty(big_col.shape, dtype=big_col.dtype)
     h2d_before = rt.fake_stats()["h2d_calls"]
-    host.transfer_to_gpu(wid_big, dst_big, stream=1, tickets=tickets, cache_in_ram=True)
+    transfer_one(host, wid_big, dst_big, stream=1, cache_in_ram=True)
     assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(dst_big, big[:, 512:1536])
 
     # Uncached bounce transfer on strided FileSlice (cache_in_ram=False) does not add pinned RAM entry.
     pinned_before = host.stats.pinned_entries
-    wid_uncached = host.register(idx["small"].narrow(1, 8, 8))
+    wid_uncached = host._register(idx["small"].narrow(1, 8, 8))
     dst_uncached = torch.empty((16, 8), dtype=torch.int16)
-    host.transfer_to_gpu(wid_uncached, dst_uncached, stream=1, tickets=tickets, cache_in_ram=False)
+    transfer_one(host, wid_uncached, dst_uncached, stream=1, cache_in_ram=False)
     assert torch.equal(dst_uncached, small[:, 8:])
     assert host.stats.pinned_entries == pinned_before
 
     # PackedRecord with a strided FileSlice field transfers in 1 single H2D DMA.
     col_slice = idx["small"].narrow(1, 4, 8)  # 16 * 8 * 2 = 256 bytes
-    rec_id = host.register_packed_record(512, [(0, col_slice), (256, d0)])
+    rec_id = host._register_packed_record(512, [(0, col_slice), (256, d0)])
     rec_dst = torch.empty(512, dtype=torch.uint8)
     h2d_before = rt.fake_stats()["h2d_calls"]
-    host.transfer_to_gpu(rec_id, rec_dst, stream=1, tickets=tickets, cache_in_ram=True)
+    transfer_one(host, rec_id, rec_dst, stream=1, cache_in_ram=True)
     assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(rec_dst[:256].view(torch.int16).reshape(16, 8), small[:, 4:12])
     assert torch.equal(rec_dst[256:].view(torch.int16).reshape(8, 16), small[:8, :])
@@ -382,20 +392,23 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
-    tickets = TicketRing(rt)
 
     # Register both TP ranks on the SAME HostStore: shared `scale` and `row_offsets` deduplicate!
-    assert host.register_cached(i8_r0.storage["scale"]) == host.register_cached(i8_r1.storage["scale"])
-    assert host.register_cached(tv_r0.storage["scale"]) == host.register_cached(tv_r1.storage["scale"])
-    assert host.register_cached(tv_r0.storage["row_offsets"]) == host.register_cached(
+    assert host._register_cached_file(i8_r0.storage["scale"]) == host._register_cached_file(
+        i8_r1.storage["scale"]
+    )
+    assert host._register_cached_file(tv_r0.storage["scale"]) == host._register_cached_file(
+        tv_r1.storage["scale"]
+    )
+    assert host._register_cached_file(tv_r0.storage["row_offsets"]) == host._register_cached_file(
         tv_r1.storage["row_offsets"]
     )
     # Column-sharded payloads get distinct weight_ids and each transfers in 1 contiguous H2D copy.
     for sl, ref in ((d_r0, w_dense[:, :64]), (d_r1, w_dense[:, 64:])):
-        wid = host.register_cached(sl)
+        wid = host._register_cached_file(sl)
         dst = torch.empty(sl.shape, dtype=sl.dtype)
         before = rt.fake_stats()["h2d_calls"]
-        host.transfer_to_gpu(wid, dst, stream=1, tickets=tickets, cache_in_ram=True)
+        transfer_one(host, wid, dst, stream=1, cache_in_ram=True)
         assert rt.fake_stats()["h2d_calls"] - before == 1
         assert torch.equal(dst, ref)
 
@@ -793,7 +806,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         slice_mod.register_parameter("w", nn.Parameter(torch.empty((1, rows, 256), dtype=torch.bfloat16)))
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         ModelLoader(
-            slice_mod, {"w": spec_3d}, host=host, device="cpu", offload_slices=(slice_mod,), tickets=TicketRing(rt)
+            slice_mod, {"w": spec_3d}, host=host, device="cpu", offload_slices=(slice_mod,)
         )
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.

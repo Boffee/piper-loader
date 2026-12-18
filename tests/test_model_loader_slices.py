@@ -18,7 +18,6 @@ from piper_loader import (
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    TicketRing,
     lookup_rows,
     open_checkpoint,
     prepare_quantized_export,
@@ -104,17 +103,17 @@ def _run_slice_moe(
 
 
 def _assert_invalid_slice_configs(
-    s: _HybridMoeModel, idx: SafetensorsIndex, host: HostStore, ring: TicketRing
+    s: _HybridMoeModel, idx: SafetensorsIndex, host: HostStore
 ) -> None:
     sl0 = (s.layers[0].experts,)
     with pytest.raises(ValueError, match="max_active"):
-        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, max_active=0, tickets=ring)
+        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, max_active=0)
     with pytest.raises(ValueError, match="pinned_slices requires offload_slices"):
-        ModelLoader(s, idx, host=host, device="cpu", pinned_slices=(0,), tickets=ring)
+        ModelLoader(s, idx, host=host, device="cpu", pinned_slices=(0,))
     with pytest.raises(ValueError, match="Duplicate pinned_slices"):
-        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, pinned_slices=(1, 1), tickets=ring)
+        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, pinned_slices=(1, 1))
     with pytest.raises(ValueError, match="out of range"):
-        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, pinned_slices=(6,), tickets=ring)
+        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, pinned_slices=(6,))
     with pytest.raises(ValueError, match="overlaps with offload_tables"):
         ModelLoader(
             s,
@@ -123,11 +122,10 @@ def _assert_invalid_slice_configs(
             device="cpu",
             offload_slices=(s.layers[0].ple,),
             offload_tables=(s.layers[0].ple,),
-            tickets=ring,
         )
     with pytest.raises(ValueError, match="contained in offload_slices"):
         ModelLoader(
-            s, idx, host=host, device="cpu", offload=sl0, offload_slices=(s.layers[0],), tickets=ring
+            s, idx, host=host, device="cpu", offload=sl0, offload_slices=(s.layers[0],)
         )
     with pytest.raises(ValueError, match="cannot be None"):
         ModelLoader(
@@ -136,7 +134,6 @@ def _assert_invalid_slice_configs(
             host=host,
             device="cpu",
             offload_slices=sl0,
-            tickets=ring,
         )
 
 
@@ -147,7 +144,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
     ckpt = tmp_path / "hybrid_val.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
 
     ids = torch.tensor([0, 2], dtype=torch.int32)
     passes = list(stream_slices(ref.layers[0].experts, None, ids))
@@ -159,7 +156,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
 
     with torch.device("meta"):
         s = _HybridMoeModel(n_layers=2, num_experts=6, hidden=64, inter=64, vocab=8, dtype=torch.float32)
-    _assert_invalid_slice_configs(s, idx, host, ring)
+    _assert_invalid_slice_configs(s, idx, host)
 
     loader = ModelLoader(
         s,
@@ -171,7 +168,6 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
         offload_tables=[layer.ple for layer in s.layers],
         max_active=2,
         pinned_slices=(5,),
-        tickets=ring,
     )
     with pytest.raises(RuntimeError, match="not loaded"):
         list(stream_slices(s.layers[0].experts, loader, ids))
@@ -220,17 +216,17 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     ckpt = tmp_path / "multi_pool.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
 
     packed_registered: list[int] = []
     unregistered: list[int] = []
-    orig_reg_packed, orig_unreg = host.register_packed_record, host.unregister
+    orig_reg_packed, orig_unreg = host._register_packed_record, host._unregister
     monkeypatch.setattr(
         host,
-        "register_packed_record",
+        "_register_packed_record",
         lambda stride, fields: (packed_registered.append(wid := orig_reg_packed(stride, fields)), wid)[1],
     )
-    monkeypatch.setattr(host, "unregister", lambda wid: (unregistered.append(wid), orig_unreg(wid))[1])
+    monkeypatch.setattr(host, "_unregister", lambda wid: (unregistered.append(wid), orig_unreg(wid))[1])
 
     # Observable per-module loaded values on CPU across matching and distinct slice schemas.
     with torch.device("meta"):
@@ -240,7 +236,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
         cpu_shell, idx, host=host, device="cpu", offload=(cpu_shell.layers,),
         offload_slices=[layer.experts for layer in cpu_shell.layers],
         offload_tables=[layer.ple for layer in cpu_shell.layers],
-        max_active=4, pinned_slices=(9,), tickets=ring, streaming_slots_per_layout=1,
+        max_active=4, pinned_slices=(9,), streaming_slots_per_layout=1,
     ).load() as cpu_ldr:
         assert not cpu_ldr.is_offloaded
         for i in range(3):
@@ -256,7 +252,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
         shell, idx, host=host, device="meta", offload=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
         offload_tables=[layer.ple for layer in shell.layers],
-        max_active=4, pinned_slices=(9,), tickets=ring, streaming_slots_per_layout=1,
+        max_active=4, pinned_slices=(9,), streaming_slots_per_layout=1,
     )
     assert loader.min_vram_bytes < loader.full_vram_bytes
     with pytest.raises(ValueError, match="vram_bytes"):
@@ -306,7 +302,7 @@ def test_offload_slices_mixed_bitrate_trellis_meta_tiers_and_autopinned() -> Non
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp)),
     }
 
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
     with torch.device("meta"):
         mod = _MoeExperts(7, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -317,7 +313,6 @@ def test_offload_slices_mixed_bitrate_trellis_meta_tiers_and_autopinned() -> Non
         offload_slices=(mod,),
         max_active=2,
         pinned_slices=(6,),
-        tickets=ring,
     )
     assert loader.min_vram_bytes < loader.full_vram_bytes
     loader.load(vram_bytes=loader.min_vram_bytes)
@@ -333,7 +328,7 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
     ckpt = tmp_path / "guards.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
 
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers=2, num_experts=6, hidden=64, inter=64, vocab=8, dtype=torch.float32)
@@ -345,7 +340,6 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
         offload=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
         max_active=2,
-        tickets=ring,
         streaming_slots_per_layout=1,
     ).load()
 
@@ -379,7 +373,6 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
         offload=(s_meta.layers,),
         offload_slices=[layer.experts for layer in s_meta.layers],
         max_active=2,
-        tickets=ring,
         streaming_slots_per_layout=1,
     )
     m_ldr.load(vram_bytes=m_ldr.min_vram_bytes)
@@ -401,7 +394,7 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(
 ) -> None:
     """Resizing one heterogeneous slice group preserves the unchanged group and tolerates unload errors."""
     torch.manual_seed(306)
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
     het_m = nn.ModuleDict(
         {
             "small": _MoeExperts(4, 32, 32, dtype=torch.float32),
@@ -425,7 +418,6 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(
         device="meta",
         offload_slices=(het_meta["small"], het_meta["large"]),
         max_active=2,
-        tickets=ring,
     )
     het_ldr.load(vram_bytes=het_ldr.min_vram_bytes)
     small_before = het_meta["small"].gate_up
@@ -435,11 +427,15 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(
     assert (het_meta["small"].gate_up is small_before) or (het_meta["large"].gate_up is large_before)
 
     # If quiescing fails during unload(), remaining slice pools still tear down and restore meta.
-    orig_sync = ring.sync_all
-    monkeypatch.setattr(ring, "sync_all", lambda: (_ for _ in ()).throw(RuntimeError("injected sync failure")))
+    orig_quiesce = het_ldr._blocks.quiesce_streams
+    monkeypatch.setattr(
+        het_ldr._blocks,
+        "quiesce_streams",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("injected sync failure")),
+    )
     with pytest.raises(RuntimeError, match="injected sync failure"):
         het_ldr.unload()
-    monkeypatch.setattr(ring, "sync_all", orig_sync)
+    monkeypatch.setattr(het_ldr._blocks, "quiesce_streams", orig_quiesce)
     assert not het_ldr.is_loaded
     assert het_meta["small"].gate_up.device.type == "meta"
     assert het_meta["large"].gate_up.device.type == "meta"
@@ -467,7 +463,7 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
         "plain.w": m_ref["plain"].w.detach().clone(),
         "plain.scale": m_ref["plain"].scale.detach().clone(),
     }
-    _, ring, host = make_fake_host()
+    _, host = make_fake_host()
 
     # Validate ids & promote consistently even when loader=None.
     with pytest.raises(TypeError, match="promote"):
@@ -483,7 +479,7 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
             )
         with ModelLoader(
             shell, weights, host=host, device=dev, offload_slices=(shell["tied"], shell["plain"]),
-            max_active=2, tickets=ring,
+            max_active=2,
         ) as ldr:
             ldr.load(vram_bytes=ldr.min_vram_bytes if dev == "meta" else None)
             ids_t = (
@@ -512,7 +508,7 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
     with pytest.raises(ValueError, match="cannot cross an offload boundary"):
         ModelLoader(
             bad, {"a.w": weights["tied.w"], "a.scale": weights["tied.scale"], "b.scale": weights["plain.scale"]},
-            host=host, device="cpu", offload_slices=(bad["a"], bad["b"]), tickets=ring,
+            host=host, device="cpu", offload_slices=(bad["a"], bad["b"]),
         )
 
 
@@ -860,7 +856,7 @@ def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypat
             _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
 
     monkeypatch.setattr(
-        host, "transfer_region_to_gpu", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+        host, "_transfer_region_to_gpu", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
     )
     with pytest.raises(RuntimeError, match="boom"):
         loader.rebalance(max_promotions=1, hysteresis=1.0)

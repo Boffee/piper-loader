@@ -64,16 +64,7 @@ class GpuRuntime:
 class HostStore:
   def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
   def clear_idle(self) -> None
-  def read_cpu_region(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int]) -> None
-  def read_cpu_tensor(self, weight_id: int, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor
-  def register(self, source: WeightSource) -> int
-  def register_cached(self, source: WeightSource) -> int
-  def register_packed_record(self, record_stride: int, fields: Sequence[tuple[int, WeightSource]]) -> int
   def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
-  def transfer_batch_to_gpu(self, weight_ids: Sequence[int], dst_gpu_ptrs: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
-  def transfer_region_to_gpu(self, weight_ids: Sequence[int], dst: torch.Tensor, dst_offsets: Sequence[int], *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
-  def transfer_to_gpu(self, weight_id: int, dst: torch.Tensor, *, stream: int, tickets: TicketRing, cache_in_ram: bool = True) -> int
-  def unregister(self, weight_id: int) -> None
   property stats -> HostStoreStats
 class HostStoreStats:
   def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, bounce_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, pinned_entries: int, pageable_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
@@ -101,7 +92,7 @@ class MappedHostBuffer:
 class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), table_cache_bytes: int = 0, tickets: TicketRing | None = None, streaming_slots_per_layout: int = 2) -> None
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), table_cache_bytes: int = 0, streaming_slots_per_layout: int = 2) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int
@@ -204,14 +195,6 @@ class TableStats:
   field open_files: int
   field pinned_tables: int
   field streamed_tables: int
-class TicketRing:
-  def __init__(self, runtime: GpuRuntime, *, capacity: int = 256, device: torch.device | str | int | None = None) -> None
-  def is_complete(self, ticket: int) -> bool
-  def stamp(self, stream: int) -> int
-  def sync_all(self) -> None
-  def sync_host(self, ticket: int) -> None
-  def wait_on_stream(self, stream: int, ticket: int) -> None
-  property device_id -> int | None
 type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue

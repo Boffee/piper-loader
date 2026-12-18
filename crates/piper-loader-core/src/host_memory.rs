@@ -236,13 +236,15 @@ impl AlignedRegion {
         self.len
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn is_pinned(&self) -> bool {
+    fn is_pinned(&self) -> bool {
         self.pinned.is_some()
     }
 

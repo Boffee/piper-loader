@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from piper_loader import GpuRuntime, HostStore, TicketRing, _core, open_checkpoint
+from piper_loader import GpuRuntime, HostStore, _core, open_checkpoint
 
-from ._helpers import GPU, make_fake_host, save_file
+from ._helpers import GPU, make_fake_host, save_file, transfer_one
 
 
 def _register_indexed(
@@ -45,14 +45,14 @@ def test_graph_stager_cpu_indexed_keep_alive_and_error_latching(tmp_path: Path) 
     raw = torch.randn((8, 256), dtype=torch.float32)  # 1024 B/item
     save_file({"experts": raw}, ckpt)
 
-    rt, ring, host = make_fake_host(
+    rt, host = make_fake_host(
         max_pinned_bytes=4 * 1024, max_pageable_bytes=4 * 1024, slab_bytes=4 * 1024
     )
     assert rt.supports_host_func is True
-    wids = [host.register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
+    wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
     tmp_dst = torch.empty((256,), dtype=torch.float32)
     for wid in wids[:6]:
-        host.transfer_to_gpu(wid, tmp_dst, stream=0, tickets=ring, cache_in_ram=True)
+        transfer_one(host, wid, tmp_dst, stream=0, cache_in_ram=True)
 
     stager = _core.GraphStager(host._raw, 0)
     gid, miss_items, num_misses, (b0, b1) = _register_indexed(stager, wids, 256 * 4, chunk_slots=2)
@@ -92,7 +92,7 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
     save_file({"w0": a0, "w1": a1}, ckpt_a)
     save_file({"rival": rival}, ckpt_b)
 
-    rt, ring, host = make_fake_host(
+    rt, host = make_fake_host(
         max_pinned_bytes=768 * 1024, max_pageable_bytes=1024 * 1024, slab_bytes=256 * 1024
     )
     rt._raw.fake_set_supports_host_func(False)
@@ -101,10 +101,14 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
     rt._raw.fake_set_supports_host_func(True)
 
     idx_a, idx_b = open_checkpoint(ckpt_a), open_checkpoint(ckpt_b)
-    w_a0, w_a1, w_b0 = host.register(idx_a["w0"]), host.register(idx_a["w1"]), host.register(idx_b["rival"])
+    w_a0, w_a1, w_b0 = (
+        host._register(idx_a["w0"]),
+        host._register(idx_a["w1"]),
+        host._register(idx_b["rival"]),
+    )
     dst0, dst1 = torch.empty_like(a0), torch.empty_like(a1)
-    host.transfer_to_gpu(w_a0, dst0, stream=0, tickets=ring, cache_in_ram=True)
-    host.transfer_to_gpu(w_a1, dst1, stream=0, tickets=ring, cache_in_ram=True)
+    transfer_one(host, w_a0, dst0, stream=0, cache_in_ram=True)
+    transfer_one(host, w_a1, dst1, stream=0, cache_in_ram=True)
 
     stager = _core.GraphStager(host._raw, None)
     assert stager.device_id == 0
@@ -128,7 +132,7 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
     run_batch(b0, b1)
     assert host.stats.pinned_hits > p0
 
-    host.transfer_to_gpu(w_b0, torch.empty_like(rival), stream=0, tickets=ring, cache_in_ram=True)
+    transfer_one(host, w_b0, torch.empty_like(rival), stream=0, cache_in_ram=True)
     pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
     run_batch(b0, b1)
     assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
@@ -160,7 +164,7 @@ def test_graph_stager_cpu_table_gather_keep_alive_and_error_latching(tmp_path: P
     save_file({"f0": f0, "f1": f1}, ckpt)
     idx = open_checkpoint(ckpt)
 
-    rt, _ring, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0)
+    rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0)
     pool = _core.TablePool(
         [[idx["f0"]._raw, idx["f1"]._raw]],
         direct_io=False,
@@ -320,10 +324,9 @@ def test_live_gpu_batch_cuda_graph_survives_pinned_pageable_nvme_eviction(tmp_pa
         slab_bytes=3 * 1024 * 1024,
         direct_io=True,
     )
-    ring = TicketRing(rt, device="cuda:0")
     idx_a, idx_b = open_checkpoint(ckpt_a), open_checkpoint(ckpt_b)
-    wids = [host.register(idx_a[f"w{i}"]) for i in range(3)]
-    wid_rival = host.register(idx_b["rival"])
+    wids = [host._register(idx_a[f"w{i}"]) for i in range(3)]
+    wid_rival = host._register(idx_b["rival"])
 
     slots = [torch.empty((512, 512), dtype=torch.float32, device="cuda:0") for _ in range(2)]
     x_gpu = torch.randn((8, 512), dtype=torch.float32, device="cuda:0")
@@ -332,7 +335,7 @@ def test_live_gpu_batch_cuda_graph_survives_pinned_pageable_nvme_eviction(tmp_pa
 
     cur_s = int(torch.cuda.current_stream().cuda_stream)
     for wid in wids:
-        ring.sync_host(host.transfer_to_gpu(wid, slots[0], stream=cur_s, tickets=ring))
+        host._sync_ticket(transfer_one(host, wid, slots[0], stream=cur_s), device="cuda:0")
 
     stager = _core.GraphStager(host._raw, 0)
     graph = _capture_3layer_graph(stager, wids, slots, x_gpu, h_gpu, out_gpu)
@@ -344,7 +347,7 @@ def test_live_gpu_batch_cuda_graph_survives_pinned_pageable_nvme_eviction(tmp_pa
 
     # Tier 2: Rival model evicts Model A -> Pageable RAM (ZERO graph recapture!).
     rival_gpu = torch.empty((1536, 512), dtype=torch.float32, device="cuda:0")
-    ring.sync_host(host.transfer_to_gpu(wid_rival, rival_gpu, stream=cur_s, tickets=ring))
+    host._sync_ticket(transfer_one(host, wid_rival, rival_gpu, stream=cur_s), device="cuda:0")
     pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
     _replay_and_check(graph, stager, out_gpu, expected, count=3)
     assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
@@ -371,7 +374,7 @@ def test_live_gpu_indexed_4chunk_ping_pong_graph_and_torch_compile(tmp_path: Pat
     save_file({"experts": experts_cpu}, ckpt)
 
     host = HostStore(rt, max_pinned_bytes=0, max_pageable_bytes=0, direct_io=True)
-    wids = [host.register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
+    wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
     stager = _core.GraphStager(host._raw, 0)
     gid, miss_items, num_misses, bufs = _register_indexed(
         stager, wids, rows * cols * 4, chunk_slots=2, pin_memory=True

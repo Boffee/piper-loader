@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 
 use super::bounce_ring::TicketLease;
 use super::slab_arena::{SlabArena, SlabSpan, checked_align_span};
-use super::{HostStoreConfig, HostStoreStats, WeightBacking, WeightId};
+use super::{HostStoreConfig, HostStoreStats, RegisteredWeight, WeightId};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::StreamHandle;
 use crate::host_memory::AlignedRegion;
@@ -39,9 +39,10 @@ pub(super) enum CachedHitPtr {
     Pageable(*const u8),
 }
 
+#[cfg(test)]
 pub(super) enum ReadOrBacking {
     Cached(Vec<u8>),
-    Backing(WeightBacking),
+    Backing(RegisteredWeight),
 }
 
 pub(super) enum UnregisterStep {
@@ -146,7 +147,7 @@ impl Drop for EntryReadPin<'_> {
 pub(super) struct RamCache {
     next_id: u64,
     seq: u64,
-    registry: HashMap<WeightId, WeightBacking>,
+    registry: HashMap<WeightId, RegisteredWeight>,
     cached: HashMap<WeightId, CachedWeight>,
     seen_once: HashMap<WeightId, u64>, // 2-hit scan-resistance probation table
     pinned: SlabArena,
@@ -192,10 +193,10 @@ impl RamCache {
         std::mem::take(&mut self.retired_slabs)
     }
 
-    pub(super) fn register(&mut self, backing: WeightBacking) -> WeightId {
+    pub(super) fn register(&mut self, reg: RegisteredWeight) -> WeightId {
         let id = WeightId(self.next_id);
         self.next_id += 1;
-        self.registry.insert(id, backing);
+        self.registry.insert(id, reg);
         id
     }
 
@@ -218,7 +219,7 @@ impl RamCache {
         Ok(UnregisterStep::Removed)
     }
 
-    pub(super) fn get_backing(&self, id: WeightId) -> Result<WeightBacking> {
+    pub(super) fn get_backing(&self, id: WeightId) -> Result<RegisteredWeight> {
         self.registry
             .get(&id)
             .cloned()
@@ -228,7 +229,7 @@ impl RamCache {
     pub(super) fn weight_nbytes(&self, id: WeightId) -> Result<usize> {
         self.registry
             .get(&id)
-            .map(WeightBacking::nbytes)
+            .map(RegisteredWeight::nbytes)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0)))
     }
 
@@ -240,8 +241,9 @@ impl RamCache {
 
     /// Single-lock lookup for `read_cpu_bytes`: rejects unregistered IDs, returns
     /// a copy of cached bytes on hit, or returns the backing descriptor on miss.
+    #[cfg(test)]
     pub(super) fn read_or_get_backing(&self, id: WeightId) -> Result<ReadOrBacking> {
-        let backing = self
+        let reg = self
             .registry
             .get(&id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown WeightId {}", id.0)))?;
@@ -253,7 +255,7 @@ impl RamCache {
                 unsafe { std::slice::from_raw_parts(ptr, entry.nbytes) }.to_vec(),
             ));
         }
-        Ok(ReadOrBacking::Backing(backing.clone()))
+        Ok(ReadOrBacking::Backing(reg.clone()))
     }
 
     /// Return `(tier, host_ptr)` for any cached entry; caller must acquire an

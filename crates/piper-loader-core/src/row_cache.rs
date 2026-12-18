@@ -358,8 +358,9 @@ impl S3FifoRowCache {
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
+    fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
         debug_assert_eq!(dst.len(), self.row_bytes);
         if let Some(src) = self.get_slice(key) {
             dst.copy_from_slice(src);
@@ -369,7 +370,8 @@ impl S3FifoRowCache {
         }
     }
 
-    pub fn insert(&mut self, key: u64, src: &[u8]) {
+    #[cfg(test)]
+    fn insert(&mut self, key: u64, src: &[u8]) {
         assert_eq!(src.len(), self.row_bytes);
         self.insert_with(key, |dst| dst.copy_from_slice(src));
     }
@@ -459,6 +461,7 @@ impl S3FifoRowCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::collections::HashMap;
 
     fn row_data(key: u64, n: usize) -> Vec<u8> {
@@ -624,5 +627,102 @@ mod tests {
         assert!(cache.storage.is_none());
         cache.insert(42, &row_data(42, 32));
         assert!(cache.get_copy(42, &mut buf) && buf == row_data(42, 32).as_slice());
+    }
+
+    #[derive(Debug, Clone)]
+    enum RowCacheOp {
+        Get(u64),
+        Insert { key: u64, verify_immediate: bool },
+    }
+
+    fn prop_row_payload(key: u64, row_bytes: usize) -> Vec<u8> {
+        (0..row_bytes)
+            .map(|i| {
+                let mixed = key
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add((i as u64).wrapping_mul(31));
+                ((mixed >> 8) ^ mixed) as u8
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: if cfg!(miri) { 4 } else { 96 },
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_s3_fifo_row_cache_preserves_bytes_and_capacity(
+            row_bytes in 1usize..=48,
+            max_bytes in proptest::prop_oneof![
+                proptest::prelude::Just(0usize),
+                1usize..=256,
+                257usize..=4096,
+            ],
+            key_space in 1u64..=32,
+            ops in proptest::collection::vec(
+                proptest::prop_oneof![
+                    3 => (0u64..64).prop_map(RowCacheOp::Get),
+                    2 => (0u64..64, proptest::prop_oneof![3 => proptest::prelude::Just(false), 1 => proptest::prelude::Just(true)])
+                        .prop_map(|(key, verify_immediate)| RowCacheOp::Insert {
+                            key,
+                            verify_immediate,
+                        }),
+                ],
+                1..=140,
+            ),
+        ) {
+            let mut cache =
+                S3FifoRowCache::try_new(row_bytes, max_bytes, key_space as usize).expect("try_new");
+            let cap = cache.stats().capacity_rows;
+            proptest::prop_assert_eq!(cache.is_enabled(), cap > 0);
+            let mut prev_evictions = 0u64;
+            let mut prev_lookups = 0u64;
+            let mut dst = vec![0u8; row_bytes];
+
+            for op in ops {
+                match op {
+                    RowCacheOp::Get(raw) => {
+                        let key = raw % key_space;
+                        let hit = cache.get_copy(key, &mut dst);
+                        if !cache.is_enabled() {
+                            proptest::prop_assert!(!hit);
+                        } else {
+                            prev_lookups += 1;
+                            if hit {
+                                proptest::prop_assert_eq!(&dst, &prop_row_payload(key, row_bytes));
+                            }
+                        }
+                    }
+                    RowCacheOp::Insert {
+                        key: raw,
+                        verify_immediate,
+                    } => {
+                        let key = raw % key_space;
+                        let before = cache.stats();
+                        let expected = prop_row_payload(key, row_bytes);
+                        cache.insert(key, &expected);
+                        let after = cache.stats();
+                        if cache.is_enabled() {
+                            proptest::prop_assert!(after.cached_rows >= before.cached_rows);
+                            if verify_immediate {
+                                let hit = cache.get_copy(key, &mut dst);
+                                prev_lookups += 1;
+                                proptest::prop_assert!(hit);
+                                proptest::prop_assert_eq!(&dst, &expected);
+                            }
+                        }
+                    }
+                }
+                let st = cache.stats();
+                proptest::prop_assert_eq!(st.capacity_rows, cap);
+                proptest::prop_assert!(st.cached_rows <= st.capacity_rows);
+                proptest::prop_assert!(st.evictions >= prev_evictions);
+                prev_evictions = st.evictions;
+                proptest::prop_assert_eq!(st.hits + st.misses, prev_lookups);
+            }
+        }
     }
 }

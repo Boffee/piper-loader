@@ -22,8 +22,6 @@ class TensorSlice:
     @property
     def dtype(self) -> str: ...
     @property
-    def elem_bytes(self) -> int: ...
-    @property
     def shape(self) -> list[int]: ...
     @property
     def ndim(self) -> int: ...
@@ -97,21 +95,6 @@ class GpuRuntime:
     def fake_set_supports_host_func(self, supported: bool) -> None: ...
     def fake_stats(self) -> dict[str, int]: ...
 
-class TicketRing:
-    def __init__(
-        self,
-        runtime: GpuRuntime,
-        capacity: int = 256,
-        device_id: int | None = None,
-    ) -> None: ...
-    @property
-    def device_id(self) -> int | None: ...
-    def stamp(self, stream: int) -> int: ...
-    def wait_on_stream(self, stream: int, ticket: int) -> None: ...
-    def sync_host(self, ticket: int) -> None: ...
-    def sync_all(self) -> None: ...
-    def is_complete(self, ticket: int) -> bool: ...
-
 class HostStore:
     def __init__(
         self,
@@ -132,7 +115,7 @@ class HostStore:
         mem_fields: Sequence[tuple[int, bytes]],
     ) -> int: ...
     def unregister_weight(self, weight_id: int) -> None: ...
-    def read_cpu_bytes(self, weight_id: int) -> bytes: ...
+    def weight_nbytes(self, weight_id: int) -> int: ...
     def read_cpu_region(
         self,
         weight_ids: Sequence[int],
@@ -140,21 +123,12 @@ class HostStore:
         dst_ptr: int,
         dst_nbytes: int,
     ) -> None: ...
-    def transfer_to_gpu(
-        self,
-        weight_id: int,
-        dst_gpu: int,
-        dst_nbytes: int,
-        stream: int,
-        tickets: TicketRing,
-        cache_in_ram: bool = True,
-    ) -> int: ...
     def transfer_batch_to_gpu(
         self,
         weight_ids: Sequence[int],
         dst_gpu_ptrs: Sequence[int],
         stream: int,
-        tickets: TicketRing,
+        device_id: int | None = None,
         cache_in_ram: bool = True,
     ) -> int: ...
     def transfer_region_to_gpu(
@@ -164,9 +138,10 @@ class HostStore:
         dst_gpu: int,
         dst_nbytes: int,
         stream: int,
-        tickets: TicketRing,
+        device_id: int | None = None,
         cache_in_ram: bool = True,
     ) -> int: ...
+    def sync_ticket(self, ticket: int, device_id: int | None = None) -> None: ...
     def set_budgets(
         self,
         max_pinned_bytes: int,

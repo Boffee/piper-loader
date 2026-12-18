@@ -8,7 +8,7 @@ mapped coherent pinned host buffers, and WDDM stream flushes) with
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from contextlib import AbstractContextManager, nullcontext, suppress
+from contextlib import AbstractContextManager, suppress
 from types import TracebackType
 from typing import Literal, Self
 
@@ -24,7 +24,7 @@ from piper_kernels.collectives import (
 )
 
 from . import _core
-from .host_store import GpuRuntime, current_stream_handle
+from .host_store import GpuRuntime, current_stream_handle, device_ctx
 
 CollectiveTransportSelection = Literal["auto", "p2p_push", "host_mapped"]
 
@@ -180,12 +180,7 @@ def _allocate_mapped_host_buffers(
 ) -> tuple[list[list[int]], list[list[int]]]:
     # Run cudaHostAlloc/hipHostMalloc under a participating GPU context rather than whatever
     # unrelated device (e.g. default GPU 0 or an iGPU) happens to be active on this thread.
-    dev_ctx = (
-        torch.cuda.device(devices[0])
-        if runtime.backend != "fake" and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with dev_ctx:
+    with device_ctx(devices[0], enabled=runtime.backend != "fake" and torch.cuda.is_available()):
         for _ in device_ids:
             host_data_bufs.append(runtime.alloc_mapped_host(specs.data_bytes_per_rank))
             host_flag_bufs.append(runtime.alloc_mapped_host(specs.flag_bytes_per_rank))
@@ -311,10 +306,7 @@ class CollectiveGroup:
         except BaseException:
             self._closed = True
             self._release_host_buffers()
-            self._vram_data_bufs.clear()
-            self._vram_flag_bufs.clear()
-            self._states.clear()
-            self._mailboxes = ()
+            self._clear_handles()
             raise
 
     def __del__(self) -> None:
@@ -334,10 +326,7 @@ class CollectiveGroup:
             _RETAINED_UNSAFE_BUFFERS.extend(self._mailboxes)
             self._host_data_bufs.clear()
             self._host_flag_bufs.clear()
-            self._vram_data_bufs.clear()
-            self._vram_flag_bufs.clear()
-            self._states.clear()
-            self._mailboxes = ()
+            self._clear_handles()
             self._closed = True
 
     @property
@@ -409,6 +398,12 @@ class CollectiveGroup:
         if first_error is not None:
             raise first_error
 
+    def _clear_handles(self) -> None:
+        self._vram_data_bufs.clear()
+        self._vram_flag_bufs.clear()
+        self._states.clear()
+        self._mailboxes = ()
+
     def _release_host_buffers(self) -> None:
         bufs = (*self._host_data_bufs, *self._host_flag_bufs)
         self._host_data_bufs.clear()
@@ -449,12 +444,7 @@ class CollectiveGroup:
         if not self._requires_host_stream_flush:
             return
         # Switch active device so stream 0 (default stream) always queries `rank`'s GPU.
-        dev_ctx = (
-            torch.cuda.device(dev)
-            if self._runtime.backend != "fake" and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with device_ctx(dev, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()):
             handle = current_stream_handle(dev) if stream is None else int(stream)
             if not self._runtime.is_stream_capturing(handle):
                 self._runtime.stream_query(handle)
@@ -497,7 +487,4 @@ class CollectiveGroup:
         self._synchronize_all_devices()
         self._closed = True
         self._release_host_buffers()
-        self._vram_data_bufs.clear()
-        self._vram_flag_bufs.clear()
-        self._states.clear()
-        self._mailboxes = ()
+        self._clear_handles()
