@@ -444,42 +444,47 @@ class _StreamPair:
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
-        self.copy: torch.cuda.Stream | None = None
-        self.host: torch.cuda.Stream | None = None
-        self.fork_event: torch.cuda.Event | None = None
+        self._cuda: tuple[torch.cuda.Stream, torch.cuda.Stream, torch.cuda.Event] | None = None
+
+    @property
+    def copy(self) -> torch.cuda.Stream | None:
+        return None if self._cuda is None else self._cuda[0]
 
     def ensure_cuda(self) -> None:
-        if self.device.type == "cuda" and self.copy is None:
+        if self.device.type == "cuda" and self._cuda is None:
             with torch.cuda.device(self.device):
-                self.copy = torch.cuda.Stream(device=self.device)
-                self.host = torch.cuda.Stream(device=self.device)
-                self.fork_event = torch.cuda.Event(enable_timing=False)
+                self._cuda = (
+                    torch.cuda.Stream(device=self.device),
+                    torch.cuda.Stream(device=self.device),
+                    torch.cuda.Event(enable_timing=False),
+                )
 
     def compute_handle(self) -> int:
         return current_stream_handle(self.device) if self.device.type == "cuda" else 1
 
     def copy_handle(self) -> int:
-        return int(self.copy.cuda_stream) if self.copy is not None else 2
+        return int(self._cuda[0].cuda_stream) if self._cuda is not None else 2
 
     def host_handle(self) -> int:
-        return int(self.host.cuda_stream) if self.host is not None else 3
+        return int(self._cuda[1].cuda_stream) if self._cuda is not None else 3
 
     def fork_copy_from_compute(self) -> torch.cuda.Stream | None:
-        """Order `self.copy` after the current compute stream via `self.fork_event`."""
-        if self.copy is None or self.fork_event is None:
+        """Order `self.copy` after the current compute stream via the fork event."""
+        if self._cuda is None:
             return None
+        copy_s, _, fork_ev = self._cuda
         comp = torch.cuda.current_stream(self.device)
-        self.fork_event.record(comp)
-        self.copy.wait_event(self.fork_event)
+        fork_ev.record(comp)
+        copy_s.wait_event(fork_ev)
         return comp
 
     def sync_all(self) -> None:
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
-                for s in (self.copy, self.host):
-                    if s is not None:
-                        s.synchronize()
+                if self._cuda is not None:
+                    self._cuda[0].synchronize()
+                    self._cuda[1].synchronize()
 
 
 class _BounceStager:
@@ -488,15 +493,18 @@ class _BounceStager:
     def __init__(self, host: HostStore, device: torch.device) -> None:
         self.host = host
         self.device = device
-        self.stager: _core.GraphStager | None = None
-        self.bounce: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._open: tuple[_core.GraphStager, tuple[torch.Tensor, torch.Tensor]] | None = None
 
     @property
     def is_open(self) -> bool:
-        return self.stager is not None and self.bounce is not None
+        return self._open is not None
+
+    @property
+    def stager(self) -> _core.GraphStager | None:
+        return None if self._open is None else self._open[0]
 
     def open(self, slot_bytes: int) -> bool:
-        if self.stager is not None:
+        if self._open is not None:
             return True
         if not self.host.runtime.supports_host_func:
             return False
@@ -511,15 +519,14 @@ class _BounceStager:
             # never observe uninitialized memory.
             b0 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
             b1 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
-        self.stager = _core.GraphStager(self.host._raw, dev_id)
-        self.bounce = (b0, b1)
+        self._open = (_core.GraphStager(self.host._raw, dev_id), (b0, b1))
         return True
 
     def bounce_args(
         self,
     ) -> tuple[tuple[int, int], tuple[int, int], tuple[torch.Tensor, torch.Tensor]]:
-        assert self.bounce is not None
-        b0, b1 = self.bounce
+        assert self._open is not None
+        b0, b1 = self._open[1]
         return (
             (int(b0.data_ptr()), int(b1.data_ptr())),
             (int(b0.nbytes), int(b1.nbytes)),
@@ -527,25 +534,22 @@ class _BounceStager:
         )
 
     def check_error(self) -> None:
-        if self.stager is not None:
-            self.stager.check_error()
+        if self._open is not None:
+            self._open[0].check_error()
 
     def close(self) -> None:
-        stager = self.stager
-        if stager is not None:
+        if self._open is not None:
             # Synchronize and close stager before dropping bounce buffers so a failed
             # close retains both for retry and never frees pinned memory during capture.
-            stager.close()
-        self.stager = None
-        self.bounce = None
+            self._open[0].close()
+            self._open = None
 
     def gc_close(self) -> None:
         """Py_FinalizeEx-safe best-effort close without module-global lookups."""
-        stager = getattr(self, "stager", None)
-        if stager is not None:
+        opened = getattr(self, "_open", None)
+        if opened is not None:
             try:
-                stager.close()
+                opened[0].close()
             except Exception:
                 return
-        self.stager = None
-        self.bounce = None
+            self._open = None

@@ -402,7 +402,11 @@ class _BlockPool:
 
     @property
     def needs_adapter_refresh(self) -> bool:
-        return bool(self._dirty_resident_params)
+        return bool(self._dirty_resident_params) or (
+            self.is_offloaded
+            and self.host.runtime.supports_host_func
+            and not self._stager.is_open
+        )
 
     @property
     def has_unquiesced_state(self) -> bool:
@@ -875,9 +879,8 @@ class _BlockPool:
         if not loaded:
             self._dirty_resident_params.clear()
             return
-        had_stager = self._stager.is_open
         try:
-            if had_stager:
+            if self._stager.is_open:
                 self.close_graph_stager()
             elif self.is_offloaded:
                 self.quiesce_streams(invalidate_slots=True)
@@ -885,10 +888,10 @@ class _BlockPool:
                 self._refresh_resident_adapters(
                     new_plan, affected_params, cache_in_ram=cache_in_ram
                 )
-            self._dirty_resident_params.clear()
         finally:
-            if had_stager:
+            if self.is_offloaded:
                 self._setup_graph_stager(list(self._streamed_by_mod_id.values()))
+        self._dirty_resident_params.clear()
 
     # --- Streaming primitives backing `use()` and `stream()` ----------------
 

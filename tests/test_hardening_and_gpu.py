@@ -202,19 +202,36 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         wids = list(ex.map(lambda _: _reg(), range(8)))
     assert len(set(wids)) == 1
+    expected_w0 = fslice.read_cpu()
     host._unregister(wids[0])
-    assert not host._file_cache and not host._wid_to_file_key
+    with pytest.raises(ValueError, match="unknown WeightId"):
+        host._read_cpu_tensor(wids[0], dtype=fslice.dtype, shape=fslice.shape)
+    wid_re = host._register_cached_file(fslice)
+    assert wid_re != wids[0]
+    torch.testing.assert_close(
+        host._read_cpu_tensor(wid_re, dtype=fslice.dtype, shape=fslice.shape), expected_w0
+    )
+    host._unregister(wid_re)
 
-    # Concurrent _register_cached_file + _unregister across distinct slices keeps both maps in sync.
-    def _churn(tid: int) -> None:
+    # Concurrent _register_cached_file + _unregister across distinct slices remains usable.
+    def _churn(tid: int) -> int:
         sl = idx[f"w{tid}"]
+        last_wid = 0
         for _ in range(30):
-            wid = host._register_cached_file(sl)
-            host._unregister(wid)
+            last_wid = host._register_cached_file(sl)
+            host._unregister(last_wid)
+        return last_wid
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        list(ex.map(_churn, range(4)))
-    assert not host._file_cache and not host._wid_to_file_key
+        last_wids = list(ex.map(_churn, range(4)))
+    for tid, prev_wid in enumerate(last_wids):
+        sl = idx[f"w{tid}"]
+        fresh_wid = host._register_cached_file(sl)
+        assert fresh_wid != prev_wid
+        torch.testing.assert_close(
+            host._read_cpu_tensor(fresh_wid, dtype=sl.dtype, shape=sl.shape), sl.read_cpu()
+        )
+        host._unregister(fresh_wid)
 
     # Re-exported downstream ergonomics helpers are in __all__ and behave as expected.
     assert "resolve_device" in piper_loader.__all__
@@ -632,19 +649,44 @@ def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
     # _BounceStager.close() keeps stager & bounce intact on sync failure for clean retry.
     stager = _BounceStager(host, torch.device("cpu"))
     assert stager.open(256) is True
-    assert stager.is_open and stager.bounce is not None
-    assert torch.all(stager.bounce[0] == 0) and torch.all(stager.bounce[1] == 0)
+    assert stager.is_open
+    _, _, (b0, b1) = stager.bounce_args()
+    assert torch.all(b0 == 0) and torch.all(b1 == 0)
     rt._raw.fake_set_fail_device_sync(True)
     with pytest.raises(RuntimeError, match="device_synchronize"):
         stager.close()
-    assert stager.is_open and stager.bounce is not None
+    assert stager.is_open
     rt._raw.fake_set_fail_device_sync(False)
     stager.close()
-    assert not stager.is_open and stager.bounce is None
+    assert not stager.is_open
 
 
 @GPU
-def test_gpu_lazy_streams_not_allocated_for_all_resident_load(tmp_path: Path) -> None:
+def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from piper_loader.host_store import _StreamPair
+
+    # Partial failure inside _StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
+    pair = _StreamPair(torch.device("cuda:0"))
+    orig_stream = torch.cuda.Stream
+    calls = 0
+
+    def _fail_second_stream(*args: object, **kwargs: object) -> torch.cuda.Stream:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected host stream creation failure")
+        return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch.cuda, "Stream", _fail_second_stream)
+    with pytest.raises(RuntimeError, match="injected host stream creation failure"):
+        pair.ensure_cuda()
+    assert pair.copy is None
+    monkeypatch.undo()
+    pair.ensure_cuda()
+    assert pair.copy is not None and pair.host_handle() != 3 and pair.fork_copy_from_compute() is not None
+
     rt = GpuRuntime.auto()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
@@ -674,8 +716,8 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(tmp_path: Path) ->
     # All-resident load must not create unused CUDA copy/host streams.
     loader.load(vram_bytes=None)
     assert not loader.is_offloaded
-    assert loader._blocks._streams.copy is None and loader._blocks._streams.host is None
-    assert loader._table_pool._streams.copy is None and loader._table_pool._streams.host is None
+    assert loader._blocks._streams.copy is None
+    assert loader._table_pool._streams.copy is None
 
     # Offloaded load creates streams lazily, and reloading back to resident/unloading stays clean.
     loader.load(vram_bytes=loader.min_vram_bytes)

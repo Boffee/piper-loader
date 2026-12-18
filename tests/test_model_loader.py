@@ -712,13 +712,62 @@ def test_register_cached_distinguishes_reopened_and_distinct_files_and_o1_unregi
     transfer_one(host, w2, dst, stream=1)
     torch.testing.assert_close(dst, t2)
 
-    # O(1) _unregister removes both forward and reverse cache entries and allows clean re-registration.
+    # _unregister removes the cached entry so reading the old wid fails and re-registering yields a fresh wid.
     host._unregister(w1a)
-    assert w1a not in host._wid_to_file_key
-    assert len(host._file_cache) == 1 and len(host._wid_to_file_key) == 1
+    with pytest.raises(ValueError, match="unknown WeightId"):
+        host._read_cpu_tensor(w1a, dtype=t1.dtype, shape=tuple(t1.shape))
     w1_re = host._register_cached_file(SafetensorsIndex.open(p1)["w"])
     assert w1_re != w1a
     torch.testing.assert_close(host._read_cpu_tensor(w1_re, dtype=t1.dtype, shape=tuple(t1.shape)), t1)
+
+
+def test_set_adapters_recovers_resident_weights_and_stager_after_stager_restore_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If GraphStager restoration fails after resident refresh, retrying old adapters restores weights & stager."""
+    _, host = _fake_host()
+
+    class _Net(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Linear(8, 8, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(2)])
+            self.requires_grad_(False)
+
+    base_head = torch.eye(8)
+    sd = {
+        "head.weight": base_head.clone(),
+        "blocks.0.weight": torch.randn(8, 8),
+        "blocks.1.weight": torch.randn(8, 8),
+    }
+    with torch.device("meta"):
+        shell = _Net()
+    ldr = ModelLoader(
+        shell, sd, host=host, device="cpu", offload=(shell.blocks,), streaming_slots_per_layout=1
+    )
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    assert ldr.is_offloaded
+
+    new_head = torch.full((8, 8), 5.0)
+    orig_open = ldr._blocks._stager.open
+    fail_once = True
+
+    def _boom_once(slot_bytes: int) -> bool:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("injected stager restore failure")
+        return orig_open(slot_bytes)
+
+    monkeypatch.setattr(ldr._blocks._stager, "open", _boom_once)
+    with pytest.raises(RuntimeError, match="injected stager restore failure"):
+        ldr.set_adapters([Adapter(values={"head.weight": new_head})], [1.0])
+
+    # Retrying previous (empty) adapters must NOT no-op: it restores base resident weight and stager.
+    ldr.set_adapters([])
+    torch.testing.assert_close(shell.head.weight.data, base_head)
+    assert ldr._blocks._stager.is_open
+    ldr.close()
 
 
 def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_adapter_rollback(
