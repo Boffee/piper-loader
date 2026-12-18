@@ -6,6 +6,31 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Breaking (Storage & Loader Naming Alignment):** Standardized public and
+  internal storage vocabulary around one meaning per term (`entry`, `slot`,
+  `buffer`, `chunk`, CPU `pinned` vs. GPU `resident`, and `num_*` object counts):
+  - **`WeightStore`** (formerly `HostStore`): renamed `HostStore` →
+    `WeightStore`, `HostStoreStats` → `WeightStoreStats`, `default_host_budgets`
+    → `default_ram_budgets`, `slab_bytes` → `chunk_bytes`, `bounce_slots` →
+    `num_io_buffers`, `bounce_slot_bytes` / `bounce_bytes` → `io_buffer_bytes`,
+    and `pinned_entries` / `pageable_entries` → `num_pinned_entries` /
+    `num_pageable_entries`.
+  - **`StateCache`** (formerly `PageCache`): renamed `PageCache` → `StateCache`,
+    `PageStaging` (`slab`) → `StateBuffer` (`buffer`), `allocate_staging(num_pages=...)`
+    → `allocate_buffer(num_entries=...)`, `max_pages` → `max_entries`,
+    `record_stride` → `entry_bytes`, and `fetch(ids)` / `put(ids, ...)`.
+  - **`ModelLoader`:** renamed `host=` → `store=`, `offload=` →
+    `offload_blocks=`, `streaming_slots_per_layout=` → `num_block_buffers=`,
+    `max_active=` → `max_active_slices=`, `pinned_slices=` → `resident_slices=`,
+    `pinned_block_count` / `streamed_block_count` → `num_resident_blocks` /
+    `num_streamed_blocks`, `stats` (`ModelLoaderStats`) → `block_stats`
+    (`BlockStats`), `stream()` / `use()` → `stream_blocks()` / `use_block()`,
+    and `TableStats` `pinned_tables` / `streamed_tables` / `open_files` →
+    `num_resident_tables` / `num_streamed_tables` / `num_open_files`.
+  - **Internal modules:** aligned Rust (`weight_store/`, `chunk_arena.rs`,
+    `io_ring.rs`, `row_store.rs`) and Python (`weight_store.py`, `state_cache.py`,
+    `_quantized.py`, `_blocks.py`, `_slices.py`, `_tables.py`, strict leading `_`
+    on internal helpers/classes).
 - **Breaking (`TicketRing` / `HostStore` / `ModelLoader`):** Moved per-device
   `TicketRing` ownership inside Rust `HostStore`, removed `TicketRing` and
   `tickets=` from the public Python API (`ModelLoader`, `HostStore`, `_core`),

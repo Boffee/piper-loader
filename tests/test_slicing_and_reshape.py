@@ -22,12 +22,12 @@ from piper_loader import (
     CheckpointError,
     FileSlice,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
 )
-from piper_loader.checkpoint import MAX_CPU_VALIDATED_SLOT_BYTES
+from piper_loader.checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES as MAX_CPU_VALIDATED_SLOT_BYTES
 from tests._helpers import (
     GPU,
     MULTI_GPU,
@@ -54,7 +54,7 @@ def _spec_from_index(
     )
 
 
-def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Tensor:
+def _materialize_spec_via_host(host: WeightStore, spec: QuantizedSpec) -> torch.Tensor:
     bufs: dict[str, torch.Tensor] = {}
     for name, src in spec.storage.items():
         if isinstance(src, FileSlice):
@@ -128,8 +128,8 @@ def test_fileslice_reshape_metadata_only(tmp_path: Path) -> None:
 
     # Load reshaped slice directly through ModelLoader (e.g., VAE 1x1 conv -> Linear).
     lin = nn.Linear(4, 16, bias=False, dtype=torch.bfloat16, device="meta")
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0)
-    loader = ModelLoader(lin, {"weight": sl.reshape(16, 4)}, host=host, device="cpu")
+    host = WeightStore(GpuRuntime.fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0)
+    loader = ModelLoader(lin, {"weight": sl.reshape(16, 4)}, store=host, device="cpu")
     loader.load()
     assert torch.equal(lin.weight.detach(), t.reshape(16, 4))
 
@@ -212,7 +212,7 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     assert d0._raw.identity() != d1._raw.identity()
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)
+    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)
 
     wid0 = host._register_cached_file(d0)
     wid1 = host._register_cached_file(d1)
@@ -235,7 +235,7 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
         ModelLoader(
             TiedNet(),
             {"a": d0.reshape(128), "b": d1.reshape(128)},
-            host=host,
+            store=host,
             device="cpu",
         )
 
@@ -249,12 +249,12 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     assert torch.equal(dst_big, big[:, 512:1536])
 
     # Uncached bounce transfer on strided FileSlice (cache_in_ram=False) does not add pinned RAM entry.
-    pinned_before = host.stats.pinned_entries
+    pinned_before = host.stats.num_pinned_entries
     wid_uncached = host._register(idx["small"].narrow(1, 8, 8))
     dst_uncached = torch.empty((16, 8), dtype=torch.int16)
     transfer_one(host, wid_uncached, dst_uncached, stream=1, cache_in_ram=False)
     assert torch.equal(dst_uncached, small[:, 8:])
-    assert host.stats.pinned_entries == pinned_before
+    assert host.stats.num_pinned_entries == pinned_before
 
     # PackedRecord with a strided FileSlice field transfers in 1 single H2D DMA.
     col_slice = idx["small"].narrow(1, 4, 8)  # 16 * 8 * 2 = 256 bytes
@@ -288,7 +288,7 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
 
     for prefix, (wtype, slot_names, metadata, ref_qw) in meta_map.items():
         file_spec = _spec_from_index(idx, prefix, wtype, slot_names, metadata)
@@ -391,9 +391,9 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
     ).split(512, dim=1)
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
-    # Register both TP ranks on the SAME HostStore: shared `scale` and `row_offsets` deduplicate!
+    # Register both TP ranks on the SAME WeightStore: shared `scale` and `row_offsets` deduplicate!
     assert host._register_cached_file(i8_r0.storage["scale"]) == host._register_cached_file(
         i8_r1.storage["scale"]
     )
@@ -413,7 +413,7 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
         assert torch.equal(dst, ref)
 
     # pinned RAM cached entries for d_r0 + d_r1: 2 entries, each holding half of w_dense (aligned to 4 KiB).
-    assert host.stats.pinned_entries == 2
+    assert host.stats.num_pinned_entries == 2
     assert host.stats.pinned_used_bytes == 2 * 8192  # 64*64*2 = 8192 B per rank (total = 1x full weight!)
 
 
@@ -435,15 +435,15 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
     save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     # Dense BF16 & FP16 dim=1 parity on GPU.
     for name, ref_w in (("bf16", w_dense_bf16), ("fp16", w_dense_fp16)):
         c0, c1 = idx[name].split(128, dim=1)
         m0 = nn.Linear(128, 32, bias=False, dtype=ref_w.dtype, device="meta")
         m1 = nn.Linear(128, 32, bias=False, dtype=ref_w.dtype, device="meta")
-        ModelLoader(m0, {"weight": c0}, host=host, device=device).load()
-        ModelLoader(m1, {"weight": c1}, host=host, device=device).load()
+        ModelLoader(m0, {"weight": c0}, store=host, device=device).load()
+        ModelLoader(m1, {"weight": c1}, store=host, device=device).load()
         assert torch.equal(m0.weight.detach().cpu(), ref_w[:, :128])
         assert torch.equal(m1.weight.detach().cpu(), ref_w[:, 128:])
 
@@ -467,7 +467,7 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
                 out_f = split_sz if dim == 0 else rows
                 in_f = cols if dim == 0 else split_sz
                 lin = nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16, device="meta")
-                ModelLoader(lin, {"weight": part_spec}, host=host, device=device).load()
+                ModelLoader(lin, {"weight": part_spec}, store=host, device=device).load()
                 ref_shard = shard_quantized_weight(
                     ref_qw, dim=dim, start=part_idx * split_sz, length=split_sz
                 ).to(device)
@@ -528,7 +528,7 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
             self.fc2 = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16, device="meta")
             self.fc3 = nn.Linear(512, 32, bias=False, dtype=torch.bfloat16, device="meta")
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     ranks: list[TpRankBlock] = []
     loaders: list[ModelLoader] = []
     for rank in range(2):
@@ -541,17 +541,17 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
                 "fc2.weight": fc2_shards[rank],
                 "fc3.weight": fc3_shards[rank],
             },
-            host=host,
+            store=host,
             device=dev,
         )
         ldr.load()
         ranks.append(mod)
         loaders.append(ldr)
 
-    # Shared HostStore caches only 1x total weight payload across both ranks:
+    # Shared WeightStore caches only 1x total weight payload across both ranks:
     # fc1(qdata + scale): 2 * 2 = 4 entries; fc2: 2 entries;
     # fc3(bitstreams + block_scales: 2 * 2 = 4 entries, shared scale + row_offsets: 2 entries) -> 12 entries total!
-    assert host.stats.pinned_entries == 12
+    assert host.stats.num_pinned_entries == 12
 
     # Verify live 2-GPU TP outputs match single-GPU references!
     x1 = torch.randn(4, 256, dtype=torch.bfloat16)
@@ -772,7 +772,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     big_idx = SafetensorsIndex.open(big_st)
     big_st.unlink()  # proves max_bytes triggers before touching disk!
 
-    from piper_loader.quantized import register_quantized, validate_cpu_slots_if_required
+    from piper_loader._quantized import register_quantized, validate_cpu_slots_if_required
 
     spec = QuantizedSpec(
         ConvRotTrellisTensor,
@@ -785,7 +785,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         spec.split([1, rows - 1], dim=0)
 
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
@@ -806,7 +806,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         slice_mod.register_parameter("w", nn.Parameter(torch.empty((1, rows, 256), dtype=torch.bfloat16)))
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         ModelLoader(
-            slice_mod, {"w": spec_3d}, host=host, device="cpu", offload_slices=(slice_mod,)
+            slice_mod, {"w": spec_3d}, store=host, device="cpu", offload_slices=(slice_mod,)
         )
 
     # 3. Adapter._read_scalar_float() rejects non-scalar .alpha without reading disk & rejects NaN.

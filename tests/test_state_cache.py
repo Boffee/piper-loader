@@ -1,4 +1,4 @@
-"""Tests for attention-agnostic PageCache (CPU, FakeTensorMode, and live GPU Trellis KV)."""
+"""Tests for attention-agnostic StateCache (CPU, FakeTensorMode, and live GPU Trellis KV)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from piper_kernels.attention import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_loader import PageCache, PageStaging
+from piper_loader import StateCache, StateBuffer
 from tests._helpers import GPU
 
 
@@ -29,14 +29,14 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
         "k": ((8, 2, 16, 32), torch.bfloat16),
         "v": ((8, 2, 16, 32), torch.bfloat16),
     }
-    cache = PageCache(specs, max_active=4, device="cpu")
+    cache = StateCache(specs, max_active=4, device="cpu")
     assert not cache.is_loaded and not cache.is_offloaded
     assert cache.vram_bytes == 0 and cache.host_bytes == 0
     with pytest.raises(RuntimeError, match="not loaded"):
         cache.fetch(torch.tensor([0], dtype=torch.int32))
     assert cache.load(vram_bytes=None) is cache
     assert cache.is_loaded and not cache.is_offloaded
-    assert cache.max_pages == 8 and cache.num_vram_slots == 8
+    assert cache.max_entries == 8 and cache.num_vram_slots == 8
     assert cache.host_bytes == 0
     assert cache.slot_map.tolist() == list(range(8))
 
@@ -45,8 +45,8 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
     v0 = torch.randn((1, 2, 16, 32), dtype=torch.bfloat16)
     cache.put(torch.tensor([0], dtype=torch.int32), {"k": k0, "v": v0})
 
-    staging = cache.allocate_staging(num_pages=2)
-    assert isinstance(staging, PageStaging)
+    staging = cache.allocate_buffer(num_entries=2)
+    assert isinstance(staging, StateBuffer)
     k_new = torch.randn((2, 2, 16, 32), dtype=torch.bfloat16)
     v_new = torch.randn((2, 2, 16, 32), dtype=torch.bfloat16)
     staging.views["k"].copy_(k_new)
@@ -65,7 +65,7 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
 
     # 2. Direct trellis_kv_storage_specs compatibility -> zero-copy TrellisKVPagePool.from_tensors!
     t_specs = trellis_kv_storage_specs(num_pages=6, kv_heads=2, head_dim=128, page_tokens=16, key_bpw=4, value_bpw=4)
-    with PageCache(t_specs, max_active=2, device="cpu").load() as t_cache:
+    with StateCache(t_specs, max_active=2, device="cpu").load() as t_cache:
         pool = TrellisKVPagePool.from_tensors(**t_cache.views, head_dim=128)
         assert pool.num_pages == 6 and pool.page_tokens == 16
     assert not t_cache.is_loaded and t_cache.vram_bytes == 0 and t_cache.host_bytes == 0
@@ -74,11 +74,11 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
 def test_page_cache_preserve_discard_reset_and_context_cpu() -> None:
     torch.manual_seed(2)
     specs = {"k": ((8, 2, 16, 32), torch.bfloat16), "v": ((8, 2, 16, 32), torch.bfloat16)}
-    cache = PageCache(specs, max_active=4, device="cpu").load()
+    cache = StateCache(specs, max_active=4, device="cpu").load()
     k0 = torch.randn((1, 2, 16, 32), dtype=torch.bfloat16)
     v0 = torch.randn((1, 2, 16, 32), dtype=torch.bfloat16)
     cache.put(torch.tensor([3], dtype=torch.int32), {"k": k0, "v": v0})
-    saved_bytes = cache.max_pages * cache.record_stride
+    saved_bytes = cache.max_entries * cache.entry_bytes
 
     # Same-layout load() is a no-op that preserves the live backing allocation and data.
     k_ptr = cache.views["k"].data_ptr()
@@ -112,7 +112,7 @@ def test_page_cache_preserve_discard_reset_and_context_cpu() -> None:
     cache.unload()
     assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
 
-    # Context manager exits via unload() (preserve=False) and leaves PageCache reusable.
+    # Context manager exits via unload() (preserve=False) and leaves StateCache reusable.
     with cache.load():
         assert cache.is_loaded and cache.vram_bytes == cache.full_vram_bytes
         cache.put(torch.tensor([3], dtype=torch.int32), {"k": k0, "v": v0})
@@ -126,7 +126,7 @@ def test_page_cache_cpu_oom_unload_recovery_cpu(monkeypatch: pytest.MonkeyPatch)
     """CPU OOM during unload(preserve=True) keeps live state; default unload() releases it."""
     torch.manual_seed(3)
     specs = {"k": ((8, 2, 16, 32), torch.bfloat16), "v": ((8, 2, 16, 32), torch.bfloat16)}
-    cache = PageCache(specs, max_active=4, device="cpu").load()
+    cache = StateCache(specs, max_active=4, device="cpu").load()
     k0 = torch.randn((1, 2, 16, 32), dtype=torch.bfloat16)
     v0 = torch.randn((1, 2, 16, 32), dtype=torch.bfloat16)
     cache.put(torch.tensor([3], dtype=torch.int32), {"k": k0, "v": v0})
@@ -157,7 +157,7 @@ def test_page_cache_cpu_oom_unload_recovery_cpu(monkeypatch: pytest.MonkeyPatch)
 
     # Failed fresh load() from saved CPU state keeps saved pages intact for a later retry.
     cache.put(torch.tensor([3], dtype=torch.int32), {"k": k0, "v": v0})
-    saved_bytes = cache.max_pages * cache.record_stride
+    saved_bytes = cache.max_entries * cache.entry_bytes
     cache.unload(preserve=True)
     monkeypatch.setattr(torch, "empty", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("load OOM")))
     with pytest.raises(RuntimeError, match="load OOM"):
@@ -174,16 +174,16 @@ def test_page_cache_validation_cpu() -> None:
     specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
 
     with pytest.raises(ValueError, match="at least one field"):
-        PageCache({}, device="cpu")
+        StateCache({}, device="cpu")
     with pytest.raises(ValueError, match="non-empty str"):
-        PageCache({"": ((4, 2), torch.float32)}, device="cpu")
+        StateCache({"": ((4, 2), torch.float32)}, device="cpu")
     with pytest.raises(TypeError, match=r"torch\.dtype"):
-        PageCache({"k": ((4, 2), "float32")}, device="cpu")  # type: ignore[dict-item]
-    with pytest.raises(ValueError, match="leading max_pages"):
-        PageCache({"k": ((), torch.float32)}, device="cpu")
-    with pytest.raises(ValueError, match="expected max_pages"):
-        PageCache({"k": ((4, 2), torch.float32), "v": ((8, 2), torch.float32)}, device="cpu")
-    cpu_cache = PageCache(specs, max_active=4, device="cpu")
+        StateCache({"k": ((4, 2), "float32")}, device="cpu")  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="leading max_entries"):
+        StateCache({"k": ((), torch.float32)}, device="cpu")
+    with pytest.raises(ValueError, match="expected max_entries"):
+        StateCache({"k": ((4, 2), torch.float32), "v": ((8, 2), torch.float32)}, device="cpu")
+    cpu_cache = StateCache(specs, max_active=4, device="cpu")
     min_b, full_b = cpu_cache.min_vram_bytes, cpu_cache.full_vram_bytes
     with pytest.raises(ValueError, match=f"below minimum required \\({min_b}\\)"):
         cpu_cache.load(vram_bytes=0)
@@ -194,7 +194,7 @@ def test_page_cache_validation_cpu() -> None:
     # preserve must be a bool even when unloaded.
     with pytest.raises(TypeError, match="preserve"):
         cpu_cache.unload(preserve=0)  # type: ignore[arg-type]
-    # Invalid reload leaves an already-loaded PageCache intact.
+    # Invalid reload leaves an already-loaded StateCache intact.
     cpu_cache.load()
     with pytest.raises(ValueError, match="below minimum required"):
         cpu_cache.load(vram_bytes=min_b - 1)
@@ -207,7 +207,7 @@ def test_page_cache_validation_cpu() -> None:
     # Tiny cache where min_vram_bytes == full_vram_bytes reports min_vram_bytes even on CPU,
     # and all-VRAM put() validates admit type consistently with offloaded mode.
     tiny_specs = {"s": ((4,), torch.float32)}
-    tiny_c = PageCache(tiny_specs, max_active=4, device="cpu")
+    tiny_c = StateCache(tiny_specs, max_active=4, device="cpu")
     t_min, t_full = tiny_c.min_vram_bytes, tiny_c.full_vram_bytes
     assert t_min == t_full
     with pytest.raises(ValueError, match=f"below minimum required \\({t_min}\\)"):
@@ -222,7 +222,7 @@ def test_page_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatch
     specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
 
     with FakeTensorMode():
-        probe = PageCache(specs, max_active=4, device="cuda:0")
+        probe = StateCache(specs, max_active=4, device="cuda:0")
         min_b, full_b = probe.min_vram_bytes, probe.full_vram_bytes
         assert min_b < full_b
         probe.load(vram_bytes=None)
@@ -266,18 +266,18 @@ def test_page_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatch
         probe.unload()
         assert not probe.is_loaded and probe.vram_bytes == 0 and probe.host_bytes == 0
 
-        off = PageCache(specs, max_active=4, device="cuda:0")
+        off = StateCache(specs, max_active=4, device="cuda:0")
         with pytest.raises(ValueError, match="below minimum required"):
             off.load(vram_bytes=64)
 
         mid = full_b // 2
         off.load(vram_bytes=mid)
         assert off.is_offloaded and off.vram_bytes <= mid
-        assert off.host_bytes == 32 * off.record_stride and off.num_vram_slots < 32
+        assert off.host_bytes == 32 * off.entry_bytes and off.num_vram_slots < 32
 
         pool = TrellisKVPagePool.from_tensors(**off.views, head_dim=128)
         assert pool.num_pages == off.num_vram_slots
-        staging = off.allocate_staging(num_pages=2)
+        staging = off.allocate_buffer(num_entries=2)
         off.put(torch.tensor([0, 1], dtype=torch.int32, device="cuda:0"), staging)
         slots = off.fetch(torch.tensor([0, 1, -1], dtype=torch.int32, device="cuda:0"))
         assert slots.shape == (3,) and slots.dtype is torch.int32
@@ -287,7 +287,7 @@ def test_page_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatch
 
 def test_page_cache_meta_resize_and_unload() -> None:
     specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
-    meta_cache = PageCache(specs, max_active=4, device="meta")
+    meta_cache = StateCache(specs, max_active=4, device="meta")
     meta_cache.load(vram_bytes=None)
     assert meta_cache.is_loaded and not meta_cache.is_offloaded
     meta_cache.load(vram_bytes=meta_cache.full_vram_bytes // 2)
@@ -306,13 +306,13 @@ def test_page_cache_meta_resize_and_unload() -> None:
 
 
 def _populate_trellis_pages(
-    cache: PageCache,
+    cache: StateCache,
     k_all: torch.Tensor,
     v_all: torch.Tensor,
     head_dim: int,
-) -> tuple[TrellisKVPagePool, PageStaging]:
+) -> tuple[TrellisKVPagePool, StateBuffer]:
     pool = TrellisKVPagePool.from_tensors(**cache.views, head_dim=head_dim)
-    staging = cache.allocate_staging(num_pages=1)
+    staging = cache.allocate_buffer(num_entries=1)
     stage_pool = TrellisKVPagePool.from_tensors(**staging.views, head_dim=head_dim)
     zero_slot = torch.tensor([0], dtype=torch.int32, device=cache.device)
     for pid in range(int(k_all.shape[0])):
@@ -324,34 +324,34 @@ def _populate_trellis_pages(
 
 @GPU
 def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
-    """End-to-end PageCache (all-VRAM vs offloaded S3-FIFO) + TrellisKVPagePool + live BF16 tail."""
+    """End-to-end StateCache (all-VRAM vs offloaded S3-FIFO) + TrellisKVPagePool + live BF16 tail."""
     device = torch.device("cuda:0")
     torch.manual_seed(101)
-    max_pages, page_tokens, kv_heads, q_heads, head_dim = 32, 16, 2, 4, 128
+    max_entries, page_tokens, kv_heads, q_heads, head_dim = 32, 16, 2, 4, 128
     blocks_per_page = page_tokens // 4  # 4-token micro-blocks
 
     specs = trellis_kv_storage_specs(
-        num_pages=max_pages,
+        num_pages=max_entries,
         kv_heads=kv_heads,
         head_dim=head_dim,
         page_tokens=page_tokens,
         key_bpw=4,
         value_bpw=4,
     )
-    ref_cache = PageCache(specs, max_active=4, device=device).load(vram_bytes=None)
+    ref_cache = StateCache(specs, max_active=4, device=device).load(vram_bytes=None)
     tight_budget = ref_cache.full_vram_bytes // 3
-    off_cache = PageCache(specs, max_active=4, device=device).load(vram_bytes=tight_budget)
+    off_cache = StateCache(specs, max_active=4, device=device).load(vram_bytes=tight_budget)
     assert not ref_cache.is_offloaded and off_cache.is_offloaded
-    assert off_cache.num_vram_slots < max_pages and off_cache.vram_bytes <= tight_budget
+    assert off_cache.num_vram_slots < max_entries and off_cache.vram_bytes <= tight_budget
 
-    k_all = torch.randn((max_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
-    v_all = torch.randn((max_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k_all = torch.randn((max_entries, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_all = torch.randn((max_entries, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_k = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_v = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_len = torch.tensor([7], dtype=torch.int32, device=device)
     q = torch.randn((1, 1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
-    num_pages, num_blocks = (
-        torch.tensor([max_pages], dtype=torch.int32, device=device),
+    num_entries, num_blocks = (
+        torch.tensor([max_entries], dtype=torch.int32, device=device),
         torch.tensor([4], dtype=torch.int32, device=device),
     )
 
@@ -360,12 +360,12 @@ def test_gpu_page_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None:
         off_pool, off_staging = _populate_trellis_pages(off_cache, k_all, v_all, head_dim)
         assert (off_cache.slot_map < 0).any().item()
 
-        def _decode(pool: TrellisKVPagePool, cache: PageCache, block_ids: torch.Tensor) -> torch.Tensor:
+        def _decode(pool: TrellisKVPagePool, cache: StateCache, block_ids: torch.Tensor) -> torch.Tensor:
             return trellis_attention_decode(
                 q,
                 pool,
                 cache.slot_map.unsqueeze(0),
-                num_pages=num_pages,
+                num_pages=num_entries,
                 block_indices=block_ids,
                 num_blocks=num_blocks,
                 tail_key=tail_k,
@@ -419,28 +419,28 @@ def test_gpu_page_cache_preserve_across_vram_and_offload_modes() -> None:
     """Verify unload(preserve=True/False) and load() restore across all VRAM/offload transitions."""
     device = torch.device("cuda:0")
     torch.manual_seed(202)
-    max_pages, page_tokens, kv_heads, q_heads, head_dim = 24, 16, 2, 4, 128
+    max_entries, page_tokens, kv_heads, q_heads, head_dim = 24, 16, 2, 4, 128
     specs = trellis_kv_storage_specs(
-        num_pages=max_pages,
+        num_pages=max_entries,
         kv_heads=kv_heads,
         head_dim=head_dim,
         page_tokens=page_tokens,
         key_bpw=4,
         value_bpw=4,
     )
-    k_all = torch.randn((max_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
-    v_all = torch.randn((max_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k_all = torch.randn((max_entries, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_all = torch.randn((max_entries, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_k = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_v = torch.randn((1, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
     tail_len = torch.tensor([5], dtype=torch.int32, device=device)
     q = torch.randn((1, 1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
-    num_pages = torch.tensor([max_pages], dtype=torch.int32, device=device)
+    num_entries = torch.tensor([max_entries], dtype=torch.int32, device=device)
     num_blocks = torch.tensor([4], dtype=torch.int32, device=device)
     chosen = [0, 7, 15, 23]
     page_ids = torch.tensor(chosen, dtype=torch.int32, device=device)
     block_ids = torch.tensor([[p * (page_tokens // 4) for p in chosen]], dtype=torch.int32, device=device)
 
-    def _run_decode(cache: PageCache) -> torch.Tensor:
+    def _run_decode(cache: StateCache) -> torch.Tensor:
         with torch.inference_mode():
             pool = TrellisKVPagePool.from_tensors(**cache.views, head_dim=head_dim)
             cache.fetch(page_ids)
@@ -448,7 +448,7 @@ def test_gpu_page_cache_preserve_across_vram_and_offload_modes() -> None:
                 q,
                 pool,
                 cache.slot_map.unsqueeze(0),
-                num_pages=num_pages,
+                num_pages=num_entries,
                 block_indices=block_ids,
                 num_blocks=num_blocks,
                 tail_key=tail_k,
@@ -456,14 +456,14 @@ def test_gpu_page_cache_preserve_across_vram_and_offload_modes() -> None:
                 tail_len=tail_len,
             )
 
-    with PageCache(specs, max_active=4, device=device).load(vram_bytes=None) as ref_cache:
+    with StateCache(specs, max_active=4, device=device).load(vram_bytes=None) as ref_cache:
         tight = ref_cache.full_vram_bytes // 3
         with torch.inference_mode():
             _populate_trellis_pages(ref_cache, k_all, v_all, head_dim)
         expected = _run_decode(ref_cache)
 
-        cache = PageCache(specs, max_active=4, device=device).load(vram_bytes=None)
-        saved_bytes = cache.max_pages * cache.record_stride
+        cache = StateCache(specs, max_active=4, device=device).load(vram_bytes=None)
+        saved_bytes = cache.max_entries * cache.entry_bytes
         with torch.inference_mode():
             _populate_trellis_pages(cache, k_all, v_all, head_dim)
 
@@ -487,17 +487,17 @@ def test_gpu_page_cache_preserve_across_vram_and_offload_modes() -> None:
         cache.unload()
 
 
-def _make_gpu_kv_cache(device: torch.device, seed: int) -> tuple[PageCache, torch.Tensor, torch.Tensor]:
+def _make_gpu_kv_cache(device: torch.device, seed: int) -> tuple[StateCache, torch.Tensor, torch.Tensor]:
     torch.manual_seed(seed)
     specs = {"k": ((24, 2, 16, 64), torch.bfloat16), "v": ((24, 2, 16, 64), torch.bfloat16)}
     k_all = torch.randn((24, 2, 16, 64), dtype=torch.bfloat16, device=device)
     v_all = torch.randn((24, 2, 16, 64), dtype=torch.bfloat16, device=device)
-    cache = PageCache(specs, max_active=4, device=device).load(vram_bytes=None)
+    cache = StateCache(specs, max_active=4, device=device).load(vram_bytes=None)
     cache.put(torch.arange(24, dtype=torch.int32, device=device), {"k": k_all, "v": v_all})
     return cache, k_all, v_all
 
 
-def _assert_gpu_pages(cache: PageCache, k_all: torch.Tensor, v_all: torch.Tensor) -> None:
+def _assert_gpu_pages(cache: StateCache, k_all: torch.Tensor, v_all: torch.Tensor) -> None:
     probe_ids = torch.tensor([0, 7, 15, 23], dtype=torch.int32, device=cache.device)
     slots = cache.fetch(probe_ids).to(torch.int64)
     idx = probe_ids.to(torch.int64)
@@ -511,7 +511,7 @@ def test_gpu_page_cache_live_resize_zero_bounce_and_discard(monkeypatch: pytest.
     device = torch.device("cuda:0")
     cache, k_all, v_all = _make_gpu_kv_cache(device, seed=203)
     tight = cache.full_vram_bytes // 3
-    saved_bytes = cache.max_pages * cache.record_stride
+    saved_bytes = cache.max_entries * cache.entry_bytes
     real_empty = torch.empty
     pageable_allocs = pinned_allocs = 0
 
@@ -559,7 +559,7 @@ def test_gpu_page_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatch
     device = torch.device("cuda:0")
     cache, k_all, v_all = _make_gpu_kv_cache(device, seed=204)
     tight = cache.full_vram_bytes // 3
-    saved_bytes = cache.max_pages * cache.record_stride
+    saved_bytes = cache.max_entries * cache.entry_bytes
     real_empty = torch.empty
 
     def _oom_empty(fail_pinned: bool = False, fail_gpu: bool = False, fail_cpu: bool = False):
@@ -623,13 +623,13 @@ def test_gpu_page_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatch
 
 @GPU
 def test_gpu_page_cache_compile_fullgraph() -> None:
-    """Verify offloaded PageCache put + fetch traces cleanly under torch.compile(fullgraph=True)."""
+    """Verify offloaded StateCache put + fetch traces cleanly under torch.compile(fullgraph=True)."""
     device = torch.device("cuda:0")
     specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
-    cache = PageCache(specs, max_active=2, device=device)
+    cache = StateCache(specs, max_active=2, device=device)
     cache.load(vram_bytes=cache.full_vram_bytes // 2)
     assert cache.is_offloaded
-    staging = cache.allocate_staging(num_pages=1)
+    staging = cache.allocate_buffer(num_entries=1)
 
     @torch.compile(fullgraph=True)
     def _step(pid: torch.Tensor, fetch_ids: torch.Tensor) -> torch.Tensor:
@@ -652,7 +652,7 @@ def test_gpu_page_cache_compile_fullgraph() -> None:
             torch.testing.assert_close(gathered_k[1], expi)
     # Pages written inside compiled fullgraph step survive unload(preserve=True) -> load()!
     cache.unload(preserve=True)
-    assert cache.vram_bytes == 0 and cache.host_bytes == cache.max_pages * cache.record_stride
+    assert cache.vram_bytes == 0 and cache.host_bytes == cache.max_entries * cache.entry_bytes
     cache.load(vram_bytes=None)
     torch.testing.assert_close(
         cache.views["k"][5],
@@ -666,11 +666,11 @@ def test_gpu_page_cache_cuda_graph_replay_and_admit_false_survive_unload() -> No
     """Pages written only via CUDAGraph.replay() after reset() or put(admit=False) survive unload(preserve=True)."""
     device = torch.device("cuda:0")
     specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
-    cache = PageCache(specs, max_active=2, device=device)
+    cache = StateCache(specs, max_active=2, device=device)
     cache.load(vram_bytes=cache.full_vram_bytes // 2)
     assert cache.is_offloaded
-    saved_bytes = cache.max_pages * cache.record_stride
-    staging = cache.allocate_staging(num_pages=1)
+    saved_bytes = cache.max_entries * cache.entry_bytes
+    staging = cache.allocate_buffer(num_entries=1)
     put_id = torch.tensor([0], dtype=torch.int32, device=device)
 
     with torch.inference_mode():

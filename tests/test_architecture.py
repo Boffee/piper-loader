@@ -20,41 +20,40 @@ PKG_DIR = REPO_ROOT / "src" / "piper_loader"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "public_api_snapshot.txt"
 
 # Explicit acyclic layering for `src/piper_loader/*.py`.
-# Lower layers (`_packing`, `checkpoint`, `host_store`, `quantized`, `adapters`,
-# `_block_pool`, `_slice_pool`, `_table_pool`) must never import upward; sibling top-level
-# subsystems (`model_loader`, `page_cache`, `collectives`) must never cross-import each other.
+# Lower layers (`_packing`, `checkpoint`, `weight_store`, `_quantized`, `adapters`,
+# `_blocks`, `_slices`, `_tables`) must never import upward; sibling top-level
+# subsystems (`model_loader`, `state_cache`, `collectives`) must never cross-import each other.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "_packing": frozenset(),
     "checkpoint": frozenset({"_core", "_packing"}),
-    "host_store": frozenset({"_core", "checkpoint"}),
-    "_slice_pool": frozenset({"_core", "_packing", "checkpoint", "host_store"}),
-    "quantized": frozenset({"checkpoint", "host_store"}),
-    "_table_pool": frozenset({"_core", "_packing", "checkpoint", "host_store", "quantized"}),
-    "adapters": frozenset({"_packing", "checkpoint", "host_store", "quantized"}),
-    "_block_pool": frozenset({"_core", "_packing", "adapters", "checkpoint", "host_store", "quantized"}),
+    "weight_store": frozenset({"_core", "checkpoint"}),
+    "_slices": frozenset({"_core", "_packing", "checkpoint", "weight_store"}),
+    "_quantized": frozenset({"checkpoint", "weight_store"}),
+    "_tables": frozenset({"_core", "_packing", "_quantized", "checkpoint", "weight_store"}),
+    "adapters": frozenset({"_packing", "_quantized", "checkpoint", "weight_store"}),
+    "_blocks": frozenset({"_core", "_packing", "_quantized", "adapters", "checkpoint", "weight_store"}),
     "model_loader": frozenset(
         {
-            "_block_pool",
+            "_blocks",
             "_packing",
-            "_slice_pool",
-            "_table_pool",
+            "_slices",
+            "_tables",
             "adapters",
             "checkpoint",
-            "host_store",
+            "weight_store",
         }
     ),
-    "page_cache": frozenset({"_packing", "host_store"}),
-    "collectives": frozenset({"_core", "host_store"}),
+    "state_cache": frozenset({"_packing", "weight_store"}),
+    "collectives": frozenset({"_core", "weight_store"}),
     "__init__": frozenset(
         {
             "_core",
-            "_table_pool",
             "adapters",
             "checkpoint",
             "collectives",
-            "host_store",
             "model_loader",
-            "page_cache",
+            "state_cache",
+            "weight_store",
         }
     ),
 }

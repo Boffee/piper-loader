@@ -1,4 +1,4 @@
-"""Internal unified table pool (`_TablePool`) over pure Rust `TablePool` and `GraphStager`."""
+"""Internal unified table pool (`_TableLoader`) over pure Rust `RowStore` and `GraphStager`."""
 
 from __future__ import annotations
 
@@ -23,21 +23,21 @@ from ._packing import (
     run_best_effort,
     set_targets,
 )
-from .checkpoint import FileSlice, QuantizedSpec, read_bounded_cpu_slot
-from .host_store import (
-    HostStore,
-    _BounceStager,
-    _StreamPair,
-    device_ctx,
-    tensor_to_bytes,
-    transfer_tensors,
-    unregister_wids,
-)
-from .quantized import (
-    RegisteredQuantized,
+from ._quantized import (
+    _RegisteredQuantized,
     allocate_quantized_buffers,
     register_quantized,
     tensor_storage_bytes,
+)
+from .checkpoint import FileSlice, QuantizedSpec, _read_bounded_cpu_slot
+from .weight_store import (
+    WeightStore,
+    _device_ctx,
+    _StageBuffers,
+    _StreamPair,
+    _tensor_to_bytes,
+    _transfer_tensors,
+    _unregister_wids,
 )
 
 _GRAPH_BOUNCE_MIN_BYTES = 64 * 1024
@@ -55,9 +55,9 @@ class TableStats:
     """Observable runtime statistics for `ModelLoader(offload_tables=...)`."""
 
     num_tables: int
-    pinned_tables: int
-    streamed_tables: int
-    open_files: int
+    num_resident_tables: int
+    num_streamed_tables: int
+    num_open_files: int
     cache_capacity_rows: int
     cache_cached_rows: int
     cache_hits: int
@@ -102,13 +102,13 @@ class _TableEntry:
     src: FileSlice | QuantizedSpec
     quant: _QuantizedTableLayout | None
     resident_wid: int | None = None
-    resident_reg: RegisteredQuantized | None = None
+    resident_reg: _RegisteredQuantized | None = None
     resident_tensor: torch.Tensor | None = None
     shared_dev: Mapping[str, torch.Tensor] | None = None
 
 
 @dataclass(slots=True)
-class _TableGpuSlot:
+class _TableBuffer:
     layout_key: tuple[object, ...]
     num_rows: int
     backing: torch.Tensor
@@ -185,7 +185,7 @@ def _inspect_quantized_table(
         if span0 is None:
             if plan1 is not None and plan1.slots.get(slot_name) is not None:
                 raise ValueError(f"QuantizedSpec slot {slot_name!r} has non-uniform shared slice plan.")
-            shared[slot_name] = read_bounded_cpu_slot(src, slot_name)
+            shared[slot_name] = _read_bounded_cpu_slot(src, slot_name)
             continue
         if not isinstance(span0, SlotSpan) or span0.offset != 0 or not span0.shape or span0.shape[0] != 1:
             raise ValueError(
@@ -282,7 +282,7 @@ def eval_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> torch.
 
 def _shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tuple[object, ...]:
     return tuple(
-        (k, str(v.dtype), tuple(v.shape), tensor_to_bytes(v))
+        (k, str(v.dtype), tuple(v.shape), _tensor_to_bytes(v))
         for k, v in sorted(shared_cpu.items())
     )
 
@@ -355,17 +355,17 @@ def _build_table_entry(
     return entry, raw_fields
 
 
-class _TablePool:
+class _TableLoader:
     """Unified multi-table pool for `ModelLoader(offload_tables=...)`.
 
-    Combines one pure-CPU/NVMe Rust `TablePool` (deduped shard FDs, `AsyncPageReader`, unified
+    Combines one pure-CPU/NVMe Rust `RowStore` (deduped shard FDs, `AsyncPageReader`, unified
     per-`row_bytes` `S3FifoRowCache`) with ONE unified `GraphStager` Host-Node ping-pong engine
     serving both eager 1-ahead prefetch and monolithic CUDA/HIP Graph capture.
     """
 
     def __init__(
         self,
-        host: HostStore,
+        store: WeightStore,
         device: torch.device,
         entries_spec: Sequence[
             tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
@@ -377,7 +377,7 @@ class _TablePool:
         cb = require_nonneg_int(table_cache_bytes, "table_cache_bytes")
         if cb > sys.maxsize:
             raise ValueError("table_cache_bytes exceeds isize::MAX")
-        self.host = host
+        self.store = store
         self.device = device
 
         self._entries: list[_TableEntry] = []
@@ -392,33 +392,33 @@ class _TablePool:
             raw_tables.append(raw_fields)
 
         eff_cache_bytes = 0 if device.type == "meta" else cb
-        self._raw = _core.TablePool(raw_tables, direct_io=direct_io, cache_bytes=eff_cache_bytes)
+        self._raw = _core.RowStore(raw_tables, direct_io=direct_io, cache_bytes=eff_cache_bytes)
 
         self._lock = threading.Lock()
         self._loaded = False
         self._closed = False
-        self._pinned_count = 0
+        self._num_resident = 0
         self._active_depth = 0
 
         self._streams = _StreamPair(device)
-        self._stager = _BounceStager(host, device)
+        self._stager = _StageBuffers(store, device)
         self._ids_host_done_event: torch.cuda.Event | None = None
         self._ids_host_has_work = False
         self._graph_ids_host: torch.Tensor | None = None
         # At most 1 cached normal-allocator ping-pong pair per layout (<=4 MiB/pair); reused on
         # steady-state eager decode and promoted into `_captured_pairs` on warmup -> capture.
-        self._eager_pairs: dict[tuple[object, ...], tuple[int, _TableGpuSlot, _TableGpuSlot]] = {}
+        self._eager_pairs: dict[tuple[object, ...], tuple[int, _TableBuffer, _TableBuffer]] = {}
         self._in_flight_vram_bytes = 0
         # Captured ping-pong pairs + un-warmed graph-private slots (cleared on GraphStager.close).
         self._captured_pairs: dict[
-            tuple[tuple[object, ...], int], tuple[_TableGpuSlot, _TableGpuSlot]
+            tuple[tuple[object, ...], int], tuple[_TableBuffer, _TableBuffer]
         ] = {}
-        self._graph_private_slots: list[_TableGpuSlot] = []
+        self._graph_private_slots: list[_TableBuffer] = []
         self._owned_mem_wids: list[int] = []
 
     def _use_graph_stager(self) -> bool:
         return self.device.type == "cuda" or (
-            self.device.type == "cpu" and self.host.runtime.backend == "fake"
+            self.device.type == "cpu" and self.store.runtime.backend == "fake"
         )
 
     # --- Sizing & status properties -----------------------------------------
@@ -432,16 +432,16 @@ class _TablePool:
         return len(self._entries)
 
     @property
-    def pinned_table_count(self) -> int:
-        return self._pinned_count if self._loaded else 0
+    def num_resident_tables(self) -> int:
+        return self._num_resident if self._loaded else 0
 
     @property
-    def streamed_table_count(self) -> int:
-        return (len(self._entries) - self._pinned_count) if self._loaded else 0
+    def num_streamed_tables(self) -> int:
+        return (len(self._entries) - self._num_resident) if self._loaded else 0
 
     @property
     def is_offloaded(self) -> bool:
-        return self._loaded and self._pinned_count < len(self._entries)
+        return self._loaded and self._num_resident < len(self._entries)
 
     @property
     def has_active_stream(self) -> bool:
@@ -456,7 +456,7 @@ class _TablePool:
     def min_vram_bytes(self) -> int:
         return sum(e.shared_gpu_bytes for e in self._entries)
 
-    def plan_pinned_count(self, available_bytes: int) -> int:
+    def plan_resident_count(self, available_bytes: int) -> int:
         if available_bytes >= self.full_vram_bytes:
             return len(self._entries)
         base_shared = self.min_vram_bytes
@@ -478,7 +478,7 @@ class _TablePool:
             return 0
         total = 0
         for i, e in enumerate(self._entries):
-            if i < self._pinned_count and e.resident_tensor is not None:
+            if i < self._num_resident and e.resident_tensor is not None:
                 total += tensor_storage_bytes(e.resident_tensor)
             elif e.shared_dev is not None:
                 total += sum(int(v.nbytes) for v in e.shared_dev.values())
@@ -496,9 +496,9 @@ class _TablePool:
         raw = self._raw.stats()
         return TableStats(
             num_tables=raw["num_tables"],
-            pinned_tables=self.pinned_table_count,
-            streamed_tables=self.streamed_table_count,
-            open_files=raw["open_files"],
+            num_resident_tables=self.num_resident_tables,
+            num_streamed_tables=self.num_streamed_tables,
+            num_open_files=raw["num_open_files"],
             cache_capacity_rows=raw["cache_capacity_rows"],
             cache_cached_rows=raw["cache_cached_rows"],
             cache_hits=raw["cache_hits"],
@@ -517,11 +517,11 @@ class _TablePool:
     def _ensure_resident_registered(self, entry: _TableEntry) -> None:
         if isinstance(entry.src, QuantizedSpec):
             if entry.resident_reg is None:
-                reg = register_quantized(self.host, entry.src)
+                reg = register_quantized(self.store, entry.src)
                 entry.resident_reg = reg
                 self._owned_mem_wids.extend(reg.owned_mem_weight_ids)
         elif entry.resident_wid is None:
-            entry.resident_wid = self.host._register_cached_file(entry.src)
+            entry.resident_wid = self.store._register_cached_file(entry.src)
 
     def _restore_entry_meta(self, entry: _TableEntry) -> None:
         entry.resident_tensor = None
@@ -556,7 +556,7 @@ class _TablePool:
     ) -> None:
         if not entries:
             return
-        with torch.inference_mode(False), device_ctx(self.device):
+        with torch.inference_mode(False), _device_ctx(self.device):
             if self.device.type == "meta":
                 for entry in entries:
                     val: torch.Tensor = (
@@ -571,8 +571,8 @@ class _TablePool:
             wids: list[int] = []
             bufs: list[torch.Tensor] = []
             allocated = [(entry, self._alloc_resident_target(entry, wids, bufs)) for entry in entries]
-            ticket = transfer_tensors(
-                self.host,
+            ticket = _transfer_tensors(
+                self.store,
                 wids,
                 bufs,
                 device=self.device,
@@ -580,7 +580,7 @@ class _TablePool:
                 cache_in_ram=cache_in_ram,
             )
             if ticket != 0:
-                self.host._sync_ticket(ticket, device=self.device)
+                self.store._sync_ticket(ticket, device=self.device)
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.current_stream(self.device).synchronize()
             for entry, tensor in allocated:
@@ -589,7 +589,7 @@ class _TablePool:
 
     def _init_offloaded_shared_dev(self, entries: Sequence[_TableEntry]) -> None:
         need_sync = False
-        with torch.inference_mode(False), device_ctx(self.device):
+        with torch.inference_mode(False), _device_ctx(self.device):
             for entry in entries:
                 if entry.quant is None or not entry.quant.shared_cpu:
                     entry.shared_dev = MappingProxyType({})
@@ -618,7 +618,7 @@ class _TablePool:
             not offloaded
             or not self._use_graph_stager()
             or self._stager.is_open
-            or not self.host.runtime.supports_host_func
+            or not self.store.runtime.supports_host_func
         ):
             return
         max_single_row = max(
@@ -658,7 +658,7 @@ class _TablePool:
 
     def restore_graph_stager_if_needed(self) -> None:
         if not self._stager.is_open and self._loaded:
-            self._setup_graph_stager(self._entries[self._pinned_count :])
+            self._setup_graph_stager(self._entries[self._num_resident :])
 
     def clear_idle_staging(self) -> None:
         if self.device.type == "cuda" and torch.cuda.is_available():
@@ -674,7 +674,7 @@ class _TablePool:
         self._load_resident_entries(resident, cache_in_ram=cache_in_ram)
         self._init_offloaded_shared_dev(offloaded)
         self._setup_graph_stager(offloaded)
-        self._pinned_count = pinned_count
+        self._num_resident = pinned_count
         self._loaded = True
 
     def resize(self, old_k: int, new_k: int, *, cache_in_ram: bool = True) -> None:
@@ -694,14 +694,14 @@ class _TablePool:
         if not offloaded and not self._closed:
             self._raw.clear_idle()
         self._setup_graph_stager(offloaded)
-        self._pinned_count = new_k
+        self._num_resident = new_k
 
     def unload(self) -> None:
         def _reset_entries() -> None:
             for entry in self._entries:
                 self._restore_entry_meta(entry)
                 entry.shared_dev = None
-            self._pinned_count = 0
+            self._num_resident = 0
             self._loaded = False
 
         steps = [self.close_graph_stager, self.clear_idle_staging, _reset_entries]
@@ -725,7 +725,7 @@ class _TablePool:
     def _unregister_owned_mem(self) -> None:
         wids = list(self._owned_mem_wids)
         self._owned_mem_wids.clear()
-        unregister_wids(self.host, wids)
+        _unregister_wids(self.store, wids)
 
     def gc_close(self) -> None:
         """Py_FinalizeEx-safe best-effort close without module-global lookups."""
@@ -738,7 +738,7 @@ class _TablePool:
                 raw.close()
             except Exception:
                 pass
-        host = getattr(self, "host", None)
+        host = getattr(self, "store", None)
         owned = getattr(self, "_owned_mem_wids", None)
         if owned:
             wids = list(owned)
@@ -752,8 +752,8 @@ class _TablePool:
 
     # --- Unified GPU Staging Slot Allocation & Pool Management --------------
 
-    def _alloc_gpu_slot(self, entry: _TableEntry, num_rows: int) -> _TableGpuSlot:
-        with torch.inference_mode(False), device_ctx(self.device):
+    def _alloc_gpu_slot(self, entry: _TableEntry, num_rows: int) -> _TableBuffer:
+        with torch.inference_mode(False), _device_ctx(self.device):
             ready_ev = torch.cuda.Event(enable_timing=False) if self.device.type == "cuda" else None
             reader_ev = torch.cuda.Event(enable_timing=False) if self.device.type == "cuda" else None
             q = entry.quant
@@ -784,7 +784,7 @@ class _TablePool:
                     vbytes = 0
                 else:
                     owned_tensors, vbytes = _quantized_slot_owned_storage(wrapped, backing, shared_dev)
-                return _TableGpuSlot(
+                return _TableBuffer(
                     layout_key=entry.layout_key,
                     num_rows=num_rows,
                     backing=backing,
@@ -799,7 +799,7 @@ class _TablePool:
 
             buf = torch.empty((num_rows, *entry.row_shape), dtype=entry.dtype, device=self.device)
             vbytes = 0 if self.device.type == "meta" else int(buf.nbytes)
-            return _TableGpuSlot(
+            return _TableBuffer(
                 layout_key=entry.layout_key,
                 num_rows=num_rows,
                 backing=buf,
@@ -819,7 +819,7 @@ class _TablePool:
         num_rows: int,
         *,
         capturing: bool,
-    ) -> tuple[dict[tuple[object, ...], tuple[_TableGpuSlot, ...]], int]:
+    ) -> tuple[dict[tuple[object, ...], tuple[_TableBuffer, ...]], int]:
         """Acquire ping-pong GPU slots per distinct layout for both eager and captured calls."""
         counts: dict[tuple[object, ...], int] = {}
         first_entry: dict[tuple[object, ...], _TableEntry] = {}
@@ -829,7 +829,7 @@ class _TablePool:
             counts[entry.layout_key] = counts.get(entry.layout_key, 0) + 1
             first_entry.setdefault(entry.layout_key, entry)
 
-        pairs: dict[tuple[object, ...], tuple[_TableGpuSlot, ...]] = {}
+        pairs: dict[tuple[object, ...], tuple[_TableBuffer, ...]] = {}
         temp_vram = 0
         for key, entry in first_entry.items():
             if capturing:
@@ -879,7 +879,7 @@ class _TablePool:
     # --- Unified Execution: Eager 1-Ahead + Monolithic CUDA/HIP Graph -------
 
     def _eval_non_offloaded(self, item: _TableEntry | nn.Module, ids: torch.Tensor) -> torch.Tensor:
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             if isinstance(item, _TableEntry):
                 assert item.resident_tensor is not None
                 return eval_resident_weight(item.resident_tensor, ids)
@@ -889,7 +889,7 @@ class _TablePool:
         self, ids: torch.Tensor, num_rows: int, *, capturing: bool
     ) -> tuple[torch.cuda.Stream | None, torch.Tensor, bool, bool]:
         """Prepare `ids` for `GraphStager.stage_table` and fork `self._streams.copy` from `comp_obj`."""
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             comp_obj = (
                 torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
             )
@@ -928,7 +928,7 @@ class _TablePool:
     def _launch_stage(
         self,
         entry: _TableEntry,
-        slot: _TableGpuSlot,
+        slot: _TableBuffer,
         ids_buf: torch.Tensor,
         ids_is_i32: bool,
         ids_owned_cpu: bool,
@@ -942,7 +942,7 @@ class _TablePool:
         stager, ids_owner = self._stager.stager, self._graph_ids_host
         assert stager is not None
         assert ids_owner is not None
-        b_ptrs, b_nbytes, (b0, b1) = self._stager.bounce_args()
+        b_ptrs, b_nbytes, (b0, b1) = self._stager.buffer_args()
         keep_alive: list[object] = [b0, b1, self._raw]
         if not ids_owned_cpu:
             keep_alive.append(ids_owner)
@@ -950,7 +950,7 @@ class _TablePool:
             keep_alive.extend((slot.backing, slot.wrapped))
 
         copy_obj = self._streams.copy
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             if copy_obj is not None and wait_reader and slot.reader_event is not None:
                 copy_obj.wait_event(slot.reader_event)
             stager.stage_table(
@@ -977,7 +977,7 @@ class _TablePool:
     def _yield_staged_slot(
         self,
         entry: _TableEntry,
-        slot: _TableGpuSlot,
+        slot: _TableBuffer,
         ids_shape: tuple[int, ...],
         comp_obj: torch.cuda.Stream | None,
         used_in_scope: set[int],
@@ -988,7 +988,7 @@ class _TablePool:
         def _finish_reader() -> None:
             suppress = sys.exc_info()[0] is not None
             recorded = False
-            with device_ctx(self.device):
+            with _device_ctx(self.device):
                 if comp_obj is not None:
                     cm = contextlib.suppress(BaseException) if suppress else contextlib.nullcontext()
                     with cm:
@@ -1002,7 +1002,7 @@ class _TablePool:
                 slot.has_reader = True
             used_in_scope.add(id(slot))
 
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             if comp_obj is not None and slot.ready_event is not None:
                 comp_obj.wait_event(slot.ready_event)
             if entry.quant is not None or copy_dense_output:
@@ -1023,7 +1023,7 @@ class _TablePool:
 
     def _cleanup_pending_staged(
         self,
-        staged_by_pos: Mapping[int, _TableGpuSlot],
+        staged_by_pos: Mapping[int, _TableBuffer],
         comp_obj: torch.cuda.Stream | None,
         *,
         capturing: bool,
@@ -1032,7 +1032,7 @@ class _TablePool:
     ) -> None:
         cm = contextlib.suppress(BaseException) if exc_active else contextlib.nullcontext()
         copy_obj = self._streams.copy
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             for pending_slot in staged_by_pos.values():
                 if comp_obj is not None and pending_slot.ready_event is not None:
                     with cm:
@@ -1053,11 +1053,11 @@ class _TablePool:
         ids: torch.Tensor,
         ids_shape: tuple[int, ...],
     ) -> Iterator[torch.Tensor]:
-        """Pure-CPU fallback when `device='cpu'` is paired with a real CUDA/ROCm `HostStore`."""
+        """Pure-CPU fallback when `device='cpu'` is paired with a real CUDA/ROCm `WeightStore`."""
         ids_cpu = _normalize_cpu_ids_flat(ids)
         num_rows = int(ids_cpu.numel())
         for item in items:
-            if not (isinstance(item, _TableEntry) and item.table_id >= self._pinned_count):
+            if not (isinstance(item, _TableEntry) and item.table_id >= self._num_resident):
                 yield self._eval_non_offloaded(item, ids)
                 continue
             slot = self._alloc_gpu_slot(item, num_rows)
@@ -1108,7 +1108,7 @@ class _TablePool:
         )
         comp_obj: torch.cuda.Stream | None = None
         ids_host_used, exc_active = False, False
-        staged_by_pos: dict[int, _TableGpuSlot] = {}
+        staged_by_pos: dict[int, _TableBuffer] = {}
         self._add_in_flight_vram(temp_vram)
         try:
             comp_obj, ids_buf, ids_is_i32, ids_owned_cpu = self._prepare_staged_ids(
@@ -1136,7 +1136,7 @@ class _TablePool:
             _stage_pos(offloaded_positions[0])
             off_idx = 1
             for pos, item in enumerate(items):
-                if not (isinstance(item, _TableEntry) and item.table_id >= self._pinned_count):
+                if not (isinstance(item, _TableEntry) and item.table_id >= self._num_resident):
                     yield self._eval_non_offloaded(item, ids)
                     continue
                 if off_idx < len(offloaded_positions):
@@ -1176,10 +1176,10 @@ class _TablePool:
                 f"ids device {ids.device} does not match ModelLoader device {self.device}."
             )
 
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             capturing = (
                 self._use_graph_stager()
-                and self.host.runtime.is_stream_capturing(self._streams.compute_handle())
+                and self.store.runtime.is_stream_capturing(self._streams.compute_handle())
             )
         with self._lock:
             if self._active_depth > 0:
@@ -1207,7 +1207,7 @@ class _TablePool:
             offloaded_positions = [
                 i
                 for i, item in enumerate(items)
-                if isinstance(item, _TableEntry) and item.table_id >= self._pinned_count
+                if isinstance(item, _TableEntry) and item.table_id >= self._num_resident
             ]
             if not offloaded_positions:
                 for item in items:

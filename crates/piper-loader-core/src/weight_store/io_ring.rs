@@ -1,12 +1,12 @@
 //! Layer 1: Cross-ring DMA completion leases, stream-sync RAII guard,
-//! safe H2D helpers, and the sticky pre-pinned circular `BounceRing`.
+//! safe H2D helpers, and the sticky pre-pinned circular `IoBufferRing`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use super::slab_arena::SPAN_ALIGNMENT;
+use super::chunk_arena::SPAN_ALIGNMENT;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
 use crate::host_memory::AlignedRegion;
@@ -141,50 +141,50 @@ impl Drop for StreamSyncGuard<'_> {
     }
 }
 
-/// Sticky pre-pinned circular bounce buffer for pipelined disk/pageable -> GPU H2D.
-pub(super) struct BounceRing {
+/// Sticky pre-pinned circular I/O staging buffer ring for pipelined disk/pageable -> GPU H2D.
+pub(super) struct IoBufferRing {
     region: AlignedRegion,
-    slot_bytes: usize,
-    slots: Vec<Mutex<Option<TicketLease>>>,
+    buffer_bytes: usize,
+    buffers: Vec<Mutex<Option<TicketLease>>>,
     cursor: AtomicUsize,
 }
 
-impl BounceRing {
+impl IoBufferRing {
     pub(super) fn new(
-        num_slots: usize,
-        slot_bytes: usize,
+        num_buffers: usize,
+        buffer_bytes: usize,
         runtime: Arc<dyn GpuRuntime>,
     ) -> Result<Option<Self>> {
-        if num_slots == 0 || slot_bytes == 0 {
+        if num_buffers == 0 || buffer_bytes == 0 {
             return Ok(None);
         }
-        let aligned_slot = slot_bytes
+        let aligned_buf = buffer_bytes
             .checked_add(SPAN_ALIGNMENT - 1)
             .map(|n| n & !(SPAN_ALIGNMENT - 1))
-            .ok_or_else(|| LoaderError::InvalidArgument("bounce_slot_bytes overflowed".into()))?;
-        let total_bytes = aligned_slot
-            .checked_mul(num_slots)
+            .ok_or_else(|| LoaderError::InvalidArgument("io_buffer_bytes overflowed".into()))?;
+        let total_bytes = aligned_buf
+            .checked_mul(num_buffers)
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| {
                 LoaderError::InvalidArgument(
-                    "bounce_slots * bounce_slot_bytes exceeds isize::MAX".into(),
+                    "num_io_buffers * io_buffer_bytes exceeds isize::MAX".into(),
                 )
             })?;
         let region = match AlignedRegion::allocate_pinned(total_bytes, runtime) {
             Ok(r) => r,
             Err(_) => return Ok(None),
         };
-        let slots = (0..num_slots).map(|_| Mutex::new(None)).collect();
+        let buffers = (0..num_buffers).map(|_| Mutex::new(None)).collect();
         Ok(Some(Self {
             region,
-            slot_bytes: aligned_slot,
-            slots,
+            buffer_bytes: aligned_buf,
+            buffers,
             cursor: AtomicUsize::new(0),
         }))
     }
 
-    pub(super) const fn slot_bytes(&self) -> usize {
-        self.slot_bytes
+    pub(super) const fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -193,13 +193,13 @@ impl BounceRing {
 
     pub(super) fn is_idle(&self) -> Result<bool> {
         let mut all_idle = true;
-        for slot_mtx in &self.slots {
-            let Some(mut slot) = slot_mtx.try_lock() else {
+        for buf_mtx in &self.buffers {
+            let Some(mut buf_lease) = buf_mtx.try_lock() else {
                 return Ok(false);
             };
-            if let Some(lease) = slot.as_ref() {
+            if let Some(lease) = buf_lease.as_ref() {
                 if lease.is_complete()? {
-                    *slot = None;
+                    *buf_lease = None;
                 } else {
                     all_idle = false;
                 }
@@ -208,8 +208,8 @@ impl BounceRing {
         Ok(all_idle)
     }
 
-    /// Acquire the next bounce slot, fill `chunk_len <= slot_bytes` bytes via `fill_chunk`,
-    /// launch one async H2D to `dst_gpu`, and attach its `TicketLease` to the slot.
+    /// Acquire the next I/O buffer, fill `chunk_len <= buffer_bytes` bytes via `fill_chunk`,
+    /// launch one async H2D to `dst_gpu`, and attach its `TicketLease` to the buffer.
     ///
     /// # Safety
     /// `[dst_gpu .. dst_gpu + chunk_len)` must be a valid writable GPU allocation on
@@ -225,30 +225,30 @@ impl BounceRing {
     where
         F: FnOnce(&mut [u8]) -> Result<()>,
     {
-        if chunk_len > self.slot_bytes {
+        if chunk_len > self.buffer_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "bounce chunk {chunk_len}B exceeds slot_bytes {}B",
-                self.slot_bytes
+                "I/O staging chunk {chunk_len}B exceeds io_buffer_bytes {}B",
+                self.buffer_bytes
             )));
         }
-        let slot_idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
-        let mut slot = self.slots[slot_idx].lock();
-        if let Some(prev_lease) = slot.as_ref() {
+        let buf_idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.buffers.len();
+        let mut buf_lease = self.buffers[buf_idx].lock();
+        if let Some(prev_lease) = buf_lease.as_ref() {
             prev_lease.sync_host()?;
-            *slot = None;
+            *buf_lease = None;
         }
-        let offset = slot_idx * self.slot_bytes;
+        let offset = buf_idx * self.buffer_bytes;
         if offset
             .checked_add(chunk_len)
             .is_none_or(|e| e > self.region.len())
         {
             return Err(LoaderError::State(format!(
-                "bounce slot range [{offset}..+{chunk_len}) exceeds region {}B",
+                "I/O buffer range [{offset}..+{chunk_len}) exceeds region {}B",
                 self.region.len()
             )));
         }
-        // SAFETY: `self.slots[slot_idx]` exclusively guards this disjoint
-        // bounce slot, `offset + chunk_len <= self.region.len()`, and any
+        // SAFETY: `self.buffers[buf_idx]` exclusively guards this disjoint
+        // I/O buffer, `offset + chunk_len <= self.region.len()`, and any
         // previous DMA lease on it has completed above.
         let (ptr, buf) = unsafe {
             let ptr = self.region.as_ptr().add(offset).cast_mut();
@@ -257,20 +257,20 @@ impl BounceRing {
         };
         fill_chunk(buf)?;
 
-        // SAFETY: `ptr` points into this pinned bounce slot for `chunk_len`
-        // bytes; `*slot` records the returned `TicketLease` so the slot is
+        // SAFETY: `ptr` points into this pinned I/O buffer for `chunk_len`
+        // bytes; `*buf_lease` records the returned `TicketLease` so the buffer is
         // neither reused nor dropped until the DMA completes, and `dst_gpu`
         // is valid for `chunk_len` bytes per caller contract.
         let ticket = unsafe { h2d_and_stamp(dst_gpu, ptr, chunk_len, stream, ticket_ring)? };
-        *slot = Some(TicketLease::new(ticket_ring, stream, ticket));
+        *buf_lease = Some(TicketLease::new(ticket_ring, stream, ticket));
         Ok(ticket)
     }
 }
 
-impl Drop for BounceRing {
+impl Drop for IoBufferRing {
     fn drop(&mut self) {
-        for slot_mtx in &mut self.slots {
-            if let Some(lease) = slot_mtx.get_mut().take() {
+        for buf_mtx in &mut self.buffers {
+            if let Some(lease) = buf_mtx.get_mut().take() {
                 let _ = lease.sync_host();
             }
         }

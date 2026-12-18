@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write;
 
 fn transfer_into(
-    store: &HostStore,
+    store: &WeightStore,
     id: WeightId,
     dst: &mut [u8],
     stream: StreamHandle,
@@ -24,7 +24,7 @@ fn transfer_into(
 }
 
 fn transfer_region_into(
-    store: &HostStore,
+    store: &WeightStore,
     dst: &mut [u8],
     targets: &[(WeightId, usize)],
     stream: StreamHandle,
@@ -61,14 +61,14 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
     let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
 
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 8192,
-            slab_bytes: 4096,
-            bounce_slots: 2,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 4096,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
             direct_io: true,
         },
     )
@@ -101,7 +101,7 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
 
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
     assert_eq!(dst, payload_a);
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
 
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
     assert_eq!(store.stats().pinned_hits, 1);
@@ -109,8 +109,8 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
     transfer_into(&store, wb, &mut dst, s, None, true).unwrap();
     assert_eq!(dst, payload_b);
     assert_eq!(store.stats().demotions, 1);
-    assert_eq!(store.stats().pinned_entries, 1);
-    assert_eq!(store.stats().pageable_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
 
     let reads_before = store.stats().disk_reads;
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
@@ -121,21 +121,21 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
 
     transfer_into(&store, wc, &mut dst, s, None, false).unwrap();
     assert_eq!(dst, payload_c);
-    assert_eq!(store.stats().pinned_entries, 1);
-    assert_eq!(store.stats().pageable_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
 }
 
 #[test]
 fn packed_record_assembles_fields_into_single_dma() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 16384,
             max_pageable_bytes: 0,
-            slab_bytes: 16384,
-            bounce_slots: 2,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 16384,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -173,14 +173,14 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     gpu.set_auto_ready(false);
     gpu.set_device(0).unwrap();
 
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 0,
-            slab_bytes: 4096,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 4096,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -201,7 +201,7 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
 
     let t0 = transfer_into(&store, wa, &mut dst0, StreamHandle(10), Some(0), true).unwrap();
     assert!(!store.is_ticket_complete(Some(0), t0).unwrap());
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
 
     for _ in 0..2 {
         transfer_into(&store, wb, &mut dst1, StreamHandle(20), Some(1), true).unwrap();
@@ -209,10 +209,10 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
         assert_eq!(gpu.get_device().unwrap(), 0);
     }
     assert_eq!(dst1, vec![0x22; 4096]);
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 1);
-    assert!(store.stats().bounce_bytes > 0);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert!(store.stats().io_buffer_bytes > 0);
 
     let syncs_before = gpu.stats().event_syncs;
     transfer_into(&store, wc, &mut dst0, StreamHandle(10), Some(0), false).unwrap();
@@ -223,20 +223,20 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     store.unregister_weight(wa).unwrap();
     assert!(gpu.stats().event_syncs > syncs_before_unreg);
     assert!(store.is_ticket_complete(Some(0), t0).unwrap());
-    assert_eq!(store.stats().pinned_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 }
 
 #[test]
 fn pageable_promotion_under_full_pageable_never_evicts_itself() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 4096,
-            slab_bytes: 4096,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 4096,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -253,13 +253,13 @@ fn pageable_promotion_under_full_pageable_never_evicts_itself() {
 
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
     transfer_into(&store, wb, &mut dst, s, None, true).unwrap();
-    assert_eq!(store.stats().pinned_entries, 1);
-    assert_eq!(store.stats().pageable_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
 
     dst.fill(0);
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
     assert_eq!(dst, vec![0xAA; 4096]);
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().pinned_used_bytes, 4096);
     assert_eq!(store.stats().pageable_used_bytes, 0);
 }
@@ -268,14 +268,14 @@ fn pageable_promotion_under_full_pageable_never_evicts_itself() {
 fn cached_weight_tracks_distinct_streams_on_same_ring() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     gpu.set_auto_ready(false);
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 0,
-            slab_bytes: 4096,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 4096,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -293,25 +293,25 @@ fn cached_weight_tracks_distinct_streams_on_same_ring() {
     transfer_into(&store, wa, &mut dst2, s2, None, true).unwrap();
     gpu.stream_synchronize(s2).unwrap();
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
 
     gpu.stream_synchronize(s1).unwrap();
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 }
 
 #[test]
 fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     gpu.set_auto_ready(false);
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 16384,
             max_pageable_bytes: 0,
-            slab_bytes: 16384,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 16384,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -384,14 +384,14 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
 fn alloc_with_eviction_trims_empty_slabs_for_oversized_weight() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     // Two 4096B slabs fill the 8192B cap; then an 8192B weight requires trimming them!
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
-            slab_bytes: 4096,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 4096,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -420,21 +420,21 @@ fn alloc_with_eviction_trims_empty_slabs_for_oversized_weight() {
         transfer_into(&store, big, &mut dst8, s, None, true).unwrap();
     }
     assert_eq!(dst8, vec![0x99; 8192]);
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().pinned_used_bytes, 8192);
 }
 
 #[test]
 fn pageable_promotion_is_deferred_while_active_reader_holds_pin() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 4096,
-            slab_bytes: 4096,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 4096,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -452,7 +452,7 @@ fn pageable_promotion_is_deferred_while_active_reader_holds_pin() {
     // Put `wa` in pageable RAM by loading `wa`, then `wb` (demotes `wa` to pageable RAM).
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
     transfer_into(&store, wb, &mut dst, s, None, true).unwrap();
-    assert_eq!(store.stats().pageable_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
 
     // Simulate an active pageable RAM bounce reader holding `EntryReadPin` outside `cache`.
     let pin = {
@@ -465,7 +465,7 @@ fn pageable_promotion_is_deferred_while_active_reader_holds_pin() {
     // Must bounce-stream without promoting or freeing `wa`'s pageable RAM span!
     assert_eq!(dst, vec![0xAA; 4096]);
     assert_eq!(store.stats().promotions, promos_before);
-    assert_eq!(store.stats().pageable_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
 
     // Once the active reader drops its pin, the next cached hit promotes cleanly.
     drop(pin);
@@ -484,14 +484,14 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
     let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
 
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 32768,
             max_pageable_bytes: 0,
-            slab_bytes: 32768,
-            bounce_slots: 2,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 32768,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
             direct_io: true,
         },
     )
@@ -562,7 +562,7 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
     let mut dst_g = vec![0u8; 16];
     transfer_into(&store, w_gather, &mut dst_g, s, None, false).unwrap();
     assert_eq!(dst_g, exp_gather);
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
 
     // PackedRecord combining strided + gather fields -> 1 contiguous H2D DMA.
     let mut dst_p = vec![0u8; 128];
@@ -602,14 +602,14 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
 
     for max_pinned in [8192usize, 0usize] {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let store = HostStore::new(
+        let store = WeightStore::new(
             gpu.clone(),
-            HostStoreConfig {
+            WeightStoreConfig {
                 max_pinned_bytes: max_pinned,
                 max_pageable_bytes: 0,
-                slab_bytes: 4096,
-                bounce_slots: 2,
-                bounce_slot_bytes: 4096,
+                chunk_bytes: 4096,
+                num_io_buffers: 2,
+                io_buffer_bytes: 4096,
                 direct_io: true,
             },
         )
@@ -642,7 +642,7 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
         transfer_into(&store, wg, &mut dst_g, s, None, false).unwrap();
         assert_eq!(dst_g, exp_gather);
         assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096) incremental chunks
-        assert_eq!(store.stats().pinned_entries, 0);
+        assert_eq!(store.stats().num_pinned_entries, 0);
     }
 }
 
@@ -659,14 +659,14 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
 
     for max_pinned in [256 * 1024usize, 0usize] {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let store = HostStore::new(
+        let store = WeightStore::new(
             gpu.clone(),
-            HostStoreConfig {
+            WeightStoreConfig {
                 max_pinned_bytes: max_pinned,
                 max_pageable_bytes: 256 * 1024,
-                slab_bytes: 64 * 1024,
-                bounce_slots: 4,
-                bounce_slot_bytes: 8192,
+                chunk_bytes: 64 * 1024,
+                num_io_buffers: 4,
+                io_buffer_bytes: 8192,
                 direct_io: true,
             },
         )
@@ -763,7 +763,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
             "expected <= 6 coalesced H2D calls, got {h2d_used}"
         );
         if max_pinned == 0 {
-            assert_eq!(store.stats().bounce_bytes, 0);
+            assert_eq!(store.stats().io_buffer_bytes, 0);
         }
 
         // Verify every small packed item + zeroed internal/inter-item padding.
@@ -829,14 +829,14 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     let fp_bad = Arc::new(FileFingerprint::from_path(&p_bad).unwrap());
 
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 64 * 1024,
             max_pageable_bytes: 0,
-            slab_bytes: 64 * 1024,
-            bounce_slots: 2,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 64 * 1024,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
             direct_io: true,
         },
     )
@@ -910,16 +910,16 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     assert!(matches!(err, LoaderError::Checkpoint(_)));
     assert!(gpu.stats().stream_syncs > syncs_before);
 
-    // Pure Tier-2a bulk transfer must NOT eagerly allocate BounceRing.
+    // Pure Tier-2a bulk transfer must NOT eagerly allocate IoBufferRing.
     let gpu2 = Arc::new(FakeGpuRuntime::new());
-    let store2 = HostStore::new(
+    let store2 = WeightStore::new(
         gpu2.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 64 * 1024,
             max_pageable_bytes: 0,
-            slab_bytes: 64 * 1024,
-            bounce_slots: 2,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 64 * 1024,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
             direct_io: true,
         },
     )
@@ -929,7 +929,7 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         .unwrap();
     let mut tmp = vec![0u8; 256];
     transfer_into(&store2, w_hot, &mut tmp, StreamHandle(1), None, true).unwrap();
-    assert_eq!(store2.stats().bounce_bytes, 0);
+    assert_eq!(store2.stats().io_buffer_bytes, 0);
     let mut dst_hot = vec![0u8; 256];
     transfer_region_into(
         &store2,
@@ -941,17 +941,17 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     )
     .unwrap();
     assert_eq!(dst_hot, vec![0x77u8; 256]);
-    assert_eq!(store2.stats().bounce_bytes, 0);
+    assert_eq!(store2.stats().io_buffer_bytes, 0);
 
-    // Overflowing BounceRing config must fail cleanly with InvalidArgument (never wrap).
-    let store_ovf = HostStore::new(
+    // Overflowing IoBufferRing config must fail cleanly with InvalidArgument (never wrap).
+    let store_ovf = WeightStore::new(
         gpu2.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 64 * 1024,
             max_pageable_bytes: 0,
-            slab_bytes: 64 * 1024,
-            bounce_slots: 4,
-            bounce_slot_bytes: (isize::MAX as usize) / 2,
+            chunk_bytes: 64 * 1024,
+            num_io_buffers: 4,
+            io_buffer_bytes: (isize::MAX as usize) / 2,
             direct_io: false,
         },
     )
@@ -976,14 +976,14 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     let num_items = MAX_PINNED_DMA_BATCH + 6; // 70 items -> spans 2 batched pinned RAM stamps
     let stride = 4096usize;
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: num_items * stride,
             max_pageable_bytes: num_items * stride,
-            slab_bytes: 64 * 1024,
-            bounce_slots: 2,
-            bounce_slot_bytes: 16 * 1024,
+            chunk_bytes: 64 * 1024,
+            num_io_buffers: 2,
+            io_buffer_bytes: 16 * 1024,
             direct_io: false,
         },
     )
@@ -1015,8 +1015,8 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     store.sync_ticket(None, t).unwrap();
     assert_eq!(dst, expected);
     let st1 = store.stats();
-    assert_eq!(st1.pinned_entries, num_items);
-    assert_eq!(st1.pageable_entries, 0);
+    assert_eq!(st1.num_pinned_entries, num_items);
+    assert_eq!(st1.num_pageable_entries, 0);
     assert_eq!(st1.disk_reads, num_items as u64);
 
     // 2. Warm reload hits pinned RAM with 0 new disk_reads and batched TicketRing stamps (2, not 70!).
@@ -1051,7 +1051,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     }
     let st_after_rival = store.stats();
     assert!(st_after_rival.demotions > 0);
-    assert!(st_after_rival.pageable_entries > 0);
+    assert!(st_after_rival.num_pageable_entries > 0);
 
     dst.fill(0);
     let t = transfer_region_into(&store, &mut dst, &targets, s, None, true).unwrap();
@@ -1061,7 +1061,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     assert_eq!(st3.disk_reads, st_after_rival.disk_reads);
     assert!(st3.pageable_hits > 0);
     assert!(st3.promotions > 0);
-    assert_eq!(st3.pinned_entries, num_items);
+    assert_eq!(st3.num_pinned_entries, num_items);
 
     // 4. Mid-batch H2D failure in transfer_pinned_region_run syncs stream and leaks zero pins.
     let syncs_before = gpu.stats().stream_syncs;
@@ -1071,8 +1071,8 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     assert!(gpu.stats().stream_syncs > syncs_before);
     // Zero leaked active_readers pins -> clear_idle() reclaims every cached entry!
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 0);
-    assert_eq!(store.stats().pageable_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
+    assert_eq!(store.stats().num_pageable_entries, 0);
 }
 
 #[test]
@@ -1080,14 +1080,14 @@ fn bulk_gpu_region_protects_pageable_siblings_scan_resistance_and_uncached_pagea
     let gpu = Arc::new(FakeGpuRuntime::new());
     const SZ: usize = 4096;
     // pinned RAM fits 2 items (8 KiB), pageable RAM fits 2 items (8 KiB).
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 2 * SZ,
             max_pageable_bytes: 2 * SZ,
-            slab_bytes: 2 * SZ,
-            bounce_slots: 2,
-            bounce_slot_bytes: 4 * SZ,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4 * SZ,
             direct_io: false,
         },
     )
@@ -1116,8 +1116,8 @@ fn bulk_gpu_region_protects_pageable_siblings_scan_resistance_and_uncached_pagea
     transfer_into(&store, w1, &mut one, s, None, true).unwrap();
     transfer_into(&store, h0, &mut one, s, None, true).unwrap();
     transfer_into(&store, h1, &mut one, s, None, true).unwrap();
-    assert_eq!(store.stats().pinned_entries, 2);
-    assert_eq!(store.stats().pageable_entries, 2);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(store.stats().num_pageable_entries, 2);
 
     // 1. 2-hit scan resistance on bulk miss when both tiers are full: 1st miss stays out of RAM.
     let mut cold_dst = vec![0u8; SZ];
@@ -1150,7 +1150,7 @@ fn bulk_gpu_region_protects_pageable_siblings_scan_resistance_and_uncached_pagea
     assert_eq!(&two[..SZ], &[0x10; SZ]);
     assert_eq!(&two[SZ..], &[0x20; SZ]);
     assert_eq!(store.stats().promotions, promos_before + 2);
-    assert_eq!(store.stats().pinned_entries, 2);
+    assert_eq!(store.stats().num_pinned_entries, 2);
 
     // 4. 2nd hit on `cold` (now in `seen_once`) admits into pinned RAM via bulk region transfer.
     cold_dst.fill(0);
@@ -1178,14 +1178,14 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
 
     for max_pinned in [128 * 1024usize, 0usize] {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let store = HostStore::new(
+        let store = WeightStore::new(
             gpu.clone(),
-            HostStoreConfig {
+            WeightStoreConfig {
                 max_pinned_bytes: max_pinned,
                 max_pageable_bytes: 128 * 1024,
-                slab_bytes: 64 * 1024,
-                bounce_slots: 2,
-                bounce_slot_bytes: 8192,
+                chunk_bytes: 64 * 1024,
+                num_io_buffers: 2,
+                io_buffer_bytes: 8192,
                 direct_io: true,
             },
         )
@@ -1221,12 +1221,12 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
         let st1 = store.stats();
         assert_eq!(st1.disk_reads, 3);
         if max_pinned > 0 {
-            assert_eq!(st1.pinned_entries, 3);
-            assert_eq!(st1.pageable_entries, 0);
+            assert_eq!(st1.num_pinned_entries, 3);
+            assert_eq!(st1.num_pageable_entries, 0);
         } else {
-            assert_eq!(st1.pinned_entries, 0);
-            assert_eq!(st1.pageable_entries, 3);
-            assert_eq!(st1.bounce_bytes, 0);
+            assert_eq!(st1.num_pinned_entries, 0);
+            assert_eq!(st1.num_pageable_entries, 3);
+            assert_eq!(st1.io_buffer_bytes, 0);
         }
 
         region.fill(0x55);
@@ -1248,14 +1248,14 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
 #[test]
 fn transfer_rejects_null_and_wrapping_gpu_pointers() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
-            slab_bytes: 8192,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 8192,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -1292,14 +1292,14 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     let gpu = Arc::new(FakeGpuRuntime::new());
     const SZ: usize = 4096;
     // pinned RAM holds 1 entry (4 KiB), pageable RAM holds 2 entries (8 KiB).
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: SZ,
             max_pageable_bytes: 2 * SZ,
-            slab_bytes: SZ,
-            bounce_slots: 2,
-            bounce_slot_bytes: 2 * SZ,
+            chunk_bytes: SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: 2 * SZ,
             direct_io: false,
         },
     )
@@ -1318,24 +1318,24 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     gpu.set_fail_h2d_on_call(1);
     let err = transfer_into(&store, wa, &mut dst, s, None, true).unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.read_cpu_bytes(wa).unwrap(), vec![0x11; SZ]);
     // Zero leaked EntryReadPins -> clear_idle reclaims `wa` cleanly.
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 
     // 2. H2D failure right after pageable -> pinned promotion leaves intact, idle bytes.
     transfer_into(&store, wa, &mut dst, s, None, true).unwrap();
     transfer_into(&store, wb, &mut dst, s, None, true).unwrap(); // demotes `wa` to pageable RAM
-    assert_eq!(store.stats().pageable_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
     gpu.set_fail_h2d_on_call(1);
     let err = transfer_into(&store, wa, &mut dst, s, None, true).unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.read_cpu_bytes(wa).unwrap(), vec![0x11; SZ]);
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 0);
-    assert_eq!(store.stats().pageable_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
+    assert_eq!(store.stats().num_pageable_entries, 0);
 
     // 3. Mid-batch H2D failure in `transfer_batch_to_gpu` syncs stream and leaks zero pins.
     store.set_budgets(3 * SZ, 0).unwrap();
@@ -1362,21 +1362,21 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     assert!(matches!(err, LoaderError::Gpu(_)));
     assert!(gpu.stats().stream_syncs > syncs_before);
     store.clear_idle().unwrap();
-    assert_eq!(store.stats().pinned_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 }
 
 #[test]
 fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     gpu.set_auto_ready(false);
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu.clone(),
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 16_384,
             max_pageable_bytes: 0,
-            slab_bytes: 16_384,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 16_384,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -1454,7 +1454,7 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
     let t0_c = transfer_into(&store, w, &mut dst_a, StreamHandle(10), Some(0), true).unwrap();
     assert_eq!(t0_c, 3);
 
-    // Dropping HostStore drains in-flight leases and destroys all created GPU events.
+    // Dropping WeightStore drains in-flight leases and destroys all created GPU events.
     drop(store);
     let st = gpu.stats();
     assert!(st.events_created > 0);
@@ -1465,28 +1465,28 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
 fn unaligned_budget_never_overruns_and_overflow_slab_bytes_rejected() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     assert!(matches!(
-        HostStore::new(
+        WeightStore::new(
             gpu.clone(),
-            HostStoreConfig {
+            WeightStoreConfig {
                 max_pinned_bytes: 8192,
                 max_pageable_bytes: 0,
-                slab_bytes: usize::MAX,
-                bounce_slots: 1,
-                bounce_slot_bytes: 4096,
+                chunk_bytes: usize::MAX,
+                num_io_buffers: 1,
+                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         ),
         Err(LoaderError::InvalidArgument(_))
     ));
 
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 6000, // unaligned: must reserve at most 4096B, never 8192B
             max_pageable_bytes: 6000,
-            slab_bytes: 16_384,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 16_384,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -1512,14 +1512,14 @@ fn unaligned_budget_never_overruns_and_overflow_slab_bytes_rejected() {
 #[test]
 fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
-            slab_bytes: 8192,
-            bounce_slots: 1,
-            bounce_slot_bytes: 4096,
+            chunk_bytes: 8192,
+            num_io_buffers: 1,
+            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -1529,7 +1529,7 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
         .unwrap();
     let mut dst = vec![0u8; 1024];
     transfer_into(&store, w, &mut dst, StreamHandle(1), None, true).unwrap();
-    assert_eq!(store.stats().pinned_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 1);
 
     // Hold a live EntryReadPin while unregister removes `w` from `registry`:
     // `cached` still retains the span until the pin drops, yet `read_cpu_bytes` must reject `w`.
@@ -1545,7 +1545,7 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
     ));
     drop(pin);
     store.unregister_weight(w).unwrap();
-    assert_eq!(store.stats().pinned_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 }
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
@@ -1564,14 +1564,14 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     let fp2 = Arc::new(FileFingerprint::from_path(&p2).unwrap());
 
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
+    let store = WeightStore::new(
         gpu,
-        HostStoreConfig {
+        WeightStoreConfig {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
-            slab_bytes: 8192,
-            bounce_slots: 2,
-            bounce_slot_bytes: 2048,
+            chunk_bytes: 8192,
+            num_io_buffers: 2,
+            io_buffer_bytes: 2048,
             direct_io: false,
         },
     )
@@ -1608,7 +1608,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     store.sync_ticket(None, tk).unwrap();
     assert_eq!(&dst[..5000], &f1_bytes[..]);
     assert_eq!(&dst[5000..], &f2_bytes[..]);
-    assert_eq!(store.stats().pinned_entries, 0);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 
     // 2. Padded record with zeroed gap and in-memory tail spanning bounce boundaries.
     let mem_tail: Vec<u8> = (0..1000usize).map(|i| ((i * 5 + 1) % 256) as u8).collect();

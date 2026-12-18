@@ -15,7 +15,7 @@ pub(crate) const DIRECT_ALIGNMENT: usize = 4096;
 pub(crate) const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
 /// Coalescing window & gap ceilings for all positional reads: keeps each worker's
 /// aligned bounce buffer under `IoPool`'s 1 MiB retention cap and allows high
-/// multi-worker parallelism even within a 4 MiB GPU `BounceRing` slot.
+/// multi-worker parallelism even within a 4 MiB GPU `IoBufferRing` slot.
 const WINDOW_BYTES: usize = 512 * 1024;
 const MAX_GAP_BYTES: u64 = 64 * 1024;
 const MAX_CACHED_HANDLES: usize = 32;

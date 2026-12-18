@@ -1,4 +1,4 @@
-"""Piper Loader — Rust-backed weight loader, 3-tier host/NVMe store, and PageCache."""
+"""Piper Loader — Rust-backed WeightStore, ModelLoader, and StateCache."""
 
 from ._core import CheckpointError, MappedHostBuffer
 from .adapters import (
@@ -23,52 +23,52 @@ from .checkpoint import (
     stack_checkpoint_values,
 )
 from .collectives import CollectiveGroup, CollectiveTransportSelection
-from .host_store import (
-    GpuRuntime,
-    HostStore,
-    HostStoreStats,
-    default_host_budgets,
-    resolve_device,
-)
 from .model_loader import (
+    BlockStats,
     ModelLoader,
-    ModelLoaderStats,
     TableStats,
     WeightMapping,
     lookup_rows,
-    stream,
+    stream_blocks,
     stream_rows,
     stream_slices,
-    use,
+    use_block,
 )
-from .page_cache import PageCache, PageStaging
+from .state_cache import StateBuffer, StateCache
+from .weight_store import (
+    GpuRuntime,
+    WeightStore,
+    WeightStoreStats,
+    default_ram_budgets,
+    resolve_device,
+)
 
 __all__ = [
     "PIPER_QUANT_FORMAT_VERSION",
     "PIPER_QUANT_METADATA_KEY",
     "Adapter",
     "AdapterStrength",
+    "BlockStats",
     "CheckpointError",
     "CheckpointValue",
     "CollectiveGroup",
     "CollectiveTransportSelection",
     "FileSlice",
     "GpuRuntime",
-    "HostStore",
-    "HostStoreStats",
     "MappedHostBuffer",
     "ModelLoader",
-    "ModelLoaderStats",
-    "PageCache",
-    "PageStaging",
     "QuantizedSpec",
     "SafetensorsIndex",
+    "StateBuffer",
+    "StateCache",
     "TableStats",
     "WeightMapping",
     "WeightSource",
+    "WeightStore",
+    "WeightStoreStats",
     "cat_checkpoint_values",
     "decode_checkpoint_quantization",
-    "default_host_budgets",
+    "default_ram_budgets",
     "encode_checkpoint_quantization",
     "fold_quantized_checkpoint",
     "lookup_rows",
@@ -77,8 +77,8 @@ __all__ = [
     "resolve_device",
     "resolve_path_strength",
     "stack_checkpoint_values",
-    "stream",
+    "stream_blocks",
     "stream_rows",
     "stream_slices",
-    "use",
+    "use_block",
 ]

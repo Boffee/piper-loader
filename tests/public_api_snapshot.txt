@@ -3,6 +3,12 @@ class Adapter:
   field allow_partial_targets: bool
   field name: str
 type AdapterStrength = float | Mapping[str, float]
+class BlockStats:
+  def __init__(self, hits: int, misses: int, prefetches: int, evictions: int) -> None
+  field evictions: int
+  field hits: int
+  field misses: int
+  field prefetches: int
 class CheckpointError(RuntimeError):
 type CheckpointValue = torch.Tensor | FileSlice | QuantizedSpec
 class CollectiveGroup:
@@ -61,27 +67,6 @@ class GpuRuntime:
   def stream_query(self, stream: int) -> bool
   property backend -> str
   property supports_host_func -> bool
-class HostStore:
-  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, slab_bytes: int = 67108864, bounce_slots: int = 4, bounce_slot_bytes: int = 4194304, direct_io: bool = True) -> None
-  def clear_idle(self) -> None
-  def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
-  property stats -> HostStoreStats
-class HostStoreStats:
-  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, bounce_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, pinned_entries: int, pageable_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
-  field bounce_bytes: int
-  field demotions: int
-  field disk_reads: int
-  field max_pageable_bytes: int
-  field max_pinned_bytes: int
-  field pageable_entries: int
-  field pageable_hits: int
-  field pageable_reserved_bytes: int
-  field pageable_used_bytes: int
-  field pinned_entries: int
-  field pinned_hits: int
-  field pinned_reserved_bytes: int
-  field pinned_used_bytes: int
-  field promotions: int
 class MappedHostBuffer:
   attr host_ptr: getset_descriptor
   attr is_closed: getset_descriptor
@@ -92,7 +77,7 @@ class MappedHostBuffer:
 class ModelLoader:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, host: HostStore, device: torch.device | str = 'cuda', offload: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), max_active: int = 8, pinned_slices: Sequence[int] = (), table_cache_bytes: int = 0, streaming_slots_per_layout: int = 2) -> None
+  def __init__(self, model: nn.Module, weights: WeightMapping, *, store: WeightStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int
@@ -101,52 +86,20 @@ class ModelLoader:
   def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None
   def unload(self) -> None
   property adapter_epoch -> int
+  property block_stats -> BlockStats
   property bound_names -> frozenset[str]
   property full_vram_bytes -> int
   property is_closed -> bool
   property is_loaded -> bool
   property is_offloaded -> bool
   property min_vram_bytes -> int
-  property pinned_block_count -> int
+  property num_resident_blocks -> int
+  property num_streamed_blocks -> int
   property resident_bytes -> int
-  property stats -> ModelLoaderStats
-  property streamed_block_count -> int
   property table_stats -> TableStats | None
   property vram_bytes -> int
-class ModelLoaderStats:
-  def __init__(self, hits: int, misses: int, prefetches: int, evictions: int) -> None
-  field evictions: int
-  field hits: int
-  field misses: int
-  field prefetches: int
 const PIPER_QUANT_FORMAT_VERSION = 3
 const PIPER_QUANT_METADATA_KEY = 'piper_quantization'
-class PageCache:
-  def __enter__(self) -> Self
-  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, device: torch.device | str = 'cuda') -> None
-  def allocate_staging(self, num_pages: int = 1) -> PageStaging
-  def fetch(self, page_ids: torch.Tensor) -> torch.Tensor
-  def load(self, *, vram_bytes: int | None = None) -> Self
-  def put(self, page_ids: torch.Tensor, sources: PageStaging | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
-  def reset(self) -> None
-  def unload(self, *, preserve: bool = False) -> None
-  property full_vram_bytes -> int
-  property host_bytes -> int
-  property is_loaded -> bool
-  property is_offloaded -> bool
-  property max_active -> int
-  property max_pages -> int
-  property min_vram_bytes -> int
-  property num_vram_slots -> int
-  property record_stride -> int
-  property slot_map -> torch.Tensor
-  property views -> Mapping[str, torch.Tensor]
-  property vram_bytes -> int
-class PageStaging:
-  def __init__(self, slab: torch.Tensor, views: Mapping[str, torch.Tensor]) -> None
-  field slab: torch.Tensor
-  field views: Mapping[str, torch.Tensor]
 class QuantizedSpec:
   classmethod cat(cls, specs: Sequence[QuantizedSpec], dim: int = 0) -> QuantizedSpec
   classmethod from_weight(cls, weight: QuantizedWeight, *, active_type: type[torch.Tensor] | None = None) -> QuantizedSpec
@@ -181,8 +134,34 @@ class SafetensorsIndex:
   def metadata(self) -> dict[str, str]
   def shard_metadata(self) -> dict[Path, dict[str, str]]
   def values(self) -> list[FileSlice]
+class StateBuffer:
+  def __init__(self, buffer: torch.Tensor, views: Mapping[str, torch.Tensor]) -> None
+  field buffer: torch.Tensor
+  field views: Mapping[str, torch.Tensor]
+class StateCache:
+  def __enter__(self) -> Self
+  def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
+  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, device: torch.device | str = 'cuda') -> None
+  def allocate_buffer(self, num_entries: int = 1) -> StateBuffer
+  def fetch(self, ids: torch.Tensor) -> torch.Tensor
+  def load(self, *, vram_bytes: int | None = None) -> Self
+  def put(self, ids: torch.Tensor, sources: StateBuffer | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
+  def reset(self) -> None
+  def unload(self, *, preserve: bool = False) -> None
+  property entry_bytes -> int
+  property full_vram_bytes -> int
+  property host_bytes -> int
+  property is_loaded -> bool
+  property is_offloaded -> bool
+  property max_active -> int
+  property max_entries -> int
+  property min_vram_bytes -> int
+  property num_vram_slots -> int
+  property slot_map -> torch.Tensor
+  property views -> Mapping[str, torch.Tensor]
+  property vram_bytes -> int
 class TableStats:
-  def __init__(self, num_tables: int, pinned_tables: int, streamed_tables: int, open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int) -> None
+  def __init__(self, num_tables: int, num_resident_tables: int, num_streamed_tables: int, num_open_files: int, cache_capacity_rows: int, cache_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int) -> None
   field cache_cached_rows: int
   field cache_capacity_rows: int
   field cache_evictions: int
@@ -191,15 +170,36 @@ class TableStats:
   field deduped_rows: int
   field disk_reads: int
   field io_ops: int
+  field num_open_files: int
+  field num_resident_tables: int
+  field num_streamed_tables: int
   field num_tables: int
-  field open_files: int
-  field pinned_tables: int
-  field streamed_tables: int
 type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
+class WeightStore:
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 67108864, num_io_buffers: int = 4, io_buffer_bytes: int = 4194304, direct_io: bool = True) -> None
+  def clear_idle(self) -> None
+  def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
+  property stats -> WeightStoreStats
+class WeightStoreStats:
+  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, io_buffer_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
+  field demotions: int
+  field disk_reads: int
+  field io_buffer_bytes: int
+  field max_pageable_bytes: int
+  field max_pinned_bytes: int
+  field num_pageable_entries: int
+  field num_pinned_entries: int
+  field pageable_hits: int
+  field pageable_reserved_bytes: int
+  field pageable_used_bytes: int
+  field pinned_hits: int
+  field pinned_reserved_bytes: int
+  field pinned_used_bytes: int
+  field promotions: int
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
-def default_host_budgets() -> tuple[int, int]
+def default_ram_budgets() -> tuple[int, int]
 def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | WeightMetadataSpec]) -> str
 def fold_quantized_checkpoint(state: Mapping[str, CheckpointValue], quantized: Mapping[str, WeightMetadataSpec]) -> dict[str, CheckpointValue]
 def lookup_rows(table: nn.Module, loader: ModelLoader | None, ids: torch.Tensor) -> torch.Tensor
@@ -208,7 +208,7 @@ def prepare_quantized_export(state: Mapping[str, torch.Tensor]) -> tuple[dict[st
 def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float
 def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
-def stream(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
+def stream_blocks(blocks: Iterable[T], loader: ModelLoader | None, *, next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[T]
 def stream_rows(tables: Iterable[nn.Module], loader: ModelLoader | None, ids: torch.Tensor) -> Iterator[torch.Tensor]
 def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
-def use(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]
+def use_block(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None, cache_in_ram: bool = True) -> Iterator[None]

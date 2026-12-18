@@ -14,7 +14,7 @@ import piper_loader
 from piper_loader import (
     Adapter,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -57,7 +57,7 @@ def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Pat
             self.lin = nn.Linear(16, 16, bias=False).requires_grad_(False)
 
     mod = _LinWrap()
-    loader = ModelLoader(mod, base_idx, host=host, device="cpu")
+    loader = ModelLoader(mod, base_idx, store=host, device="cpu")
     loader.load(adapters=[adapter], strengths=[1.0])
 
     expected = base_w + (lora_b @ lora_a)
@@ -97,7 +97,7 @@ def test_optional_meta_parameter_materialization_and_clear(tmp_path: Path) -> No
     loader = ModelLoader(
         mod,
         {"lin.weight": idx["lin.weight"], "lin.bias": None},
-        host=host,
+        store=host,
         device="cpu",
     )
     loader.load()
@@ -124,7 +124,7 @@ def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: 
     _, host = _fake_stack(
         max_pinned_bytes=8 * 1024 * 1024,
         max_pageable_bytes=8 * 1024 * 1024,
-        slab_bytes=8 * 1024 * 1024,
+        chunk_bytes=8 * 1024 * 1024,
     )
     wid = host._register(idx["big"])
     dst = torch.empty_like(big)
@@ -133,7 +133,7 @@ def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: 
 
     # Shrink budgets to 0 -> demotes/evicts cleanly and subsequent read still succeeds via bounce/direct!
     host.set_budgets(0, 0)
-    assert host.stats.pinned_entries == 0 and host.stats.pageable_entries == 0
+    assert host.stats.num_pinned_entries == 0 and host.stats.num_pageable_entries == 0
     dst2 = torch.empty_like(big)
     transfer_one(host, wid, dst2, stream=1, cache_in_ram=False)
     torch.testing.assert_close(dst2, big)
@@ -175,7 +175,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
 
     _, host = _fake_stack()
 
-    # Public HostStore surface is strictly resource management (no low-level DMA/registration methods).
+    # Public WeightStore surface is strictly resource management (no low-level DMA/registration methods).
     for private_name in (
         "register",
         "register_cached",
@@ -188,9 +188,9 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
         "transfer_region_to_gpu",
         "sync_ticket",
     ):
-        assert not hasattr(HostStore, private_name), f"HostStore should not expose {private_name}"
+        assert not hasattr(WeightStore, private_name), f"WeightStore should not expose {private_name}"
     for public_name in ("set_budgets", "clear_idle", "stats"):
-        assert hasattr(HostStore, public_name)
+        assert hasattr(WeightStore, public_name)
 
     # 8 threads racing on the same FileSlice must register only 1 weight_id.
     bar = threading.Barrier(8)
@@ -247,7 +247,7 @@ def test_model_loader_offload_slices_populate_and_stream_cpu() -> None:
     with torch.device("meta"):
         mod = nn.Module()
         mod.register_buffer("w", torch.empty((6, 8)))
-    ldr = ModelLoader(mod, {"w": w}, host=host, device="cpu", offload_slices=(mod,)).load()
+    ldr = ModelLoader(mod, {"w": w}, store=host, device="cpu", offload_slices=(mod,)).load()
     ids = torch.tensor([0, 3, 5], dtype=torch.int32)
     passes = list(stream_slices(mod, ldr, ids))
     assert len(passes) == 1
@@ -311,7 +311,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     )
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _QuantModel(nn.Module):
         def __init__(self) -> None:
@@ -324,7 +324,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     loader = ModelLoader(
         model,
         {"l0.weight": i8_spec, "l1.weight": tr_spec},
-        host=host,
+        store=host,
         device=device,
     )
     assert loader.resident_bytes == loader.full_vram_bytes
@@ -373,7 +373,7 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _SliceHost(nn.Module):
         def __init__(self) -> None:
@@ -387,12 +387,12 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
         m_all = _SliceHost()
         m_off = _SliceHost()
     ldr_all = ModelLoader(
-        m_all, idx, host=host, device=device, offload_slices=(m_all.experts,), max_active=2
+        m_all, idx, store=host, device=device, offload_slices=(m_all.experts,), max_active_slices=2
     ).load(vram_bytes=None)
     assert not ldr_all.is_offloaded
     mid_budget = (ldr_all.min_vram_bytes + ldr_all.full_vram_bytes) // 2
     ldr_off = ModelLoader(
-        m_off, idx, host=host, device=device, offload_slices=(m_off.experts,), max_active=2
+        m_off, idx, store=host, device=device, offload_slices=(m_off.experts,), max_active_slices=2
     ).load(vram_bytes=mid_budget)
     assert ldr_off.is_offloaded
 
@@ -427,7 +427,7 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
 
 @MULTI_GPU
 def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
-    """Verify 2-GPU SP fan-out from ONE portable-pinned HostStore copy (zero duplicate RAM)."""
+    """Verify 2-GPU SP fan-out from ONE portable-pinned WeightStore copy (zero duplicate RAM)."""
     torch.manual_seed(88)
     w = torch.randn(512, 512, dtype=torch.float32)  # 1 MiB
     ckpt = tmp_path / "sp_2gpu.safetensors"
@@ -435,7 +435,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     wid = host._register(idx["block.w"])
 
     d0 = torch.device("cuda:0")
@@ -445,7 +445,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     s0 = int(torch.cuda.current_stream(d0).cuda_stream)
     s1 = int(torch.cuda.current_stream(d1).cuda_stream)
 
-    # Deliberately keep thread current device pinned to cuda:0; HostStore's per-device
+    # Deliberately keep thread current device pinned to cuda:0; WeightStore's per-device
     # Rust DeviceGuard must handle cuda:1 DMA + event recording transparently.
     with torch.cuda.device(d0):
         tk0 = transfer_one(host, wid, t0, stream=s0, cache_in_ram=True)
@@ -464,7 +464,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
 def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
     """Verify default active-device _sync_ticket and CPU/meta rejection on real CUDA/ROCm."""
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
     src = torch.randn((32, 32), dtype=torch.float32)
     wid = host._register(src)
 
@@ -489,7 +489,7 @@ def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
     from piper_loader import _core
 
     rt = _core.GpuRuntime.fake()
-    store = _core.HostStore(rt, 0, 0, 4096, 1, 4096, False)
+    store = _core.WeightStore(rt, 0, 0, 4096, 1, 4096, False)
     with pytest.raises(ValueError, match="non-null"):
         store.register_cpu_ptr(0, 16)
     with pytest.raises(ValueError, match="isize::MAX"):
@@ -540,19 +540,19 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     with pytest.raises(ValueError, match="overlap"):
         host._register_packed_record(128, [(0, src), (32, src)])
 
-    # ModelLoader validates streaming_slots_per_layout in __init__, enforces strict vram_bytes
+    # ModelLoader validates num_block_buffers in __init__, enforces strict vram_bytes
     # even without offload blocks, and unloads cleanly on context-manager exit.
     m = nn.Linear(4, 4, bias=False)
     m.requires_grad_(False)
-    with pytest.raises(TypeError, match="streaming_slots_per_layout"):
+    with pytest.raises(TypeError, match="num_block_buffers"):
         ModelLoader(
-            m, {"weight": src}, host=host, device="cpu", streaming_slots_per_layout=True  # type: ignore[arg-type]
+            m, {"weight": src}, store=host, device="cpu", num_block_buffers=True  # type: ignore[arg-type]
         )
-    with pytest.raises(ValueError, match="streaming_slots_per_layout"):
+    with pytest.raises(ValueError, match="num_block_buffers"):
         ModelLoader(
-            m, {"weight": src}, host=host, device="cpu", streaming_slots_per_layout=0
+            m, {"weight": src}, store=host, device="cpu", num_block_buffers=0
         )
-    with ModelLoader(m, {"weight": src}, host=host, device="cpu") as loader:
+    with ModelLoader(m, {"weight": src}, store=host, device="cpu") as loader:
         with pytest.raises(ValueError, match="below minimum required"):
             loader.load(vram_bytes=loader.min_vram_bytes - 1)
         assert not loader.is_loaded
@@ -593,7 +593,7 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
     assert spec.resolved_active_type is _Active
     assert spec.needs_transcode is True
 
-    from piper_loader.quantized import register_quantized
+    from piper_loader._quantized import register_quantized
 
     _, host = _fake_stack()
     with torch.inference_mode():
@@ -603,8 +603,8 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
 
 
 def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
-    from piper_loader.checkpoint import bytes_to_cpu_tensor
-    from piper_loader.host_store import _BounceStager, tensor_to_bytes
+    from piper_loader.checkpoint import _bytes_to_cpu_tensor as bytes_to_cpu_tensor
+    from piper_loader.weight_store import _StageBuffers, _tensor_to_bytes as tensor_to_bytes
 
     for dtype, shape in (
         (torch.uint8, (0,)),
@@ -643,14 +643,14 @@ def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
     with pytest.raises(ValueError, match="fake runtime"):
         host._sync_ticket(0, device="cuda:0")
     m = nn.Linear(4, 4, bias=False)
-    with pytest.raises(ValueError, match="fake HostStore"):
-        ModelLoader(m, {"weight": torch.zeros(4, 4)}, host=host, device="cuda:0")
+    with pytest.raises(ValueError, match="fake WeightStore"):
+        ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
-    # _BounceStager.close() keeps stager & bounce intact on sync failure for clean retry.
-    stager = _BounceStager(host, torch.device("cpu"))
+    # _StageBuffers.close() keeps stager & bounce intact on sync failure for clean retry.
+    stager = _StageBuffers(host, torch.device("cpu"))
     assert stager.open(256) is True
     assert stager.is_open
-    _, _, (b0, b1) = stager.bounce_args()
+    _, _, (b0, b1) = stager.buffer_args()
     assert torch.all(b0 == 0) and torch.all(b1 == 0)
     rt._raw.fake_set_fail_device_sync(True)
     with pytest.raises(RuntimeError, match="device_synchronize"):
@@ -665,7 +665,7 @@ def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
 def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from piper_loader.host_store import _StreamPair
+    from piper_loader.weight_store import _StreamPair
 
     # Partial failure inside _StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
     pair = _StreamPair(torch.device("cuda:0"))
@@ -688,7 +688,7 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
     assert pair.copy is not None and pair.host_handle() != 3 and pair.fork_copy_from_compute() is not None
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     class _SmallNet(nn.Module):
         def __init__(self) -> None:
@@ -707,23 +707,23 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device="cuda:0",
-        offload=(shell.blocks,),
+        offload_blocks=(shell.blocks,),
         offload_tables=(shell.emb,),
-        streaming_slots_per_layout=1,
+        num_block_buffers=1,
     )
     # All-resident load must not create unused CUDA copy/host streams.
     loader.load(vram_bytes=None)
     assert not loader.is_offloaded
     assert loader._blocks._streams.copy is None
-    assert loader._table_pool._streams.copy is None
+    assert loader._table_loader._streams.copy is None
 
     # Offloaded load creates streams lazily, and reloading back to resident/unloading stays clean.
     loader.load(vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
     assert loader._blocks._streams.copy is not None
-    assert loader._table_pool._streams.copy is not None
+    assert loader._table_loader._streams.copy is not None
     loader.load(vram_bytes=None)
     assert not loader.is_offloaded
     loader.close()

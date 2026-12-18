@@ -1,6 +1,6 @@
-//! Unified 3-tier Host Weight Store (`HostStore`):
+//! Unified 3-tier Host Weight Store (`WeightStore`):
 //!
-//! - **Layer 1 (`slab_arena`, `bounce_ring`, `DirectFileReader`):** Page-aligned
+//! - **Layer 1 (`chunk_arena`, `io_ring`, `DirectFileReader`):** Page-aligned
 //!   pinned/pageable slab allocator, sticky pre-pinned bounce ring, and direct
 //!   scatter file reader.
 //! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine and
@@ -12,10 +12,10 @@
 //! - **Layer 4 (Public API below):** Single, batch, and bulk-region CPU/GPU
 //!   transfers composing Layers 2–3.
 
-mod bounce_ring;
+mod chunk_arena;
 mod graph_stage;
+mod io_ring;
 mod ram_cache;
-mod slab_arena;
 
 pub use self::graph_stage::{
     GraphStager, HostBufferSpan, IndexedTableSpec, PING_PONG_SLOTS, TableIdsSource,
@@ -29,22 +29,22 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use self::bounce_ring::{BounceRing, StreamSyncGuard, h2d_pageable_and_sync};
+use self::chunk_arena::{SPAN_ALIGNMENT, checked_align_span};
+use self::io_ring::{IoBufferRing, StreamSyncGuard, h2d_pageable_and_sync};
 #[cfg(test)]
 use self::ram_cache::ReadOrBacking;
 use self::ram_cache::{CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, UnregisterStep};
-use self::slab_arena::{SPAN_ALIGNMENT, checked_align_span};
 use crate::direct_io::{DirectFileReader, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle, validate_gpu_range};
-use crate::host_memory::{AlignedRegion, default_host_budgets};
+use crate::host_memory::{AlignedRegion, default_ram_budgets};
 use crate::io_pool::{IoPool, SendMutPtr};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 
-pub const DEFAULT_SLAB_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_BOUNCE_SLOTS: usize = 4;
-pub const DEFAULT_BOUNCE_SLOT_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_NUM_IO_BUFFERS: usize = 4;
+pub const DEFAULT_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum total host-to-host byte count before splitting `memcpy` work across `IoPool`.
 const PARALLEL_MEMCPY_THRESHOLD: usize = 512 * 1024;
 /// Per-task slice size when parallelizing large RAM copies across `IoPool` workers.
@@ -56,11 +56,11 @@ const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
 /// `DeviceGuard`, and one `TicketRing::stamp` during batched H2D transfers.
 const MAX_PINNED_DMA_BATCH: usize = 64;
 
-/// Opaque ID for a weight or packed expert record registered in `HostStore`.
+/// Opaque ID for a weight or packed expert record registered in `WeightStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WeightId(pub u64);
 
-/// One ranged read target for [`HostStore::read_cpu_ranges`].
+/// One ranged read target for [`WeightStore::read_cpu_ranges`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CpuReadRange {
     id: WeightId,
@@ -149,43 +149,43 @@ impl RegisteredWeight {
     }
 }
 
-/// Configuration for `HostStore`.
+/// Configuration for `WeightStore`.
 #[derive(Debug, Clone)]
-pub struct HostStoreConfig {
+pub struct WeightStoreConfig {
     pub max_pinned_bytes: usize,
     pub max_pageable_bytes: usize,
-    pub slab_bytes: usize,
-    pub bounce_slots: usize,
-    pub bounce_slot_bytes: usize,
+    pub chunk_bytes: usize,
+    pub num_io_buffers: usize,
+    pub io_buffer_bytes: usize,
     pub direct_io: bool,
 }
 
-impl Default for HostStoreConfig {
+impl Default for WeightStoreConfig {
     fn default() -> Self {
-        let (pinned, pageable) = default_host_budgets();
+        let (pinned, pageable) = default_ram_budgets();
         Self {
             max_pinned_bytes: pinned,
             max_pageable_bytes: pageable,
-            slab_bytes: DEFAULT_SLAB_BYTES,
-            bounce_slots: DEFAULT_BOUNCE_SLOTS,
-            bounce_slot_bytes: DEFAULT_BOUNCE_SLOT_BYTES,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+            num_io_buffers: DEFAULT_NUM_IO_BUFFERS,
+            io_buffer_bytes: DEFAULT_IO_BUFFER_BYTES,
             direct_io: true,
         }
     }
 }
 
-/// Snapshot of `HostStore` accounting and cache hits.
+/// Snapshot of `WeightStore` accounting and cache hits.
 #[derive(Debug, Clone, Default)]
-pub struct HostStoreStats {
+pub struct WeightStoreStats {
     pub pinned_used_bytes: usize,
     pub pinned_reserved_bytes: usize,
     pub pageable_used_bytes: usize,
     pub pageable_reserved_bytes: usize,
-    pub bounce_bytes: usize,
+    pub io_buffer_bytes: usize,
     pub max_pinned_bytes: usize,
     pub max_pageable_bytes: usize,
-    pub pinned_entries: usize,
-    pub pageable_entries: usize,
+    pub num_pinned_entries: usize,
+    pub num_pageable_entries: usize,
     pub pinned_hits: u64,
     pub pageable_hits: u64,
     pub disk_reads: u64,
@@ -198,28 +198,28 @@ pub struct HostStoreStats {
 /// - **Pinned RAM:** Portable pre-pinned slabs ranked by H2D transfer heat.
 /// - **Pageable RAM:** OS-managed pageable slabs holding overflow & paused models (WDDM safe).
 /// - **Bounce Ring:** Sticky pre-pinned ring for cold or `cache_in_ram=false` sweeps.
-pub struct HostStore {
+pub struct WeightStore {
     runtime: Arc<dyn GpuRuntime>,
     reader: DirectFileReader,
-    bounce_slots_cfg: usize,
-    bounce_slot_bytes_cfg: usize,
-    bounce: Mutex<Option<Arc<BounceRing>>>,
+    num_io_buffers_cfg: usize,
+    io_buffer_bytes_cfg: usize,
+    bounce: Mutex<Option<Arc<IoBufferRing>>>,
     cache: Mutex<RamCache>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
 
-impl HostStore {
-    pub fn new(runtime: Arc<dyn GpuRuntime>, cfg: HostStoreConfig) -> Result<Self> {
-        let aligned_slab_bytes = checked_align_span(cfg.slab_bytes.max(SPAN_ALIGNMENT))
+impl WeightStore {
+    pub fn new(runtime: Arc<dyn GpuRuntime>, cfg: WeightStoreConfig) -> Result<Self> {
+        let aligned_chunk_bytes = checked_align_span(cfg.chunk_bytes.max(SPAN_ALIGNMENT))
             .ok_or_else(|| {
-                LoaderError::InvalidArgument("slab_bytes exceeds maximum aligned span size".into())
+                LoaderError::InvalidArgument("chunk_bytes exceeds maximum aligned span size".into())
             })?;
-        let cache = RamCache::new(&cfg, aligned_slab_bytes);
+        let cache = RamCache::new(&cfg, aligned_chunk_bytes);
         Ok(Self {
             runtime,
             reader: DirectFileReader::new(cfg.direct_io),
-            bounce_slots_cfg: cfg.bounce_slots,
-            bounce_slot_bytes_cfg: cfg.bounce_slot_bytes,
+            num_io_buffers_cfg: cfg.num_io_buffers,
+            io_buffer_bytes_cfg: cfg.io_buffer_bytes,
             bounce: Mutex::new(None),
             cache: Mutex::new(cache),
             ticket_rings: Mutex::new(HashMap::new()),
@@ -244,7 +244,7 @@ impl HostStore {
     /// Return (lazily creating and caching) this store's per-device `TicketRing`.
     ///
     /// When `device_id` is `None`, resolves to `runtime.get_device()`.
-    /// Rings live for the lifetime of `HostStore` (never dropped by `clear_idle`)
+    /// Rings live for the lifetime of `WeightStore` (never dropped by `clear_idle`)
     /// so ticket numbers stay strictly monotonic per device.
     fn ticket_ring(&self, device_id: Option<i32>) -> Result<Arc<TicketRing>> {
         let dev = self.resolve_device_id(device_id)?;
@@ -354,7 +354,7 @@ impl HostStore {
         let (res, retired) = {
             let mut guard = self.cache.lock();
             let res = guard.set_budgets(max_pinned_bytes, max_pageable_bytes);
-            let retired = guard.take_retired_slabs();
+            let retired = guard.take_retired_chunks();
             (res, retired)
         };
         // Drop emptied slabs (`host_unregister`) strictly outside `self.cache.lock()`.
@@ -372,7 +372,7 @@ impl HostStore {
         let (res, retired) = {
             let mut guard = self.cache.lock();
             let res = guard.clear_idle();
-            let retired = guard.take_retired_slabs();
+            let retired = guard.take_retired_chunks();
             (res, retired)
         };
         // Drop emptied slabs (`host_unregister`) strictly outside `self.cache.lock()`.
@@ -385,9 +385,9 @@ impl HostStore {
 
     /// Return current memory accounting and hit/miss counters.
     #[must_use]
-    pub fn stats(&self) -> HostStoreStats {
-        let bounce_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
-        self.cache.lock().stats(bounce_bytes)
+    pub fn stats(&self) -> WeightStoreStats {
+        let io_buffer_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
+        self.cache.lock().stats(io_buffer_bytes)
     }
 
     /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.
@@ -513,9 +513,9 @@ impl HostStore {
     /// Consecutive pinned hits stream zero-copy from pinned slabs under batched
     /// `TicketRing` stamps. Adjacent non-pinned targets (pageable hits or disk misses)
     /// are coalesced across small alignment/size-class gaps (up to 64 KiB) into
-    /// `<= BounceRing::slot_bytes` chunks, filled in parallel via `IoPool`, optionally
+    /// `<= IoBufferRing::buffer_bytes` chunks, filled in parallel via `IoPool`, optionally
     /// admitted or promoted into pinned/pageable RAM when `cache_in_ram` is `true`
-    /// (subject to 2-hit scan resistance), and pipelined through `BounceRing` (or a
+    /// (subject to 2-hit scan resistance), and pipelined through `IoBufferRing` (or a
     /// reused pageable buffer when pinned memory is disabled). If any error occurs
     /// after earlier DMAs were enqueued, `stream` is synchronized before returning `Err`.
     ///
@@ -555,8 +555,8 @@ impl HostStore {
             None
         };
         let chunk_cap = bounce.as_ref().map_or_else(
-            || self.bounce_slot_bytes_cfg.max(SPAN_ALIGNMENT),
-            |b| b.slot_bytes(),
+            || self.io_buffer_bytes_cfg.max(SPAN_ALIGNMENT),
+            |b| b.buffer_bytes(),
         );
         let mut pageable_buf: Vec<u8> = Vec::new();
         let mut rel_targets: Vec<(WeightId, usize)> = Vec::new();
@@ -722,7 +722,7 @@ impl HostStore {
         let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> =
             self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
                 match guard.insert_after_disk_read(id, &staging, allow_new_pinned)? {
-                    CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+                    CacheStep::NeedPinnedChunk(cap) => Ok(CacheStep::NeedPinnedChunk(cap)),
                     CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|src_host| {
                         (
                             PinnedCopy {
@@ -748,7 +748,7 @@ impl HostStore {
         unsafe { self.stream_slice_to_gpu(&staging, dst_gpu, stream, ticket_ring) }
     }
 
-    fn get_or_init_bounce(&self) -> Result<Option<Arc<BounceRing>>> {
+    fn get_or_init_bounce(&self) -> Result<Option<Arc<IoBufferRing>>> {
         let mut bguard = self.bounce.lock();
         if let Some(ref existing) = *bguard {
             return Ok(Some(Arc::clone(existing)));
@@ -756,9 +756,9 @@ impl HostStore {
         if self.cache.lock().pinned_budget() == 0 {
             return Ok(None);
         }
-        let created = BounceRing::new(
-            self.bounce_slots_cfg,
-            self.bounce_slot_bytes_cfg,
+        let created = IoBufferRing::new(
+            self.num_io_buffers_cfg,
+            self.io_buffer_bytes_cfg,
             self.runtime.clone(),
         )?
         .map(Arc::new);
@@ -786,7 +786,7 @@ impl HostStore {
     #[allow(clippy::too_many_arguments)]
     unsafe fn stage_chunk_to_gpu<F>(
         &self,
-        bounce: Option<&BounceRing>,
+        bounce: Option<&IoBufferRing>,
         pageable_buf: &mut Vec<u8>,
         chunk_len: usize,
         dst_gpu: usize,
@@ -821,7 +821,7 @@ impl HostStore {
     /// `ticket_ring`'s bound device until the returned ticket completes.
     unsafe fn stage_all_with_bounce<F>(
         &self,
-        bounce: Option<&BounceRing>,
+        bounce: Option<&IoBufferRing>,
         total_len: usize,
         dst_gpu: usize,
         stream: StreamHandle,
@@ -832,12 +832,8 @@ impl HostStore {
         F: FnMut(usize, &mut [u8]) -> Result<()>,
     {
         let chunk_cap = bounce.map_or_else(
-            || {
-                self.bounce_slot_bytes_cfg
-                    .max(SPAN_ALIGNMENT)
-                    .min(total_len)
-            },
-            BounceRing::slot_bytes,
+            || self.io_buffer_bytes_cfg.max(SPAN_ALIGNMENT).min(total_len),
+            IoBufferRing::buffer_bytes,
         );
         let mut pageable_buf = Vec::new();
         let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
@@ -864,7 +860,7 @@ impl HostStore {
         Ok(last_ticket)
     }
 
-    /// Stream an existing host byte slice into `dst_gpu` via `BounceRing`, or directly
+    /// Stream an existing host byte slice into `dst_gpu` via `IoBufferRing`, or directly
     /// via `h2d_pageable_and_sync` (zero extra copy) when pinned memory is disabled.
     ///
     /// # Safety
@@ -905,14 +901,14 @@ impl HostStore {
     /// Submit a batch of zero-copy pinned H2D copies under one `DeviceGuard` and one
     /// `TicketRing::stamp`, then attach the completion lease and release all `pins`.
     ///
-    /// `HostStore.cache` is never held across H2D DMA or `TicketRing::stamp`. Local
+    /// `WeightStore.cache` is never held across H2D DMA or `TicketRing::stamp`. Local
     /// declaration order (`pins` -> `pin_sync` -> `guard`) guarantees LIFO unwind drops
     /// `guard` (unlocks `cache`), then `pin_sync` (synchronizes `stream`), then `pins`
     /// (releases `active_readers`), preventing both premature unpinning and self-deadlock.
     ///
     /// # Safety
     /// Every `PinnedCopy` must target a valid writable GPU buffer on `ticket_ring`'s bound
-    /// device (disjoint from `HostStore` host slabs) and have a corresponding live
+    /// device (disjoint from `WeightStore` host slabs) and have a corresponding live
     /// `EntryReadPin` in `pins`.
     unsafe fn submit_pinned_h2d_batch(
         &self,
@@ -932,7 +928,7 @@ impl HostStore {
             let _dev = DeviceGuard::enter(self.runtime.as_ref(), ticket_ring.device_id())?;
             for copy in copies {
                 // SAFETY: Caller guarantees `copy.dst_gpu` is a valid writable GPU buffer
-                // disjoint from `HostStore` slabs, `copy.src_host` is protected by `pins`
+                // disjoint from `WeightStore` slabs, `copy.src_host` is protected by `pins`
                 // (`active_readers > 0`), and `pin_sync` synchronizes `stream` before
                 // `pins` drop on error or unwind.
                 unsafe {
@@ -973,16 +969,16 @@ impl HostStore {
             let (step, retired) = {
                 let mut guard = self.cache.lock();
                 let step = op(&mut guard, allow_new_pinned);
-                let retired = guard.take_retired_slabs();
+                let retired = guard.take_retired_chunks();
                 (step, retired)
             };
             drop(retired);
             match step? {
                 CacheStep::Done(val) => return Ok(val),
-                CacheStep::NeedPinnedSlab(cap) => {
+                CacheStep::NeedPinnedChunk(cap) => {
                     match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
                         Ok(region) => {
-                            let excess = self.cache.lock().install_pinned_slab(region);
+                            let excess = self.cache.lock().install_pinned_chunk(region);
                             if excess.is_some() {
                                 // Budget shrank concurrently (or page rounding exceeded budget);
                                 // stop allocating new pinned slabs to guarantee termination.
@@ -1004,7 +1000,7 @@ impl HostStore {
     // --- Layer 4 internal helpers -------------------------------------------
 
     /// Fast path: check pinned RAM hit or pageable hit/promotion, submitting DMA
-    /// outside `HostStore.cache` under `EntryReadPin`.
+    /// outside `WeightStore.cache` under `EntryReadPin`.
     unsafe fn try_transfer_cached(
         &self,
         id: WeightId,
@@ -1017,7 +1013,7 @@ impl HostStore {
         let cached_hit: Option<CachedHit<'_>> =
             self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
                 match guard.lookup_or_promote_cached(id, nbytes, cache_in_ram, allow_new_pinned)? {
-                    CacheStep::NeedPinnedSlab(cap) => Ok(CacheStep::NeedPinnedSlab(cap)),
+                    CacheStep::NeedPinnedChunk(cap) => Ok(CacheStep::NeedPinnedChunk(cap)),
                     CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|hit_ptr| {
                         let pin = EntryReadPin::acquire(&self.cache, guard, id);
                         match hit_ptr {

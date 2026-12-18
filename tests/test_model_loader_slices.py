@@ -14,7 +14,7 @@ from piper_loader import (
     Adapter,
     CheckpointValue,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -22,7 +22,7 @@ from piper_loader import (
     open_checkpoint,
     prepare_quantized_export,
     stack_checkpoint_values,
-    stream,
+    stream_blocks,
     stream_slices,
 )
 from tests._helpers import (
@@ -103,35 +103,35 @@ def _run_slice_moe(
 
 
 def _assert_invalid_slice_configs(
-    s: _HybridMoeModel, idx: SafetensorsIndex, host: HostStore
+    s: _HybridMoeModel, idx: SafetensorsIndex, host: WeightStore
 ) -> None:
     sl0 = (s.layers[0].experts,)
     with pytest.raises(ValueError, match="max_active"):
-        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, max_active=0)
-    with pytest.raises(ValueError, match="pinned_slices requires offload_slices"):
-        ModelLoader(s, idx, host=host, device="cpu", pinned_slices=(0,))
-    with pytest.raises(ValueError, match="Duplicate pinned_slices"):
-        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, pinned_slices=(1, 1))
+        ModelLoader(s, idx, store=host, device="cpu", offload_slices=sl0, max_active_slices=0)
+    with pytest.raises(ValueError, match="resident_slices requires offload_slices"):
+        ModelLoader(s, idx, store=host, device="cpu", resident_slices=(0,))
+    with pytest.raises(ValueError, match="Duplicate resident_slices"):
+        ModelLoader(s, idx, store=host, device="cpu", offload_slices=sl0, resident_slices=(1, 1))
     with pytest.raises(ValueError, match="out of range"):
-        ModelLoader(s, idx, host=host, device="cpu", offload_slices=sl0, pinned_slices=(6,))
+        ModelLoader(s, idx, store=host, device="cpu", offload_slices=sl0, resident_slices=(6,))
     with pytest.raises(ValueError, match="overlaps with offload_tables"):
         ModelLoader(
             s,
             idx,
-            host=host,
+            store=host,
             device="cpu",
             offload_slices=(s.layers[0].ple,),
             offload_tables=(s.layers[0].ple,),
         )
     with pytest.raises(ValueError, match="contained in offload_slices"):
         ModelLoader(
-            s, idx, host=host, device="cpu", offload=sl0, offload_slices=(s.layers[0],)
+            s, idx, store=host, device="cpu", offload_blocks=sl0, offload_slices=(s.layers[0],)
         )
     with pytest.raises(ValueError, match="cannot be None"):
         ModelLoader(
             s,
             {**dict(idx.items()), "layers.0.experts.gate_up": None},
-            host=host,
+            store=host,
             device="cpu",
             offload_slices=sl0,
         )
@@ -161,13 +161,13 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
     loader = ModelLoader(
         s,
         idx,
-        host=host,
+        store=host,
         device="cpu",
-        offload=(s.layers,),
+        offload_blocks=(s.layers,),
         offload_slices=[layer.experts for layer in s.layers],
         offload_tables=[layer.ple for layer in s.layers],
-        max_active=2,
-        pinned_slices=(5,),
+        max_active_slices=2,
+        resident_slices=(5,),
     )
     with pytest.raises(RuntimeError, match="not loaded"):
         list(stream_slices(s.layers[0].experts, loader, ids))
@@ -233,10 +233,10 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
         cpu_shell = _HybridMoeModel(n_layers=3, num_experts=10, hidden=64, inter=64, vocab=8, dtype=torch.float32)
         cpu_shell.layers[2].experts = _MoeExperts(10, 64, 96, dtype=torch.float32)
     with ModelLoader(
-        cpu_shell, idx, host=host, device="cpu", offload=(cpu_shell.layers,),
+        cpu_shell, idx, store=host, device="cpu", offload_blocks=(cpu_shell.layers,),
         offload_slices=[layer.experts for layer in cpu_shell.layers],
         offload_tables=[layer.ple for layer in cpu_shell.layers],
-        max_active=4, pinned_slices=(9,), streaming_slots_per_layout=1,
+        max_active_slices=4, resident_slices=(9,), num_block_buffers=1,
     ).load() as cpu_ldr:
         assert not cpu_ldr.is_offloaded
         for i in range(3):
@@ -249,10 +249,10 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
         shell = _HybridMoeModel(n_layers=3, num_experts=10, hidden=64, inter=64, vocab=8, dtype=torch.float32)
         shell.layers[2].experts = _MoeExperts(10, 64, 96, dtype=torch.float32)
     loader = ModelLoader(
-        shell, idx, host=host, device="meta", offload=(shell.layers,),
+        shell, idx, store=host, device="meta", offload_blocks=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
         offload_tables=[layer.ple for layer in shell.layers],
-        max_active=4, pinned_slices=(9,), streaming_slots_per_layout=1,
+        max_active_slices=4, resident_slices=(9,), num_block_buffers=1,
     )
     assert loader.min_vram_bytes < loader.full_vram_bytes
     with pytest.raises(ValueError, match="vram_bytes"):
@@ -260,7 +260,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
 
     # Tight budget: blocks & slices offloaded; matching layers share compacted slab, distinct schema splits.
     loader.load(vram_bytes=loader.min_vram_bytes)
-    assert loader.is_offloaded and loader.pinned_block_count == 0
+    assert loader.is_offloaded and loader.num_resident_blocks == 0
     assert loader.vram_bytes <= loader.min_vram_bytes
     assert shell.layers[0].experts.gate_up.shape == shell.layers[1].experts.gate_up.shape
     assert shell.layers[0].experts.gate_up.shape[1:] != shell.layers[2].experts.gate_up.shape[1:]
@@ -271,7 +271,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     block_bytes = sum(p.nbytes for p in ref.layers[0].attn.parameters())
     blocks_full_plus_min_slices = loader.min_vram_bytes + 2 * block_bytes
     loader.set_vram_bytes(blocks_full_plus_min_slices)
-    assert loader.pinned_block_count == 3 and loader.streamed_block_count == 0
+    assert loader.num_resident_blocks == 3 and loader.num_streamed_blocks == 0
     assert loader.is_offloaded and loader.vram_bytes <= blocks_full_plus_min_slices
 
     # Larger budget grows slice residency within cap; None loads full VRAM.
@@ -308,11 +308,11 @@ def test_offload_slices_mixed_bitrate_trellis_meta_tiers_and_autopinned() -> Non
     loader = ModelLoader(
         mod,
         weights,
-        host=host,
+        store=host,
         device="meta",
         offload_slices=(mod,),
-        max_active=2,
-        pinned_slices=(6,),
+        max_active_slices=2,
+        resident_slices=(6,),
     )
     assert loader.min_vram_bytes < loader.full_vram_bytes
     loader.load(vram_bytes=loader.min_vram_bytes)
@@ -335,12 +335,12 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device="cpu",
-        offload=(shell.layers,),
+        offload_blocks=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
-        max_active=2,
-        streaming_slots_per_layout=1,
+        max_active_slices=2,
+        num_block_buffers=1,
     ).load()
 
     ids = torch.tensor([0, 1], dtype=torch.int32)
@@ -368,12 +368,12 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
     m_ldr = ModelLoader(
         s_meta,
         idx,
-        host=host,
+        store=host,
         device="meta",
-        offload=(s_meta.layers,),
+        offload_blocks=(s_meta.layers,),
         offload_slices=[layer.experts for layer in s_meta.layers],
-        max_active=2,
-        streaming_slots_per_layout=1,
+        max_active_slices=2,
+        num_block_buffers=1,
     )
     m_ldr.load(vram_bytes=m_ldr.min_vram_bytes)
     slice_param_before = s_meta.layers[0].experts.gate_up
@@ -381,7 +381,7 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
         p.nbytes for n, p in ref.layers[0].named_parameters() if not n.startswith("experts.")
     )
     m_ldr.set_vram_bytes(m_ldr.min_vram_bytes + block_bytes)
-    assert m_ldr.pinned_block_count == 2
+    assert m_ldr.num_resident_blocks == 2
     assert s_meta.layers[0].experts.gate_up is slice_param_before
     # Both decode and wave passes work on offloaded device="meta" without touching host .item().
     meta_ids = torch.empty((4,), dtype=torch.int32, device="meta")
@@ -414,10 +414,10 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(
     het_ldr = ModelLoader(
         het_meta,
         het_idx,
-        host=host,
+        store=host,
         device="meta",
         offload_slices=(het_meta["small"], het_meta["large"]),
-        max_active=2,
+        max_active_slices=2,
     )
     het_ldr.load(vram_bytes=het_ldr.min_vram_bytes)
     small_before = het_meta["small"].gate_up
@@ -478,8 +478,8 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
                 {"tied": _TiedSliceMod(4, with_aliases=True), "plain": _TiedSliceMod(4, with_aliases=False)}
             )
         with ModelLoader(
-            shell, weights, host=host, device=dev, offload_slices=(shell["tied"], shell["plain"]),
-            max_active=2,
+            shell, weights, store=host, device=dev, offload_slices=(shell["tied"], shell["plain"]),
+            max_active_slices=2,
         ) as ldr:
             ldr.load(vram_bytes=ldr.min_vram_bytes if dev == "meta" else None)
             ids_t = (
@@ -508,7 +508,7 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
     with pytest.raises(ValueError, match="cannot cross an offload boundary"):
         ModelLoader(
             bad, {"a.w": weights["tied.w"], "a.scale": weights["tied.scale"], "b.scale": weights["plain.scale"]},
-            host=host, device="cpu", offload_slices=(bad["a"], bad["b"]),
+            store=host, device="cpu", offload_slices=(bad["a"], bad["b"]),
         )
 
 
@@ -523,20 +523,20 @@ def _run_hybrid_model(
     w: torch.Tensor,
 ) -> torch.Tensor:
     h = model.stem(x)
-    for layer in stream(model.layers, loader):
+    for layer in stream_blocks(model.layers, loader):
         h = layer.attn(h)
         h = _run_slice_moe(h, layer.experts, loader, ids, w)
     return h
 
 
-def _evict_host_with_rival(tmp_path: Path, host: HostStore, device: torch.device) -> None:
+def _evict_host_with_rival(tmp_path: Path, host: WeightStore, device: torch.device) -> None:
     rival_ckpt = tmp_path / "rival.safetensors"
     save_file({"w": torch.randn((2048, 2048), dtype=torch.float32)}, rival_ckpt)
     rival_idx = SafetensorsIndex.open(rival_ckpt)
     with torch.device("meta"):
         rival_m = nn.Module()
         rival_m.register_parameter("w", nn.Parameter(torch.empty((2048, 2048), dtype=torch.float32)))
-    ModelLoader(rival_m, rival_idx, host=host, device=device).load().close()
+    ModelLoader(rival_m, rival_idx, store=host, device=device).load().close()
 
 
 @GPU
@@ -551,24 +551,24 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=128 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=128 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers, num_e, hidden, inter, vocab, dtype=torch.bfloat16)
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device=device,
-        offload=(shell.layers,),
+        offload_blocks=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
         offload_tables=[layer.ple for layer in shell.layers],
-        max_active=4,
-        pinned_slices=(num_e - 1,),
-        streaming_slots_per_layout=2,
+        max_active_slices=4,
+        resident_slices=(num_e - 1,),
+        num_block_buffers=2,
     )
     mid_budget = (loader.min_vram_bytes + loader.full_vram_bytes) // 2
     loader.load(vram_bytes=loader.min_vram_bytes)
-    assert loader.is_offloaded and loader.streamed_block_count == n_layers
+    assert loader.is_offloaded and loader.num_streamed_blocks == n_layers
 
     ref_gpu = ref.to(device)
     x_dec = torch.randn((2, hidden), dtype=torch.bfloat16, device=device) * 0.1
@@ -643,11 +643,17 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
         "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp.align_storage_layout(r_gu_sp))),
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp.align_storage_layout(r_dn_sp))),
     }
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(
-        mod, weights, host=host, device=device, offload_slices=(mod,), max_active=2, pinned_slices=(num_routed,)
+        mod,
+        weights,
+        store=host,
+        device=device,
+        offload_slices=(mod,),
+        max_active_slices=2,
+        resident_slices=(num_routed,),
     )
     x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
     ids_dec = torch.tensor([[0, num_routed]], dtype=torch.int32, device=device)
@@ -676,12 +682,21 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
         assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_dec, w_dec), ref_dec)
         _assert_wave_close(_run_slice_moe(x, mod, loader, ids_pre, w_pre))
 
-    # Odd max_active=3 automatically exercises single-buffered waves and matches reference.
+    # Odd max_active_slices=3 automatically exercises single-buffered waves and matches reference.
     with torch.device("meta"):
         mod_sb = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
-    with ModelLoader(
-        mod_sb, weights, host=host, device=device, offload_slices=(mod_sb,), max_active=3, pinned_slices=(num_routed,)
-    ) as sb_loader, torch.inference_mode():
+    with (
+        ModelLoader(
+            mod_sb,
+            weights,
+            store=host,
+            device=device,
+            offload_slices=(mod_sb,),
+            max_active_slices=3,
+            resident_slices=(num_routed,),
+        ) as sb_loader,
+        torch.inference_mode(),
+    ):
         sb_loader.load(vram_bytes=sb_loader.min_vram_bytes)
         _assert_wave_close(_run_slice_moe(x, mod_sb, sb_loader, ids_pre, w_pre))
 
@@ -715,18 +730,18 @@ def test_gpu_offload_slices_cuda_graph_tiers_and_partial_eviction(tmp_path: Path
         "partial_eviction": (4 << 20, 4 << 20, 2 << 20),
     }
     pin_b, page_b, slab_b = budgets[tier_mode]
-    host = HostStore(rt, max_pinned_bytes=pin_b, max_pageable_bytes=page_b, slab_bytes=slab_b)
+    host = WeightStore(rt, max_pinned_bytes=pin_b, max_pageable_bytes=page_b, chunk_bytes=slab_b)
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers, num_e, hidden, inter, vocab, dtype=torch.bfloat16)
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device=device,
-        offload=(shell.layers,),
+        offload_blocks=(shell.layers,),
         offload_slices=[layer.experts for layer in shell.layers],
-        max_active=4,
-        streaming_slots_per_layout=2,
+        max_active_slices=4,
+        num_block_buffers=2,
     ).load(vram_bytes=None)
     loader.set_vram_bytes(loader.min_vram_bytes)
     assert loader.is_offloaded
@@ -780,10 +795,10 @@ def test_gpu_offload_slices_torch_compile_fullgraph(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
-    loader = ModelLoader(mod, idx, host=host, device=device, offload_slices=(mod,), max_active=4)
+    loader = ModelLoader(mod, idx, store=host, device=device, offload_slices=(mod,), max_active_slices=4)
     loader.load(vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
 
@@ -841,11 +856,11 @@ def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypat
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(
-        mod, idx, host=host, device=device, offload_slices=(mod,), max_active=2, pinned_slices=(pinned_idx,)
+        mod, idx, store=host, device=device, offload_slices=(mod,), max_active_slices=2, resident_slices=(pinned_idx,)
     )
     loader.load(vram_bytes=(loader.min_vram_bytes + loader.full_vram_bytes) // 2)
     x = torch.randn((1, hidden), dtype=torch.bfloat16, device=device) * 0.1
@@ -897,14 +912,20 @@ def test_gpu_offload_slices_cross_layer_decay_no_layer_bias(tmp_path: Path) -> N
     ckpt = tmp_path / "decay_multi_pool.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _build()
     big, small = shell["big"], shell["small"]
     assert isinstance(big, nn.ModuleList) and isinstance(small, nn.ModuleList)
     with ModelLoader(
-        shell, idx, host=host, device=device, offload_slices=(big, small), max_active=2, pinned_slices=(pinned_idx,)
+        shell,
+        idx,
+        store=host,
+        device=device,
+        offload_slices=(big, small),
+        max_active_slices=2,
+        resident_slices=(pinned_idx,),
     ) as loader:
         loader.load(vram_bytes=(loader.min_vram_bytes + loader.full_vram_bytes) // 2)
         assert loader.is_offloaded
