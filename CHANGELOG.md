@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc8] - 2026-12-17
+
 ### Changed
 
 - **Breaking (Storage & Loader Naming Alignment):** Standardized public and
