@@ -1,12 +1,12 @@
 //! Stateful property tests for Tier-1 `piper-loader-core` public state machines:
 //! - `TensorSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
-//! - `HostStore` pinned/pageable eviction, promotion, budget resizing, `clear_idle`, and `unregister`
+//! - `WeightStore` pinned/pageable eviction, promotion, budget resizing, `clear_idle`, and `unregister`
 
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DType, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime, HostStore, HostStoreConfig,
-    LoaderError, SliceLayout, StreamHandle, TensorSlice, WeightBacking, WeightId,
+    DType, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime, LoaderError, SliceLayout,
+    StreamHandle, TensorSlice, WeightBacking, WeightId, WeightStore, WeightStoreConfig,
 };
 use proptest::prelude::*;
 
@@ -342,7 +342,7 @@ fn apply_slice_op(
 }
 
 // ============================================================================
-// 2. HostStore stateful pinned/pageable/bounce/budget oracle
+// 2. WeightStore stateful pinned/pageable/bounce/budget oracle
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -452,7 +452,7 @@ fn weight_bytes(seed: usize, len: usize, salt: u8) -> Vec<u8> {
         .collect()
 }
 
-fn read_weight_cpu(store: &HostStore, id: WeightId, len: usize) -> Vec<u8> {
+fn read_weight_cpu(store: &WeightStore, id: WeightId, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     store
         .read_cpu_region(&mut out, &[(id, 0)])
@@ -460,21 +460,21 @@ fn read_weight_cpu(store: &HostStore, id: WeightId, len: usize) -> Vec<u8> {
     out
 }
 
-fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> {
+fn assert_host_stats_invariants(store: &WeightStore) -> Result<(), TestCaseError> {
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
     prop_assert!(st.pageable_used_bytes <= st.pageable_reserved_bytes);
-    if st.pinned_entries == 0 {
+    if st.num_pinned_entries == 0 {
         prop_assert_eq!(st.pinned_used_bytes, 0);
     }
-    if st.pageable_entries == 0 {
+    if st.num_pageable_entries == 0 {
         prop_assert_eq!(st.pageable_used_bytes, 0);
     }
     Ok(())
 }
 
 fn record_or_sync_ticket(
-    store: &HostStore,
+    store: &WeightStore,
     pending_tickets: &mut Vec<(Option<i32>, u64)>,
     device_id: Option<i32>,
     ticket: u64,
@@ -491,7 +491,7 @@ fn record_or_sync_ticket(
 }
 
 fn run_host_op(
-    store: &HostStore,
+    store: &WeightStore,
     ids: &mut [WeightId],
     payloads: &mut [Vec<u8>],
     pending_tickets: &mut Vec<(Option<i32>, u64)>,
@@ -768,9 +768,9 @@ proptest! {
     fn prop_host_store_stateful_transfers_budgets_and_teardown(
         max_pinned in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
         max_pageable in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
-        slab_bytes in prop_oneof![Just(4096usize), Just(8192)],
-        bounce_slots in 1usize..=3,
-        bounce_slot_bytes in prop_oneof![Just(4096usize), Just(8192)],
+        chunk_bytes in prop_oneof![Just(4096usize), Just(8192)],
+        num_io_buffers in 1usize..=3,
+        io_buffer_bytes in prop_oneof![Just(4096usize), Just(8192)],
         auto_ready in any::<bool>(),
         sizes in prop::collection::vec(
             prop_oneof![Just(0usize), 1usize..=256, 257usize..=5000, Just(9000usize)],
@@ -781,18 +781,18 @@ proptest! {
         let fake = Arc::new(FakeGpuRuntime::new());
         fake.set_auto_ready(auto_ready);
         let rt: Arc<dyn GpuRuntime> = fake.clone();
-        let store = HostStore::new(
+        let store = WeightStore::new(
             rt,
-            HostStoreConfig {
+            WeightStoreConfig {
                 max_pinned_bytes: max_pinned,
                 max_pageable_bytes: max_pageable,
-                slab_bytes,
-                bounce_slots,
-                bounce_slot_bytes,
+                chunk_bytes,
+                num_io_buffers,
+                io_buffer_bytes,
                 direct_io: false,
             },
         )
-        .expect("HostStore");
+        .expect("WeightStore");
 
         let mut payloads: Vec<Vec<u8>> = sizes
             .iter()
@@ -820,13 +820,13 @@ proptest! {
         }
         store.clear_idle().expect("clear_idle");
         let st = store.stats();
-        prop_assert_eq!(st.pinned_entries, 0);
-        prop_assert_eq!(st.pageable_entries, 0);
+        prop_assert_eq!(st.num_pinned_entries, 0);
+        prop_assert_eq!(st.num_pageable_entries, 0);
         prop_assert_eq!(st.pinned_used_bytes, 0);
         prop_assert_eq!(st.pinned_reserved_bytes, 0);
         prop_assert_eq!(st.pageable_used_bytes, 0);
         prop_assert_eq!(st.pageable_reserved_bytes, 0);
-        prop_assert_eq!(st.bounce_bytes, 0);
+        prop_assert_eq!(st.io_buffer_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {
             let got = read_weight_cpu(&store, *id, expected.len());

@@ -21,7 +21,7 @@ from piper_loader import (
     CheckpointValue,
     FileSlice,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -34,7 +34,7 @@ from piper_loader import (
     stack_checkpoint_values,
     stream_slices,
 )
-from piper_loader.checkpoint import MAX_QUANT_METADATA_BYTES
+from piper_loader.checkpoint import _MAX_QUANT_METADATA_BYTES as MAX_QUANT_METADATA_BYTES
 from tests._helpers import (
     GPU,
     make_int8_experts as _make_int8_experts,
@@ -418,11 +418,11 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
     with torch.device("meta"):
         model = _MiniModel()
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     loader = ModelLoader(
         model,
         {k: opened[k] for k in ("l0.weight", "l1.weight", "norm.weight")},
-        host=host,
+        store=host,
         device="cpu",
     )
     loader.load()
@@ -446,7 +446,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
             "down": stack_checkpoint_values([opened[f"{prefix}.e{e}.down"] for e in range(2)]),
         }
         with ModelLoader(
-            exp_shell, exp_weights, host=host, device="cpu", offload_slices=(exp_shell,)
+            exp_shell, exp_weights, store=host, device="cpu", offload_slices=(exp_shell,)
         ) as exp_ldr:
             exp_ldr.load()
             assert isinstance(exp_shell.gate_up, expected_cls)
@@ -491,7 +491,7 @@ def test_gpu_export_open_checkpoint_slice_loader_moe_ffn_bit_exact(tmp_path: Pat
             self.gate_up = nn.Parameter(torch.empty((num_e, 2 * inter, hidden), dtype=torch.bfloat16))
             self.down = nn.Parameter(torch.empty((num_e, hidden, inter), dtype=torch.bfloat16))
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     for prefix, ref_gu, ref_dn in (("i8", ref_gu_i8, ref_dn_i8), ("tr", ref_gu_tr, ref_dn_tr)):
         y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), topk_ids, topk_w)
         with torch.device("meta"):
@@ -500,7 +500,7 @@ def test_gpu_export_open_checkpoint_slice_loader_moe_ffn_bit_exact(tmp_path: Pat
             "gate_up": stack_checkpoint_values([opened[f"{prefix}.e{e}.gate_up"] for e in range(num_e)]),
             "down": stack_checkpoint_values([opened[f"{prefix}.e{e}.down"] for e in range(num_e)]),
         }
-        ldr = ModelLoader(mod, weights, host=host, device=device, offload_slices=(mod,)).load()
+        ldr = ModelLoader(mod, weights, store=host, device=device, offload_slices=(mod,)).load()
         with torch.inference_mode():
             y = torch.empty_like(x)
             for views, ids_p, smap, acc in stream_slices(mod, ldr, topk_ids):
@@ -554,7 +554,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
             }
         )
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with ModelLoader(
         model,
         {
@@ -562,7 +562,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
             "row_s.weight": lin_spec.narrow(0, 5, 17),
             "col_s.weight": lin_spec.narrow(1, 256, 256),
         },
-        host=host,
+        store=host,
         device="cpu",
     ).load():
         for name, expected in (("full", ref_deq), ("row_s", ref_deq[5:22]), ("col_s", ref_deq[:, 256:512])):
@@ -606,7 +606,7 @@ def _run_slice_moe_ffn(
 def _assert_uniform_trellis_linear_parity(
     q_lin: ConvRotTrellisTensor,
     lin_spec: QuantizedSpec,
-    host: HostStore,
+    host: WeightStore,
     device: torch.device,
 ) -> None:
     x_lin = torch.randn((4, 256), dtype=torch.bfloat16, device=device)
@@ -625,7 +625,7 @@ def _assert_uniform_trellis_linear_parity(
             }
         )
     with ModelLoader(
-        lin_model, {"direct.weight": lin_spec, "transcoded.weight": lin_transcode_spec}, host=host, device=device
+        lin_model, {"direct.weight": lin_spec, "transcoded.weight": lin_transcode_spec}, store=host, device=device
     ).load():
         assert isinstance(lin_model["direct"].weight, ConvRotTrellisTensor)
         assert isinstance(lin_model["transcoded"].weight, ConvRotInt8Tensor)
@@ -655,7 +655,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
     ckpt = tmp_path / "gpu_uniform_trellis.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     lin_spec = opened["lin.weight"]
     assert isinstance(lin_spec, QuantizedSpec)
@@ -674,7 +674,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
     w = torch.full((2, 2), 0.5, dtype=torch.bfloat16, device=device)
     y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), ids, w)
     ldr = ModelLoader(
-        u_mod, u_weights, host=host, device=device, offload_slices=(u_mod,), max_active=2, pinned_slices=(5,)
+        u_mod, u_weights, store=host, device=device, offload_slices=(u_mod,), max_active_slices=2, resident_slices=(5,)
     )
     try:
         ldr.load()
@@ -734,14 +734,14 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
     rt = GpuRuntime.fake()
     cat_bs = FileSlice.cat(bs_slices, dim=0)
     for direct_io in (True, False):
-        host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0, direct_io=direct_io)
+        host = WeightStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0, direct_io=direct_io)
         with torch.device("meta"):
             emb = nn.Module()
             emb.register_buffer("weight", torch.empty((128, 80), dtype=torch.uint8, device="meta"))
         with ModelLoader(
             emb,
             {"weight": cat_bs},
-            host=host,
+            store=host,
             device="cpu",
             offload_tables=(emb,),
             table_cache_bytes=1024,

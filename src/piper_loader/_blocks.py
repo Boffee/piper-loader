@@ -1,4 +1,4 @@
-"""Internal resident + whole-block streaming pool over `HostStore` and `GraphStager`."""
+"""Internal resident + whole-block streaming pool over `WeightStore` and `GraphStager`."""
 
 from __future__ import annotations
 
@@ -13,26 +13,26 @@ from torch import nn
 
 from ._packing import ParamTarget as _ParamTarget
 from ._packing import set_targets
-from .adapters import AdapterPlan, apply_param_plan
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
-from .host_store import (
-    HostStore,
-    StageBatchFn,
-    _BounceStager,
-    _StreamPair,
-    device_ctx,
-    register_source,
-    transfer_tensors,
-    unregister_wids,
-)
-from .quantized import (
-    RegisteredQuantized,
+from ._quantized import (
+    _RegisteredQuantized,
     allocate_quantized_buffers,
     meta_active_for_spec,
     register_quantized,
     tensor_storage_bytes,
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
+)
+from .adapters import _AdapterPlan, _apply_param_plan
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
+from .weight_store import (
+    WeightStore,
+    _device_ctx,
+    _register_source,
+    _StageBatchFn,
+    _StageBuffers,
+    _StreamPair,
+    _transfer_tensors,
+    _unregister_wids,
 )
 
 _GRAPH_BOUNCE_MAX_BYTES = 4 * 1024 * 1024
@@ -51,7 +51,7 @@ class _BoundWeight:
     gpu_bytes: int
     weight_ids: tuple[int, ...]
     owned_mem_wids: tuple[int, ...] = ()
-    quantized: RegisteredQuantized | None = None
+    quantized: _RegisteredQuantized | None = None
     is_meta: bool = False
 
 
@@ -66,7 +66,7 @@ class _Unit:
 
 
 @dataclass(slots=True)
-class _Slot:
+class _BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]]
     raw_ptrs: tuple[int, ...]
     base_active_tensors: list[torch.Tensor | None]
@@ -142,7 +142,7 @@ def _meta_tensor_for_value(val: CheckpointValue) -> torch.Tensor:
     return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
 
 
-def _slot_gpu_bytes(unit: _Unit, slot: _Slot, *, is_meta_device: bool) -> int:
+def _slot_gpu_bytes(unit: _Unit, slot: _BlockBuffer, *, is_meta_device: bool) -> int:
     total = 0
     for w, base_active, active in zip(
         unit.weights, slot.base_active_tensors, slot.active_tensors, strict=True
@@ -163,8 +163,8 @@ def _allocate_slot(
     device: torch.device,
     *,
     create_events: bool = False,
-    plan: AdapterPlan | None = None,
-) -> _Slot:
+    plan: _AdapterPlan | None = None,
+) -> _BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     raw_ptrs: list[int] = []
     base_active_tensors: list[torch.Tensor | None] = []
@@ -192,7 +192,7 @@ def _allocate_slot(
         with torch.cuda.device(device):
             ready_ev = torch.cuda.Event(enable_timing=False)
             reader_ev = torch.cuda.Event(enable_timing=False)
-    return _Slot(
+    return _BlockBuffer(
         raw_by_weight=raw_by_weight,
         raw_ptrs=tuple(raw_ptrs),
         base_active_tensors=base_active_tensors,
@@ -203,7 +203,7 @@ def _allocate_slot(
 
 
 def bind_weight(
-    host: HostStore,
+    store: WeightStore,
     *,
     full_name: str,
     rel_name: str,
@@ -218,10 +218,10 @@ def bind_weight(
         )
     if isinstance(src, (QuantizedSpec, QuantizedWeight)):
         if isinstance(src, QuantizedSpec):
-            reg, sh, dt = register_quantized(host, src), ph_shape, torch.uint8
+            reg, sh, dt = register_quantized(store, src), ph_shape, torch.uint8
         else:
             reg, sh, dt = (
-                register_quantized(host, QuantizedSpec.from_weight(src)),
+                register_quantized(store, QuantizedSpec.from_weight(src)),
                 tuple(src.shape),
                 src.dtype,
             )
@@ -244,16 +244,16 @@ def bind_weight(
         else (tuple(src.shape), src.dtype, src.nbytes)
     )
     owned: list[int] = []
-    wid = register_source(host, src, owned)
+    wid = _register_source(store, src, owned)
     return _BoundWeight(
         full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,), owned_mem_wids=tuple(owned)
     )
 
 
 def _pick_idle_slot(
-    pool: Sequence[_Slot], *, exclude: frozenset[int] | set[int] = frozenset()
-) -> _Slot | None:
-    best_lru: _Slot | None = None
+    pool: Sequence[_BlockBuffer], *, exclude: frozenset[int] | set[int] = frozenset()
+) -> _BlockBuffer | None:
+    best_lru: _BlockBuffer | None = None
     for s in pool:
         if s.in_use or id(s) in exclude:
             continue
@@ -275,21 +275,21 @@ def _make_unit(uid: int, module: nn.Module, weights: Sequence[_BoundWeight]) -> 
     )
 
 
-class _BlockPool:
-    """Resident + sequential whole-block ping-pong streaming pool over `HostStore` + `GraphStager`."""
+class _BlockLoader:
+    """Resident + sequential whole-block ping-pong streaming pool over `WeightStore` + `GraphStager`."""
 
     def __init__(
         self,
-        host: HostStore,
+        store: WeightStore,
         device: torch.device,
         *,
-        streaming_slots_per_layout: int,
+        num_block_buffers: int,
     ) -> None:
-        self.host = host
+        self.store = store
         self.device = device
-        self._streaming_slots_per_layout = streaming_slots_per_layout
+        self._num_block_buffers = num_block_buffers
         self._streams = _StreamPair(device)
-        self._stager = _BounceStager(host, device)
+        self._stager = _StageBuffers(store, device)
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
@@ -297,10 +297,10 @@ class _BlockPool:
         self._known_model_mods: frozenset[int] = frozenset()
         self._owned_mem_wids: list[int] = []
 
-        self._resident_slots: dict[int, tuple[_Unit, _Slot]] = {}
-        self._slots_by_layout: dict[tuple[object, ...], list[_Slot]] = {}
+        self._resident_slots: dict[int, tuple[_Unit, _BlockBuffer]] = {}
+        self._slots_by_layout: dict[tuple[object, ...], list[_BlockBuffer]] = {}
         self._streamed_by_mod_id: dict[int, _Unit] = {}
-        self._pinned_count = 0
+        self._num_resident = 0
 
         self._graph_captured = self._was_capturing = False
         self._dirty_resident_params: set[str] = set()
@@ -339,14 +339,14 @@ class _BlockPool:
             raise ValueError(
                 f"Complete-value adapter entry for offloaded concrete parameter {param_name!r} "
                 "cannot replace or introduce a quantized weight; keep the parameter resident "
-                "(outside offload=) or bind it as a meta (`None`) placeholder."
+                "(outside offload_blocks=) or bind it as a meta (`None`) placeholder."
             )
         if tuple(val.shape) != w.shape or val.dtype is not w.dtype:
             raise ValueError(
                 f"Complete-value adapter entry for offloaded concrete parameter {param_name!r} "
                 f"must match base shape {w.shape} and dtype {w.dtype}; got shape "
                 f"{tuple(val.shape)} and dtype {val.dtype}. Keep the parameter resident "
-                "(outside offload=) for shape- or dtype-changing replacements."
+                "(outside offload_blocks=) for shape- or dtype-changing replacements."
             )
 
     def track_owned_mem(self, wids: Iterable[int]) -> None:
@@ -362,7 +362,7 @@ class _BlockPool:
         return (
             self.resident_bytes
             + sum(u.gpu_bytes for u in self._offload_units[:pinned_count])
-            + _streaming_bytes(self._offload_units[pinned_count:], self._streaming_slots_per_layout)
+            + _streaming_bytes(self._offload_units[pinned_count:], self._num_block_buffers)
         )
 
     @property
@@ -381,7 +381,7 @@ class _BlockPool:
             for unit, slot in self._resident_slots.values()
         )
         return resident_and_pinned + _streaming_bytes(
-            self._offload_units[self._pinned_count :], self._streaming_slots_per_layout
+            self._offload_units[self._num_resident :], self._num_block_buffers
         )
 
     @property
@@ -389,11 +389,11 @@ class _BlockPool:
         return bool(self._streamed_by_mod_id)
 
     @property
-    def pinned_block_count(self) -> int:
-        return self._pinned_count
+    def num_resident_blocks(self) -> int:
+        return self._num_resident
 
     @property
-    def streamed_block_count(self) -> int:
+    def num_streamed_blocks(self) -> int:
         return len(self._streamed_by_mod_id)
 
     @property
@@ -404,7 +404,7 @@ class _BlockPool:
     def needs_adapter_refresh(self) -> bool:
         return bool(self._dirty_resident_params) or (
             self.is_offloaded
-            and self.host.runtime.supports_host_func
+            and self.store.runtime.supports_host_func
             and not self._stager.is_open
         )
 
@@ -425,7 +425,7 @@ class _BlockPool:
         with self._slot_lock:
             return dict(self._stats)
 
-    def plan_pinned_count(self, block_budget: int) -> int:
+    def plan_resident_count(self, block_budget: int) -> int:
         n = len(self._offload_units)
         pinned_bytes = self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
         if pinned_bytes <= block_budget:
@@ -434,7 +434,7 @@ class _BlockPool:
             pinned_bytes -= self._offload_units[cand].gpu_bytes
             if (
                 pinned_bytes
-                + _streaming_bytes(self._offload_units[cand:], self._streaming_slots_per_layout)
+                + _streaming_bytes(self._offload_units[cand:], self._num_block_buffers)
                 <= block_budget
             ):
                 return cand
@@ -444,7 +444,7 @@ class _BlockPool:
 
     def _sync_compute_stream(self) -> None:
         if self.device.type == "cuda":
-            with device_ctx(self.device):
+            with _device_ctx(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
 
     def _record_ticket(self, stream: int, ticket: int) -> None:
@@ -463,7 +463,7 @@ class _BlockPool:
         first_err: BaseException | None = None
         for stream, ticket in pending:
             try:
-                self.host._sync_ticket(ticket, device=self.device)
+                self.store._sync_ticket(ticket, device=self.device)
             except BaseException as exc:
                 failed.append((stream, ticket))
                 if first_err is None:
@@ -481,11 +481,11 @@ class _BlockPool:
         self,
         w: _BoundWeight,
         idx: int,
-        slot: _Slot,
-        plan: AdapterPlan,
+        slot: _BlockBuffer,
+        plan: _AdapterPlan,
         stream: int,
         *,
-        stage_fn: StageBatchFn | None = None,
+        stage_fn: _StageBatchFn | None = None,
         cache_in_ram: bool = True,
         value_prestaged: bool = False,
     ) -> None:
@@ -500,11 +500,11 @@ class _BlockPool:
         if pp is not None:
             target = slot.base_active_tensors[idx] if value_prestaged else slot.active_tensors[idx]
             assert target is not None
-            slot.active_tensors[idx] = apply_param_plan(
+            slot.active_tensors[idx] = _apply_param_plan(
                 target,
                 pp,
                 value_prestaged=value_prestaged,
-                host=self.host,
+                store=self.store,
                 stream=stream,
                 device=self.device,
                 stage_fn=stage_fn,
@@ -515,11 +515,11 @@ class _BlockPool:
     def _run_post_copy_ops(
         self,
         unit: _Unit,
-        slot: _Slot,
+        slot: _BlockBuffer,
         stream: int,
         *,
-        plan: AdapterPlan,
-        stage_fn: StageBatchFn | None = None,
+        plan: _AdapterPlan,
+        stage_fn: _StageBatchFn | None = None,
         cache_in_ram: bool = True,
         prestaged_value_idxs: frozenset[int] | set[int] = frozenset(),
     ) -> None:
@@ -529,7 +529,7 @@ class _BlockPool:
             if copy_obj is not None and stream == int(copy_obj.cuda_stream)
             else contextlib.nullcontext()
         )
-        with torch.inference_mode(False), device_ctx(self.device), stream_ctx:
+        with torch.inference_mode(False), _device_ctx(self.device), stream_ctx:
             for idx, w in enumerate(unit.weights):
                 self._apply_weight_post_copy(
                     w,
@@ -543,7 +543,7 @@ class _BlockPool:
                 )
 
     @staticmethod
-    def _install_slot(unit: _Unit, slot: _Slot) -> None:
+    def _install_slot(unit: _Unit, slot: _BlockBuffer) -> None:
         for w, tensor in zip(unit.weights, slot.active_tensors, strict=True):
             set_targets(w.targets, tensor)
 
@@ -556,8 +556,8 @@ class _BlockPool:
         cache_in_ram: bool,
         sync: bool,
     ) -> None:
-        transfer_tensors(
-            self.host,
+        _transfer_tensors(
+            self.store,
             wids,
             bufs,
             device=self.device,
@@ -572,17 +572,17 @@ class _BlockPool:
         self,
         units: Sequence[_Unit],
         *,
-        plan: AdapterPlan,
-        preallocated: Mapping[int, _Slot] | None = None,
+        plan: _AdapterPlan,
+        preallocated: Mapping[int, _BlockBuffer] | None = None,
         cache_in_ram: bool,
     ) -> None:
         if not units:
             return
-        with torch.inference_mode(False), device_ctx(self.device):
+        with torch.inference_mode(False), _device_ctx(self.device):
             stream = self._streams.compute_handle()
             wids: list[int] = []
             bufs: list[torch.Tensor] = []
-            allocated: list[tuple[_Unit, _Slot]] = []
+            allocated: list[tuple[_Unit, _BlockBuffer]] = []
             for unit in units:
                 slot = (
                     preallocated[unit.unit_id]
@@ -649,7 +649,7 @@ class _BlockPool:
                 "GpuRuntime.supports_host_func."
             )
         assert self._stager.stager is not None
-        b_ptrs, b_nbytes, (b0, b1) = self._stager.bounce_args()
+        b_ptrs, b_nbytes, (b0, b1) = self._stager.buffer_args()
         self._stager.stager.stage_batch(
             stream,
             self._streams.host_handle(),
@@ -670,9 +670,9 @@ class _BlockPool:
         by_layout: dict[tuple[object, ...], list[_Unit]] = {}
         for unit in overflow:
             by_layout.setdefault(unit.layout_key, []).append(unit)
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             for key, grp in by_layout.items():
-                count = min(self._streaming_slots_per_layout, len(grp))
+                count = min(self._num_block_buffers, len(grp))
                 self._slots_by_layout[key] = [
                     _allocate_slot(grp[0], self.device, create_events=True) for _ in range(count)
                 ]
@@ -688,9 +688,9 @@ class _BlockPool:
         for unit in units:
             for w in unit.weights:
                 if w.quantized is not None:
-                    validate_cpu_slots_if_required(self.host, w.quantized)
+                    validate_cpu_slots_if_required(self.store, w.quantized)
 
-    def load_units(self, pinned_count: int, *, plan: AdapterPlan, cache_in_ram: bool) -> None:
+    def load_units(self, pinned_count: int, *, plan: _AdapterPlan, cache_in_ram: bool) -> None:
         overflow = self._offload_units[pinned_count:]
         to_load = (
             [self._resident_unit] if self._resident_unit is not None else []
@@ -704,14 +704,14 @@ class _BlockPool:
     def commit_layout(self, pinned_count: int, *, clear_dirty: bool = False) -> None:
         if clear_dirty:
             self._dirty_resident_params.clear()
-        self._pinned_count = pinned_count
+        self._num_resident = pinned_count
         self._streamed_by_mod_id = {id(u.module): u for u in self._offload_units[pinned_count:]}
 
     def prealloc_resident_range(
-        self, old_k: int, new_k: int, *, plan: AdapterPlan
-    ) -> dict[int, _Slot]:
-        prealloc: dict[int, _Slot] = {}
-        with device_ctx(self.device):
+        self, old_k: int, new_k: int, *, plan: _AdapterPlan
+    ) -> dict[int, _BlockBuffer]:
+        prealloc: dict[int, _BlockBuffer] = {}
+        with _device_ctx(self.device):
             for unit in self._offload_units[old_k:new_k]:
                 prealloc[unit.unit_id] = _allocate_slot(unit, self.device, plan=plan)
         return prealloc
@@ -721,8 +721,8 @@ class _BlockPool:
         old_k: int,
         new_k: int,
         *,
-        plan: AdapterPlan,
-        preallocated: Mapping[int, _Slot] | None,
+        plan: _AdapterPlan,
+        preallocated: Mapping[int, _BlockBuffer] | None,
         cache_in_ram: bool,
     ) -> None:
         if new_k < old_k:
@@ -750,7 +750,7 @@ class _BlockPool:
         self._resident_slots.clear()
         self._streamed_by_mod_id.clear()
         self._dirty_resident_params.clear()
-        self._pinned_count = 0
+        self._num_resident = 0
         if self._resident_unit is not None:
             _restore_unit_meta(self._resident_unit)
         for unit in self._offload_units:
@@ -759,14 +759,14 @@ class _BlockPool:
     def unregister_owned_mem(self) -> None:
         wids = list(self._owned_mem_wids)
         self._owned_mem_wids.clear()
-        unregister_wids(self.host, wids)
+        _unregister_wids(self.store, wids)
 
     def gc_close(self) -> None:
         """Py_FinalizeEx-safe best-effort close without module-global lookups."""
         stager = getattr(self, "_stager", None)
         if stager is not None:
             stager.gc_close()
-        host = getattr(self, "host", None)
+        host = getattr(self, "store", None)
         raw_host = getattr(host, "_raw", None)
         device = getattr(self, "device", None)
         dev_id = (
@@ -797,13 +797,13 @@ class _BlockPool:
 
     def _prepare_dirty_resident_units(
         self,
-        new_plan: AdapterPlan,
+        new_plan: _AdapterPlan,
         dirty_params: frozenset[str] | set[str],
-    ) -> tuple[list[int], list[torch.Tensor], list[tuple[_Unit, _Slot, list[int]]]]:
+    ) -> tuple[list[int], list[torch.Tensor], list[tuple[_Unit, _BlockBuffer, list[int]]]]:
         is_meta_dev = self.device.type == "meta"
         wids: list[int] = []
         bufs: list[torch.Tensor] = []
-        dirty_units: list[tuple[_Unit, _Slot, list[int]]] = []
+        dirty_units: list[tuple[_Unit, _BlockBuffer, list[int]]] = []
         for unit, slot in self._resident_slots.values():
             dirty_idxs: list[int] = []
             for idx, w in enumerate(unit.weights):
@@ -843,7 +843,7 @@ class _BlockPool:
 
     def _refresh_resident_adapters(
         self,
-        new_plan: AdapterPlan,
+        new_plan: _AdapterPlan,
         affected_params: frozenset[str] | set[str],
         *,
         cache_in_ram: bool,
@@ -851,7 +851,7 @@ class _BlockPool:
         dirty_params = affected_params | self._dirty_resident_params
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
-        with torch.inference_mode(False), device_ctx(self.device):
+        with torch.inference_mode(False), _device_ctx(self.device):
             wids, bufs, dirty_units = self._prepare_dirty_resident_units(new_plan, dirty_params)
             if self.device.type == "meta":
                 return
@@ -869,7 +869,7 @@ class _BlockPool:
 
     def apply_adapter_change(
         self,
-        new_plan: AdapterPlan,
+        new_plan: _AdapterPlan,
         affected_params: frozenset[str] | set[str],
         *,
         loaded: bool,
@@ -907,7 +907,7 @@ class _BlockPool:
 
     def _begin_capture_if_needed(self, copy_s: int) -> None:
         new_capture = (
-            not self.host.runtime.is_stream_capturing(copy_s)
+            not self.store.runtime.is_stream_capturing(copy_s)
             if self._streams.copy is not None
             else not self._was_capturing
         )
@@ -925,8 +925,8 @@ class _BlockPool:
             self._stream_scope_depth += 1
         if not outermost:
             return
-        with device_ctx(self.device):
-            capturing = self.host.runtime.is_stream_capturing(self._streams.compute_handle())
+        with _device_ctx(self.device):
+            capturing = self.store.runtime.is_stream_capturing(self._streams.compute_handle())
         if capturing:
             if self._streams.copy is None:
                 with self._slot_lock:
@@ -942,8 +942,8 @@ class _BlockPool:
             return
         copy_capturing = False
         if self._streams.copy is not None:
-            with device_ctx(self.device):
-                copy_capturing = self.host.runtime.is_stream_capturing(self._streams.copy_handle())
+            with _device_ctx(self.device):
+                copy_capturing = self.store.runtime.is_stream_capturing(self._streams.copy_handle())
                 if copy_capturing or self._graph_captured:
                     # Join any unconsumed lookahead prefetch (e.g. early `break` or tail
                     # prefetch) back onto `comp_s` before invalidating idle slots.
@@ -967,7 +967,7 @@ class _BlockPool:
             # `stream()` loops sharing a layout still wait for prior readers on `comp_s`.
             self.invalidate_idle_slots(clear_readers=not copy_capturing)
 
-    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_Slot, bool]:
+    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_BlockBuffer, bool]:
         """Atomically claim a cache hit or reserve an idle slot for staging."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
@@ -992,7 +992,7 @@ class _BlockPool:
 
     def _claim_slot_for_prefetch(
         self, unit: _Unit, key: tuple[int, int], *, protected: set[int]
-    ) -> _Slot | None:
+    ) -> _BlockBuffer | None:
         """Atomically reserve an idle slot for best-effort prefetch, or return `None`."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
@@ -1012,7 +1012,7 @@ class _BlockPool:
             return slot
 
     def _build_stage_batch(
-        self, unit: _Unit, slot: _Slot, plan: AdapterPlan
+        self, unit: _Unit, slot: _BlockBuffer, plan: _AdapterPlan
     ) -> tuple[Sequence[int], Sequence[int], set[int]]:
         if not plan.per_param:
             return unit.flat_weight_ids, slot.raw_ptrs, set()
@@ -1042,12 +1042,12 @@ class _BlockPool:
 
     def _stage_slot(
         self,
-        slot: _Slot,
+        slot: _BlockBuffer,
         unit: _Unit,
         key: tuple[int, int],
         copy_s: int,
         *,
-        plan: AdapterPlan,
+        plan: _AdapterPlan,
         wait_compute: bool,
         cache_in_ram: bool,
         mark_in_use: bool,
@@ -1064,11 +1064,11 @@ class _BlockPool:
             stage_wids, stage_ptrs, prestaged = self._build_stage_batch(unit, slot, plan)
             stage_bufs = (
                 [buf for raws in slot.raw_by_weight for buf in raws]
-                if not capturing and self.device.type == "cpu" and self.host.runtime.backend != "fake"
+                if not capturing and self.device.type == "cpu" and self.store.runtime.backend != "fake"
                 else ()
             )
-            transfer_tensors(
-                self.host,
+            _transfer_tensors(
+                self.store,
                 stage_wids,
                 stage_bufs,
                 device=self.device,
@@ -1102,10 +1102,10 @@ class _BlockPool:
             slot.resident = key
             slot.in_use = mark_in_use
 
-    def _release_slot(self, slot: _Slot, *, suppress_errors: bool = False) -> None:
+    def _release_slot(self, slot: _BlockBuffer, *, suppress_errors: bool = False) -> None:
         recorded = False
         try:
-            with device_ctx(self.device):
+            with _device_ctx(self.device):
                 if self._streams.copy is not None and slot.reader_event is not None:
                     slot.reader_event.record(torch.cuda.current_stream(self.device))
                     recorded = True
@@ -1122,14 +1122,14 @@ class _BlockPool:
         self,
         next_units: Sequence[_Unit],
         *,
-        plan: AdapterPlan,
+        plan: _AdapterPlan,
         cache_in_ram: bool,
         capturing: bool = False,
     ) -> None:
         if not next_units:
             return
         protected: set[int] = set()
-        with device_ctx(self.device):
+        with _device_ctx(self.device):
             copy_s = self._streams.copy_handle()
             for next_unit in next_units:
                 key = (next_unit.unit_id, plan.epoch)
@@ -1201,7 +1201,7 @@ class _BlockPool:
         self,
         module: nn.Module,
         *,
-        plan: AdapterPlan,
+        plan: _AdapterPlan,
         prefetch_mods: tuple[nn.Module, ...] = (),
         cache_in_ram: bool = True,
         allow_capture_prefetch: bool = False,
@@ -1214,11 +1214,11 @@ class _BlockPool:
         raw_prefetch = self._resolve_prefetch_units(
             prefetch_mods, skip_unit_id=None if unit is None else unit.unit_id
         )
-        slot: _Slot | None = None
-        with device_ctx(self.device):
+        slot: _BlockBuffer | None = None
+        with _device_ctx(self.device):
             comp_s = self._streams.compute_handle()
             copy_s = self._streams.copy_handle()
-            capturing = self.host.runtime.is_stream_capturing(comp_s)
+            capturing = self.store.runtime.is_stream_capturing(comp_s)
             prefetch_units = self._prepare_enter(
                 unit,
                 raw_prefetch,

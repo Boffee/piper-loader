@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from piper_loader import GpuRuntime, HostStore, _core, open_checkpoint
+from piper_loader import GpuRuntime, WeightStore, _core, open_checkpoint
 
 from ._helpers import GPU, make_fake_host, save_file, transfer_one
 
@@ -46,7 +46,7 @@ def test_graph_stager_cpu_indexed_keep_alive_and_error_latching(tmp_path: Path) 
     save_file({"experts": raw}, ckpt)
 
     rt, host = make_fake_host(
-        max_pinned_bytes=4 * 1024, max_pageable_bytes=4 * 1024, slab_bytes=4 * 1024
+        max_pinned_bytes=4 * 1024, max_pageable_bytes=4 * 1024, chunk_bytes=4 * 1024
     )
     assert rt.supports_host_func is True
     wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
@@ -93,7 +93,7 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
     save_file({"rival": rival}, ckpt_b)
 
     rt, host = make_fake_host(
-        max_pinned_bytes=768 * 1024, max_pageable_bytes=1024 * 1024, slab_bytes=256 * 1024
+        max_pinned_bytes=768 * 1024, max_pageable_bytes=1024 * 1024, chunk_bytes=256 * 1024
     )
     rt._raw.fake_set_supports_host_func(False)
     with pytest.raises(RuntimeError, match="LaunchHostFunc"):
@@ -165,7 +165,7 @@ def test_graph_stager_cpu_table_gather_keep_alive_and_error_latching(tmp_path: P
     idx = open_checkpoint(ckpt)
 
     rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0)
-    pool = _core.TablePool(
+    pool = _core.RowStore(
         [[idx["f0"]._raw, idx["f1"]._raw]],
         direct_io=False,
         cache_bytes=4096,
@@ -317,11 +317,11 @@ def test_live_gpu_batch_cuda_graph_survives_pinned_pageable_nvme_eviction(tmp_pa
     save_file({f"w{i}": w for i, w in enumerate(layers_cpu)}, ckpt_a)
     save_file({"rival": rival_cpu}, ckpt_b)
 
-    host = HostStore(
+    host = WeightStore(
         rt,
         max_pinned_bytes=3 * 1024 * 1024,
         max_pageable_bytes=6 * 1024 * 1024,
-        slab_bytes=3 * 1024 * 1024,
+        chunk_bytes=3 * 1024 * 1024,
         direct_io=True,
     )
     idx_a, idx_b = open_checkpoint(ckpt_a), open_checkpoint(ckpt_b)
@@ -373,7 +373,7 @@ def test_live_gpu_indexed_4chunk_ping_pong_graph_and_torch_compile(tmp_path: Pat
     experts_cpu = torch.randn((num_experts, rows, cols), dtype=torch.float32)
     save_file({"experts": experts_cpu}, ckpt)
 
-    host = HostStore(rt, max_pinned_bytes=0, max_pageable_bytes=0, direct_io=True)
+    host = WeightStore(rt, max_pinned_bytes=0, max_pageable_bytes=0, direct_io=True)
     wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
     stager = _core.GraphStager(host._raw, 0)
     gid, miss_items, num_misses, bufs = _register_indexed(

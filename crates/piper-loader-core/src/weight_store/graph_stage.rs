@@ -1,4 +1,4 @@
-//! Unified CUDA/HIP Graph Host-Node staging engine over [`HostStore`].
+//! Unified CUDA/HIP Graph Host-Node staging engine over [`WeightStore`].
 //!
 //! One [`GraphStager`] owns reusable non-timing stream events, a panic-safe/drain-safe
 //! lifecycle barrier, and `Arc`-pinned task descriptors for both staging workloads:
@@ -9,10 +9,10 @@
 //!   overlapped with GPU scatter kernels.
 //! - **Static weight batches** ([`GraphStager::stage_batch`]): chunks whole-module `WeightId`s
 //!   through a 2-slot ping-pong bounce buffer with overlapped `HostNode -> memcpy_h2d_async`
-//!   so offloaded dense/DiT blocks capture cleanly and survive cross-model `HostStore` eviction.
+//!   so offloaded dense/DiT blocks capture cleanly and survive cross-model `WeightStore` eviction.
 //!
 //! Safety invariants:
-//! - Callbacks invoke ONLY [`HostStore::read_cpu_ranges`] (compile-time guaranteed never to
+//! - Callbacks invoke ONLY [`WeightStore::read_cpu_ranges`] (compile-time guaranteed never to
 //!   call [`GpuRuntime`]) and catch all panics without unwinding across FFI.
 //! - [`GraphStager::close`] serializes under `op_lock`, disarms future callbacks, synchronizes
 //!   the bound GPU device (retrying if a prior sync failed), and drains `in_flight == 0`.
@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 
-use super::{CpuReadRange, HostStore, WeightId};
+use super::{CpuReadRange, WeightId, WeightStore};
 use crate::direct_io::check_disjoint_ranges;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, EventHandle, GpuRuntime, StreamHandle, validate_gpu_range};
-use crate::table_pool::{TablePool, compute_packed_field_offsets};
+use crate::row_store::{RowStore, compute_packed_field_offsets};
 
 /// Number of ping-pong bounce slots used to overlap host staging with GPU consumption.
 pub const PING_PONG_SLOTS: usize = 2;
@@ -55,7 +55,7 @@ impl HostBufferSpan {
 pub struct IndexedTableSpec {
     pub wids: Vec<WeightId>,
     pub bounce_stride: usize,
-    pub bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+    pub stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
 }
 
 // --- Shared lifecycle, error latch, and ping-pong events ---------------------
@@ -294,7 +294,7 @@ struct IndexedTable {
     wids: Vec<WeightId>,
     item_nbytes: Vec<usize>,
     bounce_stride: usize,
-    bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+    stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
 }
 
 struct IndexedGroup {
@@ -351,7 +351,7 @@ enum StageTaskKind {
         h2d_copies: Vec<BatchH2dCopy>,
     },
     TableGather {
-        pool: Arc<TablePool>,
+        pool: Arc<RowStore>,
         table_id: usize,
         ids: TableIdsSource,
         row_start: usize,
@@ -410,7 +410,7 @@ struct StagerState {
 }
 
 struct GraphStagerInner {
-    host: Arc<HostStore>,
+    host: Arc<WeightStore>,
     device_id: i32,
     events: StageEvents,
     lifecycle: StageLifecycle,
@@ -430,7 +430,7 @@ pub struct GraphStager {
 
 impl GraphStager {
     /// Construct a `GraphStager` bound to `device_id` (or the active GPU device when `None`).
-    pub fn new(host: Arc<HostStore>, device_id: Option<i32>) -> Result<Self> {
+    pub fn new(host: Arc<WeightStore>, device_id: Option<i32>) -> Result<Self> {
         if !host.runtime().supports_host_func() {
             return Err(LoaderError::Gpu(
                 "GpuRuntime does not support LaunchHostFunc".into(),
@@ -520,7 +520,7 @@ impl GraphStager {
                 }
                 item_nbytes.push(n);
             }
-            for (s_idx, span) in spec.bounce_slots.iter().enumerate() {
+            for (s_idx, span) in spec.stage_buffers.iter().enumerate() {
                 span.validate(&format!("table {t_idx} bounce slot {s_idx}"))?;
                 if span.nbytes > 0 {
                     let addr = span.ptr as usize;
@@ -531,7 +531,7 @@ impl GraphStager {
                 wids: spec.wids,
                 item_nbytes,
                 bounce_stride: spec.bounce_stride,
-                bounce_slots: spec.bounce_slots,
+                stage_buffers: spec.stage_buffers,
             });
         }
         check_disjoint_ranges(&mut all_ranges, "GraphStager indexed host buffers")?;
@@ -593,10 +593,10 @@ impl GraphStager {
                 let needed = miss_len.checked_mul(t.bounce_stride).ok_or_else(|| {
                     LoaderError::InvalidArgument("miss_len * bounce_stride overflowed".into())
                 })?;
-                if needed > t.bounce_slots[slot].nbytes {
+                if needed > t.stage_buffers[slot].nbytes {
                     return Err(LoaderError::InvalidArgument(format!(
                         "table {t_idx} bounce slot {slot} ({}B) < required {needed}B",
-                        t.bounce_slots[slot].nbytes
+                        t.stage_buffers[slot].nbytes
                     )));
                 }
             }
@@ -712,13 +712,13 @@ impl GraphStager {
     }
 
     /// Stage a static batch of `wids` into `dst_gpu_ptrs` through two disjoint ping-pong
-    /// `bounce_slots` using an overlapped `HostNode (host_stream) -> memcpy_h2d_async (stream)`
+    /// `stage_buffers` using an overlapped `HostNode (host_stream) -> memcpy_h2d_async (stream)`
     /// DAG.
     ///
     /// # Safety
     /// - `stream` and `host_stream` must be valid stream handles on `self.device_id()`
     ///   (consistent pair across unsynchronized calls).
-    /// - `bounce_slots` must be non-empty, initialized, disjoint host buffers (pinned on CUDA/ROCm)
+    /// - `stage_buffers` must be non-empty, initialized, disjoint host buffers (pinned on CUDA/ROCm)
     ///   kept live until [`GraphStager::close`] completes, and all captured graphs must be
     ///   destroyed or idle before [`GraphStager::close`].
     /// - Each `dst_gpu_ptrs[i]` must be a valid writable GPU allocation of at least
@@ -729,7 +729,7 @@ impl GraphStager {
         host_stream: StreamHandle,
         wids: &[WeightId],
         dst_gpu_ptrs: &[usize],
-        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+        stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
     ) -> Result<()> {
         let _op = self.inner.lifecycle.op_lock.lock();
         if self.is_closed() {
@@ -744,7 +744,7 @@ impl GraphStager {
             )));
         }
 
-        let tasks = self.get_or_plan_batch_tasks(wids, dst_gpu_ptrs, bounce_slots)?;
+        let tasks = self.get_or_plan_batch_tasks(wids, dst_gpu_ptrs, stage_buffers)?;
         if tasks.is_empty() {
             return Ok(());
         }
@@ -759,10 +759,10 @@ impl GraphStager {
         &self,
         wids: &[WeightId],
         dst_gpu_ptrs: &[usize],
-        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+        stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
     ) -> Result<Vec<Arc<StageTask>>> {
         let mut ranges = Vec::with_capacity(wids.len() + PING_PONG_SLOTS);
-        for (idx, slot) in bounce_slots.iter().enumerate() {
+        for (idx, slot) in stage_buffers.iter().enumerate() {
             slot.validate(&format!("stage_batch bounce slot {idx}"))?;
             if slot.nbytes == 0 {
                 return Err(LoaderError::InvalidArgument(format!(
@@ -787,15 +787,15 @@ impl GraphStager {
             wids.to_vec(),
             dst_gpu_ptrs.to_vec(),
             [
-                (bounce_slots[0].ptr as usize, bounce_slots[0].nbytes),
-                (bounce_slots[1].ptr as usize, bounce_slots[1].nbytes),
+                (stage_buffers[0].ptr as usize, stage_buffers[0].nbytes),
+                (stage_buffers[1].ptr as usize, stage_buffers[1].nbytes),
             ],
         );
         if let Some(existing) = self.inner.state.lock().batch_tasks.get(&key) {
             return Ok(existing.clone());
         }
 
-        let chunk_cap = bounce_slots[0].nbytes.min(bounce_slots[1].nbytes);
+        let chunk_cap = stage_buffers[0].nbytes.min(stage_buffers[1].nbytes);
         let mut chunks: Vec<(Vec<CpuReadRange>, Vec<BatchH2dCopy>)> = Vec::new();
         let (mut cur_targets, mut cur_copies, mut cur_off) = (Vec::new(), Vec::new(), 0usize);
 
@@ -836,7 +836,7 @@ impl GraphStager {
                 Arc::new(StageTask {
                     stager: Arc::as_ptr(&self.inner),
                     kind: StageTaskKind::Batch {
-                        bounce: bounce_slots[chunk_idx % PING_PONG_SLOTS],
+                        bounce: stage_buffers[chunk_idx % PING_PONG_SLOTS],
                         targets,
                         h2d_copies,
                     },
@@ -852,7 +852,7 @@ impl GraphStager {
     }
 
     /// Stage `num_rows` gathered rows for `table_id` from `pool` into `dst_ptrs` through two
-    /// disjoint ping-pong `bounce_slots` using an overlapped
+    /// disjoint ping-pong `stage_buffers` using an overlapped
     /// `HostNode (host_stream) -> memcpy_h2d_async (stream)` DAG.
     ///
     /// Serves both CUDA/HIP Graph capture (caches tasks until [`GraphStager::close`] for zero-cost
@@ -865,24 +865,24 @@ impl GraphStager {
     ///   before switching) and must never replay captured graphs concurrently on different streams.
     /// - When `ids` is [`TableIdsSource::HostPtr`], `ptr` (`num_rows` `i32`s if `is_i32` else
     ///   `i64`s) must point to live, initialized, interior-mutable/externally-written (e.g. pinned
-    ///   D2H-updated) host memory, and `bounce_slots` must point to live, initialized, mutually
+    ///   D2H-updated) host memory, and `stage_buffers` must point to live, initialized, mutually
     ///   disjoint host buffers (pinned on CUDA/ROCm); both must stay valid until all referencing
     ///   work/captured graphs finish and [`GraphStager::close`] completes.
     /// - Each `dst_ptrs[f]` must be a valid writable GPU buffer of `num_rows * field_row_bytes[f]`
     ///   bytes (and `[dst_ptrs[0] .. +single_dma_nbytes)` if `single_dma_nbytes` is `Some`),
-    ///   disjoint from `ids` (`HostPtr`) and `bounce_slots`, kept alive until GPU completion.
+    ///   disjoint from `ids` (`HostPtr`) and `stage_buffers`, kept alive until GPU completion.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn stage_table(
         &self,
         stream: StreamHandle,
         host_stream: StreamHandle,
-        pool: Arc<TablePool>,
+        pool: Arc<RowStore>,
         table_id: usize,
         ids: TableIdsSource,
         num_rows: usize,
         dst_ptrs: &[usize],
         single_dma_nbytes: Option<usize>,
-        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+        stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
     ) -> Result<()> {
         let _op = self.inner.lifecycle.op_lock.lock();
         if self.is_closed() {
@@ -914,7 +914,7 @@ impl GraphStager {
             num_rows,
             dst_ptrs,
             single_dma_nbytes,
-            bounce_slots,
+            stage_buffers,
             capturing,
         )?;
         if tasks.is_empty() {
@@ -934,7 +934,7 @@ impl GraphStager {
         num_rows: usize,
         dst_ptrs: &[usize],
         single_dma_nbytes: Option<usize>,
-        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+        stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
     ) -> Result<ValidatedTableRanges> {
         if dst_ptrs.len() != field_row_bytes.len() {
             return Err(LoaderError::InvalidArgument(format!(
@@ -961,7 +961,7 @@ impl GraphStager {
                 }
             }
         }
-        for (idx, slot) in bounce_slots.iter().enumerate() {
+        for (idx, slot) in stage_buffers.iter().enumerate() {
             slot.validate(&format!("stage_table bounce slot {idx}"))?;
             if slot.nbytes == 0 {
                 return Err(LoaderError::InvalidArgument(format!(
@@ -1002,7 +1002,7 @@ impl GraphStager {
             validate_gpu_range(dst_ptrs[0], packed_total)?;
             if packed_total > 0 {
                 // Check the full contiguous single-DMA span (including inter-field alignment
-                // padding) against `ids` (`HostPtr`) and `bounce_slots`.
+                // padding) against `ids` (`HostPtr`) and `stage_buffers`.
                 ranges.push((dst_ptrs[0], dst_ptrs[0] + packed_total));
             }
             Some((packed_offs, packed_total))
@@ -1024,13 +1024,13 @@ impl GraphStager {
     #[allow(clippy::too_many_arguments)]
     fn plan_table_tasks(
         &self,
-        pool: Arc<TablePool>,
+        pool: Arc<RowStore>,
         table_id: usize,
         ids: TableIdsSource,
         num_rows: usize,
         dst_ptrs: &[usize],
         single_dma_nbytes: Option<usize>,
-        bounce_slots: [HostBufferSpan; PING_PONG_SLOTS],
+        stage_buffers: [HostBufferSpan; PING_PONG_SLOTS],
         cache_tasks: bool,
     ) -> Result<Vec<Arc<StageTask>>> {
         let field_row_bytes = pool.table_field_row_bytes(table_id)?;
@@ -1044,10 +1044,10 @@ impl GraphStager {
             num_rows,
             dst_ptrs,
             single_dma_nbytes,
-            bounce_slots,
+            stage_buffers,
         )?;
 
-        let chunk_cap = bounce_slots[0].nbytes.min(bounce_slots[1].nbytes);
+        let chunk_cap = stage_buffers[0].nbytes.min(stage_buffers[1].nbytes);
         let (_, min_slot) = compute_packed_field_offsets(&field_row_bytes, 1)?;
         if chunk_cap < min_slot {
             return Err(LoaderError::InvalidArgument(format!(
@@ -1076,8 +1076,8 @@ impl GraphStager {
                     dst_ptrs.to_vec(),
                     single_dma_nbytes,
                     [
-                        (bounce_slots[0].ptr as usize, bounce_slots[0].nbytes),
-                        (bounce_slots[1].ptr as usize, bounce_slots[1].nbytes),
+                        (stage_buffers[0].ptr as usize, stage_buffers[0].nbytes),
+                        (stage_buffers[1].ptr as usize, stage_buffers[1].nbytes),
                     ],
                 );
                 if let Some(existing) = self.inner.state.lock().table_tasks.get(&key) {
@@ -1101,7 +1101,7 @@ impl GraphStager {
                     ids,
                     row_start: 0,
                     chunk_rows: num_rows,
-                    bounce: bounce_slots[0],
+                    bounce: stage_buffers[0],
                     field_offs: single_dma_offs,
                     h2d_copies: vec![BatchH2dCopy {
                         bounce_offset: 0,
@@ -1140,7 +1140,7 @@ impl GraphStager {
                         ids: ids.clone(),
                         row_start,
                         chunk_rows,
-                        bounce: bounce_slots[chunk_idx % PING_PONG_SLOTS],
+                        bounce: stage_buffers[chunk_idx % PING_PONG_SLOTS],
                         field_offs,
                         h2d_copies,
                     },
@@ -1273,7 +1273,7 @@ fn execute_task(stager: &GraphStagerInner, kind: &StageTaskKind) -> Result<()> {
 }
 
 fn execute_table_gather(
-    pool: &TablePool,
+    pool: &RowStore,
     table_id: usize,
     ids: &TableIdsSource,
     row_start: usize,
@@ -1375,7 +1375,7 @@ fn execute_indexed_chunk(
         if targets.is_empty() {
             continue;
         }
-        let bounce = t.bounce_slots[bounce_slot];
+        let bounce = t.stage_buffers[bounce_slot];
         // SAFETY: `bounce` is initialized and exclusively owned until `chunk_ready`.
         let dst = unsafe { std::slice::from_raw_parts_mut(bounce.ptr, bounce.nbytes) };
         stager.host.read_cpu_ranges(dst, &targets)?;
@@ -1389,26 +1389,26 @@ mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicI32;
 
-    use super::super::{HostStoreConfig, PackedField, PackedFieldSource, WeightBacking};
+    use super::super::{PackedField, PackedFieldSource, WeightBacking, WeightStoreConfig};
     use super::*;
     use crate::gpu_ffi::FakeGpuRuntime;
     use crate::safetensors::{FileFingerprint, SliceLayout};
 
-    fn make_store(fake: &Arc<FakeGpuRuntime>, pinned: usize, pageable: usize) -> Arc<HostStore> {
+    fn make_store(fake: &Arc<FakeGpuRuntime>, pinned: usize, pageable: usize) -> Arc<WeightStore> {
         let (slab, bounce) = if cfg!(miri) {
             (4 * 1024, 4 * 1024)
         } else {
             (64 * 1024, 16 * 1024)
         };
-        let cfg = HostStoreConfig {
+        let cfg = WeightStoreConfig {
             max_pinned_bytes: pinned,
             max_pageable_bytes: pageable,
-            slab_bytes: slab,
-            bounce_slots: 2,
-            bounce_slot_bytes: bounce,
+            chunk_bytes: slab,
+            num_io_buffers: 2,
+            io_buffer_bytes: bounce,
             direct_io: false,
         };
-        Arc::new(HostStore::new(fake.clone(), cfg).expect("HostStore::new"))
+        Arc::new(WeightStore::new(fake.clone(), cfg).expect("WeightStore::new"))
     }
 
     #[test]
@@ -1475,7 +1475,7 @@ mod tests {
                         IndexedTableSpec {
                             wids: fixed_wids,
                             bounce_stride: fixed_stride,
-                            bounce_slots: [
+                            stage_buffers: [
                                 HostBufferSpan {
                                     ptr: p_bf0,
                                     nbytes: 2 * fixed_stride,
@@ -1489,7 +1489,7 @@ mod tests {
                         IndexedTableSpec {
                             wids: pay_wids,
                             bounce_stride: pay_stride,
-                            bounce_slots: [
+                            stage_buffers: [
                                 HostBufferSpan {
                                     ptr: p_bp0,
                                     nbytes: 2 * pay_stride,
@@ -1726,15 +1726,15 @@ mod tests {
         let fake = Arc::new(FakeGpuRuntime::new());
         // Ranged read_cpu_ranges across Pinned -> Pageable -> PackedRecord (>= 512 KiB parallel memcpy)
         // plus file-backed GraphStager::register_indexed.
-        let cfg = HostStoreConfig {
+        let cfg = WeightStoreConfig {
             max_pinned_bytes: 1024 * 1024,
             max_pageable_bytes: 1024 * 1024,
-            slab_bytes: 1024 * 1024,
-            bounce_slots: 2,
-            bounce_slot_bytes: 256 * 1024,
+            chunk_bytes: 1024 * 1024,
+            num_io_buffers: 2,
+            io_buffer_bytes: 256 * 1024,
             direct_io: false,
         };
-        let store = Arc::new(HostStore::new(fake.clone(), cfg).expect("store"));
+        let store = Arc::new(WeightStore::new(fake.clone(), cfg).expect("store"));
         let dir = std::env::temp_dir().join(format!("piper_ranged_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let fpath: PathBuf = dir.join("big.bin");
@@ -1871,7 +1871,7 @@ mod tests {
                     vec![IndexedTableSpec {
                         wids: vec![wid_cold],
                         bounce_stride: 4096,
-                        bounce_slots: [
+                        stage_buffers: [
                             HostBufferSpan {
                                 ptr: b0.as_mut_ptr(),
                                 nbytes: 4096,
@@ -1903,8 +1903,8 @@ mod tests {
     )]
     #[test]
     fn graph_stager_table_gather_single_dma_chunking_i32_and_oob_latch() {
+        use crate::row_store::{FIELD_ALIGN, RowStoreConfig};
         use crate::safetensors::SafetensorsIndex;
-        use crate::table_pool::{FIELD_ALIGN, TablePoolConfig};
         use std::io::Write;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1932,12 +1932,12 @@ mod tests {
 
         let idx = SafetensorsIndex::open(&p, false).unwrap();
         let pool = Arc::new(
-            TablePool::new(
+            RowStore::new(
                 vec![vec![
                     idx.get("f0").unwrap().clone(),
                     idx.get("f1").unwrap().clone(),
                 ]],
-                TablePoolConfig {
+                RowStoreConfig {
                     direct_io: false,
                     cache_bytes: 8192,
                 },

@@ -14,35 +14,37 @@ online LoRA hot-swapping for **Piper Engine**.
   `narrow`/`split`/`unbind`/`cat`/`stack`/`align_storage_layout`/`read_cpu`/`to_meta`,
   and format-agnostic `cat_checkpoint_values()` / `stack_checkpoint_values()`)
   plus optional in-memory CPU tensor registration.
-- **Unified 3-tier `HostStore`** shared across models and 2–4 local GPUs:
-  - **Pinned RAM:** Portable pre-pinned slab arena ranked by H2D transfer heat.
-  - **Pageable RAM:** OS-managed pageable slab arena using remaining system RAM
-    (critical for Windows WDDM and fast Diffusion ↔ LLM model switching).
-  - **Direct NVMe + Bounce Ring:** Multi-threaded `O_DIRECT` /
-    `FILE_FLAG_NO_BUFFERING` reads streamed through a sticky pre-pinned ring.
+- **Unified 3-tier `WeightStore`** shared across models and 2–4 local GPUs:
+  - **Pinned RAM:** Portable pre-pinned chunk arena ranked by H2D transfer heat.
+  - **Pageable RAM:** OS-managed pageable chunk arena using remaining system RAM
+    (critical for Windows WDDM and fast model switching).
+  - **Direct NVMe + I/O Buffer Ring:** Multi-threaded `O_DIRECT` /
+    `FILE_FLAG_NO_BUFFERING` reads streamed through sticky pre-pinned I/O buffers.
 - **Two unified GPU memory primitives:**
-  - `ModelLoader` + `stream(blocks, loader, next=...)` / `use(module, loader)` /
-    `stream_slices(module, loader, ids)` / `stream_rows(tables, loader, ids)` /
-    `lookup_rows(table, loader, ids)` — unified `nn.Module` weight loader
-    covering resident weights, whole-block `offload`, GPU-indexed EWMA
-    `offload_slices` (auto-grouped by schema with `max_active`, optional
-    resident-only `pinned_slices`, `rebalance()`, `reset_scores()`, and
-    double-buffered prefill wave streaming over `HostStore` + `GraphStager` +
-    `piper_kernels.cache.SlotDirectory`), and unified `offload_tables`
-    participating in `vram_bytes` (GPU-resident when budget allows, spilling
-    tables first to shared `S3FifoRowCache` / Direct NVMe + `GraphStager`
-    streaming when tight). Supports a single `vram_bytes` budget,
-    `set_vram_bytes`, `unload`, `close`, `set_adapters`, `torch.compile(fullgraph=True)`,
-    and monolithic CUDA/HIP Graph capture with zero hidden `nn.Module` hooks.
-  - `PageCache` — format- and attention-agnostic read/write fixed-size paged
-    cache (Trellis KV pages, plain BF16/FP8 KV pages, MLA latents) backed by
-    full VRAM or GPU-driven `SlotCache` (`policy="s3_fifo"`).
-    Packs all fields of each page into one contiguous 64B-aligned `TieredSlab`
-    for single-burst PCIe UVA transfers, exposing `load(vram_bytes=...)`,
+  - `ModelLoader` + `stream_blocks(blocks, loader, next=...)` /
+    `use_block(module, loader)` / `stream_slices(module, loader, ids)` /
+    `stream_rows(tables, loader, ids)` / `lookup_rows(table, loader, ids)` —
+    unified read-only `nn.Module` weight loader covering resident weights,
+    whole-block `offload_blocks` (with `num_block_buffers` and `block_stats`),
+    GPU-indexed EWMA `offload_slices` (auto-grouped by layout with
+    `max_active_slices`, optional permanently resident `resident_slices`,
+    `rebalance()`, `reset_scores()`, and double-buffered prefill wave streaming
+    over `WeightStore` + `GraphStager` + `piper_kernels.cache.SlotDirectory`),
+    and unified `offload_tables` participating in `vram_bytes` (keeping tables
+    resident in VRAM when budget allows, spilling tables first to shared
+    `S3FifoRowCache` / Direct NVMe + `GraphStager` streaming when tight).
+    Supports a single `vram_bytes` budget, `set_vram_bytes`, `unload`, `close`,
+    `set_adapters`, `torch.compile(fullgraph=True)`, and monolithic CUDA/HIP
+    Graph capture with zero hidden `nn.Module` hooks.
+  - `StateCache` — general read/write fixed-size GPU + pinned-host cache for
+    runtime inference state (e.g. KV cache entries, latent pages, recurrent
+    states) backed by full VRAM or GPU-driven `SlotCache` (`policy="s3_fifo"`).
+    Packs all fields of each entry into one contiguous 64B-aligned byte record
+    for single-burst PCIe transfers, exposing `load(vram_bytes=...)`,
     `unload(preserve=False)` (frees all GPU/CPU buffers directly by default, or
-    saves live pages in pageable CPU RAM with `preserve=True` for seamless
+    saves live entries in pageable CPU RAM with `preserve=True` for seamless
     restore across VRAM/offload modes), `views`, `slot_map`,
-    `allocate_staging()`, `put()`, `fetch()`, and `reset()`.
+    `allocate_buffer()`, `put()`, `fetch()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** plugs into
   `piper-kernels` `QuantizedWeight` transcode and in-place multi-LoRA / delta /
   complete-value (`Adapter(deltas=..., values=...)`, including arbitrary-shape

@@ -24,7 +24,7 @@ fn align_up_u64(value: u64, align: u64) -> Option<u64> {
     value.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 
-/// One opened shard file held for the lifetime of a `TablePool`, with
+/// One opened shard file held for the lifetime of a `RowStore`, with
 /// lazy buffered fallback if `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` fails at runtime.
 pub(crate) struct OpenedShardFile {
     pub(crate) fp: FileFingerprint,
@@ -945,7 +945,7 @@ mod platform {
     }
 }
 
-/// High-QD async random-page reader for `TablePool`:
+/// High-QD async random-page reader for `RowStore`:
 /// - Linux: `io_uring` (QD 128, 2 MiB registered aligned buffer + registered FDs)
 /// - Windows: `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` + IOCP (QD 128)
 /// - Fallback (1-op, buffered, restricted containers, other OS): shared `IoPool`

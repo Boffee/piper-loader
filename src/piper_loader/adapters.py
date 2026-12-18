@@ -13,21 +13,21 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 
 from ._packing import require_bool, require_finite_float
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
-from .host_store import (
-    HostStore,
-    OnTicketFn,
-    StageBatchFn,
-    register_source,
-    transfer_tensors,
-    unregister_wids,
-)
-from .quantized import (
-    RegisteredQuantized,
+from ._quantized import (
+    _RegisteredQuantized,
     allocate_quantized_buffers,
     register_quantized,
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
+)
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
+from .weight_store import (
+    WeightStore,
+    _OnTicketFn,
+    _register_source,
+    _StageBatchFn,
+    _transfer_tensors,
+    _unregister_wids,
 )
 
 AdapterStrength = float | Mapping[str, float]
@@ -50,15 +50,15 @@ def _require_additive_dtype(dtype: torch.dtype) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class LoRAPair:
+class _LoRAPair:
     lora_a: WeightSource
     lora_b: WeightSource
     scale: float
 
 
 @dataclass(frozen=True, slots=True)
-class TargetContribution:
-    lora: LoRAPair | None = None
+class _TargetContribution:
+    lora: _LoRAPair | None = None
     delta: WeightSource | None = None
     value: CheckpointValue | None = None
 
@@ -192,7 +192,7 @@ class Adapter:
     """Immutable reusable host adapter (LoRA pairs, full-rank deltas, and complete parameter values)."""
 
     _uid: int
-    _targets: dict[str, TargetContribution]
+    _targets: dict[str, _TargetContribution]
     allow_partial_targets: bool
     name: str
 
@@ -213,10 +213,10 @@ class Adapter:
         value_map = _parse_values(values, delta_map)
 
         all_lora_targets = set(lora_a_map) | set(lora_b_map) | set(alpha_map)
-        targets: dict[str, TargetContribution] = {}
+        targets: dict[str, _TargetContribution] = {}
 
         for target_name in sorted(all_lora_targets | set(delta_map) | set(value_map)):
-            lora_pair: LoRAPair | None = None
+            lora_pair: _LoRAPair | None = None
             if target_name in all_lora_targets:
                 a = lora_a_map.get(target_name)
                 b = lora_b_map.get(target_name)
@@ -234,8 +234,8 @@ class Adapter:
                     if target_name in alpha_map
                     else 1.0
                 )
-                lora_pair = LoRAPair(lora_a=a, lora_b=b, scale=scale)
-            targets[target_name] = TargetContribution(
+                lora_pair = _LoRAPair(lora_a=a, lora_b=b, scale=scale)
+            targets[target_name] = _TargetContribution(
                 lora=lora_pair,
                 delta=delta_map.get(target_name),
                 value=value_map.get(target_name),
@@ -248,15 +248,15 @@ class Adapter:
 
 
 @dataclass(frozen=True, slots=True)
-class PlannedValue:
+class _PlannedValue:
     strength: float
     source: CheckpointValue
     wid: int | None = None
-    quantized: RegisteredQuantized | None = None
+    quantized: _RegisteredQuantized | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class PlannedLoRA:
+class _PlannedLoRA:
     alpha: float
     lora_a: WeightSource
     lora_b: WeightSource
@@ -265,24 +265,24 @@ class PlannedLoRA:
 
 
 @dataclass(frozen=True, slots=True)
-class PlannedDelta:
+class _PlannedDelta:
     strength: float
     source: WeightSource
     wid: int
 
 
 @dataclass(frozen=True, slots=True)
-class ParamPlan:
-    value: PlannedValue | None = None
-    updates: tuple[PlannedLoRA | PlannedDelta, ...] = ()
+class _ParamPlan:
+    value: _PlannedValue | None = None
+    updates: tuple[_PlannedLoRA | _PlannedDelta, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class AdapterPlan:
+class _AdapterPlan:
     """Resolved per-parameter adapter schedule with deterministic `adapter_epoch`."""
 
     epoch: int
-    per_param: Mapping[str, ParamPlan]
+    per_param: Mapping[str, _ParamPlan]
     owned_mem_wids: tuple[int, ...] = ()
 
     @property
@@ -291,30 +291,30 @@ class AdapterPlan:
 
 
 def _register_param_plan(
-    host: HostStore,
+    store: WeightStore,
     raw_value: tuple[float, CheckpointValue] | None,
-    raw_updates: Sequence[tuple[float, LoRAPair | None, WeightSource | None]],
+    raw_updates: Sequence[tuple[float, _LoRAPair | None, WeightSource | None]],
     owned_wids: list[int],
-) -> ParamPlan:
-    planned_val: PlannedValue | None = None
+) -> _ParamPlan:
+    planned_val: _PlannedValue | None = None
     if raw_value is not None:
         strength, src = raw_value
         if isinstance(src, QuantizedSpec):
-            reg = register_quantized(host, src)
+            reg = register_quantized(store, src)
             owned_wids.extend(reg.owned_mem_weight_ids)
-            validate_cpu_slots_if_required(host, reg)
-            planned_val = PlannedValue(strength=strength, source=src, quantized=reg)
+            validate_cpu_slots_if_required(store, reg)
+            planned_val = _PlannedValue(strength=strength, source=src, quantized=reg)
         else:
-            wid = register_source(host, src, owned_wids)
-            planned_val = PlannedValue(strength=strength, source=src, wid=wid)
+            wid = _register_source(store, src, owned_wids)
+            planned_val = _PlannedValue(strength=strength, source=src, wid=wid)
 
-    updates: list[PlannedLoRA | PlannedDelta] = []
+    updates: list[_PlannedLoRA | _PlannedDelta] = []
     for eff, lora, delta in raw_updates:
         if lora is not None:
-            a_wid = register_source(host, lora.lora_a, owned_wids)
-            b_wid = register_source(host, lora.lora_b, owned_wids)
+            a_wid = _register_source(store, lora.lora_a, owned_wids)
+            b_wid = _register_source(store, lora.lora_b, owned_wids)
             updates.append(
-                PlannedLoRA(
+                _PlannedLoRA(
                     alpha=eff * lora.scale,
                     lora_a=lora.lora_a,
                     lora_b=lora.lora_b,
@@ -323,9 +323,9 @@ def _register_param_plan(
                 )
             )
         if delta is not None:
-            d_wid = register_source(host, delta, owned_wids)
-            updates.append(PlannedDelta(strength=eff, source=delta, wid=d_wid))
-    return ParamPlan(value=planned_val, updates=tuple(updates))
+            d_wid = _register_source(store, delta, owned_wids)
+            updates.append(_PlannedDelta(strength=eff, source=delta, wid=d_wid))
+    return _ParamPlan(value=planned_val, updates=tuple(updates))
 
 
 def _resolve_canonical_param(
@@ -349,17 +349,17 @@ def _resolve_canonical_param(
     return canonical
 
 
-def plan_adapters(
+def _plan_adapters(
     adapters: Sequence[Adapter],
     strengths: Sequence[AdapterStrength] | None,
     *,
-    host: HostStore,
+    store: WeightStore,
     known_params: frozenset[str],
     aliases: Mapping[str, str] | None = None,
     unsupported_params: Mapping[str, str] | None = None,
     validate_value: Callable[[str, CheckpointValue], None] | None = None,
-    current_plan: AdapterPlan | None = None,
-) -> tuple[AdapterPlan, bool]:
+    current_plan: _AdapterPlan | None = None,
+) -> tuple[_AdapterPlan, bool]:
     """Validate, deduplicate by epoch, and pre-register all adapter sources in one step."""
     resolved_strengths: Sequence[AdapterStrength] = (
         tuple(1.0 for _ in adapters) if strengths is None else strengths
@@ -368,7 +368,7 @@ def plan_adapters(
         raise ValueError("strengths length must match adapters length.")
 
     raw_values: dict[str, tuple[float, CheckpointValue]] = {}
-    raw_updates: dict[str, list[tuple[float, LoRAPair | None, WeightSource | None]]] = {}
+    raw_updates: dict[str, list[tuple[float, _LoRAPair | None, WeightSource | None]]] = {}
     hasher = hashlib.blake2b(digest_size=8)
 
     for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
@@ -408,21 +408,21 @@ def plan_adapters(
     try:
         per_param = {
             param_name: _register_param_plan(
-                host, raw_values.get(param_name), raw_updates.get(param_name, ()), owned_wids
+                store, raw_values.get(param_name), raw_updates.get(param_name, ()), owned_wids
             )
             for param_name in all_params
         }
     except BaseException:
         with contextlib.suppress(BaseException):
-            unregister_wids(host, owned_wids)
+            _unregister_wids(store, owned_wids)
         raise
 
-    return AdapterPlan(epoch=epoch, per_param=per_param, owned_mem_wids=tuple(owned_wids)), True
+    return _AdapterPlan(epoch=epoch, per_param=per_param, owned_mem_wids=tuple(owned_wids)), True
 
 
-def release_adapter_plan(plan: AdapterPlan, host: HostStore) -> None:
-    """Unregister private CPU weight IDs owned by `plan` from `host`."""
-    unregister_wids(host, plan.owned_mem_wids)
+def _release_adapter_plan(plan: _AdapterPlan, store: WeightStore) -> None:
+    """Unregister private CPU weight IDs owned by `plan` from `store`."""
+    _unregister_wids(store, plan.owned_mem_wids)
 
 
 def _load_source_to_device(
@@ -431,16 +431,16 @@ def _load_source_to_device(
     dtype: torch.dtype,
     *,
     wid: int,
-    host: HostStore,
+    store: WeightStore,
     stream: int,
-    stage_fn: StageBatchFn | None = None,
-    on_ticket: OnTicketFn | None = None,
+    stage_fn: _StageBatchFn | None = None,
+    on_ticket: _OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     with torch.inference_mode(False):
         buf = torch.empty(tuple(src.shape), dtype=src.dtype, device=device)
-    transfer_tensors(
-        host,
+    _transfer_tensors(
+        store,
         (wid,),
         (buf,),
         device=device,
@@ -453,20 +453,20 @@ def _load_source_to_device(
 
 
 def _materialize_value(
-    val: PlannedValue,
+    val: _PlannedValue,
     *,
     device: torch.device,
-    host: HostStore,
+    store: WeightStore,
     stream: int,
-    stage_fn: StageBatchFn | None = None,
-    on_ticket: OnTicketFn | None = None,
+    stage_fn: _StageBatchFn | None = None,
+    on_ticket: _OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     if val.quantized is not None:
         reg = val.quantized
         raw_bufs, active = allocate_quantized_buffers(reg, device)
-        transfer_tensors(
-            host,
+        _transfer_tensors(
+            store,
             reg.slot_weight_ids,
             [raw_bufs[name] for name in reg.slot_names],
             device=device,
@@ -485,7 +485,7 @@ def _materialize_value(
         device,
         val.source.dtype,
         wid=val.wid,
-        host=host,
+        store=store,
         stream=stream,
         stage_fn=stage_fn,
         on_ticket=on_ticket,
@@ -513,12 +513,12 @@ def _check_update_shape(
 
 def _apply_updates(
     target: torch.Tensor,
-    updates: Sequence[PlannedLoRA | PlannedDelta],
+    updates: Sequence[_PlannedLoRA | _PlannedDelta],
     *,
-    host: HostStore,
+    store: WeightStore,
     stream: int,
-    stage_fn: StageBatchFn | None = None,
-    on_ticket: OnTicketFn | None = None,
+    stage_fn: _StageBatchFn | None = None,
+    on_ticket: _OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
     is_quant = isinstance(target, QuantizedWeight)
@@ -536,7 +536,7 @@ def _apply_updates(
             device,
             load_dtype,
             wid=wid,
-            host=host,
+            store=store,
             stream=stream,
             stage_fn=stage_fn,
             on_ticket=on_ticket,
@@ -545,7 +545,7 @@ def _apply_updates(
 
     with torch.inference_mode(False), torch.no_grad():
         for upd in updates:
-            if isinstance(upd, PlannedLoRA):
+            if isinstance(upd, _PlannedLoRA):
                 if caps is not None and not caps.addmm_update:
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support LoRA merge."
@@ -568,19 +568,19 @@ def _apply_updates(
     return target
 
 
-def apply_param_plan(
+def _apply_param_plan(
     target: torch.Tensor,
-    param_plan: ParamPlan,
+    param_plan: _ParamPlan,
     *,
     value_prestaged: bool = False,
-    host: HostStore,
+    store: WeightStore,
     stream: int,
     device: torch.device,
-    stage_fn: StageBatchFn | None = None,
-    on_ticket: OnTicketFn | None = None,
+    stage_fn: _StageBatchFn | None = None,
+    on_ticket: _OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> torch.Tensor:
-    """Apply a resolved :class:`ParamPlan` (`value` first, then additive updates) onto `target`."""
+    """Apply a resolved :class:`_ParamPlan` (`value` first, then additive updates) onto `target`."""
     val = param_plan.value
     if val is not None:
         out = (
@@ -589,7 +589,7 @@ def apply_param_plan(
             else _materialize_value(
                 val,
                 device=device,
-                host=host,
+                store=store,
                 stream=stream,
                 stage_fn=stage_fn,
                 on_ticket=on_ticket,
@@ -611,7 +611,7 @@ def apply_param_plan(
     return _apply_updates(
         out,
         param_plan.updates,
-        host=host,
+        store=store,
         stream=stream,
         stage_fn=stage_fn,
         on_ticket=on_ticket,

@@ -6,7 +6,7 @@ from typing import TypedDict
 
 class CheckpointError(RuntimeError): ...
 
-def py_default_host_budgets() -> tuple[int, int]: ...
+def py_default_ram_budgets() -> tuple[int, int]: ...
 
 class SliceIdentity: ...
 
@@ -95,15 +95,15 @@ class GpuRuntime:
     def fake_set_supports_host_func(self, supported: bool) -> None: ...
     def fake_stats(self) -> dict[str, int]: ...
 
-class HostStore:
+class WeightStore:
     def __init__(
         self,
         runtime: GpuRuntime,
         max_pinned_bytes: int | None = None,
         max_pageable_bytes: int | None = None,
-        slab_bytes: int = 67108864,
-        bounce_slots: int = 4,
-        bounce_slot_bytes: int = 4194304,
+        chunk_bytes: int = 67108864,
+        num_io_buffers: int = 4,
+        io_buffer_bytes: int = 4194304,
         direct_io: bool = True,
     ) -> None: ...
     def register_file_slice(self, tensor_slice: TensorSlice) -> int: ...
@@ -151,7 +151,7 @@ class HostStore:
     def stats(self) -> dict[str, int]: ...
 
 class GraphStager:
-    def __init__(self, host: HostStore, device_id: int | None = None) -> None: ...
+    def __init__(self, store: WeightStore, device_id: int | None = None) -> None: ...
     @property
     def device_id(self) -> int: ...
     @property
@@ -180,15 +180,15 @@ class GraphStager:
         host_stream: int,
         weight_ids: Sequence[int],
         dst_gpu_ptrs: Sequence[int],
-        bounce_ptrs: tuple[int, int],
-        bounce_nbytes: tuple[int, int],
+        stage_ptrs: tuple[int, int],
+        stage_nbytes: tuple[int, int],
         keep_alive: Sequence[object],
     ) -> None: ...
     def stage_table(
         self,
         stream: int,
         host_stream: int,
-        pool: TablePool,
+        row_store: RowStore,
         table_id: int,
         ids_ptr: int,
         ids_is_i32: bool,
@@ -196,16 +196,16 @@ class GraphStager:
         num_rows: int,
         dst_gpu_ptrs: Sequence[int],
         single_dma_nbytes: int | None,
-        bounce_ptrs: tuple[int, int],
-        bounce_nbytes: tuple[int, int],
+        stage_ptrs: tuple[int, int],
+        stage_nbytes: tuple[int, int],
         keep_alive: Sequence[object],
     ) -> None: ...
     def check_error(self) -> None: ...
     def close(self) -> None: ...
 
-class _TablePoolStatsDict(TypedDict):
+class _RowStoreStatsDict(TypedDict):
     num_tables: int
-    open_files: int
+    num_open_files: int
     cache_capacity_rows: int
     cache_cached_rows: int
     cache_hits: int
@@ -216,7 +216,7 @@ class _TablePoolStatsDict(TypedDict):
     deduped_rows: int
     closed: bool
 
-class TablePool:
+class RowStore:
     def __init__(
         self,
         tables: Sequence[Sequence[TensorSlice]],
@@ -234,4 +234,4 @@ class TablePool:
     ) -> None: ...
     def clear_idle(self) -> None: ...
     def close(self) -> None: ...
-    def stats(self) -> _TablePoolStatsDict: ...
+    def stats(self) -> _RowStoreStatsDict: ...

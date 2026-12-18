@@ -1,4 +1,4 @@
-"""Unified 3-tier HostStore, GpuRuntime, and internal transfer/staging helpers."""
+"""Unified 3-tier WeightStore, GpuRuntime, and internal transfer/staging helpers."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ from . import _core
 from ._core import MappedHostBuffer
 from .checkpoint import FileSlice, WeightSource
 
-StageBatchFn = Callable[[Sequence[int], Sequence[int], int], None]
-OnTicketFn = Callable[[int], None]
+_StageBatchFn = Callable[[Sequence[int], Sequence[int], int], None]
+_OnTicketFn = Callable[[int], None]
 
 
-def default_host_budgets() -> tuple[int, int]:
+def default_ram_budgets() -> tuple[int, int]:
     """Return OS/cgroup/WDDM-derived `(max_pinned_bytes, max_pageable_bytes)`."""
-    return _core.py_default_host_budgets()
+    return _core.py_default_ram_budgets()
 
 
 def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -41,7 +41,7 @@ def _validate_dst_tensor(dst: torch.Tensor, expected_dev: str, op: str) -> None:
         raise ValueError(f"{op} destination must be contiguous.")
 
 
-def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
+def _tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
     contig = _validate_frozen_cpu_tensor(tensor)
     if contig.nbytes == 0:
@@ -58,7 +58,7 @@ def resolve_device(device: torch.device | str) -> torch.device:
     return dev
 
 
-def device_ctx(
+def _device_ctx(
     device: torch.device, *, enabled: bool = True
 ) -> contextlib.AbstractContextManager[object]:
     """Activate `device` when it is a live CUDA/HIP device and `enabled` is true."""
@@ -81,10 +81,10 @@ def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int |
         return int(dev.index)
     if dev.type == "cpu":
         return None
-    raise ValueError(f"Unsupported device type for HostStore: {dev}.")
+    raise ValueError(f"Unsupported device type for WeightStore: {dev}.")
 
 
-def current_stream_handle(device: torch.device) -> int:
+def _current_stream_handle(device: torch.device) -> int:
     """Return opaque CUDA/HIP stream pointer (`0` for CPU/fake devices)."""
     if device.type == "cuda":
         return int(torch.cuda.current_stream(device).cuda_stream)
@@ -156,16 +156,16 @@ class GpuRuntime:
 
 
 @dataclass(frozen=True, slots=True)
-class HostStoreStats:
+class WeightStoreStats:
     pinned_used_bytes: int
     pinned_reserved_bytes: int
     pageable_used_bytes: int
     pageable_reserved_bytes: int
-    bounce_bytes: int
+    io_buffer_bytes: int
     max_pinned_bytes: int
     max_pageable_bytes: int
-    pinned_entries: int
-    pageable_entries: int
+    num_pinned_entries: int
+    num_pageable_entries: int
     pinned_hits: int
     pageable_hits: int
     disk_reads: int
@@ -173,11 +173,11 @@ class HostStoreStats:
     demotions: int
 
 
-class HostStore:
-    """Unified pinned RAM + pageable RAM + NVMe bounce store.
+class WeightStore:
+    """Unified pinned RAM + pageable RAM + NVMe read-only weight store.
 
-    One `HostStore` instance can be shared across multiple models (DiTs, LLMs,
-    MoEs, LoRAs) and 1-4 local GPUs (SP/TP/EP) on a single node.
+    One `WeightStore` instance can be shared across multiple models and 1-4
+    local GPUs on a single node.
     """
 
     def __init__(
@@ -186,21 +186,21 @@ class HostStore:
         *,
         max_pinned_bytes: int | None = None,
         max_pageable_bytes: int | None = None,
-        slab_bytes: int = 64 * 1024 * 1024,
-        bounce_slots: int = 4,
-        bounce_slot_bytes: int = 4 * 1024 * 1024,
+        chunk_bytes: int = 64 * 1024 * 1024,
+        num_io_buffers: int = 4,
+        io_buffer_bytes: int = 4 * 1024 * 1024,
         direct_io: bool = True,
     ) -> None:
         resolved_rt = GpuRuntime.auto() if runtime is None else runtime
         self.runtime = resolved_rt
         self._direct_io = bool(direct_io)
-        self._raw = _core.HostStore(
+        self._raw = _core.WeightStore(
             resolved_rt._raw,
             max_pinned_bytes,
             max_pageable_bytes,
-            slab_bytes,
-            bounce_slots,
-            bounce_slot_bytes,
+            chunk_bytes,
+            num_io_buffers,
+            io_buffer_bytes,
             direct_io,
         )
         self._file_cache_lock = threading.RLock()
@@ -235,7 +235,7 @@ class HostStore:
             if isinstance(src, FileSlice):
                 file_fields.append((offset, src._raw))
             else:
-                mem_fields.append((offset, tensor_to_bytes(src)))
+                mem_fields.append((offset, _tensor_to_bytes(src)))
         return self._raw.register_packed_record(record_stride, file_fields, mem_fields)
 
     def _unregister(self, weight_id: int) -> None:
@@ -366,28 +366,28 @@ class HostStore:
         self._raw.clear_idle()
 
     @property
-    def stats(self) -> HostStoreStats:
-        return HostStoreStats(**self._raw.stats())
+    def stats(self) -> WeightStoreStats:
+        return WeightStoreStats(**self._raw.stats())
 
 
-# --- Shared internal pool helpers -------------------------------------------
+# --- Shared internal transfer & staging helpers -----------------------------
 
 
-def register_source(host: HostStore, src: WeightSource, owned_wids: list[int]) -> int:
+def _register_source(store: WeightStore, src: WeightSource, owned_wids: list[int]) -> int:
     """Register `FileSlice` (deduplicated) or CPU `Tensor` (tracked in `owned_wids`)."""
     if isinstance(src, FileSlice):
-        return host._register_cached_file(src)
-    wid = host._register(src)
+        return store._register_cached_file(src)
+    wid = store._register(src)
     owned_wids.append(wid)
     return wid
 
 
-def unregister_wids(host: HostStore, wids: Iterable[int]) -> None:
+def _unregister_wids(store: WeightStore, wids: Iterable[int]) -> None:
     """Best-effort unregister every `weight_id`, re-raising the first exception."""
     first_err: BaseException | None = None
     for wid in wids:
         try:
-            host._unregister(wid)
+            store._unregister(wid)
         except BaseException as exc:
             if first_err is None:
                 first_err = exc
@@ -395,16 +395,16 @@ def unregister_wids(host: HostStore, wids: Iterable[int]) -> None:
         raise first_err
 
 
-def transfer_tensors(
-    host: HostStore,
+def _transfer_tensors(
+    store: WeightStore,
     wids: Sequence[int],
     bufs: Sequence[torch.Tensor],
     *,
     device: torch.device,
     stream: int,
     ptrs: Sequence[int] | None = None,
-    stage_fn: StageBatchFn | None = None,
-    on_ticket: OnTicketFn | None = None,
+    stage_fn: _StageBatchFn | None = None,
+    on_ticket: _OnTicketFn | None = None,
     cache_in_ram: bool = True,
 ) -> int:
     """Transfer `wids` into `bufs` via GraphStager, CPU host read, or batched GPU DMA."""
@@ -414,9 +414,9 @@ def transfer_tensors(
         resolved_ptrs = ptrs if ptrs is not None else [int(b.data_ptr()) for b in bufs]
         stage_fn(wids, resolved_ptrs, stream)
         return 0
-    if device.type == "cpu" and host.runtime.backend != "fake":
+    if device.type == "cpu" and store.runtime.backend != "fake":
         for wid, buf in zip(wids, bufs, strict=True):
-            actual = host._raw.weight_nbytes(wid)
+            actual = store._raw.weight_nbytes(wid)
             if actual != int(buf.nbytes):
                 raise ValueError(
                     f"Registered weight size ({actual}B) does not match destination buffer "
@@ -424,10 +424,10 @@ def transfer_tensors(
                 )
             if actual > 0:
                 buf.zero_()
-                host._read_cpu_region((wid,), buf, (0,))
+                store._read_cpu_region((wid,), buf, (0,))
         return 0
     resolved_ptrs = ptrs if ptrs is not None else [int(b.data_ptr()) for b in bufs]
-    ticket = host._transfer_batch_to_gpu(
+    ticket = store._transfer_batch_to_gpu(
         wids,
         resolved_ptrs,
         stream=stream,
@@ -440,7 +440,7 @@ def transfer_tensors(
 
 
 class _StreamPair:
-    """Lazily initialized dedicated `(copy, host)` CUDA stream pair for one pool."""
+    """Lazily initialized dedicated `(copy, host)` CUDA stream pair for one offloader."""
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
@@ -460,7 +460,7 @@ class _StreamPair:
                 )
 
     def compute_handle(self) -> int:
-        return current_stream_handle(self.device) if self.device.type == "cuda" else 1
+        return _current_stream_handle(self.device) if self.device.type == "cuda" else 1
 
     def copy_handle(self) -> int:
         return int(self._cuda[0].cuda_stream) if self._cuda is not None else 2
@@ -487,11 +487,11 @@ class _StreamPair:
                     self._cuda[1].synchronize()
 
 
-class _BounceStager:
-    """Owns a `GraphStager` paired with zero-initialized 2-slot ping-pong bounce buffers."""
+class _StageBuffers:
+    """Owns a `GraphStager` paired with two zero-initialized ping-pong staging buffers."""
 
-    def __init__(self, host: HostStore, device: torch.device) -> None:
-        self.host = host
+    def __init__(self, store: WeightStore, device: torch.device) -> None:
+        self.store = store
         self.device = device
         self._open: tuple[_core.GraphStager, tuple[torch.Tensor, torch.Tensor]] | None = None
 
@@ -503,10 +503,10 @@ class _BounceStager:
     def stager(self) -> _core.GraphStager | None:
         return None if self._open is None else self._open[0]
 
-    def open(self, slot_bytes: int) -> bool:
+    def open(self, buffer_bytes: int) -> bool:
         if self._open is not None:
             return True
-        if not self.host.runtime.supports_host_func:
+        if not self.store.runtime.supports_host_func:
             return False
         pin = self.device.type == "cuda"
         dev_id = (
@@ -515,14 +515,14 @@ class _BounceStager:
             else 0
         )
         with torch.inference_mode(False):
-            # Zero-init bounce slots so Rust `&mut [u8]` slices and alignment padding
+            # Zero-init staging buffers so Rust `&mut [u8]` slices and alignment padding
             # never observe uninitialized memory.
-            b0 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
-            b1 = torch.zeros((slot_bytes,), dtype=torch.uint8, pin_memory=pin)
-        self._open = (_core.GraphStager(self.host._raw, dev_id), (b0, b1))
+            b0 = torch.zeros((buffer_bytes,), dtype=torch.uint8, pin_memory=pin)
+            b1 = torch.zeros((buffer_bytes,), dtype=torch.uint8, pin_memory=pin)
+        self._open = (_core.GraphStager(self.store._raw, dev_id), (b0, b1))
         return True
 
-    def bounce_args(
+    def buffer_args(
         self,
     ) -> tuple[tuple[int, int], tuple[int, int], tuple[torch.Tensor, torch.Tensor]]:
         assert self._open is not None
@@ -539,7 +539,7 @@ class _BounceStager:
 
     def close(self) -> None:
         if self._open is not None:
-            # Synchronize and close stager before dropping bounce buffers so a failed
+            # Synchronize and close stager before dropping staging buffers so a failed
             # close retains both for retry and never frees pinned memory during capture.
             self._open[0].close()
             self._open = None

@@ -1,4 +1,4 @@
-"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, stream_slices)."""
+"""End-to-end tests for piper-loader (safetensors, WeightStore, ModelLoader, adapters, stream_slices)."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from torch import nn
 from piper_loader import (
     Adapter,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
-    ModelLoaderStats,
+    BlockStats,
     SafetensorsIndex,
-    stream,
+    stream_blocks,
     stream_slices,
-    use,
+    use_block,
 )
 from tests._helpers import GPU, make_fake_host as _make_fake_host, save_file, transfer_one
 
@@ -54,13 +54,13 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
     rt, host = _make_fake_host(
         max_pinned_bytes=4096,
         max_pageable_bytes=8192,
-        slab_bytes=4096,
+        chunk_bytes=4096,
     )
     w0 = host._register(idx["b0"])
     w1 = host._register(idx["b1"])
     w2 = host._register(idx["b2"])
 
-    # Simulate SP=2 (two GPUs fanning out from ONE shared HostStore copy!).
+    # Simulate SP=2 (two GPUs fanning out from ONE shared WeightStore copy!).
     gpu0_dst = torch.empty_like(t0)
     gpu1_dst = torch.empty_like(t0)
     transfer_one(host, w0, gpu0_dst, stream=1, cache_in_ram=True)
@@ -107,11 +107,11 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     x = torch.randn(2, 16)
 
     def _run_model(m: _MiniDit, inp: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
-        with use(m.embed, loader):
+        with use_block(m.embed, loader):
             h = m.embed(inp)
-        for blk in stream(m.blocks, loader, next=m.head):
+        for blk in stream_blocks(m.blocks, loader, next=m.head):
             h = torch.relu(blk(h))
-        with use(m.head, loader):
+        with use_block(m.head, loader):
             return m.head(h)
 
     base_out = _run_model(ref, x)
@@ -151,21 +151,21 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device="cpu",
-        offload=(shell.blocks,),
+        offload_blocks=(shell.blocks,),
     )
 
     # 1) Streaming mode (`vram_bytes=min_vram_bytes` pins embed+head resident, streams all 4 blocks).
     assert loader.load(vram_bytes=loader.min_vram_bytes) is loader
     assert loader.is_offloaded
-    assert loader.pinned_block_count == 0
-    assert loader.streamed_block_count == 4
+    assert loader.num_resident_blocks == 0
+    assert loader.num_streamed_blocks == 4
 
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
-    assert isinstance(loader.stats, ModelLoaderStats)
-    assert loader.stats.prefetches >= 3
-    assert loader.stats.hits >= 3
+    assert isinstance(loader.block_stats, BlockStats)
+    assert loader.block_stats.prefetches >= 3
+    assert loader.block_stats.hits >= 3
 
     # Hot-swap LoRA in streaming mode -> updates resident head + invalidates streamed blocks!
     loader.set_adapters([adapter], [strengths])
@@ -205,7 +205,7 @@ def test_model_loader_offload_slices_plain_and_reload(tmp_path: Path) -> None:
     with torch.device("meta"):
         shell = _SliceMod()
     loader = ModelLoader(
-        shell, idx, host=host, device="cpu", offload_slices=(shell.experts,)
+        shell, idx, store=host, device="cpu", offload_slices=(shell.experts,)
     ).load()
     assert not loader.is_offloaded
     ids = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
@@ -233,10 +233,10 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     shell = _MiniDit(dim=32, num_blocks=3)
-    loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,))
+    loader = ModelLoader(shell, idx, store=host, device=device, offload_blocks=(shell.blocks,))
     loader.load(vram_bytes=None)
 
     x_buf = torch.randn(2, 32, device=device)
@@ -244,7 +244,7 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
 
     def _step() -> None:
         h = shell.embed(x_buf)
-        for blk in stream(shell.blocks, loader):
+        for blk in stream_blocks(shell.blocks, loader):
             h = torch.relu(blk(h))
         out_buf.copy_(shell.head(h))
 

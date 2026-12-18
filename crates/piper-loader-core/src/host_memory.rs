@@ -50,7 +50,7 @@ pub const fn align_down(size: usize, align: usize) -> usize {
 /// - Linux: 70% pinned / 10% pageable of available memory (bounded by cgroup limit).
 /// - Windows: 45% pinned / 30% pageable of physical RAM (leaving WDDM commit headroom).
 #[must_use]
-pub fn default_host_budgets() -> (usize, usize) {
+pub fn default_ram_budgets() -> (usize, usize) {
     let page = os_page_size().max(4096);
     let total = available_host_ram_bytes().unwrap_or(0);
     #[cfg(windows)]
@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn default_budgets_are_page_aligned() {
         let page = os_page_size();
-        let (pinned, pageable) = default_host_budgets();
+        let (pinned, pageable) = default_ram_budgets();
         assert_eq!(pinned % page, 0);
         assert_eq!(pageable % page, 0);
     }

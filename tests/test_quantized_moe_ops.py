@@ -14,7 +14,7 @@ from piper_loader import (
     CheckpointValue,
     FileSlice,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -217,7 +217,7 @@ def test_quantized_spec_cat_and_align_int8(tmp_path: Path) -> None:
 
 
 def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None:
-    """FileSlice.cat stays pure zero-I/O across files, supports slicing/HostStore/offload_tables."""
+    """FileSlice.cat stays pure zero-I/O across files, supports slicing/WeightStore/offload_tables."""
     t_a = torch.arange(12 * 32, dtype=torch.bfloat16).reshape(12, 32)
     t_b = torch.arange(1000, 1000 + 20 * 32, dtype=torch.bfloat16).reshape(20, 32)
     t_c = torch.arange(5000, 5000 + 8 * 32, dtype=torch.bfloat16).reshape(8, 32)
@@ -255,25 +255,25 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="max_bytes"):
         cat_sl.read_bytes(max_bytes=cat_sl.nbytes - 1)
 
-    # Adjacent same-file slices coalesce back into exact original FileSlice & deduplicate in HostStore.
+    # Adjacent same-file slices coalesce back into exact original FileSlice & deduplicate in WeightStore.
     rejoined_b = FileSlice.cat(idx2["b"].split(10, dim=0), dim=0)
     assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
     # ModelLoader(offload_tables=...) accepts concatenated multi-file FileSlice directly.
     rt, host = make_fake_host(
-        max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, bounce_slot_bytes=512
+        max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, io_buffer_bytes=512
     )
     with torch.device("meta"):
         tbl_mod = torch.nn.Embedding(40, 32, dtype=torch.bfloat16)
     with ModelLoader(
-        tbl_mod, {"weight": cat_sl}, host=host, device="cpu", offload_tables=(tbl_mod,)
+        tbl_mod, {"weight": cat_sl}, store=host, device="cpu", offload_tables=(tbl_mod,)
     ) as tbl_loader:
         tbl_loader.load(vram_bytes=tbl_loader.min_vram_bytes)
         q_idx = torch.tensor([0, 11, 12, 31, 32, 39], dtype=torch.int64)
         assert torch.equal(lookup_rows(tbl_mod, tbl_loader, q_idx), expected[q_idx])
         tbl_loader.close()
 
-    # HostStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
+    # WeightStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
     wid = host._register_cached_file(cat_sl)
     assert host._register_cached_file(FileSlice.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)) == wid
     assert host._register_cached_file(rejoined_b) == host._register_cached_file(idx2["b"])
@@ -537,7 +537,7 @@ def test_e2e_format_agnostic_moe_slice_loader_fake(tmp_path: Path, mode: str) ->
 
     _, host = make_fake_host()
     loader = ModelLoader(
-        mod, weights, host=host, device="cpu", offload_slices=(mod,), pinned_slices=(num_routed,)
+        mod, weights, store=host, device="cpu", offload_slices=(mod,), resident_slices=(num_routed,)
     )
     loader.load()
     try:
@@ -594,9 +594,9 @@ def test_e2e_format_agnostic_moe_slice_loader_gpu_parity(tmp_path: Path, mode: s
     mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
+    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
     loader = ModelLoader(
-        mod, weights, host=host, device="cuda", offload_slices=(mod,), pinned_slices=(num_routed,)
+        mod, weights, store=host, device="cuda", offload_slices=(mod,), resident_slices=(num_routed,)
     )
     loader.load()
     try:
@@ -662,7 +662,7 @@ def test_model_loader_concat_unload_evicts_all_host_ram(tmp_path: Path) -> None:
     loader = ModelLoader(
         model,
         {"dense.weight": cat_dense, "quant.weight": cat_quant},
-        host=host,
+        store=host,
         device="cpu",
     )
     loader.load()

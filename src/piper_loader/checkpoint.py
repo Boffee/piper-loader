@@ -30,11 +30,11 @@ from ._packing import require_nonneg_int as _require_nonneg_int
 
 # Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
 # Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
-MAX_CPU_VALIDATED_SLOT_BYTES: int = 16 * 1024 * 1024
+_MAX_CPU_VALIDATED_SLOT_BYTES: int = 16 * 1024 * 1024
 
 PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
 PIPER_QUANT_FORMAT_VERSION: int = 3
-MAX_QUANT_METADATA_BYTES: int = 16 * 1024 * 1024
+_MAX_QUANT_METADATA_BYTES: int = 16 * 1024 * 1024
 _PIPER_QUANT_ROOT_KEYS: frozenset[str] = frozenset({"format_version", "weights"})
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
@@ -56,7 +56,7 @@ _DTYPE_BY_NAME: dict[str, torch.dtype] = {
 }
 
 
-def torch_dtype_from_name(name: str) -> torch.dtype:
+def _torch_dtype_from_name(name: str) -> torch.dtype:
     """Resolve a canonical Rust `DType::torch_name()` into a `torch.dtype`."""
     try:
         return _DTYPE_BY_NAME[name]
@@ -172,10 +172,10 @@ def _validate_nonempty_seq(
             raise TypeError(f"{op}() entry {idx} must be a {elabel}; got {type(item).__name__}.")
 
 
-def bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+def _bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
     """Convert raw little-endian bytes into a fresh resizable CPU tensor (1-copy)."""
     if not isinstance(raw, bytes):
-        raise TypeError(f"bytes_to_cpu_tensor expects bytes; got {type(raw).__name__}.")
+        raise TypeError(f"_bytes_to_cpu_tensor expects bytes; got {type(raw).__name__}.")
     expected = math.prod(shape) * dtype.itemsize
     if len(raw) != expected:
         raise ValueError(
@@ -188,20 +188,20 @@ def bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...
     return out
 
 
-def read_bounded_cpu_slot(
+def _read_bounded_cpu_slot(
     src: WeightSource,
     label: str,
     *,
     require_frozen_cpu: bool = False,
 ) -> torch.Tensor:
-    """Read a host metadata slot enforcing `MAX_CPU_VALIDATED_SLOT_BYTES`."""
-    if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
+    """Read a host metadata slot enforcing `_MAX_CPU_VALIDATED_SLOT_BYTES`."""
+    if src.nbytes > _MAX_CPU_VALIDATED_SLOT_BYTES:
         raise ValueError(
             f"Quantized metadata slot {label!r} byte size ({src.nbytes}) exceeds "
-            f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
+            f"max_bytes limit ({_MAX_CPU_VALIDATED_SLOT_BYTES})."
         )
     if isinstance(src, FileSlice):
-        return src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
+        return src.read_cpu(max_bytes=_MAX_CPU_VALIDATED_SLOT_BYTES)
     if require_frozen_cpu and (src.device.type != "cpu" or src.requires_grad):
         raise ValueError(f"Host tensor {label!r} must be a frozen CPU tensor.")
     return src.detach().to("cpu").contiguous()
@@ -244,7 +244,7 @@ class FileSlice:
 
     @property
     def dtype(self) -> torch.dtype:
-        return torch_dtype_from_name(self._raw.dtype)
+        return _torch_dtype_from_name(self._raw.dtype)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -333,7 +333,7 @@ class FileSlice:
     def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
         """Read exact bytes from disk into a fresh resizable CPU tensor."""
         raw = self.read_bytes(max_bytes=max_bytes)
-        return bytes_to_cpu_tensor(raw, dtype=self.dtype, shape=self.shape)
+        return _bytes_to_cpu_tensor(raw, dtype=self.dtype, shape=self.shape)
 
 
 class SafetensorsIndex:
@@ -481,7 +481,7 @@ class QuantizedSpec:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
         req_slots = self.wrapper_type.cpu_validated_slots
         cpu_slots = {
-            name: read_bounded_cpu_slot(self.storage[name], name)
+            name: _read_bounded_cpu_slot(self.storage[name], name)
             for name in req_slots
             if name in self.storage
         }
@@ -778,9 +778,9 @@ def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
         raise TypeError(
             f"{PIPER_QUANT_METADATA_KEY!r} metadata must be a str; got {type(raw).__name__}."
         )
-    if len(raw) > MAX_QUANT_METADATA_BYTES or len(raw.encode("utf-8")) > MAX_QUANT_METADATA_BYTES:
+    if len(raw) > _MAX_QUANT_METADATA_BYTES or len(raw.encode("utf-8")) > _MAX_QUANT_METADATA_BYTES:
         raise ValueError(
-            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {MAX_QUANT_METADATA_BYTES}-byte limit."
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {_MAX_QUANT_METADATA_BYTES}-byte limit."
         )
     try:
         doc = json.loads(
@@ -839,11 +839,11 @@ def encode_checkpoint_quantization(
         allow_nan=False,
     )
     if (
-        len(encoded) > MAX_QUANT_METADATA_BYTES
-        or len(encoded.encode("utf-8")) > MAX_QUANT_METADATA_BYTES
+        len(encoded) > _MAX_QUANT_METADATA_BYTES
+        or len(encoded.encode("utf-8")) > _MAX_QUANT_METADATA_BYTES
     ):
         raise ValueError(
-            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {MAX_QUANT_METADATA_BYTES}-byte limit; "
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {_MAX_QUANT_METADATA_BYTES}-byte limit; "
             "export per-shard headers for very large checkpoints."
         )
     return encoded

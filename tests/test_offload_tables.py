@@ -14,7 +14,7 @@ from torch import nn
 from piper_loader import (
     FileSlice,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -23,7 +23,7 @@ from piper_loader import (
     lookup_rows,
     open_checkpoint,
     prepare_quantized_export,
-    stream,
+    stream_blocks,
     stream_rows,
 )
 from tests._helpers import (
@@ -115,7 +115,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=[layer.ple for layer in shell.layers],
         table_cache_bytes=16 * 1024,
@@ -124,13 +124,13 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     assert rt.fake_stats()["registered_regions"] == regs_before
     st0 = loader.table_stats
     assert isinstance(st0, TableStats)
-    assert st0.num_tables == 4 and st0.open_files == 1
-    assert st0.pinned_tables == 0 and st0.streamed_tables == 0
+    assert st0.num_tables == 4 and st0.num_open_files == 1
+    assert st0.num_resident_tables == 0 and st0.num_streamed_tables == 0
 
     loader.load(vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
     st1 = loader.table_stats
-    assert st1 is not None and st1.pinned_tables == 0 and st1.streamed_tables == 4
+    assert st1 is not None and st1.num_resident_tables == 0 and st1.num_streamed_tables == 4
 
     # 2-D ids with duplicate rows test dedup + any-rank output shaping + 1-ahead prefetch.
     ids = torch.tensor([[0, 5, 5], [17, 63, 0]], dtype=torch.int64)
@@ -173,11 +173,11 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device="cpu",
-        offload=(shell.layers,),
+        offload_blocks=(shell.layers,),
         offload_tables=[layer.ple for layer in shell.layers],
-        streaming_slots_per_layout=1,
+        num_block_buffers=1,
     )
     proj_bytes = ref.layers[0].proj.weight.nbytes
     ple_bytes = ref.layers[0].ple.weight.nbytes
@@ -188,9 +188,9 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     # Budget enough for ALL 3 blocks + ONLY 1 table -> blocks pinned first, tables spill first.
     budget_one_tbl = stem_bytes + 3 * proj_bytes + ple_bytes
     loader.load(vram_bytes=budget_one_tbl)
-    assert loader.pinned_block_count == 3 and loader.streamed_block_count == 0
+    assert loader.num_resident_blocks == 3 and loader.num_streamed_blocks == 0
     st = loader.table_stats
-    assert st is not None and st.pinned_tables == 1 and st.streamed_tables == 2
+    assert st is not None and st.num_resident_tables == 1 and st.num_streamed_tables == 2
     assert loader.is_offloaded
     assert shell.layers[0].ple.weight.device.type == "cpu"
     assert shell.layers[1].ple.weight.device.type == "meta"
@@ -207,15 +207,15 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     assert not loader.is_offloaded
     assert loader.vram_bytes == loader.full_vram_bytes
     st_full = loader.table_stats
-    assert st_full is not None and st_full.pinned_tables == 3 and st_full.streamed_tables == 0
+    assert st_full is not None and st_full.num_resident_tables == 3 and st_full.num_streamed_tables == 0
     for i, t in enumerate(stream_rows([layer.ple for layer in shell.layers], loader, ids)):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
     # Shrink back to min -> all blocks and all tables offloaded.
     loader.set_vram_bytes(loader.min_vram_bytes)
-    assert loader.pinned_block_count == 0 and loader.streamed_block_count == 3
+    assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
     st_min = loader.table_stats
-    assert st_min is not None and st_min.pinned_tables == 0 and st_min.streamed_tables == 3
+    assert st_min is not None and st_min.num_resident_tables == 0 and st_min.num_streamed_tables == 3
     outs_min = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
@@ -223,7 +223,7 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     # Grow partially to 2 tables (blocks still all 3 pinned) -> verifies table-only resize keeps GraphStager healthy.
     loader.set_vram_bytes(stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
     st_two = loader.table_stats
-    assert st_two is not None and st_two.pinned_tables == 2 and st_two.streamed_tables == 1
+    assert st_two is not None and st_two.num_resident_tables == 2 and st_two.num_streamed_tables == 1
     outs_two = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs_two):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
@@ -258,7 +258,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
     with ModelLoader(
         shell,
         {"emb.weight": strided_w, "t3.weight": idx1["t3"]},
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=(shell.emb, shell.t3),
     ) as loader:
@@ -279,7 +279,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
     with ModelLoader(
         q_shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=[layer.ple for layer in q_shell.layers],
     ) as q_loader:
@@ -302,7 +302,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
     with torch.device("meta"):
         bad_emb = nn.Embedding(16, 1024, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="fixed-row"):
-        ModelLoader(bad_emb, {"weight": var_spec}, host=host, device="cpu", offload_tables=(bad_emb,))
+        ModelLoader(bad_emb, {"weight": var_spec}, store=host, device="cpu", offload_tables=(bad_emb,))
 
     q_spec = ckpt["layers.0.ple.weight"]
     assert isinstance(q_spec, QuantizedSpec)
@@ -312,7 +312,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
     with torch.device("meta"):
         bad_emb2 = nn.Embedding(32, 64, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="active_type"):
-        ModelLoader(bad_emb2, {"weight": trans_spec}, host=host, device="cpu", offload_tables=(bad_emb2,))
+        ModelLoader(bad_emb2, {"weight": trans_spec}, store=host, device="cpu", offload_tables=(bad_emb2,))
 
 
 def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -> None:
@@ -331,7 +331,7 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
 
     _rt, host = make_fake_host(max_pinned_bytes=64 << 10, max_pageable_bytes=0)
     mod = _make_1d()
-    with ModelLoader(mod, ckpt, host=host, device="cpu", offload_tables=(mod,)) as loader:
+    with ModelLoader(mod, ckpt, store=host, device="cpu", offload_tables=(mod,)) as loader:
         loader.load(vram_bytes=None)
         res = lookup_rows(mod, loader, scalar_id)
         assert res.shape == () and torch.equal(res, w_1d[scalar_id])
@@ -343,9 +343,9 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
         loader.close()
 
     if torch.cuda.is_available():
-        live_host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
+        live_host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
         cpu_mod = _make_1d()
-        with ModelLoader(cpu_mod, ckpt, host=live_host, device="cpu", offload_tables=(cpu_mod,)) as cpu_ldr:
+        with ModelLoader(cpu_mod, ckpt, store=live_host, device="cpu", offload_tables=(cpu_mod,)) as cpu_ldr:
             cpu_ldr.load(vram_bytes=0)
             fb = lookup_rows(cpu_mod, cpu_ldr, scalar_id)
             assert fb.shape == () and torch.equal(fb, w_1d[scalar_id])
@@ -364,7 +364,7 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=[layer.ple for layer in shell.layers],
     )
@@ -439,7 +439,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
         ModelLoader(
             m_shell,
             idx,
-            host=host,
+            store=host,
             device="meta",
             offload_tables=(m_shell.t0,),
             table_cache_bytes=sys.maxsize + 1,
@@ -447,7 +447,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     with ModelLoader(
         m_shell,
         idx,
-        host=host,
+        store=host,
         device="meta",
         offload_tables=(m_shell.t0, m_shell.t1, m_shell.t2),
         table_cache_bytes=128 << 20,
@@ -465,7 +465,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     with ModelLoader(
         pf_shell,
         idx,
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=(pf_shell.t0, pf_shell.t2),  # t0=128 rows, t2=64 rows
     ) as pf_loader:
@@ -486,7 +486,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     gc_loader = ModelLoader(
         gc_shell,
         idx,
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=(gc_shell.t0, gc_shell.t1),
         table_cache_bytes=4096,
@@ -544,20 +544,20 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
         ref_deq = {i: t.to(device) for i, t in ref_deq.items()}
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=dim, vocab=64, dtype=torch.bfloat16)
     ples: list[nn.Module] = [layer.ple for layer in shell.layers]
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device=device,
         offload_tables=ples,
         table_cache_bytes=32 * 1024,
     )
     loader.load(vram_bytes=loader.min_vram_bytes)
-    assert loader.is_offloaded and loader.table_stats is not None and loader.table_stats.streamed_tables == 4
+    assert loader.is_offloaded and loader.table_stats is not None and loader.table_stats.num_streamed_tables == 4
 
     with torch.inference_mode():
         ids4 = torch.tensor([0, 7, 31, 63], dtype=torch.int64, device=device)
@@ -605,29 +605,29 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
 
 @GPU
 def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: Path) -> None:
-    """Simultaneous `stream(layers)` + `stream_rows(ples)` both offloaded inside ONE CUDA Graph."""
+    """Simultaneous `stream_blocks(layers)` + `stream_rows(ples)` both offloaded inside ONE CUDA Graph."""
     device = torch.device("cuda:0")
     torch.manual_seed(102)
     ref = _PleModel(n_layers=4, dim=128, vocab=64, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="dual_offload.safetensors")
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=128, vocab=64, dtype=torch.bfloat16)
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device=device,
-        offload=(shell.layers,),
+        offload_blocks=(shell.layers,),
         offload_tables=[layer.ple for layer in shell.layers],
         table_cache_bytes=0,  # Force cold NVMe reads on every replay!
-        streaming_slots_per_layout=2,
+        num_block_buffers=2,
     )
     loader.load(vram_bytes=loader.min_vram_bytes)
-    assert loader.streamed_block_count == 4
-    assert loader.table_stats is not None and loader.table_stats.streamed_tables == 4
+    assert loader.num_streamed_blocks == 4
+    assert loader.table_stats is not None and loader.table_stats.num_streamed_tables == 4
 
     ref_gpu = ref.to(device)
     ples = [layer.ple for layer in shell.layers]
@@ -635,7 +635,7 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
     def forward_model(m: _PleModel, ldr: ModelLoader | None, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         h = m.stem(x)
         for layer, ple in zip(
-            stream(m.layers, ldr),
+            stream_blocks(m.layers, ldr),
             stream_rows([layer.ple for layer in m.layers], ldr, ids),
             strict=True,
         ):
@@ -694,14 +694,14 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     ref = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)  # 1 KiB/row
     ckpt, _ = _save_ple_model(tmp_path, ref, name="bounded_lru.safetensors")
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device=device,
         offload_tables=[layer.ple for layer in shell.layers],
     )
@@ -740,13 +740,13 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     assert loader.vram_bytes == 0
     loader.close()
 
-    # Pure-CPU fallback when device="cpu" is paired with a live CUDA HostStore.
+    # Pure-CPU fallback when device="cpu" is paired with a live CUDA WeightStore.
     with torch.device("meta"):
         cpu_shell = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)
     with ModelLoader(
         cpu_shell,
         ckpt,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device="cpu",
         offload_tables=[layer.ple for layer in cpu_shell.layers],
     ) as cpu_loader:
@@ -774,10 +774,10 @@ def test_gpu_cat_quantized_checkpoint_tables(tmp_path: Path) -> None:
     cat_q = cat_checkpoint_values((sp0, sp1), dim=0)
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         emb = nn.Embedding(64, 256, dtype=torch.bfloat16)
-    loader = ModelLoader(emb, {"weight": cat_q}, host=host, device=device, offload_tables=(emb,))
+    loader = ModelLoader(emb, {"weight": cat_q}, store=host, device=device, offload_tables=(emb,))
     loader.load(vram_bytes=loader.min_vram_bytes)
     ids = torch.tensor([0, 31, 32, 63], dtype=torch.int64, device=device)
     got = lookup_rows(emb, loader, ids)
@@ -793,13 +793,13 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
     ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="mgpu_tbl.safetensors")
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         s0 = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
         s1 = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
-    l0 = ModelLoader(s0, ckpt, host=host, device="cuda:0", offload_tables=[layer.ple for layer in s0.layers])  # type: ignore[arg-type]
-    l1 = ModelLoader(s1, ckpt, host=host, device="cuda:1", offload_tables=[layer.ple for layer in s1.layers])  # type: ignore[arg-type]
+    l0 = ModelLoader(s0, ckpt, store=host, device="cuda:0", offload_tables=[layer.ple for layer in s0.layers])  # type: ignore[arg-type]
+    l1 = ModelLoader(s1, ckpt, store=host, device="cuda:1", offload_tables=[layer.ple for layer in s1.layers])  # type: ignore[arg-type]
     l0.load(vram_bytes=l0.min_vram_bytes)
     l1.load(vram_bytes=l1.min_vram_bytes)
     ids = torch.tensor([0, 15, 31], dtype=torch.int64)

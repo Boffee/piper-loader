@@ -63,7 +63,7 @@ fn validate_disjoint_ranges(ranges: &[(usize, usize)]) -> Result<()> {
             .ok_or_else(|| LoaderError::InvalidArgument("destination range overflowed".into()))?;
         spans.push((start, end));
     }
-    check_disjoint_ranges(&mut spans, "table_pool_gather")
+    check_disjoint_ranges(&mut spans, "row_store_gather")
 }
 
 fn distribute_proportional(weights: &[u128], total: usize) -> Vec<usize> {
@@ -106,14 +106,14 @@ fn distribute_proportional(weights: &[u128], total: usize) -> Vec<usize> {
 
 static NEXT_POOL_UID: AtomicU64 = AtomicU64::new(1);
 
-/// Configuration for [`TablePool`].
+/// Configuration for [`RowStore`].
 #[derive(Debug, Clone, Copy)]
-pub struct TablePoolConfig {
+pub struct RowStoreConfig {
     pub direct_io: bool,
     pub cache_bytes: usize,
 }
 
-impl Default for TablePoolConfig {
+impl Default for RowStoreConfig {
     fn default() -> Self {
         Self {
             direct_io: true,
@@ -122,11 +122,11 @@ impl Default for TablePoolConfig {
     }
 }
 
-/// Observable aggregate runtime counters for [`TablePool`].
+/// Observable aggregate runtime counters for [`RowStore`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct TablePoolStats {
+pub struct RowStoreStats {
     pub num_tables: usize,
-    pub open_files: usize,
+    pub num_open_files: usize,
     pub cache: RowCacheStats,
     pub disk_reads: u64,
     pub io_ops: u64,
@@ -461,7 +461,7 @@ impl TableGatherEngine {
     }
 }
 
-// --- Public Multi-Table TablePool -------------------------------------------
+// --- Public Multi-Table RowStore -------------------------------------------
 
 struct ParsedField {
     row_bytes: usize,
@@ -568,18 +568,18 @@ fn parse_field_slice(
 /// `IoPool`), and unified per-`row_bytes` `S3FifoRowCache` pools across all tables. Makes zero
 /// GPU runtime calls so [`crate::GraphStager`] drives both eager and CUDA/HIP Graph Host-Node
 /// transfers through a single engine.
-pub struct TablePool {
+pub struct RowStore {
     id: u64,
     num_tables: usize,
     engine: RwLock<Option<Arc<TableGatherEngine>>>,
 }
 
-impl TablePool {
+impl RowStore {
     /// Construct a multi-table pool from `tables[table_id][field_id]`.
-    pub fn new(tables_spec: Vec<Vec<TensorSlice>>, config: TablePoolConfig) -> Result<Self> {
+    pub fn new(tables_spec: Vec<Vec<TensorSlice>>, config: RowStoreConfig) -> Result<Self> {
         if tables_spec.is_empty() {
             return Err(LoaderError::InvalidArgument(
-                "TablePool requires non-empty tables".into(),
+                "RowStore requires non-empty tables".into(),
             ));
         }
         if config.cache_bytes > isize::MAX as usize {
@@ -719,7 +719,7 @@ impl TablePool {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("TablePool is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
         Ok(eng.table(table_id)?.field_row_bytes.clone())
     }
 
@@ -727,7 +727,7 @@ impl TablePool {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("TablePool is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
         eng.table(table_id)?.validate_i64_indices(indices)
     }
 
@@ -744,7 +744,7 @@ impl TablePool {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("TablePool is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
         eng.gather_packed(table_id, indices, dst, field_dst_offs)
     }
 
@@ -761,7 +761,7 @@ impl TablePool {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("TablePool is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
         let validated = eng.table(table_id)?.validate_i64_indices(indices)?;
         eng.gather_packed(table_id, &validated, dst, field_dst_offs)
     }
@@ -771,7 +771,7 @@ impl TablePool {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
-            .ok_or_else(|| LoaderError::State("TablePool is closed".into()))?;
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
         eng.clear_caches();
         Ok(())
     }
@@ -783,21 +783,21 @@ impl TablePool {
     }
 
     #[must_use]
-    pub fn stats(&self) -> TablePoolStats {
+    pub fn stats(&self) -> RowStoreStats {
         let guard = self.engine.read();
         match guard.as_ref() {
-            Some(eng) => TablePoolStats {
+            Some(eng) => RowStoreStats {
                 num_tables: self.num_tables,
-                open_files: eng.files.len(),
+                num_open_files: eng.files.len(),
                 cache: eng.aggregate_cache_stats(),
                 disk_reads: eng.disk_reads.load(Ordering::Relaxed),
                 io_ops: eng.io_ops.load(Ordering::Relaxed),
                 deduped_rows: eng.deduped_rows.load(Ordering::Relaxed),
                 closed: false,
             },
-            None => TablePoolStats {
+            None => RowStoreStats {
                 num_tables: self.num_tables,
-                open_files: 0,
+                num_open_files: 0,
                 cache: RowCacheStats::default(),
                 disk_reads: 0,
                 io_ops: 0,
@@ -861,13 +861,13 @@ mod tests {
         );
         let idx = SafetensorsIndex::open(&p, false).unwrap();
 
-        let pool = TablePool::new(
+        let pool = RowStore::new(
             vec![
                 vec![idx.get("t0").unwrap().clone()],
                 vec![idx.get("t1").unwrap().clone()],
                 vec![idx.get("t2").unwrap().clone()],
             ],
-            TablePoolConfig {
+            RowStoreConfig {
                 direct_io: true,
                 cache_bytes: 16 * 1024,
             },
@@ -876,7 +876,7 @@ mod tests {
 
         // Single shared FD across all 3 tables.
         assert_eq!(pool.stats().num_tables, 3);
-        assert_eq!(pool.stats().open_files, 1);
+        assert_eq!(pool.stats().num_open_files, 1);
 
         // Table 0 & 1 share one cache without key collisions; Table 2 uses its own row_bytes group.
         let mut out0 = vec![0u8; 3 * rb];
@@ -911,7 +911,7 @@ mod tests {
         // clear_idle clears cache rows without closing FDs.
         pool.clear_idle().unwrap();
         assert_eq!(pool.stats().cache.cached_rows, 0);
-        assert_eq!(pool.stats().open_files, 1);
+        assert_eq!(pool.stats().num_open_files, 1);
 
         // Negative bounds checks.
         assert!(
@@ -953,9 +953,9 @@ mod tests {
         let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
         let cat = TensorSlice::cat(&[idx1.get("a").unwrap(), idx2.get("b").unwrap()], 0).unwrap();
 
-        let pool = TablePool::new(
+        let pool = RowStore::new(
             vec![vec![cat, idx1.get("s").unwrap().clone()]],
-            TablePoolConfig::default(),
+            RowStoreConfig::default(),
         )
         .unwrap();
         let (offs, total) = compute_packed_field_offsets(&[80, 4], 3).unwrap();

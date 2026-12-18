@@ -13,12 +13,12 @@ from torch import nn
 from piper_loader import (
     Adapter,
     GpuRuntime,
-    HostStore,
+    WeightStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
-    stream,
-    use,
+    stream_blocks,
+    use_block,
 )
 from tests._helpers import GPU, make_fake_host as _fake_host, save_file
 
@@ -63,7 +63,7 @@ class _DitWithProjOut(nn.Module):
 
     def forward(self, x: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
         h = self.embed(x)
-        for blk in stream(self.blocks, loader):
+        for blk in stream_blocks(self.blocks, loader):
             h = h + blk(h)
         w = self.proj_out.weight
         b = self.proj_out.bias
@@ -149,7 +149,7 @@ def test_resident_value_replacement_shapes_dtypes_and_strength() -> None:
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.bfloat16)
-    loader = ModelLoader(shell, base_sd, host=host, device="cpu", offload=(shell.blocks,))
+    loader = ModelLoader(shell, base_sd, store=host, device="cpu", offload_blocks=(shell.blocks,))
     loader.load(vram_bytes=loader.min_vram_bytes)
 
     bank_w = torch.randn((4, dim, dim), dtype=torch.float32)
@@ -189,7 +189,7 @@ def test_resident_value_order_independent_composition_conflicts_and_tied_aliases
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.bfloat16)
-    loader = ModelLoader(shell, base_sd, host=host, device="cpu", offload=(shell.blocks,))
+    loader = ModelLoader(shell, base_sd, store=host, device="cpu", offload_blocks=(shell.blocks,))
     loader.load(vram_bytes=loader.min_vram_bytes)
 
     bank_w = torch.randn((4, dim, dim), dtype=torch.float32)
@@ -236,7 +236,7 @@ def test_resident_value_order_independent_composition_conflicts_and_tied_aliases
             self.requires_grad_(False)
 
     tied = _Tied()
-    tied_loader = ModelLoader(tied, {"embed.weight": torch.randn(8, 8)}, host=host, device="cpu")
+    tied_loader = ModelLoader(tied, {"embed.weight": torch.randn(8, 8)}, store=host, device="cpu")
     tied_loader.load()
     ext_vocab = torch.randn(12, 8)
     tied_loader.set_adapters([Adapter(values={"lm_head.weight": ext_vocab})])
@@ -277,7 +277,7 @@ def test_value_float8_nonfloat_and_strength_restrictions() -> None:
             "meta_fp8": None,
             "idx_buf": base_idx,
         },
-        host=host,
+        store=host,
         device="cpu",
     ).load()
 
@@ -407,7 +407,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     trellis_spec = _make_trellis_spec(tmp_path / "tr.safetensors")
 
     mod = _HeadMod()
-    loader = ModelLoader(mod, {"head.weight": base_bf16}, host=host, device="cpu").load()
+    loader = ModelLoader(mod, {"head.weight": base_bf16}, store=host, device="cpu").load()
 
     with pytest.raises(ValueError, match=r"requires strength == 1\.0"):
         loader.set_adapters([Adapter(values={"head.weight": QuantizedSpec.from_weight(q_int8_1)})], [0.5])
@@ -443,7 +443,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     # Quantized base (Trellis) -> plain bf16 value + LoRA -> revert lazily to Trellis base!
     mod_q = _HeadMod()
     q_loader = ModelLoader(
-        mod_q, {"head.weight": trellis_spec}, host=host, device="cpu"
+        mod_q, {"head.weight": trellis_spec}, store=host, device="cpu"
     ).load(adapters=[Adapter(values={"head.weight": base_bf16}), ad_lora], strengths=[1.0, 1.0])
     torch.testing.assert_close(mod_q.head.weight.data, base_bf16 + (lora_b @ lora_a), rtol=1e-2, atol=1e-2)
     q_loader.set_adapters([])
@@ -478,7 +478,7 @@ def test_resident_1x_vram_lazy_base_allocation_and_vram_bytes(tmp_path: Path) ->
     _, host = _fake_host()
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=16, n_blocks=2, dtype=torch.float32)
-    loader = ModelLoader(shell, base_idx, host=host, device="cpu", offload=(shell.blocks,))
+    loader = ModelLoader(shell, base_idx, store=host, device="cpu", offload_blocks=(shell.blocks,))
     base_full_vram = loader.full_vram_bytes
     base_w_bytes, base_b_bytes = ref.proj_out.weight.nbytes, ref.proj_out.bias.nbytes
     expected_vram_big = base_full_vram - base_w_bytes - base_b_bytes + big_bytes
@@ -524,7 +524,7 @@ def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: P
     _, host = _fake_host()
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=16, n_blocks=2, dtype=torch.float32)
-    loader = ModelLoader(shell, base_idx, host=host, device="cpu", offload=(shell.blocks,))
+    loader = ModelLoader(shell, base_idx, store=host, device="cpu", offload_blocks=(shell.blocks,))
     base_full_vram = loader.full_vram_bytes
     expected_vram_big = (
         base_full_vram - ref.proj_out.weight.nbytes - ref.proj_out.bias.nbytes + big_bytes
@@ -558,7 +558,7 @@ def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: P
     with torch.device("meta"):
         meta_shell = _DitWithProjOut(dim=16, n_blocks=2, dtype=torch.float32)
     meta_ldr = ModelLoader(
-        meta_shell, base_idx, host=host, device="meta", offload=(meta_shell.blocks,)
+        meta_shell, base_idx, store=host, device="meta", offload_blocks=(meta_shell.blocks,)
     )
     meta_ldr.load(vram_bytes=None, adapters=[ad_big])
     assert meta_shell.proj_out.weight.device.type == "meta" and meta_shell.proj_out.weight.shape == (8, 16, 16)
@@ -594,10 +594,10 @@ def test_offloaded_concrete_value_slot_reuse_and_vram_resize(tmp_path: Path) -> 
     loader = ModelLoader(
         shell,
         weights,  # type: ignore[arg-type]
-        host=host,
+        store=host,
         device="cpu",
-        offload=(shell.blocks,),
-        streaming_slots_per_layout=1,  # All 3 blocks share ONE streaming slot!
+        offload_blocks=(shell.blocks,),
+        num_block_buffers=1,  # All 3 blocks share ONE streaming slot!
     )
     ad_stream = Adapter(
         {"blocks.0.fc1.lora_A.weight": lora_a, "blocks.0.fc1.lora_B.weight": lora_b},
@@ -613,7 +613,7 @@ def test_offloaded_concrete_value_slot_reuse_and_vram_resize(tmp_path: Path) -> 
     x = torch.randn((3, dim), dtype=torch.float32)
     # Stream block 0 -> block 1 -> block 2 on ONE shared slot: block 1 & 2 MUST see their own base weights!
     torch.testing.assert_close(shell(x, loader=loader), ref_mod(x), rtol=1e-5, atol=1e-5)
-    with use(shell.blocks[1], loader):
+    with use_block(shell.blocks[1], loader):
         torch.testing.assert_close(shell.blocks[1].fc1.weight.data, ref.blocks[1].fc1.weight.data)
         assert shell.blocks[1].gate is not None and shell.blocks[1].gate.device.type == "meta"
 
@@ -637,7 +637,7 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     loader = ModelLoader(
-        shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), streaming_slots_per_layout=1
+        shell, base_sd, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
     )
     q_spec = QuantizedSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
@@ -672,7 +672,7 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     with torch.device("meta"):
         q_shell = _QBlk()
     q_ldr = ModelLoader(
-        q_shell, {"blocks.0.weight": q_spec}, host=host, device="cpu", offload=(q_shell.blocks,)
+        q_shell, {"blocks.0.weight": q_spec}, store=host, device="cpu", offload_blocks=(q_shell.blocks,)
     )
     with pytest.raises(ValueError, match="offloaded concrete parameter"):
         q_ldr.set_adapters([Adapter(values={"blocks.0.weight": torch.randn((16, 64), dtype=torch.bfloat16)})])
@@ -716,7 +716,7 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device="cpu",
         offload_slices=(shell.experts,),
         offload_tables=(shell.table_mod,),
@@ -726,7 +726,7 @@ def test_value_adapters_respect_cache_in_ram_unsupported_kinds_and_zero_wid_leak
     ad_val = Adapter(values={"head.weight": val_idx["head.weight"]})
     loader.load(vram_bytes=None, adapters=[ad_val], cache_in_ram=False)
     assert shell.head.weight.shape == (2, 16, 64)
-    assert host.stats.pinned_entries == 0 and host.stats.pageable_entries == 0
+    assert host.stats.num_pinned_entries == 0 and host.stats.num_pageable_entries == 0
 
     # 2) offload_slices and offload_tables reject active `values` unless disabled or partial.
     ad_slice = Adapter(values={"experts.up": torch.zeros((4, 32), dtype=torch.uint8)})
@@ -786,7 +786,7 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     torch.manual_seed(7112)
     dim = 16
     rt = GpuRuntime.fake()
-    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
@@ -795,12 +795,12 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     loader = ModelLoader(
-        shell, base_sd, host=host, device="cpu", offload=(shell.blocks,), streaming_slots_per_layout=1
+        shell, base_sd, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
     )
     loader.load(vram_bytes=loader.min_vram_bytes)
     loader.set_adapters([Adapter(values={"blocks.0.fc1.weight": rep_w})], [1.0])
 
-    # Pre-registered plain CPU value performs ZERO HostStore registrations during capture!
+    # Pre-registered plain CPU value performs ZERO WeightStore registrations during capture!
     wid_mark = host._register(torch.zeros(1))
     host._unregister(wid_mark)
     rt._raw.fake_set_capturing(True)
@@ -821,22 +821,22 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
         loader2 = ModelLoader(
             shell2,
             base_sd,
-            host=host,
+            store=host,
             device="cpu",
-            offload=(shell2.blocks,),
-            streaming_slots_per_layout=1,
+            offload_blocks=(shell2.blocks,),
+            num_block_buffers=1,
         )
         loader2.load(vram_bytes=loader2.min_vram_bytes)
         assert loader2.is_offloaded
-        with use(shell2.blocks[0], loader2):
+        with use_block(shell2.blocks[0], loader2):
             torch.testing.assert_close(shell2.blocks[0].fc1.weight.data, ref.blocks[0].fc1.weight.data)
-        misses_before = loader2.stats.misses
+        misses_before = loader2.block_stats.misses
         loader2.set_adapters([Adapter(values={"blocks.0.fc1.weight": rep_w})], [1.0])
         loader2.set_adapters([])
         # Idle slot was invalidated across set_adapters even without GraphStager -> re-stages cleanly!
-        with use(shell2.blocks[0], loader2):
+        with use_block(shell2.blocks[0], loader2):
             torch.testing.assert_close(shell2.blocks[0].fc1.weight.data, ref.blocks[0].fc1.weight.data)
-        assert loader2.stats.misses == misses_before + 1
+        assert loader2.block_stats.misses == misses_before + 1
         loader2.close()
     finally:
         rt._raw.fake_set_supports_host_func(True)
@@ -871,11 +871,11 @@ def test_gpu_resident_value_shape_and_quant_swap_zero_block_recompiles(tmp_path:
     ref = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
     save_file({k: v.detach().cpu() for k, v in ref.state_dict().items()}, tmp_path / "gpu_dit.safetensors")
     idx = SafetensorsIndex.open(tmp_path / "gpu_dit.safetensors")
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
-    loader = ModelLoader(shell, idx, host=host, device=device, offload=(shell.blocks,))
+    loader = ModelLoader(shell, idx, store=host, device=device, offload_blocks=(shell.blocks,))
     loader.load(vram_bytes=loader.min_vram_bytes)
     compile_counts = _compile_blocks_with_counts(shell.blocks)
 
@@ -955,16 +955,16 @@ def test_gpu_cuda_graph_streamed_concrete_value_and_resident_bank(tmp_path: Path
     )
 
     rt = GpuRuntime.auto()
-    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
     loader = ModelLoader(
         shell,
         idx,
-        host=host,
+        store=host,
         device=device,
-        offload=(shell.blocks,),
-        streaming_slots_per_layout=1,
+        offload_blocks=(shell.blocks,),
+        num_block_buffers=1,
     )
     loader.load(vram_bytes=loader.min_vram_bytes, adapters=[ad], strengths=[1.0])
 

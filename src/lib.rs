@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
-    DEFAULT_BOUNCE_SLOT_BYTES, DEFAULT_BOUNCE_SLOTS, DEFAULT_SLAB_BYTES, DynamicGpuRuntime,
-    FakeGpuRuntime, GpuBackendKind, GpuRuntime, GraphStager, HostBufferSpan, HostStore,
-    HostStoreConfig, IndexedTableSpec, LoaderError, MappedHostBuffer, PackedField,
-    PackedFieldSource, SafetensorsIndex, SliceLayout, StreamHandle, TableIdsSource, TablePool,
-    TablePoolConfig, TensorSlice, WeightBacking, WeightId, default_host_budgets,
+    DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, DynamicGpuRuntime,
+    FakeGpuRuntime, GpuBackendKind, GpuRuntime, GraphStager, HostBufferSpan, IndexedTableSpec,
+    LoaderError, MappedHostBuffer, PackedField, PackedFieldSource, RowStore, RowStoreConfig,
+    SafetensorsIndex, SliceLayout, StreamHandle, TableIdsSource, TensorSlice, WeightBacking,
+    WeightId, WeightStore, WeightStoreConfig, default_ram_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -28,8 +28,8 @@ fn to_py_err(err: LoaderError) -> PyErr {
 }
 
 #[pyfunction]
-fn py_default_host_budgets() -> (usize, usize) {
-    default_host_budgets()
+fn py_default_ram_budgets() -> (usize, usize) {
+    default_ram_budgets()
 }
 
 // --- SafetensorsIndex & TensorSlice -----------------------------------------
@@ -431,45 +431,45 @@ impl PyMappedHostBuffer {
     }
 }
 
-// --- HostStore --------------------------------------------------------------
+// --- WeightStore ------------------------------------------------------------
 
-#[pyclass(name = "HostStore")]
+#[pyclass(name = "WeightStore")]
 #[derive(Clone)]
-struct PyHostStore {
-    inner: Arc<HostStore>,
+struct PyWeightStore {
+    inner: Arc<WeightStore>,
 }
 
 #[pymethods]
-impl PyHostStore {
+impl PyWeightStore {
     #[new]
     #[pyo3(signature = (
         runtime,
         max_pinned_bytes = None,
         max_pageable_bytes = None,
-        slab_bytes = DEFAULT_SLAB_BYTES,
-        bounce_slots = DEFAULT_BOUNCE_SLOTS,
-        bounce_slot_bytes = DEFAULT_BOUNCE_SLOT_BYTES,
+        chunk_bytes = DEFAULT_CHUNK_BYTES,
+        num_io_buffers = DEFAULT_NUM_IO_BUFFERS,
+        io_buffer_bytes = DEFAULT_IO_BUFFER_BYTES,
         direct_io = true
     ))]
     fn new(
         runtime: &PyGpuRuntime,
         max_pinned_bytes: Option<usize>,
         max_pageable_bytes: Option<usize>,
-        slab_bytes: usize,
-        bounce_slots: usize,
-        bounce_slot_bytes: usize,
+        chunk_bytes: usize,
+        num_io_buffers: usize,
+        io_buffer_bytes: usize,
         direct_io: bool,
     ) -> PyResult<Self> {
-        let (def_pin, def_page) = default_host_budgets();
-        let cfg = HostStoreConfig {
+        let (def_pin, def_page) = default_ram_budgets();
+        let cfg = WeightStoreConfig {
             max_pinned_bytes: max_pinned_bytes.unwrap_or(def_pin),
             max_pageable_bytes: max_pageable_bytes.unwrap_or(def_page),
-            slab_bytes,
-            bounce_slots,
-            bounce_slot_bytes,
+            chunk_bytes,
+            num_io_buffers,
+            io_buffer_bytes,
             direct_io,
         };
-        let inner = HostStore::new(runtime.inner.clone(), cfg).map_err(to_py_err)?;
+        let inner = WeightStore::new(runtime.inner.clone(), cfg).map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -676,11 +676,11 @@ impl PyHostStore {
         d.set_item("pinned_reserved_bytes", st.pinned_reserved_bytes)?;
         d.set_item("pageable_used_bytes", st.pageable_used_bytes)?;
         d.set_item("pageable_reserved_bytes", st.pageable_reserved_bytes)?;
-        d.set_item("bounce_bytes", st.bounce_bytes)?;
+        d.set_item("io_buffer_bytes", st.io_buffer_bytes)?;
         d.set_item("max_pinned_bytes", st.max_pinned_bytes)?;
         d.set_item("max_pageable_bytes", st.max_pageable_bytes)?;
-        d.set_item("pinned_entries", st.pinned_entries)?;
-        d.set_item("pageable_entries", st.pageable_entries)?;
+        d.set_item("num_pinned_entries", st.num_pinned_entries)?;
+        d.set_item("num_pageable_entries", st.num_pageable_entries)?;
         d.set_item("pinned_hits", st.pinned_hits)?;
         d.set_item("pageable_hits", st.pageable_hits)?;
         d.set_item("disk_reads", st.disk_reads)?;
@@ -788,15 +788,15 @@ unsafe fn host_slice_mut<'a>(ptr: usize, nbytes: usize) -> &'a mut [u8] {
     }
 }
 
-// --- TablePool --------------------------------------------------------------
+// --- RowStore ---------------------------------------------------------------
 
-#[pyclass(name = "TablePool")]
-struct PyTablePool {
-    inner: Arc<TablePool>,
+#[pyclass(name = "RowStore")]
+struct PyRowStore {
+    inner: Arc<RowStore>,
 }
 
 #[pymethods]
-impl PyTablePool {
+impl PyRowStore {
     #[new]
     #[pyo3(signature = (tables, direct_io = true, cache_bytes = 0))]
     fn new(
@@ -814,12 +814,12 @@ impl PyTablePool {
                     .collect()
             })
             .collect();
-        let cfg = TablePoolConfig {
+        let cfg = RowStoreConfig {
             direct_io,
             cache_bytes,
         };
         let inner = py
-            .detach(move || TablePool::new(resolved, cfg))
+            .detach(move || RowStore::new(resolved, cfg))
             .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -839,32 +839,32 @@ impl PyTablePool {
     ) -> PyResult<()> {
         validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
-        let pool = self.inner.clone();
+        let store = self.inner.clone();
         py.detach(move || {
             // SAFETY: `validate_host_ptr_range` checked non-null, non-wrapping, `<= isize::MAX`;
             // caller keeps the initialized contiguous CPU buffer alive across this call.
             let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            pool.gather_packed_i64(table_id, &indices, dst, &field_dst_offs)
+            store.gather_packed_i64(table_id, &indices, dst, &field_dst_offs)
         })
         .map_err(to_py_err)
     }
 
     fn clear_idle(&self, py: Python<'_>) -> PyResult<()> {
-        let pool = self.inner.clone();
-        py.detach(move || pool.clear_idle()).map_err(to_py_err)
+        let store = self.inner.clone();
+        py.detach(move || store.clear_idle()).map_err(to_py_err)
     }
 
     fn close(&self, py: Python<'_>) {
-        let pool = self.inner.clone();
-        py.detach(move || pool.close());
+        let store = self.inner.clone();
+        py.detach(move || store.close());
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let pool = self.inner.clone();
-        let st = py.detach(move || pool.stats());
+        let store = self.inner.clone();
+        let st = py.detach(move || store.stats());
         let d = PyDict::new(py);
         d.set_item("num_tables", st.num_tables)?;
-        d.set_item("open_files", st.open_files)?;
+        d.set_item("num_open_files", st.num_open_files)?;
         d.set_item("cache_capacity_rows", st.cache.capacity_rows)?;
         d.set_item("cache_cached_rows", st.cache.cached_rows)?;
         d.set_item("cache_hits", st.cache.hits)?;
@@ -947,9 +947,9 @@ impl Drop for PyGraphStager {
 #[pymethods]
 impl PyGraphStager {
     #[new]
-    #[pyo3(signature = (host, device_id = None))]
-    fn new(host: &PyHostStore, device_id: Option<i32>) -> PyResult<Self> {
-        let inner = GraphStager::new(Arc::clone(&host.inner), device_id).map_err(to_py_err)?;
+    #[pyo3(signature = (store, device_id = None))]
+    fn new(store: &PyWeightStore, device_id: Option<i32>) -> PyResult<Self> {
+        let inner = GraphStager::new(Arc::clone(&store.inner), device_id).map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
             keep_alive: Mutex::new((HashSet::new(), Vec::new())),
@@ -982,7 +982,7 @@ impl PyGraphStager {
                 |(wids, bounce_stride, (ptr0, ptr1), (nbytes0, nbytes1))| IndexedTableSpec {
                     wids: wids.into_iter().map(WeightId).collect(),
                     bounce_stride,
-                    bounce_slots: [
+                    stage_buffers: [
                         HostBufferSpan {
                             ptr: ptr0 as *mut u8,
                             nbytes: nbytes0,
@@ -1046,29 +1046,29 @@ impl PyGraphStager {
         host_stream: usize,
         weight_ids: Vec<u64>,
         dst_gpu_ptrs: Vec<usize>,
-        bounce_ptrs: (usize, usize),
-        bounce_nbytes: (usize, usize),
+        stage_ptrs: (usize, usize),
+        stage_nbytes: (usize, usize),
         keep_alive: Vec<Py<PyAny>>,
     ) -> PyResult<()> {
         if self.inner.is_closed() {
             return Err(PyRuntimeError::new_err("GraphStager is closed"));
         }
-        // Retain bounce buffers BEFORE detaching GIL so concurrent `close()` (while GPU sync is
+        // Retain staging buffers BEFORE detaching GIL so concurrent `close()` (while GPU sync is
         // still pending or failed) or partial mid-loop failures can never drop them prematurely.
         self.retain(keep_alive);
         let stager = Arc::clone(&self.inner);
         let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
-        // SAFETY: Bounce buffers are retained on `PyGraphStager` until `close()` succeeds (or
+        // SAFETY: Staging buffers are retained on `PyGraphStager` until `close()` succeeds (or
         // leaked on sync failure in `Drop`); caller passes live GPU destination pointers.
         py.detach(move || unsafe {
-            let bounce = [
+            let stage_buffers = [
                 HostBufferSpan {
-                    ptr: bounce_ptrs.0 as *mut u8,
-                    nbytes: bounce_nbytes.0,
+                    ptr: stage_ptrs.0 as *mut u8,
+                    nbytes: stage_nbytes.0,
                 },
                 HostBufferSpan {
-                    ptr: bounce_ptrs.1 as *mut u8,
-                    nbytes: bounce_nbytes.1,
+                    ptr: stage_ptrs.1 as *mut u8,
+                    nbytes: stage_nbytes.1,
                 },
             ];
             stager.stage_batch(
@@ -1076,7 +1076,7 @@ impl PyGraphStager {
                 StreamHandle(host_stream),
                 &wids,
                 &dst_gpu_ptrs,
-                bounce,
+                stage_buffers,
             )
         })
         .map_err(to_py_err)
@@ -1088,7 +1088,7 @@ impl PyGraphStager {
         py: Python<'_>,
         stream: usize,
         host_stream: usize,
-        pool: &PyTablePool,
+        row_store: &PyRowStore,
         table_id: usize,
         ids_ptr: usize,
         ids_is_i32: bool,
@@ -1096,14 +1096,14 @@ impl PyGraphStager {
         num_rows: usize,
         dst_gpu_ptrs: Vec<usize>,
         single_dma_nbytes: Option<usize>,
-        bounce_ptrs: (usize, usize),
-        bounce_nbytes: (usize, usize),
+        stage_ptrs: (usize, usize),
+        stage_nbytes: (usize, usize),
         keep_alive: Vec<Py<PyAny>>,
     ) -> PyResult<()> {
         if self.inner.is_closed() {
             return Err(PyRuntimeError::new_err("GraphStager is closed"));
         }
-        let table_pool = Arc::clone(&pool.inner);
+        let row_store = Arc::clone(&row_store.inner);
         let ids_source = if ids_owned_cpu {
             if ids_is_i32 {
                 return Err(PyValueError::new_err(
@@ -1111,7 +1111,7 @@ impl PyGraphStager {
                 ));
             }
             let raw_ids = copy_indices_from_ptr(ids_ptr, num_rows)?;
-            let validated = table_pool
+            let validated = row_store
                 .validate_i64_indices(table_id, &raw_ids)
                 .map_err(to_py_err)?;
             TableIdsSource::Owned(Arc::from(validated))
@@ -1121,32 +1121,32 @@ impl PyGraphStager {
                 is_i32: ids_is_i32,
             }
         };
-        // Retain bounce buffers (and `ids_host` / captured slots when applicable) BEFORE detaching.
+        // Retain staging buffers (and `ids_host` / captured slots when applicable) BEFORE detaching.
         self.retain(keep_alive);
         let stager = Arc::clone(&self.inner);
-        // SAFETY: `bounce` (and `HostPtr` `ids_ptr` / captured slots) are retained in `keep_alive`
+        // SAFETY: `stage_buffers` (and `HostPtr` `ids_ptr` / captured slots) are retained in `keep_alive`
         // until `close()` synchronizes GPU work and drains callbacks; `dst_gpu_ptrs` are live.
         py.detach(move || unsafe {
-            let bounce = [
+            let stage_buffers = [
                 HostBufferSpan {
-                    ptr: bounce_ptrs.0 as *mut u8,
-                    nbytes: bounce_nbytes.0,
+                    ptr: stage_ptrs.0 as *mut u8,
+                    nbytes: stage_nbytes.0,
                 },
                 HostBufferSpan {
-                    ptr: bounce_ptrs.1 as *mut u8,
-                    nbytes: bounce_nbytes.1,
+                    ptr: stage_ptrs.1 as *mut u8,
+                    nbytes: stage_nbytes.1,
                 },
             ];
             stager.stage_table(
                 StreamHandle(stream),
                 StreamHandle(host_stream),
-                table_pool,
+                row_store,
                 table_id,
                 ids_source,
                 num_rows,
                 &dst_gpu_ptrs,
                 single_dma_nbytes,
-                bounce,
+                stage_buffers,
             )
         })
         .map_err(to_py_err)
@@ -1169,14 +1169,14 @@ impl PyGraphStager {
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
-    m.add_function(wrap_pyfunction!(py_default_host_budgets, m)?)?;
+    m.add_function(wrap_pyfunction!(py_default_ram_budgets, m)?)?;
     m.add_class::<PySliceIdentity>()?;
     m.add_class::<PyTensorSlice>()?;
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;
     m.add_class::<PyMappedHostBuffer>()?;
-    m.add_class::<PyHostStore>()?;
+    m.add_class::<PyWeightStore>()?;
     m.add_class::<PyGraphStager>()?;
-    m.add_class::<PyTablePool>()?;
+    m.add_class::<PyRowStore>()?;
     Ok(())
 }

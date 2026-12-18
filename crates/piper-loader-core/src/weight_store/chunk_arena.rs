@@ -1,4 +1,4 @@
-//! Layer 1: Chunked page-aligned slab allocator backing `HostStore`'s pinned
+//! Layer 1: Page-aligned chunked allocator backing `WeightStore`'s pinned
 //! and pageable host RAM arenas.
 
 use crate::error::Result;
@@ -15,25 +15,25 @@ pub(super) fn checked_align_span(nbytes: usize) -> Option<usize> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SlabSpan {
-    slab_idx: usize,
+pub(super) struct ChunkSpan {
+    chunk_idx: usize,
     offset: usize,
     alloc_len: usize,
 }
 
-impl SlabSpan {
+impl ChunkSpan {
     pub(super) const fn alloc_len(self) -> usize {
         self.alloc_len
     }
 }
 
-struct Slab {
+struct Chunk {
     region: AlignedRegion,
     free_list: Vec<(usize, usize)>, // sorted (offset, len)
     used_bytes: usize,
 }
 
-impl Slab {
+impl Chunk {
     fn new(region: AlignedRegion) -> Self {
         let cap = region.len();
         Self {
@@ -83,37 +83,37 @@ impl Slab {
 
     fn ptr_at(&self, offset: usize) -> *const u8 {
         debug_assert!(offset <= self.region.len());
-        // SAFETY: All `SlabSpan` offsets are allocated within `[0, self.region.len())`.
+        // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.len())`.
         unsafe { self.region.as_ptr().add(offset) }
     }
 
     fn mut_ptr_at(&mut self, offset: usize) -> *mut u8 {
         debug_assert!(offset <= self.region.len());
-        // SAFETY: All `SlabSpan` offsets are allocated within `[0, self.region.len())`.
+        // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.len())`.
         unsafe { self.region.as_mut_ptr().add(offset) }
     }
 }
 
-pub(super) struct SlabArena {
+pub(super) struct ChunkArena {
     pinned: bool,
     max_bytes: usize,
-    slab_bytes: usize,
-    slabs: Vec<Option<Slab>>,
+    chunk_bytes: usize,
+    chunks: Vec<Option<Chunk>>,
     reserved_bytes: usize,
     used_bytes: usize,
 }
 
-impl SlabArena {
-    pub(super) fn new(pinned: bool, max_bytes: usize, aligned_slab_bytes: usize) -> Self {
+impl ChunkArena {
+    pub(super) fn new(pinned: bool, max_bytes: usize, aligned_chunk_bytes: usize) -> Self {
         debug_assert!(
-            aligned_slab_bytes >= SPAN_ALIGNMENT
-                && aligned_slab_bytes.is_multiple_of(SPAN_ALIGNMENT)
+            aligned_chunk_bytes >= SPAN_ALIGNMENT
+                && aligned_chunk_bytes.is_multiple_of(SPAN_ALIGNMENT)
         );
         Self {
             pinned,
             max_bytes,
-            slab_bytes: aligned_slab_bytes,
-            slabs: Vec::new(),
+            chunk_bytes: aligned_chunk_bytes,
+            chunks: Vec::new(),
             reserved_bytes: 0,
             used_bytes: 0,
         }
@@ -135,19 +135,19 @@ impl SlabArena {
         self.max_bytes = max_bytes;
     }
 
-    /// Allocate from already-reserved slabs without invoking any OS or GPU APIs.
-    pub(super) fn try_alloc_existing(&mut self, nbytes: usize) -> Option<SlabSpan> {
+    /// Allocate from already-reserved chunks without invoking any OS or GPU APIs.
+    pub(super) fn try_alloc_existing(&mut self, nbytes: usize) -> Option<ChunkSpan> {
         let aligned_len = checked_align_span(nbytes)?;
         if aligned_len > self.max_bytes {
             return None;
         }
-        for (idx, maybe_slab) in self.slabs.iter_mut().enumerate() {
-            if let Some(slab) = maybe_slab
-                && let Some(off) = slab.alloc(aligned_len)
+        for (idx, maybe_chunk) in self.chunks.iter_mut().enumerate() {
+            if let Some(chunk) = maybe_chunk
+                && let Some(off) = chunk.alloc(aligned_len)
             {
                 self.used_bytes += aligned_len;
-                return Some(SlabSpan {
-                    slab_idx: idx,
+                return Some(ChunkSpan {
+                    chunk_idx: idx,
                     offset: off,
                     alloc_len: aligned_len,
                 });
@@ -156,95 +156,95 @@ impl SlabArena {
         None
     }
 
-    /// Compute the capacity of a fresh slab if `max_bytes - reserved_bytes` can fit `nbytes`.
-    pub(super) fn planned_new_slab_cap(&self, nbytes: usize) -> Option<usize> {
+    /// Compute the capacity of a fresh chunk if `max_bytes - reserved_bytes` can fit `nbytes`.
+    pub(super) fn planned_new_chunk_cap(&self, nbytes: usize) -> Option<usize> {
         let aligned_len = checked_align_span(nbytes)?;
         let page = os_page_size().max(SPAN_ALIGNMENT);
         let max_len = (isize::MAX as usize) - (page - 1);
         if aligned_len > max_len {
             return None;
         }
-        let min_slab = align_up(aligned_len, page);
-        if min_slab > self.max_bytes {
+        let min_chunk = align_up(aligned_len, page);
+        if min_chunk > self.max_bytes {
             return None;
         }
         let remaining = self.max_bytes.saturating_sub(self.reserved_bytes);
-        if remaining < min_slab {
+        if remaining < min_chunk {
             return None;
         }
         Some(align_down(
-            self.slab_bytes.max(min_slab).min(remaining),
+            self.chunk_bytes.max(min_chunk).min(remaining),
             page,
         ))
     }
 
-    /// Install an externally allocated (and possibly pinned) slab into this arena.
+    /// Install an externally allocated (and possibly pinned) chunk into this arena.
     ///
     /// Returns `Some(region)` if `max_bytes` shrank concurrently so the caller drops
-    /// `region` (`host_unregister`) strictly outside `HostStore.cache`.
-    pub(super) fn install_slab(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
+    /// `region` (`host_unregister`) strictly outside `WeightStore.cache`.
+    pub(super) fn install_chunk(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
         let actual_cap = region.len();
         if self.reserved_bytes.saturating_add(actual_cap) > self.max_bytes {
             return Some(region);
         }
-        let slab = Slab::new(region);
-        if let Some(empty_idx) = self.slabs.iter().position(Option::is_none) {
-            self.slabs[empty_idx] = Some(slab);
+        let chunk = Chunk::new(region);
+        if let Some(empty_idx) = self.chunks.iter().position(Option::is_none) {
+            self.chunks[empty_idx] = Some(chunk);
         } else {
-            self.slabs.push(Some(slab));
+            self.chunks.push(Some(chunk));
         }
         self.reserved_bytes += actual_cap;
         None
     }
 
-    /// Allocate a span in a pageable arena, creating a fresh OS-allocated slab if needed.
+    /// Allocate a span in a pageable arena, creating a fresh OS-allocated chunk if needed.
     /// Never calls any GPU runtime API (`!self.pinned`).
-    pub(super) fn try_alloc_pageable(&mut self, nbytes: usize) -> Result<Option<SlabSpan>> {
+    pub(super) fn try_alloc_pageable(&mut self, nbytes: usize) -> Result<Option<ChunkSpan>> {
         debug_assert!(!self.pinned);
         if let Some(span) = self.try_alloc_existing(nbytes) {
             return Ok(Some(span));
         }
-        let Some(new_cap) = self.planned_new_slab_cap(nbytes) else {
+        let Some(new_cap) = self.planned_new_chunk_cap(nbytes) else {
             return Ok(None);
         };
         let region = AlignedRegion::allocate(new_cap)?;
-        let _ = self.install_slab(region);
+        let _ = self.install_chunk(region);
         Ok(self.try_alloc_existing(nbytes))
     }
 
-    pub(super) fn free(&mut self, span: SlabSpan) {
-        if let Some(Some(slab)) = self.slabs.get_mut(span.slab_idx) {
-            slab.free(span.offset, span.alloc_len);
+    pub(super) fn free(&mut self, span: ChunkSpan) {
+        if let Some(Some(chunk)) = self.chunks.get_mut(span.chunk_idx) {
+            chunk.free(span.offset, span.alloc_len);
             self.used_bytes = self.used_bytes.saturating_sub(span.alloc_len);
         }
     }
 
-    /// Detach all empty slabs into `retired` so callers drop them (`host_unregister`)
-    /// strictly outside `HostStore.cache`.
-    pub(super) fn trim_empty_slabs(&mut self, retired: &mut Vec<AlignedRegion>) {
-        for slot in &mut self.slabs {
-            if let Some(slab) = slot
-                && slab.used_bytes == 0
+    /// Detach all empty chunks into `retired` so callers drop them (`host_unregister`)
+    /// strictly outside `WeightStore.cache`.
+    pub(super) fn trim_empty_chunks(&mut self, retired: &mut Vec<AlignedRegion>) {
+        for entry in &mut self.chunks {
+            if let Some(chunk) = entry
+                && chunk.used_bytes == 0
             {
-                self.reserved_bytes = self.reserved_bytes.saturating_sub(slab.region.len());
-                if let Some(removed) = slot.take() {
+                self.reserved_bytes = self.reserved_bytes.saturating_sub(chunk.region.len());
+                if let Some(removed) = entry.take() {
                     retired.push(removed.region);
                 }
             }
         }
     }
 
-    pub(super) fn ptr(&self, span: SlabSpan) -> *const u8 {
-        self.slabs[span.slab_idx]
+    pub(super) fn ptr(&self, span: ChunkSpan) -> *const u8 {
+        self.chunks[span.chunk_idx]
             .as_ref()
-            .expect("live slab")
+            .expect("live chunk")
             .ptr_at(span.offset)
     }
 
-    pub(super) fn mut_ptr(&mut self, span: SlabSpan) -> *mut u8 {
-        self.slabs[span.slab_idx]
+    pub(super) fn mut_ptr(&mut self, span: ChunkSpan) -> *mut u8 {
+        self.chunks[span.chunk_idx]
             .as_mut()
-            .expect("live slab")
+            .expect("live chunk")
             .mut_ptr_at(span.offset)
     }
 }

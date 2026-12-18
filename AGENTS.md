@@ -16,7 +16,7 @@ Match rigor to blast radius across three layers:
 
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
   (`crates/piper-loader-core/src/{safetensors,direct_io,gpu_ffi,host_memory,ticket_ring}.rs`,
-  `crates/piper-loader-core/src/host_store/`, `src/lib.rs`, `Cargo.toml`,
+  `crates/piper-loader-core/src/weight_store/`, `src/lib.rs`, `Cargo.toml`,
   `pyproject.toml`): enforce single-boundary
   validation on untrusted checkpoints (header size, JSON depth, path/symlink
   containment, `FileFingerprint` mutation checks), document exact safety
@@ -38,7 +38,7 @@ Pause and discuss tradeoffs with the user before:
 
 - re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
   Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
-- widening `HostStore`, `ModelLoader`, `PageCache`, or
+- widening `WeightStore`, `ModelLoader`, `StateCache`, or
   `CollectiveGroup` to accommodate one architecture's quirk,
 - adding dual runtime implementations or duplicating validation already owned by
   `piper-kernels` or PyTorch,
@@ -59,18 +59,18 @@ Pause and discuss tradeoffs with the user before:
 - **Single wheel per OS, zero GPU SDK at build time:** Dynamically load
   `cudart` / `amdhip64` at runtime on Linux and Windows; never link CUDA/ROCm
   toolkits at compile time. Preserve Rust MSRV `1.88` (`edition = "2024"`).
-- **DMA & slot lifetimes:** Never overwrite a GPU slot until its
-  `last_reader_ticket` has completed on the copy stream. Never evict, unpin, or
-  free a pinned/pageable host slab or `MappedHostBuffer` while any GPU kernel
-  or async H2D DMA referencing it may still be in flight.
-- **CUDA/HIP Graph safety:** `stream_slices()`, `PageCache.put()` / `fetch()`,
-  and `ModelLoader` `stream()` / `use()` capture paths must perform zero host
-  syncs during capture/replay. Never call `stream_query` or drop
+- **DMA & buffer lifetimes:** Never overwrite a GPU streaming buffer or slot
+  until its `last_reader_ticket` has completed on the copy stream. Never evict,
+  unpin, or free a pinned/pageable host chunk or `MappedHostBuffer` while any
+  GPU kernel or async H2D DMA referencing it may still be in flight.
+- **CUDA/HIP Graph safety:** `stream_slices()`, `StateCache.put()` / `fetch()`,
+  and `ModelLoader` `stream_blocks()` / `use_block()` capture paths must perform
+  zero host syncs during capture/replay. Never call `stream_query` or drop
   `MappedHostBuffer` handles while a stream is capturing
   (`hipHostFree`/`cudaFreeHost` invalidates capture).
 - **Step-boundary mutations:** `ModelLoader.unload()` / `load()` /
-  `set_vram_bytes()` / `rebalance()` / `reset_scores()`, `PageCache.unload()` /
-  `PageCache.load()`, `HostStore.set_budgets()`, and `CollectiveGroup.reset()`
+  `set_vram_bytes()` / `rebalance()` / `reset_scores()`, `StateCache.unload()` /
+  `StateCache.load()`, `WeightStore.set_budgets()`, and `CollectiveGroup.reset()`
   are step-boundary operations that synchronize in-flight GPU work before
   mutating or freeing backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers

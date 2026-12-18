@@ -166,8 +166,8 @@ impl TicketRing {
 
             // If this ring slot still holds an older uncompleted ticket, drain it first.
             // Release `self.inner` before blocking `event_synchronize`: `RamCache` calls
-            // `is_complete()` under `HostStore::cache.lock()`, and a `GraphStager`
-            // Host-Node callback on `stream` acquires `HostStore::cache.lock()`.
+            // `is_complete()` under `WeightStore::cache.lock()`, and a `GraphStager`
+            // Host-Node callback on `stream` acquires `WeightStore::cache.lock()`.
             let prev_ticket = guard.entries[idx].ticket;
             if prev_ticket > guard.completed_ticket
                 && !guard.entries[idx].completed
