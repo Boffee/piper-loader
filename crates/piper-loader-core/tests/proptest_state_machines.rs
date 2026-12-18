@@ -826,7 +826,7 @@ proptest! {
         prop_assert_eq!(st.pinned_reserved_bytes, 0);
         prop_assert_eq!(st.pageable_used_bytes, 0);
         prop_assert_eq!(st.pageable_reserved_bytes, 0);
-        prop_assert_eq!(st.io_buffer_bytes, 0);
+        prop_assert_eq!(st.io_buffer_reserved_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {
             let got = read_weight_cpu(&store, *id, expected.len());

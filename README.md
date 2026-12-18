@@ -21,7 +21,7 @@ online LoRA hot-swapping for **Piper Engine**.
   - **Direct NVMe + I/O Buffer Ring:** Multi-threaded `O_DIRECT` /
     `FILE_FLAG_NO_BUFFERING` reads streamed through sticky pre-pinned I/O buffers.
 - **Two unified GPU memory primitives:**
-  - `ModelLoader` + `stream_blocks(blocks, loader, next=...)` /
+  - `ModelLoader` + `stream_blocks(blocks, loader, prefetch=...)` /
     `use_block(module, loader)` / `stream_slices(module, loader, ids)` /
     `stream_rows(tables, loader, ids)` / `lookup_rows(table, loader, ids)` —
     unified read-only `nn.Module` weight loader covering resident weights,

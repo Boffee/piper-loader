@@ -12,44 +12,49 @@ All notable changes to Piper Loader are documented here.
   - **`WeightStore`** (formerly `HostStore`): renamed `HostStore` →
     `WeightStore`, `HostStoreStats` → `WeightStoreStats`, `default_host_budgets`
     → `default_ram_budgets`, `slab_bytes` → `chunk_bytes`, `bounce_slots` →
-    `num_io_buffers`, `bounce_slot_bytes` / `bounce_bytes` → `io_buffer_bytes`,
-    and `pinned_entries` / `pageable_entries` → `num_pinned_entries` /
-    `num_pageable_entries`.
+    `num_io_buffers`, `bounce_slot_bytes` → `io_buffer_bytes`,
+    `bounce_bytes` → `io_buffer_reserved_bytes`, and `pinned_entries` /
+    `pageable_entries` → `num_pinned_entries` / `num_pageable_entries`.
   - **`StateCache`** (formerly `PageCache`): renamed `PageCache` → `StateCache`,
     `PageStaging` (`slab`) → `StateBuffer` (`buffer`), `allocate_staging(num_pages=...)`
     → `allocate_buffer(num_entries=...)`, `max_pages` → `max_entries`,
-    `record_stride` → `entry_bytes`, and `fetch(ids)` / `put(ids, ...)`.
+    `record_stride` → `entry_bytes`, `host_bytes` → `ram_bytes`, and
+    `fetch(ids)` / `put(ids, ...)`.
   - **`ModelLoader`:** renamed `host=` → `store=`, `offload=` →
     `offload_blocks=`, `streaming_slots_per_layout=` → `num_block_buffers=`,
     `max_active=` → `max_active_slices=`, `pinned_slices=` → `resident_slices=`,
     `pinned_block_count` / `streamed_block_count` → `num_resident_blocks` /
     `num_streamed_blocks`, `stats` (`ModelLoaderStats`) → `block_stats`
-    (`BlockStats`), `stream()` / `use()` → `stream_blocks()` / `use_block()`,
-    and `TableStats` `pinned_tables` / `streamed_tables` / `open_files` →
-    `num_resident_tables` / `num_streamed_tables` / `num_open_files`.
+    (`BlockStats`), `stream(..., next=...)` / `use()` →
+    `stream_blocks(..., prefetch=...)` / `use_block()`, removed redundant
+    `resident_bytes` (use `min_vram_bytes` / `full_vram_bytes` / `vram_bytes`),
+    and renamed `TableStats` `pinned_tables` / `streamed_tables` / `open_files`
+    / `cache_capacity_rows` / `cache_cached_rows` → `num_resident_tables` /
+    `num_streamed_tables` / `num_open_files` / `max_cached_rows` /
+    `num_cached_rows`.
   - **Internal modules:** aligned Rust (`weight_store/`, `chunk_arena.rs`,
     `io_ring.rs`, `row_store.rs`) and Python (`weight_store.py`, `state_cache.py`,
     `_quantized.py`, `_blocks.py`, `_slices.py`, `_tables.py`, strict leading `_`
     on internal helpers/classes).
-- **Breaking (`TicketRing` / `HostStore` / `ModelLoader`):** Moved per-device
-  `TicketRing` ownership inside Rust `HostStore`, removed `TicketRing` and
-  `tickets=` from the public Python API (`ModelLoader`, `HostStore`, `_core`),
-  and narrowed `HostStore` to a pure resource-manager public API (`__init__`,
-  `runtime`, `set_budgets`, `clear_idle`, `stats`) (#80):
-  - `HostStore` lazily creates and retains one `TicketRing` per GPU device
-    index for its lifetime so multiple loaders sharing a `HostStore` reuse one
+- **Breaking (`TicketRing` / `WeightStore` / `ModelLoader`):** Moved per-device
+  `TicketRing` ownership inside Rust `WeightStore` (formerly `HostStore`),
+  removed `TicketRing` and `tickets=` from the public Python API (`ModelLoader`,
+  `WeightStore`, `_core`), and narrowed `WeightStore` to a pure resource-manager
+  public API (`__init__`, `runtime`, `set_budgets`, `clear_idle`, `stats`) (#80, #81):
+  - `WeightStore` lazily creates and retains one `TicketRing` per GPU device
+    index for its lifetime so multiple loaders sharing a `WeightStore` reuse one
     monotonic event ring per GPU automatically without caller plumbing.
   - Low-level weight registration, CPU reads, and raw GPU DMA/ticket transfer
     methods (`register`, `register_cached`, `register_packed_record`,
     `unregister`, `read_cpu_tensor`, `read_cpu_region`, `transfer_batch_to_gpu`,
-    `transfer_region_to_gpu`, `sync_ticket`) are now internal to `HostStore`;
+    `transfer_region_to_gpu`, `sync_ticket`) are now internal to `WeightStore`;
     `transfer_to_gpu` and Rust `read_cpu_bytes` / `sync_device` were removed.
   - `ModelLoader` tracks and drains only its own per-stream pending tickets on
     step-boundary quiesce and GC teardown instead of calling `sync_all()` across
     other loaders sharing the same GPU, and lazily creates CUDA streaming
     copy/host streams only when blocks or tables actually spill off-GPU.
   - Moved `PackedRecord` layout/overlap validation to a single registration
-    boundary in Rust `HostStore::register_weight()`, eliminated redundant
+    boundary in Rust `WeightStore::register_weight()`, eliminated redundant
     staging/copy passes in `bytes_to_cpu_tensor` and `_read_cpu_tensor`, and
     batched quantized adapter GPU transfers.
 

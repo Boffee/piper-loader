@@ -58,8 +58,8 @@ class TableStats:
     num_resident_tables: int
     num_streamed_tables: int
     num_open_files: int
-    cache_capacity_rows: int
-    cache_cached_rows: int
+    max_cached_rows: int
+    num_cached_rows: int
     cache_hits: int
     cache_misses: int
     cache_evictions: int
@@ -499,8 +499,8 @@ class _TableLoader:
             num_resident_tables=self.num_resident_tables,
             num_streamed_tables=self.num_streamed_tables,
             num_open_files=raw["num_open_files"],
-            cache_capacity_rows=raw["cache_capacity_rows"],
-            cache_cached_rows=raw["cache_cached_rows"],
+            max_cached_rows=raw["max_cached_rows"],
+            num_cached_rows=raw["num_cached_rows"],
             cache_hits=raw["cache_hits"],
             cache_misses=raw["cache_misses"],
             cache_evictions=raw["cache_evictions"],

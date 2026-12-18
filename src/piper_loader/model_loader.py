@@ -496,10 +496,6 @@ class ModelLoader:
     # --- Pre-load sizing and status properties ------------------------------
 
     @property
-    def resident_bytes(self) -> int:
-        return self._blocks.resident_bytes
-
-    @property
     def full_vram_bytes(self) -> int:
         return (
             self._blocks.full_vram_bytes
@@ -942,7 +938,7 @@ def _normalize_module_targets(
         if not allow_module_list:
             raise TypeError(
                 f"{label} does not accept nn.ModuleList directly; pass a "
-                "list/tuple of modules (e.g. [blocks[0], other]) or use stream_blocks(..., next=blocks)."
+                "list/tuple of modules (e.g. [blocks[0], other]) or use stream_blocks(..., prefetch=blocks)."
             )
         return (raw[0],) if len(raw) > 0 else ()
     if isinstance(raw, nn.Module):
@@ -979,7 +975,7 @@ def use_block(
 
     `prefetch` may be a single `nn.Module` or an explicit sequence (e.g. `list`/`tuple`)
     of modules to best-effort prefetch in order without evicting earlier targets in the
-    same call. `nn.ModuleList` is rejected to avoid ambiguity with `stream_blocks(..., next=...)`.
+    same call. `nn.ModuleList` is rejected to avoid ambiguity with `stream_blocks(..., prefetch=...)`.
     """
     prefetch_mods = _normalize_module_targets(
         prefetch, label="use_block(..., prefetch=...)", allow_module_list=False
@@ -995,12 +991,12 @@ def stream_blocks[T: nn.Module](
     blocks: Iterable[T],
     loader: ModelLoader | None,
     *,
-    next: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None,  # noqa: A002
+    prefetch: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None,
     cache_in_ram: bool = True,
 ) -> Iterator[T]:
     """Yield `blocks` in order, staging non-resident blocks and prefetching the next."""
     tail_targets = _normalize_module_targets(
-        next, label="stream_blocks(..., next=...)", allow_module_list=True, first_only=True
+        prefetch, label="stream_blocks(..., prefetch=...)", allow_module_list=True, first_only=True
     )
     tail_prefetch = tail_targets[0] if tail_targets else None
     if loader is None:

@@ -109,7 +109,7 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     def _run_model(m: _MiniDit, inp: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
         with use_block(m.embed, loader):
             h = m.embed(inp)
-        for blk in stream_blocks(m.blocks, loader, next=m.head):
+        for blk in stream_blocks(m.blocks, loader, prefetch=m.head):
             h = torch.relu(blk(h))
         with use_block(m.head, loader):
             return m.head(h)

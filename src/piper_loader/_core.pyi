@@ -206,8 +206,8 @@ class GraphStager:
 class _RowStoreStatsDict(TypedDict):
     num_tables: int
     num_open_files: int
-    cache_capacity_rows: int
-    cache_cached_rows: int
+    max_cached_rows: int
+    num_cached_rows: int
     cache_hits: int
     cache_misses: int
     cache_evictions: int

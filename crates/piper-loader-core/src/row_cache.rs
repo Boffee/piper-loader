@@ -12,8 +12,8 @@ const MIN_META_BYTES_PER_ROW: usize = 19;
 /// Observable statistics for [`S3FifoRowCache`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RowCacheStats {
-    pub capacity_rows: usize,
-    pub cached_rows: usize,
+    pub max_cached_rows: usize,
+    pub num_cached_rows: usize,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -449,8 +449,8 @@ impl S3FifoRowCache {
     #[must_use]
     pub fn stats(&self) -> RowCacheStats {
         RowCacheStats {
-            capacity_rows: self.capacity,
-            cached_rows: self.filled,
+            max_cached_rows: self.capacity,
+            num_cached_rows: self.filled,
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -481,7 +481,7 @@ mod tests {
         let zero_rows = S3FifoRowCache::try_new(128, 64 * 1024, 0).unwrap();
         assert!(!zero_rows.is_enabled());
         let clamped = S3FifoRowCache::try_new(128, 64 * 1024, 5).unwrap();
-        assert_eq!(clamped.stats().capacity_rows, 5);
+        assert_eq!(clamped.stats().max_cached_rows, 5);
 
         // Tiny budget smaller than 1 row + metadata disables cleanly instead of overshooting.
         let too_small = S3FifoRowCache::try_new(128, 128, usize::MAX).unwrap();
@@ -491,7 +491,7 @@ mod tests {
         // and compact flat index uses <= 20 B/row metadata on 128-B rows (>85% payload density).
         let budget = 64 * 1024;
         let bounded = S3FifoRowCache::try_new(128, budget, usize::MAX).unwrap();
-        let cap = bounded.stats().capacity_rows;
+        let cap = bounded.stats().max_cached_rows;
         assert!(cap > 430);
         assert!(estimated_total_bytes(cap, 128).unwrap() <= budget);
         assert!(estimated_total_bytes(cap + 1, 128).unwrap() > budget);
@@ -499,7 +499,7 @@ mod tests {
         // Single-slot cache.
         let one_budget = estimated_total_bytes(1, 16).unwrap();
         let mut one = S3FifoRowCache::try_new(16, one_budget, usize::MAX).unwrap();
-        assert_eq!(one.stats().capacity_rows, 1);
+        assert_eq!(one.stats().max_cached_rows, 1);
         one.insert(7, &row_data(7, 16));
         assert!(one.get_copy(7, &mut buf) && buf == row_data(7, 16).as_slice());
         one.insert(8, &row_data(8, 16));
@@ -508,7 +508,7 @@ mod tests {
         // 12 slots -> small=3 (25%), main=9 (75%).
         let twelve_budget = estimated_total_bytes(12, 32).unwrap();
         let mut cache = S3FifoRowCache::try_new(32, twelve_budget, usize::MAX).unwrap();
-        assert_eq!(cache.stats().capacity_rows, 12);
+        assert_eq!(cache.stats().max_cached_rows, 12);
         assert_eq!((cache.small_cap, cache.main_cap), (3, 9));
 
         let mut b32 = [0u8; 32];
@@ -542,7 +542,7 @@ mod tests {
             );
             assert_eq!(b32, row_data(k, 32).as_slice());
         }
-        assert_eq!(cache.stats().cached_rows, 11);
+        assert_eq!(cache.stats().num_cached_rows, 11);
     }
 
     #[test]
@@ -551,7 +551,7 @@ mod tests {
         for target_cap in [1usize, 2, 3, 5, 16, 64] {
             let budget = estimated_total_bytes(target_cap, 16).unwrap();
             let mut cache = S3FifoRowCache::try_new(16, budget, usize::MAX).unwrap();
-            assert_eq!(cache.stats().capacity_rows, target_cap);
+            assert_eq!(cache.stats().max_cached_rows, target_cap);
             let init_buckets_cap = cache.storage.as_ref().unwrap().buckets.capacity();
             let mut ref_data: HashMap<u64, Vec<u8>> = HashMap::new();
             let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (target_cap as u64);
@@ -573,7 +573,7 @@ mod tests {
             let st = cache.storage.as_ref().unwrap();
             assert_eq!(st.buckets.capacity(), init_buckets_cap);
             let occupied = st.buckets.iter().filter(|&&s| s != EMPTY_SLOT).count();
-            assert_eq!(occupied, cache.stats().cached_rows);
+            assert_eq!(occupied, cache.stats().num_cached_rows);
             assert_eq!(st.small.len() + st.main.len(), occupied);
             for &slot in st.small.iter().chain(st.main.iter()) {
                 let k = st.keys[slot as usize];
@@ -596,11 +596,11 @@ mod tests {
             cache.insert(k, &row_data(k, 32));
             assert!(cache.get_copy(k, &mut buf) && buf == row_data(k, 32).as_slice());
         }
-        assert_eq!(cache.stats().cached_rows, 6);
+        assert_eq!(cache.stats().num_cached_rows, 6);
 
         cache.clear();
-        assert_eq!(cache.stats().capacity_rows, 8);
-        assert_eq!(cache.stats().cached_rows, 0);
+        assert_eq!(cache.stats().max_cached_rows, 8);
+        assert_eq!(cache.stats().num_cached_rows, 0);
         assert!(cache.storage.is_none());
         let misses_before = cache.stats().misses;
         assert!(!cache.get_copy(3, &mut buf));
@@ -612,7 +612,7 @@ mod tests {
             cache.insert(k, &row_data(k, 32));
             assert!(cache.get_copy(k, &mut buf) && buf == row_data(k, 32).as_slice());
         }
-        assert_eq!(cache.stats().cached_rows, 6);
+        assert_eq!(cache.stats().num_cached_rows, 6);
         for k in 10..16u64 {
             assert!(cache.get_copy(k, &mut buf));
             assert_eq!(buf, row_data(k, 32).as_slice());
@@ -623,7 +623,7 @@ mod tests {
             cache.insert_with(99, |_| panic!("boom"));
         }));
         assert!(panicked.is_err());
-        assert_eq!(cache.stats().cached_rows, 0);
+        assert_eq!(cache.stats().num_cached_rows, 0);
         assert!(cache.storage.is_none());
         cache.insert(42, &row_data(42, 32));
         assert!(cache.get_copy(42, &mut buf) && buf == row_data(42, 32).as_slice());
@@ -676,7 +676,7 @@ mod tests {
         ) {
             let mut cache =
                 S3FifoRowCache::try_new(row_bytes, max_bytes, key_space as usize).expect("try_new");
-            let cap = cache.stats().capacity_rows;
+            let cap = cache.stats().max_cached_rows;
             proptest::prop_assert_eq!(cache.is_enabled(), cap > 0);
             let mut prev_evictions = 0u64;
             let mut prev_lookups = 0u64;
@@ -706,7 +706,7 @@ mod tests {
                         cache.insert(key, &expected);
                         let after = cache.stats();
                         if cache.is_enabled() {
-                            proptest::prop_assert!(after.cached_rows >= before.cached_rows);
+                            proptest::prop_assert!(after.num_cached_rows >= before.num_cached_rows);
                             if verify_immediate {
                                 let hit = cache.get_copy(key, &mut dst);
                                 prev_lookups += 1;
@@ -717,8 +717,8 @@ mod tests {
                     }
                 }
                 let st = cache.stats();
-                proptest::prop_assert_eq!(st.capacity_rows, cap);
-                proptest::prop_assert!(st.cached_rows <= st.capacity_rows);
+                proptest::prop_assert_eq!(st.max_cached_rows, cap);
+                proptest::prop_assert!(st.num_cached_rows <= st.max_cached_rows);
                 proptest::prop_assert!(st.evictions >= prev_evictions);
                 prev_evictions = st.evictions;
                 proptest::prop_assert_eq!(st.hits + st.misses, prev_lookups);

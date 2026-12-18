@@ -212,7 +212,7 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     assert_eq!(store.stats().num_pinned_entries, 1);
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
-    assert!(store.stats().io_buffer_bytes > 0);
+    assert!(store.stats().io_buffer_reserved_bytes > 0);
 
     let syncs_before = gpu.stats().event_syncs;
     transfer_into(&store, wc, &mut dst0, StreamHandle(10), Some(0), false).unwrap();
@@ -763,7 +763,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
             "expected <= 6 coalesced H2D calls, got {h2d_used}"
         );
         if max_pinned == 0 {
-            assert_eq!(store.stats().io_buffer_bytes, 0);
+            assert_eq!(store.stats().io_buffer_reserved_bytes, 0);
         }
 
         // Verify every small packed item + zeroed internal/inter-item padding.
@@ -929,7 +929,7 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
         .unwrap();
     let mut tmp = vec![0u8; 256];
     transfer_into(&store2, w_hot, &mut tmp, StreamHandle(1), None, true).unwrap();
-    assert_eq!(store2.stats().io_buffer_bytes, 0);
+    assert_eq!(store2.stats().io_buffer_reserved_bytes, 0);
     let mut dst_hot = vec![0u8; 256];
     transfer_region_into(
         &store2,
@@ -941,7 +941,7 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     )
     .unwrap();
     assert_eq!(dst_hot, vec![0x77u8; 256]);
-    assert_eq!(store2.stats().io_buffer_bytes, 0);
+    assert_eq!(store2.stats().io_buffer_reserved_bytes, 0);
 
     // Overflowing IoBufferRing config must fail cleanly with InvalidArgument (never wrap).
     let store_ovf = WeightStore::new(
@@ -1226,7 +1226,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
         } else {
             assert_eq!(st1.num_pinned_entries, 0);
             assert_eq!(st1.num_pageable_entries, 3);
-            assert_eq!(st1.io_buffer_bytes, 0);
+            assert_eq!(st1.io_buffer_reserved_bytes, 0);
         }
 
         region.fill(0x55);

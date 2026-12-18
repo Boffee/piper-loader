@@ -355,19 +355,19 @@ class _BlockLoader:
     # --- Sizing and status --------------------------------------------------
 
     @property
-    def resident_bytes(self) -> int:
+    def base_vram_bytes(self) -> int:
         return 0 if self._resident_unit is None else self._resident_unit.gpu_bytes
 
     def vram_for(self, pinned_count: int) -> int:
         return (
-            self.resident_bytes
+            self.base_vram_bytes
             + sum(u.gpu_bytes for u in self._offload_units[:pinned_count])
             + _streaming_bytes(self._offload_units[pinned_count:], self._num_block_buffers)
         )
 
     @property
     def full_vram_bytes(self) -> int:
-        return self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
+        return self.base_vram_bytes + sum(u.gpu_bytes for u in self._offload_units)
 
     @property
     def min_vram_bytes(self) -> int:
@@ -427,7 +427,7 @@ class _BlockLoader:
 
     def plan_resident_count(self, block_budget: int) -> int:
         n = len(self._offload_units)
-        pinned_bytes = self.resident_bytes + sum(u.gpu_bytes for u in self._offload_units)
+        pinned_bytes = self.base_vram_bytes + sum(u.gpu_bytes for u in self._offload_units)
         if pinned_bytes <= block_budget:
             return n
         for cand in range(n - 1, -1, -1):

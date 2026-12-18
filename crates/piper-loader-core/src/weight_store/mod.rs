@@ -181,7 +181,7 @@ pub struct WeightStoreStats {
     pub pinned_reserved_bytes: usize,
     pub pageable_used_bytes: usize,
     pub pageable_reserved_bytes: usize,
-    pub io_buffer_bytes: usize,
+    pub io_buffer_reserved_bytes: usize,
     pub max_pinned_bytes: usize,
     pub max_pageable_bytes: usize,
     pub num_pinned_entries: usize,
@@ -386,8 +386,8 @@ impl WeightStore {
     /// Return current memory accounting and hit/miss counters.
     #[must_use]
     pub fn stats(&self) -> WeightStoreStats {
-        let io_buffer_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
-        self.cache.lock().stats(io_buffer_bytes)
+        let io_buffer_reserved_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
+        self.cache.lock().stats(io_buffer_reserved_bytes)
     }
 
     /// Transfer `weight_id` asynchronously into GPU address `dst_gpu` on `stream`.

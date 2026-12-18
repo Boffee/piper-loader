@@ -676,7 +676,7 @@ impl PyWeightStore {
         d.set_item("pinned_reserved_bytes", st.pinned_reserved_bytes)?;
         d.set_item("pageable_used_bytes", st.pageable_used_bytes)?;
         d.set_item("pageable_reserved_bytes", st.pageable_reserved_bytes)?;
-        d.set_item("io_buffer_bytes", st.io_buffer_bytes)?;
+        d.set_item("io_buffer_reserved_bytes", st.io_buffer_reserved_bytes)?;
         d.set_item("max_pinned_bytes", st.max_pinned_bytes)?;
         d.set_item("max_pageable_bytes", st.max_pageable_bytes)?;
         d.set_item("num_pinned_entries", st.num_pinned_entries)?;
@@ -865,8 +865,8 @@ impl PyRowStore {
         let d = PyDict::new(py);
         d.set_item("num_tables", st.num_tables)?;
         d.set_item("num_open_files", st.num_open_files)?;
-        d.set_item("cache_capacity_rows", st.cache.capacity_rows)?;
-        d.set_item("cache_cached_rows", st.cache.cached_rows)?;
+        d.set_item("max_cached_rows", st.cache.max_cached_rows)?;
+        d.set_item("num_cached_rows", st.cache.num_cached_rows)?;
         d.set_item("cache_hits", st.cache.hits)?;
         d.set_item("cache_misses", st.cache.misses)?;
         d.set_item("cache_evictions", st.cache.evictions)?;

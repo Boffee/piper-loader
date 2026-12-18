@@ -31,13 +31,13 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
     }
     cache = StateCache(specs, max_active=4, device="cpu")
     assert not cache.is_loaded and not cache.is_offloaded
-    assert cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert cache.vram_bytes == 0 and cache.ram_bytes == 0
     with pytest.raises(RuntimeError, match="not loaded"):
         cache.fetch(torch.tensor([0], dtype=torch.int32))
     assert cache.load(vram_bytes=None) is cache
     assert cache.is_loaded and not cache.is_offloaded
     assert cache.max_entries == 8 and cache.num_vram_slots == 8
-    assert cache.host_bytes == 0
+    assert cache.ram_bytes == 0
     assert cache.slot_map.tolist() == list(range(8))
 
     # Staging zero-copy put + sentinel -1 must NOT clobber page 0!
@@ -68,7 +68,7 @@ def test_page_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
     with StateCache(t_specs, max_active=2, device="cpu").load() as t_cache:
         pool = TrellisKVPagePool.from_tensors(**t_cache.views, head_dim=128)
         assert pool.num_pages == 6 and pool.page_tokens == 16
-    assert not t_cache.is_loaded and t_cache.vram_bytes == 0 and t_cache.host_bytes == 0
+    assert not t_cache.is_loaded and t_cache.vram_bytes == 0 and t_cache.ram_bytes == 0
 
 
 def test_page_cache_preserve_discard_reset_and_context_cpu() -> None:
@@ -88,35 +88,35 @@ def test_page_cache_preserve_discard_reset_and_context_cpu() -> None:
 
     # unload(preserve=True) saves live pages in pageable CPU RAM and is idempotent.
     cache.unload(preserve=True)
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == saved_bytes
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
     cache.unload(preserve=True)
-    assert cache.host_bytes == saved_bytes
+    assert cache.ram_bytes == saved_bytes
     with pytest.raises(RuntimeError, match="not loaded"):
         cache.fetch(torch.tensor([3], dtype=torch.int32))
     cache.load()
-    assert cache.is_loaded and cache.host_bytes == 0
+    assert cache.is_loaded and cache.ram_bytes == 0
     torch.testing.assert_close(cache.views["k"][3], k0[0])
     torch.testing.assert_close(cache.views["v"][3], v0[0])
 
     # reset() while unloaded discards saved CPU pages cleanly.
     cache.unload(preserve=True)
-    assert cache.host_bytes == saved_bytes
+    assert cache.ram_bytes == saved_bytes
     cache.reset()
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
 
     # Default unload() (preserve=False) from already-unloaded saved state also clears saved CPU RAM.
     cache.load()
     cache.put(torch.tensor([3], dtype=torch.int32), {"k": k0, "v": v0})
     cache.unload(preserve=True)
-    assert cache.host_bytes == saved_bytes
+    assert cache.ram_bytes == saved_bytes
     cache.unload()
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
 
     # Context manager exits via unload() (preserve=False) and leaves StateCache reusable.
     with cache.load():
         assert cache.is_loaded and cache.vram_bytes == cache.full_vram_bytes
         cache.put(torch.tensor([3], dtype=torch.int32), {"k": k0, "v": v0})
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
     cache.load()
     assert cache.is_loaded and cache.vram_bytes == cache.full_vram_bytes
     cache.unload()
@@ -149,7 +149,7 @@ def test_page_cache_cpu_oom_unload_recovery_cpu(monkeypatch: pytest.MonkeyPatch)
 
     cache.unload()
     assert cpu_empty_calls == 1
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
     monkeypatch.undo()
 
     cache.load()
@@ -163,7 +163,7 @@ def test_page_cache_cpu_oom_unload_recovery_cpu(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(RuntimeError, match="load OOM"):
         cache.load()
     monkeypatch.undo()
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == saved_bytes
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
     cache.load()
     torch.testing.assert_close(cache.views["k"][3], k0[0])
     torch.testing.assert_close(cache.views["v"][3], v0[0])
@@ -264,7 +264,7 @@ def test_page_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatch
         monkeypatch.undo()
 
         probe.unload()
-        assert not probe.is_loaded and probe.vram_bytes == 0 and probe.host_bytes == 0
+        assert not probe.is_loaded and probe.vram_bytes == 0 and probe.ram_bytes == 0
 
         off = StateCache(specs, max_active=4, device="cuda:0")
         with pytest.raises(ValueError, match="below minimum required"):
@@ -273,7 +273,7 @@ def test_page_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatch
         mid = full_b // 2
         off.load(vram_bytes=mid)
         assert off.is_offloaded and off.vram_bytes <= mid
-        assert off.host_bytes == 32 * off.entry_bytes and off.num_vram_slots < 32
+        assert off.ram_bytes == 32 * off.entry_bytes and off.num_vram_slots < 32
 
         pool = TrellisKVPagePool.from_tensors(**off.views, head_dim=128)
         assert pool.num_pages == off.num_vram_slots
@@ -295,7 +295,7 @@ def test_page_cache_meta_resize_and_unload() -> None:
     meta_cache.load(vram_bytes=meta_cache.min_vram_bytes)
     assert meta_cache.is_offloaded
     meta_cache.unload(preserve=True)
-    assert not meta_cache.is_loaded and meta_cache.vram_bytes == 0 and meta_cache.host_bytes == 0
+    assert not meta_cache.is_loaded and meta_cache.vram_bytes == 0 and meta_cache.ram_bytes == 0
     meta_cache.unload()
     meta_cache.load(vram_bytes=None)
     assert meta_cache.is_loaded and not meta_cache.is_offloaded
@@ -477,10 +477,10 @@ def test_gpu_page_cache_preserve_across_vram_and_offload_modes() -> None:
         ):
             with torch.inference_mode():
                 cache.unload(preserve=True)
-            assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == saved_bytes
+            assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
             cache.load(vram_bytes=budget)
             assert cache.is_offloaded is expect_offload
-            assert cache.host_bytes == (saved_bytes if expect_offload else 0)
+            assert cache.ram_bytes == (saved_bytes if expect_offload else 0)
             if budget is not None:
                 assert cache.vram_bytes <= budget
             assert torch.equal(_run_decode(cache), expected)
@@ -540,17 +540,17 @@ def test_gpu_page_cache_live_resize_zero_bounce_and_discard(monkeypatch: pytest.
     pageable_allocs = pinned_allocs = 0
     cache.unload()
     assert pageable_allocs == 0 and pinned_allocs == 0
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
     monkeypatch.undo()
 
     cache.load(vram_bytes=None)
     cache.unload(preserve=True)
-    assert cache.host_bytes == saved_bytes
+    assert cache.ram_bytes == saved_bytes
     pageable_allocs = pinned_allocs = 0
     monkeypatch.setattr(torch, "empty", _track_host_empty)
     cache.unload(preserve=False)
     assert pageable_allocs == 0 and pinned_allocs == 0
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
 
 
 @GPU
@@ -601,7 +601,7 @@ def test_gpu_page_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatch
     monkeypatch.undo()
     gc.collect()
     assert exc_info.value is not None and pinned_refs[0]() is None
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == saved_bytes
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
     cache.load(vram_bytes=tight)
     _assert_gpu_pages(cache, k_all, v_all)
 
@@ -609,7 +609,7 @@ def test_gpu_page_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(RuntimeError, match="VRAM OOM"):
         cache.load(vram_bytes=cache.min_vram_bytes)
     monkeypatch.undo()
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == saved_bytes
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
     cache.load(vram_bytes=tight)
     _assert_gpu_pages(cache, k_all, v_all)
 
@@ -618,7 +618,7 @@ def test_gpu_page_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(RuntimeError, match="VRAM OOM"):
         cache.load(vram_bytes=None)
     monkeypatch.undo()
-    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.host_bytes == 0
+    assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
 
 
 @GPU
@@ -652,7 +652,7 @@ def test_gpu_page_cache_compile_fullgraph() -> None:
             torch.testing.assert_close(gathered_k[1], expi)
     # Pages written inside compiled fullgraph step survive unload(preserve=True) -> load()!
     cache.unload(preserve=True)
-    assert cache.vram_bytes == 0 and cache.host_bytes == cache.max_entries * cache.entry_bytes
+    assert cache.vram_bytes == 0 and cache.ram_bytes == cache.max_entries * cache.entry_bytes
     cache.load(vram_bytes=None)
     torch.testing.assert_close(
         cache.views["k"][5],
@@ -692,7 +692,7 @@ def test_gpu_page_cache_cuda_graph_replay_and_admit_false_survive_unload() -> No
         torch.cuda.synchronize(device)
 
     cache.unload(preserve=True)
-    assert cache.vram_bytes == 0 and cache.host_bytes == saved_bytes
+    assert cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
     cache.load(vram_bytes=None)
     torch.testing.assert_close(
         cache.views["k"][5],

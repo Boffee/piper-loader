@@ -161,7 +161,7 @@ class WeightStoreStats:
     pinned_reserved_bytes: int
     pageable_used_bytes: int
     pageable_reserved_bytes: int
-    io_buffer_bytes: int
+    io_buffer_reserved_bytes: int
     max_pinned_bytes: int
     max_pageable_bytes: int
     num_pinned_entries: int

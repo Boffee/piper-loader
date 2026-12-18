@@ -327,7 +327,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
         store=host,
         device=device,
     )
-    assert loader.resident_bytes == loader.full_vram_bytes
+    assert loader.min_vram_bytes == loader.full_vram_bytes
     # Transcoded Trellis->ConvRotInt8 accounts for both staging and active target bytes.
     raw_sum = sum(v.nbytes for v in i8_storage.values()) + sum(v.nbytes for v in tr_storage.values())
     assert loader.full_vram_bytes > raw_sum

@@ -64,9 +64,9 @@ class _HybridDit(nn.Module):
     def forward(self, x: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
         with use_block(self.embed, loader):
             h = self.embed(x) * self.rope_scale
-        for blk in stream_blocks(self.double_blocks, loader, next=self.single_blocks):
+        for blk in stream_blocks(self.double_blocks, loader, prefetch=self.single_blocks):
             h = h + blk(h)
-        for blk in stream_blocks(self.single_blocks, loader, next=self.head):
+        for blk in stream_blocks(self.single_blocks, loader, prefetch=self.head):
             h = h + blk(h)
         with use_block(self.head, loader):
             return self.head(h)
@@ -106,7 +106,6 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     # embed + head = 2 * (16*16*4) = 2048 B
     # each double block = 2 * (16*32*4) = 4096 B (x3 = 12288 B)
     # each single block = 2 * (16*16*4) = 2048 B (x3 = 6144 B)
-    assert loader.resident_bytes == 2048
     assert loader.full_vram_bytes == 2048 + 3 * 4096 + 3 * 2048
     # min_vram_bytes = resident (2048) + 2*4096 (double ping-pong) + 2*2048 (single ping-pong)
     assert loader.min_vram_bytes == 2048 + 2 * 4096 + 2 * 2048
@@ -269,8 +268,8 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
     _, host = _fake_host()
     shell = _TiedModel()
     loader = ModelLoader(shell, idx, store=host, device="cpu", offload_blocks=(shell.block,))
-    # Tied lm_head does not double-count resident_bytes.
-    assert loader.resident_bytes == w_emb.nbytes
+    # Tied lm_head does not double-count VRAM sizing.
+    assert loader.full_vram_bytes == w_emb.nbytes + w_blk.nbytes
     loader.load(vram_bytes=loader.min_vram_bytes)
     assert shell.lm_head.weight is shell.embed.weight
     torch.testing.assert_close(shell.lm_head.weight.data, w_emb)
@@ -311,7 +310,7 @@ def test_tied_state_dict_coalescing_and_alias_adapters() -> None:
     sd_loader = ModelLoader(
         sd_shell, sd, store=host, device="cpu", offload_blocks=(sd_shell.block,)
     )
-    assert sd_loader.resident_bytes == w_emb.nbytes
+    assert sd_loader.full_vram_bytes == w_emb.nbytes + sd["block.weight"].nbytes
     sd_loader.load(vram_bytes=None)
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
 
@@ -372,10 +371,10 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     )
     loader.load(vram_bytes=loader.min_vram_bytes)
 
-    # One-shot generator passed to `next=` must be rejected loudly without consuming block 0.
+    # One-shot generator passed to `prefetch=` must be rejected loudly without consuming block 0.
     gen = (b for b in ref.single_blocks)
     with pytest.raises(TypeError, match="one-shot iterators"):
-        list(stream_blocks(ref.double_blocks, loader, next=gen))  # type: ignore[arg-type]
+        list(stream_blocks(ref.double_blocks, loader, prefetch=gen))  # type: ignore[arg-type]
     assert list(gen) == list(ref.single_blocks)
 
     # While a prefetch transfer is in flight (GIL released), another thread MUST NOT treat
@@ -1616,8 +1615,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     proj_bytes = ref.layers[0].proj.weight.nbytes
     q_ple_bytes = sum(t.nbytes for t in q_ple.as_storage()[0].values())
     tables_full = ref.layers[0].ple.weight.nbytes + q_ple_bytes + ref.layers[2].ple.weight.nbytes
-    assert (loader.resident_bytes, loader.min_vram_bytes, loader.full_vram_bytes) == (
-        ref.stem.weight.nbytes,
+    assert (loader.min_vram_bytes, loader.full_vram_bytes) == (
         ref.stem.weight.nbytes + proj_bytes,
         ref.stem.weight.nbytes + 3 * proj_bytes + tables_full,
     )
@@ -1714,7 +1712,7 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
         ldr_one.load(vram_bytes=ldr_one.min_vram_bytes)
         st = ldr_one.table_stats
         assert st is not None
-        cap = st.cache_capacity_rows
+        cap = st.max_cached_rows
         assert 0 < cap < 256
         q = torch.tensor([0, 3, 7, 15], dtype=torch.int64)
         assert torch.equal(lookup_rows(s_one.big_tbl, ldr_one, q), ref.big_tbl.weight[q])
@@ -1724,11 +1722,11 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
         assert st2 is not None and st2.disk_reads == 4 and st2.cache_hits == 4
         ldr_one.unload()
         st3 = ldr_one.table_stats
-        assert st3 is not None and st3.cache_cached_rows == 0 and st3.cache_capacity_rows == cap
+        assert st3 is not None and st3.num_cached_rows == 0 and st3.max_cached_rows == cap
         ldr_one.load(vram_bytes=ldr_one.min_vram_bytes)
         assert torch.equal(lookup_rows(s_one.big_tbl, ldr_one, q[:2]), ref.big_tbl.weight[q[:2]])
         st4 = ldr_one.table_stats
-        assert st4 is not None and st4.disk_reads == 6 and st4.cache_cached_rows == 2
+        assert st4 is not None and st4.disk_reads == 6 and st4.num_cached_rows == 2
         ldr_one.close()
 
     # Meta device validates table_cache_bytes without eagerly allocating RAM or pinned staging.
@@ -1739,7 +1737,7 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
         s_meta, idx, store=host, device="meta",
         offload_tables=(s_meta.big_tbl,), table_cache_bytes=512 << 20,
     ) as ldr_meta:
-        assert ldr_meta.table_stats is not None and ldr_meta.table_stats.cache_capacity_rows == 0
+        assert ldr_meta.table_stats is not None and ldr_meta.table_stats.max_cached_rows == 0
         assert rt.fake_stats()["registered_regions"] == regs_before
         ldr_meta.close()
 
@@ -1769,7 +1767,7 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
         ldr_two.load(vram_bytes=ldr_two.min_vram_bytes)
         st_two = ldr_two.table_stats
         assert st_two is not None and st_two.num_open_files == 1
-        assert 0 < st_two.cache_capacity_rows * 128 < total_budget
+        assert 0 < st_two.max_cached_rows * 128 < total_budget
         q = torch.tensor([0, 5, 11], dtype=torch.int64)
         outs = list(stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q))
         assert torch.equal(outs[0], ref.big_tbl.weight[q])
@@ -1796,7 +1794,7 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
         table_cache_bytes=8192,
     ) as ldr_q:
         ldr_q.load(vram_bytes=ldr_q.min_vram_bytes)
-        assert ldr_q.table_stats is not None and ldr_q.table_stats.cache_capacity_rows > 0
+        assert ldr_q.table_stats is not None and ldr_q.table_stats.max_cached_rows > 0
         q_ids = torch.tensor([1, 4], dtype=torch.int64)
         torch.testing.assert_close(lookup_rows(s_q.big_tbl, ldr_q, q_ids), q_big.dequantize()[q_ids])
         reads_q = ldr_q.table_stats.disk_reads
@@ -1937,7 +1935,7 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
     loader = ModelLoader(
         shell, idx_a, store=host, device="cuda:0", offload_blocks=(shell.blocks,), num_block_buffers=2
     )
-    loader.load(vram_bytes=loader.resident_bytes + 3 * (dim * dim * 4))
+    loader.load(vram_bytes=loader.min_vram_bytes + (dim * dim * 4))
     assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 3
 
     x_gpu, out_gpu = torch.randn((4, dim), dtype=torch.float32, device="cuda:0"), torch.empty((4, dim), device="cuda:0")
@@ -2320,7 +2318,7 @@ def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_reco
                     out_gpu.copy_(shell.blocks[0](x_gpu))
             elif mode == "stream_next":
                 h = x_gpu
-                for blk in stream_blocks(shell.blocks[:2], loader, next=shell.blocks[2]):
+                for blk in stream_blocks(shell.blocks[:2], loader, prefetch=shell.blocks[2]):
                     h = blk(h)
                 out_gpu.copy_(h)
             elif mode == "two_streams":

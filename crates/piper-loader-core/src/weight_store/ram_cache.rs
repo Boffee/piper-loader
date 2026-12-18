@@ -471,7 +471,7 @@ impl RamCache {
         Ok(())
     }
 
-    pub(super) fn stats(&self, io_buffer_bytes: usize) -> WeightStoreStats {
+    pub(super) fn stats(&self, io_buffer_reserved_bytes: usize) -> WeightStoreStats {
         let num_pinned_entries = self
             .cached
             .values()
@@ -483,7 +483,7 @@ impl RamCache {
             pinned_reserved_bytes: self.pinned.reserved_bytes(),
             pageable_used_bytes: self.pageable.used_bytes(),
             pageable_reserved_bytes: self.pageable.reserved_bytes(),
-            io_buffer_bytes,
+            io_buffer_reserved_bytes,
             max_pinned_bytes: self.pinned.max_bytes(),
             max_pageable_bytes: self.pageable.max_bytes(),
             num_pinned_entries,

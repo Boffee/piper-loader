@@ -327,7 +327,7 @@ class StateCache:
         return 0 if self._state is None else self._state.vram_bytes
 
     @property
-    def host_bytes(self) -> int:
+    def ram_bytes(self) -> int:
         if self._state is not None:
             return 0 if self._state.host_buf is None else int(self._state.host_buf.nbytes)
         return 0 if self._saved_host is None else int(self._saved_host.nbytes)

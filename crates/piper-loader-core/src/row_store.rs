@@ -451,8 +451,8 @@ impl TableGatherEngine {
         let mut total = RowCacheStats::default();
         for cache in &self.caches {
             let st = cache.lock().stats();
-            total.capacity_rows += st.capacity_rows;
-            total.cached_rows += st.cached_rows;
+            total.max_cached_rows += st.max_cached_rows;
+            total.num_cached_rows += st.num_cached_rows;
             total.hits += st.hits;
             total.misses += st.misses;
             total.evictions += st.evictions;
@@ -910,7 +910,7 @@ mod tests {
 
         // clear_idle clears cache rows without closing FDs.
         pool.clear_idle().unwrap();
-        assert_eq!(pool.stats().cache.cached_rows, 0);
+        assert_eq!(pool.stats().cache.num_cached_rows, 0);
         assert_eq!(pool.stats().num_open_files, 1);
 
         // Negative bounds checks.
