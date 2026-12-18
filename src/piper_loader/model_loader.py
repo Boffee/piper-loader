@@ -195,7 +195,7 @@ def _collect_tied_targets(
     return tuple(targets)
 
 
-class ModelLoader:
+class ModelLoader[M: nn.Module = nn.Module]:
     """Module-first weight loader with hybrid VRAM residency, `vram_bytes`, and `unload()`.
 
     Walks `model.named_modules()` once at construction to bind only keys present
@@ -231,7 +231,7 @@ class ModelLoader:
 
     def __init__(  # noqa: PLR0913 - unified ModelLoader front-door configuration
         self,
-        model: nn.Module,
+        model: M,
         weights: WeightMapping,
         *,
         store: WeightStore,
@@ -250,7 +250,7 @@ class ModelLoader:
             validate_resident_slices(resident_slices),
             require_nonneg_int(table_cache_bytes, "table_cache_bytes"),
         )
-        self.model = unwrap_module(model)
+        self._model: M = model
         self.store = store
         self.device = resolve_device(device)
         if store.runtime.backend == "fake" and self.device.type == "cuda":
@@ -369,7 +369,8 @@ class ModelLoader:
         resident_slices: tuple[int, ...],
         table_cache_bytes: int,
     ) -> None:
-        named_mods = list(_iter_unwrapped_modules(self.model))
+        raw_model = unwrap_module(self._model)
+        named_mods = list(_iter_unwrapped_modules(raw_model))
         mod_to_path = {id(mod): path for path, mod in named_mods}
         expanded, owner_map = _expand_module_groups(
             offload_blocks, mod_to_path, label="offload_blocks"
@@ -449,7 +450,7 @@ class ModelLoader:
         self._known_model_mods = frozenset(mod_to_path)
         self._bind_tables(expanded_tables, table_entries, table_cache_bytes=table_cache_bytes)
         self._blocks.configure_units(
-            self.model,
+            raw_model,
             resident_weights,
             [(blk, wlist) for (blk, _), wlist in zip(expanded, block_weights, strict=True)],
             known_model_mods=self._known_model_mods,
@@ -494,6 +495,10 @@ class ModelLoader:
         self._table_param_names = set(pool.param_names)
 
     # --- Pre-load sizing and status properties ------------------------------
+
+    @property
+    def model(self) -> M:
+        return self._model
 
     @property
     def full_vram_bytes(self) -> int:

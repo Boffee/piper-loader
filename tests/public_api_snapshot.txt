@@ -74,10 +74,10 @@ class MappedHostBuffer:
   def close(self, /)
   def device_pointer(self, /, device_id)
   def zero(self, /)
-class ModelLoader:
+class ModelLoader[M: Module = Module]:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: nn.Module, weights: WeightMapping, *, store: WeightStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
+  def __init__(self, model: M, weights: WeightMapping, *, store: WeightStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None, cache_in_ram: bool = True) -> Self
   def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05, cache_in_ram: bool = True) -> int
@@ -93,6 +93,7 @@ class ModelLoader:
   property is_loaded -> bool
   property is_offloaded -> bool
   property min_vram_bytes -> int
+  property model -> M
   property num_resident_blocks -> int
   property num_streamed_blocks -> int
   property table_stats -> TableStats | None

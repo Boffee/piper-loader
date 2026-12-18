@@ -2353,3 +2353,47 @@ def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_reco
     del g_bad
     loader.unload()
     loader.close()
+
+
+def test_model_loader_generic_model_property_and_type_params() -> None:
+    """ModelLoader[M] exposes a read-only typed `model` property and supports specialization."""
+    import typing
+
+    tp = ModelLoader.__type_params__
+    assert len(tp) == 1
+    assert isinstance(tp[0], typing.TypeVar)
+    assert tp[0].__name__ == "M"
+    assert tp[0].__bound__ is nn.Module
+    assert tp[0].has_default() and tp[0].__default__ is nn.Module
+    assert typing.get_origin(ModelLoader[nn.Linear]) is ModelLoader
+    assert typing.get_args(ModelLoader[nn.Linear]) == (nn.Linear,)
+
+    store = WeightStore(GpuRuntime.fake())
+    with torch.device("meta"):
+        shell = nn.Linear(4, 4, bias=False)
+    weights = {"weight": torch.eye(4)}
+    loader: ModelLoader[nn.Linear] = ModelLoader(shell, weights, store=store, device="cpu")
+    assert loader.model is shell
+    with pytest.raises(AttributeError):
+        loader.model = nn.Linear(4, 4, bias=False)  # type: ignore[misc]
+    with loader.load():
+        torch.testing.assert_close(loader.model(torch.ones(1, 4)), torch.ones(1, 4))
+    loader.close()
+
+    # Compiled-style wrapper with `_orig_mod`: `loader.model` preserves the wrapper while binding unwraps it.
+    class _Wrapper(nn.Module):
+        def __init__(self, orig: nn.Module) -> None:
+            super().__init__()
+            self._orig_mod = orig
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self._orig_mod(x)
+
+    with torch.device("meta"):
+        inner = nn.Linear(4, 4, bias=False)
+    wrapped = _Wrapper(inner)
+    w_loader: ModelLoader[_Wrapper] = ModelLoader(wrapped, weights, store=store, device="cpu")
+    assert w_loader.model is wrapped
+    with w_loader.load():
+        torch.testing.assert_close(w_loader.model(torch.ones(1, 4)), torch.ones(1, 4))
+    w_loader.close()
