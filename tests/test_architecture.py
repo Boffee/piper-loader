@@ -520,36 +520,89 @@ def test_module_import_dag_and_boundaries() -> None:
     assert not violations, "Architecture boundary violations:\n" + "\n".join(violations)
 
 
-_FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars"})
+_FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars", "atexit"})
 _FORBIDDEN_HYGIENE_DUNDERS = frozenset(
     {"__del__", "__setattr__", "__getattr__", "__getattribute__", "__slots__"}
 )
-_FORBIDDEN_HYGIENE_NAMES = frozenset({"Any", "cast", "ContextVar", "__slots__"})
+_FORBIDDEN_HYGIENE_NAMES = frozenset(
+    {"Any", "cast", "ContextVar", "__slots__", "setattr", "delattr", "lru_cache", "cached_property"}
+)
+_FORBIDDEN_ATTRS = frozenset(
+    {"Any", "cast", *_FORBIDDEN_HYGIENE_DUNDERS, "lru_cache", "cached_property", "setattr", "delattr"}
+)
+_FORBIDDEN_QUALIFIED_ATTRS = frozenset({("functools", "cache"), ("threading", "local")})
+_ALLOWED_MODULE_CALLS = frozenset({"frozenset", "tuple", "MappingProxyType"})
+_MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
 
 
-def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
+def _call_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _check_module_level_state(rel: str, tree: ast.Module, violations: list[str]) -> None:
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            target_names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            value: ast.expr | None = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target_names = [stmt.target.id] if isinstance(stmt.target, ast.Name) else []
+            value = stmt.value
+        else:
+            continue
+        if target_names == ["__all__"] or value is None:
+            continue
+        if isinstance(value, _MUTABLE_LITERAL_NODES):
+            violations.append(f"{rel}:{stmt.lineno}: forbidden module-level mutable container {target_names!r}")
+        elif isinstance(value, ast.Call) and _call_name(value.func) not in _ALLOWED_MODULE_CALLS:
+            violations.append(
+                f"{rel}:{stmt.lineno}: forbidden module-level stateful call {_call_name(value.func)!r}"
+            )
+
+
+def _check_hygiene_import(rel: str, node: ast.Import | ast.ImportFrom, violations: list[str]) -> None:
     if isinstance(node, ast.Import):
         violations.extend(
             f"{rel}:{node.lineno}: forbidden import {alias.name!r}"
             for alias in node.names
             if alias.name.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES
         )
-    elif isinstance(node, ast.ImportFrom):
-        if node.module and node.module.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES:
-            violations.append(f"{rel}:{node.lineno}: forbidden import from {node.module!r}")
-        if node.module == "typing":
-            violations.extend(
-                f"{rel}:{node.lineno}: forbidden typing import {alias.name!r}"
-                for alias in node.names
-                if alias.name in ("Any", "cast")
-            )
+        return
+    mod = node.module or ""
+    if mod.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES:
+        violations.append(f"{rel}:{node.lineno}: forbidden import from {mod!r}")
+    forbidden_by_mod = {
+        "typing": frozenset({"Any", "cast"}),
+        "functools": frozenset({"lru_cache", "cache", "cached_property"}),
+        "threading": frozenset({"local"}),
+    }
+    if (blocked := forbidden_by_mod.get(mod)) is not None:
+        violations.extend(
+            f"{rel}:{node.lineno}: forbidden {mod} import {alias.name!r}"
+            for alias in node.names
+            if alias.name in blocked
+        )
+
+
+def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        _check_hygiene_import(rel, node, violations)
     elif isinstance(node, ast.Global):
         violations.append(f"{rel}:{node.lineno}: forbidden global statement {node.names!r}")
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FORBIDDEN_HYGIENE_DUNDERS:
         violations.append(f"{rel}:{node.lineno}: forbidden dunder method {node.name!r}")
     elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_HYGIENE_NAMES:
         violations.append(f"{rel}:{node.lineno}: forbidden {node.id!r} reference")
-    elif isinstance(node, ast.Attribute) and node.attr in ("Any", "cast", *_FORBIDDEN_HYGIENE_DUNDERS):
+    elif isinstance(node, ast.Attribute) and (
+        node.attr in _FORBIDDEN_ATTRS
+        or (
+            isinstance(node.value, ast.Name)
+            and (node.value.id, node.attr) in _FORBIDDEN_QUALIFIED_ATTRS
+        )
+    ):
         violations.append(f"{rel}:{node.lineno}: forbidden .{node.attr} reference")
     elif isinstance(node, ast.keyword) and node.arg == "slots":
         violations.append(f"{rel}:{node.lineno}: forbidden dataclass slots= argument")
@@ -559,19 +612,62 @@ def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
         violations.append(f"{rel}:{node.lineno}: forbidden broad except handler")
 
 
+def _check_source_hygiene(rel: str, source: str) -> list[str]:
+    violations: list[str] = []
+    tree = ast.parse(source, filename=rel)
+    _check_module_level_state(rel, tree, violations)
+    for node in ast.walk(tree):
+        _check_hygiene_node(rel, node, violations)
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        if "# type: ignore" in line or "pyright: ignore" in line:
+            violations.append(f"{rel}:{lineno}: forbidden type-ignore comment")
+        if "B009" in line:
+            violations.append(f"{rel}:{lineno}: forbidden noqa: B009 duck-typing escape")
+    return violations
+
+
 def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
-    """Enforce zero typing escapes, weakref/contextvars/globals, __del__/__setattr__/slots, and broad excepts."""
+    """Enforce zero typing escapes, dynamic/global/lazy hooks, slots, and broad excepts in `src/piper_loader/`."""
+    # Self-test positive and negative synthetic samples so the AST checks cannot silently drift.
+    clean_sample = (
+        "from types import MappingProxyType\n"
+        "__all__ = ['A']\n"
+        "_TABLE = MappingProxyType({'k': 1})\n"
+        "_KEYS = frozenset({'a'})\n"
+        "def f(x) -> object:\n"
+        "    try:\n"
+        "        return x.cache\n"
+        "    except BaseException:\n"
+        "        raise\n"
+    )
+    assert _check_source_hygiene("<clean>", clean_sample) == []
+
+    bad_samples = [
+        "import weakref\n",
+        "import contextvars\n",
+        "import atexit\n",
+        "from functools import cache\n",
+        "import functools\n@functools.cache\ndef f(): return 1\n",
+        "from functools import lru_cache\n",
+        "from functools import cached_property\n",
+        "from threading import local\n",
+        "import threading\ndef f(): return threading.local()\n",
+        "def f(x): setattr(x, 'a', 1)\n",
+        "def f(x): delattr(x, 'a')\n",
+        "_BAD_LIST = []\n",
+        "_BAD_DICT = {}\n",
+        "import itertools\n_BAD_CNT = itertools.count(1)\n",
+        "from dataclasses import dataclass\n@dataclass(slots=True)\nclass C:\n    x: int\n",
+        "class C:\n    def __del__(self): pass\n",
+        "def f():\n    global X\n",
+        "def f():\n    try:\n        pass\n    except Exception:\n        pass\n",
+    ]
+    for sample in bad_samples:
+        assert _check_source_hygiene("<bad>", sample), f"Expected violation for: {sample!r}"
+
     violations: list[str] = []
     for path in sorted((*PKG_DIR.glob("*.py"), *PKG_DIR.glob("*.pyi"))):
-        source = path.read_text(encoding="utf-8")
         rel = path.relative_to(REPO_ROOT).as_posix()
-        tree = ast.parse(source, filename=str(path))
-        for node in ast.walk(tree):
-            _check_hygiene_node(rel, node, violations)
-        for lineno, line in enumerate(source.splitlines(), start=1):
-            if "# type: ignore" in line or "pyright: ignore" in line:
-                violations.append(f"{rel}:{lineno}: forbidden type-ignore comment")
-            if "B009" in line:
-                violations.append(f"{rel}:{lineno}: forbidden noqa: B009 duck-typing escape")
+        violations.extend(_check_source_hygiene(rel, path.read_text(encoding="utf-8")))
 
     assert not violations, "Source typing/hygiene violations:\n" + "\n".join(violations)

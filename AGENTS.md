@@ -28,6 +28,12 @@ Match rigor to blast radius across three layers:
   Validate once at the boundary; defer quantized math, GPU slot-cache directory
   kernels, kernel capability probes, and tensor validation to `piper-kernels`
   and PyTorch rather than mirroring GPU-arch tables or eligibility logic here.
+  Keep Python modules free of `weakref`, `contextvars`, `atexit`,
+  `threading.local`, `lru_cache`/`cache`/`cached_property`, `__del__`,
+  `__setattr__`/`setattr`/`delattr`, `__slots__`/`slots=True`, module-level
+  mutable globals, and broad `except Exception:` handlers (use Rust RAII guards
+  in `src/lib.rs` for unclosed teardown safety; enforced by
+  `tests/test_architecture.py`).
 - **Tier 3 — Tests** (`tests/`): assert observable contracts using
   `FakeGpuRuntime` for deterministic CPU CI and real GPU tests for live
   CUDA/ROCm hardware; avoid whitebox coupling to private attributes.
