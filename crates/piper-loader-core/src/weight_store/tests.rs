@@ -970,15 +970,18 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
 fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     let num_items = MAX_PINNED_DMA_BATCH + 6; // 70 items -> spans 2 batched pinned RAM stamps
-    let stride = 4096usize;
+    let slot_bytes = 4096usize;
+    let stride = if cfg!(miri) { 64usize } else { slot_bytes };
+    let io_buffer_bytes = if cfg!(miri) { 4096 } else { 16 * 1024 };
+    let rival_count = if cfg!(miri) { 4 } else { num_items };
     let store = WeightStore::new(
         gpu.clone(),
         WeightStoreConfig {
-            max_pinned_bytes: num_items * stride,
-            max_pageable_bytes: num_items * stride,
+            max_pinned_bytes: num_items * slot_bytes,
+            max_pageable_bytes: num_items * slot_bytes,
             chunk_bytes: 64 * 1024,
             num_io_buffers: 2,
-            io_buffer_bytes: 16 * 1024,
+            io_buffer_bytes,
             direct_io: false,
         },
     )
@@ -1000,7 +1003,10 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
         .enumerate()
         .map(|(i, &id)| (id, i * stride))
         .collect();
-    let expected: Vec<u8> = payloads.iter().flatten().copied().collect();
+    let mut expected = Vec::with_capacity(num_items * stride);
+    for p in &payloads {
+        expected.extend_from_slice(p);
+    }
 
     let s = StreamHandle(1);
     let mut dst = vec![0u8; num_items * stride];
@@ -1025,11 +1031,11 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     assert_eq!(st2.pinned_hits, num_items as u64);
     assert_eq!(gpu.stats().events_recorded - events_before, 2);
 
-    // 3. Cool `ids` (simulating model unload); competing model weights demote `ids` from
-    //    pinned -> pageable; cooling rival and reloading `ids` serves from pageable (0 disk_reads)
-    //    and promotes all 70 back to pinned RAM.
-    store.cool_weights(&ids);
-    let rival_ids: Vec<WeightId> = (0..num_items)
+    // 3. Cool `ids[..rival_count]` (simulating model unload); competing model weights demote them
+    //    from pinned -> pageable; cooling rival and reloading `ids` serves from pageable (0
+    //    disk_reads) and promotes them back to pinned RAM.
+    store.cool_weights(&ids[..rival_count]);
+    let rival_ids: Vec<WeightId> = (0..rival_count)
         .map(|i| {
             store
                 .register_weight(WeightBacking::Memory(Arc::new(vec![
@@ -1047,8 +1053,8 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
         store.sync_ticket(None, rt).unwrap();
     }
     let st_after_rival = store.stats();
-    assert_eq!(st_after_rival.demotions, num_items as u64);
-    assert_eq!(st_after_rival.num_pageable_entries, num_items);
+    assert_eq!(st_after_rival.demotions, rival_count as u64);
+    assert_eq!(st_after_rival.num_pageable_entries, rival_count);
 
     store.cool_weights(&rival_ids);
     dst.fill(0);
@@ -1057,8 +1063,8 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     assert_eq!(dst, expected);
     let st3 = store.stats();
     assert_eq!(st3.disk_reads, st_after_rival.disk_reads);
-    assert_eq!(st3.pageable_hits, num_items as u64);
-    assert_eq!(st3.promotions, num_items as u64);
+    assert_eq!(st3.pageable_hits, rival_count as u64);
+    assert_eq!(st3.promotions, rival_count as u64);
     assert_eq!(st3.num_pinned_entries, num_items);
 
     // 4. Mid-batch H2D failure in transfer_pinned_region_run syncs stream and leaks zero pins.
@@ -1723,9 +1729,10 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
     assert_eq!(st1.promotions, 0);
     assert_eq!(st1.demotions, 0);
 
-    // 25 more full cycles (crossing multiple 8x-budget periodic halvings):
+    // Additional full cycles (crossing 8x-budget periodic halving: 5 + 10*5 = 55 > 48 blocks):
     // must maintain 0 promotions, 0 demotions, and 0 new disk reads.
-    for _ in 0..25 {
+    let cycles = if cfg!(miri) { 10u64 } else { 25u64 };
+    for _ in 0..cycles {
         for (i, &wid) in blocks.iter().enumerate() {
             transfer_into(&store, wid, &mut dst, s, None).unwrap();
             assert_eq!(dst[0], 0x10 + i as u8);
@@ -1735,15 +1742,21 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
     assert_eq!(st_end.disk_reads, 5);
     assert_eq!(st_end.promotions, 0);
     assert_eq!(st_end.demotions, 0);
-    assert_eq!(st_end.pinned_hits, 25 * 3);
-    assert_eq!(st_end.pageable_hits, 25 * 2);
+    assert_eq!(st_end.pinned_hits, cycles * 3);
+    assert_eq!(st_end.pageable_hits, cycles * 2);
 }
 
 #[test]
 fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays() {
     const SZ: usize = 4096;
     // Test 5 (1.67x), 9 (3x), and 100 (33.3x >> 8x decay window!) blocks on 3-block RAM.
-    for num_blocks in [5usize, 9usize, 100usize] {
+    // Under Miri, 28 (> 8 * 3 = 24) blocks x 3 cycles crosses the 8x decay window every cycle.
+    let (block_counts, cycles): (&[usize], u64) = if cfg!(miri) {
+        (&[5, 28], 3)
+    } else {
+        (&[5, 9, 100], 15)
+    };
+    for &num_blocks in block_counts {
         let gpu = Arc::new(FakeGpuRuntime::new());
         let store = WeightStore::new(
             gpu,
@@ -1775,9 +1788,9 @@ fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays()
         assert_eq!(store.stats().num_pinned_entries, 3);
         assert_eq!(store.stats().disk_reads, num_blocks as u64);
 
-        // Next 15 cycles cross multiple periodic halvings; cached blocks must NEVER be
+        // Subsequent cycles cross periodic halvings; cached blocks must NEVER be
         // evicted by equal-frequency cyclic siblings (exactly 3 pinned hits per cycle).
-        for cycle in 1..=15u64 {
+        for cycle in 1..=cycles {
             for (i, &wid) in blocks.iter().enumerate() {
                 transfer_into(&store, wid, &mut dst, s, None).unwrap();
                 assert_eq!(dst[0], (i + 1) as u8);
