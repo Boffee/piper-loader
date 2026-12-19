@@ -8,6 +8,13 @@ use crate::host_memory::{AlignedRegion, align_down, align_up, os_page_size};
 
 pub(in crate::weight_store) const SPAN_ALIGNMENT: usize = 4096;
 
+/// Effective OS allocation granularity (`>= SPAN_ALIGNMENT`) and max page-aligned allocation size.
+#[inline]
+fn page_bounds() -> (usize, usize) {
+    let page = os_page_size().max(SPAN_ALIGNMENT);
+    (page, (isize::MAX as usize) - (page - 1))
+}
+
 /// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
 /// overflow or exceed `isize::MAX`.
 pub(in crate::weight_store) fn checked_align_span(nbytes: usize) -> Option<usize> {
@@ -97,6 +104,51 @@ impl Chunk {
             .any(|&(_, avail)| avail >= aligned_len)
     }
 
+    /// Return coalesced contiguous free runs `[start, end)` after hypothetically releasing
+    /// `extra_spans` (all disjoint live spans in this chunk).
+    ///
+    /// When `stop_at_len` is `Some(need)`, stops merging as soon as a run reaches `>= need`
+    /// so eviction only claims the minimal complete spans forming the winning run.
+    fn coalesced_runs_after_freeing(
+        &self,
+        extra_spans: &[ChunkSpan],
+        stop_at_len: Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        if extra_spans.is_empty() {
+            return self
+                .free_list
+                .iter()
+                .map(|&(off, len)| (off, off + len))
+                .collect();
+        }
+        let mut runs: Vec<(usize, usize)> =
+            Vec::with_capacity(self.free_list.len() + extra_spans.len());
+        runs.extend_from_slice(&self.free_list);
+        runs.extend(extra_spans.iter().map(|s| (s.offset, s.alloc_len)));
+        runs.sort_unstable_by_key(|&(off, _)| off);
+        let mut merged = Vec::with_capacity(runs.len());
+        let (mut cur_start, mut cur_end) = (runs[0].0, runs[0].0 + runs[0].1);
+        if stop_at_len.is_some_and(|need| cur_end - cur_start >= need) {
+            merged.push((cur_start, cur_end));
+            return merged;
+        }
+        for &(off, len) in &runs[1..] {
+            if off <= cur_end {
+                cur_end = cur_end.max(off + len);
+            } else {
+                merged.push((cur_start, cur_end));
+                cur_start = off;
+                cur_end = off + len;
+            }
+            if stop_at_len.is_some_and(|need| cur_end - cur_start >= need) {
+                merged.push((cur_start, cur_end));
+                return merged;
+            }
+        }
+        merged.push((cur_start, cur_end));
+        merged
+    }
+
     /// Exact check whether freeing `extra_spans` (all disjoint live spans in this chunk)
     /// produces a contiguous coalesced free run `>= aligned_len`, returning the winning
     /// `[start, end)` byte range so callers only evict spans contributing to that run.
@@ -114,27 +166,9 @@ impl Chunk {
         if extra_spans.is_empty() {
             return None;
         }
-        let mut runs: Vec<(usize, usize)> =
-            Vec::with_capacity(self.free_list.len() + extra_spans.len());
-        runs.extend_from_slice(&self.free_list);
-        runs.extend(extra_spans.iter().map(|s| (s.offset, s.alloc_len)));
-        runs.sort_unstable_by_key(|&(off, _)| off);
-        let (mut cur_start, mut cur_end) = (runs[0].0, runs[0].0 + runs[0].1);
-        if cur_end - cur_start >= aligned_len {
-            return Some((cur_start, cur_end));
-        }
-        for &(off, len) in &runs[1..] {
-            if off <= cur_end {
-                cur_end = cur_end.max(off + len);
-            } else {
-                cur_start = off;
-                cur_end = off + len;
-            }
-            if cur_end - cur_start >= aligned_len {
-                return Some((cur_start, cur_end));
-            }
-        }
-        None
+        self.coalesced_runs_after_freeing(extra_spans, Some(aligned_len))
+            .into_iter()
+            .find(|&(start, end)| end - start >= aligned_len)
     }
 
     fn ptr_at(&self, offset: usize) -> *const u8 {
@@ -219,7 +253,7 @@ impl ChunkArena {
         if epoch != self.growth_epoch {
             return;
         }
-        let page = os_page_size().max(SPAN_ALIGNMENT);
+        let (page, _) = page_bounds();
         let new_ceiling = if failed_cap > self.chunk_bytes {
             align_down(
                 reserved_at_attempt
@@ -334,8 +368,7 @@ impl ChunkArena {
         reclaimed_reserved: usize,
     ) -> bool {
         let eff_max = self.effective_max_bytes();
-        let page = os_page_size().max(SPAN_ALIGNMENT);
-        let max_len = (isize::MAX as usize) - (page - 1);
+        let (page, max_len) = page_bounds();
         if aligned_len > max_len {
             return false;
         }
@@ -348,16 +381,16 @@ impl ChunkArena {
     }
 
     /// Simulate largest-first packing of `uncached` aligned sizes into existing chunks'
-    /// unlocked capacity plus fresh slabs, returning the exact capacity of the next slab to
-    /// allocate (avoiding both multi-slab tail waste and unusable tail slivers).
+    /// reclaimable contiguous free runs plus fresh slabs, returning the exact capacity of
+    /// the next slab to allocate (avoiding fragmented-slab false fits, multi-slab tail waste,
+    /// and unusable tail slivers).
     pub(super) fn next_reserve_chunk_cap(
         &self,
         uncached: &[usize],
-        locked_per_chunk: &HashMap<usize, usize>,
+        reclaimable_per_chunk: &HashMap<usize, Vec<ChunkSpan>>,
     ) -> Option<usize> {
         let eff_max = self.effective_max_bytes();
-        let page = os_page_size().max(SPAN_ALIGNMENT);
-        let max_len = (isize::MAX as usize) - (page - 1);
+        let (page, max_len) = page_bounds();
         let remaining = eff_max.saturating_sub(self.reserved_bytes);
         let avail_aligned = align_down(remaining, page);
         if avail_aligned == 0 {
@@ -368,10 +401,14 @@ impl ChunkArena {
             .chunks
             .iter()
             .enumerate()
-            .filter_map(|(idx, opt)| {
-                let c = opt.as_ref()?;
-                let locked = locked_per_chunk.get(&idx).copied().unwrap_or(0);
-                Some(c.region.len().saturating_sub(locked))
+            .filter_map(|(idx, opt)| Some((idx, opt.as_ref()?)))
+            .flat_map(|(idx, c)| {
+                let extra = reclaimable_per_chunk
+                    .get(&idx)
+                    .map_or(&[][..], Vec::as_slice);
+                c.coalesced_runs_after_freeing(extra, None)
+                    .into_iter()
+                    .map(|(start, end)| end - start)
             })
             .collect();
 
@@ -392,12 +429,12 @@ impl ChunkArena {
         let first_idx = overflow
             .iter()
             .position(|&sz| align_up(sz, page) <= avail_aligned)?;
-        let first = overflow.swap_remove(first_idx);
+        let first = overflow[first_idx];
         let first_aligned = align_up(first, page);
         let slab_limit = self.chunk_bytes.max(first_aligned).min(avail_aligned);
         let mut used = first;
-        for &sz in &overflow {
-            if used.saturating_add(sz) <= slab_limit {
+        for (i, &sz) in overflow.iter().enumerate() {
+            if i != first_idx && used.saturating_add(sz) <= slab_limit {
                 used += sz;
             }
         }
@@ -409,8 +446,7 @@ impl ChunkArena {
     pub(super) fn planned_new_chunk_cap(&self, nbytes: usize) -> Option<usize> {
         let aligned_len = checked_align_span(nbytes)?;
         let eff_max = self.effective_max_bytes();
-        let page = os_page_size().max(SPAN_ALIGNMENT);
-        let max_len = (isize::MAX as usize) - (page - 1);
+        let (page, max_len) = page_bounds();
         if aligned_len > max_len {
             return None;
         }

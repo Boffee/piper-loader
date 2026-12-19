@@ -1029,3 +1029,49 @@ def test_resident_value_adapter_cooled_for_step1_eviction(tmp_path: Path) -> Non
     assert host.stats.demotions == 1
     assert host.stats.num_pageable_entries == 1
     loader.close()
+
+
+def test_set_adapters_refreshes_pinned_reservation_for_loaded_offloaded_model(tmp_path: Path) -> None:
+    """Adding adapters to an already-loaded offloaded model grows pinned slabs for the new weights."""
+    torch.manual_seed(8407)
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(4)])
+    ref.requires_grad_(False)
+    save_file(ref.state_dict(), tmp_path / "base4.safetensors")
+    idx = SafetensorsIndex.open(tmp_path / "base4.safetensors")
+
+    lora_a = torch.randn(32, 32, dtype=torch.float32)  # 4096 B
+    lora_b = torch.randn(32, 32, dtype=torch.float32)  # 4096 B
+    save_file(
+        {"blocks.3.lora_A.weight": lora_a, "blocks.3.lora_B.weight": lora_b},
+        tmp_path / "lora.safetensors",
+    )
+    lora_idx = SafetensorsIndex.open(tmp_path / "lora.safetensors")
+
+    _, host = _fake_host(
+        max_pinned_bytes=16 * 4096,
+        max_pageable_bytes=0,
+        chunk_bytes=4096,
+        io_buffer_bytes=4096,
+    )
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(4)])
+    loader = ModelLoader(shell, idx, store=host, device="cpu", offload_blocks=shell.blocks)
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    assert host.stats.pinned_reserved_bytes == 4 * 4096
+
+    # Attaching a 2 x 4096 B LoRA to an already-loaded offloaded model must grow reserved slabs!
+    loader.set_adapters(
+        [
+            Adapter(
+                deltas={
+                    "blocks.3.lora_A.weight": lora_idx["blocks.3.lora_A.weight"],
+                    "blocks.3.lora_B.weight": lora_idx["blocks.3.lora_B.weight"],
+                }
+            )
+        ],
+        [1.0],
+    )
+    assert host.stats.pinned_reserved_bytes == 6 * 4096
+    loader.close()

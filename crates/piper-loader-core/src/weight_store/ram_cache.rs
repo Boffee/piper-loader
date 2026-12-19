@@ -330,19 +330,25 @@ impl RamCache {
         if uncached.is_empty() {
             return None;
         }
-        let mut locked_per_chunk: HashMap<usize, usize> = HashMap::new();
+        let mut reclaimable_per_chunk: HashMap<usize, Vec<ChunkSpan>> = HashMap::new();
         for (&id, entry) in &self.cached {
             if entry.tier != RamTier::Pinned {
                 continue;
             }
-            if seen.contains(&id) || self.freq_of(id) > 0 {
-                let locked = locked_per_chunk.entry(entry.span.chunk_idx()).or_insert(0);
-                *locked = locked.saturating_add(entry.span.alloc_len());
+            if !seen.contains(&id)
+                && self.freq_of(id) == 0
+                && entry.active_readers == 0
+                && entry.inflight.iter().all(TicketLease::is_known_complete)
+            {
+                reclaimable_per_chunk
+                    .entry(entry.span.chunk_idx())
+                    .or_default()
+                    .push(entry.span);
             }
         }
         self.pinned
             .arena
-            .next_reserve_chunk_cap(&uncached, &locked_per_chunk)
+            .next_reserve_chunk_cap(&uncached, &reclaimable_per_chunk)
     }
 
     /// Install an externally pinned slab, returning `Some(region)` if budget shrank concurrently.
@@ -421,24 +427,29 @@ impl RamCache {
         }
     }
 
-    /// Record one logical access of `id` (`nbytes`), halving all frequency counters every
-    /// `~8x` total RAM budget bytes read, and return the updated `freq` (`0..=MAX_FREQ`).
+    /// Record one logical access of `id` (`nbytes`), halving active (`> 1`) frequency counters
+    /// every `~8x` total RAM budget bytes read, and return the updated `freq` (`0..=MAX_FREQ`).
+    ///
+    /// Naturally aged active weights floor at `1` so `0` strictly denotes explicitly cooled or
+    /// untouched weights, preserving scan resistance on cyclic sweeps larger than `8x` RAM.
     pub(super) fn record_access(&mut self, id: WeightId, nbytes: usize) -> u8 {
-        if !self.registry.contains_key(&id) {
-            return 0;
-        }
         let total_budget = self
             .pinned
             .arena
             .max_bytes()
             .saturating_add(self.pageable.arena.max_bytes()) as u64;
+        if total_budget == 0 || !self.registry.contains_key(&id) {
+            return 0;
+        }
         let threshold = total_budget.saturating_mul(8).max(SPAN_ALIGNMENT as u64);
         let step = nbytes.max(SPAN_ALIGNMENT) as u64;
         self.bytes_since_decay = self.bytes_since_decay.saturating_add(step);
         if self.bytes_since_decay >= threshold {
             self.bytes_since_decay %= threshold;
             for reg in self.registry.values_mut() {
-                reg.freq >>= 1;
+                if reg.freq > 1 {
+                    reg.freq >>= 1;
+                }
             }
         }
         let reg = self.registry.get_mut(&id).expect("checked registered");

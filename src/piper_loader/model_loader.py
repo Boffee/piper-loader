@@ -864,6 +864,8 @@ class ModelLoader[M: nn.Module = nn.Module]:
             if new_plan_created:
                 self._cool_plan_wids(old_plan, keep=new_plan)
                 _release_adapter_plan(old_plan, self.store)
+                if self._loaded:
+                    self._reserve_pinned_for_offloaded()
         except BaseException:
             if new_plan_created and self._adapter_plan is not new_plan:
                 with contextlib.suppress(BaseException):

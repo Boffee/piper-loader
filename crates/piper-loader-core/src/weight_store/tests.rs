@@ -1742,8 +1742,8 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
 #[test]
 fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays() {
     const SZ: usize = 4096;
-    // Test both 5 blocks (1.67x RAM) and 9 blocks (3.0x RAM) on 3-block RAM with 0 pageable.
-    for num_blocks in [5usize, 9usize] {
+    // Test 5 (1.67x), 9 (3x), and 100 (33.3x >> 8x decay window!) blocks on 3-block RAM.
+    for num_blocks in [5usize, 9usize, 100usize] {
         let gpu = Arc::new(FakeGpuRuntime::new());
         let store = WeightStore::new(
             gpu,
@@ -2608,6 +2608,84 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
             )
             .unwrap();
         assert_eq!(store.stats().num_pinned_entries, 1);
+    }
+}
+
+#[test]
+fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
+    const SZ: usize = 4096;
+    let s = StreamHandle(1);
+
+    // 1. Fragmented slab: [cold 4K, active 4K, cold 4K, active 4K] has 8K total unlocked bytes
+    //    but no contiguous 8K run -> reserving an 8K weight must grow a fresh 8K slab!
+    {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu,
+            WeightStoreConfig {
+                max_pinned_bytes: 8 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: 4 * SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let mk = |b: u8, len: usize| {
+            store
+                .register_weight(WeightBacking::Memory(Arc::new(vec![b; len])))
+                .unwrap()
+        };
+        let (c0, a1, c2, a3) = (mk(1, SZ), mk(2, SZ), mk(3, SZ), mk(4, SZ));
+        let mut one = vec![0u8; SZ];
+        for &w in &[c0, a1, c2, a3] {
+            transfer_into(&store, w, &mut one, s, None).unwrap();
+        }
+        store.cool_weights(&[c0, c2]);
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
+
+        let w8 = mk(0x77, 2 * SZ);
+        store.reserve_pinned_for(&[w8]);
+        assert_eq!(store.stats().pinned_reserved_bytes, 6 * SZ);
+
+        let mut buf = vec![0u8; 2 * SZ];
+        store
+            .read_cpu_ranges(
+                &mut buf,
+                &[CpuReadRange {
+                    id: w8,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: 2 * SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.stats().num_pinned_entries, 5);
+    }
+
+    // 5. Disabled RAM budgets (0, 0) bypass frequency maintenance cleanly without decaying/scanning.
+    {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu,
+            WeightStoreConfig {
+                max_pinned_bytes: 0,
+                max_pageable_bytes: 0,
+                chunk_bytes: SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let w = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0x5A; SZ])))
+            .unwrap();
+        let mut dst = vec![0u8; SZ];
+        transfer_into(&store, w, &mut dst, s, None).unwrap();
+        assert_eq!(dst, vec![0x5A; SZ]);
+        assert_eq!(store.cache.lock().record_access(w, SZ), 0);
     }
 }
 
