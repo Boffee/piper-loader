@@ -300,9 +300,10 @@ impl RamCache {
     }
 
     /// Plan the next pinned slab capacity needed to pack all unique registered `ids`
-    /// without disturbing active (`freq > 0`) weights of other models, or `None` once
-    /// existing slabs fit every item or the effective pinned budget is full.
-    pub(super) fn next_reserve_pinned_cap(&self, ids: &[WeightId]) -> Option<usize> {
+    /// without disturbing active (`freq > 0`) weights of other models, reclaiming unusable
+    /// empty or fully-cooled undersized slabs into `self.pinned.retired` only when needed
+    /// to unblock an overflowing weight.
+    pub(super) fn next_reserve_pinned_cap(&mut self, ids: &[WeightId]) -> Option<usize> {
         let mut seen = HashSet::with_capacity(ids.len());
         let mut uncached: Vec<usize> = Vec::new();
         for &id in ids {
@@ -330,25 +331,103 @@ impl RamCache {
         if uncached.is_empty() {
             return None;
         }
-        let mut reclaimable_per_chunk: HashMap<usize, Vec<ChunkSpan>> = HashMap::new();
-        for (&id, entry) in &self.cached {
-            if entry.tier != RamTier::Pinned {
+        let mut reclaimable_entries: HashMap<usize, Vec<(WeightId, ChunkSpan, u64)>> =
+            HashMap::new();
+        for (&id, entry) in &mut self.cached {
+            if entry.tier != RamTier::Pinned || seen.contains(&id) {
                 continue;
             }
-            if !seen.contains(&id)
-                && self.freq_of(id) == 0
+            if self.registry.get(&id).map_or(0, |r| r.freq) == 0
                 && entry.active_readers == 0
-                && entry.inflight.iter().all(TicketLease::is_known_complete)
+                && entry.is_idle().unwrap_or(false)
             {
-                reclaimable_per_chunk
+                reclaimable_entries
                     .entry(entry.span.chunk_idx())
                     .or_default()
-                    .push(entry.span);
+                    .push((id, entry.span, entry.lru_gen));
             }
         }
+        let mut reclaimable_spans: HashMap<usize, Vec<ChunkSpan>> = reclaimable_entries
+            .iter()
+            .map(|(&cidx, items)| (cidx, items.iter().map(|&(_, span, _)| span).collect()))
+            .collect();
+
+        let overflow = self
+            .pinned
+            .arena
+            .reserve_overflow(&uncached, &reclaimable_spans);
+        if overflow.is_empty() {
+            return None;
+        }
+        if self.pinned.arena.can_grow_after_reclaim(overflow[0], 0)
+            && let Some(cap) = self.pinned.arena.pack_new_slab_cap(&overflow)
+        {
+            return Some(cap);
+        }
+
+        // Current headroom cannot fit the largest overflowing weight: find the largest
+        // overflowing target that fits after reclaiming undersized (`len < min_slab`) empty
+        // slabs and, only if still needed, oldest fully-cooled idle slabs.
+        let mut cooled_chunks: Vec<(u64, usize, usize)> = reclaimable_entries
+            .iter()
+            .filter_map(|(&cidx, items)| {
+                let freed: usize = items.iter().fold(0usize, |acc, &(_, sp, _)| {
+                    acc.saturating_add(sp.alloc_len())
+                });
+                let reclaimed = self.pinned.arena.chunk_reclaim_if_emptied(cidx, freed);
+                (reclaimed > 0).then(|| {
+                    let min_gen = items.iter().map(|&(_, _, g)| g).min().unwrap_or(0);
+                    (min_gen, cidx, reclaimed)
+                })
+            })
+            .collect();
+        cooled_chunks.sort_unstable_by_key(|&(min_gen, cidx, _)| (min_gen, cidx));
+        let Some((target, min_slab)) = overflow.iter().copied().find_map(|sz| {
+            let min_slab = ChunkArena::min_slab_bytes(sz)?;
+            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab);
+            let total_lt = cooled_chunks
+                .iter()
+                .filter(|&&(_, _, r)| r < min_slab)
+                .fold(empty_lt, |acc, &(_, _, r)| acc.saturating_add(r));
+            (total_lt > 0 && self.pinned.arena.can_grow_after_reclaim(sz, total_lt))
+                .then_some((sz, min_slab))
+        }) else {
+            return self.pinned.arena.pack_new_slab_cap(&overflow);
+        };
+
         self.pinned
             .arena
-            .next_reserve_chunk_cap(&uncached, &reclaimable_per_chunk)
+            .trim_empty_chunks_for(target, &mut self.pinned.retired);
+        if !self.pinned.arena.can_grow_after_reclaim(target, 0) {
+            for (_, cidx, reclaimed) in cooled_chunks {
+                if reclaimed >= min_slab {
+                    continue;
+                }
+                if self.pinned.arena.can_grow_after_reclaim(
+                    target,
+                    self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab),
+                ) {
+                    break;
+                }
+                reclaimable_spans.remove(&cidx);
+                if let Some(items) = reclaimable_entries.remove(&cidx) {
+                    for (vid, _, _) in items {
+                        if self.evict_pinned_to_pageable(vid, true, ids, None).is_err() {
+                            self.drop_cached(vid);
+                        }
+                    }
+                }
+            }
+            self.compact_lru_if_needed(RamTier::Pinned);
+            self.pinned
+                .arena
+                .trim_empty_chunks_for(target, &mut self.pinned.retired);
+        }
+        let overflow = self
+            .pinned
+            .arena
+            .reserve_overflow(&uncached, &reclaimable_spans);
+        self.pinned.arena.pack_new_slab_cap(&overflow)
     }
 
     /// Install an externally pinned slab, returning `Some(region)` if budget shrank concurrently.

@@ -2869,3 +2869,196 @@ fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
     transfer_into(&store, w0, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
 }
+
+#[test]
+fn reserve_pinned_reclaims_unusable_empty_slabs() {
+    const SZ: usize = 4096;
+    let make_store = || {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu.clone(),
+            WeightStoreConfig {
+                max_pinned_bytes: 3 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        (gpu, store)
+    };
+    let mk = |store: &WeightStore, b: u8, len: usize| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![b; len])))
+            .unwrap()
+    };
+
+    // 1. Codex reproducer: 12 KiB budget full of three empty 4 KiB slabs -> reserving a 12 KiB
+    //    weight trims the unusable empty slabs, unregisters them, allocates one 12 KiB slab,
+    //    and lets a zero-GPU-API Host-Node read cache the 12 KiB weight.
+    {
+        let (gpu, store) = make_store();
+        let smalls = [mk(&store, 1, SZ), mk(&store, 2, SZ), mk(&store, 3, SZ)];
+        let big = mk(&store, 0xAB, 3 * SZ);
+
+        store.reserve_pinned_for(&smalls);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+        assert_eq!(gpu.stats().host_register_calls, 3);
+        assert_eq!(gpu.stats().host_unregister_calls, 0);
+
+        store.reserve_pinned_for(&[big]);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+        assert_eq!(gpu.stats().host_unregister_calls, 3);
+        assert_eq!(gpu.stats().host_register_calls, 4);
+
+        let regs_before = gpu.stats().host_register_calls;
+        let mut buf = vec![0u8; 3 * SZ];
+        store
+            .read_cpu_ranges(
+                &mut buf,
+                &[CpuReadRange {
+                    id: big,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: 3 * SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(buf, vec![0xAB; 3 * SZ]);
+        assert_eq!(gpu.stats().host_register_calls, regs_before);
+        assert_eq!(store.stats().num_pinned_entries, 1);
+    }
+
+    // 2. Partial-empty budget (0 < avail_aligned < need): two empty 4 KiB slabs + 4 KiB free
+    //    headroom -> reserving `[12K, 4K]` directly replaces the empty slabs with one 12 KiB
+    //    slab (zero intermediate 4K churn) and terminates without ping-ponging on the extra 4K.
+    {
+        let (gpu, store) = make_store();
+        let smalls = [mk(&store, 1, SZ), mk(&store, 2, SZ)];
+        let big = mk(&store, 0xCD, 3 * SZ);
+        let extra = mk(&store, 0x88, SZ);
+
+        store.reserve_pinned_for(&smalls);
+        assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
+
+        store.reserve_pinned_for(&[big, extra]);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+        assert_eq!(gpu.stats().host_unregister_calls, 2);
+        assert_eq!(gpu.stats().host_register_calls, 3);
+    }
+}
+
+#[test]
+fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
+    const SZ: usize = 4096;
+    let s = StreamHandle(1);
+    let make_store = |max_pageable_bytes: usize| {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu.clone(),
+            WeightStoreConfig {
+                max_pinned_bytes: 3 * SZ,
+                max_pageable_bytes,
+                chunk_bytes: SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        (gpu, store)
+    };
+    let mk = |store: &WeightStore, b: u8, len: usize| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![b; len])))
+            .unwrap()
+    };
+
+    // 1. Model switch (load A -> run A -> unload/cool A -> reserve B with larger weight):
+    //    fully-cooled undersized slabs are demoted to pageable (preserving Model A in L2 RAM!)
+    //    and replaced with a single 12 KiB pinned slab for Model B.
+    {
+        let (gpu, store) = make_store(3 * SZ);
+        let model_a = [
+            mk(&store, 0x11, SZ),
+            mk(&store, 0x22, SZ),
+            mk(&store, 0x33, SZ),
+        ];
+        let model_b = mk(&store, 0xEF, 3 * SZ);
+        let mut one = vec![0u8; SZ];
+        for &w in &model_a {
+            transfer_into(&store, w, &mut one, s, None).unwrap();
+        }
+        assert_eq!(store.stats().num_pinned_entries, 3);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+
+        // Unload Model A (cool without explicit sync_ticket) and reserve Model B.
+        store.cool_weights(&model_a);
+        store.reserve_pinned_for(&[model_b]);
+        let st = store.stats();
+        assert_eq!(st.pinned_reserved_bytes, 3 * SZ);
+        assert_eq!(st.num_pinned_entries, 0);
+        assert_eq!(st.num_pageable_entries, 3);
+        assert_eq!(st.demotions, 3);
+        assert_eq!(gpu.stats().host_unregister_calls, 3);
+
+        let mut buf = vec![0u8; 3 * SZ];
+        store
+            .read_cpu_ranges(
+                &mut buf,
+                &[CpuReadRange {
+                    id: model_b,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: 3 * SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(buf, vec![0xEF; 3 * SZ]);
+        assert_eq!(store.stats().num_pinned_entries, 1);
+    }
+
+    // 2. Active-slab protection: when an active slab blocks fitting `big` even after trimming
+    //    empty slabs, do NOT pointlessly trim empty slabs or disturb the active model.
+    {
+        let (gpu, store) = make_store(0);
+        let active = mk(&store, 0x55, SZ);
+        let unused = [mk(&store, 1, SZ), mk(&store, 2, SZ)];
+        let big = mk(&store, 0x99, 3 * SZ);
+        let mut one = vec![0u8; SZ];
+        transfer_into(&store, active, &mut one, s, None).unwrap();
+        store.reserve_pinned_for(&unused);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+
+        store.reserve_pinned_for(&[big]);
+        assert_eq!(gpu.stats().host_unregister_calls, 0);
+        assert_eq!(store.stats().num_pinned_entries, 1);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+    }
+
+    // 3. DMA safety: a cooled undersized slab with an in-flight ticket is never evicted or
+    //    unregistered until its ticket completes, then reclaims cleanly after sync.
+    {
+        let (gpu, store) = make_store(0);
+        let a = mk(&store, 0x11, SZ);
+        let unused = [mk(&store, 1, SZ), mk(&store, 2, SZ)];
+        let big = mk(&store, 0xCC, 3 * SZ);
+        let mut one = vec![0u8; SZ];
+        gpu.set_auto_ready(false);
+        let t = transfer_into(&store, a, &mut one, s, None).unwrap();
+        store.reserve_pinned_for(&unused);
+        store.cool_weights(&[a]);
+
+        store.reserve_pinned_for(&[big]);
+        assert_eq!(gpu.stats().host_unregister_calls, 0);
+        assert_eq!(store.stats().num_pinned_entries, 1);
+
+        store.sync_ticket(None, t).unwrap();
+        store.reserve_pinned_for(&[big]);
+        assert_eq!(gpu.stats().host_unregister_calls, 3);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+        assert_eq!(store.stats().num_pinned_entries, 0);
+    }
+}

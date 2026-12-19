@@ -351,34 +351,21 @@ impl WeightStore {
         if ids.is_empty() {
             return;
         }
-        self.cache.lock().reset_pinned_growth_ceiling();
-        loop {
-            let (cap, epoch, reserved) = {
-                let guard = self.cache.lock();
-                let (_, epoch, reserved) = guard.pinned_growth_state();
-                let cap = guard.next_reserve_pinned_cap(ids);
-                (cap, epoch, reserved)
-            };
-            let Some(cap) = cap else {
-                return;
-            };
-            match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
-                Ok(region) => {
-                    let excess = self.cache.lock().install_pinned_chunk(region);
-                    let stop = excess.is_some();
-                    drop(excess);
-                    if stop {
-                        return;
-                    }
-                }
-                Err(_) => {
-                    self.cache
-                        .lock()
-                        .note_pinned_alloc_failed(epoch, reserved, cap);
-                    return;
-                }
+        let mut reset_done = false;
+        let _ = self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+            if !reset_done {
+                guard.reset_pinned_growth_ceiling();
+                reset_done = true;
             }
-        }
+            Ok(if allow_new_pinned {
+                match guard.next_reserve_pinned_cap(ids) {
+                    Some(cap) => CacheStep::NeedPinnedChunk(cap),
+                    None => CacheStep::Done(()),
+                }
+            } else {
+                CacheStep::Done(())
+            })
+        });
     }
 
     /// Read multiple `(weight_id, dst_offset)` targets into `dst` in parallel
