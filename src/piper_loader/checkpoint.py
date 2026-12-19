@@ -8,6 +8,7 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import NoReturn
 
 import torch
@@ -37,23 +38,25 @@ PIPER_QUANT_FORMAT_VERSION: int = 3
 _MAX_QUANT_METADATA_BYTES: int = 16 * 1024 * 1024
 _PIPER_QUANT_ROOT_KEYS: frozenset[str] = frozenset({"format_version", "weights"})
 
-_DTYPE_BY_NAME: dict[str, torch.dtype] = {
-    "bool": torch.bool,
-    "uint8": torch.uint8,
-    "int8": torch.int8,
-    "uint16": torch.uint16,
-    "int16": torch.int16,
-    "uint32": torch.uint32,
-    "int32": torch.int32,
-    "uint64": torch.uint64,
-    "int64": torch.int64,
-    "float8_e4m3fn": torch.float8_e4m3fn,
-    "float8_e5m2": torch.float8_e5m2,
-    "float16": torch.float16,
-    "bfloat16": torch.bfloat16,
-    "float32": torch.float32,
-    "float64": torch.float64,
-}
+_DTYPE_BY_NAME: Mapping[str, torch.dtype] = MappingProxyType(
+    {
+        "bool": torch.bool,
+        "uint8": torch.uint8,
+        "int8": torch.int8,
+        "uint16": torch.uint16,
+        "int16": torch.int16,
+        "uint32": torch.uint32,
+        "int32": torch.int32,
+        "uint64": torch.uint64,
+        "int64": torch.int64,
+        "float8_e4m3fn": torch.float8_e4m3fn,
+        "float8_e5m2": torch.float8_e5m2,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+        "float64": torch.float64,
+    }
+)
 
 
 def _torch_dtype_from_name(name: str) -> torch.dtype:
