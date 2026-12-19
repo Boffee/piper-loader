@@ -2742,6 +2742,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
         **{f"blocks.{i}.weight": torch.randn((16, 16)) for i in range(3)},
         "experts.w": torch.randn((4, 8, 8)),
     }
+    block_bytes = weights["blocks.0.weight"].nbytes
     ldr = ModelLoader(
         mod,
         weights,
@@ -2752,38 +2753,29 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
         max_active_slices=2,
     )
     ad = Adapter({"blocks.0.weight": torch.randn((16, 16))})
-    # Keep slices all-VRAM on CPU fake runtime while offloading blocks to stream async DMA tickets.
-    slice_full = ldr._slice_loaders[0].full_vram_bytes
-    ldr.load(vram_bytes=slice_full + ldr._blocks.vram_for(0), adapters=[ad])
+    # Leave slices resident on CPU fake runtime while offloading all 3 blocks (2 ping-pong buffers).
+    ldr.load(vram_bytes=ldr.full_vram_bytes - block_bytes, adapters=[ad])
     assert ldr.num_streamed_blocks == 3
-    tracked_wids = [
-        *ldr._blocks._owned_mem_wids,
-        *ldr._slice_loaders[0].all_weight_ids(),
-        *ldr._adapter_plan.owned_mem_wids,
-    ]
-    assert tracked_wids
 
     # Stream blocks to stamp async DMA tickets without closing/unloading afterward.
+    slot_refs: list[weakref.ref[torch.Tensor]] = []
     for blk in stream_blocks(mod.blocks, ldr):
-        _ = blk.weight.shape
+        slot_refs.append(weakref.ref(blk.weight.data))
 
-    assert ldr._guard.has_pending_tickets()
+    assert rt.fake_stats()["events_recorded"] > 0
     assert host.stats.num_pinned_entries > 0
-    slot_pool = next(iter(ldr._blocks._slots_by_layout.values()))
-    slot_buf_ref = weakref.ref(slot_pool[0].raw_by_weight[0][0])
-    del slot_pool, blk
-    del ldr, ad, mod
+    assert host.stats.pinned_used_bytes > 0
+    del blk, ldr, ad, mod
     gc.collect()
 
-    assert slot_buf_ref() is None
+    assert all(ref() is None for ref in slot_refs)
     assert host.stats.num_pinned_entries == 0
-    for wid in tracked_wids:
-        with pytest.raises(ValueError, match="unknown WeightId"):
-            host._raw.weight_nbytes(wid)
+    assert host.stats.pinned_used_bytes == 0
     del host
     gc.collect()
     st = rt.fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
+    assert st["registered_regions"] == 0
 
 
 def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:
