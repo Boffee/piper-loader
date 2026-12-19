@@ -217,7 +217,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
             assert rt.fake_stats()["stream_queries"] == before + 1
             rt._raw.fake_set_capturing(False)
 
-        # Defensive __del__ releases buffers if caller drops group without close().
+        # Rust RAII DeviceSyncGuard releases buffers if caller drops group without close().
         leaked = CollectiveGroup([0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt)
         assert rt.fake_stats()["live_mapped_allocs"] == 4
         del leaked
@@ -270,7 +270,7 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
         assert rt.fake_stats()["live_mapped_allocs"] == 0
         assert all(ref() is None for ref in group_control_refs)
 
-        # If synchronization still fails during GC __del__(), both mapped buffers and mailbox
+        # If synchronization still fails during Rust Drop, both mapped buffers and mailbox
         # control tensors (state, data_ptrs, flag_ptrs) must stay alive without any caller strong
         # references rather than being recycled while GPU kernels may still access them.
         rt2 = GpuRuntime.fake()

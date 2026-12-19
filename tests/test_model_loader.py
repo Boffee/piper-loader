@@ -2723,3 +2723,105 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
     del gb
     lb.close()
     la.close()
+
+
+def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_weights() -> None:
+    """Dropping an unclosed ModelLoader syncs pending DMA tickets and unregisters owned weights via Rust RAII."""
+    rt, host = _fake_host()
+
+    class _Hybrid(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(3)])
+            self.experts = nn.Module()
+            self.experts.w = nn.Parameter(torch.empty((4, 8, 8)))
+
+    with torch.device("meta"):
+        mod = _Hybrid()
+    weights = {
+        **{f"blocks.{i}.weight": torch.randn((16, 16)) for i in range(3)},
+        "experts.w": torch.randn((4, 8, 8)),
+    }
+    block_bytes = weights["blocks.0.weight"].nbytes
+    ldr = ModelLoader(
+        mod,
+        weights,
+        store=host,
+        device="cpu",
+        offload_blocks=mod.blocks,
+        offload_slices=(mod.experts,),
+        max_active_slices=2,
+    )
+    ad = Adapter({"blocks.0.weight": torch.randn((16, 16))})
+    # Leave slices resident on CPU fake runtime while offloading all 3 blocks (2 ping-pong buffers).
+    ldr.load(vram_bytes=ldr.full_vram_bytes - block_bytes, adapters=[ad])
+    assert ldr.num_streamed_blocks == 3
+
+    # Stream blocks to stamp async DMA tickets without closing/unloading afterward.
+    slot_refs: list[weakref.ref[torch.Tensor]] = []
+    for blk in stream_blocks(mod.blocks, ldr):
+        slot_refs.append(weakref.ref(blk.weight.data))
+
+    assert rt.fake_stats()["events_recorded"] > 0
+    assert host.stats.num_pinned_entries > 0
+    assert host.stats.pinned_used_bytes > 0
+    del blk, ldr, ad, mod
+    gc.collect()
+
+    assert all(ref() is None for ref in slot_refs)
+    assert host.stats.num_pinned_entries == 0
+    assert host.stats.pinned_used_bytes == 0
+    del host
+    gc.collect()
+    st = rt.fake_stats()
+    assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
+    assert st["registered_regions"] == 0
+
+
+def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:
+    """Adapter epoch deduplicates active plans, increments monotonically, and distinguishes reshaped FileSlices."""
+    _, host = _fake_host()
+    with torch.device("meta"):
+        mod = nn.Sequential(nn.Linear(8, 8, bias=False))
+    base = torch.zeros((8, 8))
+    ldr = ModelLoader(mod, {"0.weight": base}, store=host, device="cpu").load()
+    assert ldr.adapter_epoch == 0
+
+    d1 = torch.ones((8, 8))
+    d2 = torch.full((8, 8), 2.0)
+    a1 = Adapter({"0.weight": d1})
+    a2 = Adapter({"0.weight": d2})
+
+    ldr.set_adapters([a1], [0.5])
+    assert ldr.adapter_epoch == 1
+    torch.testing.assert_close(mod[0].weight.detach(), torch.full((8, 8), 0.5))
+
+    # Identical active plan is a no-op with the same epoch.
+    ldr.set_adapters([a1], [0.5])
+    assert ldr.adapter_epoch == 1
+
+    # Clearing returns to epoch 0; re-applying a1 gets a fresh monotonic epoch (never reusing 1).
+    ldr.set_adapters([])
+    assert ldr.adapter_epoch == 0
+    ldr.set_adapters([a1], [0.5])
+    assert ldr.adapter_epoch == 2
+
+    # Swapping to a2 advances epoch and updates weights cleanly.
+    ldr.set_adapters([a2], [1.0])
+    assert ldr.adapter_epoch == 3
+    torch.testing.assert_close(mod[0].weight.detach(), d2)
+
+    # Distinct reshaped views of the same backing FileSlice must NOT deduplicate as a no-op.
+    ckpt = tmp_path / "reshaped_adapter.safetensors"
+    raw = torch.arange(64, dtype=torch.float32)
+    save_file({"w": raw}, ckpt)
+    sl = SafetensorsIndex.open(ckpt)["w"]
+    r_4x16 = Adapter(values={"0.weight": sl.reshape(4, 16)})
+    r_8x8 = Adapter(values={"0.weight": sl.reshape(8, 8)})
+
+    ldr.set_adapters([r_4x16])
+    assert ldr.adapter_epoch == 4 and tuple(mod[0].weight.shape) == (4, 16)
+    ldr.set_adapters([r_8x8])
+    assert ldr.adapter_epoch == 5 and tuple(mod[0].weight.shape) == (8, 8)
+    torch.testing.assert_close(mod[0].weight.detach(), raw.reshape(8, 8))
+    ldr.close()

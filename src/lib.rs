@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
@@ -25,6 +26,17 @@ fn to_py_err(err: LoaderError) -> PyErr {
             PyRuntimeError::new_err(msg)
         }
     }
+}
+
+/// Run `f` with the GIL detached when the Python runtime is attached (e.g. normal
+/// `Drop`), falling back to running `f` inline during late `Py_FinalizeEx` teardown.
+fn run_detached_if_attached<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let mut slot = Some(f);
+    Python::try_attach(|py| {
+        let func = slot.take().expect("closure invoked once");
+        py.detach(func)
+    })
+    .unwrap_or_else(|| (slot.take().expect("closure invoked once"))())
 }
 
 #[pyfunction]
@@ -428,6 +440,293 @@ impl PyMappedHostBuffer {
 
     fn close(&self) -> PyResult<()> {
         self.inner.close().map_err(to_py_err)
+    }
+}
+
+/// RAII teardown guard that synchronizes all participating devices before
+/// releasing retained buffers and control tensors, leaking them instead of
+/// risking GPU use-after-free if synchronization fails during `Drop`.
+#[pyclass(name = "DeviceSyncGuard")]
+struct PyDeviceSyncGuard {
+    runtime: Arc<dyn GpuRuntime>,
+    device_ids: Vec<i32>,
+    keep_alive: Mutex<Vec<Py<PyAny>>>,
+    closed: AtomicBool,
+}
+
+impl PyDeviceSyncGuard {
+    fn sync_all_devices(runtime: &dyn GpuRuntime, device_ids: &[i32]) -> Result<(), LoaderError> {
+        let mut first_err: Option<LoaderError> = None;
+        for &dev_id in device_ids {
+            if let Err(err) = runtime.device_synchronize(dev_id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn take_keep_alive(&self) -> Vec<Py<PyAny>> {
+        let mut guard = self
+            .keep_alive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Drop for PyDeviceSyncGuard {
+    fn drop(&mut self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let device_ids = std::mem::take(&mut self.device_ids);
+        let res =
+            run_detached_if_attached(move || Self::sync_all_devices(runtime.as_ref(), &device_ids));
+        let objs = self.take_keep_alive();
+        if res.is_ok() {
+            drop(objs);
+        } else {
+            // Tier-1 leak-over-UAF: GPU quiescence could not be established on Drop,
+            // so retain backing buffers and mailbox control tensors alive rather than
+            // letting MappedHostBuffer::drop or PyTorch recycle active GPU memory.
+            std::mem::forget(objs);
+        }
+    }
+}
+
+#[pymethods]
+impl PyDeviceSyncGuard {
+    #[new]
+    fn new(runtime: &PyGpuRuntime, device_ids: Vec<i32>, keep_alive: Vec<Py<PyAny>>) -> Self {
+        Self {
+            runtime: Arc::clone(&runtime.inner),
+            device_ids,
+            keep_alive: Mutex::new(keep_alive),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let device_ids = self.device_ids.clone();
+        py.detach(move || Self::sync_all_devices(runtime.as_ref(), &device_ids))
+            .map_err(to_py_err)?;
+        self.closed.store(true, Ordering::Release);
+        drop(self.take_keep_alive());
+        Ok(())
+    }
+}
+
+struct WeightGuardState {
+    owned_wids: HashSet<u64>,
+    pending_tickets: HashMap<u64, u64>,
+    pinned_targets: HashMap<usize, (u64, Py<PyAny>)>,
+}
+
+/// RAII teardown guard for `ModelLoader` that owns pending DMA ticket tracking
+/// + destination buffer retention and unregisters private `WeightStore` entries
+/// deterministically on `Drop` without Python `__del__` hooks.
+#[pyclass(name = "WeightGuard")]
+struct PyWeightGuard {
+    store: Arc<WeightStore>,
+    device_id: Option<i32>,
+    state: Mutex<WeightGuardState>,
+}
+
+impl PyWeightGuard {
+    fn sync_all_tickets(store: &WeightStore, device_id: Option<i32>, tickets: &[u64]) -> bool {
+        let mut all_ok = true;
+        for &tk in tickets {
+            if store.sync_ticket(device_id, tk).is_err() {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    fn unregister_all(store: &WeightStore, wids: &[u64]) {
+        for &wid in wids {
+            let _ = store.unregister_weight(WeightId(wid));
+        }
+    }
+}
+
+impl Drop for PyWeightGuard {
+    fn drop(&mut self) {
+        let (tickets, wids, pinned) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tickets: Vec<u64> = st.pending_tickets.drain().map(|(_, tk)| tk).collect();
+            let wids: Vec<u64> = st.owned_wids.drain().collect();
+            let pinned: Vec<Py<PyAny>> =
+                st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect();
+            (tickets, wids, pinned)
+        };
+        if tickets.is_empty() && wids.is_empty() {
+            drop(pinned);
+            return;
+        }
+
+        let sync_ok = if tickets.is_empty() {
+            true
+        } else {
+            let store = Arc::clone(&self.store);
+            let device_id = self.device_id;
+            run_detached_if_attached(move || {
+                Self::sync_all_tickets(store.as_ref(), device_id, &tickets)
+            })
+        };
+
+        if !sync_ok {
+            // Tier-1 leak-over-UAF: ticket sync failed (e.g., during graph capture), so keep
+            // both source pinned RAM (`WeightStore`) and destination GPU buffers alive, and
+            // skip unregistering weights that may still be in flight.
+            std::mem::forget(Arc::clone(&self.store));
+            std::mem::forget(pinned);
+            return;
+        }
+
+        drop(pinned);
+        if !wids.is_empty() {
+            let store = Arc::clone(&self.store);
+            run_detached_if_attached(move || Self::unregister_all(store.as_ref(), &wids));
+        }
+    }
+}
+
+#[pymethods]
+impl PyWeightGuard {
+    #[new]
+    #[pyo3(signature = (store, device_id = None))]
+    fn new(store: &PyWeightStore, device_id: Option<i32>) -> Self {
+        Self {
+            store: Arc::clone(&store.inner),
+            device_id,
+            state: Mutex::new(WeightGuardState {
+                owned_wids: HashSet::new(),
+                pending_tickets: HashMap::new(),
+                pinned_targets: HashMap::new(),
+            }),
+        }
+    }
+
+    fn track_wids(&self, wids: Vec<u64>) {
+        if wids.is_empty() {
+            return;
+        }
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.owned_wids.extend(wids);
+    }
+
+    fn untrack_wids(&self, wids: Vec<u64>) {
+        if wids.is_empty() {
+            return;
+        }
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for wid in wids {
+            st.owned_wids.remove(&wid);
+        }
+    }
+
+    fn has_pending_tickets(&self) -> bool {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !st.pending_tickets.is_empty()
+    }
+
+    fn pending_tickets(&self) -> Vec<(u64, u64)> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pending_tickets.iter().map(|(&s, &t)| (s, t)).collect()
+    }
+
+    #[pyo3(signature = (stream, ticket, keep_alive = None))]
+    fn record_ticket(&self, stream: u64, ticket: u64, keep_alive: Option<Vec<Py<PyAny>>>) {
+        if ticket == 0 {
+            return;
+        }
+        let watermark = self.store.completed_watermark(self.device_id);
+        let mut dropped: Vec<Py<PyAny>> = Vec::new();
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = st.pending_tickets.entry(stream).or_insert(0);
+            if ticket > *entry {
+                *entry = ticket;
+            }
+            // Prune targets whose DMA ticket is already behind the completed watermark
+            // so ephemeral adapter staging buffers never accumulate during streaming.
+            if watermark > 0 {
+                let completed_ptrs: Vec<usize> = st
+                    .pinned_targets
+                    .iter()
+                    .filter_map(|(&ptr, &(tk, _))| (tk <= watermark).then_some(ptr))
+                    .collect();
+                for ptr in completed_ptrs {
+                    if let Some((_, obj)) = st.pinned_targets.remove(&ptr) {
+                        dropped.push(obj);
+                    }
+                }
+            }
+            if let Some(objs) = keep_alive {
+                for obj in objs {
+                    let ptr = obj.as_ptr() as usize;
+                    match st.pinned_targets.get_mut(&ptr) {
+                        Some((tk, _)) => {
+                            if ticket > *tk {
+                                *tk = ticket;
+                            }
+                            dropped.push(obj);
+                        }
+                        None => {
+                            st.pinned_targets.insert(ptr, (ticket, obj));
+                        }
+                    }
+                }
+            }
+        }
+        drop(dropped);
+    }
+
+    fn clear_ticket(&self, stream: u64, ticket: u64) {
+        let dropped: Vec<Py<PyAny>> = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.pending_tickets.get(&stream).copied().unwrap_or(0) <= ticket {
+                st.pending_tickets.remove(&stream);
+            }
+            if st.pending_tickets.is_empty() {
+                st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        drop(dropped);
     }
 }
 
@@ -929,8 +1228,7 @@ impl Drop for PyGraphStager {
             return;
         }
         let stager = Arc::clone(&self.inner);
-        let res = Python::try_attach(|py| py.detach(move || stager.close()))
-            .unwrap_or_else(|| self.inner.close());
+        let res = run_detached_if_attached(move || stager.close());
         if res.is_err() {
             // Tier-1 leak-over-UAF: if GPU sync failed on Drop, retain stager + buffers.
             std::mem::forget(Arc::clone(&self.inner));
@@ -1178,7 +1476,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;
     m.add_class::<PyMappedHostBuffer>()?;
+    m.add_class::<PyDeviceSyncGuard>()?;
     m.add_class::<PyWeightStore>()?;
+    m.add_class::<PyWeightGuard>()?;
     m.add_class::<PyGraphStager>()?;
     m.add_class::<PyRowStore>()?;
     Ok(())

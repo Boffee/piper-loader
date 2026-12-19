@@ -278,6 +278,17 @@ impl WeightStore {
         Ok(())
     }
 
+    /// Lock-free completed ticket watermark for `device_id` (pure atomic read,
+    /// zero GPU API calls, safe during capture).
+    #[must_use]
+    pub fn completed_watermark(&self, device_id: Option<i32>) -> u64 {
+        let Ok(dev) = self.resolve_device_id(device_id) else {
+            return 0;
+        };
+        let ring = self.ticket_rings.lock().get(&dev).cloned();
+        ring.map_or(0, |r| r.completed_watermark())
+    }
+
     /// Non-blocking check whether `ticket` on `device_id` has finished on the GPU.
     #[cfg(test)]
     fn is_ticket_complete(&self, device_id: Option<i32>, ticket: u64) -> Result<bool> {

@@ -33,13 +33,14 @@ from .weight_store import (
     _StreamPair,
     _transfer_tensors,
     _unregister_wids,
+    _WeightGuard,
 )
 
 _GRAPH_BOUNCE_MAX_BYTES = 4 * 1024 * 1024
 _GRAPH_BOUNCE_MIN_BYTES = 4096
 
 
-@dataclass(slots=True)
+@dataclass
 class _BoundWeight:
     full_name: str
     rel_name: str
@@ -55,7 +56,7 @@ class _BoundWeight:
     is_meta: bool = False
 
 
-@dataclass(slots=True)
+@dataclass
 class _Unit:
     unit_id: int
     module: nn.Module
@@ -65,7 +66,7 @@ class _Unit:
     gpu_bytes: int
 
 
-@dataclass(slots=True)
+@dataclass
 class _BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]]
     raw_ptrs: tuple[int, ...]
@@ -284,9 +285,11 @@ class _BlockLoader:
         device: torch.device,
         *,
         num_block_buffers: int,
+        guard: _WeightGuard,
     ) -> None:
         self.store = store
         self.device = device
+        self._guard = guard
         self._num_block_buffers = num_block_buffers
         self._streams = _StreamPair(device)
         self._stager = _StageBuffers(store, device)
@@ -305,7 +308,6 @@ class _BlockLoader:
         self._graph_captured = self._was_capturing = False
         self._dirty_resident_params: set[str] = set()
         self._slot_lock = threading.Lock()
-        self._pending_tickets: dict[int, int] = {}
         self._stream_scope_depth = self._stream_seq = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
@@ -350,7 +352,10 @@ class _BlockLoader:
             )
 
     def track_owned_mem(self, wids: Iterable[int]) -> None:
-        self._owned_mem_wids.extend(wids)
+        tracked = list(wids)
+        if tracked:
+            self._owned_mem_wids.extend(tracked)
+            self._guard.track_wids(tracked)
 
     # --- Sizing and status --------------------------------------------------
 
@@ -412,7 +417,7 @@ class _BlockLoader:
     def has_unquiesced_state(self) -> bool:
         with self._slot_lock:
             return (
-                bool(self._pending_tickets)
+                self._guard.has_pending_tickets()
                 or bool(self._slots_by_layout)
                 or self._stager.is_open
             )
@@ -447,33 +452,25 @@ class _BlockLoader:
             with _device_ctx(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
 
-    def _record_ticket(self, stream: int, ticket: int) -> None:
-        if ticket == 0:
-            return
-        with self._slot_lock:
-            prev = self._pending_tickets.get(stream, 0)
-            if ticket > prev:
-                self._pending_tickets[stream] = ticket
+    def _record_ticket(
+        self,
+        stream: int,
+        ticket: int,
+        keep_alive: Sequence[object] | None = None,
+    ) -> None:
+        if ticket != 0:
+            self._guard.record_ticket(stream, ticket, keep_alive)
 
     def _drain_pending_tickets(self) -> None:
-        with self._slot_lock:
-            pending = list(self._pending_tickets.items())
-            self._pending_tickets.clear()
-        failed: list[tuple[int, int]] = []
+        pending = self._guard.pending_tickets()
         first_err: BaseException | None = None
         for stream, ticket in pending:
             try:
                 self.store._sync_ticket(ticket, device=self.device)
+                self._guard.clear_ticket(stream, ticket)
             except BaseException as exc:
-                failed.append((stream, ticket))
                 if first_err is None:
                     first_err = exc
-        if failed:
-            with self._slot_lock:
-                for stream, ticket in failed:
-                    prev = self._pending_tickets.get(stream, 0)
-                    if ticket > prev:
-                        self._pending_tickets[stream] = ticket
         if first_err is not None:
             raise first_err
 
@@ -507,7 +504,7 @@ class _BlockLoader:
                 stream=stream,
                 device=self.device,
                 stage_fn=stage_fn,
-                on_ticket=lambda tk: self._record_ticket(stream, tk),
+                on_ticket=lambda tk, bufs: self._record_ticket(stream, tk, bufs),
             )
 
     def _run_post_copy_ops(
@@ -557,7 +554,7 @@ class _BlockLoader:
             bufs,
             device=self.device,
             stream=stream,
-            on_ticket=lambda tk: self._record_ticket(stream, tk),
+            on_ticket=lambda tk, b: self._record_ticket(stream, tk, b),
         )
         if sync:
             self._drain_pending_tickets()
@@ -653,6 +650,7 @@ class _BlockLoader:
         wids: Sequence[int],
         ptrs: Sequence[int],
         stream: int,
+        keep_alive: Sequence[object],
     ) -> None:
         if not wids:
             return
@@ -670,7 +668,7 @@ class _BlockLoader:
             list(ptrs),
             b_ptrs,
             b_nbytes,
-            [b0, b1],
+            [b0, b1, self._guard, *keep_alive],
         )
 
     def _setup_overflow_slots(self, overflow: Sequence[_Unit]) -> None:
@@ -781,41 +779,7 @@ class _BlockLoader:
     def unregister_owned_mem(self) -> None:
         wids = list(self._owned_mem_wids)
         self._owned_mem_wids.clear()
-        _unregister_wids(self.store, wids)
-
-    def gc_close(self) -> None:
-        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
-        stager = getattr(self, "_stager", None)
-        if stager is not None:
-            stager.gc_close()
-        host = getattr(self, "store", None)
-        raw_host = getattr(host, "_raw", None)
-        device = getattr(self, "device", None)
-        dev_id = (
-            device.index
-            if device is not None and getattr(device, "type", None) == "cuda"
-            else None
-        )
-        pending = getattr(self, "_pending_tickets", None)
-        if pending:
-            tickets = list(pending.values())
-            pending.clear()
-            if raw_host is not None:
-                for tk in tickets:
-                    try:  # noqa: SIM105
-                        raw_host.sync_ticket(tk, dev_id)
-                    except Exception:
-                        pass
-        owned = getattr(self, "_owned_mem_wids", None)
-        if owned:
-            wids = list(owned)
-            owned.clear()
-            if host is not None:
-                for wid in wids:
-                    try:  # noqa: SIM105
-                        host._unregister(wid)
-                    except Exception:
-                        pass
+        _unregister_wids(self.store, wids, guard=self._guard)
 
     def _prepare_dirty_resident_units(
         self,
@@ -1083,20 +1047,16 @@ class _BlockLoader:
                 if not capturing and self._graph_captured:
                     self._streams.fork_copy_from_compute()
             stage_wids, stage_ptrs, prestaged = self._build_stage_batch(unit, slot, plan)
-            stage_bufs = (
-                [buf for raws in slot.raw_by_weight for buf in raws]
-                if not capturing and self.device.type == "cpu" and self.store.runtime.backend != "fake"
-                else ()
-            )
+            slot_raws = [buf for raws in slot.raw_by_weight for buf in raws]
             _transfer_tensors(
                 self.store,
                 stage_wids,
-                stage_bufs,
+                slot_raws,
                 device=self.device,
                 stream=copy_s,
                 ptrs=stage_ptrs,
                 stage_fn=self._graph_stage_batch if capturing else None,
-                on_ticket=lambda tk: self._record_ticket(copy_s, tk),
+                on_ticket=lambda tk, bufs: self._record_ticket(copy_s, tk, bufs),
             )
             self._run_post_copy_ops(
                 unit,

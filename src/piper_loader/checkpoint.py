@@ -6,7 +6,7 @@ import ctypes
 import json
 import math
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
@@ -207,7 +207,6 @@ def _read_bounded_cpu_slot(
     return src.detach().to("cpu").contiguous()
 
 
-@dataclass(frozen=True, slots=True, init=False)
 class FileSlice:
     """Self-contained, handle-free byte-layout slice into one or more `.safetensors` files."""
 
@@ -219,8 +218,19 @@ class FileSlice:
     @classmethod
     def _create(cls, raw: _core.TensorSlice) -> FileSlice:
         inst = object.__new__(cls)
-        object.__setattr__(inst, "_raw", raw)
+        inst._raw = raw
         return inst
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, FileSlice):
+            return self._raw == other._raw
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._raw)
+
+    def __repr__(self) -> str:
+        return f"FileSlice(shape={self.shape}, dtype={self.dtype}, nbytes={self.nbytes})"
 
     def _identity_key(self) -> _core.SliceIdentity:
         return self._raw.identity()
@@ -393,7 +403,7 @@ class SafetensorsIndex:
 WeightSource = torch.Tensor | FileSlice
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class QuantizedSpec:
     """Handle-free quantized weight descriptor bridging to `piper_kernels.weights.QuantizedWeight`."""
 
@@ -401,17 +411,10 @@ class QuantizedSpec:
     storage: Mapping[str, WeightSource]
     metadata: Mapping[str, object]
     active_type: type[torch.Tensor] | None = None
-    _logical_meta: tuple[tuple[int, ...], torch.dtype] | None = field(
-        default=None, init=False, repr=False, compare=False, hash=False
-    )
 
     def _resolve_logical_meta(self) -> tuple[tuple[int, ...], torch.dtype]:
-        cached = self._logical_meta
-        if cached is None:
-            shell = self.to_meta()
-            cached = (tuple(int(d) for d in shell.shape), shell.dtype)
-            object.__setattr__(self, "_logical_meta", cached)
-        return cached
+        shell = self.to_meta()
+        return (tuple(int(d) for d in shell.shape), shell.dtype)
 
     @classmethod
     def from_weight(

@@ -166,7 +166,7 @@ def _render_class(name: str, cls: type) -> list[str]:
             members.append(f"  {type(raw).__name__} {mname}{_format_signature(raw.__func__)}")
         elif inspect.isfunction(raw) or inspect.ismethoddescriptor(raw) or inspect.isbuiltin(raw):
             members.append(f"  def {mname}{_format_signature(raw)}")
-        elif isinstance(raw, types.MemberDescriptorType) and mname in annotations:
+        elif mname in annotations and not callable(raw):
             continue
         elif not callable(raw):
             members.append(f"  attr {mname}: {type(raw).__name__}")
@@ -520,22 +520,54 @@ def test_module_import_dag_and_boundaries() -> None:
     assert not violations, "Architecture boundary violations:\n" + "\n".join(violations)
 
 
+_FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars"})
+_FORBIDDEN_HYGIENE_DUNDERS = frozenset(
+    {"__del__", "__setattr__", "__getattr__", "__getattribute__", "__slots__"}
+)
+_FORBIDDEN_HYGIENE_NAMES = frozenset({"Any", "cast", "ContextVar", "__slots__"})
+
+
+def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
+    if isinstance(node, ast.Import):
+        violations.extend(
+            f"{rel}:{node.lineno}: forbidden import {alias.name!r}"
+            for alias in node.names
+            if alias.name.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES
+        )
+    elif isinstance(node, ast.ImportFrom):
+        if node.module and node.module.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES:
+            violations.append(f"{rel}:{node.lineno}: forbidden import from {node.module!r}")
+        if node.module == "typing":
+            violations.extend(
+                f"{rel}:{node.lineno}: forbidden typing import {alias.name!r}"
+                for alias in node.names
+                if alias.name in ("Any", "cast")
+            )
+    elif isinstance(node, ast.Global):
+        violations.append(f"{rel}:{node.lineno}: forbidden global statement {node.names!r}")
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FORBIDDEN_HYGIENE_DUNDERS:
+        violations.append(f"{rel}:{node.lineno}: forbidden dunder method {node.name!r}")
+    elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_HYGIENE_NAMES:
+        violations.append(f"{rel}:{node.lineno}: forbidden {node.id!r} reference")
+    elif isinstance(node, ast.Attribute) and node.attr in ("Any", "cast", *_FORBIDDEN_HYGIENE_DUNDERS):
+        violations.append(f"{rel}:{node.lineno}: forbidden .{node.attr} reference")
+    elif isinstance(node, ast.keyword) and node.arg == "slots":
+        violations.append(f"{rel}:{node.lineno}: forbidden dataclass slots= argument")
+    elif isinstance(node, ast.ExceptHandler) and (
+        node.type is None or (isinstance(node.type, ast.Name) and node.type.id == "Exception")
+    ):
+        violations.append(f"{rel}:{node.lineno}: forbidden broad except handler")
+
+
 def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
-    """Enforce zero `Any`, `typing.cast`, `# type: ignore`, and `# noqa: B009` in `src/piper_loader/`."""
+    """Enforce zero typing escapes, weakref/contextvars/globals, __del__/__setattr__/slots, and broad excepts."""
     violations: list[str] = []
     for path in sorted((*PKG_DIR.glob("*.py"), *PKG_DIR.glob("*.pyi"))):
         source = path.read_text(encoding="utf-8")
         rel = path.relative_to(REPO_ROOT).as_posix()
         tree = ast.parse(source, filename=str(path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "typing":
-                for alias in node.names:
-                    if alias.name in ("Any", "cast"):
-                        violations.append(f"{rel}:{node.lineno}: forbidden typing import {alias.name!r}")
-            elif isinstance(node, ast.Name) and node.id in ("Any", "cast"):
-                violations.append(f"{rel}:{node.lineno}: forbidden {node.id!r} reference")
-            elif isinstance(node, ast.Attribute) and node.attr in ("Any", "cast"):
-                violations.append(f"{rel}:{node.lineno}: forbidden .{node.attr} reference")
+            _check_hygiene_node(rel, node, violations)
         for lineno, line in enumerate(source.splitlines(), start=1):
             if "# type: ignore" in line or "pyright: ignore" in line:
                 violations.append(f"{rel}:{lineno}: forbidden type-ignore comment")

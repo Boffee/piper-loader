@@ -31,10 +31,6 @@ CollectiveTransportSelection = Literal["auto", "p2p_push", "host_mapped"]
 _I64_SIGN_BIT = 1 << 63
 _U64_MODULUS = 1 << 64
 
-# Allocations whose owning CollectiveGroup was garbage-collected after device synchronization
-# failed. Keeping them alive avoids GPU use-after-free when quiescence could not be proven.
-_RETAINED_UNSAFE_BUFFERS: list[object] = []
-
 
 def _u64_to_i64(ptr: int) -> int:
     """Pack an unsigned 64-bit pointer into signed int64 without losing bit 63."""
@@ -231,6 +227,7 @@ class CollectiveGroup:
         self._host_flag_bufs: list[_core.MappedHostBuffer] = []
         self._states: list[torch.Tensor] = []
         self._mailboxes: tuple[CollectiveMailbox, ...] = ()
+        self._guard: _core.DeviceSyncGuard | None = None
 
         if transport not in ("auto", "p2p_push", "host_mapped"):
             raise ValueError(
@@ -303,31 +300,25 @@ class CollectiveGroup:
             self._synchronize_all_devices()
             if warmup:
                 self.warmup()
+            self._guard = _core.DeviceSyncGuard(
+                self._runtime._raw,
+                list(self._device_ids),
+                [
+                    *self._host_data_bufs,
+                    *self._host_flag_bufs,
+                    *self._vram_data_bufs,
+                    *self._vram_flag_bufs,
+                    *self._states,
+                    *self._mailboxes,
+                ],
+            )
         except BaseException:
             self._closed = True
-            self._release_host_buffers()
+            self._guard = None
+            with suppress(BaseException):
+                self._release_host_buffers()
             self._clear_handles()
             raise
-
-    def __del__(self) -> None:
-        if getattr(self, "_closed", True):
-            return
-        try:
-            self.close()
-        except Exception:
-            # GPU quiescence could not be established during GC; retain all backing buffers and
-            # mailbox control tensors (state, data_ptrs, flag_ptrs) alive rather than letting
-            # MappedHostBuffer::drop or PyTorch recycle active GPU memory.
-            _RETAINED_UNSAFE_BUFFERS.extend(self._host_data_bufs)
-            _RETAINED_UNSAFE_BUFFERS.extend(self._host_flag_bufs)
-            _RETAINED_UNSAFE_BUFFERS.extend(self._vram_data_bufs)
-            _RETAINED_UNSAFE_BUFFERS.extend(self._vram_flag_bufs)
-            _RETAINED_UNSAFE_BUFFERS.extend(self._states)
-            _RETAINED_UNSAFE_BUFFERS.extend(self._mailboxes)
-            self._host_data_bufs.clear()
-            self._host_flag_bufs.clear()
-            self._clear_handles()
-            self._closed = True
 
     @property
     def devices(self) -> tuple[torch.device, ...]:
@@ -409,7 +400,7 @@ class CollectiveGroup:
         self._host_data_bufs.clear()
         self._host_flag_bufs.clear()
         for buf in bufs:
-            with suppress(Exception):
+            with suppress(RuntimeError):
                 buf.close()
 
     def mailbox(self, rank: int) -> CollectiveMailbox:
@@ -484,7 +475,9 @@ class CollectiveGroup:
         """
         if self._closed:
             return
-        self._synchronize_all_devices()
+        assert self._guard is not None
+        self._guard.close()
         self._closed = True
+        self._guard = None
         self._release_host_buffers()
         self._clear_handles()

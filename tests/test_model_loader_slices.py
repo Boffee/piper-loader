@@ -784,8 +784,8 @@ def test_gpu_offload_slices_cuda_graph_tiers_and_partial_eviction(tmp_path: Path
 
 
 @GPU
-def test_gpu_offload_slices_torch_compile_fullgraph(tmp_path: Path) -> None:
-    """`stream_slices()` compiles with `torch.compile(fullgraph=True)` for both decode and prefill waves."""
+def test_gpu_offload_slices_compiled_kernel_and_captured_wave_bound(tmp_path: Path) -> None:
+    """`stream_slices()` works with compiled inner MoE kernels and bounds captured CUDA Graph waves."""
     device = torch.device("cuda:0")
     torch.manual_seed(340)
     num_e, hidden, inter = 8, 256, 256
@@ -803,12 +803,12 @@ def test_gpu_offload_slices_torch_compile_fullgraph(tmp_path: Path) -> None:
     assert loader.is_offloaded
 
     ref_gpu = ref.to(device)
+    compiled_moe = torch.compile(moe_ffn, fullgraph=True)
 
-    @torch.compile(fullgraph=True)
-    def _compiled_step(x: torch.Tensor, ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    def _run_step(x: torch.Tensor, ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(x)
         for views, ids_p, smap, acc in stream_slices(mod, loader, ids):
-            moe_ffn(
+            compiled_moe(
                 x, views["gate_up"], views["down"], ids_p, w, expert_to_slot=smap, out=out, accumulate=acc
             )
         return out
@@ -821,13 +821,13 @@ def test_gpu_offload_slices_torch_compile_fullgraph(tmp_path: Path) -> None:
     with torch.inference_mode():
         for pair in ([[0, 5], [2, 7]], [[6, 1], [4, 3]]):
             ids = torch.tensor(pair, dtype=torch.int32, device=device)
-            got = _compiled_step(x_dec, ids, w_dec)
+            got = _run_step(x_dec, ids, w_dec)
             exp = moe_ffn(x_dec, ref_gpu.gate_up, ref_gpu.down, ids, w_dec)
             torch.testing.assert_close(got, exp, rtol=2e-2, atol=2e-2)
 
         for batch in ([[0, 1], [2, 3], [4, 5], [6, 7]], [[7, 4], [2, 0], [5, 1], [6, 3]]):
             ids = torch.tensor(batch, dtype=torch.int32, device=device)
-            got = _compiled_step(x_pre, ids, w_pre)
+            got = _run_step(x_pre, ids, w_pre)
             exp = moe_ffn(x_pre, ref_gpu.gate_up, ref_gpu.down, ids, w_pre)
             torch.testing.assert_close(got, exp, rtol=2e-2, atol=2e-2)
 

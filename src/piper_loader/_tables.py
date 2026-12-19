@@ -38,6 +38,7 @@ from .weight_store import (
     _tensor_to_bytes,
     _transfer_tensors,
     _unregister_wids,
+    _WeightGuard,
 )
 
 _GRAPH_BOUNCE_MIN_BYTES = 64 * 1024
@@ -50,7 +51,7 @@ _INT_INDEX_DTYPES: frozenset[torch.dtype] = frozenset(
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class TableStats:
     """Observable runtime statistics for `ModelLoader(offload_tables=...)`."""
 
@@ -68,7 +69,7 @@ class TableStats:
     deduped_rows: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _QuantizedFieldLayout:
     name: str
     dtype: torch.dtype
@@ -76,7 +77,7 @@ class _QuantizedFieldLayout:
     row_bytes: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _QuantizedTableLayout:
     wrapper_type: type[QuantizedWeight]
     metadata: Mapping[str, object]
@@ -85,7 +86,7 @@ class _QuantizedTableLayout:
     shared_bytes: int
 
 
-@dataclass(slots=True)
+@dataclass
 class _TableEntry:
     table_id: int
     module: nn.Module
@@ -107,7 +108,7 @@ class _TableEntry:
     shared_dev: Mapping[str, torch.Tensor] | None = None
 
 
-@dataclass(slots=True)
+@dataclass
 class _TableBuffer:
     layout_key: tuple[object, ...]
     num_rows: int
@@ -373,12 +374,14 @@ class _TableLoader:
         *,
         table_cache_bytes: int = 0,
         direct_io: bool = True,
+        guard: _WeightGuard,
     ) -> None:
         cb = require_nonneg_int(table_cache_bytes, "table_cache_bytes")
         if cb > sys.maxsize:
             raise ValueError("table_cache_bytes exceeds isize::MAX")
         self.store = store
         self.device = device
+        self._guard = guard
 
         self._entries: list[_TableEntry] = []
         self._by_mod_id: dict[int, _TableEntry] = {}
@@ -519,7 +522,9 @@ class _TableLoader:
             if entry.resident_reg is None:
                 reg = register_quantized(self.store, entry.src)
                 entry.resident_reg = reg
-                self._owned_mem_wids.extend(reg.owned_mem_weight_ids)
+                if reg.owned_mem_weight_ids:
+                    self._owned_mem_wids.extend(reg.owned_mem_weight_ids)
+                    self._guard.track_wids(reg.owned_mem_weight_ids)
         elif entry.resident_wid is None:
             entry.resident_wid = self.store._register_cached_file(entry.src)
 
@@ -569,15 +574,18 @@ class _TableLoader:
             wids: list[int] = []
             bufs: list[torch.Tensor] = []
             allocated = [(entry, self._alloc_resident_target(entry, wids, bufs)) for entry in entries]
+            stream = self._streams.compute_handle()
             ticket = _transfer_tensors(
                 self.store,
                 wids,
                 bufs,
                 device=self.device,
-                stream=self._streams.compute_handle(),
+                stream=stream,
+                on_ticket=lambda tk, b: self._guard.record_ticket(stream, tk, b),
             )
             if ticket != 0:
                 self.store._sync_ticket(ticket, device=self.device)
+                self._guard.clear_ticket(stream, ticket)
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.current_stream(self.device).synchronize()
             if wids:
@@ -735,30 +743,7 @@ class _TableLoader:
     def _unregister_owned_mem(self) -> None:
         wids = list(self._owned_mem_wids)
         self._owned_mem_wids.clear()
-        _unregister_wids(self.store, wids)
-
-    def gc_close(self) -> None:
-        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
-        stager = getattr(self, "_stager", None)
-        if stager is not None:
-            stager.gc_close()
-        raw = getattr(self, "_raw", None)
-        if raw is not None:
-            try:  # noqa: SIM105
-                raw.close()
-            except Exception:
-                pass
-        host = getattr(self, "store", None)
-        owned = getattr(self, "_owned_mem_wids", None)
-        if owned:
-            wids = list(owned)
-            owned.clear()
-            if host is not None:
-                for wid in wids:
-                    try:  # noqa: SIM105
-                        host._unregister(wid)
-                    except Exception:
-                        pass
+        _unregister_wids(self.store, wids, guard=self._guard)
 
     # --- Unified GPU Staging Slot Allocation & Pool Management --------------
 
@@ -953,7 +938,7 @@ class _TableLoader:
         assert stager is not None
         assert ids_owner is not None
         b_ptrs, b_nbytes, (b0, b1) = self._stager.buffer_args()
-        keep_alive: list[object] = [b0, b1, self._raw]
+        keep_alive: list[object] = [b0, b1, self._raw, self._guard]
         if not ids_owned_cpu:
             keep_alive.append(ids_owner)
         if capturing:
