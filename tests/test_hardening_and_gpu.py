@@ -128,14 +128,14 @@ def test_direct_io_large_unaligned_multi_chunk_and_live_budget_shrink(tmp_path: 
     )
     wid = host._register(idx["big"])
     dst = torch.empty_like(big)
-    transfer_one(host, wid, dst, stream=1, cache_in_ram=True)
+    transfer_one(host, wid, dst, stream=1)
     torch.testing.assert_close(dst, big)
 
     # Shrink budgets to 0 -> demotes/evicts cleanly and subsequent read still succeeds via bounce/direct!
     host.set_budgets(0, 0)
     assert host.stats.num_pinned_entries == 0 and host.stats.num_pageable_entries == 0
     dst2 = torch.empty_like(big)
-    transfer_one(host, wid, dst2, stream=1, cache_in_ram=False)
+    transfer_one(host, wid, dst2, stream=1)
     torch.testing.assert_close(dst2, big)
 
 
@@ -150,12 +150,12 @@ def test_multithreaded_sp_fanout_from_single_host_store(tmp_path: Path) -> None:
     wid = host._register(idx["block.w"])
     # Warm once then fan out concurrently across 4 simulated GPU streams.
     warm = torch.empty_like(w)
-    transfer_one(host, wid, warm, stream=1, cache_in_ram=True)
+    transfer_one(host, wid, warm, stream=1)
     torch.testing.assert_close(warm, w)
 
     def _copy(rank: int) -> torch.Tensor:
         out = torch.empty_like(w)
-        transfer_one(host, wid, out, stream=10 + rank, cache_in_ram=True)
+        transfer_one(host, wid, out, stream=10 + rank)
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -448,8 +448,8 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     # Deliberately keep thread current device pinned to cuda:0; WeightStore's per-device
     # Rust DeviceGuard must handle cuda:1 DMA + event recording transparently.
     with torch.cuda.device(d0):
-        tk0 = transfer_one(host, wid, t0, stream=s0, cache_in_ram=True)
-        tk1 = transfer_one(host, wid, t1, stream=s1, cache_in_ram=True)
+        tk0 = transfer_one(host, wid, t0, stream=s0)
+        tk1 = transfer_one(host, wid, t1, stream=s1)
         assert torch.cuda.current_device() == 0
 
     host._sync_ticket(tk0, device=d0)
@@ -470,7 +470,7 @@ def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
 
     dst = torch.empty_like(src, device="cuda")
     stream = int(torch.cuda.current_stream(dst.device).cuda_stream)
-    tk = transfer_one(host, wid, dst, stream=stream, cache_in_ram=True)
+    tk = transfer_one(host, wid, dst, stream=stream)
     assert tk > 0
     host._sync_ticket(tk)
     torch.testing.assert_close(dst.cpu(), src)

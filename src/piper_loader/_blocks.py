@@ -486,7 +486,6 @@ class _BlockLoader:
         stream: int,
         *,
         stage_fn: _StageBatchFn | None = None,
-        cache_in_ram: bool = True,
         value_prestaged: bool = False,
     ) -> None:
         pp = plan.per_param.get(w.full_name)
@@ -509,7 +508,6 @@ class _BlockLoader:
                 device=self.device,
                 stage_fn=stage_fn,
                 on_ticket=lambda tk: self._record_ticket(stream, tk),
-                cache_in_ram=cache_in_ram,
             )
 
     def _run_post_copy_ops(
@@ -520,7 +518,6 @@ class _BlockLoader:
         *,
         plan: _AdapterPlan,
         stage_fn: _StageBatchFn | None = None,
-        cache_in_ram: bool = True,
         prestaged_value_idxs: frozenset[int] | set[int] = frozenset(),
     ) -> None:
         copy_obj = self._streams.copy
@@ -538,7 +535,6 @@ class _BlockLoader:
                     plan,
                     stream,
                     stage_fn=stage_fn,
-                    cache_in_ram=cache_in_ram,
                     value_prestaged=idx in prestaged_value_idxs,
                 )
 
@@ -553,7 +549,6 @@ class _BlockLoader:
         bufs: Sequence[torch.Tensor],
         *,
         stream: int,
-        cache_in_ram: bool,
         sync: bool,
     ) -> None:
         _transfer_tensors(
@@ -563,18 +558,30 @@ class _BlockLoader:
             device=self.device,
             stream=stream,
             on_ticket=lambda tk: self._record_ticket(stream, tk),
-            cache_in_ram=cache_in_ram,
         )
         if sync:
             self._drain_pending_tickets()
+
+    def _resident_adapter_wids_to_cool(
+        self,
+        plan: _AdapterPlan,
+        resident_param_names: Iterable[str],
+        overflow_units: Sequence[_Unit],
+    ) -> list[int]:
+        ad_wids = plan.weight_ids(resident_param_names)
+        if not ad_wids or not overflow_units:
+            return ad_wids
+        streamed_names = {w.full_name for u in overflow_units for w in u.weights}
+        streamed_ad_wids = set(plan.weight_ids(streamed_names))
+        return [wid for wid in ad_wids if wid not in streamed_ad_wids]
 
     def _load_resident_units(
         self,
         units: Sequence[_Unit],
         *,
         plan: _AdapterPlan,
+        overflow_units: Sequence[_Unit] = (),
         preallocated: Mapping[int, _BlockBuffer] | None = None,
-        cache_in_ram: bool,
     ) -> None:
         if not units:
             return
@@ -599,16 +606,22 @@ class _BlockLoader:
                         bufs.append(buf)
 
             if self.device.type != "meta":
-                self._transfer_buffers(wids, bufs, stream=stream, cache_in_ram=cache_in_ram, sync=True)
+                self._transfer_buffers(wids, bufs, stream=stream, sync=True)
             for unit, slot in allocated:
                 if self.device.type != "meta":
-                    self._run_post_copy_ops(
-                        unit, slot, stream, plan=plan, cache_in_ram=cache_in_ram
-                    )
+                    self._run_post_copy_ops(unit, slot, stream, plan=plan)
                 self._install_slot(unit, slot)
                 self._resident_slots[unit.unit_id] = (unit, slot)
             self._drain_pending_tickets()
             self._sync_compute_stream()
+            if self.device.type != "meta":
+                cool_wids = list(wids) + self._resident_adapter_wids_to_cool(
+                    plan,
+                    (w.full_name for u in units for w in u.weights),
+                    overflow_units,
+                )
+                if cool_wids:
+                    self.store._cool_weights(cool_wids)
 
     def _setup_graph_stager(self, overflow: Sequence[_Unit]) -> None:
         if not overflow or self.device.type == "meta":
@@ -690,13 +703,13 @@ class _BlockLoader:
                 if w.quantized is not None:
                     validate_cpu_slots_if_required(self.store, w.quantized)
 
-    def load_units(self, pinned_count: int, *, plan: _AdapterPlan, cache_in_ram: bool) -> None:
+    def load_units(self, pinned_count: int, *, plan: _AdapterPlan) -> None:
         overflow = self._offload_units[pinned_count:]
         to_load = (
             [self._resident_unit] if self._resident_unit is not None else []
         ) + self._offload_units[:pinned_count]
         if to_load:
-            self._load_resident_units(to_load, plan=plan, cache_in_ram=cache_in_ram)
+            self._load_resident_units(to_load, plan=plan, overflow_units=overflow)
         elif overflow:
             self._sync_compute_stream()
         self._setup_overflow_slots(overflow)
@@ -723,7 +736,6 @@ class _BlockLoader:
         *,
         plan: _AdapterPlan,
         preallocated: Mapping[int, _BlockBuffer] | None,
-        cache_in_ram: bool,
     ) -> None:
         if new_k < old_k:
             for unit in self._offload_units[new_k:old_k]:
@@ -732,8 +744,8 @@ class _BlockLoader:
             self._load_resident_units(
                 self._offload_units[old_k:new_k],
                 plan=plan,
+                overflow_units=self._offload_units[new_k:],
                 preallocated=preallocated,
-                cache_in_ram=cache_in_ram,
             )
         self._setup_overflow_slots(self._offload_units[new_k:])
 
@@ -746,6 +758,14 @@ class _BlockLoader:
     def clear_streaming_slots(self) -> None:
         self._slots_by_layout.clear()
 
+    def all_weight_ids(self) -> list[int]:
+        wids: list[int] = []
+        if self._resident_unit is not None:
+            wids.extend(self._resident_unit.flat_weight_ids)
+        for unit in self._offload_units:
+            wids.extend(unit.flat_weight_ids)
+        return wids
+
     def unload_units(self) -> None:
         self._resident_slots.clear()
         self._streamed_by_mod_id.clear()
@@ -755,6 +775,8 @@ class _BlockLoader:
             _restore_unit_meta(self._resident_unit)
         for unit in self._offload_units:
             _restore_unit_meta(unit)
+        if self.device.type != "meta":
+            self.store._cool_weights(self.all_weight_ids())
 
     def unregister_owned_mem(self) -> None:
         wids = list(self._owned_mem_wids)
@@ -845,8 +867,6 @@ class _BlockLoader:
         self,
         new_plan: _AdapterPlan,
         affected_params: frozenset[str] | set[str],
-        *,
-        cache_in_ram: bool,
     ) -> None:
         dirty_params = affected_params | self._dirty_resident_params
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
@@ -856,16 +876,21 @@ class _BlockLoader:
             if self.device.type == "meta":
                 return
             stream = self._streams.compute_handle()
-            self._transfer_buffers(wids, bufs, stream=stream, cache_in_ram=cache_in_ram, sync=True)
+            self._transfer_buffers(wids, bufs, stream=stream, sync=True)
             for unit, slot, dirty_idxs in dirty_units:
                 for idx in dirty_idxs:
                     w = unit.weights[idx]
-                    self._apply_weight_post_copy(
-                        w, idx, slot, new_plan, stream, cache_in_ram=cache_in_ram
-                    )
+                    self._apply_weight_post_copy(w, idx, slot, new_plan, stream)
                     set_targets(w.targets, slot.active_tensors[idx])
             self._drain_pending_tickets()
             self._sync_compute_stream()
+            cool_wids = list(wids) + self._resident_adapter_wids_to_cool(
+                new_plan,
+                (unit.weights[idx].full_name for unit, _, dirty_idxs in dirty_units for idx in dirty_idxs),
+                tuple(self._streamed_by_mod_id.values()),
+            )
+            if cool_wids:
+                self.store._cool_weights(cool_wids)
 
     def apply_adapter_change(
         self,
@@ -873,7 +898,6 @@ class _BlockLoader:
         affected_params: frozenset[str] | set[str],
         *,
         loaded: bool,
-        cache_in_ram: bool,
     ) -> None:
         """Quiesce offloaded slots, refresh resident weights for `new_plan`, and restore stager."""
         if not loaded:
@@ -885,9 +909,7 @@ class _BlockLoader:
             elif self.is_offloaded:
                 self.quiesce_streams(invalidate_slots=True)
             if self._resident_slots:
-                self._refresh_resident_adapters(
-                    new_plan, affected_params, cache_in_ram=cache_in_ram
-                )
+                self._refresh_resident_adapters(new_plan, affected_params)
         finally:
             if self.is_offloaded:
                 self._setup_graph_stager(list(self._streamed_by_mod_id.values()))
@@ -1049,7 +1071,6 @@ class _BlockLoader:
         *,
         plan: _AdapterPlan,
         wait_compute: bool,
-        cache_in_ram: bool,
         mark_in_use: bool,
         capturing: bool,
     ) -> None:
@@ -1076,7 +1097,6 @@ class _BlockLoader:
                 ptrs=stage_ptrs,
                 stage_fn=self._graph_stage_batch if capturing else None,
                 on_ticket=lambda tk: self._record_ticket(copy_s, tk),
-                cache_in_ram=cache_in_ram,
             )
             self._run_post_copy_ops(
                 unit,
@@ -1084,7 +1104,6 @@ class _BlockLoader:
                 copy_s,
                 plan=plan,
                 stage_fn=self._graph_stage_batch if capturing else None,
-                cache_in_ram=cache_in_ram,
                 prestaged_value_idxs=prestaged,
             )
             if copy_obj is not None and slot.ready_event is not None:
@@ -1123,7 +1142,6 @@ class _BlockLoader:
         next_units: Sequence[_Unit],
         *,
         plan: _AdapterPlan,
-        cache_in_ram: bool,
         capturing: bool = False,
     ) -> None:
         if not next_units:
@@ -1143,7 +1161,6 @@ class _BlockLoader:
                     copy_s,
                     plan=plan,
                     wait_compute=False,
-                    cache_in_ram=cache_in_ram,
                     mark_in_use=False,
                     capturing=capturing,
                 )
@@ -1203,7 +1220,6 @@ class _BlockLoader:
         *,
         plan: _AdapterPlan,
         prefetch_mods: tuple[nn.Module, ...] = (),
-        cache_in_ram: bool = True,
         allow_capture_prefetch: bool = False,
     ) -> Iterator[None]:
         if not self._streamed_by_mod_id:
@@ -1227,9 +1243,7 @@ class _BlockLoader:
                 allow_capture_prefetch=allow_capture_prefetch,
             )
             if unit is None:
-                self._prefetch_units(
-                    prefetch_units, plan=plan, cache_in_ram=cache_in_ram, capturing=capturing
-                )
+                self._prefetch_units(prefetch_units, plan=plan, capturing=capturing)
             else:
                 key = (unit.unit_id, plan.epoch)
                 slot, is_hit = self._claim_slot_for_enter(unit, key)
@@ -1249,15 +1263,12 @@ class _BlockLoader:
                         copy_s,
                         plan=plan,
                         wait_compute=True,
-                        cache_in_ram=cache_in_ram,
                         mark_in_use=True,
                         capturing=capturing,
                     )
                 try:
                     self._install_slot(unit, slot)
-                    self._prefetch_units(
-                        prefetch_units, plan=plan, cache_in_ram=cache_in_ram, capturing=capturing
-                    )
+                    self._prefetch_units(prefetch_units, plan=plan, capturing=capturing)
                 except BaseException:
                     self._release_slot(slot, suppress_errors=True)
                     raise

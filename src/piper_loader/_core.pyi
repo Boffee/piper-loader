@@ -101,7 +101,7 @@ class WeightStore:
         runtime: GpuRuntime,
         max_pinned_bytes: int | None = None,
         max_pageable_bytes: int | None = None,
-        chunk_bytes: int = 67108864,
+        chunk_bytes: int = 268435456,
         num_io_buffers: int = 4,
         io_buffer_bytes: int = 4194304,
         direct_io: bool = True,
@@ -129,8 +129,9 @@ class WeightStore:
         dst_gpu_ptrs: Sequence[int],
         stream: int,
         device_id: int | None = None,
-        cache_in_ram: bool = True,
     ) -> int: ...
+    def cool_weights(self, weight_ids: Sequence[int]) -> None: ...
+    def reserve_pinned_for(self, weight_ids: Sequence[int]) -> None: ...
     def transfer_region_to_gpu(
         self,
         weight_ids: Sequence[int],
@@ -139,7 +140,6 @@ class WeightStore:
         dst_nbytes: int,
         stream: int,
         device_id: int | None = None,
-        cache_in_ram: bool = True,
     ) -> int: ...
     def sync_ticket(self, ticket: int, device_id: int | None = None) -> None: ...
     def set_budgets(

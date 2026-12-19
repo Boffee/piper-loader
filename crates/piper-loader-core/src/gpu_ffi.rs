@@ -857,11 +857,14 @@ pub struct FakeGpuStats {
     pub events_created: u64,
     pub events_destroyed: u64,
     pub events_recorded: u64,
+    pub event_queries: u64,
     pub stream_waits: u64,
     pub event_syncs: u64,
     pub stream_syncs: u64,
     pub stream_queries: u64,
     pub device_syncs: u64,
+    pub host_register_calls: u64,
+    pub host_unregister_calls: u64,
     pub registered_regions: usize,
     pub mapped_allocs: u64,
     pub mapped_frees: u64,
@@ -902,11 +905,14 @@ pub struct FakeGpuRuntime {
     events_created: AtomicU64,
     events_destroyed: AtomicU64,
     events_recorded: AtomicU64,
+    event_queries: AtomicU64,
     stream_waits: AtomicU64,
     event_syncs: AtomicU64,
     stream_syncs: AtomicU64,
     stream_queries: AtomicU64,
     device_syncs: AtomicU64,
+    host_register_calls: AtomicU64,
+    host_unregister_calls: AtomicU64,
     mapped_allocs: AtomicU64,
     mapped_frees: AtomicU64,
     host_func_calls: AtomicU64,
@@ -947,11 +953,14 @@ impl FakeGpuRuntime {
             events_created: AtomicU64::new(0),
             events_destroyed: AtomicU64::new(0),
             events_recorded: AtomicU64::new(0),
+            event_queries: AtomicU64::new(0),
             stream_waits: AtomicU64::new(0),
             event_syncs: AtomicU64::new(0),
             stream_syncs: AtomicU64::new(0),
             stream_queries: AtomicU64::new(0),
             device_syncs: AtomicU64::new(0),
+            host_register_calls: AtomicU64::new(0),
+            host_unregister_calls: AtomicU64::new(0),
             mapped_allocs: AtomicU64::new(0),
             mapped_frees: AtomicU64::new(0),
             host_func_calls: AtomicU64::new(0),
@@ -1051,11 +1060,14 @@ impl FakeGpuRuntime {
             events_created: self.events_created.load(Ordering::Relaxed),
             events_destroyed: self.events_destroyed.load(Ordering::Relaxed),
             events_recorded: self.events_recorded.load(Ordering::Relaxed),
+            event_queries: self.event_queries.load(Ordering::Relaxed),
             stream_waits: self.stream_waits.load(Ordering::Relaxed),
             event_syncs: self.event_syncs.load(Ordering::Relaxed),
             stream_syncs: self.stream_syncs.load(Ordering::Relaxed),
             stream_queries: self.stream_queries.load(Ordering::Relaxed),
             device_syncs: self.device_syncs.load(Ordering::Relaxed),
+            host_register_calls: self.host_register_calls.load(Ordering::Relaxed),
+            host_unregister_calls: self.host_unregister_calls.load(Ordering::Relaxed),
             registered_regions,
             mapped_allocs: self.mapped_allocs.load(Ordering::Relaxed),
             mapped_frees: self.mapped_frees.load(Ordering::Relaxed),
@@ -1072,6 +1084,7 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     unsafe fn host_register(&self, ptr: *mut u8, _size: usize) -> Result<()> {
+        self.host_register_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_host_register.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu("injected host_register failure".into()));
         }
@@ -1080,6 +1093,7 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+        self.host_unregister_calls.fetch_add(1, Ordering::Relaxed);
         self.last_unregister_device
             .store(self.thread_device(), Ordering::Release);
         if self.fail_host_unregister.load(Ordering::Acquire) {
@@ -1166,6 +1180,7 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn event_query(&self, event: EventHandle) -> Result<bool> {
+        self.event_queries.fetch_add(1, Ordering::Relaxed);
         let events = self.events.lock();
         let st = events
             .get(&event)

@@ -186,7 +186,7 @@ class WeightStore:
         *,
         max_pinned_bytes: int | None = None,
         max_pageable_bytes: int | None = None,
-        chunk_bytes: int = 64 * 1024 * 1024,
+        chunk_bytes: int = 256 * 1024 * 1024,
         num_io_buffers: int = 4,
         io_buffer_bytes: int = 4 * 1024 * 1024,
         direct_io: bool = True,
@@ -309,7 +309,6 @@ class WeightStore:
         *,
         stream: int,
         device: torch.device | str | int | None = None,
-        cache_in_ram: bool = True,
     ) -> int:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
@@ -317,7 +316,6 @@ class WeightStore:
             dst_gpu_ptrs,
             stream,
             device_id,
-            cache_in_ram,
         )
 
     def _transfer_region_to_gpu(
@@ -327,7 +325,6 @@ class WeightStore:
         dst_offsets: Sequence[int],
         *,
         stream: int,
-        cache_in_ram: bool = True,
     ) -> int:
         expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
         _validate_dst_tensor(dst, expected_dev, "transfer_region_to_gpu")
@@ -339,8 +336,15 @@ class WeightStore:
             int(dst.nbytes),
             stream,
             device_id,
-            cache_in_ram,
         )
+
+    def _cool_weights(self, weight_ids: Sequence[int]) -> None:
+        if weight_ids:
+            self._raw.cool_weights(weight_ids)
+
+    def _reserve_pinned_for(self, weight_ids: Sequence[int]) -> None:
+        if weight_ids:
+            self._raw.reserve_pinned_for(weight_ids)
 
     def _sync_ticket(
         self,
@@ -405,7 +409,6 @@ def _transfer_tensors(
     ptrs: Sequence[int] | None = None,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
-    cache_in_ram: bool = True,
 ) -> int:
     """Transfer `wids` into `bufs` via GraphStager, CPU host read, or batched GPU DMA."""
     if not wids:
@@ -432,7 +435,6 @@ def _transfer_tensors(
         resolved_ptrs,
         stream=stream,
         device=device,
-        cache_in_ram=cache_in_ram,
     )
     if on_ticket is not None and ticket != 0:
         on_ticket(ticket)

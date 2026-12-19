@@ -619,7 +619,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self,
         pool_plans: Sequence[tuple[int, ...] | None],
         *,
-        cache_in_ram: bool,
         pool_indices: Sequence[int] | None = None,
     ) -> None:
         if not self._slice_loaders:
@@ -628,9 +627,21 @@ class ModelLoader[M: nn.Module = nn.Module]:
         loaded_pools: set[int] = set()
         for i in idxs:
             pool = self._slice_loaders[i]
-            pool.load(pool_plans[i], cache_in_ram=cache_in_ram)
+            pool.load(pool_plans[i])
             loaded_pools.add(id(pool))
         install_slice_views(self._slices_by_mod_id.values(), loaded_pools)
+
+    def _reserve_pinned_for_offloaded(self) -> None:
+        """Pre-grow pinned RAM slabs for offloaded blocks/slices so GraphStager Host Nodes
+        can utilize the full pinned budget without invoking `host_register` during capture/replay."""
+        if self.device.type == "meta":
+            return
+        if not (self._blocks.is_offloaded or any(p.is_offloaded for p in self._slice_loaders)):
+            return
+        wids = self._blocks.all_weight_ids() + self._adapter_plan.weight_ids()
+        for pool in self._slice_loaders:
+            wids.extend(pool.all_weight_ids())
+        self.store._reserve_pinned_for(wids)
 
     def _quiesce_gpu(self) -> None:
         # Close GraphStagers first (device-synchronizes & drains Host-Node callbacks),
@@ -647,8 +658,25 @@ class ModelLoader[M: nn.Module = nn.Module]:
         finally:
             self._blocks.clear_streaming_slots()
 
+    def _cool_plan_wids(
+        self, plan: _AdapterPlan, *, keep: _AdapterPlan | None = None
+    ) -> None:
+        if self.device.type == "meta":
+            return
+        wids = plan.weight_ids()
+        if keep is not None and wids:
+            keep_set = set(keep.weight_ids())
+            wids = [w for w in wids if w not in keep_set]
+        if wids:
+            self.store._cool_weights(wids)
+
     def _cleanup_gpu_state(self) -> None:
-        steps = [self._quiesce_gpu, self._blocks.unload_units, *(p.unload for p in self._slice_loaders)]
+        steps = [
+            self._quiesce_gpu,
+            self._blocks.unload_units,
+            lambda: self._cool_plan_wids(self._adapter_plan),
+            *(p.unload for p in self._slice_loaders),
+        ]
         if self._slices_by_mod_id:
             steps.append(lambda: restore_slice_meta(self._slices_by_mod_id.values()))
         if self._table_loader is not None:
@@ -693,7 +721,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         vram_bytes: int | None = None,
         adapters: Sequence[Adapter] | None = None,
         strengths: Sequence[AdapterStrength] | None = None,
-        cache_in_ram: bool = True,
     ) -> Self:
         """Load bound weights onto `self.device` according to `vram_bytes`."""
         self._require_open("load")
@@ -710,10 +737,10 @@ class ModelLoader[M: nn.Module = nn.Module]:
             if self._loaded:
                 self._cleanup_gpu_state()
             self._blocks.validate_all_cpu_slots()
-            self._blocks.load_units(k, plan=target_plan, cache_in_ram=cache_in_ram)
-            self._load_slice_loaders(pool_plans, cache_in_ram=cache_in_ram)
+            self._blocks.load_units(k, plan=target_plan)
+            self._load_slice_loaders(pool_plans)
             if self._table_loader is not None:
-                self._table_loader.load(t_k, cache_in_ram=cache_in_ram)
+                self._table_loader.load(t_k)
         except BaseException:
             if new_plan_created:
                 with contextlib.suppress(BaseException):
@@ -725,11 +752,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._adapter_plan = target_plan
         self._blocks.commit_layout(k, clear_dirty=True)
         self._loaded = True
+        self._reserve_pinned_for_offloaded()
         if new_plan_created:
+            self._cool_plan_wids(old_plan, keep=target_plan)
             _release_adapter_plan(old_plan, self.store)
         return self
 
-    def set_vram_bytes(self, vram_bytes: int | None, *, cache_in_ram: bool = True) -> None:
+    def set_vram_bytes(self, vram_bytes: int | None) -> None:
         """Adjust VRAM cap at a step boundary, keeping already-resident blocks intact."""
         self._require_open("set_vram_bytes")
         budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
@@ -757,7 +786,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             self._quiesce_gpu()
             # Free shrinking resident tables & changed slices first (avoid 2x peak OOM).
             if self._table_loader is not None and new_t_k < old_t_k:
-                self._table_loader.resize(old_t_k, new_t_k, cache_in_ram=cache_in_ram)
+                self._table_loader.resize(old_t_k, new_t_k)
             if changed_pools:
                 for i in changed_pools:
                     self._slice_loaders[i].unload()
@@ -769,14 +798,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 new_k,
                 plan=self._adapter_plan,
                 preallocated=prealloc or None,
-                cache_in_ram=cache_in_ram,
             )
             if changed_pools:
-                self._load_slice_loaders(
-                    new_pool_plans, cache_in_ram=cache_in_ram, pool_indices=changed_pools
-                )
+                self._load_slice_loaders(new_pool_plans, pool_indices=changed_pools)
             if self._table_loader is not None and new_t_k > old_t_k:
-                self._table_loader.resize(old_t_k, new_t_k, cache_in_ram=cache_in_ram)
+                self._table_loader.resize(old_t_k, new_t_k)
             elif self._table_loader is not None and new_t_k == old_t_k:
                 self._table_loader.restore_graph_stager_if_needed()
         except BaseException:
@@ -785,13 +811,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
             raise
 
         self._blocks.commit_layout(new_k)
+        self._reserve_pinned_for_offloaded()
 
     def rebalance(
         self,
         *,
         max_promotions: int = 2,
         hysteresis: float = 1.05,
-        cache_in_ram: bool = True,
     ) -> int:
         """Step-boundary 1-way EWMA resident promotion across offloaded `offload_slices` pools."""
         self._require_open("rebalance")
@@ -800,12 +826,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
             raise RuntimeError("ModelLoader is not loaded; call load() before rebalance().")
         rem = require_nonneg_int(max_promotions, "max_promotions")
         eff_hyst = require_finite_float(hysteresis, "hysteresis", ge=0.0)
-        require_bool(cache_in_ram, "cache_in_ram")
         promoted = 0
         for pool in self._slice_loaders:
             if rem <= 0:
                 break
-            n = pool.rebalance(max_promotions=rem, hysteresis=eff_hyst, cache_in_ram=cache_in_ram)
+            n = pool.rebalance(max_promotions=rem, hysteresis=eff_hyst)
             promoted += n
             rem -= n
         return promoted
@@ -821,8 +846,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self,
         adapters: Sequence[Adapter] = (),
         strengths: Sequence[AdapterStrength] | None = None,
-        *,
-        cache_in_ram: bool = True,
     ) -> None:
         """Hot-swap active adapters across resident and streamed weights at a step boundary."""
         self._require_open("set_adapters")
@@ -836,11 +859,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 new_plan,
                 old_plan.affected_params | new_plan.affected_params,
                 loaded=self._loaded,
-                cache_in_ram=cache_in_ram,
             )
             self._adapter_plan = new_plan
             if new_plan_created:
+                self._cool_plan_wids(old_plan, keep=new_plan)
                 _release_adapter_plan(old_plan, self.store)
+                if self._loaded:
+                    self._reserve_pinned_for_offloaded()
         except BaseException:
             if new_plan_created and self._adapter_plan is not new_plan:
                 with contextlib.suppress(BaseException):
@@ -914,7 +939,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         module: nn.Module,
         *,
         prefetch_mods: tuple[nn.Module, ...] = (),
-        cache_in_ram: bool = True,
         allow_capture_prefetch: bool = False,
     ) -> Iterator[None]:
         self._require_open("use_block")
@@ -924,7 +948,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
             module,
             plan=self._adapter_plan,
             prefetch_mods=prefetch_mods,
-            cache_in_ram=cache_in_ram,
             allow_capture_prefetch=allow_capture_prefetch,
         ):
             yield
@@ -974,7 +997,6 @@ def use_block(
     loader: ModelLoader | None,
     *,
     prefetch: nn.Module | Sequence[nn.Module] | None = None,
-    cache_in_ram: bool = True,
 ) -> Iterator[None]:
     """Ensure `module` is staged on device for the duration of the `with` block.
 
@@ -988,7 +1010,7 @@ def use_block(
     if loader is None:
         yield
         return
-    with loader._enter_module(module, prefetch_mods=prefetch_mods, cache_in_ram=cache_in_ram):
+    with loader._enter_module(module, prefetch_mods=prefetch_mods):
         yield
 
 
@@ -997,7 +1019,6 @@ def stream_blocks[T: nn.Module](
     loader: ModelLoader | None,
     *,
     prefetch: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None,
-    cache_in_ram: bool = True,
 ) -> Iterator[T]:
     """Yield `blocks` in order, staging non-resident blocks and prefetching the next."""
     tail_targets = _normalize_module_targets(
@@ -1026,7 +1047,6 @@ def stream_blocks[T: nn.Module](
             with loader._enter_module(
                 blk,
                 prefetch_mods=prefetch_mods,
-                cache_in_ram=cache_in_ram,
                 allow_capture_prefetch=has_internal_next,
             ):
                 yield blk

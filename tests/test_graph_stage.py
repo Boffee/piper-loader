@@ -52,7 +52,7 @@ def test_graph_stager_cpu_indexed_keep_alive_and_error_latching(tmp_path: Path) 
     wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
     tmp_dst = torch.empty((256,), dtype=torch.float32)
     for wid in wids[:6]:
-        transfer_one(host, wid, tmp_dst, stream=0, cache_in_ram=True)
+        transfer_one(host, wid, tmp_dst, stream=0)
 
     stager = _core.GraphStager(host._raw, 0)
     gid, miss_items, num_misses, (b0, b1) = _register_indexed(stager, wids, 256 * 4, chunk_slots=2)
@@ -107,8 +107,8 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
         host._register(idx_b["rival"]),
     )
     dst0, dst1 = torch.empty_like(a0), torch.empty_like(a1)
-    transfer_one(host, w_a0, dst0, stream=0, cache_in_ram=True)
-    transfer_one(host, w_a1, dst1, stream=0, cache_in_ram=True)
+    transfer_one(host, w_a0, dst0, stream=0)
+    transfer_one(host, w_a1, dst1, stream=0)
 
     stager = _core.GraphStager(host._raw, None)
     assert stager.device_id == 0
@@ -132,7 +132,8 @@ def test_graph_stager_cpu_batch_eviction_retry_sync_and_disabled_host_func(tmp_p
     run_batch(b0, b1)
     assert host.stats.pinned_hits > p0
 
-    transfer_one(host, w_b0, torch.empty_like(rival), stream=0, cache_in_ram=True)
+    host._cool_weights([w_a0, w_a1])
+    transfer_one(host, w_b0, torch.empty_like(rival), stream=0)
     pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
     run_batch(b0, b1)
     assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
@@ -345,7 +346,8 @@ def test_live_gpu_batch_cuda_graph_survives_pinned_pageable_nvme_eviction(tmp_pa
     _replay_and_check(graph, stager, out_gpu, expected, count=3)
     assert host.stats.pinned_hits > p0
 
-    # Tier 2: Rival model evicts Model A -> Pageable RAM (ZERO graph recapture!).
+    # Tier 2: Cool Model A and load rival -> demotes Model A to Pageable RAM (ZERO graph recapture!).
+    host._cool_weights(wids)
     rival_gpu = torch.empty((1536, 512), dtype=torch.float32, device="cuda:0")
     host._sync_ticket(transfer_one(host, wid_rival, rival_gpu, stream=cur_s), device="cuda:0")
     pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads

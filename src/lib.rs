@@ -563,7 +563,7 @@ impl PyWeightStore {
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (weight_ids, dst_gpu_ptrs, stream, device_id = None, cache_in_ram = true))]
+    #[pyo3(signature = (weight_ids, dst_gpu_ptrs, stream, device_id = None))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
@@ -571,22 +571,27 @@ impl PyWeightStore {
         dst_gpu_ptrs: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
-        cache_in_ram: bool,
     ) -> PyResult<u64> {
         let host = self.inner.clone();
         let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
         // SAFETY: Python caller passes live destination GPU allocations of sufficient size
         // for each weight in `wids` and a valid stream handle belonging to `device_id`.
         py.detach(move || unsafe {
-            host.transfer_batch_to_gpu(
-                &wids,
-                &dst_gpu_ptrs,
-                StreamHandle(stream),
-                device_id,
-                cache_in_ram,
-            )
+            host.transfer_batch_to_gpu(&wids, &dst_gpu_ptrs, StreamHandle(stream), device_id)
         })
         .map_err(to_py_err)
+    }
+
+    fn cool_weights(&self, py: Python<'_>, weight_ids: Vec<u64>) {
+        let host = self.inner.clone();
+        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
+        py.detach(move || host.cool_weights(&wids));
+    }
+
+    fn reserve_pinned_for(&self, py: Python<'_>, weight_ids: Vec<u64>) {
+        let host = self.inner.clone();
+        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
+        py.detach(move || host.reserve_pinned_for(&wids));
     }
 
     fn weight_nbytes(&self, weight_id: u64) -> PyResult<usize> {
@@ -617,7 +622,7 @@ impl PyWeightStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (weight_ids, dst_offsets, dst_gpu, dst_nbytes, stream, device_id = None, cache_in_ram = true))]
+    #[pyo3(signature = (weight_ids, dst_offsets, dst_gpu, dst_nbytes, stream, device_id = None))]
     fn transfer_region_to_gpu(
         &self,
         py: Python<'_>,
@@ -627,7 +632,6 @@ impl PyWeightStore {
         dst_nbytes: usize,
         stream: usize,
         device_id: Option<i32>,
-        cache_in_ram: bool,
     ) -> PyResult<u64> {
         let targets = zip_weight_targets(weight_ids, dst_offsets)?;
         let host = self.inner.clone();
@@ -640,7 +644,6 @@ impl PyWeightStore {
                 &targets,
                 StreamHandle(stream),
                 device_id,
-                cache_in_ram,
             )
         })
         .map_err(to_py_err)

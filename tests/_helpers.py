@@ -93,7 +93,6 @@ def transfer_one(
     dst: torch.Tensor,
     *,
     stream: int,
-    cache_in_ram: bool = True,
 ) -> int:
     """Transfer a single registered weight into `dst` via WeightStore's internal batch API."""
     return host._transfer_batch_to_gpu(
@@ -101,7 +100,6 @@ def transfer_one(
         (int(dst.data_ptr()),),
         stream=stream,
         device=dst.device,
-        cache_in_ram=cache_in_ram,
     )
 
 

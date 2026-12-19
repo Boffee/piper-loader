@@ -351,25 +351,28 @@ enum HostOp {
         idx: usize,
         device_id: Option<i32>,
         stream: usize,
-        cache_in_ram: bool,
         sync_now: bool,
     },
     TransferBatch {
         indices: Vec<usize>,
         device_id: Option<i32>,
         stream: usize,
-        cache_in_ram: bool,
         sync_now: bool,
     },
     TransferRegion {
         indices: Vec<usize>,
         device_id: Option<i32>,
         stream: usize,
-        cache_in_ram: bool,
         sync_now: bool,
     },
     ReadCpu {
         idx: usize,
+    },
+    CoolWeights {
+        indices: Vec<usize>,
+    },
+    ReservePinned {
+        indices: Vec<usize>,
     },
     SetBudgets {
         max_pinned: usize,
@@ -389,12 +392,11 @@ fn arb_host_device() -> impl Strategy<Value = Option<i32>> {
 
 fn arb_host_op() -> impl Strategy<Value = HostOp> {
     prop_oneof![
-        6 => (0usize..12, arb_host_device(), 1usize..=3, any::<bool>(), any::<bool>()).prop_map(
-            |(idx, device_id, stream, cache_in_ram, sync_now)| HostOp::TransferSingle {
+        6 => (0usize..12, arb_host_device(), 1usize..=3, any::<bool>()).prop_map(
+            |(idx, device_id, stream, sync_now)| HostOp::TransferSingle {
                 idx,
                 device_id,
                 stream,
-                cache_in_ram,
                 sync_now,
             },
         ),
@@ -403,14 +405,12 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
             arb_host_device(),
             1usize..=3,
             any::<bool>(),
-            any::<bool>(),
         )
-            .prop_map(|(indices, device_id, stream, cache_in_ram, sync_now)| {
+            .prop_map(|(indices, device_id, stream, sync_now)| {
                 HostOp::TransferBatch {
                     indices,
                     device_id,
                     stream,
-                    cache_in_ram,
                     sync_now,
                 }
             }),
@@ -419,18 +419,20 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
             arb_host_device(),
             1usize..=3,
             any::<bool>(),
-            any::<bool>(),
         )
-            .prop_map(|(indices, device_id, stream, cache_in_ram, sync_now)| {
+            .prop_map(|(indices, device_id, stream, sync_now)| {
                 HostOp::TransferRegion {
                     indices,
                     device_id,
                     stream,
-                    cache_in_ram,
                     sync_now,
                 }
             }),
         2 => (0usize..12).prop_map(|idx| HostOp::ReadCpu { idx }),
+        2 => prop::collection::vec(0usize..12, 0..=4)
+            .prop_map(|indices| HostOp::CoolWeights { indices }),
+        1 => prop::collection::vec(0usize..12, 0..=6)
+            .prop_map(|indices| HostOp::ReservePinned { indices }),
         2 => (
             prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
             prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
@@ -503,7 +505,6 @@ fn run_host_op(
             idx,
             device_id,
             stream,
-            cache_in_ram,
             sync_now,
         } => {
             let i = idx % n;
@@ -525,7 +526,6 @@ fn run_host_op(
                     &[dst_ptr],
                     StreamHandle(*stream),
                     *device_id,
-                    *cache_in_ram,
                 )
             }
             .expect("transfer_batch_to_gpu (single)");
@@ -536,7 +536,6 @@ fn run_host_op(
             indices,
             device_id,
             stream,
-            cache_in_ram,
             sync_now,
         } => {
             let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
@@ -560,13 +559,7 @@ fn run_host_op(
             // `FakeGpuRuntime` completes every memcpy synchronously before returning, so
             // `sync_now == false` safely retains in-flight leases without dangling writes.
             let ticket = unsafe {
-                store.transfer_batch_to_gpu(
-                    &batch_ids,
-                    &ptrs,
-                    StreamHandle(*stream),
-                    *device_id,
-                    *cache_in_ram,
-                )
+                store.transfer_batch_to_gpu(&batch_ids, &ptrs, StreamHandle(*stream), *device_id)
             }
             .expect("transfer_batch_to_gpu");
             record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
@@ -578,7 +571,6 @@ fn run_host_op(
             indices,
             device_id,
             stream,
-            cache_in_ram,
             sync_now,
         } => {
             let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
@@ -607,7 +599,6 @@ fn run_host_op(
                     &targets,
                     StreamHandle(*stream),
                     *device_id,
-                    *cache_in_ram,
                 )
             }
             .expect("transfer_region_to_gpu");
@@ -620,6 +611,14 @@ fn run_host_op(
             let i = idx % n;
             let got = read_weight_cpu(store, ids[i], payloads[i].len());
             prop_assert_eq!(got.as_slice(), payloads[i].as_slice());
+        }
+        HostOp::CoolWeights { indices } => {
+            let cool_ids: Vec<WeightId> = indices.iter().map(|&idx| ids[idx % n]).collect();
+            store.cool_weights(&cool_ids);
+        }
+        HostOp::ReservePinned { indices } => {
+            let reserve_ids: Vec<WeightId> = indices.iter().map(|&idx| ids[idx % n]).collect();
+            store.reserve_pinned_for(&reserve_ids);
         }
         HostOp::SetBudgets {
             max_pinned,
