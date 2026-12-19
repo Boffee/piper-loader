@@ -23,10 +23,10 @@ All notable changes to Piper Loader are documented here.
     victim + 2`) promote cleanly into pinned RAM with lossless `pinned <->
     pageable` swap.
   - `GraphStager` Host-Node callbacks (`stream_slices`, captured `stream_blocks`)
-    now update frequency counters and admit full-weight misses directly into
-    pre-reserved pinned slabs or pageable RAM with zero GPU API calls;
-    `ModelLoader.load()` and `set_vram_bytes()` automatically pre-grow pinned
-    slabs when offloaded blocks or slices exist.
+    now update frequency counters and admit qualifying misses (including chunked
+    `> 4 MiB` weights) into pre-reserved pinned slabs or pageable RAM with zero
+    GPU API calls; `ModelLoader.load()` and `set_vram_bytes()` automatically
+    pre-grow pinned slabs when offloaded blocks or slices exist.
   - Raised default `WeightStore(..., chunk_bytes=...)` from 64 MiB to 256 MiB
     and updated Linux `default_ram_budgets()` from 70% pinned / 10% pageable to
     80% pinned / 0% pageable (Windows remains 45% pinned / 30% pageable).

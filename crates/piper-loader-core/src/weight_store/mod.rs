@@ -344,25 +344,20 @@ impl WeightStore {
         self.cache.lock().cool_weights(ids);
     }
 
-    /// Best-effort pre-reservation of pinned RAM slabs sized for `ids` (clamped to
-    /// `max_pinned_bytes`, deduplicating repeated `WeightId`s) so `GraphStager` Host-Node
-    /// callbacks can cache misses without invoking `host_register`.
+    /// Best-effort pre-reservation of pinned RAM slabs sized to pack unique registered `ids`
+    /// (clamped to `max_pinned_bytes` and growing on top of active weights held by other models)
+    /// so `GraphStager` Host-Node callbacks can cache misses without invoking `host_register`.
     pub fn reserve_pinned_for(&self, ids: &[WeightId]) {
         if ids.is_empty() {
             return;
         }
-        let (target_bytes, min_chunk_bytes) = self.cache.lock().reserve_bounds(ids);
-        self.reserve_pinned_bytes(target_bytes, min_chunk_bytes);
-    }
-
-    fn reserve_pinned_bytes(&self, target_bytes: usize, min_chunk_bytes: usize) {
-        if target_bytes == 0 {
-            return;
-        }
+        self.cache.lock().reset_pinned_growth_ceiling();
         loop {
-            let cap = {
+            let (cap, epoch, reserved) = {
                 let guard = self.cache.lock();
-                guard.planned_reserve_pinned_cap(target_bytes, min_chunk_bytes)
+                let (_, epoch, reserved) = guard.pinned_growth_state();
+                let cap = guard.next_reserve_pinned_cap(ids);
+                (cap, epoch, reserved)
             };
             let Some(cap) = cap else {
                 return;
@@ -376,7 +371,12 @@ impl WeightStore {
                         return;
                     }
                 }
-                Err(_) => return,
+                Err(_) => {
+                    self.cache
+                        .lock()
+                        .note_pinned_alloc_failed(epoch, reserved, cap);
+                    return;
+                }
             }
         }
     }
@@ -389,7 +389,8 @@ impl WeightStore {
 
     /// Read ranged weight slices into `dst` from Pinned RAM, Pageable RAM, or Direct
     /// NVMe without touching [`GpuRuntime`], updating frequency/LRU and admitting
-    /// full-weight misses into existing pinned slabs or pageable RAM.
+    /// qualifying misses (including chunked head reads) into existing pinned slabs or
+    /// pageable RAM.
     ///
     /// Safe to invoke inside `{cuda,hip}LaunchHostFunc` callbacks: delegates to a free
     /// function that takes only `(&Mutex<RamCache>, &DirectFileReader)`, enforcing at
@@ -757,7 +758,11 @@ impl WeightStore {
         }
 
         // Cache miss: check whether Door 1/2 would admit before allocating a full-weight staging Vec.
-        if !self.cache.lock().should_admit_miss(id, nbytes)? {
+        if !self
+            .cache
+            .lock()
+            .should_admit_miss(id, nbytes, true, true)?
+        {
             // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
             return unsafe { self.stream_uncached_to_gpu(&reg, dst_gpu, stream, ticket_ring) };
         }
@@ -800,7 +805,8 @@ impl WeightStore {
         if let Some(ref existing) = *bguard {
             return Ok(Some(Arc::clone(existing)));
         }
-        if self.cache.lock().pinned_budget() == 0 {
+        let (can_bounce, epoch, reserved) = self.cache.lock().pinned_growth_state();
+        if !can_bounce {
             return Ok(None);
         }
         let created = IoBufferRing::new(
@@ -809,7 +815,18 @@ impl WeightStore {
             self.runtime.clone(),
         )?
         .map(Arc::new);
+        let pin_failed =
+            created.is_none() && self.num_io_buffers_cfg > 0 && self.io_buffer_bytes_cfg > 0;
         *bguard = created.clone();
+        drop(bguard);
+        if pin_failed {
+            let failed_cap =
+                self.io_buffer_bytes_cfg.saturating_add(SPAN_ALIGNMENT - 1) & !(SPAN_ALIGNMENT - 1);
+            let total_cap = failed_cap.saturating_mul(self.num_io_buffers_cfg);
+            self.cache
+                .lock()
+                .note_pinned_alloc_failed(epoch, reserved, total_cap);
+        }
         Ok(created)
     }
 
@@ -1013,11 +1030,12 @@ impl WeightStore {
     {
         let mut allow_new_pinned = true;
         loop {
-            let (step, retired) = {
+            let (step, retired, epoch, reserved) = {
                 let mut guard = self.cache.lock();
                 let step = op(&mut guard, allow_new_pinned);
                 let retired = guard.take_retired_chunks();
-                (step, retired)
+                let (_, epoch, reserved) = guard.pinned_growth_state();
+                (step, retired, epoch, reserved)
             };
             drop(retired);
             match step? {
@@ -1034,8 +1052,11 @@ impl WeightStore {
                             drop(excess);
                         }
                         Err(_) => {
-                            // Driver pin quota exhausted; retry without allocating new pinned slabs
-                            // so `op` falls back gracefully to pageable RAM.
+                            // Driver pin quota exhausted (e.g., Linux AMD ROCm 50% TTM/GTT cap);
+                            // latch the ceiling (ignoring stale epochs) and retry without growing.
+                            self.cache
+                                .lock()
+                                .note_pinned_alloc_failed(epoch, reserved, cap);
                             allow_new_pinned = false;
                         }
                     }
@@ -1260,22 +1281,7 @@ impl WeightStore {
         src_off: usize,
         dst: &mut [u8],
     ) -> Result<()> {
-        let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
-        lower_backing_range(
-            reg,
-            src_off,
-            dst,
-            0,
-            dst.len(),
-            &mut mem_copies,
-            &mut file_reads,
-        )?;
-        // SAFETY: `reg` outlives `parallel_memcpy_into`; spans were validated disjoint at registration.
-        unsafe { parallel_memcpy_into(dst, &mem_copies)? };
-        if !file_reads.is_empty() {
-            self.reader.read_scatter_ranges(dst, &file_reads)?;
-        }
-        Ok(())
+        read_backing_range_with(&self.reader, reg, src_off, dst)
     }
 }
 
@@ -1356,9 +1362,47 @@ enum CpuReadMode {
     /// caller runs `admit_or_promote_batch` right after with pinned slab allocation allowed.
     CountStatsOnly,
     /// `GraphStager` Host-Node callback (`read_cpu_ranges`): counts stats, updates frequency
-    /// and LRU on hits/misses, and admits full-weight misses using existing pinned slabs or
-    /// pageable RAM with zero GPU API calls.
+    /// and LRU on hits/misses, and admits qualifying misses (full or chunked head reads)
+    /// using existing pinned slabs or pageable RAM with zero GPU API calls.
     HostCallbackCache,
+}
+
+fn read_backing_range_with(
+    reader: &DirectFileReader,
+    reg: &RegisteredWeight,
+    src_off: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
+    lower_backing_range(
+        reg,
+        src_off,
+        dst,
+        0,
+        dst.len(),
+        &mut mem_copies,
+        &mut file_reads,
+    )?;
+    // SAFETY: `reg` outlives `parallel_memcpy_into`; spans were validated disjoint at registration.
+    unsafe { parallel_memcpy_into(dst, &mem_copies)? };
+    if !file_reads.is_empty() {
+        reader.read_scatter_ranges(dst, &file_reads)?;
+    }
+    Ok(())
+}
+
+enum PartialAdmitPayload {
+    Memory(Arc<Vec<u8>>),
+    Owned(Vec<u8>),
+}
+
+impl PartialAdmitPayload {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Memory(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
 }
 
 /// Compile-time GPU-API-free ranged reader over `RamCache` (Pinned/Pageable) + `DirectFileReader`.
@@ -1383,6 +1427,11 @@ fn read_ranges_gpu_api_free(
     let mut mem_copies: Vec<MemCopySpan> = Vec::new();
     // (weight_id, backing, src_off, dst_off, len, is_full_weight)
     let mut misses: Vec<(WeightId, RegisteredWeight, usize, usize, usize, bool)> = Vec::new();
+    // Partial-head misses (`src_offset == 0 && len < weight_len`) that qualify for RAM admission:
+    // reading the full weight once lets remaining chunks and future graph replays hit RAM.
+    // (weight_id, backing, dst_off, len)
+    let mut partial_admits: Vec<(WeightId, RegisteredWeight, usize, usize)> = Vec::new();
+    let mut partial_admit_ids: Vec<WeightId> = Vec::new();
     let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
 
@@ -1439,14 +1488,18 @@ fn read_ranges_gpu_api_free(
                 });
             } else {
                 let is_full = t.src_offset == 0 && t.len == weight_len;
-                misses.push((
-                    t.id,
-                    guard.get_backing(t.id)?,
-                    t.src_offset,
-                    t.dst_offset,
-                    t.len,
-                    is_full,
-                ));
+                let reg = guard.get_backing(t.id)?;
+                if update_cache
+                    && !is_full
+                    && t.src_offset == 0
+                    && !partial_admit_ids.contains(&t.id)
+                    && guard.should_admit_miss(t.id, weight_len, false, false)?
+                {
+                    partial_admit_ids.push(t.id);
+                    partial_admits.push((t.id, reg, t.dst_offset, t.len));
+                } else {
+                    misses.push((t.id, reg, t.src_offset, t.dst_offset, t.len, is_full));
+                }
             }
         }
     }
@@ -1472,22 +1525,44 @@ fn read_ranges_gpu_api_free(
         // guarantee all destination ranges are in-bounds and pairwise disjoint.
         unsafe { parallel_memcpy_into(dst, &mem_copies)? };
     }
+    let no_misses = misses.is_empty() && partial_admits.is_empty();
     if !pins.is_empty() {
         let mut guard = cache.lock();
         for pin in pins {
             pin.release_locked(&mut guard);
         }
-        if misses.is_empty() && (add_pinned_hits > 0 || add_pageable_hits > 0) {
+        if no_misses && (add_pinned_hits > 0 || add_pageable_hits > 0) {
             guard.record_stats(add_pinned_hits, add_pageable_hits, 0);
         }
     }
 
-    if misses.is_empty() {
+    if no_misses {
         return Ok(());
     }
-    let miss_count = misses.len() as u64;
+    let miss_count = (misses.len() + partial_admits.len()) as u64;
     if !file_reads.is_empty() {
         reader.read_scatter_ranges(dst, &file_reads)?;
+    }
+    let mut admitted_partials: Vec<(WeightId, PartialAdmitPayload)> =
+        Vec::with_capacity(partial_admits.len());
+    for (id, reg, dst_off, len) in partial_admits {
+        if let WeightBacking::Memory(bytes) = &reg.backing {
+            dst[dst_off..dst_off + len].copy_from_slice(&bytes[..len]);
+            admitted_partials.push((id, PartialAdmitPayload::Memory(Arc::clone(bytes))));
+            continue;
+        }
+        // Fallible `try_reserve_exact` avoids aborting on OOM inside a Host-Node callback.
+        #[allow(clippy::slow_vector_initialization)]
+        let mut full = Vec::new();
+        if full.try_reserve_exact(reg.nbytes()).is_ok() {
+            full.resize(reg.nbytes(), 0);
+            read_backing_range_with(reader, &reg, 0, &mut full)?;
+            dst[dst_off..dst_off + len].copy_from_slice(&full[..len]);
+            admitted_partials.push((id, PartialAdmitPayload::Owned(full)));
+        } else {
+            // Host OOM on temporary staging buffer: fall back cleanly to partial slice read.
+            read_backing_range_with(reader, &reg, 0, &mut dst[dst_off..dst_off + len])?;
+        }
     }
     let retired = {
         let mut guard = cache.lock();
@@ -1495,11 +1570,14 @@ fn read_ranges_gpu_api_free(
             guard.record_stats(add_pinned_hits, add_pageable_hits, miss_count);
         }
         if update_cache {
-            let admit_items: Vec<(WeightId, &[u8])> = misses
+            let mut admit_items: Vec<(WeightId, &[u8])> = misses
                 .iter()
                 .filter(|(_, _, _, _, _, is_full)| *is_full)
                 .map(|&(id, _, _, dst_off, len, _)| (id, &dst[dst_off..dst_off + len]))
                 .collect();
+            for (id, payload) in &admitted_partials {
+                admit_items.push((*id, payload.as_slice()));
+            }
             guard.admit_from_host_callback(&admit_items);
             guard.take_retired_pageable()
         } else {

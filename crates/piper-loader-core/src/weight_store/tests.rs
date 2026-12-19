@@ -2150,8 +2150,15 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
     assert_eq!(gpu.stats().registered_regions, 0);
     gpu.set_fail_host_register(false);
 
-    // Oversized target clamps safely to max_pinned_bytes without overflow.
-    store.reserve_pinned_bytes(usize::MAX, SZ);
+    // Many weights clamp safely to max_pinned_bytes without overflow or exceeding budget.
+    let extra: Vec<WeightId> = (0..6u8)
+        .map(|i| {
+            store
+                .register_weight(WeightBacking::Memory(Arc::new(vec![i + 10; SZ])))
+                .unwrap()
+        })
+        .collect();
+    store.reserve_pinned_for(&extra);
     assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 }
 
@@ -2286,4 +2293,488 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
         store.stats().max_pinned_bytes
     );
     drop(pin);
+}
+
+#[test]
+fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = WeightStore::new(
+        gpu.clone(),
+        WeightStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 4 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    // 3 * SZ weight read in 3 SZ-sized chunks (simulating GraphStager::stage_batch on >4 MiB weights).
+    let payload: Vec<u8> = (0..3 * SZ).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let w_big = store
+        .register_weight(WeightBacking::Memory(Arc::new(payload.clone())))
+        .unwrap();
+    store.reserve_pinned_for(&[w_big]);
+    assert!(store.stats().pinned_reserved_bytes >= 3 * SZ);
+
+    let before = gpu.stats();
+    let mut chunk_buf = vec![0u8; SZ];
+    // Pass 1: chunk 0 (src_offset=0, len=SZ < 3*SZ) admits the full weight; chunks 1 and 2 hit RAM!
+    for c in 0..3usize {
+        chunk_buf.fill(0);
+        store
+            .read_cpu_ranges(
+                &mut chunk_buf,
+                &[CpuReadRange {
+                    id: w_big,
+                    src_offset: c * SZ,
+                    dst_offset: 0,
+                    len: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(&chunk_buf[..], &payload[c * SZ..(c + 1) * SZ]);
+    }
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().disk_reads, 1);
+    assert_eq!(store.stats().pinned_hits, 2);
+
+    // Pass 2: all 3 chunks hit pinned RAM with 0 new disk reads!
+    for c in 0..3usize {
+        chunk_buf.fill(0);
+        store
+            .read_cpu_ranges(
+                &mut chunk_buf,
+                &[CpuReadRange {
+                    id: w_big,
+                    src_offset: c * SZ,
+                    dst_offset: 0,
+                    len: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(&chunk_buf[..], &payload[c * SZ..(c + 1) * SZ]);
+    }
+    assert_eq!(store.stats().disk_reads, 1);
+    assert_eq!(store.stats().pinned_hits, 5);
+
+    // Zero GPU API calls throughout Host-Node reads.
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+}
+
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+#[test]
+fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
+    const SZ: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let p_a = dir.path().join("a.bin");
+    let p_b = dir.path().join("b.bin");
+    let data_a: Vec<u8> = (0..3 * SZ).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+    let data_b: Vec<u8> = (0..3 * SZ).map(|i| ((i * 43 + 11) & 0xFF) as u8).collect();
+    std::fs::write(&p_a, &data_a).unwrap();
+    std::fs::write(&p_b, &data_b).unwrap();
+    let fp_a = Arc::new(FileFingerprint::from_path(&p_a).unwrap());
+    let fp_b = Arc::new(FileFingerprint::from_path(&p_b).unwrap());
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // Holds exactly one 3*SZ weight in pinned RAM (0 pageable).
+    let store = WeightStore::new(
+        gpu.clone(),
+        WeightStoreConfig {
+            max_pinned_bytes: 3 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 3 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: true,
+        },
+    )
+    .unwrap();
+    let wa = store
+        .register_weight(WeightBacking::File {
+            fp: fp_a,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: 3 * SZ,
+        })
+        .unwrap();
+    let wb = store
+        .register_weight(WeightBacking::File {
+            fp: fp_b,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: 3 * SZ,
+        })
+        .unwrap();
+    store.reserve_pinned_for(&[wa]);
+
+    let before = gpu.stats();
+    let read_all_chunks = |wid: WeightId, expected: &[u8]| {
+        let mut buf = vec![0u8; SZ];
+        for c in 0..3usize {
+            buf.fill(0);
+            store
+                .read_cpu_ranges(
+                    &mut buf,
+                    &[CpuReadRange {
+                        id: wid,
+                        src_offset: c * SZ,
+                        dst_offset: 0,
+                        len: SZ,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(&buf[..], &expected[c * SZ..(c + 1) * SZ]);
+        }
+    };
+
+    // Pass 1 on `wa`: chunk 0 reads full File backing and admits to pinned; chunks 1..2 hit RAM.
+    read_all_chunks(wa, &data_a);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().disk_reads, 1);
+
+    // `wb` misses at freq=1, 2 (< wa(1) + 2) without evicting `wa`, then climbs to freq=3 and
+    // admits full file payload on pass 3 chunk 0 so pass 4 hits RAM with 0 new disk reads!
+    read_all_chunks(wb, &data_b);
+    read_all_chunks(wb, &data_b);
+    let reads_before_admit = store.stats().disk_reads;
+    read_all_chunks(wb, &data_b); // pass 3: freq=3 -> admits on chunk 0 (+1 disk read), chunks 1..2 hit!
+    assert_eq!(store.stats().disk_reads, reads_before_admit + 1);
+    read_all_chunks(wb, &data_b); // pass 4: 0 disk reads!
+    assert_eq!(store.stats().disk_reads, reads_before_admit + 1);
+
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+}
+
+#[test]
+fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_oversized() {
+    const SZ: usize = 4096;
+    let s = StreamHandle(1);
+
+    // 1. Multi-GPU / co-resident active model: Model B must grow on top of active Model A's slabs.
+    {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu,
+            WeightStoreConfig {
+                max_pinned_bytes: 4 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: 2 * SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let a0 = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0x10; SZ])))
+            .unwrap();
+        let a1 = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0x11; SZ])))
+            .unwrap();
+        let b0 = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0x20; SZ])))
+            .unwrap();
+        let b1 = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0x21; SZ])))
+            .unwrap();
+
+        let mut dst = vec![0u8; SZ];
+        transfer_into(&store, a0, &mut dst, s, None).unwrap();
+        transfer_into(&store, a1, &mut dst, s, None).unwrap();
+        assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
+
+        // Model A is active (freq=1); Model B reserving 2*SZ must grow to 4*SZ!
+        store.reserve_pinned_for(&[b0, b1]);
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
+
+        // Both B weights now admit via Host-Node callback without touching active A.
+        let mut buf = vec![0u8; 2 * SZ];
+        store
+            .read_cpu_ranges(
+                &mut buf,
+                &[
+                    CpuReadRange {
+                        id: b0,
+                        src_offset: 0,
+                        dst_offset: 0,
+                        len: SZ,
+                    },
+                    CpuReadRange {
+                        id: b1,
+                        src_offset: 0,
+                        dst_offset: SZ,
+                        len: SZ,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.stats().num_pinned_entries, 4);
+    }
+
+    // 2. Tail-sliver prevention: two 2*SZ weights with chunk_bytes=3*SZ must NOT create an
+    //    unusable 1*SZ tail slab; both weights must fit into pre-reserved slabs via Host Node!
+    {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu,
+            WeightStoreConfig {
+                max_pinned_bytes: 8 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: 3 * SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let w0 = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0xA1; 2 * SZ])))
+            .unwrap();
+        let w1 = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0xA2; 2 * SZ])))
+            .unwrap();
+        store.reserve_pinned_for(&[w0, w1]);
+        let mut buf = vec![0u8; 4 * SZ];
+        store
+            .read_cpu_ranges(
+                &mut buf,
+                &[
+                    CpuReadRange {
+                        id: w0,
+                        src_offset: 0,
+                        dst_offset: 0,
+                        len: 2 * SZ,
+                    },
+                    CpuReadRange {
+                        id: w1,
+                        src_offset: 0,
+                        dst_offset: 2 * SZ,
+                        len: 2 * SZ,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.stats().num_pinned_entries, 2);
+    }
+
+    // 3. Oversized weight after smaller slabs: three SZ slabs already exist (3*SZ reserved),
+    //    then a 3*SZ weight reserves -> must still allocate a contiguous 3*SZ slab!
+    {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = WeightStore::new(
+            gpu,
+            WeightStoreConfig {
+                max_pinned_bytes: 8 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let smalls: Vec<WeightId> = (0..3u8)
+            .map(|i| {
+                store
+                    .register_weight(WeightBacking::Memory(Arc::new(vec![i + 1; SZ])))
+                    .unwrap()
+            })
+            .collect();
+        store.reserve_pinned_for(&smalls);
+        assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
+
+        let w_big = store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![0xEE; 3 * SZ])))
+            .unwrap();
+        store.reserve_pinned_for(&[w_big]);
+        let mut buf = vec![0u8; 3 * SZ];
+        store
+            .read_cpu_ranges(
+                &mut buf,
+                &[CpuReadRange {
+                    id: w_big,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: 3 * SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.stats().num_pinned_entries, 1);
+    }
+}
+
+#[test]
+fn fragmented_slab_eviction_does_not_destroy_cold_entries_when_contiguous_fit_impossible() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = WeightStore::new(
+        gpu,
+        WeightStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 4 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |b: u8, len: usize| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![b; len])))
+            .unwrap()
+    };
+    let (c0, h1, c2, h3) = (mk(0x01, SZ), mk(0x02, SZ), mk(0x03, SZ), mk(0x04, SZ));
+    let w_big = mk(0x99, 2 * SZ);
+    let s = StreamHandle(1);
+    let mut one = vec![0u8; SZ];
+
+    // Fill the single 4*SZ slab as [c0(cold), h1(hot), c2(cold), h3(hot)]:
+    // total cold bytes = 2*SZ, but non-adjacent so no contiguous 2*SZ run can be formed!
+    for &w in &[c0, h1, c2, h3] {
+        transfer_into(&store, w, &mut one, s, None).unwrap();
+    }
+    for _ in 0..6 {
+        transfer_into(&store, h1, &mut one, s, None).unwrap();
+        transfer_into(&store, h3, &mut one, s, None).unwrap();
+    }
+    store.cool_weights(&[c0, c2]);
+
+    // Both direct transfer AND Host-Node read of `w_big` (2*SZ) must preserve c0 and c2!
+    let mut big_dst = vec![0u8; 2 * SZ];
+    transfer_into(&store, w_big, &mut big_dst, s, None).unwrap();
+    assert_eq!(big_dst, vec![0x99; 2 * SZ]);
+    assert_eq!(
+        store.stats().num_pinned_entries,
+        4,
+        "direct transfer must not evict non-adjacent cold entries when contiguous fit is impossible"
+    );
+
+    big_dst.fill(0);
+    store
+        .read_cpu_ranges(
+            &mut big_dst,
+            &[CpuReadRange {
+                id: w_big,
+                src_offset: 0,
+                dst_offset: 0,
+                len: 2 * SZ,
+            }],
+        )
+        .unwrap();
+    assert_eq!(big_dst, vec![0x99; 2 * SZ]);
+    assert_eq!(
+        store.stats().num_pinned_entries,
+        4,
+        "Host-Node read must not evict non-adjacent cold entries when contiguous fit is impossible"
+    );
+
+    // Once `h1` is also cooled, [c0, h1] ARE adjacent -> w_big evicts only [c0, h1], preserving c2 & h3!
+    store.cool_weights(&[h1]);
+    transfer_into(&store, w_big, &mut big_dst, s, None).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 3); // w_big + c2 + h3
+    assert_eq!(store.stats().pinned_used_bytes, 4 * SZ);
+}
+
+#[test]
+fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = WeightStore::new(
+        gpu.clone(),
+        WeightStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |b: u8| {
+        store
+            .register_weight(WeightBacking::Memory(Arc::new(vec![b; SZ])))
+            .unwrap()
+    };
+    let (w0, w1, w2, w3) = (mk(0x11), mk(0x22), mk(0x33), mk(0x44));
+    let s = StreamHandle(1);
+    let mut dst = vec![0u8; SZ];
+
+    // Pin 1 slab cleanly.
+    transfer_into(&store, w0, &mut dst, s, None).unwrap();
+    assert_eq!(gpu.stats().host_register_calls, 1);
+    assert_eq!(store.stats().pinned_reserved_bytes, SZ);
+
+    // Simulate OS/driver hitting pinned cap (e.g., Linux AMD ROCm 50% TTM/GTT limit).
+    gpu.set_fail_host_register(true);
+    transfer_into(&store, w1, &mut dst, s, None).unwrap();
+    let regs_after_first_fail = gpu.stats().host_register_calls;
+    assert_eq!(regs_after_first_fail, 2);
+
+    // Subsequent misses must NOT keep retrying doomed host_register syscalls!
+    for &w in &[w2, w3, w1, w2] {
+        transfer_into(&store, w, &mut dst, s, None).unwrap();
+    }
+    assert_eq!(
+        gpu.stats().host_register_calls,
+        regs_after_first_fail,
+        "latched driver pin ceiling must prevent repeated failed host_register calls"
+    );
+
+    // Existing pinned slab is still reused cleanly when `w0` cools (zero new host_register calls).
+    store.cool_weights(&[w0]);
+    transfer_into(&store, w1, &mut dst, s, None).unwrap();
+    assert_eq!(gpu.stats().host_register_calls, regs_after_first_fail);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+
+    // Once headroom returns and set_budgets() resets the ceiling, new slabs can grow again.
+    gpu.set_fail_host_register(false);
+    store.set_budgets(4 * SZ, 0).unwrap();
+    transfer_into(&store, w2, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    // Oversized allocation failure (`3*SZ > chunk_bytes`) latches strictly below `3*SZ`,
+    // stopping retries for `3*SZ` without disabling normal `SZ` pinned slabs!
+    store.clear_idle().unwrap();
+    assert_eq!(store.stats().pinned_reserved_bytes, 0);
+    let w_big = store
+        .register_weight(WeightBacking::Memory(Arc::new(vec![0x99; 3 * SZ])))
+        .unwrap();
+    let mut big_dst = vec![0u8; 3 * SZ];
+    gpu.set_fail_host_register(true);
+    transfer_into(&store, w_big, &mut big_dst, s, None).unwrap();
+    gpu.set_fail_host_register(false);
+    // Re-transferring `w_big` must NOT allocate a `3*SZ` pinned slab (0 pinned entries/reserved).
+    transfer_into(&store, w_big, &mut big_dst, s, None).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 0);
+    assert_eq!(store.stats().pinned_reserved_bytes, 0);
+    let regs_steady = gpu.stats().host_register_calls;
+    transfer_into(&store, w_big, &mut big_dst, s, None).unwrap();
+    assert_eq!(gpu.stats().host_register_calls, regs_steady);
+    // Normal `SZ` weights STILL allocate pinned slabs cleanly under the `< 3*SZ` ceiling.
+    transfer_into(&store, w0, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().pinned_reserved_bytes, SZ);
+
+    // Stale `note_pinned_alloc_failed` from before a concurrent `clear_idle()` is ignored.
+    let (_, stale_epoch, stale_res) = store.cache.lock().pinned_growth_state();
+    store.clear_idle().unwrap();
+    store
+        .cache
+        .lock()
+        .note_pinned_alloc_failed(stale_epoch, stale_res, SZ);
+    transfer_into(&store, w0, &mut dst, s, None).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 1);
 }

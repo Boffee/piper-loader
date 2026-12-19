@@ -2597,3 +2597,129 @@ def test_default_ram_budgets_linux_zero_pageable() -> None:
     assert pinned > 0
     if sys.platform == "linux":
         assert pageable == 0
+
+
+@GPU
+def test_live_gpu_captured_stream_blocks_caches_large_weights_over_4mib(tmp_path: Path) -> None:
+    """Captured stream_blocks weights > 4 MiB admit full payloads into pre-reserved pinned RAM."""
+    torch.manual_seed(8405)
+    # Each block weight is 6.25 MiB (> 4 MiB GraphStager bounce slot -> split across 2 chunks).
+    weights = {f"blocks.{i}.weight": torch.randn(1280, 1280, dtype=torch.float32) for i in range(4)}
+    save_file(weights, tmp_path / "big_blocks.safetensors")
+    idx = SafetensorsIndex.open(tmp_path / "big_blocks.safetensors")
+
+    rt = GpuRuntime.auto()
+    store = WeightStore(
+        rt,
+        max_pinned_bytes=64 * 1024 * 1024,
+        max_pageable_bytes=0,
+        chunk_bytes=16 * 1024 * 1024,
+    )
+    with torch.device("meta"):
+        model = nn.Module()
+        model.blocks = nn.ModuleList([nn.Linear(1280, 1280, bias=False) for _ in range(4)])
+
+    loader = ModelLoader(model, idx, store=store, device="cuda:0", offload_blocks=model.blocks)
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    assert loader.num_resident_blocks == 0
+    assert store.stats.pinned_reserved_bytes >= 25 * 1024 * 1024
+
+    x = torch.randn(1, 1280, device="cuda:0")
+    expected = x.cpu()
+    for i in range(4):
+        expected = expected @ weights[f"blocks.{i}.weight"].T
+
+    out = torch.empty_like(x)
+    s = torch.cuda.Stream(device="cuda:0")
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=s):
+        h = x
+        for blk in stream_blocks(model.blocks, loader):
+            h = blk(h)
+        out.copy_(h)
+    torch.cuda.synchronize()
+
+    # Replay 1 admits all 4 large weights into pre-reserved pinned slabs (1 disk read per weight).
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out.cpu(), expected, atol=1e-2, rtol=1e-2)
+    assert store.stats.num_pinned_entries == 4
+    reads_after_r1 = store.stats.disk_reads
+
+    # Replay 2 & 3 hit pinned RAM for every chunk with ZERO additional disk reads!
+    for _ in range(2):
+        out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.cpu(), expected, atol=1e-2, rtol=1e-2)
+    assert store.stats.disk_reads == reads_after_r1
+    assert store.stats.pinned_hits >= 16
+
+    del graph
+    loader.close()
+
+
+@GPU
+def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tmp_path: Path) -> None:
+    """Loading offloaded Model B while Model A is active grows pinned slabs instead of starving."""
+    torch.manual_seed(8406)
+    dev_b = "cuda:1" if torch.cuda.device_count() >= 2 else "cuda:0"
+    wa = {f"blocks.{i}.weight": torch.randn(768, 768, dtype=torch.float32) for i in range(4)}  # 4 x 2.25 MiB = 9 MiB
+    wb = {f"blocks.{i}.weight": torch.randn(768, 768, dtype=torch.float32) for i in range(4)}  # 9 MiB
+    save_file(wa, tmp_path / "a.safetensors")
+    save_file(wb, tmp_path / "b.safetensors")
+    idx_a = SafetensorsIndex.open(tmp_path / "a.safetensors")
+    idx_b = SafetensorsIndex.open(tmp_path / "b.safetensors")
+
+    rt = GpuRuntime.auto()
+    store = WeightStore(
+        rt,
+        max_pinned_bytes=32 * 1024 * 1024,
+        max_pageable_bytes=0,
+        chunk_bytes=8 * 1024 * 1024,
+    )
+    with torch.device("meta"):
+        ma = nn.Module()
+        ma.blocks = nn.ModuleList([nn.Linear(768, 768, bias=False) for _ in range(4)])
+        mb = nn.Module()
+        mb.blocks = nn.ModuleList([nn.Linear(768, 768, bias=False) for _ in range(4)])
+
+    la = ModelLoader(ma, idx_a, store=store, device="cuda:0", offload_blocks=ma.blocks)
+    la.load(vram_bytes=la.min_vram_bytes)
+    xa = torch.randn(1, 768, device="cuda:0")
+    for _ in range(3):
+        for blk in stream_blocks(ma.blocks, la):
+            _ = blk(xa)
+    torch.cuda.synchronize("cuda:0")
+    assert store.stats.num_pinned_entries == 4
+
+    # Model B loads offloaded on dev_b: must pre-reserve slabs on top of active Model A!
+    lb = ModelLoader(mb, idx_b, store=store, device=dev_b, offload_blocks=mb.blocks)
+    lb.load(vram_bytes=lb.min_vram_bytes)
+    assert store.stats.pinned_reserved_bytes >= 18 * 1024 * 1024
+
+    xb = torch.randn(1, 768, device=dev_b)
+    sb = torch.cuda.Stream(device=dev_b)
+    torch.cuda.synchronize(dev_b)
+    gb = torch.cuda.CUDAGraph()
+    with torch.cuda.device(dev_b), torch.cuda.graph(gb, stream=sb):
+        for blk in stream_blocks(mb.blocks, lb):
+            _ = blk(xb)
+    torch.cuda.synchronize(dev_b)
+
+    with torch.cuda.device(dev_b):
+        gb.replay()
+    torch.cuda.synchronize(dev_b)
+    assert store.stats.num_pinned_entries == 8
+    reads_after_r1 = store.stats.disk_reads
+
+    for _ in range(2):
+        with torch.cuda.device(dev_b):
+            gb.replay()
+        torch.cuda.synchronize(dev_b)
+    assert store.stats.disk_reads == reads_after_r1
+
+    del gb
+    lb.close()
+    la.close()
