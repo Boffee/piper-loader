@@ -6,7 +6,6 @@ import contextlib
 import itertools
 import math
 import threading
-import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -45,7 +44,7 @@ from .checkpoint import (
     WeightSource,
     _read_bounded_cpu_slot,
 )
-from .weight_store import WeightStore, _current_stream_handle, _device_ctx, _unregister_wids
+from .weight_store import WeightStore, _current_stream_handle, _device_ctx, _unregister_wids, _WeightGuard
 
 _DEFAULT_TIER_TOLERANCE = 0.15
 _DEFAULT_MAX_PROMOTE = 2
@@ -53,9 +52,6 @@ _DEFAULT_DECAY = 0.99
 _DEFAULT_HYSTERESIS = 1.05
 _SLICE_BOUNCE_TARGET_BYTES = 8 * 1024 * 1024
 _SLICE_PIPELINE_MIN_BYTES = 256 * 1024
-
-_POOL_ID_COUNTER = itertools.count(1)
-_ACTIVE_POOLS: weakref.WeakValueDictionary[int, _SliceLoader] = weakref.WeakValueDictionary()
 
 _SliceTarget = tuple[str, tuple[ParamTarget, ...], tuple[int, ...], torch.dtype]
 _SliceEntry = tuple[str, str, tuple[str, ...], tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]
@@ -77,7 +73,7 @@ def _slot_directory_dir_bytes(
     return base + tier_bytes
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _QuantizedProjectionLayout:
     """Packed metadata + optional variable-byte arena layout for one `QuantizedWeight` field."""
 
@@ -88,7 +84,7 @@ class _QuantizedProjectionLayout:
     variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_idx)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _SliceLayout:
     """Inferred packed layout across plain and `QuantizedWeight` fields for an `offload_slices` pool."""
 
@@ -97,7 +93,7 @@ class _SliceLayout:
     num_offset_tables: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _ValidatedSliceItem:
     """Validated packed fixed fields and per-table variable payload fields for one item."""
 
@@ -363,7 +359,7 @@ def _infer_and_validate_items(
     return schema, validated
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _TierSpec:
     item_ids: tuple[int, ...]
     payload_strides: tuple[int, ...]
@@ -379,7 +375,7 @@ class _TierSpec:
         return sum(self.payload_strides)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _SliceModuleSpan:
     item_offset: int
     item_count: int
@@ -387,14 +383,14 @@ class _SliceModuleSpan:
     aliases: tuple[tuple[str, str], ...] = ()  # (alias_rel_name, canonical_rel_name)
 
 
-@dataclass(slots=True)
+@dataclass
 class _SliceBinding:
     pool: _SliceLoader
     span: _SliceModuleSpan
     rel_targets: tuple[_SliceTarget, ...]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _WaveStreams:
     copy_stream: torch.cuda.Stream
     host_stream: torch.cuda.Stream
@@ -421,7 +417,7 @@ class _WaveStreams:
             )
 
 
-@dataclass(slots=True)
+@dataclass
 class _OffloadRuntime:
     directory: SlotDirectory
     res_counts: tuple[int, ...]
@@ -439,7 +435,7 @@ class _OffloadRuntime:
     stager: _core.GraphStager | None
 
 
-@dataclass(slots=True)
+@dataclass
 class _LoadedSliceState:
     dev_slabs: list[torch.Tensor]  # [dev_fixed, *dev_payloads]
     dev_offsets: tuple[torch.Tensor, ...]
@@ -566,43 +562,6 @@ def _choose_chunk_slots(max_active: int, max_item_bytes: int) -> int:
     return min(fit, max_active)
 
 
-@torch.library.custom_op("piper_loader::stage_slices_", mutates_args=("dev_slabs",))
-def _stage_slices_op(
-    pool_id: int,
-    miss_items: torch.Tensor,
-    num_misses: torch.Tensor,
-    dst_slots: torch.Tensor | None,
-    dev_slabs: list[torch.Tensor],
-    range_start: int,
-    range_end: int,
-    dst_slot_base: int,
-    copy_ctrl_len: int,
-) -> None:
-    del dev_slabs
-    pool = _ACTIVE_POOLS.get(pool_id)
-    if pool is None:
-        raise RuntimeError("Slice pool is no longer active; ModelLoader may have been closed.")
-    pool._stage_slices(
-        miss_items, num_misses, dst_slots, range_start, range_end, dst_slot_base, copy_ctrl_len
-    )
-
-
-@_stage_slices_op.register_fake
-def _stage_slices_fake(
-    pool_id: int,
-    miss_items: torch.Tensor,
-    num_misses: torch.Tensor,
-    dst_slots: torch.Tensor | None,
-    dev_slabs: list[torch.Tensor],
-    range_start: int,
-    range_end: int,
-    dst_slot_base: int,
-    copy_ctrl_len: int,
-) -> None:
-    del pool_id, miss_items, num_misses, dst_slots, dev_slabs
-    del range_start, range_end, dst_slot_base, copy_ctrl_len
-
-
 class _SliceLoader:
     """Self-contained cross-layer GPU-indexed slice pool over `WeightStore` + `SlotDirectory`."""
 
@@ -615,12 +574,13 @@ class _SliceLoader:
         device: torch.device,
         max_active: int,
         num_modules: int,
+        guard: _WeightGuard,
         pinned_ids: Sequence[int] = (),
         max_module_items: int | None = None,
         tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
     ) -> None:
-        self._pool_id = next(_POOL_ID_COUNTER)
         self.store, self.device, self.schema = store, device, schema
+        self._guard = guard
         self.num_items = len(validated)
         self._decay = _DEFAULT_DECAY ** (1.0 / require_pos_int(num_modules, "num_modules"))
         self._max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
@@ -639,12 +599,16 @@ class _SliceLoader:
         self._closed = self._in_stream = False
         try:
             for item in validated:
-                self._fixed_wids.append(store._register_packed_record(schema.record_stride, item.fixed_fields))
+                fwid = store._register_packed_record(schema.record_stride, item.fixed_fields)
+                self._fixed_wids.append(fwid)
+                self._guard.track_wids((fwid,))
                 if schema.num_offset_tables:
                     pwids: list[int] = []
                     self._payload_wids.append(pwids)
                     for psrc in item.payload_sources:
-                        pwids.append(store._register(psrc))
+                        pwid = store._register(psrc)
+                        pwids.append(pwid)
+                        self._guard.track_wids((pwid,))
             self._full_vram_bytes = (
                 self.num_items * schema.record_stride
                 + sum(sum(s) for s in self._item_payload_strides)
@@ -661,7 +625,6 @@ class _SliceLoader:
                 self._unregister_all()
             self._closed = True
             raise
-        _ACTIVE_POOLS[self._pool_id] = self
 
     def _has_item_tier(self) -> bool:
         return len(self._tiers) > 1 or any(t.pinned for t in self._tiers)
@@ -814,10 +777,15 @@ class _SliceLoader:
                 if self.device.type == "cpu":
                     self.store._read_cpu_region(wids, dst, offsets)
                 else:
+                    stream = _current_stream_handle(self.device)
                     ticket = self.store._transfer_region_to_gpu(
-                        wids, dst, offsets, stream=_current_stream_handle(self.device)
+                        wids, dst, offsets, stream=stream
                     )
+                    if ticket != 0:
+                        self._guard.record_ticket(stream, ticket, (dst,))
                     self.store._sync_ticket(ticket, device=self.device)
+                    if ticket != 0:
+                        self._guard.clear_ticket(stream, ticket)
                     cooled.extend(wids)
         finally:
             if cooled:
@@ -863,6 +831,8 @@ class _SliceLoader:
         scr_strides: tuple[int, ...],
         directory: SlotDirectory,
         stager: _core.GraphStager | None,
+        dev_slabs: Sequence[torch.Tensor],
+        dev_offsets: Sequence[torch.Tensor],
     ) -> _OffloadRuntime:
         num_tables = self.schema.num_offset_tables
         off_tiers = [t for t, rc in zip(self._tiers, res_counts, strict=True) if not t.pinned and rc < t.count]
@@ -916,9 +886,26 @@ class _SliceLoader:
                 (wids, sb, (int(s0.data_ptr()), int(s1.data_ptr())), (int(s0.nbytes), int(s1.nbytes)))
                 for wids, sb, s0, s1 in zip(all_wids, slot_bytes, b0, b1, strict=True)
             ]
+            keep_alive: list[object] = [
+                self._guard,
+                miss_h,
+                num_h,
+                *b0,
+                *b1,
+                *dev_slabs,
+                *dev_offsets,
+                *(t for t in item_bytes_gpu if t is not None),
+                miss_g,
+                dst_g,
+                num_g,
+                *wmaps,
+                *directory.directory_tensors(),
+            ]
+            if directory.item_tier is not None:
+                keep_alive.append(directory.item_tier)
             group_id = stager.register_indexed(
                 self.num_items, int(miss_h.data_ptr()), int(miss_h.numel()), int(num_h.data_ptr()),
-                table_specs, [miss_h, num_h, *b0, *b1],
+                table_specs, keep_alive,
             )
         return _OffloadRuntime(
             directory, res_counts, item_bytes_gpu, slot_bytes, miss_g, dst_g, num_g,
@@ -966,7 +953,9 @@ class _SliceLoader:
                     item_tier=item_tier,
                 )
             self._populate_slots(dev_slabs, dev_offsets_host, res_items, range(total_res))
-            rt = self._build_offload_runtime(res_counts, scr_strides, directory, stager)
+            rt = self._build_offload_runtime(
+                res_counts, scr_strides, directory, stager, dev_slabs, dev_offsets
+            )
             if not res_items or num_tables > 0:
                 sync_if_live_cuda(self.device, dev_slabs[0])
             vram = allocated_device_bytes(
@@ -1015,62 +1004,23 @@ class _SliceLoader:
             steps.append(self._unregister_all)
         run_best_effort(steps)
 
-    def gc_close(self) -> None:
-        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
-        st = getattr(self, "_state", None)
-        if st is not None:
-            offload = getattr(st, "offload", None)
-            stager = getattr(offload, "stager", None) if offload is not None else None
-            if stager is not None:
-                try:
-                    stager.close()
-                except Exception:
-                    return
-            self._state = None
-        if not getattr(self, "_closed", True):
-            self._closed = True
-            host = getattr(self, "store", None)
-            fixed = getattr(self, "_fixed_wids", None)
-            payloads = getattr(self, "_payload_wids", None)
-            wids: list[int] = []
-            if fixed:
-                wids.extend(fixed)
-                fixed.clear()
-            if payloads:
-                for row in payloads:
-                    wids.extend(row)
-                payloads.clear()
-            if host is not None:
-                for wid in wids:
-                    try:  # noqa: SIM105
-                        host._unregister(wid)
-                    except Exception:
-                        pass
-
     def _unregister_all(self) -> None:
         wids = list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
         self._fixed_wids.clear()
         self._payload_wids.clear()
-        _unregister_wids(self.store, wids)
+        _unregister_wids(self.store, wids, guard=self._guard)
 
     def views_for(self, span: _SliceModuleSpan) -> Mapping[str, torch.Tensor]:
         """Return zero-copy views for a module (`[span.item_count, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
         st = self._state
         assert st is not None
-        compiling = torch.compiler.is_compiling()
         if st.offload is not None:
-            base = (
-                _make_weight_views(
-                    st.dev_slabs[0], self.schema, payload_arenas=st.dev_slabs[1:], slot_offsets=st.dev_offsets
-                )
-                if compiling
-                else st.views
-            )
+            base = st.views
         else:
             lo, hi = span.item_offset, span.item_offset + span.item_count
             base = (
                 st.views
-                if lo == 0 and hi == self.num_items and not compiling
+                if lo == 0 and hi == self.num_items
                 else _make_weight_views(
                     st.dev_slabs[0][lo:hi],
                     self.schema,
@@ -1128,7 +1078,6 @@ class _SliceLoader:
 
     def _stage_wave(
         self,
-        st: _LoadedSliceState,
         rt: _OffloadRuntime,
         plan: WavePlan,
         wave: int,
@@ -1137,15 +1086,14 @@ class _SliceLoader:
         wave_slots: int,
         max_misses: int,
         double_buffer: bool,
-        copy_ctrl_len: int = 0,
     ) -> None:
         cache_build_wave_map_(plan, rt.directory, wave, out=rt.wave_maps[slot_idx], double_buffer=double_buffer)
         w_start = wave * wave_slots
-        _stage_slices_op(
-            self._pool_id, plan.miss_items, plan.num_misses, None, st.dev_slabs,
+        self._stage_slices(
+            plan.miss_items, plan.num_misses, None,
             w_start, min(w_start + wave_slots, max_misses),
             rt.directory.num_resident + (slot_idx * wave_slots if double_buffer else 0),
-            copy_ctrl_len,
+            0,
         )
 
     def _resolve_num_waves(self, rt: _OffloadRuntime, *, capturing: bool, max_waves: int, wave_slots: int) -> int:
@@ -1158,44 +1106,33 @@ class _SliceLoader:
 
     def _stream_waves_single(
         self,
-        st: _LoadedSliceState,
         rt: _OffloadRuntime,
         plan: WavePlan,
         span: _SliceModuleSpan,
         ids: torch.Tensor,
         *,
-        compiling: bool,
         capturing: bool,
         wave_slots: int,
         max_misses: int,
         max_waves: int,
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
         lo, hi = span.item_offset, span.item_offset + span.item_count
-        if not compiling:
-            self._copy_ctrl_to_host(rt, plan.miss_items, plan.num_misses, max_misses)
-            if not capturing and self._streams is not None:
-                self._streams.ctrl_d2h.record(torch.cuda.current_stream(self.device))
+        self._copy_ctrl_to_host(rt, plan.miss_items, plan.num_misses, max_misses)
+        if not capturing and self._streams is not None:
+            self._streams.ctrl_d2h.record(torch.cuda.current_stream(self.device))
         yield self.views_for(span), ids, rt.directory.item_to_slot[lo:hi], False
-        num_waves = (
-            max_waves
-            if compiling
-            else self._resolve_num_waves(rt, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots)
-        )
+        num_waves = self._resolve_num_waves(rt, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots)
         for w in range(num_waves):
             self._stage_wave(
-                st, rt, plan, w, 0, wave_slots=wave_slots, max_misses=max_misses,
-                double_buffer=False, copy_ctrl_len=max_misses if (compiling and w == 0) else 0,
+                rt, plan, w, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=False
             )
             yield self.views_for(span), ids, rt.wave_maps[0][lo:hi], True
 
     def _stream_waves(
         self,
-        st: _LoadedSliceState,
         rt: _OffloadRuntime,
         span: _SliceModuleSpan,
         ids: torch.Tensor,
-        *,
-        compiling: bool,
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
         lo, hi = span.item_offset, span.item_offset + span.item_count
         plan = cache_plan_waves_(
@@ -1210,13 +1147,13 @@ class _SliceLoader:
 
         streams = self._streams
         n_scr = rt.directory.num_scratch
-        eff_db = not compiling and streams is not None and n_scr >= 2 and n_scr % 2 == 0
+        eff_db = streams is not None and n_scr >= 2 and n_scr % 2 == 0
         wave_slots = n_scr // 2 if eff_db else n_scr
         max_waves = (max_misses + wave_slots - 1) // wave_slots
-        capturing = False if compiling else self.store.runtime.is_stream_capturing(_current_stream_handle(self.device))
+        capturing = self.store.runtime.is_stream_capturing(_current_stream_handle(self.device))
         if not eff_db or streams is None:
             yield from self._stream_waves_single(
-                st, rt, plan, span, ids, compiling=compiling, capturing=capturing,
+                rt, plan, span, ids, capturing=capturing,
                 wave_slots=wave_slots, max_misses=max_misses, max_waves=max_waves,
             )
             return
@@ -1231,7 +1168,7 @@ class _SliceLoader:
                 self._copy_ctrl_to_host(rt, plan.miss_items, plan.num_misses, max_misses)
                 if not capturing:
                     streams.ctrl_d2h.record(copy_stream)
-                self._stage_wave(st, rt, plan, 0, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=True)
+                self._stage_wave(rt, plan, 0, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=True)
                 streams.wave_ready[0].record(copy_stream)
 
             yield views, ids, rt.directory.item_to_slot[lo:hi], False
@@ -1245,7 +1182,7 @@ class _SliceLoader:
                         copy_stream.wait_event(streams.wave_done[next_idx])
                     with torch.cuda.stream(copy_stream):
                         self._stage_wave(
-                            st, rt, plan, w + 1, next_idx,
+                            rt, plan, w + 1, next_idx,
                             wave_slots=wave_slots, max_misses=max_misses, double_buffer=True,
                         )
                         streams.wave_ready[next_idx].record(copy_stream)
@@ -1267,12 +1204,10 @@ class _SliceLoader:
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
         st = self._state
         assert st is not None
-        compiling = torch.compiler.is_compiling()
-        if not compiling:
-            with self._stream_lock:
-                if self._in_stream:
-                    raise RuntimeError("Cannot nest stream_slices() on the same offload_slices pool.")
-                self._in_stream = True
+        with self._stream_lock:
+            if self._in_stream:
+                raise RuntimeError("Cannot nest stream_slices() on the same offload_slices pool.")
+            self._in_stream = True
         try:
             if st.offload is None:
                 yield self.views_for(span), ids, None, False
@@ -1287,17 +1222,16 @@ class _SliceLoader:
                 )
                 max_misses = min(int(ids.numel()), span.offloadable_count)
                 if max_misses > 0:
-                    _stage_slices_op(
-                        self._pool_id, plan.miss_items, plan.num_misses, plan.dst_slots,
-                        st.dev_slabs, 0, max_misses, 0, max_misses,
+                    self._stage_slices(
+                        plan.miss_items, plan.num_misses, plan.dst_slots,
+                        0, max_misses, 0, max_misses,
                     )
                 yield self.views_for(span), plan.slot_ids, None, False
                 return
-            yield from self._stream_waves(st, rt, span, ids, compiling=compiling)
+            yield from self._stream_waves(rt, span, ids)
         finally:
-            if not compiling:
-                with self._stream_lock:
-                    self._in_stream = False
+            with self._stream_lock:
+                self._in_stream = False
 
     def _select_rebalance_promotions(
         self, rt: _OffloadRuntime, *, max_promotions: int, hysteresis: float
@@ -1429,6 +1363,7 @@ def build_slice_loaders(
     *,
     max_active: int,
     resident_slices: tuple[int, ...],
+    guard: _WeightGuard,
 ) -> tuple[list[_SliceLoader], dict[int, _SliceBinding], set[str]]:
     """Validate, unbind, group by schema, and construct `_SliceLoader`s + module bindings."""
     if not expanded_slices:
@@ -1467,7 +1402,7 @@ def build_slice_loaders(
             pool = _SliceLoader(
                 store, group_schema, pool_validated, device=device,
                 max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,
-                num_modules=len(mod_group),
+                num_modules=len(mod_group), guard=guard,
             )
             pools.append(pool)
             for sl_mod, span, mod_rel_targets in mod_records:

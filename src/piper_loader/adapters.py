@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import itertools
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,11 +26,10 @@ from .weight_store import (
     _StageBatchFn,
     _transfer_tensors,
     _unregister_wids,
+    _WeightGuard,
 )
 
 AdapterStrength = float | Mapping[str, float]
-
-_ADAPTER_UID_COUNTER = itertools.count(1)
 
 _LORA_A_SUFFIX = ".lora_A.weight"
 _LORA_B_SUFFIX = ".lora_B.weight"
@@ -49,14 +46,14 @@ def _require_additive_dtype(dtype: torch.dtype) -> None:
         raise ValueError(f"Plain float target ({dtype}) does not support additive merges.")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _LoRAPair:
     lora_a: WeightSource
     lora_b: WeightSource
     scale: float
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _TargetContribution:
     lora: _LoRAPair | None = None
     delta: WeightSource | None = None
@@ -191,7 +188,6 @@ def _parse_values(
 class Adapter:
     """Immutable reusable host adapter (LoRA pairs, full-rank deltas, and complete parameter values)."""
 
-    _uid: int
     _targets: dict[str, _TargetContribution]
     allow_partial_targets: bool
     name: str
@@ -241,13 +237,12 @@ class Adapter:
                 value=value_map.get(target_name),
             )
 
-        self._uid = next(_ADAPTER_UID_COUNTER)
         self._targets = targets
         self.allow_partial_targets = allow_partial_targets
         self.name = name
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _PlannedValue:
     strength: float
     source: CheckpointValue
@@ -255,7 +250,7 @@ class _PlannedValue:
     quantized: _RegisteredQuantized | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _PlannedLoRA:
     alpha: float
     lora_a: WeightSource
@@ -264,26 +259,27 @@ class _PlannedLoRA:
     b_wid: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _PlannedDelta:
     strength: float
     source: WeightSource
     wid: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _ParamPlan:
     value: _PlannedValue | None = None
     updates: tuple[_PlannedLoRA | _PlannedDelta, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _AdapterPlan:
-    """Resolved per-parameter adapter schedule with deterministic `adapter_epoch`."""
+    """Resolved per-parameter adapter schedule with monotonic `adapter_epoch`."""
 
     epoch: int
     per_param: Mapping[str, _ParamPlan]
     owned_mem_wids: tuple[int, ...] = ()
+    signature: tuple[object, ...] = ()
 
     @property
     def affected_params(self) -> frozenset[str]:
@@ -370,6 +366,24 @@ def _resolve_canonical_param(
     return canonical
 
 
+def _weight_source_key(src: WeightSource) -> object:
+    if isinstance(src, FileSlice):
+        return ("file", src._identity_key(), src.shape, src.dtype)
+    return ("tensor", id(src))
+
+
+def _checkpoint_value_key(val: CheckpointValue) -> object:
+    if isinstance(val, QuantizedSpec):
+        return (
+            "quant",
+            val.wrapper_type,
+            val.active_type,
+            tuple(sorted((k, _weight_source_key(s)) for k, s in val.storage.items())),
+            repr(sorted(val.metadata.items())),
+        )
+    return _weight_source_key(val)
+
+
 def _plan_adapters(
     adapters: Sequence[Adapter],
     strengths: Sequence[AdapterStrength] | None,
@@ -380,8 +394,9 @@ def _plan_adapters(
     unsupported_params: Mapping[str, str] | None = None,
     validate_value: Callable[[str, CheckpointValue], None] | None = None,
     current_plan: _AdapterPlan | None = None,
+    next_epoch: int = 1,
 ) -> tuple[_AdapterPlan, bool]:
-    """Validate, deduplicate by epoch, and pre-register all adapter sources in one step."""
+    """Validate, deduplicate against `current_plan`, and pre-register all adapter sources."""
     resolved_strengths: Sequence[AdapterStrength] = (
         tuple(1.0 for _ in adapters) if strengths is None else strengths
     )
@@ -390,10 +405,9 @@ def _plan_adapters(
 
     raw_values: dict[str, tuple[float, CheckpointValue]] = {}
     raw_updates: dict[str, list[tuple[float, _LoRAPair | None, WeightSource | None]]] = {}
-    hasher = hashlib.blake2b(digest_size=8)
+    sig_entries: list[object] = []
 
-    for idx, (adapter, strength) in enumerate(zip(adapters, resolved_strengths, strict=True)):
-        hasher.update(f"a:{idx}:{adapter._uid}:".encode())
+    for adapter, strength in zip(adapters, resolved_strengths, strict=True):
         for param_name, contrib in sorted(adapter._targets.items()):
             eff = resolve_path_strength(param_name, strength)
             if eff == 0.0:
@@ -418,12 +432,27 @@ def _plan_adapters(
                 raw_values[canonical] = (eff, contrib.value)
             if contrib.lora is not None or contrib.delta is not None:
                 raw_updates.setdefault(canonical, []).append((eff, contrib.lora, contrib.delta))
-            hasher.update(f"{param_name}->{canonical}={eff:.12g};".encode())
+            sig_entries.append(
+                (
+                    canonical,
+                    eff,
+                    None if contrib.value is None else _checkpoint_value_key(contrib.value),
+                    None
+                    if contrib.lora is None
+                    else (
+                        contrib.lora.scale,
+                        _weight_source_key(contrib.lora.lora_a),
+                        _weight_source_key(contrib.lora.lora_b),
+                    ),
+                    None if contrib.delta is None else _weight_source_key(contrib.delta),
+                )
+            )
 
     all_params = sorted(set(raw_values) | set(raw_updates))
-    epoch = 0 if not all_params else (int.from_bytes(hasher.digest(), "little") or 1)
-    if current_plan is not None and epoch == current_plan.epoch:
+    signature = tuple(sig_entries)
+    if current_plan is not None and signature == current_plan.signature:
         return current_plan, False
+    epoch = 0 if not all_params else next_epoch
 
     owned_wids: list[int] = []
     try:
@@ -438,12 +467,25 @@ def _plan_adapters(
             _unregister_wids(store, owned_wids)
         raise
 
-    return _AdapterPlan(epoch=epoch, per_param=per_param, owned_mem_wids=tuple(owned_wids)), True
+    return (
+        _AdapterPlan(
+            epoch=epoch,
+            per_param=per_param,
+            owned_mem_wids=tuple(owned_wids),
+            signature=signature,
+        ),
+        True,
+    )
 
 
-def _release_adapter_plan(plan: _AdapterPlan, store: WeightStore) -> None:
+def _release_adapter_plan(
+    plan: _AdapterPlan,
+    store: WeightStore,
+    *,
+    guard: _WeightGuard | None = None,
+) -> None:
     """Unregister private CPU weight IDs owned by `plan` from `store`."""
-    _unregister_wids(store, plan.owned_mem_wids)
+    _unregister_wids(store, plan.owned_mem_wids, guard=guard)
 
 
 def _load_source_to_device(

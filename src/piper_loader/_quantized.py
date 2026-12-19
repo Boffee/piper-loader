@@ -13,7 +13,7 @@ from .checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES, QuantizedSpec
 from .weight_store import WeightStore, _register_source, _unregister_wids
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _RegisteredQuantized:
     """Registered quantized weight whose raw storage slots live in :class:`WeightStore`."""
 

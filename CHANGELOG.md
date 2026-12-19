@@ -6,6 +6,23 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Rust RAII Teardown & Python Source Hygiene:** Eliminated `weakref`,
+  Python `__del__` finalizers, `object.__setattr__`, module-global mutable
+  registries/counters, and `@dataclass(slots=True)` across `src/piper_loader/`
+  (enforced by AST architecture tests):
+  - Removed `torch.compile(fullgraph=True)` custom-op tracing
+    (`piper_loader::stage_slices_`) and its global `_ACTIVE_POOLS`
+    `WeakValueDictionary` from `stream_slices()`; compiled inner kernels
+    (`torch.compile(moe_ffn, fullgraph=True)`), `stream_blocks()`, `StateCache`,
+    and monolithic CUDA/HIP Graph capture/replay remain supported.
+  - Replaced `CollectiveGroup.__del__` / `_RETAINED_UNSAFE_BUFFERS` and
+    `ModelLoader.__del__` / `gc_close()` with Rust RAII guards
+    (`DeviceSyncGuard`, `WeightGuard`) that synchronize devices/DMA tickets on
+    `Drop` and leak buffers rather than risking GPU UAF on sync failure.
+  - Replaced `_ADAPTER_UID_COUNTER` hashing with exact active-plan signatures
+    and an instance-local monotonic `ModelLoader.adapter_epoch`, and removed
+    `object.__setattr__` from `FileSlice` and `QuantizedSpec`.
+
 - **Breaking (`WeightStore` & `ModelLoader` RAM Cache Policy):** Replaced
   `WeightStore`'s 2-hit scan-resistant LRU + manual `cache_in_ram` toggles with
   a unified frequency-gated LRU (`freq: 0..=7`, periodic halving) and implicit

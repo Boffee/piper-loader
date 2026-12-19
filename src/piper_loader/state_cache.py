@@ -33,7 +33,7 @@ from ._packing import (
 from .weight_store import resolve_device
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _PackedLayout:
     """Contiguous 64B-aligned byte layout for fixed-size multi-field entries."""
 
@@ -130,7 +130,7 @@ def _plan_resident_slots(
     return best_r
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class StateBuffer:
     """Zero-copy packed GPU staging buffer and per-field views for `StateCache.put()`."""
 
@@ -138,7 +138,7 @@ class StateBuffer:
     views: Mapping[str, torch.Tensor]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _LoadedState:
     dev_backing: torch.Tensor | None
     dev_buf: torch.Tensor

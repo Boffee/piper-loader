@@ -132,7 +132,7 @@ def sync_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
         torch.cuda.synchronize(device)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class PackedField:
     """One fixed-size tensor field inside a packed `[num_slots, record_stride]` uint8 slab."""
 

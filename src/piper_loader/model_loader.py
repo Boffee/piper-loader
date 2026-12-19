@@ -63,7 +63,7 @@ _OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tb
 _DEFAULT_NUM_BLOCK_BUFFERS = 2
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class BlockStats:
     """Block streaming buffer counters for :class:`ModelLoader`."""
 
@@ -258,10 +258,12 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 f"ModelLoader cannot target CUDA/HIP device {self.device} on a fake WeightStore."
             )
 
+        self._guard = store._new_guard(self.device)
         self._blocks = _BlockLoader(
             store,
             self.device,
             num_block_buffers=self._num_block_buffers,
+            guard=self._guard,
         )
         self._slice_loaders: list[_SliceLoader] = []
         self._slices_by_mod_id: dict[int, _SliceBinding] = {}
@@ -273,6 +275,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._param_aliases: dict[str, str] = {}
 
         self._adapter_plan = _AdapterPlan(epoch=0, per_param={})
+        self._adapter_epoch_seq = 0
         self._loaded = self._closed = False
 
         try:
@@ -446,6 +449,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             slice_entries,
             max_active=max_active_slices,
             resident_slices=resident_slices,
+            guard=self._guard,
         )
         self._known_model_mods = frozenset(mod_to_path)
         self._bind_tables(expanded_tables, table_entries, table_cache_bytes=table_cache_bytes)
@@ -490,6 +494,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             validated,
             table_cache_bytes=table_cache_bytes,
             direct_io=self.store._direct_io,
+            guard=self._guard,
         )
         self._table_loader = pool
         self._table_param_names = set(pool.param_names)
@@ -689,7 +694,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
     def _release_current_adapter_plan(self) -> None:
         plan = self._adapter_plan
         self._adapter_plan = _AdapterPlan(epoch=0, per_param={})
-        _release_adapter_plan(plan, self.store)
+        _release_adapter_plan(plan, self.store, guard=self._guard)
 
     def _prepare_target_plan(
         self,
@@ -702,7 +707,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             **dict.fromkeys(self._table_param_names, "offload_tables"),
             **dict.fromkeys(self._slice_param_names, "offload_slices"),
         }
-        return _plan_adapters(
+        plan, created = _plan_adapters(
             adapters,
             strengths,
             store=self.store,
@@ -711,7 +716,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
             unsupported_params=unsupported or None,
             validate_value=self._blocks.validate_value_target,
             current_plan=self._adapter_plan,
+            next_epoch=self._adapter_epoch_seq + 1,
         )
+        if created and plan.owned_mem_wids:
+            self._guard.track_wids(plan.owned_mem_wids)
+        return plan, created
 
     # --- Public lifecycle API -----------------------------------------------
 
@@ -744,18 +753,19 @@ class ModelLoader[M: nn.Module = nn.Module]:
         except BaseException:
             if new_plan_created:
                 with contextlib.suppress(BaseException):
-                    _release_adapter_plan(target_plan, self.store)
+                    _release_adapter_plan(target_plan, self.store, guard=self._guard)
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
             raise
 
         self._adapter_plan = target_plan
+        self._adapter_epoch_seq = max(self._adapter_epoch_seq, target_plan.epoch)
         self._blocks.commit_layout(k, clear_dirty=True)
         self._loaded = True
         self._reserve_pinned_for_offloaded()
         if new_plan_created:
             self._cool_plan_wids(old_plan, keep=target_plan)
-            _release_adapter_plan(old_plan, self.store)
+            _release_adapter_plan(old_plan, self.store, guard=self._guard)
         return self
 
     def set_vram_bytes(self, vram_bytes: int | None) -> None:
@@ -861,15 +871,16 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 loaded=self._loaded,
             )
             self._adapter_plan = new_plan
+            self._adapter_epoch_seq = max(self._adapter_epoch_seq, new_plan.epoch)
             if new_plan_created:
                 self._cool_plan_wids(old_plan, keep=new_plan)
-                _release_adapter_plan(old_plan, self.store)
+                _release_adapter_plan(old_plan, self.store, guard=self._guard)
                 if self._loaded:
                     self._reserve_pinned_for_offloaded()
         except BaseException:
             if new_plan_created and self._adapter_plan is not new_plan:
                 with contextlib.suppress(BaseException):
-                    _release_adapter_plan(new_plan, self.store)
+                    _release_adapter_plan(new_plan, self.store, guard=self._guard)
             raise
 
     def unload(self) -> None:
@@ -897,28 +908,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
             run_best_effort(steps)
         finally:
             self._closed = True
-
-    def __del__(self) -> None:
-        if getattr(self, "_closed", True):
-            return
-        self._closed = True
-        # Avoid module-global lookups (`contextlib`) that may be None during Py_FinalizeEx.
-        blocks = getattr(self, "_blocks", None)
-        if blocks is not None:
-            blocks.gc_close()
-        tpool = getattr(self, "_table_loader", None)
-        if tpool is not None:
-            tpool.gc_close()
-        for pool in list(getattr(self, "_slice_loaders", ())):
-            pool.gc_close()
-        host = getattr(self, "store", None)
-        plan = getattr(self, "_adapter_plan", None)
-        if host is not None and plan is not None:
-            for wid in list(getattr(plan, "owned_mem_wids", ())):
-                try:  # noqa: SIM105
-                    host._unregister(wid)
-                except Exception:
-                    pass
 
     def __enter__(self) -> Self:
         self._require_open("__enter__")
@@ -1086,7 +1075,7 @@ def stream_slices(
       `GraphStager` + `cache_scatter_slabs_`, yielding `(views, slot_ids, None, False)`.
     - Offloaded & `ids.numel() > max_active_slices` (prefill / large batch): `cache_plan_waves_` +
       Pass 0 resident followed by transient waves (automatically double-buffered when even
-      `max_active_slices >= 2` outside `torch.compile`), CUDA/HIP Graph and `torch.compile(fullgraph=True)` safe.
+      `max_active_slices >= 2`), CUDA/HIP Graph safe.
     """
     require_bool(promote, "promote")
     if loader is None:

@@ -174,6 +174,10 @@ impl TicketRing {
     /// Lock-free, GPU-API-free check whether `ticket` is already known complete
     /// (safe inside `{cuda,hip}LaunchHostFunc` callbacks).
     #[must_use]
+    pub(crate) fn completed_watermark(&self) -> u64 {
+        self.completed_watermark.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_known_complete(&self, ticket: u64) -> bool {
         if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
             return true;

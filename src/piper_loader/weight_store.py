@@ -15,8 +15,9 @@ from . import _core
 from ._core import MappedHostBuffer
 from .checkpoint import FileSlice, WeightSource
 
-_StageBatchFn = Callable[[Sequence[int], Sequence[int], int], None]
-_OnTicketFn = Callable[[int], None]
+_StageBatchFn = Callable[[Sequence[int], Sequence[int], int, Sequence[object]], None]
+_OnTicketFn = Callable[[int, Sequence[torch.Tensor]], None]
+_WeightGuard = _core.WeightGuard
 
 
 def default_ram_budgets() -> tuple[int, int]:
@@ -155,7 +156,7 @@ class GpuRuntime:
         return self._raw.fake_stats()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class WeightStoreStats:
     pinned_used_bytes: int
     pinned_reserved_bytes: int
@@ -359,6 +360,10 @@ class WeightStore:
         device_id = self._resolve_gpu_device_id(device, "sync_ticket")
         self._raw.sync_ticket(ticket, device_id)
 
+    def _new_guard(self, device: torch.device) -> _core.WeightGuard:
+        dev_id = device.index if device.type == "cuda" else None
+        return _core.WeightGuard(self._raw, dev_id)
+
     def set_budgets(
         self,
         max_pinned_bytes: int,
@@ -386,12 +391,19 @@ def _register_source(store: WeightStore, src: WeightSource, owned_wids: list[int
     return wid
 
 
-def _unregister_wids(store: WeightStore, wids: Iterable[int]) -> None:
+def _unregister_wids(
+    store: WeightStore,
+    wids: Iterable[int],
+    *,
+    guard: _core.WeightGuard | None = None,
+) -> None:
     """Best-effort unregister every `weight_id`, re-raising the first exception."""
     first_err: BaseException | None = None
     for wid in wids:
         try:
             store._unregister(wid)
+            if guard is not None:
+                guard.untrack_wids((wid,))
         except BaseException as exc:
             if first_err is None:
                 first_err = exc
@@ -415,7 +427,7 @@ def _transfer_tensors(
         return 0
     if stage_fn is not None:
         resolved_ptrs = ptrs if ptrs is not None else [int(b.data_ptr()) for b in bufs]
-        stage_fn(wids, resolved_ptrs, stream)
+        stage_fn(wids, resolved_ptrs, stream, bufs)
         return 0
     if device.type == "cpu" and store.runtime.backend != "fake":
         for wid, buf in zip(wids, bufs, strict=True):
@@ -437,7 +449,7 @@ def _transfer_tensors(
         device=device,
     )
     if on_ticket is not None and ticket != 0:
-        on_ticket(ticket)
+        on_ticket(ticket, bufs)
     return ticket
 
 
@@ -544,14 +556,4 @@ class _StageBuffers:
             # Synchronize and close stager before dropping staging buffers so a failed
             # close retains both for retry and never frees pinned memory during capture.
             self._open[0].close()
-            self._open = None
-
-    def gc_close(self) -> None:
-        """Py_FinalizeEx-safe best-effort close without module-global lookups."""
-        opened = getattr(self, "_open", None)
-        if opened is not None:
-            try:
-                opened[0].close()
-            except Exception:
-                return
             self._open = None
