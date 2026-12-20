@@ -6,7 +6,7 @@ resolver = "2"
 version = "0.2.0-rc.10"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "End-to-end Rust-backed weight store, GPU model loader, and runtime state cache for Piper Engine."
 repository = "https://github.com/Boffee/piper-loader"
 

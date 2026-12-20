@@ -65,7 +65,8 @@ cargo audit --deny yanked
   advisory. [ci.yml](../.github/workflows/ci.yml) runs OSV + RustSec auditing,
   Rust/Python checks on `ubuntu-latest` and `windows-latest` (using
   `tools/sync_cpu_ci.py` for CPU-only `torch` and `pytest --timeout=300`),
-  Miri and sdist `twine check --strict` on `ubuntu-latest`;
+  Rust MSRV `cargo check` (from `Cargo.toml`), Miri, and Linux wheel + sdist
+  `twine check --strict` plus isolated `--runtime-only` wheel smoke-testing;
   [security.yml](../.github/workflows/security.yml) runs daily OSV + RustSec
   audits and deeper Rust property-based fuzzing (`PROPTEST_CASES=1000`);
   [release.yml](../.github/workflows/release.yml) builds `manylinux_2_28_x86_64`
@@ -150,7 +151,7 @@ Apply these review lenses during Pass 2:
 2. **Security & `unsafe` FFI / Memory Safety (Tier-1 / `unsafe` / dependency changes only):**
    untrusted header/path/symlink bounds, integer overflows on offsets/strides,
    `unsafe` pointer validity and alignment, symbol ABI parity across CUDA and
-   HIP on Linux and Windows, MSRV `1.88` compliance, and zero resource leaks on
+   HIP on Linux and Windows, MSRV `1.95` compliance, and zero resource leaks on
    error paths.
 3. **Concurrency, DMA & Lifecycles (locks, threads, streams/events, `TicketRing`, P2P/mapped buffers, or reset/close changes only):**
    data races, device-context save/restore across threads, cross-stream

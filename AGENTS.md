@@ -69,7 +69,8 @@ Match rigor to blast radius across three layers:
 
 - **Single wheel per OS, zero GPU SDK at build time:** Dynamically load
   `cudart` / `amdhip64` at runtime on Linux and Windows; never link CUDA/ROCm
-  toolkits at compile time. Preserve Rust MSRV `1.88` (`edition = "2024"`).
+  toolkits at compile time. Preserve Rust MSRV `1.95` (`edition = "2024"`,
+  enforced from `Cargo.toml` in CI).
 - **DMA & buffer lifetimes:** Never overwrite a GPU streaming buffer or slot
   until its `last_reader_ticket` has completed on the copy stream. Never evict,
   unpin, or free a pinned/pageable host chunk or `MappedHostBuffer` while any
