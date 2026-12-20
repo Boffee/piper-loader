@@ -1078,67 +1078,69 @@ impl RamCache {
         else {
             return Ok(None);
         };
-        if tier == RamTier::Pinned {
+        let hit = if tier == RamTier::Pinned {
             let mapped_dev = self.pinned.arena.mapped_device_ptr(span);
             if only_mapped && mapped_dev.is_none() {
                 return Ok(None);
             }
-            if record_stats {
-                self.record_access(id, expected_nbytes);
-                self.pinned_hits += 1;
-            }
             self.touch_lru(id);
-            return Ok(Some(match mapped_dev {
+            match mapped_dev {
                 Some(dev_ptr) => MailboxReadHit::MappedPinned { dev_ptr },
                 None => MailboxReadHit::HostCopy {
                     host_ptr: self.pinned.arena.ptr(span),
                 },
-            }));
-        }
-        if only_mapped && !self.pinned.arena.has_mapped_chunk() {
-            return Ok(None);
-        }
-        let next_freq = self
-            .freq_of(id)
-            .saturating_add(u8::from(record_stats))
-            .min(MAX_FREQ);
-        let mut prom_exclude = Vec::with_capacity(exclude.len() + 1);
-        prom_exclude.extend_from_slice(exclude);
-        if !prom_exclude.contains(&id) {
-            prom_exclude.push(id);
-        }
-        match self.promote_pageable_to_pinned(id, None, next_freq, false, false, &prom_exclude)? {
-            CacheStep::Done(Some(host_ptr)) => {
-                let new_span = self.cached.get(&id).expect("just promoted").span;
-                let mapped_dev = self.pinned.arena.mapped_device_ptr(new_span);
-                if only_mapped && mapped_dev.is_none() {
-                    return Ok(None);
-                }
-                if record_stats {
-                    self.record_access(id, expected_nbytes);
-                    self.pageable_hits += 1;
-                }
-                return Ok(Some(match mapped_dev {
-                    Some(dev_ptr) => MailboxReadHit::MappedPinned { dev_ptr },
-                    None => MailboxReadHit::HostCopy { host_ptr },
-                }));
             }
-            CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => {
-                if only_mapped {
-                    return Ok(None);
-                }
-                if record_stats {
-                    self.record_access(id, expected_nbytes);
-                }
-                self.touch_lru(id);
+        } else {
+            if only_mapped && !self.pinned.arena.has_mapped_chunk() {
+                return Ok(None);
             }
-        }
+            let next_freq = self
+                .freq_of(id)
+                .saturating_add(u8::from(record_stats))
+                .min(MAX_FREQ);
+            let mut prom_exclude = Vec::with_capacity(exclude.len() + 1);
+            prom_exclude.extend_from_slice(exclude);
+            if !prom_exclude.contains(&id) {
+                prom_exclude.push(id);
+            }
+            match self.promote_pageable_to_pinned(
+                id,
+                None,
+                next_freq,
+                false,
+                false,
+                &prom_exclude,
+            )? {
+                CacheStep::Done(Some(host_ptr)) => {
+                    let new_span = self.cached.get(&id).expect("just promoted").span;
+                    let mapped_dev = self.pinned.arena.mapped_device_ptr(new_span);
+                    if only_mapped && mapped_dev.is_none() {
+                        return Ok(None);
+                    }
+                    match mapped_dev {
+                        Some(dev_ptr) => MailboxReadHit::MappedPinned { dev_ptr },
+                        None => MailboxReadHit::HostCopy { host_ptr },
+                    }
+                }
+                CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => {
+                    if only_mapped {
+                        return Ok(None);
+                    }
+                    self.touch_lru(id);
+                    MailboxReadHit::HostCopy {
+                        host_ptr: self.pageable.arena.ptr(span),
+                    }
+                }
+            }
+        };
         if record_stats {
-            self.pageable_hits += 1;
+            self.record_access(id, expected_nbytes);
+            match tier {
+                RamTier::Pinned => self.pinned_hits += 1,
+                RamTier::Pageable => self.pageable_hits += 1,
+            }
         }
-        Ok(Some(MailboxReadHit::HostCopy {
-            host_ptr: self.pageable.arena.ptr(span),
-        }))
+        Ok(Some(hit))
     }
 
     /// Look up an existing pinned-tier hit for zero-copy H2D DMA outside the lock.

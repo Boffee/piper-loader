@@ -1504,6 +1504,12 @@ fn read_backing_range_with(
     Ok(())
 }
 
+struct PartialAdmit {
+    id: EntryId,
+    reg: RegisteredEntry,
+    slices: Vec<(usize, usize, usize)>,
+}
+
 enum PartialAdmitPayload {
     Memory(Arc<Vec<u8>>),
     Owned(Vec<u8>),
@@ -1539,8 +1545,7 @@ fn read_ranges_gpu_api_free(
     let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
     let mut mem_copies: Vec<MemCopySpan> = Vec::new();
     let mut misses: Vec<(EntryId, RegisteredEntry, usize, usize, usize, bool)> = Vec::new();
-    let mut partial_admits: Vec<(EntryId, RegisteredEntry, usize, usize)> = Vec::new();
-    let mut partial_admit_ids: Vec<EntryId> = Vec::new();
+    let mut partial_admits: Vec<PartialAdmit> = Vec::new();
     let mut dst_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
 
@@ -1572,11 +1577,14 @@ fn read_ranges_gpu_api_free(
                 continue;
             }
             dst_ranges.push((t.dst_offset, dst_end));
-            if count_stats && t.src_offset == 0 {
+            // Count frequency and cache hits once per logical entry (`src_offset == 0`),
+            // matching `RamCache::lookup_mailbox_read` on CUDA zero-copy paths.
+            let count_logical = count_stats && t.src_offset == 0;
+            if count_logical {
                 guard.record_access(t.id, entry_len);
             }
             if let Some((tier, ptr)) = guard.lookup_any_cached(t.id, update_cache) {
-                if count_stats {
+                if count_logical {
                     match tier {
                         RamTier::Pinned => add_pinned_hits += 1,
                         RamTier::Pageable => add_pageable_hits += 1,
@@ -1593,17 +1601,21 @@ fn read_ranges_gpu_api_free(
                     dst_off: t.dst_offset,
                     len: t.len,
                 });
+            } else if let Some(pa) = partial_admits.iter_mut().find(|p| p.id == t.id) {
+                pa.slices.push((t.src_offset, t.dst_offset, t.len));
             } else {
                 let is_full = t.src_offset == 0 && t.len == entry_len;
                 let reg = guard.get_backing(t.id)?;
                 if update_cache
                     && !is_full
                     && t.src_offset == 0
-                    && !partial_admit_ids.contains(&t.id)
                     && guard.should_admit_miss(t.id, entry_len, false, false)?
                 {
-                    partial_admit_ids.push(t.id);
-                    partial_admits.push((t.id, reg, t.dst_offset, t.len));
+                    partial_admits.push(PartialAdmit {
+                        id: t.id,
+                        reg,
+                        slices: vec![(0, t.dst_offset, t.len)],
+                    });
                 } else {
                     misses.push((t.id, reg, t.src_offset, t.dst_offset, t.len, is_full));
                 }
@@ -1652,21 +1664,32 @@ fn read_ranges_gpu_api_free(
     }
     let mut admitted_partials: Vec<(EntryId, PartialAdmitPayload)> =
         Vec::with_capacity(partial_admits.len());
-    for (id, reg, dst_off, len) in partial_admits {
-        if let EntryBacking::Memory(bytes) = &reg.backing {
-            dst[dst_off..dst_off + len].copy_from_slice(&bytes[..len]);
-            admitted_partials.push((id, PartialAdmitPayload::Memory(Arc::clone(bytes))));
+    for pa in partial_admits {
+        if let EntryBacking::Memory(bytes) = &pa.reg.backing {
+            for &(src_off, dst_off, len) in &pa.slices {
+                dst[dst_off..dst_off + len].copy_from_slice(&bytes[src_off..src_off + len]);
+            }
+            admitted_partials.push((pa.id, PartialAdmitPayload::Memory(Arc::clone(bytes))));
             continue;
         }
         #[allow(clippy::slow_vector_initialization)]
         let mut full = Vec::new();
-        if full.try_reserve_exact(reg.nbytes()).is_ok() {
-            full.resize(reg.nbytes(), 0);
-            read_backing_range_with(reader, &reg, 0, &mut full)?;
-            dst[dst_off..dst_off + len].copy_from_slice(&full[..len]);
-            admitted_partials.push((id, PartialAdmitPayload::Owned(full)));
+        if full.try_reserve_exact(pa.reg.nbytes()).is_ok() {
+            full.resize(pa.reg.nbytes(), 0);
+            read_backing_range_with(reader, &pa.reg, 0, &mut full)?;
+            for &(src_off, dst_off, len) in &pa.slices {
+                dst[dst_off..dst_off + len].copy_from_slice(&full[src_off..src_off + len]);
+            }
+            admitted_partials.push((pa.id, PartialAdmitPayload::Owned(full)));
         } else {
-            read_backing_range_with(reader, &reg, 0, &mut dst[dst_off..dst_off + len])?;
+            for &(src_off, dst_off, len) in &pa.slices {
+                read_backing_range_with(
+                    reader,
+                    &pa.reg,
+                    src_off,
+                    &mut dst[dst_off..dst_off + len],
+                )?;
+            }
         }
     }
     let retired = {

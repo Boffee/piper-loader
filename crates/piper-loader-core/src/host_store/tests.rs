@@ -2335,7 +2335,8 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
 
     let before = gpu.stats();
     let mut chunk_buf = vec![0u8; SZ];
-    // Pass 1: chunk 0 (src_offset=0, len=SZ < 3*SZ) admits the full weight; chunks 1 and 2 hit RAM!
+    // Pass 1: chunk 0 (src_offset=0, len=SZ < 3*SZ) admits the full weight; chunks 1 and 2 hit RAM
+    // without double-counting logical hits (src_offset > 0).
     for c in 0..3usize {
         chunk_buf.fill(0);
         store
@@ -2353,9 +2354,9 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     }
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().disk_reads, 1);
-    assert_eq!(store.stats().pinned_hits, 2);
+    assert_eq!(store.stats().pinned_hits, 0);
 
-    // Pass 2: all 3 chunks hit pinned RAM with 0 new disk reads!
+    // Pass 2: all 3 chunks hit pinned RAM with 0 new disk reads and 1 logical pinned hit!
     for c in 0..3usize {
         chunk_buf.fill(0);
         store
@@ -2372,7 +2373,34 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
         assert_eq!(&chunk_buf[..], &payload[c * SZ..(c + 1) * SZ]);
     }
     assert_eq!(store.stats().disk_reads, 1);
-    assert_eq!(store.stats().pinned_hits, 5);
+    assert_eq!(store.stats().pinned_hits, 1);
+
+    // Batched multi-chunk read (like BounceBatch on >1 MiB weights): sibling chunks coalesce
+    // into a single full-weight admission read (1 disk_read, not 3!) and 1 logical hit on replay.
+    store.cool_entries(&[w_big]);
+    let payload2: Vec<u8> = (0..3 * SZ).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let w_batched = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload2.clone())))
+        .unwrap();
+    let mut batch_buf = vec![0u8; 3 * SZ];
+    let ranges: Vec<CpuReadRange> = (0..3usize)
+        .map(|c| CpuReadRange {
+            id: w_batched,
+            src_offset: c * SZ,
+            dst_offset: c * SZ,
+            len: SZ,
+        })
+        .collect();
+    store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
+    assert_eq!(batch_buf, payload2);
+    assert_eq!(store.stats().disk_reads, 2);
+    assert_eq!(store.stats().pinned_hits, 1);
+
+    batch_buf.fill(0);
+    store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
+    assert_eq!(batch_buf, payload2);
+    assert_eq!(store.stats().disk_reads, 2);
+    assert_eq!(store.stats().pinned_hits, 2);
 
     // Zero GPU API calls throughout Host-Node reads.
     let after = gpu.stats();

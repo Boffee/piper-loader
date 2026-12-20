@@ -2648,16 +2648,17 @@ def test_live_gpu_captured_stream_blocks_caches_large_weights_over_4mib(tmp_path
     torch.cuda.synchronize()
     torch.testing.assert_close(out.cpu(), expected, atol=1e-2, rtol=1e-2)
     assert store.stats.num_pinned_entries == 4
-    reads_after_r1 = store.stats.disk_reads
+    assert store.stats.disk_reads == 4
 
-    # Replay 2 & 3 hit pinned RAM for every chunk with ZERO additional disk reads!
+    # Replay 2 & 3 hit pinned RAM for every chunk with ZERO additional disk reads
+    # and 1 logical pinned hit per weight per replay (identical on CUDA UVA and ROCm bounce).
     for _ in range(2):
         out.zero_()
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(out.cpu(), expected, atol=1e-2, rtol=1e-2)
-    assert store.stats.disk_reads == reads_after_r1
-    assert store.stats.pinned_hits >= 16
+    assert store.stats.disk_reads == 4
+    assert store.stats.pinned_hits == 8
 
     del graph
     loader.close()
