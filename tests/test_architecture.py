@@ -7,6 +7,7 @@ import difflib
 import inspect
 import os
 import re
+import textwrap
 import types
 import typing
 from pathlib import Path
@@ -332,41 +333,64 @@ def test_factory_only_types_reject_direct_init(cls: type[object], expected_facto
         cls()
 
 
-def _strip_markdown_code(text: str) -> str:
-    """Remove fenced code blocks and inline code spans from Markdown text."""
-    lines: list[str] = []
-    fence: tuple[str, int] | None = None
-    for line in text.splitlines():
-        match = re.match(r"^\s*(`{3,}|~{3,})", line)
-        if match:
-            marker = match.group(1)
-            if fence is None:
-                fence = (marker[0], len(marker))
-                continue
-            if marker[0] == fence[0] and len(marker) >= fence[1]:
-                fence = None
-                continue
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_BRACE_PATH_RE = re.compile(r"^(.*)\{([^{}]+)\}(.*)$")
+_REPO_PATH_PREFIXES = ("crates/", "src/", "tests/", "docs/", ".github/")
+_REPO_ROOT_FILES = frozenset(
+    {
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "Cargo.toml",
+        "README.md",
+        "clippy.toml",
+        "pyproject.toml",
+        ".pre-commit-config.yaml",
+    }
+)
+
+type _ModuleBindings = dict[str, set[str] | tuple[str, str] | None]
+
+
+def _scan_markdown(text: str) -> tuple[list[str], list[tuple[int, str, str]], int | None]:
+    """Return `(prose_lines, [(start_line, lang, dedented_body)], unclosed_line)`."""
+    prose: list[str] = []
+    blocks: list[tuple[int, str, str]] = []
+    fence: tuple[str, int, int, str] | None = None
+    buf: list[str] = []
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
         if fence is None:
-            lines.append(re.sub(r"`[^`]*`", "", line))
-    return "\n".join(lines)
+            match = _FENCE_RE.match(line)
+            if match:
+                marker, info = match.group(1), match.group(2)
+                if marker[0] == "~" or "`" not in info:
+                    lang = info.strip().split()[0].lower() if info.strip() else ""
+                    fence = (marker[0], len(marker), lineno, lang)
+                    buf = []
+                    prose.append("")
+                    continue
+            prose.append(line)
+            continue
+
+        stripped = line.strip()
+        if len(stripped) >= fence[1] and set(stripped) == {fence[0]}:
+            blocks.append((fence[2], fence[3], textwrap.dedent("\n".join(buf))))
+            fence = None
+            buf = []
+        else:
+            buf.append(line)
+        prose.append("")
+
+    return prose, blocks, (fence[2] if fence is not None else None)
 
 
 def _markdown_heading_slugs(text: str) -> set[str]:
     """Compute GitHub-compatible heading anchor slugs for a Markdown document."""
+    prose, _, _ = _scan_markdown(text)
     counts: dict[str, int] = {}
     slugs: set[str] = set()
-    fence: tuple[str, int] | None = None
-    for line in text.splitlines():
-        fence_match = re.match(r"^\s*(`{3,}|~{3,})", line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if fence is None:
-                fence = (marker[0], len(marker))
-            elif marker[0] == fence[0] and len(marker) >= fence[1]:
-                fence = None
-            continue
-        if fence is not None:
-            continue
+    for line in prose:
         heading_match = re.match(r"^\s*#{1,6}\s+(.+?)\s*$", line)
         if not heading_match:
             continue
@@ -379,35 +403,294 @@ def _markdown_heading_slugs(text: str) -> set[str]:
     return slugs
 
 
-def _markdown_link_violations(
+def _check_markdown_links(
     md_path: Path,
-    text: str,
+    rel_src: str,
+    prose: list[str],
     repo_root: Path,
     slug_cache: dict[Path, set[str]],
 ) -> list[str]:
     """Return broken relative file paths and missing Markdown heading anchors in `md_path`."""
     issues: list[str] = []
+    for lineno, line in enumerate(prose, start=1):
+        for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", _INLINE_CODE_RE.sub("", line)):
+            target = match.group(1).strip().split()[0].strip("<>")
+            if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                continue
+            rel_path, _, anchor = target.partition("#")
+            resolved = (md_path.parent / rel_path).resolve() if rel_path else md_path.resolve()
+            if not resolved.is_relative_to(repo_root) or not resolved.exists():
+                issues.append(f"{rel_src}:{lineno}: broken link {target!r}")
+                continue
+            if anchor and resolved.is_file() and resolved.suffix.lower() == ".md":
+                if resolved not in slug_cache:
+                    slug_cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
+                if anchor not in slug_cache[resolved]:
+                    issues.append(f"{rel_src}:{lineno}: missing anchor #{anchor} in {target!r}")
+    return issues
+
+
+def _exact_file(root: Path, *parts: str) -> Path | None:
+    """Resolve `root / parts` requiring exact-case path components (safe on NTFS/APFS)."""
+    cur = root
+    for part in parts:
+        if not cur.is_dir() or not any(entry.name == part for entry in cur.iterdir()):
+            return None
+        cur = cur / part
+    return cur if cur.is_file() else None
+
+
+def _module_source_file(module_name: str, src_root: Path) -> Path | None:
+    parts = module_name.split(".")
+    for candidate in (
+        (*parts, "__init__.py"),
+        (*parts[:-1], f"{parts[-1]}.py"),
+        (*parts[:-1], f"{parts[-1]}.pyi"),
+    ):
+        if (found := _exact_file(src_root, *candidate)) is not None:
+            return found
+    return None
+
+
+def _resolve_import_from_module(node: ast.ImportFrom, pkg_parts: tuple[str, ...]) -> str | None:
+    if node.level > 0:
+        up = node.level - 1
+        if up > len(pkg_parts) or not node.module:
+            return None
+        return ".".join((*pkg_parts[: len(pkg_parts) - up], node.module))
+    if node.module and (node.module == "piper_loader" or node.module.startswith("piper_loader.")):
+        return node.module
+    return None
+
+
+def _collect_stmt_bindings(stmts: list[ast.stmt], pkg_parts: tuple[str, ...] = ()) -> _ModuleBindings:
+    bindings: _ModuleBindings = {}
+    for node in stmts:
+        if isinstance(node, ast.ClassDef):
+            bindings[node.name] = set(_collect_stmt_bindings(node.body))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings[node.name] = None
+        elif isinstance(node, ast.TypeAlias):
+            bindings[node.name.id] = None
+        elif isinstance(node, ast.Assign):
+            for name in (
+                sub.id
+                for target in node.targets
+                for sub in ast.walk(target)
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)
+            ):
+                bindings.setdefault(name, None)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            bindings.setdefault(node.target.id, None)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bindings.setdefault(alias.asname or alias.name.partition(".")[0], None)
+        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            src_mod = _resolve_import_from_module(node, pkg_parts)
+            bindings.update(
+                (a.asname or a.name, (src_mod, a.name) if src_mod else None)
+                for a in node.names
+                if a.name != "*"
+            )
+    return bindings
+
+
+def _load_module_bindings(
+    mod_name: str,
+    mod_file: Path,
+    cache: dict[Path, _ModuleBindings],
+) -> _ModuleBindings:
+    if mod_file not in cache:
+        tree = ast.parse(mod_file.read_text(encoding="utf-8"), filename=str(mod_file))
+        parts = mod_name.split(".")
+        pkg_parts = tuple(parts if mod_file.name == "__init__.py" else parts[:-1])
+        cache[mod_file] = _collect_stmt_bindings(tree.body, pkg_parts)
+    return cache[mod_file]
+
+
+def _resolve_class_members(
+    mod_name: str,
+    symbol: str,
+    src_root: Path,
+    cache: dict[Path, _ModuleBindings],
+) -> set[str] | None:
+    seen: set[tuple[str, str]] = set()
+    cur_mod, cur_sym = mod_name, symbol
+    while (cur_mod, cur_sym) not in seen:
+        seen.add((cur_mod, cur_sym))
+        mod_file = _module_source_file(cur_mod, src_root)
+        if mod_file is None:
+            return None
+        target = _load_module_bindings(cur_mod, mod_file, cache).get(cur_sym)
+        if isinstance(target, set):
+            return target
+        if not isinstance(target, tuple):
+            return None
+        cur_mod, cur_sym = target
+    return None
+
+
+def _check_doc_python_blocks(
+    rel_src: str,
+    blocks: list[tuple[int, str, str]],
+    unclosed: int | None,
+    src_root: Path,
+    cache: dict[Path, _ModuleBindings],
+) -> list[str]:
+    issues = [f"{rel_src}:{unclosed}: unclosed fenced code block"] if unclosed is not None else []
+    for start_line, lang, content in blocks:
+        if lang not in {"python", "py", "python3"}:
+            continue
+        try:
+            tree = ast.parse(content, filename=f"{rel_src}:{start_line}")
+        except SyntaxError as exc:
+            issues.append(f"{rel_src}:{start_line + (exc.lineno or 1)}: Python syntax error: {exc.msg}")
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if (alias.name == "piper_loader" or alias.name.startswith("piper_loader.")) and (
+                        _module_source_file(alias.name, src_root) is None
+                    ):
+                        issues.append(f"{rel_src}:{start_line + node.lineno}: unknown module {alias.name!r}")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module
+                and (node.module == "piper_loader" or node.module.startswith("piper_loader."))
+            ):
+                lineno = start_line + node.lineno
+                mod_file = _module_source_file(node.module, src_root)
+                if mod_file is None:
+                    issues.append(f"{rel_src}:{lineno}: unknown module {node.module!r}")
+                    continue
+                bindings = _load_module_bindings(node.module, mod_file, cache)
+                for alias in node.names:
+                    if alias.name == "*" or alias.name in bindings:
+                        continue
+                    if (
+                        mod_file.name == "__init__.py"
+                        and _module_source_file(f"{node.module}.{alias.name}", src_root) is not None
+                    ):
+                        continue
+                    issues.append(f"{rel_src}:{lineno}: {alias.name!r} not found in {node.module!r}")
+    return issues
+
+
+def _expand_brace_paths(spec: str) -> list[str]:
+    match = _BRACE_PATH_RE.match(spec)
+    if not match:
+        return [spec]
+    prefix, body, suffix = match.groups()
+    return [f"{prefix}{item.strip()}{suffix}" for item in body.split(",")]
+
+
+def _check_piper_loader_ref(
+    rel_src: str,
+    lineno: int,
+    span: str,
+    src_root: Path,
+    cache: dict[Path, _ModuleBindings],
+) -> str | None:
+    head = span.split("(", 1)[0].strip().removesuffix(".*")
+    parts = head.split(".")
+    if not all(p.isidentifier() for p in parts):
+        return None
+    mod_name = ""
+    mod_file: Path | None = None
+    mod_len = 0
+    for length in range(len(parts), 0, -1):
+        cand_name = ".".join(parts[:length])
+        cand = _module_source_file(cand_name, src_root)
+        if cand is not None:
+            mod_name, mod_file, mod_len = cand_name, cand, length
+            break
+    if mod_file is None:
+        return f"{rel_src}:{lineno}: stale piper_loader reference `{span}`"
+    rest = parts[mod_len:]
+    if not rest:
+        return None
+    bindings = _load_module_bindings(mod_name, mod_file, cache)
+    if rest[0] not in bindings or len(rest) > 2:
+        return f"{rel_src}:{lineno}: stale piper_loader reference `{span}`"
+    if len(rest) == 2:
+        members = _resolve_class_members(mod_name, rest[0], src_root, cache)
+        if members is None or rest[1] not in members:
+            return f"{rel_src}:{lineno}: stale piper_loader reference `{span}`"
+    return None
+
+
+def _check_repo_path_ref(rel_src: str, lineno: int, span: str, repo_root: Path) -> list[str]:
+    issues: list[str] = []
+    for expanded in _expand_brace_paths(span):
+        if "*" in expanded:
+            if not any(p.resolve().is_relative_to(repo_root) for p in repo_root.glob(expanded)):
+                issues.append(f"{rel_src}:{lineno}: unmatched path glob `{expanded}`")
+        else:
+            target = (repo_root / expanded).resolve()
+            if not target.is_relative_to(repo_root) or not target.exists():
+                issues.append(f"{rel_src}:{lineno}: missing referenced path `{expanded}`")
+    return issues
+
+
+def _check_doc_inline_refs(
+    rel_src: str,
+    prose: list[str],
+    repo_root: Path,
+    src_root: Path,
+    cache: dict[Path, _ModuleBindings],
+) -> list[str]:
+    issues: list[str] = []
+    for lineno, line in enumerate(prose, start=1):
+        for match in _INLINE_CODE_RE.finditer(line):
+            span = match.group(1).strip()
+            if not span:
+                continue
+            if span.startswith("piper_loader."):
+                if (err := _check_piper_loader_ref(rel_src, lineno, span, src_root, cache)) is not None:
+                    issues.append(err)
+            elif not any(ch.isspace() for ch in span) and (
+                span in _REPO_ROOT_FILES or span.startswith(_REPO_PATH_PREFIXES)
+            ):
+                issues.extend(_check_repo_path_ref(rel_src, lineno, span, repo_root))
+    return issues
+
+
+def _check_markdown_file(
+    md_path: Path,
+    text: str,
+    repo_root: Path,
+    src_root: Path,
+    slug_cache: dict[Path, set[str]],
+    bindings_cache: dict[Path, _ModuleBindings],
+    *,
+    check_hygiene: bool = True,
+) -> list[str]:
     rel_src = md_path.resolve().relative_to(repo_root).as_posix()
-    for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", _strip_markdown_code(text)):
-        target = match.group(1).strip().split()[0].strip("<>")
-        if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
-            continue
-        rel_path, _, anchor = target.partition("#")
-        resolved = (md_path.parent / rel_path).resolve() if rel_path else md_path.resolve()
-        if not resolved.is_relative_to(repo_root) or not resolved.exists():
-            issues.append(f"{rel_src}: broken link {target!r}")
-            continue
-        if anchor and resolved.is_file() and resolved.suffix.lower() == ".md":
-            if resolved not in slug_cache:
-                slug_cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
-            if anchor not in slug_cache[resolved]:
-                issues.append(f"{rel_src}: missing anchor #{anchor} in {target!r}")
+    prose, blocks, unclosed = _scan_markdown(text)
+    issues = _check_markdown_links(md_path, rel_src, prose, repo_root, slug_cache)
+    if check_hygiene:
+        issues.extend(_check_doc_python_blocks(rel_src, blocks, unclosed, src_root, bindings_cache))
+        issues.extend(_check_doc_inline_refs(rel_src, prose, repo_root, src_root, bindings_cache))
     return issues
 
 
 def test_markdown_links_and_anchors(tmp_path: Path) -> None:
-    """Verify every relative Markdown link and #anchor across repo docs resolves."""
+    """Verify relative Markdown links, #anchors, fenced Python blocks, and repo paths resolve."""
     synth_root = tmp_path.resolve()
+    synth_src = synth_root / "src"
+    (synth_src / "piper_loader").mkdir(parents=True)
+    (synth_src / "piper_loader" / "loader.py").write_text(
+        "class Loader:\n    def load(self) -> None: ...\n",
+        encoding="utf-8",
+    )
+    (synth_src / "piper_loader" / "__init__.py").write_text(
+        "from .loader import Loader\ndef ok(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (synth_root / "crates" / "a").mkdir(parents=True)
+    (synth_root / "crates" / "a" / "foo.rs").write_text("", encoding="utf-8")
     target_doc = synth_root / "target.md"
     target_doc.write_text("# Foo\n\n## Foo\n", encoding="utf-8")
     sample_doc = synth_root / "sample.md"
@@ -415,12 +698,30 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
         "[ok](target.md#foo-1) [ext](https://example.com/nope)\n"
         "```md\n[ignored](missing.md)\n```\n"
         "[bad file](missing.md) [bad anchor](target.md#nope)\n"
+        "Paths: `crates/a/{foo,missing}.rs` `src/piper_loader/*.py` `src/piper_loader/nope/*.py`\n"
+        "Refs: `piper_loader.Loader.load` `piper_loader.Loader.nope`\n"
+        "Calls: `piper_loader.ok(1, 2)` `piper_loader.ghost(1, 2)`\n"
+        "```python\nfrom piper_loader import Loader, ok, missing_sym\n```\n"
+        "```python\ndef broken(:\n```\n"
+        "```python\nx = 1\n"
     )
     sample_doc.write_text(sample_text, encoding="utf-8")
-    synth_issues = _markdown_link_violations(sample_doc, sample_text, synth_root, {})
-    assert len(synth_issues) == 2
+    assert _module_source_file("piper_loader.Loader", synth_src) is None
+    assert _module_source_file("piper_loader.loader", synth_src) == synth_src / "piper_loader" / "loader.py"
+    synth_issues = _check_markdown_file(sample_doc, sample_text, synth_root, synth_src, {}, {})
+    assert len(synth_issues) == 9, synth_issues
+    assert any("broken link 'missing.md'" in e for e in synth_issues)
+    assert any("missing anchor #nope" in e for e in synth_issues)
+    assert any("missing.rs" in e for e in synth_issues)
+    assert any("nope/*.py" in e for e in synth_issues)
+    assert any("piper_loader.Loader.nope" in e for e in synth_issues)
+    assert any("piper_loader.ghost(1, 2)" in e for e in synth_issues)
+    assert any("missing_sym" in e for e in synth_issues)
+    assert any("syntax error" in e for e in synth_issues)
+    assert any("unclosed fenced code block" in e for e in synth_issues)
 
     repo_root = REPO_ROOT.resolve()
+    src_root = repo_root / "src"
     md_files = sorted(
         {
             *REPO_ROOT.glob("*.md"),
@@ -430,14 +731,21 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
     )
     assert md_files, "Expected repo Markdown files to check"
     slug_cache: dict[Path, set[str]] = {}
+    bindings_cache: dict[Path, _ModuleBindings] = {}
     issues = [
         issue
         for md_path in md_files
-        for issue in _markdown_link_violations(
-            md_path, md_path.read_text(encoding="utf-8"), repo_root, slug_cache
+        for issue in _check_markdown_file(
+            md_path,
+            md_path.read_text(encoding="utf-8"),
+            repo_root,
+            src_root,
+            slug_cache,
+            bindings_cache,
+            check_hygiene=md_path.name != "CHANGELOG.md",
         )
     ]
-    assert not issues, f"Broken Markdown links or heading anchors: {issues}"
+    assert not issues, "Markdown/doc hygiene violations:\n" + "\n".join(issues)
 
 
 def _assert_dag(graph: dict[str, frozenset[str]]) -> None:
@@ -470,43 +778,123 @@ def _check_external_import(mod_name: str, imported_mod: str, names: list[str], v
 
 
 def _check_internal_targets(
-    mod: str, targets: list[str], allowed: frozenset[str], violations: list[str]
+    mod: str,
+    targets: list[str],
+    allowed: frozenset[str],
+    used: set[str],
+    violations: list[str],
 ) -> None:
     for target in targets:
+        used.add(target)
         if target not in allowed:
             violations.append(f"{mod}: disallowed internal import {target!r}")
 
 
-def _check_module_imports(path: Path, allowed: frozenset[str], violations: list[str]) -> None:
-    mod = path.stem
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _is_importlib_mod(name: str) -> bool:
+    return name == "importlib" or name.startswith("importlib.")
+
+
+def _check_import_from(
+    mod: str,
+    node: ast.ImportFrom,
+    allowed: frozenset[str],
+    used: set[str],
+    violations: list[str],
+) -> None:
+    names = [a.name for a in node.names]
+    if node.level > 0:
+        pkg_parts = mod.split("/")[:-1]
+        up = node.level - 1
+        if up > len(pkg_parts):
+            violations.append(f"{mod}:{node.lineno}: relative import escapes package")
+            return
+        base = pkg_parts[: len(pkg_parts) - up]
+        targets = (
+            ["/".join((*base, *node.module.split(".")))]
+            if node.module
+            else ["/".join((*base, name)) for name in names]
+        )
+        _check_internal_targets(mod, targets, allowed, used, violations)
+    elif node.module and (node.module == "piper_loader" or node.module.startswith("piper_loader.")):
+        parts = node.module.split(".")
+        targets = ["/".join(parts[1:])] if len(parts) > 1 else names
+        _check_internal_targets(mod, targets, allowed, used, violations)
+    elif node.module:
+        if _is_importlib_mod(node.module):
+            violations.append(f"{mod}:{node.lineno}: disallowed dynamic import {node.module!r}")
+        _check_external_import(mod, node.module, names, violations)
+
+
+def _check_import(
+    mod: str,
+    node: ast.Import,
+    allowed: frozenset[str],
+    used: set[str],
+    violations: list[str],
+) -> None:
+    for alias in node.names:
+        if _is_importlib_mod(alias.name):
+            violations.append(f"{mod}:{node.lineno}: disallowed dynamic import {alias.name!r}")
+        elif alias.name == "piper_loader" or alias.name.startswith("piper_loader."):
+            parts = alias.name.split(".")
+            target = "/".join(parts[1:]) if len(parts) > 1 else "__init__"
+            _check_internal_targets(mod, [target], allowed, used, violations)
+        else:
+            _check_external_import(mod, alias.name, [], violations)
+
+
+def _check_module_imports(mod: str, source: str, allowed: frozenset[str], violations: list[str]) -> None:
+    tree = ast.parse(source, filename=mod)
+    top_level_imports = {id(stmt) for stmt in tree.body if isinstance(stmt, (ast.Import, ast.ImportFrom))}
+    used_internal: set[str] = set()
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            names = [a.name for a in node.names]
-            if node.level > 0:
-                targets = [node.module.split(".")[0]] if node.module else names
-                _check_internal_targets(mod, targets, allowed, violations)
-            elif node.module and (node.module == "piper_loader" or node.module.startswith("piper_loader.")):
-                parts = node.module.split(".")
-                targets = [parts[1]] if len(parts) > 1 else names
-                _check_internal_targets(mod, targets, allowed, violations)
-            elif node.module:
-                _check_external_import(mod, node.module, names, violations)
+            if id(node) not in top_level_imports:
+                violations.append(f"{mod}:{node.lineno}: deferred non-top-level import")
+            _check_import_from(mod, node, allowed, used_internal, violations)
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "piper_loader" or alias.name.startswith("piper_loader."):
-                    parts = alias.name.split(".")
-                    target = parts[1] if len(parts) > 1 else "__init__"
-                    _check_internal_targets(mod, [target], allowed, violations)
-                else:
-                    _check_external_import(mod, alias.name, [], violations)
+            if id(node) not in top_level_imports:
+                violations.append(f"{mod}:{node.lineno}: deferred non-top-level import")
+            _check_import(mod, node, allowed, used_internal, violations)
+        elif (isinstance(node, ast.Name) and node.id == "__import__") or (
+            isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}
+        ):
+            violations.append(f"{mod}:{node.lineno}: disallowed dynamic import")
+
+    for stale in sorted(allowed - used_internal):
+        violations.append(f"{mod}: stale allowed internal import {stale!r}")
 
 
 def test_module_import_dag_and_boundaries() -> None:
     _assert_dag(ALLOWED_INTERNAL_IMPORTS)
 
-    py_files = sorted(PKG_DIR.glob("*.py"))
-    discovered = {p.stem for p in py_files}
+    # Self-test boundary, stale-edge, deferred-import, dynamic-import, and subpackage checks.
+    synth_violations: list[str] = []
+    _check_module_imports(
+        "sub/mod",
+        (
+            "from .forbidden import x\n"
+            "from torch._dynamo import config\n"
+            "def f():\n"
+            "    from ..ok import y\n"
+            "    imp = __import__\n"
+            "    return il.import_module('x'), imp('y')\n"
+            "class C:\n"
+            "    import importlib.util\n"
+            "import importlib as il\n"
+        ),
+        frozenset({"ok", "stale_dep"}),
+        synth_violations,
+    )
+    assert any("disallowed internal import 'sub/forbidden'" in v for v in synth_violations)
+    assert any("stale allowed internal import 'stale_dep'" in v for v in synth_violations)
+    assert any("private external module import 'torch._dynamo'" in v for v in synth_violations)
+    assert sum("deferred non-top-level import" in v for v in synth_violations) == 2
+    assert sum("disallowed dynamic import" in v for v in synth_violations) == 4
+
+    py_files = sorted(PKG_DIR.rglob("*.py"))
+    discovered = {p.relative_to(PKG_DIR).with_suffix("").as_posix() for p in py_files}
     assert discovered == set(ALLOWED_INTERNAL_IMPORTS), (
         f"Module list changed; update ALLOWED_INTERNAL_IMPORTS in {__file__}: "
         f"added={sorted(discovered - set(ALLOWED_INTERNAL_IMPORTS))}, "
@@ -515,14 +903,15 @@ def test_module_import_dag_and_boundaries() -> None:
 
     violations: list[str] = []
     for path in py_files:
-        _check_module_imports(path, ALLOWED_INTERNAL_IMPORTS[path.stem], violations)
+        mod = path.relative_to(PKG_DIR).with_suffix("").as_posix()
+        _check_module_imports(mod, path.read_text(encoding="utf-8"), ALLOWED_INTERNAL_IMPORTS[mod], violations)
 
     assert not violations, "Architecture boundary violations:\n" + "\n".join(violations)
 
 
 _FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars", "atexit"})
 _FORBIDDEN_HYGIENE_DUNDERS = frozenset(
-    {"__del__", "__setattr__", "__getattr__", "__getattribute__", "__slots__"}
+    {"__del__", "__setattr__", "__delattr__", "__getattr__", "__getattribute__", "__slots__"}
 )
 _FORBIDDEN_HYGIENE_NAMES = frozenset(
     {"Any", "cast", "ContextVar", "__slots__", "setattr", "delattr", "lru_cache", "cached_property"}
@@ -654,11 +1043,13 @@ def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
         "import threading\ndef f(): return threading.local()\n",
         "def f(x): setattr(x, 'a', 1)\n",
         "def f(x): delattr(x, 'a')\n",
+        "def f(x): object.__delattr__(x, 'a')\n",
         "_BAD_LIST = []\n",
         "_BAD_DICT = {}\n",
         "import itertools\n_BAD_CNT = itertools.count(1)\n",
         "from dataclasses import dataclass\n@dataclass(slots=True)\nclass C:\n    x: int\n",
         "class C:\n    def __del__(self): pass\n",
+        "class C:\n    def __delattr__(self, name): pass\n",
         "def f():\n    global X\n",
         "def f():\n    try:\n        pass\n    except Exception:\n        pass\n",
     ]
@@ -666,7 +1057,7 @@ def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
         assert _check_source_hygiene("<bad>", sample), f"Expected violation for: {sample!r}"
 
     violations: list[str] = []
-    for path in sorted((*PKG_DIR.glob("*.py"), *PKG_DIR.glob("*.pyi"))):
+    for path in sorted((*PKG_DIR.rglob("*.py"), *PKG_DIR.rglob("*.pyi"))):
         rel = path.relative_to(REPO_ROOT).as_posix()
         violations.extend(_check_source_hygiene(rel, path.read_text(encoding="utf-8")))
 
