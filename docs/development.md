@@ -70,11 +70,11 @@ cargo audit --deny yanked
 | Checkpoint indexing | 1 | Handle-free `.safetensors` single/sharded parsing, bounds/fingerprint checks, metadata-only slicing/reshaping, and `piper_quantization` v3 folding/export | `crates/piper-loader-core/src/safetensors.rs`, `src/piper_loader/checkpoint.py` |
 | Direct I/O & host memory | 1 | `O_DIRECT`/`FILE_FLAG_NO_BUFFERING` I/O pool, async page I/O, multi-table NVMe `RowStore` + row cache, aligned host chunks, and OS/cgroup/WDDM budget probing | `crates/piper-loader-core/src/{direct_io,async_page_io,io_pool,row_cache,row_store,host_memory}.rs` |
 | GPU FFI & sync | 1 | Dynamic `cudart`/`amdhip64` loader, `TicketRing`, P2P enablement, RAII `MappedHostBuffer`, and `FakeGpuRuntime` | `crates/piper-loader-core/src/{gpu_ffi,ticket_ring}.rs` |
-| Unified 3-tier host store | 1 | Shared pinned/pageable/NVMe `HostStore` (frequency-gated chunk arena, sticky I/O ring, per-device `TicketRing`s, `MailboxStager`, and `HostStateMap`) | `crates/piper-loader-core/src/host_store/`, `src/piper_loader/host_store.py` |
+| Unified 3-tier host store | 1 | Shared pinned/pageable/NVMe `HostStore` (frequency-gated chunk arena, sticky I/O ring, per-device `TicketRing`s, `MailboxStager`, and `HostStateMap`) and internal staging helpers | `crates/piper-loader-core/src/host_store/`, `src/piper_loader/{host_store,_staging}.py` |
 | PyO3 extension | 1 | GIL-released Rust↔Python boundary (`_core`) and type stubs | `src/lib.rs`, `src/piper_loader/_core.pyi` |
 | Unified model loader | 2 | `ModelLoader` resident weights plus whole-block, GPU-indexed slice, and row-table streaming over `HostStore` and `RowStore` | `src/piper_loader/{model_loader,_blocks,_slices,_tables}.py` |
 | Runtime state cache & packing | 2 | Exclusive read/write `StateCache` over GPU VRAM + `HostStore` and shared 64B-aligned record packing | `src/piper_loader/{_packing,state_cache}.py` |
-| Quantized & adapters | 2 | `piper-kernels` `QuantizedWeight` transcoding bridge and online multi-LoRA / delta / complete-value merge | `src/piper_loader/{_quantized,adapters}.py` |
+| Quantized & adapters | 2 | `piper-kernels` `QuantizedWeight` transcoding bridge and online multi-LoRA / delta / complete-value merge | `src/piper_loader/{_quantized,adapters,_adapters}.py` |
 | Multi-GPU collectives | 2 | `CollectiveGroup` P2P/`host_mapped` allocation, warmup, WDDM flush, and poison/reset lifecycle | `src/piper_loader/collectives.py` |
 | Tests | 3 | Deterministic CPU (`FakeGpuRuntime`) and live CUDA/ROCm GPU contract suites | `tests/test_*.py` |
 

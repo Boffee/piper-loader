@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import Self
@@ -12,17 +12,16 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
+from ._adapters import AdapterPlan, plan_adapters, release_adapter_plan
 from ._blocks import (
-    _BlockBuffer,
-    _BlockLoader,
-    _BoundWeight,
+    BlockBuffer,
+    BlockLoader,
+    BoundWeight,
     bind_weight,
     unwrap_module,
 )
 from ._packing import (
-    ParamTarget as _ParamTarget,
-)
-from ._packing import (
+    ParamTarget,
     require_bool,
     require_nonneg_int,
     require_pos_int,
@@ -30,9 +29,9 @@ from ._packing import (
     validate_id_tensor,
 )
 from ._slices import (
-    _SliceBinding,
-    _SliceEntry,
-    _SliceLoader,
+    SliceBinding,
+    SliceEntry,
+    SliceLoader,
     build_slice_loaders,
     install_slice_views,
     plan_loader_budgets,
@@ -40,19 +39,13 @@ from ._slices import (
     validate_resident_slices,
 )
 from ._tables import (
+    TableEntry,
+    TableLoader,
     TableStats,
-    _TableEntry,
-    _TableLoader,
     eval_standalone_table_module,
     validate_table_ids,
 )
-from .adapters import (
-    Adapter,
-    AdapterStrength,
-    _AdapterPlan,
-    _plan_adapters,
-    _release_adapter_plan,
-)
+from .adapters import Adapter, AdapterStrength
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
 from .host_store import HostStore, resolve_device
 
@@ -169,10 +162,10 @@ def _collect_tied_targets(
     weights: WeightMapping,
     consumed: set[tuple[int, str, bool]],
     aliases: dict[str, str],
-) -> tuple[_ParamTarget, ...]:
+) -> tuple[ParamTarget, ...]:
     mod, leaf, is_param, full_name, owner = primary
     ref_key = (id(mod), leaf, is_param)
-    targets: list[_ParamTarget] = [(mod, leaf, is_param)]
+    targets: list[ParamTarget] = [(mod, leaf, is_param)]
     for s_mod, s_leaf, s_param, s_name, s_owner in siblings:
         sib_key = (id(s_mod), s_leaf, s_param)
         if sib_key == ref_key:
@@ -258,22 +251,22 @@ class ModelLoader[M: nn.Module = nn.Module]:
             )
 
         self._guard = store._new_guard(self.device)
-        self._blocks = _BlockLoader(
+        self._blocks = BlockLoader(
             store,
             self.device,
             num_block_buffers=self._num_block_buffers,
             guard=self._guard,
         )
-        self._slice_loaders: list[_SliceLoader] = []
-        self._slices_by_mod_id: dict[int, _SliceBinding] = {}
+        self._slice_loaders: list[SliceLoader] = []
+        self._slices_by_mod_id: dict[int, SliceBinding] = {}
         self._slice_param_names: set[str] = set()
-        self._table_loader: _TableLoader | None = None
+        self._table_loader: TableLoader | None = None
         self._table_param_names: set[str] = set()
         self._known_model_mods: frozenset[int] = frozenset()
         self._known_params: set[str] = set()
         self._param_aliases: dict[str, str] = {}
 
-        self._adapter_plan = _AdapterPlan(epoch=0, per_param={})
+        self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._adapter_epoch_seq = 0
         self._loaded = self._closed = False
 
@@ -319,10 +312,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 owner = ("blk", blk_idx)
             else:
                 owner = ("res", 0)
-            for is_param, mapping in ((True, mod._parameters), (False, mod._buffers)):
-                for leaf, tensor in mapping.items():
-                    if tensor is None:
-                        continue
+            for is_param, pairs in (
+                (True, mod.named_parameters(recurse=False, remove_duplicate=False)),
+                (False, mod.named_buffers(recurse=False, remove_duplicate=False)),
+            ):
+                for leaf, tensor in pairs:
                     full_name = f"{mod_path}.{leaf}" if mod_path else leaf
                     attrs.append((mod, leaf, is_param, full_name, owner, tensor))
                     by_tid.setdefault(id(tensor), []).append((mod, leaf, is_param, full_name, owner))
@@ -394,11 +388,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
         attrs, by_tid = self._collect_model_attrs(
             named_mods, owner_map, slice_owner_map, table_owner_map
         )
-        resident_weights: list[_BoundWeight] = []
-        block_weights: list[list[_BoundWeight]] = [[] for _ in expanded]
-        slice_entries: list[list[_SliceEntry]] = [[] for _ in expanded_slices]
+        resident_weights: list[BoundWeight] = []
+        block_weights: list[list[BoundWeight]] = [[] for _ in expanded]
+        slice_entries: list[list[SliceEntry]] = [[] for _ in expanded_slices]
         table_entries: list[
-            list[tuple[str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
+            list[tuple[str, tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
         ] = [[] for _ in expanded_tables]
         consumed: set[tuple[int, str, bool]] = set()
 
@@ -463,7 +457,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self,
         expanded_tables: Sequence[tuple[nn.Module, str]],
         table_entries: Sequence[
-            Sequence[tuple[str, tuple[_ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
+            Sequence[tuple[str, tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
         ],
         *,
         table_cache_bytes: int,
@@ -471,7 +465,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if not expanded_tables:
             return
         validated: list[
-            tuple[nn.Module, str, tuple[_ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
+            tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
         ] = []
         for (tbl_mod, tbl_path), entries in zip(expanded_tables, table_entries, strict=True):
             if len(entries) != 1:
@@ -487,7 +481,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 )
             validated.append((tbl_mod, full_name, targets, tensor, src))
 
-        pool = _TableLoader(
+        pool = TableLoader(
             self.store,
             self.device,
             validated,
@@ -661,7 +655,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._blocks.clear_streaming_slots()
 
     def _cool_plan_wids(
-        self, plan: _AdapterPlan, *, keep: _AdapterPlan | None = None
+        self, plan: AdapterPlan, *, keep: AdapterPlan | None = None
     ) -> None:
         if self.device.type == "meta":
             return
@@ -690,21 +684,21 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     def _release_current_adapter_plan(self) -> None:
         plan = self._adapter_plan
-        self._adapter_plan = _AdapterPlan(epoch=0, per_param={})
-        _release_adapter_plan(plan, self.store, guard=self._guard)
+        self._adapter_plan = AdapterPlan(epoch=0, per_param={})
+        release_adapter_plan(plan, self.store, guard=self._guard)
 
     def _prepare_target_plan(
         self,
         adapters: Sequence[Adapter] | None,
         strengths: Sequence[AdapterStrength] | None,
-    ) -> tuple[_AdapterPlan, bool]:
+    ) -> tuple[AdapterPlan, bool]:
         if adapters is None:
             return self._adapter_plan, False
         unsupported: dict[str, str] = {
             **dict.fromkeys(self._table_param_names, "offload_tables"),
             **dict.fromkeys(self._slice_param_names, "offload_slices"),
         }
-        plan, created = _plan_adapters(
+        plan, created = plan_adapters(
             adapters,
             strengths,
             store=self.store,
@@ -750,7 +744,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         except BaseException:
             if new_plan_created:
                 with contextlib.suppress(BaseException):
-                    _release_adapter_plan(target_plan, self.store, guard=self._guard)
+                    release_adapter_plan(target_plan, self.store, guard=self._guard)
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
             raise
@@ -762,7 +756,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._reserve_pinned_for_offloaded()
         if new_plan_created:
             self._cool_plan_wids(old_plan, keep=target_plan)
-            _release_adapter_plan(old_plan, self.store, guard=self._guard)
+            release_adapter_plan(old_plan, self.store, guard=self._guard)
         return self
 
     def set_vram_bytes(self, vram_bytes: int | None) -> None:
@@ -784,7 +778,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if new_k == old_k and not changed_pools and new_t_k == old_t_k:
             return
 
-        prealloc: dict[int, _BlockBuffer] = (
+        prealloc: dict[int, BlockBuffer] = (
             self._blocks.prealloc_resident_range(old_k, new_k, plan=self._adapter_plan)
             if new_k > old_k and not changed_pools and new_t_k >= old_t_k
             else {}
@@ -842,13 +836,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
             self._adapter_epoch_seq = max(self._adapter_epoch_seq, new_plan.epoch)
             if new_plan_created:
                 self._cool_plan_wids(old_plan, keep=new_plan)
-                _release_adapter_plan(old_plan, self.store, guard=self._guard)
+                release_adapter_plan(old_plan, self.store, guard=self._guard)
                 if self._loaded:
                     self._reserve_pinned_for_offloaded()
         except BaseException:
             if new_plan_created and self._adapter_plan is not new_plan:
                 with contextlib.suppress(BaseException):
-                    _release_adapter_plan(new_plan, self.store, guard=self._guard)
+                    release_adapter_plan(new_plan, self.store, guard=self._guard)
             raise
 
     def unload(self) -> None:
@@ -897,7 +891,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         *,
         prefetch_mods: tuple[nn.Module, ...] = (),
         allow_capture_prefetch: bool = False,
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         self._require_open("use_block")
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
@@ -954,7 +948,7 @@ def use_block(
     loader: ModelLoader | None,
     *,
     prefetch: nn.Module | Sequence[nn.Module] | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Ensure `module` is staged on device for the duration of the `with` block.
 
     `prefetch` may be a single `nn.Module` or an explicit sequence (e.g. `list`/`tuple`)
@@ -1018,10 +1012,11 @@ def _module_slice_views(module: nn.Module) -> Mapping[str, torch.Tensor]:
     raw = unwrap_module(module)
     views: dict[str, torch.Tensor] = {}
     for mod_path, sub in _iter_unwrapped_modules(raw):
-        for mapping in (sub._parameters, sub._buffers):
-            for leaf, tensor in mapping.items():
-                if tensor is None:
-                    continue
+        for pairs in (
+            sub.named_parameters(recurse=False, remove_duplicate=False),
+            sub.named_buffers(recurse=False, remove_duplicate=False),
+        ):
+            for leaf, tensor in pairs:
                 rel = f"{mod_path}.{leaf}" if mod_path else leaf
                 views[rel] = tensor
     return MappingProxyType(views)
@@ -1063,7 +1058,7 @@ def stream_slices(
 
 def _resolve_table_target(
     loader: ModelLoader, module: nn.Module
-) -> tuple[_TableEntry | None, nn.Module]:
+) -> tuple[TableEntry | None, nn.Module]:
     raw = unwrap_module(module)
     if loader._table_loader is not None and (entry := loader._table_loader.get_entry(raw)) is not None:
         return entry, raw
@@ -1107,7 +1102,7 @@ def stream_rows(
 
     resolved = [_resolve_table_target(loader, mod) for mod in mod_list]
     if loader._table_loader is not None and any(entry is not None for entry, _ in resolved):
-        items: list[_TableEntry | nn.Module] = [
+        items: list[TableEntry | nn.Module] = [
             entry if entry is not None else raw for entry, raw in resolved
         ]
         yield from loader._table_loader.stream_rows(items, ids)

@@ -52,13 +52,20 @@ line-length = 120
 include = ["src/piper_loader", "tools"]
 exclude = ["tests"]
 pythonVersion = "3.14"
-typeCheckingMode = "standard"
-reportIncompatibleMethodOverride = "error"
-reportMissingImports = "none"
-reportMissingTypeArgument = "error"
-reportPrivateImportUsage = "none"
-reportUnnecessaryCast = "error"
+typeCheckingMode = "strict"
+reportDeprecated = "warning"
 reportUnnecessaryTypeIgnoreComment = "error"
+# PyTorch & stdlib stub gaps (torch.broadcast_shapes, Tensor.tolist, named_modules, json.loads).
+reportUnknownMemberType = false
+reportUnknownArgumentType = false
+reportUnknownVariableType = false
+# Intentional runtime boundary validation and PyTorch stubs omitting `| None` (e.g. torch.device.index).
+reportUnnecessaryIsInstance = false
+reportUnnecessaryComparison = false
+# Python lacks pub(crate); internal collaborators access `_`-prefixed internals on public
+# facade classes (`HostStore`, `ModelLoader`, `FileSlice`, `Adapter`). Private access to
+# `torch` and `piper_kernels` is blocked in `tests/test_architecture.py`.
+reportPrivateUsage = false
 
 [tool.uv.sources]
 torch = [

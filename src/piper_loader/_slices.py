@@ -36,6 +36,15 @@ from ._packing import (
     set_targets,
     sync_if_live_cuda,
 )
+from ._staging import (
+    EntryGuard,
+    MailboxHandle,
+    current_stream_handle,
+    device_ctx,
+    mailbox_max_items,
+    mailbox_vram_bytes,
+    unregister_wids,
+)
 from .checkpoint import (
     CheckpointValue,
     FileSlice,
@@ -43,16 +52,7 @@ from .checkpoint import (
     WeightSource,
     _read_bounded_cpu_slot,
 )
-from .host_store import (
-    HostStore,
-    _current_stream_handle,
-    _device_ctx,
-    _EntryGuard,
-    _mailbox_max_items,
-    _mailbox_vram_bytes,
-    _MailboxHandle,
-    _unregister_wids,
-)
+from .host_store import HostStore
 
 _DEFAULT_TIER_TOLERANCE = 0.15
 _DEFAULT_MAX_PROMOTE = 2
@@ -60,7 +60,7 @@ _DEFAULT_DECAY = 0.99
 _DEFAULT_HYSTERESIS = 1.05
 
 _SliceTarget = tuple[str, tuple[ParamTarget, ...], tuple[int, ...], torch.dtype]
-_SliceEntry = tuple[str, str, tuple[str, ...], tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]
+SliceEntry = tuple[str, str, tuple[str, ...], tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]
 
 
 def _slot_directory_dir_bytes(
@@ -390,8 +390,8 @@ class _SliceModuleSpan:
 
 
 @dataclass
-class _SliceBinding:
-    pool: _SliceLoader
+class SliceBinding:
+    pool: SliceLoader
     span: _SliceModuleSpan
     rel_targets: tuple[_SliceTarget, ...]
 
@@ -432,9 +432,9 @@ class _OffloadRuntime:
     num_ops_gpu: torch.Tensor
     num_ops_host: torch.Tensor
     wave_maps: tuple[torch.Tensor, torch.Tensor]
-    compute_mb: _MailboxHandle
+    compute_mb: MailboxHandle
     compute_tag: int
-    copy_mb: _MailboxHandle | None
+    copy_mb: MailboxHandle | None
     copy_tag: int
 
 
@@ -556,7 +556,7 @@ def _pack_dev_offsets(
     return tuple(offs[:-1]), offs[-1]
 
 
-class _SliceLoader:
+class SliceLoader:
     """Self-contained cross-layer GPU-indexed slice pool over `HostStore` + `SlotDirectory`."""
 
     def __init__(
@@ -568,7 +568,7 @@ class _SliceLoader:
         device: torch.device,
         max_active: int,
         num_modules: int,
-        guard: _EntryGuard,
+        guard: EntryGuard,
         pinned_ids: Sequence[int] = (),
         max_module_items: int | None = None,
         tier_tolerance: float = _DEFAULT_TIER_TOLERANCE,
@@ -628,9 +628,9 @@ class _SliceLoader:
 
     def _mailbox_ctrl_vram_bytes(self) -> int:
         n_slabs = 1 + self.schema.num_offset_tables
-        total = _mailbox_vram_bytes(_mailbox_max_items(self._max_active), n_slabs)
+        total = mailbox_vram_bytes(mailbox_max_items(self._max_active), n_slabs)
         if self._has_copy_mailbox():
-            total += _mailbox_vram_bytes(_mailbox_max_items(self._max_active // 2), n_slabs)
+            total += mailbox_vram_bytes(mailbox_max_items(self._max_active // 2), n_slabs)
         return total
 
     def _offload_vram_bytes(self, res_counts: Sequence[int]) -> int:
@@ -778,7 +778,7 @@ class _SliceLoader:
                 if self.device.type == "cpu":
                     self.store._read_cpu_region(wids, dst, offsets)
                 else:
-                    stream = _current_stream_handle(self.device)
+                    stream = current_stream_handle(self.device)
                     ticket = self.store._transfer_region_to_gpu(
                         wids, dst, offsets, stream=stream
                     )
@@ -861,22 +861,22 @@ class _SliceLoader:
             num_h = torch.zeros((1,), dtype=torch.int32, device=host_dev, pin_memory=pin)
 
         n_slabs = len(slot_bytes)
-        compute_mb = _MailboxHandle(
+        compute_mb = MailboxHandle(
             self.store,
             self.device,
             num_slots=2,
-            max_items=_mailbox_max_items(self._max_active),
+            max_items=mailbox_max_items(self._max_active),
             max_slabs=n_slabs,
             slab_max_bytes=slot_bytes,
-            max_bounce_items=min(self._max_active, _mailbox_max_items(self._max_active)),
+            max_bounce_items=min(self._max_active, mailbox_max_items(self._max_active)),
             enable_evict=False,
         )
-        copy_mb: _MailboxHandle | None = None
+        copy_mb: MailboxHandle | None = None
         try:
             if self._has_copy_mailbox():
                 wave_slots = self._max_active // 2
-                copy_max_items = _mailbox_max_items(wave_slots)
-                copy_mb = _MailboxHandle(
+                copy_max_items = mailbox_max_items(wave_slots)
+                copy_mb = MailboxHandle(
                     self.store,
                     self.device,
                     num_slots=2,
@@ -1012,7 +1012,7 @@ class _SliceLoader:
 
     def sync_streams(self) -> None:
         if self._streams is not None:
-            with _device_ctx(self.device):
+            with device_ctx(self.device):
                 self._streams.copy_stream.synchronize()
 
     def unload(self) -> None:
@@ -1038,7 +1038,7 @@ class _SliceLoader:
         wids = list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
         self._fixed_wids.clear()
         self._payload_wids.clear()
-        _unregister_wids(self.store, wids, guard=self._guard)
+        unregister_wids(self.store, wids, guard=self._guard)
 
     def views_for(self, span: _SliceModuleSpan) -> Mapping[str, torch.Tensor]:
         """Return zero-copy views for a module (`[span.item_count, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
@@ -1064,7 +1064,7 @@ class _SliceLoader:
 
     def _stage_slices(
         self,
-        mb: _MailboxHandle,
+        mb: MailboxHandle,
         tag: int,
         plan: ExchangePlan,
         range_start: int,
@@ -1097,7 +1097,7 @@ class _SliceLoader:
     def _stage_wave(
         self,
         rt: _OffloadRuntime,
-        mb: _MailboxHandle,
+        mb: MailboxHandle,
         tag: int,
         plan: ExchangePlan,
         wave: int,
@@ -1174,8 +1174,8 @@ class _SliceLoader:
         eff_db = streams is not None and rt.copy_mb is not None and n_scr >= 2 and n_scr % 2 == 0
         wave_slots = n_scr // 2 if eff_db else n_scr
         max_waves = (max_misses + wave_slots - 1) // wave_slots
-        with _device_ctx(self.device):
-            capturing = self.store.runtime.is_stream_capturing(_current_stream_handle(self.device))
+        with device_ctx(self.device):
+            capturing = self.store.runtime.is_stream_capturing(current_stream_handle(self.device))
         if not eff_db or streams is None or rt.copy_mb is None:
             yield from self._stream_waves_single(
                 rt, plan, span, ids, capturing=capturing,
@@ -1265,7 +1265,7 @@ class _SliceLoader:
 
 def _validate_slice_module(
     sl_path: str,
-    entries: Sequence[_SliceEntry],
+    entries: Sequence[SliceEntry],
     resident_slices: tuple[int, ...],
     param_names: set[str],
 ) -> tuple[_SliceLayout, list[_ValidatedSliceItem], tuple[_SliceTarget, ...], tuple[tuple[str, str], ...]]:
@@ -1304,13 +1304,13 @@ def build_slice_loaders(
     store: HostStore,
     device: torch.device,
     expanded_slices: Sequence[tuple[nn.Module, str]],
-    slice_entries: Sequence[Sequence[_SliceEntry]],
+    slice_entries: Sequence[Sequence[SliceEntry]],
     *,
     max_active: int,
     resident_slices: tuple[int, ...],
-    guard: _EntryGuard,
-) -> tuple[list[_SliceLoader], dict[int, _SliceBinding], set[str]]:
-    """Validate, unbind, group by schema, and construct `_SliceLoader`s + module bindings."""
+    guard: EntryGuard,
+) -> tuple[list[SliceLoader], dict[int, SliceBinding], set[str]]:
+    """Validate, unbind, group by schema, and construct `SliceLoader`s + module bindings."""
     if not expanded_slices:
         return [], {}, set()
     param_names: set[str] = set()
@@ -1329,8 +1329,8 @@ def build_slice_loaders(
             (sl_mod, mod_validated, rel_targets, aliases)
         )
 
-    pools: list[_SliceLoader] = []
-    bindings: dict[int, _SliceBinding] = {}
+    pools: list[SliceLoader] = []
+    bindings: dict[int, SliceBinding] = {}
     try:
         for group_schema, mod_group in grouped.values():
             pool_validated: list[_ValidatedSliceItem] = []
@@ -1344,14 +1344,14 @@ def build_slice_loaders(
                 pool_pinned.extend(offset + p for p in resident_slices)
                 span = _SliceModuleSpan(offset, count, count - len(resident_slices), aliases)
                 mod_records.append((sl_mod, span, mod_rel_targets))
-            pool = _SliceLoader(
+            pool = SliceLoader(
                 store, group_schema, pool_validated, device=device,
                 max_active=max_active, pinned_ids=pool_pinned, max_module_items=max_mod_items,
                 num_modules=len(mod_group), guard=guard,
             )
             pools.append(pool)
             for sl_mod, span, mod_rel_targets in mod_records:
-                bindings[id(sl_mod)] = _SliceBinding(pool, span, mod_rel_targets)
+                bindings[id(sl_mod)] = SliceBinding(pool, span, mod_rel_targets)
     except BaseException:
         for pool in pools:
             with contextlib.suppress(BaseException):
@@ -1361,7 +1361,7 @@ def build_slice_loaders(
 
 
 def install_slice_views(
-    bindings: Iterable[_SliceBinding], pool_ids: set[int]
+    bindings: Iterable[SliceBinding], pool_ids: set[int]
 ) -> None:
     """Install loaded slice views onto every module belonging to `pool_ids`."""
     with torch.inference_mode(False):
@@ -1374,7 +1374,7 @@ def install_slice_views(
 
 
 def restore_slice_meta(
-    bindings: Iterable[_SliceBinding], pool_ids: set[int] | None = None
+    bindings: Iterable[SliceBinding], pool_ids: set[int] | None = None
 ) -> None:
     """Restore zero-VRAM `meta` placeholders for slice bindings matching `pool_ids`."""
     with torch.inference_mode(False):
@@ -1385,7 +1385,7 @@ def restore_slice_meta(
                 set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
 
-def plan_loader_budgets(pools: Sequence[_SliceLoader], total_budget: int) -> list[tuple[int, ...] | None]:
+def plan_loader_budgets(pools: Sequence[SliceLoader], total_budget: int) -> list[tuple[int, ...] | None]:
     """Distribute `total_budget` proportionally across slice pools and return per-pool resident plans."""
     if not pools:
         return []

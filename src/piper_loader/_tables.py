@@ -1,4 +1,4 @@
-"""Internal unified table pool (`_TableLoader`) over pure Rust `RowStore` and `HostMailbox`."""
+"""Internal unified table pool (`TableLoader`) over pure Rust `RowStore` and `HostMailbox`."""
 
 from __future__ import annotations
 
@@ -25,22 +25,21 @@ from ._packing import (
     set_targets,
 )
 from ._quantized import (
-    _RegisteredQuantized,
+    RegisteredQuantized,
     allocate_quantized_buffers,
     register_quantized,
     tensor_storage_bytes,
 )
-from .checkpoint import FileSlice, QuantizedSpec, _read_bounded_cpu_slot
-from .host_store import (
-    HostStore,
-    _device_ctx,
-    _EntryGuard,
-    _MailboxHandle,
-    _OwnedWids,
-    _StreamPair,
-    _tensor_to_bytes,
-    _transfer_tensors_sync,
+from ._staging import (
+    EntryGuard,
+    MailboxHandle,
+    OwnedWids,
+    StreamPair,
+    device_ctx,
+    transfer_tensors_sync,
 )
+from .checkpoint import FileSlice, QuantizedSpec, _read_bounded_cpu_slot
+from .host_store import HostStore, _tensor_to_bytes
 
 _TABLE_MAILBOX_MAX_ITEMS = 64
 _MAX_EAGER_PAIR_BYTES = 4 * 1024 * 1024
@@ -87,7 +86,7 @@ class _QuantizedTableLayout:
 
 
 @dataclass
-class _TableEntry:
+class TableEntry:
     table_id: int
     module: nn.Module
     targets: tuple[ParamTarget, ...]
@@ -103,7 +102,7 @@ class _TableEntry:
     src: FileSlice | QuantizedSpec
     quant: _QuantizedTableLayout | None
     resident_wid: int | None = None
-    resident_reg: _RegisteredQuantized | None = None
+    resident_reg: RegisteredQuantized | None = None
     resident_tensor: torch.Tensor | None = None
     shared_dev: Mapping[str, torch.Tensor] | None = None
 
@@ -245,7 +244,7 @@ def _quantized_slot_owned_storage(
     return tuple(owned), total
 
 
-def eval_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+def _eval_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     """Evaluate a resident table weight (plain `Tensor` or `QuantizedWeight`) for any-rank `ids`."""
     if isinstance(weight, QuantizedWeight):
         idx = ids if ids.device == weight.device else ids.to(device=weight.device)
@@ -266,19 +265,20 @@ def eval_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tenso
 def eval_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> torch.Tensor:
     """Evaluate an unbound resident table module when `loader is None` or outside `offload_tables`."""
     if isinstance(module, nn.Embedding):
-        return eval_resident_weight(module.weight, ids)
+        return _eval_resident_weight(module.weight, ids)
     tensors = [
         t
-        for mapping in (module._parameters, module._buffers)
-        for t in mapping.values()
-        if t is not None
+        for _, t in (
+            *module.named_parameters(recurse=False, remove_duplicate=False),
+            *module.named_buffers(recurse=False, remove_duplicate=False),
+        )
     ]
     if len(tensors) != 1:
         raise ValueError(
             f"Table module {type(module).__name__} must have exactly 1 weight tensor; "
             f"found {len(tensors)}."
         )
-    return eval_resident_weight(tensors[0], ids)
+    return _eval_resident_weight(tensors[0], ids)
 
 
 def _shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tuple[object, ...]:
@@ -295,7 +295,7 @@ def _build_table_entry(
     targets: tuple[ParamTarget, ...],
     placeholder: torch.Tensor,
     src: FileSlice | QuantizedSpec,
-) -> tuple[_TableEntry, list[_core.TensorSlice]]:
+) -> tuple[TableEntry, list[_core.TensorSlice]]:
     if isinstance(src, QuantizedSpec):
         q_fields, q_raw_fields, shared_cpu, meta0 = _inspect_quantized_table(src)
         with torch.inference_mode(False):
@@ -343,7 +343,7 @@ def _build_table_entry(
             f"exceeding the supported maximum of {_INT32_MAX} rows."
         )
 
-    entry = _TableEntry(
+    entry = TableEntry(
         table_id=table_id,
         module=mod,
         targets=targets,
@@ -362,7 +362,7 @@ def _build_table_entry(
     return entry, raw_fields
 
 
-class _TableLoader:
+class TableLoader:
     """Unified multi-table pool for `ModelLoader(offload_tables=...)`.
 
     Combines one pure-CPU/NVMe Rust `RowStore` (deduped shard FDs, `AsyncPageReader`, unified
@@ -380,7 +380,7 @@ class _TableLoader:
         *,
         table_cache_bytes: int = 0,
         direct_io: bool = True,
-        guard: _EntryGuard,
+        guard: EntryGuard,
     ) -> None:
         cb = require_nonneg_int(table_cache_bytes, "table_cache_bytes")
         if cb > sys.maxsize:
@@ -389,8 +389,8 @@ class _TableLoader:
         self.device = device
         self._guard = guard
 
-        self._entries: list[_TableEntry] = []
-        self._by_mod_id: dict[int, _TableEntry] = {}
+        self._entries: list[TableEntry] = []
+        self._by_mod_id: dict[int, TableEntry] = {}
         self._param_names: set[str] = set()
         raw_tables: list[list[_core.TensorSlice]] = []
         for t_idx, (mod, full_name, targets, placeholder, src) in enumerate(entries_spec):
@@ -409,8 +409,8 @@ class _TableLoader:
         self._num_resident = 0
         self._active_depth = 0
 
-        self._streams = _StreamPair(device)
-        self._mb: _MailboxHandle | None = None
+        self._streams = StreamPair(device)
+        self._mb: MailboxHandle | None = None
         self._table_tags: dict[int, int] = {}
         # At most 1 cached normal-allocator ping-pong pair per layout (<=4 MiB/pair); reused on
         # steady-state eager decode and promoted into `_captured_pairs` on warmup -> capture.
@@ -421,7 +421,7 @@ class _TableLoader:
             tuple[tuple[object, ...], int], tuple[_TableBuffer, _TableBuffer]
         ] = {}
         self._graph_private_slots: list[_TableBuffer] = []
-        self._owned_mem = _OwnedWids(store, guard)
+        self._owned_mem = OwnedWids(store, guard)
 
     def _use_mailbox(self) -> bool:
         return self.device.type == "cuda" or (
@@ -516,12 +516,12 @@ class _TableLoader:
             deduped_rows=raw["deduped_rows"],
         )
 
-    def get_entry(self, module: nn.Module) -> _TableEntry | None:
+    def get_entry(self, module: nn.Module) -> TableEntry | None:
         return self._by_mod_id.get(id(module))
 
     # --- Resident / Offload Load, Resize, Unload, Close ---------------------
 
-    def _ensure_resident_registered(self, entry: _TableEntry) -> None:
+    def _ensure_resident_registered(self, entry: TableEntry) -> None:
         if isinstance(entry.src, QuantizedSpec):
             if entry.resident_reg is None:
                 reg = register_quantized(self.store, entry.src)
@@ -530,7 +530,7 @@ class _TableLoader:
         elif entry.resident_wid is None:
             entry.resident_wid = self.store._register_cached_file(entry.src)
 
-    def _restore_entry_meta(self, entry: _TableEntry) -> None:
+    def _restore_entry_meta(self, entry: TableEntry) -> None:
         entry.resident_tensor = None
         with torch.inference_mode(False):
             set_targets(
@@ -541,7 +541,7 @@ class _TableLoader:
             )
 
     def _alloc_resident_target(
-        self, entry: _TableEntry, wids: list[int], bufs: list[torch.Tensor]
+        self, entry: TableEntry, wids: list[int], bufs: list[torch.Tensor]
     ) -> torch.Tensor:
         self._ensure_resident_registered(entry)
         if entry.resident_reg is not None:
@@ -558,10 +558,10 @@ class _TableLoader:
         bufs.append(buf)
         return buf
 
-    def _load_resident_entries(self, entries: Sequence[_TableEntry]) -> None:
+    def _load_resident_entries(self, entries: Sequence[TableEntry]) -> None:
         if not entries:
             return
-        with torch.inference_mode(False), _device_ctx(self.device):
+        with torch.inference_mode(False), device_ctx(self.device):
             if self.device.type == "meta":
                 for entry in entries:
                     val: torch.Tensor = (
@@ -576,7 +576,7 @@ class _TableLoader:
             wids: list[int] = []
             bufs: list[torch.Tensor] = []
             allocated = [(entry, self._alloc_resident_target(entry, wids, bufs)) for entry in entries]
-            _transfer_tensors_sync(
+            transfer_tensors_sync(
                 self.store,
                 wids,
                 bufs,
@@ -590,9 +590,9 @@ class _TableLoader:
                 entry.resident_tensor = tensor
                 set_targets(entry.targets, tensor)
 
-    def _init_offloaded_shared_dev(self, entries: Sequence[_TableEntry]) -> None:
+    def _init_offloaded_shared_dev(self, entries: Sequence[TableEntry]) -> None:
         need_sync = False
-        with torch.inference_mode(False), _device_ctx(self.device):
+        with torch.inference_mode(False), device_ctx(self.device):
             for entry in entries:
                 if entry.quant is None or not entry.quant.shared_cpu:
                     entry.shared_dev = MappingProxyType({})
@@ -617,14 +617,14 @@ class _TableLoader:
                 torch.cuda.current_stream(self.device).synchronize()
 
     @staticmethod
-    def _entry_field_row_bytes(entry: _TableEntry) -> list[int]:
+    def _entry_field_row_bytes(entry: TableEntry) -> list[int]:
         return (
             [f.row_bytes for f in entry.quant.fields]
             if entry.quant is not None
             else [entry.row_bytes]
         )
 
-    def _setup_mailbox(self, offloaded: Sequence[_TableEntry]) -> None:
+    def _setup_mailbox(self, offloaded: Sequence[TableEntry]) -> None:
         if not offloaded or not self._use_mailbox() or (self._mb is not None and self._mb.is_open):
             return
         max_slabs = max(len(self._entry_field_row_bytes(e)) for e in offloaded)
@@ -633,7 +633,7 @@ class _TableLoader:
             for s, rb in enumerate(self._entry_field_row_bytes(e)):
                 slab_max_bytes[s] = max(slab_max_bytes[s], align_up(rb, 16))
         self._streams.ensure_cuda()
-        mb = _MailboxHandle(
+        mb = MailboxHandle(
             self.store,
             self.device,
             num_slots=2,
@@ -761,8 +761,8 @@ class _TableLoader:
         extra_vram = 0 if self.device.type == "meta" else int(pad.nbytes)
         return pad, (u8, pad, row_bytes), extra_vram
 
-    def _alloc_gpu_slot(self, entry: _TableEntry, num_rows: int) -> _TableBuffer:
-        with torch.inference_mode(False), _device_ctx(self.device):
+    def _alloc_gpu_slot(self, entry: TableEntry, num_rows: int) -> _TableBuffer:
+        with torch.inference_mode(False), device_ctx(self.device):
             ready_ev = torch.cuda.Event(enable_timing=False) if self.device.type == "cuda" else None
             reader_ev = torch.cuda.Event(enable_timing=False) if self.device.type == "cuda" else None
             q = entry.quant
@@ -788,7 +788,9 @@ class _TableLoader:
                         unpads.append(unpad)
                         extra_owned.append(slab)
                         extra_vram += pad_vram
-                shared_dev = entry.shared_dev if entry.shared_dev is not None else MappingProxyType({})
+                shared_dev: Mapping[str, torch.Tensor] = (
+                    entry.shared_dev if entry.shared_dev is not None else MappingProxyType({})
+                )
                 views.update(shared_dev)
                 wrapped = q.wrapper_type.from_storage(views, q.metadata)
                 if self.device.type == "meta":
@@ -830,7 +832,7 @@ class _TableLoader:
 
     def _acquire_layout_pairs(
         self,
-        items: Sequence[_TableEntry | nn.Module],
+        items: Sequence[TableEntry | nn.Module],
         offloaded_positions: Sequence[int],
         num_rows: int,
         *,
@@ -838,10 +840,10 @@ class _TableLoader:
     ) -> tuple[dict[tuple[object, ...], tuple[_TableBuffer, ...]], int]:
         """Acquire ping-pong GPU slots per distinct layout for both eager and captured calls."""
         counts: dict[tuple[object, ...], int] = {}
-        first_entry: dict[tuple[object, ...], _TableEntry] = {}
+        first_entry: dict[tuple[object, ...], TableEntry] = {}
         for pos in offloaded_positions:
             entry = items[pos]
-            assert isinstance(entry, _TableEntry)
+            assert isinstance(entry, TableEntry)
             counts[entry.layout_key] = counts.get(entry.layout_key, 0) + 1
             first_entry.setdefault(entry.layout_key, entry)
 
@@ -894,11 +896,11 @@ class _TableLoader:
 
     # --- Unified Execution: Eager 1-Ahead + Monolithic CUDA/HIP Graph -------
 
-    def _eval_non_offloaded(self, item: _TableEntry | nn.Module, ids: torch.Tensor) -> torch.Tensor:
-        with _device_ctx(self.device):
-            if isinstance(item, _TableEntry):
+    def _eval_non_offloaded(self, item: TableEntry | nn.Module, ids: torch.Tensor) -> torch.Tensor:
+        with device_ctx(self.device):
+            if isinstance(item, TableEntry):
                 assert item.resident_tensor is not None
-                return eval_resident_weight(item.resident_tensor, ids)
+                return _eval_resident_weight(item.resident_tensor, ids)
             return eval_standalone_table_module(item, ids)
 
     def _prepare_ids_for_mailbox(
@@ -909,7 +911,7 @@ class _TableLoader:
         capturing: bool,
     ) -> tuple[torch.cuda.Stream | None, torch.Tensor]:
         """Prepare flat `int32` IDs (validating eager CPU bounds; mapping GPU OOB to sentinel)."""
-        with torch.inference_mode(False), _device_ctx(self.device):
+        with torch.inference_mode(False), device_ctx(self.device):
             comp_obj = (
                 torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
             )
@@ -936,7 +938,7 @@ class _TableLoader:
 
     def _launch_stage(
         self,
-        entry: _TableEntry,
+        entry: TableEntry,
         slot: _TableBuffer,
         ids_i32: torch.Tensor,
         num_rows: int,
@@ -950,7 +952,7 @@ class _TableLoader:
         copy_obj = self._streams.copy
         keep_alive = (*slot.owned_gpu_tensors, slot.wrapped) if capturing else ()
 
-        with torch.inference_mode(False), _device_ctx(self.device):
+        with torch.inference_mode(False), device_ctx(self.device):
             if copy_obj is not None and wait_reader and slot.reader_event is not None:
                 copy_obj.wait_event(slot.reader_event)
             stream_ctx: contextlib.AbstractContextManager[object] = (
@@ -970,7 +972,7 @@ class _TableLoader:
 
     def _yield_staged_slot(
         self,
-        entry: _TableEntry,
+        entry: TableEntry,
         slot: _TableBuffer,
         ids_shape: tuple[int, ...],
         comp_obj: torch.cuda.Stream | None,
@@ -982,7 +984,7 @@ class _TableLoader:
         def _finish_reader() -> None:
             suppress = sys.exc_info()[0] is not None
             recorded = False
-            with _device_ctx(self.device):
+            with device_ctx(self.device):
                 if comp_obj is not None:
                     cm = contextlib.suppress(BaseException) if suppress else contextlib.nullcontext()
                     with cm:
@@ -996,7 +998,7 @@ class _TableLoader:
                 slot.has_reader = True
             used_in_scope.add(id(slot))
 
-        with _device_ctx(self.device):
+        with device_ctx(self.device):
             if comp_obj is not None and slot.ready_event is not None:
                 comp_obj.wait_event(slot.ready_event)
             if entry.quant is not None or copy_dense_output:
@@ -1023,7 +1025,7 @@ class _TableLoader:
         exc_active: bool,
     ) -> None:
         cm = contextlib.suppress(BaseException) if exc_active else contextlib.nullcontext()
-        with _device_ctx(self.device):
+        with device_ctx(self.device):
             for pending_slot in staged_by_pos.values():
                 if comp_obj is not None and pending_slot.ready_event is not None:
                     with cm:
@@ -1031,7 +1033,7 @@ class _TableLoader:
 
     def _stream_rows_cpu_fallback(
         self,
-        items: Sequence[_TableEntry | nn.Module],
+        items: Sequence[TableEntry | nn.Module],
         ids: torch.Tensor,
         ids_shape: tuple[int, ...],
     ) -> Iterator[torch.Tensor]:
@@ -1039,7 +1041,7 @@ class _TableLoader:
         ids_cpu = _normalize_cpu_ids_flat(ids)
         num_rows = int(ids_cpu.numel())
         for item in items:
-            if not (isinstance(item, _TableEntry) and item.table_id >= self._num_resident):
+            if not (isinstance(item, TableEntry) and item.table_id >= self._num_resident):
                 yield self._eval_non_offloaded(item, ids)
                 continue
             slot = self._alloc_gpu_slot(item, num_rows)
@@ -1067,7 +1069,7 @@ class _TableLoader:
 
     def _stream_rows_staged(
         self,
-        items: Sequence[_TableEntry | nn.Module],
+        items: Sequence[TableEntry | nn.Module],
         ids: torch.Tensor,
         offloaded_positions: Sequence[int],
         *,
@@ -1090,7 +1092,7 @@ class _TableLoader:
         self._add_in_flight_vram(temp_vram)
         try:
             first_entry = items[offloaded_positions[0]]
-            assert isinstance(first_entry, _TableEntry)
+            assert isinstance(first_entry, TableEntry)
             comp_obj, first_ids_i32 = self._prepare_ids_for_mailbox(
                 ids, int(first_entry.logical_shape[0]), capturing=capturing
             )
@@ -1099,7 +1101,7 @@ class _TableLoader:
 
             def _stage_pos(pos: int) -> None:
                 entry = items[pos]
-                assert isinstance(entry, _TableEntry)
+                assert isinstance(entry, TableEntry)
                 total_r = int(entry.logical_shape[0])
                 ids_i32 = ids_by_total.get(total_r)
                 if ids_i32 is None:
@@ -1120,7 +1122,7 @@ class _TableLoader:
             _stage_pos(offloaded_positions[0])
             off_idx = 1
             for pos, item in enumerate(items):
-                if not (isinstance(item, _TableEntry) and item.table_id >= self._num_resident):
+                if not (isinstance(item, TableEntry) and item.table_id >= self._num_resident):
                     yield self._eval_non_offloaded(item, ids)
                     continue
                 if off_idx < len(offloaded_positions):
@@ -1143,7 +1145,7 @@ class _TableLoader:
 
     def stream_rows(
         self,
-        items: Sequence[_TableEntry | nn.Module],
+        items: Sequence[TableEntry | nn.Module],
         ids: torch.Tensor,
         *,
         copy_dense_output: bool = False,
@@ -1159,7 +1161,7 @@ class _TableLoader:
                 f"ids device {ids.device} does not match ModelLoader device {self.device}."
             )
 
-        with _device_ctx(self.device):
+        with device_ctx(self.device):
             capturing = (
                 self._use_mailbox()
                 and self.store.runtime.is_stream_capturing(self._streams.compute_handle())
@@ -1177,7 +1179,7 @@ class _TableLoader:
                 for item in items:
                     yield (
                         torch.empty((*ids_shape, *item.row_shape), dtype=item.dtype, device=self.device)
-                        if isinstance(item, _TableEntry)
+                        if isinstance(item, TableEntry)
                         else self._eval_non_offloaded(item, ids)
                     )
                 return
@@ -1190,7 +1192,7 @@ class _TableLoader:
             offloaded_positions = [
                 i
                 for i, item in enumerate(items)
-                if isinstance(item, _TableEntry) and item.table_id >= self._num_resident
+                if isinstance(item, TableEntry) and item.table_id >= self._num_resident
             ]
             if not offloaded_positions:
                 for item in items:
@@ -1209,7 +1211,7 @@ class _TableLoader:
             with self._lock:
                 self._active_depth -= 1
 
-    def lookup_rows(self, entry: _TableEntry, ids: torch.Tensor) -> torch.Tensor:
+    def lookup_rows(self, entry: TableEntry, ids: torch.Tensor) -> torch.Tensor:
         gen = self.stream_rows((entry,), ids, copy_dense_output=True)
         try:
             return next(gen)

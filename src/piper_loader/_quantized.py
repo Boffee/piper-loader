@@ -9,12 +9,13 @@ from dataclasses import dataclass
 import torch
 from piper_kernels.weights import QuantizedWeight
 
+from ._staging import register_source, unregister_wids
 from .checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES, QuantizedSpec
-from .host_store import HostStore, _register_source, _unregister_wids
+from .host_store import HostStore
 
 
 @dataclass(frozen=True)
-class _RegisteredQuantized:
+class RegisteredQuantized:
     """Registered quantized weight whose raw storage slots live in :class:`HostStore`."""
 
     spec: QuantizedSpec
@@ -54,7 +55,7 @@ def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torc
         return target_type, raw_bytes
 
 
-def register_quantized(store: HostStore, spec: QuantizedSpec) -> _RegisteredQuantized:
+def register_quantized(store: HostStore, spec: QuantizedSpec) -> RegisteredQuantized:
     """Register every storage slot of a :class:`QuantizedSpec` in `store`."""
     names = tuple(spec.storage.keys())
     shapes_t = tuple(tuple(spec.storage[name].shape) for name in names)
@@ -64,7 +65,7 @@ def register_quantized(store: HostStore, spec: QuantizedSpec) -> _RegisteredQuan
     )
     # Probe active target before HostStore registration so probe errors leak zero entry IDs.
     resolved_active, gpu_bytes = _probe_active_target(spec, raw_bytes)
-    # Build a pure-meta shell spec so _RegisteredQuantized drops caller CPU slot references (#62).
+    # Build a pure-meta shell spec so RegisteredQuantized drops caller CPU slot references (#62).
     with torch.inference_mode(False):
         meta_spec = QuantizedSpec(
             spec.wrapper_type,
@@ -80,11 +81,11 @@ def register_quantized(store: HostStore, spec: QuantizedSpec) -> _RegisteredQuan
     owned_mem_wids: list[int] = []
     try:
         for name in names:
-            wids.append(_register_source(store, spec.storage[name], owned_mem_wids))
+            wids.append(register_source(store, spec.storage[name], owned_mem_wids))
     except BaseException:
-        _unregister_wids(store, owned_mem_wids)
+        unregister_wids(store, owned_mem_wids)
         raise
-    return _RegisteredQuantized(
+    return RegisteredQuantized(
         spec=meta_spec,
         slot_names=names,
         slot_weight_ids=tuple(wids),
@@ -97,7 +98,7 @@ def register_quantized(store: HostStore, spec: QuantizedSpec) -> _RegisteredQuan
 
 
 def allocate_quantized_buffers(
-    reg: _RegisteredQuantized,
+    reg: RegisteredQuantized,
     device: torch.device,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Allocate device storage buffers and reconstruct the active quantized wrapper.
@@ -120,7 +121,7 @@ def allocate_quantized_buffers(
         return raw_bufs, wrapper
 
 
-def validate_cpu_slots_if_required(store: HostStore, reg: _RegisteredQuantized) -> None:
+def validate_cpu_slots_if_required(store: HostStore, reg: RegisteredQuantized) -> None:
     """Validate untrusted host metadata slots (e.g., variable-row Trellis `row_offsets`)."""
     req_slots = reg.spec.wrapper_type.cpu_validated_slots
     if not req_slots or not any(name in req_slots for name in reg.slot_names):
@@ -142,7 +143,7 @@ def validate_cpu_slots_if_required(store: HostStore, reg: _RegisteredQuantized) 
 
 
 def transcode_staged_on_stream(
-    reg: _RegisteredQuantized,
+    reg: RegisteredQuantized,
     raw_bufs: Mapping[str, torch.Tensor],
     active_target: torch.Tensor,
 ) -> None:

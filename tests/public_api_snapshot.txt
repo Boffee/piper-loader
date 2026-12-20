@@ -210,4 +210,4 @@ def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> 
 def stream_blocks(blocks: Iterable[T], loader: ModelLoader | None, *, prefetch: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None) -> Iterator[T]
 def stream_rows(tables: Iterable[nn.Module], loader: ModelLoader | None, ids: torch.Tensor) -> Iterator[torch.Tensor]
 def stream_slices(module: nn.Module, loader: ModelLoader | None, ids: torch.Tensor, *, promote: bool = True) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]
-def use_block(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None) -> Iterator[None]
+def use_block(module: nn.Module, loader: ModelLoader | None, *, prefetch: nn.Module | Sequence[nn.Module] | None = None) -> Generator[None]

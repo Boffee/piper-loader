@@ -30,13 +30,8 @@ from ._packing import (
     sync_if_live_cuda,
     validate_id_tensor,
 )
-from .host_store import (
-    HostStore,
-    _mailbox_max_items,
-    _mailbox_vram_bytes,
-    _MailboxHandle,
-    resolve_device,
-)
+from ._staging import MailboxHandle, mailbox_max_items, mailbox_vram_bytes
+from .host_store import HostStore, resolve_device
 
 _SAVE_CHUNK_BYTES = 16 * 1024 * 1024
 
@@ -90,7 +85,7 @@ def _slot_dir_bytes(num_items: int, num_resident: int, num_scratch: int) -> int:
         num_items=num_items, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
     )
     dir_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
-    return dir_bytes + _mailbox_vram_bytes(_mailbox_max_items(num_scratch), 1)
+    return dir_bytes + mailbox_vram_bytes(mailbox_max_items(num_scratch), 1)
 
 
 def _is_live_tensor(tensor: torch.Tensor) -> bool:
@@ -146,7 +141,7 @@ class _LoadedState:
     dev_buf: torch.Tensor
     written_mask: torch.Tensor | None
     directory: SlotDirectory | None
-    mb: _MailboxHandle | None
+    mb: MailboxHandle | None
     tag: int
     views: Mapping[str, torch.Tensor]
     slot_map: torch.Tensor
@@ -301,7 +296,7 @@ class StateCache:
 
     def _build_offloaded(self, num_resident: int) -> _LoadedState:
         stride = self._layout.entry_bytes
-        mb_max_items = _mailbox_max_items(self._max_active)
+        mb_max_items = mailbox_max_items(self._max_active)
         with torch.inference_mode(False):
             dev_buf = torch.empty(
                 (num_resident + self._max_active, stride), dtype=torch.uint8, device=self.device
@@ -314,7 +309,7 @@ class StateCache:
                 device=self.device,
             )
             views = self._layout.make_views(dev_buf)
-        mb = _MailboxHandle(
+        mb = MailboxHandle(
             self.store,
             self.device,
             num_slots=2,

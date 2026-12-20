@@ -24,7 +24,8 @@ from piper_kernels.collectives import (
 )
 
 from . import _core
-from .host_store import GpuRuntime, _current_stream_handle, _device_ctx
+from ._staging import current_stream_handle, device_ctx
+from .host_store import GpuRuntime
 
 CollectiveTransportSelection = Literal["auto", "p2p_push", "host_mapped"]
 
@@ -176,7 +177,7 @@ def _allocate_mapped_host_buffers(
 ) -> tuple[list[list[int]], list[list[int]]]:
     # Run cudaHostAlloc/hipHostMalloc under a participating GPU context rather than whatever
     # unrelated device (e.g. default GPU 0 or an iGPU) happens to be active on this thread.
-    with _device_ctx(devices[0], enabled=runtime.backend != "fake" and torch.cuda.is_available()):
+    with device_ctx(devices[0], enabled=runtime.backend != "fake" and torch.cuda.is_available()):
         for _ in device_ids:
             host_data_bufs.append(runtime.alloc_mapped_host(specs.data_bytes_per_rank))
             host_flag_bufs.append(runtime.alloc_mapped_host(specs.flag_bytes_per_rank))
@@ -435,8 +436,8 @@ class CollectiveGroup:
         if not self._requires_host_stream_flush:
             return
         # Switch active device so stream 0 (default stream) always queries `rank`'s GPU.
-        with _device_ctx(dev, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()):
-            handle = _current_stream_handle(dev) if stream is None else int(stream)
+        with device_ctx(dev, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()):
+            handle = current_stream_handle(dev) if stream is None else int(stream)
             if not self._runtime.is_stream_capturing(handle):
                 self._runtime.stream_query(handle)
 
