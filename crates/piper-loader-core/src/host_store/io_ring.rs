@@ -6,10 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use super::ram_cache::SPAN_ALIGNMENT;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
-use crate::host_memory::AlignedRegion;
+use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT};
 use crate::ticket_ring::TicketRing;
 
 /// Enqueue an async H2D copy and stamp a completion ticket under the ring's

@@ -1,0 +1,313 @@
+# Executable architecture manifest for Piper Loader (unified Rust + Python DAG).
+#
+# Single source of truth for:
+#   1. Closed-world module ownership across src/piper_loader/, src/lib.rs, and Rust core
+#   2. Default-deny, strictly acyclic layered DAG with automatic stale-edge ratcheting
+#   3. Structural ceilings (chain depth, seams, inheritance, pass-throughs, file LOC)
+#   4. Auto-generated ARCHITECTURE.md (`uv run --no-sync python tools/check_architecture.py --write-doc`)
+
+doc_path = "ARCHITECTURE.md"
+python_root = "src/piper_loader"
+rust_core_root = "crates/piper-loader-core/src"
+rust_ffi_entry = "src/lib.rs"
+
+[layers]
+# Strict top-to-bottom dependency rank spanning Python API -> PyO3 FFI -> Rust primitives.
+order = [
+    "python_api",
+    "python_engines",
+    "python_primitives",
+    "ffi_boundary",
+    "rust_runtime",
+    "rust_io",
+    "rust_primitives",
+]
+
+[metrics]
+max_components = 26
+max_diagram_edges = 35
+max_import_chain_depth = 16
+max_behavioral_inheritance_depth = 1
+# All new production files stay <= 900 LOC for agent context isolation; existing
+# larger files are tracked explicitly in [debt.file_loc] so they cannot silently sprawl.
+max_file_loc = 900
+
+[policy]
+forbidden_external_private_prefixes = ["piper_kernels", "torch"]
+# Rust PyO3 facade forwarding (`self._raw.*` / `_core.*`) is intentional; all other
+# pure Python-to-Python pass-through callables are banned.
+passthrough_exempt_targets = ["_core", "self._raw"]
+
+[seams]
+# Every Protocol, ABC, and ABCMeta class under src/piper_loader/ must be registered here.
+registered = []
+
+# --- Layer: python_api --------------------------------------------------------
+
+[components.py_init]
+path = "src/piper_loader/__init__.py"
+layer = "python_api"
+tier = 2
+owns = "Public package surface re-exporting all top-level classes, functions, and type aliases"
+deps = [
+    "ffi_core",
+    "py_adapters",
+    "py_checkpoint",
+    "py_collectives",
+    "py_host_store",
+    "py_model_loader",
+    "py_state_cache",
+]
+
+[components.py_model_loader]
+path = "src/piper_loader/model_loader.py"
+layer = "python_api"
+tier = 2
+owns = "Unified ModelLoader orchestrating resident weights, blocks, slices, tables, and adapters"
+deps = [
+    "py_adapters",
+    "py_adapters_impl",
+    "py_blocks",
+    "py_checkpoint",
+    "py_host_store",
+    "py_packing",
+    "py_slices",
+    "py_tables",
+]
+
+[components.py_state_cache]
+path = "src/piper_loader/state_cache.py"
+layer = "python_api"
+tier = 2
+owns = "Exclusive read/write StateCache over GPU VRAM and HostStore"
+deps = ["ffi_core", "py_host_store", "py_packing", "py_staging"]
+
+[components.py_collectives]
+path = "src/piper_loader/collectives.py"
+layer = "python_api"
+tier = 2
+owns = "Single-process multi-GPU CollectiveGroup P2P/host_mapped mailbox manager"
+deps = ["ffi_core", "py_host_store", "py_staging"]
+
+# --- Layer: python_engines ----------------------------------------------------
+
+[components.py_blocks]
+path = "src/piper_loader/_blocks.py"
+layer = "python_engines"
+tier = 2
+owns = "Resident and whole-block GPU streaming pool with prefetch and graph capture"
+deps = [
+    "py_adapters_impl",
+    "py_checkpoint",
+    "py_host_store",
+    "py_packing",
+    "py_quantized",
+    "py_staging",
+]
+
+[components.py_slices]
+path = "src/piper_loader/_slices.py"
+layer = "python_engines"
+tier = 2
+owns = "GPU-indexed EWMA slice offload pool over SlotDirectory and HostMailbox"
+deps = ["py_checkpoint", "py_host_store", "py_packing", "py_staging"]
+
+[components.py_tables]
+path = "src/piper_loader/_tables.py"
+layer = "python_engines"
+tier = 2
+owns = "Unified row-table pool over Rust RowStore and HostMailbox"
+deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing", "py_quantized", "py_staging"]
+
+[components.py_adapters_impl]
+path = "src/piper_loader/_adapters.py"
+layer = "python_engines"
+tier = 2
+owns = "Internal adapter planning, HostStore registration, and in-place GPU merge engine"
+deps = ["py_adapters", "py_checkpoint", "py_host_store", "py_quantized", "py_staging"]
+
+[components.py_quantized]
+path = "src/piper_loader/_quantized.py"
+layer = "python_engines"
+tier = 2
+owns = "Format-agnostic piper-kernels QuantizedWeight storage registration and transcode bridge"
+deps = ["py_checkpoint", "py_host_store", "py_staging"]
+
+[components.py_staging]
+path = "src/piper_loader/_staging.py"
+layer = "python_engines"
+tier = 1
+owns = "Internal host-to-GPU transfer helpers, StreamPair, OwnedWids, and MailboxHandle"
+deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing"]
+
+# --- Layer: python_primitives -------------------------------------------------
+
+[components.py_host_store]
+path = "src/piper_loader/host_store.py"
+layer = "python_primitives"
+tier = 1
+owns = "Public HostStore and GpuRuntime facades with ctypes/pointer validation"
+deps = ["ffi_core", "py_checkpoint"]
+
+[components.py_adapters]
+path = "src/piper_loader/adapters.py"
+layer = "python_primitives"
+tier = 2
+owns = "Declarative Adapter record and longest-prefix path strength resolution"
+deps = ["py_checkpoint", "py_packing"]
+
+[components.py_checkpoint]
+path = "src/piper_loader/checkpoint.py"
+layer = "python_primitives"
+tier = 1
+owns = "FileSlice, SafetensorsIndex, QuantizedSpec, and piper_quantization v3 envelope codec"
+deps = ["ffi_core", "py_packing"]
+
+[components.py_packing]
+path = "src/piper_loader/_packing.py"
+layer = "python_primitives"
+tier = 2
+owns = "Shared 64B-aligned record packing, target installation, and boundary validators"
+
+# --- Layer: ffi_boundary ------------------------------------------------------
+
+[components.ffi_core]
+paths = ["src/lib.rs", "src/piper_loader/_core.pyi"]
+layer = "ffi_boundary"
+tier = 1
+owns = "GIL-released PyO3 Rust <-> Python extension (_core) and type stubs"
+deps = [
+    "rust_error",
+    "rust_gpu_ffi",
+    "rust_host_memory",
+    "rust_host_store",
+    "rust_row_store",
+    "rust_safetensors",
+]
+
+# --- Layer: rust_runtime ------------------------------------------------------
+
+[components.rust_host_store]
+path = "crates/piper-loader-core/src/host_store"
+layer = "rust_runtime"
+tier = 1
+owns = "3-tier pinned/pageable/NVMe HostStore, chunk arena, I/O ring, MailboxStager, and HostStateMap"
+deps = [
+    "rust_direct_io",
+    "rust_error",
+    "rust_gpu_ffi",
+    "rust_host_memory",
+    "rust_io_pool",
+    "rust_row_store",
+    "rust_safetensors",
+    "rust_ticket_ring",
+]
+
+[components.rust_row_store]
+path = "crates/piper-loader-core/src/row_store.rs"
+layer = "rust_runtime"
+tier = 1
+owns = "Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row caching"
+deps = [
+    "rust_async_page_io",
+    "rust_direct_io",
+    "rust_error",
+    "rust_row_cache",
+    "rust_safetensors",
+]
+
+# --- Layer: rust_io -----------------------------------------------------------
+
+[components.rust_async_page_io]
+path = "crates/piper-loader-core/src/async_page_io.rs"
+layer = "rust_io"
+tier = 1
+owns = "Platform async page I/O (io_uring on Linux, IOCP on Windows, threadpool fallback)"
+deps = [
+    "rust_direct_io",
+    "rust_error",
+    "rust_host_memory",
+    "rust_io_pool",
+    "rust_safetensors",
+]
+
+[components.rust_direct_io]
+path = "crates/piper-loader-core/src/direct_io.rs"
+layer = "rust_io"
+tier = 1
+owns = "O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and TensorSlice byte reads"
+deps = ["rust_error", "rust_host_memory", "rust_io_pool", "rust_safetensors"]
+
+[components.rust_io_pool]
+path = "crates/piper-loader-core/src/io_pool.rs"
+layer = "rust_io"
+tier = 1
+owns = "Bounded parallel file I/O worker pool with reusable aligned scratch buffers"
+deps = ["rust_error", "rust_host_memory"]
+
+# --- Layer: rust_primitives ---------------------------------------------------
+
+[components.rust_safetensors]
+path = "crates/piper-loader-core/src/safetensors.rs"
+layer = "rust_primitives"
+tier = 1
+owns = "Handle-free .safetensors parsing, bounds/depth/symlink checks, FileFingerprint, and TensorSlice algebra"
+deps = ["rust_error"]
+
+[components.rust_ticket_ring]
+path = "crates/piper-loader-core/src/ticket_ring.rs"
+layer = "rust_primitives"
+tier = 1
+owns = "Monotonic lock-free GPU completion TicketRing tracking in-flight async DMA lifetimes"
+deps = ["rust_error", "rust_gpu_ffi"]
+
+[components.rust_host_memory]
+path = "crates/piper-loader-core/src/host_memory.rs"
+layer = "rust_primitives"
+tier = 1
+owns = "Aligned pinned/pageable host memory allocations, alignment helpers, and OS/cgroup/WDDM budget probing"
+deps = ["rust_error", "rust_gpu_ffi"]
+
+[components.rust_row_cache]
+path = "crates/piper-loader-core/src/row_cache.rs"
+layer = "rust_primitives"
+tier = 1
+owns = "Scan-resistant S3-FIFO row cache with flat open-addressed lookup table"
+deps = ["rust_error"]
+
+[components.rust_gpu_ffi]
+path = "crates/piper-loader-core/src/gpu_ffi.rs"
+layer = "rust_primitives"
+tier = 1
+owns = "Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer, P2P enablement, and FakeGpuRuntime"
+deps = ["rust_error"]
+
+[components.rust_error]
+path = "crates/piper-loader-core/src/error.rs"
+layer = "rust_primitives"
+tier = 1
+owns = "Core LoaderError enum and Result alias"
+
+# --- Structural debt (grandfathered ceilings; stale entries fail CI) ----------
+
+[debt]
+passthrough_callables = []
+
+[debt.file_loc]
+# Existing production files above max_file_loc (900). Caps include small headroom so
+# bugfixes do not force unrelated splits; entries fail CI once reduced <= 900 LOC.
+"crates/piper-loader-core/src/async_page_io.rs" = 1050
+"crates/piper-loader-core/src/direct_io.rs" = 1350
+"crates/piper-loader-core/src/gpu_ffi.rs" = 1550
+"crates/piper-loader-core/src/host_store/mailbox_stager.rs" = 1700
+"crates/piper-loader-core/src/host_store/mailbox_stager/worker.rs" = 1050
+"crates/piper-loader-core/src/host_store/mod.rs" = 1950
+"crates/piper-loader-core/src/host_store/ram_cache.rs" = 2400
+"crates/piper-loader-core/src/row_store.rs" = 1050
+"crates/piper-loader-core/src/safetensors.rs" = 2200
+"src/lib.rs" = 1700
+"src/piper_loader/_blocks.py" = 1350
+"src/piper_loader/_slices.py" = 1500
+"src/piper_loader/_tables.py" = 1300
+"src/piper_loader/checkpoint.py" = 1100
+"src/piper_loader/model_loader.py" = 1200

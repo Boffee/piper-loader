@@ -15,58 +15,16 @@ from pathlib import Path
 import pytest
 
 import piper_loader
+from piper_loader import _core
+from tools import check_architecture
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "src" / "piper_loader"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "public_api_snapshot.txt"
 
-# Explicit acyclic layering for `src/piper_loader/*.py`.
-# Lower layers (`_packing`, `checkpoint`, `host_store`, `_staging`, `_quantized`,
-# `adapters`, `_adapters`, `_blocks`, `_slices`, `_tables`) must never import upward;
-# sibling top-level subsystems (`model_loader`, `state_cache`, `collectives`) must
-# never cross-import each other.
-ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
-    "_packing": frozenset(),
-    "checkpoint": frozenset({"_core", "_packing"}),
-    "host_store": frozenset({"_core", "checkpoint"}),
-    "_staging": frozenset({"_core", "_packing", "checkpoint", "host_store"}),
-    "_slices": frozenset({"_packing", "_staging", "checkpoint", "host_store"}),
-    "_quantized": frozenset({"_staging", "checkpoint", "host_store"}),
-    "_tables": frozenset({"_core", "_packing", "_quantized", "_staging", "checkpoint", "host_store"}),
-    "adapters": frozenset({"_packing", "checkpoint"}),
-    "_adapters": frozenset({"_quantized", "_staging", "adapters", "checkpoint", "host_store"}),
-    "_blocks": frozenset({"_adapters", "_packing", "_quantized", "_staging", "checkpoint", "host_store"}),
-    "model_loader": frozenset(
-        {
-            "_adapters",
-            "_blocks",
-            "_packing",
-            "_slices",
-            "_tables",
-            "adapters",
-            "checkpoint",
-            "host_store",
-        }
-    ),
-    "state_cache": frozenset({"_core", "_packing", "_staging", "host_store"}),
-    "collectives": frozenset({"_core", "_staging", "host_store"}),
-    "__init__": frozenset(
-        {
-            "_core",
-            "adapters",
-            "checkpoint",
-            "collectives",
-            "host_store",
-            "model_loader",
-            "state_cache",
-        }
-    ),
-}
-
 PUBLIC_DUNDERS = frozenset(
     {"__init__", "__enter__", "__exit__", "__len__", "__contains__", "__getitem__", "__iter__"}
 )
-FORBIDDEN_PRIVATE_PREFIXES = ("piper_kernels", "torch")
 
 
 def _format_annotation(ann: object) -> str:
@@ -345,9 +303,11 @@ _REPO_PATH_PREFIXES = ("crates/", "src/", "tests/", "docs/", "tools/", ".github/
 _REPO_ROOT_FILES = frozenset(
     {
         "AGENTS.md",
+        "ARCHITECTURE.md",
         "CHANGELOG.md",
         "Cargo.toml",
         "README.md",
+        "architecture.toml",
         "clippy.toml",
         "pyproject.toml",
         ".pre-commit-config.yaml",
@@ -753,243 +713,525 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
     assert not issues, "Markdown/doc hygiene violations:\n" + "\n".join(issues)
 
 
-def _assert_dag(graph: dict[str, frozenset[str]]) -> None:
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def dfs(node: str) -> None:
-        if node in visited:
-            return
-        assert node not in visiting, f"cycle detected in ALLOWED_INTERNAL_IMPORTS involving {node!r}"
-        visiting.add(node)
-        for dep in graph.get(node, frozenset()):
-            dfs(dep)
-        visiting.remove(node)
-        visited.add(node)
-
-    for node in graph:
-        dfs(node)
+_ParamSig = tuple[str, str, bool]
 
 
-def _check_external_import(mod_name: str, imported_mod: str, names: list[str], violations: list[str]) -> None:
-    parts = imported_mod.split(".")
-    if parts[0] not in FORBIDDEN_PRIVATE_PREFIXES:
-        return
-    if any(seg.startswith("_") for seg in parts[1:]):
-        violations.append(f"{mod_name}: private external module import {imported_mod!r}")
-    for sym in names:
-        if sym.startswith("_"):
-            violations.append(f"{mod_name}: private symbol {sym!r} imported from {imported_mod!r}")
-
-
-def _check_internal_targets(
-    mod: str,
-    targets: list[str],
-    allowed: frozenset[str],
-    used: set[str],
-    violations: list[str],
-) -> None:
-    for target in targets:
-        used.add(target)
-        if target not in allowed:
-            violations.append(f"{mod}: disallowed internal import {target!r}")
-
-
-def _is_importlib_mod(name: str) -> bool:
-    return name == "importlib" or name.startswith("importlib.")
-
-
-def _check_import_from(
-    mod: str,
-    node: ast.ImportFrom,
-    allowed: frozenset[str],
-    used: set[str],
-    violations: list[str],
-) -> None:
-    names = [a.name for a in node.names]
-    if node.level > 0:
-        pkg_parts = mod.split("/")[:-1]
-        up = node.level - 1
-        if up > len(pkg_parts):
-            violations.append(f"{mod}:{node.lineno}: relative import escapes package")
-            return
-        base = pkg_parts[: len(pkg_parts) - up]
-        targets = (
-            ["/".join((*base, *node.module.split(".")))]
-            if node.module
-            else ["/".join((*base, name)) for name in names]
-        )
-        _check_internal_targets(mod, targets, allowed, used, violations)
-    elif node.module and (node.module == "piper_loader" or node.module.startswith("piper_loader.")):
-        parts = node.module.split(".")
-        targets = ["/".join(parts[1:])] if len(parts) > 1 else names
-        _check_internal_targets(mod, targets, allowed, used, violations)
-    elif node.module:
-        if _is_importlib_mod(node.module):
-            violations.append(f"{mod}:{node.lineno}: disallowed dynamic import {node.module!r}")
-        _check_external_import(mod, node.module, names, violations)
-
-
-def _check_import(
-    mod: str,
-    node: ast.Import,
-    allowed: frozenset[str],
-    used: set[str],
-    violations: list[str],
-) -> None:
-    for alias in node.names:
-        if _is_importlib_mod(alias.name):
-            violations.append(f"{mod}:{node.lineno}: disallowed dynamic import {alias.name!r}")
-        elif alias.name == "piper_loader" or alias.name.startswith("piper_loader."):
-            parts = alias.name.split(".")
-            target = "/".join(parts[1:]) if len(parts) > 1 else "__init__"
-            _check_internal_targets(mod, [target], allowed, used, violations)
-        else:
-            _check_external_import(mod, alias.name, [], violations)
-
-
-def _is_private_attr(name: str) -> bool:
-    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
-
-
-def _root_expr_name(expr: ast.expr) -> str | None:
-    cur = expr
-    while True:
-        if isinstance(cur, (ast.Attribute, ast.Subscript)):
-            cur = cur.value
-        elif isinstance(cur, ast.Call):
-            cur = cur.func
-        else:
-            break
-    return cur.id if isinstance(cur, ast.Name) else None
-
-
-def _record_external_bindings(
-    node: ast.Import | ast.ImportFrom,
-    external_bindings: dict[str, str],
-) -> None:
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            top = alias.name.split(".", 1)[0]
-            if top in FORBIDDEN_PRIVATE_PREFIXES:
-                external_bindings[alias.asname or top] = alias.name if alias.asname else top
-    elif node.level == 0 and node.module and node.module.split(".", 1)[0] in FORBIDDEN_PRIVATE_PREFIXES:
-        for alias in node.names:
-            if alias.name != "*":
-                external_bindings[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-
-
-def _check_module_imports(mod: str, source: str, allowed: frozenset[str], violations: list[str]) -> None:
-    tree = ast.parse(source, filename=mod)
-    top_level_imports = {id(stmt) for stmt in tree.body if isinstance(stmt, (ast.Import, ast.ImportFrom))}
-    used_internal: set[str] = set()
-    external_bindings: dict[str, str] = {}
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if id(node) not in top_level_imports:
-                violations.append(f"{mod}:{node.lineno}: deferred non-top-level import")
-            _record_external_bindings(node, external_bindings)
-            _check_import_from(mod, node, allowed, used_internal, violations)
-        elif isinstance(node, ast.Import):
-            if id(node) not in top_level_imports:
-                violations.append(f"{mod}:{node.lineno}: deferred non-top-level import")
-            _record_external_bindings(node, external_bindings)
-            _check_import(mod, node, allowed, used_internal, violations)
-        elif (isinstance(node, ast.Name) and node.id == "__import__") or (
-            isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}
-        ):
-            violations.append(f"{mod}:{node.lineno}: disallowed dynamic import")
-
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and _is_private_attr(node.attr)
-            and (root := _root_expr_name(node.value)) in external_bindings
-        ):
-            violations.append(
-                f"{mod}:{node.lineno}: private external attribute access "
-                f"{external_bindings[root]}.{node.attr!r}"
-            )
-        elif (
-            isinstance(node, ast.Call)
-            and _call_name(node.func) in {"getattr", "hasattr"}
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and _is_private_attr(node.args[1].value)
-            and (root := _root_expr_name(node.args[0])) in external_bindings
-        ):
-            violations.append(
-                f"{mod}:{node.lineno}: private external attribute access "
-                f"{external_bindings[root]}.{node.args[1].value!r}"
-            )
-
-    for stale in sorted(allowed - used_internal):
-        violations.append(f"{mod}: stale allowed internal import {stale!r}")
-
-
-def test_module_import_dag_and_boundaries() -> None:
-    _assert_dag(ALLOWED_INTERNAL_IMPORTS)
-
-    # Self-test boundary, stale-edge, deferred-import, dynamic-import, and subpackage checks.
-    synth_violations: list[str] = []
-    _check_module_imports(
-        "sub/mod",
+def _stub_params(fn: ast.FunctionDef, *, strip_first: str | None = None) -> list[_ParamSig]:
+    posonly = fn.args.posonlyargs
+    pos = [*posonly, *fn.args.args]
+    first_default = len(pos) - len(fn.args.defaults)
+    out: list[_ParamSig] = [
         (
-            "from .forbidden import x\n"
-            "import torch as t\n"
-            "import torch.cuda\n"
-            "from torch._dynamo import config\n"
-            "from piper_kernels import cache as pk_cache\n"
-            "def f():\n"
-            "    from ..ok import y\n"
-            "    imp = __import__\n"
-            "    return (\n"
-            "        il.import_module('x'),\n"
-            "        imp('y'),\n"
-            "        t.cuda._lazy_init,\n"
-            "        torch.empty(1)._cdata,\n"
-            "        getattr(t, '_dynamo', None),\n"
-            "        hasattr(pk_cache, '_internal'),\n"
-            "        pk_cache._priv,\n"
-            "        t.__version__,\n"
-            "        getattr(t.version, 'hip', None),\n"
-            "    )\n"
-            "class C:\n"
-            "    import importlib.util\n"
-            "import importlib as il\n"
+            arg.arg,
+            "POSITIONAL_ONLY" if idx < len(posonly) else "POSITIONAL_OR_KEYWORD",
+            idx >= first_default,
+        )
+        for idx, arg in enumerate(pos)
+    ]
+    if strip_first is not None and out and out[0][0] == strip_first:
+        out = out[1:]
+    if fn.args.vararg is not None:
+        out.append((fn.args.vararg.arg, "VAR_POSITIONAL", False))
+    out.extend(
+        (arg.arg, "KEYWORD_ONLY", default is not None)
+        for arg, default in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True)
+    )
+    if fn.args.kwarg is not None:
+        out.append((fn.args.kwarg.arg, "VAR_KEYWORD", False))
+    return out
+
+
+def _runtime_params(obj: object, *, strip_first: str | None = None) -> list[_ParamSig] | None:
+    try:
+        sig = inspect.signature(obj)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    out: list[_ParamSig] = [
+        (p.name, p.kind.name, p.default is not inspect.Parameter.empty) for p in sig.parameters.values()
+    ]
+    if strip_first is not None and out and out[0][0] == strip_first:
+        out = out[1:]
+    return out
+
+
+def _stub_decorator_names(fn: ast.FunctionDef) -> set[str]:
+    return {dec.id for dec in fn.decorator_list if isinstance(dec, ast.Name)}
+
+
+def _check_core_ffi_member(
+    cname: str,
+    mname: str,
+    rt_cls: type[object],
+    rt_attr: object,
+    st_fn: ast.FunctionDef,
+    issues: list[str],
+) -> None:
+    decs = _stub_decorator_names(st_fn)
+    if "property" in decs:
+        if not isinstance(rt_attr, (types.GetSetDescriptorType, property)):
+            issues.append(f"{cname}.{mname}: stub declares @property, runtime is {type(rt_attr).__name__}")
+    elif "staticmethod" in decs:
+        if not isinstance(rt_attr, staticmethod):
+            issues.append(f"{cname}.{mname}: stub declares @staticmethod, runtime is {type(rt_attr).__name__}")
+        elif (rt_p := _runtime_params(getattr(rt_cls, mname))) != (st_p := _stub_params(st_fn)):
+            issues.append(f"{cname}.{mname}: runtime={rt_p} != stub={st_p}")
+    elif "classmethod" in decs:
+        if not isinstance(rt_attr, (classmethod, types.ClassMethodDescriptorType)):
+            issues.append(f"{cname}.{mname}: stub declares @classmethod, runtime is {type(rt_attr).__name__}")
+        elif (rt_p := _runtime_params(getattr(rt_cls, mname))) != (
+            st_p := _stub_params(st_fn, strip_first="cls")
+        ):
+            issues.append(f"{cname}.{mname}: runtime={rt_p} != stub={st_p}")
+    elif isinstance(
+        rt_attr, (types.GetSetDescriptorType, property, staticmethod, classmethod, types.ClassMethodDescriptorType)
+    ):
+        issues.append(f"{cname}.{mname}: stub declares method, runtime is {type(rt_attr).__name__}")
+    elif (rt_p := _runtime_params(rt_attr, strip_first="self")) != (
+        st_p := _stub_params(st_fn, strip_first="self")
+    ):
+        issues.append(f"{cname}.{mname}: runtime={rt_p} != stub={st_p}")
+
+
+def _check_core_ffi_class(cname: str, rt_cls: type[object], st_cls: ast.ClassDef, issues: list[str]) -> None:
+    st_defs = {item.name: item for item in st_cls.body if isinstance(item, ast.FunctionDef)}
+    st_init = st_defs.get("__init__")
+    rt_init = _runtime_params(rt_cls)
+    has_rt_ctor = "__new__" in rt_cls.__dict__ or "__init__" in rt_cls.__dict__
+    if st_init is not None:
+        if not has_rt_ctor and not issubclass(rt_cls, BaseException):
+            issues.append(f"{cname}.__init__: stub declares constructor, but runtime class is not constructible")
+        elif rt_init != (st_p := _stub_params(st_init, strip_first="self")):
+            issues.append(f"{cname}.__init__: runtime={rt_init} != stub={st_p}")
+    elif has_rt_ctor and not issubclass(rt_cls, BaseException):
+        issues.append(f"{cname}.__init__: runtime constructor params {rt_init} missing from stub")
+
+    for dunder in sorted(k for k in st_defs if k.startswith("__") and k != "__init__"):
+        if not hasattr(rt_cls, dunder):
+            issues.append(f"{cname}.{dunder}: declared in stub but missing at runtime")
+        elif (rt_p := _runtime_params(getattr(rt_cls, dunder), strip_first="self")) != (
+            st_p := _stub_params(st_defs[dunder], strip_first="self")
+        ):
+            issues.append(f"{cname}.{dunder}: runtime={rt_p} != stub={st_p}")
+
+    st_members = {k: v for k, v in st_defs.items() if not k.startswith("_")}
+    rt_members = {k: v for k, v in rt_cls.__dict__.items() if not k.startswith("_")}
+    if set(rt_members) != set(st_members):
+        issues.append(
+            f"{cname} members mismatch: missing_in_stub={sorted(set(rt_members) - set(st_members))}, "
+            f"extra_in_stub={sorted(set(st_members) - set(rt_members))}"
+        )
+
+    for mname in sorted(set(rt_members) & set(st_members)):
+        _check_core_ffi_member(cname, mname, rt_cls, rt_members[mname], st_members[mname], issues)
+
+
+def _stub_top_level_consts(tree: ast.Module) -> set[str]:
+    out: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and not stmt.target.id.startswith("_"):
+            out.add(stmt.target.id)
+        elif isinstance(stmt, ast.Assign):
+            out.update(t.id for t in stmt.targets if isinstance(t, ast.Name) and not t.id.startswith("_"))
+    return out
+
+
+def _check_core_ffi_stub(core_mod: object, stub_source: str) -> list[str]:
+    """Compare runtime PyO3 extension module attributes/signatures against `_core.pyi` AST."""
+    tree = ast.parse(stub_source, filename="_core.pyi")
+    stub_classes = {s.name: s for s in tree.body if isinstance(s, ast.ClassDef) and not s.name.startswith("_")}
+    stub_funcs = {s.name: s for s in tree.body if isinstance(s, ast.FunctionDef) and not s.name.startswith("_")}
+    stub_consts = _stub_top_level_consts(tree)
+
+    rt_classes: dict[str, type[object]] = {}
+    rt_funcs: dict[str, object] = {}
+    rt_consts: set[str] = set()
+    for name in sorted(dir(core_mod)):
+        if name.startswith("_"):
+            continue
+        obj = getattr(core_mod, name)
+        if inspect.isclass(obj):
+            rt_classes[name] = obj
+        elif callable(obj):
+            rt_funcs[name] = obj
+        else:
+            rt_consts.add(name)
+
+    issues: list[str] = []
+    if set(rt_classes) != set(stub_classes):
+        issues.append(
+            f"top-level classes mismatch: missing_in_stub={sorted(set(rt_classes) - set(stub_classes))}, "
+            f"extra_in_stub={sorted(set(stub_classes) - set(rt_classes))}"
+        )
+    if set(rt_funcs) != set(stub_funcs):
+        issues.append(
+            f"top-level functions mismatch: missing_in_stub={sorted(set(rt_funcs) - set(stub_funcs))}, "
+            f"extra_in_stub={sorted(set(stub_funcs) - set(rt_funcs))}"
+        )
+    if rt_consts != stub_consts:
+        issues.append(
+            f"top-level constants mismatch: missing_in_stub={sorted(rt_consts - stub_consts)}, "
+            f"extra_in_stub={sorted(stub_consts - rt_consts)}"
+        )
+
+    for fname in sorted(set(rt_funcs) & set(stub_funcs)):
+        rt_p = _runtime_params(rt_funcs[fname])
+        st_p = _stub_params(stub_funcs[fname])
+        if rt_p != st_p:
+            issues.append(f"function {fname}: runtime={rt_p} != stub={st_p}")
+
+    for cname in sorted(set(rt_classes) & set(stub_classes)):
+        _check_core_ffi_class(cname, rt_classes[cname], stub_classes[cname], issues)
+    return issues
+
+
+def test_core_ffi_matches_pyi_stub() -> None:
+    """Verify compiled PyO3 `piper_loader._core` matches `src/piper_loader/_core.pyi`."""
+    # Negative self-test proving missing members, kind/ctor/kwonly/vararg/dunder/const drift fail.
+    fake_mod = types.SimpleNamespace(
+        MAGIC=42,
+        top_fn=lambda x, y=1: None,
+        kw_fn=lambda x, y=1: None,
+        Widget=type(
+            "Widget",
+            (),
+            {
+                "__init__": lambda self, alpha: None,
+                "__len__": lambda self: 0,
+                "size": property(lambda self: 0),
+                "make": staticmethod(lambda count=2: None),
+                "from_cfg": classmethod(lambda cls, cfg: None),
+                "run": lambda self, tensor_slice: None,
+            },
         ),
-        frozenset({"ok", "stale_dep"}),
-        synth_violations,
+        Opaque=type("Opaque", (), {}),
+        ZeroCtor=type("ZeroCtor", (), {"__init__": lambda self: None}),
     )
-    assert any("disallowed internal import 'sub/forbidden'" in v for v in synth_violations)
-    assert any("stale allowed internal import 'stale_dep'" in v for v in synth_violations)
-    assert any("private external module import 'torch._dynamo'" in v for v in synth_violations)
-    assert any("private external attribute access torch.'_lazy_init'" in v for v in synth_violations)
-    assert any("private external attribute access torch.'_cdata'" in v for v in synth_violations)
-    assert any("private external attribute access torch.'_dynamo'" in v for v in synth_violations)
-    assert any("private external attribute access piper_kernels.cache.'_internal'" in v for v in synth_violations)
-    assert any("private external attribute access piper_kernels.cache.'_priv'" in v for v in synth_violations)
-    assert not any("__version__" in v for v in synth_violations)
-    assert not any("'hip'" in v for v in synth_violations)
-    assert sum("deferred non-top-level import" in v for v in synth_violations) == 2
-    assert sum("disallowed dynamic import" in v for v in synth_violations) == 4
-
-    py_files = sorted(PKG_DIR.rglob("*.py"))
-    discovered = {p.relative_to(PKG_DIR).with_suffix("").as_posix() for p in py_files}
-    assert discovered == set(ALLOWED_INTERNAL_IMPORTS), (
-        f"Module list changed; update ALLOWED_INTERNAL_IMPORTS in {__file__}: "
-        f"added={sorted(discovered - set(ALLOWED_INTERNAL_IMPORTS))}, "
-        f"removed={sorted(set(ALLOWED_INTERNAL_IMPORTS) - discovered)}"
+    drifted_stub = textwrap.dedent(
+        """
+        def top_fn(x: int, z: int = 1) -> None: ...
+        def kw_fn(x: int, *, y: int = 1) -> None: ...
+        class Widget:
+            def __init__(self, beta: int) -> None: ...
+            def __len__(self, extra: int) -> int: ...
+            def size(self) -> int: ...
+            @staticmethod
+            def make(count: int) -> None: ...
+            @classmethod
+            def from_cfg(cls, *args: object) -> None: ...
+            def run(self, slice: object) -> None: ...
+            def ghost(self) -> None: ...
+        class Opaque:
+            def __init__(self) -> None: ...
+        class ZeroCtor: ...
+        """
     )
+    drift = _check_core_ffi_stub(fake_mod, drifted_stub)
+    assert any("missing_in_stub=['MAGIC']" in e for e in drift), drift
+    assert any("function top_fn" in e for e in drift), drift
+    assert any("function kw_fn" in e for e in drift), drift
+    assert any("Widget.__init__" in e for e in drift), drift
+    assert any("Widget.__len__" in e for e in drift), drift
+    assert any("Widget.size: stub declares method" in e for e in drift), drift
+    assert any("Widget.make" in e for e in drift), drift
+    assert any("Widget.from_cfg" in e for e in drift), drift
+    assert any("Widget.run" in e for e in drift), drift
+    assert any("extra_in_stub=['ghost']" in e for e in drift), drift
+    assert any("Opaque.__init__: stub declares constructor" in e for e in drift), drift
+    assert any("ZeroCtor.__init__: runtime constructor params" in e for e in drift), drift
 
-    violations: list[str] = []
-    for path in py_files:
-        mod = path.relative_to(PKG_DIR).with_suffix("").as_posix()
-        _check_module_imports(mod, path.read_text(encoding="utf-8"), ALLOWED_INTERNAL_IMPORTS[mod], violations)
+    stub_path = PKG_DIR / "_core.pyi"
+    issues = _check_core_ffi_stub(_core, stub_path.read_text(encoding="utf-8"))
+    assert not issues, "PyO3 _core <-> _core.pyi stub drift:\n" + "\n".join(issues)
 
-    assert not violations, "Architecture boundary violations:\n" + "\n".join(violations)
+
+def test_architecture_manifest_and_doc_are_satisfied() -> None:
+    """Enforce `architecture.toml` across Rust + Python and verify `ARCHITECTURE.md` is in sync."""
+    analysis = check_architecture.analyze_architecture(REPO_ROOT)
+    assert not analysis.violations, "Architecture guardrail violations:\n" + "\n".join(analysis.violations)
+
+    doc_path = REPO_ROOT / analysis.manifest.doc_path
+    assert doc_path.is_file(), f"Missing generated {analysis.manifest.doc_path}"
+    expected = check_architecture.render_architecture_doc(analysis)
+    actual = doc_path.read_text(encoding="utf-8")
+    assert actual == expected, (
+        f"{analysis.manifest.doc_path} is out of date; run: "
+        "uv run --no-sync python tools/check_architecture.py --write-doc"
+    )
+    report = check_architecture.format_report(analysis)
+    assert "Unified Rust + Python Architecture Scorecard" in report
+
+
+def _write_tree(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(content).lstrip("\n"), encoding="utf-8", newline="\n")
+
+
+def _base_synthetic_repo(root: Path, manifest_toml: str, extra: dict[str, str] | None = None) -> Path:
+    files: dict[str, str] = {
+        "architecture.toml": manifest_toml,
+        "src/demo/__init__.py": "from .api import run\n__all__ = ['run']\n",
+        "src/demo/api.py": (
+            "from . import _core\n"
+            "from .prim import helper\n"
+            "class Facade:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._raw = _core\n"
+            "    def ok_ffi(self, x: int) -> int:\n"
+            "        return self._raw.ping(x)\n"
+            "def run(x: int) -> int:\n"
+            "    return helper(x) + 1\n"
+        ),
+        "src/demo/prim.py": "def helper(x: int) -> int:\n    return x\n",
+        "src/demo/_core.pyi": "def ping(x: int) -> int: ...\n",
+        "src/lib.rs": "use piper_loader_core::{ExportedErr, store};\n",
+        "crates/core/src/lib.rs": (
+            "pub mod err;\n"
+            "pub mod store;\n"
+            "pub use self::err::CoreErr as ExportedErr;\n"
+            "#[cfg(test)]\n"
+            "pub(crate) fn test_only() { let _ = crate::store::a::X; }\n"
+        ),
+        "crates/core/src/err.rs": (
+            "pub struct CoreErr;\n"
+            "mod inner {\n"
+            "    use super::CoreErr;\n"
+            "    pub fn _keep() -> CoreErr { CoreErr }\n"
+            "}\n"
+        ),
+        "crates/core/src/store/mod.rs": (
+            "pub mod a;\n"
+            "pub mod b;\n"
+            "#[cfg(test)]\n"
+            "mod tests;\n"
+            "use crate::err::CoreErr;\n"
+        ),
+        "crates/core/src/store/a.rs": (
+            "pub const X: char = '\"';\n"
+            "const S: &str = \"crate::err::fake\";\n"
+            "const R: &str = r#\"crate::err::raw\"#;\n"
+            "#[cfg(test)]\n"
+            "const TEST_ARR: [u8; 2] = [0; 2];\n"
+            "#[cfg(test)]\n"
+            "const TEST_EXPR: usize = { 1 } + crate::store::b::Y;\n"
+            "#[cfg(test)]\n"
+            "mod tests { use super::b; }\n"
+        ),
+        "crates/core/src/store/b/mod.rs": "pub mod leaf;\npub mod other;\npub const Y: usize = 1;\nuse super::a::X;\n",
+        "crates/core/src/store/b/leaf.rs": "pub const L: usize = 1;\n",
+        "crates/core/src/store/b/other.rs": "use super::leaf::L;\n",
+        "crates/core/src/store/tests.rs": "use super::b;\n",
+    }
+    if extra:
+        files.update(extra)
+    _write_tree(root, files)
+    return root / "architecture.toml"
+
+
+_BASE_MANIFEST = """
+doc_path = "ARCHITECTURE.md"
+python_root = "src/demo"
+rust_core_root = "crates/core/src"
+rust_ffi_entry = "src/lib.rs"
+
+[layers]
+order = ["py_api", "py_prim", "ffi", "rs_rt", "rs_prim"]
+
+[metrics]
+max_components = 7
+max_diagram_edges = 10
+max_import_chain_depth = 6
+max_behavioral_inheritance_depth = 1
+max_file_loc = 50
+
+[policy]
+forbidden_external_private_prefixes = ["piper_kernels", "torch"]
+passthrough_exempt_targets = ["_core", "self._raw"]
+
+[seams]
+registered = []
+
+[components.py_init]
+path = "src/demo/__init__.py"
+layer = "py_api"
+tier = 2
+owns = "init"
+deps = ["py_api"]
+
+[components.py_api]
+path = "src/demo/api.py"
+layer = "py_api"
+tier = 2
+owns = "api"
+deps = ["ffi_core", "py_prim"]
+
+[components.py_prim]
+path = "src/demo/prim.py"
+layer = "py_prim"
+tier = 1
+owns = "prim"
+
+[components.ffi_core]
+paths = ["src/lib.rs", "src/demo/_core.pyi"]
+layer = "ffi"
+tier = 1
+owns = "ffi"
+deps = ["rs_err", "rs_store"]
+
+[components.rs_store]
+path = "crates/core/src/store"
+layer = "rs_rt"
+tier = 1
+owns = "store"
+deps = ["rs_err"]
+
+[components.rs_err]
+path = "crates/core/src/err.rs"
+layer = "rs_prim"
+tier = 1
+owns = "err"
+
+[debt]
+passthrough_callables = []
+
+[debt.file_loc]
+"""
+
+
+def test_architecture_checker_rejects_violations(tmp_path: Path) -> None:
+    """Negative and lifecycle tests for every rule enforced by `tools/check_architecture.py`."""
+    # 1. Baseline unified Rust + Python synthetic repo passes and CLI --write-doc / --check-doc work.
+    ok_root = tmp_path / "ok"
+    ok_manifest = _base_synthetic_repo(ok_root, _BASE_MANIFEST)
+    assert check_architecture.analyze_architecture(ok_root, ok_manifest).violations == ()
+    assert check_architecture.main(["--manifest", str(ok_manifest), "--check-doc"]) == 1
+    assert check_architecture.main(["--manifest", str(ok_manifest), "--write-doc", "--report"]) == 0
+    assert check_architecture.main(["--manifest", str(ok_manifest), "--check-doc"]) == 0
+
+    # 2. Invalid schema raises ValueError.
+    bad_schema = tmp_path / "bad_schema.toml"
+    bad_schema.write_text("extra_key = 1\n" + _BASE_MANIFEST, encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown keys"):
+        check_architecture.load_manifest(bad_schema)
+
+    # 3. Rust + Python DAG violations, unregistered files, sibling cycles, deferred/dynamic/private attrs,
+    #    unregistered seams, inheritance depth, pure pass-throughs, file LOC, and stale debt entries.
+    bad_root = tmp_path / "bad"
+    bad_manifest_text = (
+        _BASE_MANIFEST.replace("registered = []", 'registered = ["demo.prim:StaleSeam"]')
+        .replace("passthrough_callables = []", 'passthrough_callables = ["demo.api:gone"]')
+        .replace(
+            "[debt.file_loc]",
+            '[debt.file_loc]\n"src/demo/prim.py" = 60\n"src/demo/api.py" = 60\n"src/demo/missing.py" = 60',
+        )
+        .replace('deps = ["rs_err"]', 'deps = ["rs_err", "py_prim"]')
+        .replace("max_components = 7", "max_components = 5")
+        .replace("max_diagram_edges = 10", "max_diagram_edges = 2")
+        .replace("max_import_chain_depth = 6", "max_import_chain_depth = 2")
+    )
+    bad_manifest = _base_synthetic_repo(
+        bad_root,
+        bad_manifest_text,
+        extra={
+            "src/demo/orphan.py": "X = 1\n",
+            "crates/core/src/orphan.rs": "pub const Y: u8 = 1;\n",
+            "src/demo/prim.py": (
+                "import builtins\n"
+                "import importlib as il\n"
+                "import torch as t\n"
+                "import torch.cuda\n"
+                "from abc import ABC\n"
+                "from dataclasses import dataclass\n"
+                "from piper_kernels import cache as pk_cache\n"
+                "from torch._dynamo import config\n"
+                "from typing import Protocol\n"
+                "from .api import Facade\n"
+                "class UnregProto(Protocol):\n"
+                "    def f(self) -> None: ...\n"
+                "class UnregAbc(ABC): pass\n"
+                "class Base: pass\n"
+                "class Mid(Base): pass\n"
+                "class Deep(Mid): pass\n"
+                "@dataclass\n"
+                "class DataA: x: int\n"
+                "@dataclass\n"
+                "class DataB(DataA): y: int\n"
+                "@dataclass\n"
+                "class DataC(DataB): z: int\n"
+                "class Proxy:\n"
+                "    def __init__(self, inner: Base) -> None:\n"
+                "        self._inner = inner\n"
+                "    def bad_proxy(self, x: int) -> int:\n"
+                "        return self._inner.work(x)\n"
+                "def bad_fn(x: int) -> int:\n"
+                "    return helper(x)\n"
+                "def helper(x: int) -> int:\n"
+                "    from . import _core\n"
+                "    imp = __import__\n"
+                "    _ = (\n"
+                "        il.import_module('x'),\n"
+                "        imp('y'),\n"
+                "        t.cuda._lazy_init,\n"
+                "        torch.empty(1)._cdata,\n"
+                "        getattr(t, '_dynamo', None),\n"
+                "        builtins.getattr(t, '_hidden', None),\n"
+                "        hasattr(pk_cache, '_internal'),\n"
+                "        pk_cache._priv,\n"
+                "        t.__version__,\n"
+                "        getattr(t.version, 'hip', None),\n"
+                "    )\n"
+                "    return x\n"
+                + "\n".join(f"C_{i} = {i}" for i in range(20))
+                + "\n"
+            ),
+            # Introduce a Rust `super::` crate-root upward edge + top-level and nested sibling cycles.
+            "crates/core/src/err.rs": "use super::store::a::X;\npub struct CoreErr;\n",
+            "crates/core/src/store/a.rs": "use crate::{store::b::Y};\npub const X: u8 = 1;\n",
+            "crates/core/src/store/b/leaf.rs": "use super::other;\npub const L: usize = 1;\n",
+        },
+    )
+    bad = check_architecture.analyze_architecture(bad_root, bad_manifest)
+    v = bad.violations
+    expected_substrings = (
+        "unregistered source file (add to architecture.toml): src/demo/orphan.py",
+        "unregistered source file (add to architecture.toml): crates/core/src/orphan.rs",
+        "disallowed dependency py_prim -> py_api",
+        "upward layer dependency py_prim (py_prim) -> py_api (py_api)",
+        "disallowed dependency rs_err -> rs_store",
+        "cyclic component dependency",
+        "cyclic internal Rust submodule dependency in 'rs_store' (store):",
+        "cyclic internal Rust submodule dependency in 'rs_store' (store::b):",
+        "manifest: upward layer dependency rs_store (rs_rt) -> py_prim (py_prim)",
+        "manifest: stale dependency 'py_prim' on component 'rs_store'",
+        "deferred non-top-level import",
+        "disallowed dynamic import",
+        "private external module import 'torch._dynamo'",
+        "private external attribute access torch.'_lazy_init'",
+        "private external attribute access torch.'_cdata'",
+        "getattr(torch, '_dynamo')",
+        "getattr(torch, '_hidden')",
+        "hasattr(piper_kernels.cache, '_internal')",
+        "piper_kernels.cache.'_priv'",
+        "unregistered Protocol/ABC seam: demo.prim:UnregProto",
+        "unregistered Protocol/ABC seam: demo.prim:UnregAbc",
+        "manifest: stale [seams] entry: demo.prim:StaleSeam",
+        "max_behavioral_inheritance_depth exceeded (2 > 1): demo.prim:Deep",
+        "pure pass-through callable: demo.prim:Proxy.bad_proxy",
+        "pure pass-through callable: demo.prim:bad_fn",
+        "manifest: stale [debt].passthrough_callables 'demo.api:gone'",
+        "max_file_loc exceeded",
+        "manifest: stale [debt.file_loc] 'src/demo/api.py'",
+        "manifest: stale [debt.file_loc] missing file 'src/demo/missing.py'",
+        "max_components exceeded (6 > 5)",
+        "max_diagram_edges exceeded",
+        "max_import_chain_depth exceeded",
+    )
+    for needle in expected_substrings:
+        assert any(needle in e for e in v), f"Missing {needle!r} in {v}"
+    for exempt in ("__version__", "'hip'", "DataC", "ok_ffi"):
+        assert not any(exempt in e for e in v), f"Unexpected {exempt!r} in {v}"
+    assert check_architecture.main(["--manifest", str(bad_manifest)]) == 1
 
 
 _FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars", "atexit"})

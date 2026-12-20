@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use crate::error::{LoaderError, Result};
 use crate::host_memory::align_up;
 use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
-use crate::safetensors::{FileFingerprint, SliceLayout, open_regular_file};
+use crate::safetensors::{FileFingerprint, SliceLayout, TensorSlice, open_regular_file};
 
 pub(crate) const DIRECT_ALIGNMENT: usize = 4096;
 pub(crate) const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
@@ -797,6 +797,70 @@ pub(crate) fn pread_exact(file: &File, offset: u64, dst: &mut [u8]) -> Result<()
         )));
     }
     Ok(())
+}
+
+impl TensorSlice {
+    /// Read this slice's exact bytes into a new CPU buffer after verifying file identity.
+    #[cfg(test)]
+    pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
+        self.read_bytes_bounded(None)
+    }
+
+    /// Read this slice's exact bytes, rejecting slices exceeding `max_bytes`
+    /// before touching disk or allocating the destination buffer.
+    pub fn read_bytes_bounded(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
+        if let Some(limit) = max_bytes
+            && self.nbytes > limit
+        {
+            return Err(LoaderError::InvalidArgument(format!(
+                "slice byte size ({}) exceeds max_bytes limit ({limit})",
+                self.nbytes
+            )));
+        }
+        let nbytes = usize::try_from(self.nbytes).map_err(|_| {
+            LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+        })?;
+        if nbytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "slice nbytes exceeds isize::MAX".into(),
+            ));
+        }
+        let segs = self.segments.as_ref();
+        if segs.is_empty() {
+            return Err(LoaderError::InvalidArgument(
+                "empty TensorSlice segments".into(),
+            ));
+        }
+        let mut reads = Vec::with_capacity(segs.len());
+        let mut dst_off = 0usize;
+        for seg in segs {
+            let seg_len = usize::try_from(seg.nbytes).map_err(|_| {
+                LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+            })?;
+            let next_off = dst_off.checked_add(seg_len).ok_or_else(|| {
+                LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
+            })?;
+            if next_off > nbytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "segment byte sum ({next_off}) exceeds slice nbytes ({nbytes})"
+                )));
+            }
+            if seg_len > 0 {
+                reads.push((seg.fp.as_ref(), &seg.layout, 0, dst_off, seg_len, true));
+            }
+            dst_off = next_off;
+        }
+        if dst_off != nbytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "segment byte sum ({dst_off}) != slice nbytes ({nbytes})"
+            )));
+        }
+        let mut buf = vec![0u8; nbytes];
+        if !reads.is_empty() {
+            DirectFileReader::new(false).read_scatter_ranges(&mut buf, &reads)?;
+        }
+        Ok(buf)
+    }
 }
 
 #[cfg(test)]

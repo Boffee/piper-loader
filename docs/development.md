@@ -17,9 +17,12 @@ MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-permissive-provenance" cargo +nightly
 # Build Python extension and run CPU checks
 uv sync --dev
 uv run maturin develop --release
+uv run --no-sync python tools/check_architecture.py --check-doc
 uv run ruff check .
 uv run pyright
 uv run pytest tests -q
+# Regenerate ARCHITECTURE.md or inspect the Rust + Python architecture X-Ray:
+# uv run --no-sync python tools/check_architecture.py --write-doc --report
 # Regenerate tests/public_api_snapshot.txt after intentional public API changes:
 # UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py
 
@@ -38,13 +41,20 @@ cargo audit --deny yanked
 ```
 
 - **Pre-commit & guardrails:** `uvx pre-commit install` enables local
-  `cargo fmt`, Ruff, Pyright, and `tests/test_architecture.py` hooks from
+  `cargo fmt`, `tools/check_architecture.py --check-doc`, Ruff, Pyright, and
+  `tests/test_architecture.py` hooks from
   [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) without rebuilding
-  `_core` on commit. `tests/test_architecture.py` enforces the public API
-  snapshot, closed-world acyclic module DAG (with stale-edge ratcheting and
-  zero deferred/dynamic imports), Python hygiene AST rules, and doc hygiene
-  (links, heading anchors, fenced Python blocks, `piper_loader.*` refs, and
-  referenced repo paths).
+  `_core` on commit. `tools/check_architecture.py` enforces
+  [`architecture.toml`](../architecture.toml) across both Rust and Python
+  (closed-world ownership, default-deny acyclic DAG with stale-edge ratcheting,
+  Rust submodule cycle checks, deferred/dynamic/private-external import walls,
+  registered `Protocol`/`ABC` seams, behavioral inheritance depth, pure
+  pass-through ban, and ratcheted file-LOC ceilings) and keeps
+  [`ARCHITECTURE.md`](../ARCHITECTURE.md) in sync. `tests/test_architecture.py`
+  additionally enforces the public API snapshot, compiled `_core` ↔ `_core.pyi`
+  FFI signature parity, Python hygiene AST rules, and doc hygiene (links,
+  heading anchors, fenced Python blocks, `piper_loader.*` refs, and referenced
+  repo paths).
 - **Inner loop vs. outer gate:** iterate on targeted `cargo test` / `pytest`
   cases, then run the full Rust + Python suite once before finishing (for
   doc-only changes, run `tests/test_architecture.py` instead of full runtime
@@ -65,18 +75,15 @@ cargo audit --deny yanked
 
 ## Architecture
 
-| Subsystem | Tier | Owns | Main source |
-|---|---|---|---|
-| Checkpoint indexing | 1 | Handle-free `.safetensors` single/sharded parsing, bounds/fingerprint checks, metadata-only slicing/reshaping, and `piper_quantization` v3 folding/export | `crates/piper-loader-core/src/safetensors.rs`, `src/piper_loader/checkpoint.py` |
-| Direct I/O & host memory | 1 | `O_DIRECT`/`FILE_FLAG_NO_BUFFERING` I/O pool, async page I/O, multi-table NVMe `RowStore` + row cache, aligned host chunks, and OS/cgroup/WDDM budget probing | `crates/piper-loader-core/src/{direct_io,async_page_io,io_pool,row_cache,row_store,host_memory}.rs` |
-| GPU FFI & sync | 1 | Dynamic `cudart`/`amdhip64` loader, `TicketRing`, P2P enablement, RAII `MappedHostBuffer`, and `FakeGpuRuntime` | `crates/piper-loader-core/src/{gpu_ffi,ticket_ring}.rs` |
-| Unified 3-tier host store | 1 | Shared pinned/pageable/NVMe `HostStore` (frequency-gated chunk arena, sticky I/O ring, per-device `TicketRing`s, `MailboxStager`, and `HostStateMap`) and internal staging helpers | `crates/piper-loader-core/src/host_store/`, `src/piper_loader/{host_store,_staging}.py` |
-| PyO3 extension | 1 | GIL-released Rust↔Python boundary (`_core`) and type stubs | `src/lib.rs`, `src/piper_loader/_core.pyi` |
-| Unified model loader | 2 | `ModelLoader` resident weights plus whole-block, GPU-indexed slice, and row-table streaming over `HostStore` and `RowStore` | `src/piper_loader/{model_loader,_blocks,_slices,_tables}.py` |
-| Runtime state cache & packing | 2 | Exclusive read/write `StateCache` over GPU VRAM + `HostStore` and shared 64B-aligned record packing | `src/piper_loader/{_packing,state_cache}.py` |
-| Quantized & adapters | 2 | `piper-kernels` `QuantizedWeight` transcoding bridge and online multi-LoRA / delta / complete-value merge | `src/piper_loader/{_quantized,adapters,_adapters}.py` |
-| Multi-GPU collectives | 2 | `CollectiveGroup` P2P/`host_mapped` allocation, warmup, WDDM flush, and poison/reset lifecycle | `src/piper_loader/collectives.py` |
-| Tests | 3 | Deterministic CPU (`FakeGpuRuntime`) and live CUDA/ROCm GPU contract suites | `tests/test_*.py` |
+The unified Rust + Python dependency DAG, subsystem ownership table, and
+structural ceilings live in [`ARCHITECTURE.md`](../ARCHITECTURE.md),
+auto-generated from [`architecture.toml`](../architecture.toml). After adding,
+moving, or re-wiring modules across `src/piper_loader/`, `src/lib.rs`, or
+`crates/piper-loader-core/src/`, update `architecture.toml` and regenerate:
+
+```bash
+uv run --no-sync python tools/check_architecture.py --write-doc --report
+```
 
 ## Naming vocabulary
 
@@ -96,7 +103,8 @@ review logs out of repo docs.
 |---|---|
 | [README.md](../README.md) | Caller-facing overview, capabilities, quick dev commands |
 | [AGENTS.md](../AGENTS.md) | Containment tiers, design rules, non-obvious invariants, workflow/validation policy |
-| `docs/development.md` | Setup/validation commands, subsystem table, naming rules, test mechanics, review criteria, commit/release rules |
+| [architecture.toml](../architecture.toml) → [ARCHITECTURE.md](../ARCHITECTURE.md) | Unified Rust + Python component ownership, layered DAG, structural ceilings, generated diagram/table |
+| `docs/development.md` | Setup/validation commands, naming rules, test mechanics, review criteria, commit/release rules |
 | [CHANGELOG.md](../CHANGELOG.md) | Caller-observable changes under `## [Unreleased]` and tagged releases |
 | Rust & Python docstrings | Internal symbol contracts, safety preconditions, lock/lifetime rules |
 
