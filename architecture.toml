@@ -1,7 +1,7 @@
 # Executable architecture manifest for Piper Loader (unified Rust + Python DAG).
 #
 # Single source of truth for:
-#   1. Closed-world module ownership across src/piper_loader/, src/lib.rs, and Rust core
+#   1. Closed-world module ownership across src/piper_loader/, src/*.rs, and Rust core
 #   2. Default-deny, strictly acyclic layered DAG with automatic stale-edge ratcheting
 #   3. Structural ceilings (chain depth, seams, inheritance, pass-throughs, file LOC)
 #   4. Auto-generated ARCHITECTURE.md (`uv run --no-sync python tools/check_architecture.py --write-doc`)
@@ -9,7 +9,7 @@
 doc_path = "ARCHITECTURE.md"
 python_root = "src/piper_loader"
 rust_core_root = "crates/piper-loader-core/src"
-rust_ffi_entry = "src/lib.rs"
+rust_ffi_root = "src"
 
 [layers]
 # Strict top-to-bottom dependency rank spanning Python API -> PyO3 FFI -> Rust primitives.
@@ -172,7 +172,16 @@ owns = "Shared 64B-aligned record packing, target installation, and boundary val
 # --- Layer: ffi_boundary ------------------------------------------------------
 
 [components.ffi_core]
-paths = ["src/lib.rs", "src/piper_loader/_core.pyi"]
+paths = [
+    "src/gpu.rs",
+    "src/guards.rs",
+    "src/host_store.rs",
+    "src/lib.rs",
+    "src/mailbox.rs",
+    "src/piper_loader/_core.pyi",
+    "src/row_store.rs",
+    "src/safetensors.rs",
+]
 layer = "ffi_boundary"
 tier = 1
 owns = "GIL-released PyO3 Rust <-> Python extension (_core) and type stubs"
@@ -305,7 +314,6 @@ passthrough_callables = []
 "crates/piper-loader-core/src/host_store/ram_cache.rs" = 2400
 "crates/piper-loader-core/src/row_store.rs" = 1050
 "crates/piper-loader-core/src/safetensors.rs" = 2200
-"src/lib.rs" = 1700
 "src/piper_loader/_blocks.py" = 1350
 "src/piper_loader/_slices.py" = 1500
 "src/piper_loader/_tables.py" = 1300

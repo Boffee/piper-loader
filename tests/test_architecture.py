@@ -10,7 +10,7 @@ import re
 import textwrap
 import types
 import typing
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -1033,7 +1033,7 @@ _BASE_MANIFEST = """
 doc_path = "ARCHITECTURE.md"
 python_root = "src/demo"
 rust_core_root = "crates/core/src"
-rust_ffi_entry = "src/lib.rs"
+rust_ffi_root = "src"
 
 [layers]
 order = ["py_api", "py_prim", "ffi", "rs_rt", "rs_prim"]
@@ -1265,6 +1265,84 @@ def test_architecture_checker_resolves_rust_crate_root_reexports(
         "cyclic component dependency: rs_err -> rs_store -> rs_err",
     ):
         assert any(needle in e for e in v), f"Missing {needle!r} in {v}"
+
+
+def test_architecture_checker_multifile_ffi_rust_tests_dir_and_py_intra_cycles(tmp_path: Path) -> None:
+    """Enforce multi-file FFI crates, ignore Rust `tests/` subdirs, and catch intra-component Py cycles."""
+    manifest_text = (
+        _BASE_MANIFEST.replace(
+            'path = "src/demo/prim.py"',
+            'paths = ["src/demo/prim.py", "src/demo/prim_b.py", "src/demo/sub"]',
+        )
+        .replace(
+            'paths = ["src/lib.rs", "src/demo/_core.pyi"]',
+            'paths = ["src/lib.rs", "src/ffi_a.rs", "src/ffi_b.rs", "src/sub", "src/demo/_core.pyi"]',
+        )
+        .replace('deps = ["rs_err", "rs_store"]', 'deps = ["rs_err"]')
+    )
+    root = tmp_path / "full"
+    manifest = _base_synthetic_repo(
+        root,
+        manifest_text,
+        extra={
+            # Multi-file FFI crate: unregistered orphan, undeclared/external mod, nested submod cycle,
+            # disallowed core edge in submodule, top-level a <-> b cycle, and ignored FFI tests/ dir.
+            "src/lib.rs": (
+                "mod ffi_a;\nmod ffi_b;\nmod sub;\nmod external_only;\n"
+                "#[cfg(test)]\nmod tests;\nuse piper_loader_core::ExportedErr;\n"
+            ),
+            "src/ffi_a.rs": "use crate::ffi_b::B;\nuse piper_loader_core::store;\npub const A: u8 = 1;\n",
+            "src/ffi_b.rs": "use super::ffi_a::A;\npub const B: u8 = 2;\n",
+            "src/sub/mod.rs": "pub mod x;\npub mod y;\n",
+            "src/sub/x.rs": "use super::y::Y;\npub const X: u8 = 1;\n",
+            "src/sub/y.rs": "use crate::sub::x::X;\npub const Y: u8 = 2;\n",
+            "src/ffi_orphan.rs": "pub const Z: u8 = 0;\n",
+            "src/tests/ignored.rs": "use piper_loader_core::store;\n",
+            # Rust `tests/` subdirectory under core must be ignored as non-production test code.
+            "crates/core/src/store/tests/extra.rs": (
+                "use crate::err::CoreErr;\n" + "\n".join(f"const T_{i}: u8 = {i};" for i in range(60)) + "\n"
+            ),
+            # Intra-component Python cycles: flat sibling cycle + subpackage `from ..sub import b` cycle.
+            "src/demo/prim.py": "from .prim_b import other\ndef helper(x: int) -> int:\n    return other(x) + 1\n",
+            "src/demo/prim_b.py": "from .prim import helper\ndef other(x: int) -> int:\n    return x\n",
+            "src/demo/sub/__init__.py": "",
+            "src/demo/sub/a.py": "from ..sub import b\ndef fa() -> int:\n    return b.fb()\n",
+            "src/demo/sub/b.py": "from .a import fa\ndef fb() -> int:\n    return fa()\n",
+        },
+    )
+    v = check_architecture.analyze_architecture(root, manifest).violations
+    for needle in (
+        "unregistered source file (add to architecture.toml): src/ffi_orphan.rs",
+        "unregistered Rust module declared in src/lib.rs: external_only",
+        "disallowed dependency ffi_core -> rs_store: src/ffi_a.rs",
+        "cyclic internal Rust submodule dependency in 'ffi_core' (ffi_core): ffi_a -> ffi_b -> ffi_a",
+        "cyclic internal Rust submodule dependency in 'ffi_core' (sub): x -> y -> x",
+        "cyclic Python module dependency: prim -> prim_b -> prim",
+        "cyclic Python module dependency: sub/a -> sub/b -> sub/a",
+    ):
+        assert any(needle in e for e in v), f"Missing {needle!r} in {v}"
+    for ignored in ("store/tests/extra.rs", "src/tests/ignored.rs", "src/lib.rs: tests"):
+        assert not any(ignored in e for e in v), f"Unexpected test-subdir violation {ignored!r} in {v}"
+
+    # Missing crate root `lib.rs` must be flagged for both rust_ffi_root and rust_core_root.
+    no_lib = tmp_path / "no_lib"
+    no_lib_manifest = _base_synthetic_repo(
+        no_lib,
+        _BASE_MANIFEST.replace('paths = ["src/lib.rs", "src/demo/_core.pyi"]', 'paths = ["src/demo/_core.pyi"]'),
+    )
+    (no_lib / "src" / "lib.rs").unlink()
+    (no_lib / "crates" / "core" / "src" / "lib.rs").unlink()
+    v_missing = check_architecture.analyze_architecture(no_lib, no_lib_manifest).violations
+    assert any("manifest: rust_ffi_root missing lib.rs: src/lib.rs" in e for e in v_missing), v_missing
+    assert any("manifest: rust_core_root missing lib.rs: crates/core/src/lib.rs" in e for e in v_missing), v_missing
+
+    # Cross-platform PureWindowsPath checks for Rust test filtering and module path mapping.
+    assert check_architecture._is_rust_test_path(PureWindowsPath(r"host_store\tests\extra.rs"))
+    assert check_architecture._is_rust_test_path(PureWindowsPath(r"host_store\tests.rs"))
+    assert not check_architecture._is_rust_test_path(PureWindowsPath(r"host_store\test_helpers.rs"))
+    assert check_architecture._rust_module_path(PureWindowsPath("lib.rs")) == ()
+    assert check_architecture._rust_module_path(PureWindowsPath(r"sub\mod.rs")) == ("sub",)
+    assert check_architecture._rust_module_path(PureWindowsPath(r"sub\x.rs")) == ("sub", "x")
 
 
 _FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars", "atexit"})
