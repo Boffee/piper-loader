@@ -73,7 +73,7 @@ explicit = true
 select = [
     "E", "F", "W", "I", "N", "ANN", "B", "A", "COM", "C4",
     "DTZ", "EXE", "PIE", "T20", "PT", "SIM", "ARG", "PTH", "UP",
-    "ERA", "RUF", "PL",
+    "ERA", "RUF", "PL", "S", "TID252",
 ]
 ignore = [
     "ANN002",
@@ -83,6 +83,7 @@ ignore = [
     "PTH123",
     "PLR2004",
     "N812",
+    "S101",  # allow `assert` for internal shape/state invariants
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -101,9 +102,13 @@ ignore = [
     "RUF003",
     "RUF012",
     "RUF059",
+    "S",
     "SIM108",
     "SIM117",
 ]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
 
 [tool.ruff.lint.pylint]
 max-args = 10

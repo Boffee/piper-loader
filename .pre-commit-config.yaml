@@ -1,0 +1,36 @@
+# Hooks run on `git commit`. Install once with `uvx pre-commit install`.
+# Run manually across the whole repo: `uvx pre-commit run --all-files`.
+#
+# Local hooks keep tool versions aligned with `.venv` and the local Rust
+# toolchain without drifting from `uv.lock` or rebuilding `_core` on commit.
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check --fix
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+      - id: pyright
+        name: pyright
+        entry: uv run --no-sync pyright
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+
+      - id: architecture-guardrails
+        name: architecture and doc guardrails
+        entry: uv run --no-sync pytest tests/test_architecture.py -q
+        language: system
+        files: ^(src/piper_loader/|tests/test_architecture\.py$|tests/public_api_snapshot\.txt$|.*\.md$)
+        pass_filenames: false

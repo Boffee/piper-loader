@@ -15,50 +15,52 @@ contracts; keep guides concise and single-owner.
 Match rigor to blast radius across three layers:
 
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
-  (`crates/piper-loader-core/src/{safetensors,direct_io,gpu_ffi,host_memory,ticket_ring}.rs`,
-  `crates/piper-loader-core/src/host_store/`, `src/lib.rs`, `Cargo.toml`,
-  `pyproject.toml`): enforce single-boundary
-  validation on untrusted checkpoints (header size, JSON depth, path/symlink
-  containment, `FileFingerprint` mutation checks), document exact safety
-  invariants on every `unsafe` block, release/unpin/free host memory only after
-  in-flight DMA or GPU access finishes, clean up deterministically on partial
-  failure, and cover failure paths with negative + red-first tests.
-- **Tier 2 — Thin Python Facades & GPU Caches**
-  (`src/piper_loader/*.py`): keep interfaces narrow, explicit, and single-owner.
+  (`crates/piper-loader-core/src/`, `src/lib.rs`,
+  `src/piper_loader/{_core.pyi,checkpoint.py,host_store.py}`, `Cargo.toml`,
+  `pyproject.toml`): enforce single-boundary validation on untrusted
+  checkpoints (header size, JSON depth, path/symlink containment,
+  `FileFingerprint` mutation checks), document exact safety invariants on every
+  `unsafe` block and raw-pointer FFI/`ctypes` handoff, release/unpin/free host
+  memory only after in-flight DMA or GPU access finishes, clean up
+  deterministically on partial failure, and cover failure paths with negative +
+  red-first tests.
+- **Tier 2 — Thin Python Facades & GPU Caches** (remaining
+  `src/piper_loader/*.py`): keep interfaces narrow, explicit, and single-owner.
   Validate once at the boundary; defer quantized math, GPU slot-cache directory
   kernels, kernel capability probes, and tensor validation to `piper-kernels`
   and PyTorch rather than mirroring GPU-arch tables or eligibility logic here.
-  Keep Python modules free of `weakref`, `contextvars`, `atexit`,
-  `threading.local`, `lru_cache`/`cache`/`cached_property`, `__del__`,
-  `__setattr__`/`setattr`/`delattr`, `__slots__`/`slots=True`, module-level
-  mutable globals, and broad `except Exception:` handlers (use Rust RAII guards
-  in `src/lib.rs` for unclosed teardown safety; enforced by
-  `tests/test_architecture.py`).
+  All modules under `src/piper_loader/` must stay free of typing escapes,
+  dynamic/lazy attribute or global hooks, dataclass `slots`, deferred/dynamic
+  imports, module-level mutable state, and broad `except Exception:` handlers
+  (use Rust RAII guards in `src/lib.rs` for unclosed teardown safety; exact
+  rules enforced by `tests/test_architecture.py`).
 - **Tier 3 — Tests** (`tests/`): assert observable contracts using
   `FakeGpuRuntime` for deterministic CPU CI and real GPU tests for live
-  CUDA/ROCm hardware; avoid whitebox coupling to private attributes.
+  CUDA/ROCm hardware; avoid shadow fake re-implementations of production state
+  machines and whitebox coupling to private attributes.
 
-## Stop and ask before inventing machinery
+## Design & simplicity
 
-Pause and discuss tradeoffs with the user before:
-
-- re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
-  Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
-- widening `HostStore`, `ModelLoader`, `StateCache`, or
-  `CollectiveGroup` to accommodate one architecture's quirk,
-- adding dual runtime implementations or duplicating validation already owned by
-  `piper-kernels` or PyTorch,
-- reaching into private `piper_kernels` or PyTorch internals, or
-- folding an opportunistic cross-repo refactor into a focused task.
-
-## Scope and simplifications
-
-- Keep each change focused on one concern. Pre-1.0: do not add legacy shims,
-  compatibility wrappers, or migration paths for old callers.
-- Actively look for deletions and simplifications during final diff review. When
-  a cleaner design goes beyond the current task, present options in tiers
-  (**small local cleanup** vs. **deeper/breaking contract simplification**) with
-  their payoffs for the user to decide.
+- **Simplest general mechanism & 1-way DAG:** Before adding a new subsystem or
+  cross-module state, sketch the 1-way dependency DAG and start from the
+  simplest general data structure that fits the real constraints.
+- **Concrete ownership & single-source config:** Keep owned components concrete
+  and direct—avoid generic middleman containers, pass-through proxy wrappers,
+  or upward callbacks. Expose one canonical knob and unit per resource/concept
+  at init/load time instead of threading per-call flags.
+- **Stop and ask before inventing machinery:** Pause and discuss tradeoffs with
+  the user before:
+  - re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
+    Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
+  - widening `HostStore`, `ModelLoader`, `StateCache`, or `CollectiveGroup` to
+    accommodate one architecture's quirk,
+  - adding dual runtime implementations or duplicating validation already owned
+    by `piper-kernels` or PyTorch,
+  - reaching into private `piper_kernels` or PyTorch internals, or
+  - folding an opportunistic cross-repo refactor into a focused task.
+- **Keep scope tight:** Keep each change focused on one concern. Pre-1.0: do
+  not add legacy shims, compatibility wrappers, or migration paths for old
+  callers.
 
 ## Non-obvious invariants
 
@@ -75,27 +77,30 @@ Pause and discuss tradeoffs with the user before:
   `MappedHostBuffer` handles while a stream is capturing
   (`hipHostFree`/`cudaFreeHost` invalidates capture).
 - **Step-boundary mutations:** `ModelLoader.unload()` / `load()` /
-  `set_vram_bytes()`, `StateCache.unload()` /
-  `StateCache.load()`, `HostStore.set_budgets()`, and `CollectiveGroup.reset()`
-  are step-boundary operations that synchronize in-flight GPU work before
-  mutating or freeing backing buffers.
+  `set_vram_bytes()`, `StateCache.unload()` / `load()`,
+  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` are step-boundary
+  operations that synchronize in-flight GPU work before mutating or freeing
+  backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.
 
 ## Bugs, tests, reviews, and validation
 
-- **Bugs:** Reproduce before editing, fix the root cause at its owner (prefer
-  subtracting or narrowing over adding guards), and prove the fix with a
-  red-first regression test.
-- **Reviews:** Run fresh-context review passes only when triggered by risk:
-  **Unsafe FFI & Memory Safety** when touching Tier-1 parsers, `unsafe` code,
-  raw pointers, or dependencies; **Concurrency, DMA & Lifecycle** when touching
-  locks, threads, streams/events, `TicketRing`, P2P/mapped buffers, or
-  reset/close lifecycles ([Reviews](docs/development.md#reviews)). Always finish
-  with a brief **Simplicity & Deletion** self-check.
-- **Validation:** Run Rust checks (`cargo fmt --all -- --check`,
-  `cargo test -p piper-loader-core`, `cargo clippy` with `-D warnings`), Python
-  checks (`uv run ruff check .`, `uv run pyright`, `uv run pytest tests -q`),
-  and live GPU tests when touching GPU/FFI paths. Report exact checks run and
-  any unexercised hardware/OS paths (CUDA, ROCm, Windows WDDM).
+- **Bugs & review findings:** Reproduce/verify before editing and fix the root
+  cause at its owner by simplifying, generalizing, or deleting the faulty
+  mechanism—not bolting on guards or special cases (additive patches are the
+  rare exception when simplification genuinely cannot resolve the issue). Prove
+  bug fixes with a red-first regression test; limit red-first checks to bug
+  fixes and Tier-1 safety/lifecycle tests.
+- **Reviews (Pass 1 → blind Pass 2):** Once Pass 1 is green on any non-trivial
+  change (features, refactors, multi-file edits, docs, or guardrails), run a
+  **blind fresh-context Pass 2 (Simplify-after-Green)** subagent given only the
+  task goal, `git diff`, and validation commands—never Pass 1's conversation or
+  rationale—applying the lenses in [Reviews](docs/development.md#reviews). Skip
+  Pass 2 only for tiny local edits (do one brief diff self-check).
+- **Validation:** Run the Rust and Python checks in
+  [Setup and validation](docs/development.md#setup-and-validation) (plus live
+  GPU tests when touching GPU/FFI paths; `tests/test_architecture.py` suffices
+  for doc-only changes). Report exact checks run and any unexercised
+  hardware/OS paths (CUDA, ROCm, Windows WDDM).
