@@ -21,20 +21,24 @@ PKG_DIR = REPO_ROOT / "src" / "piper_loader"
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "public_api_snapshot.txt"
 
 # Explicit acyclic layering for `src/piper_loader/*.py`.
-# Lower layers (`_packing`, `checkpoint`, `host_store`, `_quantized`, `adapters`,
-# `_blocks`, `_slices`, `_tables`) must never import upward; sibling top-level
-# subsystems (`model_loader`, `state_cache`, `collectives`) must never cross-import each other.
+# Lower layers (`_packing`, `checkpoint`, `host_store`, `_staging`, `_quantized`,
+# `adapters`, `_adapters`, `_blocks`, `_slices`, `_tables`) must never import upward;
+# sibling top-level subsystems (`model_loader`, `state_cache`, `collectives`) must
+# never cross-import each other.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "_packing": frozenset(),
     "checkpoint": frozenset({"_core", "_packing"}),
-    "host_store": frozenset({"_core", "_packing", "checkpoint"}),
-    "_slices": frozenset({"_packing", "checkpoint", "host_store"}),
-    "_quantized": frozenset({"checkpoint", "host_store"}),
-    "_tables": frozenset({"_core", "_packing", "_quantized", "checkpoint", "host_store"}),
-    "adapters": frozenset({"_packing", "_quantized", "checkpoint", "host_store"}),
-    "_blocks": frozenset({"_packing", "_quantized", "adapters", "checkpoint", "host_store"}),
+    "host_store": frozenset({"_core", "checkpoint"}),
+    "_staging": frozenset({"_core", "_packing", "checkpoint", "host_store"}),
+    "_slices": frozenset({"_packing", "_staging", "checkpoint", "host_store"}),
+    "_quantized": frozenset({"_staging", "checkpoint", "host_store"}),
+    "_tables": frozenset({"_core", "_packing", "_quantized", "_staging", "checkpoint", "host_store"}),
+    "adapters": frozenset({"_packing", "checkpoint"}),
+    "_adapters": frozenset({"_quantized", "_staging", "adapters", "checkpoint", "host_store"}),
+    "_blocks": frozenset({"_adapters", "_packing", "_quantized", "_staging", "checkpoint", "host_store"}),
     "model_loader": frozenset(
         {
+            "_adapters",
             "_blocks",
             "_packing",
             "_slices",
@@ -44,8 +48,8 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "host_store",
         }
     ),
-    "state_cache": frozenset({"_core", "_packing", "host_store"}),
-    "collectives": frozenset({"_core", "host_store"}),
+    "state_cache": frozenset({"_core", "_packing", "_staging", "host_store"}),
+    "collectives": frozenset({"_core", "_staging", "host_store"}),
     "__init__": frozenset(
         {
             "_core",
@@ -271,6 +275,7 @@ def test_public_api_signatures_are_self_contained() -> None:
         "CollectiveOp",
         "CollectiveTransport",
         "False",
+        "Generator",
         "Iterable",
         "Iterator",
         "Literal",
@@ -843,24 +848,82 @@ def _check_import(
             _check_external_import(mod, alias.name, [], violations)
 
 
+def _is_private_attr(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _root_expr_name(expr: ast.expr) -> str | None:
+    cur = expr
+    while True:
+        if isinstance(cur, (ast.Attribute, ast.Subscript)):
+            cur = cur.value
+        elif isinstance(cur, ast.Call):
+            cur = cur.func
+        else:
+            break
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
+def _record_external_bindings(
+    node: ast.Import | ast.ImportFrom,
+    external_bindings: dict[str, str],
+) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            top = alias.name.split(".", 1)[0]
+            if top in FORBIDDEN_PRIVATE_PREFIXES:
+                external_bindings[alias.asname or top] = alias.name if alias.asname else top
+    elif node.level == 0 and node.module and node.module.split(".", 1)[0] in FORBIDDEN_PRIVATE_PREFIXES:
+        for alias in node.names:
+            if alias.name != "*":
+                external_bindings[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+
 def _check_module_imports(mod: str, source: str, allowed: frozenset[str], violations: list[str]) -> None:
     tree = ast.parse(source, filename=mod)
     top_level_imports = {id(stmt) for stmt in tree.body if isinstance(stmt, (ast.Import, ast.ImportFrom))}
     used_internal: set[str] = set()
+    external_bindings: dict[str, str] = {}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if id(node) not in top_level_imports:
                 violations.append(f"{mod}:{node.lineno}: deferred non-top-level import")
+            _record_external_bindings(node, external_bindings)
             _check_import_from(mod, node, allowed, used_internal, violations)
         elif isinstance(node, ast.Import):
             if id(node) not in top_level_imports:
                 violations.append(f"{mod}:{node.lineno}: deferred non-top-level import")
+            _record_external_bindings(node, external_bindings)
             _check_import(mod, node, allowed, used_internal, violations)
         elif (isinstance(node, ast.Name) and node.id == "__import__") or (
             isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}
         ):
             violations.append(f"{mod}:{node.lineno}: disallowed dynamic import")
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and _is_private_attr(node.attr)
+            and (root := _root_expr_name(node.value)) in external_bindings
+        ):
+            violations.append(
+                f"{mod}:{node.lineno}: private external attribute access "
+                f"{external_bindings[root]}.{node.attr!r}"
+            )
+        elif (
+            isinstance(node, ast.Call)
+            and _call_name(node.func) in {"getattr", "hasattr"}
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and _is_private_attr(node.args[1].value)
+            and (root := _root_expr_name(node.args[0])) in external_bindings
+        ):
+            violations.append(
+                f"{mod}:{node.lineno}: private external attribute access "
+                f"{external_bindings[root]}.{node.args[1].value!r}"
+            )
 
     for stale in sorted(allowed - used_internal):
         violations.append(f"{mod}: stale allowed internal import {stale!r}")
@@ -875,11 +938,24 @@ def test_module_import_dag_and_boundaries() -> None:
         "sub/mod",
         (
             "from .forbidden import x\n"
+            "import torch as t\n"
+            "import torch.cuda\n"
             "from torch._dynamo import config\n"
+            "from piper_kernels import cache as pk_cache\n"
             "def f():\n"
             "    from ..ok import y\n"
             "    imp = __import__\n"
-            "    return il.import_module('x'), imp('y')\n"
+            "    return (\n"
+            "        il.import_module('x'),\n"
+            "        imp('y'),\n"
+            "        t.cuda._lazy_init,\n"
+            "        torch.empty(1)._cdata,\n"
+            "        getattr(t, '_dynamo', None),\n"
+            "        hasattr(pk_cache, '_internal'),\n"
+            "        pk_cache._priv,\n"
+            "        t.__version__,\n"
+            "        getattr(t.version, 'hip', None),\n"
+            "    )\n"
             "class C:\n"
             "    import importlib.util\n"
             "import importlib as il\n"
@@ -890,6 +966,13 @@ def test_module_import_dag_and_boundaries() -> None:
     assert any("disallowed internal import 'sub/forbidden'" in v for v in synth_violations)
     assert any("stale allowed internal import 'stale_dep'" in v for v in synth_violations)
     assert any("private external module import 'torch._dynamo'" in v for v in synth_violations)
+    assert any("private external attribute access torch.'_lazy_init'" in v for v in synth_violations)
+    assert any("private external attribute access torch.'_cdata'" in v for v in synth_violations)
+    assert any("private external attribute access torch.'_dynamo'" in v for v in synth_violations)
+    assert any("private external attribute access piper_kernels.cache.'_internal'" in v for v in synth_violations)
+    assert any("private external attribute access piper_kernels.cache.'_priv'" in v for v in synth_violations)
+    assert not any("__version__" in v for v in synth_violations)
+    assert not any("'hip'" in v for v in synth_violations)
     assert sum("deferred non-top-level import" in v for v in synth_violations) == 2
     assert sum("disallowed dynamic import" in v for v in synth_violations) == 4
 

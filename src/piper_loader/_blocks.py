@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
-from ._packing import ParamTarget as _ParamTarget
-from ._packing import align_up, set_targets
+from ._adapters import AdapterPlan, apply_param_plan
+from ._packing import ParamTarget, align_up, set_targets
 from ._quantized import (
-    _RegisteredQuantized,
+    RegisteredQuantized,
     allocate_quantized_buffers,
     meta_active_for_spec,
     register_quantized,
@@ -22,29 +22,28 @@ from ._quantized import (
     transcode_staged_on_stream,
     validate_cpu_slots_if_required,
 )
-from .adapters import _AdapterPlan, _apply_param_plan
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
-from .host_store import (
-    HostStore,
-    _device_ctx,
-    _EntryGuard,
-    _MailboxHandle,
-    _OwnedWids,
-    _register_source,
-    _StageBatchFn,
-    _StreamPair,
-    _transfer_tensors,
+from ._staging import (
+    EntryGuard,
+    MailboxHandle,
+    OwnedWids,
+    StageBatchFn,
+    StreamPair,
+    device_ctx,
+    register_source,
+    transfer_tensors,
 )
+from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
+from .host_store import HostStore
 
 _BLOCK_MAILBOX_CHUNK_BYTES = 1024 * 1024
 _BLOCK_MAILBOX_MAX_ITEMS = 16
 
 
 @dataclass
-class _BoundWeight:
+class BoundWeight:
     full_name: str
     rel_name: str
-    targets: tuple[_ParamTarget, ...]
+    targets: tuple[ParamTarget, ...]
     shape: tuple[int, ...]
     dtype: torch.dtype
     placeholder_shape: tuple[int, ...]
@@ -52,7 +51,7 @@ class _BoundWeight:
     gpu_bytes: int
     weight_ids: tuple[int, ...]
     owned_mem_wids: tuple[int, ...] = ()
-    quantized: _RegisteredQuantized | None = None
+    quantized: RegisteredQuantized | None = None
     is_meta: bool = False
 
 
@@ -61,13 +60,13 @@ class _Unit:
     unit_id: int
     module: nn.Module
     layout_key: tuple[object, ...]
-    weights: tuple[_BoundWeight, ...]
+    weights: tuple[BoundWeight, ...]
     flat_weight_ids: tuple[int, ...]
     gpu_bytes: int
 
 
 @dataclass
-class _BlockBuffer:
+class BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]]
     raw_ptrs: tuple[int, ...]
     base_active_tensors: list[torch.Tensor | None]
@@ -87,7 +86,7 @@ def unwrap_module(mod: nn.Module) -> nn.Module:
     return cur
 
 
-def _placeholder_meta(w: _BoundWeight) -> torch.Tensor:
+def _placeholder_meta(w: BoundWeight) -> torch.Tensor:
     return torch.empty(w.placeholder_shape, dtype=w.placeholder_dtype, device="meta")
 
 
@@ -97,7 +96,7 @@ def _restore_unit_meta(unit: _Unit) -> None:
             set_targets(w.targets, _placeholder_meta(w))
 
 
-def _layout_key(weights: Sequence[_BoundWeight]) -> tuple[object, ...]:
+def _layout_key(weights: Sequence[BoundWeight]) -> tuple[object, ...]:
     parts: list[object] = []
     for w in weights:
         q = w.quantized
@@ -125,7 +124,7 @@ def _streaming_bytes(units: Sequence[_Unit], slots_per_layout: int) -> int:
 
 
 def _alloc_base_weight(
-    w: _BoundWeight, device: torch.device
+    w: BoundWeight, device: torch.device
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     if w.quantized is not None:
         raw_map, active = allocate_quantized_buffers(w.quantized, device)
@@ -143,7 +142,7 @@ def _meta_tensor_for_value(val: CheckpointValue) -> torch.Tensor:
     return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
 
 
-def _slot_gpu_bytes(unit: _Unit, slot: _BlockBuffer, *, is_meta_device: bool) -> int:
+def _slot_gpu_bytes(unit: _Unit, slot: BlockBuffer, *, is_meta_device: bool) -> int:
     total = 0
     for w, base_active, active in zip(
         unit.weights, slot.base_active_tensors, slot.active_tensors, strict=True
@@ -164,8 +163,8 @@ def _allocate_slot(
     device: torch.device,
     *,
     create_events: bool = False,
-    plan: _AdapterPlan | None = None,
-) -> _BlockBuffer:
+    plan: AdapterPlan | None = None,
+) -> BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     raw_ptrs: list[int] = []
     base_active_tensors: list[torch.Tensor | None] = []
@@ -193,7 +192,7 @@ def _allocate_slot(
         with torch.cuda.device(device):
             ready_ev = torch.cuda.Event(enable_timing=False)
             reader_ev = torch.cuda.Event(enable_timing=False)
-    return _BlockBuffer(
+    return BlockBuffer(
         raw_by_weight=raw_by_weight,
         raw_ptrs=tuple(raw_ptrs),
         base_active_tensors=base_active_tensors,
@@ -208,13 +207,13 @@ def bind_weight(
     *,
     full_name: str,
     rel_name: str,
-    targets: tuple[_ParamTarget, ...],
+    targets: tuple[ParamTarget, ...],
     cur_tensor: torch.Tensor,
     src: CheckpointValue | None,
-) -> _BoundWeight:
+) -> BoundWeight:
     ph_shape, ph_dtype = tuple(cur_tensor.shape), cur_tensor.dtype
     if src is None:
-        return _BoundWeight(
+        return BoundWeight(
             full_name, rel_name, targets, ph_shape, ph_dtype, ph_shape, ph_dtype, 0, (), is_meta=True
         )
     if isinstance(src, (QuantizedSpec, QuantizedWeight)):
@@ -226,7 +225,7 @@ def bind_weight(
                 tuple(src.shape),
                 src.dtype,
             )
-        return _BoundWeight(
+        return BoundWeight(
             full_name,
             rel_name,
             targets,
@@ -245,16 +244,16 @@ def bind_weight(
         else (tuple(src.shape), src.dtype, src.nbytes)
     )
     owned: list[int] = []
-    wid = _register_source(store, src, owned)
-    return _BoundWeight(
+    wid = register_source(store, src, owned)
+    return BoundWeight(
         full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,), owned_mem_wids=tuple(owned)
     )
 
 
 def _pick_idle_slot(
-    pool: Sequence[_BlockBuffer], *, exclude: frozenset[int] | set[int] = frozenset()
-) -> _BlockBuffer | None:
-    best_lru: _BlockBuffer | None = None
+    pool: Sequence[BlockBuffer], *, exclude: frozenset[int] | set[int] = frozenset()
+) -> BlockBuffer | None:
+    best_lru: BlockBuffer | None = None
     for s in pool:
         if s.in_use or id(s) in exclude:
             continue
@@ -265,7 +264,7 @@ def _pick_idle_slot(
     return best_lru
 
 
-def _make_unit(uid: int, module: nn.Module, weights: Sequence[_BoundWeight]) -> _Unit:
+def _make_unit(uid: int, module: nn.Module, weights: Sequence[BoundWeight]) -> _Unit:
     return _Unit(
         unit_id=uid,
         module=module,
@@ -276,7 +275,7 @@ def _make_unit(uid: int, module: nn.Module, weights: Sequence[_BoundWeight]) -> 
     )
 
 
-class _BlockLoader:
+class BlockLoader:
     """Resident + sequential whole-block ping-pong streaming pool over `HostStore` + `HostMailbox`."""
 
     def __init__(
@@ -285,24 +284,24 @@ class _BlockLoader:
         device: torch.device,
         *,
         num_block_buffers: int,
-        guard: _EntryGuard,
+        guard: EntryGuard,
     ) -> None:
         self.store = store
         self.device = device
         self._guard = guard
         self._num_block_buffers = num_block_buffers
-        self._streams = _StreamPair(device)
-        self._mb: _MailboxHandle | None = None
+        self._streams = StreamPair(device)
+        self._mb: MailboxHandle | None = None
         self._mb_chunk_bytes = _BLOCK_MAILBOX_CHUNK_BYTES
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
-        self._offload_weights_by_name: dict[str, _BoundWeight] = {}
+        self._offload_weights_by_name: dict[str, BoundWeight] = {}
         self._known_model_mods: frozenset[int] = frozenset()
-        self._owned_mem = _OwnedWids(store, guard)
+        self._owned_mem = OwnedWids(store, guard)
 
-        self._resident_slots: dict[int, tuple[_Unit, _BlockBuffer]] = {}
-        self._slots_by_layout: dict[tuple[object, ...], list[_BlockBuffer]] = {}
+        self._resident_slots: dict[int, tuple[_Unit, BlockBuffer]] = {}
+        self._slots_by_layout: dict[tuple[object, ...], list[BlockBuffer]] = {}
         self._streamed_by_mod_id: dict[int, _Unit] = {}
         self._num_resident = 0
 
@@ -315,8 +314,8 @@ class _BlockLoader:
     def configure_units(
         self,
         root_model: nn.Module,
-        resident_weights: Sequence[_BoundWeight],
-        offload_blocks: Sequence[tuple[nn.Module, Sequence[_BoundWeight]]],
+        resident_weights: Sequence[BoundWeight],
+        offload_blocks: Sequence[tuple[nn.Module, Sequence[BoundWeight]]],
         *,
         known_model_mods: frozenset[int],
     ) -> None:
@@ -445,7 +444,7 @@ class _BlockLoader:
 
     def _sync_compute_stream(self) -> None:
         if self.device.type == "cuda":
-            with _device_ctx(self.device):
+            with device_ctx(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
 
     def _record_ticket(
@@ -472,13 +471,13 @@ class _BlockLoader:
 
     def _apply_weight_post_copy(
         self,
-        w: _BoundWeight,
+        w: BoundWeight,
         idx: int,
-        slot: _BlockBuffer,
-        plan: _AdapterPlan,
+        slot: BlockBuffer,
+        plan: AdapterPlan,
         stream: int,
         *,
-        stage_fn: _StageBatchFn | None = None,
+        stage_fn: StageBatchFn | None = None,
         value_prestaged: bool = False,
     ) -> None:
         pp = plan.per_param.get(w.full_name)
@@ -492,7 +491,7 @@ class _BlockLoader:
         if pp is not None:
             target = slot.base_active_tensors[idx] if value_prestaged else slot.active_tensors[idx]
             assert target is not None
-            slot.active_tensors[idx] = _apply_param_plan(
+            slot.active_tensors[idx] = apply_param_plan(
                 target,
                 pp,
                 value_prestaged=value_prestaged,
@@ -506,11 +505,11 @@ class _BlockLoader:
     def _run_post_copy_ops(
         self,
         unit: _Unit,
-        slot: _BlockBuffer,
+        slot: BlockBuffer,
         stream: int,
         *,
-        plan: _AdapterPlan,
-        stage_fn: _StageBatchFn | None = None,
+        plan: AdapterPlan,
+        stage_fn: StageBatchFn | None = None,
         prestaged_value_idxs: frozenset[int] | set[int] = frozenset(),
     ) -> None:
         copy_obj = self._streams.copy
@@ -519,7 +518,7 @@ class _BlockLoader:
             if copy_obj is not None and stream == int(copy_obj.cuda_stream)
             else contextlib.nullcontext()
         )
-        with torch.inference_mode(False), _device_ctx(self.device), stream_ctx:
+        with torch.inference_mode(False), device_ctx(self.device), stream_ctx:
             for idx, w in enumerate(unit.weights):
                 self._apply_weight_post_copy(
                     w,
@@ -532,7 +531,7 @@ class _BlockLoader:
                 )
 
     @staticmethod
-    def _install_slot(unit: _Unit, slot: _BlockBuffer) -> None:
+    def _install_slot(unit: _Unit, slot: BlockBuffer) -> None:
         for w, tensor in zip(unit.weights, slot.active_tensors, strict=True):
             set_targets(w.targets, tensor)
 
@@ -544,7 +543,7 @@ class _BlockLoader:
         stream: int,
         sync: bool,
     ) -> None:
-        _transfer_tensors(
+        transfer_tensors(
             self.store,
             wids,
             bufs,
@@ -557,7 +556,7 @@ class _BlockLoader:
 
     def _resident_adapter_wids_to_cool(
         self,
-        plan: _AdapterPlan,
+        plan: AdapterPlan,
         resident_param_names: Iterable[str],
         overflow_units: Sequence[_Unit],
     ) -> list[int]:
@@ -572,17 +571,17 @@ class _BlockLoader:
         self,
         units: Sequence[_Unit],
         *,
-        plan: _AdapterPlan,
+        plan: AdapterPlan,
         overflow_units: Sequence[_Unit] = (),
-        preallocated: Mapping[int, _BlockBuffer] | None = None,
+        preallocated: Mapping[int, BlockBuffer] | None = None,
     ) -> None:
         if not units:
             return
-        with torch.inference_mode(False), _device_ctx(self.device):
+        with torch.inference_mode(False), device_ctx(self.device):
             stream = self._streams.compute_handle()
             wids: list[int] = []
             bufs: list[torch.Tensor] = []
-            allocated: list[tuple[_Unit, _BlockBuffer]] = []
+            allocated: list[tuple[_Unit, BlockBuffer]] = []
             for unit in units:
                 slot = (
                     preallocated[unit.unit_id]
@@ -627,7 +626,7 @@ class _BlockLoader:
         )
         chunk_bytes = align_up(min(_BLOCK_MAILBOX_CHUNK_BYTES, max(64, max_w)), 64)
         self._mb_chunk_bytes = chunk_bytes
-        self._mb = _MailboxHandle(
+        self._mb = MailboxHandle(
             self.store,
             self.device,
             num_slots=2,
@@ -677,7 +676,7 @@ class _BlockLoader:
             else contextlib.nullcontext()
         )
         chunk_bytes = self._mb_chunk_bytes
-        with torch.inference_mode(False), _device_ctx(self.device), stream_ctx:
+        with torch.inference_mode(False), device_ctx(self.device), stream_ctx:
             for wid, buf in zip(wids, bufs, strict=True):
                 mb.fetch_chunked_tensor(wid, buf, chunk_bytes, keep_alive=(self._guard,))
 
@@ -691,7 +690,7 @@ class _BlockLoader:
         by_layout: dict[tuple[object, ...], list[_Unit]] = {}
         for unit in overflow:
             by_layout.setdefault(unit.layout_key, []).append(unit)
-        with _device_ctx(self.device):
+        with device_ctx(self.device):
             for key, grp in by_layout.items():
                 count = min(self._num_block_buffers, len(grp))
                 self._slots_by_layout[key] = [
@@ -711,7 +710,7 @@ class _BlockLoader:
                 if w.quantized is not None:
                     validate_cpu_slots_if_required(self.store, w.quantized)
 
-    def load_units(self, pinned_count: int, *, plan: _AdapterPlan) -> None:
+    def load_units(self, pinned_count: int, *, plan: AdapterPlan) -> None:
         overflow = self._offload_units[pinned_count:]
         to_load = (
             [self._resident_unit] if self._resident_unit is not None else []
@@ -729,10 +728,10 @@ class _BlockLoader:
         self._streamed_by_mod_id = {id(u.module): u for u in self._offload_units[pinned_count:]}
 
     def prealloc_resident_range(
-        self, old_k: int, new_k: int, *, plan: _AdapterPlan
-    ) -> dict[int, _BlockBuffer]:
-        prealloc: dict[int, _BlockBuffer] = {}
-        with _device_ctx(self.device):
+        self, old_k: int, new_k: int, *, plan: AdapterPlan
+    ) -> dict[int, BlockBuffer]:
+        prealloc: dict[int, BlockBuffer] = {}
+        with device_ctx(self.device):
             for unit in self._offload_units[old_k:new_k]:
                 prealloc[unit.unit_id] = _allocate_slot(unit, self.device, plan=plan)
         return prealloc
@@ -742,8 +741,8 @@ class _BlockLoader:
         old_k: int,
         new_k: int,
         *,
-        plan: _AdapterPlan,
-        preallocated: Mapping[int, _BlockBuffer] | None,
+        plan: AdapterPlan,
+        preallocated: Mapping[int, BlockBuffer] | None,
     ) -> None:
         if new_k < old_k:
             for unit in self._offload_units[new_k:old_k]:
@@ -791,13 +790,13 @@ class _BlockLoader:
 
     def _prepare_dirty_resident_units(
         self,
-        new_plan: _AdapterPlan,
+        new_plan: AdapterPlan,
         dirty_params: frozenset[str] | set[str],
-    ) -> tuple[list[int], list[torch.Tensor], list[tuple[_Unit, _BlockBuffer, list[int]]]]:
+    ) -> tuple[list[int], list[torch.Tensor], list[tuple[_Unit, BlockBuffer, list[int]]]]:
         is_meta_dev = self.device.type == "meta"
         wids: list[int] = []
         bufs: list[torch.Tensor] = []
-        dirty_units: list[tuple[_Unit, _BlockBuffer, list[int]]] = []
+        dirty_units: list[tuple[_Unit, BlockBuffer, list[int]]] = []
         for unit, slot in self._resident_slots.values():
             dirty_idxs: list[int] = []
             for idx, w in enumerate(unit.weights):
@@ -837,13 +836,13 @@ class _BlockLoader:
 
     def _refresh_resident_adapters(
         self,
-        new_plan: _AdapterPlan,
+        new_plan: AdapterPlan,
         affected_params: frozenset[str] | set[str],
     ) -> None:
         dirty_params = affected_params | self._dirty_resident_params
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
-        with torch.inference_mode(False), _device_ctx(self.device):
+        with torch.inference_mode(False), device_ctx(self.device):
             wids, bufs, dirty_units = self._prepare_dirty_resident_units(new_plan, dirty_params)
             if self.device.type == "meta":
                 return
@@ -866,7 +865,7 @@ class _BlockLoader:
 
     def apply_adapter_change(
         self,
-        new_plan: _AdapterPlan,
+        new_plan: AdapterPlan,
         affected_params: frozenset[str] | set[str],
         *,
         loaded: bool,
@@ -922,7 +921,7 @@ class _BlockLoader:
             self._stream_scope_depth += 1
         if not outermost:
             return
-        with _device_ctx(self.device):
+        with device_ctx(self.device):
             capturing = self.store.runtime.is_stream_capturing(self._streams.compute_handle())
         if capturing:
             if self._streams.copy is None:
@@ -939,7 +938,7 @@ class _BlockLoader:
             return
         copy_capturing = False
         if self._streams.copy is not None:
-            with _device_ctx(self.device):
+            with device_ctx(self.device):
                 copy_capturing = self.store.runtime.is_stream_capturing(self._streams.copy_handle())
                 if copy_capturing or self._graph_captured:
                     # Join any unconsumed lookahead prefetch (e.g. early `break` or tail
@@ -964,7 +963,7 @@ class _BlockLoader:
             # `stream()` loops sharing a layout still wait for prior readers on `comp_s`.
             self.invalidate_idle_slots(clear_readers=not copy_capturing)
 
-    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[_BlockBuffer, bool]:
+    def _claim_slot_for_enter(self, unit: _Unit, key: tuple[int, int]) -> tuple[BlockBuffer, bool]:
         """Atomically claim a cache hit or reserve an idle slot for staging."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
@@ -989,7 +988,7 @@ class _BlockLoader:
 
     def _claim_slot_for_prefetch(
         self, unit: _Unit, key: tuple[int, int], *, protected: set[int]
-    ) -> _BlockBuffer | None:
+    ) -> BlockBuffer | None:
         """Atomically reserve an idle slot for best-effort prefetch, or return `None`."""
         with self._slot_lock:
             pool = self._slots_by_layout[unit.layout_key]
@@ -1009,7 +1008,7 @@ class _BlockLoader:
             return slot
 
     def _build_stage_batch(
-        self, unit: _Unit, slot: _BlockBuffer, plan: _AdapterPlan
+        self, unit: _Unit, slot: BlockBuffer, plan: AdapterPlan
     ) -> tuple[Sequence[int], Sequence[int], set[int]]:
         if not plan.per_param:
             return unit.flat_weight_ids, slot.raw_ptrs, set()
@@ -1039,12 +1038,12 @@ class _BlockLoader:
 
     def _stage_slot(
         self,
-        slot: _BlockBuffer,
+        slot: BlockBuffer,
         unit: _Unit,
         key: tuple[int, int],
         copy_s: int,
         *,
-        plan: _AdapterPlan,
+        plan: AdapterPlan,
         wait_compute: bool,
         mark_in_use: bool,
         capturing: bool,
@@ -1059,7 +1058,7 @@ class _BlockLoader:
                     self._streams.fork_copy_from_compute()
             stage_wids, stage_ptrs, prestaged = self._build_stage_batch(unit, slot, plan)
             slot_raws = [buf for raws in slot.raw_by_weight for buf in raws]
-            _transfer_tensors(
+            transfer_tensors(
                 self.store,
                 stage_wids,
                 slot_raws,
@@ -1092,10 +1091,10 @@ class _BlockLoader:
             slot.resident = key
             slot.in_use = mark_in_use
 
-    def _release_slot(self, slot: _BlockBuffer, *, suppress_errors: bool = False) -> None:
+    def _release_slot(self, slot: BlockBuffer, *, suppress_errors: bool = False) -> None:
         recorded = False
         try:
-            with _device_ctx(self.device):
+            with device_ctx(self.device):
                 if self._streams.copy is not None and slot.reader_event is not None:
                     slot.reader_event.record(torch.cuda.current_stream(self.device))
                     recorded = True
@@ -1112,13 +1111,13 @@ class _BlockLoader:
         self,
         next_units: Sequence[_Unit],
         *,
-        plan: _AdapterPlan,
+        plan: AdapterPlan,
         capturing: bool = False,
     ) -> None:
         if not next_units:
             return
         protected: set[int] = set()
-        with _device_ctx(self.device):
+        with device_ctx(self.device):
             copy_s = self._streams.copy_handle()
             for next_unit in next_units:
                 key = (next_unit.unit_id, plan.epoch)
@@ -1189,10 +1188,10 @@ class _BlockLoader:
         self,
         module: nn.Module,
         *,
-        plan: _AdapterPlan,
+        plan: AdapterPlan,
         prefetch_mods: tuple[nn.Module, ...] = (),
         allow_capture_prefetch: bool = False,
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         if not self._streamed_by_mod_id:
             yield
             return
@@ -1201,8 +1200,8 @@ class _BlockLoader:
         raw_prefetch = self._resolve_prefetch_units(
             prefetch_mods, skip_unit_id=None if unit is None else unit.unit_id
         )
-        slot: _BlockBuffer | None = None
-        with _device_ctx(self.device):
+        slot: BlockBuffer | None = None
+        with device_ctx(self.device):
             comp_s = self._streams.compute_handle()
             copy_s = self._streams.copy_handle()
             capturing = self.store.runtime.is_stream_capturing(comp_s)

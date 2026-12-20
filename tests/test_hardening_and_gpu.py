@@ -603,8 +603,9 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
 
 
 def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
+    from piper_loader._staging import MailboxHandle
     from piper_loader.checkpoint import _bytes_to_cpu_tensor as bytes_to_cpu_tensor
-    from piper_loader.host_store import _MailboxHandle, _tensor_to_bytes as tensor_to_bytes
+    from piper_loader.host_store import _tensor_to_bytes as tensor_to_bytes
 
     for dtype, shape in (
         (torch.uint8, (0,)),
@@ -646,8 +647,8 @@ def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
     with pytest.raises(ValueError, match="fake HostStore"):
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
-    # _MailboxHandle.close() enforces leak-over-UAF on device_synchronize failure and marks closed.
-    mb = _MailboxHandle(host, torch.device("cpu"), num_slots=2, max_items=4, max_slabs=1, slab_max_bytes=(256,))
+    # MailboxHandle.close() enforces leak-over-UAF on device_synchronize failure and marks closed.
+    mb = MailboxHandle(host, torch.device("cpu"), num_slots=2, max_items=4, max_slabs=1, slab_max_bytes=(256,))
     assert mb.is_open
     rt._raw.fake_set_fail_device_sync(True)
     try:
@@ -664,10 +665,10 @@ def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
 def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from piper_loader.host_store import _StreamPair
+    from piper_loader._staging import StreamPair
 
-    # Failure inside _StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
-    pair = _StreamPair(torch.device("cuda:0"))
+    # Failure inside StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
+    pair = StreamPair(torch.device("cuda:0"))
     orig_event = torch.cuda.Event
 
     def _fail_event(*args: object, **kwargs: object) -> torch.cuda.Event:

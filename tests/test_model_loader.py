@@ -445,7 +445,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
     ctx_entered = threading.Event()
     ctx_release = threading.Event()
-    orig_device_ctx = _blocks._device_ctx
+    orig_device_ctx = _blocks.device_ctx
     block_prefetch_thread = threading.local()
 
     def gating_device_ctx(device: torch.device, *, enabled: bool = True):
@@ -454,7 +454,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
             assert ctx_release.wait(timeout=5.0)
         return orig_device_ctx(device, enabled=enabled)
 
-    _blocks._device_ctx = gating_device_ctx
+    _blocks.device_ctx = gating_device_ctx
     racer_err: list[BaseException] = []
 
     def run_paused_prefetch() -> None:
@@ -478,7 +478,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     finally:
         ctx_release.set()
         racer.join(timeout=5.0)
-        _blocks._device_ctx = orig_device_ctx
+        _blocks.device_ctx = orig_device_ctx
     assert not racer_err
 
 
