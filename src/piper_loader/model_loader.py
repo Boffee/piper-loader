@@ -5,23 +5,23 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType, TracebackType
+from types import TracebackType
 from typing import Self
 
 import torch
-from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from ._adapters import AdapterPlan, plan_adapters, release_adapter_plan
-from ._blocks import (
-    BlockBuffer,
-    BlockLoader,
-    BoundWeight,
-    bind_weight,
-    unwrap_module,
+from ._blocks import BlockBuffer, BlockLoader, unwrap_module
+from ._model_binding import (
+    OffloadConfig,
+    WeightMapping,
+    bind_model,
+    module_slice_views,
+    normalize_module_targets,
+    plan_vram_budget,
 )
 from ._packing import (
-    ParamTarget,
     require_bool,
     require_nonneg_int,
     require_pos_int,
@@ -29,30 +29,32 @@ from ._packing import (
     validate_id_tensor,
 )
 from ._slices import (
-    SliceBinding,
-    SliceEntry,
-    SliceLoader,
-    build_slice_loaders,
     install_slice_views,
-    plan_loader_budgets,
     restore_slice_meta,
     validate_resident_slices,
 )
 from ._tables import (
     TableEntry,
-    TableLoader,
     TableStats,
     eval_standalone_table_module,
     validate_table_ids,
 )
 from .adapters import Adapter, AdapterStrength
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
 from .host_store import HostStore, resolve_device
 
-WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
-_OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tbl", idx)
-
 _DEFAULT_NUM_BLOCK_BUFFERS = 2
+
+__all__ = [
+    "BlockStats",
+    "ModelLoader",
+    "TableStats",
+    "WeightMapping",
+    "lookup_rows",
+    "stream_blocks",
+    "stream_rows",
+    "stream_slices",
+    "use_block",
+]
 
 
 @dataclass(frozen=True)
@@ -63,128 +65,6 @@ class BlockStats:
     misses: int
     prefetches: int
     evictions: int
-
-
-def _iter_unwrapped_modules(root: nn.Module) -> Iterator[tuple[str, nn.Module]]:
-    seen: set[int] = set()
-    for raw_path, mod in root.named_modules():
-        if isinstance(getattr(mod, "_orig_mod", None), nn.Module) or id(mod) in seen:
-            continue
-        seen.add(id(mod))
-        path = (
-            ".".join(seg for seg in raw_path.split(".") if seg != "_orig_mod")
-            if "_orig_mod" in raw_path
-            else raw_path
-        )
-        yield path, mod
-
-
-def _expand_module_groups(
-    entries: Sequence[nn.Module],
-    mod_to_path: Mapping[int, str],
-    *,
-    label: str,
-) -> tuple[list[tuple[nn.Module, str]], dict[int, int]]:
-    expanded: list[tuple[nn.Module, str]] = []
-    owner_map: dict[int, int] = {}
-    seen_roots: set[int] = set()
-    for entry in entries:
-        raw = unwrap_module(entry)
-        if id(raw) not in mod_to_path:
-            raise ValueError(
-                f"{label} entry {type(raw).__name__} is not a registered submodule of model."
-            )
-        if id(raw) in seen_roots:
-            raise ValueError(
-                f"Duplicate {label} entry for submodule {mod_to_path[id(raw)]!r}."
-            )
-        seen_roots.add(id(raw))
-        for child in raw if isinstance(raw, nn.ModuleList) else (raw,):
-            blk = unwrap_module(child)
-            blk_path = mod_to_path.get(id(blk))
-            if blk_path is None:
-                raise ValueError(
-                    f"{label} block {type(blk).__name__} is not a registered submodule of model."
-                )
-            blk_idx = len(expanded)
-            for _, sub in _iter_unwrapped_modules(blk):
-                if (prev := owner_map.get(id(sub))) is not None:
-                    raise ValueError(
-                        f"Overlapping {label} subtrees: {blk_path!r} overlaps with "
-                        f"{expanded[prev][1]!r}."
-                    )
-                owner_map[id(sub)] = blk_idx
-            expanded.append((blk, blk_path))
-    return expanded, owner_map
-
-
-def _sources_equivalent(a: CheckpointValue | None, b: CheckpointValue | None) -> bool:
-    if a is b:
-        return True
-    if isinstance(a, FileSlice) and isinstance(b, FileSlice):
-        return (
-            a._identity_key() == b._identity_key()
-            and a.shape == b.shape
-            and a.dtype == b.dtype
-        )
-    if isinstance(a, QuantizedSpec) and isinstance(b, QuantizedSpec):
-        return (
-            a.wrapper_type is b.wrapper_type
-            and a.active_type is b.active_type
-            and dict(a.metadata) == dict(b.metadata)
-            and set(a.storage) == set(b.storage)
-            and all(_sources_equivalent(a.storage[k], b.storage[k]) for k in a.storage)
-        )
-    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and type(a) is type(b):
-        if isinstance(a, QuantizedWeight) and isinstance(b, QuantizedWeight):
-            sa, ma = a.as_storage()
-            sb, mb = b.as_storage()
-            return (
-                dict(ma) == dict(mb)
-                and set(sa) == set(sb)
-                and all(_sources_equivalent(sa[k], sb[k]) for k in sa)
-            )
-        return (
-            a.device == b.device
-            and a.device.type != "meta"
-            and a.dtype == b.dtype
-            and tuple(a.shape) == tuple(b.shape)
-            and tuple(a.stride()) == tuple(b.stride())
-            and (a.numel() == 0 or int(a.data_ptr()) == int(b.data_ptr()))
-        )
-    return False
-
-
-def _collect_tied_targets(
-    primary: tuple[nn.Module, str, bool, str, _OwnerKey],
-    siblings: Sequence[tuple[nn.Module, str, bool, str, _OwnerKey]],
-    src: CheckpointValue | None,
-    weights: WeightMapping,
-    consumed: set[tuple[int, str, bool]],
-    aliases: dict[str, str],
-) -> tuple[ParamTarget, ...]:
-    mod, leaf, is_param, full_name, owner = primary
-    ref_key = (id(mod), leaf, is_param)
-    targets: list[ParamTarget] = [(mod, leaf, is_param)]
-    for s_mod, s_leaf, s_param, s_name, s_owner in siblings:
-        sib_key = (id(s_mod), s_leaf, s_param)
-        if sib_key == ref_key:
-            continue
-        if s_owner != owner:
-            raise ValueError(
-                f"Tied parameter/buffer {full_name!r} and {s_name!r} "
-                "cannot cross an offload boundary."
-            )
-        if s_name in weights and not _sources_equivalent(src, weights[s_name]):
-            raise ValueError(
-                f"Tied parameter/buffer {full_name!r} and {s_name!r} received distinct "
-                "weight sources; untie them on the model before binding if distinct "
-                "weights are intended."
-            )
-        targets.append((s_mod, s_leaf, s_param))
-        consumed.add(sib_key)
-        aliases[s_name] = full_name
-    return tuple(targets)
 
 
 class ModelLoader[M: nn.Module = nn.Module]:
@@ -237,10 +117,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
         table_cache_bytes: int = 0,
     ) -> None:
         self._num_block_buffers = require_pos_int(num_block_buffers, "num_block_buffers")
-        resolved_max_active, resolved_resident, resolved_table_cache = (
-            require_pos_int(max_active_slices, "max_active_slices"),
-            validate_resident_slices(resident_slices),
-            require_nonneg_int(table_cache_bytes, "table_cache_bytes"),
+        config = OffloadConfig(
+            offload_blocks=offload_blocks,
+            offload_slices=offload_slices,
+            offload_tables=offload_tables,
+            max_active_slices=require_pos_int(max_active_slices, "max_active_slices"),
+            resident_slices=validate_resident_slices(resident_slices),
+            table_cache_bytes=require_nonneg_int(table_cache_bytes, "table_cache_bytes"),
         )
         self._model: M = model
         self.store = store
@@ -257,240 +140,24 @@ class ModelLoader[M: nn.Module = nn.Module]:
             num_block_buffers=self._num_block_buffers,
             guard=self._guard,
         )
-        self._slice_loaders: list[SliceLoader] = []
-        self._slices_by_mod_id: dict[int, SliceBinding] = {}
-        self._slice_param_names: set[str] = set()
-        self._table_loader: TableLoader | None = None
-        self._table_param_names: set[str] = set()
-        self._known_model_mods: frozenset[int] = frozenset()
-        self._known_params: set[str] = set()
-        self._param_aliases: dict[str, str] = {}
-
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
         self._adapter_epoch_seq = 0
         self._loaded = self._closed = False
 
         try:
-            self._bind_model(
-                weights,
-                offload_blocks,
-                offload_slices,
-                offload_tables,
-                max_active_slices=resolved_max_active,
-                resident_slices=resolved_resident,
-                table_cache_bytes=resolved_table_cache,
-            )
+            bound = bind_model(model, weights, config, blocks=self._blocks)
         except BaseException:
-            steps = [p.close for p in self._slice_loaders]
-            if self._table_loader is not None:
-                steps.append(self._table_loader.close)
-            steps.append(self._blocks.unregister_owned_mem)
-            with contextlib.suppress(BaseException):
-                run_best_effort(steps)
             self._closed = True
             raise
 
-    @staticmethod
-    def _collect_model_attrs(
-        named_mods: Sequence[tuple[str, nn.Module]],
-        owner_map: Mapping[int, int],
-        slice_owner_map: Mapping[int, int],
-        table_owner_map: Mapping[int, int],
-    ) -> tuple[
-        list[tuple[nn.Module, str, bool, str, _OwnerKey, torch.Tensor]],
-        dict[int, list[tuple[nn.Module, str, bool, str, _OwnerKey]]],
-    ]:
-        attrs: list[tuple[nn.Module, str, bool, str, _OwnerKey, torch.Tensor]] = []
-        by_tid: dict[int, list[tuple[nn.Module, str, bool, str, _OwnerKey]]] = {}
-        for mod_path, mod in named_mods:
-            mid = id(mod)
-            if (tbl_idx := table_owner_map.get(mid)) is not None:
-                owner: _OwnerKey = ("tbl", tbl_idx)
-            elif (sl_idx := slice_owner_map.get(mid)) is not None:
-                owner = ("slice", sl_idx)
-            elif (blk_idx := owner_map.get(mid)) is not None:
-                owner = ("blk", blk_idx)
-            else:
-                owner = ("res", 0)
-            for is_param, pairs in (
-                (True, mod.named_parameters(recurse=False, remove_duplicate=False)),
-                (False, mod.named_buffers(recurse=False, remove_duplicate=False)),
-            ):
-                for leaf, tensor in pairs:
-                    full_name = f"{mod_path}.{leaf}" if mod_path else leaf
-                    attrs.append((mod, leaf, is_param, full_name, owner, tensor))
-                    by_tid.setdefault(id(tensor), []).append((mod, leaf, is_param, full_name, owner))
-        return attrs, by_tid
-
-    @staticmethod
-    def _validate_offload_overlaps(
-        expanded: Sequence[tuple[nn.Module, str]],
-        expanded_slices: Sequence[tuple[nn.Module, str]],
-        slice_owner_map: Mapping[int, int],
-        expanded_tables: Sequence[tuple[nn.Module, str]],
-        table_owner_map: Mapping[int, int],
-    ) -> None:
-        for blk, blk_path in expanded:
-            if (tbl_idx := table_owner_map.get(id(blk))) is not None:
-                raise ValueError(
-                    f"Offload block {blk_path!r} cannot be contained in offload_tables entry "
-                    f"{expanded_tables[tbl_idx][1]!r}."
-                )
-            if (sl_idx := slice_owner_map.get(id(blk))) is not None:
-                raise ValueError(
-                    f"Offload block {blk_path!r} cannot be contained in offload_slices entry "
-                    f"{expanded_slices[sl_idx][1]!r}."
-                )
-        for sl_mod, sl_path in expanded_slices:
-            if (tbl_idx := table_owner_map.get(id(sl_mod))) is not None:
-                raise ValueError(
-                    f"offload_slices entry {sl_path!r} overlaps with offload_tables entry "
-                    f"{expanded_tables[tbl_idx][1]!r}."
-                )
-        for tbl_mod, tbl_path in expanded_tables:
-            if (sl_idx := slice_owner_map.get(id(tbl_mod))) is not None:
-                raise ValueError(
-                    f"offload_tables entry {tbl_path!r} overlaps with offload_slices entry "
-                    f"{expanded_slices[sl_idx][1]!r}."
-                )
-
-    def _bind_model(
-        self,
-        weights: WeightMapping,
-        offload_blocks: Sequence[nn.Module],
-        offload_slices: Sequence[nn.Module],
-        offload_tables: Sequence[nn.Module],
-        *,
-        max_active_slices: int,
-        resident_slices: tuple[int, ...],
-        table_cache_bytes: int,
-    ) -> None:
-        raw_model = unwrap_module(self._model)
-        named_mods = list(_iter_unwrapped_modules(raw_model))
-        mod_to_path = {id(mod): path for path, mod in named_mods}
-        expanded, owner_map = _expand_module_groups(
-            offload_blocks, mod_to_path, label="offload_blocks"
-        )
-        expanded_slices, slice_owner_map = _expand_module_groups(
-            offload_slices, mod_to_path, label="offload_slices"
-        )
-        expanded_tables, table_owner_map = _expand_module_groups(
-            offload_tables, mod_to_path, label="offload_tables"
-        )
-        if resident_slices and not expanded_slices:
-            raise ValueError("resident_slices requires offload_slices to be non-empty.")
-        if table_cache_bytes and not expanded_tables:
-            raise ValueError("table_cache_bytes requires offload_tables to be non-empty.")
-        self._validate_offload_overlaps(
-            expanded, expanded_slices, slice_owner_map, expanded_tables, table_owner_map
-        )
-
-        attrs, by_tid = self._collect_model_attrs(
-            named_mods, owner_map, slice_owner_map, table_owner_map
-        )
-        resident_weights: list[BoundWeight] = []
-        block_weights: list[list[BoundWeight]] = [[] for _ in expanded]
-        slice_entries: list[list[SliceEntry]] = [[] for _ in expanded_slices]
-        table_entries: list[
-            list[tuple[str, tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
-        ] = [[] for _ in expanded_tables]
-        consumed: set[tuple[int, str, bool]] = set()
-
-        for mod, leaf, is_param, full_name, owner, tensor in attrs:
-            if (id(mod), leaf, is_param) in consumed or full_name not in weights:
-                continue
-            src = weights[full_name]
-            targets = _collect_tied_targets(
-                (mod, leaf, is_param, full_name, owner),
-                by_tid[id(tensor)],
-                src,
-                weights,
-                consumed,
-                self._param_aliases,
-            )
-            kind, idx = owner
-            if kind == "tbl":
-                table_entries[idx].append((full_name, targets, tensor, src))
-                continue
-            if kind == "slice":
-                prefix = expanded_slices[idx][1] + "." if expanded_slices[idx][1] else ""
-                alias_rels = tuple(
-                    (f"{mod_to_path[id(t_mod)]}.{t_leaf}" if mod_to_path[id(t_mod)] else t_leaf).removeprefix(prefix)
-                    for t_mod, t_leaf, _ in targets[1:]
-                )
-                slice_entries[idx].append(
-                    (full_name, full_name.removeprefix(prefix), alias_rels, targets, tensor, src)
-                )
-                continue
-            self._known_params.add(full_name)
-            prefix = "" if kind == "res" else expanded[idx][1] + "."
-            bound = bind_weight(
-                self.store,
-                full_name=full_name,
-                rel_name=full_name.removeprefix(prefix),
-                targets=targets,
-                cur_tensor=tensor,
-                src=src,
-            )
-            self._blocks.track_owned_mem(bound.owned_mem_wids)
-            (resident_weights if kind == "res" else block_weights[idx]).append(bound)
-
-        self._slice_loaders, self._slices_by_mod_id, self._slice_param_names = build_slice_loaders(
-            self.store,
-            self.device,
-            expanded_slices,
-            slice_entries,
-            max_active=max_active_slices,
-            resident_slices=resident_slices,
-            guard=self._guard,
-        )
-        self._known_model_mods = frozenset(mod_to_path)
-        self._bind_tables(expanded_tables, table_entries, table_cache_bytes=table_cache_bytes)
-        self._blocks.configure_units(
-            raw_model,
-            resident_weights,
-            [(blk, wlist) for (blk, _), wlist in zip(expanded, block_weights, strict=True)],
-            known_model_mods=self._known_model_mods,
-        )
-
-    def _bind_tables(
-        self,
-        expanded_tables: Sequence[tuple[nn.Module, str]],
-        table_entries: Sequence[
-            Sequence[tuple[str, tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
-        ],
-        *,
-        table_cache_bytes: int,
-    ) -> None:
-        if not expanded_tables:
-            return
-        validated: list[
-            tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
-        ] = []
-        for (tbl_mod, tbl_path), entries in zip(expanded_tables, table_entries, strict=True):
-            if len(entries) != 1:
-                raise ValueError(
-                    f"offload_tables module {tbl_path!r} must have exactly 1 bound weight in "
-                    f"weights; found {len(entries)}."
-                )
-            full_name, targets, tensor, src = entries[0]
-            if not isinstance(src, (FileSlice, QuantizedSpec)):
-                raise ValueError(
-                    f"offload_tables module {tbl_path!r} weight {full_name!r} must be a "
-                    f"disk-backed FileSlice or QuantizedSpec; got {type(src).__name__}."
-                )
-            validated.append((tbl_mod, full_name, targets, tensor, src))
-
-        pool = TableLoader(
-            self.store,
-            self.device,
-            validated,
-            table_cache_bytes=table_cache_bytes,
-            direct_io=self.store._direct_io,
-            guard=self._guard,
-        )
-        self._table_loader = pool
-        self._table_param_names = set(pool.param_names)
+        self._slice_loaders = bound.slice_loaders
+        self._slices_by_mod_id = bound.slices_by_mod_id
+        self._slice_param_names = bound.slice_param_names
+        self._table_loader = bound.table_loader
+        self._table_param_names = bound.table_param_names
+        self._known_model_mods = bound.known_model_mods
+        self._known_params = bound.known_params
+        self._param_aliases = bound.param_aliases
 
     # --- Pre-load sizing and status properties ------------------------------
 
@@ -535,7 +202,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
     @property
     def is_offloaded(self) -> bool:
         return (
-            self._blocks.is_offloaded
+            self._blocks.streamer.is_offloaded
             or any(p.is_offloaded for p in self._slice_loaders)
             or (self._table_loader is not None and self._table_loader.is_offloaded)
         )
@@ -546,7 +213,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     @property
     def num_streamed_blocks(self) -> int:
-        return self._blocks.num_streamed_blocks
+        return self._blocks.streamer.num_streamed_blocks
 
     @property
     def adapter_epoch(self) -> int:
@@ -558,7 +225,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     @property
     def block_stats(self) -> BlockStats:
-        return BlockStats(**self._blocks.snapshot_stats())
+        return BlockStats(**self._blocks.streamer.snapshot_stats())
 
     @property
     def table_stats(self) -> TableStats | None:
@@ -573,45 +240,12 @@ class ModelLoader[M: nn.Module = nn.Module]:
             raise RuntimeError(f"ModelLoader is closed; cannot call {op}().")
 
     def _require_idle(self, op: str) -> None:
-        if self._blocks.has_active_stream():
+        if self._blocks.streamer.has_active_stream():
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while a streamed block is active.")
         if any(p.has_active_stream for p in self._slice_loaders):
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_slices() is active.")
         if self._table_loader is not None and self._table_loader.has_active_stream:
             raise RuntimeError(f"Cannot call ModelLoader.{op}() while stream_rows() is active.")
-
-    def _plan_vram_budget(
-        self, vram_bytes: int | None
-    ) -> tuple[int, list[tuple[int, ...] | None], int]:
-        tp = self._table_loader
-        all_tables = 0 if tp is None else tp.num_tables
-        if vram_bytes is None or vram_bytes >= self.full_vram_bytes:
-            return self._blocks.num_offload_units, [None] * len(self._slice_loaders), all_tables
-        min_bytes = self.min_vram_bytes
-        if vram_bytes < min_bytes:
-            raise ValueError(
-                f"vram_bytes ({vram_bytes}) is below minimum required ({min_bytes}) for "
-                f"resident weights, offload_slices, offload_tables, and "
-                f"num_block_buffers={self._num_block_buffers}."
-            )
-        slices_min = sum(p.min_vram_bytes for p in self._slice_loaders)
-        tables_min = 0 if tp is None else tp.min_vram_bytes
-        k = self._blocks.plan_resident_count(vram_bytes - slices_min - tables_min)
-        rem_after_blocks = vram_bytes - self._blocks.vram_for(k) - tables_min
-        pool_plans = plan_loader_budgets(self._slice_loaders, rem_after_blocks)
-        for pool, plan in zip(self._slice_loaders, pool_plans, strict=True):
-            if plan is not None:
-                pool.validate_offload_device()
-                break
-        slice_used = sum(
-            p.vram_for(plan) for p, plan in zip(self._slice_loaders, pool_plans, strict=True)
-        )
-        t_k = (
-            0
-            if tp is None
-            else tp.plan_resident_count(vram_bytes - self._blocks.vram_for(k) - slice_used)
-        )
-        return k, pool_plans, t_k
 
     def _load_slice_loaders(
         self,
@@ -634,7 +268,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         can utilize the full pinned budget without invoking `host_register` during capture/replay."""
         if self.device.type == "meta":
             return
-        if not (self._blocks.is_offloaded or any(p.is_offloaded for p in self._slice_loaders)):
+        if not (self._blocks.streamer.is_offloaded or any(p.is_offloaded for p in self._slice_loaders)):
             return
         wids = self._blocks.all_weight_ids() + self._adapter_plan.weight_ids()
         for pool in self._slice_loaders:
@@ -645,14 +279,14 @@ class ModelLoader[M: nn.Module = nn.Module]:
         # Close MailboxStagers first (device-synchronizes & drains worker threads),
         # then sync streams and tickets before freeing streaming slots. Isolate each
         # independent sync step so one failure never skips pending-ticket draining.
-        steps = [self._blocks.close_mailbox]
+        steps = [self._blocks.streamer.close_mailbox]
         if self._table_loader is not None:
             steps.extend((self._table_loader.close_mailbox, self._table_loader.clear_idle_staging))
         for pool in self._slice_loaders:
             steps.append(pool.sync_streams)
         steps.append(self._blocks.quiesce_streams)
         run_best_effort(steps)
-        self._blocks.clear_streaming_slots()
+        self._blocks.streamer.clear_streaming_slots()
 
     def _cool_plan_wids(
         self, plan: AdapterPlan, *, keep: AdapterPlan | None = None
@@ -730,7 +364,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._require_idle("load")
 
         old_plan = self._adapter_plan
-        k, pool_plans, t_k = self._plan_vram_budget(budget)
+        k, pool_plans, t_k = plan_vram_budget(
+            self._blocks,
+            self._slice_loaders,
+            self._table_loader,
+            budget,
+            num_block_buffers=self._num_block_buffers,
+        )
         target_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
 
         try:
@@ -769,7 +409,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
         old_k = self._blocks.num_resident_blocks
         old_t_k = 0 if self._table_loader is None else self._table_loader.num_resident_tables
-        new_k, new_pool_plans, new_t_k = self._plan_vram_budget(budget)
+        new_k, new_pool_plans, new_t_k = plan_vram_budget(
+            self._blocks,
+            self._slice_loaders,
+            self._table_loader,
+            budget,
+            num_block_buffers=self._num_block_buffers,
+        )
         changed_pools = [
             i
             for i, (p, np) in enumerate(zip(self._slice_loaders, new_pool_plans, strict=True))
@@ -850,7 +496,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if self._closed:
             return
         self._require_idle("unload")
-        if self._loaded or self._blocks.has_unquiesced_state:
+        if self._loaded or self._blocks.streamer.has_unquiesced_state:
             self._cleanup_gpu_state()
         elif self._table_loader is not None:
             self._table_loader.unload()
@@ -858,11 +504,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
     def close(self) -> None:
         """Unload GPU buffers, close `offload_tables`, and unregister private CPU weight IDs."""
         self._require_idle("close")
-        cleaned_gpu = self._loaded or self._blocks.has_unquiesced_state
+        cleaned_gpu = self._loaded or self._blocks.streamer.has_unquiesced_state
         steps = [self._cleanup_gpu_state] if cleaned_gpu else []
         if not self._closed:
             table_pool = self._table_loader
-            steps.extend((self._blocks.close_mailbox, *(p.close for p in self._slice_loaders)))
+            steps.extend((self._blocks.streamer.close_mailbox, *(p.close for p in self._slice_loaders)))
             if table_pool is not None:
                 steps.append(lambda: table_pool.close(already_unloaded=cleaned_gpu))
             steps.extend((self._release_current_adapter_plan, self._blocks.unregister_owned_mem))
@@ -895,51 +541,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._require_open("use_block")
         if not self._loaded:
             raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-        with self._blocks.enter_module(
+        with self._blocks.streamer.enter_module(
             module,
             plan=self._adapter_plan,
             prefetch_mods=prefetch_mods,
             allow_capture_prefetch=allow_capture_prefetch,
         ):
             yield
-
-
-def _normalize_module_targets(
-    raw: nn.Module | nn.ModuleList | Sequence[nn.Module] | None,
-    *,
-    label: str,
-    allow_module_list: bool,
-    first_only: bool = False,
-) -> tuple[nn.Module, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, nn.ModuleList):
-        if not allow_module_list:
-            raise TypeError(
-                f"{label} does not accept nn.ModuleList directly; pass a "
-                "list/tuple of modules (e.g. [blocks[0], other]) or use stream_blocks(..., prefetch=blocks)."
-            )
-        return (raw[0],) if len(raw) > 0 else ()
-    if isinstance(raw, nn.Module):
-        return (raw,)
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        items = raw[:1] if first_only else raw
-        out: list[nn.Module] = []
-        for idx, item in enumerate(items):
-            if isinstance(item, nn.ModuleList) or not isinstance(item, nn.Module):
-                pos = "first item" if first_only else f"item {idx}"
-                raise TypeError(
-                    f"{label} {pos} must be an nn.Module (not nn.ModuleList); "
-                    f"got {type(item).__name__}."
-                )
-            out.append(item)
-        return tuple(out)
-    allowed = (
-        "an nn.Module, nn.ModuleList, or Sequence[nn.Module]"
-        if allow_module_list
-        else "an nn.Module or Sequence[nn.Module]"
-    )
-    raise TypeError(f"{label} requires {allowed} (got {type(raw).__name__}); one-shot iterators are not allowed.")
 
 
 @contextlib.contextmanager
@@ -955,7 +563,7 @@ def use_block(
     of modules to best-effort prefetch in order without evicting earlier targets in the
     same call. `nn.ModuleList` is rejected to avoid ambiguity with `stream_blocks(..., prefetch=...)`.
     """
-    prefetch_mods = _normalize_module_targets(
+    prefetch_mods = normalize_module_targets(
         prefetch, label="use_block(..., prefetch=...)", allow_module_list=False
     )
     if loader is None:
@@ -972,7 +580,7 @@ def stream_blocks[T: nn.Module](
     prefetch: nn.Module | nn.ModuleList | Sequence[nn.Module] | None = None,
 ) -> Iterator[T]:
     """Yield `blocks` in order, staging non-resident blocks and prefetching the next."""
-    tail_targets = _normalize_module_targets(
+    tail_targets = normalize_module_targets(
         prefetch, label="stream_blocks(..., prefetch=...)", allow_module_list=True, first_only=True
     )
     tail_prefetch = tail_targets[0] if tail_targets else None
@@ -982,13 +590,13 @@ def stream_blocks[T: nn.Module](
     loader._require_open("stream_blocks")
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-    if not loader._blocks.is_offloaded:
+    if not loader._blocks.streamer.is_offloaded:
         yield from blocks
         return
 
     mod_list = list(blocks)
     last = len(mod_list) - 1
-    loader._blocks.enter_stream_scope()
+    loader._blocks.streamer.enter_stream_scope()
     exc_active = False
     try:
         for i, blk in enumerate(mod_list):
@@ -1005,21 +613,7 @@ def stream_blocks[T: nn.Module](
         exc_active = True
         raise
     finally:
-        loader._blocks.exit_stream_scope(exc_active=exc_active)
-
-
-def _module_slice_views(module: nn.Module) -> Mapping[str, torch.Tensor]:
-    raw = unwrap_module(module)
-    views: dict[str, torch.Tensor] = {}
-    for mod_path, sub in _iter_unwrapped_modules(raw):
-        for pairs in (
-            sub.named_parameters(recurse=False, remove_duplicate=False),
-            sub.named_buffers(recurse=False, remove_duplicate=False),
-        ):
-            for leaf, tensor in pairs:
-                rel = f"{mod_path}.{leaf}" if mod_path else leaf
-                views[rel] = tensor
-    return MappingProxyType(views)
+        loader._blocks.streamer.exit_stream_scope(exc_active=exc_active)
 
 
 def stream_slices(
@@ -1043,7 +637,7 @@ def stream_slices(
     require_bool(promote, "promote")
     if loader is None:
         validate_id_tensor(ids, None, "ids")
-        yield _module_slice_views(module), ids, None, False
+        yield module_slice_views(module), ids, None, False
         return
     loader._require_open("stream_slices")
     if not loader.is_loaded:

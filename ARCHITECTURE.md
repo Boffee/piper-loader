@@ -92,16 +92,16 @@ flowchart TD
 |---|---|---|---|---|---|
 | `python_api` | 2 | `py_collectives` | `src/piper_loader/collectives.py` | Single-process multi-GPU CollectiveGroup P2P/host_mapped mailbox manager | `ffi_core`, `py_host_store`, `py_staging` |
 | `python_api` | 2 | `py_init` | `src/piper_loader/__init__.py` | Public package surface re-exporting all top-level classes, functions, and type aliases | `ffi_core`, `py_adapters`, `py_checkpoint`, `py_collectives`, `py_host_store`, `py_model_loader`, `py_state_cache` |
-| `python_api` | 2 | `py_model_loader` | `src/piper_loader/model_loader.py` | Unified ModelLoader orchestrating resident weights, blocks, slices, tables, and adapters | `py_adapters`, `py_adapters_impl`, `py_blocks`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_slices`, `py_tables` |
+| `python_api` | 2 | `py_model_loader` | `src/piper_loader/model_loader.py`, `src/piper_loader/_model_binding.py` | Unified ModelLoader orchestrating resident weights, blocks, slices, tables, and adapters | `py_adapters`, `py_adapters_impl`, `py_blocks`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_slices`, `py_tables` |
 | `python_api` | 2 | `py_state_cache` | `src/piper_loader/state_cache.py` | Exclusive read/write StateCache over GPU VRAM and HostStore | `ffi_core`, `py_host_store`, `py_packing`, `py_staging` |
 | `python_engines` | 2 | `py_adapters_impl` | `src/piper_loader/_adapters.py` | Internal adapter planning, HostStore registration, and in-place GPU merge engine | `py_adapters`, `py_checkpoint`, `py_host_store`, `py_quantized`, `py_staging` |
-| `python_engines` | 2 | `py_blocks` | `src/piper_loader/_blocks.py` | Resident and whole-block GPU streaming pool with prefetch and graph capture | `py_adapters_impl`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
+| `python_engines` | 2 | `py_blocks` | `src/piper_loader/_blocks.py`, `src/piper_loader/_block_stream.py` | Resident and whole-block GPU streaming pool with prefetch and graph capture | `py_adapters_impl`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_engines` | 2 | `py_quantized` | `src/piper_loader/_quantized.py` | Format-agnostic piper-kernels QuantizedWeight storage registration and transcode bridge | `py_checkpoint`, `py_host_store`, `py_staging` |
-| `python_engines` | 2 | `py_slices` | `src/piper_loader/_slices.py` | GPU-indexed EWMA slice offload pool over SlotDirectory and HostMailbox | `py_checkpoint`, `py_host_store`, `py_packing`, `py_staging` |
+| `python_engines` | 2 | `py_slices` | `src/piper_loader/_slices.py`, `src/piper_loader/_slice_layout.py`, `src/piper_loader/_slice_runtime.py` | GPU-indexed EWMA slice offload pool over SlotDirectory and HostMailbox | `py_checkpoint`, `py_host_store`, `py_packing`, `py_staging` |
 | `python_engines` | 1 | `py_staging` | `src/piper_loader/_staging.py` | Internal host-to-GPU transfer helpers, StreamPair, OwnedWids, and MailboxHandle | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing` |
-| `python_engines` | 2 | `py_tables` | `src/piper_loader/_tables.py` | Unified row-table pool over Rust RowStore and HostMailbox | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
+| `python_engines` | 2 | `py_tables` | `src/piper_loader/_tables.py`, `src/piper_loader/_table_ops.py` | Unified row-table pool over Rust RowStore and HostMailbox | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_primitives` | 2 | `py_adapters` | `src/piper_loader/adapters.py` | Declarative Adapter record and longest-prefix path strength resolution | `py_checkpoint`, `py_packing` |
-| `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py` | FileSlice, SafetensorsIndex, QuantizedSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
+| `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py`, `src/piper_loader/_safetensors.py` | FileSlice, SafetensorsIndex, QuantizedSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
 | `python_primitives` | 1 | `py_host_store` | `src/piper_loader/host_store.py` | Public HostStore and GpuRuntime facades with ctypes/pointer validation | `ffi_core`, `py_checkpoint` |
 | `python_primitives` | 2 | `py_packing` | `src/piper_loader/_packing.py` | Shared 64B-aligned record packing, target installation, and boundary validators | — |
 | `ffi_boundary` | 1 | `ffi_core` | `src/gpu.rs`, `src/guards.rs`, `src/host_store.rs`, `src/lib.rs`, `src/mailbox.rs`, `src/piper_loader/_core.pyi`, `src/row_store.rs`, `src/safetensors.rs` | GIL-released PyO3 Rust <-> Python extension (_core) and type stubs | `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_host_store`, `rust_row_store`, `rust_safetensors` |
@@ -125,13 +125,13 @@ Ratcheted bounds in `architecture.toml` `[metrics]` (run `uv run --no-sync pytho
 |---|---:|
 | Component / Python-module / Rust-submodule import cycles | 0 |
 | Components (`max_components`) | 26 |
-| Reduced diagram arrows (`max_diagram_edges`) | 35 |
+| Reduced diagram arrows (`max_diagram_edges`) | 33 |
 | Max unified import chain depth | 16 |
 | Max Python behavioral inheritance depth | 1 |
-| Max production file LOC (new files) | 900 |
+| Max production file LOC (new files) | 800 |
 
 ## Seams & Structural Debt Tracker
 
 - **Registered `Protocol`/`ABC` seams (0):** none
-- **Grandfathered files > 900 LOC (5):** `src/piper_loader/_blocks.py` (1350), `src/piper_loader/_slices.py` (1500), `src/piper_loader/_tables.py` (1300), `src/piper_loader/checkpoint.py` (1100), `src/piper_loader/model_loader.py` (1200)
+- **Grandfathered files > 800 LOC (0):** none
 - **Pass-through callables (0):** none

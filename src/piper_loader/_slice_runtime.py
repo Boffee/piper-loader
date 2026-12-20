@@ -1,0 +1,449 @@
+"""Internal offload runtime construction and wave-streaming execution for `SliceLoader`."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+
+import torch
+from piper_kernels.cache import (
+    ExchangePlan,
+    SlotDirectory,
+    cache_build_wave_map_,
+    cache_exchange_slabs_,
+    cache_plan_waves_,
+)
+
+from ._packing import run_best_effort
+from ._slice_layout import SliceBudgetConfig, SliceModuleSpan
+from ._staging import EntryGuard, MailboxHandle, current_stream_handle, device_ctx, mailbox_max_items
+from .host_store import HostStore
+
+
+@dataclass(frozen=True)
+class WaveStreams:
+    copy_stream: torch.cuda.Stream
+    plan_ready: torch.cuda.Event
+    ctrl_d2h: torch.cuda.Event
+    copy_join: torch.cuda.Event
+    wave_ready: tuple[torch.cuda.Event, torch.cuda.Event]
+    wave_done: tuple[torch.cuda.Event, torch.cuda.Event]
+
+    @classmethod
+    def create(cls, device: torch.device) -> WaveStreams:
+        def _ev() -> torch.cuda.Event:
+            return torch.cuda.Event(enable_timing=False)
+
+        with torch.cuda.device(device):
+            return cls(
+                torch.cuda.Stream(device=device),
+                _ev(),
+                _ev(),
+                _ev(),
+                (_ev(), _ev()),
+                (_ev(), _ev()),
+            )
+
+
+@dataclass(frozen=True)
+class SliceStorageIds:
+    fixed_wids: Sequence[int]
+    payload_wids: Sequence[Sequence[int]]
+    item_payload_nbytes: Sequence[tuple[int, ...]]
+
+
+@dataclass(frozen=True)
+class OffloadRuntime:
+    device: torch.device
+    dev_slabs: tuple[torch.Tensor, ...]
+    slot_offsets: tuple[torch.Tensor | None, ...]
+    directory: SlotDirectory
+    res_counts: tuple[int, ...]
+    item_bytes_gpu: tuple[torch.Tensor | None, ...]
+    slot_bytes: tuple[int, ...]
+    fetch_items_gpu: torch.Tensor
+    dst_slots_gpu: torch.Tensor
+    num_ops_gpu: torch.Tensor
+    num_ops_host: torch.Tensor
+    wave_maps: tuple[torch.Tensor, torch.Tensor]
+    compute_mb: MailboxHandle
+    compute_tag: int
+    copy_mb: MailboxHandle | None
+    copy_tag: int
+
+    def close(self) -> None:
+        close_steps: list[Callable[[], None]] = []
+        if self.copy_mb is not None:
+            close_steps.append(self.copy_mb.close)
+        close_steps.append(self.compute_mb.close)
+        run_best_effort(close_steps)
+
+    def stage_slices(
+        self,
+        mb: MailboxHandle,
+        tag: int,
+        plan: ExchangePlan,
+        range_start: int,
+        range_end: int,
+        dst_slot_base: int,
+    ) -> None:
+        if range_start >= range_end:
+            return
+        mb.check_error()
+        if mb.mailbox is None:
+            return
+        cache_exchange_slabs_(
+            self.dev_slabs,
+            mb.mailbox,
+            plan=plan,
+            slot_offsets=self.slot_offsets,
+            slot_bytes=self.slot_bytes,
+            item_bytes=self.item_bytes_gpu,
+            slot_start=0 if plan.dst_slots is not None else dst_slot_base,
+            slice_start=range_start,
+            slice_len=range_end - range_start,
+            tag=tag,
+        )
+
+    def _stage_wave(
+        self,
+        mb: MailboxHandle,
+        tag: int,
+        plan: ExchangePlan,
+        wave: int,
+        slot_idx: int,
+        *,
+        wave_slots: int,
+        max_misses: int,
+        double_buffer: bool,
+    ) -> None:
+        cache_build_wave_map_(
+            plan, self.directory, wave, out=self.wave_maps[slot_idx], double_buffer=double_buffer
+        )
+        w_start = wave * wave_slots
+        self.stage_slices(
+            mb,
+            tag,
+            plan,
+            w_start,
+            min(w_start + wave_slots, max_misses),
+            self.directory.num_resident + (slot_idx * wave_slots if double_buffer else 0),
+        )
+
+    def _resolve_num_waves(
+        self,
+        streams: WaveStreams | None,
+        *,
+        capturing: bool,
+        max_waves: int,
+        wave_slots: int,
+    ) -> int:
+        if capturing or self.device.type == "meta":
+            return max_waves
+        if streams is not None:
+            streams.ctrl_d2h.synchronize()
+        actual = int(self.num_ops_host[0].item())
+        return 0 if actual <= 0 else min(max_waves, (actual + wave_slots - 1) // wave_slots)
+
+    def _stream_waves_single(
+        self,
+        streams: WaveStreams | None,
+        plan: ExchangePlan,
+        span: SliceModuleSpan,
+        views: Mapping[str, torch.Tensor],
+        ids: torch.Tensor,
+        *,
+        capturing: bool,
+        wave_slots: int,
+        max_misses: int,
+    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        lo, hi = span.item_offset, span.item_offset + span.item_count
+        max_waves = (max_misses + wave_slots - 1) // wave_slots
+        if not capturing and self.device.type == "cuda":
+            with torch.inference_mode(False):
+                self.num_ops_host.copy_(plan.num_ops, non_blocking=True)
+            if streams is not None:
+                streams.ctrl_d2h.record(torch.cuda.current_stream(self.device))
+        yield views, ids, self.directory.item_to_slot[lo:hi], False
+        num_waves = self._resolve_num_waves(
+            streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
+        )
+        for w in range(num_waves):
+            self._stage_wave(
+                self.compute_mb,
+                self.compute_tag,
+                plan,
+                w,
+                0,
+                wave_slots=wave_slots,
+                max_misses=max_misses,
+                double_buffer=False,
+            )
+            yield views, ids, self.wave_maps[0][lo:hi], True
+
+    def _stream_waves_double(
+        self,
+        streams: WaveStreams,
+        plan: ExchangePlan,
+        span: SliceModuleSpan,
+        views: Mapping[str, torch.Tensor],
+        ids: torch.Tensor,
+        *,
+        capturing: bool,
+        wave_slots: int,
+        max_misses: int,
+    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        assert self.copy_mb is not None
+        lo, hi = span.item_offset, span.item_offset + span.item_count
+        max_waves = (max_misses + wave_slots - 1) // wave_slots
+        compute_stream, copy_stream = torch.cuda.current_stream(self.device), streams.copy_stream
+        streams.plan_ready.record(compute_stream)
+        copy_stream.wait_event(streams.plan_ready)
+        exc_active = False
+        try:
+            with torch.cuda.stream(copy_stream):
+                if not capturing:
+                    with torch.inference_mode(False):
+                        self.num_ops_host.copy_(plan.num_ops, non_blocking=True)
+                    streams.ctrl_d2h.record(copy_stream)
+                self._stage_wave(
+                    self.copy_mb,
+                    self.copy_tag,
+                    plan,
+                    0,
+                    0,
+                    wave_slots=wave_slots,
+                    max_misses=max_misses,
+                    double_buffer=True,
+                )
+                streams.wave_ready[0].record(copy_stream)
+
+            yield views, ids, self.directory.item_to_slot[lo:hi], False
+            num_waves = self._resolve_num_waves(
+                streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
+            )
+            for w in range(num_waves):
+                slot_idx = w & 1
+                compute_stream.wait_event(streams.wave_ready[slot_idx])
+                if w + 1 < num_waves:
+                    next_idx = (w + 1) & 1
+                    if w >= 1:
+                        copy_stream.wait_event(streams.wave_done[next_idx])
+                    with torch.cuda.stream(copy_stream):
+                        self._stage_wave(
+                            self.copy_mb,
+                            self.copy_tag,
+                            plan,
+                            w + 1,
+                            next_idx,
+                            wave_slots=wave_slots,
+                            max_misses=max_misses,
+                            double_buffer=True,
+                        )
+                        streams.wave_ready[next_idx].record(copy_stream)
+                yield views, ids, self.wave_maps[slot_idx][lo:hi], True
+                streams.wave_done[slot_idx].record(compute_stream)
+        except BaseException:
+            exc_active = True
+            raise
+        finally:
+            try:
+                streams.copy_join.record(copy_stream)
+                compute_stream.wait_event(streams.copy_join)
+            except BaseException:
+                if not exc_active:
+                    raise
+
+    def stream_waves(
+        self,
+        store: HostStore,
+        streams: WaveStreams | None,
+        span: SliceModuleSpan,
+        views: Mapping[str, torch.Tensor],
+        ids: torch.Tensor,
+        *,
+        decay: float,
+    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        lo, hi = span.item_offset, span.item_offset + span.item_count
+        plan = cache_plan_waves_(
+            ids,
+            self.directory,
+            item_offset=lo,
+            item_count=span.item_count,
+            update_stats=True,
+            decay=decay,
+            out_fetch_items=self.fetch_items_gpu,
+            out_num_ops=self.num_ops_gpu,
+        )
+        max_misses = min(int(ids.numel()), span.offloadable_count)
+        if max_misses == 0:
+            yield views, ids, self.directory.item_to_slot[lo:hi], False
+            return
+
+        n_scr = self.directory.num_scratch
+        eff_db = streams is not None and self.copy_mb is not None and n_scr >= 2 and n_scr % 2 == 0
+        wave_slots = n_scr // 2 if eff_db else n_scr
+        with device_ctx(self.device):
+            capturing = store.runtime.is_stream_capturing(current_stream_handle(self.device))
+        if not eff_db or streams is None or self.copy_mb is None:
+            yield from self._stream_waves_single(
+                streams,
+                plan,
+                span,
+                views,
+                ids,
+                capturing=capturing,
+                wave_slots=wave_slots,
+                max_misses=max_misses,
+            )
+            return
+        yield from self._stream_waves_double(
+            streams,
+            plan,
+            span,
+            views,
+            ids,
+            capturing=capturing,
+            wave_slots=wave_slots,
+            max_misses=max_misses,
+        )
+
+
+@dataclass(frozen=True)
+class LoadedSliceState:
+    dev_slabs: tuple[torch.Tensor, ...]  # (dev_fixed, *dev_payloads)
+    dev_offsets: tuple[torch.Tensor, ...]
+    dev_offsets_host: tuple[tuple[int, ...], ...]
+    views: Mapping[str, torch.Tensor]
+    offload: OffloadRuntime | None
+    vram_bytes: int
+
+
+def build_offload_runtime(
+    store: HostStore,
+    device: torch.device,
+    guard: EntryGuard,
+    cfg: SliceBudgetConfig,
+    storage_ids: SliceStorageIds,
+    res_counts: tuple[int, ...],
+    scr_strides: tuple[int, ...],
+    directory: SlotDirectory,
+    dev_slabs: tuple[torch.Tensor, ...],
+    dev_offsets: Sequence[torch.Tensor],
+) -> OffloadRuntime:
+    num_tables = cfg.schema.num_offset_tables
+    off_tiers = [t for t, rc in zip(cfg.tiers, res_counts, strict=True) if not t.pinned and rc < t.count]
+    off_items = {e for t in off_tiers for e in t.item_ids}
+    slot_bytes = (cfg.schema.record_stride, *scr_strides)
+    pin, host_dev = device.type == "cuda", "meta" if device.type == "meta" else "cpu"
+
+    with torch.inference_mode(False):
+        item_bytes_gpu: tuple[torch.Tensor | None, ...] = (
+            None,
+            *(
+                torch.tensor(
+                    [storage_ids.item_payload_nbytes[e][k] if e in off_items else 0 for e in range(cfg.num_items)],
+                    dtype=torch.int32,
+                    device=device,
+                )
+                for k in range(num_tables)
+            ),
+        )
+        fetch_g = torch.empty((cfg.max_ctrl_items,), dtype=torch.int32, device=device)
+        dst_g = torch.empty((cfg.max_ctrl_items,), dtype=torch.int32, device=device)
+        num_g = torch.empty((1,), dtype=torch.int32, device=device)
+        wmaps = (
+            torch.empty((cfg.num_items,), dtype=torch.int32, device=device),
+            torch.empty((cfg.num_items,), dtype=torch.int32, device=device),
+        )
+        num_h = torch.zeros((1,), dtype=torch.int32, device=host_dev, pin_memory=pin)
+
+    n_slabs = len(slot_bytes)
+    compute_mb = MailboxHandle(
+        store,
+        device,
+        num_slots=2,
+        max_items=mailbox_max_items(cfg.max_active),
+        max_slabs=n_slabs,
+        slab_max_bytes=slot_bytes,
+        max_bounce_items=min(cfg.max_active, mailbox_max_items(cfg.max_active)),
+        enable_evict=False,
+    )
+    copy_mb: MailboxHandle | None = None
+    try:
+        if cfg.has_copy_mailbox:
+            wave_slots = cfg.max_active // 2
+            copy_max_items = mailbox_max_items(wave_slots)
+            copy_mb = MailboxHandle(
+                store,
+                device,
+                num_slots=2,
+                max_items=copy_max_items,
+                max_slabs=n_slabs,
+                slab_max_bytes=slot_bytes,
+                max_bounce_items=min(wave_slots, copy_max_items),
+                enable_evict=False,
+            )
+
+        compute_tag = 0
+        copy_tag = 0
+        first_off = next(t.item_ids[0] for t in off_tiers if t.item_ids)
+        all_wids = [
+            list(storage_ids.fixed_wids),
+            *(
+                [
+                    storage_ids.payload_wids[e if e in off_items else first_off][k]
+                    for e in range(cfg.num_items)
+                ]
+                for k in range(num_tables)
+            ),
+        ]
+        keep_alive: list[object] = [
+            guard,
+            num_h,
+            *dev_slabs,
+            *dev_offsets,
+            *(t for t in item_bytes_gpu if t is not None),
+            fetch_g,
+            dst_g,
+            num_g,
+            *wmaps,
+            *directory.directory_tensors(),
+        ]
+        if directory.item_tier is not None:
+            keep_alive.append(directory.item_tier)
+        if compute_mb.stager is not None:
+            compute_tag = compute_mb.stager.register_indexed_weights(
+                all_wids, list(slot_bytes), keep_alive
+            )
+        if copy_mb is not None and copy_mb.stager is not None:
+            copy_tag = copy_mb.stager.register_indexed_weights(
+                all_wids, list(slot_bytes), keep_alive
+            )
+    except BaseException:
+        if copy_mb is not None:
+            with contextlib.suppress(BaseException):
+                copy_mb.close()
+        with contextlib.suppress(BaseException):
+            compute_mb.close()
+        raise
+
+    return OffloadRuntime(
+        device=device,
+        dev_slabs=dev_slabs,
+        slot_offsets=(None, *dev_offsets),
+        directory=directory,
+        res_counts=res_counts,
+        item_bytes_gpu=item_bytes_gpu,
+        slot_bytes=slot_bytes,
+        fetch_items_gpu=fetch_g,
+        dst_slots_gpu=dst_g,
+        num_ops_gpu=num_g,
+        num_ops_host=num_h,
+        wave_maps=wmaps,
+        compute_mb=compute_mb,
+        compute_tag=compute_tag,
+        copy_mb=copy_mb,
+        copy_tag=copy_tag,
+    )
