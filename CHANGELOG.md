@@ -31,6 +31,8 @@ All notable changes to Piper Loader are documented here.
     into cooled `HostStore` entries (~1× peak host RAM).
   - Removed legacy `ModelLoader.rebalance()` and `ModelLoader.reset_scores()`
     (real between-turn mixed-bitrate tier rebalancing is tracked in #89).
+- Bumped minimum `piper-kernels` dependency to `>=0.10.0,<0.11` (adopting
+  `HostMailbox`, `cache_exchange_slabs_`, and `Norm.rms`).
 
 ## [0.2.0rc10] - 2026-12-18
 
