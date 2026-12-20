@@ -1,0 +1,173 @@
+use std::path::Path;
+
+use super::*;
+use crate::safetensors::SafetensorsIndex;
+
+fn write_multi_field_st(path: &Path, tensors: &[(&str, &[usize], &[u8])]) {
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    for (name, shape, data) in tensors {
+        let end = offset + data.len();
+        let shape_s = shape
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"U8\",\"shape\":[{shape_s}],\"data_offsets\":[{offset},{end}]}}"
+        ));
+        offset = end;
+    }
+    let header = format!("{{{}}}", entries.join(","));
+    let mut bytes = Vec::with_capacity(8 + header.len() + offset);
+    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(header.as_bytes());
+    for (_, _, data) in tensors {
+        bytes.extend_from_slice(data);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+)]
+#[test]
+fn shared_multi_table_fd_dedup_unified_cache_and_sharded_cat() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("tables.safetensors");
+    let rb = 128usize;
+    let t0: Vec<u8> = (0..16 * rb).map(|i| (i & 0xFF) as u8).collect();
+    let t1: Vec<u8> = (0..16 * rb).map(|i| ((i * 3 + 17) & 0xFF) as u8).collect();
+    let t2: Vec<u8> = (0..8 * 64).map(|i| ((i * 7 + 5) & 0xFF) as u8).collect();
+    write_multi_field_st(
+        &p,
+        &[
+            ("t0", &[16, rb], &t0),
+            ("t1", &[16, rb], &t1),
+            ("t2", &[8, 64], &t2),
+        ],
+    );
+    let idx = SafetensorsIndex::open(&p, false).unwrap();
+
+    let pool = RowStore::new(
+        vec![
+            vec![idx.get("t0").unwrap().clone()],
+            vec![idx.get("t1").unwrap().clone()],
+            vec![idx.get("t2").unwrap().clone()],
+        ],
+        RowStoreConfig {
+            direct_io: true,
+            cache_bytes: 16 * 1024,
+        },
+    )
+    .unwrap();
+
+    // Single shared FD across all 3 tables.
+    assert_eq!(pool.stats().num_tables, 3);
+    assert_eq!(pool.stats().num_open_files, 1);
+
+    // Table 0 & 1 share one cache without key collisions; Table 2 uses its own row_bytes group.
+    let mut out0 = vec![0u8; 3 * rb];
+    let mut out1 = vec![0u8; 3 * rb];
+    let mut out2 = vec![0u8; 2 * 64];
+    pool.gather_packed_i64(0, &[0, 5, 5], &mut out0, &[0])
+        .unwrap();
+    pool.gather_packed_i64(1, &[0, 5, 15], &mut out1, &[0])
+        .unwrap();
+    pool.gather_packed_i64(2, &[1, 7], &mut out2, &[0]).unwrap();
+    assert_eq!(&out0[..rb], &t0[..rb]);
+    assert_eq!(&out0[rb..2 * rb], &t0[5 * rb..6 * rb]);
+    assert_eq!(&out0[2 * rb..3 * rb], &t0[5 * rb..6 * rb]);
+    assert_eq!(&out1[..rb], &t1[..rb]);
+    assert_eq!(&out1[2 * rb..3 * rb], &t1[15 * rb..16 * rb]);
+    assert_eq!(&out2[..64], &t2[64..128]);
+    assert_eq!(&out2[64..128], &t2[7 * 64..8 * 64]);
+
+    let st1 = pool.stats();
+    assert_eq!(st1.deduped_rows, 1);
+    assert_eq!(st1.disk_reads, 7);
+
+    // Repeat reads hit unified caches with 0 new disk reads.
+    pool.gather_packed_i64(0, &[0, 5], &mut out0[..2 * rb], &[0])
+        .unwrap();
+    pool.gather_packed_i64(1, &[0, 5], &mut out1[..2 * rb], &[0])
+        .unwrap();
+    let st2 = pool.stats();
+    assert_eq!(st2.disk_reads, st1.disk_reads);
+    assert_eq!(st2.cache.hits, 4);
+
+    // clear_idle clears cache rows without closing FDs.
+    pool.clear_idle().unwrap();
+    assert_eq!(pool.stats().cache.num_cached_rows, 0);
+    assert_eq!(pool.stats().num_open_files, 1);
+
+    // Negative bounds checks.
+    assert!(
+        pool.gather_packed_i64(0, &[16], &mut vec![0u8; rb], &[0])
+            .is_err()
+    );
+    assert!(
+        pool.gather_packed_i64(0, &[-1], &mut vec![0u8; rb], &[0])
+            .is_err()
+    );
+    assert!(
+        pool.gather_packed_i64(3, &[0], &mut vec![0u8; rb], &[0])
+            .is_err()
+    );
+
+    pool.close();
+    assert!(pool.stats().closed);
+    assert!(
+        pool.gather_packed(0, &[0], &mut vec![0u8; rb], &[0])
+            .is_err()
+    );
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+)]
+#[test]
+fn multi_field_packed_and_sharded_cat_gather() {
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = dir.path().join("s1.safetensors");
+    let p2 = dir.path().join("s2.safetensors");
+    let a_bytes: Vec<u8> = (0..6 * 80).map(|x| (x & 0xFF) as u8).collect();
+    let b_bytes: Vec<u8> = (0..4 * 80).map(|x| ((x * 5 + 11) & 0xFF) as u8).collect();
+    let s_bytes: Vec<u8> = (0..10 * 4).map(|x| ((x * 13 + 3) & 0xFF) as u8).collect();
+    write_multi_field_st(&p1, &[("a", &[6, 80], &a_bytes), ("s", &[10, 4], &s_bytes)]);
+    write_multi_field_st(&p2, &[("b", &[4, 80], &b_bytes)]);
+    let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
+    let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
+    let cat = TensorSlice::cat(&[idx1.get("a").unwrap(), idx2.get("b").unwrap()], 0).unwrap();
+
+    let pool = RowStore::new(
+        vec![vec![cat, idx1.get("s").unwrap().clone()]],
+        RowStoreConfig::default(),
+    )
+    .unwrap();
+    let (offs, total) = compute_packed_field_offsets(&[80, 4], 3).unwrap();
+    let mut packed = vec![0u8; total];
+    pool.gather_packed_i64(0, &[0, 5, 9], &mut packed, &offs)
+        .unwrap();
+    assert_eq!(&packed[offs[0]..offs[0] + 80], &a_bytes[0..80]);
+    assert_eq!(
+        &packed[offs[0] + 80..offs[0] + 160],
+        &a_bytes[5 * 80..6 * 80]
+    );
+    assert_eq!(
+        &packed[offs[0] + 160..offs[0] + 240],
+        &b_bytes[3 * 80..4 * 80]
+    );
+    assert_eq!(&packed[offs[1] + 8..offs[1] + 12], &s_bytes[9 * 4..10 * 4]);
+    pool.close();
+}
+
+#[test]
+fn distribute_proportional_never_overflows_large_u128_weights() {
+    let huge = u128::MAX / 2;
+    let out = distribute_proportional(&[huge, huge, huge / 2], isize::MAX as usize);
+    assert_eq!(out.iter().copied().sum::<usize>(), isize::MAX as usize);
+    assert!(out[0] > out[2]);
+}
