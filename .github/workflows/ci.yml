@@ -146,6 +146,9 @@ jobs:
         timeout-minutes: 15
         run: uv run --no-sync pytest tests -q --timeout=300
 
+      - name: Check unified architecture
+        run: uv run --no-sync python tools/check_architecture.py --check-doc
+
       - name: Lint Python
         run: uv run --no-sync ruff check .
 

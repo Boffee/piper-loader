@@ -5,10 +5,12 @@ store, moves weights onto NVIDIA (CUDA) and AMD (ROCm/HIP) GPUs via a Rust core
 with a thin Python facade, and manages multi-GPU collective mailboxes for Piper
 Engine.
 
-See [README.md](README.md) for the package overview and
-[Development](docs/development.md) for commands, subsystem layout, review
-criteria, and commit/release conventions. Docstrings own internal symbol
-contracts; keep guides concise and single-owner.
+See [README.md](README.md) for the package overview,
+[ARCHITECTURE.md](ARCHITECTURE.md) (generated from
+[architecture.toml](architecture.toml)) for the enforced Rust + Python
+dependency DAG and subsystem map, and [Development](docs/development.md) for
+commands, review criteria, and commit/release conventions. Docstrings own
+internal symbol contracts; keep guides concise and single-owner.
 
 ## Containment tiers
 
@@ -17,7 +19,7 @@ Match rigor to blast radius across three layers:
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
   (`crates/piper-loader-core/src/`, `src/lib.rs`,
   `src/piper_loader/{_core.pyi,_staging.py,checkpoint.py,host_store.py}`,
-  `Cargo.toml`, `pyproject.toml`, `tools/`): enforce single-boundary validation on untrusted
+  `Cargo.toml`, `pyproject.toml`, `architecture.toml`, `tools/`): enforce single-boundary validation on untrusted
   checkpoints (header size, JSON depth, path/symlink containment,
   `FileFingerprint` mutation checks), document exact safety invariants on every
   `unsafe` block and raw-pointer FFI/`ctypes` handoff, release/unpin/free host
@@ -42,8 +44,9 @@ Match rigor to blast radius across three layers:
 ## Design & simplicity
 
 - **Simplest general mechanism & 1-way DAG:** Before adding a new subsystem or
-  cross-module state, sketch the 1-way dependency DAG and start from the
-  simplest general data structure that fits the real constraints.
+  cross-module state, sketch the 1-way dependency DAG in `architecture.toml`
+  and start from the simplest general data structure that fits the real
+  constraints.
 - **Concrete ownership & single-source config:** Keep owned components concrete
   and direct—avoid generic middleman containers, pass-through proxy wrappers,
   or upward callbacks. Expose one canonical knob and unit per resource/concept

@@ -4,23 +4,15 @@
 use std::collections::HashMap;
 
 use crate::error::Result;
-use crate::host_memory::{AlignedRegion, align_down, align_up, os_page_size};
-
-pub(in crate::host_store) const SPAN_ALIGNMENT: usize = 4096;
+use crate::host_memory::{
+    AlignedRegion, SPAN_ALIGNMENT, align_down, align_up, checked_align_span, os_page_size,
+};
 
 /// Effective OS allocation granularity (`>= SPAN_ALIGNMENT`) and max page-aligned allocation size.
 #[inline]
 fn page_bounds() -> (usize, usize) {
     let page = os_page_size().max(SPAN_ALIGNMENT);
     (page, (isize::MAX as usize) - (page - 1))
-}
-
-/// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
-/// overflow or exceed `isize::MAX`.
-pub(in crate::host_store) fn checked_align_span(nbytes: usize) -> Option<usize> {
-    let max_span = (isize::MAX as usize) - (SPAN_ALIGNMENT - 1);
-    let clamped = nbytes.max(1);
-    (clamped <= max_span).then(|| align_up(clamped, SPAN_ALIGNMENT))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

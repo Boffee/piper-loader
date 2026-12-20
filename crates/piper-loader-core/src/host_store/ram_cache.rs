@@ -30,12 +30,11 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use self::chunk_arena::{ChunkArena, ChunkSpan};
-pub(super) use self::chunk_arena::{SPAN_ALIGNMENT, checked_align_span};
 use super::io_ring::TicketLease;
 use super::{EntryId, HostStoreConfig, HostStoreStats, RegisteredEntry};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::StreamHandle;
-use crate::host_memory::AlignedRegion;
+use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT, checked_align_span};
 use crate::ticket_ring::TicketRing;
 
 /// Maximum per-entry decaying frequency counter (`0..=7`).

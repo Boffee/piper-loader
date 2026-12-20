@@ -28,9 +28,16 @@ repos:
         types_or: [python, pyi]
         pass_filenames: false
 
+      - id: check-architecture
+        name: unified architecture DAG and doc sync
+        entry: uv run --no-sync python tools/check_architecture.py --check-doc
+        language: system
+        files: ^(src/|crates/|architecture\.toml$|ARCHITECTURE\.md$|tools/check_architecture\.py$)
+        pass_filenames: false
+
       - id: architecture-guardrails
         name: architecture and doc guardrails
         entry: uv run --no-sync pytest tests/test_architecture.py -q
         language: system
-        files: ^(src/piper_loader/|tests/test_architecture\.py$|tests/public_api_snapshot\.txt$|.*\.md$)
+        files: ^(src/piper_loader/|architecture\.toml$|ARCHITECTURE\.md$|tools/check_architecture\.py$|tests/test_architecture\.py$|tests/public_api_snapshot\.txt$|.*\.md$)
         pass_filenames: false

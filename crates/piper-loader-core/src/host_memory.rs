@@ -45,6 +45,18 @@ pub const fn align_down(size: usize, align: usize) -> usize {
     size & !(align - 1)
 }
 
+/// Minimum host slab/span alignment granularity (4 KiB).
+pub(crate) const SPAN_ALIGNMENT: usize = 4096;
+
+/// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
+/// overflow or exceed `isize::MAX`.
+#[must_use]
+pub(crate) fn checked_align_span(nbytes: usize) -> Option<usize> {
+    let max_span = (isize::MAX as usize) - (SPAN_ALIGNMENT - 1);
+    let clamped = nbytes.max(1);
+    (clamped <= max_span).then(|| align_up(clamped, SPAN_ALIGNMENT))
+}
+
 /// Discover default `(max_pinned_bytes, max_pageable_bytes)` budgets for this host.
 ///
 /// - Linux: 80% pinned / 0% pageable of available memory (bounded by cgroup limit).

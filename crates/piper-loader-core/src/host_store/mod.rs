@@ -36,14 +36,11 @@ use parking_lot::Mutex;
 use self::io_ring::{IoBufferRing, StreamSyncGuard, h2d_pageable_and_sync};
 #[cfg(test)]
 use self::ram_cache::ReadOrBacking;
-use self::ram_cache::{
-    CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, SPAN_ALIGNMENT, UnregisterStep,
-    checked_align_span,
-};
+use self::ram_cache::{CacheStep, CachedHitPtr, EntryReadPin, RamCache, RamTier, UnregisterStep};
 use crate::direct_io::{DirectFileReader, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle, validate_gpu_range};
-use crate::host_memory::{AlignedRegion, default_ram_budgets};
+use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT, checked_align_span, default_ram_budgets};
 use crate::io_pool::{IoPool, SendMutPtr};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};

@@ -766,10 +766,10 @@ impl PyHostStore {
         })
     }
 
-    fn register_file_slice(&self, slice: &PyTensorSlice) -> PyResult<u64> {
-        let nbytes = usize::try_from(slice.inner.nbytes)
+    fn register_file_slice(&self, tensor_slice: &PyTensorSlice) -> PyResult<u64> {
+        let nbytes = usize::try_from(tensor_slice.inner.nbytes)
             .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
-        match slice.inner.segments.as_ref() {
+        match tensor_slice.inner.segments.as_ref() {
             [] => Err(PyValueError::new_err("empty TensorSlice segments")),
             [only] => self
                 .inner
@@ -782,7 +782,7 @@ impl PyHostStore {
                 .map_err(to_py_err),
             segs => {
                 let mut fields = Vec::with_capacity(segs.len());
-                push_slice_segments(&mut fields, 0, nbytes, &slice.inner)?;
+                push_slice_segments(&mut fields, 0, nbytes, &tensor_slice.inner)?;
                 self.inner
                     .register_entry(EntryBacking::PackedRecord {
                         record_stride: nbytes,
