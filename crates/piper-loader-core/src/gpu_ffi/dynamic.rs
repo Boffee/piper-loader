@@ -1,0 +1,524 @@
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+
+use libloading::Library;
+
+use super::{DeviceGuard, EventHandle, GpuBackendKind, GpuRuntime, StreamHandle};
+use crate::error::{LoaderError, Result};
+
+// Identical numeric constants in both CUDA Runtime API and HIP Runtime API:
+const MEMCPY_HOST_TO_DEVICE: c_int = 1;
+const HOST_REGISTER_PORTABLE: c_uint = 0x01;
+const HOST_REGISTER_MAPPED: c_uint = 0x02;
+const HOST_ALLOC_PORTABLE: c_uint = 0x01;
+const HOST_ALLOC_MAPPED: c_uint = 0x02;
+const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
+const EVENT_DISABLE_TIMING: c_uint = 0x02;
+const ERROR_NOT_READY: c_int = 600;
+const ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+const STREAM_CAPTURE_STATUS_NONE: c_int = 0;
+
+type FnHostRegister = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int;
+type FnHostUnregister = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int;
+type FnHostFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnHostGetDevicePointer = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int;
+type FnMemcpyAsync =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int;
+type FnEventCreateWithFlags = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
+type FnEventDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type FnEventQuery = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnEventSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int;
+type FnStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnStreamQuery = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnStreamIsCapturing = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnGetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
+type FnSetDevice = unsafe extern "C" fn(c_int) -> c_int;
+type FnDeviceSynchronize = unsafe extern "C" fn() -> c_int;
+type FnDeviceCanAccessPeer = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
+type FnDeviceEnablePeerAccess = unsafe extern "C" fn(c_int, c_uint) -> c_int;
+type FnGetLastError = unsafe extern "C" fn() -> c_int;
+type FnGetErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+
+struct GpuSymbols {
+    host_register: FnHostRegister,
+    host_unregister: FnHostUnregister,
+    host_alloc: FnHostAlloc,
+    host_free: FnHostFree,
+    host_get_device_pointer: FnHostGetDevicePointer,
+    memcpy_async: FnMemcpyAsync,
+    event_create_with_flags: FnEventCreateWithFlags,
+    event_destroy: FnEventDestroy,
+    event_record: FnEventRecord,
+    event_query: FnEventQuery,
+    event_synchronize: FnEventSynchronize,
+    stream_wait_event: FnStreamWaitEvent,
+    stream_synchronize: FnStreamSynchronize,
+    stream_query: FnStreamQuery,
+    stream_is_capturing: Option<FnStreamIsCapturing>,
+    get_device: FnGetDevice,
+    set_device: FnSetDevice,
+    device_synchronize: FnDeviceSynchronize,
+    device_can_access_peer: FnDeviceCanAccessPeer,
+    device_enable_peer_access: FnDeviceEnablePeerAccess,
+    get_last_error: FnGetLastError,
+    get_error_string: FnGetErrorString,
+}
+
+/// Runtime-loaded NVIDIA CUDA (`cudart`) or AMD ROCm (`amdhip64`) backend.
+///
+/// Requires zero build-time GPU SDK: dynamically binds to PyTorch's already-loaded
+/// runtime library on Linux and Windows.
+pub struct DynamicGpuRuntime {
+    kind: GpuBackendKind,
+    _library: Option<Library>,
+    syms: GpuSymbols,
+}
+
+// SAFETY: C function pointers in `GpuSymbols` and the loaded OS library handle are thread-safe.
+unsafe impl Send for DynamicGpuRuntime {}
+// SAFETY: All `GpuSymbols` calls are thread-safe CUDA/HIP runtime entry points and `_library` is immutable.
+unsafe impl Sync for DynamicGpuRuntime {}
+
+impl DynamicGpuRuntime {
+    /// Load CUDA or ROCm/HIP dynamically, preferring whichever runtime is already
+    /// mapped into the current process (e.g. by PyTorch).
+    pub fn load_auto() -> Result<Self> {
+        if let Ok(rt) = Self::try_load_backend(GpuBackendKind::Cuda, true) {
+            return Ok(rt);
+        }
+        if let Ok(rt) = Self::try_load_backend(GpuBackendKind::Hip, true) {
+            return Ok(rt);
+        }
+        if let Ok(rt) = Self::try_load_backend(GpuBackendKind::Cuda, false) {
+            return Ok(rt);
+        }
+        if let Ok(rt) = Self::try_load_backend(GpuBackendKind::Hip, false) {
+            return Ok(rt);
+        }
+        Err(LoaderError::Gpu(
+            "neither NVIDIA CUDA (cudart) nor AMD ROCm (amdhip64) runtime could be loaded".into(),
+        ))
+    }
+
+    /// Explicitly load NVIDIA CUDA (`cudart`) runtime.
+    pub fn load_cuda() -> Result<Self> {
+        Self::try_load_backend(GpuBackendKind::Cuda, true)
+            .or_else(|_| Self::try_load_backend(GpuBackendKind::Cuda, false))
+    }
+
+    /// Explicitly load AMD ROCm (`amdhip64`) runtime.
+    pub fn load_hip() -> Result<Self> {
+        Self::try_load_backend(GpuBackendKind::Hip, true)
+            .or_else(|_| Self::try_load_backend(GpuBackendKind::Hip, false))
+    }
+
+    fn try_load_backend(kind: GpuBackendKind, loaded_only: bool) -> Result<Self> {
+        let (prefix, candidates): (&str, &[&str]) = match kind {
+            GpuBackendKind::Cuda => (
+                "cuda",
+                #[cfg(unix)]
+                &["libcudart.so", "libcudart.so.13", "libcudart.so.12"],
+                #[cfg(windows)]
+                &[
+                    "cudart64_13.dll",
+                    "cudart64_130.dll",
+                    "cudart64_12.dll",
+                    "cudart64_120.dll",
+                ],
+            ),
+            GpuBackendKind::Hip => (
+                "hip",
+                #[cfg(unix)]
+                &[
+                    "libamdhip64.so.7",
+                    "libamdhip64.so.6",
+                    "libamdhip64.so",
+                    "/opt/rocm/lib/libamdhip64.so",
+                ],
+                #[cfg(windows)]
+                &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"],
+            ),
+            GpuBackendKind::Fake => {
+                return Err(LoaderError::InvalidArgument(
+                    "cannot dynamically load Fake backend".into(),
+                ));
+            }
+        };
+
+        // On Unix, first try the global process symbol table when PyTorch has already
+        // dlopened cudart/amdhip64 into RTLD_GLOBAL or linked it into libtorch_cuda.
+        #[cfg(unix)]
+        if loaded_only {
+            let lib = Library::from(libloading::os::unix::Library::this());
+            // SAFETY: `lib` is the live process handle; `resolve_symbols` binds matching CUDA/HIP C ABI symbols.
+            if let Ok(syms) = unsafe { resolve_symbols(&lib, kind, prefix) } {
+                return Ok(Self {
+                    kind,
+                    _library: Some(lib),
+                    syms,
+                });
+            }
+        }
+
+        for name in candidates {
+            let lib_res = open_library(name, loaded_only);
+            if let Ok(lib) = lib_res {
+                // SAFETY: `lib` is kept alive inside `DynamicGpuRuntime._library` for the lifetime of `syms`.
+                if let Ok(syms) = unsafe { resolve_symbols(&lib, kind, prefix) } {
+                    return Ok(Self {
+                        kind,
+                        _library: Some(lib),
+                        syms,
+                    });
+                }
+            }
+        }
+        Err(LoaderError::Gpu(format!(
+            "failed to locate {prefix} runtime symbols"
+        )))
+    }
+
+    fn check(&self, code: c_int, op: &str) -> Result<()> {
+        if code == 0 {
+            return Ok(());
+        }
+        // SAFETY: `{cuda,hip}GetErrorString` returns either null or a static NUL-terminated C string.
+        let msg = unsafe {
+            let ptr = (self.syms.get_error_string)(code);
+            if ptr.is_null() {
+                format!("error code {code}")
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        Err(LoaderError::Gpu(format!(
+            "{:?} {op} failed ({code}): {msg}",
+            self.kind
+        )))
+    }
+
+    fn check_and_clear(&self, code: c_int, op: &str) -> Result<()> {
+        if code != 0 {
+            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only this thread's
+            // sticky runtime error so fallback/drop recovery calls remain unpoisoned.
+            let _ = unsafe { (self.syms.get_last_error)() };
+        }
+        self.check(code, op)
+    }
+
+    fn check_query(&self, code: c_int, op: &str) -> Result<bool> {
+        if code == 0 {
+            Ok(true)
+        } else if code == ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            self.check(code, op)?;
+            unreachable!()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_library(name: &str, loaded_only: bool) -> std::result::Result<Library, libloading::Error> {
+    if loaded_only {
+        let flags = libc::RTLD_LAZY | libc::RTLD_NOLOAD;
+        // SAFETY: Opens an already-loaded CUDA/HIP runtime shared library handle by known SONAME.
+        unsafe { libloading::os::unix::Library::open(Some(name), flags) }.map(Library::from)
+    } else {
+        // SAFETY: Loads a standard CUDA/HIP runtime shared library (`libcudart` / `libamdhip64`).
+        unsafe { Library::new(name) }
+    }
+}
+
+#[cfg(windows)]
+fn open_library(name: &str, loaded_only: bool) -> std::result::Result<Library, libloading::Error> {
+    if loaded_only {
+        libloading::os::windows::Library::open_already_loaded(name).map(Library::from)
+    } else {
+        // SAFETY: Loads a standard CUDA/HIP runtime DLL (`cudart64_*` / `amdhip64*`).
+        unsafe { Library::new(name) }
+    }
+}
+
+unsafe fn load_sym<T: Copy>(lib: &Library, prefix: &str, suffix: &str) -> Result<T> {
+    let sym_name = format!("{prefix}{suffix}\0");
+    // SAFETY: Caller guarantees `T` matches the exact C ABI signature of `{prefix}{suffix}`
+    // and keeps `lib` loaded for the lifetime of the returned function pointer.
+    let sym: libloading::Symbol<'_, T> = unsafe { lib.get(sym_name.as_bytes()) }
+        .map_err(|e| LoaderError::Gpu(format!("missing symbol {prefix}{suffix}: {e}")))?;
+    Ok(*sym)
+}
+
+unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> Result<GpuSymbols> {
+    let (alloc_suffix, free_suffix) = match kind {
+        GpuBackendKind::Cuda => ("HostAlloc", "FreeHost"),
+        GpuBackendKind::Hip => ("HostMalloc", "HostFree"),
+        GpuBackendKind::Fake => {
+            return Err(LoaderError::InvalidArgument(
+                "cannot resolve symbols for Fake backend".into(),
+            ));
+        }
+    };
+    // SAFETY: Each `load_sym` binds an `extern "C"` function pointer matching the official
+    // CUDA Runtime API (`cuda*`) / ROCm HIP Runtime API (`hip*`) C ABI; `lib` stays loaded
+    // inside `DynamicGpuRuntime._library` for the full lifetime of `GpuSymbols`.
+    unsafe {
+        Ok(GpuSymbols {
+            host_register: load_sym(lib, prefix, "HostRegister")?,
+            host_unregister: load_sym(lib, prefix, "HostUnregister")?,
+            host_alloc: load_sym(lib, prefix, alloc_suffix)?,
+            host_free: load_sym(lib, prefix, free_suffix)?,
+            host_get_device_pointer: load_sym(lib, prefix, "HostGetDevicePointer")?,
+            memcpy_async: load_sym(lib, prefix, "MemcpyAsync")?,
+            event_create_with_flags: load_sym(lib, prefix, "EventCreateWithFlags")?,
+            event_destroy: load_sym(lib, prefix, "EventDestroy")?,
+            event_record: load_sym(lib, prefix, "EventRecord")?,
+            event_query: load_sym(lib, prefix, "EventQuery")?,
+            event_synchronize: load_sym(lib, prefix, "EventSynchronize")?,
+            stream_wait_event: load_sym(lib, prefix, "StreamWaitEvent")?,
+            stream_synchronize: load_sym(lib, prefix, "StreamSynchronize")?,
+            stream_query: load_sym(lib, prefix, "StreamQuery")?,
+            stream_is_capturing: load_sym(lib, prefix, "StreamIsCapturing").ok(),
+            get_device: load_sym(lib, prefix, "GetDevice")?,
+            set_device: load_sym(lib, prefix, "SetDevice")?,
+            device_synchronize: load_sym(lib, prefix, "DeviceSynchronize")?,
+            device_can_access_peer: load_sym(lib, prefix, "DeviceCanAccessPeer")?,
+            device_enable_peer_access: load_sym(lib, prefix, "DeviceEnablePeerAccess")?,
+            get_last_error: load_sym(lib, prefix, "GetLastError")?,
+            get_error_string: load_sym(lib, prefix, "GetErrorString")?,
+        })
+    }
+}
+
+impl GpuRuntime for DynamicGpuRuntime {
+    fn backend(&self) -> GpuBackendKind {
+        self.kind
+    }
+
+    unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+        let code = unsafe {
+            (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
+        };
+        self.check_and_clear(code, "HostRegister")
+    }
+
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+        if self.kind == GpuBackendKind::Cuda {
+            // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+            let code = unsafe {
+                (self.syms.host_register)(
+                    ptr.cast::<c_void>(),
+                    size,
+                    HOST_REGISTER_PORTABLE | HOST_REGISTER_MAPPED,
+                )
+            };
+            if code == 0 {
+                return Ok(true);
+            }
+            // Clear sticky error and fall back to Portable-only DMA registration.
+            // SAFETY: `get_last_error` takes no pointers and clears thread-local error state.
+            let _ = unsafe { (self.syms.get_last_error)() };
+        }
+        // On HIP (where fine-grained system coherence requires `hipHostMallocCoherent`) or when
+        // mapped registration is unavailable, register Portable-only and let MailboxStager use
+        // coherent MappedHostBuffer bounce buffers.
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+        unsafe { self.host_register(ptr, size)? };
+        Ok(false)
+    }
+
+    unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+        // SAFETY: Caller guarantees `ptr` was registered by `host_register` and no DMA is in flight.
+        let code = unsafe { (self.syms.host_unregister)(ptr.cast::<c_void>()) };
+        self.check_and_clear(code, "HostUnregister")
+    }
+
+    unsafe fn memcpy_h2d_async(
+        &self,
+        dst_gpu: usize,
+        src_host: *const u8,
+        size: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `src_host` and `dst_gpu` remain valid for `size` bytes until
+        // the async copy on `stream` completes.
+        let code = unsafe {
+            (self.syms.memcpy_async)(
+                dst_gpu as *mut c_void,
+                src_host.cast::<c_void>(),
+                size,
+                MEMCPY_HOST_TO_DEVICE,
+                stream.0 as *mut c_void,
+            )
+        };
+        self.check(code, "MemcpyAsync(H2D)")
+    }
+
+    fn event_create_disable_timing(&self) -> Result<EventHandle> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `&mut raw` is valid writable out-parameter storage for `{cuda,hip}EventCreateWithFlags`.
+        let code = unsafe { (self.syms.event_create_with_flags)(&mut raw, EVENT_DISABLE_TIMING) };
+        self.check(code, "EventCreateWithFlags")?;
+        Ok(EventHandle(raw as usize))
+    }
+
+    fn event_destroy(&self, event: EventHandle) -> Result<()> {
+        // SAFETY: `event` is a live opaque CUDA/HIP event handle created by this runtime.
+        let code = unsafe { (self.syms.event_destroy)(event.0 as *mut c_void) };
+        self.check(code, "EventDestroy")
+    }
+
+    fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `event` and `stream` are live opaque CUDA/HIP handles (or default stream 0).
+        let code =
+            unsafe { (self.syms.event_record)(event.0 as *mut c_void, stream.0 as *mut c_void) };
+        self.check(code, "EventRecord")
+    }
+
+    fn event_query(&self, event: EventHandle) -> Result<bool> {
+        // SAFETY: `event` is a live opaque CUDA/HIP event handle.
+        let code = unsafe { (self.syms.event_query)(event.0 as *mut c_void) };
+        self.check_query(code, "EventQuery")
+    }
+
+    fn event_synchronize(&self, event: EventHandle) -> Result<()> {
+        // SAFETY: `event` is a live opaque CUDA/HIP event handle.
+        let code = unsafe { (self.syms.event_synchronize)(event.0 as *mut c_void) };
+        self.check(code, "EventSynchronize")
+    }
+
+    fn stream_wait_event(&self, stream: StreamHandle, event: EventHandle) -> Result<()> {
+        // SAFETY: `stream` and `event` are live opaque CUDA/HIP handles (or default stream 0).
+        let code = unsafe {
+            (self.syms.stream_wait_event)(stream.0 as *mut c_void, event.0 as *mut c_void, 0)
+        };
+        self.check(code, "StreamWaitEvent")
+    }
+
+    fn stream_synchronize(&self, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `stream` is either `0` (default stream) or a live opaque CUDA/HIP stream handle.
+        let code = unsafe { (self.syms.stream_synchronize)(stream.0 as *mut c_void) };
+        self.check(code, "StreamSynchronize")
+    }
+
+    fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
+        // SAFETY: `stream` is either `0` (default stream) or an opaque live CUDA/HIP stream handle.
+        let code = unsafe { (self.syms.stream_query)(stream.0 as *mut c_void) };
+        self.check_query(code, "StreamQuery")
+    }
+
+    fn is_stream_capturing(&self, stream: StreamHandle) -> Result<bool> {
+        let Some(func) = self.syms.stream_is_capturing else {
+            return Ok(false);
+        };
+        let mut status: c_int = STREAM_CAPTURE_STATUS_NONE;
+        // SAFETY: `&mut status` is a valid stack out-pointer; `stream` is a valid opaque handle.
+        let code = unsafe { func(stream.0 as *mut c_void, &mut status) };
+        self.check(code, "StreamIsCapturing")?;
+        Ok(status != STREAM_CAPTURE_STATUS_NONE)
+    }
+
+    fn get_device(&self) -> Result<i32> {
+        let mut dev: c_int = 0;
+        // SAFETY: `&mut dev` is a valid aligned stack out-pointer for `{cuda,hip}GetDevice`.
+        let code = unsafe { (self.syms.get_device)(&mut dev) };
+        self.check(code, "GetDevice")?;
+        Ok(dev)
+    }
+
+    fn set_device(&self, device_id: i32) -> Result<()> {
+        // SAFETY: `{cuda,hip}SetDevice` validates `device_id` and returns an error code if invalid.
+        let code = unsafe { (self.syms.set_device)(device_id as c_int) };
+        self.check(code, "SetDevice")
+    }
+
+    fn device_synchronize(&self, device_id: i32) -> Result<()> {
+        let _guard = DeviceGuard::enter(self, device_id)?;
+        // SAFETY: `DeviceGuard` activated `device_id` on this thread and restores the previous
+        // device on drop; `{cuda,hip}DeviceSynchronize` takes no pointers.
+        let code = unsafe { (self.syms.device_synchronize)() };
+        self.check(code, "DeviceSynchronize")
+    }
+
+    fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
+        if device_id == peer_device_id {
+            return Ok(false);
+        }
+        let mut can_access: c_int = 0;
+        // SAFETY: `&mut can_access` is a valid aligned stack out-pointer; runtime validates device IDs.
+        let code = unsafe {
+            (self.syms.device_can_access_peer)(
+                &mut can_access,
+                device_id as c_int,
+                peer_device_id as c_int,
+            )
+        };
+        self.check(code, "DeviceCanAccessPeer")?;
+        Ok(can_access != 0)
+    }
+
+    fn device_enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> Result<()> {
+        if device_id == peer_device_id {
+            return Err(LoaderError::InvalidArgument(
+                "cannot enable peer access from a device to itself".into(),
+            ));
+        }
+        let _guard = DeviceGuard::enter(self, device_id)?;
+        // SAFETY: `DeviceGuard` activated `device_id` and restores the previous device on exit;
+        // flags is `0` per CUDA/HIP ABI.
+        let code = unsafe { (self.syms.device_enable_peer_access)(peer_device_id as c_int, 0) };
+        if code == 0 {
+            return Ok(());
+        }
+        // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only the current thread's
+        // sticky error just produced by `device_enable_peer_access` (preventing stale errors from
+        // poisoning subsequent PyTorch calls on 704 or host_mapped fallback).
+        let _ = unsafe { (self.syms.get_last_error)() };
+        if code == ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            return Ok(());
+        }
+        self.check(code, "DeviceEnablePeerAccess")
+    }
+
+    unsafe fn host_alloc_mapped(&self, size: usize) -> Result<*mut u8> {
+        let flags = match self.kind {
+            GpuBackendKind::Cuda => HOST_ALLOC_PORTABLE | HOST_ALLOC_MAPPED,
+            GpuBackendKind::Hip => {
+                HOST_ALLOC_PORTABLE | HOST_ALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT
+            }
+            GpuBackendKind::Fake => unreachable!(),
+        };
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `&mut raw` is a valid stack out-pointer; runtime allocates `size` bytes of
+        // portable device-mapped pinned host memory (coherent on HIP) or returns a non-zero error.
+        let code = unsafe { (self.syms.host_alloc)(&mut raw, size, flags) };
+        self.check_and_clear(code, "HostAlloc(Mapped)")?;
+        Ok(raw.cast::<u8>())
+    }
+
+    unsafe fn host_free_mapped(&self, ptr: *mut u8, _size: usize) -> Result<()> {
+        // SAFETY: Caller guarantees `ptr` was returned by `host_alloc_mapped` on this runtime,
+        // has not already been freed, and has no in-flight GPU reads or writes.
+        let code = unsafe { (self.syms.host_free)(ptr.cast::<c_void>()) };
+        self.check_and_clear(code, "HostFree(Mapped)")
+    }
+
+    unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
+        let _guard = DeviceGuard::enter(self, device_id)?;
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `DeviceGuard` activated `device_id`, `&mut dev_ptr` is a valid stack out-pointer,
+        // and caller guarantees `host_ptr` is a live `host_alloc_mapped` or `host_register_mapped`
+        // (returning `Ok(true)`) allocation.
+        let code = unsafe {
+            (self.syms.host_get_device_pointer)(&mut dev_ptr, host_ptr.cast::<c_void>(), 0)
+        };
+        self.check_and_clear(code, "HostGetDevicePointer")?;
+        Ok(dev_ptr as usize)
+    }
+}

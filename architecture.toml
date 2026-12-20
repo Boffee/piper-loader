@@ -213,7 +213,7 @@ deps = [
 ]
 
 [components.rust_row_store]
-path = "crates/piper-loader-core/src/row_store.rs"
+path = "crates/piper-loader-core/src/row_store"
 layer = "rust_runtime"
 tier = 1
 owns = "Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row caching"
@@ -228,7 +228,7 @@ deps = [
 # --- Layer: rust_io -----------------------------------------------------------
 
 [components.rust_async_page_io]
-path = "crates/piper-loader-core/src/async_page_io.rs"
+path = "crates/piper-loader-core/src/async_page_io"
 layer = "rust_io"
 tier = 1
 owns = "Platform async page I/O (io_uring on Linux, IOCP on Windows, threadpool fallback)"
@@ -241,7 +241,7 @@ deps = [
 ]
 
 [components.rust_direct_io]
-path = "crates/piper-loader-core/src/direct_io.rs"
+path = "crates/piper-loader-core/src/direct_io"
 layer = "rust_io"
 tier = 1
 owns = "O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and TensorSlice byte reads"
@@ -257,7 +257,7 @@ deps = ["rust_error", "rust_host_memory"]
 # --- Layer: rust_primitives ---------------------------------------------------
 
 [components.rust_safetensors]
-path = "crates/piper-loader-core/src/safetensors.rs"
+path = "crates/piper-loader-core/src/safetensors"
 layer = "rust_primitives"
 tier = 1
 owns = "Handle-free .safetensors parsing, bounds/depth/symlink checks, FileFingerprint, and TensorSlice algebra"
@@ -285,7 +285,7 @@ owns = "Scan-resistant S3-FIFO row cache with flat open-addressed lookup table"
 deps = ["rust_error"]
 
 [components.rust_gpu_ffi]
-path = "crates/piper-loader-core/src/gpu_ffi.rs"
+path = "crates/piper-loader-core/src/gpu_ffi"
 layer = "rust_primitives"
 tier = 1
 owns = "Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer, P2P enablement, and FakeGpuRuntime"
@@ -305,15 +305,10 @@ passthrough_callables = []
 [debt.file_loc]
 # Existing production files above max_file_loc (900). Caps include small headroom so
 # bugfixes do not force unrelated splits; entries fail CI once reduced <= 900 LOC.
-"crates/piper-loader-core/src/async_page_io.rs" = 1050
-"crates/piper-loader-core/src/direct_io.rs" = 1350
-"crates/piper-loader-core/src/gpu_ffi.rs" = 1550
 "crates/piper-loader-core/src/host_store/mailbox_stager.rs" = 1700
 "crates/piper-loader-core/src/host_store/mailbox_stager/worker.rs" = 1050
 "crates/piper-loader-core/src/host_store/mod.rs" = 1950
 "crates/piper-loader-core/src/host_store/ram_cache.rs" = 2400
-"crates/piper-loader-core/src/row_store.rs" = 1050
-"crates/piper-loader-core/src/safetensors.rs" = 2200
 "src/piper_loader/_blocks.py" = 1350
 "src/piper_loader/_slices.py" = 1500
 "src/piper_loader/_tables.py" = 1300
