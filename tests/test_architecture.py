@@ -336,7 +336,7 @@ def test_factory_only_types_reject_direct_init(cls: type[object], expected_facto
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _BRACE_PATH_RE = re.compile(r"^(.*)\{([^{}]+)\}(.*)$")
-_REPO_PATH_PREFIXES = ("crates/", "src/", "tests/", "docs/", ".github/")
+_REPO_PATH_PREFIXES = ("crates/", "src/", "tests/", "docs/", "tools/", ".github/")
 _REPO_ROOT_FILES = frozenset(
     {
         "AGENTS.md",

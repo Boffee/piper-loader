@@ -11,8 +11,17 @@ use piper_loader_core::{
 use proptest::prelude::*;
 
 fn proptest_cfg(normal_cases: u32, miri_cases: u32) -> ProptestConfig {
+    let cases = if cfg!(miri) {
+        miri_cases
+    } else {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(normal_cases)
+    };
     ProptestConfig {
-        cases: if cfg!(miri) { miri_cases } else { normal_cases },
+        cases,
         // Keep CI and Miri isolation free of on-disk regression files.
         failure_persistence: None,
         ..ProptestConfig::default()

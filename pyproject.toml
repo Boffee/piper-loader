@@ -35,6 +35,7 @@ dev = [
     "maturin>=1.8,<2.0",
     "pyright>=1.1.411",
     "pytest~=9.1",
+    "pytest-timeout>=2.4.0",
     "ruff>=0.16.1",
 ]
 
@@ -48,7 +49,7 @@ target-version = "py314"
 line-length = 120
 
 [tool.pyright]
-include = ["src/piper_loader"]
+include = ["src/piper_loader", "tools"]
 exclude = ["tests"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"

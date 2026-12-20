@@ -428,11 +428,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: if cfg!(miri) { 4 } else { 96 },
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        })]
+        #![proptest_config(crate::proptest_cfg(96, 4))]
 
         #[test]
         fn prop_ticket_ring_monotonic_completion_and_wraparound(

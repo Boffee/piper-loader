@@ -31,6 +31,10 @@ HIP_VISIBLE_DEVICES=0,1 .venv-rocm/bin/pytest tests -v
 uv run maturin build --release --locked --out /tmp/piper-loader-dist
 uv run maturin sdist --out /tmp/piper-loader-dist
 uvx --from twine==7.0.0 twine check --strict /tmp/piper-loader-dist/*
+
+# Supply-chain dependency audits (run whenever uv.lock or Cargo.lock changes)
+uv run --no-project --python 3.14 tools/audit_dependencies.py
+cargo audit --deny yanked
 ```
 
 - **Pre-commit & guardrails:** `uvx pre-commit install` enables local
@@ -45,10 +49,15 @@ uvx --from twine==7.0.0 twine check --strict /tmp/piper-loader-dist/*
   cases, then run the full Rust + Python suite once before finishing (for
   doc-only changes, run `tests/test_architecture.py` instead of full runtime
   suites).
-- **Lockfiles & CI:** commit `Cargo.lock` and `uv.lock` whenever versions or
-  dependencies change. [ci.yml](../.github/workflows/ci.yml) runs Rust and
-  Python checks on `ubuntu-latest` and `windows-latest` plus Miri on
-  `ubuntu-latest`;
+- **Lockfiles, supply chain & CI:** commit `Cargo.lock` and `uv.lock`, install
+  with `--locked`, and respect the 7-day cooldown in
+  [`dependabot.yml`](../.github/dependabot.yml) unless patching an active
+  advisory. [ci.yml](../.github/workflows/ci.yml) runs OSV + RustSec auditing,
+  Rust/Python checks on `ubuntu-latest` and `windows-latest` (using
+  `tools/sync_cpu_ci.py` for CPU-only `torch` and `pytest --timeout=300`),
+  Miri and sdist `twine check --strict` on `ubuntu-latest`;
+  [security.yml](../.github/workflows/security.yml) runs daily OSV + RustSec
+  audits and deeper Rust property-based fuzzing (`PROPTEST_CASES=1000`);
   [release.yml](../.github/workflows/release.yml) builds `manylinux_2_28_x86_64`
   and `win_amd64` wheels + `sdist` with `--locked`, smoke-tests with runtime
   deps, runs `twine check --strict`, publishes to PyPI via Trusted Publishing,
