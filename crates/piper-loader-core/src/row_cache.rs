@@ -647,11 +647,7 @@ mod tests {
     }
 
     proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig {
-            cases: if cfg!(miri) { 4 } else { 96 },
-            failure_persistence: None,
-            ..proptest::prelude::ProptestConfig::default()
-        })]
+        #![proptest_config(crate::proptest_cfg(96, 4))]
 
         #[test]
         fn prop_s3_fifo_row_cache_preserves_bytes_and_capacity(

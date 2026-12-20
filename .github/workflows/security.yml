@@ -1,0 +1,68 @@
+---
+name: Security
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Audit uv.lock against OSV
+        timeout-minutes: 5
+        run: uv run --no-project --python 3.14 tools/audit_dependencies.py
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Audit Cargo.lock against RustSec
+        timeout-minutes: 5
+        run: cargo audit --deny yanked
+
+  nightly-proptest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Deep Rust property-based state-machine fuzzing
+        timeout-minutes: 20
+        env:
+          PROPTEST_CASES: "1000"
+        run: cargo test --locked --release -p piper-loader-core prop_

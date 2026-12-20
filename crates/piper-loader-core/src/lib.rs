@@ -30,3 +30,25 @@ pub use row_store::{RowStore, RowStoreConfig, RowStoreStats};
 pub use safetensors::{
     DType, FileFingerprint, FileSegment, SafetensorsIndex, SliceLayout, TensorSlice,
 };
+
+#[cfg(test)]
+pub(crate) fn proptest_cfg(
+    normal_cases: u32,
+    miri_cases: u32,
+) -> proptest::prelude::ProptestConfig {
+    let cases = if cfg!(miri) {
+        miri_cases
+    } else {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(normal_cases)
+    };
+    proptest::prelude::ProptestConfig {
+        cases,
+        // Keep CI and Miri isolation free of on-disk regression files.
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    }
+}

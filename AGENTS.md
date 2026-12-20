@@ -17,7 +17,7 @@ Match rigor to blast radius across three layers:
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
   (`crates/piper-loader-core/src/`, `src/lib.rs`,
   `src/piper_loader/{_core.pyi,checkpoint.py,host_store.py}`, `Cargo.toml`,
-  `pyproject.toml`): enforce single-boundary validation on untrusted
+  `pyproject.toml`, `tools/`): enforce single-boundary validation on untrusted
   checkpoints (header size, JSON depth, path/symlink containment,
   `FileFingerprint` mutation checks), document exact safety invariants on every
   `unsafe` block and raw-pointer FFI/`ctypes` handoff, release/unpin/free host
@@ -101,6 +101,7 @@ Match rigor to blast radius across three layers:
   Pass 2 only for tiny local edits (do one brief diff self-check).
 - **Validation:** Run the Rust and Python checks in
   [Setup and validation](docs/development.md#setup-and-validation) (plus live
-  GPU tests when touching GPU/FFI paths; `tests/test_architecture.py` suffices
+  GPU tests when touching GPU/FFI paths, and lockfile audits whenever
+  `uv.lock` or `Cargo.lock` changes; `tests/test_architecture.py` suffices
   for doc-only changes). Report exact checks run and any unexercised
   hardware/OS paths (CUDA, ROCm, Windows WDDM).
