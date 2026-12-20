@@ -1525,92 +1525,103 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mailbox_concurrent_close_waits_for_sync_and_preserves_failure() {
-        for fail_sync in [false, true] {
-            let fake = Arc::new(FakeGpuRuntime::new());
-            fake.set_fail_device_sync(fail_sync);
-            let gated = Arc::new(GatedSyncRuntime::new(Arc::clone(&fake)));
-            let rt: Arc<dyn GpuRuntime> = gated.clone();
-            let store = Arc::new(
-                HostStore::new(
-                    rt,
-                    HostStoreConfig {
-                        max_pinned_bytes: 16 * 1024,
-                        max_pageable_bytes: 0,
-                        chunk_bytes: 16 * 1024,
-                        num_io_buffers: 1,
-                        io_buffer_bytes: 4096,
-                        direct_io: false,
-                    },
-                )
-                .unwrap(),
-            );
-            let stager = Arc::new(
-                MailboxStager::new(
-                    Arc::clone(&store),
-                    Some(0),
-                    MailboxConfig {
-                        num_slots: 2,
-                        max_items: 16,
-                        max_slabs: 1,
-                        slab_max_bytes: vec![4096],
-                        max_bounce_items: 4,
-                        enable_evict: false,
-                    },
-                )
-                .unwrap(),
-            );
+    fn assert_concurrent_close(fail_sync: bool) {
+        let fake = Arc::new(FakeGpuRuntime::new());
+        fake.set_fail_device_sync(fail_sync);
+        let gated = Arc::new(GatedSyncRuntime::new(Arc::clone(&fake)));
+        let rt: Arc<dyn GpuRuntime> = gated.clone();
+        let store = Arc::new(
+            HostStore::new(
+                rt,
+                HostStoreConfig {
+                    max_pinned_bytes: 16 * 1024,
+                    max_pageable_bytes: 0,
+                    chunk_bytes: 16 * 1024,
+                    num_io_buffers: 1,
+                    io_buffer_bytes: 4096,
+                    direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+        let stager = Arc::new(
+            MailboxStager::new(
+                Arc::clone(&store),
+                Some(0),
+                MailboxConfig {
+                    num_slots: 2,
+                    max_items: 16,
+                    max_slabs: 1,
+                    slab_max_bytes: vec![4096],
+                    max_bounce_items: 4,
+                    enable_evict: false,
+                },
+            )
+            .unwrap(),
+        );
 
-            let s1 = Arc::clone(&stager);
-            let t1 = thread::spawn(move || s1.close());
-            gated.wait_entered();
-            assert!(stager.is_closed());
+        let s1 = Arc::clone(&stager);
+        let t1 = thread::spawn(move || s1.close());
+        gated.wait_entered();
+        assert!(stager.is_closed());
 
-            // Thread 2 calls `close()` while Thread 1 is blocked inside `device_synchronize`.
-            let s2 = Arc::clone(&stager);
-            let g2 = Arc::clone(&gated);
-            let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
-            let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
-            let t2 = thread::spawn(move || {
-                b_started_tx.send(()).unwrap();
-                let res = s2.close();
-                let saw_sync_done = g2.sync_finished.load(Ordering::Acquire);
-                b_done_tx.send((res, saw_sync_done)).unwrap();
-            });
-            b_started_rx.recv().unwrap();
-            // Thread 2 must still be waiting while `device_synchronize` is gated.
-            assert!(matches!(
-                b_done_rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ));
+        // Thread 2 calls `close()` while Thread 1 is blocked inside `device_synchronize`.
+        let s2 = Arc::clone(&stager);
+        let g2 = Arc::clone(&gated);
+        let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        let t2 = thread::spawn(move || {
+            b_started_tx.send(()).unwrap();
+            let res = s2.close();
+            let saw_sync_done = g2.sync_finished.load(Ordering::Acquire);
+            b_done_tx.send((res, saw_sync_done)).unwrap();
+        });
+        b_started_rx.recv().unwrap();
+        // Thread 2 must still be waiting while `device_synchronize` is gated.
+        assert!(matches!(
+            b_done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
 
-            gated.release_sync();
-            let r1 = t1.join().unwrap();
-            let (r2, b_saw_sync_done) = b_done_rx.recv().unwrap();
-            t2.join().unwrap();
+        gated.release_sync();
+        let r1 = t1.join().unwrap();
+        let (r2, b_saw_sync_done) = b_done_rx.recv().unwrap();
+        t2.join().unwrap();
+        assert!(
+            b_saw_sync_done,
+            "concurrent close returned before device_synchronize finished"
+        );
+
+        if fail_sync {
+            assert!(r1.is_err());
+            assert!(r2.is_err(), "concurrent close must observe sync failure");
             assert!(
-                b_saw_sync_done,
-                "concurrent close returned before device_synchronize finished"
+                stager.close().is_err(),
+                "repeat close after failed sync must keep returning Err"
             );
-
-            if fail_sync {
-                assert!(r1.is_err());
-                assert!(r2.is_err(), "concurrent close must observe sync failure");
-                assert!(
-                    stager.close().is_err(),
-                    "repeat close after failed sync must keep returning Err"
-                );
-                assert!(
-                    fake.stats().live_mapped_allocs > 0,
-                    "mapped buffers must remain leaked on sync failure"
-                );
-            } else {
-                r1.unwrap();
-                r2.unwrap();
-                stager.close().unwrap();
-                assert_eq!(fake.stats().live_mapped_allocs, 0);
-            }
+            assert!(
+                fake.stats().live_mapped_allocs > 0,
+                "mapped buffers must remain leaked on sync failure"
+            );
+        } else {
+            r1.unwrap();
+            r2.unwrap();
+            stager.close().unwrap();
+            assert_eq!(fake.stats().live_mapped_allocs, 0);
         }
+    }
+
+    #[test]
+    fn mailbox_concurrent_close_waits_for_sync() {
+        assert_concurrent_close(false);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "intentionally leaks mapped buffers on device_synchronize failure (leak-over-UAF)"
+    )]
+    #[test]
+    fn mailbox_concurrent_close_preserves_sync_failure_and_leaks() {
+        assert_concurrent_close(true);
     }
 }
