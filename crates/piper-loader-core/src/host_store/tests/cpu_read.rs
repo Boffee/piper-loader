@@ -1,0 +1,471 @@
+use super::*;
+
+#[test]
+fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero_gpu_api_calls() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    gpu.set_auto_ready(false);
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 2 * SZ,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |byte: u8| {
+        store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![byte; SZ])))
+            .unwrap()
+    };
+    // Pre-reserve the full 2-slot pinned slab before entering capture/Host-Node mode.
+    let w_done = mk(0x01);
+    let w_inflight = mk(0x02);
+    store.reserve_pinned_for(&[w_done, w_inflight]);
+    assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
+    assert_eq!(gpu.stats().registered_regions, 1);
+
+    let w_new1 = mk(0x11);
+    let w_new2 = mk(0x22);
+    let w_new3 = mk(0x33);
+    let w_climb = mk(0x44);
+
+    let s = StreamHandle(1);
+    let mut gpu_dst1 = vec![0u8; SZ];
+    let mut gpu_dst2 = vec![0u8; SZ];
+    // Put w_done (synced -> known complete) and w_inflight (still pending!) in pinned, cool both.
+    let t_done = transfer_into(&store, w_done, &mut gpu_dst1, s, None).unwrap();
+    store.sync_ticket(None, t_done).unwrap();
+    let _t_inflight = transfer_into(&store, w_inflight, &mut gpu_dst2, s, None).unwrap();
+    store.cool_entries(&[w_done, w_inflight]);
+
+    // Snapshot every GPU API counter; Host-Node `read_cpu_ranges` must invoke ZERO GPU APIs.
+    let before = gpu.stats();
+
+    // 1. Read w_new1, w_new2, w_new3 via Host-Node callback path:
+    //    - w_new1 evicts completed cooled `w_done` into the pre-reserved pinned slab (demoting
+    //      `w_done` to pageable) without touching in-flight `w_inflight`!
+    //    - w_new2 enters free pageable slot.
+    //    - w_new3 evicts cooled `w_done` (`freq=0`) in pageable and enters pageable.
+    let mut batch_buf = vec![0u8; 3 * SZ];
+    store
+        .read_cpu_ranges(
+            &mut batch_buf,
+            &[
+                CpuReadRange {
+                    id: w_new1,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w_new2,
+                    src_offset: 0,
+                    dst_offset: SZ,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w_new3,
+                    src_offset: 0,
+                    dst_offset: 2 * SZ,
+                    len: SZ,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(&batch_buf[0..SZ], &[0x11; SZ]);
+    assert_eq!(&batch_buf[SZ..2 * SZ], &[0x22; SZ]);
+    assert_eq!(&batch_buf[2 * SZ..3 * SZ], &[0x33; SZ]);
+    assert_eq!(store.stats().num_pinned_entries, 2); // w_inflight + w_new1
+    assert_eq!(store.stats().num_pageable_entries, 2); // w_new2 + w_new3
+
+    // 2. Replay w_new1 via `read_cpu_ranges` -> hits pinned RAM with 0 new disk reads!
+    let reads_before = store.stats().disk_reads;
+    let pin_hits_before = store.stats().pinned_hits;
+    let mut one_buf = vec![0u8; SZ];
+    store
+        .read_cpu_ranges(
+            &mut one_buf,
+            &[CpuReadRange {
+                id: w_new1,
+                src_offset: 0,
+                dst_offset: 0,
+                len: SZ,
+            }],
+        )
+        .unwrap();
+    assert_eq!(one_buf, vec![0x11; SZ]);
+    assert_eq!(store.stats().disk_reads, reads_before);
+    assert_eq!(store.stats().pinned_hits, pin_hits_before + 1);
+
+    // 3. Rejected misses still increment `freq` on every Host-Node read:
+    //    `w_climb` misses twice (`freq=1, 2 < 1+2`), then admits on the 3rd read (`freq=3`)
+    //    and hits RAM with 0 disk reads on the 4th read!
+    for _ in 0..3 {
+        one_buf.fill(0);
+        store
+            .read_cpu_ranges(
+                &mut one_buf,
+                &[CpuReadRange {
+                    id: w_climb,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(one_buf, vec![0x44; SZ]);
+    }
+    let reads_after_admit = store.stats().disk_reads;
+    one_buf.fill(0);
+    store
+        .read_cpu_ranges(
+            &mut one_buf,
+            &[CpuReadRange {
+                id: w_climb,
+                src_offset: 0,
+                dst_offset: 0,
+                len: SZ,
+            }],
+        )
+        .unwrap();
+    assert_eq!(one_buf, vec![0x44; SZ]);
+    assert_eq!(store.stats().disk_reads, reads_after_admit);
+
+    // Verify ZERO GPU API calls across all Host-Node operations above!
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+    assert_eq!(after.event_syncs, before.event_syncs);
+    assert_eq!(after.stream_syncs, before.stream_syncs);
+    assert_eq!(after.stream_queries, before.stream_queries);
+    assert_eq!(after.h2d_calls, before.h2d_calls);
+    assert_eq!(after.events_created, before.events_created);
+    assert_eq!(after.events_destroyed, before.events_destroyed);
+    assert_eq!(after.registered_regions, before.registered_regions);
+}
+
+#[test]
+fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bounds() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    gpu.set_auto_ready(false);
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let mk = |byte: u8| {
+        store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![byte; SZ])))
+            .unwrap()
+    };
+    let (w0, w1, w2, w3) = (mk(0x11), mk(0x22), mk(0x33), mk(0x44));
+    let s = StreamHandle(1);
+
+    // 1. Multi-ticket cold batch stamps tickets 1 and 2 on stream `s` and returns only `last_ticket` (2).
+    //    Syncing only `last_ticket` must complete BOTH tickets via stream FIFO so `cool_entries` +
+    //    Host-Node `read_cpu_ranges` can evict both `w0` and `w1` with ZERO GPU API calls!
+    let mut d0 = vec![0u8; SZ];
+    let mut d1 = vec![0u8; SZ];
+    // SAFETY: `d0` and `d1` are live writable CPU buffers passed to `FakeGpuRuntime`.
+    let last_tk = unsafe {
+        store
+            .transfer_batch_to_gpu(
+                &[w0, w1],
+                &[d0.as_mut_ptr() as usize, d1.as_mut_ptr() as usize],
+                s,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(last_tk, 2);
+    store.sync_ticket(None, last_tk).unwrap();
+    store.cool_entries(&[w0, w1]);
+
+    let before = gpu.stats();
+    let mut host_buf = vec![0u8; 2 * SZ];
+    store
+        .read_cpu_ranges(
+            &mut host_buf,
+            &[
+                CpuReadRange {
+                    id: w2,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w3,
+                    src_offset: 0,
+                    dst_offset: SZ,
+                    len: SZ,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(&host_buf[..SZ], &[0x33; SZ]);
+    assert_eq!(&host_buf[SZ..], &[0x44; SZ]);
+    let after = gpu.stats();
+    assert_eq!(after.event_queries, before.event_queries);
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+
+    // Verify both `w2` and `w3` actually admitted into pinned RAM (0 disk reads on replay!).
+    let reads_before = store.stats().disk_reads;
+    host_buf.fill(0);
+    store
+        .read_cpu_ranges(
+            &mut host_buf,
+            &[
+                CpuReadRange {
+                    id: w2,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    len: SZ,
+                },
+                CpuReadRange {
+                    id: w3,
+                    src_offset: 0,
+                    dst_offset: SZ,
+                    len: SZ,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(store.stats().disk_reads, reads_before);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    // 2. Shrinking `max_pinned_bytes` from 2*SZ -> SZ while an active `EntryReadPin` retains
+    //    the 2*SZ slab must NEVER allow new allocations to exceed `used_bytes <= max_pinned_bytes`.
+    let pin = {
+        let mut g = store.cache.lock();
+        EntryReadPin::acquire(&store.cache, &mut g, w2)
+    };
+    store.set_budgets(SZ, 0).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 1); // w3 evicted, w2 pinned by active reader
+    assert_eq!(store.stats().pinned_used_bytes, SZ);
+    assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ); // oversized slab retained
+
+    // Reading `w0` via Host-Node callback must NOT bypass `used_bytes <= max_pinned_bytes`
+    // by filling the free half of the retained 2*SZ slab!
+    let mut b0 = vec![0u8; SZ];
+    store
+        .read_cpu_ranges(
+            &mut b0,
+            &[CpuReadRange {
+                id: w0,
+                src_offset: 0,
+                dst_offset: 0,
+                len: SZ,
+            }],
+        )
+        .unwrap();
+    assert!(
+        store.stats().pinned_used_bytes <= store.stats().max_pinned_bytes,
+        "used_bytes {} exceeded shrunk max_pinned_bytes {}",
+        store.stats().pinned_used_bytes,
+        store.stats().max_pinned_bytes
+    );
+    drop(pin);
+}
+
+#[test]
+fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 4 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    // 3 * SZ weight read in 3 SZ-sized chunks (simulating chunked mailbox staging on >4 MiB weights).
+    let payload: Vec<u8> = (0..3 * SZ).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let w_big = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
+        .unwrap();
+    store.reserve_pinned_for(&[w_big]);
+    assert!(store.stats().pinned_reserved_bytes >= 3 * SZ);
+
+    let before = gpu.stats();
+    let mut chunk_buf = vec![0u8; SZ];
+    // Pass 1: chunk 0 (src_offset=0, len=SZ < 3*SZ) admits the full weight; chunks 1 and 2 hit RAM
+    // without double-counting logical hits (src_offset > 0).
+    for c in 0..3usize {
+        chunk_buf.fill(0);
+        store
+            .read_cpu_ranges(
+                &mut chunk_buf,
+                &[CpuReadRange {
+                    id: w_big,
+                    src_offset: c * SZ,
+                    dst_offset: 0,
+                    len: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(&chunk_buf[..], &payload[c * SZ..(c + 1) * SZ]);
+    }
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().disk_reads, 1);
+    assert_eq!(store.stats().pinned_hits, 0);
+
+    // Pass 2: all 3 chunks hit pinned RAM with 0 new disk reads and 1 logical pinned hit!
+    for c in 0..3usize {
+        chunk_buf.fill(0);
+        store
+            .read_cpu_ranges(
+                &mut chunk_buf,
+                &[CpuReadRange {
+                    id: w_big,
+                    src_offset: c * SZ,
+                    dst_offset: 0,
+                    len: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(&chunk_buf[..], &payload[c * SZ..(c + 1) * SZ]);
+    }
+    assert_eq!(store.stats().disk_reads, 1);
+    assert_eq!(store.stats().pinned_hits, 1);
+
+    // Batched multi-chunk read (like BounceBatch on >1 MiB weights): sibling chunks coalesce
+    // into a single full-weight admission read (1 disk_read, not 3!) and 1 logical hit on replay.
+    store.cool_entries(&[w_big]);
+    let payload2: Vec<u8> = (0..3 * SZ).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let w_batched = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload2.clone())))
+        .unwrap();
+    let mut batch_buf = vec![0u8; 3 * SZ];
+    let ranges: Vec<CpuReadRange> = (0..3usize)
+        .map(|c| CpuReadRange {
+            id: w_batched,
+            src_offset: c * SZ,
+            dst_offset: c * SZ,
+            len: SZ,
+        })
+        .collect();
+    store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
+    assert_eq!(batch_buf, payload2);
+    assert_eq!(store.stats().disk_reads, 2);
+    assert_eq!(store.stats().pinned_hits, 1);
+
+    batch_buf.fill(0);
+    store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
+    assert_eq!(batch_buf, payload2);
+    assert_eq!(store.stats().disk_reads, 2);
+    assert_eq!(store.stats().pinned_hits, 2);
+
+    // Zero GPU API calls throughout Host-Node reads.
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+}
+
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+#[test]
+fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
+    const SZ: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let p_a = dir.path().join("a.bin");
+    let p_b = dir.path().join("b.bin");
+    let data_a: Vec<u8> = (0..3 * SZ).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+    let data_b: Vec<u8> = (0..3 * SZ).map(|i| ((i * 43 + 11) & 0xFF) as u8).collect();
+    std::fs::write(&p_a, &data_a).unwrap();
+    std::fs::write(&p_b, &data_b).unwrap();
+    let fp_a = Arc::new(FileFingerprint::from_path(&p_a).unwrap());
+    let fp_b = Arc::new(FileFingerprint::from_path(&p_b).unwrap());
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // Holds exactly one 3*SZ weight in pinned RAM (0 pageable).
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 3 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 3 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: true,
+        },
+    )
+    .unwrap();
+    let wa = store
+        .register_entry(EntryBacking::File {
+            fp: fp_a,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: 3 * SZ,
+        })
+        .unwrap();
+    let wb = store
+        .register_entry(EntryBacking::File {
+            fp: fp_b,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: 3 * SZ,
+        })
+        .unwrap();
+    store.reserve_pinned_for(&[wa]);
+
+    let before = gpu.stats();
+    let read_all_chunks = |wid: EntryId, expected: &[u8]| {
+        let mut buf = vec![0u8; SZ];
+        for c in 0..3usize {
+            buf.fill(0);
+            store
+                .read_cpu_ranges(
+                    &mut buf,
+                    &[CpuReadRange {
+                        id: wid,
+                        src_offset: c * SZ,
+                        dst_offset: 0,
+                        len: SZ,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(&buf[..], &expected[c * SZ..(c + 1) * SZ]);
+        }
+    };
+
+    // Pass 1 on `wa`: chunk 0 reads full File backing and admits to pinned; chunks 1..2 hit RAM.
+    read_all_chunks(wa, &data_a);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().disk_reads, 1);
+
+    // `wb` misses at freq=1, 2 (< wa(1) + 2) without evicting `wa`, then climbs to freq=3 and
+    // admits full file payload on pass 3 chunk 0 so pass 4 hits RAM with 0 new disk reads!
+    read_all_chunks(wb, &data_b);
+    read_all_chunks(wb, &data_b);
+    let reads_before_admit = store.stats().disk_reads;
+    read_all_chunks(wb, &data_b); // pass 3: freq=3 -> admits on chunk 0 (+1 disk read), chunks 1..2 hit!
+    assert_eq!(store.stats().disk_reads, reads_before_admit + 1);
+    read_all_chunks(wb, &data_b); // pass 4: 0 disk reads!
+    assert_eq!(store.stats().disk_reads, reads_before_admit + 1);
+
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+}
