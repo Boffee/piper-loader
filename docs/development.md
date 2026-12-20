@@ -79,7 +79,7 @@ cargo audit --deny yanked
 The unified Rust + Python dependency DAG, subsystem ownership table, and
 structural ceilings live in [`ARCHITECTURE.md`](../ARCHITECTURE.md),
 auto-generated from [`architecture.toml`](../architecture.toml). After adding,
-moving, or re-wiring modules across `src/piper_loader/`, `src/lib.rs`, or
+moving, or re-wiring modules across `src/piper_loader/`, `src/*.rs`, or
 `crates/piper-loader-core/src/`, update `architecture.toml` and regenerate:
 
 ```bash

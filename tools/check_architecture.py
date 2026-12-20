@@ -1,7 +1,7 @@
 """Verify Piper Loader's unified Rust + Python architecture manifest and render ARCHITECTURE.md.
 
 Single stdlib-only tool driven by ``architecture.toml``:
-- Closed-world ownership across ``src/piper_loader/``, ``src/lib.rs``, and ``crates/piper-loader-core/src/``
+- Closed-world ownership across ``src/piper_loader/``, ``src/*.rs``, and ``crates/piper-loader-core/src/``
 - Default-deny, strictly acyclic layered DAG with automatic stale-edge ratcheting (Python + Rust)
 - Python import/privacy walls (no deferred/dynamic imports, no private external imports/attrs)
 - Structural ceilings: registered seams, inheritance depth, pure pass-through ban, ratcheted file LOC
@@ -17,7 +17,7 @@ import sys
 import tomllib
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = REPO_ROOT / "architecture.toml"
@@ -56,7 +56,7 @@ _SCHEMA_KEYS = {
             "doc_path",
             "python_root",
             "rust_core_root",
-            "rust_ffi_entry",
+            "rust_ffi_root",
             "layers",
             "metrics",
             "policy",
@@ -137,7 +137,7 @@ class Manifest:
     doc_path: str
     python_root: str
     rust_core_root: str
-    rust_ffi_entry: str
+    rust_ffi_root: str
     layers: tuple[str, ...]
     max_components: int
     max_diagram_edges: int
@@ -243,7 +243,7 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> Manifest:
         doc_path=_norm(_as_str("root", "doc_path", raw.get("doc_path"))),
         python_root=_norm(_as_str("root", "python_root", raw.get("python_root"))),
         rust_core_root=_norm(_as_str("root", "rust_core_root", raw.get("rust_core_root"))),
-        rust_ffi_entry=_norm(_as_str("root", "rust_ffi_entry", raw.get("rust_ffi_entry"))),
+        rust_ffi_root=_norm(_as_str("root", "rust_ffi_root", raw.get("rust_ffi_root"))),
         layers=layers,
         max_components=_as_int("metrics", "max_components", metrics_tbl.get("max_components")),
         max_diagram_edges=_as_int("metrics", "max_diagram_edges", metrics_tbl.get("max_diagram_edges")),
@@ -506,10 +506,10 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
-def _rust_module_path(rel_to_rust_root: Path) -> tuple[str, ...]:
-    """Return crate-relative module segments for a `.rs` file (treating `mod.rs` as its parent)."""
+def _rust_module_path(rel_to_rust_root: PurePath) -> tuple[str, ...]:
+    """Return crate-relative module segments for a `.rs` file (`lib.rs`/`mod.rs` map to parent)."""
     parts = list(rel_to_rust_root.parts)
-    if parts[-1] == "mod.rs":
+    if parts[-1] == "mod.rs" or parts == ["lib.rs"]:
         parts.pop()
     else:
         parts[-1] = parts[-1].removesuffix(".rs")
@@ -662,9 +662,9 @@ def _extract_rust_export_leaf(item: str, parent_seg: str) -> set[str]:
     return {leaf} if leaf.isidentifier() else set()
 
 
-def _parse_rust_core_exports(core_lib: Path) -> tuple[set[str], dict[str, str]]:
+def _parse_rust_crate_exports(crate_lib: Path) -> tuple[set[str], dict[str, str]]:
     """Return ``(declared_mods, {exported_symbol: owning_mod})`` from crate root ``lib.rs``."""
-    code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(core_lib.read_text(encoding="utf-8")))
+    code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(crate_lib.read_text(encoding="utf-8")))
     declared_mods = set(re.findall(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code))
     sym_to_mod: dict[str, str] = {}
     for match in _RUST_ROOT_USE_RE.finditer(code):
@@ -872,13 +872,21 @@ def _record_py_internal(
     rel_posix: str,
     lineno: int,
     targets: list[str],
-    py_key_to_comp: dict[str, str],
-    target_comps: set[str],
+    known_py_keys: set[str],
+    target_keys: set[str],
     violations: list[str],
+    submodules: tuple[str, ...] = (),
 ) -> None:
     for target in targets:
-        if (comp := py_key_to_comp.get(target) or py_key_to_comp.get(f"{target}/__init__")) is not None:
-            target_comps.add(comp)
+        if target in known_py_keys:
+            target_keys.add(target)
+        elif (init_key := f"{target}/__init__") in known_py_keys:
+            target_keys.add(init_key)
+            for name in submodules:
+                if (sub_key := f"{target}/{name}") in known_py_keys:
+                    target_keys.add(sub_key)
+                elif (sub_init := f"{sub_key}/__init__") in known_py_keys:
+                    target_keys.add(sub_init)
         else:
             violations.append(f"{rel_posix}:{lineno}: unknown internal import {target!r}")
 
@@ -889,9 +897,9 @@ def _process_py_import_from(
     pkg_name: str,
     node: ast.ImportFrom,
     forbidden: frozenset[str],
-    py_key_to_comp: dict[str, str],
+    known_py_keys: set[str],
     external_bindings: dict[str, str],
-    target_comps: set[str],
+    target_keys: set[str],
     violations: list[str],
 ) -> None:
     names = [a.name for a in node.names]
@@ -905,11 +913,13 @@ def _process_py_import_from(
         targets = (
             ["/".join((*base, *node.module.split(".")))] if node.module else ["/".join((*base, n)) for n in names]
         )
-        _record_py_internal(rel_posix, node.lineno, targets, py_key_to_comp, target_comps, violations)
+        submodules = tuple(n for n in names if n != "*") if node.module else ()
+        _record_py_internal(rel_posix, node.lineno, targets, known_py_keys, target_keys, violations, submodules)
     elif node.module and (node.module == pkg_name or node.module.startswith(f"{pkg_name}.")):
         parts = node.module.split(".")
         targets = ["/".join(parts[1:])] if len(parts) > 1 else names
-        _record_py_internal(rel_posix, node.lineno, targets, py_key_to_comp, target_comps, violations)
+        submodules = tuple(n for n in names if n != "*") if len(parts) > 1 else ()
+        _record_py_internal(rel_posix, node.lineno, targets, known_py_keys, target_keys, violations, submodules)
     elif node.module:
         if _is_importlib_mod(node.module):
             violations.append(f"{rel_posix}:{node.lineno}: disallowed dynamic import {node.module!r}")
@@ -925,9 +935,9 @@ def _process_py_import(
     pkg_name: str,
     node: ast.Import,
     forbidden: frozenset[str],
-    py_key_to_comp: dict[str, str],
+    known_py_keys: set[str],
     external_bindings: dict[str, str],
-    target_comps: set[str],
+    target_keys: set[str],
     violations: list[str],
 ) -> None:
     for alias in node.names:
@@ -936,7 +946,7 @@ def _process_py_import(
         elif alias.name == pkg_name or alias.name.startswith(f"{pkg_name}."):
             parts = alias.name.split(".")
             target = "/".join(parts[1:]) if len(parts) > 1 else "__init__"
-            _record_py_internal(rel_posix, node.lineno, [target], py_key_to_comp, target_comps, violations)
+            _record_py_internal(rel_posix, node.lineno, [target], known_py_keys, target_keys, violations)
         else:
             top = alias.name.split(".", 1)[0]
             if top in forbidden:
@@ -1024,10 +1034,10 @@ def _check_python_module(
     pkg_name: str,
     source: str,
     manifest: Manifest,
-    py_key_to_comp: dict[str, str],
+    known_py_keys: set[str],
     violations: list[str],
 ) -> tuple[set[str], list[ClassInfo], dict[str, str]]:
-    """Analyze one Python file; return ``(target_components, classes, passthroughs)``."""
+    """Analyze one Python file; return ``(target_mod_keys, classes, passthroughs)``."""
     tree = ast.parse(source, filename=rel_posix)
     is_init = mod_key == "__init__" or mod_key.endswith("/__init__")
     if mod_key == "__init__":
@@ -1041,7 +1051,7 @@ def _check_python_module(
 
     bindings: dict[str, str] = {}
     external_bindings: dict[str, str] = {}
-    target_comps: set[str] = set()
+    target_keys: set[str] = set()
     classes: list[ClassInfo] = []
     passthroughs: dict[str, str] = {}
     forbidden = manifest.forbidden_external_private_prefixes
@@ -1057,9 +1067,9 @@ def _check_python_module(
                 pkg_name,
                 node,
                 forbidden,
-                py_key_to_comp,
+                known_py_keys,
                 external_bindings,
-                target_comps,
+                target_keys,
                 violations,
             )
         elif isinstance(node, ast.Import):
@@ -1067,7 +1077,7 @@ def _check_python_module(
                 violations.append(f"{rel_posix}:{node.lineno}: deferred non-top-level import")
             _bind_python_import(node, bindings, pkg_parts)
             _process_py_import(
-                rel_posix, pkg_name, node, forbidden, py_key_to_comp, external_bindings, target_comps, violations
+                rel_posix, pkg_name, node, forbidden, known_py_keys, external_bindings, target_keys, violations
             )
         elif (isinstance(node, ast.Name) and node.id == "__import__") or (
             isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}
@@ -1076,7 +1086,7 @@ def _check_python_module(
 
     _check_private_external_attrs(rel_posix, tree, external_bindings, violations)
     _collect_classes_and_passthroughs(tree.body, mod_name, bindings, (), classes, passthroughs)
-    return target_comps, classes, passthroughs
+    return target_keys, classes, passthroughs
 
 
 def _compute_behavioral_inheritance(classes: list[ClassInfo]) -> dict[str, int]:
@@ -1111,28 +1121,38 @@ def _is_exempt_passthrough(target: str, exempt_prefixes: frozenset[str]) -> bool
 # --- Unified analysis ---------------------------------------------------------
 
 
-def _discover_source_files(manifest: Manifest, repo_root: Path) -> tuple[list[Path], list[Path]]:
+def _is_rust_test_path(rel: PurePath) -> bool:
+    return rel.name == "tests.rs" or "tests" in rel.parts[:-1]
+
+
+def _discover_rust_crate(crate_dir: Path, *, include_lib: bool) -> list[Path]:
+    if not crate_dir.is_dir():
+        return []
+    out: list[Path] = []
+    for p in sorted(crate_dir.rglob("*.rs")):
+        rel = p.relative_to(crate_dir)
+        if (include_lib or rel.as_posix() != "lib.rs") and not _is_rust_test_path(rel):
+            out.append(p)
+    return out
+
+
+def _discover_source_files(manifest: Manifest, repo_root: Path) -> tuple[list[Path], list[Path], list[Path]]:
     py_dir = repo_root / manifest.python_root
     py_files = sorted((*py_dir.rglob("*.py"), *py_dir.rglob("*.pyi")))
-    rust_dir = repo_root / manifest.rust_core_root
-    rust_files = sorted(
-        p
-        for p in rust_dir.rglob("*.rs")
-        if p.relative_to(rust_dir).as_posix() != "lib.rs" and p.name != "tests.rs"
-    )
-    ffi_entry = repo_root / manifest.rust_ffi_entry
-    if ffi_entry.is_file():
-        rust_files = [ffi_entry, *rust_files]
-    return py_files, rust_files
+    ffi_files = _discover_rust_crate(repo_root / manifest.rust_ffi_root, include_lib=True)
+    core_files = _discover_rust_crate(repo_root / manifest.rust_core_root, include_lib=False)
+    return py_files, ffi_files, core_files
 
 
 def _validate_manifest_structure(manifest: Manifest, repo_root: Path, violations: list[str]) -> dict[str, set[str]]:
     if not (repo_root / manifest.python_root).is_dir():
         violations.append(f"manifest: python_root missing: {manifest.python_root}")
-    if not (repo_root / manifest.rust_core_root).is_dir():
-        violations.append(f"manifest: rust_core_root missing: {manifest.rust_core_root}")
-    if not (repo_root / manifest.rust_ffi_entry).is_file():
-        violations.append(f"manifest: rust_ffi_entry missing: {manifest.rust_ffi_entry}")
+    for key, rel_root in (("rust_core_root", manifest.rust_core_root), ("rust_ffi_root", manifest.rust_ffi_root)):
+        root_dir = repo_root / rel_root
+        if not root_dir.is_dir():
+            violations.append(f"manifest: {key} missing: {rel_root}")
+        elif not (root_dir / "lib.rs").is_file():
+            violations.append(f"manifest: {key} missing lib.rs: {rel_root}/lib.rs")
     layer_rank = manifest.layer_rank
     for cname, comp in sorted(manifest.components.items()):
         if comp.layer not in layer_rank:
@@ -1210,7 +1230,7 @@ def _check_rust_sibling_cycles(
     """Reject mutual sibling cycles at every submodule nesting depth inside a Rust component."""
     children_by_parent: dict[tuple[str, ...], set[str]] = defaultdict(set)
     for mod_path, _ in mod_refs:
-        for depth in range(1, len(mod_path)):
+        for depth in range(len(mod_path)):
             children_by_parent[mod_path[:depth]].add(mod_path[depth])
 
     for parent, children in sorted(children_by_parent.items()):
@@ -1228,7 +1248,7 @@ def _check_rust_sibling_cycles(
                     if dst_sib in children and dst_sib != src_sib:
                         sib_edges[src_sib].add(dst_sib)
         for cycle in _find_cycles(sib_edges):
-            parent_mod = "::".join(parent)
+            parent_mod = "::".join(parent) if parent else comp_name
             violations.append(f"cyclic internal Rust submodule dependency in '{comp_name}' ({parent_mod}): {cycle}")
 
 
@@ -1258,51 +1278,67 @@ def _record_comp_edge(
         )
 
 
+def _check_declared_rust_mods(
+    lib_file: Path,
+    known_mods: set[str],
+    repo_root: Path,
+    violations: list[str],
+) -> dict[str, str]:
+    if not lib_file.is_file():
+        return {}
+    declared_mods, sym_to_mod = _parse_rust_crate_exports(lib_file)
+    rel_lib = lib_file.relative_to(repo_root).as_posix()
+    for mod in sorted(declared_mods - known_mods):
+        violations.append(f"unregistered Rust module declared in {rel_lib}: {mod}")
+    return sym_to_mod
+
+
 def _analyze_rust_files(
     manifest: Manifest,
     repo_root: Path,
-    rust_files: list[Path],
+    ffi_files: list[Path],
+    core_files: list[Path],
     file_to_comp: dict[str, str],
     comp_edges: dict[str, set[str]],
     violations: list[str],
 ) -> None:
-    rust_dir = repo_root / manifest.rust_core_root
+    core_dir = repo_root / manifest.rust_core_root
+    ffi_dir = repo_root / manifest.rust_ffi_root
     rust_mod_to_comp = {
-        p.relative_to(rust_dir).parts[0].removesuffix(".rs"): owner
-        for p in rust_files
-        if (rel := p.relative_to(repo_root).as_posix()) != manifest.rust_ffi_entry
-        and (owner := file_to_comp.get(rel)) is not None
+        p.relative_to(core_dir).parts[0].removesuffix(".rs"): owner
+        for p in core_files
+        if (owner := file_to_comp.get(p.relative_to(repo_root).as_posix())) is not None
+    }
+    ffi_mods = {
+        p.relative_to(ffi_dir).parts[0].removesuffix(".rs")
+        for p in ffi_files
+        if p.relative_to(ffi_dir).as_posix() != "lib.rs"
+        and p.relative_to(repo_root).as_posix() in file_to_comp
     }
 
-    core_lib = rust_dir / "lib.rs"
-    core_sym_to_mod: dict[str, str] = {}
-    if core_lib.is_file():
-        declared_mods, core_sym_to_mod = _parse_rust_core_exports(core_lib)
-        for mod in sorted(declared_mods - set(rust_mod_to_comp)):
-            violations.append(f"unregistered Rust module declared in {core_lib.name}: {mod}")
+    core_sym_to_mod = _check_declared_rust_mods(core_dir / "lib.rs", set(rust_mod_to_comp), repo_root, violations)
+    _check_declared_rust_mods(ffi_dir / "lib.rs", ffi_mods, repo_root, violations)
 
     rust_root_to_comp = {
         **{sym: rust_mod_to_comp[mod] for sym, mod in core_sym_to_mod.items() if mod in rust_mod_to_comp},
         **rust_mod_to_comp,
     }
 
-    comp_mod_refs: dict[str, list[tuple[tuple[str, ...], set[tuple[str, ...]]]]] = defaultdict(list)
-    for p in rust_files:
-        rel = p.relative_to(repo_root).as_posix()
-        if (owner := file_to_comp.get(rel)) is None:
-            continue
-        code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(p.read_text(encoding="utf-8")))
-        if rel == manifest.rust_ffi_entry:
-            refs = _extract_rust_external_paths(code, "piper_loader_core")
-        else:
-            mod_path = _rust_module_path(p.relative_to(rust_dir))
-            refs = _extract_rust_crate_paths(code, mod_path)
-            comp_mod_refs[owner].append((mod_path, refs))
-        for dst in sorted({dst for ref in refs if (dst := rust_root_to_comp.get(ref[0])) is not None}):
-            _record_comp_edge(manifest, comp_edges, owner, dst, rel, violations)
-
-    for cname, mod_refs in sorted(comp_mod_refs.items()):
-        _check_rust_sibling_cycles(cname, mod_refs, violations)
+    for crate_dir, files, is_ffi in ((ffi_dir, ffi_files, True), (core_dir, core_files, False)):
+        comp_mod_refs: dict[str, list[tuple[tuple[str, ...], set[tuple[str, ...]]]]] = defaultdict(list)
+        for p in files:
+            rel = p.relative_to(repo_root).as_posix()
+            if (owner := file_to_comp.get(rel)) is None:
+                continue
+            code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(p.read_text(encoding="utf-8")))
+            mod_path = _rust_module_path(p.relative_to(crate_dir))
+            crate_refs = _extract_rust_crate_paths(code, mod_path)
+            comp_mod_refs[owner].append((mod_path, crate_refs))
+            edge_refs = _extract_rust_external_paths(code, "piper_loader_core") if is_ffi else crate_refs
+            for dst in sorted({dst for ref in edge_refs if (dst := rust_root_to_comp.get(ref[0])) is not None}):
+                _record_comp_edge(manifest, comp_edges, owner, dst, rel, violations)
+        for cname, mod_refs in sorted(comp_mod_refs.items()):
+            _check_rust_sibling_cycles(cname, mod_refs, violations)
 
 
 def _check_graph_ceilings(
@@ -1379,8 +1415,10 @@ def analyze_architecture(
     violations: list[str] = []
     declared_edges = _validate_manifest_structure(manifest, repo_root, violations)
 
-    py_files, rust_files = _discover_source_files(manifest, repo_root)
-    file_to_comp, file_locs = _map_files_and_check_locs(manifest, repo_root, [*py_files, *rust_files], violations)
+    py_files, ffi_files, core_files = _discover_source_files(manifest, repo_root)
+    file_to_comp, file_locs = _map_files_and_check_locs(
+        manifest, repo_root, [*py_files, *ffi_files, *core_files], violations
+    )
 
     py_dir = repo_root / manifest.python_root
     pkg_name = py_dir.name
@@ -1389,8 +1427,10 @@ def analyze_architecture(
         for p in py_files
         if (owner := file_to_comp.get(p.relative_to(repo_root).as_posix())) is not None
     }
+    known_py_keys = set(py_key_to_comp)
 
     comp_edges: dict[str, set[str]] = {c: set() for c in manifest.components}
+    py_file_edges: dict[str, set[str]] = {}
     all_classes: list[ClassInfo] = []
     all_passthroughs: dict[str, str] = {}
 
@@ -1400,15 +1440,19 @@ def analyze_architecture(
         if owner is None or p.suffix != ".py":
             continue
         mod_key = p.relative_to(py_dir).with_suffix("").as_posix()
-        targets, classes, passthroughs = _check_python_module(
-            rel, mod_key, pkg_name, p.read_text(encoding="utf-8"), manifest, py_key_to_comp, violations
+        target_keys, classes, passthroughs = _check_python_module(
+            rel, mod_key, pkg_name, p.read_text(encoding="utf-8"), manifest, known_py_keys, violations
         )
-        for dst in sorted(targets):
-            _record_comp_edge(manifest, comp_edges, owner, dst, rel, violations)
+        py_file_edges[mod_key] = target_keys
+        for dst_key in sorted(target_keys):
+            _record_comp_edge(manifest, comp_edges, owner, py_key_to_comp[dst_key], rel, violations)
         all_classes.extend(classes)
         all_passthroughs.update(passthroughs)
 
-    _analyze_rust_files(manifest, repo_root, rust_files, file_to_comp, comp_edges, violations)
+    for cycle in _find_cycles(py_file_edges):
+        violations.append(f"cyclic Python module dependency: {cycle}")
+
+    _analyze_rust_files(manifest, repo_root, ffi_files, core_files, file_to_comp, comp_edges, violations)
     reduced = _transitive_reduction(declared_edges)
     longest_chain = _check_structural_policies(
         manifest, comp_edges, reduced, all_classes, all_passthroughs, violations
@@ -1487,7 +1531,7 @@ def render_architecture_doc(analysis: ArchitectureAnalysis) -> str:
             "",
             "| Guardrail | CI Ceiling |",
             "|---|---:|",
-            "| Component / Rust-submodule import cycles | 0 |",
+            "| Component / Python-module / Rust-submodule import cycles | 0 |",
             f"| Components (`max_components`) | {m.max_components} |",
             f"| Reduced diagram arrows (`max_diagram_edges`) | {m.max_diagram_edges} |",
             f"| Max unified import chain depth | {m.max_import_chain_depth} |",

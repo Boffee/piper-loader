@@ -104,7 +104,7 @@ flowchart TD
 | `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py` | FileSlice, SafetensorsIndex, QuantizedSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
 | `python_primitives` | 1 | `py_host_store` | `src/piper_loader/host_store.py` | Public HostStore and GpuRuntime facades with ctypes/pointer validation | `ffi_core`, `py_checkpoint` |
 | `python_primitives` | 2 | `py_packing` | `src/piper_loader/_packing.py` | Shared 64B-aligned record packing, target installation, and boundary validators | — |
-| `ffi_boundary` | 1 | `ffi_core` | `src/lib.rs`, `src/piper_loader/_core.pyi` | GIL-released PyO3 Rust <-> Python extension (_core) and type stubs | `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_host_store`, `rust_row_store`, `rust_safetensors` |
+| `ffi_boundary` | 1 | `ffi_core` | `src/gpu.rs`, `src/guards.rs`, `src/host_store.rs`, `src/lib.rs`, `src/mailbox.rs`, `src/piper_loader/_core.pyi`, `src/row_store.rs`, `src/safetensors.rs` | GIL-released PyO3 Rust <-> Python extension (_core) and type stubs | `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_host_store`, `rust_row_store`, `rust_safetensors` |
 | `rust_runtime` | 1 | `rust_host_store` | `crates/piper-loader-core/src/host_store` | 3-tier pinned/pageable/NVMe HostStore, chunk arena, I/O ring, MailboxStager, and HostStateMap | `rust_direct_io`, `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_io_pool`, `rust_row_store`, `rust_safetensors`, `rust_ticket_ring` |
 | `rust_runtime` | 1 | `rust_row_store` | `crates/piper-loader-core/src/row_store.rs` | Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row caching | `rust_async_page_io`, `rust_direct_io`, `rust_error`, `rust_row_cache`, `rust_safetensors` |
 | `rust_io` | 1 | `rust_async_page_io` | `crates/piper-loader-core/src/async_page_io.rs` | Platform async page I/O (io_uring on Linux, IOCP on Windows, threadpool fallback) | `rust_direct_io`, `rust_error`, `rust_host_memory`, `rust_io_pool`, `rust_safetensors` |
@@ -123,7 +123,7 @@ Ratcheted bounds in `architecture.toml` `[metrics]` (run `uv run --no-sync pytho
 
 | Guardrail | CI Ceiling |
 |---|---:|
-| Component / Rust-submodule import cycles | 0 |
+| Component / Python-module / Rust-submodule import cycles | 0 |
 | Components (`max_components`) | 26 |
 | Reduced diagram arrows (`max_diagram_edges`) | 35 |
 | Max unified import chain depth | 16 |
@@ -133,5 +133,5 @@ Ratcheted bounds in `architecture.toml` `[metrics]` (run `uv run --no-sync pytho
 ## Seams & Structural Debt Tracker
 
 - **Registered `Protocol`/`ABC` seams (0):** none
-- **Grandfathered files > 900 LOC (15):** `crates/piper-loader-core/src/async_page_io.rs` (1050), `crates/piper-loader-core/src/direct_io.rs` (1350), `crates/piper-loader-core/src/gpu_ffi.rs` (1550), `crates/piper-loader-core/src/host_store/mailbox_stager.rs` (1700), `crates/piper-loader-core/src/host_store/mailbox_stager/worker.rs` (1050), `crates/piper-loader-core/src/host_store/mod.rs` (1950), `crates/piper-loader-core/src/host_store/ram_cache.rs` (2400), `crates/piper-loader-core/src/row_store.rs` (1050), `crates/piper-loader-core/src/safetensors.rs` (2200), `src/lib.rs` (1700), `src/piper_loader/_blocks.py` (1350), `src/piper_loader/_slices.py` (1500), `src/piper_loader/_tables.py` (1300), `src/piper_loader/checkpoint.py` (1100), `src/piper_loader/model_loader.py` (1200)
+- **Grandfathered files > 900 LOC (14):** `crates/piper-loader-core/src/async_page_io.rs` (1050), `crates/piper-loader-core/src/direct_io.rs` (1350), `crates/piper-loader-core/src/gpu_ffi.rs` (1550), `crates/piper-loader-core/src/host_store/mailbox_stager.rs` (1700), `crates/piper-loader-core/src/host_store/mailbox_stager/worker.rs` (1050), `crates/piper-loader-core/src/host_store/mod.rs` (1950), `crates/piper-loader-core/src/host_store/ram_cache.rs` (2400), `crates/piper-loader-core/src/row_store.rs` (1050), `crates/piper-loader-core/src/safetensors.rs` (2200), `src/piper_loader/_blocks.py` (1350), `src/piper_loader/_slices.py` (1500), `src/piper_loader/_tables.py` (1300), `src/piper_loader/checkpoint.py` (1100), `src/piper_loader/model_loader.py` (1200)
 - **Pass-through callables (0):** none

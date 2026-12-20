@@ -17,7 +17,7 @@ internal symbol contracts; keep guides concise and single-owner.
 Match rigor to blast radius across three layers:
 
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
-  (`crates/piper-loader-core/src/`, `src/lib.rs`,
+  (`crates/piper-loader-core/src/`, `src/*.rs`,
   `src/piper_loader/{_core.pyi,_staging.py,checkpoint.py,host_store.py}`,
   `Cargo.toml`, `pyproject.toml`, `architecture.toml`, `tools/`): enforce single-boundary validation on untrusted
   checkpoints (header size, JSON depth, path/symlink containment,
@@ -34,7 +34,7 @@ Match rigor to blast radius across three layers:
   All modules under `src/piper_loader/` must stay free of typing escapes,
   dynamic/lazy attribute or global hooks, dataclass `slots`, deferred/dynamic
   imports, module-level mutable state, and broad `except Exception:` handlers
-  (use Rust RAII guards in `src/lib.rs` for unclosed teardown safety; exact
+  (use Rust RAII guards in `src/guards.rs` for unclosed teardown safety; exact
   rules enforced by `tests/test_architecture.py`).
 - **Tier 3 — Tests** (`tests/`): assert observable contracts using
   `FakeGpuRuntime` for deterministic CPU CI and real GPU tests for live
