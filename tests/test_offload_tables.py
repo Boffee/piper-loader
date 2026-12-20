@@ -14,7 +14,7 @@ from torch import nn
 from piper_loader import (
     FileSlice,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -220,7 +220,7 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
-    # Grow partially to 2 tables (blocks still all 3 pinned) -> verifies table-only resize keeps GraphStager healthy.
+    # Grow partially to 2 tables (blocks still all 3 pinned) -> verifies table-only resize keeps MailboxStager healthy.
     loader.set_vram_bytes(stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
     st_two = loader.table_stats
     assert st_two is not None and st_two.num_resident_tables == 2 and st_two.num_streamed_tables == 1
@@ -343,7 +343,7 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
         loader.close()
 
     if torch.cuda.is_available():
-        live_host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
+        live_host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
         cpu_mod = _make_1d()
         with ModelLoader(cpu_mod, ckpt, store=live_host, device="cpu", offload_tables=(cpu_mod,)) as cpu_ldr:
             cpu_ldr.load(vram_bytes=0)
@@ -403,7 +403,7 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
         loader.unload()
     mixed_gen.close()
 
-    # FakeGpuRuntime capture mode exercises GraphStager.stage_table + OOB error latching + early break.
+    # FakeGpuRuntime capture mode exercises MailboxStager RowTable + OOB error latching + early break.
     rt._raw.fake_set_capturing(True)
     try:
         cap_outs = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
@@ -413,8 +413,9 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
         for t in stream_rows([layer.ple for layer in shell.layers], loader, ids):
             assert torch.equal(t, ref.layers[0].ple.weight[ids])
             break
-        # OOB index inside captured Host Node latches error and surfaces on next captured call.
-        _ = lookup_rows(shell.layers[0].ple, loader, torch.tensor([99], dtype=torch.int64))
+        # OOB index inside captured HostMailbox NACKs and latches error for subsequent calls.
+        with pytest.raises(RuntimeError, match="out of bounds"):
+            _ = lookup_rows(shell.layers[0].ple, loader, torch.tensor([99], dtype=torch.int64))
         with pytest.raises(RuntimeError, match="out of bounds"):
             _ = lookup_rows(shell.layers[0].ple, loader, ids)
     finally:
@@ -544,7 +545,7 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
         ref_deq = {i: t.to(device) for i, t in ref_deq.items()}
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=dim, vocab=64, dtype=torch.bfloat16)
     ples: list[nn.Module] = [layer.ple for layer in shell.layers]
@@ -612,7 +613,7 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
     ckpt, _ = _save_ple_model(tmp_path, ref, name="dual_offload.safetensors")
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=128, vocab=64, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -694,7 +695,7 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     ref = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)  # 1 KiB/row
     ckpt, _ = _save_ple_model(tmp_path, ref, name="bounded_lru.safetensors")
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)
@@ -740,7 +741,7 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     assert loader.vram_bytes == 0
     loader.close()
 
-    # Pure-CPU fallback when device="cpu" is paired with a live CUDA WeightStore.
+    # Pure-CPU fallback when device="cpu" is paired with a live CUDA HostStore.
     with torch.device("meta"):
         cpu_shell = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)
     with ModelLoader(
@@ -774,7 +775,7 @@ def test_gpu_cat_quantized_checkpoint_tables(tmp_path: Path) -> None:
     cat_q = cat_checkpoint_values((sp0, sp1), dim=0)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         emb = nn.Embedding(64, 256, dtype=torch.bfloat16)
     loader = ModelLoader(emb, {"weight": cat_q}, store=host, device=device, offload_tables=(emb,))
@@ -793,7 +794,7 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
     ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="mgpu_tbl.safetensors")
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         s0 = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)

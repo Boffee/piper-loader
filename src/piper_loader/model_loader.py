@@ -24,7 +24,6 @@ from ._packing import (
 )
 from ._packing import (
     require_bool,
-    require_finite_float,
     require_nonneg_int,
     require_pos_int,
     run_best_effort,
@@ -55,7 +54,7 @@ from .adapters import (
     _release_adapter_plan,
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
-from .weight_store import WeightStore, resolve_device
+from .host_store import HostStore, resolve_device
 
 WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
 _OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tbl", idx)
@@ -207,26 +206,26 @@ class ModelLoader[M: nn.Module = nn.Module]:
     - Offloaded blocks stay resident in order up to `vram_bytes` and stream only
       the overflow through reusable per-layout ping-pong GPU buffers via
       :func:`stream_blocks` and :func:`use_block` (including CUDA/HIP Graph
-      capture via `GraphStager`).
+      capture via `HostMailbox`).
     - Modules in `offload_slices` auto-group by layout into GPU-indexed EWMA
       slice loaders (auto-excluded from enclosing `offload_blocks`) backed by
-      `WeightStore` + `GraphStager` + `SlotDirectory`, accessed via
+      `HostStore` + `HostMailbox` + `SlotDirectory`, accessed via
       :func:`stream_slices`. `resident_slices` specifies slice indices kept
-      permanently resident in VRAM and excluded from `rebalance()` eviction.
+      permanently resident in VRAM.
     - Modules in `offload_tables` bind a unified table loader (auto-excluded
       from enclosing `offload_blocks`) participating in `vram_bytes` (keeping
       tables resident in VRAM when budget allows, spilling tables first to
-      shared `S3FifoRowCache` / Direct NVMe + `GraphStager` streaming when
+      shared `S3FifoRowCache` / Direct NVMe + `HostMailbox` streaming when
       tight), accessed via :func:`stream_rows` and :func:`lookup_rows`.
     - `load(vram_bytes=None)` keeps every weight (including `offload_tables`)
       resident on `device` with zero forward offload overhead (100% CUDA/HIP
       Graph safe).
     - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
       and restores `meta` placeholders while keeping registered records warm in
-      `WeightStore` RAM.
+      `HostStore` RAM.
     - Each `ModelLoader` owns one `nn.Module` instance; for single-process
       multi-GPU execution, create one `ModelLoader` per GPU replica sharing one
-      :class:`WeightStore`.
+      :class:`HostStore`.
     """
 
     def __init__(  # noqa: PLR0913 - unified ModelLoader front-door configuration
@@ -234,7 +233,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         model: M,
         weights: WeightMapping,
         *,
-        store: WeightStore,
+        store: HostStore,
         device: torch.device | str = "cuda",
         offload_blocks: Sequence[nn.Module] = (),
         offload_slices: Sequence[nn.Module] = (),
@@ -255,7 +254,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self.device = resolve_device(device)
         if store.runtime.backend == "fake" and self.device.type == "cuda":
             raise ValueError(
-                f"ModelLoader cannot target CUDA/HIP device {self.device} on a fake WeightStore."
+                f"ModelLoader cannot target CUDA/HIP device {self.device} on a fake HostStore."
             )
 
         self._guard = store._new_guard(self.device)
@@ -637,7 +636,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         install_slice_views(self._slices_by_mod_id.values(), loaded_pools)
 
     def _reserve_pinned_for_offloaded(self) -> None:
-        """Pre-grow pinned RAM slabs for offloaded blocks/slices so GraphStager Host Nodes
+        """Pre-grow pinned RAM slabs for offloaded blocks/slices so `MailboxStager` workers
         can utilize the full pinned budget without invoking `host_register` during capture/replay."""
         if self.device.type == "meta":
             return
@@ -649,19 +648,17 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self.store._reserve_pinned_for(wids)
 
     def _quiesce_gpu(self) -> None:
-        # Close GraphStagers first (device-synchronizes & drains Host-Node callbacks),
+        # Close MailboxStagers first (device-synchronizes & drains worker threads),
         # then sync streams and tickets before freeing streaming slots. Isolate each
         # independent sync step so one failure never skips pending-ticket draining.
-        steps = [self._blocks.close_graph_stager]
+        steps = [self._blocks.close_mailbox]
         if self._table_loader is not None:
-            steps.extend((self._table_loader.close_graph_stager, self._table_loader.clear_idle_staging))
+            steps.extend((self._table_loader.close_mailbox, self._table_loader.clear_idle_staging))
         for pool in self._slice_loaders:
             steps.append(pool.sync_streams)
         steps.append(self._blocks.quiesce_streams)
-        try:
-            run_best_effort(steps)
-        finally:
-            self._blocks.clear_streaming_slots()
+        run_best_effort(steps)
+        self._blocks.clear_streaming_slots()
 
     def _cool_plan_wids(
         self, plan: _AdapterPlan, *, keep: _AdapterPlan | None = None
@@ -673,7 +670,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             keep_set = set(keep.weight_ids())
             wids = [w for w in wids if w not in keep_set]
         if wids:
-            self.store._cool_weights(wids)
+            self.store._cool_entries(wids)
 
     def _cleanup_gpu_state(self) -> None:
         steps = [
@@ -814,7 +811,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             if self._table_loader is not None and new_t_k > old_t_k:
                 self._table_loader.resize(old_t_k, new_t_k)
             elif self._table_loader is not None and new_t_k == old_t_k:
-                self._table_loader.restore_graph_stager_if_needed()
+                self._table_loader.restore_mailbox_if_needed()
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
@@ -822,35 +819,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
         self._blocks.commit_layout(new_k)
         self._reserve_pinned_for_offloaded()
-
-    def rebalance(
-        self,
-        *,
-        max_promotions: int = 2,
-        hysteresis: float = 1.05,
-    ) -> int:
-        """Step-boundary 1-way EWMA resident promotion across offloaded `offload_slices` pools."""
-        self._require_open("rebalance")
-        self._require_idle("rebalance")
-        if not self._loaded:
-            raise RuntimeError("ModelLoader is not loaded; call load() before rebalance().")
-        rem = require_nonneg_int(max_promotions, "max_promotions")
-        eff_hyst = require_finite_float(hysteresis, "hysteresis", ge=0.0)
-        promoted = 0
-        for pool in self._slice_loaders:
-            if rem <= 0:
-                break
-            n = pool.rebalance(max_promotions=rem, hysteresis=eff_hyst)
-            promoted += n
-            rem -= n
-        return promoted
-
-    def reset_scores(self) -> None:
-        """Zero EWMA hotness scores across `offload_slices` pools while keeping residency intact."""
-        self._require_open("reset_scores")
-        self._require_idle("reset_scores")
-        for pool in self._slice_loaders:
-            pool.reset_scores()
 
     def set_adapters(
         self,
@@ -900,7 +868,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         steps = [self._cleanup_gpu_state] if cleaned_gpu else []
         if not self._closed:
             table_pool = self._table_loader
-            steps.extend((self._blocks.close_graph_stager, *(p.close for p in self._slice_loaders)))
+            steps.extend((self._blocks.close_mailbox, *(p.close for p in self._slice_loaders)))
             if table_pool is not None:
                 steps.append(lambda: table_pool.close(already_unloaded=cleaned_gpu))
             steps.extend((self._release_current_adapter_plan, self._blocks.unregister_owned_mem))
@@ -1072,7 +1040,7 @@ def stream_slices(
     - All-VRAM resident: yields 1 pass with `(views, ids, None, False)` containing the module's
       bound slice weights (including tied aliases; unbound buffers stay directly on `module`).
     - Offloaded & `ids.numel() <= max_active_slices` (decode): 1 pass via `cache_plan_fetch_` +
-      `GraphStager` + `cache_scatter_slabs_`, yielding `(views, slot_ids, None, False)`.
+      `HostMailbox` + `cache_exchange_slabs_`, yielding `(views, slot_ids, None, False)`.
     - Offloaded & `ids.numel() > max_active_slices` (prefill / large batch): `cache_plan_waves_` +
       Pass 0 resident followed by transient waves (automatically double-buffered when even
       `max_active_slices >= 2`), CUDA/HIP Graph safe.
@@ -1115,7 +1083,7 @@ def stream_rows(
 
     Works identically across GPU-resident and disk/RAM-offloaded tables, dense and quantized
     (`ConvRotInt8Tensor` / `ConvRotTrellisTensor`) tables, eager prefill, and monolithic
-    CUDA/HIP Graph capture (`GraphStager` Host Nodes):
+    CUDA/HIP Graph capture (`HostMailbox`):
 
     - `loader is None` or resident tables outside `offload_tables`: evaluates each module's
       weight directly on `ids`.

@@ -10,12 +10,12 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 
 from .checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES, QuantizedSpec
-from .weight_store import WeightStore, _register_source, _unregister_wids
+from .host_store import HostStore, _register_source, _unregister_wids
 
 
 @dataclass(frozen=True)
 class _RegisteredQuantized:
-    """Registered quantized weight whose raw storage slots live in :class:`WeightStore`."""
+    """Registered quantized weight whose raw storage slots live in :class:`HostStore`."""
 
     spec: QuantizedSpec
     slot_names: tuple[str, ...]
@@ -54,7 +54,7 @@ def _probe_active_target(spec: QuantizedSpec, raw_bytes: int) -> tuple[type[torc
         return target_type, raw_bytes
 
 
-def register_quantized(store: WeightStore, spec: QuantizedSpec) -> _RegisteredQuantized:
+def register_quantized(store: HostStore, spec: QuantizedSpec) -> _RegisteredQuantized:
     """Register every storage slot of a :class:`QuantizedSpec` in `store`."""
     names = tuple(spec.storage.keys())
     shapes_t = tuple(tuple(spec.storage[name].shape) for name in names)
@@ -62,7 +62,7 @@ def register_quantized(store: WeightStore, spec: QuantizedSpec) -> _RegisteredQu
     raw_bytes = sum(
         dt.itemsize * math.prod(sh) for dt, sh in zip(dtypes_t, shapes_t, strict=True)
     )
-    # Probe active target before WeightStore registration so probe errors leak zero weight IDs.
+    # Probe active target before HostStore registration so probe errors leak zero entry IDs.
     resolved_active, gpu_bytes = _probe_active_target(spec, raw_bytes)
     # Build a pure-meta shell spec so _RegisteredQuantized drops caller CPU slot references (#62).
     with torch.inference_mode(False):
@@ -120,7 +120,7 @@ def allocate_quantized_buffers(
         return raw_bufs, wrapper
 
 
-def validate_cpu_slots_if_required(store: WeightStore, reg: _RegisteredQuantized) -> None:
+def validate_cpu_slots_if_required(store: HostStore, reg: _RegisteredQuantized) -> None:
     """Validate untrusted host metadata slots (e.g., variable-row Trellis `row_offsets`)."""
     req_slots = reg.spec.wrapper_type.cpu_validated_slots
     if not req_slots or not any(name in req_slots for name in reg.slot_names):

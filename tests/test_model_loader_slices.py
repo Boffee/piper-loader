@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -14,7 +13,7 @@ from piper_loader import (
     Adapter,
     CheckpointValue,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -103,7 +102,7 @@ def _run_slice_moe(
 
 
 def _assert_invalid_slice_configs(
-    s: _HybridMoeModel, idx: SafetensorsIndex, host: WeightStore
+    s: _HybridMoeModel, idx: SafetensorsIndex, host: HostStore
 ) -> None:
     sl0 = (s.layers[0].experts,)
     with pytest.raises(ValueError, match="max_active"):
@@ -171,8 +170,6 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
     )
     with pytest.raises(RuntimeError, match="not loaded"):
         list(stream_slices(s.layers[0].experts, loader, ids))
-    with pytest.raises(RuntimeError, match="not loaded"):
-        loader.rebalance()
     with pytest.raises(ValueError, match="CUDA/ROCm GPU or meta"):
         loader.load(vram_bytes=loader.min_vram_bytes)
 
@@ -350,16 +347,11 @@ def test_offload_slices_active_scope_reentrancy_and_unchanged_pool_preserve(tmp_
         loader.unload()
     with pytest.raises(RuntimeError, match="while stream_slices\\(\\) is active"):
         loader.set_vram_bytes(None)
-    with pytest.raises(RuntimeError, match="while stream_slices\\(\\) is active"):
-        loader.rebalance()
-    with pytest.raises(RuntimeError, match="while stream_slices\\(\\) is active"):
-        loader.reset_scores()
     with pytest.raises(RuntimeError, match="Cannot nest stream_slices"):
         next(stream_slices(shell.layers[1].experts, loader, ids))
     gen.close()
 
     # After closing generator, lifecycle ops work normally.
-    loader.reset_scores()
     loader.close()
 
     # Resizing whole-block count when slice pool plan is unchanged must not reload the slice pool.
@@ -529,7 +521,7 @@ def _run_hybrid_model(
     return h
 
 
-def _evict_host_with_rival(tmp_path: Path, host: WeightStore, device: torch.device) -> None:
+def _evict_host_with_rival(tmp_path: Path, host: HostStore, device: torch.device) -> None:
     rival_ckpt = tmp_path / "rival.safetensors"
     save_file({"w": torch.randn((2048, 2048), dtype=torch.float32)}, rival_ckpt)
     rival_idx = SafetensorsIndex.open(rival_ckpt)
@@ -540,8 +532,8 @@ def _evict_host_with_rival(tmp_path: Path, host: WeightStore, device: torch.devi
 
 
 @GPU
-def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: Path) -> None:
-    """Hybrid offload + cross-layer offload_slices + offload_tables: decode, waves, rebalance, set_vram_bytes."""
+def test_gpu_hybrid_cross_layer_moe_decode_waves_and_resize(tmp_path: Path) -> None:
+    """Hybrid offload + cross-layer offload_slices + offload_tables: decode, waves, set_vram_bytes."""
     device = torch.device("cuda:0")
     torch.manual_seed(310)
     n_layers, num_e, hidden, inter, vocab = 3, 12, 256, 256, 16
@@ -551,7 +543,7 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=128 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=128 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers, num_e, hidden, inter, vocab, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -596,13 +588,10 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
 
     loader.set_vram_bytes(mid_budget)
     with torch.inference_mode():
-        # Layer 2's experts start non-resident at mid_budget, so warming them triggers real promotions.
+        # Layer 2's experts start non-resident at mid_budget; in-step promote=True warms and promotes them.
         hot_ids = torch.tensor([[9, 10], [9, 10]], dtype=torch.int32, device=device)
         for _ in range(5):
-            _run_slice_moe(x_dec, shell.layers[2].experts, loader, hot_ids, w_dec, promote=False)
-    promoted = loader.rebalance(max_promotions=2, hysteresis=1.0)
-    assert promoted == 2
-    loader.reset_scores()
+            _run_slice_moe(x_dec, shell.layers[2].experts, loader, hot_ids, w_dec, promote=True)
     with torch.inference_mode():
         torch.testing.assert_close(
             _run_hybrid_model(shell, loader, x_dec, ids_dec, w_dec), ref_dec, rtol=2e-2, atol=2e-2
@@ -620,7 +609,7 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_rebalance_and_resize(tmp_path: 
 
 
 @GPU
-def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: Path) -> None:
+def test_gpu_mixed_bitrate_trellis_slices_offload_and_waves(tmp_path: Path) -> None:
     """Mixed-bitrate variable-row Trellis + pinned shared expert at min_vram_bytes and mid_vram_bytes."""
     device = torch.device("cuda:0")
     torch.manual_seed(320)
@@ -643,7 +632,7 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
         "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp.align_storage_layout(r_gu_sp))),
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp.align_storage_layout(r_dn_sp))),
     }
-    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -700,12 +689,10 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_waves_and_rebalance(tmp_path: 
         sb_loader.load(vram_bytes=sb_loader.min_vram_bytes)
         _assert_wave_close(_run_slice_moe(x, mod_sb, sb_loader, ids_pre, w_pre))
 
-    # Mid VRAM -> rebalance promotes hot mixed-bitrate experts cleanly.
+    # Mid VRAM -> in-step promotion serves mixed-bitrate experts cleanly.
     loader.set_vram_bytes((loader.min_vram_bytes + loader.full_vram_bytes) // 2)
     with torch.inference_mode():
         _run_slice_moe(x, mod, loader, ids_pre, w_pre)
-    assert loader.rebalance(max_promotions=2, hysteresis=1.0) >= 0
-    with torch.inference_mode():
         assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_dec, w_dec), ref_dec)
         _assert_wave_close(_run_slice_moe(x, mod, loader, ids_pre, w_pre))
     loader.close()
@@ -730,7 +717,7 @@ def test_gpu_offload_slices_cuda_graph_tiers_and_partial_eviction(tmp_path: Path
         "partial_eviction": (4 << 20, 4 << 20, 2 << 20),
     }
     pin_b, page_b, slab_b = budgets[tier_mode]
-    host = WeightStore(rt, max_pinned_bytes=pin_b, max_pageable_bytes=page_b, chunk_bytes=slab_b)
+    host = HostStore(rt, max_pinned_bytes=pin_b, max_pageable_bytes=page_b, chunk_bytes=slab_b)
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers, num_e, hidden, inter, vocab, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -795,7 +782,7 @@ def test_gpu_offload_slices_compiled_kernel_and_captured_wave_bound(tmp_path: Pa
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(mod, idx, store=host, device=device, offload_slices=(mod,), max_active_slices=4)
@@ -842,130 +829,3 @@ def test_gpu_offload_slices_compiled_kernel_and_captured_wave_bound(tmp_path: Pa
         del g_bound
 
     loader.close()
-
-
-@GPU
-def test_gpu_rebalance_failure_preserves_pinned_slices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mid-rebalance failure resets evictable slots while keeping untouched pinned slices mapped."""
-    device = torch.device("cuda:0")
-    torch.manual_seed(345)
-    num_e, hidden, inter = 6, 128, 128
-    pinned_idx = num_e - 1
-    ref = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
-    ckpt = tmp_path / "reb_fail.safetensors"
-    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
-    idx = SafetensorsIndex.open(ckpt)
-
-    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
-    with torch.device("meta"):
-        mod = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
-    loader = ModelLoader(
-        mod, idx, store=host, device=device, offload_slices=(mod,), max_active_slices=2, resident_slices=(pinned_idx,)
-    )
-    loader.load(vram_bytes=(loader.min_vram_bytes + loader.full_vram_bytes) // 2)
-    x = torch.randn((1, hidden), dtype=torch.bfloat16, device=device) * 0.1
-    w = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
-    hot_ids = torch.tensor([[num_e - 2, pinned_idx]], dtype=torch.int32, device=device)
-    with torch.inference_mode():
-        for _ in range(4):
-            _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
-
-    monkeypatch.setattr(
-        host, "_transfer_region_to_gpu", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
-    )
-    with pytest.raises(RuntimeError, match="boom"):
-        loader.rebalance(max_promotions=1, hysteresis=1.0)
-    # Pinned slice stays mapped and produces exact reference output after rollback.
-    ref_gpu = ref.to(device)
-    with torch.inference_mode():
-        got = _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
-        exp = moe_ffn(x, ref_gpu.gate_up, ref_gpu.down, hot_ids, w)
-        torch.testing.assert_close(got, exp, rtol=2e-2, atol=2e-2)
-
-    # Verify rebalance(hysteresis=0.0) promotes monotonically (never flips to hysteresis=1.0).
-    monkeypatch.undo()
-    res_ids = torch.tensor([[0, pinned_idx]], dtype=torch.int32, device=device)
-    with torch.inference_mode():
-        for _ in range(6):
-            _run_slice_moe(x, mod, loader, res_ids, w, promote=False)
-        _run_slice_moe(x, mod, loader, hot_ids, w, promote=False)
-    assert loader.rebalance(max_promotions=1, hysteresis=0.0) == 1
-    loader.close()
-
-
-@GPU
-def test_gpu_offload_slices_cross_layer_decay_no_layer_bias(tmp_path: Path) -> None:
-    """Shared pools scale EWMA decay per pool across decode and wave paths without layer bias."""
-    device = torch.device("cuda:0")
-    torch.manual_seed(350)
-    num_e, pinned_idx = 3, 2
-
-    def _build() -> nn.ModuleDict:
-        return nn.ModuleDict(
-            {
-                "big": nn.ModuleList([_MoeExperts(num_e, 128, 128, dtype=torch.bfloat16) for _ in range(20)]),
-                "small": nn.ModuleList([_MoeExperts(num_e, 128, 192, dtype=torch.bfloat16) for _ in range(4)]),
-            }
-        )
-
-    ref = _build()
-    ckpt = tmp_path / "decay_multi_pool.safetensors"
-    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
-    idx = SafetensorsIndex.open(ckpt)
-    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
-
-    with torch.device("meta"):
-        shell = _build()
-    big, small = shell["big"], shell["small"]
-    assert isinstance(big, nn.ModuleList) and isinstance(small, nn.ModuleList)
-    with ModelLoader(
-        shell,
-        idx,
-        store=host,
-        device=device,
-        offload_slices=(big, small),
-        max_active_slices=2,
-        resident_slices=(pinned_idx,),
-    ) as loader:
-        loader.load(vram_bytes=(loader.min_vram_bytes + loader.full_vram_bytes) // 2)
-        assert loader.is_offloaded
-
-        ids_dec_equal = torch.tensor([0, 1], dtype=torch.int32, device=device)
-        ids_wave_equal = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device)
-        ids_warm_4x = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device)
-        ids_pinned = torch.tensor([pinned_idx], dtype=torch.int32, device=device)
-        ids_e0 = torch.tensor([0], dtype=torch.int32, device=device)
-        ids_e1 = torch.tensor([1], dtype=torch.int32, device=device)
-
-        def _touch(mods: Iterable[nn.Module], ids: torch.Tensor, steps: int = 1) -> None:
-            for _ in range(steps):
-                for mod in mods:
-                    list(stream_slices(mod, loader, ids, promote=False))
-
-        with torch.inference_mode():
-            # 1. Equal hit rates across all 20 layers produce zero layer bias on both decode and wave paths.
-            for ids_eq in (ids_dec_equal, ids_wave_equal):
-                loader.reset_scores()
-                _touch(big, ids_eq, steps=5)
-                assert loader.rebalance(max_promotions=4, hysteresis=1.05) == 0
-
-            # 2. 20-layer pool decays at ~0.99 per pass (not 0.99**20): 4-hit residents survive 10 idle passes
-            # against a 1-hit newcomer, while a 5-hit newcomer promotes cleanly.
-            loader.reset_scores()
-            _touch(big[:-1], ids_warm_4x)
-            _touch(big, ids_pinned, steps=10)
-            _touch((big[-1],), ids_e0)
-            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 0
-            _touch((big[-1],), ids_e0, steps=4)
-            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 1
-
-            # 3. Distinct 4-layer pool scales by its own num_modules=4 (neither unscaled 0.99 nor big's 20):
-            # 2-hit residents survive 40 idle passes (~1.33 vs 1.0) and yield after 80 idle passes (~0.89 vs 1.0).
-            loader.reset_scores()
-            _touch(small[:-1], ids_dec_equal, steps=2)
-            _touch(small, ids_pinned, steps=40)
-            _touch((small[-1],), ids_e0)
-            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 0
-            _touch(small, ids_pinned, steps=40)
-            _touch((small[-1],), ids_e1)
-            assert loader.rebalance(max_promotions=1, hysteresis=1.05) == 1

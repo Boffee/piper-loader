@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
-    DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, DynamicGpuRuntime,
-    FakeGpuRuntime, GpuBackendKind, GpuRuntime, GraphStager, HostBufferSpan, IndexedTableSpec,
-    LoaderError, MappedHostBuffer, PackedField, PackedFieldSource, RowStore, RowStoreConfig,
-    SafetensorsIndex, SliceLayout, StreamHandle, TableIdsSource, TensorSlice, WeightBacking,
-    WeightId, WeightStore, WeightStoreConfig, default_ram_budgets,
+    ChunkSpanSpec, DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS,
+    DynamicGpuRuntime, EntryBacking, EntryId, FakeGpuRuntime, GpuBackendKind, GpuRuntime,
+    HostStateMap, HostStore, HostStoreConfig, LoaderError, MailboxConfig, MailboxStager,
+    MailboxTargetSpec, MappedHostBuffer, PackedField, PackedFieldSource, RowStore, RowStoreConfig,
+    SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, default_ram_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -314,11 +314,6 @@ impl PyGpuRuntime {
         }
     }
 
-    #[getter]
-    fn supports_host_func(&self) -> bool {
-        self.inner.supports_host_func()
-    }
-
     fn is_stream_capturing(&self, stream: usize) -> PyResult<bool> {
         self.inner
             .is_stream_capturing(StreamHandle(stream))
@@ -380,8 +375,8 @@ impl PyGpuRuntime {
         Ok(())
     }
 
-    fn fake_set_supports_host_func(&self, supported: bool) -> PyResult<()> {
-        self.require_fake()?.set_supports_host_func(supported);
+    fn fake_set_fail_host_register_mapped(&self, fail: bool) -> PyResult<()> {
+        self.require_fake()?.set_fail_host_register_mapped(fail);
         Ok(())
     }
 
@@ -403,7 +398,6 @@ impl PyGpuRuntime {
         d.set_item("mapped_frees", st.mapped_frees)?;
         d.set_item("live_mapped_allocs", st.live_mapped_allocs)?;
         d.set_item("enabled_peer_pairs", st.enabled_peer_pairs)?;
-        d.set_item("host_func_calls", st.host_func_calls)?;
         Ok(d)
     }
 }
@@ -526,24 +520,24 @@ impl PyDeviceSyncGuard {
     }
 }
 
-struct WeightGuardState {
-    owned_wids: HashSet<u64>,
+struct EntryGuardState {
+    owned_ids: HashSet<u64>,
     pending_tickets: HashMap<u64, u64>,
     pinned_targets: HashMap<usize, (u64, Py<PyAny>)>,
 }
 
 /// RAII teardown guard for `ModelLoader` that owns pending DMA ticket tracking
-/// + destination buffer retention and unregisters private `WeightStore` entries
+/// + destination buffer retention and unregisters private `HostStore` entries
 /// deterministically on `Drop` without Python `__del__` hooks.
-#[pyclass(name = "WeightGuard")]
-struct PyWeightGuard {
-    store: Arc<WeightStore>,
+#[pyclass(name = "EntryGuard")]
+struct PyEntryGuard {
+    store: Arc<HostStore>,
     device_id: Option<i32>,
-    state: Mutex<WeightGuardState>,
+    state: Mutex<EntryGuardState>,
 }
 
-impl PyWeightGuard {
-    fn sync_all_tickets(store: &WeightStore, device_id: Option<i32>, tickets: &[u64]) -> bool {
+impl PyEntryGuard {
+    fn sync_all_tickets(store: &HostStore, device_id: Option<i32>, tickets: &[u64]) -> bool {
         let mut all_ok = true;
         for &tk in tickets {
             if store.sync_ticket(device_id, tk).is_err() {
@@ -553,27 +547,27 @@ impl PyWeightGuard {
         all_ok
     }
 
-    fn unregister_all(store: &WeightStore, wids: &[u64]) {
-        for &wid in wids {
-            let _ = store.unregister_weight(WeightId(wid));
+    fn unregister_all(store: &HostStore, ids: &[u64]) {
+        for &id in ids {
+            let _ = store.unregister_entry(EntryId(id));
         }
     }
 }
 
-impl Drop for PyWeightGuard {
+impl Drop for PyEntryGuard {
     fn drop(&mut self) {
-        let (tickets, wids, pinned) = {
+        let (tickets, ids, pinned) = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tickets: Vec<u64> = st.pending_tickets.drain().map(|(_, tk)| tk).collect();
-            let wids: Vec<u64> = st.owned_wids.drain().collect();
+            let ids: Vec<u64> = st.owned_ids.drain().collect();
             let pinned: Vec<Py<PyAny>> =
                 st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect();
-            (tickets, wids, pinned)
+            (tickets, ids, pinned)
         };
-        if tickets.is_empty() && wids.is_empty() {
+        if tickets.is_empty() && ids.is_empty() {
             drop(pinned);
             return;
         }
@@ -590,31 +584,31 @@ impl Drop for PyWeightGuard {
 
         if !sync_ok {
             // Tier-1 leak-over-UAF: ticket sync failed (e.g., during graph capture), so keep
-            // both source pinned RAM (`WeightStore`) and destination GPU buffers alive, and
-            // skip unregistering weights that may still be in flight.
+            // both source pinned RAM (`HostStore`) and destination GPU buffers alive, and
+            // skip unregistering entries that may still be in flight.
             std::mem::forget(Arc::clone(&self.store));
             std::mem::forget(pinned);
             return;
         }
 
         drop(pinned);
-        if !wids.is_empty() {
+        if !ids.is_empty() {
             let store = Arc::clone(&self.store);
-            run_detached_if_attached(move || Self::unregister_all(store.as_ref(), &wids));
+            run_detached_if_attached(move || Self::unregister_all(store.as_ref(), &ids));
         }
     }
 }
 
 #[pymethods]
-impl PyWeightGuard {
+impl PyEntryGuard {
     #[new]
     #[pyo3(signature = (store, device_id = None))]
-    fn new(store: &PyWeightStore, device_id: Option<i32>) -> Self {
+    fn new(store: &PyHostStore, device_id: Option<i32>) -> Self {
         Self {
             store: Arc::clone(&store.inner),
             device_id,
-            state: Mutex::new(WeightGuardState {
-                owned_wids: HashSet::new(),
+            state: Mutex::new(EntryGuardState {
+                owned_ids: HashSet::new(),
                 pending_tickets: HashMap::new(),
                 pinned_targets: HashMap::new(),
             }),
@@ -629,7 +623,7 @@ impl PyWeightGuard {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.owned_wids.extend(wids);
+        st.owned_ids.extend(wids);
     }
 
     fn untrack_wids(&self, wids: Vec<u64>) {
@@ -641,7 +635,7 @@ impl PyWeightGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for wid in wids {
-            st.owned_wids.remove(&wid);
+            st.owned_ids.remove(&wid);
         }
     }
 
@@ -677,8 +671,6 @@ impl PyWeightGuard {
             if ticket > *entry {
                 *entry = ticket;
             }
-            // Prune targets whose DMA ticket is already behind the completed watermark
-            // so ephemeral adapter staging buffers never accumulate during streaming.
             if watermark > 0 {
                 let completed_ptrs: Vec<usize> = st
                     .pinned_targets
@@ -730,16 +722,16 @@ impl PyWeightGuard {
     }
 }
 
-// --- WeightStore ------------------------------------------------------------
+// --- HostStore --------------------------------------------------------------
 
-#[pyclass(name = "WeightStore")]
+#[pyclass(name = "HostStore")]
 #[derive(Clone)]
-struct PyWeightStore {
-    inner: Arc<WeightStore>,
+struct PyHostStore {
+    inner: Arc<HostStore>,
 }
 
 #[pymethods]
-impl PyWeightStore {
+impl PyHostStore {
     #[new]
     #[pyo3(signature = (
         runtime,
@@ -760,7 +752,7 @@ impl PyWeightStore {
         direct_io: bool,
     ) -> PyResult<Self> {
         let (def_pin, def_page) = default_ram_budgets();
-        let cfg = WeightStoreConfig {
+        let cfg = HostStoreConfig {
             max_pinned_bytes: max_pinned_bytes.unwrap_or(def_pin),
             max_pageable_bytes: max_pageable_bytes.unwrap_or(def_page),
             chunk_bytes,
@@ -768,7 +760,7 @@ impl PyWeightStore {
             io_buffer_bytes,
             direct_io,
         };
-        let inner = WeightStore::new(runtime.inner.clone(), cfg).map_err(to_py_err)?;
+        let inner = HostStore::new(runtime.inner.clone(), cfg).map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -781,7 +773,7 @@ impl PyWeightStore {
             [] => Err(PyValueError::new_err("empty TensorSlice segments")),
             [only] => self
                 .inner
-                .register_weight(WeightBacking::File {
+                .register_entry(EntryBacking::File {
                     fp: Arc::clone(&only.fp),
                     layout: only.layout.clone(),
                     nbytes,
@@ -792,7 +784,7 @@ impl PyWeightStore {
                 let mut fields = Vec::with_capacity(segs.len());
                 push_slice_segments(&mut fields, 0, nbytes, &slice.inner)?;
                 self.inner
-                    .register_weight(WeightBacking::PackedRecord {
+                    .register_entry(EntryBacking::PackedRecord {
                         record_stride: nbytes,
                         fields,
                     })
@@ -813,16 +805,12 @@ impl PyWeightStore {
                 // Python caller passes `data_ptr()` and `nbytes` of a live contiguous CPU tensor.
                 unsafe { std::slice::from_raw_parts(ptr as *const u8, nbytes) }.to_vec()
             };
-            host.register_weight(WeightBacking::Memory(Arc::new(data)))
+            host.register_entry(EntryBacking::Memory(Arc::new(data)))
                 .map(|id| id.0)
         })
         .map_err(to_py_err)
     }
 
-    /// Register a 1-DMA packed record.
-    ///
-    /// `file_fields`: list of `(record_offset, slice)`.
-    /// `mem_fields`: list of `(record_offset, bytes)`.
     fn register_packed_record(
         &self,
         record_stride: usize,
@@ -848,7 +836,7 @@ impl PyWeightStore {
             });
         }
         self.inner
-            .register_weight(WeightBacking::PackedRecord {
+            .register_entry(EntryBacking::PackedRecord {
                 record_stride,
                 fields,
             })
@@ -856,58 +844,63 @@ impl PyWeightStore {
             .map_err(to_py_err)
     }
 
-    fn unregister_weight(&self, py: Python<'_>, weight_id: u64) -> PyResult<()> {
+    fn unregister_entry(&self, py: Python<'_>, entry_id: u64) -> PyResult<()> {
         let host = self.inner.clone();
-        py.detach(move || host.unregister_weight(WeightId(weight_id)))
+        py.detach(move || host.unregister_entry(EntryId(entry_id)))
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (weight_ids, dst_gpu_ptrs, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, dst_gpu_ptrs, stream, device_id = None))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
-        weight_ids: Vec<u64>,
+        entry_ids: Vec<u64>,
         dst_gpu_ptrs: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
     ) -> PyResult<u64> {
         let host = self.inner.clone();
-        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
+        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
         // SAFETY: Python caller passes live destination GPU allocations of sufficient size
-        // for each weight in `wids` and a valid stream handle belonging to `device_id`.
+        // for each entry in `ids` and a valid stream handle belonging to `device_id`.
         py.detach(move || unsafe {
-            host.transfer_batch_to_gpu(&wids, &dst_gpu_ptrs, StreamHandle(stream), device_id)
+            host.transfer_batch_to_gpu(&ids, &dst_gpu_ptrs, StreamHandle(stream), device_id)
         })
         .map_err(to_py_err)
     }
 
-    fn cool_weights(&self, py: Python<'_>, weight_ids: Vec<u64>) {
+    fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
         let host = self.inner.clone();
-        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
-        py.detach(move || host.cool_weights(&wids));
+        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
+        py.detach(move || host.cool_entries(&ids));
     }
 
-    fn reserve_pinned_for(&self, py: Python<'_>, weight_ids: Vec<u64>) {
+    fn reserve_pinned_for(&self, py: Python<'_>, entry_ids: Vec<u64>) {
         let host = self.inner.clone();
-        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
-        py.detach(move || host.reserve_pinned_for(&wids));
+        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
+        py.detach(move || host.reserve_pinned_for(&ids));
     }
 
-    fn weight_nbytes(&self, weight_id: u64) -> PyResult<usize> {
+    fn reserve_pinned_for_state(&self, py: Python<'_>, entry_bytes: usize, count: usize) {
+        let host = self.inner.clone();
+        py.detach(move || host.reserve_pinned_for_state(entry_bytes, count));
+    }
+
+    fn entry_nbytes(&self, entry_id: u64) -> PyResult<usize> {
         self.inner
-            .weight_nbytes(WeightId(weight_id))
+            .entry_nbytes(EntryId(entry_id))
             .map_err(to_py_err)
     }
 
     fn read_cpu_region(
         &self,
         py: Python<'_>,
-        weight_ids: Vec<u64>,
+        entry_ids: Vec<u64>,
         dst_offsets: Vec<usize>,
         dst_ptr: usize,
         dst_nbytes: usize,
     ) -> PyResult<()> {
-        let targets = zip_weight_targets(weight_ids, dst_offsets)?;
+        let targets = zip_entry_targets(entry_ids, dst_offsets)?;
         validate_host_ptr_range(dst_ptr, dst_nbytes)?;
         let host = self.inner.clone();
         py.detach(move || {
@@ -921,18 +914,18 @@ impl PyWeightStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (weight_ids, dst_offsets, dst_gpu, dst_nbytes, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, dst_offsets, dst_gpu, dst_nbytes, stream, device_id = None))]
     fn transfer_region_to_gpu(
         &self,
         py: Python<'_>,
-        weight_ids: Vec<u64>,
+        entry_ids: Vec<u64>,
         dst_offsets: Vec<usize>,
         dst_gpu: usize,
         dst_nbytes: usize,
         stream: usize,
         device_id: Option<i32>,
     ) -> PyResult<u64> {
-        let targets = zip_weight_targets(weight_ids, dst_offsets)?;
+        let targets = zip_entry_targets(entry_ids, dst_offsets)?;
         let host = self.inner.clone();
         // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_gpu, dst_gpu + dst_nbytes)`
         // and a valid stream handle on `device_id`; `transfer_region_to_gpu` validates target bounds and disjointness.
@@ -978,17 +971,182 @@ impl PyWeightStore {
         d.set_item("pinned_reserved_bytes", st.pinned_reserved_bytes)?;
         d.set_item("pageable_used_bytes", st.pageable_used_bytes)?;
         d.set_item("pageable_reserved_bytes", st.pageable_reserved_bytes)?;
+        d.set_item("state_used_bytes", st.state_used_bytes)?;
         d.set_item("io_buffer_reserved_bytes", st.io_buffer_reserved_bytes)?;
         d.set_item("max_pinned_bytes", st.max_pinned_bytes)?;
         d.set_item("max_pageable_bytes", st.max_pageable_bytes)?;
         d.set_item("num_pinned_entries", st.num_pinned_entries)?;
         d.set_item("num_pageable_entries", st.num_pageable_entries)?;
+        d.set_item("num_state_entries", st.num_state_entries)?;
         d.set_item("pinned_hits", st.pinned_hits)?;
         d.set_item("pageable_hits", st.pageable_hits)?;
         d.set_item("disk_reads", st.disk_reads)?;
         d.set_item("promotions", st.promotions)?;
         d.set_item("demotions", st.demotions)?;
         Ok(d)
+    }
+}
+
+// --- HostStateMap (RAII exclusive state directory) --------------------------
+
+#[pyclass(name = "HostStateMap")]
+struct PyHostStateMap {
+    inner: Arc<HostStateMap>,
+}
+
+#[pymethods]
+impl PyHostStateMap {
+    #[new]
+    fn new(store: &PyHostStore, max_entries: usize, entry_bytes: usize) -> PyResult<Self> {
+        let inner = HostStateMap::new(Arc::clone(&store.inner), max_entries, entry_bytes)
+            .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    #[getter]
+    fn max_entries(&self) -> usize {
+        self.inner.max_entries()
+    }
+
+    #[getter]
+    fn entry_bytes(&self) -> usize {
+        self.inner.entry_bytes()
+    }
+
+    #[getter]
+    fn num_entries(&self) -> usize {
+        self.inner.num_entries()
+    }
+
+    #[getter]
+    fn ram_bytes(&self) -> usize {
+        self.inner.ram_bytes()
+    }
+
+    fn live_item_ids(&self) -> Vec<usize> {
+        self.inner.live_item_ids()
+    }
+
+    #[pyo3(signature = (item_ids, ptr, nbytes, cooled = false))]
+    fn put_batch_ptr(
+        &self,
+        py: Python<'_>,
+        item_ids: Vec<usize>,
+        ptr: usize,
+        nbytes: usize,
+        cooled: bool,
+    ) -> PyResult<Vec<usize>> {
+        let entry_bytes = self.inner.entry_bytes();
+        let expected = item_ids
+            .len()
+            .checked_mul(entry_bytes)
+            .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
+        if nbytes != expected {
+            return Err(PyValueError::new_err(format!(
+                "put_batch_ptr nbytes ({nbytes}) != len(item_ids) * entry_bytes ({expected})"
+            )));
+        }
+        validate_host_ptr_range(ptr, nbytes)?;
+        let map = Arc::clone(&self.inner);
+        py.detach(move || -> Result<Vec<usize>, LoaderError> {
+            // SAFETY: `validate_host_ptr_range` verified bounds; caller keeps CPU buffer alive.
+            let buf = unsafe { host_slice_ref(ptr, nbytes) };
+            let mut newly_inserted = Vec::new();
+            for (idx, item_id) in item_ids.into_iter().enumerate() {
+                let off = idx * entry_bytes;
+                match map.put_bytes(item_id, &buf[off..off + entry_bytes], cooled) {
+                    Ok(true) => newly_inserted.push(item_id),
+                    Ok(false) => {}
+                    Err(err) => {
+                        map.delete_items(&newly_inserted);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(newly_inserted)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn read_batch_ptr(
+        &self,
+        py: Python<'_>,
+        item_ids: Vec<usize>,
+        dst_ptr: usize,
+        dst_nbytes: usize,
+    ) -> PyResult<Vec<bool>> {
+        let entry_bytes = self.inner.entry_bytes();
+        let expected = item_ids
+            .len()
+            .checked_mul(entry_bytes)
+            .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
+        if dst_nbytes != expected {
+            return Err(PyValueError::new_err(format!(
+                "read_batch_ptr dst_nbytes ({dst_nbytes}) != len(item_ids) * entry_bytes ({expected})"
+            )));
+        }
+        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
+        let map = Arc::clone(&self.inner);
+        py.detach(move || -> Result<Vec<bool>, LoaderError> {
+            // SAFETY: `validate_host_ptr_range` verified bounds; caller keeps CPU buffer alive.
+            let buf = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
+            let mut present = Vec::with_capacity(item_ids.len());
+            for (idx, item_id) in item_ids.into_iter().enumerate() {
+                let off = idx * entry_bytes;
+                present.push(map.read_bytes_into(item_id, &mut buf[off..off + entry_bytes])?);
+            }
+            Ok(present)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn take_batch_ptr(
+        &self,
+        py: Python<'_>,
+        item_ids: Vec<usize>,
+        dst_ptr: usize,
+        dst_nbytes: usize,
+    ) -> PyResult<Vec<bool>> {
+        let entry_bytes = self.inner.entry_bytes();
+        let expected = item_ids
+            .len()
+            .checked_mul(entry_bytes)
+            .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
+        if dst_nbytes != expected {
+            return Err(PyValueError::new_err(format!(
+                "take_batch_ptr dst_nbytes ({dst_nbytes}) != len(item_ids) * entry_bytes ({expected})"
+            )));
+        }
+        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
+        let map = Arc::clone(&self.inner);
+        py.detach(move || -> Result<Vec<bool>, LoaderError> {
+            // SAFETY: `validate_host_ptr_range` verified bounds; caller keeps CPU buffer alive.
+            let buf = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
+            let mut present = Vec::with_capacity(item_ids.len());
+            for (idx, item_id) in item_ids.into_iter().enumerate() {
+                let off = idx * entry_bytes;
+                present.push(map.take_bytes_into(item_id, &mut buf[off..off + entry_bytes])?);
+            }
+            Ok(present)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn delete_items(&self, py: Python<'_>, item_ids: Vec<usize>) {
+        let map = Arc::clone(&self.inner);
+        py.detach(move || map.delete_items(&item_ids));
+    }
+
+    fn cool_all(&self, py: Python<'_>) {
+        let map = Arc::clone(&self.inner);
+        py.detach(move || map.cool_all());
+    }
+
+    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        let map = Arc::clone(&self.inner);
+        py.detach(move || map.clear()).map_err(to_py_err)
     }
 }
 
@@ -1048,19 +1206,19 @@ fn copy_indices_from_ptr(indices_ptr: usize, num_indices: usize) -> PyResult<Vec
     Ok(out)
 }
 
-fn zip_weight_targets(
-    weight_ids: Vec<u64>,
+fn zip_entry_targets(
+    entry_ids: Vec<u64>,
     dst_offsets: Vec<usize>,
-) -> PyResult<Vec<(WeightId, usize)>> {
-    if weight_ids.len() != dst_offsets.len() {
+) -> PyResult<Vec<(EntryId, usize)>> {
+    if entry_ids.len() != dst_offsets.len() {
         return Err(PyValueError::new_err(
-            "weight_ids and dst_offsets must have the same length",
+            "entry_ids and dst_offsets must have the same length",
         ));
     }
-    Ok(weight_ids
+    Ok(entry_ids
         .into_iter()
         .zip(dst_offsets)
-        .map(|(w, off)| (WeightId(w), off))
+        .map(|(w, off)| (EntryId(w), off))
         .collect())
 }
 
@@ -1074,6 +1232,20 @@ fn validate_host_ptr_range(ptr: usize, nbytes: usize) -> PyResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Construct a shared byte slice from a validated non-null, non-wrapping raw host pointer.
+///
+/// # Safety
+/// If `nbytes > 0`, `ptr` must point to a valid, initialized, readable contiguous host buffer
+/// of `nbytes <= isize::MAX` bytes for lifetime `'a`.
+unsafe fn host_slice_ref<'a>(ptr: usize, nbytes: usize) -> &'a [u8] {
+    if nbytes == 0 {
+        &[]
+    } else {
+        // SAFETY: Preconditions guaranteed by caller.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, nbytes) }
+    }
 }
 
 /// Construct a mutable byte slice from a validated non-null, non-wrapping raw host pointer.
@@ -1180,26 +1352,27 @@ impl PyRowStore {
     }
 }
 
-// --- Unified CUDA/HIP Graph Host-Node Stager --------------------------------
+// --- Bidirectional HostMailbox Stager ---------------------------------------
 
-type PyIndexedTableArg = (Vec<u64>, usize, (usize, usize), (usize, usize));
+type PyChunkSpec = Vec<(u64, usize, usize, usize)>;
 
-#[pyclass(name = "GraphStager")]
-struct PyGraphStager {
-    inner: Arc<GraphStager>,
+#[pyclass(name = "MailboxStager")]
+struct PyMailboxStager {
+    inner: Arc<MailboxStager>,
+    close_succeeded: AtomicBool,
     keep_alive: Mutex<(HashSet<usize>, Vec<Py<PyAny>>)>,
 }
 
-impl PyGraphStager {
-    fn retain(&self, objs: Vec<Py<PyAny>>) {
-        if self.inner.is_synced() {
+impl PyMailboxStager {
+    fn retain_objs(&self, objs: Vec<Py<PyAny>>) {
+        if self.inner.is_closed() {
             return;
         }
         let mut guard = self
             .keep_alive
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.inner.is_synced() {
+        if self.inner.is_closed() {
             return;
         }
         for obj in objs {
@@ -1220,41 +1393,95 @@ impl PyGraphStager {
         };
         drop(dropped);
     }
+
+    fn leak_keep_alive_on_sync_failure(&self) {
+        // Tier-1 leak-over-UAF: GPU sync failed, so retain stager + all retained GPU tensors.
+        std::mem::forget(Arc::clone(&self.inner));
+        let leaked = {
+            let mut guard = self
+                .keep_alive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0.clear();
+            std::mem::take(&mut guard.1)
+        };
+        std::mem::forget(leaked);
+    }
 }
 
-impl Drop for PyGraphStager {
+impl Drop for PyMailboxStager {
     fn drop(&mut self) {
-        if self.inner.is_synced() {
+        if self.close_succeeded.load(Ordering::Acquire) {
             return;
         }
         let stager = Arc::clone(&self.inner);
         let res = run_detached_if_attached(move || stager.close());
-        if res.is_err() {
-            // Tier-1 leak-over-UAF: if GPU sync failed on Drop, retain stager + buffers.
-            std::mem::forget(Arc::clone(&self.inner));
-            let leaked = {
-                let mut guard = self
-                    .keep_alive
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.0.clear();
-                std::mem::take(&mut guard.1)
-            };
-            std::mem::forget(leaked);
+        if res.is_ok() {
+            self.close_succeeded.store(true, Ordering::Release);
+            self.release_keep_alive();
+        } else {
+            self.leak_keep_alive_on_sync_failure();
         }
     }
 }
 
 #[pymethods]
-impl PyGraphStager {
+impl PyMailboxStager {
     #[new]
-    #[pyo3(signature = (store, device_id = None))]
-    fn new(store: &PyWeightStore, device_id: Option<i32>) -> PyResult<Self> {
-        let inner = GraphStager::new(Arc::clone(&store.inner), device_id).map_err(to_py_err)?;
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        store,
+        num_slots,
+        max_items,
+        max_slabs,
+        slab_max_bytes,
+        max_bounce_items,
+        enable_evict = false,
+        device_id = None
+    ))]
+    fn new(
+        py: Python<'_>,
+        store: &PyHostStore,
+        num_slots: usize,
+        max_items: usize,
+        max_slabs: usize,
+        slab_max_bytes: Vec<usize>,
+        max_bounce_items: usize,
+        enable_evict: bool,
+        device_id: Option<i32>,
+    ) -> PyResult<Self> {
+        let host = Arc::clone(&store.inner);
+        let cfg = MailboxConfig {
+            num_slots,
+            max_items,
+            max_slabs,
+            slab_max_bytes,
+            max_bounce_items,
+            enable_evict,
+        };
+        let inner = py
+            .detach(move || MailboxStager::new(host, device_id, cfg))
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
+            close_succeeded: AtomicBool::new(false),
             keep_alive: Mutex::new((HashSet::new(), Vec::new())),
         })
+    }
+
+    #[getter]
+    fn ring_device_ptr(&self) -> u64 {
+        self.inner.ring_device_ptr()
+    }
+
+    #[getter]
+    fn ring_host_ptr(&self) -> usize {
+        self.inner.ring_host_ptr()
+    }
+
+    #[getter]
+    fn ring_bytes(&self) -> usize {
+        self.inner.ring_bytes()
     }
 
     #[getter]
@@ -1267,187 +1494,149 @@ impl PyGraphStager {
         self.inner.is_closed()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn register_indexed(
+    fn retain(&self, objs: Vec<Py<PyAny>>) {
+        self.retain_objs(objs);
+    }
+
+    #[pyo3(signature = (slab_entry_ids, slab_slot_bytes, keep_alive = None))]
+    fn register_indexed_weights(
         &self,
-        num_items: usize,
-        miss_items_ptr: usize,
-        miss_items_len: usize,
-        num_misses_ptr: usize,
-        tables: Vec<PyIndexedTableArg>,
-        keep_alive: Vec<Py<PyAny>>,
-    ) -> PyResult<usize> {
-        let specs = tables
+        slab_entry_ids: Vec<Vec<u64>>,
+        slab_slot_bytes: Vec<usize>,
+        keep_alive: Option<Vec<Py<PyAny>>>,
+    ) -> PyResult<i32> {
+        let converted: Vec<Vec<EntryId>> = slab_entry_ids
             .into_iter()
-            .map(
-                |(wids, bounce_stride, (ptr0, ptr1), (nbytes0, nbytes1))| IndexedTableSpec {
-                    wids: wids.into_iter().map(WeightId).collect(),
-                    bounce_stride,
-                    stage_buffers: [
-                        HostBufferSpan {
-                            ptr: ptr0 as *mut u8,
-                            nbytes: nbytes0,
-                        },
-                        HostBufferSpan {
-                            ptr: ptr1 as *mut u8,
-                            nbytes: nbytes1,
-                        },
-                    ],
-                },
-            )
+            .map(|v| v.into_iter().map(EntryId).collect())
             .collect();
-        // SAFETY: Python caller passes initialized backing pinned/host tensors in `keep_alive`,
-        // retained inside `PyGraphStager` until `close()` synchronizes GPU work and drains callbacks.
-        let gid = unsafe {
-            self.inner
-                .register_indexed(
-                    num_items,
-                    miss_items_ptr as *const i32,
-                    miss_items_len,
-                    num_misses_ptr as *const i32,
-                    specs,
-                )
-                .map_err(to_py_err)?
-        };
-        self.retain(keep_alive);
-        Ok(gid)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stage_indexed_chunk(
-        &self,
-        py: Python<'_>,
-        stream: usize,
-        host_stream: usize,
-        group_id: usize,
-        chunk_idx: usize,
-        miss_start: usize,
-        miss_len: usize,
-    ) -> PyResult<()> {
-        let stager = Arc::clone(&self.inner);
-        // SAFETY: Python caller passes valid streams on `device_id` and keeps captured graphs idle before close.
-        py.detach(move || unsafe {
-            stager.stage_indexed_chunk(
-                StreamHandle(stream),
-                StreamHandle(host_stream),
-                group_id,
-                chunk_idx,
-                miss_start,
-                miss_len,
-            )
-        })
-        .map_err(to_py_err)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stage_batch(
-        &self,
-        py: Python<'_>,
-        stream: usize,
-        host_stream: usize,
-        weight_ids: Vec<u64>,
-        dst_gpu_ptrs: Vec<usize>,
-        stage_ptrs: (usize, usize),
-        stage_nbytes: (usize, usize),
-        keep_alive: Vec<Py<PyAny>>,
-    ) -> PyResult<()> {
-        if self.inner.is_closed() {
-            return Err(PyRuntimeError::new_err("GraphStager is closed"));
+        let tag = self
+            .inner
+            .register_target(MailboxTargetSpec::IndexedWeights {
+                slab_entry_ids: converted,
+                slab_slot_bytes,
+            })
+            .map_err(to_py_err)?;
+        if let Some(objs) = keep_alive {
+            self.retain_objs(objs);
         }
-        // Retain staging buffers BEFORE detaching GIL so concurrent `close()` (while GPU sync is
-        // still pending or failed) or partial mid-loop failures can never drop them prematurely.
-        self.retain(keep_alive);
-        let stager = Arc::clone(&self.inner);
-        let wids: Vec<WeightId> = weight_ids.into_iter().map(WeightId).collect();
-        // SAFETY: Staging buffers are retained on `PyGraphStager` until `close()` succeeds (or
-        // leaked on sync failure in `Drop`); caller passes live GPU destination pointers.
-        py.detach(move || unsafe {
-            let stage_buffers = [
-                HostBufferSpan {
-                    ptr: stage_ptrs.0 as *mut u8,
-                    nbytes: stage_nbytes.0,
-                },
-                HostBufferSpan {
-                    ptr: stage_ptrs.1 as *mut u8,
-                    nbytes: stage_nbytes.1,
-                },
-            ];
-            stager.stage_batch(
-                StreamHandle(stream),
-                StreamHandle(host_stream),
-                &wids,
-                &dst_gpu_ptrs,
-                stage_buffers,
-            )
-        })
-        .map_err(to_py_err)
+        Ok(tag)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stage_table(
+    #[pyo3(signature = (chunk_bytes, chunks, keep_alive = None))]
+    fn register_chunked_batch(
         &self,
-        py: Python<'_>,
-        stream: usize,
-        host_stream: usize,
+        chunk_bytes: usize,
+        chunks: Vec<PyChunkSpec>,
+        keep_alive: Option<Vec<Py<PyAny>>>,
+    ) -> PyResult<i32> {
+        let specs: Vec<ChunkSpanSpec> = chunks
+            .into_iter()
+            .map(|ranges| ChunkSpanSpec {
+                ranges: ranges
+                    .into_iter()
+                    .map(|(eid, src_off, dst_off, len)| (EntryId(eid), src_off, dst_off, len))
+                    .collect(),
+            })
+            .collect();
+        let tag = self
+            .inner
+            .register_target(MailboxTargetSpec::ChunkedBatch {
+                chunk_bytes,
+                chunks: specs,
+            })
+            .map_err(to_py_err)?;
+        if let Some(objs) = keep_alive {
+            self.retain_objs(objs);
+        }
+        Ok(tag)
+    }
+
+    #[pyo3(signature = (row_store, table_id, field_row_bytes, keep_alive = None))]
+    fn register_row_table(
+        &self,
         row_store: &PyRowStore,
         table_id: usize,
-        ids_ptr: usize,
-        ids_is_i32: bool,
-        ids_owned_cpu: bool,
-        num_rows: usize,
-        dst_gpu_ptrs: Vec<usize>,
-        single_dma_nbytes: Option<usize>,
-        stage_ptrs: (usize, usize),
-        stage_nbytes: (usize, usize),
-        keep_alive: Vec<Py<PyAny>>,
-    ) -> PyResult<()> {
-        if self.inner.is_closed() {
-            return Err(PyRuntimeError::new_err("GraphStager is closed"));
-        }
-        let row_store = Arc::clone(&row_store.inner);
-        let ids_source = if ids_owned_cpu {
-            if ids_is_i32 {
-                return Err(PyValueError::new_err(
-                    "ids_owned_cpu=True requires int64 ids (ids_is_i32=False)",
-                ));
-            }
-            let raw_ids = copy_indices_from_ptr(ids_ptr, num_rows)?;
-            let validated = row_store
-                .validate_i64_indices(table_id, &raw_ids)
-                .map_err(to_py_err)?;
-            TableIdsSource::Owned(Arc::from(validated))
-        } else {
-            TableIdsSource::HostPtr {
-                ptr: ids_ptr as *const u8,
-                is_i32: ids_is_i32,
-            }
-        };
-        // Retain staging buffers (and `ids_host` / captured slots when applicable) BEFORE detaching.
-        self.retain(keep_alive);
-        let stager = Arc::clone(&self.inner);
-        // SAFETY: `stage_buffers` (and `HostPtr` `ids_ptr` / captured slots) are retained in `keep_alive`
-        // until `close()` synchronizes GPU work and drains callbacks; `dst_gpu_ptrs` are live.
-        py.detach(move || unsafe {
-            let stage_buffers = [
-                HostBufferSpan {
-                    ptr: stage_ptrs.0 as *mut u8,
-                    nbytes: stage_nbytes.0,
-                },
-                HostBufferSpan {
-                    ptr: stage_ptrs.1 as *mut u8,
-                    nbytes: stage_nbytes.1,
-                },
-            ];
-            stager.stage_table(
-                StreamHandle(stream),
-                StreamHandle(host_stream),
-                row_store,
+        field_row_bytes: Vec<usize>,
+        keep_alive: Option<Vec<Py<PyAny>>>,
+    ) -> PyResult<i32> {
+        let tag = self
+            .inner
+            .register_target(MailboxTargetSpec::RowTable {
+                row_store: Arc::clone(&row_store.inner),
                 table_id,
-                ids_source,
-                num_rows,
-                &dst_gpu_ptrs,
-                single_dma_nbytes,
-                stage_buffers,
+                field_row_bytes,
+            })
+            .map_err(to_py_err)?;
+        if let Some(objs) = keep_alive {
+            self.retain_objs(objs);
+        }
+        Ok(tag)
+    }
+
+    #[pyo3(signature = (state_map, keep_alive = None))]
+    fn register_exclusive_state(
+        &self,
+        state_map: &PyHostStateMap,
+        keep_alive: Option<Vec<Py<PyAny>>>,
+    ) -> PyResult<i32> {
+        let tag = self
+            .inner
+            .register_target(MailboxTargetSpec::ExclusiveState {
+                state_map: Arc::clone(&state_map.inner),
+            })
+            .map_err(to_py_err)?;
+        if let Some(objs) = keep_alive {
+            self.retain_objs(objs);
+        }
+        Ok(tag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_gpu_exchange(
+        &self,
+        py: Python<'_>,
+        tag: i32,
+        fetch_items: Vec<i32>,
+        evict_items: Vec<i32>,
+        promoted_mask: (u64, u64, u64, u64),
+        slab_copy_bytes: Vec<usize>,
+        fetch_dst_ptrs: Vec<Vec<usize>>,
+        evict_src_ptrs: Vec<Vec<usize>>,
+    ) -> PyResult<()> {
+        for (s, &nbytes) in slab_copy_bytes.iter().enumerate() {
+            if let Some(dsts) = fetch_dst_ptrs.get(s) {
+                for &p in dsts {
+                    if p != 0 {
+                        validate_host_ptr_range(p, nbytes)?;
+                    }
+                }
+            }
+            if let Some(srcs) = evict_src_ptrs.get(s) {
+                for &p in srcs {
+                    if p != 0 {
+                        validate_host_ptr_range(p, nbytes)?;
+                    }
+                }
+            }
+        }
+        let stager = Arc::clone(&self.inner);
+        let mask = [
+            promoted_mask.0,
+            promoted_mask.1,
+            promoted_mask.2,
+            promoted_mask.3,
+        ];
+        // SAFETY: Validated non-wrapping CPU pointers on `FakeGpuRuntime`; caller keeps
+        // destination/source buffers alive across this synchronous call.
+        py.detach(move || unsafe {
+            stager.simulate_gpu_exchange(
+                tag,
+                &fetch_items,
+                &evict_items,
+                mask,
+                &slab_copy_bytes,
+                &fetch_dst_ptrs,
+                &evict_src_ptrs,
             )
         })
         .map_err(to_py_err)
@@ -1457,11 +1646,19 @@ impl PyGraphStager {
         self.inner.check_error().map_err(to_py_err)
     }
 
+    fn drain(&self, py: Python<'_>) -> PyResult<()> {
+        let stager = Arc::clone(&self.inner);
+        py.detach(move || stager.drain()).map_err(to_py_err)
+    }
+
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let stager = Arc::clone(&self.inner);
         let res = py.detach(move || stager.close());
         if res.is_ok() {
+            self.close_succeeded.store(true, Ordering::Release);
             self.release_keep_alive();
+        } else {
+            self.leak_keep_alive_on_sync_failure();
         }
         res.map_err(to_py_err)
     }
@@ -1477,9 +1674,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGpuRuntime>()?;
     m.add_class::<PyMappedHostBuffer>()?;
     m.add_class::<PyDeviceSyncGuard>()?;
-    m.add_class::<PyWeightStore>()?;
-    m.add_class::<PyWeightGuard>()?;
-    m.add_class::<PyGraphStager>()?;
+    m.add_class::<PyHostStore>()?;
+    m.add_class::<PyHostStateMap>()?;
+    m.add_class::<PyEntryGuard>()?;
+    m.add_class::<PyMailboxStager>()?;
     m.add_class::<PyRowStore>()?;
     Ok(())
 }

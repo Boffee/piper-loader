@@ -1,4 +1,4 @@
-"""End-to-end tests for piper-loader (safetensors, WeightStore, ModelLoader, adapters, stream_slices)."""
+"""End-to-end tests for piper-loader (safetensors, HostStore, ModelLoader, adapters, stream_slices)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from torch import nn
 from piper_loader import (
     Adapter,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     BlockStats,
     SafetensorsIndex,
@@ -60,7 +60,7 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
     w1 = host._register(idx["b1"])
     w2 = host._register(idx["b2"])
 
-    # Simulate SP=2 (two GPUs fanning out from ONE shared WeightStore copy!).
+    # Simulate SP=2 (two GPUs fanning out from ONE shared HostStore copy!).
     gpu0_dst = torch.empty_like(t0)
     gpu1_dst = torch.empty_like(t0)
     transfer_one(host, w0, gpu0_dst, stream=1)
@@ -71,13 +71,13 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
     assert host.stats.pinned_hits == 1
 
     # Cooling w0 lets w1 demote w0 to pageable RAM; cooling w1 lets w0 promote back with 0 disk reads.
-    host._cool_weights([w0])
+    host._cool_entries([w0])
     dst = torch.empty_like(t1)
     transfer_one(host, w1, dst, stream=1)
     torch.testing.assert_close(dst, t1)
     assert host.stats.demotions == 1
 
-    host._cool_weights([w1])
+    host._cool_entries([w1])
     reads_before = host.stats.disk_reads
     transfer_one(host, w0, dst, stream=1)
     torch.testing.assert_close(dst, t0)
@@ -235,7 +235,7 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     shell = _MiniDit(dim=32, num_blocks=3)
     loader = ModelLoader(shell, idx, store=host, device=device, offload_blocks=(shell.blocks,))

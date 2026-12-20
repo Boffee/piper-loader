@@ -4,6 +4,34 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (Unified `HostStore`, `HostMailbox` Transport, and Exclusive
+  `StateCache` — #88):** Replaced `WeightStore`, `GraphStager`
+  (`launchHostFunc`), and inclusive `StateCache` with a single unified
+  `HostStore` + GPU-driven `HostMailbox` architecture (zero legacy shims):
+  - Renamed `WeightStore` / `WeightStoreStats` → `HostStore` / `HostStoreStats`
+    (with `state_used_bytes` and `num_state_entries`) and extended `RamCache`
+    with mutable, non-discardable `EntryBacking::State` sharing the
+    `pinned <-> pageable` `ChunkArena` and frequency-gated LRU (`freq: 0..=7`)
+    with read-only weights (discardable weights always evict before live state;
+    live state demotes `pinned -> pageable` losslessly and never silently drops).
+  - Replaced `GraphStager` (`cudaLaunchHostFunc` / `hipLaunchHostFunc`) and
+    `GpuRuntime.supports_host_func` with Rust `MailboxStager` over
+    `piper_kernels.cache.HostMailbox` + `cache_exchange_slabs_` across all four
+    GPU consumers (`offload_slices`, `offload_blocks`, `offload_tables`,
+    `StateCache`), enabling zero-copy UVA mapped pinned host pointers on CUDA
+    with coherent bounce fallback on HIP/non-UVA, single-stream ownership, and
+    zero CPU wakeups on GPU hits or empty ops.
+  - Rewrote `StateCache(specs, *, store: HostStore, max_active=64,
+    device="cuda")` as an **exclusive** cache over `HostStore` +
+    `SlotDirectory(policy="s3_fifo")` + `HostMailbox`: VRAM-resident entries
+    consume 0 host RAM, promotions delete the host copy via `promoted_mask`,
+    and `unload(preserve=True)` streams only occupied entries in bounded chunks
+    into cooled `HostStore` entries (~1× peak host RAM).
+  - Removed legacy `ModelLoader.rebalance()` and `ModelLoader.reset_scores()`
+    (real between-turn mixed-bitrate tier rebalancing is tracked in #89).
+
 ## [0.2.0rc10] - 2026-12-18
 
 ### Changed

@@ -1,4 +1,4 @@
-//! Layer 1: Page-aligned chunked allocator backing `WeightStore`'s pinned
+//! Layer 1: Page-aligned chunked allocator backing `HostStore`'s pinned
 //! and pageable host RAM arenas.
 
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::error::Result;
 use crate::host_memory::{AlignedRegion, align_down, align_up, os_page_size};
 
-pub(in crate::weight_store) const SPAN_ALIGNMENT: usize = 4096;
+pub(in crate::host_store) const SPAN_ALIGNMENT: usize = 4096;
 
 /// Effective OS allocation granularity (`>= SPAN_ALIGNMENT`) and max page-aligned allocation size.
 #[inline]
@@ -17,7 +17,7 @@ fn page_bounds() -> (usize, usize) {
 
 /// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
 /// overflow or exceed `isize::MAX`.
-pub(in crate::weight_store) fn checked_align_span(nbytes: usize) -> Option<usize> {
+pub(in crate::host_store) fn checked_align_span(nbytes: usize) -> Option<usize> {
     let max_span = (isize::MAX as usize) - (SPAN_ALIGNMENT - 1);
     let clamped = nbytes.max(1);
     (clamped <= max_span).then(|| align_up(clamped, SPAN_ALIGNMENT))
@@ -182,6 +182,13 @@ impl Chunk {
         // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.len())`.
         unsafe { self.region.as_mut_ptr().add(offset) }
     }
+
+    fn mapped_device_ptr_at(&self, offset: usize) -> Option<u64> {
+        debug_assert!(offset <= self.region.len());
+        self.region
+            .mapped_device_ptr()
+            .and_then(|base| base.checked_add(offset as u64))
+    }
 }
 
 pub(super) struct ChunkArena {
@@ -290,12 +297,34 @@ impl ChunkArena {
 
     /// Allocate from already-reserved chunks without invoking any OS or GPU APIs.
     pub(super) fn try_alloc_existing(&mut self, nbytes: usize) -> Option<ChunkSpan> {
+        self.try_alloc_existing_filtered(nbytes, false)
+    }
+
+    /// Allocate from already-reserved chunks that expose a verified mapped GPU device pointer.
+    pub(super) fn try_alloc_existing_mapped(&mut self, nbytes: usize) -> Option<ChunkSpan> {
+        self.try_alloc_existing_filtered(nbytes, true)
+    }
+
+    /// Whether at least one live chunk exposes a verified mapped GPU device pointer.
+    pub(super) fn has_mapped_chunk(&self) -> bool {
+        self.chunks
+            .iter()
+            .flatten()
+            .any(|c| c.region.mapped_device_ptr().is_some())
+    }
+
+    fn try_alloc_existing_filtered(
+        &mut self,
+        nbytes: usize,
+        require_mapped: bool,
+    ) -> Option<ChunkSpan> {
         let aligned_len = checked_align_span(nbytes)?;
         if self.used_bytes.saturating_add(aligned_len) > self.max_bytes {
             return None;
         }
         for (idx, maybe_chunk) in self.chunks.iter_mut().enumerate() {
             if let Some(chunk) = maybe_chunk
+                && (!require_mapped || chunk.region.mapped_device_ptr().is_some())
                 && let Some(off) = chunk.alloc(aligned_len)
             {
                 self.used_bytes += aligned_len;
@@ -485,7 +514,7 @@ impl ChunkArena {
     /// Install an externally allocated (and possibly pinned) chunk into this arena.
     ///
     /// Returns `Some(region)` if `max_bytes` shrank concurrently so the caller drops
-    /// `region` (`host_unregister`) strictly outside `WeightStore.cache`.
+    /// `region` (`host_unregister`) strictly outside `HostStore.cache`.
     pub(super) fn install_chunk(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
         let actual_cap = region.len();
         if self
@@ -568,7 +597,7 @@ impl ChunkArena {
     }
 
     /// Detach all empty chunks into `retired` so callers drop them (`host_unregister`)
-    /// strictly outside `WeightStore.cache`.
+    /// strictly outside `HostStore.cache`.
     pub(super) fn trim_empty_chunks(&mut self, retired: &mut Vec<AlignedRegion>) {
         let mut trimmed_any = false;
         for entry in &mut self.chunks {
@@ -599,5 +628,12 @@ impl ChunkArena {
             .as_mut()
             .expect("live chunk")
             .mut_ptr_at(span.offset)
+    }
+
+    pub(super) fn mapped_device_ptr(&self, span: ChunkSpan) -> Option<u64> {
+        self.chunks[span.chunk_idx]
+            .as_ref()
+            .expect("live chunk")
+            .mapped_device_ptr_at(span.offset)
     }
 }

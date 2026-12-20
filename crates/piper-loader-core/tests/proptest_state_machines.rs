@@ -1,12 +1,12 @@
 //! Stateful property tests for Tier-1 `piper-loader-core` public state machines:
 //! - `TensorSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
-//! - `WeightStore` pinned/pageable eviction, promotion, budget resizing, `clear_idle`, and `unregister`
+//! - `HostStore` pinned/pageable eviction, promotion, mutable non-discardable state, budget resizing, `clear_idle`, and `unregister`
 
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DType, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime, LoaderError, SliceLayout,
-    StreamHandle, TensorSlice, WeightBacking, WeightId, WeightStore, WeightStoreConfig,
+    DType, EntryBacking, EntryId, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime,
+    HostStore, HostStoreConfig, LoaderError, SliceLayout, StreamHandle, TensorSlice,
 };
 use proptest::prelude::*;
 
@@ -384,6 +384,20 @@ enum HostOp {
         idx: usize,
         salt: u8,
     },
+    InsertState {
+        len: usize,
+        salt: u8,
+        cooled: bool,
+    },
+    OverwriteState {
+        slot: usize,
+        salt: u8,
+        cooled: bool,
+    },
+    DeleteState {
+        slot: usize,
+    },
+    CoolState,
 }
 
 fn arb_host_device() -> impl Strategy<Value = Option<i32>> {
@@ -445,6 +459,16 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
         2 => Just(HostOp::SyncPending),
         2 => (0usize..12, any::<u8>())
             .prop_map(|(idx, salt)| HostOp::UnregisterAndReregister { idx, salt }),
+        2 => (
+            prop_oneof![Just(64usize), Just(4096usize)],
+            any::<u8>(),
+            any::<bool>(),
+        )
+            .prop_map(|(len, salt, cooled)| HostOp::InsertState { len, salt, cooled }),
+        2 => (0usize..8, any::<u8>(), any::<bool>())
+            .prop_map(|(slot, salt, cooled)| HostOp::OverwriteState { slot, salt, cooled }),
+        2 => (0usize..8).prop_map(|slot| HostOp::DeleteState { slot }),
+        1 => Just(HostOp::CoolState),
     ]
 }
 
@@ -454,7 +478,7 @@ fn weight_bytes(seed: usize, len: usize, salt: u8) -> Vec<u8> {
         .collect()
 }
 
-fn read_weight_cpu(store: &WeightStore, id: WeightId, len: usize) -> Vec<u8> {
+fn read_weight_cpu(store: &HostStore, id: EntryId, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     store
         .read_cpu_region(&mut out, &[(id, 0)])
@@ -462,21 +486,37 @@ fn read_weight_cpu(store: &WeightStore, id: WeightId, len: usize) -> Vec<u8> {
     out
 }
 
-fn assert_host_stats_invariants(store: &WeightStore) -> Result<(), TestCaseError> {
+fn assert_host_stats_invariants(
+    store: &HostStore,
+    live_state: &[(EntryId, Vec<u8>)],
+) -> Result<(), TestCaseError> {
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
     prop_assert!(st.pageable_used_bytes <= st.pageable_reserved_bytes);
+    prop_assert!(st.state_used_bytes <= st.pinned_used_bytes + st.pageable_used_bytes);
+    prop_assert_eq!(st.num_state_entries, live_state.len());
     if st.num_pinned_entries == 0 {
         prop_assert_eq!(st.pinned_used_bytes, 0);
     }
     if st.num_pageable_entries == 0 {
         prop_assert_eq!(st.pageable_used_bytes, 0);
     }
+    if st.num_state_entries == 0 {
+        prop_assert_eq!(st.state_used_bytes, 0);
+    }
+    // Every live state entry must ALWAYS remain intact and bit-exact!
+    for (sid, expected) in live_state {
+        let mut buf = vec![0u8; expected.len()];
+        store
+            .read_state_into(*sid, &mut buf)
+            .expect("live state must never be dropped");
+        prop_assert_eq!(buf.as_slice(), expected.as_slice());
+    }
     Ok(())
 }
 
 fn record_or_sync_ticket(
-    store: &WeightStore,
+    store: &HostStore,
     pending_tickets: &mut Vec<(Option<i32>, u64)>,
     device_id: Option<i32>,
     ticket: u64,
@@ -493,9 +533,10 @@ fn record_or_sync_ticket(
 }
 
 fn run_host_op(
-    store: &WeightStore,
-    ids: &mut [WeightId],
+    store: &HostStore,
+    ids: &mut [EntryId],
     payloads: &mut [Vec<u8>],
+    live_state: &mut Vec<(EntryId, Vec<u8>)>,
     pending_tickets: &mut Vec<(Option<i32>, u64)>,
     op: &HostOp,
 ) -> Result<(), TestCaseError> {
@@ -539,7 +580,7 @@ fn run_host_op(
             sync_now,
         } => {
             let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
-            let batch_ids: Vec<WeightId> = chosen.iter().map(|&i| ids[i]).collect();
+            let batch_ids: Vec<EntryId> = chosen.iter().map(|&i| ids[i]).collect();
             let mut dsts: Vec<Vec<u8>> = chosen
                 .iter()
                 .map(|&i| vec![0x55u8; payloads[i].len()])
@@ -574,7 +615,7 @@ fn run_host_op(
             sync_now,
         } => {
             let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
-            let mut targets: Vec<(WeightId, usize)> = Vec::with_capacity(chosen.len());
+            let mut targets: Vec<(EntryId, usize)> = Vec::with_capacity(chosen.len());
             let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chosen.len());
             let mut off = 0usize;
             for &i in &chosen {
@@ -613,11 +654,11 @@ fn run_host_op(
             prop_assert_eq!(got.as_slice(), payloads[i].as_slice());
         }
         HostOp::CoolWeights { indices } => {
-            let cool_ids: Vec<WeightId> = indices.iter().map(|&idx| ids[idx % n]).collect();
-            store.cool_weights(&cool_ids);
+            let cool_ids: Vec<EntryId> = indices.iter().map(|&idx| ids[idx % n]).collect();
+            store.cool_entries(&cool_ids);
         }
         HostOp::ReservePinned { indices } => {
-            let reserve_ids: Vec<WeightId> = indices.iter().map(|&idx| ids[idx % n]).collect();
+            let reserve_ids: Vec<EntryId> = indices.iter().map(|&idx| ids[idx % n]).collect();
             store.reserve_pinned_for(&reserve_ids);
         }
         HostOp::SetBudgets {
@@ -641,15 +682,47 @@ fn run_host_op(
         }
         HostOp::UnregisterAndReregister { idx, salt } => {
             let i = idx % n;
-            store.unregister_weight(ids[i]).expect("unregister_weight");
+            store.unregister_entry(ids[i]).expect("unregister_entry");
             let fresh = weight_bytes(i, payloads[i].len(), *salt);
             ids[i] = store
-                .register_weight(WeightBacking::Memory(Arc::new(fresh.clone())))
-                .expect("register_weight");
+                .register_entry(EntryBacking::Memory(Arc::new(fresh.clone())))
+                .expect("register_entry");
             payloads[i] = fresh;
         }
+        HostOp::InsertState { len, salt, cooled } => {
+            if live_state.len() < 4 {
+                let data = weight_bytes(live_state.len() + 100, *len, *salt);
+                match store.insert_state(&data, *cooled) {
+                    Ok(sid) => live_state.push((sid, data)),
+                    Err(LoaderError::Capacity(_)) => {}
+                    Err(other) => prop_assert!(false, "unexpected insert_state error: {other}"),
+                }
+            }
+        }
+        HostOp::OverwriteState { slot, salt, cooled } => {
+            if !live_state.is_empty() {
+                let idx = slot % live_state.len();
+                let (sid, ref mut prev) = live_state[idx];
+                let fresh = weight_bytes(idx + 200, prev.len(), *salt);
+                store
+                    .overwrite_state(sid, &fresh, *cooled)
+                    .expect("overwrite_state");
+                *prev = fresh;
+            }
+        }
+        HostOp::DeleteState { slot } => {
+            if !live_state.is_empty() {
+                let idx = slot % live_state.len();
+                let (sid, _) = live_state.swap_remove(idx);
+                store.delete_state(sid).expect("delete_state");
+            }
+        }
+        HostOp::CoolState => {
+            let sids: Vec<EntryId> = live_state.iter().map(|(id, _)| *id).collect();
+            store.cool_entries(&sids);
+        }
     }
-    assert_host_stats_invariants(store)
+    assert_host_stats_invariants(store, live_state)
 }
 
 // ============================================================================
@@ -780,9 +853,9 @@ proptest! {
         let fake = Arc::new(FakeGpuRuntime::new());
         fake.set_auto_ready(auto_ready);
         let rt: Arc<dyn GpuRuntime> = fake.clone();
-        let store = WeightStore::new(
+        let store = HostStore::new(
             rt,
-            WeightStoreConfig {
+            HostStoreConfig {
                 max_pinned_bytes: max_pinned,
                 max_pageable_bytes: max_pageable,
                 chunk_bytes,
@@ -791,40 +864,53 @@ proptest! {
                 direct_io: false,
             },
         )
-        .expect("WeightStore");
+        .expect("HostStore");
 
         let mut payloads: Vec<Vec<u8>> = sizes
             .iter()
             .enumerate()
             .map(|(i, &len)| weight_bytes(i, len, 0))
             .collect();
-        let mut ids: Vec<WeightId> = payloads
+        let mut ids: Vec<EntryId> = payloads
             .iter()
             .map(|buf| {
                 store
-                    .register_weight(WeightBacking::Memory(Arc::new(buf.clone())))
-                    .expect("register_weight")
+                    .register_entry(EntryBacking::Memory(Arc::new(buf.clone())))
+                    .expect("register_entry")
             })
             .collect();
+        let mut live_state: Vec<(EntryId, Vec<u8>)> = Vec::new();
         let mut pending_tickets: Vec<(Option<i32>, u64)> = Vec::new();
 
         for op in &ops {
-            run_host_op(&store, &mut ids, &mut payloads, &mut pending_tickets, op)?;
+            run_host_op(
+                &store,
+                &mut ids,
+                &mut payloads,
+                &mut live_state,
+                &mut pending_tickets,
+                op,
+            )?;
         }
 
-        // Quiesce every stamped ticket and clear_idle: every cached entry & slab must reclaim cleanly,
-        // and subsequent reads must still return exact payloads from backing storage.
+        // Quiesce every stamped ticket, delete live state, and clear_idle: every cached entry
+        // and slab must reclaim cleanly, and subsequent reads must match backing storage.
         for (dev, ticket) in pending_tickets.drain(..) {
             store.sync_ticket(dev, ticket).expect("sync_ticket");
+        }
+        for (sid, _) in live_state.drain(..) {
+            store.delete_state(sid).expect("delete_state");
         }
         store.clear_idle().expect("clear_idle");
         let st = store.stats();
         prop_assert_eq!(st.num_pinned_entries, 0);
         prop_assert_eq!(st.num_pageable_entries, 0);
+        prop_assert_eq!(st.num_state_entries, 0);
         prop_assert_eq!(st.pinned_used_bytes, 0);
         prop_assert_eq!(st.pinned_reserved_bytes, 0);
         prop_assert_eq!(st.pageable_used_bytes, 0);
         prop_assert_eq!(st.pageable_reserved_bytes, 0);
+        prop_assert_eq!(st.state_used_bytes, 0);
         prop_assert_eq!(st.io_buffer_reserved_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {

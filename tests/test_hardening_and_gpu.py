@@ -14,7 +14,7 @@ import piper_loader
 from piper_loader import (
     Adapter,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -175,7 +175,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
 
     _, host = _fake_stack()
 
-    # Public WeightStore surface is strictly resource management (no low-level DMA/registration methods).
+    # Public HostStore surface is strictly resource management (no low-level DMA/registration methods).
     for private_name in (
         "register",
         "register_cached",
@@ -188,9 +188,9 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
         "transfer_region_to_gpu",
         "sync_ticket",
     ):
-        assert not hasattr(WeightStore, private_name), f"WeightStore should not expose {private_name}"
+        assert not hasattr(HostStore, private_name), f"HostStore should not expose {private_name}"
     for public_name in ("set_budgets", "clear_idle", "stats"):
-        assert hasattr(WeightStore, public_name)
+        assert hasattr(HostStore, public_name)
 
     # 8 threads racing on the same FileSlice must register only 1 weight_id.
     bar = threading.Barrier(8)
@@ -204,7 +204,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
     assert len(set(wids)) == 1
     expected_w0 = fslice.read_cpu()
     host._unregister(wids[0])
-    with pytest.raises(ValueError, match="unknown WeightId"):
+    with pytest.raises(ValueError, match="unknown EntryId"):
         host._read_cpu_tensor(wids[0], dtype=fslice.dtype, shape=fslice.shape)
     wid_re = host._register_cached_file(fslice)
     assert wid_re != wids[0]
@@ -311,7 +311,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     )
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _QuantModel(nn.Module):
         def __init__(self) -> None:
@@ -373,7 +373,7 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _SliceHost(nn.Module):
         def __init__(self) -> None:
@@ -427,7 +427,7 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
 
 @MULTI_GPU
 def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
-    """Verify 2-GPU SP fan-out from ONE portable-pinned WeightStore copy (zero duplicate RAM)."""
+    """Verify 2-GPU SP fan-out from ONE portable-pinned HostStore copy (zero duplicate RAM)."""
     torch.manual_seed(88)
     w = torch.randn(512, 512, dtype=torch.float32)  # 1 MiB
     ckpt = tmp_path / "sp_2gpu.safetensors"
@@ -435,7 +435,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     wid = host._register(idx["block.w"])
 
     d0 = torch.device("cuda:0")
@@ -445,7 +445,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     s0 = int(torch.cuda.current_stream(d0).cuda_stream)
     s1 = int(torch.cuda.current_stream(d1).cuda_stream)
 
-    # Deliberately keep thread current device pinned to cuda:0; WeightStore's per-device
+    # Deliberately keep thread current device pinned to cuda:0; HostStore's per-device
     # Rust DeviceGuard must handle cuda:1 DMA + event recording transparently.
     with torch.cuda.device(d0):
         tk0 = transfer_one(host, wid, t0, stream=s0)
@@ -464,7 +464,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
 def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
     """Verify default active-device _sync_ticket and CPU/meta rejection on real CUDA/ROCm."""
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
     src = torch.randn((32, 32), dtype=torch.float32)
     wid = host._register(src)
 
@@ -489,7 +489,7 @@ def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
     from piper_loader import _core
 
     rt = _core.GpuRuntime.fake()
-    store = _core.WeightStore(rt, 0, 0, 4096, 1, 4096, False)
+    store = _core.HostStore(rt, 0, 0, 4096, 1, 4096, False)
     with pytest.raises(ValueError, match="non-null"):
         store.register_cpu_ptr(0, 16)
     with pytest.raises(ValueError, match="isize::MAX"):
@@ -602,9 +602,9 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
     assert reg.gpu_bytes == 32
 
 
-def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
+def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
     from piper_loader.checkpoint import _bytes_to_cpu_tensor as bytes_to_cpu_tensor
-    from piper_loader.weight_store import _StageBuffers, _tensor_to_bytes as tensor_to_bytes
+    from piper_loader.host_store import _MailboxHandle, _tensor_to_bytes as tensor_to_bytes
 
     for dtype, shape in (
         (torch.uint8, (0,)),
@@ -643,52 +643,47 @@ def test_bytes_to_cpu_tensor_and_bounce_stager_zero_init() -> None:
     with pytest.raises(ValueError, match="fake runtime"):
         host._sync_ticket(0, device="cuda:0")
     m = nn.Linear(4, 4, bias=False)
-    with pytest.raises(ValueError, match="fake WeightStore"):
+    with pytest.raises(ValueError, match="fake HostStore"):
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
-    # _StageBuffers.close() keeps stager & bounce intact on sync failure for clean retry.
-    stager = _StageBuffers(host, torch.device("cpu"))
-    assert stager.open(256) is True
-    assert stager.is_open
-    _, _, (b0, b1) = stager.buffer_args()
-    assert torch.all(b0 == 0) and torch.all(b1 == 0)
+    # _MailboxHandle.close() enforces leak-over-UAF on device_synchronize failure and marks closed.
+    mb = _MailboxHandle(host, torch.device("cpu"), num_slots=2, max_items=4, max_slabs=1, slab_max_bytes=(256,))
+    assert mb.is_open
     rt._raw.fake_set_fail_device_sync(True)
-    with pytest.raises(RuntimeError, match="device_synchronize"):
-        stager.close()
-    assert stager.is_open
-    rt._raw.fake_set_fail_device_sync(False)
-    stager.close()
-    assert not stager.is_open
+    try:
+        with pytest.raises(RuntimeError, match="device_synchronize"):
+            mb.close()
+        assert not mb.is_open
+    finally:
+        rt._raw.fake_set_fail_device_sync(False)
+    mb.close()
+    assert not mb.is_open
 
 
 @GPU
 def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from piper_loader.weight_store import _StreamPair
+    from piper_loader.host_store import _StreamPair
 
-    # Partial failure inside _StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
+    # Failure inside _StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
     pair = _StreamPair(torch.device("cuda:0"))
-    orig_stream = torch.cuda.Stream
-    calls = 0
+    orig_event = torch.cuda.Event
 
-    def _fail_second_stream(*args: object, **kwargs: object) -> torch.cuda.Stream:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("injected host stream creation failure")
-        return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+    def _fail_event(*args: object, **kwargs: object) -> torch.cuda.Event:
+        raise RuntimeError("injected fork event creation failure")
 
-    monkeypatch.setattr(torch.cuda, "Stream", _fail_second_stream)
-    with pytest.raises(RuntimeError, match="injected host stream creation failure"):
+    monkeypatch.setattr(torch.cuda, "Event", _fail_event)
+    with pytest.raises(RuntimeError, match="injected fork event creation failure"):
         pair.ensure_cuda()
     assert pair.copy is None
     monkeypatch.undo()
+    assert orig_event is torch.cuda.Event
     pair.ensure_cuda()
-    assert pair.copy is not None and pair.host_handle() != 3 and pair.fork_copy_from_compute() is not None
+    assert pair.copy is not None and pair.fork_copy_from_compute() is not None
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     class _SmallNet(nn.Module):
         def __init__(self) -> None:

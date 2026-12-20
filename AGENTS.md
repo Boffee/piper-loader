@@ -16,7 +16,7 @@ Match rigor to blast radius across three layers:
 
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
   (`crates/piper-loader-core/src/{safetensors,direct_io,gpu_ffi,host_memory,ticket_ring}.rs`,
-  `crates/piper-loader-core/src/weight_store/`, `src/lib.rs`, `Cargo.toml`,
+  `crates/piper-loader-core/src/host_store/`, `src/lib.rs`, `Cargo.toml`,
   `pyproject.toml`): enforce single-boundary
   validation on untrusted checkpoints (header size, JSON depth, path/symlink
   containment, `FileFingerprint` mutation checks), document exact safety
@@ -44,7 +44,7 @@ Pause and discuss tradeoffs with the user before:
 
 - re-introducing explicit non-goals (hidden `nn.Module` forward hooks, GGUF,
   Apple MPS, model-level cache orchestration, or mid-forward VRAM resizing),
-- widening `WeightStore`, `ModelLoader`, `StateCache`, or
+- widening `HostStore`, `ModelLoader`, `StateCache`, or
   `CollectiveGroup` to accommodate one architecture's quirk,
 - adding dual runtime implementations or duplicating validation already owned by
   `piper-kernels` or PyTorch,
@@ -75,8 +75,8 @@ Pause and discuss tradeoffs with the user before:
   `MappedHostBuffer` handles while a stream is capturing
   (`hipHostFree`/`cudaFreeHost` invalidates capture).
 - **Step-boundary mutations:** `ModelLoader.unload()` / `load()` /
-  `set_vram_bytes()` / `rebalance()` / `reset_scores()`, `StateCache.unload()` /
-  `StateCache.load()`, `WeightStore.set_budgets()`, and `CollectiveGroup.reset()`
+  `set_vram_bytes()`, `StateCache.unload()` /
+  `StateCache.load()`, `HostStore.set_budgets()`, and `CollectiveGroup.reset()`
   are step-boundary operations that synchronize in-flight GPU work before
   mutating or freeing backing buffers.
 - **Inference-mode safety:** Allocate internal mutable GPU control/state buffers

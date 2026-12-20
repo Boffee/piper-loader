@@ -157,6 +157,9 @@ const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 struct PinnedRegion {
     runtime: Arc<dyn GpuRuntime>,
     device_id: Option<i32>,
+    /// Verified UVA device base address (`dev_ptr == host_ptr`) for zero-copy GPU kernel
+    /// access without runtime FFI calls; `None` if mapped registration is unavailable.
+    uva_dev_base: Option<u64>,
 }
 
 /// Page-aligned OS memory region (`mmap` on Unix, `VirtualAlloc` on Windows)
@@ -203,7 +206,8 @@ impl AlignedRegion {
         Ok(region)
     }
 
-    /// Register this region with `PORTABLE` DMA pinning across all GPUs.
+    /// Register this region with `PORTABLE | MAPPED` GPU pinning (falling back to
+    /// `PORTABLE` DMA-only registration when mapped access is unavailable).
     pub fn register_portable(&mut self, runtime: Arc<dyn GpuRuntime>) -> Result<()> {
         if self.ptr.is_null() {
             return Err(LoaderError::State("AlignedRegion is closed".into()));
@@ -215,10 +219,31 @@ impl AlignedRegion {
         }
         // SAFETY: `self.ptr` is a live page-aligned allocation of `self.len` bytes owned by
         // `self`, and `close()`/`Drop` unregisters it before unmapping.
-        unsafe { runtime.host_register(self.ptr, self.len)? };
+        let is_mapped = unsafe { runtime.host_register_mapped(self.ptr, self.len)? };
         let device_id = runtime.get_device().ok();
-        self.pinned = Some(PinnedRegion { runtime, device_id });
+        let uva_dev_base = if is_mapped {
+            let probe_dev = device_id.unwrap_or(0);
+            // SAFETY: `self.ptr` was just registered via `host_register_mapped` returning `true`.
+            match unsafe { runtime.host_get_device_pointer(self.ptr, probe_dev) } {
+                Ok(dev_ptr) if dev_ptr == self.ptr as usize => Some(dev_ptr as u64),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.pinned = Some(PinnedRegion {
+            runtime,
+            device_id,
+            uva_dev_base,
+        });
         Ok(())
+    }
+
+    /// Return the verified portable UVA GPU device base address if this region is mapped
+    /// for zero-copy GPU kernel reads/writes (`None` for pageable or DMA-only regions).
+    #[must_use]
+    pub fn mapped_device_ptr(&self) -> Option<u64> {
+        self.pinned.as_ref().and_then(|p| p.uva_dev_base)
     }
 
     #[must_use]

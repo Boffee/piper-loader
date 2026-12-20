@@ -566,7 +566,7 @@ fn parse_field_slice(
 ///
 /// Shares one deduplicated shard FD map, one `AsyncPageReader` (`io_uring` / Windows IOCP /
 /// `IoPool`), and unified per-`row_bytes` `S3FifoRowCache` pools across all tables. Makes zero
-/// GPU runtime calls so [`crate::GraphStager`] drives both eager and CUDA/HIP Graph Host-Node
+/// GPU runtime calls so [`crate::MailboxStager`] drives both eager and CUDA/HIP Graph
 /// transfers through a single engine.
 pub struct RowStore {
     id: u64,

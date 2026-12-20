@@ -22,7 +22,7 @@ from piper_loader import (
     CheckpointError,
     FileSlice,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -54,7 +54,7 @@ def _spec_from_index(
     )
 
 
-def _materialize_spec_via_host(host: WeightStore, spec: QuantizedSpec) -> torch.Tensor:
+def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Tensor:
     bufs: dict[str, torch.Tensor] = {}
     for name, src in spec.storage.items():
         if isinstance(src, FileSlice):
@@ -128,7 +128,7 @@ def test_fileslice_reshape_metadata_only(tmp_path: Path) -> None:
 
     # Load reshaped slice directly through ModelLoader (e.g., VAE 1x1 conv -> Linear).
     lin = nn.Linear(4, 16, bias=False, dtype=torch.bfloat16, device="meta")
-    host = WeightStore(GpuRuntime.fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     loader = ModelLoader(lin, {"weight": sl.reshape(16, 4)}, store=host, device="cpu")
     loader.load()
     assert torch.equal(lin.weight.detach(), t.reshape(16, 4))
@@ -212,7 +212,7 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     assert d0._raw.identity() != d1._raw.identity()
 
     rt = GpuRuntime.fake()
-    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)
 
     wid0 = host._register_cached_file(d0)
     wid1 = host._register_cached_file(d1)
@@ -288,7 +288,7 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     idx = SafetensorsIndex.open(ckpt)
 
     rt = GpuRuntime.fake()
-    host = WeightStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
 
     for prefix, (wtype, slot_names, metadata, ref_qw) in meta_map.items():
         file_spec = _spec_from_index(idx, prefix, wtype, slot_names, metadata)
@@ -391,9 +391,9 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
     ).split(512, dim=1)
 
     rt = GpuRuntime.fake()
-    host = WeightStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
-    # Register both TP ranks on the SAME WeightStore: shared `scale` and `row_offsets` deduplicate!
+    # Register both TP ranks on the SAME HostStore: shared `scale` and `row_offsets` deduplicate!
     assert host._register_cached_file(i8_r0.storage["scale"]) == host._register_cached_file(
         i8_r1.storage["scale"]
     )
@@ -435,7 +435,7 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
     save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     # Dense BF16 & FP16 dim=1 parity on GPU.
     for name, ref_w in (("bf16", w_dense_bf16), ("fp16", w_dense_fp16)):
@@ -528,7 +528,7 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
             self.fc2 = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16, device="meta")
             self.fc3 = nn.Linear(512, 32, bias=False, dtype=torch.bfloat16, device="meta")
 
-    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     ranks: list[TpRankBlock] = []
     loaders: list[ModelLoader] = []
     for rank in range(2):
@@ -548,7 +548,7 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
         ranks.append(mod)
         loaders.append(ldr)
 
-    # Shared WeightStore caches only 1x total weight payload across both ranks:
+    # Shared HostStore caches only 1x total weight payload across both ranks:
     # fc1(qdata + scale): 2 * 2 = 4 entries; fc2: 2 entries;
     # fc3(bitstreams + block_scales: 2 * 2 = 4 entries, shared scale + row_offsets: 2 entries) -> 12 entries total!
     assert host.stats.num_pinned_entries == 12
@@ -785,7 +785,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         spec.split([1, rows - 1], dim=0)
 
     rt = GpuRuntime.fake()
-    host = WeightStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
