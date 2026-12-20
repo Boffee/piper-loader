@@ -922,8 +922,13 @@ class _TableLoader:
                 if lo < 0 or hi >= total_rows:
                     bad = lo if lo < 0 else hi
                     raise ValueError(f"row index {bad} out of bounds for {total_rows} rows")
-            if flat.device != self.device:
-                flat = flat.to(device=self.device, non_blocking=(self.device.type == "cuda"))
+            target_dtype = flat.dtype if flat.dtype is torch.int64 else torch.int32
+            if flat.device != self.device or flat.dtype != target_dtype:
+                flat = flat.to(
+                    device=self.device,
+                    dtype=target_dtype,
+                    non_blocking=(self.device.type == "cuda"),
+                )
             oob_mask = (flat < 0) | (flat >= total_rows)
             ids_i32 = torch.where(oob_mask, total_rows, flat.to(torch.int32)).contiguous()
             self._streams.fork_copy_from_compute()

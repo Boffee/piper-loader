@@ -880,3 +880,34 @@ def test_offload_tables_rejects_rows_exceeding_int32_max(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="out of bounds"):
         lookup_rows(ok_mod.emb, ok_loader, torch.tensor([(1 << 31) - 1], dtype=torch.int64))
     ok_loader.close()
+
+
+def test_offload_tables_narrow_integer_ids_do_not_wrap_bounds(tmp_path: Path) -> None:
+    """Narrow IDs (uint8/int8/int16) widen before bounds checks when total_rows exceeds dtype max."""
+    torch.manual_seed(404)
+    ref = _PleModel(n_layers=1, dim=16, vocab=256, dtype=torch.bfloat16)
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="narrow_ids.safetensors")
+    _, host = make_fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=1, dim=16, vocab=256, dtype=torch.bfloat16)
+    loader = ModelLoader(
+        shell,
+        ckpt,
+        store=host,
+        device="cpu",
+        offload_tables=[shell.layers[0].ple],  # type: ignore[arg-type]
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    expected = ref.layers[0].ple.weight
+    for dt, vals in [
+        (torch.uint8, [0, 127, 255]),
+        (torch.int8, [0, 42, 127]),
+        (torch.int16, [0, 128, 255]),
+    ]:
+        ids = torch.tensor(vals, dtype=dt)
+        got = lookup_rows(shell.layers[0].ple, loader, ids)
+        assert torch.equal(got, expected[ids.to(torch.int64)])
+    with pytest.raises(ValueError, match="out of bounds"):
+        lookup_rows(shell.layers[0].ple, loader, torch.tensor([-1, 0], dtype=torch.int8))
+    loader.close()
