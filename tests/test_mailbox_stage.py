@@ -138,13 +138,14 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     assert host.stats.disk_reads > d0
 
     # Leak-over-UAF: failed device_synchronize intentionally leaks keep_alive EVEN AFTER
-    # `PyMailboxStager` itself is garbage-collected!
+    # repeat close() calls and `PyMailboxStager` garbage collection!
     del keep_obj
     rt._raw.fake_set_fail_device_sync(True)
     try:
-        with pytest.raises(RuntimeError, match="device_synchronize"):
-            stager.close()
-        assert stager.is_closed is True
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="device_synchronize"):
+                stager.close()
+            assert stager.is_closed is True
         stager = None
         gc.collect()
         assert weak_keep() is not None

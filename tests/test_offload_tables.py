@@ -814,3 +814,69 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
         assert torch.equal(out1.cpu(), ref.layers[1].ple.weight[ids])
     l0.close()
     l1.close()
+
+
+def test_offload_tables_rejects_rows_exceeding_int32_max(tmp_path: Path) -> None:
+    """Tables with > 2^31 - 1 rows fail fast instead of narrowing int64 indices to int32."""
+    from piper_loader import _core
+
+    # Build a 4 MiB bfloat16 safetensors file and concat 1024x -> 2^31 rows (> i32::MAX) with 4 MiB on disk.
+    chunk_rows = 1 << 21
+    path = tmp_path / "chunk4m.safetensors"
+    save_file({"w": torch.zeros((chunk_rows, 1), dtype=torch.bfloat16)}, path)
+    sl = open_checkpoint(path)["w"]
+    cat_too_big = FileSlice.cat([sl] * 1024, dim=0)
+    assert cat_too_big.shape == (1 << 31, 1)
+    cat_exact_max = FileSlice.cat([sl] * 1023 + [sl.narrow(0, 0, chunk_rows - 1)], dim=0)
+    assert cat_exact_max.shape == ((1 << 31) - 1, 1)
+
+    _, host = make_fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)
+
+    class _EmbWrap(nn.Module):
+        def __init__(self, n: int) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(n, 1, dtype=torch.bfloat16)
+
+    with torch.device("meta"):
+        too_big_mod = _EmbWrap(1 << 31)
+    with pytest.raises(ValueError, match="exceeding the supported maximum"):
+        ModelLoader(
+            too_big_mod,
+            {"emb.weight": cat_too_big},
+            store=host,
+            device="meta",
+            offload_tables=[too_big_mod.emb],
+        )
+
+    # Direct Rust `MailboxStager::register_row_table` also rejects `> i32::MAX` rows.
+    raw_big = _core.RowStore([[cat_too_big._raw]], direct_io=False, cache_bytes=0)
+    stager = _core.MailboxStager(host._raw, 2, 16, 1, [64], 8, False, 0)
+    try:
+        with pytest.raises(ValueError, match="int32 index limit"):
+            stager.register_row_table(raw_big, 0, [2], [raw_big])
+
+        # Exact boundary `2^31 - 1` rows is accepted by both `ModelLoader` and `MailboxStager`.
+        raw_ok = _core.RowStore([[cat_exact_max._raw]], direct_io=False, cache_bytes=0)
+        tag = stager.register_row_table(raw_ok, 0, [2], [raw_ok])
+        assert tag > 0
+        raw_ok.close()
+    finally:
+        stager.close()
+        raw_big.close()
+
+    # Exact `2^31 - 1` boundary: valid max index `(1 << 31) - 2` succeeds and OOB `2^31 - 1` fails.
+    with torch.device("meta"):
+        ok_mod = _EmbWrap((1 << 31) - 1)
+    ok_loader = ModelLoader(
+        ok_mod,
+        {"emb.weight": cat_exact_max},
+        store=host,
+        device="cpu",
+        offload_tables=[ok_mod.emb],
+    )
+    ok_loader.load(vram_bytes=0)
+    out = lookup_rows(ok_mod.emb, ok_loader, torch.tensor([0, (1 << 31) - 2], dtype=torch.int64))
+    assert out.shape == (2, 1) and torch.equal(out, torch.zeros((2, 1), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="out of bounds"):
+        lookup_rows(ok_mod.emb, ok_loader, torch.tensor([(1 << 31) - 1], dtype=torch.int64))
+    ok_loader.close()

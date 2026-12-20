@@ -86,14 +86,26 @@ pub enum MailboxTargetSpec {
     ExclusiveState { state_map: Arc<HostStateMap> },
 }
 
+enum CloseState {
+    Open,
+    ClosedOk,
+    ClosedErr(String),
+}
+
 struct StagerInner {
-    closed: bool,
+    close_state: CloseState,
     worker: Option<JoinHandle<()>>,
     ring_buf: Option<Arc<MappedHostBuffer>>,
     bounce_fetch_buf: Option<Arc<MappedHostBuffer>>,
     bounce_evict_buf: Option<Arc<MappedHostBuffer>>,
     next_tag: i32,
     sim_seq: i64,
+}
+
+impl StagerInner {
+    fn is_open(&self) -> bool {
+        matches!(self.close_state, CloseState::Open)
+    }
 }
 
 /// Rust background worker over a `HostMailbox` `MappedHostBuffer` ring.
@@ -103,6 +115,7 @@ pub struct MailboxStager {
     runtime: Arc<dyn GpuRuntime>,
     device_id: i32,
     ring_device_ptr: u64,
+    closed: AtomicBool,
     shared: Arc<SharedState>,
     inner: Mutex<StagerInner>,
 }
@@ -204,9 +217,10 @@ impl MailboxStager {
             runtime,
             device_id: dev,
             ring_device_ptr,
+            closed: AtomicBool::new(false),
             shared,
             inner: Mutex::new(StagerInner {
-                closed: false,
+                close_state: CloseState::Open,
                 worker: Some(worker),
                 ring_buf: Some(Arc::new(ring_buf)),
                 bounce_fetch_buf: Some(Arc::new(bounce_fetch_buf)),
@@ -229,7 +243,7 @@ impl MailboxStager {
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.inner.lock().closed
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Return the first latched worker error, if any.
@@ -248,7 +262,7 @@ impl MailboxStager {
     pub fn drain(&self) -> Result<()> {
         let ring_keep = {
             let inner = self.inner.lock();
-            if inner.closed {
+            if !inner.is_open() {
                 return self.check_error();
             }
             inner.ring_buf.as_ref().map(Arc::clone)
@@ -280,7 +294,7 @@ impl MailboxStager {
     /// Register a target under a fresh monotonic positive `tag` (`1, 2, ...`).
     pub fn register_target(&self, spec: MailboxTargetSpec) -> Result<i32> {
         let mut inner = self.inner.lock();
-        if inner.closed {
+        if !inner.is_open() {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         }
         let kind = match spec {
@@ -340,7 +354,13 @@ impl MailboxStager {
                 table_id,
                 field_row_bytes,
             } => {
-                let actual = row_store.table_field_row_bytes(table_id)?;
+                let (total_rows, actual) = row_store.table_layout(table_id)?;
+                if total_rows > i32::MAX as u64 {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "RowTable total_rows ({total_rows}) exceeds HostMailbox int32 index limit ({})",
+                        i32::MAX
+                    )));
+                }
                 if actual != field_row_bytes {
                     return Err(LoaderError::InvalidArgument(format!(
                         "RowTable field_row_bytes {field_row_bytes:?} != RowStore {actual:?}"
@@ -397,29 +417,30 @@ impl MailboxStager {
     }
 
     /// Synchronize GPU device, stop the worker thread, and release all mapped host buffers
-    /// (idempotent).
+    /// (serialized across concurrent callers; idempotent once completed).
     ///
-    /// Ordering invariant:
-    /// 1. `abort = true` (unblocks any in-flight GPU doorbell immediately with NACK).
+    /// Ordering invariant (held under `self.inner`; worker thread only accesses `self.shared`):
+    /// 1. `closed = true`, `abort = true` (unblocks any in-flight GPU doorbell with NACK).
     /// 2. `device_synchronize(device_id)` (ensures ZERO GPU kernels still touch buffers).
     /// 3. If sync failed, set `sync_failed = true` before `stop = true` so the worker leaks
     ///    any active `EntryReadPin` / direct-D2H reservation instead of releasing slabs under
     ///    live GPU DMA.
     /// 4. `stop = true` + `worker.join()`.
-    /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` if
-    ///    `device_synchronize` failed: leak-over-UAF).
+    /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` and
+    ///    latch `ClosedErr` if `device_synchronize` failed: leak-over-UAF).
     pub fn close(&self) -> Result<()> {
         let mut inner = self.inner.lock();
-        if inner.closed {
-            return Ok(());
+        match &inner.close_state {
+            CloseState::ClosedOk => return Ok(()),
+            CloseState::ClosedErr(msg) => return Err(LoaderError::Gpu(msg.clone())),
+            CloseState::Open => {}
         }
-        inner.closed = true;
+        self.closed.store(true, Ordering::Release);
         self.shared.abort.store(true, Ordering::Release);
         let worker = inner.worker.take();
         let ring_buf = inner.ring_buf.take();
         let bounce_fetch_buf = inner.bounce_fetch_buf.take();
         let bounce_evict_buf = inner.bounce_evict_buf.take();
-        drop(inner);
 
         let sync_res = self.runtime.device_synchronize(self.device_id);
         if sync_res.is_err() {
@@ -432,6 +453,7 @@ impl MailboxStager {
         }
 
         if let Err(err) = sync_res {
+            inner.close_state = CloseState::ClosedErr(err.to_string());
             // Leak-over-UAF: GPU may still hold pointers to mapped host buffers, registered
             // targets, or `HostStore` mapped pinned slabs if `device_synchronize` failed.
             std::mem::forget((
@@ -443,10 +465,7 @@ impl MailboxStager {
             return Err(err);
         }
         self.shared.targets.lock().clear();
-
-        drop(ring_buf);
-        drop(bounce_fetch_buf);
-        drop(bounce_evict_buf);
+        inner.close_state = CloseState::ClosedOk;
         Ok(())
     }
 }
@@ -1363,5 +1382,235 @@ mod tests {
         drop(pin);
         store5.clear_idle().unwrap();
         assert_eq!(store5.stats().pinned_used_bytes, 0);
+    }
+
+    struct GatedSyncRuntime {
+        inner: Arc<FakeGpuRuntime>,
+        entered: std::sync::Mutex<bool>,
+        entered_cv: std::sync::Condvar,
+        release: std::sync::Mutex<bool>,
+        release_cv: std::sync::Condvar,
+        sync_finished: AtomicBool,
+    }
+
+    impl GatedSyncRuntime {
+        fn new(inner: Arc<FakeGpuRuntime>) -> Self {
+            Self {
+                inner,
+                entered: std::sync::Mutex::new(false),
+                entered_cv: std::sync::Condvar::new(),
+                release: std::sync::Mutex::new(false),
+                release_cv: std::sync::Condvar::new(),
+                sync_finished: AtomicBool::new(false),
+            }
+        }
+        fn wait_entered(&self) {
+            let mut g = self.entered.lock().unwrap();
+            while !*g {
+                g = self.entered_cv.wait(g).unwrap();
+            }
+        }
+        fn release_sync(&self) {
+            let mut g = self.release.lock().unwrap();
+            *g = true;
+            self.release_cv.notify_all();
+        }
+    }
+
+    impl GpuRuntime for GatedSyncRuntime {
+        fn backend(&self) -> crate::gpu_ffi::GpuBackendKind {
+            self.inner.backend()
+        }
+        unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.host_register(ptr, size) }
+        }
+        unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.host_register_mapped(ptr, size) }
+        }
+        unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.host_unregister(ptr) }
+        }
+        unsafe fn memcpy_h2d_async(
+            &self,
+            dst_gpu: usize,
+            src_host: *const u8,
+            size: usize,
+            stream: StreamHandle,
+        ) -> Result<()> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.memcpy_h2d_async(dst_gpu, src_host, size, stream) }
+        }
+        fn event_create_disable_timing(&self) -> Result<crate::gpu_ffi::EventHandle> {
+            self.inner.event_create_disable_timing()
+        }
+        fn event_destroy(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
+            self.inner.event_destroy(event)
+        }
+        fn event_record(
+            &self,
+            event: crate::gpu_ffi::EventHandle,
+            stream: StreamHandle,
+        ) -> Result<()> {
+            self.inner.event_record(event, stream)
+        }
+        fn event_query(&self, event: crate::gpu_ffi::EventHandle) -> Result<bool> {
+            self.inner.event_query(event)
+        }
+        fn event_synchronize(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
+            self.inner.event_synchronize(event)
+        }
+        fn stream_wait_event(
+            &self,
+            stream: StreamHandle,
+            event: crate::gpu_ffi::EventHandle,
+        ) -> Result<()> {
+            self.inner.stream_wait_event(stream, event)
+        }
+        fn stream_synchronize(&self, stream: StreamHandle) -> Result<()> {
+            self.inner.stream_synchronize(stream)
+        }
+        fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
+            self.inner.stream_query(stream)
+        }
+        fn is_stream_capturing(&self, stream: StreamHandle) -> Result<bool> {
+            self.inner.is_stream_capturing(stream)
+        }
+        fn get_device(&self) -> Result<i32> {
+            self.inner.get_device()
+        }
+        fn set_device(&self, device_id: i32) -> Result<()> {
+            self.inner.set_device(device_id)
+        }
+        fn device_synchronize(&self, device_id: i32) -> Result<()> {
+            {
+                let mut g = self.entered.lock().unwrap();
+                *g = true;
+                self.entered_cv.notify_all();
+            }
+            {
+                let mut g = self.release.lock().unwrap();
+                while !*g {
+                    g = self.release_cv.wait(g).unwrap();
+                }
+            }
+            let res = self.inner.device_synchronize(device_id);
+            self.sync_finished.store(true, Ordering::Release);
+            res
+        }
+        fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
+            self.inner.device_can_access_peer(device_id, peer_device_id)
+        }
+        fn device_enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> Result<()> {
+            self.inner
+                .device_enable_peer_access(device_id, peer_device_id)
+        }
+        unsafe fn host_alloc_mapped(&self, size: usize) -> Result<*mut u8> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.host_alloc_mapped(size) }
+        }
+        unsafe fn host_free_mapped(&self, ptr: *mut u8, size: usize) -> Result<()> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.host_free_mapped(ptr, size) }
+        }
+        unsafe fn host_get_device_pointer(
+            &self,
+            host_ptr: *mut u8,
+            device_id: i32,
+        ) -> Result<usize> {
+            // SAFETY: Delegates directly to `FakeGpuRuntime`.
+            unsafe { self.inner.host_get_device_pointer(host_ptr, device_id) }
+        }
+    }
+
+    #[test]
+    fn mailbox_concurrent_close_waits_for_sync_and_preserves_failure() {
+        for fail_sync in [false, true] {
+            let fake = Arc::new(FakeGpuRuntime::new());
+            fake.set_fail_device_sync(fail_sync);
+            let gated = Arc::new(GatedSyncRuntime::new(Arc::clone(&fake)));
+            let rt: Arc<dyn GpuRuntime> = gated.clone();
+            let store = Arc::new(
+                HostStore::new(
+                    rt,
+                    HostStoreConfig {
+                        max_pinned_bytes: 16 * 1024,
+                        max_pageable_bytes: 0,
+                        chunk_bytes: 16 * 1024,
+                        num_io_buffers: 1,
+                        io_buffer_bytes: 4096,
+                        direct_io: false,
+                    },
+                )
+                .unwrap(),
+            );
+            let stager = Arc::new(
+                MailboxStager::new(
+                    Arc::clone(&store),
+                    Some(0),
+                    MailboxConfig {
+                        num_slots: 2,
+                        max_items: 16,
+                        max_slabs: 1,
+                        slab_max_bytes: vec![4096],
+                        max_bounce_items: 4,
+                        enable_evict: false,
+                    },
+                )
+                .unwrap(),
+            );
+
+            let s1 = Arc::clone(&stager);
+            let t1 = thread::spawn(move || s1.close());
+            gated.wait_entered();
+            assert!(stager.is_closed());
+
+            // Thread 2 calls `close()` while Thread 1 is blocked inside `device_synchronize`.
+            let s2 = Arc::clone(&stager);
+            let g2 = Arc::clone(&gated);
+            let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
+            let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+            let t2 = thread::spawn(move || {
+                b_started_tx.send(()).unwrap();
+                let res = s2.close();
+                let saw_sync_done = g2.sync_finished.load(Ordering::Acquire);
+                b_done_tx.send((res, saw_sync_done)).unwrap();
+            });
+            b_started_rx.recv().unwrap();
+            // Thread 2 must still be waiting while `device_synchronize` is gated.
+            assert!(matches!(
+                b_done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+
+            gated.release_sync();
+            let r1 = t1.join().unwrap();
+            let (r2, b_saw_sync_done) = b_done_rx.recv().unwrap();
+            t2.join().unwrap();
+            assert!(
+                b_saw_sync_done,
+                "concurrent close returned before device_synchronize finished"
+            );
+
+            if fail_sync {
+                assert!(r1.is_err());
+                assert!(r2.is_err(), "concurrent close must observe sync failure");
+                assert!(
+                    stager.close().is_err(),
+                    "repeat close after failed sync must keep returning Err"
+                );
+                assert!(
+                    fake.stats().live_mapped_allocs > 0,
+                    "mapped buffers must remain leaked on sync failure"
+                );
+            } else {
+                r1.unwrap();
+                r2.unwrap();
+                stager.close().unwrap();
+                assert_eq!(fake.stats().live_mapped_allocs, 0);
+            }
+        }
     }
 }

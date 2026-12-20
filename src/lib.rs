@@ -1379,6 +1379,16 @@ impl PyMailboxStager {
         };
         std::mem::forget(leaked);
     }
+
+    fn finish_close(&self, res: Result<(), LoaderError>) -> PyResult<()> {
+        if res.is_ok() {
+            self.close_succeeded.store(true, Ordering::Release);
+            self.release_keep_alive();
+        } else {
+            self.leak_keep_alive_on_sync_failure();
+        }
+        res.map_err(to_py_err)
+    }
 }
 
 impl Drop for PyMailboxStager {
@@ -1387,13 +1397,7 @@ impl Drop for PyMailboxStager {
             return;
         }
         let stager = Arc::clone(&self.inner);
-        let res = run_detached_if_attached(move || stager.close());
-        if res.is_ok() {
-            self.close_succeeded.store(true, Ordering::Release);
-            self.release_keep_alive();
-        } else {
-            self.leak_keep_alive_on_sync_failure();
-        }
+        let _ = self.finish_close(run_detached_if_attached(move || stager.close()));
     }
 }
 
@@ -1610,14 +1614,7 @@ impl PyMailboxStager {
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let stager = Arc::clone(&self.inner);
-        let res = py.detach(move || stager.close());
-        if res.is_ok() {
-            self.close_succeeded.store(true, Ordering::Release);
-            self.release_keep_alive();
-        } else {
-            self.leak_keep_alive_on_sync_failure();
-        }
-        res.map_err(to_py_err)
+        self.finish_close(py.detach(move || stager.close()))
     }
 }
 

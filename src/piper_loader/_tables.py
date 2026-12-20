@@ -337,6 +337,12 @@ def _build_table_entry(
         raw_fields = [src._raw]
         dtype = src.dtype
 
+    if logical_shape[0] > _INT32_MAX:
+        raise ValueError(
+            f"offload_tables table {full_name!r} has {logical_shape[0]} rows, "
+            f"exceeding the supported maximum of {_INT32_MAX} rows."
+        )
+
     entry = _TableEntry(
         table_id=table_id,
         module=mod,
@@ -918,9 +924,8 @@ class _TableLoader:
                     raise ValueError(f"row index {bad} out of bounds for {total_rows} rows")
             if flat.device != self.device:
                 flat = flat.to(device=self.device, non_blocking=(self.device.type == "cuda"))
-            oob_sentinel = min(total_rows, _INT32_MAX)
             oob_mask = (flat < 0) | (flat >= total_rows)
-            ids_i32 = torch.where(oob_mask, oob_sentinel, flat.to(torch.int32)).contiguous()
+            ids_i32 = torch.where(oob_mask, total_rows, flat.to(torch.int32)).contiguous()
             self._streams.fork_copy_from_compute()
             return comp_obj, ids_i32
 

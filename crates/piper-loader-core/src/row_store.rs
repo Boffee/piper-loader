@@ -715,12 +715,13 @@ impl RowStore {
         self.id
     }
 
-    pub fn table_field_row_bytes(&self, table_id: usize) -> Result<Vec<usize>> {
+    pub(crate) fn table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        Ok(eng.table(table_id)?.field_row_bytes.clone())
+        let table = eng.table(table_id)?;
+        Ok((table.total_rows, table.field_row_bytes.clone()))
     }
 
     pub fn validate_i64_indices(&self, table_id: usize, indices: &[i64]) -> Result<Vec<u64>> {

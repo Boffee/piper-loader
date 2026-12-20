@@ -158,7 +158,7 @@ impl MailboxStager {
 
         let (seq, _ring_keep, _fetch_keep, _evict_keep) = {
             let mut inner = self.inner.lock();
-            if inner.closed {
+            if !inner.is_open() {
                 return Err(LoaderError::State("MailboxStager is closed".into()));
             }
             if self.shared.abort.load(Ordering::Acquire) {
