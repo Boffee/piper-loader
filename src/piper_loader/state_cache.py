@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import Self
@@ -95,6 +95,19 @@ def _slot_dir_bytes(num_items: int, num_resident: int, num_scratch: int) -> int:
 
 def _is_live_tensor(tensor: torch.Tensor) -> bool:
     return tensor.device.type != "meta" and type(tensor) is torch.Tensor
+
+
+def _iter_contiguous_runs(indices: Sequence[int]) -> Iterator[tuple[int, int, int]]:
+    """Yield `(start_pos, end_pos, start_idx)` for maximal contiguous index runs."""
+    n = len(indices)
+    pos = 0
+    while pos < n:
+        idx0 = indices[pos]
+        end = pos + 1
+        while end < n and indices[end] == idx0 + (end - pos):
+            end += 1
+        yield pos, end, idx0
+        pos = end
 
 
 def _budget_bounds(max_entries: int, num_scratch: int, entry_bytes: int) -> tuple[int, int]:
@@ -207,19 +220,14 @@ class StateCache:
                 stage_cpu = torch.empty((chunk_k, stride), dtype=torch.uint8, device="cpu")
                 for start in range(0, len(slot_item_pairs), chunk_k):
                     batch = slot_item_pairs[start : start + chunk_k]
+                    slots = [s for s, _ in batch]
                     items = [it for _, it in batch]
                     n = len(batch)
                     # Copy contiguous physical-slot runs with zero extra GPU allocations.
-                    pos = 0
-                    while pos < n:
-                        s0 = batch[pos][0]
-                        end = pos + 1
-                        while end < n and batch[end][0] == s0 + (end - pos):
-                            end += 1
+                    for pos, end, s0 in _iter_contiguous_runs(slots):
                         stage_cpu[pos:end].copy_(
                             dev_buf[s0 : s0 + (end - pos)], non_blocking=False
                         )
-                        pos = end
                     inserted = self._state_map.put_batch_ptr(
                         items, int(stage_cpu.data_ptr()), n * stride, cooled=cooled
                     )
@@ -250,15 +258,9 @@ class StateCache:
                 n = len(items)
                 self._state_map.read_batch_ptr(items, int(stage_cpu.data_ptr()), n * stride)
                 # Copy contiguous logical-ID runs with zero extra GPU allocations.
-                pos = 0
-                while pos < n:
-                    id0 = items[pos]
-                    end = pos + 1
-                    while end < n and items[end] == id0 + (end - pos):
-                        end += 1
+                for pos, end, id0 in _iter_contiguous_runs(items):
                     dev_buf[id0 : id0 + (end - pos)].copy_(stage_cpu[pos:end], non_blocking=False)
                     written_mask[id0 : id0 + (end - pos)].fill_(1)
-                    pos = end
         self._state_map.clear()
 
     def _collect_occupied_pairs(self, st: _LoadedState) -> list[tuple[int, int]]:
@@ -284,6 +286,7 @@ class StateCache:
             slot_map = torch.arange(self._max_entries, dtype=torch.int32, device=self.device)
             views = self._layout.make_views(dev_buf)
             self._restore_host_into_all_vram(dev_buf, written_mask)
+        self._state_map.set_pinned_reservation(0)
         return _LoadedState(
             dev_backing=backing,
             dev_buf=dev_buf,
@@ -328,13 +331,14 @@ class StateCache:
                     self._state_map,
                     (dev_buf, *directory.directory_tensors(), self._state_map),
                 )
+            if _is_live_tensor(dev_buf):
+                self._state_map.set_pinned_reservation(self._max_entries)
+                sync_if_live_cuda(self.device, dev_buf)
         except BaseException:
+            self._state_map.set_pinned_reservation(0)
             with contextlib.suppress(BaseException):
                 mb.close()
             raise
-        if _is_live_tensor(dev_buf):
-            self.store._reserve_pinned_for_state(stride, self._max_entries)
-            sync_if_live_cuda(self.device, dev_buf)
         vram_bytes = (
             allocated_device_bytes((dev_buf, *directory.directory_tensors())) + mb.vram_bytes
         )
@@ -394,9 +398,7 @@ class StateCache:
             sync_if_live_cuda(self.device, st.dev_buf)
         occupied = self._collect_occupied_pairs(st)
         self._save_slots_to_host(st.dev_buf, occupied, cooled=False)
-        if st.mb is not None:
-            st.mb.close()
-        self._state = None
+        self._detach_state(st)
         del st
 
         # On VRAM OOM during new allocation, live entries remain safely preserved in HostStore!
@@ -586,6 +588,16 @@ class StateCache:
                 st.written_mask.zero_()
         self._state_map.clear()
 
+    def _detach_state(self, st: _LoadedState, *, clear_host: bool = False) -> None:
+        try:
+            if st.mb is not None:
+                st.mb.close()
+        finally:
+            self._state_map.set_pinned_reservation(0)
+            self._state = None
+            if clear_host:
+                self._state_map.clear()
+
     def unload(self, *, preserve: bool = False) -> None:
         """Free all VRAM and `HostMailbox` resources, optionally preserving occupied entries in `HostStore`.
 
@@ -598,6 +610,7 @@ class StateCache:
         require_bool(preserve, "preserve")
         st = self._state
         if st is None:
+            self._state_map.set_pinned_reservation(0)
             if not preserve:
                 self._state_map.clear()
             return
@@ -611,11 +624,7 @@ class StateCache:
             self._state_map.cool_all()
         elif st.mb is None:
             sync_if_live_cuda(self.device, st.dev_buf)
-        if st.mb is not None:
-            st.mb.close()
-        self._state = None
-        if not preserve:
-            self._state_map.clear()
+        self._detach_state(st, clear_host=not preserve)
 
     def __enter__(self) -> Self:
         return self

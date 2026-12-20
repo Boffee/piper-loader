@@ -342,7 +342,7 @@ fn apply_slice_op(
 }
 
 // ============================================================================
-// 2. WeightStore stateful pinned/pageable/bounce/budget oracle
+// 2. HostStore stateful pinned/pageable/bounce/budget oracle
 // ============================================================================
 
 #[derive(Debug, Clone)]

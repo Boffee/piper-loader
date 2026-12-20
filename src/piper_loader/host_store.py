@@ -363,10 +363,6 @@ class HostStore:
         if entry_ids:
             self._raw.reserve_pinned_for(entry_ids)
 
-    def _reserve_pinned_for_state(self, entry_bytes: int, count: int) -> None:
-        if entry_bytes > 0 and count > 0:
-            self._raw.reserve_pinned_for_state(entry_bytes, count)
-
     def _sync_ticket(
         self,
         ticket: int,
@@ -742,7 +738,7 @@ class _MailboxHandle:
         if full_chunks > 0:
             slab = u8[: full_chunks * chunk_bytes].reshape(full_chunks, chunk_bytes)
             fetch_ids = torch.arange(full_chunks, dtype=torch.int32, device=self.device)
-            chunks = [[(wid, c * chunk_bytes, 0, chunk_bytes)] for c in range(full_chunks)]
+            chunks = [(wid, c * chunk_bytes, chunk_bytes) for c in range(full_chunks)]
             tag = (
                 stager.register_chunked_batch(chunk_bytes, chunks, (buf, slab, *keep_alive))
                 if stager is not None
@@ -760,7 +756,7 @@ class _MailboxHandle:
             )
             tag = (
                 stager.register_chunked_batch(
-                    padded, [[(wid, src_off, 0, rem)]], (buf, tail_slab, *keep_alive)
+                    padded, [(wid, src_off, rem)], (buf, tail_slab, *keep_alive)
                 )
                 if stager is not None
                 else 0

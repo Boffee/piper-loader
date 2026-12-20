@@ -17,7 +17,7 @@
 //!   and mutable, non-discardable runtime state (`EntryBacking::State`). Live
 //!   state entries may demote `pinned -> pageable` under pressure (displacing
 //!   discardable weights from `pageable` first), but are NEVER silently dropped
-//!   by eviction, `set_budgets()`, `reserve_pinned_*()`, or `clear_idle()`.
+//!   by eviction, `set_budgets()`, `reserve_pinned_for()`, or `clear_idle()`.
 //! - `cool_entries()` zeroes `freq` without evicting bytes, allowing VRAM-resident
 //!   copies or preserved state to stay warm when RAM has headroom while demoting
 //!   or evicting immediately on Step 1 under pressure.
@@ -260,18 +260,25 @@ impl Drop for EntryReadPin<'_> {
     }
 }
 
+struct ReclaimablePinned {
+    entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64, bool)>>,
+    spans: HashMap<usize, Vec<ChunkSpan>>,
+}
+
 /// Pure host RAM cache state machine: `pinned` + `pageable` `TierCache`s,
 /// unified entry registry (read-only weights + mutable non-discardable state)
 /// with exact 3-bit decaying frequency counters, and frequency-gated LRU
 /// admission/demotion.
 pub(super) struct RamCache {
     next_id: u64,
+    next_state_res_id: u64,
     lru_seq: u64,
     bytes_since_decay: u64,
     registry: HashMap<EntryId, RegisteredEntry>,
     cached: HashMap<EntryId, CachedEntry>,
     pinned: TierCache,
     pageable: TierCache,
+    state_reservations: HashMap<u64, (usize, usize)>,
     state_used_bytes: usize,
     num_state_entries: usize,
     pinned_hits: u64,
@@ -285,12 +292,14 @@ impl RamCache {
     pub(super) fn new(cfg: &HostStoreConfig, aligned_chunk_bytes: usize) -> Self {
         Self {
             next_id: 1,
+            next_state_res_id: 1,
             lru_seq: 1,
             bytes_since_decay: 0,
             registry: HashMap::new(),
             cached: HashMap::new(),
             pinned: TierCache::new(true, cfg.max_pinned_bytes, aligned_chunk_bytes),
             pageable: TierCache::new(false, cfg.max_pageable_bytes, aligned_chunk_bytes),
+            state_reservations: HashMap::new(),
             state_used_bytes: 0,
             num_state_entries: 0,
             pinned_hits: 0,
@@ -298,6 +307,22 @@ impl RamCache {
             disk_reads: 0,
             promotions: 0,
             demotions: 0,
+        }
+    }
+
+    pub(super) fn alloc_state_res_id(&mut self) -> u64 {
+        let id = self.next_state_res_id;
+        self.next_state_res_id += 1;
+        id
+    }
+
+    pub(super) fn set_state_reservation(&mut self, res_id: u64, entry_bytes: usize, count: usize) {
+        if entry_bytes == 0 || count == 0 {
+            self.state_reservations.remove(&res_id);
+            return;
+        }
+        if let Some(aligned) = checked_align_span(entry_bytes) {
+            self.state_reservations.insert(res_id, (aligned, count));
         }
     }
 
@@ -324,11 +349,11 @@ impl RamCache {
         self.pinned.arena.reset_growth_ceiling();
     }
 
-    /// Plan the next pinned slab capacity needed to pack all unique registered `ids`
-    /// without disturbing active (`freq > 0`) entries or dropping non-discardable state.
-    pub(super) fn next_reserve_pinned_cap(&mut self, ids: &[EntryId]) -> Option<usize> {
+    /// Build sorted descending `(aligned_size, count)` pinned demand covering unique uncached
+    /// `ids` plus all active unpopulated `HostStateMap` reservations.
+    fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<(usize, usize)>, HashSet<EntryId>) {
         let mut seen = HashSet::with_capacity(ids.len());
-        let mut uncached: Vec<usize> = Vec::new();
+        let mut demand_map: HashMap<usize, usize> = HashMap::new();
         for &id in ids {
             if !seen.insert(id) {
                 continue;
@@ -349,135 +374,238 @@ impl RamCache {
             {
                 continue;
             }
-            uncached.push(aligned);
+            *demand_map.entry(aligned).or_default() += 1;
         }
-        self.next_reserve_pinned_cap_for_sizes(&uncached, &seen, ids)
+        if !self.state_reservations.is_empty() {
+            let mut live_by_owner: HashMap<u64, usize> = HashMap::new();
+            for (&id, entry) in &self.cached {
+                if entry.tier == RamTier::Pinned
+                    && entry.is_state
+                    && let Some(reg) = self.registry.get(&id)
+                    && reg.state_owner != 0
+                {
+                    *live_by_owner.entry(reg.state_owner).or_default() += 1;
+                }
+            }
+            for (&res_id, &(aligned, max_count)) in &self.state_reservations {
+                let live = live_by_owner.get(&res_id).copied().unwrap_or(0);
+                let unpopulated = max_count.saturating_sub(live);
+                if unpopulated > 0 {
+                    let entry = demand_map.entry(aligned).or_default();
+                    *entry = entry.saturating_add(unpopulated);
+                }
+            }
+        }
+        let mut demand: Vec<(usize, usize)> = demand_map.into_iter().collect();
+        demand.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        (demand, seen)
     }
 
-    /// Plan the next pinned slab capacity needed to pack `count` entries of `entry_bytes`
-    /// (clamped to `max_pinned_bytes`), used by offloaded `StateCache.load()` so pinned
-    /// slabs exist before CUDA/HIP Graph capture begins.
-    pub(super) fn next_reserve_pinned_cap_for_state(
-        &mut self,
-        entry_bytes: usize,
-        count: usize,
-    ) -> Option<usize> {
-        if entry_bytes == 0 || count == 0 {
-            return None;
-        }
-        let aligned = checked_align_span(entry_bytes)?;
-        let max_pinned = self.pinned.arena.max_bytes();
-        if aligned > max_pinned {
-            return None;
-        }
-        let capped = count.min(max_pinned / aligned);
-        if capped == 0 {
-            return None;
-        }
-        let uncached = vec![aligned; capped];
-        let empty = HashSet::new();
-        self.next_reserve_pinned_cap_for_sizes(&uncached, &empty, &[])
+    pub(super) fn has_state_reservations(&self) -> bool {
+        !self.state_reservations.is_empty()
     }
 
-    fn next_reserve_pinned_cap_for_sizes(
+    pub(super) fn trim_excess_empty_pinned(&mut self) {
+        if self.state_reservations.is_empty() {
+            self.pinned.trim_empty();
+            return;
+        }
+        let (demand, _) = self.collect_pinned_demand(&[]);
+        self.pinned
+            .arena
+            .trim_excess_empty_chunks(&demand, &mut self.pinned.retired);
+    }
+
+    fn collect_reclaimable_pinned(
         &mut self,
-        uncached: &[usize],
         exclude_set: &HashSet<EntryId>,
-        exclude_slice: &[EntryId],
-    ) -> Option<usize> {
-        if uncached.is_empty() {
-            return None;
-        }
-        let can_demote_state = self.pageable.arena.max_bytes() > 0;
-        let mut reclaimable_entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64)>> =
-            HashMap::new();
+        pageable_state_cap: usize,
+    ) -> ReclaimablePinned {
+        let mut entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64, bool)>> = HashMap::new();
+        let mut cooled_state_candidates: Vec<(u64, usize, ChunkSpan)> = Vec::new();
+        let mut spans: HashMap<usize, Vec<ChunkSpan>> = HashMap::new();
         for (&id, entry) in &mut self.cached {
             if entry.tier != RamTier::Pinned || exclude_set.contains(&id) {
                 continue;
             }
-            let is_live_state = entry.is_state && self.registry.contains_key(&id);
-            if is_live_state
-                && (!can_demote_state || entry.span.alloc_len() > self.pageable.arena.max_bytes())
+            let reg = self.registry.get(&id);
+            // Active `HostStateMap` reservations already count their own pinned entries
+            // as live in `collect_pinned_demand`; never treat them as reclaimable or
+            // demotable here (unloaded `preserve=True` state has no active reservation).
+            if entry.is_state
+                && reg.is_some_and(|r| {
+                    r.state_owner != 0 && self.state_reservations.contains_key(&r.state_owner)
+                })
             {
                 continue;
             }
-            if self.registry.get(&id).map_or(0, |r| r.freq) == 0
-                && entry.active_readers == 0
-                && entry.is_idle().unwrap_or(false)
+            if reg.map_or(0, |r| r.freq) != 0
+                || entry.active_readers != 0
+                || !entry.is_idle().unwrap_or(false)
             {
-                reclaimable_entries
-                    .entry(entry.span.chunk_idx())
-                    .or_default()
-                    .push((id, entry.span, entry.lru_gen));
+                continue;
+            }
+            let is_live_state = entry.is_state && reg.is_some();
+            let cidx = entry.span.chunk_idx();
+            entries
+                .entry(cidx)
+                .or_default()
+                .push((id, entry.span, entry.lru_gen, is_live_state));
+            if is_live_state {
+                cooled_state_candidates.push((entry.lru_gen, cidx, entry.span));
+            } else {
+                spans.entry(cidx).or_default().push(entry.span);
             }
         }
-        let mut reclaimable_spans: HashMap<usize, Vec<ChunkSpan>> = reclaimable_entries
-            .iter()
-            .map(|(&cidx, items)| (cidx, items.iter().map(|&(_, span, _)| span).collect()))
-            .collect();
+        // Only count as many oldest cooled state spans as `pageable` can actually absorb.
+        cooled_state_candidates.sort_unstable_by_key(|&(lru_gen, cidx, _)| (lru_gen, cidx));
+        let mut state_cap_rem = pageable_state_cap;
+        for (_, cidx, span) in cooled_state_candidates {
+            if span.alloc_len() <= state_cap_rem {
+                state_cap_rem -= span.alloc_len();
+                spans.entry(cidx).or_default().push(span);
+            }
+        }
+        ReclaimablePinned { entries, spans }
+    }
 
-        let overflow = self
+    /// Single-pass pinned slab planner for `ids` plus all active `HostStateMap` reservations.
+    ///
+    /// Reclaims cooled idle undersized slabs at most once — strictly bounded by aggregate
+    /// `pageable_capacity_for_state_demotes` — and trims undersized empty slabs only when doing
+    /// so strictly increases how much of `overflow` can be packed, returning a finite list of
+    /// slab capacities to allocate outside `cache.lock()`.
+    pub(super) fn plan_reserve_pinned_caps(&mut self, ids: &[EntryId]) -> Vec<usize> {
+        let (demand, exclude_set) = self.collect_pinned_demand(ids);
+        if demand.is_empty() {
+            return Vec::new();
+        }
+        let pageable_state_cap = self
+            .pageable_capacity_for_state_demotes(true, ids)
+            .unwrap_or(0);
+        let ReclaimablePinned {
+            entries: mut reclaimable_entries,
+            spans: mut reclaimable_spans,
+        } = self.collect_reclaimable_pinned(&exclude_set, pageable_state_cap);
+
+        let mut overflow = self
             .pinned
             .arena
-            .reserve_overflow(uncached, &reclaimable_spans);
+            .reserve_overflow(&demand, &reclaimable_spans);
         if overflow.is_empty() {
-            return None;
-        }
-        if self.pinned.arena.can_grow_after_reclaim(overflow[0], 0)
-            && let Some(cap) = self.pinned.arena.pack_new_slab_cap(&overflow)
-        {
-            return Some(cap);
+            return Vec::new();
         }
 
-        // Current headroom cannot fit the largest overflowing entry: find the largest
-        // overflowing target that fits after reclaiming undersized (`len < min_slab`) empty
-        // slabs and, only if still needed, oldest fully-cooled idle slabs.
-        let mut cooled_chunks: Vec<(u64, usize, usize)> = reclaimable_entries
+        let current_headroom = self.pinned.arena.current_headroom();
+        let (current_caps, rem_overflow) = self
+            .pinned
+            .arena
+            .pack_slab_caps_into_budget(&overflow, current_headroom);
+        if rem_overflow.is_empty() {
+            return current_caps;
+        }
+        let current_packed_bytes: usize = current_caps.iter().sum();
+        let eff_max = self.pinned.arena.effective_max_bytes();
+        let desired_headroom: usize = self
+            .pinned
+            .arena
+            .pack_slab_caps_into_budget(&overflow, eff_max)
+            .0
+            .iter()
+            .sum();
+
+        // Current headroom cannot cover all overflowing demand; check once whether reclaiming
+        // undersized empty slabs and oldest fully-cooled idle slabs (within `pageable_state_cap`)
+        // strictly increases how much of `overflow` we can pack.
+        let mut cooled_chunks: Vec<(u64, usize, usize, usize)> = reclaimable_entries
             .iter()
             .filter_map(|(&cidx, items)| {
-                let freed: usize = items.iter().fold(0usize, |acc, &(_, sp, _)| {
-                    acc.saturating_add(sp.alloc_len())
-                });
+                let mut freed = 0usize;
+                let mut state_bytes = 0usize;
+                let mut min_gen = u64::MAX;
+                for &(_, sp, g, is_state) in items {
+                    freed = freed.saturating_add(sp.alloc_len());
+                    if is_state {
+                        state_bytes = state_bytes.saturating_add(sp.alloc_len());
+                    }
+                    min_gen = min_gen.min(g);
+                }
+                if state_bytes > pageable_state_cap {
+                    return None;
+                }
                 let reclaimed = self.pinned.arena.chunk_reclaim_if_emptied(cidx, freed);
-                (reclaimed > 0).then(|| {
-                    let min_gen = items.iter().map(|&(_, _, g)| g).min().unwrap_or(0);
-                    (min_gen, cidx, reclaimed)
-                })
+                (reclaimed > 0).then_some((min_gen, cidx, reclaimed, state_bytes))
             })
             .collect();
-        cooled_chunks.sort_unstable_by_key(|&(min_gen, cidx, _)| (min_gen, cidx));
-        let Some((target, min_slab)) = overflow.iter().copied().find_map(|sz| {
-            let min_slab = ChunkArena::min_slab_bytes(sz)?;
-            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab);
-            let total_lt = cooled_chunks
+        cooled_chunks.sort_unstable_by_key(|&(min_gen, cidx, _, _)| (min_gen, cidx));
+
+        let useful_headroom_for = |arena: &ChunkArena,
+                                   overflow: &[(usize, usize)],
+                                   sz: usize,
+                                   rem_cnt: usize,
+                                   budget: usize|
+         -> Option<usize> {
+            let (caps, next_rem) = arena.pack_slab_caps_into_budget(overflow, budget);
+            let next_cnt = next_rem
                 .iter()
-                .filter(|&&(_, _, r)| r < min_slab)
-                .fold(empty_lt, |acc, &(_, _, r)| acc.saturating_add(r));
-            (total_lt > 0 && self.pinned.arena.can_grow_after_reclaim(sz, total_lt))
-                .then_some((sz, min_slab))
-        }) else {
-            return self.pinned.arena.pack_new_slab_cap(&overflow);
+                .find(|&&(s, _)| s == sz)
+                .map_or(0, |&(_, c)| c);
+            let packed: usize = caps.iter().sum();
+            (next_cnt < rem_cnt && packed > current_packed_bytes).then_some(packed)
         };
 
-        self.pinned
-            .arena
-            .trim_empty_chunks_for(target, &mut self.pinned.retired);
-        if !self.pinned.arena.can_grow_after_reclaim(target, 0) {
-            for (_, cidx, reclaimed) in cooled_chunks {
-                if reclaimed >= min_slab {
-                    continue;
+        let chosen_plan = rem_overflow.iter().find_map(|&(sz, rem_cnt)| {
+            let min_slab = ChunkArena::min_slab_bytes(sz)?;
+            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab);
+            let mut total_lt = empty_lt;
+            let mut rem_state = pageable_state_cap;
+            let mut chosen: Vec<(usize, usize)> = Vec::new();
+            if current_headroom.saturating_add(total_lt) < desired_headroom {
+                for &(_, cidx, reclaimed, st_bytes) in &cooled_chunks {
+                    if reclaimed >= min_slab || st_bytes > rem_state {
+                        continue;
+                    }
+                    rem_state -= st_bytes;
+                    total_lt = total_lt.saturating_add(reclaimed);
+                    chosen.push((cidx, reclaimed));
+                    if current_headroom.saturating_add(total_lt) >= desired_headroom {
+                        break;
+                    }
                 }
-                if self.pinned.arena.can_grow_after_reclaim(
-                    target,
-                    self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab),
-                ) {
+            }
+            if total_lt == 0 {
+                return None;
+            }
+            let achievable_headroom = current_headroom.saturating_add(total_lt).min(eff_max);
+            let useful_headroom = useful_headroom_for(
+                &self.pinned.arena,
+                &overflow,
+                sz,
+                rem_cnt,
+                achievable_headroom,
+            )?;
+            // Drop any trailing cooled chunks not needed to reach `useful_headroom`.
+            let mut trimmed_total_lt = total_lt;
+            while let Some(&(_, rec)) = chosen.last() {
+                if current_headroom.saturating_add(trimmed_total_lt - rec) >= useful_headroom {
+                    trimmed_total_lt -= rec;
+                    chosen.pop();
+                } else {
                     break;
                 }
+            }
+            let chosen_cidxs: Vec<usize> = chosen.into_iter().map(|(cidx, _)| cidx).collect();
+            Some((sz, rem_cnt, min_slab, chosen_cidxs))
+        });
+
+        if let Some((sz, rem_cnt, min_slab, chosen_chunks)) = chosen_plan {
+            let mut did_reclaim = !chosen_chunks.is_empty();
+            for cidx in chosen_chunks {
                 reclaimable_spans.remove(&cidx);
                 if let Some(items) = reclaimable_entries.remove(&cidx) {
-                    for (vid, _, _) in items {
+                    for (vid, _, _, _) in items {
                         let discardable = self.is_discardable(vid);
-                        match self.evict_pinned_to_pageable(vid, true, exclude_slice, None) {
+                        match self.evict_pinned_to_pageable(vid, true, ids, None) {
                             Ok(true) => {}
                             Ok(false) | Err(_) => {
                                 // NEVER drop non-discardable state entries.
@@ -490,15 +618,32 @@ impl RamCache {
                 }
             }
             self.compact_lru_if_needed(RamTier::Pinned);
-            self.pinned
+            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab);
+            let max_headroom = self
+                .pinned
                 .arena
-                .trim_empty_chunks_for(target, &mut self.pinned.retired);
+                .current_headroom()
+                .saturating_add(empty_lt)
+                .min(eff_max);
+            if let Some(useful_headroom) =
+                useful_headroom_for(&self.pinned.arena, &overflow, sz, rem_cnt, max_headroom)
+            {
+                self.pinned.arena.trim_empty_chunks_below_to_headroom(
+                    min_slab,
+                    useful_headroom,
+                    &mut self.pinned.retired,
+                );
+                did_reclaim = true;
+            }
+            if did_reclaim {
+                overflow = self
+                    .pinned
+                    .arena
+                    .reserve_overflow(&demand, &reclaimable_spans);
+            }
         }
-        let overflow = self
-            .pinned
-            .arena
-            .reserve_overflow(uncached, &reclaimable_spans);
-        self.pinned.arena.pack_new_slab_cap(&overflow)
+
+        self.pinned.arena.pack_all_slab_caps(&overflow)
     }
 
     /// Install an externally pinned slab, returning `Some(region)` if budget shrank concurrently.
@@ -571,6 +716,7 @@ impl RamCache {
         &mut self,
         data: &[u8],
         cooled: bool,
+        state_owner: u64,
         allow_new_pinned: bool,
         gpu_api_allowed: bool,
         exclude: &[EntryId],
@@ -597,7 +743,11 @@ impl RamCache {
             CacheStep::NeedPinnedChunk(cap) => return Ok(CacheStep::NeedPinnedChunk(cap)),
             CacheStep::Done((tier, span)) => (tier, span),
         };
-        let id = self.register(RegisteredEntry::new_state(nbytes, initial_freq));
+        let id = self.register(RegisteredEntry::new_state(
+            nbytes,
+            initial_freq,
+            state_owner,
+        ));
         self.write_cached_slice(id, tier, span, data);
         Ok(CacheStep::Done(id))
     }
@@ -706,6 +856,7 @@ impl RamCache {
     pub(super) fn reserve_pinned_state_write(
         &mut self,
         nbytes: usize,
+        state_owner: u64,
         exclude: &[EntryId],
     ) -> Result<Option<(EntryId, u64)>> {
         if nbytes == 0 || !self.pinned.arena.has_mapped_chunk() {
@@ -746,7 +897,14 @@ impl RamCache {
             self.pinned.arena.free(span);
             return Ok(None);
         };
-        let id = self.register(RegisteredEntry::new_state(nbytes, 1));
+        let tail = span.alloc_len().saturating_sub(nbytes);
+        if tail > 0 {
+            let dst_ptr = self.pinned.arena.mut_ptr(span);
+            // SAFETY: `span` was freshly allocated from `self.pinned.arena` (exclusively
+            // owned under `&mut self`) and `nbytes + tail == span.alloc_len()`.
+            unsafe { std::ptr::write_bytes(dst_ptr.add(nbytes), 0, tail) };
+        }
+        let id = self.register(RegisteredEntry::new_state(nbytes, 1, state_owner));
         self.register_cached_span(id, RamTier::Pinned, span, nbytes, true);
         if let Some(entry) = self.cached.get_mut(&id) {
             entry.writing = true;
@@ -765,16 +923,20 @@ impl RamCache {
     }
 
     fn demote_deleted_state(&mut self, id: EntryId) {
+        let mut untrack_len = 0usize;
+        let mut drop_now = false;
         if let Some(entry) = self.cached.get_mut(&id) {
             if entry.is_state {
                 entry.is_state = false;
-                self.num_state_entries = self.num_state_entries.saturating_sub(1);
-                self.state_used_bytes =
-                    self.state_used_bytes.saturating_sub(entry.span.alloc_len());
+                untrack_len = entry.span.alloc_len();
             }
-            if entry.is_idle_no_gpu_api() {
-                self.drop_cached(id);
-            }
+            drop_now = entry.is_idle_no_gpu_api();
+        }
+        if untrack_len > 0 {
+            self.untrack_state_accounting(untrack_len);
+        }
+        if drop_now {
+            self.drop_cached(id);
         }
     }
 
@@ -860,7 +1022,7 @@ impl RamCache {
             .registry
             .get(&id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown EntryId {}", id.0)))?;
-        if let Some(entry) = self.cached.get(&id) {
+        if let Some(entry) = self.cached.get(&id).filter(|e| !e.writing) {
             let ptr = self.tier_ref(entry.tier).arena.ptr(entry.span);
             // SAFETY: `&self` guarantees exclusive mutex access, keeping `entry`'s
             // slab live and immutable for `entry.nbytes` bytes.
@@ -878,7 +1040,11 @@ impl RamCache {
         id: EntryId,
         touch_lru: bool,
     ) -> Option<(RamTier, *const u8)> {
-        let (tier, span) = self.cached.get(&id).map(|e| (e.tier, e.span))?;
+        let (tier, span) = self
+            .cached
+            .get(&id)
+            .filter(|e| !e.writing)
+            .map(|e| (e.tier, e.span))?;
         let ptr = self.tier_ref(tier).arena.ptr(span);
         if touch_lru {
             self.touch_lru(id);
@@ -889,7 +1055,9 @@ impl RamCache {
     /// GPU-API-free cached lookup for `MailboxStager` worker reads, with optional
     /// pageable -> existing-pinned promotion on hot reads.
     ///
-    /// Records the access in the frequency scoreboard when `id` is registered.
+    /// Records the access in the frequency scoreboard and increments hit stats when
+    /// `record_stats` is `true` (pass `src_off == 0` for multi-chunk reads so one weight
+    /// counts as one logical access rather than `N_chunks` accesses).
     /// Caller must acquire an `EntryReadPin` on `Some(_)` before unlocking.
     pub(super) fn lookup_mailbox_read(
         &mut self,
@@ -897,6 +1065,7 @@ impl RamCache {
         expected_nbytes: usize,
         exclude: &[EntryId],
         only_mapped: bool,
+        record_stats: bool,
     ) -> Result<Option<MailboxReadHit>> {
         if !self.registry.contains_key(&id) {
             return Ok(None);
@@ -914,9 +1083,11 @@ impl RamCache {
             if only_mapped && mapped_dev.is_none() {
                 return Ok(None);
             }
-            self.record_access(id, expected_nbytes);
+            if record_stats {
+                self.record_access(id, expected_nbytes);
+                self.pinned_hits += 1;
+            }
             self.touch_lru(id);
-            self.pinned_hits += 1;
             return Ok(Some(match mapped_dev {
                 Some(dev_ptr) => MailboxReadHit::MappedPinned { dev_ptr },
                 None => MailboxReadHit::HostCopy {
@@ -927,7 +1098,10 @@ impl RamCache {
         if only_mapped && !self.pinned.arena.has_mapped_chunk() {
             return Ok(None);
         }
-        let next_freq = self.freq_of(id).saturating_add(1).min(MAX_FREQ);
+        let next_freq = self
+            .freq_of(id)
+            .saturating_add(u8::from(record_stats))
+            .min(MAX_FREQ);
         let mut prom_exclude = Vec::with_capacity(exclude.len() + 1);
         prom_exclude.extend_from_slice(exclude);
         if !prom_exclude.contains(&id) {
@@ -940,8 +1114,10 @@ impl RamCache {
                 if only_mapped && mapped_dev.is_none() {
                     return Ok(None);
                 }
-                self.record_access(id, expected_nbytes);
-                self.pageable_hits += 1;
+                if record_stats {
+                    self.record_access(id, expected_nbytes);
+                    self.pageable_hits += 1;
+                }
                 return Ok(Some(match mapped_dev {
                     Some(dev_ptr) => MailboxReadHit::MappedPinned { dev_ptr },
                     None => MailboxReadHit::HostCopy { host_ptr },
@@ -951,11 +1127,15 @@ impl RamCache {
                 if only_mapped {
                     return Ok(None);
                 }
-                self.record_access(id, expected_nbytes);
+                if record_stats {
+                    self.record_access(id, expected_nbytes);
+                }
                 self.touch_lru(id);
             }
         }
-        self.pageable_hits += 1;
+        if record_stats {
+            self.pageable_hits += 1;
+        }
         Ok(Some(MailboxReadHit::HostCopy {
             host_ptr: self.pageable.arena.ptr(span),
         }))
@@ -1216,7 +1396,7 @@ impl RamCache {
                 }
             }
         }
-        self.pinned.trim_empty();
+        self.trim_excess_empty_pinned();
         self.pageable.trim_empty();
         self.compact_lru_if_needed(RamTier::Pinned);
         self.compact_lru_if_needed(RamTier::Pageable);
@@ -1247,8 +1427,8 @@ impl RamCache {
                 reg.freq = 0;
             }
         }
-        self.pinned.trim_empty();
         self.pinned.arena.reset_growth_ceiling();
+        self.trim_excess_empty_pinned();
         self.pageable.trim_empty();
         self.compact_lru_if_needed(RamTier::Pinned);
         self.compact_lru_if_needed(RamTier::Pageable);
@@ -1356,16 +1536,24 @@ impl RamCache {
         });
     }
 
+    #[inline]
+    fn untrack_state_accounting(&mut self, alloc_len: usize) {
+        self.num_state_entries = self.num_state_entries.saturating_sub(1);
+        self.state_used_bytes = self.state_used_bytes.saturating_sub(alloc_len);
+    }
+
+    fn remove_cached_entry(&mut self, id: EntryId) -> Option<CachedEntry> {
+        let entry = self.cached.remove(&id)?;
+        if entry.is_state {
+            self.untrack_state_accounting(entry.span.alloc_len());
+        }
+        self.tier_mut(entry.tier).remove_live();
+        Some(entry)
+    }
+
     fn drop_cached(&mut self, id: EntryId) {
-        if let Some(entry) = self.cached.remove(&id) {
-            if entry.is_state {
-                self.num_state_entries = self.num_state_entries.saturating_sub(1);
-                self.state_used_bytes =
-                    self.state_used_bytes.saturating_sub(entry.span.alloc_len());
-            }
-            let tier = self.tier_mut(entry.tier);
-            tier.arena.free(entry.span);
-            tier.remove_live();
+        if let Some(entry) = self.remove_cached_entry(id) {
+            self.tier_mut(entry.tier).arena.free(entry.span);
         }
     }
 
@@ -1384,8 +1572,7 @@ impl RamCache {
         if let Some(old) = prev
             && old.is_state
         {
-            self.num_state_entries = self.num_state_entries.saturating_sub(1);
-            self.state_used_bytes = self.state_used_bytes.saturating_sub(old.span.alloc_len());
+            self.untrack_state_accounting(old.span.alloc_len());
         }
         if is_state {
             self.num_state_entries += 1;
@@ -1395,7 +1582,8 @@ impl RamCache {
         self.compact_lru_if_needed(tier);
     }
 
-    /// Copy `src` into freshly allocated `(tier, span)` and register `id` in `tier`.
+    /// Copy `src` into freshly allocated `(tier, span)`, zero-fill any sub-page alignment tail
+    /// (preventing stale recycled span bytes from leaking on direct mapped reads), and register `id`.
     fn write_cached_slice(
         &mut self,
         id: EntryId,
@@ -1406,13 +1594,20 @@ impl RamCache {
         let is_state = !self.is_discardable(id);
         let dst_ptr = self.tier_mut(tier).arena.mut_ptr(span);
         // SAFETY: `&mut self` and `src: &[u8]` are provably disjoint by Rust's borrow checker,
-        // and `span` was freshly allocated for at least `src.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len()) };
+        // and `span` was freshly allocated for `span.alloc_len() >= src.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+            let tail = span.alloc_len().saturating_sub(src.len());
+            if tail > 0 {
+                std::ptr::write_bytes(dst_ptr.add(src.len()), 0, tail);
+            }
+        }
         self.register_cached_span(id, tier, span, src.len(), is_state);
         dst_ptr as *const u8
     }
 
-    /// Copy `nbytes` across disjoint tiers (`src_tier != dst_tier`) and register `id` in `dst_tier`.
+    /// Copy `nbytes` across disjoint tiers (`src_tier != dst_tier`), zero-fill any sub-page tail,
+    /// and register `id` in `dst_tier`.
     #[allow(clippy::too_many_arguments)]
     fn copy_cached_between_tiers(
         &mut self,
@@ -1431,8 +1626,14 @@ impl RamCache {
         let src_ptr = self.tier_ref(src_tier).arena.ptr(src_span);
         let dst_ptr = self.tier_mut(dst_tier).arena.mut_ptr(dst_span);
         // SAFETY: `src_tier != dst_tier` guarantees `src_span` and `dst_span` live in
-        // disjoint arenas, both valid for at least `nbytes` bytes under `&mut self`.
-        unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, nbytes) };
+        // disjoint arenas, valid for `nbytes` and `dst_span.alloc_len() >= nbytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, nbytes);
+            let tail = dst_span.alloc_len().saturating_sub(nbytes);
+            if tail > 0 {
+                std::ptr::write_bytes(dst_ptr.add(nbytes), 0, tail);
+            }
+        }
         self.register_cached_span(id, dst_tier, dst_span, nbytes, is_state);
         dst_ptr as *const u8
     }
@@ -1957,18 +2158,10 @@ impl RamCache {
                     CacheStep::Done(Some(sp)) => sp,
                     CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => return Ok(false),
                 };
-            let Some(entry) = self.cached.remove(&victim_id) else {
+            let Some(entry) = self.remove_cached_entry(victim_id) else {
                 self.pageable.arena.free(pageable_span);
                 return Ok(true);
             };
-            // `entry` was removed temporarily for `copy_cached_between_tiers`; adjust state
-            // counters cleanly because `register_cached_span` will re-add them.
-            if entry.is_state {
-                self.num_state_entries = self.num_state_entries.saturating_sub(1);
-                self.state_used_bytes =
-                    self.state_used_bytes.saturating_sub(entry.span.alloc_len());
-            }
-            self.pinned.remove_live();
             self.copy_cached_between_tiers(
                 victim_id,
                 RamTier::Pinned,
@@ -2026,17 +2219,12 @@ impl RamCache {
         } else {
             None
         };
-        let Some(entry) = self.cached.remove(&victim_id) else {
+        let Some(entry) = self.remove_cached_entry(victim_id) else {
             if let Some(span) = demote_span {
                 self.pageable.arena.free(span);
             }
             return Ok(true);
         };
-        if entry.is_state {
-            self.num_state_entries = self.num_state_entries.saturating_sub(1);
-            self.state_used_bytes = self.state_used_bytes.saturating_sub(entry.span.alloc_len());
-        }
-        self.pinned.remove_live();
         if let Some(pageable_span) = demote_span {
             self.copy_cached_between_tiers(
                 victim_id,

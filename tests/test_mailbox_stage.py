@@ -105,8 +105,8 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     assert stager.device_id == 0
     keep_obj = torch.zeros((16,), dtype=torch.uint8)
     weak_keep = weakref.ref(keep_obj)
-    chunks = [[(w_a0, c * chunk_bytes, 0, chunk_bytes)] for c in range(2)] + [
-        [(w_a1, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)
+    chunks = [(w_a0, c * chunk_bytes, chunk_bytes) for c in range(2)] + [
+        (w_a1, c * chunk_bytes, chunk_bytes) for c in range(4)
     ]
     tag = stager.register_chunked_batch(chunk_bytes, chunks, [keep_obj])
     ptrs = [int(dst0.data_ptr()) + c * chunk_bytes for c in range(2)] + [
@@ -226,6 +226,10 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
 # --- Live CUDA / ROCm Hardware Graph Tests ----------------------------------
 
 
+def _ptr_i64(ptr_u64: int) -> int:
+    return ptr_u64 - (1 << 64) if ptr_u64 >= (1 << 63) else ptr_u64
+
+
 def _replay_and_check(
     graph: torch.cuda.CUDAGraph,
     stager: _core.MailboxStager,
@@ -308,14 +312,14 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
     chunk_bytes = 256 * 1024  # 4 chunks per 1 MiB layer
     specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
     stager = _core.MailboxStager(host._raw, 2, 16, 1, [chunk_bytes], 4, False, 0)
-    ring_ptr = torch.tensor([stager.ring_device_ptr], dtype=torch.int64, device=device)
+    ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_ptr)], dtype=torch.int64, device=device)
     mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
     fetch_ids = torch.arange(4, dtype=torch.int32, device=device)
     num_ops = torch.tensor([4], dtype=torch.int32, device=device)
     tags = [
         stager.register_chunked_batch(
             chunk_bytes,
-            [[(wid, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)],
+            [(wid, c * chunk_bytes, chunk_bytes) for c in range(4)],
             [ring_ptr, mb.state, mb.scratch_ptrs, fetch_ids, num_ops, *slots],
         )
         for wid in wids
@@ -365,7 +369,7 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
     wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
     specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
     stager = _core.MailboxStager(host._raw, 2, 16, 1, [expert_bytes], 8, False, 0)
-    ring_ptr = torch.tensor([stager.ring_device_ptr], dtype=torch.int64, device=device)
+    ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_ptr)], dtype=torch.int64, device=device)
     mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
     tag = stager.register_indexed_weights([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
 

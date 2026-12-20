@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use piper_loader_core::{
-    ChunkSpanSpec, DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS,
-    DynamicGpuRuntime, EntryBacking, EntryId, FakeGpuRuntime, GpuBackendKind, GpuRuntime,
-    HostStateMap, HostStore, HostStoreConfig, LoaderError, MailboxConfig, MailboxStager,
-    MailboxTargetSpec, MappedHostBuffer, PackedField, PackedFieldSource, RowStore, RowStoreConfig,
-    SafetensorsIndex, SliceLayout, StreamHandle, TensorSlice, default_ram_budgets,
+    DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, DynamicGpuRuntime,
+    EntryBacking, EntryId, FakeGpuRuntime, GpuBackendKind, GpuRuntime, HostStateMap, HostStore,
+    HostStoreConfig, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec,
+    MappedHostBuffer, PackedField, PackedFieldSource, RowStore, RowStoreConfig, SafetensorsIndex,
+    SliceLayout, StreamHandle, TensorSlice, default_ram_budgets,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -881,11 +881,6 @@ impl PyHostStore {
         py.detach(move || host.reserve_pinned_for(&ids));
     }
 
-    fn reserve_pinned_for_state(&self, py: Python<'_>, entry_bytes: usize, count: usize) {
-        let host = self.inner.clone();
-        py.detach(move || host.reserve_pinned_for_state(entry_bytes, count));
-    }
-
     fn entry_nbytes(&self, entry_id: u64) -> PyResult<usize> {
         self.inner
             .entry_nbytes(EntryId(entry_id))
@@ -1029,6 +1024,11 @@ impl PyHostStateMap {
         self.inner.live_item_ids()
     }
 
+    fn set_pinned_reservation(&self, py: Python<'_>, count: usize) {
+        let map = Arc::clone(&self.inner);
+        py.detach(move || map.set_pinned_reservation(count));
+    }
+
     #[pyo3(signature = (item_ids, ptr, nbytes, cooled = false))]
     fn put_batch_ptr(
         &self,
@@ -1039,19 +1039,10 @@ impl PyHostStateMap {
         cooled: bool,
     ) -> PyResult<Vec<usize>> {
         let entry_bytes = self.inner.entry_bytes();
-        let expected = item_ids
-            .len()
-            .checked_mul(entry_bytes)
-            .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
-        if nbytes != expected {
-            return Err(PyValueError::new_err(format!(
-                "put_batch_ptr nbytes ({nbytes}) != len(item_ids) * entry_bytes ({expected})"
-            )));
-        }
-        validate_host_ptr_range(ptr, nbytes)?;
+        validate_state_batch(entry_bytes, item_ids.len(), ptr, nbytes, "put_batch_ptr")?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<usize>, LoaderError> {
-            // SAFETY: `validate_host_ptr_range` verified bounds; caller keeps CPU buffer alive.
+            // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buf = unsafe { host_slice_ref(ptr, nbytes) };
             let mut newly_inserted = Vec::new();
             for (idx, item_id) in item_ids.into_iter().enumerate() {
@@ -1078,56 +1069,21 @@ impl PyHostStateMap {
         dst_nbytes: usize,
     ) -> PyResult<Vec<bool>> {
         let entry_bytes = self.inner.entry_bytes();
-        let expected = item_ids
-            .len()
-            .checked_mul(entry_bytes)
-            .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
-        if dst_nbytes != expected {
-            return Err(PyValueError::new_err(format!(
-                "read_batch_ptr dst_nbytes ({dst_nbytes}) != len(item_ids) * entry_bytes ({expected})"
-            )));
-        }
-        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
+        validate_state_batch(
+            entry_bytes,
+            item_ids.len(),
+            dst_ptr,
+            dst_nbytes,
+            "read_batch_ptr",
+        )?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<bool>, LoaderError> {
-            // SAFETY: `validate_host_ptr_range` verified bounds; caller keeps CPU buffer alive.
+            // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buf = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
             let mut present = Vec::with_capacity(item_ids.len());
             for (idx, item_id) in item_ids.into_iter().enumerate() {
                 let off = idx * entry_bytes;
                 present.push(map.read_bytes_into(item_id, &mut buf[off..off + entry_bytes])?);
-            }
-            Ok(present)
-        })
-        .map_err(to_py_err)
-    }
-
-    fn take_batch_ptr(
-        &self,
-        py: Python<'_>,
-        item_ids: Vec<usize>,
-        dst_ptr: usize,
-        dst_nbytes: usize,
-    ) -> PyResult<Vec<bool>> {
-        let entry_bytes = self.inner.entry_bytes();
-        let expected = item_ids
-            .len()
-            .checked_mul(entry_bytes)
-            .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
-        if dst_nbytes != expected {
-            return Err(PyValueError::new_err(format!(
-                "take_batch_ptr dst_nbytes ({dst_nbytes}) != len(item_ids) * entry_bytes ({expected})"
-            )));
-        }
-        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
-        let map = Arc::clone(&self.inner);
-        py.detach(move || -> Result<Vec<bool>, LoaderError> {
-            // SAFETY: `validate_host_ptr_range` verified bounds; caller keeps CPU buffer alive.
-            let buf = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            let mut present = Vec::with_capacity(item_ids.len());
-            for (idx, item_id) in item_ids.into_iter().enumerate() {
-                let off = idx * entry_bytes;
-                present.push(map.take_bytes_into(item_id, &mut buf[off..off + entry_bytes])?);
             }
             Ok(present)
         })
@@ -1144,9 +1100,9 @@ impl PyHostStateMap {
         py.detach(move || map.cool_all());
     }
 
-    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+    fn clear(&self, py: Python<'_>) {
         let map = Arc::clone(&self.inner);
-        py.detach(move || map.clear()).map_err(to_py_err)
+        py.detach(move || map.clear());
     }
 }
 
@@ -1232,6 +1188,24 @@ fn validate_host_ptr_range(ptr: usize, nbytes: usize) -> PyResult<()> {
         ));
     }
     Ok(())
+}
+
+fn validate_state_batch(
+    entry_bytes: usize,
+    num_items: usize,
+    ptr: usize,
+    nbytes: usize,
+    op: &str,
+) -> PyResult<()> {
+    let expected = num_items
+        .checked_mul(entry_bytes)
+        .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
+    if nbytes != expected {
+        return Err(PyValueError::new_err(format!(
+            "{op} nbytes ({nbytes}) != len(item_ids) * entry_bytes ({expected})"
+        )));
+    }
+    validate_host_ptr_range(ptr, nbytes)
 }
 
 /// Construct a shared byte slice from a validated non-null, non-wrapping raw host pointer.
@@ -1354,8 +1328,6 @@ impl PyRowStore {
 
 // --- Bidirectional HostMailbox Stager ---------------------------------------
 
-type PyChunkSpec = Vec<(u64, usize, usize, usize)>;
-
 #[pyclass(name = "MailboxStager")]
 struct PyMailboxStager {
     inner: Arc<MailboxStager>,
@@ -1475,16 +1447,6 @@ impl PyMailboxStager {
     }
 
     #[getter]
-    fn ring_host_ptr(&self) -> usize {
-        self.inner.ring_host_ptr()
-    }
-
-    #[getter]
-    fn ring_bytes(&self) -> usize {
-        self.inner.ring_bytes()
-    }
-
-    #[getter]
     fn device_id(&self) -> i32 {
         self.inner.device_id()
     }
@@ -1526,17 +1488,12 @@ impl PyMailboxStager {
     fn register_chunked_batch(
         &self,
         chunk_bytes: usize,
-        chunks: Vec<PyChunkSpec>,
+        chunks: Vec<(u64, usize, usize)>,
         keep_alive: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<i32> {
-        let specs: Vec<ChunkSpanSpec> = chunks
+        let specs: Vec<(EntryId, usize, usize)> = chunks
             .into_iter()
-            .map(|ranges| ChunkSpanSpec {
-                ranges: ranges
-                    .into_iter()
-                    .map(|(eid, src_off, dst_off, len)| (EntryId(eid), src_off, dst_off, len))
-                    .collect(),
-            })
+            .map(|(eid, src_off, len)| (EntryId(eid), src_off, len))
             .collect();
         let tag = self
             .inner

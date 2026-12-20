@@ -22,11 +22,11 @@
 //!   then sets `stop = true` and joins the worker before releasing `MappedHostBuffer`s. If
 //!   `device_synchronize` fails, mapped buffers are intentionally leaked rather than UAF'd.
 
+mod sim;
 mod state_map;
 mod wire;
 mod worker;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -46,7 +46,7 @@ pub use self::wire::{
 use self::worker::{DONE_SLEEP, SPIN_DONE_ITERS, SharedState, TargetKind, worker_loop};
 use super::{EntryId, HostStore};
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, GpuBackendKind, GpuRuntime, MappedHostBuffer};
+use crate::gpu_ffi::{DeviceGuard, GpuRuntime, MappedHostBuffer};
 use crate::row_store::RowStore;
 
 /// Configuration for creating a [`MailboxStager`].
@@ -63,12 +63,6 @@ pub struct MailboxConfig {
     pub enable_evict: bool,
 }
 
-/// One chunk specification for [`MailboxTargetSpec::ChunkedBatch`].
-#[derive(Debug, Clone)]
-pub struct ChunkSpanSpec {
-    pub ranges: Vec<(EntryId, usize, usize, usize)>, // (entry_id, src_off, dst_off, len)
-}
-
 /// Target descriptor registered under an integer `tag` on a [`MailboxStager`].
 pub enum MailboxTargetSpec {
     /// `offload_slices`: 1..=16 slabs, per-slab `Vec<EntryId>` indexed by `item_id`.
@@ -76,10 +70,11 @@ pub enum MailboxTargetSpec {
         slab_entry_ids: Vec<Vec<EntryId>>,
         slab_slot_bytes: Vec<usize>,
     },
-    /// `offload_blocks` / adapters: 1 slab of `chunk_bytes`, `fetch_items[i]` indexes `chunks`.
+    /// `offload_blocks` / adapters: 1 slab of `chunk_bytes`, `fetch_items[i]` indexes
+    /// `(entry_id, src_offset, len)` placed at byte 0 of the chunk (tail zero-filled).
     ChunkedBatch {
         chunk_bytes: usize,
-        chunks: Vec<ChunkSpanSpec>,
+        chunks: Vec<(EntryId, usize, usize)>,
     },
     /// `offload_tables`: 1..=16 fields of a `RowStore` table, `fetch_items[i]` is `dim=0` row ID.
     RowTable {
@@ -97,7 +92,6 @@ struct StagerInner {
     ring_buf: Option<Arc<MappedHostBuffer>>,
     bounce_fetch_buf: Option<Arc<MappedHostBuffer>>,
     bounce_evict_buf: Option<Arc<MappedHostBuffer>>,
-    keep_alive: Vec<Box<dyn Any + Send>>,
     next_tag: i32,
     sim_seq: i64,
 }
@@ -109,8 +103,6 @@ pub struct MailboxStager {
     runtime: Arc<dyn GpuRuntime>,
     device_id: i32,
     ring_device_ptr: u64,
-    ring_host_ptr: usize,
-    ring_bytes: usize,
     shared: Arc<SharedState>,
     inner: Mutex<StagerInner>,
 }
@@ -212,8 +204,6 @@ impl MailboxStager {
             runtime,
             device_id: dev,
             ring_device_ptr,
-            ring_host_ptr,
-            ring_bytes,
             shared,
             inner: Mutex::new(StagerInner {
                 closed: false,
@@ -221,7 +211,6 @@ impl MailboxStager {
                 ring_buf: Some(Arc::new(ring_buf)),
                 bounce_fetch_buf: Some(Arc::new(bounce_fetch_buf)),
                 bounce_evict_buf: bounce_evict_buf.map(Arc::new),
-                keep_alive: Vec::new(),
                 next_tag: 1,
                 sim_seq: 1,
             }),
@@ -231,16 +220,6 @@ impl MailboxStager {
     #[must_use]
     pub const fn ring_device_ptr(&self) -> u64 {
         self.ring_device_ptr
-    }
-
-    #[must_use]
-    pub const fn ring_host_ptr(&self) -> usize {
-        self.ring_host_ptr
-    }
-
-    #[must_use]
-    pub const fn ring_bytes(&self) -> usize {
-        self.ring_bytes
     }
 
     #[must_use]
@@ -296,16 +275,6 @@ impl MailboxStager {
             }
         }
         self.check_error()
-    }
-
-    /// Retain an arbitrary object until [`close`] finishes synchronizing GPU work.
-    pub fn retain_object(&self, obj: Box<dyn Any + Send>) -> Result<()> {
-        let mut inner = self.inner.lock();
-        if inner.closed {
-            return Err(LoaderError::State("MailboxStager is closed".into()));
-        }
-        inner.keep_alive.push(obj);
-        Ok(())
     }
 
     /// Register a target under a fresh monotonic positive `tag` (`1, 2, ...`).
@@ -427,304 +396,8 @@ impl MailboxStager {
         Ok(tag)
     }
 
-    fn validate_sim_exchange(
-        &self,
-        tag: i32,
-        fetch_items: &[i32],
-        evict_items: &[i32],
-        slab_copy_bytes: &[usize],
-        fetch_dst_ptrs: &[Vec<usize>],
-        evict_src_ptrs: &[Vec<usize>],
-    ) -> Result<()> {
-        if self.runtime.backend() != GpuBackendKind::Fake {
-            return Err(LoaderError::InvalidArgument(
-                "simulate_gpu_exchange is only supported on FakeGpuRuntime".into(),
-            ));
-        }
-        self.check_error()?;
-        let num_slabs = slab_copy_bytes.len();
-        if num_slabs == 0 || num_slabs > self.shared.max_slabs {
-            return Err(LoaderError::InvalidArgument(format!(
-                "invalid num_slabs {num_slabs}"
-            )));
-        }
-        if fetch_items.len() > self.shared.max_items || evict_items.len() > self.shared.max_items {
-            return Err(LoaderError::InvalidArgument(
-                "simulate_gpu_exchange items exceed max_items".into(),
-            ));
-        }
-        for (label, items, ptrs) in [
-            ("fetch_dst_ptrs", fetch_items, fetch_dst_ptrs),
-            ("evict_src_ptrs", evict_items, evict_src_ptrs),
-        ] {
-            if !items.is_empty() {
-                if ptrs.len() != num_slabs {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "{label} len ({}) != num_slabs ({num_slabs})",
-                        ptrs.len()
-                    )));
-                }
-                for (s, row) in ptrs.iter().enumerate() {
-                    if row.len() != items.len() {
-                        return Err(LoaderError::InvalidArgument(format!(
-                            "{label}[{s}] len ({}) != items len ({})",
-                            row.len(),
-                            items.len()
-                        )));
-                    }
-                }
-            }
-        }
-        for (s, &nbytes) in slab_copy_bytes.iter().enumerate() {
-            let fetch_max = self
-                .shared
-                .bounce_fetch
-                .slab_strides
-                .get(s)
-                .copied()
-                .unwrap_or(0);
-            if nbytes > fetch_max {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "slab_copy_bytes[{s}] ({nbytes}) exceeds bounce fetch stride ({fetch_max})"
-                )));
-            }
-            if !evict_items.is_empty()
-                && let Some(be) = &self.shared.bounce_evict
-            {
-                let evict_max = be.slab_strides.get(s).copied().unwrap_or(0);
-                if nbytes > evict_max {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "slab_copy_bytes[{s}] ({nbytes}) exceeds bounce evict stride ({evict_max})"
-                    )));
-                }
-            }
-        }
-        if let Some(target) = self.shared.targets.lock().get(&tag).cloned() {
-            for (s, &nbytes) in slab_copy_bytes.iter().enumerate() {
-                let target_max = match target.as_ref() {
-                    TargetKind::IndexedWeights {
-                        slab_slot_bytes, ..
-                    } => slab_slot_bytes.get(s).copied().unwrap_or(0),
-                    TargetKind::ChunkedBatch { chunk_bytes, .. } => {
-                        if s == 0 {
-                            *chunk_bytes
-                        } else {
-                            0
-                        }
-                    }
-                    TargetKind::RowTable {
-                        field_aligned_strides,
-                        ..
-                    } => field_aligned_strides.get(s).copied().unwrap_or(0),
-                    TargetKind::ExclusiveState { state_map } => {
-                        if s == 0 {
-                            state_map.entry_bytes
-                        } else {
-                            0
-                        }
-                    }
-                };
-                if nbytes > target_max {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "slab_copy_bytes[{s}] ({nbytes}) exceeds registered target slab size ({target_max})"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Execute one GPU-side doorbell round-trip on CPU for deterministic `FakeGpuRuntime`
-    /// testing (exercises the real ring buffer, worker thread, zero-copy/bounce paths,
-    /// `promoted_mask`, and error latching without GPU hardware).
-    ///
-    /// # Safety
-    /// Every nonzero pointer in `fetch_dst_ptrs[s][i]` must point to a writable CPU buffer of
-    /// `slab_copy_bytes[s]` bytes, and every nonzero pointer in `evict_src_ptrs[s][i]` must
-    /// point to a readable CPU buffer of `slab_copy_bytes[s]` bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn simulate_gpu_exchange(
-        &self,
-        tag: i32,
-        fetch_items: &[i32],
-        evict_items: &[i32],
-        promoted_mask: [u64; 4],
-        slab_copy_bytes: &[usize],
-        fetch_dst_ptrs: &[Vec<usize>],
-        evict_src_ptrs: &[Vec<usize>],
-    ) -> Result<()> {
-        self.validate_sim_exchange(
-            tag,
-            fetch_items,
-            evict_items,
-            slab_copy_bytes,
-            fetch_dst_ptrs,
-            evict_src_ptrs,
-        )?;
-        let num_slabs = slab_copy_bytes.len();
-
-        let (seq, _ring_keep, _fetch_keep, _evict_keep) = {
-            let mut inner = self.inner.lock();
-            if inner.closed {
-                return Err(LoaderError::State("MailboxStager is closed".into()));
-            }
-            if self.shared.abort.load(Ordering::Acquire) {
-                return self
-                    .check_error()
-                    .and(Err(LoaderError::State("MailboxStager is aborted".into())));
-            }
-            let r = inner
-                .ring_buf
-                .as_ref()
-                .map(Arc::clone)
-                .ok_or_else(|| LoaderError::State("MailboxStager is closed".into()))?;
-            let bf = inner
-                .bounce_fetch_buf
-                .as_ref()
-                .map(Arc::clone)
-                .ok_or_else(|| LoaderError::State("MailboxStager is closed".into()))?;
-            let be = inner.bounce_evict_buf.as_ref().map(Arc::clone);
-            let s = inner.sim_seq;
-            inner.sim_seq += 1;
-            (s, r, bf, be)
-        };
-        let slot_idx = ((seq - 1) % (self.shared.num_slots as i64)) as usize;
-        let slot_gen = (seq - 1) / (self.shared.num_slots as i64);
-        let slot = self.shared.slot_view(slot_idx);
-
-        if slot_gen > 0 {
-            let free_ptr = slot.atomic_i64(MAILBOX_OFF_FREE_GEN);
-            while free_ptr.load(Ordering::Acquire) < slot_gen {
-                if self.shared.stop.load(Ordering::Acquire) {
-                    return Err(LoaderError::State(
-                        "MailboxStager closed during exchange".into(),
-                    ));
-                }
-                thread::yield_now();
-            }
-        }
-
-        // Write Cacheline 0 payload + item arrays.
-        // SAFETY: `FakeGpuRuntime` host memory is kept alive by `_ring_keep` and exclusively
-        // owned by this GPU simulator until `req_seq` is published with Release.
-        unsafe {
-            *((slot.base + MAILBOX_OFF_NUM_FETCH) as *mut i32) = fetch_items.len() as i32;
-            *((slot.base + MAILBOX_OFF_NUM_EVICT) as *mut i32) = evict_items.len() as i32;
-            *((slot.base + MAILBOX_OFF_NUM_SLABS) as *mut i32) = num_slabs as i32;
-            *((slot.base + MAILBOX_OFF_TAG) as *mut i32) = tag;
-            *((slot.base + MAILBOX_OFF_FLAGS) as *mut i32) = 0;
-            let mp = (slot.base + MAILBOX_OFF_PROMOTED_MASK) as *mut u64;
-            for (k, &word) in promoted_mask.iter().enumerate() {
-                *mp.add(k) = word;
-            }
-            if !fetch_items.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    fetch_items.as_ptr(),
-                    (slot.base + MAILBOX_OFF_FETCH_ITEMS) as *mut i32,
-                    fetch_items.len(),
-                );
-            }
-            if !evict_items.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    evict_items.as_ptr(),
-                    (slot.base + slot.off_evict_items) as *mut i32,
-                    evict_items.len(),
-                );
-            }
-        }
-
-        slot.atomic_i64(MAILBOX_OFF_REQ_SEQ)
-            .store(seq, Ordering::Release);
-
-        while slot.atomic_i64(MAILBOX_OFF_ACK_SEQ).load(Ordering::Acquire) != seq {
-            if self.shared.stop.load(Ordering::Acquire) {
-                return Err(LoaderError::State(
-                    "MailboxStager closed during exchange".into(),
-                ));
-            }
-            thread::yield_now();
-        }
-        let status = slot.atomic_i32(MAILBOX_OFF_STATUS).load(Ordering::Relaxed);
-        if status != 0 {
-            self.check_error()?;
-            return Err(LoaderError::State(format!(
-                "HostMailbox request {seq} failed with status {status}"
-            )));
-        }
-
-        // Simulate GPU D2H first, then H2D (exact same order as `exchange.py`!).
-        for (s, &nbytes) in slab_copy_bytes.iter().enumerate() {
-            if !evict_items.is_empty() {
-                let srcs = &evict_src_ptrs[s];
-                for (i, &raw_id) in evict_items.iter().enumerate() {
-                    if raw_id < 0 {
-                        continue;
-                    }
-                    // SAFETY: `dst_ptrs[s, i]` was written before `ack_seq` Release.
-                    let dst_dev = unsafe {
-                        *((slot.base + slot.off_dst_ptrs) as *const u64)
-                            .add(s * self.shared.max_items + i)
-                    };
-                    if dst_dev != 0 && srcs[i] != 0 {
-                        // SAFETY: On `FakeGpuRuntime`, `dev_ptr == host_ptr`, `_evict_keep` /
-                        // worker pin keeps `dst_dev` live for `nbytes`, and caller guarantees
-                        // `srcs[i]` is readable for `nbytes` bytes.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                srcs[i] as *const u8,
-                                dst_dev as *mut u8,
-                                nbytes,
-                            );
-                        }
-                    }
-                }
-            }
-            if !fetch_items.is_empty() {
-                let dsts = &fetch_dst_ptrs[s];
-                for (i, &raw_id) in fetch_items.iter().enumerate() {
-                    if raw_id < 0 {
-                        continue;
-                    }
-                    // SAFETY: `src_ptrs[s, i]` was written before `ack_seq` Release.
-                    let src_dev = unsafe {
-                        *((slot.base + slot.off_src_ptrs) as *const u64)
-                            .add(s * self.shared.max_items + i)
-                    };
-                    if src_dev != 0 && dsts[i] != 0 {
-                        // SAFETY: On `FakeGpuRuntime`, `dev_ptr == host_ptr`, `_fetch_keep` /
-                        // worker pin keeps `src_dev` live for `nbytes`, and caller guarantees
-                        // `dsts[i]` is writable for `nbytes` bytes.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_dev as *const u8,
-                                dsts[i] as *mut u8,
-                                nbytes,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        slot.atomic_i64(MAILBOX_OFF_DONE_SEQ)
-            .store(seq, Ordering::Release);
-        while slot
-            .atomic_i64(MAILBOX_OFF_FREE_GEN)
-            .load(Ordering::Acquire)
-            < slot_gen + 1
-        {
-            if self.shared.stop.load(Ordering::Acquire) {
-                return Err(LoaderError::State(
-                    "MailboxStager closed during exchange".into(),
-                ));
-            }
-            thread::yield_now();
-        }
-        self.check_error()
-    }
-
     /// Synchronize GPU device, stop the worker thread, and release all mapped host buffers
-    /// and retained objects (idempotent).
+    /// (idempotent).
     ///
     /// Ordering invariant:
     /// 1. `abort = true` (unblocks any in-flight GPU doorbell immediately with NACK).
@@ -733,8 +406,8 @@ impl MailboxStager {
     ///    any active `EntryReadPin` / direct-D2H reservation instead of releasing slabs under
     ///    live GPU DMA.
     /// 4. `stop = true` + `worker.join()`.
-    /// 5. Drop mapped buffers and `keep_alive` (or intentionally leak mapped buffers,
-    ///    `keep_alive`, and `Arc<SharedState>` if `device_synchronize` failed: leak-over-UAF).
+    /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` if
+    ///    `device_synchronize` failed: leak-over-UAF).
     pub fn close(&self) -> Result<()> {
         let mut inner = self.inner.lock();
         if inner.closed {
@@ -746,7 +419,6 @@ impl MailboxStager {
         let ring_buf = inner.ring_buf.take();
         let bounce_fetch_buf = inner.bounce_fetch_buf.take();
         let bounce_evict_buf = inner.bounce_evict_buf.take();
-        let keep_alive = std::mem::take(&mut inner.keep_alive);
         drop(inner);
 
         let sync_res = self.runtime.device_synchronize(self.device_id);
@@ -758,25 +430,23 @@ impl MailboxStager {
         if let Some(handle) = worker {
             let _ = handle.join();
         }
-        self.shared.targets.lock().clear();
 
         if let Err(err) = sync_res {
-            // Leak-over-UAF: GPU may still hold pointers to mapped host buffers, retained
-            // objects, or `HostStore` mapped pinned slabs if `device_synchronize` failed.
+            // Leak-over-UAF: GPU may still hold pointers to mapped host buffers, registered
+            // targets, or `HostStore` mapped pinned slabs if `device_synchronize` failed.
             std::mem::forget((
                 Arc::clone(&self.shared),
                 ring_buf,
                 bounce_fetch_buf,
                 bounce_evict_buf,
-                keep_alive,
             ));
             return Err(err);
         }
+        self.shared.targets.lock().clear();
 
         drop(ring_buf);
         drop(bounce_fetch_buf);
         drop(bounce_evict_buf);
-        drop(keep_alive);
         Ok(())
     }
 }
@@ -791,7 +461,7 @@ impl Drop for MailboxStager {
 mod tests {
     use super::super::ram_cache::EntryReadPin;
     use super::*;
-    use crate::gpu_ffi::FakeGpuRuntime;
+    use crate::gpu_ffi::{FakeGpuRuntime, StreamHandle};
     use crate::host_store::{EntryBacking, HostStoreConfig};
 
     fn make_store(pinned: usize, pageable: usize) -> (Arc<FakeGpuRuntime>, Arc<HostStore>) {
@@ -947,9 +617,9 @@ mod tests {
     fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
         let (rt, store) = make_store(8192, 0);
         rt.set_fail_host_register_mapped(true);
-        store.reserve_pinned_for_state(4096, 2);
 
         let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 8, 4096).unwrap());
+        state_map.set_pinned_reservation(2);
         let v0 = vec![0x10u8; 4096];
         let v1 = vec![0x20u8; 4096];
         let v2 = vec![0x30u8; 4096];
@@ -1014,8 +684,9 @@ mod tests {
         assert_eq!(state_map.num_entries(), 2);
         assert_eq!(state_map.live_item_ids(), vec![1, 2]);
         let mut check2 = vec![0u8; 4096];
-        assert!(state_map.take_bytes_into(2, &mut check2).unwrap());
+        assert!(state_map.read_bytes_into(2, &mut check2).unwrap());
         assert_eq!(check2, v2);
+        state_map.delete_items(&[2]);
         assert_eq!(state_map.num_entries(), 1);
 
         stager.close().unwrap();
@@ -1027,8 +698,8 @@ mod tests {
     #[test]
     fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
         let (_rt, store) = make_store(64 * 1024, 0);
-        store.reserve_pinned_for_state(4096, 4);
         let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 8, 4096).unwrap());
+        state_map.set_pinned_reservation(4);
         let stager = MailboxStager::new(
             Arc::clone(&store),
             Some(0),
@@ -1086,24 +757,13 @@ mod tests {
         assert_eq!(store.stats().pinned_hits, 1);
 
         let big = vec![0x5Au8; 6000];
-        let small = vec![0xC3u8; 512];
         let big_id = store
             .register_entry(EntryBacking::Memory(Arc::new(big.clone())))
-            .unwrap();
-        let small_id = store
-            .register_entry(EntryBacking::Memory(Arc::new(small.clone())))
             .unwrap();
         let batch_tag = stager
             .register_target(MailboxTargetSpec::ChunkedBatch {
                 chunk_bytes: 4096,
-                chunks: vec![
-                    ChunkSpanSpec {
-                        ranges: vec![(big_id, 0, 0, 4096)],
-                    },
-                    ChunkSpanSpec {
-                        ranges: vec![(big_id, 4096, 0, 1904), (small_id, 0, 1904, 512)],
-                    },
-                ],
+                chunks: vec![(big_id, 0, 4096), (big_id, 4096, 1904)],
             })
             .unwrap();
         let mut c0 = vec![0xFFu8; 4096];
@@ -1124,8 +784,7 @@ mod tests {
         }
         assert_eq!(c0, big[..4096]);
         assert_eq!(&c1[..1904], &big[4096..]);
-        assert_eq!(&c1[1904..2416], &small[..]);
-        assert!(c1[2416..].iter().all(|&b| b == 0));
+        assert!(c1[1904..].iter().all(|&b| b == 0));
 
         stager.close().unwrap();
     }
@@ -1258,5 +917,451 @@ mod tests {
         }
         store.clear_idle().unwrap();
         assert_eq!(store.stats().pinned_used_bytes, 0);
+    }
+
+    #[test]
+    fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
+        let (_rt, store) = make_store(64 * 1024, 0);
+        let map1 = Arc::new(HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap());
+        let map2 = Arc::new(HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap());
+        map1.set_pinned_reservation(2);
+        map2.set_pinned_reservation(2);
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * 4096);
+
+        // `clear_idle()` must not drop pre-reserved empty slabs while maps hold live reservations.
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().pinned_reserved_bytes, 4 * 4096);
+
+        let stager = MailboxStager::new(
+            Arc::clone(&store),
+            Some(0),
+            MailboxConfig {
+                num_slots: 2,
+                max_items: 16,
+                max_slabs: 1,
+                slab_max_bytes: vec![4096],
+                max_bounce_items: 4,
+                enable_evict: true,
+            },
+        )
+        .unwrap();
+        let tag1 = stager
+            .register_target(MailboxTargetSpec::ExclusiveState {
+                state_map: Arc::clone(&map1),
+            })
+            .unwrap();
+        let tag2 = stager
+            .register_target(MailboxTargetSpec::ExclusiveState {
+                state_map: Arc::clone(&map2),
+            })
+            .unwrap();
+
+        let p1 = vec![0x11u8; 4096];
+        let p2 = vec![0x22u8; 4096];
+        // SAFETY: `p1` and `p2` are live 4096-byte CPU buffers on `FakeGpuRuntime`.
+        unsafe {
+            stager
+                .simulate_gpu_exchange(
+                    tag1,
+                    &[],
+                    &[0, 1],
+                    [0; 4],
+                    &[4096],
+                    &[],
+                    &[vec![p1.as_ptr() as usize, p2.as_ptr() as usize]],
+                )
+                .unwrap();
+            stager
+                .simulate_gpu_exchange(
+                    tag2,
+                    &[],
+                    &[0, 1],
+                    [0; 4],
+                    &[4096],
+                    &[],
+                    &[vec![p1.as_ptr() as usize, p2.as_ptr() as usize]],
+                )
+                .unwrap();
+        }
+        assert_eq!(map1.num_entries(), 2);
+        assert_eq!(map2.num_entries(), 2);
+        stager.close().unwrap();
+
+        // Dropping both maps releases both state entries and pinned reservations cleanly.
+        drop(map1);
+        drop(map2);
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().num_state_entries, 0);
+        assert_eq!(store.stats().pinned_reserved_bytes, 0);
+    }
+
+    #[test]
+    fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero() {
+        let (_rt, store) = make_store(32 * 1024, 0);
+        // 1. Multi-chunk mapped pinned weight must only record ONE access (at src_off == 0),
+        //    not N_chunks * entry_len decay bytes.
+        let big = vec![0x42u8; 4 * 4096];
+        let big_id = store
+            .register_entry(EntryBacking::Memory(Arc::new(big.clone())))
+            .unwrap();
+        let mut scratch = vec![0u8; 4 * 4096];
+        // SAFETY: `scratch` is a live writable buffer matching `big_id`.
+        unsafe {
+            store
+                .transfer_batch_to_gpu(
+                    &[big_id],
+                    &[scratch.as_mut_ptr() as usize],
+                    StreamHandle(1),
+                    Some(0),
+                )
+                .unwrap();
+        }
+        store.sync_ticket(Some(0), 1).unwrap();
+        let hits_before = store.stats().pinned_hits;
+
+        let stager = MailboxStager::new(
+            Arc::clone(&store),
+            Some(0),
+            MailboxConfig {
+                num_slots: 2,
+                max_items: 16,
+                max_slabs: 1,
+                slab_max_bytes: vec![4096],
+                max_bounce_items: 4,
+                enable_evict: false,
+            },
+        )
+        .unwrap();
+        let tag = stager
+            .register_target(MailboxTargetSpec::ChunkedBatch {
+                chunk_bytes: 4096,
+                chunks: (0..4).map(|c| (big_id, c * 4096, 4096)).collect(),
+            })
+            .unwrap();
+        let mut out = vec![0u8; 4 * 4096];
+        let ptrs: Vec<usize> = (0..4)
+            .map(|c| out.as_mut_ptr() as usize + c * 4096)
+            .collect();
+        // SAFETY: `ptrs` point into disjoint 4096-byte chunks of `out`.
+        unsafe {
+            stager
+                .simulate_gpu_exchange(tag, &[0, 1, 2, 3], &[], [0; 4], &[4096], &[ptrs], &[])
+                .unwrap();
+        }
+        assert_eq!(out, big);
+        assert_eq!(store.stats().pinned_hits, hits_before + 1);
+
+        // 2. Recycled 4 KiB mapped span reused for a 1024-byte weight must zero-fill [1024..4096).
+        let (_rt2, store2) = make_store(4096, 0);
+        let dirty = store2
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0xFFu8; 4096])))
+            .unwrap();
+        let small = store2
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0x5Au8; 1024])))
+            .unwrap();
+        let mut tmp4k = vec![0u8; 4096];
+        // SAFETY: `tmp4k` is a live writable 4096-byte buffer.
+        unsafe {
+            let tk = store2
+                .transfer_batch_to_gpu(
+                    &[dirty],
+                    &[tmp4k.as_mut_ptr() as usize],
+                    StreamHandle(1),
+                    Some(0),
+                )
+                .unwrap();
+            store2.sync_ticket(Some(0), tk).unwrap();
+        }
+        store2.unregister_entry(dirty).unwrap();
+        let mut tmp1k = vec![0u8; 1024];
+        // SAFETY: `tmp1k` is a live writable 1024-byte buffer.
+        unsafe {
+            let tk = store2
+                .transfer_batch_to_gpu(
+                    &[small],
+                    &[tmp1k.as_mut_ptr() as usize],
+                    StreamHandle(1),
+                    Some(0),
+                )
+                .unwrap();
+            store2.sync_ticket(Some(0), tk).unwrap();
+        }
+        let stager2 = MailboxStager::new(
+            Arc::clone(&store2),
+            Some(0),
+            MailboxConfig {
+                num_slots: 2,
+                max_items: 16,
+                max_slabs: 1,
+                slab_max_bytes: vec![4096],
+                max_bounce_items: 4,
+                enable_evict: false,
+            },
+        )
+        .unwrap();
+        let idx_tag = stager2
+            .register_target(MailboxTargetSpec::IndexedWeights {
+                slab_entry_ids: vec![vec![small]],
+                slab_slot_bytes: vec![4096],
+            })
+            .unwrap();
+        let mut dst4k = vec![0xAAu8; 4096];
+        // SAFETY: `dst4k` is a live writable 4096-byte buffer.
+        unsafe {
+            stager2
+                .simulate_gpu_exchange(
+                    idx_tag,
+                    &[0],
+                    &[],
+                    [0; 4],
+                    &[4096],
+                    &[vec![dst4k.as_mut_ptr() as usize]],
+                    &[],
+                )
+                .unwrap();
+        }
+        assert_eq!(&dst4k[..1024], &[0x5Au8; 1024]);
+        assert!(
+            dst4k[1024..].iter().all(|&b| b == 0),
+            "recycled mapped span leaked stale bytes into [entry_len..slot_bytes)"
+        );
+        stager2.close().unwrap();
+        stager.close().unwrap();
+    }
+
+    #[test]
+    fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clear() {
+        // 1. `clear_idle` trims excess empty weight slabs while keeping active state reservation;
+        //    `set_budgets` keeps/re-reserves active state slabs on Linux (`max_pageable_bytes=0`).
+        let rt = Arc::new(FakeGpuRuntime::new());
+        let store = Arc::new(
+            HostStore::new(
+                rt,
+                HostStoreConfig {
+                    max_pinned_bytes: 128 * 1024,
+                    max_pageable_bytes: 0,
+                    chunk_bytes: 32 * 1024,
+                    num_io_buffers: 2,
+                    io_buffer_bytes: 4096,
+                    direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+        let big_w = store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 32 * 1024])))
+            .unwrap();
+        let mut tmp_w = vec![0u8; 32 * 1024];
+        // SAFETY: `tmp_w` is a live writable buffer matching `big_w`.
+        unsafe {
+            let tk = store
+                .transfer_batch_to_gpu(
+                    &[big_w],
+                    &[tmp_w.as_mut_ptr() as usize],
+                    StreamHandle(1),
+                    Some(0),
+                )
+                .unwrap();
+            store.sync_ticket(Some(0), tk).unwrap();
+        }
+        let map = Arc::new(HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap());
+        map.set_pinned_reservation(2); // allocates 8 KiB slab alongside 32 KiB weight slab
+        assert!(store.stats().pinned_reserved_bytes >= 40 * 1024);
+
+        // `clear_idle` drops the 32 KiB weight + trims the 32 KiB slab while keeping the 8 KiB state slab!
+        store.clear_idle().unwrap();
+        assert_eq!(store.stats().pinned_reserved_bytes, 8 * 1024);
+
+        // `set_budgets` preserves / re-reserves active state slabs so worker eviction never OOMs.
+        store.set_budgets(64 * 1024, 0).unwrap();
+        assert!(store.stats().pinned_reserved_bytes >= 8 * 1024);
+
+        let stager = MailboxStager::new(
+            Arc::clone(&store),
+            Some(0),
+            MailboxConfig {
+                num_slots: 2,
+                max_items: 16,
+                max_slabs: 1,
+                slab_max_bytes: vec![4096],
+                max_bounce_items: 4,
+                enable_evict: true,
+            },
+        )
+        .unwrap();
+        let tag = stager
+            .register_target(MailboxTargetSpec::ExclusiveState {
+                state_map: Arc::clone(&map),
+            })
+            .unwrap();
+        let p0 = vec![0xA1u8; 4096];
+        let p1 = vec![0xB2u8; 4096];
+        // SAFETY: `p0` and `p1` are live 4096-byte buffers.
+        unsafe {
+            stager
+                .simulate_gpu_exchange(
+                    tag,
+                    &[],
+                    &[0, 1],
+                    [0; 4],
+                    &[4096],
+                    &[],
+                    &[vec![p0.as_ptr() as usize, p1.as_ptr() as usize]],
+                )
+                .unwrap();
+        }
+        assert_eq!(map.num_entries(), 2);
+        stager.close().unwrap();
+
+        // 2. Multi-slab undersized empty-slab reclaim: max_pinned=16 KiB, two empty 4 KiB slabs
+        //    (headroom=8 KiB) + StateMap needing two 8 KiB entries trims BOTH 4 KiB slabs.
+        let rt2 = Arc::new(FakeGpuRuntime::new());
+        let store2 = Arc::new(
+            HostStore::new(
+                rt2,
+                HostStoreConfig {
+                    max_pinned_bytes: 16 * 1024,
+                    max_pageable_bytes: 0,
+                    chunk_bytes: 8 * 1024,
+                    num_io_buffers: 2,
+                    io_buffer_bytes: 4096,
+                    direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+        let s1 = store2
+            .register_entry(EntryBacking::Memory(Arc::new(vec![1u8; 4096])))
+            .unwrap();
+        let s2 = store2
+            .register_entry(EntryBacking::Memory(Arc::new(vec![2u8; 4096])))
+            .unwrap();
+        // Reserve two separate 4 KiB slabs, then unregister so both sit empty.
+        store2.reserve_pinned_for(&[s1]);
+        let mut b4 = vec![0u8; 4096];
+        // SAFETY: `b4` is live writable 4 KiB.
+        unsafe {
+            let tk = store2
+                .transfer_batch_to_gpu(&[s1], &[b4.as_mut_ptr() as usize], StreamHandle(1), Some(0))
+                .unwrap();
+            store2.sync_ticket(Some(0), tk).unwrap();
+        }
+        store2.reserve_pinned_for(&[s2]);
+        store2.unregister_entry(s1).unwrap();
+        store2.unregister_entry(s2).unwrap();
+        assert_eq!(store2.stats().pinned_reserved_bytes, 8 * 1024);
+
+        let map2 = Arc::new(HostStateMap::new(Arc::clone(&store2), 2, 8 * 1024).unwrap());
+        map2.set_pinned_reservation(2);
+        assert_eq!(store2.stats().pinned_reserved_bytes, 16 * 1024);
+        let stager2 = MailboxStager::new(
+            Arc::clone(&store2),
+            Some(0),
+            MailboxConfig {
+                num_slots: 2,
+                max_items: 16,
+                max_slabs: 1,
+                slab_max_bytes: vec![8 * 1024],
+                max_bounce_items: 4,
+                enable_evict: true,
+            },
+        )
+        .unwrap();
+        let tag2 = stager2
+            .register_target(MailboxTargetSpec::ExclusiveState {
+                state_map: Arc::clone(&map2),
+            })
+            .unwrap();
+        let e0 = vec![0x33u8; 8 * 1024];
+        let e1 = vec![0x44u8; 8 * 1024];
+        // SAFETY: `e0` and `e1` are live 8 KiB buffers.
+        unsafe {
+            stager2
+                .simulate_gpu_exchange(
+                    tag2,
+                    &[],
+                    &[0, 1],
+                    [0; 4],
+                    &[8 * 1024],
+                    &[],
+                    &[vec![e0.as_ptr() as usize, e1.as_ptr() as usize]],
+                )
+                .unwrap();
+        }
+        assert_eq!(map2.num_entries(), 2);
+        stager2.close().unwrap();
+    }
+
+    #[test]
+    fn state_reload_writing_guard_tail_zeroing_and_leaked_clear_safety() {
+        let mut b4 = vec![0u8; 4096];
+        // 3. Reloaded cooled state entries with active reservation are NOT double-counted or demoted.
+        let (_rt3, store3) = make_store(16 * 1024, 16 * 1024);
+        let map3 = Arc::new(HostStateMap::new(Arc::clone(&store3), 4, 4096).unwrap());
+        map3.put_bytes(0, &[0x7Au8; 4096], true).unwrap();
+        map3.put_bytes(1, &[0x7Bu8; 4096], true).unwrap();
+        map3.cool_all();
+        // Reload with active reservation for all 4 entries -> must reserve 16 KiB (not 8 KiB!).
+        map3.set_pinned_reservation(4);
+        assert_eq!(store3.stats().pinned_reserved_bytes, 16 * 1024);
+        assert_eq!(store3.stats().demotions, 0);
+
+        // 4. `reserve_pinned_state_write` zeroes recycled tail `[nbytes..alloc_len)` and
+        //    `lookup_any_cached` skips uncommitted `writing == true` entries.
+        let (_rt4, store4) = make_store(4096, 0);
+        let dirty = store4
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0xFFu8; 4096])))
+            .unwrap();
+        // SAFETY: `b4` is live writable 4 KiB.
+        unsafe {
+            let tk = store4
+                .transfer_batch_to_gpu(
+                    &[dirty],
+                    &[b4.as_mut_ptr() as usize],
+                    StreamHandle(1),
+                    Some(0),
+                )
+                .unwrap();
+            store4.sync_ticket(Some(0), tk).unwrap();
+        }
+        store4.unregister_entry(dirty).unwrap();
+        let (writing_id, dev_ptr) = store4
+            .cache()
+            .lock()
+            .reserve_pinned_state_write(1024, 0, &[])
+            .unwrap()
+            .expect("recycled mapped pinned span available");
+        // Verify recycled tail [1024..4096) was zeroed.
+        // SAFETY: `dev_ptr` is a valid 4 KiB mapped pinned span on `FakeGpuRuntime` kept pinned by `writing_id`.
+        let tail_slice =
+            unsafe { std::slice::from_raw_parts((dev_ptr as *const u8).add(1024), 3072) };
+        assert!(tail_slice.iter().all(|&b| b == 0));
+        // `lookup_any_cached` must skip `writing == true` entries.
+        assert!(
+            store4
+                .cache()
+                .lock()
+                .lookup_any_cached(writing_id, false)
+                .is_none()
+        );
+        store4.cache().lock().abort_pinned_state_write(writing_id);
+
+        // 5. `HostStateMap::clear()` never spin-hangs even if an entry has a leaked active reader.
+        let (_rt5, store5) = make_store(8 * 1024, 0);
+        let map5 = Arc::new(HostStateMap::new(Arc::clone(&store5), 2, 4096).unwrap());
+        map5.put_bytes(0, &[0x55u8; 4096], false).unwrap();
+        let eid = map5.entries.lock()[0].unwrap();
+        let pin = {
+            let mut guard = store5.cache().lock();
+            crate::host_store::EntryReadPin::acquire(store5.cache(), &mut guard, eid)
+        };
+        map5.clear();
+        assert_eq!(map5.num_entries(), 0);
+        assert_eq!(store5.stats().num_state_entries, 0);
+        // Span remains pinned while reader is held (leak-over-UAF), then drops cleanly once released.
+        assert_eq!(store5.stats().pinned_used_bytes, 4096);
+        drop(pin);
+        store5.clear_idle().unwrap();
+        assert_eq!(store5.stats().pinned_used_bytes, 0);
     }
 }

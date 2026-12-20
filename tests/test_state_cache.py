@@ -892,3 +892,49 @@ def test_gpu_state_cache_cuda_graph_replay_and_admit_false_survive_unload() -> N
         torch.full((2, 16, 64), -7.5, dtype=torch.bfloat16, device=device),
     )
     cache.unload()
+
+
+@GPU
+def test_gpu_multi_state_caches_share_linux_zero_pageable_host_store() -> None:
+    """Two offloaded StateCaches sharing a `max_pageable_bytes=0` HostStore reserve pinned RAM cumulatively."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(303)
+    # Linux default disables pageable overflow; both caches' full working sets (2 x 1 MiB) fit in 64 MiB pinned.
+    store = HostStore(
+        GpuRuntime.auto(),
+        max_pinned_bytes=64 << 20,
+        max_pageable_bytes=0,
+        chunk_bytes=1 << 20,
+    )
+    specs = {"k": ((16, 2, 16, 512), torch.bfloat16), "v": ((16, 2, 16, 512), torch.bfloat16)}  # 16 x 64 KiB = 1 MiB
+    caches = [StateCache(specs, store=store, max_active=4, device=device) for _ in range(2)]
+    try:
+        for c in caches:
+            c.load(vram_bytes=c.min_vram_bytes)
+            assert c.is_offloaded
+        # Cumulative reservation must reserve enough pinned slabs for both caches (>= 2 MiB),
+        # and clear_idle() must retain slabs reserved by active offloaded caches.
+        assert store.stats.pinned_reserved_bytes >= 2 * (1 << 20)
+        store.clear_idle()
+        assert store.stats.pinned_reserved_bytes >= 2 * (1 << 20)
+
+        refs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        with torch.inference_mode():
+            for c in caches:
+                k_ref = torch.randn((16, 2, 16, 512), dtype=torch.bfloat16, device=device)
+                v_ref = torch.randn((16, 2, 16, 512), dtype=torch.bfloat16, device=device)
+                refs.append((k_ref, v_ref))
+                for i in range(16):
+                    c.put(
+                        torch.tensor([i], dtype=torch.int32, device=device),
+                        {"k": k_ref[i : i + 1], "v": v_ref[i : i + 1]},
+                    )
+            torch.cuda.synchronize(device)
+            for c, (k_ref, v_ref) in zip(caches, refs, strict=True):
+                _assert_gpu_pages(c, k_ref, v_ref, probe=(0, 5, 10, 15))
+    finally:
+        for c in caches:
+            c.unload()
+    assert store.stats.state_used_bytes == 0
+    store.clear_idle()
+    assert store.stats.pinned_reserved_bytes == 0

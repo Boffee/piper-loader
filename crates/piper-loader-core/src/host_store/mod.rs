@@ -18,7 +18,7 @@ mod mailbox_stager;
 mod ram_cache;
 
 pub use self::mailbox_stager::{
-    ChunkSpanSpec, HostStateMap, MAILBOX_ALIGNMENT, MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ,
+    HostStateMap, MAILBOX_ALIGNMENT, MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ,
     MAILBOX_OFF_FETCH_ITEMS, MAILBOX_OFF_FLAGS, MAILBOX_OFF_FREE_GEN, MAILBOX_OFF_NUM_EVICT,
     MAILBOX_OFF_NUM_FETCH, MAILBOX_OFF_NUM_SLABS, MAILBOX_OFF_PROMOTED_MASK, MAILBOX_OFF_REQ_SEQ,
     MAILBOX_OFF_STATUS, MAILBOX_OFF_TAG, MailboxConfig, MailboxStager, MailboxTargetSpec,
@@ -141,6 +141,8 @@ pub(super) struct RegisteredEntry {
     pub(super) backing: EntryBacking,
     pub(super) packed_full_tight_cover: bool,
     pub(super) freq: u8,
+    /// Owning `HostStateMap` reservation ID (`0` for weights and standalone state entries).
+    pub(super) state_owner: u64,
 }
 
 impl RegisteredEntry {
@@ -169,14 +171,16 @@ impl RegisteredEntry {
             backing,
             packed_full_tight_cover,
             freq: 0,
+            state_owner: 0,
         })
     }
 
-    pub(super) fn new_state(nbytes: usize, freq: u8) -> Self {
+    pub(super) fn new_state(nbytes: usize, freq: u8, state_owner: u64) -> Self {
         Self {
             backing: EntryBacking::State { nbytes },
             packed_full_tight_cover: false,
             freq,
+            state_owner,
         }
     }
 
@@ -387,9 +391,35 @@ impl HostStore {
     /// Uses 2-pass mandatory allocation (evicting coldest discardable weights if needed)
     /// and returns `LoaderError::Capacity` only when total RAM is exhausted by live state.
     pub fn insert_state(&self, data: &[u8], cooled: bool) -> Result<EntryId> {
+        self.insert_state_owned(data, cooled, 0)
+    }
+
+    pub(super) fn insert_state_owned(
+        &self,
+        data: &[u8],
+        cooled: bool,
+        state_owner: u64,
+    ) -> Result<EntryId> {
         self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
-            guard.insert_state(data, cooled, allow_new_pinned, true, &[])
+            guard.insert_state(data, cooled, state_owner, allow_new_pinned, true, &[])
         })
+    }
+
+    pub(super) fn alloc_state_res_id(&self) -> u64 {
+        self.cache.lock().alloc_state_res_id()
+    }
+
+    pub(super) fn set_state_reservation(&self, res_id: u64, entry_bytes: usize, count: usize) {
+        self.cache
+            .lock()
+            .set_state_reservation(res_id, entry_bytes, count);
+        if entry_bytes > 0 && count > 0 {
+            self.reserve_pinned_slabs(&[]);
+        }
+    }
+
+    pub(super) fn clear_state_reservation(&self, res_id: u64) {
+        self.cache.lock().set_state_reservation(res_id, 0, 0);
     }
 
     /// Overwrite an existing idle `State` entry in place.
@@ -405,6 +435,19 @@ impl HostStore {
     /// Delete a `State` entry once any in-flight readers or DMA leases complete.
     pub fn delete_state(&self, id: EntryId) -> Result<()> {
         self.unregister_entry(id)
+    }
+
+    /// Non-blocking batch delete for `HostStateMap`-owned `State` entries: immediately frees
+    /// idle spans, and for any entry with a leaked active reader (e.g. after failed
+    /// `device_synchronize`) unregisters it without spin-hanging or freeing memory under DMA.
+    pub(super) fn delete_states_nonblocking(&self, ids: &[EntryId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.cache.lock();
+        for &id in ids {
+            guard.delete_state_no_gpu_api(id);
+        }
     }
 
     pub fn entry_nbytes(&self, id: EntryId) -> Result<usize> {
@@ -431,41 +474,50 @@ impl HostStore {
         self.cache.lock().cool_entries(ids);
     }
 
-    fn reserve_pinned_with<F>(&self, mut next_cap: F)
-    where
-        F: FnMut(&mut RamCache) -> Option<usize>,
-    {
-        let mut reset_done = false;
-        let _ = self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
-            if !reset_done {
-                guard.reset_pinned_growth_ceiling();
-                reset_done = true;
-            }
-            Ok(if allow_new_pinned {
-                match next_cap(guard) {
-                    Some(cap) => CacheStep::NeedPinnedChunk(cap),
-                    None => CacheStep::Done(()),
+    fn reserve_pinned_slabs(&self, ids: &[EntryId]) {
+        let (caps, retired, mut epoch, mut reserved) = {
+            let mut guard = self.cache.lock();
+            guard.reset_pinned_growth_ceiling();
+            let caps = guard.plan_reserve_pinned_caps(ids);
+            let retired = guard.take_retired_chunks();
+            let (_, epoch, reserved) = guard.pinned_growth_state();
+            (caps, retired, epoch, reserved)
+        };
+        drop(retired);
+        for cap in caps {
+            match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
+                Ok(region) => {
+                    let (excess, next_epoch, next_reserved) = {
+                        let mut guard = self.cache.lock();
+                        let excess = guard.install_pinned_chunk(region);
+                        let (_, e, r) = guard.pinned_growth_state();
+                        (excess, e, r)
+                    };
+                    let stopped = excess.is_some();
+                    drop(excess);
+                    if stopped {
+                        break;
+                    }
+                    epoch = next_epoch;
+                    reserved = next_reserved;
                 }
-            } else {
-                CacheStep::Done(())
-            })
-        });
-    }
-
-    /// Best-effort pre-reservation of pinned RAM slabs sized to pack unique registered `ids`
-    /// (clamped to `max_pinned_bytes` and growing on top of active entries held by other models)
-    /// so `MailboxStager` workers can cache misses without invoking `host_register`.
-    pub fn reserve_pinned_for(&self, ids: &[EntryId]) {
-        if !ids.is_empty() {
-            self.reserve_pinned_with(|g| g.next_reserve_pinned_cap(ids));
+                Err(_) => {
+                    self.cache
+                        .lock()
+                        .note_pinned_alloc_failed(epoch, reserved, cap);
+                    break;
+                }
+            }
         }
     }
 
-    /// Best-effort pre-reservation of pinned RAM slabs for `count` mutable state entries of
-    /// `entry_bytes` each (called at `StateCache.load()` outside capture).
-    pub fn reserve_pinned_for_state(&self, entry_bytes: usize, count: usize) {
-        if entry_bytes != 0 && count != 0 {
-            self.reserve_pinned_with(|g| g.next_reserve_pinned_cap_for_state(entry_bytes, count));
+    /// Best-effort pre-reservation of pinned RAM slabs sized to pack unique registered `ids`
+    /// plus active `HostStateMap` reservations (clamped to `max_pinned_bytes` and growing on
+    /// top of active entries held by other models) so `MailboxStager` workers can cache misses
+    /// without invoking `host_register`.
+    pub fn reserve_pinned_for(&self, ids: &[EntryId]) {
+        if !ids.is_empty() {
+            self.reserve_pinned_slabs(ids);
         }
     }
 
@@ -508,6 +560,8 @@ impl HostStore {
         res?;
         if max_pinned_bytes == 0 {
             self.try_release_idle_bounce()?;
+        } else if self.cache.lock().has_state_reservations() {
+            self.reserve_pinned_slabs(&[]);
         }
         Ok(())
     }

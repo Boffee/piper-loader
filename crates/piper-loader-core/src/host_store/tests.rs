@@ -2325,7 +2325,7 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     )
     .unwrap();
 
-    // 3 * SZ weight read in 3 SZ-sized chunks (simulating GraphStager::stage_batch on >4 MiB weights).
+    // 3 * SZ weight read in 3 SZ-sized chunks (simulating chunked mailbox staging on >4 MiB weights).
     let payload: Vec<u8> = (0..3 * SZ).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
     let w_big = store
         .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
@@ -3200,4 +3200,99 @@ fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity()
     assert_eq!(check, vec![0xA0u8; 4096]);
     store.read_state_into(s2, &mut check).unwrap();
     assert_eq!(check, vec![0xB0u8; 4096]);
+}
+
+#[test]
+fn reserve_pinned_with_cooled_live_state_and_mixed_weights_does_not_livelock() {
+    const SZ: usize = 4096;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let gpu = Arc::new(FakeGpuRuntime::new());
+        let store = HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 4 * SZ,
+                max_pageable_bytes: SZ,
+                chunk_bytes: SZ,
+                num_io_buffers: 1,
+                io_buffer_bytes: SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let s0 = store.insert_state(&vec![0x11; SZ], true).unwrap();
+        let s1 = store.insert_state(&vec![0x22; SZ], true).unwrap();
+        let s2 = store.insert_state(&vec![0x33; SZ], true).unwrap();
+        let w_big = store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0xAA; 3 * SZ])))
+            .unwrap();
+        let w_small = store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0xBB; SZ])))
+            .unwrap();
+
+        store.reserve_pinned_for(&[w_big, w_small]);
+
+        let mut buf = vec![0u8; SZ];
+        for (sid, byte) in [(s0, 0x11), (s1, 0x22), (s2, 0x33)] {
+            store.read_state_into(sid, &mut buf).unwrap();
+            assert_eq!(buf, vec![byte; SZ]);
+        }
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+        "reserve_pinned_for livelocked with cooled live state and mixed weight sizes"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn reserve_pinned_does_not_thrash_smaller_slab_when_target_still_cannot_fit() {
+    const K: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 6 * K, // 24 KiB
+            max_pageable_bytes: 0,
+            chunk_bytes: 3 * K, // 12 KiB
+            num_io_buffers: 1,
+            io_buffer_bytes: K,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    // Chunk 0 (12 KiB): cooled discardable weight; Chunk 1 (12 KiB): active weight.
+    let w_cool = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11; 3 * K])))
+        .unwrap();
+    let w_active = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22; 3 * K])))
+        .unwrap();
+    let mut dst12 = vec![0u8; 3 * K];
+    transfer_into(&store, w_cool, &mut dst12, StreamHandle(1), None).unwrap();
+    transfer_into(&store, w_active, &mut dst12, StreamHandle(1), None).unwrap();
+    store.cool_entries(&[w_cool]);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(store.stats().pinned_reserved_bytes, 6 * K);
+
+    // Request [16 KiB, 12 KiB, 8 KiB]: 12 KiB fits in-place in Chunk 0, and reclaiming
+    // Chunk 0 (12 KiB) STILL cannot fit 16 KiB, so Chunk 0 must not be evicted/unpinned.
+    let w16 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xAA; 4 * K])))
+        .unwrap();
+    let w12 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xBB; 3 * K])))
+        .unwrap();
+    let w8 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xCC; 2 * K])))
+        .unwrap();
+    store.reserve_pinned_for(&[w16, w12, w8]);
+
+    assert_eq!(
+        store.stats().num_pinned_entries,
+        2,
+        "cooled 12 KiB weight should not be evicted when 16 KiB target still cannot fit"
+    );
+    assert_eq!(store.stats().pinned_reserved_bytes, 6 * K);
 }

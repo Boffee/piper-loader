@@ -10,10 +10,12 @@ use crate::error::{LoaderError, Result};
 /// RAII-owned exclusive mapping `item_id -> Option<EntryId>` for one `StateCache`.
 ///
 /// Survives across `MailboxStager` close/reopen (`unload(preserve=True)` -> `load()`),
-/// tracks exact logical host RAM usage (`count_live * entry_bytes`), and deterministically
-/// deletes all owned `HostStore` state entries on `Drop` (eliminating Python `__del__`).
+/// tracks exact logical host RAM usage (`count_live * entry_bytes`), owns this cache's
+/// cumulative pinned-slab reservation on `HostStore`, and deterministically deletes all
+/// owned `HostStore` state entries and reservations on `Drop` (eliminating Python `__del__`).
 pub struct HostStateMap {
     pub(super) store: Arc<HostStore>,
+    pub(super) res_id: u64,
     pub(super) max_entries: usize,
     pub(super) entry_bytes: usize,
     pub(super) entries: Mutex<Vec<Option<EntryId>>>,
@@ -31,8 +33,10 @@ impl HostStateMap {
                 "HostStateMap entry_bytes ({entry_bytes}) must be a positive multiple of 4"
             )));
         }
+        let res_id = store.alloc_state_res_id();
         Ok(Self {
             store,
+            res_id,
             max_entries,
             entry_bytes,
             entries: Mutex::new(vec![None; max_entries]),
@@ -47,6 +51,15 @@ impl HostStateMap {
     #[must_use]
     pub const fn entry_bytes(&self) -> usize {
         self.entry_bytes
+    }
+
+    /// Declare how many entries this map may spill into `HostStore` while loaded in offloaded
+    /// mode (`0` releases the reservation), cumulatively growing pinned slabs across all active
+    /// `HostStateMap`s sharing `HostStore` so mailbox workers never OOM while budget remains.
+    pub fn set_pinned_reservation(&self, count: usize) {
+        let clamped = count.min(self.max_entries);
+        self.store
+            .set_state_reservation(self.res_id, self.entry_bytes, clamped);
     }
 
     #[must_use]
@@ -95,13 +108,13 @@ impl HostStateMap {
             self.store.overwrite_state(eid, data, cooled)?;
             return Ok(false);
         }
-        let new_id = self.store.insert_state(data, cooled)?;
+        let new_id = self.store.insert_state_owned(data, cooled, self.res_id)?;
         let replaced = {
             let mut guard = self.entries.lock();
             guard[item_id].replace(new_id)
         };
         if let Some(old) = replaced {
-            let _ = self.store.delete_state(old);
+            self.store.delete_states_nonblocking(&[old]);
             return Ok(false);
         }
         Ok(true)
@@ -118,28 +131,6 @@ impl HostStateMap {
         Ok(true)
     }
 
-    /// Read `item_id`'s host copy into `dst` and delete it from `HostStore` (exclusive restore).
-    /// Returns `Ok(false)` if `item_id` is not present in `HostStore`.
-    pub fn take_bytes_into(&self, item_id: usize, dst: &mut [u8]) -> Result<bool> {
-        self.validate_item_buf(item_id, dst.len(), "destination")?;
-        let Some(eid) = self.entries.lock()[item_id] else {
-            return Ok(false);
-        };
-        self.store.read_state_into(eid, dst)?;
-        let removed = {
-            let mut guard = self.entries.lock();
-            if guard[item_id] == Some(eid) {
-                guard[item_id].take()
-            } else {
-                None
-            }
-        };
-        if let Some(rem) = removed {
-            self.store.delete_state(rem)?;
-        }
-        Ok(true)
-    }
-
     /// Delete specific logical item IDs from this map and `HostStore` (e.g. rollback on partial save).
     pub fn delete_items(&self, item_ids: &[usize]) {
         let mut to_delete: Vec<EntryId> = Vec::new();
@@ -153,9 +144,7 @@ impl HostStateMap {
                 }
             }
         }
-        for eid in to_delete {
-            let _ = self.store.delete_state(eid);
-        }
+        self.store.delete_states_nonblocking(&to_delete);
     }
 
     /// Cool all live entries owned by this map (`freq = 0`) without moving bytes.
@@ -167,7 +156,7 @@ impl HostStateMap {
     }
 
     /// Delete all live entries owned by this map from `HostStore`.
-    pub fn clear(&self) -> Result<()> {
+    pub fn clear(&self) {
         let ids: Vec<EntryId> = {
             let mut guard = self.entries.lock();
             let mut out = Vec::new();
@@ -178,23 +167,13 @@ impl HostStateMap {
             }
             out
         };
-        let mut first_err: Option<LoaderError> = None;
-        for eid in ids {
-            if let Err(e) = self.store.delete_state(eid)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.store.delete_states_nonblocking(&ids);
     }
 }
 
 impl Drop for HostStateMap {
     fn drop(&mut self) {
-        let _ = self.clear();
+        self.store.clear_state_reservation(self.res_id);
+        self.clear();
     }
 }

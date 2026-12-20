@@ -11,7 +11,6 @@ use parking_lot::Mutex;
 
 use super::super::ram_cache::{CacheStep, EntryReadPin, MailboxReadHit, RamCache};
 use super::super::{CpuReadRange, EntryId, HostStore};
-use super::ChunkSpanSpec;
 use super::state_map::HostStateMap;
 use super::wire::{BounceRegion, SlotView, promoted_bit};
 use crate::error::{LoaderError, Result};
@@ -30,7 +29,7 @@ pub(super) enum TargetKind {
     },
     ChunkedBatch {
         chunk_bytes: usize,
-        chunks: Vec<ChunkSpanSpec>,
+        chunks: Vec<(EntryId, usize, usize)>,
     },
     RowTable {
         row_store: Arc<RowStore>,
@@ -222,7 +221,8 @@ impl<'a> ActiveExchange<'a> {
                 } else {
                     let (step, retired) = {
                         let mut guard = store.cache().lock();
-                        let s = guard.insert_state(data, false, false, false, &[]);
+                        let s =
+                            guard.insert_state(data, false, state_map.res_id, false, false, &[]);
                         let r = guard.take_retired_pageable();
                         (s, r)
                     };
@@ -264,25 +264,81 @@ struct RequestContext<'a, 'b> {
     promoted_mask: [u64; 4],
 }
 
-fn fill_bounce_slab(
-    store: &HostStore,
-    slab_host_base: *mut u8,
-    slab_total_len: usize,
-    zero_tails: &[(usize, usize)],
-    bounce_ranges: &[CpuReadRange],
-) -> Result<()> {
-    if bounce_ranges.is_empty() && zero_tails.is_empty() {
-        return Ok(());
+/// Accumulates host-to-bounce read ranges and zero-filled padding tails for one slab,
+/// then populates `bounce_fetch` outside `RamCache::lock()`.
+struct BounceBatch {
+    slab: usize,
+    stride: usize,
+    cursor: usize,
+    ranges: Vec<CpuReadRange>,
+    zero_tails: Vec<(usize, usize)>,
+}
+
+impl BounceBatch {
+    fn new(bounce: &BounceRegion, slab: usize, slot_bytes: usize, label: &str) -> Result<Self> {
+        let stride = bounce.slab_strides.get(slab).copied().unwrap_or(0);
+        if slot_bytes > stride {
+            return Err(LoaderError::InvalidArgument(format!(
+                "{label} ({slot_bytes}) exceeds bounce stride ({stride})"
+            )));
+        }
+        Ok(Self {
+            slab,
+            stride,
+            cursor: 0,
+            ranges: Vec::new(),
+            zero_tails: Vec::new(),
+        })
     }
-    // SAFETY: Caller guarantees `bounce_fetch` slab is exclusively owned by CPU until `ack_seq`.
-    let slab_buf = unsafe { std::slice::from_raw_parts_mut(slab_host_base, slab_total_len) };
-    for &(off, len) in zero_tails {
-        slab_buf[off..off + len].fill(0);
+
+    fn push_zero(&mut self, bounce: &BounceRegion, len: usize) -> Result<u64> {
+        let (_, dev_ptr, _) = bounce.slot_ptrs(self.slab, self.cursor)?;
+        let dst_off = self.cursor * self.stride;
+        self.cursor += 1;
+        self.zero_tails.push((dst_off, len));
+        Ok(dev_ptr)
     }
-    if !bounce_ranges.is_empty() {
-        store.read_cpu_ranges(slab_buf, bounce_ranges)?;
+
+    fn push_range(
+        &mut self,
+        bounce: &BounceRegion,
+        id: EntryId,
+        src_offset: usize,
+        len: usize,
+        slot_bytes: usize,
+    ) -> Result<u64> {
+        let (_, dev_ptr, _) = bounce.slot_ptrs(self.slab, self.cursor)?;
+        let dst_off = self.cursor * self.stride;
+        self.cursor += 1;
+        if len > 0 {
+            self.ranges.push(CpuReadRange {
+                id,
+                src_offset,
+                dst_offset: dst_off,
+                len,
+            });
+        }
+        if len < slot_bytes {
+            self.zero_tails.push((dst_off + len, slot_bytes - len));
+        }
+        Ok(dev_ptr)
     }
-    Ok(())
+
+    fn flush(self, store: &HostStore, bounce: &BounceRegion) -> Result<()> {
+        if self.ranges.is_empty() && self.zero_tails.is_empty() {
+            return Ok(());
+        }
+        let (slab_host_base, _, slab_total_len) = bounce.slab_base_ptrs(self.slab)?;
+        // SAFETY: Caller guarantees `bounce_fetch` slab is exclusively owned by CPU until `ack_seq`.
+        let slab_buf = unsafe { std::slice::from_raw_parts_mut(slab_host_base, slab_total_len) };
+        for &(off, len) in &self.zero_tails {
+            slab_buf[off..off + len].fill(0);
+        }
+        if !self.ranges.is_empty() {
+            store.read_cpu_ranges(slab_buf, &self.ranges)?;
+        }
+        Ok(())
+    }
 }
 
 fn prepare_indexed_weights<'a>(
@@ -325,16 +381,12 @@ fn prepare_indexed_weights<'a>(
 
     for (s, table) in slab_entry_ids.iter().enumerate().take(num_slabs) {
         let slot_bytes = slab_slot_bytes[s];
-        let mut bounce_ranges: Vec<CpuReadRange> = Vec::new();
-        let mut zero_tails: Vec<(usize, usize)> = Vec::new();
-        let mut bounce_cursor = 0usize;
-        let (slab_host_base, _, slab_total_len) = shared.bounce_fetch.slab_base_ptrs(s)?;
-        let slab_stride = shared.bounce_fetch.slab_strides[s];
-        if slot_bytes > slab_stride {
-            return Err(LoaderError::InvalidArgument(format!(
-                "IndexedWeights slab {s} slot_bytes ({slot_bytes}) exceeds bounce stride ({slab_stride})"
-            )));
-        }
+        let mut batch = BounceBatch::new(
+            &shared.bounce_fetch,
+            s,
+            slot_bytes,
+            "IndexedWeights slot_bytes",
+        )?;
 
         {
             let mut guard = store.cache().lock();
@@ -352,38 +404,25 @@ fn prepare_indexed_weights<'a>(
                     )));
                 }
                 if entry_len == 0 {
-                    let (_, dev_ptr, _) = shared.bounce_fetch.slot_ptrs(s, bounce_cursor)?;
-                    let dst_off = bounce_cursor * slab_stride;
-                    bounce_cursor += 1;
-                    zero_tails.push((dst_off, slot_bytes));
+                    let dev_ptr = batch.push_zero(&shared.bounce_fetch, slot_bytes)?;
                     slot.write_src_ptr(s, i, dev_ptr);
                     continue;
                 }
-                // `ChunkArena` spans are 4 KiB-aligned; require the span to cover `slot_bytes`
-                // before exposing a direct zero-copy `MappedPinned` pointer to GPU kernels.
+                // `ChunkArena` spans are 4 KiB-aligned and zero-filled through `alloc_len`;
+                // allow direct zero-copy `MappedPinned` reads whenever the span covers `slot_bytes`.
                 let span_covers_slot = entry_len
                     .checked_next_multiple_of(4096)
                     .is_some_and(|n| n >= slot_bytes);
                 if span_covers_slot
                     && let Some(MailboxReadHit::MappedPinned { dev_ptr }) =
-                        guard.lookup_mailbox_read(eid, entry_len, &batch_ids, true)?
+                        guard.lookup_mailbox_read(eid, entry_len, &batch_ids, true, true)?
                 {
                     active.pin_entry(store, &mut guard, eid);
                     slot.write_src_ptr(s, i, dev_ptr);
                 } else {
-                    let (_, dev_ptr, _) = shared.bounce_fetch.slot_ptrs(s, bounce_cursor)?;
-                    let dst_off = bounce_cursor * slab_stride;
-                    bounce_cursor += 1;
+                    let dev_ptr =
+                        batch.push_range(&shared.bounce_fetch, eid, 0, entry_len, slot_bytes)?;
                     slot.write_src_ptr(s, i, dev_ptr);
-                    bounce_ranges.push(CpuReadRange {
-                        id: eid,
-                        src_offset: 0,
-                        dst_offset: dst_off,
-                        len: entry_len,
-                    });
-                    if entry_len < slot_bytes {
-                        zero_tails.push((dst_off + entry_len, slot_bytes - entry_len));
-                    }
                 }
             }
             let retired = guard.take_retired_pageable();
@@ -391,13 +430,7 @@ fn prepare_indexed_weights<'a>(
             drop(retired);
         }
 
-        fill_bounce_slab(
-            store,
-            slab_host_base,
-            slab_total_len,
-            &zero_tails,
-            &bounce_ranges,
-        )?;
+        batch.flush(store, &shared.bounce_fetch)?;
     }
     Ok(())
 }
@@ -405,7 +438,7 @@ fn prepare_indexed_weights<'a>(
 fn prepare_chunked_batch<'a>(
     ctx: &RequestContext<'a, '_>,
     chunk_bytes: usize,
-    chunks: &[ChunkSpanSpec],
+    chunks: &[(EntryId, usize, usize)],
     active: &mut ActiveExchange<'a>,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_items) =
@@ -421,17 +454,22 @@ fn prepare_chunked_batch<'a>(
         )));
     }
     let store = &shared.store;
-    let (slab_host_base, _, slab_total_len) = shared.bounce_fetch.slab_base_ptrs(0)?;
-    let slab_stride = shared.bounce_fetch.slab_strides[0];
-    if chunk_bytes > slab_stride {
-        return Err(LoaderError::InvalidArgument(format!(
-            "ChunkedBatch chunk_bytes ({chunk_bytes}) exceeds bounce stride ({slab_stride})"
-        )));
-    }
+    let mut batch = BounceBatch::new(
+        &shared.bounce_fetch,
+        0,
+        chunk_bytes,
+        "ChunkedBatch chunk_bytes",
+    )?;
 
-    let mut bounce_ranges: Vec<CpuReadRange> = Vec::new();
-    let mut zero_tails: Vec<(usize, usize)> = Vec::new();
-    let mut bounce_cursor = 0usize;
+    let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_items.len());
+    for &raw_id in fetch_items {
+        if raw_id >= 0
+            && let Some(&(eid, _, _)) = chunks.get(raw_id as usize)
+            && !batch_ids.contains(&eid)
+        {
+            batch_ids.push(eid);
+        }
+    }
 
     {
         let mut guard = store.cache().lock();
@@ -441,70 +479,40 @@ fn prepare_chunked_batch<'a>(
                 continue;
             }
             let idx = raw_id as usize;
-            let spec = chunks.get(idx).ok_or_else(|| {
+            let &(eid, src_off, len) = chunks.get(idx).ok_or_else(|| {
                 LoaderError::InvalidArgument(format!(
                     "ChunkedBatch chunk_id {idx} out of bounds ({})",
                     chunks.len()
                 ))
             })?;
-            // Fast path: single range covering [0..chunk_bytes) inside a mapped pinned entry
-            // at a 16B-aligned source offset streams 100% zero-copy!
-            if spec.ranges.len() == 1 {
-                let (eid, src_off, dst_off, len) = spec.ranges[0];
-                if dst_off == 0 && len == chunk_bytes && src_off.is_multiple_of(16) {
-                    let entry_len = guard.entry_nbytes(eid)?;
-                    if src_off.saturating_add(len) <= entry_len
-                        && let Some(MailboxReadHit::MappedPinned { dev_ptr }) =
-                            guard.lookup_mailbox_read(eid, entry_len, &[], true)?
-                    {
-                        active.pin_entry(store, &mut guard, eid);
-                        slot.write_src_ptr(0, i, dev_ptr + src_off as u64);
-                        continue;
-                    }
+            if len > chunk_bytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "ChunkedBatch chunk len ({len}) exceeds chunk_bytes ({chunk_bytes})"
+                )));
+            }
+            // Fast path: full chunk inside a mapped pinned entry at a 16B-aligned offset
+            // streams 100% zero-copy; record logical access only at `src_off == 0` so a
+            // multi-chunk weight counts once (matching `read_ranges_gpu_api_free`).
+            if len == chunk_bytes && src_off.is_multiple_of(16) {
+                let entry_len = guard.entry_nbytes(eid)?;
+                if src_off.checked_add(len).is_some_and(|end| end <= entry_len)
+                    && let Some(MailboxReadHit::MappedPinned { dev_ptr }) =
+                        guard.lookup_mailbox_read(eid, entry_len, &batch_ids, true, src_off == 0)?
+                {
+                    active.pin_entry(store, &mut guard, eid);
+                    slot.write_src_ptr(0, i, dev_ptr + src_off as u64);
+                    continue;
                 }
             }
-            // Bounce path: stage ranges into bounce slot `bounce_cursor`.
-            let (_, dev_ptr, _) = shared.bounce_fetch.slot_ptrs(0, bounce_cursor)?;
-            let base_off = bounce_cursor * slab_stride;
-            bounce_cursor += 1;
+            let dev_ptr = batch.push_range(&shared.bounce_fetch, eid, src_off, len, chunk_bytes)?;
             slot.write_src_ptr(0, i, dev_ptr);
-            let mut covered = 0usize;
-            for &(eid, src_off, dst_off, len) in &spec.ranges {
-                let end = dst_off.checked_add(len).ok_or_else(|| {
-                    LoaderError::InvalidArgument("ChunkedBatch range overflow".into())
-                })?;
-                if end > chunk_bytes {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "ChunkedBatch range [{dst_off}..{end}) exceeds chunk_bytes ({chunk_bytes})"
-                    )));
-                }
-                covered = covered.saturating_add(len);
-                bounce_ranges.push(CpuReadRange {
-                    id: eid,
-                    src_offset: src_off,
-                    dst_offset: base_off + dst_off,
-                    len,
-                });
-            }
-            // Zero the full bounce slot whenever ranges might leave gaps or an uninitialized tail.
-            let single_full =
-                spec.ranges.len() == 1 && spec.ranges[0].2 == 0 && covered == chunk_bytes;
-            if !single_full {
-                zero_tails.push((base_off, chunk_bytes));
-            }
         }
         let retired = guard.take_retired_pageable();
         drop(guard);
         drop(retired);
     }
 
-    fill_bounce_slab(
-        store,
-        slab_host_base,
-        slab_total_len,
-        &zero_tails,
-        &bounce_ranges,
-    )
+    batch.flush(store, &shared.bounce_fetch)
 }
 
 fn prepare_row_table(
@@ -698,7 +706,7 @@ fn prepare_exclusive_state<'a>(
                     slot.write_src_ptr(0, i, dev_ptr);
                     continue;
                 };
-                match guard.lookup_mailbox_read(eid, entry_bytes, &protect_ids, false)? {
+                match guard.lookup_mailbox_read(eid, entry_bytes, &protect_ids, false, true)? {
                     Some(MailboxReadHit::MappedPinned { dev_ptr }) => {
                         active.pin_entry(store, &mut guard, eid);
                         slot.write_src_ptr(0, i, dev_ptr);
@@ -750,7 +758,7 @@ fn prepare_exclusive_state<'a>(
             }
             let item_id = raw_id as usize;
             if let Some((new_eid, dev_ptr)) =
-                guard.reserve_pinned_state_write(entry_bytes, &protect_ids)?
+                guard.reserve_pinned_state_write(entry_bytes, state_map.res_id, &protect_ids)?
             {
                 active.direct_evicts.push(PendingEvictDirect {
                     item_id,

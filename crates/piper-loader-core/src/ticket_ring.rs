@@ -171,8 +171,8 @@ impl TicketRing {
             .fetch_max(completed, Ordering::Release);
     }
 
-    /// Lock-free, GPU-API-free check whether `ticket` is already known complete
-    /// (safe inside `{cuda,hip}LaunchHostFunc` callbacks).
+    /// Lock-free, GPU-API-free check returning the highest ticket already known complete
+    /// (safe to call from GPU-API-free host staging workers).
     #[must_use]
     pub(crate) fn completed_watermark(&self) -> u64 {
         self.completed_watermark.load(Ordering::Acquire)
@@ -196,8 +196,8 @@ impl TicketRing {
 
             // If this ring slot still holds an older uncompleted ticket, drain it first.
             // Release `self.inner` before blocking `event_synchronize`: `RamCache` calls
-            // `is_complete()` under `WeightStore::cache.lock()`, and a `GraphStager`
-            // Host-Node callback on `stream` acquires `WeightStore::cache.lock()`.
+            // `is_complete()` under `HostStore::cache.lock()`, and concurrent host
+            // staging workers also acquire `HostStore::cache.lock()`.
             let prev_ticket = guard.entries[idx].ticket;
             if prev_ticket > guard.completed_ticket
                 && !guard.entries[idx].completed
