@@ -14,7 +14,7 @@ from piper_loader import (
     CheckpointValue,
     FileSlice,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -217,7 +217,7 @@ def test_quantized_spec_cat_and_align_int8(tmp_path: Path) -> None:
 
 
 def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None:
-    """FileSlice.cat stays pure zero-I/O across files, supports slicing/WeightStore/offload_tables."""
+    """FileSlice.cat stays pure zero-I/O across files, supports slicing/HostStore/offload_tables."""
     t_a = torch.arange(12 * 32, dtype=torch.bfloat16).reshape(12, 32)
     t_b = torch.arange(1000, 1000 + 20 * 32, dtype=torch.bfloat16).reshape(20, 32)
     t_c = torch.arange(5000, 5000 + 8 * 32, dtype=torch.bfloat16).reshape(8, 32)
@@ -255,7 +255,7 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="max_bytes"):
         cat_sl.read_bytes(max_bytes=cat_sl.nbytes - 1)
 
-    # Adjacent same-file slices coalesce back into exact original FileSlice & deduplicate in WeightStore.
+    # Adjacent same-file slices coalesce back into exact original FileSlice & deduplicate in HostStore.
     rejoined_b = FileSlice.cat(idx2["b"].split(10, dim=0), dim=0)
     assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
@@ -273,7 +273,7 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
         assert torch.equal(lookup_rows(tbl_mod, tbl_loader, q_idx), expected[q_idx])
         tbl_loader.close()
 
-    # WeightStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
+    # HostStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
     wid = host._register_cached_file(cat_sl)
     assert host._register_cached_file(FileSlice.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)) == wid
     assert host._register_cached_file(rejoined_b) == host._register_cached_file(idx2["b"])
@@ -595,7 +595,7 @@ def test_e2e_format_agnostic_moe_slice_loader_gpu_parity(tmp_path: Path, mode: s
     mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
     loader = ModelLoader(
         mod, weights, store=host, device="cuda", offload_slices=(mod,), resident_slices=(num_routed,)
     )

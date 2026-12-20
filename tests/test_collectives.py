@@ -18,6 +18,7 @@ from piper_kernels.collectives import (
     collective_capabilities,
     reduce_scatter,
 )
+from piper_kernels.ops import Norm
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import piper_loader.collectives as collectives_mod
@@ -364,7 +365,10 @@ def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
         for r in range(2):
             with group.warmup_only(r):
                 _ = all_reduce(
-                    xs_gpu[r], group[r], residual=res_gpu[r], norm_weight=w_gpu[r], norm_eps=1e-6
+                    xs_gpu[r],
+                    group[r],
+                    residual=res_gpu[r],
+                    norm=Norm.rms(w_gpu[r], eps=1e-6),
                 )
         for d in devs:
             torch.cuda.synchronize(d)
@@ -379,8 +383,7 @@ def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
                     xs_gpu[rank],
                     group[rank],
                     residual=res_gpu[rank],
-                    norm_weight=w_gpu[rank],
-                    norm_eps=1e-6,
+                    norm=Norm.rms(w_gpu[rank], eps=1e-6),
                 )
                 group.flush_stream(rank)
             streams[rank].synchronize()

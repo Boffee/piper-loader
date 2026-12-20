@@ -13,7 +13,7 @@ from torch import nn
 from piper_loader import (
     Adapter,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -777,7 +777,7 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
     loader.set_adapters([])
     assert set(registered) == set(unregistered)
     for leaked_wid in registered:
-        with pytest.raises(ValueError, match="unknown WeightId"):
+        with pytest.raises(ValueError, match="unknown EntryId"):
             host._read_cpu_tensor(leaked_wid, dtype=torch.bfloat16, shape=(1,))
     loader.close()
 
@@ -786,7 +786,7 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     torch.manual_seed(7112)
     dim = 16
     rt = GpuRuntime.fake()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
     base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
@@ -800,7 +800,7 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     loader.load(vram_bytes=loader.min_vram_bytes)
     loader.set_adapters([Adapter(values={"blocks.0.fc1.weight": rep_w})], [1.0])
 
-    # Pre-registered plain CPU value performs ZERO WeightStore registrations during capture!
+    # Pre-registered plain CPU value performs ZERO HostStore registrations during capture!
     wid_mark = host._register(torch.zeros(1))
     host._unregister(wid_mark)
     rt._raw.fake_set_capturing(True)
@@ -813,8 +813,8 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     assert wid_after == wid_mark + 1
     loader.close()
 
-    # Without GraphStager (supports_host_func=False), set_adapters() still invalidates idle slots cleanly.
-    rt._raw.fake_set_supports_host_func(False)
+    # Bounce-fallback mode (no mapped pinned UVA) still invalidates idle slots cleanly across set_adapters().
+    rt._raw.fake_set_fail_host_register_mapped(True)
     try:
         with torch.device("meta"):
             shell2 = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
@@ -833,13 +833,13 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
         misses_before = loader2.block_stats.misses
         loader2.set_adapters([Adapter(values={"blocks.0.fc1.weight": rep_w})], [1.0])
         loader2.set_adapters([])
-        # Idle slot was invalidated across set_adapters even without GraphStager -> re-stages cleanly!
+        # Idle slot was invalidated across set_adapters -> re-stages cleanly!
         with use_block(shell2.blocks[0], loader2):
             torch.testing.assert_close(shell2.blocks[0].fc1.weight.data, ref.blocks[0].fc1.weight.data)
         assert loader2.block_stats.misses == misses_before + 1
         loader2.close()
     finally:
-        rt._raw.fake_set_supports_host_func(True)
+        rt._raw.fake_set_fail_host_register_mapped(False)
 
 
 def _compile_blocks_with_counts(blocks: nn.ModuleList) -> list[int]:
@@ -871,7 +871,7 @@ def test_gpu_resident_value_shape_and_quant_swap_zero_block_recompiles(tmp_path:
     ref = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
     save_file({k: v.detach().cpu() for k, v in ref.state_dict().items()}, tmp_path / "gpu_dit.safetensors")
     idx = SafetensorsIndex.open(tmp_path / "gpu_dit.safetensors")
-    host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
@@ -955,7 +955,7 @@ def test_gpu_cuda_graph_streamed_concrete_value_and_resident_bank(tmp_path: Path
     )
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
     loader = ModelLoader(

@@ -24,7 +24,7 @@ from piper_kernels.collectives import (
 )
 
 from . import _core
-from .weight_store import GpuRuntime, _current_stream_handle, _device_ctx
+from .host_store import GpuRuntime, _current_stream_handle, _device_ctx
 
 CollectiveTransportSelection = Literal["auto", "p2p_push", "host_mapped"]
 

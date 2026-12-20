@@ -1,0 +1,420 @@
+"""CPU (`FakeGpuRuntime`) and live CUDA Graph tests for unified `MailboxStager` + `HostMailbox`."""
+
+from __future__ import annotations
+
+import gc
+import weakref
+from pathlib import Path
+
+import pytest
+import torch
+from piper_kernels.cache import HostMailbox, cache_exchange_slabs_, host_mailbox_specs
+
+from piper_loader import GpuRuntime, HostStore, _core, open_checkpoint
+
+from ._helpers import GPU, make_fake_host, save_file, transfer_one
+
+
+# --- Deterministic CPU (FakeGpuRuntime) tests -------------------------------
+
+
+@pytest.mark.parametrize("fail_mapped", [False, True])
+def test_mailbox_stager_cpu_indexed_mapped_vs_bounce_and_error_latching(
+    tmp_path: Path, fail_mapped: bool
+) -> None:
+    ckpt = tmp_path / "experts.safetensors"
+    raw = torch.randn((8, 256), dtype=torch.float32)  # 1024 B/item
+    save_file({"experts": raw}, ckpt)
+
+    rt, host = make_fake_host(
+        max_pinned_bytes=4 * 1024, max_pageable_bytes=4 * 1024, chunk_bytes=4 * 1024
+    )
+    rt._raw.fake_set_fail_host_register_mapped(fail_mapped)
+    try:
+        wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
+        tmp_dst = torch.empty((256,), dtype=torch.float32)
+        for wid in wids[:6]:
+            transfer_one(host, wid, tmp_dst, stream=0)
+
+        stager = _core.MailboxStager(host._raw, 2, 16, 1, [1024], 4, False, 0)
+        keep_obj = torch.zeros((4,), dtype=torch.uint8)
+        weak_keep = weakref.ref(keep_obj)
+        tag = stager.register_indexed_weights([wids], [1024], [keep_obj])
+
+        # Stage 3 misses spanning Pageable (0), Pinned (5), and Cold Disk (7).
+        dst = torch.zeros((3, 256), dtype=torch.float32)
+        ptrs = [int(dst[i].data_ptr()) for i in range(3)]
+        stager.simulate_gpu_exchange(
+            tag,
+            [0, 5, 7],
+            [],
+            (0, 0, 0, 0),
+            [1024],
+            [ptrs],
+            [],
+        )
+        stager.check_error()
+        assert torch.equal(dst[0], raw[0])
+        assert torch.equal(dst[1], raw[5])
+        assert torch.equal(dst[2], raw[7])
+
+        # OOB item ID NACKs and latches error cleanly without hanging or panicking.
+        with pytest.raises(RuntimeError, match="out of bounds"):
+            stager.simulate_gpu_exchange(
+                tag, [99], [], (0, 0, 0, 0), [1024], [[int(dst[0].data_ptr())]], []
+            )
+        with pytest.raises(RuntimeError, match="out of bounds"):
+            stager.check_error()
+
+        del keep_obj
+        gc.collect()
+        assert weak_keep() is not None
+        stager.close()
+        assert stager.is_closed is True
+        gc.collect()
+        assert weak_keep() is None
+    finally:
+        rt._raw.fake_set_fail_host_register_mapped(False)
+
+
+def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: Path) -> None:
+    ckpt_a, ckpt_b = tmp_path / "a.safetensors", tmp_path / "b.safetensors"
+    a0, a1, rival = (
+        torch.randn((256, 256), dtype=torch.float32),
+        torch.randn((512, 256), dtype=torch.float32),
+        torch.randn((512, 256), dtype=torch.float32),
+    )
+    save_file({"w0": a0, "w1": a1}, ckpt_a)
+    save_file({"rival": rival}, ckpt_b)
+
+    rt, host = make_fake_host(
+        max_pinned_bytes=768 * 1024, max_pageable_bytes=1024 * 1024, chunk_bytes=256 * 1024
+    )
+    idx_a, idx_b = open_checkpoint(ckpt_a), open_checkpoint(ckpt_b)
+    w_a0, w_a1, w_b0 = (
+        host._register(idx_a["w0"]),
+        host._register(idx_a["w1"]),
+        host._register(idx_b["rival"]),
+    )
+    dst0, dst1 = torch.empty_like(a0), torch.empty_like(a1)
+    transfer_one(host, w_a0, dst0, stream=0)
+    transfer_one(host, w_a1, dst1, stream=0)
+
+    chunk_bytes = 128 * 1024
+    stager: _core.MailboxStager | None = _core.MailboxStager(host._raw, 2, 16, 1, [chunk_bytes], 8, False, 0)
+    assert stager.device_id == 0
+    keep_obj = torch.zeros((16,), dtype=torch.uint8)
+    weak_keep = weakref.ref(keep_obj)
+    chunks = [(w_a0, c * chunk_bytes, chunk_bytes) for c in range(2)] + [
+        (w_a1, c * chunk_bytes, chunk_bytes) for c in range(4)
+    ]
+    tag = stager.register_chunked_batch(chunk_bytes, chunks, [keep_obj])
+    ptrs = [int(dst0.data_ptr()) + c * chunk_bytes for c in range(2)] + [
+        int(dst1.data_ptr()) + c * chunk_bytes for c in range(4)
+    ]
+
+    def run_batch(s: _core.MailboxStager) -> None:
+        dst0.zero_()
+        dst1.zero_()
+        s.simulate_gpu_exchange(tag, [0, 1, 2, 3, 4, 5], [], (0, 0, 0, 0), [chunk_bytes], [ptrs], [])
+        s.check_error()
+        assert torch.equal(dst0, a0) and torch.equal(dst1, a1)
+
+    # Pinned -> Pageable (after rival eviction) -> Disk (after set_budgets(0, 0)).
+    p0 = host.stats.pinned_hits
+    run_batch(stager)
+    assert host.stats.pinned_hits > p0
+
+    host._cool_entries([w_a0, w_a1])
+    transfer_one(host, w_b0, torch.empty_like(rival), stream=0)
+    pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
+    run_batch(stager)
+    assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
+
+    host.set_budgets(0, 0)
+    host.clear_idle()
+    d0 = host.stats.disk_reads
+    run_batch(stager)
+    assert host.stats.disk_reads > d0
+
+    # Leak-over-UAF: failed device_synchronize intentionally leaks keep_alive EVEN AFTER
+    # repeat close() calls and `PyMailboxStager` garbage collection!
+    del keep_obj
+    rt._raw.fake_set_fail_device_sync(True)
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="device_synchronize"):
+                stager.close()
+            assert stager.is_closed is True
+        stager = None
+        gc.collect()
+        assert weak_keep() is not None
+    finally:
+        rt._raw.fake_set_fail_device_sync(False)
+
+
+def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> None:
+    ckpt = tmp_path / "table_stage.safetensors"
+    f0 = torch.arange(32 * 16, dtype=torch.int16).reshape(32, 16)  # 32 B/row
+    f1 = torch.arange(32 * 4, dtype=torch.float32).reshape(32, 4)  # 16 B/row
+    save_file({"f0": f0, "f1": f1}, ckpt)
+    idx = open_checkpoint(ckpt)
+
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
+    pool = _core.RowStore([[idx["f0"]._raw, idx["f1"]._raw]], direct_io=False, cache_bytes=4096)
+    stager = _core.MailboxStager(host._raw, 2, 16, 2, [64, 64], 8, True, 0)
+    row_tag = stager.register_row_table(pool, 0, [32, 16], [pool])
+
+    ids = [31, 0, 7, 15, 7]
+    dst0 = torch.zeros((5, 16), dtype=torch.int16)
+    dst1 = torch.zeros((5, 4), dtype=torch.float32)
+    stager.simulate_gpu_exchange(
+        row_tag,
+        ids,
+        [],
+        (0, 0, 0, 0),
+        [32, 16],
+        [[int(dst0[i].data_ptr()) for i in range(5)], [int(dst1[i].data_ptr()) for i in range(5)]],
+        [],
+    )
+    q = torch.tensor(ids, dtype=torch.int64)
+    assert torch.equal(dst0, f0[q]) and torch.equal(dst1, f1[q])
+
+    # ExclusiveState: evict 2 entries, fetch with promoted_mask bit 0 set (deletes item 1, retains item 2).
+    state_map = _core.HostStateMap(host._raw, 8, 64)
+    st_tag = stager.register_exclusive_state(state_map, [state_map])
+    e1 = torch.full((64,), 11, dtype=torch.uint8)
+    e2 = torch.full((64,), 22, dtype=torch.uint8)
+    stager.simulate_gpu_exchange(
+        st_tag,
+        [],
+        [1, 2],
+        (0, 0, 0, 0),
+        [64],
+        [],
+        [[int(e1.data_ptr()), int(e2.data_ptr())]],
+    )
+    assert state_map.ram_bytes == 128 and host.stats.num_state_entries == 2
+
+    out1 = torch.zeros((64,), dtype=torch.uint8)
+    out2 = torch.zeros((64,), dtype=torch.uint8)
+    # bit 0 set -> item 1 promoted (deleted from HostStore); bit 1 clear -> item 2 scratch (retained!).
+    stager.simulate_gpu_exchange(
+        st_tag,
+        [1, 2],
+        [],
+        (1, 0, 0, 0),
+        [64],
+        [[int(out1.data_ptr()), int(out2.data_ptr())]],
+        [],
+    )
+    assert torch.equal(out1, e1) and torch.equal(out2, e2)
+    assert state_map.ram_bytes == 64 and host.stats.num_state_entries == 1
+    assert state_map.live_item_ids() == [2]
+
+    # OOB row id latches cleanly on RowTable.
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        stager.simulate_gpu_exchange(
+            row_tag, [99], [], (0, 0, 0, 0), [32, 16], [[int(dst0[0].data_ptr())], [int(dst1[0].data_ptr())]], []
+        )
+    stager.close()
+    pool.close()
+    del state_map
+    gc.collect()
+    assert host.stats.num_state_entries == 0
+
+
+# --- Live CUDA / ROCm Hardware Graph Tests ----------------------------------
+
+
+def _ptr_i64(ptr_u64: int) -> int:
+    return ptr_u64 - (1 << 64) if ptr_u64 >= (1 << 63) else ptr_u64
+
+
+def _replay_and_check(
+    graph: torch.cuda.CUDAGraph,
+    stager: _core.MailboxStager,
+    out_gpu: torch.Tensor,
+    expected: torch.Tensor,
+    count: int = 3,
+) -> None:
+    out_gpu.zero_()
+    for _ in range(count):
+        graph.replay()
+    torch.cuda.synchronize()
+    stager.check_error()
+    assert torch.equal(out_gpu, expected)
+
+
+def _capture_3layer_mailbox_graph(
+    stager: _core.MailboxStager,
+    mb: HostMailbox,
+    tags: list[int],
+    slots: list[torch.Tensor],
+    chunk_bytes: int,
+    x_gpu: torch.Tensor,
+    h_gpu: torch.Tensor,
+    out_gpu: torch.Tensor,
+    fetch_ids: torch.Tensor,
+    num_ops: torch.Tensor,
+) -> torch.cuda.CUDAGraph:
+    def run_step() -> None:
+        for layer_i, (slot_i, inp, dst) in enumerate(((0, x_gpu, out_gpu), (1, out_gpu, h_gpu), (0, h_gpu, out_gpu))):
+            cache_exchange_slabs_(
+                (slots[slot_i].view(torch.uint8).reshape(4, chunk_bytes),),
+                mb,
+                num_ops=num_ops,
+                fetch_items=fetch_ids,
+                tag=tags[layer_i],
+            )
+            torch.mm(inp, slots[slot_i].T, out=dst)
+
+    run_step()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_step()
+    torch.cuda.synchronize()
+    return graph
+
+
+@GPU
+def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_eviction(tmp_path: Path) -> None:
+    """Capture ONE 3-layer HostMailbox CUDA Graph and replay across Pinned -> Pageable -> Direct NVMe."""
+    rt = GpuRuntime.auto()
+    device = torch.device("cuda:0")
+    ckpt_a, ckpt_b = tmp_path / "dense_a.safetensors", tmp_path / "dense_b.safetensors"
+    torch.manual_seed(42)
+    layers_cpu = [torch.randn((512, 512), dtype=torch.float32) for _ in range(3)]  # 3 x 1 MiB
+    rival_cpu = torch.randn((1536, 512), dtype=torch.float32)
+    save_file({f"w{i}": w for i, w in enumerate(layers_cpu)}, ckpt_a)
+    save_file({"rival": rival_cpu}, ckpt_b)
+
+    host = HostStore(
+        rt,
+        max_pinned_bytes=3 * 1024 * 1024,
+        max_pageable_bytes=6 * 1024 * 1024,
+        chunk_bytes=3 * 1024 * 1024,
+        direct_io=True,
+    )
+    idx_a, idx_b = open_checkpoint(ckpt_a), open_checkpoint(ckpt_b)
+    wids = [host._register(idx_a[f"w{i}"]) for i in range(3)]
+    wid_rival = host._register(idx_b["rival"])
+
+    slots = [torch.empty((512, 512), dtype=torch.float32, device=device) for _ in range(2)]
+    x_gpu = torch.randn((8, 512), dtype=torch.float32, device=device)
+    h_gpu, out_gpu = torch.empty_like(x_gpu), torch.empty_like(x_gpu)
+    expected = ((x_gpu @ layers_cpu[0].cuda().T) @ layers_cpu[1].cuda().T) @ layers_cpu[2].cuda().T
+
+    cur_s = int(torch.cuda.current_stream().cuda_stream)
+    for wid in wids:
+        host._sync_ticket(transfer_one(host, wid, slots[0], stream=cur_s), device="cuda:0")
+
+    chunk_bytes = 256 * 1024  # 4 chunks per 1 MiB layer
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
+    stager = _core.MailboxStager(host._raw, 2, 16, 1, [chunk_bytes], 4, False, 0)
+    ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_ptr)], dtype=torch.int64, device=device)
+    mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
+    fetch_ids = torch.arange(4, dtype=torch.int32, device=device)
+    num_ops = torch.tensor([4], dtype=torch.int32, device=device)
+    tags = [
+        stager.register_chunked_batch(
+            chunk_bytes,
+            [(wid, c * chunk_bytes, chunk_bytes) for c in range(4)],
+            [ring_ptr, mb.state, mb.scratch_ptrs, fetch_ids, num_ops, *slots],
+        )
+        for wid in wids
+    ]
+
+    graph = _capture_3layer_mailbox_graph(
+        stager, mb, tags, slots, chunk_bytes, x_gpu, h_gpu, out_gpu, fetch_ids, num_ops
+    )
+
+    # Tier 1: Pinned RAM (zero-copy mapped UVA!).
+    p0 = host.stats.pinned_hits
+    _replay_and_check(graph, stager, out_gpu, expected, count=3)
+    assert host.stats.pinned_hits > p0
+
+    # Tier 2: Cool Model A and load rival -> demotes Model A to Pageable RAM (ZERO graph recapture!).
+    host._cool_entries(wids)
+    rival_gpu = torch.empty((1536, 512), dtype=torch.float32, device=device)
+    host._sync_ticket(transfer_one(host, wid_rival, rival_gpu, stream=cur_s), device="cuda:0")
+    pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
+    _replay_and_check(graph, stager, out_gpu, expected, count=3)
+    assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
+
+    # Tier 3: Evict all RAM -> Direct NVMe O_DIRECT (ZERO graph recapture!).
+    host.set_budgets(0, 0)
+    host.clear_idle()
+    d0 = host.stats.disk_reads
+    _replay_and_check(graph, stager, out_gpu, expected, count=4)
+    assert host.stats.disk_reads > d0
+
+    del graph
+    stager.close()
+
+
+@GPU
+def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> None:
+    """Verify IndexedWeights over HostMailbox inside CUDA Graph + torch.compile(fullgraph=True)."""
+    rt = GpuRuntime.auto()
+    device = torch.device("cuda:0")
+    ckpt = tmp_path / "moe_experts.safetensors"
+    num_experts, rows, cols = 16, 64, 128  # 32 KiB/expert in float32
+    expert_bytes = rows * cols * 4
+    torch.manual_seed(7)
+    experts_cpu = torch.randn((num_experts, rows, cols), dtype=torch.float32)
+    save_file({"experts": experts_cpu}, ckpt)
+
+    host = HostStore(rt, max_pinned_bytes=0, max_pageable_bytes=0, direct_io=True)
+    wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
+    stager = _core.MailboxStager(host._raw, 2, 16, 1, [expert_bytes], 8, False, 0)
+    ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_ptr)], dtype=torch.int64, device=device)
+    mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
+    tag = stager.register_indexed_weights([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
+
+    def compiled_fn(
+        x: torch.Tensor, ids_gpu: torch.Tensor, cnt_gpu: torch.Tensor, scratch: torch.Tensor
+    ) -> torch.Tensor:
+        cache_exchange_slabs_(
+            (scratch.view(torch.uint8).reshape(8, expert_bytes),),
+            mb,
+            num_ops=cnt_gpu,
+            fetch_items=ids_gpu,
+            tag=tag,
+        )
+        return torch.einsum("bh,erh->ber", x, scratch)
+
+    compiled = torch.compile(compiled_fn, fullgraph=True)
+    gpu_ids = torch.arange(8, dtype=torch.int32, device=device)
+    gpu_count = torch.tensor([8], dtype=torch.int32, device=device)
+    dev_scratch = torch.empty((8, rows, cols), dtype=torch.float32, device=device)
+    x_gpu = torch.randn((2, cols), dtype=torch.float32, device=device)
+
+    _ = compiled(x_gpu, gpu_ids, gpu_count, dev_scratch)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_gpu = compiled(x_gpu, gpu_ids, gpu_count, dev_scratch)
+    torch.cuda.synchronize()
+
+    experts_gpu = experts_cpu.cuda()
+    for step in range(20):
+        chosen = [(step * 3 + k * 5) % num_experts for k in range(8)]
+        gpu_ids.copy_(torch.tensor(chosen, dtype=torch.int32, device=device))
+        gpu_count.fill_(8)
+        graph.replay()
+        torch.cuda.synchronize()
+        stager.check_error()
+        assert torch.allclose(out_gpu, torch.einsum("bh,erh->ber", x_gpu, experts_gpu[chosen]), atol=0.0, rtol=0.0)
+
+    # Zero-miss GPU short-circuit (0 host wakeups!) and back-to-back async replays inside the same graph.
+    gpu_count.fill_(0)
+    graph.replay()
+    graph.replay()
+    torch.cuda.synchronize()
+    stager.check_error()
+
+    del graph
+    stager.close()

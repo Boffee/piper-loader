@@ -566,7 +566,7 @@ fn parse_field_slice(
 ///
 /// Shares one deduplicated shard FD map, one `AsyncPageReader` (`io_uring` / Windows IOCP /
 /// `IoPool`), and unified per-`row_bytes` `S3FifoRowCache` pools across all tables. Makes zero
-/// GPU runtime calls so [`crate::GraphStager`] drives both eager and CUDA/HIP Graph Host-Node
+/// GPU runtime calls so [`crate::MailboxStager`] drives both eager and CUDA/HIP Graph
 /// transfers through a single engine.
 pub struct RowStore {
     id: u64,
@@ -715,12 +715,13 @@ impl RowStore {
         self.id
     }
 
-    pub fn table_field_row_bytes(&self, table_id: usize) -> Result<Vec<usize>> {
+    pub(crate) fn table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        Ok(eng.table(table_id)?.field_row_bytes.clone())
+        let table = eng.table(table_id)?;
+        Ok((table.total_rows, table.field_row_bytes.clone()))
     }
 
     pub fn validate_i64_indices(&self, table_id: usize, indices: &[i64]) -> Result<Vec<u64>> {

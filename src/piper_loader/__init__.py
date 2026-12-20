@@ -1,4 +1,4 @@
-"""Piper Loader — Rust-backed WeightStore, ModelLoader, and StateCache."""
+"""Piper Loader — Rust-backed HostStore, ModelLoader, and StateCache."""
 
 from ._core import CheckpointError, MappedHostBuffer
 from .adapters import (
@@ -23,6 +23,13 @@ from .checkpoint import (
     stack_checkpoint_values,
 )
 from .collectives import CollectiveGroup, CollectiveTransportSelection
+from .host_store import (
+    GpuRuntime,
+    HostStore,
+    HostStoreStats,
+    default_ram_budgets,
+    resolve_device,
+)
 from .model_loader import (
     BlockStats,
     ModelLoader,
@@ -35,13 +42,6 @@ from .model_loader import (
     use_block,
 )
 from .state_cache import StateBuffer, StateCache
-from .weight_store import (
-    GpuRuntime,
-    WeightStore,
-    WeightStoreStats,
-    default_ram_budgets,
-    resolve_device,
-)
 
 __all__ = [
     "PIPER_QUANT_FORMAT_VERSION",
@@ -55,6 +55,8 @@ __all__ = [
     "CollectiveTransportSelection",
     "FileSlice",
     "GpuRuntime",
+    "HostStore",
+    "HostStoreStats",
     "MappedHostBuffer",
     "ModelLoader",
     "QuantizedSpec",
@@ -64,8 +66,6 @@ __all__ = [
     "TableStats",
     "WeightMapping",
     "WeightSource",
-    "WeightStore",
-    "WeightStoreStats",
     "cat_checkpoint_values",
     "decode_checkpoint_quantization",
     "default_ram_budgets",

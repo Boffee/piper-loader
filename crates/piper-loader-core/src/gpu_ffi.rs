@@ -38,14 +38,6 @@ pub enum GpuBackendKind {
     Fake,
 }
 
-/// C ABI callback signature for `cudaLaunchHostFunc` and `hipLaunchHostFunc`.
-///
-/// Targets 64-bit Linux and 64-bit Windows (`x86_64` / `aarch64`), where `"C"` matches both
-/// `CUDART_CB` (`__stdcall` on x64 is the unified Microsoft x64 ABI) and `hipHostFn_t`.
-/// Callbacks MUST NOT invoke any CUDA/HIP runtime or driver API functions and MUST NOT
-/// unwind across the C FFI boundary.
-pub type HostFuncCallback = unsafe extern "C" fn(*mut c_void);
-
 /// Minimal stream/event/DMA runtime contract shared across CUDA, ROCm/HIP, and
 /// the deterministic CPU `FakeGpuRuntime`.
 ///
@@ -60,6 +52,21 @@ pub trait GpuRuntime: Send + Sync {
     /// `ptr` must point to a valid, page-aligned host allocation of at least `size` bytes
     /// that outlives the registration until `host_unregister`.
     unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()>;
+
+    /// Pin host memory with `Portable | Mapped` GPU visibility when supported by the backend,
+    /// falling back to `Portable`-only DMA registration.
+    ///
+    /// Returns `Ok(true)` if the registered region is directly GPU-accessible via
+    /// [`GpuRuntime::host_get_device_pointer`], or `Ok(false)` if it is DMA-only (`Portable`).
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid, page-aligned host allocation of at least `size` bytes
+    /// that outlives the registration until `host_unregister`.
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a valid page-aligned host allocation.
+        unsafe { self.host_register(ptr, size)? };
+        Ok(false)
+    }
 
     /// Unregister host memory previously pinned with `host_register`.
     ///
@@ -118,32 +125,13 @@ pub trait GpuRuntime: Send + Sync {
     /// in-flight GPU reads or writes.
     unsafe fn host_free_mapped(&self, ptr: *mut u8, size: usize) -> Result<()>;
 
-    /// Resolve the device virtual address for a `host_alloc_mapped` buffer on `device_id`.
-    /// Restores the calling thread's active device on exit.
+    /// Resolve the device virtual address for a `host_alloc_mapped` or `host_register_mapped`
+    /// buffer on `device_id`. Restores the calling thread's active device on exit.
     ///
     /// # Safety
-    /// `host_ptr` must be a live allocation returned by `host_alloc_mapped`.
+    /// `host_ptr` must be a live allocation returned by `host_alloc_mapped` or registered
+    /// with `host_register_mapped` returning `Ok(true)`.
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize>;
-
-    /// Whether this runtime resolved `{cuda,hip}LaunchHostFunc` (always `true` for
-    /// [`FakeGpuRuntime`] unless disabled in tests).
-    fn supports_host_func(&self) -> bool;
-
-    /// Enqueue a native host callback on `stream` (capturable as a CUDA/HIP Graph Host Node).
-    ///
-    /// # Safety
-    /// - `stream` must be `0` or a live stream handle on the active device.
-    /// - `callback` must never call any CUDA/HIP runtime or driver API and must never unwind
-    ///   across the C FFI boundary.
-    /// - `user_data` must remain valid for every execution of `callback` (including repeated
-    ///   CUDA/HIP Graph replays) until all streams and graphs referencing this launch have been
-    ///   synchronized or destroyed.
-    unsafe fn launch_host_func(
-        &self,
-        stream: StreamHandle,
-        callback: HostFuncCallback,
-        user_data: *mut c_void,
-    ) -> Result<()>;
 }
 
 /// Minimum alignment required by `piper_kernels.collectives.CollectiveMailbox` (128 bytes).
@@ -292,6 +280,7 @@ impl Drop for MappedHostBuffer {
 // Identical numeric constants in both CUDA Runtime API and HIP Runtime API:
 const MEMCPY_HOST_TO_DEVICE: c_int = 1;
 const HOST_REGISTER_PORTABLE: c_uint = 0x01;
+const HOST_REGISTER_MAPPED: c_uint = 0x02;
 const HOST_ALLOC_PORTABLE: c_uint = 0x01;
 const HOST_ALLOC_MAPPED: c_uint = 0x02;
 const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
@@ -316,7 +305,6 @@ type FnStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) 
 type FnStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnStreamQuery = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnStreamIsCapturing = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
-type FnLaunchHostFunc = unsafe extern "C" fn(*mut c_void, HostFuncCallback, *mut c_void) -> c_int;
 type FnGetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
 type FnSetDevice = unsafe extern "C" fn(c_int) -> c_int;
 type FnDeviceSynchronize = unsafe extern "C" fn() -> c_int;
@@ -341,7 +329,6 @@ struct GpuSymbols {
     stream_synchronize: FnStreamSynchronize,
     stream_query: FnStreamQuery,
     stream_is_capturing: Option<FnStreamIsCapturing>,
-    launch_host_func: Option<FnLaunchHostFunc>,
     get_device: FnGetDevice,
     set_device: FnSetDevice,
     device_synchronize: FnDeviceSynchronize,
@@ -566,7 +553,6 @@ unsafe fn resolve_symbols(lib: &Library, kind: GpuBackendKind, prefix: &str) -> 
             stream_synchronize: load_sym(lib, prefix, "StreamSynchronize")?,
             stream_query: load_sym(lib, prefix, "StreamQuery")?,
             stream_is_capturing: load_sym(lib, prefix, "StreamIsCapturing").ok(),
-            launch_host_func: load_sym(lib, prefix, "LaunchHostFunc").ok(),
             get_device: load_sym(lib, prefix, "GetDevice")?,
             set_device: load_sym(lib, prefix, "SetDevice")?,
             device_synchronize: load_sym(lib, prefix, "DeviceSynchronize")?,
@@ -631,6 +617,31 @@ impl GpuRuntime for DynamicGpuRuntime {
             (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
         };
         self.check_and_clear(code, "HostRegister")
+    }
+
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+        if self.kind == GpuBackendKind::Cuda {
+            // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+            let code = unsafe {
+                (self.syms.host_register)(
+                    ptr.cast::<c_void>(),
+                    size,
+                    HOST_REGISTER_PORTABLE | HOST_REGISTER_MAPPED,
+                )
+            };
+            if code == 0 {
+                return Ok(true);
+            }
+            // Clear sticky error and fall back to Portable-only DMA registration.
+            // SAFETY: `get_last_error` takes no pointers and clears thread-local error state.
+            let _ = unsafe { (self.syms.get_last_error)() };
+        }
+        // On HIP (where fine-grained system coherence requires `hipHostMallocCoherent`) or when
+        // mapped registration is unavailable, register Portable-only and let MailboxStager use
+        // coherent MappedHostBuffer bounce buffers.
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+        unsafe { self.host_register(ptr, size)? };
+        Ok(false)
     }
 
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
@@ -816,35 +827,13 @@ impl GpuRuntime for DynamicGpuRuntime {
         let _guard = DeviceGuard::enter(self, device_id)?;
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `DeviceGuard` activated `device_id`, `&mut dev_ptr` is a valid stack out-pointer,
-        // and caller guarantees `host_ptr` is a live `host_alloc_mapped` or `host_register(..., true)`
-        // allocation.
+        // and caller guarantees `host_ptr` is a live `host_alloc_mapped` or `host_register_mapped`
+        // (returning `Ok(true)`) allocation.
         let code = unsafe {
             (self.syms.host_get_device_pointer)(&mut dev_ptr, host_ptr.cast::<c_void>(), 0)
         };
         self.check_and_clear(code, "HostGetDevicePointer")?;
         Ok(dev_ptr as usize)
-    }
-
-    fn supports_host_func(&self) -> bool {
-        self.syms.launch_host_func.is_some()
-    }
-
-    unsafe fn launch_host_func(
-        &self,
-        stream: StreamHandle,
-        callback: HostFuncCallback,
-        user_data: *mut c_void,
-    ) -> Result<()> {
-        let Some(func) = self.syms.launch_host_func else {
-            return Err(LoaderError::Gpu(format!(
-                "{:?} LaunchHostFunc symbol is unavailable on this runtime",
-                self.kind
-            )));
-        };
-        // SAFETY: Caller guarantees `stream` is valid on the active device, `callback` never calls
-        // any CUDA/HIP API or unwinds across FFI, and `user_data` outlives all invocations.
-        let code = unsafe { func(stream.0 as *mut c_void, callback, user_data) };
-        self.check_and_clear(code, "LaunchHostFunc")
     }
 }
 
@@ -870,7 +859,6 @@ pub struct FakeGpuStats {
     pub mapped_frees: u64,
     pub live_mapped_allocs: usize,
     pub enabled_peer_pairs: usize,
-    pub host_func_calls: u64,
 }
 
 struct FakeEventState {
@@ -888,17 +876,15 @@ pub struct FakeGpuRuntime {
     auto_ready: AtomicBool,
     capturing: AtomicBool,
     fail_host_register: AtomicBool,
+    fail_host_register_mapped: AtomicBool,
     fail_host_unregister: AtomicBool,
     fail_enable_peer: AtomicBool,
     fail_device_sync: AtomicBool,
-    supports_host_func: AtomicBool,
-    fail_host_func: AtomicBool,
     fail_h2d_countdown: AtomicU64,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
     last_h2d_device: AtomicI32,
     last_event_device: AtomicI32,
     last_unregister_device: AtomicI32,
-    last_host_func_device: AtomicI32,
     next_event_id: AtomicUsize,
     h2d_calls: AtomicU64,
     h2d_bytes: AtomicU64,
@@ -915,9 +901,9 @@ pub struct FakeGpuRuntime {
     host_unregister_calls: AtomicU64,
     mapped_allocs: AtomicU64,
     mapped_frees: AtomicU64,
-    host_func_calls: AtomicU64,
     events: Mutex<HashMap<EventHandle, FakeEventState>>,
     registered: Mutex<HashSet<usize>>,
+    registered_mapped: Mutex<HashSet<usize>>,
     mapped_live: Mutex<HashMap<usize, usize>>,
     can_access_peer: Mutex<HashSet<(i32, i32)>>,
     enabled_peers: Mutex<HashSet<(i32, i32)>>,
@@ -936,17 +922,15 @@ impl FakeGpuRuntime {
             auto_ready: AtomicBool::new(true),
             capturing: AtomicBool::new(false),
             fail_host_register: AtomicBool::new(false),
+            fail_host_register_mapped: AtomicBool::new(false),
             fail_host_unregister: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
             fail_device_sync: AtomicBool::new(false),
-            supports_host_func: AtomicBool::new(true),
-            fail_host_func: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
             current_devices: Mutex::new(HashMap::new()),
             last_h2d_device: AtomicI32::new(-1),
             last_event_device: AtomicI32::new(-1),
             last_unregister_device: AtomicI32::new(-1),
-            last_host_func_device: AtomicI32::new(-1),
             next_event_id: AtomicUsize::new(1),
             h2d_calls: AtomicU64::new(0),
             h2d_bytes: AtomicU64::new(0),
@@ -963,9 +947,9 @@ impl FakeGpuRuntime {
             host_unregister_calls: AtomicU64::new(0),
             mapped_allocs: AtomicU64::new(0),
             mapped_frees: AtomicU64::new(0),
-            host_func_calls: AtomicU64::new(0),
             events: Mutex::new(HashMap::new()),
             registered: Mutex::new(HashSet::new()),
+            registered_mapped: Mutex::new(HashSet::new()),
             mapped_live: Mutex::new(HashMap::new()),
             can_access_peer: Mutex::new(HashSet::new()),
             enabled_peers: Mutex::new(HashSet::new()),
@@ -985,11 +969,6 @@ impl FakeGpuRuntime {
     #[must_use]
     pub fn last_unregister_device(&self) -> i32 {
         self.last_unregister_device.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn last_host_func_device(&self) -> i32 {
-        self.last_host_func_device.load(Ordering::Acquire)
     }
 
     fn thread_device(&self) -> i32 {
@@ -1014,6 +993,11 @@ impl FakeGpuRuntime {
         self.fail_host_register.store(fail, Ordering::Release);
     }
 
+    pub fn set_fail_host_register_mapped(&self, fail: bool) {
+        self.fail_host_register_mapped
+            .store(fail, Ordering::Release);
+    }
+
     pub fn set_fail_host_unregister(&self, fail: bool) {
         self.fail_host_unregister.store(fail, Ordering::Release);
     }
@@ -1033,14 +1017,6 @@ impl FakeGpuRuntime {
 
     pub fn set_fail_device_sync(&self, fail: bool) {
         self.fail_device_sync.store(fail, Ordering::Release);
-    }
-
-    pub fn set_supports_host_func(&self, supported: bool) {
-        self.supports_host_func.store(supported, Ordering::Release);
-    }
-
-    pub fn set_fail_host_func(&self, fail: bool) {
-        self.fail_host_func.store(fail, Ordering::Release);
     }
 
     /// Inject a one-shot failure on the `call_index`-th subsequent `memcpy_h2d_async`
@@ -1073,7 +1049,6 @@ impl FakeGpuRuntime {
             mapped_frees: self.mapped_frees.load(Ordering::Relaxed),
             live_mapped_allocs,
             enabled_peer_pairs,
-            host_func_calls: self.host_func_calls.load(Ordering::Relaxed),
         }
     }
 }
@@ -1092,6 +1067,16 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned allocation.
+        unsafe { self.host_register(ptr, size)? };
+        if self.fail_host_register_mapped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        self.registered_mapped.lock().insert(ptr as usize);
+        Ok(true)
+    }
+
     unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
         self.host_unregister_calls.fetch_add(1, Ordering::Relaxed);
         self.last_unregister_device
@@ -1099,7 +1084,9 @@ impl GpuRuntime for FakeGpuRuntime {
         if self.fail_host_unregister.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu("injected host_unregister failure".into()));
         }
-        self.registered.lock().remove(&(ptr as usize));
+        let addr = ptr as usize;
+        self.registered.lock().remove(&addr);
+        self.registered_mapped.lock().remove(&addr);
         Ok(())
     }
 
@@ -1344,39 +1331,14 @@ impl GpuRuntime for FakeGpuRuntime {
 
     unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, _device_id: i32) -> Result<usize> {
         let addr = host_ptr as usize;
-        if !self.mapped_live.lock().contains_key(&addr) {
+        let is_mapped = self.mapped_live.lock().contains_key(&addr)
+            || self.registered_mapped.lock().contains(&addr);
+        if !is_mapped {
             return Err(LoaderError::State(
                 "host_get_device_pointer called for unknown host pointer".into(),
             ));
         }
         Ok(addr)
-    }
-
-    fn supports_host_func(&self) -> bool {
-        self.supports_host_func.load(Ordering::Acquire)
-    }
-
-    unsafe fn launch_host_func(
-        &self,
-        _stream: StreamHandle,
-        callback: HostFuncCallback,
-        user_data: *mut c_void,
-    ) -> Result<()> {
-        if !self.supports_host_func.load(Ordering::Acquire) {
-            return Err(LoaderError::Gpu(
-                "fake runtime host_func support disabled".into(),
-            ));
-        }
-        if self.fail_host_func.load(Ordering::Acquire) {
-            return Err(LoaderError::Gpu("injected launch_host_func failure".into()));
-        }
-        self.last_host_func_device
-            .store(self.thread_device(), Ordering::Release);
-        self.host_func_calls.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: Caller guarantees `callback` and `user_data` uphold the `launch_host_func`
-        // contract; executing synchronously models immediate completion on the fake CPU stream.
-        unsafe { callback(user_data) };
-        Ok(())
     }
 }
 
@@ -1455,56 +1417,26 @@ mod tests {
     }
 
     #[test]
-    fn fake_launch_host_func_executes_and_respects_support_and_error_flags() {
-        unsafe extern "C" fn bump(ctx: *mut c_void) {
-            // SAFETY: Test passes a valid `&AtomicUsize` pointer.
-            let counter = unsafe { &*(ctx.cast::<AtomicUsize>()) };
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-
+    fn fake_host_register_mapped_and_fallback() {
         let fake = FakeGpuRuntime::new();
-        assert!(fake.supports_host_func());
-        fake.set_device(2).expect("set_device");
-        let hits = AtomicUsize::new(0);
-        // SAFETY: `bump` never calls GPU APIs or unwinds, and `hits` lives on this stack frame.
+        let mut buf = vec![0u8; 4096];
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `buf` is a live allocation on this stack frame; unregistered before return.
         unsafe {
-            fake.launch_host_func(
-                StreamHandle(7),
-                bump,
-                std::ptr::from_ref(&hits).cast::<c_void>().cast_mut(),
-            )
-            .expect("launch_host_func");
+            assert!(fake.host_register_mapped(ptr, 4096).expect("mapped"));
+            assert_eq!(
+                fake.host_get_device_pointer(ptr, 0).expect("devptr"),
+                ptr as usize
+            );
+            fake.host_unregister(ptr).expect("unreg");
+            assert!(fake.host_get_device_pointer(ptr, 0).is_err());
+
+            fake.set_fail_host_register_mapped(true);
+            assert!(!fake.host_register_mapped(ptr, 4096).expect("fallback"));
+            assert!(fake.host_get_device_pointer(ptr, 0).is_err());
+            fake.host_unregister(ptr).expect("unreg2");
         }
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
-        assert_eq!(fake.stats().host_func_calls, 1);
-        assert_eq!(fake.last_host_func_device(), 2);
-
-        fake.set_fail_host_func(true);
-        let res_fail =
-            // SAFETY: Same valid callback/data as above; runtime injects error before invoking.
-            unsafe {
-                fake.launch_host_func(
-                    StreamHandle(7),
-                    bump,
-                    std::ptr::from_ref(&hits).cast::<c_void>().cast_mut(),
-                )
-            };
-        assert!(res_fail.is_err());
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
-
-        fake.set_fail_host_func(false);
-        fake.set_supports_host_func(false);
-        assert!(!fake.supports_host_func());
-        let res_unsup =
-            // SAFETY: Same valid callback/data as above; unsupported returns error.
-            unsafe {
-                fake.launch_host_func(
-                    StreamHandle(7),
-                    bump,
-                    std::ptr::from_ref(&hits).cast::<c_void>().cast_mut(),
-                )
-            };
-        assert!(res_unsup.is_err());
+        assert_eq!(fake.stats().registered_regions, 0);
     }
 
     #[test]

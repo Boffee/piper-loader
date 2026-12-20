@@ -66,7 +66,29 @@ class GpuRuntime:
   def is_stream_capturing(self, stream: int) -> bool
   def stream_query(self, stream: int) -> bool
   property backend -> str
-  property supports_host_func -> bool
+class HostStore:
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 268435456, num_io_buffers: int = 4, io_buffer_bytes: int = 4194304, direct_io: bool = True) -> None
+  def clear_idle(self) -> None
+  def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
+  property stats -> HostStoreStats
+class HostStoreStats:
+  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, state_used_bytes: int, io_buffer_reserved_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, num_state_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
+  field demotions: int
+  field disk_reads: int
+  field io_buffer_reserved_bytes: int
+  field max_pageable_bytes: int
+  field max_pinned_bytes: int
+  field num_pageable_entries: int
+  field num_pinned_entries: int
+  field num_state_entries: int
+  field pageable_hits: int
+  field pageable_reserved_bytes: int
+  field pageable_used_bytes: int
+  field pinned_hits: int
+  field pinned_reserved_bytes: int
+  field pinned_used_bytes: int
+  field promotions: int
+  field state_used_bytes: int
 class MappedHostBuffer:
   attr host_ptr: getset_descriptor
   attr is_closed: getset_descriptor
@@ -77,11 +99,9 @@ class MappedHostBuffer:
 class ModelLoader[M: Module = Module]:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: M, weights: WeightMapping, *, store: WeightStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
+  def __init__(self, model: M, weights: WeightMapping, *, store: HostStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
   def close(self) -> None
   def load(self, *, vram_bytes: int | None = None, adapters: Sequence[Adapter] | None = None, strengths: Sequence[AdapterStrength] | None = None) -> Self
-  def rebalance(self, *, max_promotions: int = 2, hysteresis: float = 1.05) -> int
-  def reset_scores(self) -> None
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None) -> None
   def set_vram_bytes(self, vram_bytes: int | None) -> None
   def unload(self) -> None
@@ -141,7 +161,7 @@ class StateBuffer:
 class StateCache:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_active: int = 64, device: torch.device | str = 'cuda') -> None
+  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, store: HostStore, max_active: int = 64, device: torch.device | str = 'cuda') -> None
   def allocate_buffer(self, num_entries: int = 1) -> StateBuffer
   def fetch(self, ids: torch.Tensor) -> torch.Tensor
   def load(self, *, vram_bytes: int | None = None) -> Self
@@ -176,27 +196,6 @@ class TableStats:
   field num_tables: int
 type WeightMapping = Mapping[str, torch.Tensor | FileSlice | QuantizedSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileSlice
-class WeightStore:
-  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 268435456, num_io_buffers: int = 4, io_buffer_bytes: int = 4194304, direct_io: bool = True) -> None
-  def clear_idle(self) -> None
-  def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
-  property stats -> WeightStoreStats
-class WeightStoreStats:
-  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, io_buffer_reserved_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
-  field demotions: int
-  field disk_reads: int
-  field io_buffer_reserved_bytes: int
-  field max_pageable_bytes: int
-  field max_pinned_bytes: int
-  field num_pageable_entries: int
-  field num_pinned_entries: int
-  field pageable_hits: int
-  field pageable_reserved_bytes: int
-  field pageable_used_bytes: int
-  field pinned_hits: int
-  field pinned_reserved_bytes: int
-  field pinned_used_bytes: int
-  field promotions: int
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
 def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
 def default_ram_budgets() -> tuple[int, int]

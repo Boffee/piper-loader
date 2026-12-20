@@ -11,8 +11,8 @@ import pytest
 import torch
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
-from piper_loader import GpuRuntime, WeightStore, QuantizedSpec
-from piper_loader.weight_store import _tensor_to_bytes as tensor_to_bytes
+from piper_loader import GpuRuntime, HostStore, QuantizedSpec
+from piper_loader.host_store import _tensor_to_bytes as tensor_to_bytes
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
 MULTI_GPU = pytest.mark.skipif(
@@ -73,10 +73,10 @@ def make_fake_host(
     chunk_bytes: int = 64 * 1024,
     num_io_buffers: int = 2,
     io_buffer_bytes: int = 64 * 1024,
-) -> tuple[GpuRuntime, WeightStore]:
-    """Create a deterministic CPU `FakeGpuRuntime` + `WeightStore` stack."""
+) -> tuple[GpuRuntime, HostStore]:
+    """Create a deterministic CPU `FakeGpuRuntime` + `HostStore` stack."""
     rt = GpuRuntime.fake()
-    host = WeightStore(
+    host = HostStore(
         rt,
         max_pinned_bytes=max_pinned_bytes,
         max_pageable_bytes=max_pageable_bytes,
@@ -88,13 +88,13 @@ def make_fake_host(
 
 
 def transfer_one(
-    host: WeightStore,
+    host: HostStore,
     wid: int,
     dst: torch.Tensor,
     *,
     stream: int,
 ) -> int:
-    """Transfer a single registered weight into `dst` via WeightStore's internal batch API."""
+    """Transfer a single registered entry into `dst` via HostStore's internal batch API."""
     return host._transfer_batch_to_gpu(
         (wid,),
         (int(dst.data_ptr()),),

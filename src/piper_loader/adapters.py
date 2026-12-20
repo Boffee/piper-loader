@@ -19,14 +19,14 @@ from ._quantized import (
     validate_cpu_slots_if_required,
 )
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
-from .weight_store import (
-    WeightStore,
+from .host_store import (
+    HostStore,
+    _EntryGuard,
     _OnTicketFn,
     _register_source,
     _StageBatchFn,
     _transfer_tensors,
     _unregister_wids,
-    _WeightGuard,
 )
 
 AdapterStrength = float | Mapping[str, float]
@@ -286,7 +286,7 @@ class _AdapterPlan:
         return frozenset(self.per_param.keys())
 
     def weight_ids(self, param_names: Iterable[str] | None = None) -> list[int]:
-        """Return all `WeightStore` IDs referenced by `param_names` (or the full plan)."""
+        """Return all `HostStore` IDs referenced by `param_names` (or the full plan)."""
         names = self.per_param.keys() if param_names is None else param_names
         wids: list[int] = []
         for name in names:
@@ -308,7 +308,7 @@ class _AdapterPlan:
 
 
 def _register_param_plan(
-    store: WeightStore,
+    store: HostStore,
     raw_value: tuple[float, CheckpointValue] | None,
     raw_updates: Sequence[tuple[float, _LoRAPair | None, WeightSource | None]],
     owned_wids: list[int],
@@ -388,7 +388,7 @@ def _plan_adapters(
     adapters: Sequence[Adapter],
     strengths: Sequence[AdapterStrength] | None,
     *,
-    store: WeightStore,
+    store: HostStore,
     known_params: frozenset[str],
     aliases: Mapping[str, str] | None = None,
     unsupported_params: Mapping[str, str] | None = None,
@@ -480,9 +480,9 @@ def _plan_adapters(
 
 def _release_adapter_plan(
     plan: _AdapterPlan,
-    store: WeightStore,
+    store: HostStore,
     *,
-    guard: _WeightGuard | None = None,
+    guard: _EntryGuard | None = None,
 ) -> None:
     """Unregister private CPU weight IDs owned by `plan` from `store`."""
     _unregister_wids(store, plan.owned_mem_wids, guard=guard)
@@ -494,7 +494,7 @@ def _load_source_to_device(
     dtype: torch.dtype,
     *,
     wid: int,
-    store: WeightStore,
+    store: HostStore,
     stream: int,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
@@ -517,7 +517,7 @@ def _materialize_value(
     val: _PlannedValue,
     *,
     device: torch.device,
-    store: WeightStore,
+    store: HostStore,
     stream: int,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
@@ -573,7 +573,7 @@ def _apply_updates(
     target: torch.Tensor,
     updates: Sequence[_PlannedLoRA | _PlannedDelta],
     *,
-    store: WeightStore,
+    store: HostStore,
     stream: int,
     stage_fn: _StageBatchFn | None = None,
     on_ticket: _OnTicketFn | None = None,
@@ -629,7 +629,7 @@ def _apply_param_plan(
     param_plan: _ParamPlan,
     *,
     value_prestaged: bool = False,
-    store: WeightStore,
+    store: HostStore,
     stream: int,
     device: torch.device,
     stage_fn: _StageBatchFn | None = None,

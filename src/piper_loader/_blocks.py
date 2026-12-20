@@ -1,4 +1,4 @@
-"""Internal resident + whole-block streaming pool over `WeightStore` and `GraphStager`."""
+"""Internal resident + whole-block streaming pool over `HostStore` and `HostMailbox`."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from ._packing import ParamTarget as _ParamTarget
-from ._packing import set_targets
+from ._packing import align_up, set_targets
 from ._quantized import (
     _RegisteredQuantized,
     allocate_quantized_buffers,
@@ -24,20 +24,20 @@ from ._quantized import (
 )
 from .adapters import _AdapterPlan, _apply_param_plan
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
-from .weight_store import (
-    WeightStore,
+from .host_store import (
+    HostStore,
     _device_ctx,
+    _EntryGuard,
+    _MailboxHandle,
+    _OwnedWids,
     _register_source,
     _StageBatchFn,
-    _StageBuffers,
     _StreamPair,
     _transfer_tensors,
-    _unregister_wids,
-    _WeightGuard,
 )
 
-_GRAPH_BOUNCE_MAX_BYTES = 4 * 1024 * 1024
-_GRAPH_BOUNCE_MIN_BYTES = 4096
+_BLOCK_MAILBOX_CHUNK_BYTES = 1024 * 1024
+_BLOCK_MAILBOX_MAX_ITEMS = 16
 
 
 @dataclass
@@ -204,7 +204,7 @@ def _allocate_slot(
 
 
 def bind_weight(
-    store: WeightStore,
+    store: HostStore,
     *,
     full_name: str,
     rel_name: str,
@@ -277,28 +277,29 @@ def _make_unit(uid: int, module: nn.Module, weights: Sequence[_BoundWeight]) -> 
 
 
 class _BlockLoader:
-    """Resident + sequential whole-block ping-pong streaming pool over `WeightStore` + `GraphStager`."""
+    """Resident + sequential whole-block ping-pong streaming pool over `HostStore` + `HostMailbox`."""
 
     def __init__(
         self,
-        store: WeightStore,
+        store: HostStore,
         device: torch.device,
         *,
         num_block_buffers: int,
-        guard: _WeightGuard,
+        guard: _EntryGuard,
     ) -> None:
         self.store = store
         self.device = device
         self._guard = guard
         self._num_block_buffers = num_block_buffers
         self._streams = _StreamPair(device)
-        self._stager = _StageBuffers(store, device)
+        self._mb: _MailboxHandle | None = None
+        self._mb_chunk_bytes = _BLOCK_MAILBOX_CHUNK_BYTES
 
         self._resident_unit: _Unit | None = None
         self._offload_units: list[_Unit] = []
         self._offload_weights_by_name: dict[str, _BoundWeight] = {}
         self._known_model_mods: frozenset[int] = frozenset()
-        self._owned_mem_wids: list[int] = []
+        self._owned_mem = _OwnedWids(store, guard)
 
         self._resident_slots: dict[int, tuple[_Unit, _BlockBuffer]] = {}
         self._slots_by_layout: dict[tuple[object, ...], list[_BlockBuffer]] = {}
@@ -352,10 +353,7 @@ class _BlockLoader:
             )
 
     def track_owned_mem(self, wids: Iterable[int]) -> None:
-        tracked = list(wids)
-        if tracked:
-            self._owned_mem_wids.extend(tracked)
-            self._guard.track_wids(tracked)
+        self._owned_mem.track(wids)
 
     # --- Sizing and status --------------------------------------------------
 
@@ -408,9 +406,7 @@ class _BlockLoader:
     @property
     def needs_adapter_refresh(self) -> bool:
         return bool(self._dirty_resident_params) or (
-            self.is_offloaded
-            and self.store.runtime.supports_host_func
-            and not self._stager.is_open
+            self.is_offloaded and (self._mb is None or not self._mb.is_open)
         )
 
     @property
@@ -419,7 +415,7 @@ class _BlockLoader:
             return (
                 self._guard.has_pending_tickets()
                 or bool(self._slots_by_layout)
-                or self._stager.is_open
+                or (self._mb is not None and self._mb.is_open)
             )
 
     def has_active_stream(self) -> bool:
@@ -618,14 +614,29 @@ class _BlockLoader:
                     overflow_units,
                 )
                 if cool_wids:
-                    self.store._cool_weights(cool_wids)
+                    self.store._cool_entries(cool_wids)
 
-    def _setup_graph_stager(self, overflow: Sequence[_Unit]) -> None:
+    def _setup_mailbox(self, overflow: Sequence[_Unit]) -> None:
         if not overflow or self.device.type == "meta":
             return
-        max_bytes = max((u.gpu_bytes for u in overflow), default=0)
-        slot_bytes = max(_GRAPH_BOUNCE_MIN_BYTES, min(_GRAPH_BOUNCE_MAX_BYTES, max_bytes))
-        self._stager.open(slot_bytes)
+        if self._mb is not None and self._mb.is_open:
+            return
+        max_w = max(
+            (w.gpu_bytes for u in overflow for w in u.weights),
+            default=_BLOCK_MAILBOX_CHUNK_BYTES,
+        )
+        chunk_bytes = align_up(min(_BLOCK_MAILBOX_CHUNK_BYTES, max(64, max_w)), 64)
+        self._mb_chunk_bytes = chunk_bytes
+        self._mb = _MailboxHandle(
+            self.store,
+            self.device,
+            num_slots=2,
+            max_items=_BLOCK_MAILBOX_MAX_ITEMS,
+            max_slabs=1,
+            slab_max_bytes=(chunk_bytes,),
+            max_bounce_items=_BLOCK_MAILBOX_MAX_ITEMS,
+            enable_evict=False,
+        )
 
     def invalidate_idle_slots(self, *, clear_readers: bool = False) -> None:
         with self._slot_lock:
@@ -636,9 +647,11 @@ class _BlockLoader:
                         if clear_readers:
                             s.has_reader = False
 
-    def close_graph_stager(self) -> None:
+    def close_mailbox(self) -> None:
         try:
-            self._stager.close()
+            if self._mb is not None:
+                self._mb.close()
+                self._mb = None
         finally:
             self.invalidate_idle_slots(clear_readers=True)
             with self._slot_lock:
@@ -648,28 +661,25 @@ class _BlockLoader:
     def _graph_stage_batch(
         self,
         wids: Sequence[int],
-        ptrs: Sequence[int],
+        bufs: Sequence[torch.Tensor],
         stream: int,
-        keep_alive: Sequence[object],
     ) -> None:
         if not wids:
             return
-        if not self._stager.is_open:
-            raise RuntimeError(
-                "CUDA/HIP Graph capture of offloaded ModelLoader requires "
-                "GpuRuntime.supports_host_func."
-            )
-        assert self._stager.stager is not None
-        b_ptrs, b_nbytes, (b0, b1) = self._stager.buffer_args()
-        self._stager.stager.stage_batch(
-            stream,
-            self._streams.host_handle(),
-            list(wids),
-            list(ptrs),
-            b_ptrs,
-            b_nbytes,
-            [b0, b1, self._guard, *keep_alive],
+        mb = self._mb
+        if mb is None or not mb.is_open:
+            raise RuntimeError("HostMailbox is not open for offloaded ModelLoader capture.")
+        mb.check_error()
+        copy_obj = self._streams.copy
+        stream_ctx: contextlib.AbstractContextManager[object] = (
+            torch.cuda.stream(copy_obj)
+            if copy_obj is not None and stream == int(copy_obj.cuda_stream)
+            else contextlib.nullcontext()
         )
+        chunk_bytes = self._mb_chunk_bytes
+        with torch.inference_mode(False), _device_ctx(self.device), stream_ctx:
+            for wid, buf in zip(wids, bufs, strict=True):
+                mb.fetch_chunked_tensor(wid, buf, chunk_bytes, keep_alive=(self._guard,))
 
     def _setup_overflow_slots(self, overflow: Sequence[_Unit]) -> None:
         for unit in overflow:
@@ -687,7 +697,7 @@ class _BlockLoader:
                 self._slots_by_layout[key] = [
                     _allocate_slot(grp[0], self.device, create_events=True) for _ in range(count)
                 ]
-        self._setup_graph_stager(overflow)
+        self._setup_mailbox(overflow)
 
     # --- Step-boundary load, resize, adapter refresh, and teardown ----------
 
@@ -774,12 +784,10 @@ class _BlockLoader:
         for unit in self._offload_units:
             _restore_unit_meta(unit)
         if self.device.type != "meta":
-            self.store._cool_weights(self.all_weight_ids())
+            self.store._cool_entries(self.all_weight_ids())
 
     def unregister_owned_mem(self) -> None:
-        wids = list(self._owned_mem_wids)
-        self._owned_mem_wids.clear()
-        _unregister_wids(self.store, wids, guard=self._guard)
+        self._owned_mem.unregister_all()
 
     def _prepare_dirty_resident_units(
         self,
@@ -854,7 +862,7 @@ class _BlockLoader:
                 tuple(self._streamed_by_mod_id.values()),
             )
             if cool_wids:
-                self.store._cool_weights(cool_wids)
+                self.store._cool_entries(cool_wids)
 
     def apply_adapter_change(
         self,
@@ -863,20 +871,23 @@ class _BlockLoader:
         *,
         loaded: bool,
     ) -> None:
-        """Quiesce offloaded slots, refresh resident weights for `new_plan`, and restore stager."""
+        """Quiesce offloaded slots, refresh resident weights for `new_plan`, and restore mailbox."""
         if not loaded:
             self._dirty_resident_params.clear()
             return
+        closed_ok = False
         try:
-            if self._stager.is_open:
-                self.close_graph_stager()
+            if self._mb is not None and self._mb.is_open:
+                self.close_mailbox()
+                self._drain_pending_tickets()
             elif self.is_offloaded:
                 self.quiesce_streams(invalidate_slots=True)
+            closed_ok = True
             if self._resident_slots:
                 self._refresh_resident_adapters(new_plan, affected_params)
         finally:
-            if self.is_offloaded:
-                self._setup_graph_stager(list(self._streamed_by_mod_id.values()))
+            if closed_ok and self.is_offloaded:
+                self._setup_mailbox(list(self._streamed_by_mod_id.values()))
         self._dirty_resident_params.clear()
 
     # --- Streaming primitives backing `use()` and `stream()` ----------------
@@ -1153,7 +1164,8 @@ class _BlockLoader:
         capturing: bool,
         allow_capture_prefetch: bool,
     ) -> tuple[_Unit, ...]:
-        self._stager.check_error()
+        if self._mb is not None:
+            self._mb.check_error()
         if not capturing:
             with self._slot_lock:
                 self._was_capturing = False
@@ -1165,10 +1177,9 @@ class _BlockLoader:
         eff_prefetch = prefetch_units if allow_capture_prefetch else ()
         if unit is None and not eff_prefetch:
             return ()
-        if not self._stager.is_open:
+        if self._mb is None or not self._mb.is_open:
             raise RuntimeError(
-                "CUDA/HIP Graph capture of offloaded ModelLoader requires "
-                "GpuRuntime.supports_host_func."
+                "HostMailbox is not open for offloaded ModelLoader capture."
             )
         self._begin_capture_if_needed(copy_s)
         return eff_prefetch

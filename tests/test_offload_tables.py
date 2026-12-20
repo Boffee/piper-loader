@@ -14,7 +14,7 @@ from torch import nn
 from piper_loader import (
     FileSlice,
     GpuRuntime,
-    WeightStore,
+    HostStore,
     ModelLoader,
     QuantizedSpec,
     SafetensorsIndex,
@@ -220,7 +220,7 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
-    # Grow partially to 2 tables (blocks still all 3 pinned) -> verifies table-only resize keeps GraphStager healthy.
+    # Grow partially to 2 tables (blocks still all 3 pinned) -> verifies table-only resize keeps MailboxStager healthy.
     loader.set_vram_bytes(stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
     st_two = loader.table_stats
     assert st_two is not None and st_two.num_resident_tables == 2 and st_two.num_streamed_tables == 1
@@ -343,7 +343,7 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
         loader.close()
 
     if torch.cuda.is_available():
-        live_host = WeightStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
+        live_host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
         cpu_mod = _make_1d()
         with ModelLoader(cpu_mod, ckpt, store=live_host, device="cpu", offload_tables=(cpu_mod,)) as cpu_ldr:
             cpu_ldr.load(vram_bytes=0)
@@ -403,7 +403,7 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
         loader.unload()
     mixed_gen.close()
 
-    # FakeGpuRuntime capture mode exercises GraphStager.stage_table + OOB error latching + early break.
+    # FakeGpuRuntime capture mode exercises MailboxStager RowTable + OOB error latching + early break.
     rt._raw.fake_set_capturing(True)
     try:
         cap_outs = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
@@ -413,8 +413,9 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
         for t in stream_rows([layer.ple for layer in shell.layers], loader, ids):
             assert torch.equal(t, ref.layers[0].ple.weight[ids])
             break
-        # OOB index inside captured Host Node latches error and surfaces on next captured call.
-        _ = lookup_rows(shell.layers[0].ple, loader, torch.tensor([99], dtype=torch.int64))
+        # OOB index inside captured HostMailbox NACKs and latches error for subsequent calls.
+        with pytest.raises(RuntimeError, match="out of bounds"):
+            _ = lookup_rows(shell.layers[0].ple, loader, torch.tensor([99], dtype=torch.int64))
         with pytest.raises(RuntimeError, match="out of bounds"):
             _ = lookup_rows(shell.layers[0].ple, loader, ids)
     finally:
@@ -544,7 +545,7 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
         ref_deq = {i: t.to(device) for i, t in ref_deq.items()}
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=dim, vocab=64, dtype=torch.bfloat16)
     ples: list[nn.Module] = [layer.ple for layer in shell.layers]
@@ -612,7 +613,7 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
     ckpt, _ = _save_ple_model(tmp_path, ref, name="dual_offload.safetensors")
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=128, vocab=64, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -694,7 +695,7 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     ref = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)  # 1 KiB/row
     ckpt, _ = _save_ple_model(tmp_path, ref, name="bounded_lru.safetensors")
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)
@@ -740,7 +741,7 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     assert loader.vram_bytes == 0
     loader.close()
 
-    # Pure-CPU fallback when device="cpu" is paired with a live CUDA WeightStore.
+    # Pure-CPU fallback when device="cpu" is paired with a live CUDA HostStore.
     with torch.device("meta"):
         cpu_shell = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)
     with ModelLoader(
@@ -774,7 +775,7 @@ def test_gpu_cat_quantized_checkpoint_tables(tmp_path: Path) -> None:
     cat_q = cat_checkpoint_values((sp0, sp1), dim=0)
 
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         emb = nn.Embedding(64, 256, dtype=torch.bfloat16)
     loader = ModelLoader(emb, {"weight": cat_q}, store=host, device=device, offload_tables=(emb,))
@@ -793,7 +794,7 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
     ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="mgpu_tbl.safetensors")
     rt = GpuRuntime.auto()
-    host = WeightStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         s0 = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
@@ -813,3 +814,100 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
         assert torch.equal(out1.cpu(), ref.layers[1].ple.weight[ids])
     l0.close()
     l1.close()
+
+
+def test_offload_tables_rejects_rows_exceeding_int32_max(tmp_path: Path) -> None:
+    """Tables with > 2^31 - 1 rows fail fast instead of narrowing int64 indices to int32."""
+    from piper_loader import _core
+
+    # Build a 4 MiB bfloat16 safetensors file and concat 1024x -> 2^31 rows (> i32::MAX) with 4 MiB on disk.
+    chunk_rows = 1 << 21
+    path = tmp_path / "chunk4m.safetensors"
+    save_file({"w": torch.zeros((chunk_rows, 1), dtype=torch.bfloat16)}, path)
+    sl = open_checkpoint(path)["w"]
+    cat_too_big = FileSlice.cat([sl] * 1024, dim=0)
+    assert cat_too_big.shape == (1 << 31, 1)
+    cat_exact_max = FileSlice.cat([sl] * 1023 + [sl.narrow(0, 0, chunk_rows - 1)], dim=0)
+    assert cat_exact_max.shape == ((1 << 31) - 1, 1)
+
+    _, host = make_fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)
+
+    class _EmbWrap(nn.Module):
+        def __init__(self, n: int) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(n, 1, dtype=torch.bfloat16)
+
+    with torch.device("meta"):
+        too_big_mod = _EmbWrap(1 << 31)
+    with pytest.raises(ValueError, match="exceeding the supported maximum"):
+        ModelLoader(
+            too_big_mod,
+            {"emb.weight": cat_too_big},
+            store=host,
+            device="meta",
+            offload_tables=[too_big_mod.emb],
+        )
+
+    # Direct Rust `MailboxStager::register_row_table` also rejects `> i32::MAX` rows.
+    raw_big = _core.RowStore([[cat_too_big._raw]], direct_io=False, cache_bytes=0)
+    stager = _core.MailboxStager(host._raw, 2, 16, 1, [64], 8, False, 0)
+    try:
+        with pytest.raises(ValueError, match="int32 index limit"):
+            stager.register_row_table(raw_big, 0, [2], [raw_big])
+
+        # Exact boundary `2^31 - 1` rows is accepted by both `ModelLoader` and `MailboxStager`.
+        raw_ok = _core.RowStore([[cat_exact_max._raw]], direct_io=False, cache_bytes=0)
+        tag = stager.register_row_table(raw_ok, 0, [2], [raw_ok])
+        assert tag > 0
+        raw_ok.close()
+    finally:
+        stager.close()
+        raw_big.close()
+
+    # Exact `2^31 - 1` boundary: valid max index `(1 << 31) - 2` succeeds and OOB `2^31 - 1` fails.
+    with torch.device("meta"):
+        ok_mod = _EmbWrap((1 << 31) - 1)
+    ok_loader = ModelLoader(
+        ok_mod,
+        {"emb.weight": cat_exact_max},
+        store=host,
+        device="cpu",
+        offload_tables=[ok_mod.emb],
+    )
+    ok_loader.load(vram_bytes=0)
+    out = lookup_rows(ok_mod.emb, ok_loader, torch.tensor([0, (1 << 31) - 2], dtype=torch.int64))
+    assert out.shape == (2, 1) and torch.equal(out, torch.zeros((2, 1), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="out of bounds"):
+        lookup_rows(ok_mod.emb, ok_loader, torch.tensor([(1 << 31) - 1], dtype=torch.int64))
+    ok_loader.close()
+
+
+def test_offload_tables_narrow_integer_ids_do_not_wrap_bounds(tmp_path: Path) -> None:
+    """Narrow IDs (uint8/int8/int16) widen before bounds checks when total_rows exceeds dtype max."""
+    torch.manual_seed(404)
+    ref = _PleModel(n_layers=1, dim=16, vocab=256, dtype=torch.bfloat16)
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="narrow_ids.safetensors")
+    _, host = make_fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=1, dim=16, vocab=256, dtype=torch.bfloat16)
+    loader = ModelLoader(
+        shell,
+        ckpt,
+        store=host,
+        device="cpu",
+        offload_tables=[shell.layers[0].ple],  # type: ignore[arg-type]
+    )
+    loader.load(vram_bytes=loader.min_vram_bytes)
+    expected = ref.layers[0].ple.weight
+    for dt, vals in [
+        (torch.uint8, [0, 127, 255]),
+        (torch.int8, [0, 42, 127]),
+        (torch.int16, [0, 128, 255]),
+    ]:
+        ids = torch.tensor(vals, dtype=dt)
+        got = lookup_rows(shell.layers[0].ple, loader, ids)
+        assert torch.equal(got, expected[ids.to(torch.int64)])
+    with pytest.raises(ValueError, match="out of bounds"):
+        lookup_rows(shell.layers[0].ple, loader, torch.tensor([-1, 0], dtype=torch.int8))
+    loader.close()
