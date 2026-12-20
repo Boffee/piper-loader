@@ -430,15 +430,25 @@ def _check_markdown_links(
     return issues
 
 
+def _exact_file(root: Path, *parts: str) -> Path | None:
+    """Resolve `root / parts` requiring exact-case path components (safe on NTFS/APFS)."""
+    cur = root
+    for part in parts:
+        if not cur.is_dir() or not any(entry.name == part for entry in cur.iterdir()):
+            return None
+        cur = cur / part
+    return cur if cur.is_file() else None
+
+
 def _module_source_file(module_name: str, src_root: Path) -> Path | None:
     parts = module_name.split(".")
     for candidate in (
-        src_root.joinpath(*parts, "__init__.py"),
-        src_root.joinpath(*parts[:-1], f"{parts[-1]}.py"),
-        src_root.joinpath(*parts[:-1], f"{parts[-1]}.pyi"),
+        (*parts, "__init__.py"),
+        (*parts[:-1], f"{parts[-1]}.py"),
+        (*parts[:-1], f"{parts[-1]}.pyi"),
     ):
-        if candidate.is_file():
-            return candidate
+        if (found := _exact_file(src_root, *candidate)) is not None:
+            return found
     return None
 
 
@@ -696,6 +706,8 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
         "```python\nx = 1\n"
     )
     sample_doc.write_text(sample_text, encoding="utf-8")
+    assert _module_source_file("piper_loader.Loader", synth_src) is None
+    assert _module_source_file("piper_loader.loader", synth_src) == synth_src / "piper_loader" / "loader.py"
     synth_issues = _check_markdown_file(sample_doc, sample_text, synth_root, synth_src, {}, {})
     assert len(synth_issues) == 9, synth_issues
     assert any("broken link 'missing.md'" in e for e in synth_issues)
