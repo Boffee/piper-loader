@@ -76,6 +76,56 @@ jobs:
       - name: Run core Clippy
         run: cargo clippy --locked -p piper-loader-core --all-targets -- -D warnings
 
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Read MSRV from Cargo.toml
+        id: msrv
+        shell: bash
+        run: |
+          msrv=$(uv run --no-project --python 3.14 python -c '
+          import pathlib, re, tomllib
+          v = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["rust-version"]
+          if not isinstance(v, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", v):
+              raise SystemExit(f"Invalid workspace.package.rust-version: {v!r}")
+          print(f"{v}.0" if v.count(".") == 1 else v)
+          ')
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+
+      - name: Install MSRV Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Cache MSRV build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+
+      - name: Check core crate on MSRV
+        run: cargo check --locked -p piper-loader-core --all-targets
+
+      - name: Check PyO3 crate on MSRV
+        shell: bash
+        run: |
+          pyo3_python=$(uv python find 3.14)
+          PYO3_PYTHON="$pyo3_python" cargo check --locked --lib
+
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -155,8 +205,38 @@ jobs:
       - name: Type-check Python
         run: uv run --no-sync pyright
 
-      - name: Validate source distribution metadata
+      - name: Build and validate wheel and sdist metadata
         if: runner.os == 'Linux'
         run: |
+          uv run --no-sync maturin build --release --locked --out dist
           uv run --no-sync maturin sdist --out dist
           uvx --no-config --isolated --from twine==7.0.0 twine check --strict dist/*
+
+      - name: Smoke-test built wheel
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          UV_PROJECT_ENVIRONMENT: .wheel-test
+        run: |
+          uv run --no-project --python 3.14 tools/sync_cpu_ci.py --runtime-only
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          uv pip install --no-config --python .wheel-test/bin/python --no-deps --only-binary :all: "${wheels[0]}"
+          uv pip check --no-config --python .wheel-test/bin/python
+          .wheel-test/bin/python -I - <<'PY'
+          import importlib.metadata
+          from pathlib import Path
+
+          import piper_loader
+          from piper_loader import _core
+
+          assert importlib.metadata.version("piper-loader")
+          pkg_dir = Path(piper_loader.__file__).resolve().parent
+          assert ".wheel-test" in pkg_dir.parts, f"Imported non-wheel package: {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), "Wheel missing PEP 561 py.typed marker"
+          assert (pkg_dir / "_core.pyi").is_file(), "Wheel missing _core.pyi stub"
+          for sym in ("HostStore", "ModelLoader", "StateCache", "CollectiveGroup", "SafetensorsIndex"):
+              assert hasattr(piper_loader, sym), f"Missing exported symbol {sym}"
+          assert _core.GpuRuntime.fake().backend == "fake"
+          PY

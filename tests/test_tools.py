@@ -299,9 +299,19 @@ def test_sync_cpu_ci_main_requires_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         sync_cpu_ci.main([])
 
 
+@pytest.mark.parametrize(
+    ("argv", "expected_dev_flag"),
+    [
+        ([], "--dev"),
+        (["--runtime-only"], "--no-dev"),
+    ],
+    ids=["dev", "runtime-only"],
+)
 def test_sync_cpu_ci_main_invokes_expected_commands(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    expected_dev_flag: str,
 ) -> None:
     commands: list[tuple[list[str], Path]] = []
 
@@ -315,13 +325,13 @@ def test_sync_cpu_ci_main_invokes_expected_commands(
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(tmp_path / "venv"))
     monkeypatch.setattr(sync_cpu_ci.subprocess, "run", fake_run)
 
-    assert sync_cpu_ci.main([]) == 0
+    assert sync_cpu_ci.main(argv) == 0
     assert len(commands) == 3
     assert commands[0][0] == [
         "/usr/bin/uv",
         "sync",
         "--locked",
-        "--dev",
+        expected_dev_flag,
         "--no-install-project",
         "--no-install-package",
         "cuda-bindings",

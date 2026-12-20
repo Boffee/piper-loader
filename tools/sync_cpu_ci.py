@@ -1,11 +1,12 @@
 """Install the locked environment with CPU-only PyTorch for CI runners.
 
-Validates ``uv.lock`` via ``uv sync --locked --dev --no-install-project`` while
-skipping CUDA ``torch``, ``cuda-*``, and ``nvidia-*`` wheels, then installs the
-exact locked ``torch`` version from PyTorch's CPU wheel index. Keeps every
-other dependency (including ``piper-kernels``, ``triton`` / ``triton-windows``,
-and dev tools) at its locked version without triggering a debug Rust build
-before ``maturin develop --release``.
+Validates ``uv.lock`` via ``uv sync --locked --no-install-project`` (with
+``--dev`` by default, or ``--no-dev`` with ``--runtime-only``) while skipping
+CUDA ``torch``, ``cuda-*``, and ``nvidia-*`` wheels, then installs the exact
+locked ``torch`` version from PyTorch's CPU wheel index. Keeps every other
+dependency (including ``piper-kernels``, ``triton`` / ``triton-windows``, and
+dev tools) at its locked version without triggering a debug Rust build before
+``maturin develop --release``.
 """
 
 import argparse
@@ -78,7 +79,13 @@ def _run(command: list[str], *, cwd: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for syncing the locked CPU CI environment."""
-    argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--runtime-only",
+        action="store_true",
+        help="install only locked runtime dependencies (skip dev dependency group)",
+    )
+    args = parser.parse_args(argv)
 
     uv = shutil.which("uv")
     if uv is None:
@@ -87,7 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     project_root = Path(__file__).resolve().parents[1]
     torch_version, skipped = read_lock_plan(project_root / "uv.lock")
 
-    sync_cmd = [uv, "sync", "--locked", "--dev", "--no-install-project"]
+    dev_flag = "--no-dev" if args.runtime_only else "--dev"
+    sync_cmd = [uv, "sync", "--locked", dev_flag, "--no-install-project"]
     for package in skipped:
         sync_cmd.extend(["--no-install-package", package])
     _run(sync_cmd, cwd=project_root)
