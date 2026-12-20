@@ -45,7 +45,9 @@ _RUST_CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 _RUST_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _RUST_INLINE_MOD_RE = re.compile(r"mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
 _RUST_CRATE_OR_SUPER_RE = re.compile(r"(crate|super)\s*::")
-_RUST_PUB_USE_RE = re.compile(r"\bpub\s+use\s+(?:(?:crate|self)\s*::\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*::")
+_RUST_ROOT_USE_RE = re.compile(
+    r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+(?:(?:crate|self)\s*::\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*::"
+)
 _RUST_SEMI_ITEM_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:use|static|type|const(?!\s+(?:unsafe\s+)?fn\b))\b")
 
 _SCHEMA_KEYS = {
@@ -665,8 +667,10 @@ def _parse_rust_core_exports(core_lib: Path) -> tuple[set[str], dict[str, str]]:
     code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(core_lib.read_text(encoding="utf-8")))
     declared_mods = set(re.findall(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code))
     sym_to_mod: dict[str, str] = {}
-    for match in _RUST_PUB_USE_RE.finditer(code):
+    for match in _RUST_ROOT_USE_RE.finditer(code):
         mod_name = match.group(1)
+        if mod_name not in declared_mods:
+            continue
         body = code[match.end() : _find_rust_stmt_end(code, match.end())]
         for sym in _extract_rust_export_leaf(body, mod_name):
             sym_to_mod[sym] = mod_name
@@ -1277,6 +1281,11 @@ def _analyze_rust_files(
         for mod in sorted(declared_mods - set(rust_mod_to_comp)):
             violations.append(f"unregistered Rust module declared in {core_lib.name}: {mod}")
 
+    rust_root_to_comp = {
+        **{sym: rust_mod_to_comp[mod] for sym, mod in core_sym_to_mod.items() if mod in rust_mod_to_comp},
+        **rust_mod_to_comp,
+    }
+
     comp_mod_refs: dict[str, list[tuple[tuple[str, ...], set[tuple[str, ...]]]]] = defaultdict(list)
     for p in rust_files:
         rel = p.relative_to(repo_root).as_posix()
@@ -1284,20 +1293,12 @@ def _analyze_rust_files(
             continue
         code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(p.read_text(encoding="utf-8")))
         if rel == manifest.rust_ffi_entry:
-            targets = sorted(
-                {
-                    dst
-                    for ref in _extract_rust_external_paths(code, "piper_loader_core")
-                    if (rmod := core_sym_to_mod.get(ref[0], ref[0] if ref[0] in rust_mod_to_comp else None)) is not None
-                    and (dst := rust_mod_to_comp.get(rmod)) is not None
-                }
-            )
+            refs = _extract_rust_external_paths(code, "piper_loader_core")
         else:
             mod_path = _rust_module_path(p.relative_to(rust_dir))
-            crate_refs = _extract_rust_crate_paths(code, mod_path)
-            comp_mod_refs[owner].append((mod_path, crate_refs))
-            targets = sorted({dst for ref in crate_refs if (dst := rust_mod_to_comp.get(ref[0])) is not None})
-        for dst in targets:
+            refs = _extract_rust_crate_paths(code, mod_path)
+            comp_mod_refs[owner].append((mod_path, refs))
+        for dst in sorted({dst for ref in refs if (dst := rust_root_to_comp.get(ref[0])) is not None}):
             _record_comp_edge(manifest, comp_edges, owner, dst, rel, violations)
 
     for cname, mod_refs in sorted(comp_mod_refs.items()):

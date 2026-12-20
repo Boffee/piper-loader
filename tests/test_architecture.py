@@ -1234,6 +1234,39 @@ def test_architecture_checker_rejects_violations(tmp_path: Path) -> None:
     assert check_architecture.main(["--manifest", str(bad_manifest)]) == 1
 
 
+@pytest.mark.parametrize(
+    ("lib_reexport", "err_ref"),
+    [
+        ("pub use store::StoreHandle;", "pub fn leak(_: &crate::StoreHandle) {}"),
+        ("pub(crate) use store::InternalStore;", "pub fn leak(_: &super::InternalStore) {}"),
+    ],
+)
+def test_architecture_checker_resolves_rust_crate_root_reexports(
+    tmp_path: Path, lib_reexport: str, err_ref: str
+) -> None:
+    """Intra-core `crate::` / `super::` refs to crate-root reexports must not bypass the DAG."""
+    manifest = _base_synthetic_repo(
+        tmp_path,
+        _BASE_MANIFEST,
+        extra={
+            "crates/core/src/lib.rs": (
+                "pub mod err;\n"
+                "pub mod store;\n"
+                "pub use self::err::CoreErr as ExportedErr;\n"
+                f"{lib_reexport}\n"
+            ),
+            "crates/core/src/err.rs": f"pub struct CoreErr;\n{err_ref}\n",
+        },
+    )
+    v = check_architecture.analyze_architecture(tmp_path, manifest).violations
+    for needle in (
+        "disallowed dependency rs_err -> rs_store: crates/core/src/err.rs",
+        "upward layer dependency rs_err (rs_prim) -> rs_store (rs_rt): crates/core/src/err.rs",
+        "cyclic component dependency: rs_err -> rs_store -> rs_err",
+    ):
+        assert any(needle in e for e in v), f"Missing {needle!r} in {v}"
+
+
 _FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars", "atexit"})
 _FORBIDDEN_HYGIENE_DUNDERS = frozenset(
     {"__del__", "__setattr__", "__delattr__", "__getattr__", "__getattribute__", "__slots__"}
