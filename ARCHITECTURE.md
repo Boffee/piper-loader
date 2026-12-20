@@ -133,5 +133,5 @@ Ratcheted bounds in `architecture.toml` `[metrics]` (run `uv run --no-sync pytho
 ## Seams & Structural Debt Tracker
 
 - **Registered `Protocol`/`ABC` seams (0):** none
-- **Grandfathered files > 900 LOC (9):** `crates/piper-loader-core/src/host_store/mailbox_stager.rs` (1700), `crates/piper-loader-core/src/host_store/mailbox_stager/worker.rs` (1050), `crates/piper-loader-core/src/host_store/mod.rs` (1950), `crates/piper-loader-core/src/host_store/ram_cache.rs` (2400), `src/piper_loader/_blocks.py` (1350), `src/piper_loader/_slices.py` (1500), `src/piper_loader/_tables.py` (1300), `src/piper_loader/checkpoint.py` (1100), `src/piper_loader/model_loader.py` (1200)
+- **Grandfathered files > 900 LOC (5):** `src/piper_loader/_blocks.py` (1350), `src/piper_loader/_slices.py` (1500), `src/piper_loader/_tables.py` (1300), `src/piper_loader/checkpoint.py` (1100), `src/piper_loader/model_loader.py` (1200)
 - **Pass-through callables (0):** none
