@@ -442,9 +442,9 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
 
     # Quantized base (Trellis) -> plain bf16 value + LoRA -> revert lazily to Trellis base!
     mod_q = _HeadMod()
-    q_loader = ModelLoader(
-        mod_q, {"head.weight": trellis_spec}, store=host, device="cpu"
-    ).load(adapters=[Adapter(values={"head.weight": base_bf16}), ad_lora], strengths=[1.0, 1.0])
+    q_loader = ModelLoader(mod_q, {"head.weight": trellis_spec}, store=host, device="cpu")
+    q_loader.set_adapters([Adapter(values={"head.weight": base_bf16}), ad_lora], [1.0, 1.0])
+    q_loader.load()
     torch.testing.assert_close(mod_q.head.weight.data, base_bf16 + (lora_b @ lora_a), rtol=1e-2, atol=1e-2)
     q_loader.set_adapters([])
     assert isinstance(mod_q.head.weight, ConvRotTrellisTensor)
@@ -483,8 +483,9 @@ def test_resident_1x_vram_lazy_base_allocation_and_vram_bytes(tmp_path: Path) ->
     base_w_bytes, base_b_bytes = ref.proj_out.weight.nbytes, ref.proj_out.bias.nbytes
     expected_vram_big = base_full_vram - base_w_bytes - base_b_bytes + big_bytes
 
-    # 1) load(adapters=[ad_big]) skips reading & allocating base proj_out.weight/bias.
-    loader.load(vram_bytes=None, adapters=[ad_big])
+    # 1) set_adapters([ad_big]) before load() skips reading & allocating base proj_out.weight/bias.
+    loader.set_adapters([ad_big])
+    loader.load(vram_bytes=None)
     assert loader.vram_bytes == expected_vram_big
     assert host.stats.disk_reads == 7  # 5 unreplaced base + 2 big replacement (0 base proj_out reads!)
     big_w_ref = weakref.ref(shell.proj_out.weight.data)
@@ -530,7 +531,8 @@ def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: P
         base_full_vram - ref.proj_out.weight.nbytes - ref.proj_out.bias.nbytes + big_bytes
     )
 
-    loader.load(vram_bytes=None, adapters=[ad_big])
+    loader.set_adapters([ad_big])
+    loader.load(vram_bytes=None)
     rep_ref = weakref.ref(shell.proj_out.weight.data)
     loader.unload()
     gc.collect()
@@ -538,7 +540,7 @@ def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: P
     assert shell.proj_out.weight.device.type == "meta" and shell.proj_out.weight.shape == (16, 16)
     assert shell.proj_out.weight.dtype is torch.float32
 
-    # Reload with adapters=None keeps active value adapter.
+    # Reload keeps active value adapter.
     loader.load(vram_bytes=None)
     assert shell.proj_out.weight.shape == (8, 16, 16) and loader.vram_bytes == expected_vram_big
 
@@ -560,7 +562,8 @@ def test_resident_value_unload_reload_error_recovery_and_meta_device(tmp_path: P
     meta_ldr = ModelLoader(
         meta_shell, base_idx, store=host, device="meta", offload_blocks=(meta_shell.blocks,)
     )
-    meta_ldr.load(vram_bytes=None, adapters=[ad_big])
+    meta_ldr.set_adapters([ad_big])
+    meta_ldr.load(vram_bytes=None)
     assert meta_shell.proj_out.weight.device.type == "meta" and meta_shell.proj_out.weight.shape == (8, 16, 16)
     assert meta_ldr.vram_bytes == expected_vram_big
     meta_ldr.set_adapters([])
@@ -603,7 +606,8 @@ def test_offloaded_concrete_value_slot_reuse_and_vram_resize(tmp_path: Path) -> 
         {"blocks.0.fc1.lora_A.weight": lora_a, "blocks.0.fc1.lora_B.weight": lora_b},
         values={"blocks.0.fc1.weight": rep_idx["blocks.0.fc1.weight"], "blocks.0.gate": gate_val},
     )
-    loader.load(vram_bytes=loader.min_vram_bytes, adapters=[ad_stream], strengths=[0.5])
+    loader.set_adapters([ad_stream], [0.5])
+    loader.load(vram_bytes=loader.min_vram_bytes)
 
     ref_mod = _DitWithProjOut(dim=dim, n_blocks=3, dtype=torch.float32, opt_gate=True)
     ref_mod.load_state_dict(ref.state_dict())
@@ -724,7 +728,8 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
 
     # 1) Value adapter replaces resident weight shape cleanly and stays cached/cooled in RAM.
     ad_val = Adapter(values={"head.weight": val_idx["head.weight"]})
-    loader.load(vram_bytes=None, adapters=[ad_val])
+    loader.set_adapters([ad_val])
+    loader.load(vram_bytes=None)
     assert shell.head.weight.shape == (2, 16, 64)
     assert host.stats.num_pinned_entries >= 1
 
@@ -964,7 +969,8 @@ def test_gpu_cuda_graph_streamed_concrete_value_and_resident_bank(tmp_path: Path
         offload_blocks=(shell.blocks,),
         num_block_buffers=1,
     )
-    loader.load(vram_bytes=loader.min_vram_bytes, adapters=[ad], strengths=[1.0])
+    loader.set_adapters([ad], [1.0])
+    loader.load(vram_bytes=loader.min_vram_bytes)
 
     x_buf = torch.randn((2, dim), device=device, dtype=torch.bfloat16)
     out_buf = torch.empty((3, 2, dim), device=device, dtype=torch.bfloat16)
@@ -1015,7 +1021,8 @@ def test_resident_value_adapter_cooled_for_step1_eviction(tmp_path: Path) -> Non
     with torch.device("meta"):
         shell = nn.Linear(32, 32, bias=False)
     loader = ModelLoader(shell, idx_base, store=host, device="cpu")
-    loader.load(vram_bytes=None, adapters=[Adapter(values={"weight": idx_val["weight"]})])
+    loader.set_adapters([Adapter(values={"weight": idx_val["weight"]})])
+    loader.load(vram_bytes=None)
     torch.testing.assert_close(shell.weight, w_val)
     assert host.stats.num_pinned_entries == 1
 

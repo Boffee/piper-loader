@@ -112,6 +112,8 @@ class ModelLoader[M: nn.Module = nn.Module]:
     - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
       and restores `meta` placeholders while keeping registered records warm in
       `HostStore` RAM.
+    - `close()` (also invoked on `with` exit) unloads GPU buffers, closes
+      `offload_tables`, and unregisters private CPU weight IDs.
     - Each `ModelLoader` owns one `nn.Module` instance; for single-process
       multi-GPU execution, create one `ModelLoader` per GPU replica sharing one
       :class:`HostStore`.
@@ -228,6 +230,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     @property
     def block_stats(self) -> BlockStats:
+        self._require_open("block_stats")
         return BlockStats(**self._blocks.streamer.snapshot_stats())
 
     @property
@@ -289,32 +292,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
     def _clear_adapter_plan(self) -> None:
         self._adapter_plan = AdapterPlan(epoch=0, per_param={})
 
-    def _prepare_target_plan(
-        self,
-        adapters: Sequence[Adapter] | None,
-        strengths: Sequence[AdapterStrength] | None,
-    ) -> tuple[AdapterPlan, bool]:
-        if adapters is None:
-            return self._adapter_plan, False
-        unsupported: dict[str, str] = {
-            **dict.fromkeys(self._table_param_names, "offload_tables"),
-            **dict.fromkeys(self._slice_param_names, "offload_slices"),
-        }
-        plan, created = plan_adapters(
-            adapters,
-            strengths,
-            store=self.store,
-            known_params=frozenset(self._known_params),
-            aliases=self._param_aliases,
-            unsupported_params=unsupported or None,
-            validate_value=self._blocks.validate_value_target,
-            current_plan=self._adapter_plan,
-            next_epoch=self._adapter_epoch_seq + 1,
-        )
-        if created and plan.owned_mem_wids:
-            self._guard.track_wids(plan.owned_mem_wids)
-        return plan, created
-
     # --- Public lifecycle API -----------------------------------------------
 
     def _resize_loaded(
@@ -353,18 +330,10 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
         self._reserve_pinned_for_offloaded()
 
-    def load(
-        self,
-        *,
-        vram_bytes: int | None = None,
-        adapters: Sequence[Adapter] | None = None,
-        strengths: Sequence[AdapterStrength] | None = None,
-    ) -> Self:
+    def load(self, *, vram_bytes: int | None = None) -> Self:
         """Load bound weights onto `self.device` (or live-resize VRAM in place if already loaded)."""
         self._require_open("load")
         budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
-        if adapters is None and strengths is not None:
-            raise ValueError("strengths requires adapters to be provided.")
         self._require_idle("load")
 
         k, pool_plans, t_k = plan_vram_budget(
@@ -374,9 +343,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             budget,
             num_block_buffers=self._num_block_buffers,
         )
-        old_plan = self._adapter_plan
-        target_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
-        if self._loaded and not new_plan_created and not self._blocks.needs_adapter_refresh:
+        if self._loaded and not self._blocks.needs_adapter_refresh:
             self._resize_loaded(k, pool_plans, t_k)
             return self
 
@@ -384,7 +351,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             if self._loaded:
                 self._cleanup_gpu_state()
             self._blocks.validate_all_cpu_slots()
-            self._blocks.load(k, plan=target_plan)
+            self._blocks.load(k, plan=self._adapter_plan)
             for pool, plan in zip(self._slice_loaders, pool_plans, strict=True):
                 pool.load(plan)
             if self._table_loader is not None:
@@ -392,18 +359,10 @@ class ModelLoader[M: nn.Module = nn.Module]:
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
-            if new_plan_created:
-                with contextlib.suppress(BaseException):
-                    self._guard.unregister_wids(target_plan.owned_mem_wids)
             raise
 
-        self._adapter_plan = target_plan
-        self._adapter_epoch_seq = max(self._adapter_epoch_seq, target_plan.epoch)
         self._loaded = True
         self._reserve_pinned_for_offloaded()
-        if new_plan_created:
-            self._cool_plan_wids(old_plan, keep=target_plan)
-            self._guard.unregister_wids(old_plan.owned_mem_wids)
         return self
 
     def set_adapters(
@@ -411,11 +370,27 @@ class ModelLoader[M: nn.Module = nn.Module]:
         adapters: Sequence[Adapter] = (),
         strengths: Sequence[AdapterStrength] | None = None,
     ) -> None:
-        """Hot-swap active adapters across resident and streamed weights at a step boundary."""
+        """Configure or hot-swap active adapters across resident and streamed weights."""
         self._require_open("set_adapters")
         self._require_idle("set_adapters")
         old_plan = self._adapter_plan
-        new_plan, new_plan_created = self._prepare_target_plan(adapters, strengths)
+        unsupported: dict[str, str] = {
+            **dict.fromkeys(self._table_param_names, "offload_tables"),
+            **dict.fromkeys(self._slice_param_names, "offload_slices"),
+        }
+        new_plan, new_plan_created = plan_adapters(
+            adapters,
+            strengths,
+            store=self.store,
+            known_params=frozenset(self._known_params),
+            aliases=self._param_aliases,
+            unsupported_params=unsupported or None,
+            validate_value=self._blocks.validate_value_target,
+            current_plan=old_plan,
+            next_epoch=self._adapter_epoch_seq + 1,
+        )
+        if new_plan_created and new_plan.owned_mem_wids:
+            self._guard.track_wids(new_plan.owned_mem_wids)
         if not new_plan_created and not self._blocks.needs_adapter_refresh:
             return
         try:
@@ -474,7 +449,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         tb: TracebackType | None,
     ) -> None:
         del exc_type, exc, tb
-        self.unload()
+        self.close()
 
     @contextlib.contextmanager
     def _enter_module(
