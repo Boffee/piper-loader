@@ -1,14 +1,15 @@
-"""Offline unit tests for ``tools/audit_dependencies.py`` and ``tools/sync_cpu_ci.py``."""
+"""Offline unit tests for ``tools/audit_dependencies.py``, ``tools/check.py``, and ``tools/sync_cpu_ci.py``."""
 
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from tools import audit_dependencies, sync_cpu_ci
+from tools import audit_dependencies, check, sync_cpu_ci
 from tools.audit_dependencies import (
     IGNORED_VULNS,
     PIP_AUDIT_EXCLUDE_NEWER,
@@ -344,3 +345,121 @@ def test_sync_cpu_ci_main_invokes_expected_commands(
     expected_py = str(resolve_venv_python(Path(__file__).resolve().parents[1]))
     assert commands[2][0][0] == expected_py
     assert "torch.version.cuda is None" in commands[2][0][-1]
+
+
+def test_check_build_plan_expands_and_deduplicates_suites(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(check.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    all_steps = check.build_plan([])
+    assert [s.name for s in all_steps] == [
+        "cargo fmt",
+        "cargo clippy (core)",
+        "cargo test (core)",
+        "architecture check",
+        "ruff check",
+        "pyright",
+        "cargo clippy (pyo3)",
+        "maturin develop",
+        "pytest",
+    ]
+
+    pyo3_clippy = next(s for s in all_steps if s.name == "cargo clippy (pyo3)")
+    assert pyo3_clippy.cmd[:4] == ("/usr/bin/uv", "run", "--no-sync", "/usr/bin/cargo")
+
+    # Combining docs + python deduplicates the shared architecture check step.
+    combined = check.build_plan(["docs", "python"])
+    assert [s.name for s in combined].count("architecture check") == 1
+    assert "architecture tests" in [s.name for s in combined]
+
+    audit_steps = check.build_plan(["audit"])
+    assert audit_steps[0].cmd == (sys.executable, str(check.REPO_ROOT / "tools" / "audit_dependencies.py"))
+    assert audit_steps[1].cmd == ("/usr/bin/cargo", "audit", "--deny", "yanked")
+
+
+def test_check_build_plan_rejects_unknown_suite_and_missing_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(check.shutil, "which", lambda _name: None)
+    with pytest.raises(ValueError, match="Unknown check suite"):
+        check.build_plan(["rust", "bogus"])
+
+    with pytest.raises(RuntimeError, match="cargo executable not found"):
+        check.build_plan(["rust"])
+    with pytest.raises(RuntimeError, match="cargo executable not found"):
+        check.build_plan(["python"])
+    with pytest.raises(RuntimeError, match="uv executable not found"):
+        check.build_plan(["docs"])
+
+
+def test_check_miri_resolves_toolchain_and_nextest_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MIRIFLAGS", raising=False)
+
+    # Default cargo lacks miri; +nightly succeeds; cargo-nextest installed.
+    def fake_probe(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        rc = 0 if "+nightly" in cmd else 1
+        return subprocess.CompletedProcess(cmd, rc)
+
+    monkeypatch.setattr(check.subprocess, "run", fake_probe)
+    monkeypatch.setattr(check.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    steps = check.build_plan(["miri"])
+    assert [s.name for s in steps] == ["miri nextest (core)", "miri doctest (core)"]
+    assert steps[0].cmd[:4] == ("/usr/bin/cargo", "+nightly", "miri", "nextest")
+    assert steps[1].cmd[-1] == "--doc"
+    assert steps[0].env == (("MIRIFLAGS", check.DEFAULT_MIRIFLAGS),)
+
+    # Without cargo-nextest, falls back to cargo miri test and respects MIRIFLAGS override.
+    monkeypatch.setenv("MIRIFLAGS", "-Zmiri-custom")
+    monkeypatch.setattr(
+        check.shutil,
+        "which",
+        lambda name: "/usr/bin/cargo" if name == "cargo" else None,
+    )
+    fallback = check.build_plan(["miri"])
+    assert [s.name for s in fallback] == ["miri test (core)"]
+    assert fallback[0].cmd == ("/usr/bin/cargo", "+nightly", "miri", "test", "--locked", "-p", "piper-loader-core")
+    assert fallback[0].env == (("MIRIFLAGS", "-Zmiri-custom"),)
+
+    # Missing miri on both default and +nightly fails explicitly.
+    monkeypatch.setattr(
+        check.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1),
+    )
+    with pytest.raises(RuntimeError, match="Miri toolchain not found"):
+        check.build_plan(["miri"])
+
+
+def test_check_run_plan_fails_fast_and_formats_gha_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen: list[tuple[tuple[str, ...], str | None]] = []
+    codes = iter((0, 7, 0))
+
+    def fake_run(
+        cmd: tuple[str, ...], *, cwd: Path, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        assert cwd == tmp_path
+        assert check is False
+        seen.append((cmd, env.get("EXTRA_FLAG")))
+        return subprocess.CompletedProcess(cmd, next(codes))
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(check.subprocess, "run", fake_run)
+
+    plan = [
+        check.CheckStep("step-a", ("cmd-a",), (("EXTRA_FLAG", "1"),)),
+        check.CheckStep("step-b", ("cmd-b",)),
+        check.CheckStep("step-c", ("cmd-c",)),
+    ]
+    assert check.run_plan(plan, cwd=tmp_path) == 7
+    assert seen == [(("cmd-a",), "1"), (("cmd-b",), None)]
+    captured = capsys.readouterr()
+    assert "::group::step-a" in captured.out
+    assert "::endgroup::" in captured.out
+    assert "FAILED: step-b (exit 7)" in captured.err
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert check.run_plan([check.CheckStep("ok-step", ("cmd-ok",))], cwd=tmp_path) == 0
+    local_out = capsys.readouterr().out
+    assert "==> ok-step: cmd-ok" in local_out

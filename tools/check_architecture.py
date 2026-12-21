@@ -850,6 +850,10 @@ def _is_importlib_mod(name: str) -> bool:
     return name == "importlib" or name.startswith("importlib.")
 
 
+_PRIVATE_EXT_HINT = "use public APIs; private external internals are banned"
+_DYNAMIC_IMPORT_HINT = "use static top-level imports"
+
+
 def _check_external_import(
     rel_posix: str,
     lineno: int,
@@ -862,10 +866,14 @@ def _check_external_import(
     if parts[0] not in forbidden:
         return
     if any(seg.startswith("_") for seg in parts[1:]):
-        violations.append(f"{rel_posix}:{lineno}: private external module import {imported_mod!r}")
+        violations.append(
+            f"{rel_posix}:{lineno}: private external module import {imported_mod!r} ({_PRIVATE_EXT_HINT})"
+        )
     for sym in names:
         if sym.startswith("_"):
-            violations.append(f"{rel_posix}:{lineno}: private symbol {sym!r} imported from {imported_mod!r}")
+            violations.append(
+                f"{rel_posix}:{lineno}: private symbol {sym!r} imported from {imported_mod!r} ({_PRIVATE_EXT_HINT})"
+            )
 
 
 def _record_py_internal(
@@ -922,7 +930,9 @@ def _process_py_import_from(
         _record_py_internal(rel_posix, node.lineno, targets, known_py_keys, target_keys, violations, submodules)
     elif node.module:
         if _is_importlib_mod(node.module):
-            violations.append(f"{rel_posix}:{node.lineno}: disallowed dynamic import {node.module!r}")
+            violations.append(
+                f"{rel_posix}:{node.lineno}: disallowed dynamic import {node.module!r} ({_DYNAMIC_IMPORT_HINT})"
+            )
         if node.module.split(".", 1)[0] in forbidden:
             for alias in node.names:
                 if alias.name != "*":
@@ -942,7 +952,9 @@ def _process_py_import(
 ) -> None:
     for alias in node.names:
         if _is_importlib_mod(alias.name):
-            violations.append(f"{rel_posix}:{node.lineno}: disallowed dynamic import {alias.name!r}")
+            violations.append(
+                f"{rel_posix}:{node.lineno}: disallowed dynamic import {alias.name!r} ({_DYNAMIC_IMPORT_HINT})"
+            )
         elif alias.name == pkg_name or alias.name.startswith(f"{pkg_name}."):
             parts = alias.name.split(".")
             target = "/".join(parts[1:]) if len(parts) > 1 else "__init__"
@@ -967,7 +979,8 @@ def _check_private_external_attrs(
             and (root := _root_expr_name(node.value)) in external_bindings
         ):
             violations.append(
-                f"{rel_posix}:{node.lineno}: private external attribute access {external_bindings[root]}.{node.attr!r}"
+                f"{rel_posix}:{node.lineno}: private external attribute access "
+                f"{external_bindings[root]}.{node.attr!r} ({_PRIVATE_EXT_HINT})"
             )
         elif (
             isinstance(node, ast.Call)
@@ -980,7 +993,7 @@ def _check_private_external_attrs(
         ):
             violations.append(
                 f"{rel_posix}:{node.lineno}: private external attribute access via "
-                f"{_call_name(node.func)}({external_bindings[root]}, {node.args[1].value!r})"
+                f"{_call_name(node.func)}({external_bindings[root]}, {node.args[1].value!r}) ({_PRIVATE_EXT_HINT})"
             )
 
 
@@ -1059,7 +1072,9 @@ def _check_python_module(
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if id(node) not in top_level_imports:
-                violations.append(f"{rel_posix}:{node.lineno}: deferred non-top-level import")
+                violations.append(
+                    f"{rel_posix}:{node.lineno}: deferred non-top-level import (move import to module top level)"
+                )
             _bind_python_import(node, bindings, pkg_parts)
             _process_py_import_from(
                 rel_posix,
@@ -1074,7 +1089,9 @@ def _check_python_module(
             )
         elif isinstance(node, ast.Import):
             if id(node) not in top_level_imports:
-                violations.append(f"{rel_posix}:{node.lineno}: deferred non-top-level import")
+                violations.append(
+                    f"{rel_posix}:{node.lineno}: deferred non-top-level import (move import to module top level)"
+                )
             _bind_python_import(node, bindings, pkg_parts)
             _process_py_import(
                 rel_posix, pkg_name, node, forbidden, known_py_keys, external_bindings, target_keys, violations
@@ -1082,7 +1099,7 @@ def _check_python_module(
         elif (isinstance(node, ast.Name) and node.id == "__import__") or (
             isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}
         ):
-            violations.append(f"{rel_posix}:{node.lineno}: disallowed dynamic import")
+            violations.append(f"{rel_posix}:{node.lineno}: disallowed dynamic import ({_DYNAMIC_IMPORT_HINT})")
 
     _check_private_external_attrs(rel_posix, tree, external_bindings, violations)
     _collect_classes_and_passthroughs(tree.body, mod_name, bindings, (), classes, passthroughs)
@@ -1208,16 +1225,24 @@ def _map_files_and_check_locs(
     for rel, loc in sorted(file_locs.items()):
         limit = manifest.debt_file_loc.get(rel, manifest.max_file_loc)
         if loc > limit:
-            violations.append(f"max_file_loc exceeded ({loc} > {limit}): {rel}")
+            violations.append(
+                f"max_file_loc exceeded ({loc} > {limit}): {rel} (split into focused modules <= {limit} LOC)"
+            )
     for rel, recorded in sorted(manifest.debt_file_loc.items()):
         actual = file_locs.get(rel)
         if actual is None:
-            violations.append(f"manifest: stale [debt.file_loc] missing file '{rel}'")
+            violations.append(
+                f"manifest: stale [debt.file_loc] missing file '{rel}' (remove from architecture.toml)"
+            )
         elif actual <= manifest.max_file_loc:
-            violations.append(f"manifest: stale [debt.file_loc] '{rel}' ({actual} <= {manifest.max_file_loc})")
+            violations.append(
+                f"manifest: stale [debt.file_loc] '{rel}' ({actual} <= {manifest.max_file_loc}) "
+                "(remove from architecture.toml)"
+            )
         elif recorded <= manifest.max_file_loc:
             violations.append(
-                f"manifest: redundant [debt.file_loc] '{rel}' (cap {recorded} <= {manifest.max_file_loc})"
+                f"manifest: redundant [debt.file_loc] '{rel}' (cap {recorded} <= {manifest.max_file_loc}) "
+                "(remove from architecture.toml)"
             )
     return file_to_comp, file_locs
 
@@ -1249,7 +1274,10 @@ def _check_rust_sibling_cycles(
                         sib_edges[src_sib].add(dst_sib)
         for cycle in _find_cycles(sib_edges):
             parent_mod = "::".join(parent) if parent else comp_name
-            violations.append(f"cyclic internal Rust submodule dependency in '{comp_name}' ({parent_mod}): {cycle}")
+            violations.append(
+                f"cyclic internal Rust submodule dependency in '{comp_name}' ({parent_mod}): {cycle} "
+                "(break sibling cycle into a 1-way DAG)"
+            )
 
 
 def _record_comp_edge(
@@ -1266,7 +1294,10 @@ def _record_comp_edge(
     src_comp = manifest.components[src_name]
     dst_comp = manifest.components[dst_name]
     if dst_name not in src_comp.deps:
-        violations.append(f"disallowed dependency {src_name} -> {dst_name}: {rel}")
+        violations.append(
+            f"disallowed dependency {src_name} -> {dst_name}: {rel} "
+            f"(remove edge or declare '{dst_name}' in [components.{src_name}].deps if legal)"
+        )
     layer_rank = manifest.layer_rank
     if (
         src_comp.layer in layer_rank
@@ -1274,7 +1305,8 @@ def _record_comp_edge(
         and layer_rank[src_comp.layer] > layer_rank[dst_comp.layer]
     ):
         violations.append(
-            f"upward layer dependency {src_name} ({src_comp.layer}) -> {dst_name} ({dst_comp.layer}): {rel}"
+            f"upward layer dependency {src_name} ({src_comp.layer}) -> {dst_name} ({dst_comp.layer}): {rel} "
+            "(dependencies must flow top-to-bottom per [layers].order)"
         )
 
 
@@ -1351,13 +1383,19 @@ def _check_graph_ceilings(
     all_longest = _longest_paths(comp_edges)
     longest_chain = max(all_longest.values(), key=len) if all_longest else ()
     if len(manifest.components) > manifest.max_components:
-        violations.append(f"max_components exceeded ({len(manifest.components)} > {manifest.max_components})")
+        violations.append(
+            f"max_components exceeded ({len(manifest.components)} > {manifest.max_components}) "
+            "(consolidate modules or justify raising [metrics].max_components)"
+        )
     if diagram_edges > manifest.max_diagram_edges:
-        violations.append(f"max_diagram_edges exceeded ({diagram_edges} > {manifest.max_diagram_edges})")
+        violations.append(
+            f"max_diagram_edges exceeded ({diagram_edges} > {manifest.max_diagram_edges}) "
+            "(simplify wiring or justify raising [metrics].max_diagram_edges)"
+        )
     if (chain_depth := max(0, len(longest_chain) - 1)) > manifest.max_import_chain_depth:
         violations.append(
             f"max_import_chain_depth exceeded ({chain_depth} > {manifest.max_import_chain_depth}): "
-            f"{' -> '.join(longest_chain)}"
+            f"{' -> '.join(longest_chain)} (flatten layering or justify raising [metrics].max_import_chain_depth)"
         )
     return longest_chain
 
@@ -1372,19 +1410,28 @@ def _check_structural_policies(
 ) -> tuple[str, ...]:
     for cname, comp in sorted(manifest.components.items()):
         for stale in sorted((comp.deps & set(manifest.components)) - comp_edges[cname]):
-            violations.append(f"manifest: stale dependency '{stale}' on component '{cname}'")
+            violations.append(
+                f"manifest: stale dependency '{stale}' on component '{cname}' "
+                f"(remove from [components.{cname}].deps in architecture.toml)"
+            )
     for cycle in _find_cycles(comp_edges):
-        violations.append(f"cyclic component dependency: {cycle}")
+        violations.append(f"cyclic component dependency: {cycle} (break cycle into a 1-way DAG)")
 
     seams = {cls.seam_id for cls in all_classes if cls.is_seam}
-    violations.extend(f"unregistered Protocol/ABC seam: {seam}" for seam in sorted(seams - manifest.registered_seams))
     violations.extend(
-        f"manifest: stale [seams] entry: {seam}" for seam in sorted(manifest.registered_seams - seams)
+        f"unregistered Protocol/ABC seam: {seam} "
+        "(prefer concrete types, or register in [seams].registered in architecture.toml)"
+        for seam in sorted(seams - manifest.registered_seams)
+    )
+    violations.extend(
+        f"manifest: stale [seams] entry: {seam} (remove from [seams].registered in architecture.toml)"
+        for seam in sorted(manifest.registered_seams - seams)
     )
 
     max_inh = manifest.max_behavioral_inheritance_depth
     violations.extend(
-        f"max_behavioral_inheritance_depth exceeded ({depth} > {max_inh}): {cid}"
+        f"max_behavioral_inheritance_depth exceeded ({depth} > {max_inh}): {cid} "
+        "(favor composition over inheritance)"
         for cid, depth in sorted(_compute_behavioral_inheritance(all_classes).items())
         if depth > max_inh
     )
@@ -1395,12 +1442,12 @@ def _check_structural_policies(
         if not _is_exempt_passthrough(tgt, manifest.passthrough_exempt_targets)
     }
     violations.extend(
-        f"pure pass-through callable: {sid} -> {tgt}(...)"
+        f"pure pass-through callable: {sid} -> {tgt}(...) (call target directly instead of wrapping)"
         for sid, tgt in sorted(active_passthroughs.items())
         if sid not in manifest.debt_passthrough_callables
     )
     violations.extend(
-        f"manifest: stale [debt].passthrough_callables '{sid}'"
+        f"manifest: stale [debt].passthrough_callables '{sid}' (remove from architecture.toml)"
         for sid in sorted(manifest.debt_passthrough_callables - set(active_passthroughs))
     )
     return _check_graph_ceilings(manifest, comp_edges, reduced, violations)
@@ -1450,7 +1497,7 @@ def analyze_architecture(
         all_passthroughs.update(passthroughs)
 
     for cycle in _find_cycles(py_file_edges):
-        violations.append(f"cyclic Python module dependency: {cycle}")
+        violations.append(f"cyclic Python module dependency: {cycle} (break cycle into a 1-way import DAG)")
 
     _analyze_rust_files(manifest, repo_root, ffi_files, core_files, file_to_comp, comp_edges, violations)
     reduced = _transitive_reduction(declared_edges)
