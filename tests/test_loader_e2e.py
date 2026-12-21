@@ -174,7 +174,8 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     torch.testing.assert_close(_run_model(shell, x, loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # 2) Full-VRAM all-resident mode + selective LoRA hot-swap (only dirty weights reload).
-    loader.load(vram_bytes=None, adapters=[])
+    loader.set_adapters([])
+    loader.load(vram_bytes=None)
     assert not loader.is_offloaded
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 

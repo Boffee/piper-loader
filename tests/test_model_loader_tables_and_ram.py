@@ -312,7 +312,8 @@ def test_model_loader_offload_tables_allows_zero_strength_adapter_targets(tmp_pa
         {"layers.0.proj.weight": delta, "layers.0.ple.weight": torch.ones(16, 64)}
     )
 
-    loader.load(vram_bytes=loader.min_vram_bytes, adapters=[combo], strengths=[0.0])
+    loader.set_adapters([combo], [0.0])
+    loader.load(vram_bytes=loader.min_vram_bytes)
     x = torch.randn(2, 64)
     with use_block(shell.layers[0], loader):
         torch.testing.assert_close(shell.layers[0].proj(x), ref.layers[0].proj(x))
@@ -322,7 +323,7 @@ def test_model_loader_offload_tables_allows_zero_strength_adapter_targets(tmp_pa
         expected = torch.nn.functional.linear(x, ref.layers[0].proj.weight + delta)
         torch.testing.assert_close(shell.layers[0].proj(x), expected)
 
-    loader.load(vram_bytes=loader.min_vram_bytes, adapters=[combo], strengths=[{"": 1.0, "layers.0.ple": 0.0}])
+    loader.set_adapters([combo], [{"": 1.0, "layers.0.ple": 0.0}])
     with use_block(shell.layers[0], loader):
         torch.testing.assert_close(shell.layers[0].proj(x), expected)
 

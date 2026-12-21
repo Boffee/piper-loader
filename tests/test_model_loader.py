@@ -613,7 +613,9 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
             torch.testing.assert_close(shell3.a_blocks[2](x), ref.a_blocks[2](x))
         assert loader3.block_stats.hits == st.hits + 2
         assert loader3.block_stats.misses == st.misses
-    assert not loader3.is_loaded
+    assert not loader3.is_loaded and loader3.is_closed
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = loader3.block_stats
 
 
 def test_use_prefetch_sequence_validation() -> None:
@@ -720,12 +722,20 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     loader1.close()
     assert loader1.is_closed and not loader1.is_loaded
     assert host.stats.num_pinned_entries == 4 and host.stats.pinned_used_bytes < st_both.pinned_used_bytes
-    for op in (loader1.load, lambda: loader1.load(vram_bytes=0), lambda: loader1.set_adapters([])):
+    for op in (
+        loader1.load,
+        lambda: loader1.load(vram_bytes=0),
+        lambda: loader1.set_adapters([]),
+        lambda: loader1.block_stats,
+        lambda: loader1.table_stats,
+        loader1.__enter__,
+    ):
         with pytest.raises(RuntimeError, match="closed"):
             op()
 
     reads_before = host.stats.disk_reads
     loader2.unload()
+    assert loader2.block_stats.hits == 0 and loader2.table_stats is None
     loader2.load()
     assert host.stats.disk_reads == reads_before
     assert torch.equal(m2.file_lin.weight, w_file) and torch.equal(m2.mem_lin.weight, w_mem)
@@ -789,6 +799,7 @@ def test_model_loader_generic_model_property_and_type_params() -> None:
         loader.model = nn.Linear(4, 4, bias=False)  # type: ignore[misc]
     with loader.load():
         torch.testing.assert_close(loader.model(torch.ones(1, 4)), torch.ones(1, 4))
+    assert loader.is_closed and store.stats.num_pinned_entries == 0
     loader.close()
 
     # Compiled-style wrapper with `_orig_mod`: `loader.model` preserves the wrapper while binding unwraps it.
@@ -807,7 +818,7 @@ def test_model_loader_generic_model_property_and_type_params() -> None:
     assert w_loader.model is wrapped
     with w_loader.load():
         torch.testing.assert_close(w_loader.model(torch.ones(1, 4)), torch.ones(1, 4))
-    w_loader.close()
+    assert w_loader.is_closed
 
 
 def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_weights() -> None:
@@ -839,7 +850,8 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     )
     ad = Adapter({"blocks.0.weight": torch.randn((16, 16))})
     # Leave slices resident on CPU fake runtime while offloading all 3 blocks (2 ping-pong buffers).
-    ldr.load(vram_bytes=ldr.full_vram_bytes - block_bytes, adapters=[ad])
+    ldr.set_adapters([ad])
+    ldr.load(vram_bytes=ldr.full_vram_bytes - block_bytes)
     assert ldr.num_streamed_blocks == 3
 
     # Stream blocks to stamp async DMA tickets without closing/unloading afterward.
@@ -938,7 +950,8 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
     # Failed unload() with an active CPU adapter followed by set_adapters([]) + close() + GC
     # must NOT unregister leaked base or adapter entries (prevents leaked-pin deadlocks).
     ldr2 = _make_loader()
-    ldr2.load(vram_bytes=ldr2.min_vram_bytes, adapters=[Adapter({"head.weight": torch.ones((8, 8))})])
+    ldr2.set_adapters([Adapter({"head.weight": torch.ones((8, 8))})])
+    ldr2.load(vram_bytes=ldr2.min_vram_bytes)
     pinned_after_ldr2 = host.stats.num_pinned_entries
     assert pinned_after_ldr2 > pinned_before
     rt._raw.fake_set_fail_device_sync(True)
@@ -982,16 +995,20 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
     )
     ad = Adapter({"head.weight": torch.ones(8, 8)})
 
-    # 1) Passing identical active adapters to load(vram_bytes=...) resizes in place cleanly.
-    ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[ad])
+    # 1) load(vram_bytes=...) resizes in place cleanly while adapters are active (and rejects adapters= kwarg).
+    ldr.set_adapters([ad])
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
     head_param = shell.head.weight
     head_ptr = head_param.data_ptr()
-    assert ldr.load(vram_bytes=None, adapters=[ad]) is ldr
+    assert ldr.load(vram_bytes=None) is ldr
     assert shell.head.weight is head_param and shell.head.weight.data_ptr() == head_ptr
     assert not ldr.is_offloaded
-    assert ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[ad]) is ldr
+    assert ldr.load(vram_bytes=ldr.min_vram_bytes) is ldr
     assert shell.head.weight is head_param and shell.head.weight.data_ptr() == head_ptr
     assert ldr.is_offloaded
+    for bad_kw in ({"adapters": [ad]}, {"strengths": [1.0]}):
+        with pytest.raises(TypeError):
+            ldr.load(vram_bytes=None, **bad_kw)  # type: ignore[call-arg]
 
     # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
     ldr.set_adapters([])
@@ -1030,3 +1047,58 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
         cpu_ldr.load(vram_bytes=None)
         assert cpu_shell.head.weight is cpu_head and not cpu_ldr.is_offloaded
         cpu_ldr.close()
+
+
+def test_model_loader_context_exit_closes_on_exception_and_guards_active_stream() -> None:
+    """`ModelLoader.__exit__` closes cleanly on exceptions and refuses to close while a stream is active."""
+    _, host = _fake_host()
+
+    class _Blocks(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(3)])
+            self.requires_grad_(False)
+
+    def _make_loader() -> tuple[_Blocks, ModelLoader[_Blocks]]:
+        with torch.device("meta"):
+            mod = _Blocks()
+        weights = {f"blocks.{i}.weight": torch.randn((8, 8)) for i in range(3)}
+        return mod, ModelLoader(
+            mod, weights, store=host, device="cpu", offload_blocks=(mod.blocks,), num_block_buffers=1
+        )
+
+    # 1) Exception before load() closes loader and unregisters private base + adapter entries.
+    _, ldr0 = _make_loader()
+    with pytest.raises(ValueError, match="pre-load boom"), ldr0:
+        ldr0.set_adapters([Adapter({"blocks.0.weight": torch.ones((8, 8))})])
+        raise ValueError("pre-load boom")
+    assert ldr0.is_closed and not ldr0.is_loaded and host.stats.num_pinned_entries == 0
+    with pytest.raises(RuntimeError, match="block_stats"):
+        _ = ldr0.block_stats
+
+    # 2) Exception inside use_block() and stream_blocks() releases slots first, then closes cleanly.
+    mod1, ldr1 = _make_loader()
+    with pytest.raises(ValueError, match="use_block boom"), ldr1.load(vram_bytes=ldr1.min_vram_bytes):
+        with use_block(mod1.blocks[0], ldr1):
+            raise ValueError("use_block boom")
+    assert ldr1.is_closed and not ldr1.is_loaded and host.stats.num_pinned_entries == 0
+
+    mod2, ldr2 = _make_loader()
+    with pytest.raises(ValueError, match="stream_blocks boom"), ldr2.load(vram_bytes=ldr2.min_vram_bytes):
+        for blk in stream_blocks(mod2.blocks, ldr2):
+            _ = blk(torch.ones(1, 8))
+            raise ValueError("stream_blocks boom")
+    assert ldr2.is_closed and not ldr2.is_loaded and host.stats.num_pinned_entries == 0
+
+    # 3) Exiting `with` while an explicit stream generator is still suspended refuses to close (no UAF).
+    mod3, ldr3 = _make_loader()
+    it = None
+    with pytest.raises(RuntimeError, match=r"ModelLoader\.close\(\) while a streamed block is active"):
+        with ldr3.load(vram_bytes=ldr3.min_vram_bytes):
+            it = stream_blocks(mod3.blocks, ldr3)
+            _ = next(it)
+    assert not ldr3.is_closed and ldr3.is_loaded
+    assert it is not None
+    it.close()
+    ldr3.close()
+    assert ldr3.is_closed and not ldr3.is_loaded and host.stats.num_pinned_entries == 0

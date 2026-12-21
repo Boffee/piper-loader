@@ -438,7 +438,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
                     loader.load(vram_bytes=loader.min_vram_bytes if offloaded else None)
                 assert not loader.is_loaded
 
-        # Malformed quantized meta adapter must also fail closed when materialized on load().
+        # Malformed quantized meta adapter must also fail closed immediately on set_adapters().
         with torch.device("meta"):
             ad_shell = _ThreeBlockLinear(in_f, rows)
         with ModelLoader(
@@ -450,10 +450,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
             num_block_buffers=1,
         ) as ad_ldr:
             with pytest.raises(ValueError, match=match):
-                ad_ldr.load(
-                    vram_bytes=None,
-                    adapters=[Adapter(values={"blocks.2.weight": bad_spec})],
-                )
+                ad_ldr.set_adapters([Adapter(values={"blocks.2.weight": bad_spec})])
             assert not ad_ldr.is_loaded
 
     # 2. Valid resident load validates once per weight and performs zero CPU reads during forward.
@@ -557,10 +554,10 @@ def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
     ldr.close()
 
 
-def test_model_loader_load_failure_does_not_leak_adapter_wids(
+def test_model_loader_set_adapters_failure_does_not_leak_wids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`load()` must validate VRAM budget before registering adapter weights and release on cleanup error."""
+    """Failed `set_adapters()` unregisters newly allocated adapter entries on apply error."""
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader.checkpoint import WeightSource
 
@@ -597,28 +594,102 @@ def test_model_loader_load_failure_does_not_leak_adapter_wids(
 
     monkeypatch.setattr(host, "_register", _track_reg)
 
-    with pytest.raises(ValueError, match="vram_bytes"):
-        ldr.load(vram_bytes=0, adapters=[q_adapter], strengths=[1.0])
-    assert registered == []
-
-    orig_cleanup = ldr._cleanup_gpu_state
+    orig_apply = ldr._blocks.apply_adapter_change
     failed_once = False
 
-    def _boom_cleanup() -> None:
+    def _boom_apply(*args: object, **kwargs: object) -> None:
         nonlocal failed_once
         if not failed_once:
             failed_once = True
-            raise RuntimeError("boom during cleanup")
-        orig_cleanup()
+            raise RuntimeError("boom during adapter apply")
+        orig_apply(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr, "_cleanup_gpu_state", _boom_cleanup)
-    with pytest.raises(RuntimeError, match="boom during cleanup"):
-        ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[q_adapter], strengths=[1.0])
+    monkeypatch.setattr(ldr._blocks, "apply_adapter_change", _boom_apply)
+    with pytest.raises(RuntimeError, match="boom during adapter apply"):
+        ldr.set_adapters([q_adapter], [1.0])
     assert len(registered) > 0
     for wid in registered:
         with pytest.raises(ValueError, match="unknown EntryId"):
             host._raw.entry_nbytes(wid)
     ldr.close()
+
+
+def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-load `set_adapters()` deduplicates, unregisters replaced wids, and survives `load()` rollback."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    q_spec = QuantizedSpec.from_weight(
+        ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
+    )
+    q_adapter = Adapter(values={"blocks.0.weight": q_spec})
+    delta_adapter = Adapter({"blocks.1.weight": torch.ones((16, 64))})
+
+    with torch.device("meta"):
+        shell = _ThreeBlockLinear(in_f=64, rows=16)
+    ldr = ModelLoader(
+        shell,
+        {
+            "blocks.0.weight": None,
+            "blocks.1.weight": torch.randn((16, 64)),
+            "blocks.2.weight": torch.randn((16, 64)),
+        },
+        store=host,
+        device="cpu",
+        offload_blocks=(shell.blocks,),
+        num_block_buffers=1,
+    )
+
+    registered: list[int] = []
+    orig_reg = host._register
+    monkeypatch.setattr(host, "_register", lambda src: (registered.append(w := orig_reg(src)) or w))
+
+    # Pre-load swap unregisters superseded adapter wids and deduplicates identical repeat calls.
+    ldr.set_adapters([delta_adapter], [1.0])
+    delta_wids = list(registered)
+    assert len(delta_wids) == 1 and ldr.adapter_epoch == 1
+    ldr.set_adapters([delta_adapter], [1.0])
+    assert len(registered) == 1 and ldr.adapter_epoch == 1
+
+    registered.clear()
+    ldr.set_adapters([q_adapter], [1.0])
+    q_wids = list(registered)
+    assert len(q_wids) > 0 and ldr.adapter_epoch == 2
+    for wid in delta_wids:
+        with pytest.raises(ValueError, match="unknown EntryId"):
+            host._raw.entry_nbytes(wid)
+
+    # Failed load() rolls back GPU state while preserving pre-configured adapter plan for retry.
+    with pytest.raises(ValueError, match="vram_bytes"):
+        ldr.load(vram_bytes=0)
+    assert not ldr.is_loaded and ldr.adapter_epoch == 2
+
+    orig_blocks_load = ldr._blocks.load
+    failed_load = False
+
+    def _boom_load(*args: object, **kwargs: object) -> None:
+        nonlocal failed_load
+        if not failed_load:
+            failed_load = True
+            raise RuntimeError("boom during blocks load")
+        orig_blocks_load(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ldr._blocks, "load", _boom_load)
+    with pytest.raises(RuntimeError, match="boom during blocks load"):
+        ldr.load(vram_bytes=ldr.min_vram_bytes)
+    assert not ldr.is_loaded and ldr.adapter_epoch == 2 and shell.blocks[0].weight.device.type == "meta"
+
+    # Retry succeeds with q_adapter active; close() unregisters its owned wids cleanly.
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    assert ldr.is_loaded and ldr.adapter_epoch == 2
+    with use_block(shell.blocks[0], ldr):
+        assert isinstance(shell.blocks[0].weight, ConvRotInt8Tensor)
+    ldr.close()
+    for wid in q_wids:
+        with pytest.raises(ValueError, match="unknown EntryId"):
+            host._raw.entry_nbytes(wid)
 
 
 def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:

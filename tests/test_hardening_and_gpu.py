@@ -58,7 +58,8 @@ def test_adapter_routes_file_backed_lora_through_host_store_pinned(tmp_path: Pat
 
     mod = _LinWrap()
     loader = ModelLoader(mod, base_idx, store=host, device="cpu")
-    loader.load(adapters=[adapter], strengths=[1.0])
+    loader.set_adapters([adapter], [1.0])
+    loader.load()
 
     expected = base_w + (lora_b @ lora_a)
     torch.testing.assert_close(mod.lin.weight.data, expected, rtol=1e-5, atol=1e-5)
