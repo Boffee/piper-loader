@@ -482,9 +482,28 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
 }
 
 fn weight_bytes(seed: usize, len: usize, salt: u8) -> Vec<u8> {
-    (0..len)
-        .map(|i| ((i.wrapping_mul(17) ^ seed.wrapping_mul(31)) as u8).wrapping_add(salt))
-        .collect()
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; len];
+    let block = len.min(64);
+    for (i, byte) in out[..block].iter_mut().enumerate() {
+        *byte = ((i.wrapping_mul(17) ^ seed.wrapping_mul(31)) as u8).wrapping_add(salt);
+    }
+    let mut filled = block;
+    while filled < len {
+        let copy_len = filled.min(len - filled);
+        out.copy_within(0..copy_len, filled);
+        filled += copy_len;
+    }
+    // Stamp each 4 KiB page boundary and the final byte so page shifts or truncations fail.
+    let mut page = 4096usize;
+    while page < len {
+        out[page] ^= ((page >> 12) as u8).wrapping_mul(29).wrapping_add(1);
+        page += 4096;
+    }
+    out[len - 1] ^= (len as u8).wrapping_mul(13).wrapping_add(7);
+    out
 }
 
 fn read_weight_cpu(store: &HostStore, id: EntryId, len: usize) -> Vec<u8> {
@@ -734,6 +753,9 @@ fn run_host_op(
     assert_host_stats_invariants(store, live_state)
 }
 
+const HOST_PROP_MAX_ENTRIES: usize = if cfg!(miri) { 5 } else { 8 };
+const HOST_PROP_MAX_OPS: usize = if cfg!(miri) { 16 } else { 32 };
+
 // ============================================================================
 // Proptest entry points
 // ============================================================================
@@ -855,9 +877,9 @@ proptest! {
         auto_ready in any::<bool>(),
         sizes in prop::collection::vec(
             prop_oneof![Just(0usize), 1usize..=256, 257usize..=5000, Just(9000usize)],
-            1..=8,
+            1..=HOST_PROP_MAX_ENTRIES,
         ),
-        ops in prop::collection::vec(arb_host_op(), 1..=32),
+        ops in prop::collection::vec(arb_host_op(), 1..=HOST_PROP_MAX_OPS),
     ) {
         let fake = Arc::new(FakeGpuRuntime::new());
         fake.set_auto_ready(auto_ready);

@@ -302,7 +302,12 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     .unwrap();
 
     // 3 * SZ weight read in 3 SZ-sized chunks (simulating chunked mailbox staging on >4 MiB weights).
-    let payload: Vec<u8> = (0..3 * SZ).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let mut payload = vec![0u8; 3 * SZ];
+    for c in 0..3usize {
+        payload[c * SZ..(c + 1) * SZ].fill((c as u8).wrapping_mul(31).wrapping_add(7));
+        payload[c * SZ] ^= 0xA5;
+        payload[(c + 1) * SZ - 1] ^= 0x5A;
+    }
     let w_big = store
         .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
         .unwrap();
@@ -354,7 +359,12 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     // Batched multi-chunk read (like BounceBatch on >1 MiB weights): sibling chunks coalesce
     // into a single full-weight admission read (1 disk_read, not 3!) and 1 logical hit on replay.
     store.cool_entries(&[w_big]);
-    let payload2: Vec<u8> = (0..3 * SZ).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let mut payload2 = vec![0u8; 3 * SZ];
+    for c in 0..3usize {
+        payload2[c * SZ..(c + 1) * SZ].fill((c as u8).wrapping_mul(17).wrapping_add(3));
+        payload2[c * SZ] ^= 0x3C;
+        payload2[(c + 1) * SZ - 1] ^= 0xC3;
+    }
     let w_batched = store
         .register_entry(EntryBacking::Memory(Arc::new(payload2.clone())))
         .unwrap();

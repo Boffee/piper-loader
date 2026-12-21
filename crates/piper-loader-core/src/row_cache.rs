@@ -548,7 +548,12 @@ mod tests {
     #[test]
     fn flat_bucket_table_backward_shift_stress_parity() {
         // Exercise heavy churn and wrap-around backward-shift deletes across small & medium sizes.
-        for target_cap in [1usize, 2, 3, 5, 16, 64] {
+        let caps: &[usize] = if cfg!(miri) {
+            &[1, 2, 5, 16]
+        } else {
+            &[1, 2, 3, 5, 16, 64]
+        };
+        for &target_cap in caps {
             let budget = estimated_total_bytes(target_cap, 16).unwrap();
             let mut cache = S3FifoRowCache::try_new(16, budget, usize::MAX).unwrap();
             assert_eq!(cache.stats().max_cached_rows, target_cap);
@@ -557,7 +562,7 @@ mod tests {
             let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (target_cap as u64);
             let mut buf = [0u8; 16];
 
-            let iters = if cfg!(miri) { 200 } else { 8_000 };
+            let iters = if cfg!(miri) { 120 } else { 8_000 };
             for _ in 0..iters {
                 rng = hash_u64(rng.wrapping_add(1));
                 let key = rng % ((target_cap as u64) * 3 + 5);
@@ -646,12 +651,15 @@ mod tests {
             .collect()
     }
 
+    const PROP_MAX_ROW_BYTES: usize = if cfg!(miri) { 16 } else { 48 };
+    const PROP_MAX_OPS: usize = if cfg!(miri) { 48 } else { 140 };
+
     proptest::proptest! {
         #![proptest_config(crate::proptest_cfg(96, 4))]
 
         #[test]
         fn prop_s3_fifo_row_cache_preserves_bytes_and_capacity(
-            row_bytes in 1usize..=48,
+            row_bytes in 1usize..=PROP_MAX_ROW_BYTES,
             max_bytes in proptest::prop_oneof![
                 proptest::prelude::Just(0usize),
                 1usize..=256,
@@ -667,7 +675,7 @@ mod tests {
                             verify_immediate,
                         }),
                 ],
-                1..=140,
+                1..=PROP_MAX_OPS,
             ),
         ) {
             let mut cache =

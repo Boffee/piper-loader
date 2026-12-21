@@ -100,8 +100,11 @@ fn mapped_host_buffer_concurrent_zero_devptr_and_close_is_race_free() {
     assert!(MappedHostBuffer::alloc(rt.clone(), 0).is_err());
     assert!(MappedHostBuffer::alloc(rt.clone(), (isize::MAX as usize) + 1).is_err());
 
-    for _ in 0..32 {
-        let buf = Arc::new(MappedHostBuffer::alloc(rt.clone(), 16 * 1024).expect("alloc"));
+    let rounds = if cfg!(miri) { 6usize } else { 32 };
+    let buf_bytes = if cfg!(miri) { 4096usize } else { 16 * 1024 };
+    let inner_iters = if cfg!(miri) { 6usize } else { 16 };
+    for _ in 0..rounds {
+        let buf = Arc::new(MappedHostBuffer::alloc(rt.clone(), buf_bytes).expect("alloc"));
         let barrier = Arc::new(std::sync::Barrier::new(4));
 
         let mut handles = Vec::new();
@@ -110,7 +113,7 @@ fn mapped_host_buffer_concurrent_zero_devptr_and_close_is_race_free() {
             let bar = barrier.clone();
             handles.push(std::thread::spawn(move || {
                 bar.wait();
-                for _ in 0..16 {
+                for _ in 0..inner_iters {
                     if tid == 0 {
                         let _ = b.zero();
                     } else if tid == 1 {

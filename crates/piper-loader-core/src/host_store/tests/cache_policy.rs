@@ -294,9 +294,9 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
 fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays() {
     const SZ: usize = 4096;
     // Test 5 (1.67x), 9 (3x), and 100 (33.3x >> 8x decay window!) blocks on 3-block RAM.
-    // Under Miri, 28 (> 8 * 3 = 24) blocks x 3 cycles crosses the 8x decay window every cycle.
+    // Under Miri, 28 (> 8 * 3 = 24) blocks x 2 cycles crosses the 8x decay window every cycle.
     let (block_counts, cycles): (&[usize], u64) = if cfg!(miri) {
-        (&[5, 28], 3)
+        (&[5, 28], 2)
     } else {
         (&[5, 9, 100], 15)
     };

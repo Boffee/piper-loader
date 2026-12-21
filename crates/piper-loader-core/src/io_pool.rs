@@ -9,7 +9,7 @@ use parking_lot::{Condvar, Mutex};
 use crate::error::{LoaderError, Result};
 use crate::host_memory::{AlignedRegion, os_page_size};
 
-const DEFAULT_MAX_WORKERS: usize = 16;
+const DEFAULT_MAX_WORKERS: usize = if cfg!(miri) { 3 } else { 16 };
 const MAX_RETAINED_BOUNCE_BYTES: usize = 1024 * 1024;
 
 static GLOBAL_IO_POOL: OnceLock<IoPool> = OnceLock::new();
@@ -362,24 +362,32 @@ mod tests {
     #[test]
     fn parallel_chunks_and_concurrent_callers_succeed() {
         let pool = IoPool::global();
+        let num_items = if cfg!(miri) { 32usize } else { 200 };
+        let item_len = if cfg!(miri) { 4usize } else { 16 };
         let mut threads = Vec::new();
         for tid in 0..4usize {
             threads.push(thread::spawn(move || {
-                let mut buf = vec![0u8; 200 * 16];
+                let mut buf = vec![0u8; num_items * item_len];
                 let base = SendMutPtr(buf.as_mut_ptr());
-                pool.parallel_for(200, 4, |idx, _| {
+                pool.parallel_for(num_items, 4, |idx, _| {
                     let ptr = base;
-                    // SAFETY: Each `idx` in `0..200` is claimed once and targets a disjoint 16-byte slice of `buf`.
-                    let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(idx * 16), 16) };
+                    // SAFETY: Each `idx` in `0..num_items` is claimed once and targets a disjoint
+                    // `item_len`-byte slice of `buf`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(ptr.0.add(idx * item_len), item_len)
+                    };
                     for (b, byte) in dst.iter_mut().enumerate() {
                         *byte = ((tid * 37 + idx * 13 + b) & 0xFF) as u8;
                     }
                     Ok(())
                 })
                 .unwrap();
-                for idx in 0..200usize {
-                    for b in 0..16usize {
-                        assert_eq!(buf[idx * 16 + b], ((tid * 37 + idx * 13 + b) & 0xFF) as u8);
+                for idx in 0..num_items {
+                    for b in 0..item_len {
+                        assert_eq!(
+                            buf[idx * item_len + b],
+                            ((tid * 37 + idx * 13 + b) & 0xFF) as u8
+                        );
                     }
                 }
             }));
