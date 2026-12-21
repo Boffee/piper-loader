@@ -165,7 +165,7 @@ def test_public_api_matches_snapshot() -> None:
 
     assert SNAPSHOT_PATH.exists(), (
         f"Missing {SNAPSHOT_PATH}. Generate with: "
-        "UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py"
+        "UPDATE_API_SNAPSHOT=1 uv run --no-sync pytest tests/test_architecture.py"
     )
     expected = SNAPSHOT_PATH.read_text(encoding="utf-8")
     if actual != expected:
@@ -179,7 +179,7 @@ def test_public_api_matches_snapshot() -> None:
         )
         raise AssertionError(
             "Public API snapshot drift detected! Review the diff carefully; if intentional,\n"
-            "regenerate with: UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py\n\n"
+            "regenerate with: UPDATE_API_SNAPSHOT=1 uv run --no-sync pytest tests/test_architecture.py\n\n"
             f"{diff}"
         )
 
@@ -1197,16 +1197,22 @@ def test_architecture_checker_rejects_violations(tmp_path: Path) -> None:
         "unregistered source file (add to architecture.toml): src/demo/orphan.py",
         "unregistered source file (add to architecture.toml): crates/core/src/orphan.rs",
         "disallowed dependency py_prim -> py_api",
+        "declare 'py_api' in [components.py_prim].deps",
         "upward layer dependency py_prim (py_prim) -> py_api (py_api)",
+        "dependencies must flow top-to-bottom per [layers].order",
         "disallowed dependency rs_err -> rs_store",
         "cyclic component dependency",
+        "break cycle into a 1-way DAG",
         "cyclic internal Rust submodule dependency in 'rs_store' (store):",
         "cyclic internal Rust submodule dependency in 'rs_store' (store::b):",
+        "break sibling cycle into a 1-way DAG",
         "manifest: upward layer dependency rs_store (rs_rt) -> py_prim (py_prim)",
         "manifest: stale dependency 'py_prim' on component 'rs_store'",
-        "deferred non-top-level import",
-        "disallowed dynamic import",
+        "remove from [components.rs_store].deps",
+        "deferred non-top-level import (move import to module top level)",
+        "disallowed dynamic import (use static top-level imports)",
         "private external module import 'torch._dynamo'",
+        "use public APIs; private external internals are banned",
         "private external attribute access torch.'_lazy_init'",
         "private external attribute access torch.'_cdata'",
         "getattr(torch, '_dynamo')",
@@ -1214,18 +1220,23 @@ def test_architecture_checker_rejects_violations(tmp_path: Path) -> None:
         "hasattr(piper_kernels.cache, '_internal')",
         "piper_kernels.cache.'_priv'",
         "unregistered Protocol/ABC seam: demo.prim:UnregProto",
+        "prefer concrete types, or register in [seams].registered",
         "unregistered Protocol/ABC seam: demo.prim:UnregAbc",
         "manifest: stale [seams] entry: demo.prim:StaleSeam",
-        "max_behavioral_inheritance_depth exceeded (2 > 1): demo.prim:Deep",
+        "max_behavioral_inheritance_depth exceeded (2 > 1): demo.prim:Deep (favor composition over inheritance)",
         "pure pass-through callable: demo.prim:Proxy.bad_proxy",
+        "call target directly instead of wrapping",
         "pure pass-through callable: demo.prim:bad_fn",
         "manifest: stale [debt].passthrough_callables 'demo.api:gone'",
         "max_file_loc exceeded",
+        "split into focused modules",
         "manifest: stale [debt.file_loc] 'src/demo/api.py'",
         "manifest: stale [debt.file_loc] missing file 'src/demo/missing.py'",
-        "max_components exceeded (6 > 5)",
+        "max_components exceeded (6 > 5) (consolidate modules",
         "max_diagram_edges exceeded",
+        "simplify wiring or justify raising [metrics].max_diagram_edges",
         "max_import_chain_depth exceeded",
+        "flatten layering or justify raising [metrics].max_import_chain_depth",
     )
     for needle in expected_substrings:
         assert any(needle in e for e in v), f"Missing {needle!r} in {v}"
@@ -1356,8 +1367,38 @@ _FORBIDDEN_ATTRS = frozenset(
     {"Any", "cast", *_FORBIDDEN_HYGIENE_DUNDERS, "lru_cache", "cached_property", "setattr", "delattr"}
 )
 _FORBIDDEN_QUALIFIED_ATTRS = frozenset({("functools", "cache"), ("threading", "local")})
+_FORBIDDEN_IMPORTS_BY_MOD = {
+    "typing": frozenset({"Any", "cast"}),
+    "functools": frozenset({"lru_cache", "cache", "cached_property"}),
+    "threading": frozenset({"local"}),
+}
 _ALLOWED_MODULE_CALLS = frozenset({"frozenset", "tuple", "MappingProxyType"})
 _MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
+
+_RAII_HINT = "use Rust RAII guards in src/guards.rs for unclosed teardown"
+_CONTEXT_HINT = "pass explicit handles/state instead of thread/context-local globals"
+_TYPING_ESCAPE_HINT = "narrow types explicitly; typing/duck-typing escapes are banned in src/piper_loader/"
+_LAZY_CACHE_HINT = "use explicit instance state; hidden lazy caches are banned"
+_ATTR_HOOK_HINT = "use explicit fields/methods; dynamic attribute hooks are banned"
+_SLOTS_HINT = "omit __slots__ / dataclass slots= in src/piper_loader/"
+_MODULE_STATE_HINT = "keep mutable state instance-owned; wrap constants in MappingProxyType/frozenset/tuple"
+_BROAD_EXCEPT_HINT = "catch specific exception types (or re-raising BaseException for cleanup)"
+
+_HYGIENE_HINTS: dict[str, str] = {
+    **dict.fromkeys(("weakref", "atexit", "__del__"), _RAII_HINT),
+    **dict.fromkeys(("contextvars", "ContextVar", "local"), _CONTEXT_HINT),
+    **dict.fromkeys(("Any", "cast"), _TYPING_ESCAPE_HINT),
+    **dict.fromkeys(("lru_cache", "cache", "cached_property"), _LAZY_CACHE_HINT),
+    **dict.fromkeys(
+        ("setattr", "delattr", "__setattr__", "__delattr__", "__getattr__", "__getattribute__"),
+        _ATTR_HOOK_HINT,
+    ),
+    **dict.fromkeys(("__slots__", "slots"), _SLOTS_HINT),
+}
+
+
+def _fmt_hygiene(rel: str, lineno: int, msg: str, hint: str) -> str:
+    return f"{rel}:{lineno}: {msg} ({hint})"
 
 
 def _call_name(func: ast.expr) -> str | None:
@@ -1381,32 +1422,42 @@ def _check_module_level_state(rel: str, tree: ast.Module, violations: list[str])
         if target_names == ["__all__"] or value is None:
             continue
         if isinstance(value, _MUTABLE_LITERAL_NODES):
-            violations.append(f"{rel}:{stmt.lineno}: forbidden module-level mutable container {target_names!r}")
+            violations.append(
+                _fmt_hygiene(
+                    rel,
+                    stmt.lineno,
+                    f"forbidden module-level mutable container {target_names!r}",
+                    _MODULE_STATE_HINT,
+                )
+            )
         elif isinstance(value, ast.Call) and _call_name(value.func) not in _ALLOWED_MODULE_CALLS:
             violations.append(
-                f"{rel}:{stmt.lineno}: forbidden module-level stateful call {_call_name(value.func)!r}"
+                _fmt_hygiene(
+                    rel,
+                    stmt.lineno,
+                    f"forbidden module-level stateful call {_call_name(value.func)!r}",
+                    _MODULE_STATE_HINT,
+                )
             )
 
 
 def _check_hygiene_import(rel: str, node: ast.Import | ast.ImportFrom, violations: list[str]) -> None:
     if isinstance(node, ast.Import):
         violations.extend(
-            f"{rel}:{node.lineno}: forbidden import {alias.name!r}"
+            _fmt_hygiene(
+                rel, node.lineno, f"forbidden import {alias.name!r}", _HYGIENE_HINTS[alias.name.split(".")[0]]
+            )
             for alias in node.names
             if alias.name.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES
         )
         return
     mod = node.module or ""
-    if mod.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES:
-        violations.append(f"{rel}:{node.lineno}: forbidden import from {mod!r}")
-    forbidden_by_mod = {
-        "typing": frozenset({"Any", "cast"}),
-        "functools": frozenset({"lru_cache", "cache", "cached_property"}),
-        "threading": frozenset({"local"}),
-    }
-    if (blocked := forbidden_by_mod.get(mod)) is not None:
+    root_mod = mod.split(".")[0]
+    if root_mod in _FORBIDDEN_HYGIENE_MODULES:
+        violations.append(_fmt_hygiene(rel, node.lineno, f"forbidden import from {mod!r}", _HYGIENE_HINTS[root_mod]))
+    if (blocked := _FORBIDDEN_IMPORTS_BY_MOD.get(mod)) is not None:
         violations.extend(
-            f"{rel}:{node.lineno}: forbidden {mod} import {alias.name!r}"
+            _fmt_hygiene(rel, node.lineno, f"forbidden {mod} import {alias.name!r}", _HYGIENE_HINTS[alias.name])
             for alias in node.names
             if alias.name in blocked
         )
@@ -1416,11 +1467,15 @@ def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         _check_hygiene_import(rel, node, violations)
     elif isinstance(node, ast.Global):
-        violations.append(f"{rel}:{node.lineno}: forbidden global statement {node.names!r}")
+        violations.append(
+            _fmt_hygiene(rel, node.lineno, f"forbidden global statement {node.names!r}", _MODULE_STATE_HINT)
+        )
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FORBIDDEN_HYGIENE_DUNDERS:
-        violations.append(f"{rel}:{node.lineno}: forbidden dunder method {node.name!r}")
+        violations.append(
+            _fmt_hygiene(rel, node.lineno, f"forbidden dunder method {node.name!r}", _HYGIENE_HINTS[node.name])
+        )
     elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_HYGIENE_NAMES:
-        violations.append(f"{rel}:{node.lineno}: forbidden {node.id!r} reference")
+        violations.append(_fmt_hygiene(rel, node.lineno, f"forbidden {node.id!r} reference", _HYGIENE_HINTS[node.id]))
     elif isinstance(node, ast.Attribute) and (
         node.attr in _FORBIDDEN_ATTRS
         or (
@@ -1428,13 +1483,15 @@ def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
             and (node.value.id, node.attr) in _FORBIDDEN_QUALIFIED_ATTRS
         )
     ):
-        violations.append(f"{rel}:{node.lineno}: forbidden .{node.attr} reference")
+        violations.append(
+            _fmt_hygiene(rel, node.lineno, f"forbidden .{node.attr} reference", _HYGIENE_HINTS[node.attr])
+        )
     elif isinstance(node, ast.keyword) and node.arg == "slots":
-        violations.append(f"{rel}:{node.lineno}: forbidden dataclass slots= argument")
+        violations.append(_fmt_hygiene(rel, node.lineno, "forbidden dataclass slots= argument", _SLOTS_HINT))
     elif isinstance(node, ast.ExceptHandler) and (
         node.type is None or (isinstance(node.type, ast.Name) and node.type.id == "Exception")
     ):
-        violations.append(f"{rel}:{node.lineno}: forbidden broad except handler")
+        violations.append(_fmt_hygiene(rel, node.lineno, "forbidden broad except handler", _BROAD_EXCEPT_HINT))
 
 
 def _check_source_hygiene(rel: str, source: str) -> list[str]:
@@ -1445,14 +1502,25 @@ def _check_source_hygiene(rel: str, source: str) -> list[str]:
         _check_hygiene_node(rel, node, violations)
     for lineno, line in enumerate(source.splitlines(), start=1):
         if "# type: ignore" in line or "pyright: ignore" in line:
-            violations.append(f"{rel}:{lineno}: forbidden type-ignore comment")
+            violations.append(_fmt_hygiene(rel, lineno, "forbidden type-ignore comment", _TYPING_ESCAPE_HINT))
         if "B009" in line:
-            violations.append(f"{rel}:{lineno}: forbidden noqa: B009 duck-typing escape")
+            violations.append(_fmt_hygiene(rel, lineno, "forbidden noqa: B009 duck-typing escape", _TYPING_ESCAPE_HINT))
     return violations
 
 
 def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
     """Enforce zero typing escapes, dynamic/global/lazy hooks, slots, and broad excepts in `src/piper_loader/`."""
+    all_forbidden_tokens = (
+        _FORBIDDEN_HYGIENE_MODULES
+        | _FORBIDDEN_HYGIENE_DUNDERS
+        | _FORBIDDEN_HYGIENE_NAMES
+        | _FORBIDDEN_ATTRS
+        | {attr for _, attr in _FORBIDDEN_QUALIFIED_ATTRS}
+        | {sym for syms in _FORBIDDEN_IMPORTS_BY_MOD.values() for sym in syms}
+        | {"slots"}
+    )
+    assert all_forbidden_tokens <= _HYGIENE_HINTS.keys()
+
     # Self-test positive and negative synthetic samples so the AST checks cannot silently drift.
     clean_sample = (
         "from types import MappingProxyType\n"
@@ -1467,30 +1535,37 @@ def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
     )
     assert _check_source_hygiene("<clean>", clean_sample) == []
 
-    bad_samples = [
-        "import weakref\n",
-        "import contextvars\n",
-        "import atexit\n",
-        "from functools import cache\n",
-        "import functools\n@functools.cache\ndef f(): return 1\n",
-        "from functools import lru_cache\n",
-        "from functools import cached_property\n",
-        "from threading import local\n",
-        "import threading\ndef f(): return threading.local()\n",
-        "def f(x): setattr(x, 'a', 1)\n",
-        "def f(x): delattr(x, 'a')\n",
-        "def f(x): object.__delattr__(x, 'a')\n",
-        "_BAD_LIST = []\n",
-        "_BAD_DICT = {}\n",
-        "import itertools\n_BAD_CNT = itertools.count(1)\n",
-        "from dataclasses import dataclass\n@dataclass(slots=True)\nclass C:\n    x: int\n",
-        "class C:\n    def __del__(self): pass\n",
-        "class C:\n    def __delattr__(self, name): pass\n",
-        "def f():\n    global X\n",
-        "def f():\n    try:\n        pass\n    except Exception:\n        pass\n",
+    bad_samples: list[tuple[str, str]] = [
+        ("import weakref\n", "src/guards.rs"),
+        ("import contextvars\n", "explicit handles/state"),
+        ("import atexit\n", "src/guards.rs"),
+        ("from typing import Any\n", "narrow types explicitly"),
+        ("from typing import cast\n", "narrow types explicitly"),
+        ("from functools import cache\n", "hidden lazy caches"),
+        ("import functools\n@functools.cache\ndef f(): return 1\n", "hidden lazy caches"),
+        ("from functools import lru_cache\n", "hidden lazy caches"),
+        ("from functools import cached_property\n", "hidden lazy caches"),
+        ("from threading import local\n", "explicit handles/state"),
+        ("import threading\ndef f(): return threading.local()\n", "explicit handles/state"),
+        ("def f(x): setattr(x, 'a', 1)\n", "dynamic attribute hooks"),
+        ("def f(x): delattr(x, 'a')\n", "dynamic attribute hooks"),
+        ("def f(x): object.__delattr__(x, 'a')\n", "dynamic attribute hooks"),
+        ("_BAD_LIST = []\n", "MappingProxyType"),
+        ("_BAD_DICT = {}\n", "MappingProxyType"),
+        ("import itertools\n_BAD_CNT = itertools.count(1)\n", "MappingProxyType"),
+        ("class C:\n    __slots__ = ()\n", "omit __slots__"),
+        ("from dataclasses import dataclass\n@dataclass(slots=True)\nclass C:\n    x: int\n", "omit __slots__"),
+        ("class C:\n    def __del__(self): pass\n", "src/guards.rs"),
+        ("class C:\n    def __delattr__(self, name): pass\n", "dynamic attribute hooks"),
+        ("def f():\n    global X\n", "MappingProxyType"),
+        ("def f():\n    try:\n        pass\n    except Exception:\n        pass\n", "specific exception types"),
+        ("x = 1  # type: ignore\n", "narrow types explicitly"),
+        ("x = 1  # noqa: B009\n", "narrow types explicitly"),
     ]
-    for sample in bad_samples:
-        assert _check_source_hygiene("<bad>", sample), f"Expected violation for: {sample!r}"
+    for sample, expected_hint in bad_samples:
+        found = _check_source_hygiene("<bad>", sample)
+        assert found, f"Expected violation for: {sample!r}"
+        assert any(expected_hint in msg for msg in found), f"Expected hint {expected_hint!r} in {found}"
 
     violations: list[str] = []
     for path in sorted((*PKG_DIR.rglob("*.py"), *PKG_DIR.rglob("*.pyi"))):

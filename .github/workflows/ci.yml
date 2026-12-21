@@ -32,18 +32,14 @@ jobs:
       - name: Install Python 3.14
         run: uv python install 3.14
 
-      - name: Audit uv.lock against OSV
-        timeout-minutes: 5
-        run: uv run --no-project --python 3.14 tools/audit_dependencies.py
-
       - name: Install cargo-audit
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.23.0
 
-      - name: Audit Cargo.lock against RustSec
-        timeout-minutes: 5
-        run: cargo audit --deny yanked
+      - name: Audit uv.lock and Cargo.lock
+        timeout-minutes: 8
+        run: uv run --no-project --python 3.14 tools/check.py audit
 
   rust:
     strategy:
@@ -67,14 +63,16 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
 
-      - name: Run core Rust tests
-        run: cargo test --locked -p piper-loader-core
+      - name: Install Python 3.14
+        run: uv python install 3.14
 
-      - name: Run core Clippy
-        run: cargo clippy --locked -p piper-loader-core --all-targets -- -D warnings
+      - name: Run Rust verification suite
+        run: uv run --no-project --python 3.14 tools/check.py rust
 
   msrv:
     runs-on: ubuntu-latest
@@ -164,12 +162,16 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Run Miri on core crate
-        run: |
-          cargo miri nextest run --locked -p piper-loader-core
-          cargo miri test --locked -p piper-loader-core --doc
-        env:
-          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-permissive-provenance"
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Run Miri verification suite
+        run: uv run --no-project --python 3.14 tools/check.py miri
 
   python:
     strategy:
@@ -208,24 +210,9 @@ jobs:
       - name: Install CPU development environment
         run: uv run --no-project --python 3.14 tools/sync_cpu_ci.py
 
-      - name: Run PyO3 Clippy
-        run: uv run --no-sync cargo clippy --locked --lib -- -D warnings
-
-      - name: Build Python extension
-        run: uv run --no-sync maturin develop --release --locked
-
-      - name: Run Python test suite
-        timeout-minutes: 15
-        run: uv run --no-sync pytest tests -q --timeout=300
-
-      - name: Check unified architecture
-        run: uv run --no-sync python tools/check_architecture.py --check-doc
-
-      - name: Lint Python
-        run: uv run --no-sync ruff check .
-
-      - name: Type-check Python
-        run: uv run --no-sync pyright
+      - name: Run Python verification suite
+        timeout-minutes: 20
+        run: uv run --no-sync python tools/check.py python
 
       - name: Build and validate wheel and sdist metadata
         if: runner.os == 'Linux'

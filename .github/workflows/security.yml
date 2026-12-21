@@ -32,18 +32,14 @@ jobs:
       - name: Install Python 3.14
         run: uv python install 3.14
 
-      - name: Audit uv.lock against OSV
-        timeout-minutes: 5
-        run: uv run --no-project --python 3.14 tools/audit_dependencies.py
-
       - name: Install cargo-audit
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.23.0
 
-      - name: Audit Cargo.lock against RustSec
-        timeout-minutes: 5
-        run: cargo audit --deny yanked
+      - name: Audit uv.lock and Cargo.lock
+        timeout-minutes: 8
+        run: uv run --no-project --python 3.14 tools/check.py audit
 
   nightly-proptest:
     runs-on: ubuntu-latest

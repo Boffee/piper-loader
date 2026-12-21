@@ -26,9 +26,9 @@ online LoRA hot-swapping for **Piper Engine**.
     supporting resident weights, whole-block offloading (`offload_blocks`),
     GPU-indexed slice offloading (`offload_slices`), and row-table offloading
     (`offload_tables`) under a single `vram_bytes` budget. Supports
-    `set_vram_bytes()`, `unload()`, `close()`, `set_adapters()`,
-    `torch.compile(fullgraph=True)`, and CUDA/HIP Graph capture with zero
-    hidden `nn.Module` hooks.
+    `set_vram_bytes()`, `unload()`, `close()`, `set_adapters()`, compiled
+    inner/block modules (`torch.compile(fullgraph=True)`), and CUDA/HIP Graph
+    capture with zero hidden `nn.Module` hooks.
   - `StateCache` — read/write exclusive fixed-size GPU + `HostStore` cache for
     runtime inference state (e.g. KV cache entries, latent pages, recurrent
     states) supporting full-VRAM and GPU-driven offloaded execution,
@@ -45,20 +45,10 @@ online LoRA hot-swapping for **Piper Engine**.
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for engineering rules and
-[docs/development.md](docs/development.md) for full setup, review, and release
-instructions.
+See [AGENTS.md](AGENTS.md) for engineering invariants, validation, and release
+rules, and [ARCHITECTURE.md](ARCHITECTURE.md) for the module DAG.
 
 ```bash
-# Run pure-Rust core tests (CPU, uses FakeGpuRuntime)
-cargo test -p piper-loader-core
-
-# Build & install Python extension into local uv venv
 uv sync --dev
-uv run maturin develop --release
-
-# Run Python test suite, lint, and typecheck
-uv run pytest tests -q
-uv run ruff check .
-uv run pyright
+uv run --no-sync python tools/check.py
 ```
