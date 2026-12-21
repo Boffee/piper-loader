@@ -4,12 +4,11 @@
 
 use std::sync::Arc;
 
-use super::super::state_map::HostStateMap;
 use super::super::wire::{BounceRegion, promoted_bit};
 use super::{ActiveExchange, PendingEvictBounce, PendingEvictDirect, RequestContext};
 use crate::error::{LoaderError, Result};
 use crate::host_store::ram_cache::MailboxReadHit;
-use crate::host_store::{CpuReadRange, EntryId, HostStore};
+use crate::host_store::{CpuReadRange, EntryId, HostStateMap, HostStore};
 use crate::row_store::RowStore;
 
 /// Accumulates host-to-bounce read ranges and zero-filled padding tails for one slab,

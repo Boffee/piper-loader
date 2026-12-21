@@ -122,9 +122,58 @@ impl PyEntryGuard {
         all_ok
     }
 
-    fn unregister_all(store: &HostStore, ids: &[u64]) {
+    fn unregister_ids(store: &HostStore, ids: &[u64]) -> (Vec<u64>, Option<LoaderError>) {
+        let mut failed = Vec::new();
+        let mut first_err: Option<LoaderError> = None;
         for &id in ids {
-            let _ = store.unregister_entry(EntryId(id));
+            if let Err(err) = store.unregister_entry(EntryId(id)) {
+                failed.push(id);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        (failed, first_err)
+    }
+
+    fn unregister_selected(&self, py: Python<'_>, filter: Option<Vec<u64>>) -> PyResult<()> {
+        if filter.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let ids: Vec<u64> = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.pending_tickets.is_empty() {
+                return Err(to_py_err(LoaderError::State(
+                    "cannot unregister owned entries while GPU DMA tickets are still pending"
+                        .into(),
+                )));
+            }
+            match filter {
+                Some(req) => req
+                    .into_iter()
+                    .filter(|wid| st.owned_ids.remove(wid))
+                    .collect(),
+                None => st.owned_ids.drain().collect(),
+            }
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let (failed, first_err) = py.detach(move || Self::unregister_ids(store.as_ref(), &ids));
+        if !failed.is_empty() {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.owned_ids.extend(failed);
+        }
+        match first_err {
+            Some(err) => Err(to_py_err(err)),
+            None => Ok(()),
         }
     }
 }
@@ -169,7 +218,13 @@ impl Drop for PyEntryGuard {
         drop(pinned);
         if !ids.is_empty() {
             let store = Arc::clone(&self.store);
-            run_detached_if_attached(move || Self::unregister_all(store.as_ref(), &ids));
+            let (_, first_err) =
+                run_detached_if_attached(move || Self::unregister_ids(store.as_ref(), &ids));
+            if first_err.is_some() {
+                // Tier-1 leak-over-UAF: unregister_entry failed a lease sync, so retain
+                // `HostStore` slabs rather than risking freeing memory under active DMA.
+                std::mem::forget(Arc::clone(&self.store));
+            }
         }
     }
 }
@@ -201,16 +256,33 @@ impl PyEntryGuard {
         st.owned_ids.extend(wids);
     }
 
-    fn untrack_wids(&self, wids: Vec<u64>) {
-        if wids.is_empty() {
-            return;
-        }
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for wid in wids {
-            st.owned_ids.remove(&wid);
+    fn unregister_wids(&self, py: Python<'_>, wids: Vec<u64>) -> PyResult<()> {
+        self.unregister_selected(py, Some(wids))
+    }
+
+    fn unregister_all(&self, py: Python<'_>) -> PyResult<()> {
+        self.unregister_selected(py, None)
+    }
+
+    fn leak(&self) {
+        let (had_entries_or_tickets, pinned) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let had = !st.owned_ids.is_empty() || !st.pending_tickets.is_empty();
+            st.owned_ids.clear();
+            st.pending_tickets.clear();
+            let pinned: Vec<Py<PyAny>> =
+                st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect();
+            (had, pinned)
+        };
+        if had_entries_or_tickets || !pinned.is_empty() {
+            // Tier-1 leak-over-UAF: GPU quiescence failed during explicit teardown, so disarm
+            // `Drop` and retain `HostStore` + destination buffers rather than deadlocking on
+            // leaked `EntryReadPin`s or freeing memory under active GPU work.
+            std::mem::forget(Arc::clone(&self.store));
+            std::mem::forget(pinned);
         }
     }
 

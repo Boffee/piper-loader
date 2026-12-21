@@ -33,6 +33,11 @@ def current_stream_handle(device: torch.device) -> int:
     return 0
 
 
+def uses_mailbox(store: HostStore, device: torch.device) -> bool:
+    """Return True when `device` + `store` back offload transfers with a `MailboxStager`."""
+    return device.type == "cuda" or (device.type == "cpu" and store.runtime.backend == "fake")
+
+
 def mailbox_max_items(requested: int) -> int:
     """Round `requested` up to a valid `HostMailbox` power-of-two `max_items` in `[16, 256]`."""
     clamped = max(16, min(256, int(requested)))
@@ -58,19 +63,12 @@ def register_source(store: HostStore, src: WeightSource, owned_wids: list[int]) 
     return wid
 
 
-def unregister_wids(
-    store: HostStore,
-    wids: Iterable[int],
-    *,
-    guard: EntryGuard | None = None,
-) -> None:
-    """Best-effort unregister every `entry_id`, re-raising the first exception."""
+def unregister_wids(store: HostStore, wids: Iterable[int]) -> None:
+    """Best-effort unregister every unguarded `entry_id`, re-raising the first exception."""
     first_err: BaseException | None = None
     for wid in wids:
         try:
             store._unregister(wid)
-            if guard is not None:
-                guard.untrack_wids((wid,))
         except BaseException as exc:
             if first_err is None:
                 first_err = exc
@@ -117,26 +115,6 @@ def transfer_tensors(
     if on_ticket is not None and ticket != 0:
         on_ticket(ticket, bufs)
     return ticket
-
-
-class OwnedWids:
-    """Tracks private CPU entry IDs owned by one sub-loader alongside its RAII `EntryGuard`."""
-
-    def __init__(self, store: HostStore, guard: EntryGuard) -> None:
-        self._store = store
-        self._guard = guard
-        self._wids: list[int] = []
-
-    def track(self, wids: Iterable[int]) -> None:
-        tracked = list(wids)
-        if tracked:
-            self._wids.extend(tracked)
-            self._guard.track_wids(tracked)
-
-    def unregister_all(self) -> None:
-        wids = list(self._wids)
-        self._wids.clear()
-        unregister_wids(self._store, wids, guard=self._guard)
 
 
 def transfer_tensors_sync(
@@ -224,9 +202,11 @@ class MailboxHandle:
         slab_max_bytes: Sequence[int],
         max_bounce_items: int | None = None,
         enable_evict: bool = False,
+        guard: EntryGuard | None = None,
     ) -> None:
         self.store = store
         self.device = device
+        self._guard = guard
         self.max_items = mailbox_max_items(max_items)
         self.max_slabs = int(max_slabs)
         self.specs = host_mailbox_specs(
@@ -265,7 +245,10 @@ class MailboxHandle:
                         ptr_i64 = ptr_u64 - (1 << 64) if ptr_u64 >= (1 << 63) else ptr_u64
                         ring_ptr.fill_(ptr_i64)
                         mailbox = HostMailbox(device=device, ring_ptr=ring_ptr, specs=self.specs)
-                        stager.retain((ring_ptr, mailbox.state, mailbox.scratch_ptrs))
+                        keep: list[object] = [ring_ptr, mailbox.state, mailbox.scratch_ptrs]
+                        if guard is not None:
+                            keep.append(guard)
+                        stager.retain(keep)
                         torch.cuda.current_stream(device).synchronize()
                     except BaseException:
                         stager.close()
@@ -284,7 +267,7 @@ class MailboxHandle:
                 ring_ptr = torch.zeros((1,), dtype=torch.int64, device="meta")
                 self._mailbox = HostMailbox(device=device, ring_ptr=ring_ptr, specs=self.specs)
         elif device.type == "cpu" and store.runtime.backend == "fake":
-            self._stager = _core.MailboxStager(
+            stager = _core.MailboxStager(
                 store._raw,
                 num_slots,
                 self.max_items,
@@ -294,6 +277,9 @@ class MailboxHandle:
                 enable_evict,
                 0,
             )
+            if guard is not None:
+                stager.retain((guard,))
+            self._stager = stager
 
     @property
     def is_open(self) -> bool:
@@ -423,6 +409,12 @@ class MailboxHandle:
         try:
             if stager is not None:
                 stager.close()
+        except BaseException:
+            # Tier-1 leak-over-UAF: MailboxStager::close() leaked EntryReadPins on GPU sync
+            # failure, so poison EntryGuard immediately to prevent future unregister deadlocks.
+            if self._guard is not None:
+                self._guard.leak()
+            raise
         finally:
             self._stager = None
             self._mailbox = None

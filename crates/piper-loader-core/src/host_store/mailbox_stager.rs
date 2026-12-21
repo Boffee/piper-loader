@@ -1,5 +1,4 @@
-//! Layer 3: Bidirectional `HostMailbox` background worker (`MailboxStager`) and
-//! RAII-owned exclusive state map (`HostStateMap`).
+//! Layer 3: Bidirectional `HostMailbox` background worker (`MailboxStager`).
 //!
 //! Replaces `{cuda,hip}LaunchHostFunc` across all four GPU consumers (`offload_slices`,
 //! `offload_blocks`, `offload_tables`, and `StateCache`) using the 64-byte cacheline-aligned
@@ -23,7 +22,6 @@
 //!   `device_synchronize` fails, mapped buffers are intentionally leaked rather than UAF'd.
 
 mod sim;
-mod state_map;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -36,7 +34,6 @@ use std::thread::{self, JoinHandle};
 
 use parking_lot::Mutex;
 
-pub use self::state_map::HostStateMap;
 use self::wire::{BounceRegion, align_up};
 pub use self::wire::{
     MAILBOX_ALIGNMENT, MAILBOX_MAX_ITEMS, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ITEMS,
@@ -46,7 +43,7 @@ pub use self::wire::{
     MAILBOX_OFF_TAG, mailbox_slot_layout,
 };
 use self::worker::{DONE_SLEEP, SPIN_DONE_ITERS, SharedState, TargetKind, worker_loop};
-use super::{EntryId, HostStore};
+use super::{EntryId, HostStateMap, HostStore};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, MappedHostBuffer};
 use crate::row_store::RowStore;

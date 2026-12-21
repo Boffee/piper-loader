@@ -99,7 +99,7 @@ impl RegisteredEntry {
     pub(super) fn validate(backing: EntryBacking) -> Result<Self> {
         if backing.is_state() {
             return Err(LoaderError::InvalidArgument(
-                "State entries must be created via HostStore::insert_state".into(),
+                "State entries must be created via HostStateMap".into(),
             ));
         }
         let nbytes = backing.nbytes();

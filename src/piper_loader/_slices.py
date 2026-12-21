@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -50,7 +50,6 @@ from ._staging import (
     device_ctx,
     mailbox_max_items,
     mailbox_vram_bytes,
-    unregister_wids,
 )
 from .host_store import HostStore
 
@@ -63,18 +62,15 @@ __all__ = [
     "SliceEntry",
     "SliceLoader",
     "build_slice_loaders",
-    "install_slice_views",
     "plan_loader_budgets",
-    "restore_slice_meta",
     "validate_resident_slices",
 ]
 
 
-@dataclass
+@dataclass(frozen=True)
 class SliceBinding:
     pool: SliceLoader
     span: SliceModuleSpan
-    rel_targets: tuple[SliceTarget, ...]
 
 
 def _mailbox_ctrl_vram_bytes(num_offset_tables: int, max_active: int) -> int:
@@ -96,24 +92,22 @@ class SliceLoader:
         *,
         device: torch.device,
         max_active: int,
-        num_modules: int,
         guard: EntryGuard,
+        module_targets: Sequence[tuple[SliceModuleSpan, tuple[SliceTarget, ...]]],
         pinned_ids: Sequence[int] = (),
-        max_module_items: int | None = None,
-        tier_tolerance: float = DEFAULT_TIER_TOLERANCE,
     ) -> None:
         self.store, self.device, self.schema = store, device, schema
         self._guard = guard
+        self._module_targets = tuple(module_targets)
         self.num_items = len(validated)
-        self._decay = _DEFAULT_DECAY ** (1.0 / require_pos_int(num_modules, "num_modules"))
+        num_modules = require_pos_int(len(self._module_targets), "module_targets")
+        self._decay = _DEFAULT_DECAY ** (1.0 / num_modules)
         eff_max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
-        max_ctrl_items = max(
-            eff_max_active,
-            self.num_items if max_module_items is None else min(max_module_items, self.num_items),
-        )
+        max_mod_items = max(span.item_count for span, _ in self._module_targets)
+        max_ctrl_items = max(eff_max_active, min(max_mod_items, self.num_items))
         self._item_payload_strides = tuple(it.payload_strides for it in validated)
         self._item_payload_nbytes = tuple(tuple(s.nbytes for s in it.payload_sources) for it in validated)
-        tiers = group_tiers(validated, tolerance=tier_tolerance, pinned_ids=pinned_ids)
+        tiers = group_tiers(validated, tolerance=DEFAULT_TIER_TOLERANCE, pinned_ids=pinned_ids)
         self._fixed_wids: list[int] = []
         self._payload_wids: list[list[int]] = []
         self._streams: WaveStreams | None = None
@@ -142,8 +136,8 @@ class SliceLoader:
                 mailbox_ctrl_bytes=_mailbox_ctrl_vram_bytes(schema.num_offset_tables, eff_max_active),
             )
         except BaseException:
-            with contextlib.suppress(BaseException):
-                self._unregister_all()
+            self._fixed_wids.clear()
+            self._payload_wids.clear()
             self._closed = True
             raise
 
@@ -174,6 +168,10 @@ class SliceLoader:
     def has_active_stream(self) -> bool:
         with self._stream_lock:
             return self._in_stream
+
+    @property
+    def active_stream_label(self) -> str:
+        return "stream_slices()"
 
     def validate_offload_device(self) -> None:
         if self.device.type not in ("cuda", "meta"):
@@ -351,6 +349,19 @@ class SliceLoader:
             raise
         return LoadedSliceState(dev_slabs, dev_offsets, dev_offsets_host, views, rt, vram)
 
+    def _install_views(self) -> None:
+        with torch.inference_mode(False):
+            for span, rel_targets in self._module_targets:
+                views = self.views_for(span)
+                for rel_name, targets, _, _ in rel_targets:
+                    set_targets(targets, views[rel_name])
+
+    def _restore_meta(self) -> None:
+        with torch.inference_mode(False):
+            for _, rel_targets in self._module_targets:
+                for _, targets, shape, dtype in rel_targets:
+                    set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
+
     def load(self, res_counts: tuple[int, ...] | None) -> None:
         self.unload()
         self._state = (
@@ -358,35 +369,60 @@ class SliceLoader:
             if res_counts is None
             else self._load_offloaded(res_counts)
         )
+        try:
+            self._install_views()
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                self.unload()
+            raise
 
     def all_weight_ids(self) -> list[int]:
         return list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
 
-    def sync_streams(self) -> None:
-        if self._streams is not None:
+    def _sync_cuda_streams(self) -> None:
+        if self.device.type == "cuda":
             with device_ctx(self.device):
-                self._streams.copy_stream.synchronize()
+                torch.cuda.current_stream(self.device).synchronize()
+                if self._streams is not None:
+                    self._streams.copy_stream.synchronize()
+
+    def drain(self) -> None:
+        st = self._state
+        if self._closed or st is None:
+            return
+        steps: list[Callable[[], None]] = []
+        if st.offload is not None:
+            steps.append(st.offload.drain)
+        if self.device.type == "cuda":
+            steps.append(self._sync_cuda_streams)
+        if steps:
+            run_best_effort(steps)
 
     def unload(self) -> None:
         st = self._state
-        if st is not None and st.offload is not None:
-            st.offload.close()
-        self._state = None
-        if not self._closed and self.device.type != "meta":
-            self.store._cool_entries(self.all_weight_ids())
+        if st is None:
+            return
 
-    def close(self) -> None:
-        steps = [self.unload]
-        if not self._closed:
-            self._closed = True
-            steps.append(self._unregister_all)
+        def _reset_state() -> None:
+            self._state = None
+            self._restore_meta()
+            if not self._closed and self.device.type != "meta":
+                self.store._cool_entries(self.all_weight_ids())
+
+        steps: list[Callable[[], object]] = [self._sync_cuda_streams, _reset_state]
+        if st.offload is not None:
+            steps.insert(0, st.offload.close)
         run_best_effort(steps)
 
-    def _unregister_all(self) -> None:
-        wids = list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
-        self._fixed_wids.clear()
-        self._payload_wids.clear()
-        unregister_wids(self.store, wids, guard=self._guard)
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.unload()
+        finally:
+            self._closed = True
+            self._fixed_wids.clear()
+            self._payload_wids.clear()
 
     def views_for(self, span: SliceModuleSpan) -> Mapping[str, torch.Tensor]:
         """Return zero-copy views for a module (`[span.item_count, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
@@ -487,10 +523,8 @@ def build_slice_loaders(
             pool_validated: list[ValidatedSliceItem] = []
             pool_pinned: list[int] = []
             mod_records: list[tuple[nn.Module, SliceModuleSpan, tuple[SliceTarget, ...]]] = []
-            max_mod_items = 0
             for sl_mod, mod_validated, mod_rel_targets, aliases in mod_group:
                 offset, count = len(pool_validated), len(mod_validated)
-                max_mod_items = max(max_mod_items, count)
                 pool_validated.extend(mod_validated)
                 pool_pinned.extend(offset + p for p in resident_slices)
                 span = SliceModuleSpan(offset, count, count - len(resident_slices), aliases)
@@ -502,44 +536,18 @@ def build_slice_loaders(
                 device=device,
                 max_active=max_active,
                 pinned_ids=pool_pinned,
-                max_module_items=max_mod_items,
-                num_modules=len(mod_group),
                 guard=guard,
+                module_targets=[(span, rel_targets) for _, span, rel_targets in mod_records],
             )
             pools.append(pool)
-            for sl_mod, span, mod_rel_targets in mod_records:
-                bindings[id(sl_mod)] = SliceBinding(pool, span, mod_rel_targets)
+            for sl_mod, span, _ in mod_records:
+                bindings[id(sl_mod)] = SliceBinding(pool, span)
     except BaseException:
         for pool in pools:
             with contextlib.suppress(BaseException):
                 pool.close()
         raise
     return pools, bindings, param_names
-
-
-def install_slice_views(
-    bindings: Iterable[SliceBinding], pool_ids: set[int]
-) -> None:
-    """Install loaded slice views onto every module belonging to `pool_ids`."""
-    with torch.inference_mode(False):
-        for binding in bindings:
-            if id(binding.pool) not in pool_ids:
-                continue
-            views = binding.pool.views_for(binding.span)
-            for rel_name, targets, _, _ in binding.rel_targets:
-                set_targets(targets, views[rel_name])
-
-
-def restore_slice_meta(
-    bindings: Iterable[SliceBinding], pool_ids: set[int] | None = None
-) -> None:
-    """Restore zero-VRAM `meta` placeholders for slice bindings matching `pool_ids`."""
-    with torch.inference_mode(False):
-        for binding in bindings:
-            if pool_ids is not None and id(binding.pool) not in pool_ids:
-                continue
-            for _, targets, shape, dtype in binding.rel_targets:
-                set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
 
 def plan_loader_budgets(pools: Sequence[SliceLoader], total_budget: int) -> list[tuple[int, ...] | None]:

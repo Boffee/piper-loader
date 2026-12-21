@@ -17,7 +17,6 @@ from ._quantized import (
     validate_cpu_slots_if_required,
 )
 from ._staging import (
-    EntryGuard,
     OnTicketFn,
     StageBatchFn,
     register_source,
@@ -287,16 +286,6 @@ def plan_adapters(
         ),
         True,
     )
-
-
-def release_adapter_plan(
-    plan: AdapterPlan,
-    store: HostStore,
-    *,
-    guard: EntryGuard | None = None,
-) -> None:
-    """Unregister private CPU weight IDs owned by `plan` from `store`."""
-    unregister_wids(store, plan.owned_mem_wids, guard=guard)
 
 
 def _load_source_to_device(

@@ -11,7 +11,7 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
-from ._blocks import BlockLoader, BoundWeight, bind_weight, unwrap_module
+from ._blocks import BlockLoader, BoundWeight, EntryGuard, bind_weight, unwrap_module
 from ._packing import ParamTarget, run_best_effort
 from ._slices import (
     SliceBinding,
@@ -247,6 +247,7 @@ def _bind_tables(
     ],
     *,
     table_cache_bytes: int,
+    guard: EntryGuard,
 ) -> tuple[TableLoader | None, set[str]]:
     if not expanded_tables:
         return None, set()
@@ -273,7 +274,7 @@ def _bind_tables(
         validated,
         table_cache_bytes=table_cache_bytes,
         direct_io=blocks.store._direct_io,
-        guard=blocks._guard,
+        guard=guard,
     )
     return pool, set(pool.param_names)
 
@@ -288,6 +289,7 @@ def _partition_bound_weights(
     expanded_tables: Sequence[tuple[nn.Module, str]],
     *,
     blocks: BlockLoader,
+    guard: EntryGuard,
 ) -> tuple[
     list[BoundWeight],
     list[list[BoundWeight]],
@@ -342,7 +344,8 @@ def _partition_bound_weights(
             cur_tensor=tensor,
             src=src,
         )
-        blocks.track_owned_mem(bound.owned_mem_wids)
+        if bound.owned_mem_wids:
+            guard.track_wids(bound.owned_mem_wids)
         (resident_weights if kind == "res" else block_weights[idx]).append(bound)
 
     return resident_weights, block_weights, slice_entries, table_entries, known_params, param_aliases
@@ -354,6 +357,7 @@ def bind_model(
     config: OffloadConfig,
     *,
     blocks: BlockLoader,
+    guard: EntryGuard,
 ) -> BoundModel:
     """Walk `model` once, validate offload partitions/ties, and construct slice/table/block bindings."""
     slice_loaders: list[SliceLoader] = []
@@ -398,6 +402,7 @@ def bind_model(
             expanded_slices,
             expanded_tables,
             blocks=blocks,
+            guard=guard,
         )
 
         slice_loaders, slices_by_mod_id, slice_param_names = build_slice_loaders(
@@ -407,7 +412,7 @@ def bind_model(
             slice_entries,
             max_active=config.max_active_slices,
             resident_slices=config.resident_slices,
-            guard=blocks._guard,
+            guard=guard,
         )
         known_model_mods = frozenset(mod_to_path)
         table_loader, table_param_names = _bind_tables(
@@ -415,6 +420,7 @@ def bind_model(
             expanded_tables,
             table_entries,
             table_cache_bytes=config.table_cache_bytes,
+            guard=guard,
         )
         blocks.configure_units(
             raw_model,
@@ -436,7 +442,7 @@ def bind_model(
         steps = [p.close for p in slice_loaders]
         if table_loader is not None:
             steps.append(table_loader.close)
-        steps.append(blocks.unregister_owned_mem)
+        steps.append(guard.unregister_all)
         with contextlib.suppress(BaseException):
             run_best_effort(steps)
         raise
@@ -457,7 +463,7 @@ def plan_vram_budget(
         + (0 if table_loader is None else table_loader.full_vram_bytes)
     )
     if vram_bytes is None or vram_bytes >= full_bytes:
-        return blocks.num_offload_units, [None] * len(slice_loaders), all_tables
+        return blocks.num_offload_blocks, [None] * len(slice_loaders), all_tables
     slices_min = sum(p.min_vram_bytes for p in slice_loaders)
     tables_min = 0 if table_loader is None else table_loader.min_vram_bytes
     min_bytes = blocks.min_vram_bytes + slices_min + tables_min

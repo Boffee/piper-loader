@@ -6,10 +6,10 @@
 //! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine (3-bit decaying
 //!   frequency scoreboard on `RegisteredEntry` + O(1) LRU tiers + `EntryReadPin` refcounting
 //!   + non-discardable `EntryBacking::State`) with zero H2D DMA or file I/O under its mutex.
-//! - **Layer 3 (`cpu_read`, `gpu_transfer`, `mailbox_stager`):** Compile-time GPU-API-free
-//!   CPU ranged reader (`read_ranges_gpu_api_free`), single-owner pinned batch H2D and
-//!   bounce-or-pageable staging (`gpu_transfer`), and bidirectional `HostMailbox` background
-//!   worker (`MailboxStager`).
+//! - **Layer 3 (`cpu_read`, `gpu_transfer`, `mailbox_stager`, `state_map`):** Compile-time
+//!   GPU-API-free CPU ranged reader (`read_ranges_gpu_api_free`), single-owner pinned batch
+//!   H2D and bounce-or-pageable staging (`gpu_transfer`), bidirectional `HostMailbox`
+//!   background worker (`MailboxStager`), and mutable state-entry map (`HostStateMap`).
 //! - **Layer 4 (Public API below):** Entry/state lifecycle, budget/slab control, ticket rings,
 //!   and CPU/GPU transfer orchestration composing Layers 1–3.
 
@@ -19,18 +19,19 @@ mod gpu_transfer;
 mod io_ring;
 mod mailbox_stager;
 mod ram_cache;
+mod state_map;
 
 pub use self::entry::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
     HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource,
 };
 pub use self::mailbox_stager::{
-    HostStateMap, MAILBOX_ALIGNMENT, MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ,
-    MAILBOX_OFF_FETCH_ITEMS, MAILBOX_OFF_FLAGS, MAILBOX_OFF_FREE_GEN, MAILBOX_OFF_NUM_EVICT,
-    MAILBOX_OFF_NUM_FETCH, MAILBOX_OFF_NUM_SLABS, MAILBOX_OFF_PROMOTED_MASK, MAILBOX_OFF_REQ_SEQ,
-    MAILBOX_OFF_STATUS, MAILBOX_OFF_TAG, MailboxConfig, MailboxStager, MailboxTargetSpec,
-    mailbox_slot_layout,
+    MAILBOX_ALIGNMENT, MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ, MAILBOX_OFF_FETCH_ITEMS,
+    MAILBOX_OFF_FLAGS, MAILBOX_OFF_FREE_GEN, MAILBOX_OFF_NUM_EVICT, MAILBOX_OFF_NUM_FETCH,
+    MAILBOX_OFF_NUM_SLABS, MAILBOX_OFF_PROMOTED_MASK, MAILBOX_OFF_REQ_SEQ, MAILBOX_OFF_STATUS,
+    MAILBOX_OFF_TAG, MailboxConfig, MailboxStager, MailboxTargetSpec, mailbox_slot_layout,
 };
+pub use self::state_map::HostStateMap;
 
 #[cfg(test)]
 mod tests;
@@ -194,11 +195,10 @@ impl HostStore {
         }
     }
 
-    /// Insert a new mutable, non-discardable `State` entry into `HostStore` RAM.
-    ///
-    /// Uses 2-pass mandatory allocation (evicting coldest discardable weights if needed)
-    /// and returns `LoaderError::Capacity` only when total RAM is exhausted by live state.
-    pub fn insert_state(&self, data: &[u8], cooled: bool) -> Result<EntryId> {
+    /// Insert an unowned mutable `State` entry (internal test helper; production callers use
+    /// [`HostStateMap`]).
+    #[cfg(test)]
+    pub(in crate::host_store) fn insert_state(&self, data: &[u8], cooled: bool) -> Result<EntryId> {
         self.insert_state_owned(data, cooled, 0)
     }
 
@@ -235,18 +235,24 @@ impl HostStore {
         self.cache.lock().set_state_reservation(res_id, 0, 0);
     }
 
-    /// Overwrite an existing idle `State` entry in place.
-    pub fn overwrite_state(&self, id: EntryId, data: &[u8], cooled: bool) -> Result<()> {
+    /// Overwrite an existing idle `State` entry in place (used by [`HostStateMap`]).
+    pub(in crate::host_store) fn overwrite_state(
+        &self,
+        id: EntryId,
+        data: &[u8],
+        cooled: bool,
+    ) -> Result<()> {
         self.cache.lock().overwrite_state(id, data, cooled, true)
     }
 
-    /// Copy the current bytes of a live `State` entry into `dst`.
-    pub fn read_state_into(&self, id: EntryId, dst: &mut [u8]) -> Result<()> {
+    /// Copy the current bytes of a live `State` entry into `dst` (used by [`HostStateMap`]).
+    pub(in crate::host_store) fn read_state_into(&self, id: EntryId, dst: &mut [u8]) -> Result<()> {
         self.cache.lock().read_state_into(id, dst)
     }
 
-    /// Delete a `State` entry once any in-flight readers or DMA leases complete.
-    pub fn delete_state(&self, id: EntryId) -> Result<()> {
+    /// Delete a `State` entry once any in-flight readers or DMA leases complete (internal test helper).
+    #[cfg(test)]
+    pub(in crate::host_store) fn delete_state(&self, id: EntryId) -> Result<()> {
         self.unregister_entry(id)
     }
 

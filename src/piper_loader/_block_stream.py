@@ -24,6 +24,7 @@ from ._staging import (
     StreamPair,
     device_ctx,
     transfer_tensors,
+    uses_mailbox,
 )
 from .host_store import HostStore
 
@@ -199,15 +200,19 @@ class BlockStreamPool:
         return len(self._streamed_by_mod_id)
 
     @property
+    def uses_mailbox(self) -> bool:
+        return uses_mailbox(self.store, self.device)
+
+    @property
     def has_open_mailbox(self) -> bool:
         return self._mb is not None and self._mb.is_open
 
     @property
-    def has_unquiesced_state(self) -> bool:
+    def has_gpu_state(self) -> bool:
         with self._slot_lock:
             return (
-                self._guard.has_pending_tickets()
-                or bool(self._slots_by_layout)
+                bool(self._slots_by_layout)
+                or bool(self._streamed_by_mod_id)
                 or (self._mb is not None and self._mb.is_open)
             )
 
@@ -223,7 +228,7 @@ class BlockStreamPool:
         return tuple(self._streamed_by_mod_id.values())
 
     def _setup_mailbox(self, overflow: Sequence[BlockUnit]) -> None:
-        if not overflow or self.device.type == "meta":
+        if not overflow or not self.uses_mailbox:
             return
         if self._mb is not None and self._mb.is_open:
             return
@@ -242,7 +247,12 @@ class BlockStreamPool:
             slab_max_bytes=(chunk_bytes,),
             max_bounce_items=_BLOCK_MAILBOX_MAX_ITEMS,
             enable_evict=False,
+            guard=self._guard,
         )
+
+    def drain_mailbox(self) -> None:
+        if self._mb is not None and self._mb.is_open:
+            self._mb.drain()
 
     def restore_mailbox_if_offloaded(self) -> None:
         if self.is_offloaded:
@@ -258,10 +268,11 @@ class BlockStreamPool:
                             s.has_reader = False
 
     def close_mailbox(self) -> None:
+        mb = self._mb
+        self._mb = None
         try:
-            if self._mb is not None:
-                self._mb.close()
-                self._mb = None
+            if mb is not None:
+                mb.close()
         finally:
             self.invalidate_idle_slots(clear_readers=True)
             with self._slot_lock:

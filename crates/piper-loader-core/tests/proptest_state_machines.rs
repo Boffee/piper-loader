@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use piper_loader_core::{
     DType, EntryBacking, EntryId, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime,
-    HostStore, HostStoreConfig, LoaderError, SliceLayout, StreamHandle, TensorSlice,
+    HostStateMap, HostStore, HostStoreConfig, LoaderError, SliceLayout, StreamHandle, TensorSlice,
 };
 use proptest::prelude::*;
 
@@ -516,7 +516,7 @@ fn read_weight_cpu(store: &HostStore, id: EntryId, len: usize) -> Vec<u8> {
 
 fn assert_host_stats_invariants(
     store: &HostStore,
-    live_state: &[(EntryId, Vec<u8>)],
+    live_state: &[(HostStateMap, Vec<u8>)],
 ) -> Result<(), TestCaseError> {
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
@@ -533,11 +533,14 @@ fn assert_host_stats_invariants(
         prop_assert_eq!(st.state_used_bytes, 0);
     }
     // Every live state entry must ALWAYS remain intact and bit-exact!
-    for (sid, expected) in live_state {
+    for (state_map, expected) in live_state {
+        prop_assert_eq!(state_map.ram_bytes(), expected.len());
         let mut buf = vec![0u8; expected.len()];
-        store
-            .read_state_into(*sid, &mut buf)
-            .expect("live state must never be dropped");
+        prop_assert!(
+            state_map
+                .read_bytes_into(0, &mut buf)
+                .expect("live state must never be dropped")
+        );
         prop_assert_eq!(buf.as_slice(), expected.as_slice());
     }
     Ok(())
@@ -561,10 +564,10 @@ fn record_or_sync_ticket(
 }
 
 fn run_host_op(
-    store: &HostStore,
+    store: &Arc<HostStore>,
     ids: &mut [EntryId],
     payloads: &mut [Vec<u8>],
-    live_state: &mut Vec<(EntryId, Vec<u8>)>,
+    live_state: &mut Vec<(HostStateMap, Vec<u8>)>,
     pending_tickets: &mut Vec<(Option<i32>, u64)>,
     op: &HostOp,
 ) -> Result<(), TestCaseError> {
@@ -717,38 +720,31 @@ fn run_host_op(
                 .expect("register_entry");
             payloads[i] = fresh;
         }
-        HostOp::InsertState { len, salt, cooled } => {
-            if live_state.len() < 4 {
-                let data = weight_bytes(live_state.len() + 100, *len, *salt);
-                match store.insert_state(&data, *cooled) {
-                    Ok(sid) => live_state.push((sid, data)),
-                    Err(LoaderError::Capacity(_)) => {}
-                    Err(other) => prop_assert!(false, "unexpected insert_state error: {other}"),
-                }
+        HostOp::InsertState { len, salt, cooled } if live_state.len() < 4 => {
+            let data = weight_bytes(live_state.len() + 100, *len, *salt);
+            let map = HostStateMap::new(Arc::clone(store), 1, *len).expect("HostStateMap");
+            match map.put_bytes(0, &data, *cooled) {
+                Ok(true) => live_state.push((map, data)),
+                Ok(false) => prop_assert!(false, "fresh HostStateMap must insert new entry"),
+                Err(LoaderError::Capacity(_)) => {}
+                Err(other) => prop_assert!(false, "unexpected put_bytes error: {other}"),
             }
         }
-        HostOp::OverwriteState { slot, salt, cooled } => {
-            if !live_state.is_empty() {
-                let idx = slot % live_state.len();
-                let (sid, ref mut prev) = live_state[idx];
-                let fresh = weight_bytes(idx + 200, prev.len(), *salt);
-                store
-                    .overwrite_state(sid, &fresh, *cooled)
-                    .expect("overwrite_state");
-                *prev = fresh;
-            }
+        HostOp::InsertState { .. } => {}
+        HostOp::OverwriteState { slot, salt, cooled } if !live_state.is_empty() => {
+            let idx = slot % live_state.len();
+            let (ref map, ref mut prev) = live_state[idx];
+            let fresh = weight_bytes(idx + 200, prev.len(), *salt);
+            prop_assert!(!map.put_bytes(0, &fresh, *cooled).expect("overwrite"));
+            *prev = fresh;
         }
-        HostOp::DeleteState { slot } => {
-            if !live_state.is_empty() {
-                let idx = slot % live_state.len();
-                let (sid, _) = live_state.swap_remove(idx);
-                store.delete_state(sid).expect("delete_state");
-            }
+        HostOp::OverwriteState { .. } => {}
+        HostOp::DeleteState { slot } if !live_state.is_empty() => {
+            let (map, _) = live_state.swap_remove(slot % live_state.len());
+            map.delete(&[0]);
         }
-        HostOp::CoolState => {
-            let sids: Vec<EntryId> = live_state.iter().map(|(id, _)| *id).collect();
-            store.cool_entries(&sids);
-        }
+        HostOp::DeleteState { .. } => {}
+        HostOp::CoolState => live_state.iter().for_each(|(m, _)| m.cool_all()),
     }
     assert_host_stats_invariants(store, live_state)
 }
@@ -884,18 +880,20 @@ proptest! {
         let fake = Arc::new(FakeGpuRuntime::new());
         fake.set_auto_ready(auto_ready);
         let rt: Arc<dyn GpuRuntime> = fake.clone();
-        let store = HostStore::new(
-            rt,
-            HostStoreConfig {
-                max_pinned_bytes: max_pinned,
-                max_pageable_bytes: max_pageable,
-                chunk_bytes,
-                num_io_buffers,
-                io_buffer_bytes,
-                direct_io: false,
-            },
-        )
-        .expect("HostStore");
+        let store = Arc::new(
+            HostStore::new(
+                rt,
+                HostStoreConfig {
+                    max_pinned_bytes: max_pinned,
+                    max_pageable_bytes: max_pageable,
+                    chunk_bytes,
+                    num_io_buffers,
+                    io_buffer_bytes,
+                    direct_io: false,
+                },
+            )
+            .expect("HostStore"),
+        );
 
         let mut payloads: Vec<Vec<u8>> = sizes
             .iter()
@@ -910,7 +908,7 @@ proptest! {
                     .expect("register_entry")
             })
             .collect();
-        let mut live_state: Vec<(EntryId, Vec<u8>)> = Vec::new();
+        let mut live_state: Vec<(HostStateMap, Vec<u8>)> = Vec::new();
         let mut pending_tickets: Vec<(Option<i32>, u64)> = Vec::new();
 
         for op in &ops {
@@ -924,14 +922,12 @@ proptest! {
             )?;
         }
 
-        // Quiesce every stamped ticket, delete live state, and clear_idle: every cached entry
+        // Quiesce every stamped ticket, drop live state maps, and clear_idle: every cached entry
         // and slab must reclaim cleanly, and subsequent reads must match backing storage.
         for (dev, ticket) in pending_tickets.drain(..) {
             store.sync_ticket(dev, ticket).expect("sync_ticket");
         }
-        for (sid, _) in live_state.drain(..) {
-            store.delete_state(sid).expect("delete_state");
-        }
+        live_state.clear();
         store.clear_idle().expect("clear_idle");
         let st = store.stats();
         prop_assert_eq!(st.num_pinned_entries, 0);

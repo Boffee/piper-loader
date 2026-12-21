@@ -618,7 +618,7 @@ def test_offloaded_concrete_value_slot_reuse_and_vram_resize(tmp_path: Path) -> 
         assert shell.blocks[1].gate is not None and shell.blocks[1].gate.device.type == "meta"
 
     # Grow to pinned while adapter is active -> newly pinned blocks keep exact values; clear restores base.
-    loader.set_vram_bytes(None)
+    loader.load(vram_bytes=None)
     torch.testing.assert_close(shell(x, loader=loader), ref_mod(x), rtol=1e-5, atol=1e-5)
     loader.set_adapters([])
     torch.testing.assert_close(shell(x, loader=loader), ref(x), rtol=1e-5, atol=1e-5)
@@ -656,7 +656,7 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     for bad in bad_adapters:
         with pytest.raises(ValueError, match="offloaded concrete parameter"):
             loader.set_adapters([bad])
-    loader.set_vram_bytes(loader.min_vram_bytes)
+    loader.load(vram_bytes=loader.min_vram_bytes)
     for bad in bad_adapters:
         with pytest.raises(ValueError, match="offloaded concrete parameter"):
             loader.set_adapters([bad])
@@ -746,10 +746,8 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
 
     # 3) Both quantized AND plain CPU tensor values/deltas unregister all owned wids on swap/close.
     registered: list[int] = []
-    unregistered: list[int] = []
-    orig_reg, orig_unreg = host._register, host._unregister
+    orig_reg = host._register
     monkeypatch.setattr(host, "_register", lambda src: (registered.append(w := orig_reg(src)) or w))
-    monkeypatch.setattr(host, "_unregister", lambda wid: (unregistered.append(wid), orig_unreg(wid))[1])
 
     q_spec = QuantizedSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
@@ -757,10 +755,11 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
     loader.set_adapters([Adapter(values={"head.weight": q_spec})], [1.0])
     assert registered
     loader.set_adapters([])
-    assert set(registered).issubset(set(unregistered))
+    for leaked_wid in registered:
+        with pytest.raises(ValueError, match="unknown EntryId"):
+            host._raw.entry_nbytes(leaked_wid)
 
     registered.clear()
-    unregistered.clear()
     loader.set_adapters(
         [
             Adapter(
@@ -775,7 +774,6 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
     )
     assert len(registered) == 3
     loader.set_adapters([])
-    assert set(registered) == set(unregistered)
     for leaked_wid in registered:
         with pytest.raises(ValueError, match="unknown EntryId"):
             host._read_cpu_tensor(leaked_wid, dtype=torch.bfloat16, shape=(1,))

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::super::{EntryId, HostStore};
+use super::{EntryId, HostStore};
 use crate::error::{LoaderError, Result};
 
 /// RAII-owned exclusive mapping `entry_id -> Option<EntryId>` for one `StateCache`.
@@ -14,11 +14,11 @@ use crate::error::{LoaderError, Result};
 /// cumulative pinned-slab reservation on `HostStore`, and deterministically deletes all
 /// owned `HostStore` state entries and reservations on `Drop` (eliminating Python `__del__`).
 pub struct HostStateMap {
-    pub(super) store: Arc<HostStore>,
-    pub(super) res_id: u64,
-    pub(super) max_entries: usize,
-    pub(super) entry_bytes: usize,
-    pub(super) entries: Mutex<Vec<Option<EntryId>>>,
+    pub(in crate::host_store) store: Arc<HostStore>,
+    pub(in crate::host_store) res_id: u64,
+    pub(in crate::host_store) max_entries: usize,
+    pub(in crate::host_store) entry_bytes: usize,
+    pub(in crate::host_store) entries: Mutex<Vec<Option<EntryId>>>,
 }
 
 impl HostStateMap {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 
 import torch
 from piper_kernels.weights import QuantizedWeight
@@ -21,7 +21,7 @@ from ._block_stream import (
     restore_unit_meta,
     unwrap_module,
 )
-from ._packing import ParamTarget, set_targets
+from ._packing import ParamTarget, run_best_effort, set_targets
 from ._quantized import (
     meta_active_for_spec,
     register_quantized,
@@ -30,7 +30,6 @@ from ._quantized import (
 )
 from ._staging import (
     EntryGuard,
-    OwnedWids,
     StreamPair,
     device_ctx,
     register_source,
@@ -40,9 +39,9 @@ from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
 from .host_store import HostStore
 
 __all__ = [
-    "BlockBuffer",
     "BlockLoader",
     "BoundWeight",
+    "EntryGuard",
     "bind_weight",
     "unwrap_module",
 ]
@@ -214,11 +213,11 @@ class BlockLoader:
         self._resident_unit: BlockUnit | None = None
         self._offload_units: list[BlockUnit] = []
         self._offload_weights_by_name: dict[str, BoundWeight] = {}
-        self._owned_mem = OwnedWids(store, guard)
 
         self._resident_slots: dict[int, tuple[BlockUnit, BlockBuffer]] = {}
         self._num_resident = 0
         self._dirty_resident_params: set[str] = set()
+        self._closed = False
 
     def configure_units(
         self,
@@ -260,20 +259,17 @@ class BlockLoader:
                 "(outside offload_blocks=) for shape- or dtype-changing replacements."
             )
 
-    def track_owned_mem(self, wids: Iterable[int]) -> None:
-        self._owned_mem.track(wids)
-
     # --- Sizing and status --------------------------------------------------
 
     @property
     def base_vram_bytes(self) -> int:
         return 0 if self._resident_unit is None else self._resident_unit.gpu_bytes
 
-    def vram_for(self, pinned_count: int) -> int:
+    def vram_for(self, num_resident: int) -> int:
         return (
             self.base_vram_bytes
-            + sum(u.gpu_bytes for u in self._offload_units[:pinned_count])
-            + _streaming_bytes(self._offload_units[pinned_count:], self._num_block_buffers)
+            + sum(u.gpu_bytes for u in self._offload_units[:num_resident])
+            + _streaming_bytes(self._offload_units[num_resident:], self._num_block_buffers)
         )
 
     @property
@@ -285,39 +281,60 @@ class BlockLoader:
         return self.vram_for(0)
 
     @property
-    def current_vram_bytes(self) -> int:
+    def vram_bytes(self) -> int:
         is_meta_dev = self.device.type == "meta"
-        resident_and_pinned = sum(
+        resident_bytes = sum(
             _slot_gpu_bytes(unit, slot, is_meta_device=is_meta_dev)
             for unit, slot in self._resident_slots.values()
         )
-        return resident_and_pinned + _streaming_bytes(
-            self._offload_units[self._num_resident :], self._num_block_buffers
+        streaming_bytes = (
+            _streaming_bytes(self._offload_units[self._num_resident :], self._num_block_buffers)
+            if self.streamer.is_offloaded
+            else 0
         )
+        return resident_bytes + streaming_bytes
+
+    @property
+    def is_offloaded(self) -> bool:
+        return self.streamer.is_offloaded
+
+    @property
+    def has_active_stream(self) -> bool:
+        return self.streamer.has_active_stream()
+
+    @property
+    def active_stream_label(self) -> str:
+        return "a streamed block"
 
     @property
     def num_resident_blocks(self) -> int:
         return self._num_resident
 
     @property
-    def num_offload_units(self) -> int:
+    def num_streamed_blocks(self) -> int:
+        return self.streamer.num_streamed_blocks
+
+    @property
+    def num_offload_blocks(self) -> int:
         return len(self._offload_units)
 
     @property
     def needs_adapter_refresh(self) -> bool:
         return bool(self._dirty_resident_params) or (
-            self.streamer.is_offloaded and not self.streamer.has_open_mailbox
+            self.streamer.uses_mailbox
+            and self.streamer.is_offloaded
+            and not self.streamer.has_open_mailbox
         )
 
     def plan_resident_count(self, block_budget: int) -> int:
         n = len(self._offload_units)
-        pinned_bytes = self.base_vram_bytes + sum(u.gpu_bytes for u in self._offload_units)
-        if pinned_bytes <= block_budget:
+        resident_bytes = self.base_vram_bytes + sum(u.gpu_bytes for u in self._offload_units)
+        if resident_bytes <= block_budget:
             return n
         for cand in range(n - 1, -1, -1):
-            pinned_bytes -= self._offload_units[cand].gpu_bytes
+            resident_bytes -= self._offload_units[cand].gpu_bytes
             if (
-                pinned_bytes
+                resident_bytes
                 + _streaming_bytes(self._offload_units[cand:], self._num_block_buffers)
                 <= block_budget
             ):
@@ -382,7 +399,6 @@ class BlockLoader:
         *,
         plan: AdapterPlan,
         overflow_units: Sequence[BlockUnit] = (),
-        preallocated: Mapping[int, BlockBuffer] | None = None,
     ) -> None:
         if not units:
             return
@@ -392,11 +408,7 @@ class BlockLoader:
             bufs: list[torch.Tensor] = []
             allocated: list[tuple[BlockUnit, BlockBuffer]] = []
             for unit in units:
-                slot = (
-                    preallocated[unit.unit_id]
-                    if preallocated is not None and unit.unit_id in preallocated
-                    else _allocate_resident_slot(unit, self.device, plan=plan)
-                )
+                slot = _allocate_resident_slot(unit, self.device, plan=plan)
                 allocated.append((unit, slot))
                 for idx, w in enumerate(unit.weights):
                     raws = slot.raw_by_weight[idx]
@@ -436,57 +448,60 @@ class BlockLoader:
                 if w.quantized is not None:
                     validate_cpu_slots_if_required(self.store, w.quantized)
 
-    def load_units(self, pinned_count: int, *, plan: AdapterPlan) -> None:
-        overflow = self._offload_units[pinned_count:]
+    def _has_gpu_state(self) -> bool:
+        return (
+            bool(self._resident_slots)
+            or self.streamer.has_gpu_state
+            or self._guard.has_pending_tickets()
+            or self._num_resident != 0
+            or bool(self._dirty_resident_params)
+        )
+
+    def load(self, num_resident: int, *, plan: AdapterPlan) -> None:
+        overflow = self._offload_units[num_resident:]
         to_load = (
             [self._resident_unit] if self._resident_unit is not None else []
-        ) + self._offload_units[:pinned_count]
+        ) + self._offload_units[:num_resident]
         if to_load:
             self._load_resident_units(to_load, plan=plan, overflow_units=overflow)
         elif overflow:
             self._sync_compute_stream()
         self.streamer.setup_overflow_slots(overflow)
+        self._dirty_resident_params.clear()
+        self._num_resident = num_resident
+        self.streamer.commit_streamed(overflow)
 
-    def commit_layout(self, pinned_count: int, *, clear_dirty: bool = False) -> None:
-        if clear_dirty:
-            self._dirty_resident_params.clear()
-        self._num_resident = pinned_count
-        self.streamer.commit_streamed(self._offload_units[pinned_count:])
-
-    def prealloc_resident_range(
-        self, old_k: int, new_k: int, *, plan: AdapterPlan
-    ) -> dict[int, BlockBuffer]:
-        prealloc: dict[int, BlockBuffer] = {}
-        with device_ctx(self.device):
-            for unit in self._offload_units[old_k:new_k]:
-                prealloc[unit.unit_id] = _allocate_resident_slot(unit, self.device, plan=plan)
-        return prealloc
-
-    def resize_units(
-        self,
-        old_k: int,
-        new_k: int,
-        *,
-        plan: AdapterPlan,
-        preallocated: Mapping[int, BlockBuffer] | None,
-    ) -> None:
+    def resize(self, new_k: int, *, plan: AdapterPlan) -> None:
+        old_k = self._num_resident
+        if new_k == old_k:
+            return
+        # Free old streaming buffers before allocating newly resident blocks to lower peak VRAM.
+        self.streamer.close_mailbox()
+        self.streamer.clear_streaming_slots()
+        overflow = self._offload_units[new_k:]
         if new_k < old_k:
             for unit in self._offload_units[new_k:old_k]:
                 self._resident_slots.pop(unit.unit_id, None)
-        elif new_k > old_k:
+        else:
             self._load_resident_units(
                 self._offload_units[old_k:new_k],
                 plan=plan,
-                overflow_units=self._offload_units[new_k:],
-                preallocated=preallocated,
+                overflow_units=overflow,
             )
-        self.streamer.setup_overflow_slots(self._offload_units[new_k:])
+        self.streamer.setup_overflow_slots(overflow)
+        self._num_resident = new_k
+        self.streamer.commit_streamed(overflow)
 
-    def quiesce_streams(self, *, invalidate_slots: bool = False) -> None:
+    def _drain_streams(self, *, invalidate_slots: bool = False) -> None:
         self._streams.sync_all()
         self._drain_pending_tickets()
         if invalidate_slots:
             self.streamer.invalidate_idle_slots(clear_readers=True)
+
+    def drain(self) -> None:
+        if self._closed or not self._has_gpu_state():
+            return
+        run_best_effort((self.streamer.drain_mailbox, self._drain_streams))
 
     def all_weight_ids(self) -> list[int]:
         wids: list[int] = []
@@ -496,20 +511,32 @@ class BlockLoader:
             wids.extend(unit.flat_weight_ids)
         return wids
 
-    def unload_units(self) -> None:
-        self._resident_slots.clear()
-        self.streamer.clear_streamed()
-        self._dirty_resident_params.clear()
-        self._num_resident = 0
-        if self._resident_unit is not None:
-            restore_unit_meta(self._resident_unit)
-        for unit in self._offload_units:
-            restore_unit_meta(unit)
-        if self.device.type != "meta":
-            self.store._cool_entries(self.all_weight_ids())
+    def unload(self) -> None:
+        if not self._has_gpu_state():
+            return
 
-    def unregister_owned_mem(self) -> None:
-        self._owned_mem.unregister_all()
+        def _clear_state() -> None:
+            self.streamer.clear_streaming_slots()
+            self._resident_slots.clear()
+            self.streamer.clear_streamed()
+            self._dirty_resident_params.clear()
+            self._num_resident = 0
+            if self._resident_unit is not None:
+                restore_unit_meta(self._resident_unit)
+            for unit in self._offload_units:
+                restore_unit_meta(unit)
+            if self.device.type != "meta":
+                self.store._cool_entries(self.all_weight_ids())
+
+        run_best_effort((self.streamer.close_mailbox, self._drain_streams, _clear_state))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.unload()
+        finally:
+            self._closed = True
 
     def _prepare_dirty_resident_units(
         self,
@@ -603,7 +630,7 @@ class BlockLoader:
                 self.streamer.close_mailbox()
                 self._drain_pending_tickets()
             elif self.streamer.is_offloaded:
-                self.quiesce_streams(invalidate_slots=True)
+                self._drain_streams(invalidate_slots=True)
             closed_ok = True
             if self._resident_slots:
                 self._refresh_resident_adapters(new_plan, affected_params)
