@@ -337,6 +337,8 @@ def test_state_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatc
         off.put(torch.tensor([0, 1], dtype=torch.int32, device="cuda:0"), staging)
         slots = off.fetch(torch.tensor([0, 1, -1], dtype=torch.int32, device="cuda:0"))
         assert slots.shape == (3,) and slots.dtype is torch.int32
+        off.delete([0])
+        off.delete(torch.tensor([1, -1], dtype=torch.int32, device="cuda:0"))
         off.reset()
         off.unload()
 
@@ -345,18 +347,112 @@ def test_state_cache_meta_resize_and_unload() -> None:
     _, store = make_fake_host()
     specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
     meta_cache = StateCache(specs, store=store, max_active=4, device="meta")
+    assert StateCache.entry_bytes_for(specs) == meta_cache.entry_bytes
     meta_cache.load(vram_bytes=None)
     assert meta_cache.is_loaded and not meta_cache.is_offloaded
+    meta_cache.delete([0, 2])
+    meta_cache.delete(torch.empty((2,), dtype=torch.int32, device="meta"))
     meta_cache.load(vram_bytes=meta_cache.full_vram_bytes // 2)
     assert meta_cache.is_offloaded
+    meta_cache.delete([1, 3])
+    meta_cache.delete(torch.empty((2,), dtype=torch.int32, device="meta"))
     meta_cache.load(vram_bytes=meta_cache.min_vram_bytes)
     assert meta_cache.is_offloaded
     meta_cache.unload(preserve=True)
     assert not meta_cache.is_loaded and meta_cache.vram_bytes == 0 and meta_cache.ram_bytes == 0
+    meta_cache.delete([0])
+    meta_cache.delete(torch.empty((1,), dtype=torch.int32, device="meta"))
     meta_cache.unload()
     meta_cache.load(vram_bytes=None)
     assert meta_cache.is_loaded and not meta_cache.is_offloaded
     meta_cache.unload()
+
+
+def test_state_cache_entry_bytes_for_cpu() -> None:
+    _, store = make_fake_host()
+    plain = {"k": ((8, 2, 16, 32), torch.bfloat16), "v": ((8, 2, 16, 32), torch.bfloat16)}
+    unaligned = {"a": ((4, 3), torch.uint8), "b": ((4, 5), torch.float16)}
+    trellis_single = trellis_kv_storage_specs(
+        num_pages=1, kv_heads=2, head_dim=128, page_tokens=16, key_bpw=4, value_bpw=4
+    )
+    trellis_many = trellis_kv_storage_specs(
+        num_pages=32, kv_heads=2, head_dim=128, page_tokens=16, key_bpw=4, value_bpw=4
+    )
+
+    for specs in (plain, unaligned, trellis_single, trellis_many):
+        cache = StateCache(specs, store=store, max_active=1, device="meta")
+        assert StateCache.entry_bytes_for(specs) == cache.entry_bytes
+    assert StateCache.entry_bytes_for(trellis_single) == StateCache.entry_bytes_for(trellis_many)
+    assert StateCache.entry_bytes_for(unaligned) == 128
+
+    with pytest.raises(TypeError, match="Mapping"):
+        StateCache.entry_bytes_for(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at least one field"):
+        StateCache.entry_bytes_for({})
+    with pytest.raises(ValueError, match="non-empty str"):
+        StateCache.entry_bytes_for({"": ((4, 2), torch.float32)})
+    with pytest.raises(TypeError, match=r"torch\.dtype"):
+        StateCache.entry_bytes_for({"k": ((4, 2), "float32")})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="leading max_entries"):
+        StateCache.entry_bytes_for({"k": ((), torch.float32)})
+    with pytest.raises(ValueError, match="expected max_entries"):
+        StateCache.entry_bytes_for({"k": ((4, 2), torch.float32), "v": ((8, 2), torch.float32)})
+
+
+def test_state_cache_delete_all_vram_unloaded_and_validation_cpu() -> None:
+    torch.manual_seed(55)
+    _, store = make_fake_host()
+    specs = {"k": ((8, 2, 16, 32), torch.bfloat16), "v": ((8, 2, 16, 32), torch.bfloat16)}
+    k_all = torch.randn((8, 2, 16, 32), dtype=torch.bfloat16)
+    v_all = torch.randn((8, 2, 16, 32), dtype=torch.bfloat16)
+    cache = StateCache(specs, store=store, max_active=4, device="cpu").load()
+    cache.put(torch.arange(6, dtype=torch.int32), {"k": k_all[:6], "v": v_all[:6]})
+
+    # Empty / absent / duplicate / sentinel deletes in all-VRAM mode (including under inference_mode).
+    cache.delete([])
+    cache.delete(torch.empty((0,), dtype=torch.int32))
+    cache.delete([7])  # unwritten no-op
+    with torch.inference_mode():
+        cache.delete([1, 3, 1])
+        cache.delete(torch.tensor([[-1, 4, 99, 4]], dtype=torch.int32))
+
+    # unload(preserve=True) saves ONLY remaining live entries {0, 2, 5}.
+    cache.unload(preserve=True)
+    assert cache.ram_bytes == 3 * cache.entry_bytes
+    assert store.stats.num_state_entries == 3
+
+    # Delete while unloaded removes preserved HostStore entries directly.
+    cache.delete([2])
+    assert cache.ram_bytes == 2 * cache.entry_bytes
+    assert store.stats.num_state_entries == 2
+    cache.delete(torch.tensor([5, -1, 99], dtype=torch.int32))
+    assert cache.ram_bytes == cache.entry_bytes
+    assert store.stats.num_state_entries == 1
+
+    # Reload into all-VRAM restores only entry 0; re-unloading preserves only entry 0.
+    cache.load()
+    assert cache.ram_bytes == 0 and store.stats.num_state_entries == 0
+    torch.testing.assert_close(cache.views["k"][0], k_all[0])
+    torch.testing.assert_close(cache.views["v"][0], v_all[0])
+    cache.unload(preserve=True)
+    assert cache.ram_bytes == cache.entry_bytes and store.stats.num_state_entries == 1
+
+    # Validation checks (bad container types, non-int/bool elements, OOB sequences, bad tensors).
+    for bad in ("01", b"01", bytearray(b"\x00"), memoryview(b"\x00"), 0, None, {0}):
+        with pytest.raises(TypeError, match="Sequence"):
+            cache.delete(bad)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an int"):
+        cache.delete([True])
+    with pytest.raises(ValueError, match="out of range"):
+        cache.delete([-1])
+    with pytest.raises(ValueError, match="out of range"):
+        cache.delete([8])
+    with pytest.raises(ValueError, match="dtype int32 or int64"):
+        cache.delete(torch.tensor([0], dtype=torch.float32))
+    with pytest.raises(ValueError, match="must be on cpu"):
+        cache.delete(torch.empty((1,), dtype=torch.int32, device="meta"))
+    assert cache.ram_bytes == cache.entry_bytes
+    cache.unload()
 
 
 # --- Live GPU (NVIDIA CUDA / AMD ROCm) Hardware Tests -----------------------
@@ -938,3 +1034,144 @@ def test_gpu_multi_state_caches_share_linux_zero_pageable_host_store() -> None:
     assert store.stats.state_used_bytes == 0
     store.clear_idle()
     assert store.stats.pinned_reserved_bytes == 0
+
+
+def _put_pages(
+    cache: StateCache, k_all: torch.Tensor, v_all: torch.Tensor, page_ids: tuple[int, ...] | range
+) -> None:
+    for idx in page_ids:
+        cache.put(
+            torch.tensor([idx], dtype=torch.int32, device=cache.device),
+            {"k": k_all[idx : idx + 1], "v": v_all[idx : idx + 1]},
+        )
+
+
+@GPU
+def test_gpu_state_cache_offloaded_delete_reclaims_vram_host_and_recycled_ids() -> None:
+    """Verify delete() reclaims VRAM slots, HostStore RAM, and recycled IDs without stale host copies."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(404)
+    store = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
+    max_entries = 16
+    specs = {"k": ((max_entries, 2, 16, 512), torch.bfloat16), "v": ((max_entries, 2, 16, 512), torch.bfloat16)}
+    k_all = torch.randn((max_entries, 2, 16, 512), dtype=torch.bfloat16, device=device)
+    v_all = torch.randn((max_entries, 2, 16, 512), dtype=torch.bfloat16, device=device)
+
+    cache = StateCache(specs, store=store, max_active=2, device=device)
+    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    num_res = cache.num_vram_slots - cache.max_active
+    assert cache.is_offloaded and 4 <= num_res <= max_entries - 5
+
+    with torch.inference_mode():
+        # 1. Reclaiming resident VRAM slots lets new puts reuse them with ZERO evictions to HostStore!
+        _put_pages(cache, k_all, v_all, range(num_res))
+        torch.cuda.synchronize(device)
+        cache.delete([0, 1])
+        smap = cache.slot_map.detach().cpu().tolist()
+        assert smap[0] == -1 and smap[1] == -1 and cache.ram_bytes == 0
+
+        _put_pages(cache, k_all, v_all, (num_res, num_res + 1))
+        torch.cuda.synchronize(device)
+        assert cache.ram_bytes == 0 and store.stats.num_state_entries == 0
+
+        # 2. Spill 3 pages into HostStore, then delete one host-resident and one VRAM-resident ID.
+        live_ids = [*range(2, num_res + 5)]
+        _put_pages(cache, k_all, v_all, range(num_res + 2, num_res + 5))
+        torch.cuda.synchronize(device)
+        assert cache.ram_bytes == 3 * cache.entry_bytes
+
+        smap = cache.slot_map.detach().cpu().tolist()
+        host_victim = next(i for i in live_ids if smap[i] < 0)
+        vram_victim = next(i for i in live_ids if smap[i] >= 0)
+        # Aliasing directory storage must fail closed without mutating HostStore state.
+        with pytest.raises(ValueError, match="alias"):
+            cache.delete(cache.slot_map)
+        assert cache.ram_bytes == 3 * cache.entry_bytes
+        cache.delete(torch.tensor([[-1, host_victim, vram_victim, 999, host_victim]], dtype=torch.int32, device=device))
+        live_ids = [i for i in live_ids if i not in (host_victim, vram_victim)]
+        assert cache.ram_bytes == 2 * cache.entry_bytes and int(cache.slot_map[vram_victim].item()) == -1
+
+        # 3. Recycle host_victim with new data: uses vacated VRAM slot, zero stale host entry!
+        k_all[host_victim] = torch.randn((2, 16, 512), dtype=torch.bfloat16, device=device)
+        v_all[host_victim] = torch.randn((2, 16, 512), dtype=torch.bfloat16, device=device)
+        _put_pages(cache, k_all, v_all, (host_victim,))
+        torch.cuda.synchronize(device)
+        live_ids.append(host_victim)
+        assert cache.ram_bytes == 2 * cache.entry_bytes
+        _assert_gpu_pages(cache, k_all, v_all, probe=(host_victim,))
+
+        # 4. unload(preserve=True) saves ONLY live entries; unloaded delete shrinks preserved state.
+        cache.unload(preserve=True)
+        assert cache.ram_bytes == len(live_ids) * cache.entry_bytes
+        cache.delete([live_ids.pop()])
+        assert cache.ram_bytes == len(live_ids) * cache.entry_bytes
+
+        cache.load(vram_bytes=None)
+        assert cache.ram_bytes == 0
+        _assert_gpu_pages(cache, k_all, v_all, probe=tuple(live_ids))
+    cache.unload()
+    assert store.stats.state_used_bytes == 0
+
+
+@GPU
+def test_gpu_state_cache_delete_warmup_and_tight_multiturn_recycling() -> None:
+    """Verify delete() clears dummy warmup slots and keeps multi-turn recycled RAM bounded under tight budgets."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(405)
+    max_entries = 16
+    specs = {"k": ((max_entries, 2, 16, 512), torch.bfloat16), "v": ((max_entries, 2, 16, 512), torch.bfloat16)}
+    k_all = torch.randn((max_entries, 2, 16, 512), dtype=torch.bfloat16, device=device)
+    v_all = torch.randn((max_entries, 2, 16, 512), dtype=torch.bfloat16, device=device)
+
+    # 1. Dummy warmup ID cleanup: fetching unwritten page 0 populates VRAM, and delete([0]) keeps it out of HostStore.
+    store = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
+    cache = StateCache(specs, store=store, max_active=2, device=device)
+    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    with torch.inference_mode():
+        cache.put(torch.tensor([5], dtype=torch.int32, device=device), {"k": k_all[5:6], "v": v_all[5:6]})
+        cache.fetch(torch.tensor([0], dtype=torch.int32, device=device))
+        torch.cuda.synchronize(device)
+        assert int(cache.slot_map[0].item()) >= 0
+        cache.delete([0])
+        assert int(cache.slot_map[0].item()) == -1
+        cache.unload(preserve=True)
+        assert cache.ram_bytes == cache.entry_bytes and store.stats.num_state_entries == 1
+    cache.unload()
+
+    # 2. Multi-turn recycling under tight HostStore RAM (512 KiB = 8 pages < 16 max_entries):
+    #    pinned checkpoints (0, 1) stay intact while 10 turns rotate through all 14 other IDs.
+    tight_store = HostStore(
+        GpuRuntime.auto(),
+        max_pinned_bytes=512 * 1024,
+        max_pageable_bytes=0,
+        chunk_bytes=256 * 1024,
+    )
+    tight_cache = StateCache(specs, store=tight_store, max_active=2, device=device)
+    tight_cache.load(vram_bytes=tight_cache.min_vram_bytes)
+    with torch.inference_mode():
+        pinned = [0, 1]
+        for pid in pinned:
+            tight_cache.put(
+                torch.tensor([pid], dtype=torch.int32, device=device),
+                {"k": k_all[pid : pid + 1], "v": v_all[pid : pid + 1]},
+            )
+        pool = list(range(2, max_entries))
+        for turn in range(10):
+            turn_ids = [pool[(turn * 3 + j) % len(pool)] for j in range(3)]
+            for tid in turn_ids:
+                k_turn = torch.full((1, 2, 16, 512), float(turn + tid), dtype=torch.bfloat16, device=device)
+                v_turn = torch.full((1, 2, 16, 512), float(-(turn + tid)), dtype=torch.bfloat16, device=device)
+                tight_cache.put(torch.tensor([tid], dtype=torch.int32, device=device), {"k": k_turn, "v": v_turn})
+            # Fetch two turn IDs into scratch slots; on turn 0 verify spill size, on subsequent
+            # turns delete WITHOUT caller sync to prove delete() drains async GPU/mailbox work.
+            tight_cache.fetch(torch.tensor(turn_ids[:2], dtype=torch.int32, device=device))
+            if turn == 0:
+                torch.cuda.synchronize(device)
+                assert tight_cache.ram_bytes == (len(pinned) + len(turn_ids)) * tight_cache.entry_bytes
+                assert all(int(tight_cache.slot_map[tid].item()) >= 0 for tid in turn_ids[:2])
+            tight_cache.delete(turn_ids)
+            assert tight_cache.ram_bytes == len(pinned) * tight_cache.entry_bytes
+            assert all(int(tight_cache.slot_map[tid].item()) == -1 for tid in turn_ids)
+        _assert_gpu_pages(tight_cache, k_all, v_all, probe=(0, 1))
+    tight_cache.unload()
+    assert tight_store.stats.state_used_bytes == 0

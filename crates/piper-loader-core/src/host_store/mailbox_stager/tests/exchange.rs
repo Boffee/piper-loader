@@ -206,11 +206,11 @@ fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
     }
     assert_eq!(dst, v0);
     assert_eq!(state_map.num_entries(), 2);
-    assert_eq!(state_map.live_item_ids(), vec![1, 2]);
+    assert_eq!(state_map.live_ids(), vec![1, 2]);
     let mut check2 = vec![0u8; 4096];
     assert!(state_map.read_bytes_into(2, &mut check2).unwrap());
     assert_eq!(check2, v2);
-    state_map.delete_items(&[2]);
+    state_map.delete(&[2]);
     assert_eq!(state_map.num_entries(), 1);
 
     stager.close().unwrap();

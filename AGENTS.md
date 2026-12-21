@@ -47,9 +47,9 @@ caller overview; docstrings own internal symbol contracts.
   `MappedHostBuffer` handles while capturing (`hipHostFree`/`cudaFreeHost`
   invalidates capture).
 - **Step-boundary mutations:** `ModelLoader.unload()` / `load()` /
-  `set_vram_bytes()`, `StateCache.unload()` / `load()`,
-  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` synchronize in-flight
-  GPU work before mutating or freeing backing buffers.
+  `set_vram_bytes()`, `StateCache.unload()` / `load()` / `delete()` /
+  `reset()`, `HostStore.set_budgets()`, and `CollectiveGroup.reset()`
+  synchronize in-flight GPU work before mutating or freeing backing buffers.
 - **Inference-mode safety:** allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.

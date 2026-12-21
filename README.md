@@ -32,8 +32,8 @@ online LoRA hot-swapping for **Piper Engine**.
   - `StateCache` — read/write exclusive fixed-size GPU + `HostStore` cache for
     runtime inference state (e.g. KV cache entries, latent pages, recurrent
     states) supporting full-VRAM and GPU-driven offloaded execution,
-    `load(vram_bytes=...)`, `unload(preserve=...)`, `allocate_buffer()`,
-    `put()`, `fetch()`, and `reset()`.
+    `load(vram_bytes=...)`, `unload(preserve=...)`, `entry_bytes_for()`,
+    `allocate_buffer()`, `put()`, `fetch()`, `delete()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** integrates with
   `piper-kernels` `QuantizedWeight` transcoding and online multi-LoRA, delta,
   and complete-value (`Adapter(deltas=..., values=...)`) merging with
