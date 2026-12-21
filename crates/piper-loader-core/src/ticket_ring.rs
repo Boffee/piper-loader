@@ -427,6 +427,8 @@ mod tests {
         ]
     }
 
+    const RING_PROP_MAX_OPS: usize = if cfg!(miri) { 24 } else { 64 };
+
     proptest! {
         #![proptest_config(crate::proptest_cfg(96, 4))]
 
@@ -434,7 +436,7 @@ mod tests {
         fn prop_ticket_ring_monotonic_completion_and_wraparound(
             capacity in 1usize..=8,
             auto_ready in any::<bool>(),
-            ops in prop::collection::vec(arb_ring_op(), 1..=64),
+            ops in prop::collection::vec(arb_ring_op(), 1..=RING_PROP_MAX_OPS),
         ) {
             let fake = Arc::new(FakeGpuRuntime::new());
             fake.set_auto_ready(auto_ready);

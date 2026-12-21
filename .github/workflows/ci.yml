@@ -144,8 +144,30 @@ jobs:
         with:
           key: miri
 
+      - name: Resolve Miri sysroot cache path and key
+        id: miri-sysroot
+        shell: bash
+        run: |
+          hash=$(rustc -vV | awk '/^commit-hash:/ {print $2}')
+          test -n "$hash"
+          echo "path=${XDG_CACHE_HOME:-$HOME/.cache}/miri" >> "$GITHUB_OUTPUT"
+          echo "key=miri-sysroot-${{ runner.os }}-${{ runner.arch }}-$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Miri sysroot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.miri-sysroot.outputs.path }}
+          key: ${{ steps.miri-sysroot.outputs.key }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Run Miri on core crate
-        run: cargo miri test --locked -p piper-loader-core
+        run: |
+          cargo miri nextest run --locked -p piper-loader-core
+          cargo miri test --locked -p piper-loader-core --doc
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-permissive-provenance"
 
