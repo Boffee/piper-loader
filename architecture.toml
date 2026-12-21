@@ -39,7 +39,7 @@ passthrough_exempt_targets = ["_core", "self._raw"]
 
 [seams]
 # Every Protocol, ABC, and ABCMeta class under src/piper_loader/ must be registered here.
-registered = []
+registered = ["piper_loader.model_loader:_SubLoader"]
 
 # --- Layer: python_api --------------------------------------------------------
 
@@ -140,7 +140,7 @@ deps = ["py_checkpoint", "py_host_store", "py_staging"]
 path = "src/piper_loader/_staging.py"
 layer = "python_engines"
 tier = 1
-owns = "Internal host-to-GPU transfer helpers, StreamPair, OwnedWids, and MailboxHandle"
+owns = "Internal host-to-GPU transfer helpers, StreamPair, and MailboxHandle"
 deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing"]
 
 # --- Layer: python_primitives -------------------------------------------------

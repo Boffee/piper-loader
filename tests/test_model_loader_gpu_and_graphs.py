@@ -241,7 +241,7 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         torch.testing.assert_close(y0_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(y1_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
 
-        loader1.set_vram_bytes(None)
+        loader1.load(vram_bytes=None)
         assert not loader1.is_offloaded and torch.cuda.current_device() == 0
         loader0.unload()
         loader1.unload()

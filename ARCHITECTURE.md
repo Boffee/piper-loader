@@ -98,7 +98,7 @@ flowchart TD
 | `python_engines` | 2 | `py_blocks` | `src/piper_loader/_blocks.py`, `src/piper_loader/_block_stream.py` | Resident and whole-block GPU streaming pool with prefetch and graph capture | `py_adapters_impl`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_engines` | 2 | `py_quantized` | `src/piper_loader/_quantized.py` | Format-agnostic piper-kernels QuantizedWeight storage registration and transcode bridge | `py_checkpoint`, `py_host_store`, `py_staging` |
 | `python_engines` | 2 | `py_slices` | `src/piper_loader/_slices.py`, `src/piper_loader/_slice_layout.py`, `src/piper_loader/_slice_runtime.py` | GPU-indexed EWMA slice offload pool over SlotDirectory and HostMailbox | `py_checkpoint`, `py_host_store`, `py_packing`, `py_staging` |
-| `python_engines` | 1 | `py_staging` | `src/piper_loader/_staging.py` | Internal host-to-GPU transfer helpers, StreamPair, OwnedWids, and MailboxHandle | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing` |
+| `python_engines` | 1 | `py_staging` | `src/piper_loader/_staging.py` | Internal host-to-GPU transfer helpers, StreamPair, and MailboxHandle | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing` |
 | `python_engines` | 2 | `py_tables` | `src/piper_loader/_tables.py`, `src/piper_loader/_table_ops.py` | Unified row-table pool over Rust RowStore and HostMailbox | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_primitives` | 2 | `py_adapters` | `src/piper_loader/adapters.py` | Declarative Adapter record and longest-prefix path strength resolution | `py_checkpoint`, `py_packing` |
 | `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py`, `src/piper_loader/_safetensors.py` | FileSlice, SafetensorsIndex, QuantizedSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
@@ -132,6 +132,6 @@ Ratcheted bounds in `architecture.toml` `[metrics]` (run `uv run --no-sync pytho
 
 ## Seams & Structural Debt Tracker
 
-- **Registered `Protocol`/`ABC` seams (0):** none
+- **Registered `Protocol`/`ABC` seams (1):** `piper_loader.model_loader:_SubLoader`
 - **Grandfathered files > 800 LOC (0):** none
 - **Pass-through callables (0):** none

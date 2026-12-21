@@ -508,7 +508,7 @@ fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
     )
     .unwrap();
 
-    // Direct registration of EntryBacking::State is rejected; must use insert_state.
+    // Direct registration of EntryBacking::State is rejected; state entries are owned by HostStateMap.
     assert!(
         store
             .register_entry(EntryBacking::State { nbytes: 4096 })

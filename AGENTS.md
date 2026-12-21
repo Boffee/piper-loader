@@ -22,13 +22,20 @@ caller overview; docstrings own internal symbol contracts.
   `tests/test_architecture.py`.
 - **Tier 3 (`tests/`):** assert observable contracts (`FakeGpuRuntime` on CPU CI
   + live GPU tests on hardware); no `time.sleep` polling.
+- **Zero status-quo bias (end-state clarity > small diffs):** existing code has
+  zero presumption of being right. Unless a constraint is explicitly documented,
+  if code you touch isn't immediately, obviously clean at a glance, treat it as
+  broken design—never rationalize or patch around it. Rewriting is near-free and
+  verified by CI; tear out and replace weak designs cleanly within your task's
+  scope rather than settling for minimal diffs.
 - **Pre-1.0 & root causes:** keep components concrete and single-config (no
   legacy shims, wrappers, or migration paths). Reproduce before editing and fix
   bugs at the owner by simplifying/deleting rather than bolting on patches
   (prove fixes with red-first tests).
-- **Stop and ask before:** re-introducing explicit non-goals (hidden `nn.Module`
-  forward hooks, GGUF, Apple MPS, model-level cache orchestration, mid-forward
-  VRAM resizing), widening `HostStore` / `ModelLoader` / `StateCache` /
+- **Stop and ask before:** breaking public Python API or exported checkpoint
+  contracts, re-introducing explicit non-goals (hidden `nn.Module` forward
+  hooks, GGUF, Apple MPS, model-level cache orchestration, mid-forward VRAM
+  resizing), widening `HostStore` / `ModelLoader` / `StateCache` /
   `CollectiveGroup` for one architecture's quirk, duplicating
   `piper-kernels`/PyTorch validation, reaching into private `piper_kernels` or
   PyTorch internals, or folding cross-repo refactors into a focused task.
@@ -46,10 +53,10 @@ caller overview; docstrings own internal symbol contracts.
   zero host syncs during capture/replay. Never call `stream_query` or drop
   `MappedHostBuffer` handles while capturing (`hipHostFree`/`cudaFreeHost`
   invalidates capture).
-- **Step-boundary mutations:** `ModelLoader.unload()` / `load()` /
-  `set_vram_bytes()`, `StateCache.unload()` / `load()` / `delete()` /
-  `reset()`, `HostStore.set_budgets()`, and `CollectiveGroup.reset()`
-  synchronize in-flight GPU work before mutating or freeing backing buffers.
+- **Step-boundary mutations:** `ModelLoader.unload()` / `load()`,
+  `StateCache.unload()` / `load()` / `delete()` / `reset()`,
+  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` synchronize in-flight
+  GPU work before mutating or freeing backing buffers.
 - **Inference-mode safety:** allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.

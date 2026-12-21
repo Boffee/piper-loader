@@ -161,8 +161,8 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     loader.close()
 
 
-def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> None:
-    """Tables spill first before blocks; `set_vram_bytes` transitions smoothly both ways."""
+def test_table_pool_vram_budget_priority_and_live_resize(tmp_path: Path) -> None:
+    """Tables spill first before blocks; `load(vram_bytes=...)` resizes smoothly both ways."""
     torch.manual_seed(12)
     ref = _PleModel(n_layers=3, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="budget.safetensors")
@@ -203,7 +203,7 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
     # Grow to full -> all 3 tables resident and vram_bytes matches full_vram_bytes on CPU too.
-    loader.set_vram_bytes(None)
+    loader.load(vram_bytes=None)
     assert not loader.is_offloaded
     assert loader.vram_bytes == loader.full_vram_bytes
     st_full = loader.table_stats
@@ -212,16 +212,23 @@ def test_table_pool_vram_budget_priority_and_set_vram_bytes(tmp_path: Path) -> N
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
     # Shrink back to min -> all blocks and all tables offloaded.
-    loader.set_vram_bytes(loader.min_vram_bytes)
+    loader.load(vram_bytes=loader.min_vram_bytes)
     assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
     st_min = loader.table_stats
     assert st_min is not None and st_min.num_resident_tables == 0 and st_min.num_streamed_tables == 3
+    assert loader._table_loader is not None and loader._table_loader._mb is not None
+    tbl_mb_before = loader._table_loader._mb
     outs_min = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
-    # Grow partially to 2 tables (blocks still all 3 pinned) -> verifies table-only resize keeps MailboxStager healthy.
-    loader.set_vram_bytes(stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
+    # Block-only resize (0 -> 1 resident block, tables unchanged at 0) keeps table mailbox intact.
+    loader.load(vram_bytes=loader.min_vram_bytes + proj_bytes)
+    assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
+    assert loader._table_loader._mb is tbl_mb_before
+
+    # Grow partially to 2 tables (blocks stay 3 resident) -> verifies table-only resize keeps mailbox healthy.
+    loader.load(vram_bytes=stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
     st_two = loader.table_stats
     assert st_two is not None and st_two.num_resident_tables == 2 and st_two.num_streamed_tables == 1
     outs_two = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
@@ -335,7 +342,7 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
         loader.load(vram_bytes=None)
         res = lookup_rows(mod, loader, scalar_id)
         assert res.shape == () and torch.equal(res, w_1d[scalar_id])
-        loader.set_vram_bytes(0)
+        loader.load(vram_bytes=0)
         off = lookup_rows(mod, loader, scalar_id)
         assert off.shape == () and torch.equal(off, w_1d[scalar_id])
         (streamed,) = (t.clone() for t in stream_rows((mod,), loader, scalar_id))
@@ -385,10 +392,10 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
     with pytest.raises((ValueError, RuntimeError), match="out of bounds"):
         lookup_rows(shell.layers[0].ple, loader, torch.tensor([-1]))
 
-    # Active-stream guards: nested stream_rows, unload(), set_vram_bytes(), close() must fail.
+    # Active-stream guards: nested stream_rows, unload(), load(), close() must fail.
     gen = stream_rows([layer.ple for layer in shell.layers], loader, ids)
     assert torch.equal(next(gen), ref.layers[0].ple.weight[ids])
-    for op in (loader.unload, lambda: loader.set_vram_bytes(None), loader.close):
+    for op in (loader.unload, lambda: loader.load(vram_bytes=None), loader.close):
         with pytest.raises(RuntimeError, match=r"stream_rows\(\) is active"):
             op()
     with pytest.raises(RuntimeError, match="Nested"):
@@ -421,6 +428,41 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
     finally:
         rt._raw.fake_set_capturing(False)
 
+    loader.close()
+
+
+def test_table_pool_partial_load_failure_restores_resident_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If `TableLoader.load()` fails after loading resident tables, rollback restores `meta`."""
+    torch.manual_seed(141)
+    ref = _PleModel(n_layers=2, dim=64, vocab=16, dtype=torch.bfloat16)
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="partial_fail.safetensors")
+    _, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=2, dim=64, vocab=16, dtype=torch.bfloat16)
+    loader = ModelLoader(
+        shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_tables=[layer.ple for layer in shell.layers],
+    )
+    assert loader._table_loader is not None
+    monkeypatch.setattr(
+        loader._table_loader,
+        "_setup_mailbox",
+        lambda _off: (_ for _ in ()).throw(RuntimeError("injected mailbox setup failure")),
+    )
+    # Budget fits 1 resident table + 1 offloaded table so table 0 is loaded before `_setup_mailbox`.
+    ple_bytes = int(ref.layers[0].ple.weight.nbytes)
+    with pytest.raises(RuntimeError, match="injected mailbox setup failure"):
+        loader.load(vram_bytes=loader.min_vram_bytes + ple_bytes)
+    assert not loader.is_loaded
+    assert shell.layers[0].ple.weight.device.type == "meta"
+    assert shell.layers[1].ple.weight.device.type == "meta"
+    assert all(e.resident_tensor is None and e.shared_dev is None for e in loader._table_loader._entries)
     loader.close()
 
 
@@ -666,8 +708,8 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
             expected = forward_model(ref_gpu, None, x_buf, ids_buf)
             torch.testing.assert_close(out_buf, expected, rtol=2e-2, atol=2e-2)
 
-        # Also verify transitioning to all-VRAM resident via set_vram_bytes(None).
-        loader.set_vram_bytes(None)
+        # Also verify transitioning to all-VRAM resident via load(vram_bytes=None).
+        loader.load(vram_bytes=None)
         assert not loader.is_offloaded
         res_out = forward_model(shell, loader, x_buf, ids_buf)
         torch.testing.assert_close(res_out, forward_model(ref_gpu, None, x_buf, ids_buf), rtol=2e-2, atol=2e-2)

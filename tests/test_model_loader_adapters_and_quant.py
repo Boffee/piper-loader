@@ -588,26 +588,18 @@ def test_model_loader_load_failure_does_not_leak_adapter_wids(
     ldr.load(vram_bytes=ldr.min_vram_bytes)
 
     registered: list[int] = []
-    unregistered: list[int] = []
     orig_reg = host._register
-    orig_unreg = host._unregister
 
     def _track_reg(src: WeightSource) -> int:
         wid = orig_reg(src)
         registered.append(wid)
         return wid
 
-    def _track_unreg(wid: int) -> None:
-        unregistered.append(wid)
-        orig_unreg(wid)
-
     monkeypatch.setattr(host, "_register", _track_reg)
-    monkeypatch.setattr(host, "_unregister", _track_unreg)
 
     with pytest.raises(ValueError, match="vram_bytes"):
         ldr.load(vram_bytes=0, adapters=[q_adapter], strengths=[1.0])
     assert registered == []
-    assert unregistered == []
 
     orig_cleanup = ldr._cleanup_gpu_state
     failed_once = False
@@ -623,7 +615,9 @@ def test_model_loader_load_failure_does_not_leak_adapter_wids(
     with pytest.raises(RuntimeError, match="boom during cleanup"):
         ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[q_adapter], strengths=[1.0])
     assert len(registered) > 0
-    assert set(registered).issubset(set(unregistered))
+    for wid in registered:
+        with pytest.raises(ValueError, match="unknown EntryId"):
+            host._raw.entry_nbytes(wid)
     ldr.close()
 
 

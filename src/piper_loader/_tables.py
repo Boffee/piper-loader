@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from types import MappingProxyType
 
 import torch
@@ -28,10 +28,10 @@ from ._quantized import (
 from ._staging import (
     EntryGuard,
     MailboxHandle,
-    OwnedWids,
     StreamPair,
     device_ctx,
     transfer_tensors_sync,
+    uses_mailbox,
 )
 from ._table_ops import (
     TableBuffer,
@@ -117,17 +117,11 @@ class TableLoader:
         # steady-state eager decode and promoted into `_captured_pairs` on warmup -> capture.
         self._eager_pairs: dict[tuple[object, ...], tuple[int, TableBuffer, TableBuffer]] = {}
         self._in_flight_vram_bytes = 0
-        # Captured ping-pong pairs + un-warmed graph-private slots (cleared on close_mailbox).
+        # Captured ping-pong pairs + un-warmed graph-private slots (cleared on _close_mailbox).
         self._captured_pairs: dict[
             tuple[tuple[object, ...], int], tuple[TableBuffer, TableBuffer]
         ] = {}
         self._graph_private_slots: list[TableBuffer] = []
-        self._owned_mem = OwnedWids(store, guard)
-
-    def _use_mailbox(self) -> bool:
-        return self.device.type == "cuda" or (
-            self.device.type == "cpu" and self.store.runtime.backend == "fake"
-        )
 
     # --- Sizing & status properties -----------------------------------------
 
@@ -155,6 +149,10 @@ class TableLoader:
     def has_active_stream(self) -> bool:
         with self._lock:
             return self._active_depth > 0
+
+    @property
+    def active_stream_label(self) -> str:
+        return "stream_rows()"
 
     @property
     def full_vram_bytes(self) -> int:
@@ -227,7 +225,8 @@ class TableLoader:
             if entry.resident_reg is None:
                 reg = register_quantized(self.store, entry.src)
                 entry.resident_reg = reg
-                self._owned_mem.track(reg.owned_mem_weight_ids)
+                if reg.owned_mem_weight_ids:
+                    self._guard.track_wids(reg.owned_mem_weight_ids)
         elif entry.resident_wid is None:
             entry.resident_wid = self.store._register_cached_file(entry.src)
 
@@ -326,7 +325,11 @@ class TableLoader:
         )
 
     def _setup_mailbox(self, offloaded: Sequence[TableEntry]) -> None:
-        if not offloaded or not self._use_mailbox() or (self._mb is not None and self._mb.is_open):
+        if (
+            not offloaded
+            or not uses_mailbox(self.store, self.device)
+            or (self._mb is not None and self._mb.is_open)
+        ):
             return
         max_slabs = max(len(self._entry_field_row_bytes(e)) for e in offloaded)
         slab_max_bytes = [0] * max_slabs
@@ -343,6 +346,7 @@ class TableLoader:
             slab_max_bytes=slab_max_bytes,
             max_bounce_items=_TABLE_MAILBOX_MAX_ITEMS,
             enable_evict=False,
+            guard=self._guard,
         )
         tags: dict[int, int] = {}
         try:
@@ -361,41 +365,67 @@ class TableLoader:
         self._mb = mb
         self._table_tags = tags
 
-    def close_mailbox(self) -> None:
-        if self._mb is not None:
-            self._mb.close()
-            self._mb = None
-        self._table_tags.clear()
+    def _has_gpu_state(self) -> bool:
         with self._lock:
-            self._captured_pairs.clear()
-            self._graph_private_slots.clear()
+            has_slots = bool(
+                self._eager_pairs or self._captured_pairs or self._graph_private_slots
+            )
+        return (
+            self._loaded
+            or self._mb is not None
+            or self._num_resident != 0
+            or has_slots
+            or any(
+                e.resident_tensor is not None or e.shared_dev is not None
+                for e in self._entries
+            )
+        )
 
-    def restore_mailbox_if_needed(self) -> None:
-        if (self._mb is None or not self._mb.is_open) and self._loaded:
-            self._setup_mailbox(self._entries[self._num_resident :])
+    def _close_mailbox(self) -> None:
+        mb = self._mb
+        self._mb = None
+        try:
+            if mb is not None:
+                mb.close()
+        finally:
+            self._table_tags.clear()
+            with self._lock:
+                self._captured_pairs.clear()
+                self._graph_private_slots.clear()
 
-    def clear_idle_staging(self) -> None:
+    def _clear_idle_staging(self) -> None:
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
         with self._lock:
             self._eager_pairs.clear()
 
-    def load(self, pinned_count: int) -> None:
-        resident = self._entries[:pinned_count]
-        offloaded = self._entries[pinned_count:]
+    def drain(self) -> None:
+        if self._closed or not self._has_gpu_state():
+            return
+        steps: list[Callable[[], object]] = []
+        if self._mb is not None and self._mb.is_open:
+            steps.append(self._mb.drain)
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            steps.append(lambda: torch.cuda.synchronize(self.device))
+        if steps:
+            run_best_effort(steps)
+
+    def load(self, num_resident: int) -> None:
+        resident = self._entries[:num_resident]
+        offloaded = self._entries[num_resident:]
         for entry in offloaded:
             self._restore_entry_meta(entry)
         self._load_resident_entries(resident)
         self._init_offloaded_shared_dev(offloaded)
         self._setup_mailbox(offloaded)
-        self._num_resident = pinned_count
+        self._num_resident = num_resident
         self._loaded = True
 
-    def resize(self, old_k: int, new_k: int) -> None:
+    def resize(self, new_k: int) -> None:
+        old_k = self._num_resident
         if new_k == old_k:
             return
-        self.close_mailbox()
-        self.clear_idle_staging()
+        run_best_effort((self._close_mailbox, self._clear_idle_staging))
         if new_k < old_k:
             for entry in self._entries[new_k:old_k]:
                 self._restore_entry_meta(entry)
@@ -420,6 +450,11 @@ class TableLoader:
         return wids
 
     def unload(self) -> None:
+        if not self._has_gpu_state():
+            if not self._closed:
+                self._raw.clear_idle()
+            return
+
         def _reset_entries() -> None:
             for entry in self._entries:
                 self._restore_entry_meta(entry)
@@ -429,19 +464,21 @@ class TableLoader:
             if self.device.type != "meta":
                 self.store._cool_entries(self._resident_weight_ids())
 
-        steps = [self.close_mailbox, self.clear_idle_staging, _reset_entries]
+        steps: list[Callable[[], object]] = [
+            self._close_mailbox,
+            self._clear_idle_staging,
+            _reset_entries,
+        ]
         if not self._closed:
             steps.append(self._raw.clear_idle)
         run_best_effort(steps)
 
-    def close(self, *, already_unloaded: bool = False) -> None:
+    def close(self) -> None:
         if self._closed:
             return
-        steps = (
-            (self._raw.close, self._owned_mem.unregister_all)
-            if already_unloaded
-            else (self.unload, self._raw.close, self._owned_mem.unregister_all)
-        )
+        steps = [self._raw.close]
+        if self._has_gpu_state():
+            steps.insert(0, self.unload)
         try:
             run_best_effort(steps)
         finally:
@@ -669,9 +706,10 @@ class TableLoader:
                 f"ids device {ids.device} does not match ModelLoader device {self.device}."
             )
 
+        use_mb = uses_mailbox(self.store, self.device)
         with device_ctx(self.device):
             capturing = (
-                self._use_mailbox()
+                use_mb
                 and self.store.runtime.is_stream_capturing(self._streams.compute_handle())
             )
         with self._lock:
@@ -707,7 +745,7 @@ class TableLoader:
                     yield self._eval_non_offloaded(item, ids)
                 return
 
-            if not self._use_mailbox():
+            if not use_mb:
                 yield from self._stream_rows_cpu_fallback(items, ids, ids_shape)
                 return
 

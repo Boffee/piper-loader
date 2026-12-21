@@ -81,11 +81,13 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     # 2) Shrink budget to min_vram_bytes -> streams all 6 blocks; embed & head stay resident!
     #    Strict cap rejects budgets below min_vram_bytes (including 0) without disturbing state.
     with pytest.raises(ValueError, match="below minimum required"):
-        loader.set_vram_bytes(0)
+        loader.load(vram_bytes=0)
     with pytest.raises(ValueError, match="below minimum required"):
-        loader.set_vram_bytes(loader.min_vram_bytes - 1)
+        loader.load(vram_bytes=loader.min_vram_bytes - 1)
     assert loader.num_resident_blocks == 3
-    loader.set_vram_bytes(loader.min_vram_bytes)
+    embed_ptr = shell.embed.weight.data_ptr()
+    assert loader.load(vram_bytes=loader.min_vram_bytes) is loader
+    assert shell.embed.weight.data_ptr() == embed_ptr  # in-place resize keeps resident weights intact
     assert loader.num_resident_blocks == 0
     assert loader.num_streamed_blocks == 6
     assert loader.vram_bytes == loader.min_vram_bytes
@@ -96,7 +98,7 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
 
     # 3) Grow back to all-resident from pinned RAM with 0 additional disk reads!
     reads_before = host.stats.disk_reads
-    loader.set_vram_bytes(None)
+    assert loader.load(vram_bytes=None) is loader
     assert not loader.is_offloaded
     assert loader.num_resident_blocks == 6
     assert loader.num_streamed_blocks == 0
@@ -186,12 +188,12 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
         torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Grow budget while adapter is active -> newly pinned blocks keep merged adapter weights!
-    loader.set_vram_bytes(None)
+    loader.load(vram_bytes=None)
     assert not loader.is_offloaded
     torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Shrink back to streaming and clear adapter -> streamed meta slot resets cleanly to meta!
-    loader.set_vram_bytes(loader.min_vram_bytes)
+    loader.load(vram_bytes=loader.min_vram_bytes)
     loader.set_adapters([])
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
 
@@ -461,8 +463,6 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
         loader.load(vram_bytes=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="below minimum required"):
         loader.load(vram_bytes=0)
-    with pytest.raises(RuntimeError, match="not loaded"):
-        loader.set_vram_bytes(loader.min_vram_bytes)
 
     loader.load(vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
@@ -480,7 +480,7 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
             loader.unload()
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
-            loader.set_vram_bytes(None)
+            loader.load(vram_bytes=None)
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
             loader.set_adapters([])
         _ = blk(torch.randn(1, 16))
@@ -720,7 +720,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     loader1.close()
     assert loader1.is_closed and not loader1.is_loaded
     assert host.stats.num_pinned_entries == 4 and host.stats.pinned_used_bytes < st_both.pinned_used_bytes
-    for op in (loader1.load, lambda: loader1.set_vram_bytes(None), lambda: loader1.set_adapters([])):
+    for op in (loader1.load, lambda: loader1.load(vram_bytes=0), lambda: loader1.set_adapters([])):
         with pytest.raises(RuntimeError, match="closed"):
             op()
 
@@ -861,3 +861,172 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     st = rt.fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
     assert st["registered_regions"] == 0
+
+
+def test_entry_guard_unregister_all_rejects_pending_tickets() -> None:
+    """EntryGuard refuses unregister_all with pending tickets (with or without owned IDs)."""
+    _, host = _fake_host()
+    guard = host._new_guard(torch.device("cpu"))
+    guard.record_ticket(1, 41, None)
+    with pytest.raises(RuntimeError, match="pending"):
+        guard.unregister_all()
+    guard.clear_ticket(1, 41)
+
+    wid = host._register(torch.ones((8, 8), dtype=torch.float32))
+    wid2 = host._register(torch.zeros((8, 8), dtype=torch.float32))
+    guard.track_wids((wid, wid2))
+    guard.record_ticket(1, 42, None)
+    with pytest.raises(RuntimeError, match="pending"):
+        guard.unregister_all()
+    with pytest.raises(RuntimeError, match="pending"):
+        guard.unregister_wids((wid,))
+    guard.unregister_wids(())  # empty selection is a no-op
+    assert host._raw.entry_nbytes(wid) == 8 * 8 * 4
+    guard.clear_ticket(1, 42)
+    guard.unregister_wids((wid,))
+    with pytest.raises(ValueError, match="unknown EntryId"):
+        host._raw.entry_nbytes(wid)
+    assert host._raw.entry_nbytes(wid2) == 8 * 8 * 4
+    guard.unregister_all()
+    with pytest.raises(ValueError, match="unknown EntryId"):
+        host._raw.entry_nbytes(wid2)
+
+
+def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
+    """Failed GPU sync during close() or unload() poisons EntryGuard so repeat close/GC never deadlocks."""
+    rt, host = _fake_host()
+
+    class _TwoBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Linear(8, 8, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(2)])
+
+    def _make_loader() -> ModelLoader[_TwoBlock]:
+        with torch.device("meta"):
+            mod = _TwoBlock()
+        weights = {
+            "head.weight": torch.randn((8, 8)),
+            "blocks.0.weight": torch.randn((8, 8)),
+            "blocks.1.weight": torch.randn((8, 8)),
+        }
+        return ModelLoader(
+            mod, weights, store=host, device="cpu", offload_blocks=(mod.blocks,), num_block_buffers=1
+        )
+
+    ldr = _make_loader()
+    assert ldr._blocks.vram_bytes == 0  # unloaded _SubLoader reports 0 VRAM
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    assert ldr.is_offloaded and host.stats.num_pinned_entries > 0
+    pinned_before = host.stats.num_pinned_entries
+
+    rt._raw.fake_set_fail_device_sync(True)
+    try:
+        with pytest.raises(RuntimeError, match="device_synchronize"):
+            ldr.close()
+        assert ldr.is_closed
+        assert host.stats.num_pinned_entries == pinned_before
+    finally:
+        rt._raw.fake_set_fail_device_sync(False)
+
+    # Repeat close() and GC drop must NOT unregister leaked entries or hang on leaked pins.
+    ldr.close()
+    del ldr
+    gc.collect()
+    assert host.stats.num_pinned_entries == pinned_before
+
+    # Failed unload() with an active CPU adapter followed by set_adapters([]) + close() + GC
+    # must NOT unregister leaked base or adapter entries (prevents leaked-pin deadlocks).
+    ldr2 = _make_loader()
+    ldr2.load(vram_bytes=ldr2.min_vram_bytes, adapters=[Adapter({"head.weight": torch.ones((8, 8))})])
+    pinned_after_ldr2 = host.stats.num_pinned_entries
+    assert pinned_after_ldr2 > pinned_before
+    rt._raw.fake_set_fail_device_sync(True)
+    try:
+        with pytest.raises(RuntimeError, match="device_synchronize"):
+            ldr2.unload()
+        assert not ldr2.is_loaded
+    finally:
+        rt._raw.fake_set_fail_device_sync(False)
+    ldr2.set_adapters([])
+    assert host.stats.num_pinned_entries == pinned_after_ldr2
+    ldr2.close()
+    del ldr2
+    gc.collect()
+    assert host.stats.num_pinned_entries == pinned_after_ldr2
+
+
+def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`load()` live-resizes with unchanged adapters and recovers via full reload after failed `set_adapters()`."""
+    _, host = _fake_host()
+
+    class _Net(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Linear(8, 8, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(2)])
+            self.requires_grad_(False)
+
+    base_head = torch.eye(8)
+    sd = {
+        "head.weight": base_head.clone(),
+        "blocks.0.weight": torch.randn(8, 8),
+        "blocks.1.weight": torch.randn(8, 8),
+    }
+    with torch.device("meta"):
+        shell = _Net()
+    ldr = ModelLoader(
+        shell, sd, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
+    )
+    ad = Adapter({"head.weight": torch.ones(8, 8)})
+
+    # 1) Passing identical active adapters to load(vram_bytes=...) resizes in place cleanly.
+    ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[ad])
+    head_param = shell.head.weight
+    head_ptr = head_param.data_ptr()
+    assert ldr.load(vram_bytes=None, adapters=[ad]) is ldr
+    assert shell.head.weight is head_param and shell.head.weight.data_ptr() == head_ptr
+    assert not ldr.is_offloaded
+    assert ldr.load(vram_bytes=ldr.min_vram_bytes, adapters=[ad]) is ldr
+    assert shell.head.weight is head_param and shell.head.weight.data_ptr() == head_ptr
+    assert ldr.is_offloaded
+
+    # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
+    ldr.set_adapters([])
+    orig_setup = ldr._blocks.streamer._setup_mailbox
+    fail_once = True
+
+    def _boom_once(overflow: list[object]) -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("injected mailbox restore failure")
+        orig_setup(overflow)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ldr._blocks.streamer, "_setup_mailbox", _boom_once)
+    with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
+        ldr.set_adapters([Adapter(values={"head.weight": torch.full((8, 8), 5.0)})])
+
+    assert ldr._blocks.needs_adapter_refresh
+    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    assert not ldr._blocks.needs_adapter_refresh
+    torch.testing.assert_close(shell.head.weight.data, base_head)
+    assert ldr._blocks.streamer.has_open_mailbox
+    ldr.close()
+
+    # 3) On device="cpu" with a real GPU HostStore, offloaded blocks need no mailbox -> live resize stays in-place.
+    if torch.cuda.is_available():
+        gpu_host = HostStore(GpuRuntime.auto(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+        with torch.device("meta"):
+            cpu_shell = _Net()
+        cpu_ldr = ModelLoader(
+            cpu_shell, sd, store=gpu_host, device="cpu", offload_blocks=(cpu_shell.blocks,), num_block_buffers=1
+        )
+        cpu_ldr.load(vram_bytes=cpu_ldr.min_vram_bytes)
+        assert cpu_ldr.is_offloaded and not cpu_ldr._blocks.needs_adapter_refresh
+        cpu_head = cpu_shell.head.weight
+        cpu_ldr.load(vram_bytes=None)
+        assert cpu_shell.head.weight is cpu_head and not cpu_ldr.is_offloaded
+        cpu_ldr.close()

@@ -16,8 +16,7 @@ use self::handlers::{
     prepare_chunked_batch, prepare_exclusive_state, prepare_indexed_weights, prepare_row_table,
 };
 use super::super::ram_cache::{CacheStep, EntryReadPin, RamCache};
-use super::super::{EntryId, HostStore};
-use super::state_map::HostStateMap;
+use super::super::{EntryId, HostStateMap, HostStore};
 use super::wire::{BounceRegion, SlotView};
 use crate::error::{LoaderError, Result};
 use crate::row_store::RowStore;

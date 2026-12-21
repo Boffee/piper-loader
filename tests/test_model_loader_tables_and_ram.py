@@ -121,7 +121,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
         assert layer.ple.weight.device.type == "meta"
         torch.testing.assert_close(ple, expected)
 
-    loader.set_vram_bytes(None)
+    loader.load(vram_bytes=None)
     assert not loader.is_offloaded and loader.table_stats is not None
     assert (loader.table_stats.num_resident_tables, loader.table_stats.num_streamed_tables) == (3, 0)
     assert isinstance(shell.layers[1].ple.weight, ConvRotInt8Tensor)

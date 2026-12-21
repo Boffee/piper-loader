@@ -72,6 +72,13 @@ class OffloadRuntime:
     copy_mb: MailboxHandle | None
     copy_tag: int
 
+    def drain(self) -> None:
+        steps: list[Callable[[], None]] = []
+        if self.copy_mb is not None:
+            steps.append(self.copy_mb.drain)
+        steps.append(self.compute_mb.drain)
+        run_best_effort(steps)
+
     def close(self) -> None:
         close_steps: list[Callable[[], None]] = []
         if self.copy_mb is not None:
@@ -369,6 +376,7 @@ def build_offload_runtime(
         slab_max_bytes=slot_bytes,
         max_bounce_items=min(cfg.max_active, mailbox_max_items(cfg.max_active)),
         enable_evict=False,
+        guard=guard,
     )
     copy_mb: MailboxHandle | None = None
     try:
@@ -384,6 +392,7 @@ def build_offload_runtime(
                 slab_max_bytes=slot_bytes,
                 max_bounce_items=min(wave_slots, copy_max_items),
                 enable_evict=False,
+                guard=guard,
             )
 
         compute_tag = 0
