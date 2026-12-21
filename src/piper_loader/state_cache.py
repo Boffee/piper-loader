@@ -25,6 +25,7 @@ from ._packing import (
     allocated_device_bytes,
     make_strided_view,
     require_bool,
+    require_int,
     require_nonneg_int,
     require_pos_int,
     sync_if_live_cuda,
@@ -48,6 +49,8 @@ class _PackedLayout:
     def from_entry_specs(
         cls, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]]
     ) -> tuple[int, Self]:
+        if not isinstance(specs, Mapping):
+            raise TypeError(f"specs must be a Mapping; got {type(specs).__name__}.")
         if not specs:
             raise ValueError("specs must contain at least one field.")
         max_entries: int | None = None
@@ -103,6 +106,24 @@ def _iter_contiguous_runs(indices: Sequence[int]) -> Iterator[tuple[int, int, in
             end += 1
         yield pos, end, idx0
         pos = end
+
+
+def _normalize_delete_ids(
+    ids: Sequence[int] | torch.Tensor, max_entries: int, device: torch.device
+) -> torch.Tensor | list[int] | None:
+    if isinstance(ids, torch.Tensor):
+        validate_id_tensor(ids, device, "ids")
+        flat = ids.reshape(-1)
+        return None if flat.numel() == 0 else flat
+    if isinstance(ids, (str, bytes, bytearray, memoryview)) or not isinstance(ids, Sequence):
+        raise TypeError(f"ids must be a Sequence[int] or torch.Tensor; got {type(ids).__name__}.")
+    out: list[int] = []
+    for idx, elem in enumerate(ids):
+        val = require_int(elem, f"ids[{idx}]")
+        if val < 0 or val >= max_entries:
+            raise ValueError(f"ids[{idx}]={val} out of range [0, {max_entries}).")
+        out.append(val)
+    return out or None
 
 
 def _budget_bounds(max_entries: int, num_scratch: int, entry_bytes: int) -> tuple[int, int]:
@@ -194,8 +215,21 @@ class StateCache:
         self._state_map = _core.HostStateMap(store._raw, max_entries, layout.entry_bytes)
         self._state: _LoadedState | None = None
 
+    @staticmethod
+    def entry_bytes_for(
+        specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
+    ) -> int:
+        """Return exact 64B-aligned packed bytes per entry for `specs` without a `HostStore`."""
+        return _PackedLayout.from_entry_specs(specs)[1].entry_bytes
+
     def _chunk_entries(self) -> int:
         return max(1, _SAVE_CHUNK_BYTES // self._layout.entry_bytes)
+
+    def _drain_state(self, st: _LoadedState) -> None:
+        if st.mb is not None:
+            st.mb.drain()
+        else:
+            sync_if_live_cuda(self.device, st.dev_buf)
 
     def _save_slots_to_host(
         self,
@@ -230,7 +264,7 @@ class StateCache:
         except BaseException:
             if newly_inserted:
                 with contextlib.suppress(BaseException):
-                    self._state_map.delete_items(newly_inserted)
+                    self._state_map.delete(newly_inserted)
             raise
 
     def _restore_host_into_all_vram(
@@ -241,7 +275,7 @@ class StateCache:
         """Stream all preserved `HostStore` entries into `dev_buf`, clearing host state only on success."""
         if not _is_live_tensor(dev_buf):
             return
-        live_ids = self._state_map.live_item_ids()
+        live_ids = self._state_map.live_ids()
         if not live_ids:
             return
         stride = self._layout.entry_bytes
@@ -387,10 +421,7 @@ class StateCache:
 
         # Live resize: drain GPU + worker post-done cleanup, save only occupied VRAM slots into
         # HostStore, close old mailbox & release old VRAM before allocating new VRAM (~1x RAM/VRAM).
-        if st.mb is not None:
-            st.mb.drain()
-        else:
-            sync_if_live_cuda(self.device, st.dev_buf)
+        self._drain_state(st)
         occupied = self._collect_occupied_pairs(st)
         self._save_slots_to_host(st.dev_buf, occupied, cooled=False)
         self._detach_state(st)
@@ -515,9 +546,10 @@ class StateCache:
     ) -> None:
         """Write finalized entries (exclusive S3-FIFO + `HostMailbox` if offloaded, scatter if all-VRAM).
 
-        Logical IDs are expected to be freshly allocated within a session (until `reset()`);
-        overwriting an already-evicted host-resident ID with `admit=True` preserves correctness
-        but retains its prior host entry until re-evicted, `unload()`, or `reset()`.
+        Logical IDs are expected to be freshly allocated or reclaimed via `delete()` (or
+        `reset()`); overwriting an already-evicted host-resident ID with `admit=True` without
+        calling `delete()` first preserves correctness but retains its prior host entry until
+        re-evicted, `delete()`, `unload()`, or `reset()`.
         """
         st = self._require_loaded("put")
         require_bool(admit, "admit")
@@ -569,14 +601,47 @@ class StateCache:
             return plan.slot_ids
         return torch.where((ids >= 0) & (ids < self._max_entries), ids, -1).to(torch.int32)
 
+    def delete(self, ids: Sequence[int] | torch.Tensor) -> None:
+        """Reclaim specific logical entry IDs from VRAM and `HostStore` (step-boundary operation).
+
+        Accepts a Python `Sequence[int]` (strictly validated against `[0, max_entries)`) or an
+        `int32`/`int64` tensor on `self.device` (out-of-range/negative sentinels are ignored,
+        matching `put()` and `fetch()`). Safe when loaded (all-VRAM or offloaded) or unloaded
+        with preserved `HostStore` entries; empty inputs, duplicates, and absent IDs are no-ops.
+        """
+        norm = _normalize_delete_ids(ids, self._max_entries, self.device)
+        if norm is None:
+            return
+
+        st = self._state
+        if st is not None:
+            self._drain_state(st)
+            with torch.inference_mode(False):
+                if st.directory is not None:
+                    st.directory.invalidate_(norm)
+                else:
+                    assert st.written_mask is not None
+                    if isinstance(norm, torch.Tensor):
+                        safe = torch.where(
+                            (norm >= 0) & (norm < self._max_entries), norm, self._max_entries
+                        ).to(torch.int64)
+                    else:
+                        safe = torch.tensor(norm, dtype=torch.int64, device=self.device)
+                    st.written_mask.index_fill_(0, safe, 0)
+
+        if self._state_map.num_entries > 0:
+            if isinstance(norm, list):
+                self._state_map.delete(norm)
+            elif _is_live_tensor(norm):
+                valid_ids = [i for i in norm.detach().cpu().tolist() if 0 <= i < self._max_entries]
+                if valid_ids:
+                    self._state_map.delete(valid_ids)
+
     def reset(self) -> None:
         """Clear logical session state (drains GPU + worker, resets directory/mask, deletes host entries)."""
         st = self._state
         if st is not None:
-            if st.mb is not None:
-                st.mb.drain()
-            else:
-                sync_if_live_cuda(self.device, st.dev_buf)
+            self._drain_state(st)
             if st.directory is not None:
                 st.directory.reset_()
             elif st.written_mask is not None:
@@ -610,10 +675,7 @@ class StateCache:
                 self._state_map.clear()
             return
         if preserve:
-            if st.mb is not None:
-                st.mb.drain()
-            else:
-                sync_if_live_cuda(self.device, st.dev_buf)
+            self._drain_state(st)
             occupied = self._collect_occupied_pairs(st)
             self._save_slots_to_host(st.dev_buf, occupied, cooled=True)
             self._state_map.cool_all()

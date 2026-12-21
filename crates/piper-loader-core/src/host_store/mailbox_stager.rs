@@ -260,7 +260,7 @@ impl MailboxStager {
     /// host cleanup (`finish_after_done` / `free_gen`) for every request issued so far.
     ///
     /// Step-boundary operation required before inspecting or mutating `HostStateMap` on the main
-    /// thread (`StateCache.reset()`, `unload(preserve=True)`, and live `load()` resize).
+    /// thread (`StateCache.delete()`, `reset()`, `unload(preserve=True)`, and live `load()` resize).
     pub fn drain(&self) -> Result<()> {
         let ring_keep = {
             let inner = self.inner.lock();

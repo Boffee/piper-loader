@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use super::super::{EntryId, HostStore};
 use crate::error::{LoaderError, Result};
 
-/// RAII-owned exclusive mapping `item_id -> Option<EntryId>` for one `StateCache`.
+/// RAII-owned exclusive mapping `entry_id -> Option<EntryId>` for one `StateCache`.
 ///
 /// Survives across `MailboxStager` close/reopen (`unload(preserve=True)` -> `load()`),
 /// tracks exact logical host RAM usage (`count_live * entry_bytes`), owns this cache's
@@ -56,8 +56,8 @@ impl HostStateMap {
     /// Declare how many entries this map may spill into `HostStore` while loaded in offloaded
     /// mode (`0` releases the reservation), cumulatively growing pinned slabs across all active
     /// `HostStateMap`s sharing `HostStore` so mailbox workers never OOM while budget remains.
-    pub fn set_pinned_reservation(&self, count: usize) {
-        let clamped = count.min(self.max_entries);
+    pub fn set_pinned_reservation(&self, num_entries: usize) {
+        let clamped = num_entries.min(self.max_entries);
         self.store
             .set_state_reservation(self.res_id, self.entry_bytes, clamped);
     }
@@ -73,7 +73,7 @@ impl HostStateMap {
     }
 
     #[must_use]
-    pub fn live_item_ids(&self) -> Vec<usize> {
+    pub fn live_ids(&self) -> Vec<usize> {
         self.entries
             .lock()
             .iter()
@@ -82,10 +82,10 @@ impl HostStateMap {
             .collect()
     }
 
-    fn validate_item_buf(&self, item_id: usize, buf_len: usize, label: &str) -> Result<()> {
-        if item_id >= self.max_entries {
+    fn validate_entry_buf(&self, entry_id: usize, buf_len: usize, label: &str) -> Result<()> {
+        if entry_id >= self.max_entries {
             return Err(LoaderError::InvalidArgument(format!(
-                "state item_id {item_id} out of range [0, {})",
+                "state entry_id {entry_id} out of range [0, {})",
                 self.max_entries
             )));
         }
@@ -98,12 +98,12 @@ impl HostStateMap {
         Ok(())
     }
 
-    /// Insert or overwrite `item_id`'s host copy in `HostStore` (step-boundary operation).
+    /// Insert or overwrite `entry_id`'s host copy in `HostStore` (step-boundary operation).
     /// Returns `Ok(true)` if a new entry was inserted, or `Ok(false)` if an existing entry
     /// was overwritten in place.
-    pub fn put_bytes(&self, item_id: usize, data: &[u8], cooled: bool) -> Result<bool> {
-        self.validate_item_buf(item_id, data.len(), "payload")?;
-        let existing = self.entries.lock()[item_id];
+    pub fn put_bytes(&self, entry_id: usize, data: &[u8], cooled: bool) -> Result<bool> {
+        self.validate_entry_buf(entry_id, data.len(), "payload")?;
+        let existing = self.entries.lock()[entry_id];
         if let Some(eid) = existing {
             self.store.overwrite_state(eid, data, cooled)?;
             return Ok(false);
@@ -111,7 +111,7 @@ impl HostStateMap {
         let new_id = self.store.insert_state_owned(data, cooled, self.res_id)?;
         let replaced = {
             let mut guard = self.entries.lock();
-            guard[item_id].replace(new_id)
+            guard[entry_id].replace(new_id)
         };
         if let Some(old) = replaced {
             self.store.delete_states_nonblocking(&[old]);
@@ -120,24 +120,24 @@ impl HostStateMap {
         Ok(true)
     }
 
-    /// Non-destructively read `item_id`'s host copy into `dst`.
-    /// Returns `Ok(false)` if `item_id` is not present in `HostStore`.
-    pub fn read_bytes_into(&self, item_id: usize, dst: &mut [u8]) -> Result<bool> {
-        self.validate_item_buf(item_id, dst.len(), "destination")?;
-        let Some(eid) = self.entries.lock()[item_id] else {
+    /// Non-destructively read `entry_id`'s host copy into `dst`.
+    /// Returns `Ok(false)` if `entry_id` is not present in `HostStore`.
+    pub fn read_bytes_into(&self, entry_id: usize, dst: &mut [u8]) -> Result<bool> {
+        self.validate_entry_buf(entry_id, dst.len(), "destination")?;
+        let Some(eid) = self.entries.lock()[entry_id] else {
             return Ok(false);
         };
         self.store.read_state_into(eid, dst)?;
         Ok(true)
     }
 
-    /// Delete specific logical item IDs from this map and `HostStore` (e.g. rollback on partial save).
-    pub fn delete_items(&self, item_ids: &[usize]) {
+    /// Delete specific logical entry IDs from this map and `HostStore`.
+    pub fn delete(&self, ids: &[usize]) {
         let mut to_delete: Vec<EntryId> = Vec::new();
         {
             let mut guard = self.entries.lock();
-            for &item_id in item_ids {
-                if let Some(slot) = guard.get_mut(item_id)
+            for &entry_id in ids {
+                if let Some(slot) = guard.get_mut(entry_id)
                     && let Some(eid) = slot.take()
                 {
                     to_delete.push(eid);

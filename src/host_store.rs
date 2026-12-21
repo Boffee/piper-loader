@@ -307,38 +307,38 @@ impl PyHostStateMap {
         self.inner.ram_bytes()
     }
 
-    fn live_item_ids(&self) -> Vec<usize> {
-        self.inner.live_item_ids()
+    fn live_ids(&self) -> Vec<usize> {
+        self.inner.live_ids()
     }
 
-    fn set_pinned_reservation(&self, py: Python<'_>, count: usize) {
+    fn set_pinned_reservation(&self, py: Python<'_>, num_entries: usize) {
         let map = Arc::clone(&self.inner);
-        py.detach(move || map.set_pinned_reservation(count));
+        py.detach(move || map.set_pinned_reservation(num_entries));
     }
 
-    #[pyo3(signature = (item_ids, ptr, nbytes, cooled = false))]
+    #[pyo3(signature = (ids, ptr, nbytes, cooled = false))]
     fn put_batch_ptr(
         &self,
         py: Python<'_>,
-        item_ids: Vec<usize>,
+        ids: Vec<usize>,
         ptr: usize,
         nbytes: usize,
         cooled: bool,
     ) -> PyResult<Vec<usize>> {
         let entry_bytes = self.inner.entry_bytes();
-        validate_state_batch(entry_bytes, item_ids.len(), ptr, nbytes, "put_batch_ptr")?;
+        validate_state_batch(entry_bytes, ids.len(), ptr, nbytes, "put_batch_ptr")?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<usize>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buf = unsafe { host_slice_ref(ptr, nbytes) };
             let mut newly_inserted = Vec::new();
-            for (idx, item_id) in item_ids.into_iter().enumerate() {
+            for (idx, entry_id) in ids.into_iter().enumerate() {
                 let off = idx * entry_bytes;
-                match map.put_bytes(item_id, &buf[off..off + entry_bytes], cooled) {
-                    Ok(true) => newly_inserted.push(item_id),
+                match map.put_bytes(entry_id, &buf[off..off + entry_bytes], cooled) {
+                    Ok(true) => newly_inserted.push(entry_id),
                     Ok(false) => {}
                     Err(err) => {
-                        map.delete_items(&newly_inserted);
+                        map.delete(&newly_inserted);
                         return Err(err);
                     }
                 }
@@ -351,14 +351,14 @@ impl PyHostStateMap {
     fn read_batch_ptr(
         &self,
         py: Python<'_>,
-        item_ids: Vec<usize>,
+        ids: Vec<usize>,
         dst_ptr: usize,
         dst_nbytes: usize,
     ) -> PyResult<Vec<bool>> {
         let entry_bytes = self.inner.entry_bytes();
         validate_state_batch(
             entry_bytes,
-            item_ids.len(),
+            ids.len(),
             dst_ptr,
             dst_nbytes,
             "read_batch_ptr",
@@ -367,19 +367,19 @@ impl PyHostStateMap {
         py.detach(move || -> Result<Vec<bool>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buf = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            let mut present = Vec::with_capacity(item_ids.len());
-            for (idx, item_id) in item_ids.into_iter().enumerate() {
+            let mut present = Vec::with_capacity(ids.len());
+            for (idx, entry_id) in ids.into_iter().enumerate() {
                 let off = idx * entry_bytes;
-                present.push(map.read_bytes_into(item_id, &mut buf[off..off + entry_bytes])?);
+                present.push(map.read_bytes_into(entry_id, &mut buf[off..off + entry_bytes])?);
             }
             Ok(present)
         })
         .map_err(to_py_err)
     }
 
-    fn delete_items(&self, py: Python<'_>, item_ids: Vec<usize>) {
+    fn delete(&self, py: Python<'_>, ids: Vec<usize>) {
         let map = Arc::clone(&self.inner);
-        py.detach(move || map.delete_items(&item_ids));
+        py.detach(move || map.delete(&ids));
     }
 
     fn cool_all(&self, py: Python<'_>) {
@@ -441,17 +441,17 @@ fn zip_entry_targets(
 
 fn validate_state_batch(
     entry_bytes: usize,
-    num_items: usize,
+    num_entries: usize,
     ptr: usize,
     nbytes: usize,
     op: &str,
 ) -> PyResult<()> {
-    let expected = num_items
+    let expected = num_entries
         .checked_mul(entry_bytes)
         .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
     if nbytes != expected {
         return Err(PyValueError::new_err(format!(
-            "{op} nbytes ({nbytes}) != len(item_ids) * entry_bytes ({expected})"
+            "{op} nbytes ({nbytes}) != len(ids) * entry_bytes ({expected})"
         )));
     }
     validate_host_ptr_range(ptr, nbytes)
