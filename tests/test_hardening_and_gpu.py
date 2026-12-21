@@ -603,8 +603,8 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
 
 
 def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
+    from piper_loader._safetensors import _bytes_to_cpu_tensor as bytes_to_cpu_tensor
     from piper_loader._staging import MailboxHandle
-    from piper_loader.checkpoint import _bytes_to_cpu_tensor as bytes_to_cpu_tensor
     from piper_loader.host_store import _tensor_to_bytes as tensor_to_bytes
 
     for dtype, shape in (

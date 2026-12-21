@@ -25,12 +25,11 @@ order = [
 
 [metrics]
 max_components = 26
-max_diagram_edges = 35
+max_diagram_edges = 33
 max_import_chain_depth = 16
 max_behavioral_inheritance_depth = 1
-# All new production files stay <= 900 LOC for agent context isolation; existing
-# larger files are tracked explicitly in [debt.file_loc] so they cannot silently sprawl.
-max_file_loc = 900
+# Every production file stays <= 800 LOC (single read_file call) for agent context isolation.
+max_file_loc = 800
 
 [policy]
 forbidden_external_private_prefixes = ["piper_kernels", "torch"]
@@ -60,7 +59,7 @@ deps = [
 ]
 
 [components.py_model_loader]
-path = "src/piper_loader/model_loader.py"
+paths = ["src/piper_loader/model_loader.py", "src/piper_loader/_model_binding.py"]
 layer = "python_api"
 tier = 2
 owns = "Unified ModelLoader orchestrating resident weights, blocks, slices, tables, and adapters"
@@ -92,7 +91,7 @@ deps = ["ffi_core", "py_host_store", "py_staging"]
 # --- Layer: python_engines ----------------------------------------------------
 
 [components.py_blocks]
-path = "src/piper_loader/_blocks.py"
+paths = ["src/piper_loader/_blocks.py", "src/piper_loader/_block_stream.py"]
 layer = "python_engines"
 tier = 2
 owns = "Resident and whole-block GPU streaming pool with prefetch and graph capture"
@@ -106,14 +105,18 @@ deps = [
 ]
 
 [components.py_slices]
-path = "src/piper_loader/_slices.py"
+paths = [
+    "src/piper_loader/_slices.py",
+    "src/piper_loader/_slice_layout.py",
+    "src/piper_loader/_slice_runtime.py",
+]
 layer = "python_engines"
 tier = 2
 owns = "GPU-indexed EWMA slice offload pool over SlotDirectory and HostMailbox"
 deps = ["py_checkpoint", "py_host_store", "py_packing", "py_staging"]
 
 [components.py_tables]
-path = "src/piper_loader/_tables.py"
+paths = ["src/piper_loader/_tables.py", "src/piper_loader/_table_ops.py"]
 layer = "python_engines"
 tier = 2
 owns = "Unified row-table pool over Rust RowStore and HostMailbox"
@@ -157,7 +160,7 @@ owns = "Declarative Adapter record and longest-prefix path strength resolution"
 deps = ["py_checkpoint", "py_packing"]
 
 [components.py_checkpoint]
-path = "src/piper_loader/checkpoint.py"
+paths = ["src/piper_loader/checkpoint.py", "src/piper_loader/_safetensors.py"]
 layer = "python_primitives"
 tier = 1
 owns = "FileSlice, SafetensorsIndex, QuantizedSpec, and piper_quantization v3 envelope codec"
@@ -303,10 +306,4 @@ owns = "Core LoaderError enum and Result alias"
 passthrough_callables = []
 
 [debt.file_loc]
-# Existing production files above max_file_loc (900). Caps include small headroom so
-# bugfixes do not force unrelated splits; entries fail CI once reduced <= 900 LOC.
-"src/piper_loader/_blocks.py" = 1350
-"src/piper_loader/_slices.py" = 1500
-"src/piper_loader/_tables.py" = 1300
-"src/piper_loader/checkpoint.py" = 1100
-"src/piper_loader/model_loader.py" = 1200
+# Zero grandfathered files > 800 LOC.

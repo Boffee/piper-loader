@@ -18,7 +18,7 @@ Match rigor to blast radius across three layers:
 
 - **Tier 1 — Trust, `unsafe` FFI & Memory/DMA Lifetimes**
   (`crates/piper-loader-core/src/`, `src/*.rs`,
-  `src/piper_loader/{_core.pyi,_staging.py,checkpoint.py,host_store.py}`,
+  `src/piper_loader/{_core.pyi,_safetensors.py,_staging.py,checkpoint.py,host_store.py}`,
   `Cargo.toml`, `pyproject.toml`, `architecture.toml`, `tools/`): enforce single-boundary validation on untrusted
   checkpoints (header size, JSON depth, path/symlink containment,
   `FileFingerprint` mutation checks), document exact safety invariants on every
