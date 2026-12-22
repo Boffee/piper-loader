@@ -23,10 +23,11 @@ pub struct HostStateMap {
 
 impl HostStateMap {
     pub fn new(store: Arc<HostStore>, max_entries: usize, entry_bytes: usize) -> Result<Self> {
-        if max_entries == 0 {
-            return Err(LoaderError::InvalidArgument(
-                "HostStateMap max_entries must be > 0".into(),
-            ));
+        if max_entries == 0 || max_entries > i32::MAX as usize {
+            return Err(LoaderError::InvalidArgument(format!(
+                "HostStateMap max_entries ({max_entries}) must be in 1..={}",
+                i32::MAX
+            )));
         }
         if entry_bytes == 0 || !entry_bytes.is_multiple_of(4) {
             return Err(LoaderError::InvalidArgument(format!(

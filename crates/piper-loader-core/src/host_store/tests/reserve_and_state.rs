@@ -725,3 +725,23 @@ fn reserve_pinned_does_not_thrash_smaller_slab_when_target_still_cannot_fit() {
     );
     assert_eq!(store.stats().pinned_reserved_bytes, 6 * K);
 }
+
+#[test]
+fn host_state_map_rejects_out_of_range_max_entries() {
+    use crate::host_store::HostStateMap;
+
+    let store = Arc::new(
+        HostStore::new(Arc::new(FakeGpuRuntime::new()), HostStoreConfig::default())
+            .expect("HostStore"),
+    );
+    for bad in [0usize, (i32::MAX as usize) + 1] {
+        let err = match HostStateMap::new(Arc::clone(&store), bad, 64) {
+            Ok(_) => panic!("max_entries={bad} should be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, LoaderError::InvalidArgument(_)),
+            "expected InvalidArgument for max_entries={bad}, got {err:?}"
+        );
+    }
+}
