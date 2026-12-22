@@ -506,3 +506,163 @@ path = "src/pkg"
     _write_file(tmp_path / "src" / "pkg" / "shared.py", "def build_buffer() -> None: pass\n")
     ambig_issues = check_vocabulary(vocab_dir, ambiguous_manifest, tmp_path)
     assert any(i.category == "schema" and "ambiguous ownership" in i.message for i in ambig_issues)
+
+
+def test_rust_string_continuations_enum_shifts_and_cfg_test_edge_cases(tmp_path: Path) -> None:
+    vocab_dir = tmp_path / "vocabulary"
+    _write_minimal_dictionaries(
+        vocab_dir,
+        verbs='[core]\nbuild = "Assemble."\n',
+        terms='[core]\nbuffer = "Buffer."\n',
+    )
+    manifest = _write_minimal_manifest(
+        tmp_path,
+        """
+[components.rust_a]
+path = "crates/core/src/a.rs"
+[components.rust_b]
+path = "crates/core/src/b.rs"
+[components.rust_c]
+path = "crates/core/src/c.rs"
+""",
+    )
+
+    _write_file(
+        tmp_path / "crates" / "core" / "src" / "a.rs",
+        r'''
+const FIRST_MSG: &str = "line 1 \
+    line 2";
+
+pub const unsafe extern "C" fn launch_continued(
+    #[cfg(test)] bogus_param: usize,
+    real_widget: usize,
+) -> usize {
+    let _q = '"';
+    let _arr = vec![
+        1,
+        #[cfg(test)]
+        2,
+        #[cfg(test)]
+        3
+    ];
+    let _m = match real_widget {
+        0 => 1,
+        #[cfg(test)]
+        1 => 2,
+        _ => 3,
+    };
+    let _h = Holder {
+        widget_val: 1,
+        #[cfg(test)]
+        bogus_field: 2,
+    };
+    #[cfg(test)]
+    let _x = if real_widget < 10 { 1 } else { 2 };
+    #[cfg(test)]
+    if real_widget < 10 {
+        fn bogus_then() {}
+    } else {
+        fn bogus_else() {}
+    }
+    real_widget
+}
+
+const SECOND_MSG: &str = "line 3 \
+    line 4";
+
+unsafe extern "C" {
+    fn hidden_extern_call() -> i32;
+}
+
+#[repr(u8)]
+pub enum BitFlags {
+    Alpha = 1 << 0,
+    WidgetFlag = 1 << 1,
+    TurboFlag = compute_val::<u8, u16>(),
+    #[cfg(test)]
+    BogusVariant = 1 << 2,
+}
+
+pub struct Holder {
+    pub widget_val: usize,
+    #[cfg(test)]
+    pub bogus_field: usize,
+}
+
+impl Holder {
+    #[getter]
+    #[cfg(test)]
+    pub fn bogus_getter(&self) -> Result<usize, ()> { Ok(0) }
+
+    pub fn probe_after_cfg_getter(&self) -> Result<usize, ()> { Ok(0) }
+
+    pub fn multiline_self(
+        &self,
+    ) -> usize {
+        self.widget_val
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl<const N: usize> Holder<{ N }> {
+    fn bogus_const_generic_impl() {}
+}
+''',
+    )
+    _write_file(
+        tmp_path / "crates" / "core" / "src" / "b.rs",
+        r"""
+pub const FLAG_BITS: usize = 1 << 2;
+pub fn launch_continued() {}
+pub fn probe_after_cfg_getter() {}
+pub fn multiline_self(
+    &self,
+) -> usize {
+    0
+}
+// Single-component production occurrences so any leak from `a.rs` crosses the 2-component verb threshold.
+pub fn bogus_then() {}
+pub fn bogus_else() {}
+pub fn bogus_getter() {}
+pub fn bogus_const_generic_impl() {}
+pub fn hidden_extern_call() {}
+pub enum OtherFlags {
+    First = 1 << 0,
+    WidgetFlag = 1 << 1,
+    TurboFlag = 1 << 2,
+}
+pub fn build_buffer(real_widget: usize) -> usize { real_widget }
+""",
+    )
+    _write_file(
+        tmp_path / "crates" / "core" / "src" / "c.rs",
+        r"""
+// Combined with `b.rs`, `bogus` already exists in 2 components so any leak from `a.rs` hits 3.
+pub struct ThirdHolder {
+    pub widget_val: usize,
+    pub bogus_anchor: usize,
+}
+pub enum ThirdFlags {
+    First = 1 << 0,
+    TurboFlag = 1 << 1,
+}
+pub fn build_buffer() {}
+""",
+    )
+
+    issues = check_vocabulary(vocab_dir, manifest, tmp_path)
+    leading = {i.message.split("'")[1] for i in issues if i.category == "leading_word"}
+    shared = {i.message.split("'")[1] for i in issues if i.category == "shared_word"}
+
+    # `launch` (between backslash-continued strings + `const unsafe extern "C" fn`) and
+    # `probe` (after `#[getter] #[cfg(test)]`, confirming `getter` did not leak) ARE flagged.
+    # `multiline` (`(&self,)` getter), `hidden` (`unsafe extern "C" { ... }`), and all
+    # `#[cfg(test)]` items (including `vec!`, `match`, struct literal, `if/else`, `let`, and
+    # `impl<const N> ...<{ N }>`) stay exempt without corrupting subsequent declarations.
+    assert leading == {"launch", "probe"}
+    # `widget` and `turbo` (variants after `1 << 0` enum discriminants) cross 3 components;
+    # `bogus` (`#[cfg(test)]` fields, variants, params, and fns) must never leak from `a.rs`.
+    assert {"turbo", "widget"}.issubset(shared)
+    assert "bogus" not in shared
+
