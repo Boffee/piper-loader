@@ -63,6 +63,12 @@ caller overview; docstrings own internal symbol contracts.
 
 ## Naming
 
+Search [vocabulary/verbs.toml](vocabulary/verbs.toml) and
+[vocabulary/terms.toml](vocabulary/terms.toml) (enforced across Rust + Python
+components by `tools/check_vocabulary.py`) before introducing a new shared name.
+Acronyms (`GPU`, `VRAM`, `DMA`, `FFI`, `IO`, `LRU`) are fine; avoid non-universal
+abbreviations (only cross-language universal terms belong in the dictionaries).
+
 - **Terms:**
   - `entry`: logical item in `HostStore` / `StateCache` (`entry_id`, `entry_bytes`)
   - `slot`: physical VRAM cache spot (`slot_map`, `SlotDirectory`), `HostMailbox` ring slot, or `piper-kernels` `QuantizedWeight` storage field
@@ -85,6 +91,8 @@ caller overview; docstrings own internal symbol contracts.
     lockfiles and respect the 7-day cooldown in `.github/dependabot.yml`).
   - Regenerate `ARCHITECTURE.md`:
     `uv run --no-sync python tools/check_architecture.py --write-doc --report`.
+  - Vocabulary inventory report:
+    `uv run --no-sync python tools/check_vocabulary.py --report`.
   - Intentional public API change:
     `UPDATE_API_SNAPSHOT=1 uv run --no-sync pytest tests/test_architecture.py`.
   - Live GPU / FFI paths (when hardware is available):
