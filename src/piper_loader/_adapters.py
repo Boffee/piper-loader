@@ -21,7 +21,7 @@ from ._staging import (
     StageBatchFn,
     register_source,
     transfer_tensors,
-    unregister_wids,
+    unregister_entries,
 )
 from .adapters import Adapter, AdapterStrength, _LoRAPair, resolve_path_strength
 from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
@@ -56,7 +56,7 @@ def _validate_value_strength(param_name: str, val: CheckpointValue, strength: fl
 class _PlannedValue:
     strength: float
     source: CheckpointValue
-    wid: int | None = None
+    entry_id: int | None = None
     quantized: RegisteredQuantized | None = None
 
 
@@ -65,15 +65,15 @@ class _PlannedLoRA:
     alpha: float
     lora_a: WeightSource
     lora_b: WeightSource
-    a_wid: int
-    b_wid: int
+    a_entry_id: int
+    b_entry_id: int
 
 
 @dataclass(frozen=True)
 class _PlannedDelta:
     strength: float
     source: WeightSource
-    wid: int
+    entry_id: int
 
 
 @dataclass(frozen=True)
@@ -88,70 +88,70 @@ class AdapterPlan:
 
     epoch: int
     per_param: Mapping[str, ParamPlan]
-    owned_mem_wids: tuple[int, ...] = ()
+    owned_mem_entry_ids: tuple[int, ...] = ()
     signature: tuple[object, ...] = ()
 
     @property
     def affected_params(self) -> frozenset[str]:
         return frozenset(self.per_param.keys())
 
-    def weight_ids(self, param_names: Iterable[str] | None = None) -> list[int]:
+    def entry_ids(self, param_names: Iterable[str] | None = None) -> list[int]:
         """Return all `HostStore` IDs referenced by `param_names` (or the full plan)."""
         names = self.per_param.keys() if param_names is None else param_names
-        wids: list[int] = []
+        ids: list[int] = []
         for name in names:
             pp = self.per_param.get(name)
             if pp is None:
                 continue
             if pp.value is not None:
-                if pp.value.wid is not None:
-                    wids.append(pp.value.wid)
+                if pp.value.entry_id is not None:
+                    ids.append(pp.value.entry_id)
                 if pp.value.quantized is not None:
-                    wids.extend(pp.value.quantized.slot_weight_ids)
+                    ids.extend(pp.value.quantized.slot_entry_ids)
             for upd in pp.updates:
                 if isinstance(upd, _PlannedLoRA):
-                    wids.append(upd.a_wid)
-                    wids.append(upd.b_wid)
+                    ids.append(upd.a_entry_id)
+                    ids.append(upd.b_entry_id)
                 else:
-                    wids.append(upd.wid)
-        return wids
+                    ids.append(upd.entry_id)
+        return ids
 
 
 def _register_param_plan(
     store: HostStore,
     raw_value: tuple[float, CheckpointValue] | None,
     raw_updates: Sequence[tuple[float, _LoRAPair | None, WeightSource | None]],
-    owned_wids: list[int],
+    owned_entry_ids: list[int],
 ) -> ParamPlan:
     planned_val: _PlannedValue | None = None
     if raw_value is not None:
         strength, src = raw_value
         if isinstance(src, QuantizedSpec):
             reg = register_quantized(store, src)
-            owned_wids.extend(reg.owned_mem_weight_ids)
+            owned_entry_ids.extend(reg.owned_mem_entry_ids)
             validate_cpu_slots_if_required(store, reg)
             planned_val = _PlannedValue(strength=strength, source=src, quantized=reg)
         else:
-            wid = register_source(store, src, owned_wids)
-            planned_val = _PlannedValue(strength=strength, source=src, wid=wid)
+            entry_id = register_source(store, src, owned_entry_ids)
+            planned_val = _PlannedValue(strength=strength, source=src, entry_id=entry_id)
 
     updates: list[_PlannedLoRA | _PlannedDelta] = []
     for eff, lora, delta in raw_updates:
         if lora is not None:
-            a_wid = register_source(store, lora.lora_a, owned_wids)
-            b_wid = register_source(store, lora.lora_b, owned_wids)
+            a_entry_id = register_source(store, lora.lora_a, owned_entry_ids)
+            b_entry_id = register_source(store, lora.lora_b, owned_entry_ids)
             updates.append(
                 _PlannedLoRA(
                     alpha=eff * lora.scale,
                     lora_a=lora.lora_a,
                     lora_b=lora.lora_b,
-                    a_wid=a_wid,
-                    b_wid=b_wid,
+                    a_entry_id=a_entry_id,
+                    b_entry_id=b_entry_id,
                 )
             )
         if delta is not None:
-            d_wid = register_source(store, delta, owned_wids)
-            updates.append(_PlannedDelta(strength=eff, source=delta, wid=d_wid))
+            d_entry_id = register_source(store, delta, owned_entry_ids)
+            updates.append(_PlannedDelta(strength=eff, source=delta, entry_id=d_entry_id))
     return ParamPlan(value=planned_val, updates=tuple(updates))
 
 
@@ -264,24 +264,24 @@ def plan_adapters(
         return current_plan, False
     epoch = 0 if not all_params else next_epoch
 
-    owned_wids: list[int] = []
+    owned_entry_ids: list[int] = []
     try:
         per_param = {
             param_name: _register_param_plan(
-                store, raw_values.get(param_name), raw_updates.get(param_name, ()), owned_wids
+                store, raw_values.get(param_name), raw_updates.get(param_name, ()), owned_entry_ids
             )
             for param_name in all_params
         }
     except BaseException:
         with contextlib.suppress(BaseException):
-            unregister_wids(store, owned_wids)
+            unregister_entries(store, owned_entry_ids)
         raise
 
     return (
         AdapterPlan(
             epoch=epoch,
             per_param=per_param,
-            owned_mem_wids=tuple(owned_wids),
+            owned_mem_entry_ids=tuple(owned_entry_ids),
             signature=signature,
         ),
         True,
@@ -293,7 +293,7 @@ def _load_source_to_device(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    wid: int,
+    entry_id: int,
     store: HostStore,
     stream: int,
     stage_fn: StageBatchFn | None = None,
@@ -303,7 +303,7 @@ def _load_source_to_device(
         buf = torch.empty(tuple(src.shape), dtype=src.dtype, device=device)
     transfer_tensors(
         store,
-        (wid,),
+        (entry_id,),
         (buf,),
         device=device,
         stream=stream,
@@ -327,7 +327,7 @@ def _materialize_value(
         raw_bufs, active = allocate_quantized_buffers(reg, device)
         transfer_tensors(
             store,
-            reg.slot_weight_ids,
+            reg.slot_entry_ids,
             [raw_bufs[name] for name in reg.slot_names],
             device=device,
             stream=stream,
@@ -338,12 +338,12 @@ def _materialize_value(
         return active
 
     assert not isinstance(val.source, QuantizedSpec)
-    assert val.wid is not None
+    assert val.entry_id is not None
     out = _load_source_to_device(
         val.source,
         device,
         val.source.dtype,
-        wid=val.wid,
+        entry_id=val.entry_id,
         store=store,
         stream=stream,
         stage_fn=stage_fn,
@@ -387,12 +387,12 @@ def _apply_updates(
     load_dtype = torch.bfloat16 if is_quant else target.dtype
     target_shape = tuple(target.shape)
 
-    def _load(src: WeightSource, wid: int) -> torch.Tensor:
+    def _load(src: WeightSource, entry_id: int) -> torch.Tensor:
         return _load_source_to_device(
             src,
             device,
             load_dtype,
-            wid=wid,
+            entry_id=entry_id,
             store=store,
             stream=stream,
             stage_fn=stage_fn,
@@ -406,7 +406,7 @@ def _apply_updates(
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support LoRA merge."
                     )
-                a, b = _load(upd.lora_a, upd.a_wid), _load(upd.lora_b, upd.b_wid)
+                a, b = _load(upd.lora_a, upd.a_entry_id), _load(upd.lora_b, upd.b_entry_id)
                 update_shape = (b.shape[0], a.shape[1])
                 _check_update_shape("LoRA", update_shape, target_shape, is_quant=is_quant)
                 if is_quant or (update_shape == target_shape and target.ndim == 2):
@@ -418,7 +418,7 @@ def _apply_updates(
                     raise ValueError(
                         f"Quantized weight {type(target).__name__} does not support full-rank delta merge."
                     )
-                d = _load(upd.source, upd.wid)
+                d = _load(upd.source, upd.entry_id)
                 _check_update_shape("delta", tuple(d.shape), target_shape, is_quant=is_quant)
                 target.add_(d, alpha=upd.strength)
     return target

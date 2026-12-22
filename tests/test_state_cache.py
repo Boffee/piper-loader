@@ -43,7 +43,7 @@ def test_state_cache_all_vram_plain_and_trellis_specs_cpu() -> None:
     assert cache.vram_bytes == 0 and cache.ram_bytes == 0
     with pytest.raises(RuntimeError, match="not loaded"):
         cache.fetch(torch.tensor([0], dtype=torch.int32))
-    assert cache.load(vram_bytes=None) is cache
+    assert cache.load(max_vram_bytes=None) is cache
     assert cache.is_loaded and not cache.is_offloaded
     assert cache.max_entries == 8 and cache.num_vram_slots == 8
     assert cache.ram_bytes == 0
@@ -197,17 +197,17 @@ def test_state_cache_validation_cpu() -> None:
     cpu_cache = StateCache(specs, store=store, max_active=4, device="cpu")
     min_b, full_b = cpu_cache.min_vram_bytes, cpu_cache.full_vram_bytes
     with pytest.raises(ValueError, match=f"below minimum required \\({min_b}\\)"):
-        cpu_cache.load(vram_bytes=0)
+        cpu_cache.load(max_vram_bytes=0)
     with pytest.raises(ValueError, match=f"below minimum required \\({min_b}\\)"):
-        cpu_cache.load(vram_bytes=1)
+        cpu_cache.load(max_vram_bytes=1)
     with pytest.raises(ValueError, match="CUDA/ROCm GPU"):
-        cpu_cache.load(vram_bytes=min_b)
+        cpu_cache.load(max_vram_bytes=min_b)
     with pytest.raises(TypeError, match="preserve"):
         cpu_cache.unload(preserve=0)  # type: ignore[arg-type]
 
     cpu_cache.load()
     with pytest.raises(ValueError, match="below minimum required"):
-        cpu_cache.load(vram_bytes=min_b - 1)
+        cpu_cache.load(max_vram_bytes=min_b - 1)
     assert cpu_cache.is_loaded and cpu_cache.vram_bytes == full_b
     with pytest.raises(TypeError, match="preserve"):
         cpu_cache.unload(preserve=1)  # type: ignore[arg-type]
@@ -219,8 +219,8 @@ def test_state_cache_validation_cpu() -> None:
     t_min, t_full = tiny_c.min_vram_bytes, tiny_c.full_vram_bytes
     assert t_min == t_full
     with pytest.raises(ValueError, match=f"below minimum required \\({t_min}\\)"):
-        tiny_c.load(vram_bytes=t_min - 1)
-    tiny_c.load(vram_bytes=None)
+        tiny_c.load(max_vram_bytes=t_min - 1)
+    tiny_c.load(max_vram_bytes=None)
     with pytest.raises(TypeError, match="admit"):
         tiny_c.put(torch.tensor([0], dtype=torch.int32), {"s": torch.zeros(1)}, admit=1)  # type: ignore[arg-type]
     tiny_c.unload()
@@ -265,7 +265,7 @@ def test_shared_host_store_llm_kv_preserve_and_diffusion_weight_contention_cpu(t
     with ModelLoader(
         diff_shell, idx, store=store, device="cpu", offload_blocks=(diff_shell.blocks,), num_block_buffers=1
     ) as diff_loader:
-        diff_loader.load(vram_bytes=diff_loader.min_vram_bytes)
+        diff_loader.load(max_vram_bytes=diff_loader.min_vram_bytes)
         h = x
         for blk in stream_blocks(diff_shell.blocks, diff_loader):
             h = blk(h)
@@ -298,15 +298,15 @@ def test_state_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatc
         probe = StateCache(specs, store=store, max_active=4, device="cuda:0")
         min_b, full_b = probe.min_vram_bytes, probe.full_vram_bytes
         assert min_b < full_b
-        probe.load(vram_bytes=None)
+        probe.load(max_vram_bytes=None)
         full_view = next(iter(probe.views.values()))
-        probe.load(vram_bytes=full_b)
+        probe.load(max_vram_bytes=full_b)
         assert not probe.is_offloaded and probe.vram_bytes == full_b and next(iter(probe.views.values())) is full_view
 
-        probe.load(vram_bytes=full_b - 1)
+        probe.load(max_vram_bytes=full_b - 1)
         assert probe.is_offloaded and probe.vram_bytes <= full_b - 1
         off_slots_hi, off_view_hi = probe.num_vram_slots, next(iter(probe.views.values()))
-        probe.load(vram_bytes=full_b - 1)
+        probe.load(max_vram_bytes=full_b - 1)
         assert next(iter(probe.views.values())) is off_view_hi
 
         real_empty, pinned_empty_calls = torch.empty, 0
@@ -318,9 +318,9 @@ def test_state_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatc
             return real_empty(*args, **kwargs)  # type: ignore[arg-type]
 
         monkeypatch.setattr(torch, "empty", _count_pinned_empty)
-        probe.load(vram_bytes=min_b)
+        probe.load(max_vram_bytes=min_b)
         assert pinned_empty_calls == 0 and probe.is_offloaded and probe.num_vram_slots < off_slots_hi
-        probe.load(vram_bytes=None)
+        probe.load(max_vram_bytes=None)
         assert pinned_empty_calls == 0 and not probe.is_offloaded and probe.vram_bytes == full_b
         monkeypatch.undo()
         probe.unload()
@@ -328,9 +328,9 @@ def test_state_cache_fake_cuda_offload_and_reload(monkeypatch: pytest.MonkeyPatc
 
         off = StateCache(specs, store=store, max_active=4, device="cuda:0")
         with pytest.raises(ValueError, match="below minimum required"):
-            off.load(vram_bytes=64)
+            off.load(max_vram_bytes=64)
         mid = full_b // 2
-        off.load(vram_bytes=mid)
+        off.load(max_vram_bytes=mid)
         assert off.is_offloaded and off.vram_bytes <= mid and off.num_vram_slots < 32 and off.ram_bytes == 0
         assert TrellisKVPagePool.from_tensors(**off.views, head_dim=128).num_pages == off.num_vram_slots
         staging = off.allocate_buffer(num_entries=2)
@@ -348,22 +348,22 @@ def test_state_cache_meta_resize_and_unload() -> None:
     specs = trellis_kv_storage_specs(num_pages=32, kv_heads=2, head_dim=128, page_tokens=16)
     meta_cache = StateCache(specs, store=store, max_active=4, device="meta")
     assert StateCache.entry_bytes_for(specs) == meta_cache.entry_bytes
-    meta_cache.load(vram_bytes=None)
+    meta_cache.load(max_vram_bytes=None)
     assert meta_cache.is_loaded and not meta_cache.is_offloaded
     meta_cache.delete([0, 2])
     meta_cache.delete(torch.empty((2,), dtype=torch.int32, device="meta"))
-    meta_cache.load(vram_bytes=meta_cache.full_vram_bytes // 2)
+    meta_cache.load(max_vram_bytes=meta_cache.full_vram_bytes // 2)
     assert meta_cache.is_offloaded
     meta_cache.delete([1, 3])
     meta_cache.delete(torch.empty((2,), dtype=torch.int32, device="meta"))
-    meta_cache.load(vram_bytes=meta_cache.min_vram_bytes)
+    meta_cache.load(max_vram_bytes=meta_cache.min_vram_bytes)
     assert meta_cache.is_offloaded
     meta_cache.unload(preserve=True)
     assert not meta_cache.is_loaded and meta_cache.vram_bytes == 0 and meta_cache.ram_bytes == 0
     meta_cache.delete([0])
     meta_cache.delete(torch.empty((1,), dtype=torch.int32, device="meta"))
     meta_cache.unload()
-    meta_cache.load(vram_bytes=None)
+    meta_cache.load(max_vram_bytes=None)
     assert meta_cache.is_loaded and not meta_cache.is_offloaded
     meta_cache.unload()
 
@@ -488,7 +488,7 @@ def test_gpu_state_cache_exclusive_invariant_and_scratch_retention() -> None:
 
     # 1. Offloaded cache with num_resident > 0: strictly exclusive VRAM <-> HostStore!
     cache = StateCache(specs, store=store, max_active=2, device=device)
-    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    cache.load(max_vram_bytes=cache.full_vram_bytes // 2)
     assert cache.is_offloaded
     num_res = cache.num_vram_slots - cache.max_active
     assert num_res > 0 and num_res < max_entries
@@ -531,7 +531,7 @@ def test_gpu_state_cache_exclusive_invariant_and_scratch_retention() -> None:
 
     # 2. Scratch-only mode (`min_vram_bytes`, num_resident == 0): fetch lands in scratch -> HostStore retains!
     scratch_cache = StateCache(specs, store=store, max_active=2, device=device)
-    scratch_cache.load(vram_bytes=scratch_cache.min_vram_bytes)
+    scratch_cache.load(max_vram_bytes=scratch_cache.min_vram_bytes)
     assert scratch_cache.num_vram_slots == scratch_cache.max_active
     with torch.inference_mode():
         for i in range(4):
@@ -573,9 +573,9 @@ def test_gpu_state_cache_offloaded_trellis_kv_with_live_tail_and_graph() -> None
         key_bpw=4,
         value_bpw=4,
     )
-    ref_cache = StateCache(specs, store=store, max_active=4, device=device).load(vram_bytes=None)
+    ref_cache = StateCache(specs, store=store, max_active=4, device=device).load(max_vram_bytes=None)
     tight_budget = ref_cache.full_vram_bytes // 3
-    off_cache = StateCache(specs, store=store, max_active=4, device=device).load(vram_bytes=tight_budget)
+    off_cache = StateCache(specs, store=store, max_active=4, device=device).load(max_vram_bytes=tight_budget)
     assert not ref_cache.is_offloaded and off_cache.is_offloaded
     assert off_cache.num_vram_slots < max_entries and off_cache.vram_bytes <= tight_budget
 
@@ -700,13 +700,13 @@ def test_gpu_state_cache_preserve_across_vram_and_offload_modes() -> None:
                 tail_len=tail_len,
             )
 
-    with StateCache(specs, store=store, max_active=4, device=device).load(vram_bytes=None) as ref_cache:
+    with StateCache(specs, store=store, max_active=4, device=device).load(max_vram_bytes=None) as ref_cache:
         tight = ref_cache.full_vram_bytes // 3
         with torch.inference_mode():
             _populate_trellis_pages(ref_cache, k_all, v_all, head_dim)
         expected = _run_decode(ref_cache)
 
-        cache = StateCache(specs, store=store, max_active=4, device=device).load(vram_bytes=None)
+        cache = StateCache(specs, store=store, max_active=4, device=device).load(max_vram_bytes=None)
         saved_bytes = cache.max_entries * cache.entry_bytes
         with torch.inference_mode():
             _populate_trellis_pages(cache, k_all, v_all, head_dim)
@@ -722,7 +722,7 @@ def test_gpu_state_cache_preserve_across_vram_and_offload_modes() -> None:
             with torch.inference_mode():
                 cache.unload(preserve=True)
             assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
-            cache.load(vram_bytes=budget)
+            cache.load(max_vram_bytes=budget)
             assert cache.is_offloaded is expect_offload
             assert cache.ram_bytes == (saved_bytes if expect_offload else 0)
             if budget is not None:
@@ -738,7 +738,7 @@ def _make_gpu_kv_cache(
     specs = {"k": ((24, 2, 16, 64), torch.bfloat16), "v": ((24, 2, 16, 64), torch.bfloat16)}
     k_all = torch.randn((24, 2, 16, 64), dtype=torch.bfloat16, device=device)
     v_all = torch.randn((24, 2, 16, 64), dtype=torch.bfloat16, device=device)
-    cache = StateCache(specs, store=store, max_active=4, device=device).load(vram_bytes=None)
+    cache = StateCache(specs, store=store, max_active=4, device=device).load(max_vram_bytes=None)
     cache.put(torch.arange(24, dtype=torch.int32, device=device), {"k": k_all, "v": v_all})
     return cache, k_all, v_all
 
@@ -776,18 +776,18 @@ def test_gpu_state_cache_live_resize_and_discard(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(torch, "empty", _track_pinned_empty)
     with torch.inference_mode():
         for budget, expect_offload in ((tight, True), (cache.min_vram_bytes, True), (tight, True), (None, False)):
-            cache.load(vram_bytes=budget)
+            cache.load(max_vram_bytes=budget)
             assert cache.is_offloaded is expect_offload and pinned_empty_calls == 0
             _assert_gpu_pages(cache, k_all, v_all)
 
     # Default unload() (preserve=False) clears VRAM + HostStore state entries cleanly.
-    cache.load(vram_bytes=tight)
+    cache.load(max_vram_bytes=tight)
     cache.unload()
     assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
     assert store.stats.state_used_bytes == 0
     monkeypatch.undo()
 
-    cache.load(vram_bytes=None)
+    cache.load(max_vram_bytes=None)
     cache.put(torch.arange(24, dtype=torch.int32, device=device), {"k": k_all, "v": v_all})
     cache.unload(preserve=True)
     assert cache.ram_bytes == saved_bytes
@@ -806,7 +806,7 @@ def test_gpu_state_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatc
     tiny_store = HostStore(rt, max_pinned_bytes=0, max_pageable_bytes=0, chunk_bytes=4096)
     tiny_cache, k_tiny, v_tiny = _make_gpu_kv_cache(device, tiny_store, seed=204)
     with pytest.raises(RuntimeError, match="HostStore"):
-        tiny_cache.load(vram_bytes=tiny_cache.full_vram_bytes // 3)
+        tiny_cache.load(max_vram_bytes=tiny_cache.full_vram_bytes // 3)
     assert tiny_cache.is_loaded and not tiny_cache.is_offloaded and tiny_cache.ram_bytes == 0
     _assert_gpu_pages(tiny_cache, k_tiny, v_tiny)
     tiny_cache.unload()
@@ -823,22 +823,22 @@ def test_gpu_state_cache_live_resize_oom_recovery(monkeypatch: pytest.MonkeyPatc
             raise RuntimeError("VRAM OOM")
         return real_empty(*args, **kwargs)  # type: ignore[arg-type]
 
-    cache.load(vram_bytes=tight)
+    cache.load(max_vram_bytes=tight)
     _assert_gpu_pages(cache, k_all, v_all)
     monkeypatch.setattr(torch, "empty", _fail_gpu_empty)
     with pytest.raises(RuntimeError, match="VRAM OOM"):
-        cache.load(vram_bytes=None)
+        cache.load(max_vram_bytes=None)
     monkeypatch.undo()
     assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
-    cache.load(vram_bytes=tight)
+    cache.load(max_vram_bytes=tight)
     _assert_gpu_pages(cache, k_all, v_all)
 
     monkeypatch.setattr(torch, "empty", _fail_gpu_empty)
     with pytest.raises(RuntimeError, match="VRAM OOM"):
-        cache.load(vram_bytes=cache.min_vram_bytes)
+        cache.load(max_vram_bytes=cache.min_vram_bytes)
     monkeypatch.undo()
     assert not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == saved_bytes
-    cache.load(vram_bytes=None)
+    cache.load(max_vram_bytes=None)
     assert cache.ram_bytes == 0
     _assert_gpu_pages(cache, k_all, v_all)
     cache.unload()
@@ -860,7 +860,7 @@ def test_gpu_shared_host_store_llm_kv_and_diffusion_model_loader(tmp_path: Path)
     kv_specs = {"k": ((16, 2, 16, 512), torch.bfloat16), "v": ((16, 2, 16, 512), torch.bfloat16)}
     k_ref = torch.randn((16, 2, 16, 512), dtype=torch.bfloat16, device=device)
     v_ref = torch.randn((16, 2, 16, 512), dtype=torch.bfloat16, device=device)
-    kv = StateCache(kv_specs, store=store, max_active=4, device=device).load(vram_bytes=None)
+    kv = StateCache(kv_specs, store=store, max_active=4, device=device).load(max_vram_bytes=None)
     kv.put(torch.arange(16, dtype=torch.int32, device=device), {"k": k_ref, "v": v_ref})
     kv.unload(preserve=True)
     assert kv.ram_bytes == 16 * kv.entry_bytes
@@ -883,7 +883,7 @@ def test_gpu_shared_host_store_llm_kv_and_diffusion_model_loader(tmp_path: Path)
         ) as diff_loader,
         torch.inference_mode(),
     ):
-        diff_loader.load(vram_bytes=diff_loader.min_vram_bytes)
+        diff_loader.load(max_vram_bytes=diff_loader.min_vram_bytes)
         h = x
         for blk in stream_blocks(diff_shell.blocks, diff_loader):
             h = blk(h)
@@ -897,9 +897,9 @@ def test_gpu_shared_host_store_llm_kv_and_diffusion_model_loader(tmp_path: Path)
     assert store.stats.state_used_bytes == 16 * kv.entry_bytes
 
     # Reload LLM KV onto GPU (offloaded mode reading straight from pageable RAM -> promotes cleanly!).
-    kv.load(vram_bytes=kv.full_vram_bytes // 2)
+    kv.load(max_vram_bytes=kv.full_vram_bytes // 2)
     _assert_gpu_pages(kv, k_ref, v_ref, probe=(0, 5, 11, 15))
-    kv.load(vram_bytes=None)
+    kv.load(max_vram_bytes=None)
     assert kv.ram_bytes == 0 and store.stats.state_used_bytes == 0
     assert torch.equal(kv.views["k"], k_ref) and torch.equal(kv.views["v"], v_ref)
     kv.unload()
@@ -912,7 +912,7 @@ def test_gpu_state_cache_compile_fullgraph() -> None:
     store = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
     specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
     cache = StateCache(specs, store=store, max_active=2, device=device)
-    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    cache.load(max_vram_bytes=cache.full_vram_bytes // 2)
     assert cache.is_offloaded
     staging = cache.allocate_buffer(num_entries=1)
 
@@ -937,7 +937,7 @@ def test_gpu_state_cache_compile_fullgraph() -> None:
     # Only the 6 written pages are saved on unload(preserve=True)!
     cache.unload(preserve=True)
     assert cache.vram_bytes == 0 and cache.ram_bytes == 6 * cache.entry_bytes
-    cache.load(vram_bytes=None)
+    cache.load(max_vram_bytes=None)
     assert cache.ram_bytes == 0
     torch.testing.assert_close(
         cache.views["k"][5],
@@ -953,7 +953,7 @@ def test_gpu_state_cache_cuda_graph_replay_and_admit_false_survive_unload() -> N
     store = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
     specs = {"k": ((16, 2, 16, 64), torch.bfloat16), "v": ((16, 2, 16, 64), torch.bfloat16)}
     cache = StateCache(specs, store=store, max_active=2, device=device)
-    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    cache.load(max_vram_bytes=cache.full_vram_bytes // 2)
     assert cache.is_offloaded
     staging = cache.allocate_buffer(num_entries=1)
     put_id = torch.tensor([0], dtype=torch.int32, device=device)
@@ -977,7 +977,7 @@ def test_gpu_state_cache_cuda_graph_replay_and_admit_false_survive_unload() -> N
 
     cache.unload(preserve=True)
     assert cache.vram_bytes == 0 and cache.ram_bytes == cache.entry_bytes
-    cache.load(vram_bytes=None)
+    cache.load(max_vram_bytes=None)
     assert cache.ram_bytes == 0
     torch.testing.assert_close(
         cache.views["k"][5],
@@ -1006,7 +1006,7 @@ def test_gpu_multi_state_caches_share_linux_zero_pageable_host_store() -> None:
     caches = [StateCache(specs, store=store, max_active=4, device=device) for _ in range(2)]
     try:
         for c in caches:
-            c.load(vram_bytes=c.min_vram_bytes)
+            c.load(max_vram_bytes=c.min_vram_bytes)
             assert c.is_offloaded
         # Cumulative reservation must reserve enough pinned slabs for both caches (>= 2 MiB),
         # and clear_idle() must retain slabs reserved by active offloaded caches.
@@ -1058,7 +1058,7 @@ def test_gpu_state_cache_offloaded_delete_reclaims_vram_host_and_recycled_ids() 
     v_all = torch.randn((max_entries, 2, 16, 512), dtype=torch.bfloat16, device=device)
 
     cache = StateCache(specs, store=store, max_active=2, device=device)
-    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    cache.load(max_vram_bytes=cache.full_vram_bytes // 2)
     num_res = cache.num_vram_slots - cache.max_active
     assert cache.is_offloaded and 4 <= num_res <= max_entries - 5
 
@@ -1106,7 +1106,7 @@ def test_gpu_state_cache_offloaded_delete_reclaims_vram_host_and_recycled_ids() 
         cache.delete([live_ids.pop()])
         assert cache.ram_bytes == len(live_ids) * cache.entry_bytes
 
-        cache.load(vram_bytes=None)
+        cache.load(max_vram_bytes=None)
         assert cache.ram_bytes == 0
         _assert_gpu_pages(cache, k_all, v_all, probe=tuple(live_ids))
     cache.unload()
@@ -1126,7 +1126,7 @@ def test_gpu_state_cache_delete_warmup_and_tight_multiturn_recycling() -> None:
     # 1. Dummy warmup ID cleanup: fetching unwritten page 0 populates VRAM, and delete([0]) keeps it out of HostStore.
     store = HostStore(GpuRuntime.auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
     cache = StateCache(specs, store=store, max_active=2, device=device)
-    cache.load(vram_bytes=cache.full_vram_bytes // 2)
+    cache.load(max_vram_bytes=cache.full_vram_bytes // 2)
     with torch.inference_mode():
         cache.put(torch.tensor([5], dtype=torch.int32, device=device), {"k": k_all[5:6], "v": v_all[5:6]})
         cache.fetch(torch.tensor([0], dtype=torch.int32, device=device))
@@ -1147,7 +1147,7 @@ def test_gpu_state_cache_delete_warmup_and_tight_multiturn_recycling() -> None:
         chunk_bytes=256 * 1024,
     )
     tight_cache = StateCache(specs, store=tight_store, max_active=2, device=device)
-    tight_cache.load(vram_bytes=tight_cache.min_vram_bytes)
+    tight_cache.load(max_vram_bytes=tight_cache.min_vram_bytes)
     with torch.inference_mode():
         pinned = [0, 1]
         for pid in pinned:

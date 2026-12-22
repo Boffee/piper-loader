@@ -63,13 +63,15 @@ caller overview; docstrings own internal symbol contracts.
 
 ## Naming
 
-- **Terms:** `entry` (logical item `0..N-1`), `slot` (physical VRAM cache spot
-  via `slot_map`), `buffer` (transfer/staging memory), `chunk` (raw host RAM
-  slab); `pinned` = CPU page-locked RAM, `resident` = GPU VRAM.
-- **Conventions:** `num_*` counts, `max_*` upper bounds/budgets, `*_bytes` byte
-  sizes, bare plurals for item/ID collections, leading `_` on internal modules
-  (`_*.py`) and module-private helpers (package-internal exports from `_*.py`
-  stay unprefixed).
+- **Terms:**
+  - `entry`: logical item in `HostStore` / `StateCache` (`entry_id`, `entry_bytes`)
+  - `slot`: physical VRAM cache spot (`slot_map`, `SlotDirectory`), `HostMailbox` ring slot, or `piper-kernels` `QuantizedWeight` storage field
+  - `buffer`: transfer/staging memory (`BlockBuffer`, `TableBuffer`, `MappedHostBuffer`, `StateBuffer`)
+  - `chunk`: raw host RAM slab in `HostStore` (`ChunkArena`)
+  - `slab`: `HostMailbox` / `RowStore` per-field tensor plane
+  - `segment`: sub-tensor transfer piece when streaming a large tensor through `HostMailbox`
+  - `pinned` = CPU page-locked RAM only; `resident` = GPU VRAM only (never use `pinned` for GPU residency)
+- **Conventions:** `num_*` counts, `max_*` upper bounds/budgets (`max_vram_bytes`, `max_table_cache_bytes`, `max_slab_bytes`, `max_cache_bytes`), `*_bytes` byte sizes, `*_ptr` raw pointers/device addresses, bare plurals for item/ID collections, leading `_` on internal modules (`_*.py`) and module-private helpers (package-internal exports from `_*.py` stay unprefixed).
 
 ## Validation, reviews, and shipping
 

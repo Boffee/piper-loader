@@ -182,10 +182,10 @@ def _allocate_mapped_host_buffers(
             host_data_bufs.append(runtime.alloc_mapped_host(specs.data_bytes_per_rank))
             host_flag_bufs.append(runtime.alloc_mapped_host(specs.flag_bytes_per_rank))
     dptrs_per_rank = [
-        [_u64_to_i64(buf.device_pointer(dev_id)) for buf in host_data_bufs] for dev_id in device_ids
+        [_u64_to_i64(buf.device_ptr(dev_id)) for buf in host_data_bufs] for dev_id in device_ids
     ]
     fptrs_per_rank = [
-        [_u64_to_i64(buf.device_pointer(dev_id)) for buf in host_flag_bufs] for dev_id in device_ids
+        [_u64_to_i64(buf.device_ptr(dev_id)) for buf in host_flag_bufs] for dev_id in device_ids
     ]
     return dptrs_per_rank, fptrs_per_rank
 

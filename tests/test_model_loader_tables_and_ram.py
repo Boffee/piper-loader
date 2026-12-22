@@ -66,7 +66,7 @@ def _assert_offload_table_validation(opened: dict[str, object], host: HostStore)
 
 
 def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp_path: Path) -> None:
-    """`offload_tables` auto-excludes tables from `offload`, participates in `vram_bytes`, and cleans up."""
+    """`offload_tables` auto-excludes tables from `offload_blocks`, participates in `max_vram_bytes`, and cleans up."""
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader import open_checkpoint, prepare_quantized_export
 
@@ -103,7 +103,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     )
     assert all(f"layers.{i}.ple.weight" in loader.bound_names for i in range(3))
 
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     tstats = loader.table_stats
     assert isinstance(tstats, TableStats) and (
         tstats.num_tables,
@@ -121,7 +121,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
         assert layer.ple.weight.device.type == "meta"
         torch.testing.assert_close(ple, expected)
 
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert not loader.is_offloaded and loader.table_stats is not None
     assert (loader.table_stats.num_resident_tables, loader.table_stats.num_streamed_tables) == (3, 0)
     assert isinstance(shell.layers[1].ple.weight, ConvRotInt8Tensor)
@@ -160,7 +160,7 @@ class _TwoTableModel(nn.Module):
 
 
 def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Path) -> None:
-    """`table_cache_bytes` validates strictly, caches rows, clears on unload, and skips meta RAM."""
+    """`max_table_cache_bytes` validates strictly, caches rows, clears on unload, and skips meta RAM."""
     torch.manual_seed(209)
     ref = _TwoTableModel()
     ckpt = tmp_path / "two_tables.safetensors"
@@ -172,26 +172,26 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
 
     with torch.device("meta"):
         s_bad = _TwoTableModel()
-    with pytest.raises(ValueError, match="table_cache_bytes"):
+    with pytest.raises(ValueError, match="max_table_cache_bytes"):
         ModelLoader(
             s_bad, idx, store=host, device="cpu",
-            offload_tables=(s_bad.big_tbl,), table_cache_bytes=-1,
+            offload_tables=(s_bad.big_tbl,), max_table_cache_bytes=-1,
         )
-    with pytest.raises(TypeError, match="table_cache_bytes"):
+    with pytest.raises(TypeError, match="max_table_cache_bytes"):
         ModelLoader(
             s_bad, idx, store=host, device="cpu",
-            offload_tables=(s_bad.big_tbl,), table_cache_bytes=True,  # type: ignore[arg-type]
+            offload_tables=(s_bad.big_tbl,), max_table_cache_bytes=True,  # type: ignore[arg-type]
         )
-    with pytest.raises(ValueError, match="table_cache_bytes requires offload_tables"):
-        ModelLoader(s_bad, idx, store=host, device="cpu", table_cache_bytes=4096)
+    with pytest.raises(ValueError, match="max_table_cache_bytes requires offload_tables"):
+        ModelLoader(s_bad, idx, store=host, device="cpu", max_table_cache_bytes=4096)
 
     # Single table: cache hits avoid repeated disk reads; unload() clears cached rows while preserving capacity.
     with torch.device("meta"):
         s_one = _TwoTableModel()
     with ModelLoader(
-        s_one, idx, store=host, device="cpu", offload_tables=(s_one.big_tbl,), table_cache_bytes=8192
+        s_one, idx, store=host, device="cpu", offload_tables=(s_one.big_tbl,), max_table_cache_bytes=8192
     ) as ldr_one:
-        ldr_one.load(vram_bytes=ldr_one.min_vram_bytes)
+        ldr_one.load(max_vram_bytes=ldr_one.min_vram_bytes)
         st = ldr_one.table_stats
         assert st is not None
         cap = st.max_cached_rows
@@ -205,19 +205,19 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
         ldr_one.unload()
         st3 = ldr_one.table_stats
         assert st3 is not None and st3.num_cached_rows == 0 and st3.max_cached_rows == cap
-        ldr_one.load(vram_bytes=ldr_one.min_vram_bytes)
+        ldr_one.load(max_vram_bytes=ldr_one.min_vram_bytes)
         assert torch.equal(lookup_rows(s_one.big_tbl, ldr_one, q[:2]), ref.big_tbl.weight[q[:2]])
         st4 = ldr_one.table_stats
         assert st4 is not None and st4.disk_reads == 6 and st4.num_cached_rows == 2
         ldr_one.close()
 
-    # Meta device validates table_cache_bytes without eagerly allocating RAM or pinned staging.
+    # Meta device validates max_table_cache_bytes without eagerly allocating RAM or pinned staging.
     with torch.device("meta"):
         s_meta = _TwoTableModel()
     regs_before = rt.fake_stats()["registered_regions"]
     with ModelLoader(
         s_meta, idx, store=host, device="meta",
-        offload_tables=(s_meta.big_tbl,), table_cache_bytes=512 << 20,
+        offload_tables=(s_meta.big_tbl,), max_table_cache_bytes=512 << 20,
     ) as ldr_meta:
         assert ldr_meta.table_stats is not None and ldr_meta.table_stats.max_cached_rows == 0
         assert rt.fake_stats()["registered_regions"] == regs_before
@@ -244,9 +244,9 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
     with ModelLoader(
         s_two, idx, store=host, device="cpu",
         offload_tables=(s_two.big_tbl, s_two.small_tbl),
-        table_cache_bytes=total_budget,
+        max_table_cache_bytes=total_budget,
     ) as ldr_two:
-        ldr_two.load(vram_bytes=ldr_two.min_vram_bytes)
+        ldr_two.load(max_vram_bytes=ldr_two.min_vram_bytes)
         st_two = ldr_two.table_stats
         assert st_two is not None and st_two.num_open_files == 1
         assert 0 < st_two.max_cached_rows * 128 < total_budget
@@ -273,9 +273,9 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
     with ModelLoader(
         s_q, q_opened, store=host, device="cpu",
         offload_tables=(s_q.big_tbl, s_q.small_tbl),
-        table_cache_bytes=8192,
+        max_table_cache_bytes=8192,
     ) as ldr_q:
-        ldr_q.load(vram_bytes=ldr_q.min_vram_bytes)
+        ldr_q.load(max_vram_bytes=ldr_q.min_vram_bytes)
         assert ldr_q.table_stats is not None and ldr_q.table_stats.max_cached_rows > 0
         q_ids = torch.tensor([1, 4], dtype=torch.int64)
         torch.testing.assert_close(lookup_rows(s_q.big_tbl, ldr_q, q_ids), q_big.dequantize()[q_ids])
@@ -313,7 +313,7 @@ def test_model_loader_offload_tables_allows_zero_strength_adapter_targets(tmp_pa
     )
 
     loader.set_adapters([combo], [0.0])
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     x = torch.randn(2, 64)
     with use_block(shell.layers[0], loader):
         torch.testing.assert_close(shell.layers[0].proj(x), ref.layers[0].proj(x))
@@ -359,7 +359,7 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
         shell = nn.Module()
         shell.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
     loader = ModelLoader(shell, idx, store=store_tight, device="cpu", offload_blocks=shell.blocks)
-    loader.load(vram_bytes=4 * 4096)
+    loader.load(max_vram_bytes=4 * 4096)
     assert loader.num_resident_blocks == 2 and loader.num_streamed_blocks == 3
     assert store_tight.stats.pinned_reserved_bytes == 3 * 4096
 
@@ -384,10 +384,10 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
         shell2 = nn.Module()
         shell2.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
     loader2 = ModelLoader(shell2, idx, store=store_big, device="cpu", offload_blocks=shell2.blocks)
-    loader2.load(vram_bytes=None)
+    loader2.load(max_vram_bytes=None)
     reads_first = store_big.stats.disk_reads
     loader2.unload()
-    loader2.load(vram_bytes=None)
+    loader2.load(max_vram_bytes=None)
     assert store_big.stats.disk_reads == reads_first
     loader2.close()
 
@@ -403,11 +403,11 @@ def test_model_loader_auto_pinned_reserve_tables_and_all_vram_skip(tmp_path: Pat
     with torch.device("meta"):
         emb = nn.Embedding(16, 32)
     tbl_loader = ModelLoader(emb, emb_idx, store=store_tbl, device="cpu", offload_tables=(emb,))
-    tbl_loader.load(vram_bytes=tbl_loader.min_vram_bytes)
+    tbl_loader.load(max_vram_bytes=tbl_loader.min_vram_bytes)
     assert store_tbl.stats.pinned_reserved_bytes == 0
     tbl_loader.close()
 
-    # All-VRAM blocks (`vram_bytes=None`): only the transferred weights use slabs (no extra reserve).
+    # All-VRAM blocks (`max_vram_bytes=None`): only the transferred weights use chunks (no extra reserve).
     store_all = HostStore(
         rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
     )
@@ -419,7 +419,7 @@ def test_model_loader_auto_pinned_reserve_tables_and_all_vram_skip(tmp_path: Pat
     all_loader = ModelLoader(
         one_mod, one_idx, store=store_all, device="cpu", offload_blocks=one_mod.blocks
     )
-    all_loader.load(vram_bytes=None)
+    all_loader.load(max_vram_bytes=None)
     assert store_all.stats.pinned_reserved_bytes == 4096
     all_loader.close()
 
@@ -453,12 +453,12 @@ def test_model_loader_model_switch_unload_cools_into_pageable_and_admits_model_b
     la = ModelLoader(mod_a, idx_a, store=store, device="cpu", offload_blocks=mod_a.blocks)
     lb = ModelLoader(mod_b, idx_b, store=store, device="cpu", offload_blocks=mod_b.blocks)
 
-    la.load(vram_bytes=None)
+    la.load(max_vram_bytes=None)
     assert store.stats.num_pinned_entries == 4
     la.unload()
 
     # Loading B on Step 1 immediately enters pinned and demotes cooled A into pageable!
-    lb.load(vram_bytes=None)
+    lb.load(max_vram_bytes=None)
     assert store.stats.num_pinned_entries == 4
     assert store.stats.num_pageable_entries == 4
     assert store.stats.demotions == 4
@@ -466,7 +466,7 @@ def test_model_loader_model_switch_unload_cools_into_pageable_and_admits_model_b
 
     # Reloading A hits pageable (0 new disk reads) and promotes A back to pinned!
     reads_before = store.stats.disk_reads
-    la.load(vram_bytes=None)
+    la.load(max_vram_bytes=None)
     assert store.stats.disk_reads == reads_before
     assert store.stats.promotions == 4
     for i in range(4):

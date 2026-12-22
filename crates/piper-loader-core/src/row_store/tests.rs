@@ -58,7 +58,7 @@ fn shared_multi_table_fd_dedup_unified_cache_and_sharded_cat() {
         ],
         RowStoreConfig {
             direct_io: true,
-            cache_bytes: 16 * 1024,
+            max_cache_bytes: 16 * 1024,
         },
     )
     .unwrap();
@@ -117,7 +117,7 @@ fn shared_multi_table_fd_dedup_unified_cache_and_sharded_cat() {
     );
 
     pool.close();
-    assert!(pool.stats().closed);
+    assert!(pool.stats().is_closed);
     assert!(
         pool.gather_packed(0, &[0], &mut vec![0u8; rb], &[0])
             .is_err()
@@ -140,7 +140,7 @@ fn multi_field_packed_and_sharded_cat_gather() {
     write_multi_field_st(&p2, &[("b", &[4, 80], &b_bytes)]);
     let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
     let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
-    let cat = TensorSlice::cat(&[idx1.get("a").unwrap(), idx2.get("b").unwrap()], 0).unwrap();
+    let cat = FileSlice::cat(&[idx1.get("a").unwrap(), idx2.get("b").unwrap()], 0).unwrap();
 
     let pool = RowStore::new(
         vec![vec![cat, idx1.get("s").unwrap().clone()]],

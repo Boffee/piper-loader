@@ -158,8 +158,8 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
         offload_blocks=(shell.blocks,),
     )
 
-    # 1) Streaming mode (`vram_bytes=min_vram_bytes` pins embed+head resident, streams all 4 blocks).
-    assert loader.load(vram_bytes=loader.min_vram_bytes) is loader
+    # 1) Streaming mode (`max_vram_bytes=min_vram_bytes` keeps embed+head resident, streams all 4 blocks).
+    assert loader.load(max_vram_bytes=loader.min_vram_bytes) is loader
     assert loader.is_offloaded
     assert loader.num_resident_blocks == 0
     assert loader.num_streamed_blocks == 4
@@ -175,7 +175,7 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
 
     # 2) Full-VRAM all-resident mode + selective LoRA hot-swap (only dirty weights reload).
     loader.set_adapters([])
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert not loader.is_offloaded
     torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
 
@@ -240,7 +240,7 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
 
     shell = _MiniDit(dim=32, num_blocks=3)
     loader = ModelLoader(shell, idx, store=host, device=device, offload_blocks=(shell.blocks,))
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
 
     x_buf = torch.randn(2, 32, device=device)
     out_buf = torch.empty_like(x_buf)

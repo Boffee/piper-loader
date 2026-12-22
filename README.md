@@ -25,14 +25,14 @@ online LoRA hot-swapping for **Piper Engine**.
     `stream_rows()`, and `lookup_rows()` — read-only `nn.Module` weight loader
     supporting resident weights, whole-block offloading (`offload_blocks`),
     GPU-indexed slice offloading (`offload_slices`), and row-table offloading
-    (`offload_tables`) under a single `vram_bytes` budget. Supports live
-    re-sizing via `load(vram_bytes=...)`, `unload()`, `close()`, `set_adapters()`, compiled
+    (`offload_tables`) under a single `max_vram_bytes` budget. Supports live
+    re-sizing via `load(max_vram_bytes=...)`, `unload()`, `close()`, `set_adapters()`, compiled
     inner/block modules (`torch.compile(fullgraph=True)`), and CUDA/HIP Graph
     capture with zero hidden `nn.Module` hooks.
   - `StateCache` — read/write exclusive fixed-size GPU + `HostStore` cache for
     runtime inference state (e.g. KV cache entries, latent pages, recurrent
     states) supporting full-VRAM and GPU-driven offloaded execution,
-    `load(vram_bytes=...)`, `unload(preserve=...)`, `entry_bytes_for()`,
+    `load(max_vram_bytes=...)`, `unload(preserve=...)`, `entry_bytes_for()`,
     `allocate_buffer()`, `put()`, `fetch()`, `delete()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** integrates with
   `piper-kernels` `QuantizedWeight` transcoding and online multi-LoRA, delta,

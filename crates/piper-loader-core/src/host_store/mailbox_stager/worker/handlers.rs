@@ -1,4 +1,4 @@
-//! Per-target request preparation handlers (`IndexedWeights`, `ChunkedBatch`,
+//! Per-target request preparation handlers (`IndexedEntries`, `SegmentedBatch`,
 //! `RowTable`, `ExclusiveState`) and [`BounceBatch`] staging helper for the
 //! mailbox worker thread (zero GPU API calls).
 
@@ -88,7 +88,7 @@ impl BounceBatch {
     }
 }
 
-pub(super) fn prepare_indexed_weights<'a>(
+pub(super) fn prepare_indexed_entries<'a>(
     ctx: &RequestContext<'a, '_>,
     slab_entry_ids: &[Vec<EntryId>],
     slab_slot_bytes: &[usize],
@@ -98,12 +98,12 @@ pub(super) fn prepare_indexed_weights<'a>(
         (ctx.shared, ctx.slot, ctx.num_slabs, ctx.fetch_items);
     if !ctx.evict_items.is_empty() {
         return Err(LoaderError::InvalidArgument(
-            "IndexedWeights target does not support evict_items".into(),
+            "IndexedEntries target does not support evict_items".into(),
         ));
     }
     if num_slabs != slab_entry_ids.len() {
         return Err(LoaderError::InvalidArgument(format!(
-            "IndexedWeights num_slabs ({num_slabs}) != registered slabs ({})",
+            "IndexedEntries num_slabs ({num_slabs}) != registered slabs ({})",
             slab_entry_ids.len()
         )));
     }
@@ -118,7 +118,7 @@ pub(super) fn prepare_indexed_weights<'a>(
             let idx = raw_id as usize;
             if idx >= table.len() {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "IndexedWeights item_id {idx} out of bounds ({}) for slab {s}",
+                    "IndexedEntries item_id {idx} out of bounds ({}) for slab {s}",
                     table.len()
                 )));
             }
@@ -132,7 +132,7 @@ pub(super) fn prepare_indexed_weights<'a>(
             &shared.bounce_fetch,
             s,
             slot_bytes,
-            "IndexedWeights slot_bytes",
+            "IndexedEntries slot_bytes",
         )?;
 
         {
@@ -143,10 +143,10 @@ pub(super) fn prepare_indexed_weights<'a>(
                     continue;
                 }
                 let eid = table[raw_id as usize];
-                let entry_len = guard.entry_nbytes(eid)?;
+                let entry_len = guard.entry_bytes(eid)?;
                 if entry_len > slot_bytes {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "IndexedWeights EntryId {} len ({entry_len}) > slot_bytes ({slot_bytes})",
+                        "IndexedEntries EntryId {} len ({entry_len}) > slot_bytes ({slot_bytes})",
                         eid.0
                     )));
                 }
@@ -164,7 +164,7 @@ pub(super) fn prepare_indexed_weights<'a>(
                     && let Some(MailboxReadHit::MappedPinned { dev_ptr }) =
                         guard.lookup_mailbox_read(eid, entry_len, &batch_ids, true, true)?
                 {
-                    active.pin_entry(store, &mut guard, eid);
+                    active.lease_entry(store, &mut guard, eid);
                     slot.write_src_ptr(s, i, dev_ptr);
                 } else {
                     let dev_ptr =
@@ -182,36 +182,36 @@ pub(super) fn prepare_indexed_weights<'a>(
     Ok(())
 }
 
-pub(super) fn prepare_chunked_batch<'a>(
+pub(super) fn prepare_segmented_batch<'a>(
     ctx: &RequestContext<'a, '_>,
-    chunk_bytes: usize,
-    chunks: &[(EntryId, usize, usize)],
+    segment_bytes: usize,
+    segments: &[(EntryId, usize, usize)],
     active: &mut ActiveExchange<'a>,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_items) =
         (ctx.shared, ctx.slot, ctx.num_slabs, ctx.fetch_items);
     if !ctx.evict_items.is_empty() {
         return Err(LoaderError::InvalidArgument(
-            "ChunkedBatch target does not support evict_items".into(),
+            "SegmentedBatch target does not support evict_items".into(),
         ));
     }
     if num_slabs != 1 {
         return Err(LoaderError::InvalidArgument(format!(
-            "ChunkedBatch requires num_slabs == 1, got {num_slabs}"
+            "SegmentedBatch requires num_slabs == 1, got {num_slabs}"
         )));
     }
     let store = &shared.store;
     let mut batch = BounceBatch::new(
         &shared.bounce_fetch,
         0,
-        chunk_bytes,
-        "ChunkedBatch chunk_bytes",
+        segment_bytes,
+        "SegmentedBatch segment_bytes",
     )?;
 
     let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_items.len());
     for &raw_id in fetch_items {
         if raw_id >= 0
-            && let Some(&(eid, _, _)) = chunks.get(raw_id as usize)
+            && let Some(&(eid, _, _)) = segments.get(raw_id as usize)
             && !batch_ids.contains(&eid)
         {
             batch_ids.push(eid);
@@ -226,32 +226,33 @@ pub(super) fn prepare_chunked_batch<'a>(
                 continue;
             }
             let idx = raw_id as usize;
-            let &(eid, src_off, len) = chunks.get(idx).ok_or_else(|| {
+            let &(eid, src_off, len) = segments.get(idx).ok_or_else(|| {
                 LoaderError::InvalidArgument(format!(
-                    "ChunkedBatch chunk_id {idx} out of bounds ({})",
-                    chunks.len()
+                    "SegmentedBatch segment_id {idx} out of bounds ({})",
+                    segments.len()
                 ))
             })?;
-            if len > chunk_bytes {
+            if len > segment_bytes {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "ChunkedBatch chunk len ({len}) exceeds chunk_bytes ({chunk_bytes})"
+                    "SegmentedBatch segment len ({len}) exceeds segment_bytes ({segment_bytes})"
                 )));
             }
-            // Fast path: full chunk inside a mapped pinned entry at a 16B-aligned offset
+            // Fast path: full segment inside a mapped pinned entry at a 16B-aligned offset
             // streams 100% zero-copy; record logical access only at `src_off == 0` so a
-            // multi-chunk weight counts once (matching `read_ranges_gpu_api_free`).
-            if len == chunk_bytes && src_off.is_multiple_of(16) {
-                let entry_len = guard.entry_nbytes(eid)?;
+            // multi-segment entry counts once (matching `read_ranges_gpu_api_free`).
+            if len == segment_bytes && src_off.is_multiple_of(16) {
+                let entry_len = guard.entry_bytes(eid)?;
                 if src_off.checked_add(len).is_some_and(|end| end <= entry_len)
                     && let Some(MailboxReadHit::MappedPinned { dev_ptr }) =
                         guard.lookup_mailbox_read(eid, entry_len, &batch_ids, true, src_off == 0)?
                 {
-                    active.pin_entry(store, &mut guard, eid);
+                    active.lease_entry(store, &mut guard, eid);
                     slot.write_src_ptr(0, i, dev_ptr + src_off as u64);
                     continue;
                 }
             }
-            let dev_ptr = batch.push_range(&shared.bounce_fetch, eid, src_off, len, chunk_bytes)?;
+            let dev_ptr =
+                batch.push_range(&shared.bounce_fetch, eid, src_off, len, segment_bytes)?;
             slot.write_src_ptr(0, i, dev_ptr);
         }
         let retired = guard.take_retired_pageable();
@@ -455,7 +456,7 @@ pub(super) fn prepare_exclusive_state<'a>(
                 };
                 match guard.lookup_mailbox_read(eid, entry_bytes, &protect_ids, false, true)? {
                     Some(MailboxReadHit::MappedPinned { dev_ptr }) => {
-                        active.pin_entry(store, &mut guard, eid);
+                        active.lease_entry(store, &mut guard, eid);
                         slot.write_src_ptr(0, i, dev_ptr);
                     }
                     Some(MailboxReadHit::HostCopy { host_ptr }) => {
@@ -467,7 +468,7 @@ pub(super) fn prepare_exclusive_state<'a>(
                             )));
                         }
                         bounce_cursor += 1;
-                        active.pin_entry(store, &mut guard, eid);
+                        active.lease_entry(store, &mut guard, eid);
                         host_copies.push((host_ptr, dst_ptr, entry_bytes));
                         slot.write_src_ptr(0, i, dev_ptr);
                     }

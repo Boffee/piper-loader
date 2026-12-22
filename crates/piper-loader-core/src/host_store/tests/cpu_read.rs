@@ -40,7 +40,7 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     let mut gpu_dst2 = vec![0u8; SZ];
     // Put w_done (synced -> known complete) and w_inflight (still pending!) in pinned, cool both.
     let t_done = transfer_into(&store, w_done, &mut gpu_dst1, s, None).unwrap();
-    store.sync_ticket(None, t_done).unwrap();
+    store.sync_ticket(t_done, None).unwrap();
     let _t_inflight = transfer_into(&store, w_inflight, &mut gpu_dst2, s, None).unwrap();
     store.cool_entries(&[w_done, w_inflight]);
 
@@ -194,7 +194,7 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
             .unwrap()
     };
     assert_eq!(last_tk, 2);
-    store.sync_ticket(None, last_tk).unwrap();
+    store.sync_ticket(last_tk, None).unwrap();
     store.cool_entries(&[w0, w1]);
 
     let before = gpu.stats();
@@ -250,11 +250,11 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
     assert_eq!(store.stats().disk_reads, reads_before);
     assert_eq!(store.stats().num_pinned_entries, 2);
 
-    // 2. Shrinking `max_pinned_bytes` from 2*SZ -> SZ while an active `EntryReadPin` retains
+    // 2. Shrinking `max_pinned_bytes` from 2*SZ -> SZ while an active `EntryReadLease` retains
     //    the 2*SZ slab must NEVER allow new allocations to exceed `used_bytes <= max_pinned_bytes`.
     let pin = {
         let mut g = store.cache.lock();
-        EntryReadPin::acquire(&store.cache, &mut g, w2)
+        EntryReadLease::acquire(&store.cache, &mut g, w2)
     };
     store.set_budgets(SZ, 0).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1); // w3 evicted, w2 pinned by active reader
@@ -440,7 +440,7 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
     store.reserve_pinned_for(&[wa]);
 
     let before = gpu.stats();
-    let read_all_chunks = |wid: EntryId, expected: &[u8]| {
+    let read_all_chunks = |eid: EntryId, expected: &[u8]| {
         let mut buf = vec![0u8; SZ];
         for c in 0..3usize {
             buf.fill(0);
@@ -448,7 +448,7 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
                 .read_cpu_ranges(
                     &mut buf,
                     &[CpuReadRange {
-                        id: wid,
+                        id: eid,
                         src_offset: c * SZ,
                         dst_offset: 0,
                         len: SZ,

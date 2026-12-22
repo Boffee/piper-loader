@@ -25,7 +25,7 @@ use self::plan::{
 use crate::error::{LoaderError, Result};
 use crate::host_memory::align_up;
 use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
-use crate::safetensors::{FileFingerprint, SliceLayout, TensorSlice, open_regular_file};
+use crate::safetensors::{FileFingerprint, FileSlice, SliceLayout, open_regular_file};
 
 const MAX_CACHED_HANDLES: usize = 32;
 
@@ -455,7 +455,7 @@ impl DirectFileReader {
     }
 }
 
-impl TensorSlice {
+impl FileSlice {
     /// Read this slice's exact bytes into a new CPU buffer after verifying file identity.
     #[cfg(test)]
     pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
@@ -484,7 +484,7 @@ impl TensorSlice {
         let segs = self.segments.as_ref();
         if segs.is_empty() {
             return Err(LoaderError::InvalidArgument(
-                "empty TensorSlice segments".into(),
+                "empty FileSlice segments".into(),
             ));
         }
         let mut reads = Vec::with_capacity(segs.len());

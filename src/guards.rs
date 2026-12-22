@@ -98,7 +98,7 @@ impl PyDeviceSyncGuard {
 struct EntryGuardState {
     owned_ids: HashSet<u64>,
     pending_tickets: HashMap<u64, u64>,
-    pinned_targets: HashMap<usize, (u64, Py<PyAny>)>,
+    retained_targets: HashMap<usize, (u64, Py<PyAny>)>,
 }
 
 /// RAII teardown guard for `ModelLoader` that owns pending DMA ticket tracking
@@ -115,7 +115,7 @@ impl PyEntryGuard {
     fn sync_all_tickets(store: &HostStore, device_id: Option<i32>, tickets: &[u64]) -> bool {
         let mut all_ok = true;
         for &tk in tickets {
-            if store.sync_ticket(device_id, tk).is_err() {
+            if store.sync_ticket(tk, device_id).is_err() {
                 all_ok = false;
             }
         }
@@ -154,7 +154,7 @@ impl PyEntryGuard {
             match filter {
                 Some(req) => req
                     .into_iter()
-                    .filter(|wid| st.owned_ids.remove(wid))
+                    .filter(|entry_id| st.owned_ids.remove(entry_id))
                     .collect(),
                 None => st.owned_ids.drain().collect(),
             }
@@ -180,19 +180,22 @@ impl PyEntryGuard {
 
 impl Drop for PyEntryGuard {
     fn drop(&mut self) {
-        let (tickets, ids, pinned) = {
+        let (tickets, ids, retained) = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tickets: Vec<u64> = st.pending_tickets.drain().map(|(_, tk)| tk).collect();
             let ids: Vec<u64> = st.owned_ids.drain().collect();
-            let pinned: Vec<Py<PyAny>> =
-                st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect();
-            (tickets, ids, pinned)
+            let retained: Vec<Py<PyAny>> = st
+                .retained_targets
+                .drain()
+                .map(|(_, (_, obj))| obj)
+                .collect();
+            (tickets, ids, retained)
         };
         if tickets.is_empty() && ids.is_empty() {
-            drop(pinned);
+            drop(retained);
             return;
         }
 
@@ -211,18 +214,18 @@ impl Drop for PyEntryGuard {
             // both source pinned RAM (`HostStore`) and destination GPU buffers alive, and
             // skip unregistering entries that may still be in flight.
             std::mem::forget(Arc::clone(&self.store));
-            std::mem::forget(pinned);
+            std::mem::forget(retained);
             return;
         }
 
-        drop(pinned);
+        drop(retained);
         if !ids.is_empty() {
             let store = Arc::clone(&self.store);
             let (_, first_err) =
                 run_detached_if_attached(move || Self::unregister_ids(store.as_ref(), &ids));
             if first_err.is_some() {
                 // Tier-1 leak-over-UAF: unregister_entry failed a lease sync, so retain
-                // `HostStore` slabs rather than risking freeing memory under active DMA.
+                // `HostStore` chunks rather than risking freeing memory under active DMA.
                 std::mem::forget(Arc::clone(&self.store));
             }
         }
@@ -240,24 +243,24 @@ impl PyEntryGuard {
             state: Mutex::new(EntryGuardState {
                 owned_ids: HashSet::new(),
                 pending_tickets: HashMap::new(),
-                pinned_targets: HashMap::new(),
+                retained_targets: HashMap::new(),
             }),
         }
     }
 
-    fn track_wids(&self, wids: Vec<u64>) {
-        if wids.is_empty() {
+    fn track_entries(&self, entry_ids: Vec<u64>) {
+        if entry_ids.is_empty() {
             return;
         }
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.owned_ids.extend(wids);
+        st.owned_ids.extend(entry_ids);
     }
 
-    fn unregister_wids(&self, py: Python<'_>, wids: Vec<u64>) -> PyResult<()> {
-        self.unregister_selected(py, Some(wids))
+    fn unregister_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) -> PyResult<()> {
+        self.unregister_selected(py, Some(entry_ids))
     }
 
     fn unregister_all(&self, py: Python<'_>) -> PyResult<()> {
@@ -265,7 +268,7 @@ impl PyEntryGuard {
     }
 
     fn leak(&self) {
-        let (had_entries_or_tickets, pinned) = {
+        let (had_entries_or_tickets, retained) = {
             let mut st = self
                 .state
                 .lock()
@@ -273,16 +276,19 @@ impl PyEntryGuard {
             let had = !st.owned_ids.is_empty() || !st.pending_tickets.is_empty();
             st.owned_ids.clear();
             st.pending_tickets.clear();
-            let pinned: Vec<Py<PyAny>> =
-                st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect();
-            (had, pinned)
+            let retained: Vec<Py<PyAny>> = st
+                .retained_targets
+                .drain()
+                .map(|(_, (_, obj))| obj)
+                .collect();
+            (had, retained)
         };
-        if had_entries_or_tickets || !pinned.is_empty() {
+        if had_entries_or_tickets || !retained.is_empty() {
             // Tier-1 leak-over-UAF: GPU quiescence failed during explicit teardown, so disarm
             // `Drop` and retain `HostStore` + destination buffers rather than deadlocking on
-            // leaked `EntryReadPin`s or freeing memory under active GPU work.
+            // leaked `EntryReadLease`s or freeing memory under active GPU work.
             std::mem::forget(Arc::clone(&self.store));
-            std::mem::forget(pinned);
+            std::mem::forget(retained);
         }
     }
 
@@ -320,12 +326,12 @@ impl PyEntryGuard {
             }
             if watermark > 0 {
                 let completed_ptrs: Vec<usize> = st
-                    .pinned_targets
+                    .retained_targets
                     .iter()
                     .filter_map(|(&ptr, &(tk, _))| (tk <= watermark).then_some(ptr))
                     .collect();
                 for ptr in completed_ptrs {
-                    if let Some((_, obj)) = st.pinned_targets.remove(&ptr) {
+                    if let Some((_, obj)) = st.retained_targets.remove(&ptr) {
                         dropped.push(obj);
                     }
                 }
@@ -333,7 +339,7 @@ impl PyEntryGuard {
             if let Some(objs) = keep_alive {
                 for obj in objs {
                     let ptr = obj.as_ptr() as usize;
-                    match st.pinned_targets.get_mut(&ptr) {
+                    match st.retained_targets.get_mut(&ptr) {
                         Some((tk, _)) => {
                             if ticket > *tk {
                                 *tk = ticket;
@@ -341,7 +347,7 @@ impl PyEntryGuard {
                             dropped.push(obj);
                         }
                         None => {
-                            st.pinned_targets.insert(ptr, (ticket, obj));
+                            st.retained_targets.insert(ptr, (ticket, obj));
                         }
                     }
                 }
@@ -360,7 +366,10 @@ impl PyEntryGuard {
                 st.pending_tickets.remove(&stream);
             }
             if st.pending_tickets.is_empty() {
-                st.pinned_targets.drain().map(|(_, (_, obj))| obj).collect()
+                st.retained_targets
+                    .drain()
+                    .map(|(_, (_, obj))| obj)
+                    .collect()
             } else {
                 Vec::new()
             }

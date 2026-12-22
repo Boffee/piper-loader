@@ -54,21 +54,21 @@ def mailbox_vram_bytes(max_items: int, max_slabs: int) -> int:
     )
 
 
-def register_source(store: HostStore, src: WeightSource, owned_wids: list[int]) -> int:
-    """Register `FileSlice` (deduplicated) or CPU `Tensor` (tracked in `owned_wids`)."""
+def register_source(store: HostStore, src: WeightSource, owned_entry_ids: list[int]) -> int:
+    """Register `FileSlice` (deduplicated) or CPU `Tensor` (tracked in `owned_entry_ids`)."""
     if isinstance(src, FileSlice):
         return store._register_cached_file(src)
-    wid = store._register(src)
-    owned_wids.append(wid)
-    return wid
+    entry_id = store._register(src)
+    owned_entry_ids.append(entry_id)
+    return entry_id
 
 
-def unregister_wids(store: HostStore, wids: Iterable[int]) -> None:
+def unregister_entries(store: HostStore, entry_ids: Iterable[int]) -> None:
     """Best-effort unregister every unguarded `entry_id`, re-raising the first exception."""
     first_err: BaseException | None = None
-    for wid in wids:
+    for entry_id in entry_ids:
         try:
-            store._unregister(wid)
+            store._unregister(entry_id)
         except BaseException as exc:
             if first_err is None:
                 first_err = exc
@@ -78,7 +78,7 @@ def unregister_wids(store: HostStore, wids: Iterable[int]) -> None:
 
 def transfer_tensors(
     store: HostStore,
-    wids: Sequence[int],
+    entry_ids: Sequence[int],
     bufs: Sequence[torch.Tensor],
     *,
     device: torch.device,
@@ -87,15 +87,15 @@ def transfer_tensors(
     stage_fn: StageBatchFn | None = None,
     on_ticket: OnTicketFn | None = None,
 ) -> int:
-    """Transfer `wids` into `bufs` via MailboxStager, CPU host read, or batched GPU DMA."""
-    if not wids:
+    """Transfer `entry_ids` into `bufs` via MailboxStager, CPU host read, or batched GPU DMA."""
+    if not entry_ids:
         return 0
     if stage_fn is not None:
-        stage_fn(wids, bufs, stream)
+        stage_fn(entry_ids, bufs, stream)
         return 0
     if device.type == "cpu" and store.runtime.backend != "fake":
-        for wid, buf in zip(wids, bufs, strict=True):
-            actual = store._raw.entry_nbytes(wid)
+        for entry_id, buf in zip(entry_ids, bufs, strict=True):
+            actual = store._raw.entry_bytes(entry_id)
             if actual != int(buf.nbytes):
                 raise ValueError(
                     f"Registered entry size ({actual}B) does not match destination buffer "
@@ -103,11 +103,11 @@ def transfer_tensors(
                 )
             if actual > 0:
                 buf.zero_()
-                store._read_cpu_region((wid,), buf, (0,))
+                store._read_cpu_region((entry_id,), buf, (0,))
         return 0
     resolved_ptrs = ptrs if ptrs is not None else [int(b.data_ptr()) for b in bufs]
     ticket = store._transfer_batch_to_gpu(
-        wids,
+        entry_ids,
         resolved_ptrs,
         stream=stream,
         device=device,
@@ -119,7 +119,7 @@ def transfer_tensors(
 
 def transfer_tensors_sync(
     store: HostStore,
-    wids: Sequence[int],
+    entry_ids: Sequence[int],
     bufs: Sequence[torch.Tensor],
     *,
     device: torch.device,
@@ -129,7 +129,7 @@ def transfer_tensors_sync(
     """Step-boundary synchronous H2D transfer (completes DMA ticket and syncs CUDA stream)."""
     ticket = transfer_tensors(
         store,
-        wids,
+        entry_ids,
         bufs,
         device=device,
         stream=stream,
@@ -199,7 +199,7 @@ class MailboxHandle:
         num_slots: int = 2,
         max_items: int = 64,
         max_slabs: int = 1,
-        slab_max_bytes: Sequence[int],
+        max_slab_bytes: Sequence[int],
         max_bounce_items: int | None = None,
         enable_evict: bool = False,
         guard: EntryGuard | None = None,
@@ -235,7 +235,7 @@ class MailboxHandle:
                         num_slots,
                         self.max_items,
                         self.max_slabs,
-                        list(slab_max_bytes),
+                        list(max_slab_bytes),
                         resolved_bounce,
                         enable_evict,
                         dev_id,
@@ -272,7 +272,7 @@ class MailboxHandle:
                 num_slots,
                 self.max_items,
                 self.max_slabs,
-                list(slab_max_bytes),
+                list(max_slab_bytes),
                 resolved_bounce,
                 enable_evict,
                 0,
@@ -339,51 +339,51 @@ class MailboxHandle:
         if stager is None:
             return
         ids_list = [int(x) for x in ids_i32.tolist()]
-        slab_widths = [int(s.shape[1]) for s in slabs]
+        slab_bytes = [int(s.shape[1]) for s in slabs]
         slab_bases = [int(s.data_ptr()) for s in slabs]
         for off in range(0, num_items, self.max_items):
             cnt = min(self.max_items, num_items - off)
             dst_ptrs = [
                 [base + (off + k) * width for k in range(cnt)]
-                for base, width in zip(slab_bases, slab_widths, strict=True)
+                for base, width in zip(slab_bases, slab_bytes, strict=True)
             ]
             stager.simulate_gpu_exchange(
                 tag,
                 ids_list[off : off + cnt],
                 [],
                 (0, 0, 0, 0),
-                slab_widths,
+                slab_bytes,
                 dst_ptrs,
                 [],
             )
 
-    def fetch_chunked_tensor(
+    def fetch_segmented_tensor(
         self,
-        wid: int,
+        entry_id: int,
         buf: torch.Tensor,
-        chunk_bytes: int,
+        segment_bytes: int,
         *,
         keep_alive: Sequence[object] = (),
     ) -> None:
-        """Stage a full tensor `buf` from `wid` in `chunk_bytes` chunks (live CUDA or fake CPU)."""
-        nbytes = int(buf.nbytes)
-        if nbytes == 0:
+        """Stage a full tensor `buf` from `entry_id` in `segment_bytes` segments (live CUDA or fake CPU)."""
+        total_bytes = int(buf.nbytes)
+        if total_bytes == 0:
             return
         u8 = buf.reshape(-1).view(torch.uint8)
-        full_chunks, rem = divmod(nbytes, chunk_bytes)
+        full_segments, rem = divmod(total_bytes, segment_bytes)
         stager = self._stager
-        if full_chunks > 0:
-            slab = u8[: full_chunks * chunk_bytes].reshape(full_chunks, chunk_bytes)
-            fetch_ids = torch.arange(full_chunks, dtype=torch.int32, device=self.device)
-            chunks = [(wid, c * chunk_bytes, chunk_bytes) for c in range(full_chunks)]
+        if full_segments > 0:
+            slab = u8[: full_segments * segment_bytes].reshape(full_segments, segment_bytes)
+            fetch_ids = torch.arange(full_segments, dtype=torch.int32, device=self.device)
+            segments = [(entry_id, c * segment_bytes, segment_bytes) for c in range(full_segments)]
             tag = (
-                stager.register_chunked_batch(chunk_bytes, chunks, (buf, slab, *keep_alive))
+                stager.register_segmented_batch(segment_bytes, segments, (buf, slab, *keep_alive))
                 if stager is not None
                 else 0
             )
-            self.fetch_slabs((slab,), fetch_ids, full_chunks, tag, keep_alive=(buf, slab, *keep_alive))
+            self.fetch_slabs((slab,), fetch_ids, full_segments, tag, keep_alive=(buf, slab, *keep_alive))
         if rem > 0:
-            src_off = full_chunks * chunk_bytes
+            src_off = full_segments * segment_bytes
             fetch_id = torch.zeros((1,), dtype=torch.int32, device=self.device)
             padded = rem if rem % 4 == 0 else align_up(rem, 16)
             tail_slab = (
@@ -392,8 +392,8 @@ class MailboxHandle:
                 else torch.empty((1, padded), dtype=torch.uint8, device=self.device)
             )
             tag = (
-                stager.register_chunked_batch(
-                    padded, [(wid, src_off, rem)], (buf, tail_slab, *keep_alive)
+                stager.register_segmented_batch(
+                    padded, [(entry_id, src_off, rem)], (buf, tail_slab, *keep_alive)
                 )
                 if stager is not None
                 else 0
@@ -410,7 +410,7 @@ class MailboxHandle:
             if stager is not None:
                 stager.close()
         except BaseException:
-            # Tier-1 leak-over-UAF: MailboxStager::close() leaked EntryReadPins on GPU sync
+            # Tier-1 leak-over-UAF: MailboxStager::close() leaked EntryReadLeases on GPU sync
             # failure, so poison EntryGuard immediately to prevent future unregister deadlocks.
             if self._guard is not None:
                 self._guard.leak()

@@ -129,7 +129,7 @@ def test_gpu_torch_compile_fullgraph_dynamic_zero_recompiles_on_ping_pong(
         device=device,
         offload_blocks=(shell.blocks,),
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)  # 2 ping-pong slots shared across 4 blocks!
+    loader.load(max_vram_bytes=loader.min_vram_bytes)  # 2 ping-pong slots shared across 4 blocks!
 
     compile_counts = [0] * 4
 
@@ -215,8 +215,8 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         loader1 = ModelLoader(
             m1, idx, store=host, device=d1, offload_blocks=(m1.double_blocks, m1.single_blocks)
         )
-        loader0.load(vram_bytes=None)
-        loader1.load(vram_bytes=loader1.min_vram_bytes)
+        loader0.load(max_vram_bytes=None)
+        loader1.load(max_vram_bytes=loader1.min_vram_bytes)
         assert torch.cuda.current_device() == 0
         assert not loader0.is_offloaded and loader1.is_offloaded
         assert m0.embed.weight.device == d0 and m1.embed.weight.device == d1
@@ -241,7 +241,7 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         torch.testing.assert_close(y0_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(y1_lora.cpu(), expected_lora, rtol=1e-4, atol=1e-4)
 
-        loader1.load(vram_bytes=None)
+        loader1.load(max_vram_bytes=None)
         assert not loader1.is_offloaded and torch.cuda.current_device() == 0
         loader0.unload()
         loader1.unload()
@@ -266,7 +266,7 @@ def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) 
     loader = ModelLoader(
         shell, idx, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=2
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
 
     x = torch.randn(4, dim)
@@ -303,7 +303,7 @@ def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) 
         with torch.device("meta"):
             shell2 = _ThreeBlockLinear(in_f=dim, rows=dim)
         ldr2 = ModelLoader(shell2, idx, store=host, device="cpu", offload_blocks=(shell2.blocks,))
-        ldr2.load(vram_bytes=ldr2.min_vram_bytes)
+        ldr2.load(max_vram_bytes=ldr2.min_vram_bytes)
         rt._raw.fake_set_capturing(True)
         h2 = x
         for blk in stream_blocks(shell2.blocks, ldr2):
@@ -379,7 +379,7 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
     loader = ModelLoader(
         shell, idx_a, store=host, device="cuda:0", offload_blocks=(shell.blocks,), num_block_buffers=2
     )
-    loader.load(vram_bytes=loader.min_vram_bytes + (dim * dim * 4))
+    loader.load(max_vram_bytes=loader.min_vram_bytes + (dim * dim * 4))
     assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 3
 
     x_gpu, out_gpu = torch.randn((4, dim), dtype=torch.float32, device="cuda:0"), torch.empty((4, dim), device="cuda:0")
@@ -467,7 +467,7 @@ def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path
         offload_tables=[layer.ple for layer in shell.layers],
         num_block_buffers=1,
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     ids = torch.tensor([1, 7, 19, 31], dtype=torch.int64)
 
     got_list = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
@@ -502,7 +502,7 @@ def test_model_loader_unload_after_close_and_resident_capture_bounce_fallback(tm
     with ModelLoader(
         s1, idx, store=host, device="cpu", offload_blocks=(s1.layers,), offload_tables=[s1.layers[0].ple]
     ) as ldr1:
-        ldr1.load(vram_bytes=ldr1.min_vram_bytes)
+        ldr1.load(max_vram_bytes=ldr1.min_vram_bytes)
         ldr1.close()
     assert ldr1.is_closed and not ldr1.is_loaded
     ldr1.unload()
@@ -512,7 +512,7 @@ def test_model_loader_unload_after_close_and_resident_capture_bounce_fallback(tm
         with torch.device("meta"):
             s3 = _HybridPleModel(n_layers=2, dim=64, vocab=16)
         ldr3 = ModelLoader(s3, idx, store=host, device="cpu", offload_blocks=(s3.layers,))
-        ldr3.load(vram_bytes=ldr3.min_vram_bytes)
+        ldr3.load(max_vram_bytes=ldr3.min_vram_bytes)
         rt._raw.fake_set_capturing(True)
         with use_block(s3.stem, ldr3):
             _ = s3.stem(torch.randn(1, 64))
@@ -540,7 +540,7 @@ def test_live_gpu_model_loader_no_false_hits_after_replay_or_set_adapters(tmp_pa
     loader = ModelLoader(
         shell, idx, store=host, device="cuda:0", offload_blocks=(shell.blocks,), num_block_buffers=2
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     x_gpu, out_gpu = torch.randn((2, dim), device="cuda:0"), torch.empty((2, dim), device="cuda:0")
     ref_gpu = ref.cuda()
     graph = _capture_stream_graph(shell, loader, x_gpu, out_gpu)
@@ -588,7 +588,7 @@ def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_reco
     loader = ModelLoader(
         shell, idx, store=host, device="cuda:0", offload_blocks=(shell.blocks,), num_block_buffers=2
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     x_gpu, out_gpu = torch.randn((2, dim), device="cuda:0"), torch.empty((2, dim), device="cuda:0")
     ref_gpu = ref.cuda()
 
@@ -656,7 +656,7 @@ def test_live_gpu_offload_slices_auto_pinned_reserve_and_host_node_caching(tmp_p
     loader = ModelLoader(
         exp_mod, exp_idx, store=store, device="cuda:0", offload_slices=(exp_mod,), max_active_slices=1
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     # 4 slices × 4096 B = 16384 B pre-reserved BEFORE any slice is streamed!
     assert store.stats.pinned_reserved_bytes == 4 * 4096
 
@@ -702,7 +702,7 @@ def test_live_gpu_captured_stream_blocks_caches_large_weights_over_4mib(tmp_path
         model.blocks = nn.ModuleList([nn.Linear(1280, 1280, bias=False) for _ in range(4)])
 
     loader = ModelLoader(model, idx, store=store, device="cuda:0", offload_blocks=model.blocks)
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.num_resident_blocks == 0
     assert store.stats.pinned_reserved_bytes >= 25 * 1024 * 1024
 
@@ -769,7 +769,7 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
         mb.blocks = nn.ModuleList([nn.Linear(768, 768, bias=False) for _ in range(4)])
 
     la = ModelLoader(ma, idx_a, store=store, device="cuda:0", offload_blocks=ma.blocks)
-    la.load(vram_bytes=la.min_vram_bytes)
+    la.load(max_vram_bytes=la.min_vram_bytes)
     xa = torch.randn(1, 768, device="cuda:0")
     for _ in range(3):
         for blk in stream_blocks(ma.blocks, la):
@@ -779,7 +779,7 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
 
     # Model B loads offloaded on dev_b: must pre-reserve slabs on top of active Model A!
     lb = ModelLoader(mb, idx_b, store=store, device=dev_b, offload_blocks=mb.blocks)
-    lb.load(vram_bytes=lb.min_vram_bytes)
+    lb.load(max_vram_bytes=lb.min_vram_bytes)
     assert store.stats.pinned_reserved_bytes >= 18 * 1024 * 1024
 
     xb = torch.randn(1, 768, device=dev_b)

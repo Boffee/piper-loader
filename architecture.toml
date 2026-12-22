@@ -94,7 +94,7 @@ deps = ["ffi_core", "py_host_store", "py_staging"]
 paths = ["src/piper_loader/_blocks.py", "src/piper_loader/_block_stream.py"]
 layer = "python_engines"
 tier = 2
-owns = "Resident and whole-block GPU streaming pool with prefetch and graph capture"
+owns = "Resident and whole-block GPU streaming engine with prefetch and graph capture"
 deps = [
     "py_adapters_impl",
     "py_checkpoint",
@@ -112,14 +112,14 @@ paths = [
 ]
 layer = "python_engines"
 tier = 2
-owns = "GPU-indexed EWMA slice offload pool over SlotDirectory and HostMailbox"
+owns = "GPU-indexed EWMA slice loader over SlotDirectory and HostMailbox"
 deps = ["py_checkpoint", "py_host_store", "py_packing", "py_staging"]
 
 [components.py_tables]
 paths = ["src/piper_loader/_tables.py", "src/piper_loader/_table_ops.py"]
 layer = "python_engines"
 tier = 2
-owns = "Unified row-table pool over Rust RowStore and HostMailbox"
+owns = "Unified row-table loader over Rust RowStore and HostMailbox"
 deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing", "py_quantized", "py_staging"]
 
 [components.py_adapters_impl]
@@ -247,7 +247,7 @@ deps = [
 path = "crates/piper-loader-core/src/direct_io"
 layer = "rust_io"
 tier = 1
-owns = "O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and TensorSlice byte reads"
+owns = "O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and FileSlice byte reads"
 deps = ["rust_error", "rust_host_memory", "rust_io_pool", "rust_safetensors"]
 
 [components.rust_io_pool]
@@ -263,7 +263,7 @@ deps = ["rust_error", "rust_host_memory"]
 path = "crates/piper-loader-core/src/safetensors"
 layer = "rust_primitives"
 tier = 1
-owns = "Handle-free .safetensors parsing, bounds/depth/symlink checks, FileFingerprint, and TensorSlice algebra"
+owns = "Handle-free .safetensors parsing, bounds/depth/symlink checks, FileFingerprint, and FileSlice algebra"
 deps = ["rust_error"]
 
 [components.rust_ticket_ring]

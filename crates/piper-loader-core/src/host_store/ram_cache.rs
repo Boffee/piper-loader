@@ -1,5 +1,5 @@
-//! Layer 2: Pure host RAM cache state machine (`RamCache`) and RAII reader pin
-//! (`EntryReadPin`).
+//! Layer 2: Pure host RAM cache state machine (`RamCache`) and RAII read lease
+//! (`EntryReadLease`).
 //!
 //! Enforces strict layer purity via Rust visibility: `chunk_arena` is a private
 //! submodule owned exclusively here, and `RamCache` never performs file I/O,
@@ -41,7 +41,7 @@ use crate::gpu_ffi::StreamHandle;
 use crate::host_memory::{AlignedRegion, checked_align_span};
 use crate::ticket_ring::TicketRing;
 
-/// Step outcome for `RamCache` mutations that may require pinning a new slab outside `cache.lock()`.
+/// Step outcome for `RamCache` mutations that may require pinning a new chunk outside `cache.lock()`.
 pub(super) enum CacheStep<T> {
     Done(T),
     NeedPinnedChunk(usize),
@@ -54,7 +54,7 @@ pub(super) enum RamTier {
 }
 
 /// Raw host pointer returned by a `RamCache` lookup before pairing with an
-/// `EntryReadPin` inside the same lock acquisition.
+/// `EntryReadLease` inside the same lock acquisition.
 #[derive(Clone, Copy)]
 pub(super) enum CachedHitPtr {
     Pinned(*const u8),
@@ -155,8 +155,8 @@ impl CachedEntry {
     }
 }
 
-/// One RAM tier (`pinned` or `pageable`): raw slab arena, lazy LRU queue, and
-/// tier-owned retired empty slabs (keeping pinned/pageable retirement structurally disjoint).
+/// One RAM tier (`pinned` or `pageable`): raw chunk arena, lazy LRU queue, and
+/// tier-owned retired empty chunks (keeping pinned/pageable retirement structurally disjoint).
 struct TierCache {
     arena: ChunkArena,
     lru: VecDeque<(EntryId, u64)>,
@@ -196,19 +196,19 @@ impl TierCache {
     }
 }
 
-/// RAII pin keeping a cached pinned or pageable span alive while reading or
+/// RAII read lease keeping a cached pinned or pageable span alive while reading or
 /// submitting an H2D DMA outside `HostStore.cache`.
 ///
-/// `EntryReadPin::acquire` is the sole `active_readers += 1` site for reads;
+/// `EntryReadLease::acquire` is the sole `active_readers += 1` site for reads;
 /// `release_locked` and `Drop` are the corresponding decrements.
-pub(super) struct EntryReadPin<'a> {
+pub(super) struct EntryReadLease<'a> {
     cache: &'a Mutex<RamCache>,
     id: EntryId,
     released: bool,
 }
 
-impl<'a> EntryReadPin<'a> {
-    /// Increment `active_readers` on `id` while holding `cache` and return its RAII pin.
+impl<'a> EntryReadLease<'a> {
+    /// Increment `active_readers` on `id` while holding `cache` and return its RAII read lease.
     pub(super) fn acquire(cache: &'a Mutex<RamCache>, guard: &mut RamCache, id: EntryId) -> Self {
         guard.acquire_reader(id);
         Self {
@@ -224,7 +224,7 @@ impl<'a> EntryReadPin<'a> {
     }
 }
 
-impl Drop for EntryReadPin<'_> {
+impl Drop for EntryReadLease<'_> {
     fn drop(&mut self) {
         if !self.released {
             let mut guard = self.cache.lock();
@@ -317,20 +317,20 @@ impl RamCache {
         self.pinned.arena.reset_growth_ceiling();
     }
 
-    /// Install an externally pinned slab, returning `Some(region)` if budget shrank concurrently.
+    /// Install an externally pinned chunk, returning `Some(region)` if budget shrank concurrently.
     pub(super) fn install_pinned_chunk(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
         self.pinned.arena.install_chunk(region)
     }
 
-    /// Take all detached empty slabs (pinned + pageable) to drop strictly outside `cache.lock()`.
+    /// Take all detached empty chunks (pinned + pageable) to drop strictly outside `cache.lock()`.
     pub(super) fn take_retired_chunks(&mut self) -> Vec<AlignedRegion> {
         let mut out = std::mem::take(&mut self.pinned.retired);
         out.append(&mut self.pageable.retired);
         out
     }
 
-    /// Take only detached pageable empty slabs (structurally guaranteed never to hold pinned
-    /// slabs, so mailbox workers can never trigger `host_unregister`).
+    /// Take only detached pageable empty chunks (structurally guaranteed never to hold pinned
+    /// chunks, so mailbox workers can never trigger `host_unregister`).
     pub(super) fn take_retired_pageable(&mut self) -> Vec<AlignedRegion> {
         std::mem::take(&mut self.pageable.retired)
     }
@@ -367,7 +367,7 @@ impl RamCache {
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown EntryId {}", id.0)))
     }
 
-    pub(super) fn entry_nbytes(&self, id: EntryId) -> Result<usize> {
+    pub(super) fn entry_bytes(&self, id: EntryId) -> Result<usize> {
         self.registry
             .get(&id)
             .map(RegisteredEntry::nbytes)
@@ -516,11 +516,11 @@ impl RamCache {
         let entry = self
             .cached
             .get_mut(&id)
-            .expect("EntryReadPin::acquire called for uncached EntryId");
+            .expect("EntryReadLease::acquire called for uncached EntryId");
         entry.active_readers = entry
             .active_readers
             .checked_add(1)
-            .expect("EntryReadPin active_readers overflow");
+            .expect("EntryReadLease active_readers overflow");
     }
 
     fn release_reader(&mut self, id: EntryId) {

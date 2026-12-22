@@ -9,7 +9,7 @@ use super::HostStore;
 use super::cpu_read::CpuReadMode;
 use super::entry::{EntryBacking, EntryId, RegisteredEntry};
 use super::io_ring::{IoBufferRing, StreamSyncGuard, h2d_pageable_and_sync};
-use super::ram_cache::{CacheStep, CachedHitPtr, EntryReadPin};
+use super::ram_cache::{CacheStep, CachedHitPtr, EntryReadLease};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, StreamHandle, validate_gpu_range};
 use crate::host_memory::SPAN_ALIGNMENT;
@@ -22,19 +22,19 @@ pub(super) const MAX_GPU_COALESCE_GAP: usize = 64 * 1024;
 /// `DeviceGuard`, and one `TicketRing::stamp` during batched H2D transfers.
 pub(super) const MAX_PINNED_DMA_BATCH: usize = 64;
 
-/// One pinned host -> GPU copy descriptor guarded by a live `EntryReadPin`.
+/// One pinned host -> GPU copy descriptor guarded by a live `EntryReadLease`.
 #[derive(Clone, Copy)]
 struct PinnedCopy {
     id: EntryId,
-    dst_gpu: usize,
+    dst_gpu_ptr: usize,
     src_host: *const u8,
-    nbytes: usize,
+    size_bytes: usize,
 }
 
-/// Cache lookup outcome with RAII read pin keeping the backing host span live.
+/// Cache lookup outcome with RAII read lease keeping the backing host span live.
 enum CachedHit<'a> {
-    Pinned(PinnedCopy, EntryReadPin<'a>),
-    Pageable(*const u8, EntryReadPin<'a>),
+    Pinned(PinnedCopy, EntryReadLease<'a>),
+    Pageable(*const u8, EntryReadLease<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -46,34 +46,34 @@ struct ResolvedGpuItem {
 }
 
 impl HostStore {
-    /// Transfer `entry_id` asynchronously into GPU address `dst_gpu` on `stream`.
+    /// Transfer `entry_id` asynchronously into GPU address `dst_gpu_ptr` on `stream`.
     ///
     /// # Safety
-    /// `dst_gpu` must be a valid writable GPU buffer of at least `entry_nbytes(id)` bytes
+    /// `dst_gpu_ptr` must be a valid writable GPU buffer of at least `entry_bytes(id)` bytes
     /// on `device_id` (or the active device when `device_id` is `None`) until the returned
     /// ticket completes, and `stream` must belong to that device.
     #[cfg(test)]
     pub(super) unsafe fn transfer_to_gpu(
         &self,
         id: EntryId,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         device_id: Option<i32>,
     ) -> Result<u64> {
         let ticket_ring = self.ticket_ring(device_id)?;
-        // SAFETY: `[dst_gpu .. dst_gpu + entry_nbytes(id))` and `stream` belong to `device_id`
+        // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + entry_bytes(id))` and `stream` belong to `device_id`
         // until the returned ticket completes per caller contract.
-        unsafe { self.transfer_to_gpu_with_ring(id, dst_gpu, stream, &ticket_ring) }
+        unsafe { self.transfer_to_gpu_with_ring(id, dst_gpu_ptr, stream, &ticket_ring) }
     }
 
-    /// Enqueue GPU transfers for every `(entry_id, dst_gpu)` pair in one call,
+    /// Enqueue GPU transfers for every `(entry_id, dst_gpu_ptr)` pair in one call,
     /// batching consecutive pinned hits under shared `TicketRing` stamps.
     ///
     /// If any item fails after earlier items were enqueued on `stream`, synchronizes
     /// `stream` before returning `Err` so callers may safely free destination buffers.
     ///
     /// # Safety
-    /// Each `dst_gpu_ptrs[i]` must be a valid writable GPU buffer for `entry_nbytes(id)` bytes
+    /// Each `dst_gpu_ptrs[i]` must be a valid writable GPU buffer for `entry_bytes(id)` bytes
     /// on `device_id` (or the active device when `device_id` is `None`) until the returned
     /// ticket completes, and `stream` must belong to that device.
     pub unsafe fn transfer_batch_to_gpu(
@@ -100,39 +100,40 @@ impl HostStore {
         let mut i = 0usize;
         while i < entry_ids.len() {
             let mut copies: Vec<PinnedCopy> = Vec::new();
-            let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
+            let mut leases: Vec<EntryReadLease<'_>> = Vec::new();
             {
                 let mut guard = self.cache.lock();
                 let limit = (i + MAX_PINNED_DMA_BATCH).min(entry_ids.len());
-                for (&eid, &dst_gpu) in entry_ids[i..limit].iter().zip(&dst_gpu_ptrs[i..limit]) {
-                    let Ok(nbytes) = guard.entry_nbytes(eid) else {
+                for (&eid, &dst_gpu_ptr) in entry_ids[i..limit].iter().zip(&dst_gpu_ptrs[i..limit])
+                {
+                    let Ok(size_bytes) = guard.entry_bytes(eid) else {
                         break;
                     };
-                    if nbytes == 0 || validate_gpu_range(dst_gpu, nbytes).is_err() {
+                    if size_bytes == 0 || validate_gpu_range(dst_gpu_ptr, size_bytes).is_err() {
                         break;
                     }
-                    let Some(src_host) = guard.lookup_pinned_hit(eid, nbytes) else {
+                    let Some(src_host) = guard.lookup_pinned_hit(eid, size_bytes) else {
                         break;
                     };
-                    // Reserve before constructing `EntryReadPin` so an allocation failure
-                    // cannot drop a live pin while `guard` is held.
-                    pins.reserve(1);
+                    // Reserve before constructing `EntryReadLease` so an allocation failure
+                    // cannot drop a live lease while `guard` is held.
+                    leases.reserve(1);
                     copies.reserve(1);
-                    pins.push(EntryReadPin::acquire(&self.cache, &mut guard, eid));
+                    leases.push(EntryReadLease::acquire(&self.cache, &mut guard, eid));
                     copies.push(PinnedCopy {
                         id: eid,
-                        dst_gpu,
+                        dst_gpu_ptr,
                         src_host,
-                        nbytes,
+                        size_bytes,
                     });
                 }
             }
             if !copies.is_empty() {
                 let count = copies.len();
                 // SAFETY: Every `PinnedCopy` passed `validate_gpu_range`, targets caller's
-                // valid GPU buffer, and is protected by a matching `EntryReadPin` in `pins`.
+                // valid GPU buffer, and is protected by a matching `EntryReadLease` in `leases`.
                 let t =
-                    unsafe { self.submit_pinned_h2d_batch(&copies, pins, stream, &ticket_ring)? };
+                    unsafe { self.submit_pinned_h2d_batch(&copies, leases, stream, &ticket_ring)? };
                 if t != 0 {
                     sync_guard.arm();
                     last_ticket = last_ticket.max(t);
@@ -156,16 +157,16 @@ impl HostStore {
     }
 
     /// Transfer `(entry_id, byte_offset)` targets into a caller-owned contiguous GPU
-    /// allocation `[dst_gpu .. dst_gpu + dst_nbytes)`.
+    /// allocation `[dst_gpu_ptr .. dst_gpu_ptr + dst_bytes)`.
     ///
     /// # Safety
-    /// `[dst_gpu .. dst_gpu + dst_nbytes)` must be a valid, exclusively writable
+    /// `[dst_gpu_ptr .. dst_gpu_ptr + dst_bytes)` must be a valid, exclusively writable
     /// GPU allocation on `device_id` (or the active device when `device_id` is `None`)
     /// until the returned ticket completes, and `stream` must belong to that device.
     pub unsafe fn transfer_region_to_gpu(
         &self,
-        dst_gpu: usize,
-        dst_nbytes: usize,
+        dst_gpu_ptr: usize,
+        dst_bytes: usize,
         targets: &[(EntryId, usize)],
         stream: StreamHandle,
         device_id: Option<i32>,
@@ -174,11 +175,11 @@ impl HostStore {
         if targets.is_empty() {
             return Ok(0);
         }
-        let resolved = self.resolve_sorted_gpu_targets(dst_nbytes, targets)?;
+        let resolved = self.resolve_sorted_gpu_targets(dst_bytes, targets)?;
         if resolved.is_empty() {
             return Ok(0);
         }
-        validate_gpu_range(dst_gpu, dst_nbytes)?;
+        validate_gpu_range(dst_gpu_ptr, dst_bytes)?;
         let ticket_ring = self.ticket_ring(Some(dev))?;
 
         let mut sync_guard = StreamSyncGuard::new(&ticket_ring, stream);
@@ -210,7 +211,7 @@ impl HostStore {
                 let t = unsafe {
                     self.transfer_pinned_region_run(
                         &resolved[i..j],
-                        dst_gpu,
+                        dst_gpu_ptr,
                         stream,
                         &ticket_ring,
                         &mut sync_guard,
@@ -221,12 +222,12 @@ impl HostStore {
                 continue;
             }
             if first.nbytes > chunk_cap {
-                // SAFETY: `[dst_gpu + first.offset .. +first.nbytes)` lies within
+                // SAFETY: `[dst_gpu_ptr + first.offset .. +first.nbytes)` lies within
                 // caller's verified GPU region and is non-overlapping.
                 let t = unsafe {
                     self.transfer_to_gpu_with_ring(
                         first.id,
-                        dst_gpu + first.offset,
+                        dst_gpu_ptr + first.offset,
                         stream,
                         &ticket_ring,
                     )?
@@ -263,14 +264,14 @@ impl HostStore {
                 rel_targets.push((it.id, it.offset - batch_base));
             }
 
-            // SAFETY: `[dst_gpu + batch_base .. +batch_len)` lies inside caller's
+            // SAFETY: `[dst_gpu_ptr + batch_base .. +batch_len)` lies inside caller's
             // verified GPU region.
             let ticket = unsafe {
                 self.stage_chunk_to_gpu(
                     bounce.as_deref(),
                     &mut pageable_buf,
                     batch_len,
-                    dst_gpu + batch_base,
+                    dst_gpu_ptr + batch_base,
                     stream,
                     &ticket_ring,
                     |buf| {
@@ -323,25 +324,25 @@ impl HostStore {
     unsafe fn transfer_to_gpu_with_ring(
         &self,
         id: EntryId,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
         let reg = {
             let mut guard = self.cache.lock();
             let reg = guard.get_backing(id)?;
-            let nbytes = reg.nbytes();
-            if nbytes == 0 {
+            let size_bytes = reg.nbytes();
+            if size_bytes == 0 {
                 return Ok(0);
             }
-            validate_gpu_range(dst_gpu, nbytes)?;
-            guard.record_access(id, nbytes);
+            validate_gpu_range(dst_gpu_ptr, size_bytes)?;
+            guard.record_access(id, size_bytes);
             reg
         };
-        let nbytes = reg.nbytes();
-        // SAFETY: Caller guarantees `[dst_gpu .. dst_gpu + nbytes)` is a valid GPU allocation.
+        let size_bytes = reg.nbytes();
+        // SAFETY: Caller guarantees `[dst_gpu_ptr .. dst_gpu_ptr + size_bytes)` is a valid GPU allocation.
         let cached_ticket =
-            unsafe { self.try_transfer_cached(id, nbytes, dst_gpu, stream, ticket_ring)? };
+            unsafe { self.try_transfer_cached(id, size_bytes, dst_gpu_ptr, stream, ticket_ring)? };
         if let Some(ticket) = cached_ticket {
             return Ok(ticket);
         }
@@ -357,17 +358,17 @@ impl HostStore {
         if !self
             .cache
             .lock()
-            .should_admit_miss(id, nbytes, true, true)?
+            .should_admit_miss(id, size_bytes, true, true)?
         {
-            // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
-            return unsafe { self.stream_uncached_to_gpu(&reg, dst_gpu, stream, ticket_ring) };
+            // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + size_bytes)` is valid per caller contract.
+            return unsafe { self.stream_uncached_to_gpu(&reg, dst_gpu_ptr, stream, ticket_ring) };
         }
 
         // Read payload outside the cache lock (multi-threaded NVMe I/O).
-        let mut staging = vec![0u8; nbytes];
+        let mut staging = vec![0u8; size_bytes];
         self.read_backing_range_into(&reg, 0, &mut staging)?;
 
-        let pinned_dma: Option<(PinnedCopy, EntryReadPin<'_>)> =
+        let pinned_dma: Option<(PinnedCopy, EntryReadLease<'_>)> =
             self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
                 match guard.insert_after_disk_read(id, &staging, allow_new_pinned)? {
                     CacheStep::NeedPinnedChunk(cap) => Ok(CacheStep::NeedPinnedChunk(cap)),
@@ -375,25 +376,25 @@ impl HostStore {
                         (
                             PinnedCopy {
                                 id,
-                                dst_gpu,
+                                dst_gpu_ptr,
                                 src_host,
-                                nbytes,
+                                size_bytes,
                             },
-                            EntryReadPin::acquire(&self.cache, guard, id),
+                            EntryReadLease::acquire(&self.cache, guard, id),
                         )
                     }))),
                 }
             })?;
 
-        if let Some((copy, pin)) = pinned_dma {
-            // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` protects
+        if let Some((copy, lease)) = pinned_dma {
+            // SAFETY: `copy.dst_gpu_ptr` is valid per caller contract and `lease` protects
             // the pinned span until `submit_pinned_h2d_batch` attaches its lease.
             return unsafe {
-                self.submit_pinned_h2d_batch(&[copy], vec![pin], stream, ticket_ring)
+                self.submit_pinned_h2d_batch(&[copy], vec![lease], stream, ticket_ring)
             };
         }
-        // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
-        unsafe { self.stream_slice_to_gpu(&staging, dst_gpu, stream, ticket_ring) }
+        // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + size_bytes)` is valid per caller contract.
+        unsafe { self.stream_slice_to_gpu(&staging, dst_gpu_ptr, stream, ticket_ring) }
     }
 
     fn get_or_init_bounce(&self) -> Result<Option<Arc<IoBufferRing>>> {
@@ -426,11 +427,11 @@ impl HostStore {
         Ok(created)
     }
 
-    /// Stage one `chunk_len`-byte transfer into `dst_gpu` using `bounce` when pinned
-    /// bounce slots are available, or `pageable_buf` + sync H2D otherwise.
+    /// Stage one `chunk_len`-byte transfer into `dst_gpu_ptr` using `bounce` when pinned
+    /// bounce buffers are available, or `pageable_buf` + sync H2D otherwise.
     ///
     /// # Safety
-    /// `[dst_gpu .. dst_gpu + chunk_len)` must be a valid writable GPU allocation on
+    /// `[dst_gpu_ptr .. dst_gpu_ptr + chunk_len)` must be a valid writable GPU allocation on
     /// `ticket_ring`'s bound device until the returned ticket completes.
     #[allow(clippy::too_many_arguments)]
     unsafe fn stage_chunk_to_gpu<F>(
@@ -438,7 +439,7 @@ impl HostStore {
         bounce: Option<&IoBufferRing>,
         pageable_buf: &mut Vec<u8>,
         chunk_len: usize,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
         fill_chunk: F,
@@ -447,32 +448,32 @@ impl HostStore {
         F: FnOnce(&mut [u8]) -> Result<()>,
     {
         if let Some(b) = bounce {
-            // SAFETY: `[dst_gpu .. dst_gpu + chunk_len)` is valid per caller contract.
-            unsafe { b.stream_chunk(chunk_len, dst_gpu, stream, ticket_ring, fill_chunk) }
+            // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + chunk_len)` is valid per caller contract.
+            unsafe { b.stream_chunk(chunk_len, dst_gpu_ptr, stream, ticket_ring, fill_chunk) }
         } else {
             if pageable_buf.len() < chunk_len {
                 pageable_buf.resize(chunk_len, 0);
             }
             fill_chunk(&mut pageable_buf[..chunk_len])?;
-            // SAFETY: `[dst_gpu .. dst_gpu + chunk_len)` is valid per caller contract,
+            // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + chunk_len)` is valid per caller contract,
             // and `h2d_pageable_and_sync` drains GPU completion before returning.
             unsafe {
-                h2d_pageable_and_sync(dst_gpu, &pageable_buf[..chunk_len], stream, ticket_ring)
+                h2d_pageable_and_sync(dst_gpu_ptr, &pageable_buf[..chunk_len], stream, ticket_ring)
             }
         }
     }
 
-    /// Stream `total_len` bytes to `dst_gpu` in chunks using `bounce` when available,
+    /// Stream `total_len` bytes to `dst_gpu_ptr` in chunks using `bounce` when available,
     /// or a chunked pageable staging buffer + sync H2D otherwise.
     ///
     /// # Safety
-    /// `[dst_gpu .. dst_gpu + total_len)` must be a valid writable GPU allocation on
+    /// `[dst_gpu_ptr .. dst_gpu_ptr + total_len)` must be a valid writable GPU allocation on
     /// `ticket_ring`'s bound device until the returned ticket completes.
     unsafe fn stage_all_with_bounce<F>(
         &self,
         bounce: Option<&IoBufferRing>,
         total_len: usize,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
         mut fill_chunk: F,
@@ -490,13 +491,13 @@ impl HostStore {
         let mut last_ticket = 0u64;
         while pos < total_len {
             let chunk_len = (total_len - pos).min(chunk_cap);
-            // SAFETY: `[dst_gpu + pos .. +chunk_len)` lies inside caller's GPU buffer.
+            // SAFETY: `[dst_gpu_ptr + pos .. +chunk_len)` lies inside caller's GPU buffer.
             last_ticket = unsafe {
                 self.stage_chunk_to_gpu(
                     bounce,
                     &mut pageable_buf,
                     chunk_len,
-                    dst_gpu + pos,
+                    dst_gpu_ptr + pos,
                     stream,
                     ticket_ring,
                     |buf| fill_chunk(pos, buf),
@@ -509,16 +510,16 @@ impl HostStore {
         Ok(last_ticket)
     }
 
-    /// Stream an existing host byte slice into `dst_gpu` via `IoBufferRing`, or directly
+    /// Stream an existing host byte slice into `dst_gpu_ptr` via `IoBufferRing`, or directly
     /// via `h2d_pageable_and_sync` (zero extra copy) when pinned memory is disabled.
     ///
     /// # Safety
-    /// `[dst_gpu .. dst_gpu + src.len())` must be a valid writable GPU allocation on
+    /// `[dst_gpu_ptr .. dst_gpu_ptr + src.len())` must be a valid writable GPU allocation on
     /// `ticket_ring`'s bound device until the returned ticket completes.
     unsafe fn stream_slice_to_gpu(
         &self,
         src: &[u8],
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
@@ -526,12 +527,12 @@ impl HostStore {
             return Ok(0);
         }
         if let Some(bounce) = self.get_or_init_bounce()? {
-            // SAFETY: `[dst_gpu .. dst_gpu + src.len())` is valid per caller contract.
+            // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + src.len())` is valid per caller contract.
             unsafe {
                 self.stage_all_with_bounce(
                     Some(&bounce),
                     src.len(),
-                    dst_gpu,
+                    dst_gpu_ptr,
                     stream,
                     ticket_ring,
                     |pos, buf| {
@@ -541,52 +542,52 @@ impl HostStore {
                 )
             }
         } else {
-            // SAFETY: `[dst_gpu .. dst_gpu + src.len())` is valid per caller contract,
+            // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + src.len())` is valid per caller contract,
             // and `h2d_pageable_and_sync` drains GPU completion before returning.
-            unsafe { h2d_pageable_and_sync(dst_gpu, src, stream, ticket_ring) }
+            unsafe { h2d_pageable_and_sync(dst_gpu_ptr, src, stream, ticket_ring) }
         }
     }
 
     /// Submit a batch of zero-copy pinned H2D copies under one `DeviceGuard` and one
-    /// `TicketRing::stamp`, then attach the completion lease and release all `pins`.
+    /// `TicketRing::stamp`, then attach the completion lease and release all `leases`.
     ///
     /// `HostStore.cache` is never held across H2D DMA or `TicketRing::stamp`. Local
-    /// declaration order (`pins` -> `pin_sync` -> `guard`) guarantees LIFO unwind drops
-    /// `guard` (unlocks `cache`), then `pin_sync` (synchronizes `stream`), then `pins`
-    /// (releases `active_readers`), preventing both premature unpinning and self-deadlock.
+    /// declaration order (`leases` -> `lease_sync` -> `guard`) guarantees LIFO unwind drops
+    /// `guard` (unlocks `cache`), then `lease_sync` (synchronizes `stream`), then `leases`
+    /// (releases `active_readers`), preventing both premature lease release and self-deadlock.
     ///
     /// # Safety
     /// Every `PinnedCopy` must target a valid writable GPU buffer on `ticket_ring`'s bound
-    /// device (disjoint from `HostStore` host slabs) and have a corresponding live
-    /// `EntryReadPin` in `pins`.
+    /// device (disjoint from `HostStore` chunks) and have a corresponding live
+    /// `EntryReadLease` in `leases`.
     unsafe fn submit_pinned_h2d_batch(
         &self,
         copies: &[PinnedCopy],
-        pins: Vec<EntryReadPin<'_>>,
+        leases: Vec<EntryReadLease<'_>>,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
         if copies.is_empty() {
             return Ok(0);
         }
-        let mut pins = pins;
-        let mut pin_sync = StreamSyncGuard::new(ticket_ring, stream);
+        let mut leases = leases;
+        let mut lease_sync = StreamSyncGuard::new(ticket_ring, stream);
         let ticket = {
             let _dev = DeviceGuard::enter(self.runtime.as_ref(), ticket_ring.device_id())?;
             for copy in copies {
-                // SAFETY: Caller guarantees `copy.dst_gpu` is a valid writable GPU buffer
-                // disjoint from `HostStore` slabs, `copy.src_host` is protected by `pins`
-                // (`active_readers > 0`), and `pin_sync` synchronizes `stream` before
-                // `pins` drop on error or unwind.
+                // SAFETY: Caller guarantees `copy.dst_gpu_ptr` is a valid writable GPU buffer
+                // disjoint from `HostStore` chunks, `copy.src_host` is protected by `leases`
+                // (`active_readers > 0`), and `lease_sync` synchronizes `stream` before
+                // `leases` drop on error or unwind.
                 unsafe {
                     self.runtime.memcpy_h2d_async(
-                        copy.dst_gpu,
+                        copy.dst_gpu_ptr,
                         copy.src_host,
-                        copy.nbytes,
+                        copy.size_bytes,
                         stream,
                     )?;
                 }
-                pin_sync.arm();
+                lease_sync.arm();
             }
             ticket_ring.stamp(stream)?
         };
@@ -594,39 +595,41 @@ impl HostStore {
         for copy in copies {
             guard.record_lease(copy.id, ticket_ring, stream, ticket);
         }
-        for pin in pins.drain(..) {
-            pin.release_locked(&mut guard);
+        for lease in leases.drain(..) {
+            lease.release_locked(&mut guard);
         }
         drop(guard);
-        pin_sync.disarm();
+        lease_sync.disarm();
         Ok(ticket)
     }
 
     unsafe fn try_transfer_cached(
         &self,
         id: EntryId,
-        nbytes: usize,
-        dst_gpu: usize,
+        size_bytes: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<Option<u64>> {
         let cached_hit: Option<CachedHit<'_>> =
             self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
-                match guard.lookup_or_promote_cached(id, nbytes, allow_new_pinned)? {
+                match guard.lookup_or_promote_cached(id, size_bytes, allow_new_pinned)? {
                     CacheStep::NeedPinnedChunk(cap) => Ok(CacheStep::NeedPinnedChunk(cap)),
                     CacheStep::Done(hit) => Ok(CacheStep::Done(hit.map(|hit_ptr| {
-                        let pin = EntryReadPin::acquire(&self.cache, guard, id);
+                        let lease = EntryReadLease::acquire(&self.cache, guard, id);
                         match hit_ptr {
                             CachedHitPtr::Pinned(src_host) => CachedHit::Pinned(
                                 PinnedCopy {
                                     id,
-                                    dst_gpu,
+                                    dst_gpu_ptr,
                                     src_host,
-                                    nbytes,
+                                    size_bytes,
                                 },
-                                pin,
+                                lease,
                             ),
-                            CachedHitPtr::Pageable(src_host) => CachedHit::Pageable(src_host, pin),
+                            CachedHitPtr::Pageable(src_host) => {
+                                CachedHit::Pageable(src_host, lease)
+                            }
                         }
                     }))),
                 }
@@ -636,17 +639,17 @@ impl HostStore {
             return Ok(None);
         };
         let ticket = match hit {
-            CachedHit::Pinned(copy, pin) => {
-                // SAFETY: `copy.dst_gpu` is valid per caller contract and `pin` holds
+            CachedHit::Pinned(copy, lease) => {
+                // SAFETY: `copy.dst_gpu_ptr` is valid per caller contract and `lease` holds
                 // `active_readers > 0` protecting `copy.src_host` until lease attachment.
-                unsafe { self.submit_pinned_h2d_batch(&[copy], vec![pin], stream, ticket_ring)? }
+                unsafe { self.submit_pinned_h2d_batch(&[copy], vec![lease], stream, ticket_ring)? }
             }
-            CachedHit::Pageable(src_ptr, _pin) => {
-                // SAFETY: `_pin` holds `active_readers > 0`, protecting `src_ptr`
+            CachedHit::Pageable(src_ptr, _lease) => {
+                // SAFETY: `_lease` holds `active_readers > 0`, protecting `src_ptr`
                 // until `stream_slice_to_gpu` finishes reading it.
-                let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, nbytes) };
-                // SAFETY: `[dst_gpu .. dst_gpu + nbytes)` is valid per caller contract.
-                unsafe { self.stream_slice_to_gpu(src_slice, dst_gpu, stream, ticket_ring)? }
+                let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, size_bytes) };
+                // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + size_bytes)` is valid per caller contract.
+                unsafe { self.stream_slice_to_gpu(src_slice, dst_gpu_ptr, stream, ticket_ring)? }
             }
         };
         Ok(Some(ticket))
@@ -655,22 +658,22 @@ impl HostStore {
     unsafe fn stream_uncached_to_gpu(
         &self,
         reg: &RegisteredEntry,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
     ) -> Result<u64> {
         self.cache.lock().record_stats(0, 0, 1);
         if let EntryBacking::Memory(bytes) = &reg.backing {
-            // SAFETY: `[dst_gpu .. dst_gpu + bytes.len())` is valid per caller contract.
-            return unsafe { self.stream_slice_to_gpu(bytes, dst_gpu, stream, ticket_ring) };
+            // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + bytes.len())` is valid per caller contract.
+            return unsafe { self.stream_slice_to_gpu(bytes, dst_gpu_ptr, stream, ticket_ring) };
         }
         let bounce = self.get_or_init_bounce()?;
-        // SAFETY: `[dst_gpu .. dst_gpu + reg.nbytes())` is valid per caller contract.
+        // SAFETY: `[dst_gpu_ptr .. dst_gpu_ptr + reg.nbytes())` is valid per caller contract.
         unsafe {
             self.stage_all_with_bounce(
                 bounce.as_deref(),
                 reg.nbytes(),
-                dst_gpu,
+                dst_gpu_ptr,
                 stream,
                 ticket_ring,
                 |pos, buf| self.read_backing_range_into(reg, pos, buf),
@@ -680,20 +683,20 @@ impl HostStore {
 
     fn resolve_sorted_gpu_targets(
         &self,
-        dst_nbytes: usize,
+        dst_bytes: usize,
         targets: &[(EntryId, usize)],
     ) -> Result<Vec<ResolvedGpuItem>> {
         let mut resolved: Vec<ResolvedGpuItem> = Vec::with_capacity(targets.len());
         {
             let guard = self.cache.lock();
             for &(id, offset) in targets {
-                let nbytes = guard.entry_nbytes(id)?;
+                let nbytes = guard.entry_bytes(id)?;
                 let end = offset.checked_add(nbytes).ok_or_else(|| {
                     LoaderError::InvalidArgument("GPU target offset + entry size overflowed".into())
                 })?;
-                if end > dst_nbytes {
+                if end > dst_bytes {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "GPU target range [{offset}..{end}) exceeds region length {dst_nbytes}"
+                        "GPU target range [{offset}..{end}) exceeds region length {dst_bytes}"
                     )));
                 }
                 if nbytes == 0 {
@@ -727,25 +730,25 @@ impl HostStore {
     unsafe fn transfer_pinned_region_run(
         &self,
         items: &[ResolvedGpuItem],
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
         outer_sync: &mut StreamSyncGuard<'_>,
     ) -> Result<u64> {
         let mut last_ticket = 0u64;
         let mut copies: Vec<PinnedCopy> = Vec::with_capacity(items.len());
-        let mut pins: Vec<EntryReadPin<'_>> = Vec::with_capacity(items.len());
+        let mut leases: Vec<EntryReadLease<'_>> = Vec::with_capacity(items.len());
         let mut fallbacks: Vec<ResolvedGpuItem> = Vec::new();
         {
             let mut guard = self.cache.lock();
             for &it in items {
                 if let Some(src_host) = guard.lookup_pinned_hit(it.id, it.nbytes) {
-                    pins.push(EntryReadPin::acquire(&self.cache, &mut guard, it.id));
+                    leases.push(EntryReadLease::acquire(&self.cache, &mut guard, it.id));
                     copies.push(PinnedCopy {
                         id: it.id,
-                        dst_gpu: dst_gpu + it.offset,
+                        dst_gpu_ptr: dst_gpu_ptr + it.offset,
                         src_host,
-                        nbytes: it.nbytes,
+                        size_bytes: it.nbytes,
                     });
                 } else {
                     fallbacks.push(it);
@@ -754,17 +757,17 @@ impl HostStore {
         }
         if !copies.is_empty() {
             // SAFETY: Every `PinnedCopy` lies in caller's verified disjoint GPU region and is
-            // guarded by a matching `EntryReadPin` in `pins`.
-            let t = unsafe { self.submit_pinned_h2d_batch(&copies, pins, stream, ticket_ring)? };
+            // guarded by a matching `EntryReadLease` in `leases`.
+            let t = unsafe { self.submit_pinned_h2d_batch(&copies, leases, stream, ticket_ring)? };
             if t != 0 {
                 outer_sync.arm();
                 last_ticket = last_ticket.max(t);
             }
         }
         for it in fallbacks {
-            // SAFETY: `[dst_gpu + it.offset .. +it.nbytes)` lies inside caller's GPU region.
+            // SAFETY: `[dst_gpu_ptr + it.offset .. +it.nbytes)` lies inside caller's GPU region.
             let t = unsafe {
-                self.transfer_to_gpu_with_ring(it.id, dst_gpu + it.offset, stream, ticket_ring)?
+                self.transfer_to_gpu_with_ring(it.id, dst_gpu_ptr + it.offset, stream, ticket_ring)?
             };
             if t != 0 {
                 outer_sync.arm();

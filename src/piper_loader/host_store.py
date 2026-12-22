@@ -17,7 +17,7 @@ from .checkpoint import FileSlice, WeightSource
 
 def default_ram_budgets() -> tuple[int, int]:
     """Return OS/cgroup/WDDM-derived `(max_pinned_bytes, max_pageable_bytes)`."""
-    return _core.py_default_ram_budgets()
+    return _core.default_ram_budgets()
 
 
 def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -126,8 +126,8 @@ class GpuRuntime:
     def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None:
         self._raw.device_enable_peer_access(device_id, peer_device_id)
 
-    def alloc_mapped_host(self, size: int) -> MappedHostBuffer:
-        return self._raw.alloc_mapped_host(size)
+    def alloc_mapped_host(self, size_bytes: int) -> MappedHostBuffer:
+        return self._raw.alloc_mapped_host(size_bytes)
 
     def fake_stats(self) -> dict[str, int]:
         return self._raw.fake_stats()
@@ -185,7 +185,7 @@ class HostStore:
         )
         self._file_cache_lock = threading.RLock()
         self._file_cache: dict[_core.SliceIdentity, int] = {}
-        self._wid_to_file_key: dict[int, _core.SliceIdentity] = {}
+        self._entry_id_to_file_key: dict[int, _core.SliceIdentity] = {}
 
     def _register(self, source: WeightSource) -> int:
         if isinstance(source, FileSlice):
@@ -197,31 +197,31 @@ class HostStore:
         """Deduplicate a `FileSlice` by OS identity (non-refcounted store-lifetime entry)."""
         key = source._identity_key()
         with self._file_cache_lock:
-            wid = self._file_cache.get(key)
-            if wid is None:
-                wid = self._register(source)
-                self._file_cache[key] = wid
-                self._wid_to_file_key[wid] = key
-            return wid
+            entry_id = self._file_cache.get(key)
+            if entry_id is None:
+                entry_id = self._register(source)
+                self._file_cache[key] = entry_id
+                self._entry_id_to_file_key[entry_id] = key
+            return entry_id
 
     def _register_packed_record(
         self,
-        record_stride: int,
+        record_stride_bytes: int,
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
-        file_fields: list[tuple[int, _core.TensorSlice]] = []
+        file_fields: list[tuple[int, _core.FileSlice]] = []
         mem_fields: list[tuple[int, bytes]] = []
         for offset, src in fields:
             if isinstance(src, FileSlice):
                 file_fields.append((offset, src._raw))
             else:
                 mem_fields.append((offset, _tensor_to_bytes(src)))
-        return self._raw.register_packed_record(record_stride, file_fields, mem_fields)
+        return self._raw.register_packed_record(record_stride_bytes, file_fields, mem_fields)
 
     def _unregister(self, entry_id: int) -> None:
         """Unregister `entry_id`; production callers only unregister private non-cached IDs."""
         with self._file_cache_lock:
-            key = self._wid_to_file_key.pop(entry_id, None)
+            key = self._entry_id_to_file_key.pop(entry_id, None)
             if key is not None and self._file_cache.get(key) == entry_id:
                 self._file_cache.pop(key, None)
         self._raw.unregister_entry(entry_id)
@@ -234,7 +234,7 @@ class HostStore:
         shape: tuple[int, ...],
     ) -> torch.Tensor:
         expected = math.prod(shape) * dtype.itemsize
-        actual = self._raw.entry_nbytes(entry_id)
+        actual = self._raw.entry_bytes(entry_id)
         if actual != expected:
             raise ValueError(
                 f"Registered entry size ({actual}B) does not match shape {shape} "

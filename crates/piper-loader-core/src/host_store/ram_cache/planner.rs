@@ -1,4 +1,4 @@
-//! Single-pass pinned slab pre-reservation and undersized slab reclamation
+//! Single-pass pinned chunk pre-reservation and undersized chunk reclamation
 //! planner for [`RamCache`].
 
 use std::collections::{HashMap, HashSet};
@@ -134,12 +134,12 @@ impl RamCache {
         ReclaimablePinned { entries, spans }
     }
 
-    /// Single-pass pinned slab planner for `ids` plus all active `HostStateMap` reservations.
+    /// Single-pass pinned chunk planner for `ids` plus all active `HostStateMap` reservations.
     ///
-    /// Reclaims cooled idle undersized slabs at most once — strictly bounded by aggregate
-    /// `pageable_capacity_for_state_demotes` — and trims undersized empty slabs only when doing
+    /// Reclaims cooled idle undersized chunks at most once — strictly bounded by aggregate
+    /// `pageable_capacity_for_state_demotes` — and trims undersized empty chunks only when doing
     /// so strictly increases how much of `overflow` can be packed, returning a finite list of
-    /// slab capacities to allocate outside `cache.lock()`.
+    /// chunk capacities to allocate outside `cache.lock()`.
     pub(in crate::host_store) fn plan_reserve_pinned_caps(
         &mut self,
         ids: &[EntryId],
@@ -168,7 +168,7 @@ impl RamCache {
         let (current_caps, rem_overflow) = self
             .pinned
             .arena
-            .pack_slab_caps_into_budget(&overflow, current_headroom);
+            .pack_chunk_caps_into_budget(&overflow, current_headroom);
         if rem_overflow.is_empty() {
             return current_caps;
         }
@@ -177,13 +177,13 @@ impl RamCache {
         let desired_headroom: usize = self
             .pinned
             .arena
-            .pack_slab_caps_into_budget(&overflow, eff_max)
+            .pack_chunk_caps_into_budget(&overflow, eff_max)
             .0
             .iter()
             .sum();
 
         // Current headroom cannot cover all overflowing demand; check once whether reclaiming
-        // undersized empty slabs and oldest fully-cooled idle slabs (within `pageable_state_cap`)
+        // undersized empty chunks and oldest fully-cooled idle chunks (within `pageable_state_cap`)
         // strictly increases how much of `overflow` we can pack.
         let mut cooled_chunks: Vec<(u64, usize, usize, usize)> = reclaimable_entries
             .iter()
@@ -213,7 +213,7 @@ impl RamCache {
                                    rem_cnt: usize,
                                    budget: usize|
          -> Option<usize> {
-            let (caps, next_rem) = arena.pack_slab_caps_into_budget(overflow, budget);
+            let (caps, next_rem) = arena.pack_chunk_caps_into_budget(overflow, budget);
             let next_cnt = next_rem
                 .iter()
                 .find(|&&(s, _)| s == sz)
@@ -223,14 +223,14 @@ impl RamCache {
         };
 
         let chosen_plan = rem_overflow.iter().find_map(|&(sz, rem_cnt)| {
-            let min_slab = ChunkArena::min_slab_bytes(sz)?;
-            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab);
+            let min_chunk = ChunkArena::min_chunk_bytes(sz)?;
+            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_chunk);
             let mut total_lt = empty_lt;
             let mut rem_state = pageable_state_cap;
             let mut chosen: Vec<(usize, usize)> = Vec::new();
             if current_headroom.saturating_add(total_lt) < desired_headroom {
                 for &(_, cidx, reclaimed, st_bytes) in &cooled_chunks {
-                    if reclaimed >= min_slab || st_bytes > rem_state {
+                    if reclaimed >= min_chunk || st_bytes > rem_state {
                         continue;
                     }
                     rem_state -= st_bytes;
@@ -263,10 +263,10 @@ impl RamCache {
                 }
             }
             let chosen_cidxs: Vec<usize> = chosen.into_iter().map(|(cidx, _)| cidx).collect();
-            Some((sz, rem_cnt, min_slab, chosen_cidxs))
+            Some((sz, rem_cnt, min_chunk, chosen_cidxs))
         });
 
-        if let Some((sz, rem_cnt, min_slab, chosen_chunks)) = chosen_plan {
+        if let Some((sz, rem_cnt, min_chunk, chosen_chunks)) = chosen_plan {
             let mut did_reclaim = !chosen_chunks.is_empty();
             for cidx in chosen_chunks {
                 reclaimable_spans.remove(&cidx);
@@ -286,7 +286,7 @@ impl RamCache {
                 }
             }
             self.compact_lru_if_needed(RamTier::Pinned);
-            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_slab);
+            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_chunk);
             let max_headroom = self
                 .pinned
                 .arena
@@ -297,7 +297,7 @@ impl RamCache {
                 useful_headroom_for(&self.pinned.arena, &overflow, sz, rem_cnt, max_headroom)
             {
                 self.pinned.arena.trim_empty_chunks_below_to_headroom(
-                    min_slab,
+                    min_chunk,
                     useful_headroom,
                     &mut self.pinned.retired,
                 );
@@ -311,6 +311,6 @@ impl RamCache {
             }
         }
 
-        self.pinned.arena.pack_all_slab_caps(&overflow)
+        self.pinned.arena.pack_all_chunk_caps(&overflow)
     }
 }

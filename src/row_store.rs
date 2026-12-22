@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use piper_loader_core::{RowStore, RowStoreConfig, TensorSlice};
+use piper_loader_core::{FileSlice, RowStore, RowStoreConfig};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::safetensors::PyTensorSlice;
+use crate::safetensors::PyFileSlice;
 use crate::{host_slice_mut, to_py_err, validate_host_ptr_range};
 
 #[pyclass(name = "RowStore")]
@@ -18,14 +18,14 @@ pub(crate) struct PyRowStore {
 #[pymethods]
 impl PyRowStore {
     #[new]
-    #[pyo3(signature = (tables, direct_io = true, cache_bytes = 0))]
+    #[pyo3(signature = (tables, direct_io = true, max_cache_bytes = 0))]
     fn new(
         py: Python<'_>,
-        tables: Vec<Vec<Py<PyTensorSlice>>>,
+        tables: Vec<Vec<Py<PyFileSlice>>>,
         direct_io: bool,
-        cache_bytes: usize,
+        max_cache_bytes: usize,
     ) -> PyResult<Self> {
-        let resolved: Vec<Vec<TensorSlice>> = tables
+        let resolved: Vec<Vec<FileSlice>> = tables
             .into_iter()
             .map(|fields| {
                 fields
@@ -36,7 +36,7 @@ impl PyRowStore {
             .collect();
         let cfg = RowStoreConfig {
             direct_io,
-            cache_bytes,
+            max_cache_bytes,
         };
         let inner = py
             .detach(move || RowStore::new(resolved, cfg))
@@ -54,17 +54,17 @@ impl PyRowStore {
         indices_ptr: usize,
         num_indices: usize,
         dst_ptr: usize,
-        dst_nbytes: usize,
-        field_dst_offs: Vec<usize>,
+        dst_bytes: usize,
+        field_dst_offsets: Vec<usize>,
     ) -> PyResult<()> {
-        validate_host_ptr_range(dst_ptr, dst_nbytes)?;
+        validate_host_ptr_range(dst_ptr, dst_bytes)?;
         let indices = copy_indices_from_ptr(indices_ptr, num_indices)?;
         let store = self.inner.clone();
         py.detach(move || {
             // SAFETY: `validate_host_ptr_range` checked non-null, non-wrapping, `<= isize::MAX`;
             // caller keeps the initialized contiguous CPU buffer alive across this call.
-            let dst = unsafe { host_slice_mut(dst_ptr, dst_nbytes) };
-            store.gather_packed_i64(table_id, &indices, dst, &field_dst_offs)
+            let dst = unsafe { host_slice_mut(dst_ptr, dst_bytes) };
+            store.gather_packed_i64(table_id, &indices, dst, &field_dst_offsets)
         })
         .map_err(to_py_err)
     }
@@ -93,7 +93,7 @@ impl PyRowStore {
         d.set_item("disk_reads", st.disk_reads)?;
         d.set_item("io_ops", st.io_ops)?;
         d.set_item("deduped_rows", st.deduped_rows)?;
-        d.set_item("closed", st.closed)?;
+        d.set_item("is_closed", st.is_closed)?;
         Ok(d)
     }
 }

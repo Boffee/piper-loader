@@ -134,12 +134,12 @@ def sync_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
 
 @dataclass(frozen=True)
 class PackedField:
-    """One fixed-size tensor field inside a packed `[num_slots, record_stride]` uint8 slab."""
+    """One fixed-size tensor field inside a packed `[num_slots, record_stride_bytes]` uint8 slab."""
 
     name: str
     dtype: torch.dtype
     shape: tuple[int, ...]
-    nbytes: int
+    field_bytes: int
     offset: int
 
 
@@ -151,6 +151,6 @@ def make_strided_view(slab_u8: torch.Tensor, field: PackedField) -> torch.Tensor
         raise ValueError(
             f"Field {field.name!r} alignment incompatible with dtype {field.dtype} ({elem_bytes}B)."
         )
-    return slab_u8[:, field.offset : field.offset + field.nbytes].view(field.dtype).view(
+    return slab_u8[:, field.offset : field.offset + field.field_bytes].view(field.dtype).view(
         num_slots, *field.shape
     )

@@ -8,7 +8,7 @@ use crate::async_page_io::{AsyncPageReader, MissTask, OpenedShardFile, plan_read
 use crate::direct_io::check_disjoint_ranges;
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
-use crate::safetensors::{FileFingerprint, SliceLayout, TensorSlice};
+use crate::safetensors::{FileFingerprint, FileSlice, SliceLayout};
 
 const STACK_DEDUP_LIMIT: usize = 32;
 pub(super) const MAX_FIELDS: usize = 64;
@@ -145,7 +145,7 @@ impl TableSpec {
         &self,
         row_id: u64,
         dst_pos: usize,
-        field_dst_offs: &[usize],
+        field_dst_offsets: &[usize],
         misses: &mut Vec<MissTask>,
     ) -> Result<()> {
         misses
@@ -157,7 +157,7 @@ impl TableSpec {
                 file_idx,
                 offset,
                 len: field.row_bytes,
-                dst_offset: field_dst_offs[f] + dst_pos * field.row_bytes,
+                dst_offset: field_dst_offsets[f] + dst_pos * field.row_bytes,
             });
         }
         Ok(())
@@ -197,7 +197,7 @@ impl TableGatherEngine {
         table: &TableSpec,
         items: &[(u64, usize)],
         dst: &mut [u8],
-        field_dst_offs: &[usize],
+        field_dst_offsets: &[usize],
     ) -> Result<ProbeMisses> {
         let mut rows = Vec::new();
         let mut tasks = Vec::new();
@@ -207,7 +207,7 @@ impl TableGatherEngine {
                 let key = table.cache_base_row + row_id;
                 if let Some(cached) = cache.get_slice(key) {
                     for (f, field) in table.fields.iter().enumerate() {
-                        let dst_off = field_dst_offs[f] + dst_pos * field.row_bytes;
+                        let dst_off = field_dst_offsets[f] + dst_pos * field.row_bytes;
                         let src_off = field.cache_offset;
                         dst[dst_off..dst_off + field.row_bytes]
                             .copy_from_slice(&cached[src_off..src_off + field.row_bytes]);
@@ -217,7 +217,7 @@ impl TableGatherEngine {
                         LoaderError::InvalidArgument("miss list allocation failed".into())
                     })?;
                     rows.push((row_id, dst_pos));
-                    table.push_row_misses(row_id, dst_pos, field_dst_offs, &mut tasks)?;
+                    table.push_row_misses(row_id, dst_pos, field_dst_offsets, &mut tasks)?;
                 }
             }
         } else {
@@ -232,7 +232,7 @@ impl TableGatherEngine {
                 .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
             for &(row_id, dst_pos) in items {
                 rows.push((row_id, dst_pos));
-                table.push_row_misses(row_id, dst_pos, field_dst_offs, &mut tasks)?;
+                table.push_row_misses(row_id, dst_pos, field_dst_offsets, &mut tasks)?;
             }
         }
         Ok(ProbeMisses { rows, tasks })
@@ -243,13 +243,13 @@ impl TableGatherEngine {
         table_id: usize,
         indices: &[u64],
         dst: &mut [u8],
-        field_dst_offs: &[usize],
+        field_dst_offsets: &[usize],
     ) -> Result<()> {
         let table = self.table(table_id)?;
-        if field_dst_offs.len() != table.fields.len() {
+        if field_dst_offsets.len() != table.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
-                "field_dst_offs length {} != expected {}",
-                field_dst_offs.len(),
+                "field_dst_offsets length {} != expected {}",
+                field_dst_offsets.len(),
                 table.fields.len()
             )));
         }
@@ -259,17 +259,17 @@ impl TableGatherEngine {
             let need = indices.len().checked_mul(field.row_bytes).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather output size overflowed".into())
             })?;
-            let end = field_dst_offs[f].checked_add(need).ok_or_else(|| {
+            let end = field_dst_offsets[f].checked_add(need).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather destination offset overflowed".into())
             })?;
             if end > dst.len() {
                 return Err(LoaderError::InvalidArgument(format!(
                     "field {f} destination range [{}..{end}) exceeds buffer length {}",
-                    field_dst_offs[f],
+                    field_dst_offsets[f],
                     dst.len()
                 )));
             }
-            ranges.push((field_dst_offs[f], need));
+            ranges.push((field_dst_offsets[f], need));
         }
         validate_disjoint_ranges(&ranges)?;
         if indices.is_empty() {
@@ -277,11 +277,11 @@ impl TableGatherEngine {
         }
 
         with_deduped(indices, |unique, dups| {
-            let probed = self.probe_cache_into(table, unique, dst, field_dst_offs)?;
-            self.read_misses(table, &probed.rows, probed.tasks, dst, field_dst_offs)?;
+            let probed = self.probe_cache_into(table, unique, dst, field_dst_offsets)?;
+            self.read_misses(table, &probed.rows, probed.tasks, dst, field_dst_offsets)?;
             if !dups.is_empty() {
                 for (f, field) in table.fields.iter().enumerate() {
-                    let base = field_dst_offs[f];
+                    let base = field_dst_offsets[f];
                     let rb = field.row_bytes;
                     for &(src_pos, dst_pos) in dups {
                         let src_off = base + src_pos * rb;
@@ -301,7 +301,7 @@ impl TableGatherEngine {
         missed_rows: &[(u64, usize)],
         mut misses: Vec<MissTask>,
         dst: &mut [u8],
-        field_dst_offs: &[usize],
+        field_dst_offsets: &[usize],
     ) -> Result<()> {
         if misses.is_empty() {
             return Ok(());
@@ -324,7 +324,7 @@ impl TableGatherEngine {
                 let key = table.cache_base_row + row_id;
                 cache.insert_with(key, |slot_buf| {
                     for (f, field) in table.fields.iter().enumerate() {
-                        let src_off = field_dst_offs[f] + dst_pos * field.row_bytes;
+                        let src_off = field_dst_offsets[f] + dst_pos * field.row_bytes;
                         let dst_off = field.cache_offset;
                         slot_buf[dst_off..dst_off + field.row_bytes]
                             .copy_from_slice(&dst[src_off..src_off + field.row_bytes]);
@@ -362,7 +362,7 @@ pub(super) struct ParsedField {
 }
 
 pub(super) fn parse_field_slice(
-    slice: &TensorSlice,
+    slice: &FileSlice,
     direct_io: bool,
     file_map: &mut HashMap<FileFingerprint, u32>,
     opened_files: &mut Vec<OpenedShardFile>,

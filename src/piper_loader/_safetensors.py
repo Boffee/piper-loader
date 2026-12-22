@@ -106,13 +106,13 @@ def _bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ..
 class FileSlice:
     """Self-contained, handle-free byte-layout slice into one or more `.safetensors` files."""
 
-    _raw: _core.TensorSlice
+    _raw: _core.FileSlice
 
     def __init__(self) -> None:
         raise TypeError("Obtain FileSlice from SafetensorsIndex or open_checkpoint()")
 
     @classmethod
-    def _create(cls, raw: _core.TensorSlice) -> FileSlice:
+    def _create(cls, raw: _core.FileSlice) -> FileSlice:
         inst = object.__new__(cls)
         inst._raw = raw
         return inst
@@ -168,7 +168,7 @@ class FileSlice:
         """Zero-read concatenation of :class:`FileSlice`s along ``dim=0`` (across shards/files)."""
         validate_nonempty_seq(slices, FileSlice, op="FileSlice.cat", type_label="FileSlice")
         d = _require_int(dim, "dim")
-        return cls._create(_core.TensorSlice.cat([sl._raw for sl in slices], d))
+        return cls._create(_core.FileSlice.cat([sl._raw for sl in slices], d))
 
     @classmethod
     def stack(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:

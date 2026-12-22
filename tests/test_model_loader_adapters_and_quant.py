@@ -82,8 +82,8 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     ldr_b = ModelLoader(
         m_b, sd_b, store=host, device="cpu", offload_blocks=(m_b[0], m_b[1]), num_block_buffers=1
     )
-    ldr_a.load(vram_bytes=ldr_a.min_vram_bytes)
-    ldr_b.load(vram_bytes=ldr_b.min_vram_bytes)
+    ldr_a.load(max_vram_bytes=ldr_a.min_vram_bytes)
+    ldr_b.load(max_vram_bytes=ldr_b.min_vram_bytes)
     assert ldr_a.is_offloaded and ldr_b.is_offloaded
 
     x = torch.randn(2, 8)
@@ -239,7 +239,7 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
     ldr = ModelLoader(
         shell, sd, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
     )
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert ldr.is_offloaded
 
     new_head = torch.full((8, 8), 5.0)
@@ -356,7 +356,7 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
     # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B (2 blocks of each layout).
     assert loader.min_vram_bytes == (16 + 256) + (32 + 256)
     assert loader.full_vram_bytes == 2 * ((16 + 256) + (32 + 256))
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
 
     # Streaming block 0 then block 1 must NOT overflow block 0's 16B slot with block 1's 32B payload!
@@ -435,7 +435,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
             ) as loader:
                 assert not offloaded or loader.min_vram_bytes < loader.full_vram_bytes
                 with pytest.raises(ValueError, match=match):
-                    loader.load(vram_bytes=loader.min_vram_bytes if offloaded else None)
+                    loader.load(max_vram_bytes=loader.min_vram_bytes if offloaded else None)
                 assert not loader.is_loaded
 
         # Malformed quantized meta adapter must also fail closed immediately on set_adapters().
@@ -479,7 +479,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
         device="cpu",
         offload_blocks=shell.blocks,
     )
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert read_calls == 2
     for blk in shell.blocks[:2]:
         with use_block(blk, loader):
@@ -499,7 +499,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
     ):
         os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns + dt_ns))
         with pytest.raises(exc_type, match=msg):
-            loader.load(vram_bytes=None)
+            loader.load(max_vram_bytes=None)
         assert not loader.is_loaded
 
 
@@ -526,7 +526,7 @@ def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
         offload_blocks=(m_meta.blocks,),
         num_block_buffers=1,
     )
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
 
     read_calls = 0
     orig_read = host._read_cpu_tensor
@@ -582,7 +582,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
         offload_blocks=(shell.blocks,),
         num_block_buffers=1,
     )
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
 
     registered: list[int] = []
     orig_reg = host._register
@@ -610,7 +610,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
     assert len(registered) > 0
     for wid in registered:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_nbytes(wid)
+            host._raw.entry_bytes(wid)
     ldr.close()
 
 
@@ -659,11 +659,11 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     assert len(q_wids) > 0 and ldr.adapter_epoch == 2
     for wid in delta_wids:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_nbytes(wid)
+            host._raw.entry_bytes(wid)
 
     # Failed load() rolls back GPU state while preserving pre-configured adapter plan for retry.
-    with pytest.raises(ValueError, match="vram_bytes"):
-        ldr.load(vram_bytes=0)
+    with pytest.raises(ValueError, match="max_vram_bytes"):
+        ldr.load(max_vram_bytes=0)
     assert not ldr.is_loaded and ldr.adapter_epoch == 2
 
     orig_blocks_load = ldr._blocks.load
@@ -678,18 +678,18 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
 
     monkeypatch.setattr(ldr._blocks, "load", _boom_load)
     with pytest.raises(RuntimeError, match="boom during blocks load"):
-        ldr.load(vram_bytes=ldr.min_vram_bytes)
+        ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert not ldr.is_loaded and ldr.adapter_epoch == 2 and shell.blocks[0].weight.device.type == "meta"
 
     # Retry succeeds with q_adapter active; close() unregisters its owned wids cleanly.
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert ldr.is_loaded and ldr.adapter_epoch == 2
     with use_block(shell.blocks[0], ldr):
         assert isinstance(shell.blocks[0].weight, ConvRotInt8Tensor)
     ldr.close()
     for wid in q_wids:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_nbytes(wid)
+            host._raw.entry_bytes(wid)
 
 
 def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:

@@ -67,7 +67,7 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
 
     # 1) Hybrid budget: pin 3 double blocks, stream remaining 3 single blocks.
     # K=3 needs: resident(2048) + 3*double(12288) + 2*single_slots(4096) = 18432 B.
-    assert loader.load(vram_bytes=18432) is loader
+    assert loader.load(max_vram_bytes=18432) is loader
     assert loader.is_loaded and loader.is_offloaded
     assert loader.num_resident_blocks == 3  # all 3 double_blocks pinned!
     assert loader.num_streamed_blocks == 3  # all 3 single_blocks streamed!
@@ -81,12 +81,12 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     # 2) Shrink budget to min_vram_bytes -> streams all 6 blocks; embed & head stay resident!
     #    Strict cap rejects budgets below min_vram_bytes (including 0) without disturbing state.
     with pytest.raises(ValueError, match="below minimum required"):
-        loader.load(vram_bytes=0)
+        loader.load(max_vram_bytes=0)
     with pytest.raises(ValueError, match="below minimum required"):
-        loader.load(vram_bytes=loader.min_vram_bytes - 1)
+        loader.load(max_vram_bytes=loader.min_vram_bytes - 1)
     assert loader.num_resident_blocks == 3
     embed_ptr = shell.embed.weight.data_ptr()
-    assert loader.load(vram_bytes=loader.min_vram_bytes) is loader
+    assert loader.load(max_vram_bytes=loader.min_vram_bytes) is loader
     assert shell.embed.weight.data_ptr() == embed_ptr  # in-place resize keeps resident weights intact
     assert loader.num_resident_blocks == 0
     assert loader.num_streamed_blocks == 6
@@ -98,7 +98,7 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
 
     # 3) Grow back to all-resident from pinned RAM with 0 additional disk reads!
     reads_before = host.stats.disk_reads
-    assert loader.load(vram_bytes=None) is loader
+    assert loader.load(max_vram_bytes=None) is loader
     assert not loader.is_offloaded
     assert loader.num_resident_blocks == 6
     assert loader.num_streamed_blocks == 0
@@ -176,7 +176,7 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
     )
     # embed = 1024B; each block = 2048B.
     # K=1 pinned + 2 ping-pong slots (for blocks 1..3) = 1024 + 2048 + 4096 = 7168 B.
-    loader.load(vram_bytes=7168)
+    loader.load(max_vram_bytes=7168)
     assert loader.num_resident_blocks == 1
     assert loader.num_streamed_blocks == 3
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
@@ -188,12 +188,12 @@ def test_hybrid_partial_pinning_adapters_and_meta_slot_reset(tmp_path: Path) -> 
         torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Grow budget while adapter is active -> newly pinned blocks keep merged adapter weights!
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert not loader.is_offloaded
     torch.testing.assert_close(shell(x, loader=loader), lora_out, rtol=1e-5, atol=1e-5)
 
     # Shrink back to streaming and clear adapter -> streamed meta slot resets cleanly to meta!
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     loader.set_adapters([])
     torch.testing.assert_close(shell(x, loader=loader), base_out, rtol=1e-5, atol=1e-5)
 
@@ -220,7 +220,7 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
     loader = ModelLoader(shell, idx, store=host, device="cpu", offload_blocks=(shell.block,))
     # Tied lm_head does not double-count VRAM sizing.
     assert loader.full_vram_bytes == w_emb.nbytes + w_blk.nbytes
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert shell.lm_head.weight is shell.embed.weight
     torch.testing.assert_close(shell.lm_head.weight.data, w_emb)
     with use_block(shell.block, loader):
@@ -236,7 +236,7 @@ def test_tied_weights_preserved_and_cross_boundary_ties_rejected(tmp_path: Path)
 
     # Re-loading serves BOTH weights from warm HostStore RAM with 0 disk reads!
     reads_before = host.stats.disk_reads
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert host.stats.disk_reads == reads_before
     assert shell.lm_head.weight is shell.embed.weight
 
@@ -261,7 +261,7 @@ def test_tied_state_dict_coalescing_and_alias_adapters() -> None:
         sd_shell, sd, store=host, device="cpu", offload_blocks=(sd_shell.block,)
     )
     assert sd_loader.full_vram_bytes == w_emb.nbytes + sd["block.weight"].nbytes
-    sd_loader.load(vram_bytes=None)
+    sd_loader.load(max_vram_bytes=None)
     assert sd_shell.lm_head.weight is sd_shell.embed.weight
 
     delta = torch.ones_like(w_emb)
@@ -319,7 +319,7 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
         offload_blocks=(ref.double_blocks, ref.single_blocks),
         num_block_buffers=1,
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     # One-shot generator passed to `prefetch=` must be rejected loudly without consuming block 0.
     gen = (b for b in ref.single_blocks)
@@ -354,10 +354,10 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
         assert started.wait(timeout=5.0)
         # Single slot is reserved mid-prefetch: entering block 0 must NOT hit ticket 0,
         # entering block 1 must NOT evict it, and unload() must refuse.
-        with pytest.raises(RuntimeError, match="No idle GPU streaming slot"):
+        with pytest.raises(RuntimeError, match="No idle GPU streaming buffer"):
             with use_block(ref.double_blocks[0], loader):
                 pass
-        with pytest.raises(RuntimeError, match="No idle GPU streaming slot"):
+        with pytest.raises(RuntimeError, match="No idle GPU streaming buffer"):
             with use_block(ref.double_blocks[1], loader):
                 pass
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
@@ -388,7 +388,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
         offload_blocks=(ref.double_blocks, ref.single_blocks),
         num_block_buffers=1,
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     from piper_loader import _block_stream
 
@@ -457,18 +457,18 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
         offload_blocks=(ref.double_blocks,),
         num_block_buffers=1,
     )
-    with pytest.raises(ValueError, match="vram_bytes"):
-        loader.load(vram_bytes=-1)
-    with pytest.raises(TypeError, match="vram_bytes"):
-        loader.load(vram_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_vram_bytes"):
+        loader.load(max_vram_bytes=-1)
+    with pytest.raises(TypeError, match="max_vram_bytes"):
+        loader.load(max_vram_bytes=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="below minimum required"):
-        loader.load(vram_bytes=0)
+        loader.load(max_vram_bytes=0)
 
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
     # Invalid reload on an already-loaded loader must leave existing loaded state intact.
     with pytest.raises(ValueError, match="below minimum required"):
-        loader.load(vram_bytes=loader.min_vram_bytes - 1)
+        loader.load(max_vram_bytes=loader.min_vram_bytes - 1)
     assert loader.is_loaded and loader.is_offloaded
 
     # Foreign module passed to use_block() rejected.
@@ -480,7 +480,7 @@ def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Pa
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
             loader.unload()
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
-            loader.load(vram_bytes=None)
+            loader.load(max_vram_bytes=None)
         with pytest.raises(RuntimeError, match="while a streamed block is active"):
             loader.set_adapters([])
         _ = blk(torch.randn(1, 16))
@@ -536,7 +536,7 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
         offload_blocks=[shell.a_blocks, shell.b_blocks],
         num_block_buffers=2,
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
     with use_block(shell.stem, loader, prefetch=[shell.a_blocks[0], shell.b_blocks[0]]):
@@ -603,7 +603,7 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
     )
     assert loader3.min_vram_bytes > loader2.min_vram_bytes
     assert loader3.min_vram_bytes < loader3.full_vram_bytes
-    with loader3.load(vram_bytes=loader3.min_vram_bytes):
+    with loader3.load(max_vram_bytes=loader3.min_vram_bytes):
         with use_block(shell3.a_blocks[0], loader3, prefetch=(shell3.a_blocks[1], shell3.a_blocks[2])):
             torch.testing.assert_close(shell3.a_blocks[0](x), ref.a_blocks[0](x))
         st = loader3.block_stats
@@ -632,7 +632,7 @@ def test_use_prefetch_sequence_validation() -> None:
         device="cpu",
         offload_blocks=[shell.a_blocks, shell.b_blocks],
     )
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     foreign = nn.Linear(16, 16)
     for bad in (
@@ -724,7 +724,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     assert host.stats.num_pinned_entries == 4 and host.stats.pinned_used_bytes < st_both.pinned_used_bytes
     for op in (
         loader1.load,
-        lambda: loader1.load(vram_bytes=0),
+        lambda: loader1.load(max_vram_bytes=0),
         lambda: loader1.set_adapters([]),
         lambda: loader1.block_stats,
         lambda: loader1.table_stats,
@@ -851,7 +851,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     ad = Adapter({"blocks.0.weight": torch.randn((16, 16))})
     # Leave slices resident on CPU fake runtime while offloading all 3 blocks (2 ping-pong buffers).
     ldr.set_adapters([ad])
-    ldr.load(vram_bytes=ldr.full_vram_bytes - block_bytes)
+    ldr.load(max_vram_bytes=ldr.full_vram_bytes - block_bytes)
     assert ldr.num_streamed_blocks == 3
 
     # Stream blocks to stamp async DMA tickets without closing/unloading afterward.
@@ -886,22 +886,22 @@ def test_entry_guard_unregister_all_rejects_pending_tickets() -> None:
 
     wid = host._register(torch.ones((8, 8), dtype=torch.float32))
     wid2 = host._register(torch.zeros((8, 8), dtype=torch.float32))
-    guard.track_wids((wid, wid2))
+    guard.track_entries((wid, wid2))
     guard.record_ticket(1, 42, None)
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_all()
     with pytest.raises(RuntimeError, match="pending"):
-        guard.unregister_wids((wid,))
-    guard.unregister_wids(())  # empty selection is a no-op
-    assert host._raw.entry_nbytes(wid) == 8 * 8 * 4
+        guard.unregister_entries((wid,))
+    guard.unregister_entries(())  # empty selection is a no-op
+    assert host._raw.entry_bytes(wid) == 8 * 8 * 4
     guard.clear_ticket(1, 42)
-    guard.unregister_wids((wid,))
+    guard.unregister_entries((wid,))
     with pytest.raises(ValueError, match="unknown EntryId"):
-        host._raw.entry_nbytes(wid)
-    assert host._raw.entry_nbytes(wid2) == 8 * 8 * 4
+        host._raw.entry_bytes(wid)
+    assert host._raw.entry_bytes(wid2) == 8 * 8 * 4
     guard.unregister_all()
     with pytest.raises(ValueError, match="unknown EntryId"):
-        host._raw.entry_nbytes(wid2)
+        host._raw.entry_bytes(wid2)
 
 
 def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
@@ -928,7 +928,7 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
 
     ldr = _make_loader()
     assert ldr._blocks.vram_bytes == 0  # unloaded _SubLoader reports 0 VRAM
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert ldr.is_offloaded and host.stats.num_pinned_entries > 0
     pinned_before = host.stats.num_pinned_entries
 
@@ -951,7 +951,7 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
     # must NOT unregister leaked base or adapter entries (prevents leaked-pin deadlocks).
     ldr2 = _make_loader()
     ldr2.set_adapters([Adapter({"head.weight": torch.ones((8, 8))})])
-    ldr2.load(vram_bytes=ldr2.min_vram_bytes)
+    ldr2.load(max_vram_bytes=ldr2.min_vram_bytes)
     pinned_after_ldr2 = host.stats.num_pinned_entries
     assert pinned_after_ldr2 > pinned_before
     rt._raw.fake_set_fail_device_sync(True)
@@ -997,18 +997,18 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
 
     # 1) load(vram_bytes=...) resizes in place cleanly while adapters are active (and rejects adapters= kwarg).
     ldr.set_adapters([ad])
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     head_param = shell.head.weight
     head_ptr = head_param.data_ptr()
-    assert ldr.load(vram_bytes=None) is ldr
+    assert ldr.load(max_vram_bytes=None) is ldr
     assert shell.head.weight is head_param and shell.head.weight.data_ptr() == head_ptr
     assert not ldr.is_offloaded
-    assert ldr.load(vram_bytes=ldr.min_vram_bytes) is ldr
+    assert ldr.load(max_vram_bytes=ldr.min_vram_bytes) is ldr
     assert shell.head.weight is head_param and shell.head.weight.data_ptr() == head_ptr
     assert ldr.is_offloaded
     for bad_kw in ({"adapters": [ad]}, {"strengths": [1.0]}):
         with pytest.raises(TypeError):
-            ldr.load(vram_bytes=None, **bad_kw)  # type: ignore[call-arg]
+            ldr.load(max_vram_bytes=None, **bad_kw)  # type: ignore[call-arg]
 
     # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
     ldr.set_adapters([])
@@ -1027,7 +1027,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
         ldr.set_adapters([Adapter(values={"head.weight": torch.full((8, 8), 5.0)})])
 
     assert ldr._blocks.needs_adapter_refresh
-    ldr.load(vram_bytes=ldr.min_vram_bytes)
+    ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert not ldr._blocks.needs_adapter_refresh
     torch.testing.assert_close(shell.head.weight.data, base_head)
     assert ldr._blocks.streamer.has_open_mailbox
@@ -1041,10 +1041,10 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
         cpu_ldr = ModelLoader(
             cpu_shell, sd, store=gpu_host, device="cpu", offload_blocks=(cpu_shell.blocks,), num_block_buffers=1
         )
-        cpu_ldr.load(vram_bytes=cpu_ldr.min_vram_bytes)
+        cpu_ldr.load(max_vram_bytes=cpu_ldr.min_vram_bytes)
         assert cpu_ldr.is_offloaded and not cpu_ldr._blocks.needs_adapter_refresh
         cpu_head = cpu_shell.head.weight
-        cpu_ldr.load(vram_bytes=None)
+        cpu_ldr.load(max_vram_bytes=None)
         assert cpu_shell.head.weight is cpu_head and not cpu_ldr.is_offloaded
         cpu_ldr.close()
 
@@ -1078,13 +1078,13 @@ def test_model_loader_context_exit_closes_on_exception_and_guards_active_stream(
 
     # 2) Exception inside use_block() and stream_blocks() releases slots first, then closes cleanly.
     mod1, ldr1 = _make_loader()
-    with pytest.raises(ValueError, match="use_block boom"), ldr1.load(vram_bytes=ldr1.min_vram_bytes):
+    with pytest.raises(ValueError, match="use_block boom"), ldr1.load(max_vram_bytes=ldr1.min_vram_bytes):
         with use_block(mod1.blocks[0], ldr1):
             raise ValueError("use_block boom")
     assert ldr1.is_closed and not ldr1.is_loaded and host.stats.num_pinned_entries == 0
 
     mod2, ldr2 = _make_loader()
-    with pytest.raises(ValueError, match="stream_blocks boom"), ldr2.load(vram_bytes=ldr2.min_vram_bytes):
+    with pytest.raises(ValueError, match="stream_blocks boom"), ldr2.load(max_vram_bytes=ldr2.min_vram_bytes):
         for blk in stream_blocks(mod2.blocks, ldr2):
             _ = blk(torch.ones(1, 8))
             raise ValueError("stream_blocks boom")
@@ -1094,7 +1094,7 @@ def test_model_loader_context_exit_closes_on_exception_and_guards_active_stream(
     mod3, ldr3 = _make_loader()
     it = None
     with pytest.raises(RuntimeError, match=r"ModelLoader\.close\(\) while a streamed block is active"):
-        with ldr3.load(vram_bytes=ldr3.min_vram_bytes):
+        with ldr3.load(max_vram_bytes=ldr3.min_vram_bytes):
             it = stream_blocks(mod3.blocks, ldr3)
             _ = next(it)
     assert not ldr3.is_closed and ldr3.is_loaded

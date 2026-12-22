@@ -13,9 +13,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use self::handlers::{
-    prepare_chunked_batch, prepare_exclusive_state, prepare_indexed_weights, prepare_row_table,
+    prepare_exclusive_state, prepare_indexed_entries, prepare_row_table, prepare_segmented_batch,
 };
-use super::super::ram_cache::{CacheStep, EntryReadPin, RamCache};
+use super::super::ram_cache::{CacheStep, EntryReadLease, RamCache};
 use super::super::{EntryId, HostStateMap, HostStore};
 use super::wire::{BounceRegion, SlotView};
 use crate::error::{LoaderError, Result};
@@ -28,13 +28,13 @@ const IDLE_SLEEP: Duration = Duration::from_micros(50);
 pub(super) const DONE_SLEEP: Duration = Duration::from_micros(10);
 
 pub(super) enum TargetKind {
-    IndexedWeights {
+    IndexedEntries {
         slab_entry_ids: Vec<Vec<EntryId>>,
         slab_slot_bytes: Vec<usize>,
     },
-    ChunkedBatch {
-        chunk_bytes: usize,
-        chunks: Vec<(EntryId, usize, usize)>,
+    SegmentedBatch {
+        segment_bytes: usize,
+        segments: Vec<(EntryId, usize, usize)>,
     },
     RowTable {
         row_store: Arc<RowStore>,
@@ -101,7 +101,7 @@ struct PendingEvictDirect {
 }
 
 struct ActiveExchange<'a> {
-    read_pins: Vec<EntryReadPin<'a>>,
+    read_leases: Vec<EntryReadLease<'a>>,
     state_map: Option<Arc<HostStateMap>>,
     promoted_item_ids: Vec<usize>,
     direct_evicts: Vec<PendingEvictDirect>,
@@ -111,7 +111,7 @@ struct ActiveExchange<'a> {
 impl<'a> ActiveExchange<'a> {
     fn new() -> Self {
         Self {
-            read_pins: Vec::new(),
+            read_leases: Vec::new(),
             state_map: None,
             promoted_item_ids: Vec::new(),
             direct_evicts: Vec::new(),
@@ -119,19 +119,19 @@ impl<'a> ActiveExchange<'a> {
         }
     }
 
-    /// Reserve storage before acquiring `EntryReadPin` so an allocation failure can never
-    /// drop a live pin while `guard` is held.
+    /// Reserve storage before acquiring `EntryReadLease` so an allocation failure can never
+    /// drop a live lease while `guard` is held.
     #[inline]
-    fn pin_entry(&mut self, store: &'a HostStore, guard: &mut RamCache, eid: EntryId) {
-        self.read_pins.reserve(1);
-        self.read_pins
-            .push(EntryReadPin::acquire(store.cache(), guard, eid));
+    fn lease_entry(&mut self, store: &'a HostStore, guard: &mut RamCache, eid: EntryId) {
+        self.read_leases.reserve(1);
+        self.read_leases
+            .push(EntryReadLease::acquire(store.cache(), guard, eid));
     }
 
     fn abort_before_ack(mut self, store: &HostStore) {
         let mut guard = store.cache().lock();
-        for pin in self.read_pins.drain(..) {
-            pin.release_locked(&mut guard);
+        for lease in self.read_leases.drain(..) {
+            lease.release_locked(&mut guard);
         }
         for ev in self.direct_evicts.drain(..) {
             guard.abort_pinned_state_write(ev.entry_id);
@@ -143,11 +143,11 @@ impl<'a> ActiveExchange<'a> {
 
     fn finish_after_done(mut self, shared: &SharedState) -> Result<()> {
         let store = &shared.store;
-        // 1. Release all read pins first so promoted entries become idle immediately.
+        // 1. Release all read leases first so promoted entries become idle immediately.
         {
             let mut guard = store.cache().lock();
-            for pin in self.read_pins.drain(..) {
-                pin.release_locked(&mut guard);
+            for lease in self.read_leases.drain(..) {
+                lease.release_locked(&mut guard);
             }
         }
 
@@ -347,14 +347,14 @@ pub(super) fn worker_loop(shared: Arc<SharedState>) {
             };
 
             match target.as_ref() {
-                TargetKind::IndexedWeights {
+                TargetKind::IndexedEntries {
                     slab_entry_ids,
                     slab_slot_bytes,
-                } => prepare_indexed_weights(&ctx, slab_entry_ids, slab_slot_bytes, &mut active),
-                TargetKind::ChunkedBatch {
-                    chunk_bytes,
-                    chunks,
-                } => prepare_chunked_batch(&ctx, *chunk_bytes, chunks, &mut active),
+                } => prepare_indexed_entries(&ctx, slab_entry_ids, slab_slot_bytes, &mut active),
+                TargetKind::SegmentedBatch {
+                    segment_bytes,
+                    segments,
+                } => prepare_segmented_batch(&ctx, *segment_bytes, segments, &mut active),
                 TargetKind::RowTable {
                     row_store,
                     table_id,
@@ -418,11 +418,11 @@ pub(super) fn worker_loop(shared: Arc<SharedState>) {
         if !saw_done {
             if shared.sync_failed.load(Ordering::Acquire) {
                 // Leak-over-UAF: `device_synchronize()` failed in `close()`, so GPU may still
-                // hold zero-copy pointers into `HostStore` slabs. Keep read pins & reserved D2H
+                // hold zero-copy pointers into `HostStore` chunks. Keep read leases & reserved D2H
                 // spans alive forever rather than letting them be reused or unmapped.
                 std::mem::forget(active);
             } else {
-                // `close()` finished `device_synchronize()`, so GPU is idle; release read pins
+                // `close()` finished `device_synchronize()`, so GPU is idle; release read leases
                 // and discard any uncommitted direct D2H writes cleanly before exiting.
                 active.abort_before_ack(&shared.store);
             }
@@ -440,7 +440,7 @@ pub(super) fn worker_loop(shared: Arc<SharedState>) {
             }
         }
 
-        // Release slot for future reuse only AFTER all pins are released and bounce D2H drained.
+        // Release slot for future reuse only AFTER all leases are released and bounce D2H drained.
         slot.write_free_gen(slot_gen + 1);
         shared.completed_seq.store(expected_seq, Ordering::Release);
         expected_seq += 1;

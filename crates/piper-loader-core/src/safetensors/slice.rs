@@ -10,18 +10,18 @@ use crate::error::{LoaderError, Result};
 
 /// Handle-free byte-layout descriptor pointing into one or more indexed checkpoint files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TensorSlice {
+pub struct FileSlice {
     pub segments: Arc<[FileSegment]>,
     pub nbytes: u64,
     pub dtype: DType,
     pub shape: Vec<usize>,
 }
 
-impl TensorSlice {
+impl FileSlice {
     fn first_segment(&self) -> Result<&FileSegment> {
         self.segments
             .first()
-            .ok_or_else(|| LoaderError::InvalidArgument("empty TensorSlice segments".into()))
+            .ok_or_else(|| LoaderError::InvalidArgument("empty FileSlice segments".into()))
     }
 
     /// Starting byte offset of this slice's first span.
@@ -81,16 +81,16 @@ impl TensorSlice {
     }
 
     /// Zero-read concatenation of slices along `dim=0` across one or more checkpoint files.
-    pub fn cat(parts: &[&TensorSlice], dim: isize) -> Result<Self> {
+    pub fn cat(parts: &[&FileSlice], dim: isize) -> Result<Self> {
         let Some(&first) = parts.first() else {
             return Err(LoaderError::InvalidArgument(
-                "TensorSlice::cat requires a non-empty sequence of slices".into(),
+                "FileSlice::cat requires a non-empty sequence of slices".into(),
             ));
         };
         let d = normalize_dim(dim, first.shape.len())?;
         if d != 0 {
             return Err(LoaderError::InvalidArgument(format!(
-                "TensorSlice::cat only supports dim=0; got dim={dim}"
+                "FileSlice::cat only supports dim=0; got dim={dim}"
             )));
         }
         let first_seg = first.first_segment()?;
@@ -101,19 +101,19 @@ impl TensorSlice {
         for (idx, &sl) in parts.iter().enumerate() {
             if sl.dtype != first.dtype {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "TensorSlice::cat entry {idx} dtype {:?} != entry 0 dtype {:?}",
+                    "FileSlice::cat entry {idx} dtype {:?} != entry 0 dtype {:?}",
                     sl.dtype, first.dtype
                 )));
             }
             if sl.shape.len() != first.shape.len() || sl.shape[1..] != *tail {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "TensorSlice::cat entry {idx} shape {:?} incompatible with entry 0 shape {:?}",
+                    "FileSlice::cat entry {idx} shape {:?} incompatible with entry 0 shape {:?}",
                     sl.shape, first.shape
                 )));
             }
             if sl.segments.is_empty() {
                 return Err(LoaderError::InvalidArgument(
-                    "empty TensorSlice segments".into(),
+                    "empty FileSlice segments".into(),
                 ));
             }
             total_dim0 = total_dim0.checked_add(sl.shape[0]).ok_or_else(|| {

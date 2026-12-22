@@ -14,10 +14,10 @@ use crate::error::{LoaderError, Result};
 pub use dynamic::DynamicGpuRuntime;
 pub use fake::{FakeGpuRuntime, FakeGpuStats};
 
-/// Validate that a destination GPU pointer range `[ptr, ptr + nbytes)` is non-null and
-/// non-wrapping whenever `nbytes > 0`.
-pub(crate) fn validate_gpu_range(ptr: usize, nbytes: usize) -> Result<()> {
-    if nbytes > 0 && (ptr == 0 || ptr.checked_add(nbytes).is_none()) {
+/// Validate that a destination GPU pointer range `[ptr, ptr + size_bytes)` is non-null and
+/// non-wrapping whenever `size_bytes > 0`.
+pub(crate) fn validate_gpu_range(ptr: usize, size_bytes: usize) -> Result<()> {
+    if size_bytes > 0 && (ptr == 0 || ptr.checked_add(size_bytes).is_none()) {
         return Err(LoaderError::InvalidArgument(
             "destination GPU pointer must be non-null and non-wrapping".into(),
         ));
@@ -52,22 +52,22 @@ pub trait GpuRuntime: Send + Sync {
     /// Pin host memory with `Portable` visibility across all local GPUs (2–4 GPU SP/TP/EP).
     ///
     /// # Safety
-    /// `ptr` must point to a valid, page-aligned host allocation of at least `size` bytes
+    /// `ptr` must point to a valid, page-aligned host allocation of at least `size_bytes` bytes
     /// that outlives the registration until `host_unregister`.
-    unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()>;
+    unsafe fn host_register(&self, ptr: *mut u8, size_bytes: usize) -> Result<()>;
 
     /// Pin host memory with `Portable | Mapped` GPU visibility when supported by the backend,
     /// falling back to `Portable`-only DMA registration.
     ///
     /// Returns `Ok(true)` if the registered region is directly GPU-accessible via
-    /// [`GpuRuntime::host_get_device_pointer`], or `Ok(false)` if it is DMA-only (`Portable`).
+    /// [`GpuRuntime::host_get_device_ptr`], or `Ok(false)` if it is DMA-only (`Portable`).
     ///
     /// # Safety
-    /// `ptr` must point to a valid, page-aligned host allocation of at least `size` bytes
+    /// `ptr` must point to a valid, page-aligned host allocation of at least `size_bytes` bytes
     /// that outlives the registration until `host_unregister`.
-    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
-        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a valid page-aligned host allocation.
-        unsafe { self.host_register(ptr, size)? };
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<bool> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size_bytes)` is a valid page-aligned host allocation.
+        unsafe { self.host_register(ptr, size_bytes)? };
         Ok(false)
     }
 
@@ -80,12 +80,12 @@ pub trait GpuRuntime: Send + Sync {
     /// Asynchronous host-to-device copy on `stream`.
     ///
     /// # Safety
-    /// `dst_gpu` and `src_host` must be valid for `size` bytes until `stream` completes the copy.
+    /// `dst_gpu_ptr` and `src_host` must be valid for `size_bytes` bytes until `stream` completes the copy.
     unsafe fn memcpy_h2d_async(
         &self,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         src_host: *const u8,
-        size: usize,
+        size_bytes: usize,
         stream: StreamHandle,
     ) -> Result<()>;
 
@@ -119,14 +119,14 @@ pub trait GpuRuntime: Send + Sync {
     /// # Safety
     /// Caller must release the returned pointer with `host_free_mapped` once no GPU stream
     /// accesses it. Prefer [`MappedHostBuffer`] for RAII ownership.
-    unsafe fn host_alloc_mapped(&self, size: usize) -> Result<*mut u8>;
+    unsafe fn host_alloc_mapped(&self, size_bytes: usize) -> Result<*mut u8>;
 
     /// Free memory previously allocated by `host_alloc_mapped`.
     ///
     /// # Safety
-    /// `ptr` must have been returned by `host_alloc_mapped(size)` on this runtime and have no
+    /// `ptr` must have been returned by `host_alloc_mapped(size_bytes)` on this runtime and have no
     /// in-flight GPU reads or writes.
-    unsafe fn host_free_mapped(&self, ptr: *mut u8, size: usize) -> Result<()>;
+    unsafe fn host_free_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<()>;
 
     /// Resolve the device virtual address for a `host_alloc_mapped` or `host_register_mapped`
     /// buffer on `device_id`. Restores the calling thread's active device on exit.
@@ -134,7 +134,7 @@ pub trait GpuRuntime: Send + Sync {
     /// # Safety
     /// `host_ptr` must be a live allocation returned by `host_alloc_mapped` or registered
     /// with `host_register_mapped` returning `Ok(true)`.
-    unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize>;
+    unsafe fn host_get_device_ptr(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize>;
 }
 
 /// Minimum alignment required by `piper_kernels.collectives.CollectiveMailbox` (128 bytes).
@@ -150,52 +150,52 @@ unsafe impl Send for MappedPtr {}
 /// RAII handle for a portable, GPU-mapped pinned host buffer.
 ///
 /// Frees the underlying allocation automatically on [`MappedHostBuffer::close`] or [`Drop`].
-/// Serializes `zero()`, `device_pointer()`, and `close()` via an internal mutex so concurrent
+/// Serializes `zero()`, `device_ptr()`, and `close()` via an internal mutex so concurrent
 /// callers cannot race a host write or FFI lookup against deallocation. Callers must still
 /// synchronize every GPU device that touched this buffer before closing or dropping it.
 pub struct MappedHostBuffer {
     runtime: Arc<dyn GpuRuntime>,
     host_ptr: Mutex<Option<MappedPtr>>,
-    size: usize,
+    size_bytes: usize,
 }
 
 impl MappedHostBuffer {
-    /// Allocate `size` zero-initialized bytes of mapped pinned host memory.
-    pub fn alloc(runtime: Arc<dyn GpuRuntime>, size: usize) -> Result<Self> {
-        if size == 0 || size > isize::MAX as usize {
+    /// Allocate `size_bytes` zero-initialized bytes of mapped pinned host memory.
+    pub fn alloc(runtime: Arc<dyn GpuRuntime>, size_bytes: usize) -> Result<Self> {
+        if size_bytes == 0 || size_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(format!(
-                "MappedHostBuffer size must be in 1..={}, got {size}",
+                "MappedHostBuffer size_bytes must be in 1..={}, got {size_bytes}",
                 isize::MAX
             )));
         }
-        // SAFETY: `size` is in `1..=isize::MAX`; the runtime allocates an owned mapped host
-        // buffer of at least `size` bytes or returns an error.
-        let raw = unsafe { runtime.host_alloc_mapped(size)? };
+        // SAFETY: `size_bytes` is in `1..=isize::MAX`; the runtime allocates an owned mapped host
+        // buffer of at least `size_bytes` bytes or returns an error.
+        let raw = unsafe { runtime.host_alloc_mapped(size_bytes)? };
         let Some(non_null) = NonNull::new(raw) else {
             return Err(LoaderError::Gpu("host_alloc_mapped returned null".into()));
         };
         if ((raw as usize) & (MAPPED_HOST_ALIGNMENT - 1)) != 0 {
-            // SAFETY: `raw` was just returned by `runtime.host_alloc_mapped(size)` and has never
+            // SAFETY: `raw` was just returned by `runtime.host_alloc_mapped(size_bytes)` and has never
             // been exposed to any GPU stream, so freeing it immediately is exclusive and leak-free.
-            let _ = unsafe { runtime.host_free_mapped(raw, size) };
+            let _ = unsafe { runtime.host_free_mapped(raw, size_bytes) };
             return Err(LoaderError::Gpu(format!(
                 "host_alloc_mapped pointer {:#x} is not {}-byte aligned",
                 raw as usize, MAPPED_HOST_ALIGNMENT
             )));
         }
         // SAFETY: `raw` is non-null, 128-byte aligned, exclusively owned by this constructor
-        // prior to returning `Self`, and valid for writes of `size <= isize::MAX` bytes.
-        unsafe { std::ptr::write_bytes(raw, 0, size) };
+        // prior to returning `Self`, and valid for writes of `size_bytes <= isize::MAX` bytes.
+        unsafe { std::ptr::write_bytes(raw, 0, size_bytes) };
         Ok(Self {
             runtime,
             host_ptr: Mutex::new(Some(MappedPtr(non_null))),
-            size,
+            size_bytes,
         })
     }
 
     #[must_use]
-    pub fn size(&self) -> usize {
-        self.size
+    pub fn size_bytes(&self) -> usize {
+        self.size_bytes
     }
 
     #[must_use]
@@ -209,7 +209,7 @@ impl MappedHostBuffer {
     }
 
     /// Resolve the 128-byte-aligned GPU device virtual address visible from `device_id`.
-    pub fn device_pointer(&self, device_id: i32) -> Result<usize> {
+    pub fn device_ptr(&self, device_id: i32) -> Result<usize> {
         let guard = self.host_ptr.lock();
         let Some(host) = *guard else {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
@@ -217,11 +217,11 @@ impl MappedHostBuffer {
         // SAFETY: Holding `self.host_ptr` mutex with `Some(host)` prevents concurrent `close()`.
         let dev_ptr = unsafe {
             self.runtime
-                .host_get_device_pointer(host.0.as_ptr(), device_id)?
+                .host_get_device_ptr(host.0.as_ptr(), device_id)?
         };
         if dev_ptr == 0 {
             return Err(LoaderError::Gpu(format!(
-                "host_get_device_pointer returned null for device {device_id}"
+                "host_get_device_ptr returned null for device {device_id}"
             )));
         }
         if (dev_ptr & (MAPPED_HOST_ALIGNMENT - 1)) != 0 {
@@ -242,8 +242,8 @@ impl MappedHostBuffer {
             return Err(LoaderError::State("MappedHostBuffer is closed".into()));
         };
         // SAFETY: Holding `self.host_ptr` serializes against concurrent `zero()` and `close()`,
-        // and `host` is valid and writable for `self.size <= isize::MAX` bytes.
-        unsafe { std::ptr::write_bytes(host.0.as_ptr(), 0, self.size) };
+        // and `host` is valid and writable for `self.size_bytes <= isize::MAX` bytes.
+        unsafe { std::ptr::write_bytes(host.0.as_ptr(), 0, self.size_bytes) };
         Ok(())
     }
 
@@ -256,9 +256,12 @@ impl MappedHostBuffer {
             return Ok(());
         };
         // SAFETY: Holding `self.host_ptr` while transitioning to `None` guarantees `host`
-        // (allocated by `self.runtime.host_alloc_mapped(self.size)`) is freed at most once
-        // after no concurrent `zero()` or `device_pointer()` can access it.
-        unsafe { self.runtime.host_free_mapped(host.0.as_ptr(), self.size) }
+        // (allocated by `self.runtime.host_alloc_mapped(self.size_bytes)`) is freed at most once
+        // after no concurrent `zero()` or `device_ptr()` can access it.
+        unsafe {
+            self.runtime
+                .host_free_mapped(host.0.as_ptr(), self.size_bytes)
+        }
     }
 }
 
@@ -266,7 +269,7 @@ impl std::fmt::Debug for MappedHostBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MappedHostBuffer")
             .field("backend", &self.runtime.backend())
-            .field("size", &self.size)
+            .field("size_bytes", &self.size_bytes)
             .field("is_closed", &self.is_closed())
             .finish()
     }

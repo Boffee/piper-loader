@@ -39,7 +39,7 @@ def test_mailbox_stager_cpu_indexed_mapped_vs_bounce_and_error_latching(
         stager = _core.MailboxStager(host._raw, 2, 16, 1, [1024], 4, False, 0)
         keep_obj = torch.zeros((4,), dtype=torch.uint8)
         weak_keep = weakref.ref(keep_obj)
-        tag = stager.register_indexed_weights([wids], [1024], [keep_obj])
+        tag = stager.register_indexed_entries([wids], [1024], [keep_obj])
 
         # Stage 3 misses spanning Pageable (0), Pinned (5), and Cold Disk (7).
         dst = torch.zeros((3, 256), dtype=torch.float32)
@@ -108,7 +108,7 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     chunks = [(w_a0, c * chunk_bytes, chunk_bytes) for c in range(2)] + [
         (w_a1, c * chunk_bytes, chunk_bytes) for c in range(4)
     ]
-    tag = stager.register_chunked_batch(chunk_bytes, chunks, [keep_obj])
+    tag = stager.register_segmented_batch(chunk_bytes, chunks, [keep_obj])
     ptrs = [int(dst0.data_ptr()) + c * chunk_bytes for c in range(2)] + [
         int(dst1.data_ptr()) + c * chunk_bytes for c in range(4)
     ]
@@ -161,7 +161,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     idx = open_checkpoint(ckpt)
 
     _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
-    pool = _core.RowStore([[idx["f0"]._raw, idx["f1"]._raw]], direct_io=False, cache_bytes=4096)
+    pool = _core.RowStore([[idx["f0"]._raw, idx["f1"]._raw]], direct_io=False, max_cache_bytes=4096)
     stager = _core.MailboxStager(host._raw, 2, 16, 2, [64, 64], 8, True, 0)
     row_tag = stager.register_row_table(pool, 0, [32, 16], [pool])
 
@@ -318,7 +318,7 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
     fetch_ids = torch.arange(4, dtype=torch.int32, device=device)
     num_ops = torch.tensor([4], dtype=torch.int32, device=device)
     tags = [
-        stager.register_chunked_batch(
+        stager.register_segmented_batch(
             chunk_bytes,
             [(wid, c * chunk_bytes, chunk_bytes) for c in range(4)],
             [ring_ptr, mb.state, mb.scratch_ptrs, fetch_ids, num_ops, *slots],
@@ -356,7 +356,7 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
 
 @GPU
 def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> None:
-    """Verify IndexedWeights over HostMailbox inside CUDA Graph + torch.compile(fullgraph=True)."""
+    """Verify IndexedEntries over HostMailbox inside CUDA Graph + torch.compile(fullgraph=True)."""
     rt = GpuRuntime.auto()
     device = torch.device("cuda:0")
     ckpt = tmp_path / "moe_experts.safetensors"
@@ -372,7 +372,7 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
     stager = _core.MailboxStager(host._raw, 2, 16, 1, [expert_bytes], 8, False, 0)
     ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_ptr)], dtype=torch.int64, device=device)
     mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
-    tag = stager.register_indexed_weights([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
+    tag = stager.register_indexed_entries([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
 
     def compiled_fn(
         x: torch.Tensor, ids_gpu: torch.Tensor, cnt_gpu: torch.Tensor, scratch: torch.Tensor

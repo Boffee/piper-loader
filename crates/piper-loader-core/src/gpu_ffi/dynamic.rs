@@ -297,21 +297,21 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.kind
     }
 
-    unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()> {
-        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+    unsafe fn host_register(&self, ptr: *mut u8, size_bytes: usize) -> Result<()> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size_bytes)` is a live page-aligned host allocation.
         let code = unsafe {
-            (self.syms.host_register)(ptr.cast::<c_void>(), size, HOST_REGISTER_PORTABLE)
+            (self.syms.host_register)(ptr.cast::<c_void>(), size_bytes, HOST_REGISTER_PORTABLE)
         };
         self.check_and_clear(code, "HostRegister")
     }
 
-    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<bool> {
         if self.kind == GpuBackendKind::Cuda {
-            // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
+            // SAFETY: Caller guarantees `[ptr, ptr + size_bytes)` is a live page-aligned host allocation.
             let code = unsafe {
                 (self.syms.host_register)(
                     ptr.cast::<c_void>(),
-                    size,
+                    size_bytes,
                     HOST_REGISTER_PORTABLE | HOST_REGISTER_MAPPED,
                 )
             };
@@ -325,8 +325,8 @@ impl GpuRuntime for DynamicGpuRuntime {
         // On HIP (where fine-grained system coherence requires `hipHostMallocCoherent`) or when
         // mapped registration is unavailable, register Portable-only and let MailboxStager use
         // coherent MappedHostBuffer bounce buffers.
-        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned host allocation.
-        unsafe { self.host_register(ptr, size)? };
+        // SAFETY: Caller guarantees `[ptr, ptr + size_bytes)` is a live page-aligned host allocation.
+        unsafe { self.host_register(ptr, size_bytes)? };
         Ok(false)
     }
 
@@ -338,21 +338,21 @@ impl GpuRuntime for DynamicGpuRuntime {
 
     unsafe fn memcpy_h2d_async(
         &self,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         src_host: *const u8,
-        size: usize,
+        size_bytes: usize,
         stream: StreamHandle,
     ) -> Result<()> {
-        if size == 0 {
+        if size_bytes == 0 {
             return Ok(());
         }
-        // SAFETY: Caller guarantees `src_host` and `dst_gpu` remain valid for `size` bytes until
+        // SAFETY: Caller guarantees `src_host` and `dst_gpu_ptr` remain valid for `size_bytes` bytes until
         // the async copy on `stream` completes.
         let code = unsafe {
             (self.syms.memcpy_async)(
-                dst_gpu as *mut c_void,
+                dst_gpu_ptr as *mut c_void,
                 src_host.cast::<c_void>(),
-                size,
+                size_bytes,
                 MEMCPY_HOST_TO_DEVICE,
                 stream.0 as *mut c_void,
             )
@@ -486,7 +486,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.check(code, "DeviceEnablePeerAccess")
     }
 
-    unsafe fn host_alloc_mapped(&self, size: usize) -> Result<*mut u8> {
+    unsafe fn host_alloc_mapped(&self, size_bytes: usize) -> Result<*mut u8> {
         let flags = match self.kind {
             GpuBackendKind::Cuda => HOST_ALLOC_PORTABLE | HOST_ALLOC_MAPPED,
             GpuBackendKind::Hip => {
@@ -495,21 +495,21 @@ impl GpuRuntime for DynamicGpuRuntime {
             GpuBackendKind::Fake => unreachable!(),
         };
         let mut raw: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `&mut raw` is a valid stack out-pointer; runtime allocates `size` bytes of
+        // SAFETY: `&mut raw` is a valid stack out-pointer; runtime allocates `size_bytes` bytes of
         // portable device-mapped pinned host memory (coherent on HIP) or returns a non-zero error.
-        let code = unsafe { (self.syms.host_alloc)(&mut raw, size, flags) };
+        let code = unsafe { (self.syms.host_alloc)(&mut raw, size_bytes, flags) };
         self.check_and_clear(code, "HostAlloc(Mapped)")?;
         Ok(raw.cast::<u8>())
     }
 
-    unsafe fn host_free_mapped(&self, ptr: *mut u8, _size: usize) -> Result<()> {
+    unsafe fn host_free_mapped(&self, ptr: *mut u8, _size_bytes: usize) -> Result<()> {
         // SAFETY: Caller guarantees `ptr` was returned by `host_alloc_mapped` on this runtime,
         // has not already been freed, and has no in-flight GPU reads or writes.
         let code = unsafe { (self.syms.host_free)(ptr.cast::<c_void>()) };
         self.check_and_clear(code, "HostFree(Mapped)")
     }
 
-    unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
+    unsafe fn host_get_device_ptr(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
         let _guard = DeviceGuard::enter(self, device_id)?;
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `DeviceGuard` activated `device_id`, `&mut dev_ptr` is a valid stack out-pointer,

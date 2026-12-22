@@ -1,12 +1,12 @@
 //! Stateful property tests for Tier-1 `piper-loader-core` public state machines:
-//! - `TensorSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
+//! - `FileSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
 //! - `HostStore` pinned/pageable eviction, promotion, mutable non-discardable state, budget resizing, `clear_idle`, and `unregister`
 
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DType, EntryBacking, EntryId, FakeGpuRuntime, FileFingerprint, FileSegment, GpuRuntime,
-    HostStateMap, HostStore, HostStoreConfig, LoaderError, SliceLayout, StreamHandle, TensorSlice,
+    DType, EntryBacking, EntryId, FakeGpuRuntime, FileFingerprint, FileSegment, FileSlice,
+    GpuRuntime, HostStateMap, HostStore, HostStoreConfig, LoaderError, SliceLayout, StreamHandle,
 };
 use proptest::prelude::*;
 
@@ -29,7 +29,7 @@ fn proptest_cfg(normal_cases: u32, miri_cases: u32) -> ProptestConfig {
 }
 
 // ============================================================================
-// 1. TensorSlice / SliceLayout chained slicing & reshape oracle
+// 1. FileSlice / SliceLayout chained slicing & reshape oracle
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -150,7 +150,7 @@ fn materialize_single_layout(file_buf: &[u8], layout: &SliceLayout, nbytes: usiz
     }
 }
 
-fn materialize_slice(file_bufs: &[Vec<u8>], slice: &TensorSlice) -> Vec<u8> {
+fn materialize_slice(file_bufs: &[Vec<u8>], slice: &FileSlice) -> Vec<u8> {
     let mut out = Vec::with_capacity(slice.nbytes as usize);
     for seg in slice.segments.iter() {
         let fidx = seg.fp.identity_lo as usize;
@@ -210,7 +210,7 @@ fn make_split_sizes(dim_size: usize, cuts: &[usize]) -> Vec<usize> {
 }
 
 fn apply_slice_op(
-    cur_slice: &mut TensorSlice,
+    cur_slice: &mut FileSlice,
     cur_data: &mut Vec<u8>,
     cur_shape: &mut Vec<usize>,
     op: &SliceOp,
@@ -557,7 +557,7 @@ fn record_or_sync_ticket(
         return;
     }
     if sync_now {
-        store.sync_ticket(device_id, ticket).expect("sync_ticket");
+        store.sync_ticket(ticket, device_id).expect("sync_ticket");
     } else {
         pending_tickets.push((device_id, ticket));
     }
@@ -708,7 +708,7 @@ fn run_host_op(
         }
         HostOp::SyncPending => {
             for (dev, ticket) in pending_tickets.drain(..) {
-                store.sync_ticket(dev, ticket).expect("sync_ticket");
+                store.sync_ticket(ticket, dev).expect("sync_ticket");
             }
         }
         HostOp::UnregisterAndReregister { idx, salt } => {
@@ -780,7 +780,7 @@ proptest! {
             identity_hi: 1,
             identity_lo: 0,
         });
-        let mut cur_slice = TensorSlice {
+        let mut cur_slice = FileSlice {
             segments: Arc::from([FileSegment {
                 fp,
                 layout: SliceLayout::Contiguous {
@@ -836,7 +836,7 @@ proptest! {
             let mut sh = Vec::with_capacity(1 + tail.len());
             sh.push(r);
             sh.extend_from_slice(&tail);
-            part_slices.push(TensorSlice {
+            part_slices.push(FileSlice {
                 segments: Arc::from([FileSegment {
                     fp,
                     layout: SliceLayout::Contiguous { offset: base as u64 },
@@ -848,8 +848,8 @@ proptest! {
             });
             file_bufs.push(buf);
         }
-        let cat_inputs: Vec<&TensorSlice> = part_slices.iter().collect();
-        let mut cur_slice = TensorSlice::cat(&cat_inputs, 0).unwrap();
+        let cat_inputs: Vec<&FileSlice> = part_slices.iter().collect();
+        let mut cur_slice = FileSlice::cat(&cat_inputs, 0).unwrap();
         let mut cur_shape = cur_slice.shape.clone();
 
         for op in &ops {
@@ -925,7 +925,7 @@ proptest! {
         // Quiesce every stamped ticket, drop live state maps, and clear_idle: every cached entry
         // and slab must reclaim cleanly, and subsequent reads must match backing storage.
         for (dev, ticket) in pending_tickets.drain(..) {
-            store.sync_ticket(dev, ticket).expect("sync_ticket");
+            store.sync_ticket(ticket, dev).expect("sync_ticket");
         }
         live_state.clear();
         store.clear_idle().expect("clear_idle");

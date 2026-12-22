@@ -103,8 +103,8 @@ impl PyGpuRuntime {
             .map_err(to_py_err)
     }
 
-    fn alloc_mapped_host(&self, size: usize) -> PyResult<PyMappedHostBuffer> {
-        let inner = MappedHostBuffer::alloc(self.inner.clone(), size).map_err(to_py_err)?;
+    fn alloc_mapped_host(&self, size_bytes: usize) -> PyResult<PyMappedHostBuffer> {
+        let inner = MappedHostBuffer::alloc(self.inner.clone(), size_bytes).map_err(to_py_err)?;
         Ok(PyMappedHostBuffer { inner })
     }
 
@@ -169,8 +169,8 @@ pub(crate) struct PyMappedHostBuffer {
 #[pymethods]
 impl PyMappedHostBuffer {
     #[getter]
-    fn size(&self) -> usize {
-        self.inner.size()
+    fn size_bytes(&self) -> usize {
+        self.inner.size_bytes()
     }
 
     #[getter]
@@ -183,8 +183,8 @@ impl PyMappedHostBuffer {
         self.inner.is_closed()
     }
 
-    fn device_pointer(&self, device_id: i32) -> PyResult<usize> {
-        self.inner.device_pointer(device_id).map_err(to_py_err)
+    fn device_ptr(&self, device_id: i32) -> PyResult<usize> {
+        self.inner.device_ptr(device_id).map_err(to_py_err)
     }
 
     fn zero(&self) -> PyResult<()> {

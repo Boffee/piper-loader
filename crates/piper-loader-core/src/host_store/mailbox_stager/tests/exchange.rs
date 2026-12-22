@@ -22,14 +22,14 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: false,
         },
     )
     .unwrap();
     let tag = stager
-        .register_target(MailboxTargetSpec::IndexedWeights {
+        .register_target(MailboxTargetSpec::IndexedEntries {
             slab_entry_ids: vec![vec![id0, id1]],
             slab_slot_bytes: vec![4096],
         })
@@ -105,14 +105,14 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: false,
         },
     )
     .unwrap();
     let tag2 = stager2
-        .register_target(MailboxTargetSpec::IndexedWeights {
+        .register_target(MailboxTargetSpec::IndexedEntries {
             slab_entry_ids: vec![vec![id2]],
             slab_slot_bytes: vec![4096],
         })
@@ -159,7 +159,7 @@ fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: true,
         },
@@ -231,7 +231,7 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: true,
         },
@@ -285,9 +285,9 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
         .register_entry(EntryBacking::Memory(Arc::new(big.clone())))
         .unwrap();
     let batch_tag = stager
-        .register_target(MailboxTargetSpec::ChunkedBatch {
-            chunk_bytes: 4096,
-            chunks: vec![(big_id, 0, 4096), (big_id, 4096, 1904)],
+        .register_target(MailboxTargetSpec::SegmentedBatch {
+            segment_bytes: 4096,
+            segments: vec![(big_id, 0, 4096), (big_id, 4096, 1904)],
         })
         .unwrap();
     let mut c0 = vec![0xFFu8; 4096];
@@ -323,7 +323,7 @@ fn mailbox_nack_error_does_not_hang_and_latches() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: false,
         },
@@ -383,7 +383,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
             )
             .unwrap();
     }
-    store.sync_ticket(Some(0), 1).unwrap();
+    store.sync_ticket(1, Some(0)).unwrap();
     let hits_before = store.stats().pinned_hits;
 
     let stager = MailboxStager::new(
@@ -393,16 +393,16 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: false,
         },
     )
     .unwrap();
     let tag = stager
-        .register_target(MailboxTargetSpec::ChunkedBatch {
-            chunk_bytes: 4096,
-            chunks: (0..4).map(|c| (big_id, c * 4096, 4096)).collect(),
+        .register_target(MailboxTargetSpec::SegmentedBatch {
+            segment_bytes: 4096,
+            segments: (0..4).map(|c| (big_id, c * 4096, 4096)).collect(),
         })
         .unwrap();
     let mut out = vec![0u8; 4 * 4096];
@@ -437,7 +437,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
                 Some(0),
             )
             .unwrap();
-        store2.sync_ticket(Some(0), tk).unwrap();
+        store2.sync_ticket(tk, Some(0)).unwrap();
     }
     store2.unregister_entry(dirty).unwrap();
     let mut tmp1k = vec![0u8; 1024];
@@ -451,7 +451,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
                 Some(0),
             )
             .unwrap();
-        store2.sync_ticket(Some(0), tk).unwrap();
+        store2.sync_ticket(tk, Some(0)).unwrap();
     }
     let stager2 = MailboxStager::new(
         Arc::clone(&store2),
@@ -460,14 +460,14 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: false,
         },
     )
     .unwrap();
     let idx_tag = stager2
-        .register_target(MailboxTargetSpec::IndexedWeights {
+        .register_target(MailboxTargetSpec::IndexedEntries {
             slab_entry_ids: vec![vec![small]],
             slab_slot_bytes: vec![4096],
         })

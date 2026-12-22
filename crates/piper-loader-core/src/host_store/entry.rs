@@ -54,7 +54,7 @@ pub enum EntryBacking {
     },
     Memory(Arc<Vec<u8>>),
     PackedRecord {
-        record_stride: usize,
+        record_stride_bytes: usize,
         fields: Vec<PackedField>,
     },
     /// Mutable, non-discardable runtime state stored exclusively in host RAM.
@@ -69,7 +69,10 @@ impl EntryBacking {
         match self {
             Self::File { nbytes, .. } | Self::State { nbytes } => *nbytes,
             Self::Memory(v) => v.len(),
-            Self::PackedRecord { record_stride, .. } => *record_stride,
+            Self::PackedRecord {
+                record_stride_bytes,
+                ..
+            } => *record_stride_bytes,
         }
     }
 
@@ -110,9 +113,9 @@ impl RegisteredEntry {
         }
         let packed_full_tight_cover = match &backing {
             EntryBacking::PackedRecord {
-                record_stride,
+                record_stride_bytes,
                 fields,
-            } => validate_packed_fields(*record_stride, fields)?,
+            } => validate_packed_fields(*record_stride_bytes, fields)?,
             EntryBacking::File { .. } | EntryBacking::Memory(_) | EntryBacking::State { .. } => {
                 false
             }
@@ -203,24 +206,24 @@ pub(super) fn packed_field_actual_len(field: &PackedField) -> usize {
     }
 }
 
-/// Validate all `PackedField` ranges against `record_stride` and reject overlaps.
-/// Returns `true` iff sorted disjoint fields tightly cover `[0..record_stride)` with no gaps.
-fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Result<bool> {
+/// Validate all `PackedField` ranges against `record_stride_bytes` and reject overlaps.
+/// Returns `true` iff sorted disjoint fields tightly cover `[0..record_stride_bytes)` with no gaps.
+fn validate_packed_fields(record_stride_bytes: usize, fields: &[PackedField]) -> Result<bool> {
     let (mut prev_end, mut sorted_disjoint, mut full_tight_cover) = (0usize, true, true);
     for f in fields {
         let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
             LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
         })?;
-        if end > record_stride {
+        if end > record_stride_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "packed field range [{}..{end}) exceeds record_stride {record_stride}",
+                "packed field range [{}..{end}) exceeds record_stride_bytes {record_stride_bytes}",
                 f.record_offset
             )));
         }
         let actual = packed_field_actual_len(f);
         if actual > f.nbytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "packed field {actual}B exceeds slot field {}B",
+                "packed field {actual}B exceeds field {}B",
                 f.nbytes
             )));
         }
@@ -230,7 +233,7 @@ fn validate_packed_fields(record_stride: usize, fields: &[PackedField]) -> Resul
         full_tight_cover &= f.record_offset == prev_end && actual == f.nbytes;
         prev_end = prev_end.max(end);
     }
-    full_tight_cover &= sorted_disjoint && prev_end == record_stride;
+    full_tight_cover &= sorted_disjoint && prev_end == record_stride_bytes;
     if !sorted_disjoint {
         let mut ranges: Vec<(usize, usize)> = fields
             .iter()
