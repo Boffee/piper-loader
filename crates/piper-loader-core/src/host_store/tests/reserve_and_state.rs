@@ -484,7 +484,7 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         assert_eq!(gpu.stats().host_unregister_calls, 0);
         assert_eq!(store.stats().num_pinned_entries, 1);
 
-        store.sync_ticket(None, t).unwrap();
+        store.sync_ticket(t, None).unwrap();
         store.reserve_pinned_for(&[big]);
         assert_eq!(gpu.stats().host_unregister_calls, 3);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);

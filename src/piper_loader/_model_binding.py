@@ -36,12 +36,12 @@ class OffloadConfig:
     offload_tables: Sequence[nn.Module]
     max_active_slices: int
     resident_slices: tuple[int, ...]
-    table_cache_bytes: int
+    max_table_cache_bytes: int
 
 
 @dataclass
 class BoundModel:
-    """Resolved offload pools and bound parameter metadata returned by `bind_model`."""
+    """Resolved offload loaders and bound parameter metadata returned by `bind_model`."""
 
     slice_loaders: list[SliceLoader]
     slices_by_mod_id: dict[int, SliceBinding]
@@ -246,7 +246,7 @@ def _bind_tables(
         Sequence[tuple[str, tuple[ParamTarget, ...], torch.Tensor, CheckpointValue | None]]
     ],
     *,
-    table_cache_bytes: int,
+    max_table_cache_bytes: int,
     guard: EntryGuard,
 ) -> tuple[TableLoader | None, set[str]]:
     if not expanded_tables:
@@ -268,15 +268,15 @@ def _bind_tables(
             )
         validated.append((tbl_mod, full_name, targets, tensor, src))
 
-    pool = TableLoader(
+    loader = TableLoader(
         blocks.store,
         blocks.device,
         validated,
-        table_cache_bytes=table_cache_bytes,
+        max_table_cache_bytes=max_table_cache_bytes,
         direct_io=blocks.store._direct_io,
         guard=guard,
     )
-    return pool, set(pool.param_names)
+    return loader, set(loader.param_names)
 
 
 def _partition_bound_weights(
@@ -344,8 +344,8 @@ def _partition_bound_weights(
             cur_tensor=tensor,
             src=src,
         )
-        if bound.owned_mem_wids:
-            guard.track_wids(bound.owned_mem_wids)
+        if bound.owned_mem_entry_ids:
+            guard.track_entries(bound.owned_mem_entry_ids)
         (resident_weights if kind == "res" else block_weights[idx]).append(bound)
 
     return resident_weights, block_weights, slice_entries, table_entries, known_params, param_aliases
@@ -377,8 +377,8 @@ def bind_model(
         )
         if config.resident_slices and not expanded_slices:
             raise ValueError("resident_slices requires offload_slices to be non-empty.")
-        if config.table_cache_bytes and not expanded_tables:
-            raise ValueError("table_cache_bytes requires offload_tables to be non-empty.")
+        if config.max_table_cache_bytes and not expanded_tables:
+            raise ValueError("max_table_cache_bytes requires offload_tables to be non-empty.")
         _validate_offload_overlaps(
             expanded, expanded_slices, slice_owner_map, expanded_tables, table_owner_map
         )
@@ -419,10 +419,10 @@ def bind_model(
             blocks,
             expanded_tables,
             table_entries,
-            table_cache_bytes=config.table_cache_bytes,
+            max_table_cache_bytes=config.max_table_cache_bytes,
             guard=guard,
         )
-        blocks.configure_units(
+        blocks.configure_blocks(
             raw_model,
             resident_weights,
             [(blk, wlist) for (blk, _), wlist in zip(expanded, block_weights, strict=True)],
@@ -452,43 +452,45 @@ def plan_vram_budget(
     blocks: BlockLoader,
     slice_loaders: Sequence[SliceLoader],
     table_loader: TableLoader | None,
-    vram_bytes: int | None,
+    max_vram_bytes: int | None,
     *,
     num_block_buffers: int,
 ) -> tuple[int, list[tuple[int, ...] | None], int]:
     all_tables = 0 if table_loader is None else table_loader.num_tables
     full_bytes = (
         blocks.full_vram_bytes
-        + sum(p.full_vram_bytes for p in slice_loaders)
+        + sum(ld.full_vram_bytes for ld in slice_loaders)
         + (0 if table_loader is None else table_loader.full_vram_bytes)
     )
-    if vram_bytes is None or vram_bytes >= full_bytes:
+    if max_vram_bytes is None or max_vram_bytes >= full_bytes:
         return blocks.num_offload_blocks, [None] * len(slice_loaders), all_tables
-    slices_min = sum(p.min_vram_bytes for p in slice_loaders)
+    slices_min = sum(ld.min_vram_bytes for ld in slice_loaders)
     tables_min = 0 if table_loader is None else table_loader.min_vram_bytes
     min_bytes = blocks.min_vram_bytes + slices_min + tables_min
-    if vram_bytes < min_bytes:
+    if max_vram_bytes < min_bytes:
         raise ValueError(
-            f"vram_bytes ({vram_bytes}) is below minimum required ({min_bytes}) for "
+            f"max_vram_bytes ({max_vram_bytes}) is below minimum required ({min_bytes}) for "
             f"resident weights, offload_slices, offload_tables, and "
             f"num_block_buffers={num_block_buffers}."
         )
-    k = blocks.plan_resident_count(vram_bytes - slices_min - tables_min)
-    rem_after_blocks = vram_bytes - blocks.vram_for(k) - tables_min
-    pool_plans = plan_loader_budgets(slice_loaders, rem_after_blocks)
-    for pool, plan in zip(slice_loaders, pool_plans, strict=True):
+    num_res_blocks = blocks.plan_num_resident(max_vram_bytes - slices_min - tables_min)
+    rem_after_blocks = max_vram_bytes - blocks.vram_bytes_for(num_res_blocks) - tables_min
+    slice_plans = plan_loader_budgets(slice_loaders, rem_after_blocks)
+    for loader, plan in zip(slice_loaders, slice_plans, strict=True):
         if plan is not None:
-            pool.validate_offload_device()
+            loader.validate_offload_device()
             break
     slice_used = sum(
-        p.vram_for(plan) for p, plan in zip(slice_loaders, pool_plans, strict=True)
+        ld.vram_bytes_for(plan) for ld, plan in zip(slice_loaders, slice_plans, strict=True)
     )
-    t_k = (
+    num_res_tables = (
         0
         if table_loader is None
-        else table_loader.plan_resident_count(vram_bytes - blocks.vram_for(k) - slice_used)
+        else table_loader.plan_num_resident(
+            max_vram_bytes - blocks.vram_bytes_for(num_res_blocks) - slice_used
+        )
     )
-    return k, pool_plans, t_k
+    return num_res_blocks, slice_plans, num_res_tables
 
 
 def normalize_module_targets(

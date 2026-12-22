@@ -93,7 +93,7 @@ impl PyMailboxStager {
         num_slots,
         max_items,
         max_slabs,
-        slab_max_bytes,
+        max_slab_bytes,
         max_bounce_items,
         enable_evict = false,
         device_id = None
@@ -104,7 +104,7 @@ impl PyMailboxStager {
         num_slots: usize,
         max_items: usize,
         max_slabs: usize,
-        slab_max_bytes: Vec<usize>,
+        max_slab_bytes: Vec<usize>,
         max_bounce_items: usize,
         enable_evict: bool,
         device_id: Option<i32>,
@@ -114,7 +114,7 @@ impl PyMailboxStager {
             num_slots,
             max_items,
             max_slabs,
-            slab_max_bytes,
+            max_slab_bytes,
             max_bounce_items,
             enable_evict,
         };
@@ -148,7 +148,7 @@ impl PyMailboxStager {
     }
 
     #[pyo3(signature = (slab_entry_ids, slab_slot_bytes, keep_alive = None))]
-    fn register_indexed_weights(
+    fn register_indexed_entries(
         &self,
         slab_entry_ids: Vec<Vec<u64>>,
         slab_slot_bytes: Vec<usize>,
@@ -160,7 +160,7 @@ impl PyMailboxStager {
             .collect();
         let tag = self
             .inner
-            .register_target(MailboxTargetSpec::IndexedWeights {
+            .register_target(MailboxTargetSpec::IndexedEntries {
                 slab_entry_ids: converted,
                 slab_slot_bytes,
             })
@@ -171,22 +171,22 @@ impl PyMailboxStager {
         Ok(tag)
     }
 
-    #[pyo3(signature = (chunk_bytes, chunks, keep_alive = None))]
-    fn register_chunked_batch(
+    #[pyo3(signature = (segment_bytes, segments, keep_alive = None))]
+    fn register_segmented_batch(
         &self,
-        chunk_bytes: usize,
-        chunks: Vec<(u64, usize, usize)>,
+        segment_bytes: usize,
+        segments: Vec<(u64, usize, usize)>,
         keep_alive: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<i32> {
-        let specs: Vec<(EntryId, usize, usize)> = chunks
+        let specs: Vec<(EntryId, usize, usize)> = segments
             .into_iter()
             .map(|(eid, src_off, len)| (EntryId(eid), src_off, len))
             .collect();
         let tag = self
             .inner
-            .register_target(MailboxTargetSpec::ChunkedBatch {
-                chunk_bytes,
-                chunks: specs,
+            .register_target(MailboxTargetSpec::SegmentedBatch {
+                segment_bytes,
+                segments: specs,
             })
             .map_err(to_py_err)?;
         if let Some(objs) = keep_alive {
@@ -247,18 +247,18 @@ impl PyMailboxStager {
         fetch_dst_ptrs: Vec<Vec<usize>>,
         evict_src_ptrs: Vec<Vec<usize>>,
     ) -> PyResult<()> {
-        for (s, &nbytes) in slab_copy_bytes.iter().enumerate() {
+        for (s, &copy_bytes) in slab_copy_bytes.iter().enumerate() {
             if let Some(dsts) = fetch_dst_ptrs.get(s) {
                 for &p in dsts {
                     if p != 0 {
-                        validate_host_ptr_range(p, nbytes)?;
+                        validate_host_ptr_range(p, copy_bytes)?;
                     }
                 }
             }
             if let Some(srcs) = evict_src_ptrs.get(s) {
                 for &p in srcs {
                     if p != 0 {
-                        validate_host_ptr_range(p, nbytes)?;
+                        validate_host_ptr_range(p, copy_bytes)?;
                     }
                 }
             }

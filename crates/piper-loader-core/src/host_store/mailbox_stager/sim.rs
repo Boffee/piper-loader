@@ -21,12 +21,12 @@ impl MailboxStager {
         };
         for (s, &nbytes) in slab_copy_bytes.iter().enumerate() {
             let target_max = match target.as_ref() {
-                TargetKind::IndexedWeights {
+                TargetKind::IndexedEntries {
                     slab_slot_bytes, ..
                 } => slab_slot_bytes.get(s).copied().unwrap_or(0),
-                TargetKind::ChunkedBatch { chunk_bytes, .. } => {
+                TargetKind::SegmentedBatch { segment_bytes, .. } => {
                     if s == 0 {
-                        *chunk_bytes
+                        *segment_bytes
                     } else {
                         0
                     }

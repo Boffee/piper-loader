@@ -268,7 +268,7 @@ def test_fileslice_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> None
     with ModelLoader(
         tbl_mod, {"weight": cat_sl}, store=host, device="cpu", offload_tables=(tbl_mod,)
     ) as tbl_loader:
-        tbl_loader.load(vram_bytes=tbl_loader.min_vram_bytes)
+        tbl_loader.load(max_vram_bytes=tbl_loader.min_vram_bytes)
         q_idx = torch.tensor([0, 11, 12, 31, 32, 39], dtype=torch.int64)
         assert torch.equal(lookup_rows(tbl_mod, tbl_loader, q_idx), expected[q_idx])
         tbl_loader.close()

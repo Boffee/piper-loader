@@ -389,12 +389,12 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
         m_off = _SliceHost()
     ldr_all = ModelLoader(
         m_all, idx, store=host, device=device, offload_slices=(m_all.experts,), max_active_slices=2
-    ).load(vram_bytes=None)
+    ).load(max_vram_bytes=None)
     assert not ldr_all.is_offloaded
     mid_budget = (ldr_all.min_vram_bytes + ldr_all.full_vram_bytes) // 2
     ldr_off = ModelLoader(
         m_off, idx, store=host, device=device, offload_slices=(m_off.experts,), max_active_slices=2
-    ).load(vram_bytes=mid_budget)
+    ).load(max_vram_bytes=mid_budget)
     assert ldr_off.is_offloaded
 
     for mod, ldr in ((m_all.experts, ldr_all), (m_off.experts, ldr_off)):
@@ -555,9 +555,9 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
         )
     with ModelLoader(m, {"weight": src}, store=host, device="cpu") as loader:
         with pytest.raises(ValueError, match="below minimum required"):
-            loader.load(vram_bytes=loader.min_vram_bytes - 1)
+            loader.load(max_vram_bytes=loader.min_vram_bytes - 1)
         assert not loader.is_loaded
-        assert loader.load(vram_bytes=1024) is loader
+        assert loader.load(max_vram_bytes=1024) is loader
         assert loader.is_loaded and not loader.is_offloaded
         assert loader.vram_bytes == loader.full_vram_bytes
     assert not loader.is_loaded and loader.vram_bytes == 0
@@ -600,7 +600,7 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
     with torch.inference_mode():
         reg = register_quantized(host, spec)
     assert reg.resolved_active_type is _Active
-    assert reg.gpu_bytes == 32
+    assert reg.vram_bytes == 32
 
 
 def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
@@ -649,7 +649,7 @@ def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
     # MailboxHandle.close() enforces leak-over-UAF on device_synchronize failure and marks closed.
-    mb = MailboxHandle(host, torch.device("cpu"), num_slots=2, max_items=4, max_slabs=1, slab_max_bytes=(256,))
+    mb = MailboxHandle(host, torch.device("cpu"), num_slots=2, max_items=4, max_slabs=1, max_slab_bytes=(256,))
     assert mb.is_open
     rt._raw.fake_set_fail_device_sync(True)
     try:
@@ -711,16 +711,16 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
         num_block_buffers=1,
     )
     # All-resident load must not create unused CUDA copy/host streams.
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert not loader.is_offloaded
     assert loader._blocks._streams.copy is None
     assert loader._table_loader._streams.copy is None
 
     # Offloaded load creates streams lazily, and reloading back to resident/unloading stays clean.
-    loader.load(vram_bytes=loader.min_vram_bytes)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded
     assert loader._blocks._streams.copy is not None
     assert loader._table_loader._streams.copy is not None
-    loader.load(vram_bytes=None)
+    loader.load(max_vram_bytes=None)
     assert not loader.is_offloaded
     loader.close()

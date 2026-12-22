@@ -11,7 +11,7 @@ use crate::error::{LoaderError, Result};
 ///
 /// Survives across `MailboxStager` close/reopen (`unload(preserve=True)` -> `load()`),
 /// tracks exact logical host RAM usage (`count_live * entry_bytes`), owns this cache's
-/// cumulative pinned-slab reservation on `HostStore`, and deterministically deletes all
+/// cumulative pinned-chunk reservation on `HostStore`, and deterministically deletes all
 /// owned `HostStore` state entries and reservations on `Drop` (eliminating Python `__del__`).
 pub struct HostStateMap {
     pub(in crate::host_store) store: Arc<HostStore>,
@@ -54,7 +54,7 @@ impl HostStateMap {
     }
 
     /// Declare how many entries this map may spill into `HostStore` while loaded in offloaded
-    /// mode (`0` releases the reservation), cumulatively growing pinned slabs across all active
+    /// mode (`0` releases the reservation), cumulatively growing pinned chunks across all active
     /// `HostStateMap`s sharing `HostStore` so mailbox workers never OOM while budget remains.
     pub fn set_pinned_reservation(&self, num_entries: usize) {
         let clamped = num_entries.min(self.max_entries);

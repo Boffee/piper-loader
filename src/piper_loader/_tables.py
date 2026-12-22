@@ -1,4 +1,4 @@
-"""Internal unified table pool (`TableLoader`) over pure Rust `RowStore` and `HostMailbox`."""
+"""Internal unified table loader (`TableLoader`) over pure Rust `RowStore` and `HostMailbox`."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ from ._table_ops import (
     normalize_cpu_ids_flat,
     prepare_ids_for_mailbox,
     validate_table_ids,
-    yield_staged_slot,
+    yield_staged_buffer,
 )
 from .checkpoint import FileSlice, QuantizedSpec
 from .host_store import HostStore
@@ -64,7 +64,7 @@ __all__ = [
 
 
 class TableLoader:
-    """Unified multi-table pool for `ModelLoader(offload_tables=...)`.
+    """Unified multi-table loader for `ModelLoader(offload_tables=...)`.
 
     Combines one pure-CPU/NVMe Rust `RowStore` (deduped shard FDs, `AsyncPageReader`, unified
     per-`row_bytes` `S3FifoRowCache`) with ONE unified `HostMailbox` ping-pong engine
@@ -79,13 +79,13 @@ class TableLoader:
             tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
         ],
         *,
-        table_cache_bytes: int = 0,
+        max_table_cache_bytes: int = 0,
         direct_io: bool = True,
         guard: EntryGuard,
     ) -> None:
-        cb = require_nonneg_int(table_cache_bytes, "table_cache_bytes")
+        cb = require_nonneg_int(max_table_cache_bytes, "max_table_cache_bytes")
         if cb > sys.maxsize:
-            raise ValueError("table_cache_bytes exceeds isize::MAX")
+            raise ValueError("max_table_cache_bytes exceeds isize::MAX")
         self.store = store
         self.device = device
         self._guard = guard
@@ -93,7 +93,7 @@ class TableLoader:
         self._entries: list[TableEntry] = []
         self._by_mod_id: dict[int, TableEntry] = {}
         self._param_names: set[str] = set()
-        raw_tables: list[list[_core.TensorSlice]] = []
+        raw_tables: list[list[_core.FileSlice]] = []
         for t_idx, (mod, full_name, targets, placeholder, src) in enumerate(entries_spec):
             entry, raw_fields = build_table_entry(t_idx, mod, full_name, targets, placeholder, src)
             self._entries.append(entry)
@@ -102,7 +102,7 @@ class TableLoader:
             raw_tables.append(raw_fields)
 
         eff_cache_bytes = 0 if device.type == "meta" else cb
-        self._raw = _core.RowStore(raw_tables, direct_io=direct_io, cache_bytes=eff_cache_bytes)
+        self._raw = _core.RowStore(raw_tables, direct_io=direct_io, max_cache_bytes=eff_cache_bytes)
 
         self._lock = threading.Lock()
         self._loaded = False
@@ -117,11 +117,11 @@ class TableLoader:
         # steady-state eager decode and promoted into `_captured_pairs` on warmup -> capture.
         self._eager_pairs: dict[tuple[object, ...], tuple[int, TableBuffer, TableBuffer]] = {}
         self._in_flight_vram_bytes = 0
-        # Captured ping-pong pairs + un-warmed graph-private slots (cleared on _close_mailbox).
+        # Captured ping-pong pairs + un-warmed graph-private buffers (cleared on _close_mailbox).
         self._captured_pairs: dict[
             tuple[tuple[object, ...], int], tuple[TableBuffer, TableBuffer]
         ] = {}
-        self._graph_private_slots: list[TableBuffer] = []
+        self._graph_private_buffers: list[TableBuffer] = []
 
     # --- Sizing & status properties -----------------------------------------
 
@@ -156,13 +156,13 @@ class TableLoader:
 
     @property
     def full_vram_bytes(self) -> int:
-        return sum(e.full_gpu_bytes for e in self._entries)
+        return sum(e.full_vram_bytes for e in self._entries)
 
     @property
     def min_vram_bytes(self) -> int:
-        return sum(e.shared_gpu_bytes for e in self._entries)
+        return sum(e.shared_vram_bytes for e in self._entries)
 
-    def plan_resident_count(self, available_bytes: int) -> int:
+    def plan_num_resident(self, available_bytes: int) -> int:
         if available_bytes >= self.full_vram_bytes:
             return len(self._entries)
         base_shared = self.min_vram_bytes
@@ -171,7 +171,7 @@ class TableLoader:
         used = base_shared
         count = 0
         for e in self._entries:
-            delta = e.full_gpu_bytes - e.shared_gpu_bytes
+            delta = e.full_vram_bytes - e.shared_vram_bytes
             if used + delta > available_bytes:
                 break
             used += delta
@@ -190,11 +190,11 @@ class TableLoader:
                 total += sum(int(v.nbytes) for v in e.shared_dev.values())
         with self._lock:
             total += self._in_flight_vram_bytes
-            for _, s0, s1 in self._eager_pairs.values():
-                total += s0.vram_bytes + s1.vram_bytes
-            for s0, s1 in self._captured_pairs.values():
-                total += s0.vram_bytes + s1.vram_bytes
-            total += sum(s.vram_bytes for s in self._graph_private_slots)
+            for _, b0, b1 in self._eager_pairs.values():
+                total += b0.vram_bytes + b1.vram_bytes
+            for b0, b1 in self._captured_pairs.values():
+                total += b0.vram_bytes + b1.vram_bytes
+            total += sum(b.vram_bytes for b in self._graph_private_buffers)
         return total
 
     @property
@@ -225,10 +225,10 @@ class TableLoader:
             if entry.resident_reg is None:
                 reg = register_quantized(self.store, entry.src)
                 entry.resident_reg = reg
-                if reg.owned_mem_weight_ids:
-                    self._guard.track_wids(reg.owned_mem_weight_ids)
-        elif entry.resident_wid is None:
-            entry.resident_wid = self.store._register_cached_file(entry.src)
+                if reg.owned_mem_entry_ids:
+                    self._guard.track_entries(reg.owned_mem_entry_ids)
+        elif entry.resident_entry_id is None:
+            entry.resident_entry_id = self.store._register_cached_file(entry.src)
 
     def _restore_entry_meta(self, entry: TableEntry) -> None:
         entry.resident_tensor = None
@@ -241,20 +241,20 @@ class TableLoader:
             )
 
     def _alloc_resident_target(
-        self, entry: TableEntry, wids: list[int], bufs: list[torch.Tensor]
+        self, entry: TableEntry, entry_ids: list[int], bufs: list[torch.Tensor]
     ) -> torch.Tensor:
         self._ensure_resident_registered(entry)
         if entry.resident_reg is not None:
             raw_bufs, active = allocate_quantized_buffers(entry.resident_reg, self.device)
-            for name, wid in zip(
-                entry.resident_reg.slot_names, entry.resident_reg.slot_weight_ids, strict=True
+            for name, eid in zip(
+                entry.resident_reg.slot_names, entry.resident_reg.slot_entry_ids, strict=True
             ):
-                wids.append(wid)
+                entry_ids.append(eid)
                 bufs.append(raw_bufs[name])
             return active
-        assert entry.resident_wid is not None
+        assert entry.resident_entry_id is not None
         buf = torch.empty(entry.logical_shape, dtype=entry.dtype, device=self.device)
-        wids.append(entry.resident_wid)
+        entry_ids.append(entry.resident_entry_id)
         bufs.append(buf)
         return buf
 
@@ -273,19 +273,21 @@ class TableLoader:
                     set_targets(entry.targets, val)
                 return
 
-            wids: list[int] = []
+            entry_ids: list[int] = []
             bufs: list[torch.Tensor] = []
-            allocated = [(entry, self._alloc_resident_target(entry, wids, bufs)) for entry in entries]
+            allocated = [
+                (entry, self._alloc_resident_target(entry, entry_ids, bufs)) for entry in entries
+            ]
             transfer_tensors_sync(
                 self.store,
-                wids,
+                entry_ids,
                 bufs,
                 device=self.device,
                 stream=self._streams.compute_handle(),
                 guard=self._guard,
             )
-            if wids:
-                self.store._cool_entries(wids)
+            if entry_ids:
+                self.store._cool_entries(entry_ids)
             for entry, tensor in allocated:
                 entry.resident_tensor = tensor
                 set_targets(entry.targets, tensor)
@@ -332,10 +334,10 @@ class TableLoader:
         ):
             return
         max_slabs = max(len(self._entry_field_row_bytes(e)) for e in offloaded)
-        slab_max_bytes = [0] * max_slabs
+        max_slab_bytes = [0] * max_slabs
         for e in offloaded:
             for s, rb in enumerate(self._entry_field_row_bytes(e)):
-                slab_max_bytes[s] = max(slab_max_bytes[s], align_up(rb, 16))
+                max_slab_bytes[s] = max(max_slab_bytes[s], align_up(rb, 16))
         self._streams.ensure_cuda()
         mb = MailboxHandle(
             self.store,
@@ -343,7 +345,7 @@ class TableLoader:
             num_slots=2,
             max_items=_TABLE_MAILBOX_MAX_ITEMS,
             max_slabs=max_slabs,
-            slab_max_bytes=slab_max_bytes,
+            max_slab_bytes=max_slab_bytes,
             max_bounce_items=_TABLE_MAILBOX_MAX_ITEMS,
             enable_evict=False,
             guard=self._guard,
@@ -367,14 +369,14 @@ class TableLoader:
 
     def _has_gpu_state(self) -> bool:
         with self._lock:
-            has_slots = bool(
-                self._eager_pairs or self._captured_pairs or self._graph_private_slots
+            has_buffers = bool(
+                self._eager_pairs or self._captured_pairs or self._graph_private_buffers
             )
         return (
             self._loaded
             or self._mb is not None
             or self._num_resident != 0
-            or has_slots
+            or has_buffers
             or any(
                 e.resident_tensor is not None or e.shared_dev is not None
                 for e in self._entries
@@ -391,7 +393,7 @@ class TableLoader:
             self._table_tags.clear()
             with self._lock:
                 self._captured_pairs.clear()
-                self._graph_private_slots.clear()
+                self._graph_private_buffers.clear()
 
     def _clear_idle_staging(self) -> None:
         if self.device.type == "cuda" and torch.cuda.is_available():
@@ -421,33 +423,33 @@ class TableLoader:
         self._num_resident = num_resident
         self._loaded = True
 
-    def resize(self, new_k: int) -> None:
-        old_k = self._num_resident
-        if new_k == old_k:
+    def resize(self, new_num_resident: int) -> None:
+        old_num_resident = self._num_resident
+        if new_num_resident == old_num_resident:
             return
         run_best_effort((self._close_mailbox, self._clear_idle_staging))
-        if new_k < old_k:
-            for entry in self._entries[new_k:old_k]:
+        if new_num_resident < old_num_resident:
+            for entry in self._entries[new_num_resident:old_num_resident]:
                 self._restore_entry_meta(entry)
-            self._init_offloaded_shared_dev(self._entries[new_k:])
+            self._init_offloaded_shared_dev(self._entries[new_num_resident:])
         else:
-            for entry in self._entries[old_k:new_k]:
+            for entry in self._entries[old_num_resident:new_num_resident]:
                 entry.shared_dev = None
-            self._load_resident_entries(self._entries[old_k:new_k])
-        offloaded = self._entries[new_k:]
+            self._load_resident_entries(self._entries[old_num_resident:new_num_resident])
+        offloaded = self._entries[new_num_resident:]
         if not offloaded and not self._closed:
             self._raw.clear_idle()
         self._setup_mailbox(offloaded)
-        self._num_resident = new_k
+        self._num_resident = new_num_resident
 
-    def _resident_weight_ids(self) -> list[int]:
-        wids: list[int] = []
+    def _resident_entry_ids(self) -> list[int]:
+        entry_ids: list[int] = []
         for entry in self._entries:
-            if entry.resident_wid is not None:
-                wids.append(entry.resident_wid)
+            if entry.resident_entry_id is not None:
+                entry_ids.append(entry.resident_entry_id)
             if entry.resident_reg is not None:
-                wids.extend(entry.resident_reg.slot_weight_ids)
-        return wids
+                entry_ids.extend(entry.resident_reg.slot_entry_ids)
+        return entry_ids
 
     def unload(self) -> None:
         if not self._has_gpu_state():
@@ -462,7 +464,7 @@ class TableLoader:
             self._num_resident = 0
             self._loaded = False
             if self.device.type != "meta":
-                self.store._cool_entries(self._resident_weight_ids())
+                self.store._cool_entries(self._resident_entry_ids())
 
         steps: list[Callable[[], object]] = [
             self._close_mailbox,
@@ -484,7 +486,7 @@ class TableLoader:
         finally:
             self._closed = True
 
-    # --- Unified GPU Staging Slot Pool Management ---------------------------
+    # --- Unified GPU Staging Buffer Management ------------------------------
 
     def _acquire_layout_pairs(
         self,
@@ -494,7 +496,7 @@ class TableLoader:
         *,
         capturing: bool,
     ) -> tuple[dict[tuple[object, ...], tuple[TableBuffer, ...]], int]:
-        """Acquire ping-pong GPU slots per distinct layout for both eager and captured calls."""
+        """Acquire ping-pong GPU buffers per distinct layout for both eager and captured calls."""
         counts: dict[tuple[object, ...], int] = {}
         first_entry: dict[tuple[object, ...], TableEntry] = {}
         for pos in offloaded_positions:
@@ -504,7 +506,7 @@ class TableLoader:
             first_entry.setdefault(entry.layout_key, entry)
 
         pairs: dict[tuple[object, ...], tuple[TableBuffer, ...]] = {}
-        temp_vram = 0
+        temp_vram_bytes = 0
         for key, entry in first_entry.items():
             if capturing:
                 cap_key = (key, num_rows)
@@ -520,13 +522,13 @@ class TableLoader:
                         self._captured_pairs[cap_key] = cap_pair
                         pairs[key] = cap_pair
                         continue
-                # Un-warmed shape captured directly: isolate graph-private slots to this capture.
+                # Un-warmed shape captured directly: isolate graph-private buffers to this capture.
                 priv = (
                     alloc_table_buffer(self.device, entry, num_rows),
                     alloc_table_buffer(self.device, entry, num_rows),
                 )
                 with self._lock:
-                    self._graph_private_slots.extend(priv)
+                    self._graph_private_buffers.extend(priv)
                 pairs[key] = priv
                 continue
 
@@ -536,22 +538,22 @@ class TableLoader:
                     pairs[key] = (eager_hit[1], eager_hit[2])
                     continue
 
-            s0 = alloc_table_buffer(self.device, entry, num_rows)
-            if counts[key] > 1 or s0.vram_bytes * 2 <= _MAX_EAGER_PAIR_BYTES:
-                s1 = alloc_table_buffer(self.device, entry, num_rows)
-                pair_bytes = s0.vram_bytes + s1.vram_bytes
+            b0 = alloc_table_buffer(self.device, entry, num_rows)
+            if counts[key] > 1 or b0.vram_bytes * 2 <= _MAX_EAGER_PAIR_BYTES:
+                b1 = alloc_table_buffer(self.device, entry, num_rows)
+                pair_bytes = b0.vram_bytes + b1.vram_bytes
                 if pair_bytes <= _MAX_EAGER_PAIR_BYTES:
                     with self._lock:
                         # Replaced pairs already have `record_stream` on copy + compute streams,
                         # so PyTorch's caching allocator defers freeing them safely across streams.
-                        self._eager_pairs[key] = (num_rows, s0, s1)
+                        self._eager_pairs[key] = (num_rows, b0, b1)
                 else:
-                    temp_vram += pair_bytes
-                pairs[key] = (s0, s1)
+                    temp_vram_bytes += pair_bytes
+                pairs[key] = (b0, b1)
             else:
-                temp_vram += s0.vram_bytes
-                pairs[key] = (s0,)
-        return pairs, temp_vram
+                temp_vram_bytes += b0.vram_bytes
+                pairs[key] = (b0,)
+        return pairs, temp_vram_bytes
 
     # --- Unified Execution: Eager 1-Ahead + Monolithic CUDA/HIP Graph -------
 
@@ -575,8 +577,8 @@ class TableLoader:
             if not (isinstance(item, TableEntry) and item.table_id >= self._num_resident):
                 yield self._eval_non_offloaded(item, ids)
                 continue
-            slot = alloc_table_buffer(self.device, item, num_rows)
-            slot.backing.zero_()
+            buf = alloc_table_buffer(self.device, item, num_rows)
+            buf.backing.zero_()
             offs = (
                 packed_field_offsets([f.row_bytes for f in item.quant.fields], num_rows)[0]
                 if item.quant is not None
@@ -586,11 +588,11 @@ class TableLoader:
                 item.table_id,
                 int(ids_cpu.data_ptr()),
                 num_rows,
-                int(slot.backing.data_ptr()),
-                int(slot.backing.nbytes),
+                int(buf.backing.data_ptr()),
+                int(buf.backing.nbytes),
                 list(offs),
             )
-            base = slot.wrapped.dequantize() if item.quant is not None else slot.wrapped
+            base = buf.wrapped.dequantize() if item.quant is not None else buf.wrapped
             yield base.reshape((*ids_shape, *item.row_shape))
 
     def _add_in_flight_vram(self, delta: int) -> None:
@@ -613,14 +615,14 @@ class TableLoader:
         mb.check_error()
 
         ids_shape, num_rows = tuple(int(d) for d in ids.shape), int(ids.numel())
-        pairs, temp_vram = self._acquire_layout_pairs(
+        pairs, temp_vram_bytes = self._acquire_layout_pairs(
             items, offloaded_positions, num_rows, capturing=capturing
         )
         comp_obj: torch.cuda.Stream | None = None
         exc_active = False
         staged_by_pos: dict[int, TableBuffer] = {}
         ids_by_total: dict[int, torch.Tensor] = {}
-        self._add_in_flight_vram(temp_vram)
+        self._add_in_flight_vram(temp_vram_bytes)
         try:
             first_entry = items[offloaded_positions[0]]
             assert isinstance(first_entry, TableEntry)
@@ -641,22 +643,22 @@ class TableLoader:
                     )
                     ids_by_total[total_r] = ids_i32
                 pair, cur = pairs[entry.layout_key], cursors[entry.layout_key]
-                slot = pair[cur % len(pair)]
+                buf = pair[cur % len(pair)]
                 cursors[entry.layout_key] = cur + 1
                 launch_table_stage(
                     self.device,
                     mb,
                     self._streams,
-                    slot,
+                    buf,
                     ids_i32,
                     num_rows,
                     self._table_tags.get(entry.table_id, 0),
                     capturing=capturing,
-                    wait_reader=(id(slot) in used_in_scope) if capturing else slot.has_reader,
+                    wait_reader=(id(buf) in used_in_scope) if capturing else buf.has_reader,
                 )
-                staged_by_pos[pos] = slot
+                staged_by_pos[pos] = buf
 
-            # Pipeline 1-ahead: launch only the first offloaded table up front so at most 2 slots
+            # Pipeline 1-ahead: launch only the first offloaded table up front so at most 2 buffers
             # (current + next) are ever in flight simultaneously.
             _stage_pos(offloaded_positions[0])
             off_idx = 1
@@ -667,7 +669,7 @@ class TableLoader:
                 if off_idx < len(offloaded_positions):
                     _stage_pos(offloaded_positions[off_idx])
                     off_idx += 1
-                yield from yield_staged_slot(
+                yield from yield_staged_buffer(
                     self.device,
                     item,
                     staged_by_pos.pop(pos),
@@ -686,7 +688,7 @@ class TableLoader:
                     self.device, staged_by_pos, comp_obj, exc_active=exc_active
                 )
             finally:
-                self._add_in_flight_vram(-temp_vram)
+                self._add_in_flight_vram(-temp_vram_bytes)
 
     def stream_rows(
         self,

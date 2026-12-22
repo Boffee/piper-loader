@@ -34,7 +34,7 @@ from ._packing import (
 from ._staging import MailboxHandle, mailbox_max_items, mailbox_vram_bytes
 from .host_store import HostStore, resolve_device
 
-_SAVE_CHUNK_BYTES = 16 * 1024 * 1024
+_SAVE_BATCH_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -73,9 +73,9 @@ class _PackedLayout:
                     f"Spec field {name!r} leading dim ({lead}) != expected max_entries ({max_entries})."
                 )
             shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape[1:])
-            nbytes = math.prod(shape) * dtype.itemsize
-            fields.append(PackedField(name, dtype, shape, nbytes, offset))
-            offset = align_up(offset + nbytes)
+            field_bytes = math.prod(shape) * dtype.itemsize
+            fields.append(PackedField(name, dtype, shape, field_bytes, offset))
+            offset = align_up(offset + field_bytes)
         assert max_entries is not None
         return max_entries, cls(tuple(fields), frozenset(f.name for f in fields), offset)
 
@@ -133,7 +133,7 @@ def _budget_bounds(max_entries: int, num_scratch: int, entry_bytes: int) -> tupl
 
 
 def _plan_resident_slots(
-    *, max_entries: int, num_scratch: int, entry_bytes: int, vram_bytes: int
+    *, max_entries: int, num_scratch: int, entry_bytes: int, max_vram_bytes: int
 ) -> int:
     lo, hi, best_r = 0, max_entries - 1, 0
     while lo <= hi:
@@ -141,7 +141,7 @@ def _plan_resident_slots(
         needed = (mid + num_scratch) * entry_bytes + _slot_dir_bytes(
             max_entries, mid, num_scratch
         )
-        if needed <= vram_bytes:
+        if needed <= max_vram_bytes:
             best_r, lo = mid, mid + 1
         else:
             hi = mid - 1
@@ -175,14 +175,14 @@ class StateCache:
     Every live logical entry resides in **either** VRAM **or** the shared :class:`HostStore`
     (never both):
 
-    - All-VRAM mode (`vram_bytes=None` or `>= full_vram_bytes`) holds all entries in VRAM
+    - All-VRAM mode (`max_vram_bytes=None` or `>= full_vram_bytes`) holds all entries in VRAM
       with 0 bytes in `HostStore`.
     - Offloaded mode uses `SlotDirectory(policy="s3_fifo")` + `HostMailbox` +
       `cache_exchange_slabs_` so 0-miss hits perform zero CPU wakeups, evictions spill
       directly into `HostStore` (sharing `pinned <-> pageable` RAM with weights), and
       promoted entries delete their `HostStore` copies immediately on `done_seq`.
     - `unload(preserve=True)` streams only occupied VRAM entries into cooled `HostStore`
-      entries in bounded chunks (~1x peak host RAM), letting active weights of another
+      entries in bounded batches (~1x peak host RAM), letting active weights of another
       model demote preserved state `pinned -> pageable` without ever dropping live state.
     """
 
@@ -222,8 +222,8 @@ class StateCache:
         """Return exact 64B-aligned packed bytes per entry for `specs` without a `HostStore`."""
         return _PackedLayout.from_entry_specs(specs)[1].entry_bytes
 
-    def _chunk_entries(self) -> int:
-        return max(1, _SAVE_CHUNK_BYTES // self._layout.entry_bytes)
+    def _batch_entries(self) -> int:
+        return max(1, _SAVE_BATCH_BYTES // self._layout.entry_bytes)
 
     def _drain_state(self, st: _LoadedState) -> None:
         if st.mb is not None:
@@ -234,23 +234,23 @@ class StateCache:
     def _save_slots_to_host(
         self,
         dev_buf: torch.Tensor,
-        slot_item_pairs: Sequence[tuple[int, int]],
+        slot_entry_pairs: Sequence[tuple[int, int]],
         *,
         cooled: bool,
     ) -> None:
-        """Stream `(physical_slot, logical_item_id)` entries from `dev_buf` into `HostStore`."""
-        if not slot_item_pairs or not _is_live_tensor(dev_buf):
+        """Stream `(physical_slot, logical_entry_id)` entries from `dev_buf` into `HostStore`."""
+        if not slot_entry_pairs or not _is_live_tensor(dev_buf):
             return
-        stride = self._layout.entry_bytes
-        chunk_k = min(len(slot_item_pairs), self._chunk_entries())
+        stride_bytes = self._layout.entry_bytes
+        batch_k = min(len(slot_entry_pairs), self._batch_entries())
         newly_inserted: list[int] = []
         try:
             with torch.inference_mode(False):
-                stage_cpu = torch.empty((chunk_k, stride), dtype=torch.uint8, device="cpu")
-                for start in range(0, len(slot_item_pairs), chunk_k):
-                    batch = slot_item_pairs[start : start + chunk_k]
+                stage_cpu = torch.empty((batch_k, stride_bytes), dtype=torch.uint8, device="cpu")
+                for start in range(0, len(slot_entry_pairs), batch_k):
+                    batch = slot_entry_pairs[start : start + batch_k]
                     slots = [s for s, _ in batch]
-                    items = [it for _, it in batch]
+                    entry_ids = [eid for _, eid in batch]
                     n = len(batch)
                     # Copy contiguous physical-slot runs with zero extra GPU allocations.
                     for pos, end, s0 in _iter_contiguous_runs(slots):
@@ -258,7 +258,7 @@ class StateCache:
                             dev_buf[s0 : s0 + (end - pos)], non_blocking=False
                         )
                     inserted = self._state_map.put_batch_ptr(
-                        items, int(stage_cpu.data_ptr()), n * stride, cooled=cooled
+                        entry_ids, int(stage_cpu.data_ptr()), n * stride_bytes, cooled=cooled
                     )
                     newly_inserted.extend(inserted)
         except BaseException:
@@ -278,16 +278,16 @@ class StateCache:
         live_ids = self._state_map.live_ids()
         if not live_ids:
             return
-        stride = self._layout.entry_bytes
-        chunk_k = min(len(live_ids), self._chunk_entries())
+        stride_bytes = self._layout.entry_bytes
+        batch_k = min(len(live_ids), self._batch_entries())
         with torch.inference_mode(False):
-            stage_cpu = torch.zeros((chunk_k, stride), dtype=torch.uint8, device="cpu")
-            for start in range(0, len(live_ids), chunk_k):
-                items = live_ids[start : start + chunk_k]
-                n = len(items)
-                self._state_map.read_batch_ptr(items, int(stage_cpu.data_ptr()), n * stride)
+            stage_cpu = torch.zeros((batch_k, stride_bytes), dtype=torch.uint8, device="cpu")
+            for start in range(0, len(live_ids), batch_k):
+                entry_ids = live_ids[start : start + batch_k]
+                n = len(entry_ids)
+                self._state_map.read_batch_ptr(entry_ids, int(stage_cpu.data_ptr()), n * stride_bytes)
                 # Copy contiguous logical-ID runs with zero extra GPU allocations.
-                for pos, end, id0 in _iter_contiguous_runs(items):
+                for pos, end, id0 in _iter_contiguous_runs(entry_ids):
                     dev_buf[id0 : id0 + (end - pos)].copy_(stage_cpu[pos:end], non_blocking=False)
                     written_mask[id0 : id0 + (end - pos)].fill_(1)
         self._state_map.clear()
@@ -303,10 +303,10 @@ class StateCache:
         return [(i, i) for i, flag in enumerate(mask) if flag]
 
     def _build_all_vram(self) -> _LoadedState:
-        stride = self._layout.entry_bytes
+        stride_bytes = self._layout.entry_bytes
         with torch.inference_mode(False):
             backing = torch.empty(
-                (self._max_entries + 1, stride), dtype=torch.uint8, device=self.device
+                (self._max_entries + 1, stride_bytes), dtype=torch.uint8, device=self.device
             )
             dev_buf = backing[: self._max_entries]
             written_mask = torch.zeros(
@@ -329,11 +329,13 @@ class StateCache:
         )
 
     def _build_offloaded(self, num_resident: int) -> _LoadedState:
-        stride = self._layout.entry_bytes
+        stride_bytes = self._layout.entry_bytes
         mb_max_items = mailbox_max_items(self._max_active)
         with torch.inference_mode(False):
             dev_buf = torch.empty(
-                (num_resident + self._max_active, stride), dtype=torch.uint8, device=self.device
+                (num_resident + self._max_active, stride_bytes),
+                dtype=torch.uint8,
+                device=self.device,
             )
             directory = SlotDirectory.empty(
                 num_items=self._max_entries,
@@ -349,7 +351,7 @@ class StateCache:
             num_slots=2,
             max_items=mb_max_items,
             max_slabs=1,
-            slab_max_bytes=(stride,),
+            max_slab_bytes=(stride_bytes,),
             max_bounce_items=mb_max_items,
             enable_evict=True,
         )
@@ -383,14 +385,18 @@ class StateCache:
             vram_bytes=vram_bytes,
         )
 
-    def load(self, *, vram_bytes: int | None = None) -> Self:
+    def load(self, *, max_vram_bytes: int | None = None) -> Self:
         """Allocate VRAM (and `HostMailbox` if offloaded), restoring any preserved `HostStore` entries."""
-        budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
+        budget = (
+            None
+            if max_vram_bytes is None
+            else require_nonneg_int(max_vram_bytes, "max_vram_bytes")
+        )
         num_resident: int | None = None
         if budget is not None and budget < self._full_vram_bytes:
             if budget < self._min_vram_bytes:
                 raise ValueError(
-                    f"vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
+                    f"max_vram_bytes ({budget}) is below minimum required ({self._min_vram_bytes}) for "
                     f"max_active={self._max_active} scratch slots and directory metadata."
                 )
             if self.device.type not in ("cuda", "meta"):
@@ -401,7 +407,7 @@ class StateCache:
                 max_entries=self._max_entries,
                 num_scratch=self._max_active,
                 entry_bytes=self._layout.entry_bytes,
-                vram_bytes=budget,
+                max_vram_bytes=budget,
             )
 
         st = self._state
@@ -664,7 +670,7 @@ class StateCache:
         When `preserve=False` (default), VRAM, mailbox buffers, and all `HostStore` state entries
         owned by this cache are freed immediately.
         When `preserve=True`, only occupied VRAM entries are streamed into cooled `HostStore`
-        entries in bounded chunks (~1x peak host RAM), so active weights of another model can
+        entries in bounded batches (~1x peak host RAM), so active weights of another model can
         demote preserved state `pinned -> pageable` without ever dropping live data.
         """
         require_bool(preserve, "preserve")

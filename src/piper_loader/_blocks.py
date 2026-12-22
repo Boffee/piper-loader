@@ -1,4 +1,4 @@
-"""Internal resident + whole-block loader over `HostStore` and `BlockStreamPool`."""
+"""Internal resident + whole-block loader over `HostStore` and `BlockStreamer`."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from torch import nn
 from ._adapters import AdapterPlan
 from ._block_stream import (
     BlockBuffer,
-    BlockStreamPool,
-    BlockUnit,
+    BlockSpec,
+    BlockStreamer,
     BoundWeight,
     alloc_base_weight,
-    install_slot,
+    install_buffer,
     placeholder_meta,
     record_ticket,
-    restore_unit_meta,
+    restore_block_meta,
     unwrap_module,
 )
 from ._packing import ParamTarget, run_best_effort, set_targets
@@ -67,11 +67,13 @@ def _layout_key(weights: Sequence[BoundWeight]) -> tuple[object, ...]:
     return tuple(parts)
 
 
-def _streaming_bytes(units: Sequence[BlockUnit], slots_per_layout: int) -> int:
-    by_layout: dict[tuple[object, ...], list[BlockUnit]] = {}
-    for u in units:
-        by_layout.setdefault(u.layout_key, []).append(u)
-    return sum(min(slots_per_layout, len(grp)) * grp[0].gpu_bytes for grp in by_layout.values())
+def _streaming_bytes(blocks: Sequence[BlockSpec], buffers_per_layout: int) -> int:
+    by_layout: dict[tuple[object, ...], list[BlockSpec]] = {}
+    for blk in blocks:
+        by_layout.setdefault(blk.layout_key, []).append(blk)
+    return sum(
+        min(buffers_per_layout, len(grp)) * grp[0].vram_bytes for grp in by_layout.values()
+    )
 
 
 def _meta_tensor_for_value(val: CheckpointValue) -> torch.Tensor:
@@ -80,8 +82,8 @@ def _meta_tensor_for_value(val: CheckpointValue) -> torch.Tensor:
     return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
 
 
-def _allocate_resident_slot(
-    unit: BlockUnit,
+def _allocate_resident_buffer(
+    block: BlockSpec,
     device: torch.device,
     *,
     plan: AdapterPlan,
@@ -91,7 +93,7 @@ def _allocate_resident_slot(
     base_active_tensors: list[torch.Tensor | None] = []
     active_tensors: list[torch.Tensor] = []
     with torch.inference_mode(False):
-        for w in unit.weights:
+        for w in block.weights:
             pp = plan.per_param.get(w.full_name)
             if pp is not None and pp.value is not None:
                 raw_by_weight.append(())
@@ -115,17 +117,17 @@ def _allocate_resident_slot(
     )
 
 
-def _slot_gpu_bytes(unit: BlockUnit, slot: BlockBuffer, *, is_meta_device: bool) -> int:
+def _buffer_vram_bytes(block: BlockSpec, buf: BlockBuffer, *, is_meta_device: bool) -> int:
     total = 0
     for w, base_active, active in zip(
-        unit.weights, slot.base_active_tensors, slot.active_tensors, strict=True
+        block.weights, buf.base_active_tensors, buf.active_tensors, strict=True
     ):
         if base_active is not None:
             if w.is_meta:
                 if active.device.type != "meta":
                     total += tensor_storage_bytes(active)
             else:
-                total += w.gpu_bytes
+                total += w.vram_bytes
         elif is_meta_device or active.device.type != "meta":
             total += tensor_storage_bytes(active)
     return total
@@ -162,9 +164,9 @@ def bind_weight(
             dt,
             ph_shape,
             ph_dtype,
-            reg.gpu_bytes,
-            reg.slot_weight_ids,
-            owned_mem_wids=reg.owned_mem_weight_ids,
+            reg.vram_bytes,
+            reg.slot_entry_ids,
+            owned_mem_entry_ids=reg.owned_mem_entry_ids,
             quantized=reg,
         )
     sh, dt, nb = (
@@ -173,25 +175,34 @@ def bind_weight(
         else (tuple(src.shape), src.dtype, src.nbytes)
     )
     owned: list[int] = []
-    wid = register_source(store, src, owned)
+    entry_id = register_source(store, src, owned)
     return BoundWeight(
-        full_name, rel_name, targets, sh, dt, ph_shape, ph_dtype, nb, (wid,), owned_mem_wids=tuple(owned)
+        full_name,
+        rel_name,
+        targets,
+        sh,
+        dt,
+        ph_shape,
+        ph_dtype,
+        nb,
+        (entry_id,),
+        owned_mem_entry_ids=tuple(owned),
     )
 
 
-def _make_unit(uid: int, module: nn.Module, weights: Sequence[BoundWeight]) -> BlockUnit:
-    return BlockUnit(
-        unit_id=uid,
+def _make_block(block_id: int, module: nn.Module, weights: Sequence[BoundWeight]) -> BlockSpec:
+    return BlockSpec(
+        block_id=block_id,
         module=module,
         layout_key=_layout_key(weights),
         weights=tuple(weights),
-        flat_weight_ids=tuple(wid for w in weights for wid in w.weight_ids),
-        gpu_bytes=sum(w.gpu_bytes for w in weights),
+        flat_entry_ids=tuple(eid for w in weights for eid in w.entry_ids),
+        vram_bytes=sum(w.vram_bytes for w in weights),
     )
 
 
 class BlockLoader:
-    """Resident + sequential whole-block ping-pong streaming pool over `HostStore` + `HostMailbox`."""
+    """Resident + sequential whole-block ping-pong streaming loader over `HostStore` + `HostMailbox`."""
 
     def __init__(
         self,
@@ -206,20 +217,20 @@ class BlockLoader:
         self._guard = guard
         self._num_block_buffers = num_block_buffers
         self._streams = StreamPair(device)
-        self.streamer = BlockStreamPool(
+        self.streamer = BlockStreamer(
             store, device, self._streams, guard, num_block_buffers=num_block_buffers
         )
 
-        self._resident_unit: BlockUnit | None = None
-        self._offload_units: list[BlockUnit] = []
+        self._resident_block: BlockSpec | None = None
+        self._offload_blocks: list[BlockSpec] = []
         self._offload_weights_by_name: dict[str, BoundWeight] = {}
 
-        self._resident_slots: dict[int, tuple[BlockUnit, BlockBuffer]] = {}
+        self._resident_buffers: dict[int, tuple[BlockSpec, BlockBuffer]] = {}
         self._num_resident = 0
         self._dirty_resident_params: set[str] = set()
         self._closed = False
 
-    def configure_units(
+    def configure_blocks(
         self,
         root_model: nn.Module,
         resident_weights: Sequence[BoundWeight],
@@ -228,17 +239,17 @@ class BlockLoader:
         known_model_mods: frozenset[int],
     ) -> None:
         self.streamer.set_known_model_mods(known_model_mods)
-        next_uid = 0
+        next_block_id = 0
         if resident_weights:
-            self._resident_unit = _make_unit(next_uid, root_model, resident_weights)
-            next_uid += 1
+            self._resident_block = _make_block(next_block_id, root_model, resident_weights)
+            next_block_id += 1
         for blk, wlist in offload_blocks:
             if wlist:
-                unit = _make_unit(next_uid, blk, wlist)
-                self._offload_units.append(unit)
-                for w in unit.weights:
+                block = _make_block(next_block_id, blk, wlist)
+                self._offload_blocks.append(block)
+                for w in block.weights:
                     self._offload_weights_by_name[w.full_name] = w
-                next_uid += 1
+                next_block_id += 1
 
     def validate_value_target(self, param_name: str, val: CheckpointValue) -> None:
         """Fail fast on adapter `value` entries incompatible with offloaded block layouts."""
@@ -263,32 +274,32 @@ class BlockLoader:
 
     @property
     def base_vram_bytes(self) -> int:
-        return 0 if self._resident_unit is None else self._resident_unit.gpu_bytes
+        return 0 if self._resident_block is None else self._resident_block.vram_bytes
 
-    def vram_for(self, num_resident: int) -> int:
+    def vram_bytes_for(self, num_resident: int) -> int:
         return (
             self.base_vram_bytes
-            + sum(u.gpu_bytes for u in self._offload_units[:num_resident])
-            + _streaming_bytes(self._offload_units[num_resident:], self._num_block_buffers)
+            + sum(blk.vram_bytes for blk in self._offload_blocks[:num_resident])
+            + _streaming_bytes(self._offload_blocks[num_resident:], self._num_block_buffers)
         )
 
     @property
     def full_vram_bytes(self) -> int:
-        return self.base_vram_bytes + sum(u.gpu_bytes for u in self._offload_units)
+        return self.base_vram_bytes + sum(blk.vram_bytes for blk in self._offload_blocks)
 
     @property
     def min_vram_bytes(self) -> int:
-        return self.vram_for(0)
+        return self.vram_bytes_for(0)
 
     @property
     def vram_bytes(self) -> int:
         is_meta_dev = self.device.type == "meta"
         resident_bytes = sum(
-            _slot_gpu_bytes(unit, slot, is_meta_device=is_meta_dev)
-            for unit, slot in self._resident_slots.values()
+            _buffer_vram_bytes(block, buf, is_meta_device=is_meta_dev)
+            for block, buf in self._resident_buffers.values()
         )
         streaming_bytes = (
-            _streaming_bytes(self._offload_units[self._num_resident :], self._num_block_buffers)
+            _streaming_bytes(self._offload_blocks[self._num_resident :], self._num_block_buffers)
             if self.streamer.is_offloaded
             else 0
         )
@@ -316,7 +327,7 @@ class BlockLoader:
 
     @property
     def num_offload_blocks(self) -> int:
-        return len(self._offload_units)
+        return len(self._offload_blocks)
 
     @property
     def needs_adapter_refresh(self) -> bool:
@@ -326,16 +337,16 @@ class BlockLoader:
             and not self.streamer.has_open_mailbox
         )
 
-    def plan_resident_count(self, block_budget: int) -> int:
-        n = len(self._offload_units)
-        resident_bytes = self.base_vram_bytes + sum(u.gpu_bytes for u in self._offload_units)
+    def plan_num_resident(self, block_budget: int) -> int:
+        n = len(self._offload_blocks)
+        resident_bytes = self.base_vram_bytes + sum(blk.vram_bytes for blk in self._offload_blocks)
         if resident_bytes <= block_budget:
             return n
         for cand in range(n - 1, -1, -1):
-            resident_bytes -= self._offload_units[cand].gpu_bytes
+            resident_bytes -= self._offload_blocks[cand].vram_bytes
             if (
                 resident_bytes
-                + _streaming_bytes(self._offload_units[cand:], self._num_block_buffers)
+                + _streaming_bytes(self._offload_blocks[cand:], self._num_block_buffers)
                 <= block_budget
             ):
                 return cand
@@ -363,7 +374,7 @@ class BlockLoader:
 
     def _transfer_buffers(
         self,
-        wids: Sequence[int],
+        entry_ids: Sequence[int],
         bufs: Sequence[torch.Tensor],
         *,
         stream: int,
@@ -371,7 +382,7 @@ class BlockLoader:
     ) -> None:
         transfer_tensors(
             self.store,
-            wids,
+            entry_ids,
             bufs,
             device=self.device,
             stream=stream,
@@ -380,77 +391,77 @@ class BlockLoader:
         if sync:
             self._drain_pending_tickets()
 
-    def _resident_adapter_wids_to_cool(
+    def _resident_adapter_entry_ids_to_cool(
         self,
         plan: AdapterPlan,
         resident_param_names: Iterable[str],
-        overflow_units: Sequence[BlockUnit],
+        overflow_blocks: Sequence[BlockSpec],
     ) -> list[int]:
-        ad_wids = plan.weight_ids(resident_param_names)
-        if not ad_wids or not overflow_units:
-            return ad_wids
-        streamed_names = {w.full_name for u in overflow_units for w in u.weights}
-        streamed_ad_wids = set(plan.weight_ids(streamed_names))
-        return [wid for wid in ad_wids if wid not in streamed_ad_wids]
+        ad_entry_ids = plan.entry_ids(resident_param_names)
+        if not ad_entry_ids or not overflow_blocks:
+            return ad_entry_ids
+        streamed_names = {w.full_name for blk in overflow_blocks for w in blk.weights}
+        streamed_ad_entry_ids = set(plan.entry_ids(streamed_names))
+        return [eid for eid in ad_entry_ids if eid not in streamed_ad_entry_ids]
 
-    def _load_resident_units(
+    def _load_resident_blocks(
         self,
-        units: Sequence[BlockUnit],
+        blocks: Sequence[BlockSpec],
         *,
         plan: AdapterPlan,
-        overflow_units: Sequence[BlockUnit] = (),
+        overflow_blocks: Sequence[BlockSpec] = (),
     ) -> None:
-        if not units:
+        if not blocks:
             return
         with torch.inference_mode(False), device_ctx(self.device):
             stream = self._streams.compute_handle()
-            wids: list[int] = []
+            entry_ids: list[int] = []
             bufs: list[torch.Tensor] = []
-            allocated: list[tuple[BlockUnit, BlockBuffer]] = []
-            for unit in units:
-                slot = _allocate_resident_slot(unit, self.device, plan=plan)
-                allocated.append((unit, slot))
-                for idx, w in enumerate(unit.weights):
-                    raws = slot.raw_by_weight[idx]
+            allocated: list[tuple[BlockSpec, BlockBuffer]] = []
+            for block in blocks:
+                buf = _allocate_resident_buffer(block, self.device, plan=plan)
+                allocated.append((block, buf))
+                for idx, w in enumerate(block.weights):
+                    raws = buf.raw_by_weight[idx]
                     if not raws:
                         continue
-                    for wid, buf in zip(w.weight_ids, raws, strict=True):
-                        wids.append(wid)
-                        bufs.append(buf)
+                    for eid, raw_buf in zip(w.entry_ids, raws, strict=True):
+                        entry_ids.append(eid)
+                        bufs.append(raw_buf)
 
             if self.device.type != "meta":
-                self._transfer_buffers(wids, bufs, stream=stream, sync=True)
-            for unit, slot in allocated:
+                self._transfer_buffers(entry_ids, bufs, stream=stream, sync=True)
+            for block, buf in allocated:
                 if self.device.type != "meta":
-                    self.streamer.run_post_copy_ops(unit, slot, stream, plan=plan)
-                install_slot(unit, slot)
-                self._resident_slots[unit.unit_id] = (unit, slot)
+                    self.streamer.run_post_copy_ops(block, buf, stream, plan=plan)
+                install_buffer(block, buf)
+                self._resident_buffers[block.block_id] = (block, buf)
             self._drain_pending_tickets()
             self._sync_compute_stream()
             if self.device.type != "meta":
-                cool_wids = list(wids) + self._resident_adapter_wids_to_cool(
+                cool_entry_ids = list(entry_ids) + self._resident_adapter_entry_ids_to_cool(
                     plan,
-                    (w.full_name for u in units for w in u.weights),
-                    overflow_units,
+                    (w.full_name for blk in blocks for w in blk.weights),
+                    overflow_blocks,
                 )
-                if cool_wids:
-                    self.store._cool_entries(cool_wids)
+                if cool_entry_ids:
+                    self.store._cool_entries(cool_entry_ids)
 
     # --- Step-boundary load, resize, adapter refresh, and teardown ----------
 
     def validate_all_cpu_slots(self) -> None:
-        units = (
-            ([self._resident_unit] if self._resident_unit is not None else [])
-            + self._offload_units
+        blocks = (
+            ([self._resident_block] if self._resident_block is not None else [])
+            + self._offload_blocks
         )
-        for unit in units:
-            for w in unit.weights:
+        for block in blocks:
+            for w in block.weights:
                 if w.quantized is not None:
                     validate_cpu_slots_if_required(self.store, w.quantized)
 
     def _has_gpu_state(self) -> bool:
         return (
-            bool(self._resident_slots)
+            bool(self._resident_buffers)
             or self.streamer.has_gpu_state
             or self._guard.has_pending_tickets()
             or self._num_resident != 0
@@ -458,75 +469,75 @@ class BlockLoader:
         )
 
     def load(self, num_resident: int, *, plan: AdapterPlan) -> None:
-        overflow = self._offload_units[num_resident:]
+        overflow = self._offload_blocks[num_resident:]
         to_load = (
-            [self._resident_unit] if self._resident_unit is not None else []
-        ) + self._offload_units[:num_resident]
+            [self._resident_block] if self._resident_block is not None else []
+        ) + self._offload_blocks[:num_resident]
         if to_load:
-            self._load_resident_units(to_load, plan=plan, overflow_units=overflow)
+            self._load_resident_blocks(to_load, plan=plan, overflow_blocks=overflow)
         elif overflow:
             self._sync_compute_stream()
-        self.streamer.setup_overflow_slots(overflow)
+        self.streamer.setup_overflow_buffers(overflow)
         self._dirty_resident_params.clear()
         self._num_resident = num_resident
         self.streamer.commit_streamed(overflow)
 
-    def resize(self, new_k: int, *, plan: AdapterPlan) -> None:
-        old_k = self._num_resident
-        if new_k == old_k:
+    def resize(self, new_num_resident: int, *, plan: AdapterPlan) -> None:
+        old_num_resident = self._num_resident
+        if new_num_resident == old_num_resident:
             return
         # Free old streaming buffers before allocating newly resident blocks to lower peak VRAM.
         self.streamer.close_mailbox()
-        self.streamer.clear_streaming_slots()
-        overflow = self._offload_units[new_k:]
-        if new_k < old_k:
-            for unit in self._offload_units[new_k:old_k]:
-                self._resident_slots.pop(unit.unit_id, None)
+        self.streamer.clear_streaming_buffers()
+        overflow = self._offload_blocks[new_num_resident:]
+        if new_num_resident < old_num_resident:
+            for block in self._offload_blocks[new_num_resident:old_num_resident]:
+                self._resident_buffers.pop(block.block_id, None)
         else:
-            self._load_resident_units(
-                self._offload_units[old_k:new_k],
+            self._load_resident_blocks(
+                self._offload_blocks[old_num_resident:new_num_resident],
                 plan=plan,
-                overflow_units=overflow,
+                overflow_blocks=overflow,
             )
-        self.streamer.setup_overflow_slots(overflow)
-        self._num_resident = new_k
+        self.streamer.setup_overflow_buffers(overflow)
+        self._num_resident = new_num_resident
         self.streamer.commit_streamed(overflow)
 
-    def _drain_streams(self, *, invalidate_slots: bool = False) -> None:
+    def _drain_streams(self, *, invalidate_buffers: bool = False) -> None:
         self._streams.sync_all()
         self._drain_pending_tickets()
-        if invalidate_slots:
-            self.streamer.invalidate_idle_slots(clear_readers=True)
+        if invalidate_buffers:
+            self.streamer.invalidate_idle_buffers(clear_readers=True)
 
     def drain(self) -> None:
         if self._closed or not self._has_gpu_state():
             return
         run_best_effort((self.streamer.drain_mailbox, self._drain_streams))
 
-    def all_weight_ids(self) -> list[int]:
-        wids: list[int] = []
-        if self._resident_unit is not None:
-            wids.extend(self._resident_unit.flat_weight_ids)
-        for unit in self._offload_units:
-            wids.extend(unit.flat_weight_ids)
-        return wids
+    def all_entry_ids(self) -> list[int]:
+        entry_ids: list[int] = []
+        if self._resident_block is not None:
+            entry_ids.extend(self._resident_block.flat_entry_ids)
+        for block in self._offload_blocks:
+            entry_ids.extend(block.flat_entry_ids)
+        return entry_ids
 
     def unload(self) -> None:
         if not self._has_gpu_state():
             return
 
         def _clear_state() -> None:
-            self.streamer.clear_streaming_slots()
-            self._resident_slots.clear()
+            self.streamer.clear_streaming_buffers()
+            self._resident_buffers.clear()
             self.streamer.clear_streamed()
             self._dirty_resident_params.clear()
             self._num_resident = 0
-            if self._resident_unit is not None:
-                restore_unit_meta(self._resident_unit)
-            for unit in self._offload_units:
-                restore_unit_meta(unit)
+            if self._resident_block is not None:
+                restore_block_meta(self._resident_block)
+            for block in self._offload_blocks:
+                restore_block_meta(block)
             if self.device.type != "meta":
-                self.store._cool_entries(self.all_weight_ids())
+                self.store._cool_entries(self.all_entry_ids())
 
         run_best_effort((self.streamer.close_mailbox, self._drain_streams, _clear_state))
 
@@ -538,18 +549,18 @@ class BlockLoader:
         finally:
             self._closed = True
 
-    def _prepare_dirty_resident_units(
+    def _prepare_dirty_resident_blocks(
         self,
         new_plan: AdapterPlan,
         dirty_params: frozenset[str] | set[str],
-    ) -> tuple[list[int], list[torch.Tensor], list[tuple[BlockUnit, BlockBuffer, list[int]]]]:
+    ) -> tuple[list[int], list[torch.Tensor], list[tuple[BlockSpec, BlockBuffer, list[int]]]]:
         is_meta_dev = self.device.type == "meta"
-        wids: list[int] = []
+        entry_ids: list[int] = []
         bufs: list[torch.Tensor] = []
-        dirty_units: list[tuple[BlockUnit, BlockBuffer, list[int]]] = []
-        for unit, slot in self._resident_slots.values():
+        dirty_blocks: list[tuple[BlockSpec, BlockBuffer, list[int]]] = []
+        for block, buf in self._resident_buffers.values():
             dirty_idxs: list[int] = []
-            for idx, w in enumerate(unit.weights):
+            for idx, w in enumerate(block.weights):
                 if w.full_name not in dirty_params:
                     continue
                 dirty_idxs.append(idx)
@@ -557,32 +568,32 @@ class BlockLoader:
                 if pp is not None and pp.value is not None:
                     # Release unused base/prior GPU buffers before materializing the replacement.
                     ph = _meta_tensor_for_value(pp.value.source) if is_meta_dev else placeholder_meta(w)
-                    slot.raw_by_weight[idx] = ()
-                    slot.base_active_tensors[idx] = None
-                    slot.active_tensors[idx] = ph
+                    buf.raw_by_weight[idx] = ()
+                    buf.base_active_tensors[idx] = None
+                    buf.active_tensors[idx] = ph
                     set_targets(w.targets, ph)
                     continue
-                base_active = slot.base_active_tensors[idx]
+                base_active = buf.base_active_tensors[idx]
                 if base_active is None:
                     # Drop the outgoing replacement tensor before lazily restoring base storage.
                     meta_ph = placeholder_meta(w)
-                    slot.active_tensors[idx] = meta_ph
+                    buf.active_tensors[idx] = meta_ph
                     set_targets(w.targets, meta_ph)
                     raws, base_active = alloc_base_weight(w, self.device)
-                    slot.raw_by_weight[idx] = raws
-                    slot.base_active_tensors[idx] = base_active
-                    slot.active_tensors[idx] = base_active
+                    buf.raw_by_weight[idx] = raws
+                    buf.base_active_tensors[idx] = base_active
+                    buf.active_tensors[idx] = base_active
                 elif is_meta_dev:
-                    slot.active_tensors[idx] = base_active
+                    buf.active_tensors[idx] = base_active
                 if is_meta_dev:
-                    set_targets(w.targets, slot.active_tensors[idx])
+                    set_targets(w.targets, buf.active_tensors[idx])
                     continue
-                for wid, buf in zip(w.weight_ids, slot.raw_by_weight[idx], strict=True):
-                    wids.append(wid)
-                    bufs.append(buf)
+                for eid, raw_buf in zip(w.entry_ids, buf.raw_by_weight[idx], strict=True):
+                    entry_ids.append(eid)
+                    bufs.append(raw_buf)
             if dirty_idxs:
-                dirty_units.append((unit, slot, dirty_idxs))
-        return wids, bufs, dirty_units
+                dirty_blocks.append((block, buf, dirty_idxs))
+        return entry_ids, bufs, dirty_blocks
 
     def _refresh_resident_adapters(
         self,
@@ -593,25 +604,25 @@ class BlockLoader:
         # Mark touched params dirty before mutating so a mid-merge error recovers cleanly.
         self._dirty_resident_params.update(dirty_params)
         with torch.inference_mode(False), device_ctx(self.device):
-            wids, bufs, dirty_units = self._prepare_dirty_resident_units(new_plan, dirty_params)
+            entry_ids, bufs, dirty_blocks = self._prepare_dirty_resident_blocks(new_plan, dirty_params)
             if self.device.type == "meta":
                 return
             stream = self._streams.compute_handle()
-            self._transfer_buffers(wids, bufs, stream=stream, sync=True)
-            for unit, slot, dirty_idxs in dirty_units:
+            self._transfer_buffers(entry_ids, bufs, stream=stream, sync=True)
+            for block, buf, dirty_idxs in dirty_blocks:
                 for idx in dirty_idxs:
-                    w = unit.weights[idx]
-                    self.streamer.apply_weight_post_copy(w, idx, slot, new_plan, stream)
-                    set_targets(w.targets, slot.active_tensors[idx])
+                    w = block.weights[idx]
+                    self.streamer.apply_weight_post_copy(w, idx, buf, new_plan, stream)
+                    set_targets(w.targets, buf.active_tensors[idx])
             self._drain_pending_tickets()
             self._sync_compute_stream()
-            cool_wids = list(wids) + self._resident_adapter_wids_to_cool(
+            cool_entry_ids = list(entry_ids) + self._resident_adapter_entry_ids_to_cool(
                 new_plan,
-                (unit.weights[idx].full_name for unit, _, dirty_idxs in dirty_units for idx in dirty_idxs),
-                self.streamer.streamed_units(),
+                (block.weights[idx].full_name for block, _, dirty_idxs in dirty_blocks for idx in dirty_idxs),
+                self.streamer.streamed_blocks(),
             )
-            if cool_wids:
-                self.store._cool_entries(cool_wids)
+            if cool_entry_ids:
+                self.store._cool_entries(cool_entry_ids)
 
     def apply_adapter_change(
         self,
@@ -620,7 +631,7 @@ class BlockLoader:
         *,
         loaded: bool,
     ) -> None:
-        """Quiesce offloaded slots, refresh resident weights for `new_plan`, and restore mailbox."""
+        """Quiesce offloaded buffers, refresh resident weights for `new_plan`, and restore mailbox."""
         if not loaded:
             self._dirty_resident_params.clear()
             return
@@ -630,9 +641,9 @@ class BlockLoader:
                 self.streamer.close_mailbox()
                 self._drain_pending_tickets()
             elif self.streamer.is_offloaded:
-                self._drain_streams(invalidate_slots=True)
+                self._drain_streams(invalidate_buffers=True)
             closed_ok = True
-            if self._resident_slots:
+            if self._resident_buffers:
                 self._refresh_resident_adapters(new_plan, affected_params)
         finally:
             if closed_ok:

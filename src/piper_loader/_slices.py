@@ -1,4 +1,4 @@
-"""Internal GPU-indexed slice pool over `HostStore`, `HostMailbox`, and `SlotDirectory`."""
+"""Internal GPU-indexed slice loader over `HostStore`, `HostMailbox`, and `SlotDirectory`."""
 
 from __future__ import annotations
 
@@ -29,12 +29,12 @@ from ._slice_layout import (
     ValidatedSliceItem,
     build_budget_config,
     group_tiers,
+    layout_grouping_key,
     make_weight_views,
     offload_vram_bytes,
     pack_dev_offsets,
-    plan_tier_res_counts,
-    schema_grouping_key,
-    scratch_strides,
+    plan_tier_num_resident,
+    scratch_stride_bytes,
     validate_resident_slices,
     validate_slice_module,
 )
@@ -69,34 +69,34 @@ __all__ = [
 
 @dataclass(frozen=True)
 class SliceBinding:
-    pool: SliceLoader
+    loader: SliceLoader
     span: SliceModuleSpan
 
 
 def _mailbox_ctrl_vram_bytes(num_offset_tables: int, max_active: int) -> int:
-    n_slabs = 1 + num_offset_tables
-    total = mailbox_vram_bytes(mailbox_max_items(max_active), n_slabs)
+    num_slabs = 1 + num_offset_tables
+    total = mailbox_vram_bytes(mailbox_max_items(max_active), num_slabs)
     if max_active >= 2 and max_active % 2 == 0:
-        total += mailbox_vram_bytes(mailbox_max_items(max_active // 2), n_slabs)
+        total += mailbox_vram_bytes(mailbox_max_items(max_active // 2), num_slabs)
     return total
 
 
 class SliceLoader:
-    """Self-contained cross-layer GPU-indexed slice pool over `HostStore` + `SlotDirectory`."""
+    """Self-contained cross-layer GPU-indexed slice loader over `HostStore` + `SlotDirectory`."""
 
     def __init__(
         self,
         store: HostStore,
-        schema: SliceLayout,
+        layout: SliceLayout,
         validated: Sequence[ValidatedSliceItem],
         *,
         device: torch.device,
         max_active: int,
         guard: EntryGuard,
         module_targets: Sequence[tuple[SliceModuleSpan, tuple[SliceTarget, ...]]],
-        pinned_ids: Sequence[int] = (),
+        resident_ids: Sequence[int] = (),
     ) -> None:
-        self.store, self.device, self.schema = store, device, schema
+        self.store, self.device, self.layout = store, device, layout
         self._guard = guard
         self._module_targets = tuple(module_targets)
         self.num_items = len(validated)
@@ -105,45 +105,45 @@ class SliceLoader:
         eff_max_active = min(require_pos_int(max_active, "max_active"), self.num_items)
         max_mod_items = max(span.item_count for span, _ in self._module_targets)
         max_ctrl_items = max(eff_max_active, min(max_mod_items, self.num_items))
-        self._item_payload_strides = tuple(it.payload_strides for it in validated)
-        self._item_payload_nbytes = tuple(tuple(s.nbytes for s in it.payload_sources) for it in validated)
-        tiers = group_tiers(validated, tolerance=DEFAULT_TIER_TOLERANCE, pinned_ids=pinned_ids)
-        self._fixed_wids: list[int] = []
-        self._payload_wids: list[list[int]] = []
+        self._item_payload_stride_bytes = tuple(it.payload_stride_bytes for it in validated)
+        self._item_payload_bytes = tuple(tuple(s.nbytes for s in it.payload_sources) for it in validated)
+        tiers = group_tiers(validated, tolerance=DEFAULT_TIER_TOLERANCE, resident_ids=resident_ids)
+        self._fixed_entry_ids: list[int] = []
+        self._payload_entry_ids: list[list[int]] = []
         self._streams: WaveStreams | None = None
         self._state: LoadedSliceState | None = None
         self._stream_lock = threading.Lock()
         self._closed = self._in_stream = False
         try:
             for item in validated:
-                fwid = store._register_packed_record(schema.record_stride, item.fixed_fields)
-                self._fixed_wids.append(fwid)
-                self._guard.track_wids((fwid,))
-                if schema.num_offset_tables:
-                    pwids: list[int] = []
-                    self._payload_wids.append(pwids)
+                fixed_eid = store._register_packed_record(layout.record_stride_bytes, item.fixed_fields)
+                self._fixed_entry_ids.append(fixed_eid)
+                self._guard.track_entries((fixed_eid,))
+                if layout.num_offset_tables:
+                    pay_eids: list[int] = []
+                    self._payload_entry_ids.append(pay_eids)
                     for psrc in item.payload_sources:
-                        pwid = store._register(psrc)
-                        pwids.append(pwid)
-                        self._guard.track_wids((pwid,))
+                        pay_eid = store._register(psrc)
+                        pay_eids.append(pay_eid)
+                        self._guard.track_entries((pay_eid,))
             self._budget = build_budget_config(
                 self.num_items,
-                schema,
+                layout,
                 tiers,
-                self._item_payload_strides,
+                self._item_payload_stride_bytes,
                 max_active=eff_max_active,
                 max_ctrl_items=max_ctrl_items,
-                mailbox_ctrl_bytes=_mailbox_ctrl_vram_bytes(schema.num_offset_tables, eff_max_active),
+                mailbox_ctrl_bytes=_mailbox_ctrl_vram_bytes(layout.num_offset_tables, eff_max_active),
             )
         except BaseException:
-            self._fixed_wids.clear()
-            self._payload_wids.clear()
+            self._fixed_entry_ids.clear()
+            self._payload_entry_ids.clear()
             self._closed = True
             raise
 
-    def plan_res_counts(self, budget: int | None) -> tuple[int, ...] | None:
+    def plan_tier_num_resident(self, budget: int | None) -> tuple[int, ...] | None:
         """Return per-tier resident counts for `budget`, or `None` when all-VRAM fits."""
-        return plan_tier_res_counts(self._budget, budget)
+        return plan_tier_num_resident(self._budget, budget)
 
     @property
     def full_vram_bytes(self) -> int:
@@ -153,7 +153,7 @@ class SliceLoader:
     def min_vram_bytes(self) -> int:
         return self._budget.min_vram_bytes
 
-    def vram_for(self, plan: Sequence[int] | None) -> int:
+    def vram_bytes_for(self, plan: Sequence[int] | None) -> int:
         return self._budget.full_vram_bytes if plan is None else offload_vram_bytes(self._budget, plan)
 
     @property
@@ -180,8 +180,12 @@ class SliceLoader:
             )
 
     @property
-    def current_res_counts(self) -> tuple[int, ...] | None:
-        return None if self._state is None or self._state.offload is None else self._state.offload.res_counts
+    def current_tier_num_resident(self) -> tuple[int, ...] | None:
+        return (
+            None
+            if self._state is None or self._state.offload is None
+            else self._state.offload.tier_num_resident
+        )
 
     def _populate_slots(
         self,
@@ -192,13 +196,17 @@ class SliceLoader:
     ) -> None:
         if not item_ids or self.device.type == "meta" or type(dev_slabs[0]) is not torch.Tensor:
             return
-        stride = self.schema.record_stride
+        stride_bytes = self.layout.record_stride_bytes
         transfers: list[tuple[torch.Tensor, list[int], list[int]]] = [
-            (dev_slabs[0], [self._fixed_wids[e] for e in item_ids], [s * stride for s in slot_indices]),
+            (
+                dev_slabs[0],
+                [self._fixed_entry_ids[e] for e in item_ids],
+                [s * stride_bytes for s in slot_indices],
+            ),
             *(
                 (
                     dev_pay,
-                    [self._payload_wids[e][k] for e in item_ids],
+                    [self._payload_entry_ids[e][k] for e in item_ids],
                     [dev_offsets_host[k][s] for s in slot_indices],
                 )
                 for k, dev_pay in enumerate(dev_slabs[1:])
@@ -206,20 +214,20 @@ class SliceLoader:
         ]
         cooled: list[int] = []
         try:
-            for dst, wids, offsets in transfers:
+            for dst, entry_ids, offsets in transfers:
                 if self.device.type == "cpu":
-                    self.store._read_cpu_region(wids, dst, offsets)
+                    self.store._read_cpu_region(entry_ids, dst, offsets)
                 else:
                     stream = current_stream_handle(self.device)
                     ticket = self.store._transfer_region_to_gpu(
-                        wids, dst, offsets, stream=stream
+                        entry_ids, dst, offsets, stream=stream
                     )
                     if ticket != 0:
                         self._guard.record_ticket(stream, ticket, (dst,))
                     self.store._sync_ticket(ticket, device=self.device)
                     if ticket != 0:
                         self._guard.clear_ticket(stream, ticket)
-                    cooled.extend(wids)
+                    cooled.extend(entry_ids)
         finally:
             if cooled:
                 self.store._cool_entries(cooled)
@@ -237,7 +245,9 @@ class SliceLoader:
             # Zero-init CPU slabs so Rust `&mut [u8]` never observes uninitialized bytes
             # (including inter-field alignment gaps) when `_read_cpu_region` runs.
             alloc = torch.zeros if self.device.type == "cpu" else torch.empty
-            dev_fixed = alloc((num_slots, self.schema.record_stride), dtype=torch.uint8, device=self.device)
+            dev_fixed = alloc(
+                (num_slots, self.layout.record_stride_bytes), dtype=torch.uint8, device=self.device
+            )
             dev_payloads = tuple(
                 alloc((total_pay,), dtype=torch.uint8, device=self.device) for _, total_pay in pay_plans
             )
@@ -245,15 +255,17 @@ class SliceLoader:
                 torch.tensor(offs, dtype=torch.int64, device=self.device) for offs in dev_offsets_host
             )
             views = make_weight_views(
-                dev_fixed, self.schema, payload_arenas=dev_payloads, slot_offsets=dev_offsets
+                dev_fixed, self.layout, payload_arenas=dev_payloads, slot_offsets=dev_offsets
             )
         return (dev_fixed, *dev_payloads), dev_offsets, dev_offsets_host, views
 
     def _load_all_vram(self) -> LoadedSliceState:
         pay_plans = [
             (tuple(offs[:-1]), offs[-1])
-            for k in range(self.schema.num_offset_tables)
-            for offs in (list(itertools.accumulate((s[k] for s in self._item_payload_strides), initial=0)),)
+            for k in range(self.layout.num_offset_tables)
+            for offs in (
+                list(itertools.accumulate((s[k] for s in self._item_payload_stride_bytes), initial=0)),
+            )
         ]
         dev_slabs, dev_offsets, dev_offsets_host, views = self._alloc_slabs(self.num_items, pay_plans)
         all_ids = range(self.num_items)
@@ -267,32 +279,34 @@ class SliceLoader:
             allocated_device_bytes((*dev_slabs, *dev_offsets)),
         )
 
-    def _load_offloaded(self, res_counts: tuple[int, ...]) -> LoadedSliceState:
+    def _load_offloaded(self, tier_num_resident: tuple[int, ...]) -> LoadedSliceState:
         self.validate_offload_device()
         if self.device.type == "cuda" and self._streams is None:
             self._streams = WaveStreams.create(self.device)
 
         cfg = self._budget
-        num_tables = self.schema.num_offset_tables
-        total_res = sum(res_counts)
-        res_items = [e for t, rc in zip(cfg.tiers, res_counts, strict=True) for e in t.item_ids[:rc]]
-        scr_strides = scratch_strides(cfg.tiers, res_counts, num_tables)
+        num_tables = self.layout.num_offset_tables
+        total_res = sum(tier_num_resident)
+        res_items = [
+            e for t, nr in zip(cfg.tiers, tier_num_resident, strict=True) for e in t.item_ids[:nr]
+        ]
+        scr_strides = scratch_stride_bytes(cfg.tiers, tier_num_resident, num_tables)
         pay_plans = [
             pack_dev_offsets(
                 cfg.tiers,
-                res_counts,
+                tier_num_resident,
                 k,
-                item_payload_strides=self._item_payload_strides,
+                item_payload_stride_bytes=self._item_payload_stride_bytes,
                 tail_count=cfg.max_active,
-                tail_stride=scr_strides[k],
+                tail_stride_bytes=scr_strides[k],
             )
             for k in range(num_tables)
         ]
         item_tier: list[int] | None = None
         if cfg.has_item_tier:
             item_tier = [-1] * self.num_items
-            for t_idx, (tier, rc) in enumerate(zip(cfg.tiers, res_counts, strict=True)):
-                if not tier.pinned and rc < tier.count:
+            for t_idx, (tier, nr) in enumerate(zip(cfg.tiers, tier_num_resident, strict=True)):
+                if not tier.always_resident and nr < tier.count:
                     for e in tier.item_ids:
                         item_tier[e] = t_idx
 
@@ -307,18 +321,20 @@ class SliceLoader:
                 policy="ewma",
                 device=self.device,
                 initial_resident_items=res_items,
-                tier_resident_counts=res_counts if len(cfg.tiers) > 1 else None,
+                tier_resident_counts=tier_num_resident if len(cfg.tiers) > 1 else None,
                 item_tier=item_tier,
             )
         self._populate_slots(dev_slabs, dev_offsets_host, res_items, range(total_res))
-        storage_ids = SliceStorageIds(self._fixed_wids, self._payload_wids, self._item_payload_nbytes)
+        storage_ids = SliceStorageIds(
+            self._fixed_entry_ids, self._payload_entry_ids, self._item_payload_bytes
+        )
         rt = build_offload_runtime(
             self.store,
             self.device,
             self._guard,
             cfg,
             storage_ids,
-            res_counts,
+            tier_num_resident,
             scr_strides,
             directory,
             dev_slabs,
@@ -362,12 +378,12 @@ class SliceLoader:
                 for _, targets, shape, dtype in rel_targets:
                     set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
-    def load(self, res_counts: tuple[int, ...] | None) -> None:
+    def load(self, tier_num_resident: tuple[int, ...] | None) -> None:
         self.unload()
         self._state = (
             self._load_all_vram()
-            if res_counts is None
-            else self._load_offloaded(res_counts)
+            if tier_num_resident is None
+            else self._load_offloaded(tier_num_resident)
         )
         try:
             self._install_views()
@@ -376,8 +392,8 @@ class SliceLoader:
                 self.unload()
             raise
 
-    def all_weight_ids(self) -> list[int]:
-        return list(self._fixed_wids) + [w for row in self._payload_wids for w in row]
+    def all_entry_ids(self) -> list[int]:
+        return list(self._fixed_entry_ids) + [eid for row in self._payload_entry_ids for eid in row]
 
     def _sync_cuda_streams(self) -> None:
         if self.device.type == "cuda":
@@ -407,7 +423,7 @@ class SliceLoader:
             self._state = None
             self._restore_meta()
             if not self._closed and self.device.type != "meta":
-                self.store._cool_entries(self.all_weight_ids())
+                self.store._cool_entries(self.all_entry_ids())
 
         steps: list[Callable[[], object]] = [self._sync_cuda_streams, _reset_state]
         if st.offload is not None:
@@ -421,8 +437,8 @@ class SliceLoader:
             self.unload()
         finally:
             self._closed = True
-            self._fixed_wids.clear()
-            self._payload_wids.clear()
+            self._fixed_entry_ids.clear()
+            self._payload_entry_ids.clear()
 
     def views_for(self, span: SliceModuleSpan) -> Mapping[str, torch.Tensor]:
         """Return zero-copy views for a module (`[span.item_count, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
@@ -437,7 +453,7 @@ class SliceLoader:
                 if lo == 0 and hi == self.num_items
                 else make_weight_views(
                     st.dev_slabs[0][lo:hi],
-                    self.schema,
+                    self.layout,
                     payload_arenas=st.dev_slabs[1:],
                     slot_offsets=tuple(off[lo:hi] for off in st.dev_offsets),
                 )
@@ -453,7 +469,7 @@ class SliceLoader:
         assert st is not None
         with self._stream_lock:
             if self._in_stream:
-                raise RuntimeError("Cannot nest stream_slices() on the same offload_slices pool.")
+                raise RuntimeError("Cannot nest stream_slices() on the same offload_slices loader.")
             self._in_stream = True
         try:
             views = self.views_for(span)
@@ -497,7 +513,7 @@ def build_slice_loaders(
     resident_slices: tuple[int, ...],
     guard: EntryGuard,
 ) -> tuple[list[SliceLoader], dict[int, SliceBinding], set[str]]:
-    """Validate, unbind, group by schema, and construct `SliceLoader`s + module bindings."""
+    """Validate, unbind, group by layout, and construct `SliceLoader`s + module bindings."""
     if not expanded_slices:
         return [], {}, set()
     param_names: set[str] = set()
@@ -509,55 +525,57 @@ def build_slice_loaders(
         ],
     ] = {}
     for (sl_mod, sl_path), entries in zip(expanded_slices, slice_entries, strict=True):
-        schema, mod_validated, rel_targets, aliases = validate_slice_module(
+        layout, mod_validated, rel_targets, aliases = validate_slice_module(
             sl_path, entries, resident_slices, param_names
         )
-        grouped.setdefault(schema_grouping_key(schema), (schema, []))[1].append(
+        grouped.setdefault(layout_grouping_key(layout), (layout, []))[1].append(
             (sl_mod, mod_validated, rel_targets, aliases)
         )
 
-    pools: list[SliceLoader] = []
+    loaders: list[SliceLoader] = []
     bindings: dict[int, SliceBinding] = {}
     try:
-        for group_schema, mod_group in grouped.values():
-            pool_validated: list[ValidatedSliceItem] = []
-            pool_pinned: list[int] = []
+        for group_layout, mod_group in grouped.values():
+            loader_validated: list[ValidatedSliceItem] = []
+            loader_resident_ids: list[int] = []
             mod_records: list[tuple[nn.Module, SliceModuleSpan, tuple[SliceTarget, ...]]] = []
             for sl_mod, mod_validated, mod_rel_targets, aliases in mod_group:
-                offset, count = len(pool_validated), len(mod_validated)
-                pool_validated.extend(mod_validated)
-                pool_pinned.extend(offset + p for p in resident_slices)
+                offset, count = len(loader_validated), len(mod_validated)
+                loader_validated.extend(mod_validated)
+                loader_resident_ids.extend(offset + p for p in resident_slices)
                 span = SliceModuleSpan(offset, count, count - len(resident_slices), aliases)
                 mod_records.append((sl_mod, span, mod_rel_targets))
-            pool = SliceLoader(
+            loader = SliceLoader(
                 store,
-                group_schema,
-                pool_validated,
+                group_layout,
+                loader_validated,
                 device=device,
                 max_active=max_active,
-                pinned_ids=pool_pinned,
+                resident_ids=loader_resident_ids,
                 guard=guard,
                 module_targets=[(span, rel_targets) for _, span, rel_targets in mod_records],
             )
-            pools.append(pool)
+            loaders.append(loader)
             for sl_mod, span, _ in mod_records:
-                bindings[id(sl_mod)] = SliceBinding(pool, span)
+                bindings[id(sl_mod)] = SliceBinding(loader, span)
     except BaseException:
-        for pool in pools:
+        for loader in loaders:
             with contextlib.suppress(BaseException):
-                pool.close()
+                loader.close()
         raise
-    return pools, bindings, param_names
+    return loaders, bindings, param_names
 
 
-def plan_loader_budgets(pools: Sequence[SliceLoader], total_budget: int) -> list[tuple[int, ...] | None]:
-    """Distribute `total_budget` proportionally across slice pools and return per-pool resident plans."""
-    if not pools:
+def plan_loader_budgets(
+    loaders: Sequence[SliceLoader], total_budget: int
+) -> list[tuple[int, ...] | None]:
+    """Distribute `total_budget` proportionally across slice loaders and return per-loader resident plans."""
+    if not loaders:
         return []
-    alloc = [p.min_vram_bytes for p in pools]
+    alloc = [ld.min_vram_bytes for ld in loaders]
     surplus = max(0, total_budget - sum(alloc))
     while surplus > 0:
-        headrooms = [max(0, p.full_vram_bytes - b) for p, b in zip(pools, alloc, strict=True)]
+        headrooms = [max(0, ld.full_vram_bytes - b) for ld, b in zip(loaders, alloc, strict=True)]
         total_hr = sum(headrooms)
         if total_hr == 0:
             break
@@ -575,4 +593,4 @@ def plan_loader_budgets(pools: Sequence[SliceLoader], total_budget: int) -> list
                     surplus -= add
             break
         surplus -= given
-    return [p.plan_res_counts(b) for p, b in zip(pools, alloc, strict=True)]
+    return [ld.plan_tier_num_resident(b) for ld, b in zip(loaders, alloc, strict=True)]

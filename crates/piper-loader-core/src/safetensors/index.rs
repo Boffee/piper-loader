@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
 use super::layout::{FileSegment, SliceLayout};
-use super::slice::TensorSlice;
+use super::slice::FileSlice;
 use super::{DType, FileFingerprint, open_regular_file};
 use crate::error::{LoaderError, Result};
 
@@ -25,7 +25,7 @@ pub(super) const MAX_TENSOR_NDIM: usize = 64;
 #[derive(Debug, Clone)]
 pub struct SafetensorsIndex {
     files: Vec<Arc<FileFingerprint>>,
-    tensors: BTreeMap<String, TensorSlice>,
+    tensors: BTreeMap<String, FileSlice>,
     shard_metadata: Vec<BTreeMap<String, String>>,
     /// Merged `__metadata__` across shards (populated only when `shard_metadata.len() > 1`).
     merged_metadata: Option<BTreeMap<String, String>>,
@@ -118,7 +118,7 @@ impl SafetensorsIndex {
             .collect();
 
         let mut files = Vec::with_capacity(shard_paths.len());
-        let mut all_shard_tensors: Vec<BTreeMap<String, TensorSlice>> =
+        let mut all_shard_tensors: Vec<BTreeMap<String, FileSlice>> =
             Vec::with_capacity(shard_paths.len());
         let mut shard_metadata: Vec<BTreeMap<String, String>> =
             Vec::with_capacity(shard_paths.len());
@@ -181,7 +181,7 @@ impl SafetensorsIndex {
     }
 
     #[must_use]
-    pub fn get(&self, name: &str) -> Option<&TensorSlice> {
+    pub fn get(&self, name: &str) -> Option<&FileSlice> {
         self.tensors.get(name)
     }
 
@@ -381,7 +381,7 @@ pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
 fn parse_single_safetensors(
     path: &Path,
     files: &mut Vec<Arc<FileFingerprint>>,
-    out_tensors: &mut BTreeMap<String, TensorSlice>,
+    out_tensors: &mut BTreeMap<String, FileSlice>,
     out_metadata: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let mut file = open_regular_file(path)?;
@@ -473,7 +473,7 @@ fn parse_single_safetensors(
         spans.push((rel_start, rel_end));
         out_tensors.insert(
             name,
-            TensorSlice {
+            FileSlice {
                 segments: Arc::from([FileSegment {
                     fp: Arc::clone(&fp),
                     layout: SliceLayout::Contiguous {

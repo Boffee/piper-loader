@@ -1,10 +1,10 @@
-//! PyO3 bindings for `SafetensorsIndex`, `TensorSlice`, and `SliceIdentity`.
+//! PyO3 bindings for `SafetensorsIndex`, `FileSlice`, and `SliceIdentity`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use piper_loader_core::{SafetensorsIndex, SliceLayout, TensorSlice};
+use piper_loader_core::{FileSlice, SafetensorsIndex, SliceLayout};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -18,14 +18,14 @@ pub(crate) struct PySliceIdentity {
     entries: Vec<(FileIdTuple, SliceLayout, u64)>,
 }
 
-#[pyclass(name = "TensorSlice", frozen, eq, hash)]
+#[pyclass(name = "FileSlice", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PyTensorSlice {
-    pub(crate) inner: TensorSlice,
+pub(crate) struct PyFileSlice {
+    pub(crate) inner: FileSlice,
 }
 
 #[pymethods]
-impl PyTensorSlice {
+impl PyFileSlice {
     #[getter]
     fn files(&self) -> Vec<PathBuf> {
         self.inner.files()
@@ -90,9 +90,9 @@ impl PyTensorSlice {
 
     #[staticmethod]
     #[pyo3(signature = (parts, dim = 0))]
-    fn cat(parts: Vec<PyRef<'_, PyTensorSlice>>, dim: isize) -> PyResult<Self> {
-        let refs: Vec<&TensorSlice> = parts.iter().map(|sl| &sl.inner).collect();
-        TensorSlice::cat(&refs, dim)
+    fn cat(parts: Vec<PyRef<'_, PyFileSlice>>, dim: isize) -> PyResult<Self> {
+        let refs: Vec<&FileSlice> = parts.iter().map(|sl| &sl.inner).collect();
+        FileSlice::cat(&refs, dim)
             .map(|inner| Self { inner })
             .map_err(to_py_err)
     }
@@ -206,10 +206,10 @@ impl PySafetensorsIndex {
             .collect()
     }
 
-    fn get(&self, name: &str) -> Option<PyTensorSlice> {
+    fn get(&self, name: &str) -> Option<PyFileSlice> {
         self.inner
             .get(name)
             .cloned()
-            .map(|inner| PyTensorSlice { inner })
+            .map(|inner| PyFileSlice { inner })
     }
 }

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 from piper_kernels.weights import QuantizedWeight
 
-from ._staging import register_source, unregister_wids
+from ._staging import register_source, unregister_entries
 from .checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES, QuantizedSpec
 from .host_store import HostStore
 
@@ -20,12 +20,12 @@ class RegisteredQuantized:
 
     spec: QuantizedSpec
     slot_names: tuple[str, ...]
-    slot_weight_ids: tuple[int, ...]
+    slot_entry_ids: tuple[int, ...]
     slot_shapes: tuple[tuple[int, ...], ...]
     slot_dtypes: tuple[torch.dtype, ...]
     resolved_active_type: type[torch.Tensor]
-    gpu_bytes: int
-    owned_mem_weight_ids: tuple[int, ...] = ()
+    vram_bytes: int
+    owned_mem_entry_ids: tuple[int, ...] = ()
 
 
 def tensor_storage_bytes(tensor: torch.Tensor) -> int:
@@ -64,7 +64,7 @@ def register_quantized(store: HostStore, spec: QuantizedSpec) -> RegisteredQuant
         dt.itemsize * math.prod(sh) for dt, sh in zip(dtypes_t, shapes_t, strict=True)
     )
     # Probe active target before HostStore registration so probe errors leak zero entry IDs.
-    resolved_active, gpu_bytes = _probe_active_target(spec, raw_bytes)
+    resolved_active, vram_bytes = _probe_active_target(spec, raw_bytes)
     # Build a pure-meta shell spec so RegisteredQuantized drops caller CPU slot references (#62).
     with torch.inference_mode(False):
         meta_spec = QuantizedSpec(
@@ -77,23 +77,23 @@ def register_quantized(store: HostStore, spec: QuantizedSpec) -> RegisteredQuant
             active_type=spec.active_type,
         )
 
-    wids: list[int] = []
-    owned_mem_wids: list[int] = []
+    entry_ids: list[int] = []
+    owned_mem_entry_ids: list[int] = []
     try:
         for name in names:
-            wids.append(register_source(store, spec.storage[name], owned_mem_wids))
+            entry_ids.append(register_source(store, spec.storage[name], owned_mem_entry_ids))
     except BaseException:
-        unregister_wids(store, owned_mem_wids)
+        unregister_entries(store, owned_mem_entry_ids)
         raise
     return RegisteredQuantized(
         spec=meta_spec,
         slot_names=names,
-        slot_weight_ids=tuple(wids),
+        slot_entry_ids=tuple(entry_ids),
         slot_shapes=shapes_t,
         slot_dtypes=dtypes_t,
         resolved_active_type=resolved_active,
-        gpu_bytes=gpu_bytes,
-        owned_mem_weight_ids=tuple(owned_mem_wids),
+        vram_bytes=vram_bytes,
+        owned_mem_entry_ids=tuple(owned_mem_entry_ids),
     )
 
 
@@ -127,17 +127,17 @@ def validate_cpu_slots_if_required(store: HostStore, reg: RegisteredQuantized) -
     if not req_slots or not any(name in req_slots for name in reg.slot_names):
         return
     cpu_slots: dict[str, torch.Tensor] = {}
-    for name, wid, shape, dtype in zip(
-        reg.slot_names, reg.slot_weight_ids, reg.slot_shapes, reg.slot_dtypes, strict=True
+    for name, entry_id, shape, dtype in zip(
+        reg.slot_names, reg.slot_entry_ids, reg.slot_shapes, reg.slot_dtypes, strict=True
     ):
         if name in req_slots:
-            nbytes = math.prod(shape) * dtype.itemsize
-            if nbytes > _MAX_CPU_VALIDATED_SLOT_BYTES:
+            slot_bytes = math.prod(shape) * dtype.itemsize
+            if slot_bytes > _MAX_CPU_VALIDATED_SLOT_BYTES:
                 raise ValueError(
-                    f"Quantized metadata slot {name!r} byte size ({nbytes}) exceeds "
+                    f"Quantized metadata slot {name!r} byte size ({slot_bytes}) exceeds "
                     f"max_bytes limit ({_MAX_CPU_VALIDATED_SLOT_BYTES})."
                 )
-            cpu_slots[name] = store._read_cpu_tensor(wid, dtype=dtype, shape=shape)
+            cpu_slots[name] = store._read_cpu_tensor(entry_id, dtype=dtype, shape=shape)
     if cpu_slots:
         reg.spec._validate_cpu_slots(cpu_slots)
 

@@ -16,28 +16,28 @@ use crate::ticket_ring::TicketRing;
 /// `StreamSyncGuard` synchronizes `stream` before returning so `src_host` is never UAF'd.
 ///
 /// # Safety
-/// - `dst_gpu` must be a valid writable device buffer of at least `nbytes` bytes
+/// - `dst_gpu_ptr` must be a valid writable device buffer of at least `size_bytes` bytes
 ///   on `ticket_ring`'s bound GPU.
-/// - `src_host` must be readable for `nbytes` bytes and remain live and
+/// - `src_host` must be readable for `size_bytes` bytes and remain live and
 ///   immutable until the returned ticket completes on `ticket_ring` (or until
 ///   this function returns `Err` / unwinds, in which case `stream` has been synchronized).
 /// - `stream` must belong to `ticket_ring`'s GPU device.
 unsafe fn h2d_and_stamp(
-    dst_gpu: usize,
+    dst_gpu_ptr: usize,
     src_host: *const u8,
-    nbytes: usize,
+    size_bytes: usize,
     stream: StreamHandle,
     ticket_ring: &Arc<TicketRing>,
 ) -> Result<u64> {
     let runtime = ticket_ring.runtime();
     let _dev = DeviceGuard::enter(runtime.as_ref(), ticket_ring.device_id())?;
     let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
-    // SAFETY: Caller guarantees `dst_gpu` and `src_host` are valid for `nbytes`
+    // SAFETY: Caller guarantees `dst_gpu_ptr` and `src_host` are valid for `size_bytes`
     // bytes on `ticket_ring`'s device, `DeviceGuard` activated that device, and
     // either the returned ticket or `sync_guard`'s `stream_synchronize` bounds
     // the asynchronous read lifetime of `src_host`.
     unsafe {
-        runtime.memcpy_h2d_async(dst_gpu, src_host, nbytes, stream)?;
+        runtime.memcpy_h2d_async(dst_gpu_ptr, src_host, size_bytes, stream)?;
     }
     sync_guard.arm();
     let ticket = ticket_ring.stamp(stream)?;
@@ -45,25 +45,26 @@ unsafe fn h2d_and_stamp(
     Ok(ticket)
 }
 
-/// Synchronously copy a pageable host slice to `dst_gpu` on `stream`, ensuring
+/// Synchronously copy a pageable host slice to `dst_gpu_ptr` on `stream`, ensuring
 /// the GPU has finished reading `src` before returning or unwinding even if event
 /// sync fails.
 ///
 /// # Safety
-/// - `dst_gpu` must be a valid writable device buffer of at least `src.len()`
+/// - `dst_gpu_ptr` must be a valid writable device buffer of at least `src.len()`
 ///   bytes on `ticket_ring`'s bound GPU.
 /// - `stream` must belong to `ticket_ring`'s GPU device.
 pub(super) unsafe fn h2d_pageable_and_sync(
-    dst_gpu: usize,
+    dst_gpu_ptr: usize,
     src: &[u8],
     stream: StreamHandle,
     ticket_ring: &Arc<TicketRing>,
 ) -> Result<u64> {
     let mut sync_guard = StreamSyncGuard::new(ticket_ring, stream);
-    // SAFETY: `src` is a live readable slice for `src.len()` bytes, `dst_gpu` is
+    // SAFETY: `src` is a live readable slice for `src.len()` bytes, `dst_gpu_ptr` is
     // valid per caller precondition, and `sync_host` / `sync_guard` below guarantees
     // the GPU finishes reading `src` before this function returns or unwinds.
-    let ticket = unsafe { h2d_and_stamp(dst_gpu, src.as_ptr(), src.len(), stream, ticket_ring)? };
+    let ticket =
+        unsafe { h2d_and_stamp(dst_gpu_ptr, src.as_ptr(), src.len(), stream, ticket_ring)? };
     sync_guard.arm();
     ticket_ring.sync_host(ticket)?;
     sync_guard.disarm();
@@ -99,7 +100,7 @@ impl TicketLease {
         self.ring.is_complete(self.ticket)
     }
 
-    /// Pure atomic completion check with zero GPU API calls (safe in Host Nodes).
+    /// Pure atomic completion check with zero GPU API calls (safe in `MailboxStager` workers).
     pub(super) fn is_known_complete(&self) -> bool {
         self.ring.is_known_complete(self.ticket)
     }
@@ -213,15 +214,15 @@ impl IoBufferRing {
     }
 
     /// Acquire the next I/O buffer, fill `chunk_len <= buffer_bytes` bytes via `fill_chunk`,
-    /// launch one async H2D to `dst_gpu`, and attach its `TicketLease` to the buffer.
+    /// launch one async H2D to `dst_gpu_ptr`, and attach its `TicketLease` to the buffer.
     ///
     /// # Safety
-    /// `[dst_gpu .. dst_gpu + chunk_len)` must be a valid writable GPU allocation on
+    /// `[dst_gpu_ptr .. dst_gpu_ptr + chunk_len)` must be a valid writable GPU allocation on
     /// `ticket_ring`'s bound device until the returned ticket completes.
     pub(super) unsafe fn stream_chunk<F>(
         &self,
         chunk_len: usize,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
         fill_chunk: F,
@@ -263,9 +264,9 @@ impl IoBufferRing {
 
         // SAFETY: `ptr` points into this pinned I/O buffer for `chunk_len`
         // bytes; `*buf_lease` records the returned `TicketLease` so the buffer is
-        // neither reused nor dropped until the DMA completes, and `dst_gpu`
+        // neither reused nor dropped until the DMA completes, and `dst_gpu_ptr`
         // is valid for `chunk_len` bytes per caller contract.
-        let ticket = unsafe { h2d_and_stamp(dst_gpu, ptr, chunk_len, stream, ticket_ring)? };
+        let ticket = unsafe { h2d_and_stamp(dst_gpu_ptr, ptr, chunk_len, stream, ticket_ring)? };
         *buf_lease = Some(TicketLease::new(ticket_ring, stream, ticket));
         Ok(ticket)
     }

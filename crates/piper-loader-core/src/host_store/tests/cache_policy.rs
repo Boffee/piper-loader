@@ -212,12 +212,12 @@ fn pageable_promotion_is_deferred_while_active_reader_holds_pin() {
     transfer_into(&store, wb, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().num_pageable_entries, 1);
 
-    // Cool `wb` so `wa` qualifies for immediate promotion, then hold an active `EntryReadPin`
+    // Cool `wb` so `wa` qualifies for immediate promotion, then hold an active `EntryReadLease`
     // on `wa` outside `cache`.
     store.cool_entries(&[wb]);
     let pin = {
         let mut g = store.cache.lock();
-        EntryReadPin::acquire(&store.cache, &mut g, wa)
+        EntryReadLease::acquire(&store.cache, &mut g, wa)
     };
     let promos_before = store.stats().promotions;
     dst.fill(0);
@@ -262,8 +262,8 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
     let mut dst = vec![0u8; SZ];
 
     // Cycle 1: 3 blocks populate pinned, 2 blocks populate pageable.
-    for (i, &wid) in blocks.iter().enumerate() {
-        transfer_into(&store, wid, &mut dst, s, None).unwrap();
+    for (i, &eid) in blocks.iter().enumerate() {
+        transfer_into(&store, eid, &mut dst, s, None).unwrap();
         assert_eq!(dst, vec![0x10 + i as u8; SZ]);
     }
     let st1 = store.stats();
@@ -277,8 +277,8 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
     // must maintain 0 promotions, 0 demotions, and 0 new disk reads.
     let cycles = if cfg!(miri) { 10u64 } else { 25u64 };
     for _ in 0..cycles {
-        for (i, &wid) in blocks.iter().enumerate() {
-            transfer_into(&store, wid, &mut dst, s, None).unwrap();
+        for (i, &eid) in blocks.iter().enumerate() {
+            transfer_into(&store, eid, &mut dst, s, None).unwrap();
             assert_eq!(dst[0], 0x10 + i as u8);
         }
     }
@@ -326,8 +326,8 @@ fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays()
         let mut dst = vec![0u8; SZ];
 
         // Cycle 1 admits the first 3 blocks into pinned RAM.
-        for &wid in &blocks {
-            transfer_into(&store, wid, &mut dst, s, None).unwrap();
+        for &eid in &blocks {
+            transfer_into(&store, eid, &mut dst, s, None).unwrap();
         }
         assert_eq!(store.stats().num_pinned_entries, 3);
         assert_eq!(store.stats().disk_reads, num_blocks as u64);
@@ -335,8 +335,8 @@ fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays()
         // Subsequent cycles cross periodic halvings; cached blocks must NEVER be
         // evicted by equal-frequency cyclic siblings (exactly 3 pinned hits per cycle).
         for cycle in 1..=cycles {
-            for (i, &wid) in blocks.iter().enumerate() {
-                transfer_into(&store, wid, &mut dst, s, None).unwrap();
+            for (i, &eid) in blocks.iter().enumerate() {
+                transfer_into(&store, eid, &mut dst, s, None).unwrap();
                 assert_eq!(dst[0], (i + 1) as u8);
             }
             let st = store.stats();

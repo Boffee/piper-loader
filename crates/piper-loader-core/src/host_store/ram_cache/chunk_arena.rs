@@ -236,13 +236,13 @@ impl ChunkArena {
                 .is_none_or(|cap| self.reserved_bytes < cap)
     }
 
-    /// Record a failed pinned slab allocation of `failed_cap` bytes started at `(epoch, reserved_at_attempt)`.
+    /// Record a failed pinned chunk allocation of `failed_cap` bytes started at `(epoch, reserved_at_attempt)`.
     ///
     /// Ignores stale failures whose `epoch` no longer matches (e.g., a concurrent `clear_idle()`
     /// or `set_budgets()` ran while `host_register` was failing). For normal `<= chunk_bytes`
-    /// slabs, latches at `reserved_at_attempt` to stop doomed retries immediately; for oversized
-    /// `> chunk_bytes` slabs, latches strictly below `reserved_at_attempt + failed_cap` so
-    /// smaller slabs continue to work.
+    /// chunks, latches at `reserved_at_attempt` to stop doomed retries immediately; for oversized
+    /// `> chunk_bytes` chunks, latches strictly below `reserved_at_attempt + failed_cap` so
+    /// smaller chunks continue to work.
     pub(super) fn note_alloc_failed(
         &mut self,
         epoch: u64,
@@ -358,8 +358,8 @@ impl ChunkArena {
             .and_then(|c| c.fit_run_after_freeing(aligned_len, extra_spans))
     }
 
-    /// Page-aligned minimum slab size for `aligned_len`, or `None` if it exceeds `isize::MAX`.
-    pub(super) fn min_slab_bytes(aligned_len: usize) -> Option<usize> {
+    /// Page-aligned minimum chunk size for `aligned_len`, or `None` if it exceeds `isize::MAX`.
+    pub(super) fn min_chunk_bytes(aligned_len: usize) -> Option<usize> {
         let (page, max_len) = page_bounds();
         (aligned_len <= max_len).then(|| align_up(aligned_len, page))
     }
@@ -419,7 +419,7 @@ impl ChunkArena {
 
     /// Simulate largest-first packing of `(aligned_size, count)` demand runs into existing
     /// chunks' reclaimable contiguous free runs, returning overflowing `(aligned_size, count)`
-    /// runs (sorted descending by size) that can fit within `effective_max_bytes()` once slab
+    /// runs (sorted descending by size) that can fit within `effective_max_bytes()` once chunk
     /// headroom is available.
     pub(super) fn reserve_overflow(
         &self,
@@ -472,8 +472,8 @@ impl ChunkArena {
     }
 
     /// Greedily pack descending `(aligned_size, count)` overflow runs into a finite list of
-    /// fresh slab capacities bounded by `budget_bytes`, returning `(slab_caps, remaining_overflow)`.
-    pub(super) fn pack_slab_caps_into_budget(
+    /// fresh chunk capacities bounded by `budget_bytes`, returning `(chunk_caps, remaining_overflow)`.
+    pub(super) fn pack_chunk_caps_into_budget(
         &self,
         overflow: &[(usize, usize)],
         budget_bytes: usize,
@@ -518,9 +518,9 @@ impl ChunkArena {
     }
 
     /// Greedily pack descending `(aligned_size, count)` overflow runs into a finite list of
-    /// fresh slab capacities bounded by current unreserved headroom.
-    pub(super) fn pack_all_slab_caps(&self, overflow: &[(usize, usize)]) -> Vec<usize> {
-        self.pack_slab_caps_into_budget(overflow, self.current_headroom())
+    /// fresh chunk capacities bounded by current unreserved headroom.
+    pub(super) fn pack_all_chunk_caps(&self, overflow: &[(usize, usize)]) -> Vec<usize> {
+        self.pack_chunk_caps_into_budget(overflow, self.current_headroom())
             .0
     }
 
@@ -592,14 +592,14 @@ impl ChunkArena {
         }
     }
 
-    /// Detach empty chunks strictly smaller than `min_slab` (smallest-first) into `retired`
+    /// Detach empty chunks strictly smaller than `min_chunk` (smallest-first) into `retired`
     /// until `current_headroom() >= target_headroom` or none remain.
     ///
-    /// Restricting to chunks `< min_slab` guarantees we never discard a larger empty slab
+    /// Restricting to chunks `< min_chunk` guarantees we never discard a larger empty chunk
     /// already reserved for a bigger weight in the same request.
     pub(super) fn trim_empty_chunks_below_to_headroom(
         &mut self,
-        min_slab: usize,
+        min_chunk: usize,
         target_headroom: usize,
         retired: &mut Vec<AlignedRegion>,
     ) {
@@ -609,7 +609,7 @@ impl ChunkArena {
             .enumerate()
             .filter_map(|(idx, opt)| {
                 let c = opt.as_ref()?;
-                (c.used_bytes == 0 && c.region.len() < min_slab).then_some((c.region.len(), idx))
+                (c.used_bytes == 0 && c.region.len() < min_chunk).then_some((c.region.len(), idx))
             })
             .collect();
         empties.sort_unstable();
@@ -630,7 +630,7 @@ impl ChunkArena {
     }
 
     /// Detach empty chunks not needed to cover `demand` (or exceeding `effective_max_bytes()`)
-    /// into `retired`, keeping the smallest sufficient subset of empty slabs.
+    /// into `retired`, keeping the smallest sufficient subset of empty chunks.
     pub(super) fn trim_excess_empty_chunks(
         &mut self,
         demand: &[(usize, usize)],
@@ -670,7 +670,7 @@ impl ChunkArena {
                 }
             }
         }
-        // Keep smallest empty slabs that fit remaining demand without exceeding `eff_max`.
+        // Keep smallest empty chunks that fit remaining demand without exceeding `eff_max`.
         empties.sort_unstable();
         let mut trimmed_any = false;
         for (len, idx) in empties {

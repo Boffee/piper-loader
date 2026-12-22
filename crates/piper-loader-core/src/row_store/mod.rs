@@ -13,7 +13,7 @@ use self::engine::{FieldSpec, MAX_FIELDS, TableGatherEngine, TableSpec, parse_fi
 use crate::async_page_io::{AsyncPageReader, OpenedShardFile};
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
-use crate::safetensors::{FileFingerprint, TensorSlice};
+use crate::safetensors::{FileFingerprint, FileSlice};
 
 pub(crate) const FIELD_ALIGN: usize = 64;
 
@@ -90,20 +90,18 @@ fn distribute_proportional(weights: &[u128], total: usize) -> Vec<usize> {
     alloc
 }
 
-static NEXT_POOL_UID: AtomicU64 = AtomicU64::new(1);
-
 /// Configuration for [`RowStore`].
 #[derive(Debug, Clone, Copy)]
 pub struct RowStoreConfig {
     pub direct_io: bool,
-    pub cache_bytes: usize,
+    pub max_cache_bytes: usize,
 }
 
 impl Default for RowStoreConfig {
     fn default() -> Self {
         Self {
             direct_io: true,
-            cache_bytes: 0,
+            max_cache_bytes: 0,
         }
     }
 }
@@ -117,32 +115,31 @@ pub struct RowStoreStats {
     pub disk_reads: u64,
     pub io_ops: u64,
     pub deduped_rows: u64,
-    pub closed: bool,
+    pub is_closed: bool,
 }
 
 /// Pure CPU/NVMe multi-table `dim=0` row-gather engine for `ModelLoader(offload_tables=...)`.
 ///
 /// Shares one deduplicated shard FD map, one `AsyncPageReader` (`io_uring` / Windows IOCP /
-/// `IoPool`), and unified per-`row_bytes` `S3FifoRowCache` pools across all tables. Makes zero
+/// `IoPool`), and unified per-`row_bytes` `S3FifoRowCache` stores across all tables. Makes zero
 /// GPU runtime calls so [`crate::MailboxStager`] drives both eager and CUDA/HIP Graph
 /// transfers through a single engine.
 pub struct RowStore {
-    id: u64,
     num_tables: usize,
     engine: RwLock<Option<Arc<TableGatherEngine>>>,
 }
 
 impl RowStore {
-    /// Construct a multi-table pool from `tables[table_id][field_id]`.
-    pub fn new(tables_spec: Vec<Vec<TensorSlice>>, config: RowStoreConfig) -> Result<Self> {
+    /// Construct a multi-table row store from `tables[table_id][field_id]`.
+    pub fn new(tables_spec: Vec<Vec<FileSlice>>, config: RowStoreConfig) -> Result<Self> {
         if tables_spec.is_empty() {
             return Err(LoaderError::InvalidArgument(
                 "RowStore requires non-empty tables".into(),
             ));
         }
-        if config.cache_bytes > isize::MAX as usize {
+        if config.max_cache_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(
-                "cache_bytes exceeds isize::MAX".into(),
+                "max_cache_bytes exceeds isize::MAX".into(),
             ));
         }
 
@@ -220,7 +217,7 @@ impl RowStore {
                     .fold(0u128, u128::saturating_add)
             })
             .collect();
-        let group_budgets = distribute_proportional(&group_disk_bytes, config.cache_bytes);
+        let group_budgets = distribute_proportional(&group_disk_bytes, config.max_cache_bytes);
 
         let mut caches: Vec<Mutex<S3FifoRowCache>> = Vec::new();
         for ((row_bytes, idxs), budget) in groups.into_iter().zip(group_budgets) {
@@ -262,15 +259,9 @@ impl RowStore {
         });
 
         Ok(Self {
-            id: NEXT_POOL_UID.fetch_add(1, Ordering::Relaxed),
             num_tables,
             engine: RwLock::new(Some(engine)),
         })
-    }
-
-    #[must_use]
-    pub const fn id(&self) -> u64 {
-        self.id
     }
 
     pub(crate) fn table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
@@ -290,39 +281,39 @@ impl RowStore {
         eng.table(table_id)?.validate_i64_indices(indices)
     }
 
-    /// Gather pre-validated `u64` `indices` into packed `dst` at `field_dst_offs`.
+    /// Gather pre-validated `u64` `indices` into packed `dst` at `field_dst_offsets`.
     ///
-    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe inside Host Nodes.
+    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager` workers.
     pub fn gather_packed(
         &self,
         table_id: usize,
         indices: &[u64],
         dst: &mut [u8],
-        field_dst_offs: &[usize],
+        field_dst_offsets: &[usize],
     ) -> Result<()> {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        eng.gather_packed(table_id, indices, dst, field_dst_offs)
+        eng.gather_packed(table_id, indices, dst, field_dst_offsets)
     }
 
     /// Validate signed `i64` `indices` and gather into packed `dst` under a single read lock.
     ///
-    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe inside Host Nodes.
+    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager` workers.
     pub fn gather_packed_i64(
         &self,
         table_id: usize,
         indices: &[i64],
         dst: &mut [u8],
-        field_dst_offs: &[usize],
+        field_dst_offsets: &[usize],
     ) -> Result<()> {
         let guard = self.engine.read();
         let eng = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
         let validated = eng.table(table_id)?.validate_i64_indices(indices)?;
-        eng.gather_packed(table_id, &validated, dst, field_dst_offs)
+        eng.gather_packed(table_id, &validated, dst, field_dst_offsets)
     }
 
     /// Clear all cached rows while keeping open shard file descriptors ready for subsequent gathers.
@@ -352,7 +343,7 @@ impl RowStore {
                 disk_reads: eng.disk_reads.load(Ordering::Relaxed),
                 io_ops: eng.io_ops.load(Ordering::Relaxed),
                 deduped_rows: eng.deduped_rows.load(Ordering::Relaxed),
-                closed: false,
+                is_closed: false,
             },
             None => RowStoreStats {
                 num_tables: self.num_tables,
@@ -361,7 +352,7 @@ impl RowStore {
                 disk_reads: 0,
                 io_ops: 0,
                 deduped_rows: 0,
-                closed: true,
+                is_closed: true,
             },
         }
     }

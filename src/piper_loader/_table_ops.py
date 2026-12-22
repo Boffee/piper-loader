@@ -1,4 +1,4 @@
-"""Table schema inspection, GPU staging buffer allocation, row evaluation, and slot staging."""
+"""Table layout inspection, GPU staging buffer allocation, row evaluation, and buffer staging."""
 
 from __future__ import annotations
 
@@ -74,12 +74,12 @@ class TableEntry:
     row_shape: tuple[int, ...]
     dtype: torch.dtype
     row_bytes: int
-    full_gpu_bytes: int
-    shared_gpu_bytes: int
+    full_vram_bytes: int
+    shared_vram_bytes: int
     layout_key: tuple[object, ...]
     src: FileSlice | QuantizedSpec
     quant: _QuantizedTableLayout | None
-    resident_wid: int | None = None
+    resident_entry_id: int | None = None
     resident_reg: RegisteredQuantized | None = None
     resident_tensor: torch.Tensor | None = None
     shared_dev: Mapping[str, torch.Tensor] | None = None
@@ -133,7 +133,7 @@ def normalize_cpu_ids_flat(ids: torch.Tensor) -> torch.Tensor:
 
 def _inspect_quantized_table(
     spec: QuantizedSpec,
-) -> tuple[list[_QuantizedFieldLayout], list[_core.TensorSlice], dict[str, torch.Tensor], dict[str, object]]:
+) -> tuple[list[_QuantizedFieldLayout], list[_core.FileSlice], dict[str, torch.Tensor], dict[str, object]]:
     if spec.needs_transcode:
         raise ValueError(
             f"QuantizedSpec specifies active_type={spec.resolved_active_type.__name__} != "
@@ -152,7 +152,7 @@ def _inspect_quantized_table(
         raise ValueError("offload_tables only supports fixed-row QuantizedSpec with uniform metadata.")
 
     fields: list[_QuantizedFieldLayout] = []
-    raw_fields: list[_core.TensorSlice] = []
+    raw_fields: list[_core.FileSlice] = []
     shared: dict[str, torch.Tensor] = {}
     for slot_name, span0 in plan0.slots.items():
         if slot_name not in spec.storage:
@@ -199,7 +199,7 @@ def _inspect_quantized_table(
     return fields, raw_fields, shared, dict(plan0.metadata)
 
 
-def _quantized_slot_owned_storage(
+def _quantized_buffer_owned_storage(
     wrapper: QuantizedWeight,
     backing: torch.Tensor,
     shared_dev: Mapping[str, torch.Tensor],
@@ -273,7 +273,7 @@ def build_table_entry(
     targets: tuple[ParamTarget, ...],
     placeholder: torch.Tensor,
     src: FileSlice | QuantizedSpec,
-) -> tuple[TableEntry, list[_core.TensorSlice]]:
+) -> tuple[TableEntry, list[_core.FileSlice]]:
     if isinstance(src, QuantizedSpec):
         q_fields, q_raw_fields, shared_cpu, meta0 = _inspect_quantized_table(src)
         with torch.inference_mode(False):
@@ -290,7 +290,7 @@ def build_table_entry(
         )
         row_bytes = sum(f.row_bytes for f in q_fields)
         logical_shape = tuple(int(d) for d in src.shape)
-        full_gpu_bytes = sum(
+        full_vram_bytes = sum(
             slot.dtype.itemsize * math.prod(int(d) for d in slot.shape)
             for slot in src.storage.values()
         )
@@ -310,7 +310,7 @@ def build_table_entry(
         shared_bytes = 0
         logical_shape = tuple(int(d) for d in src.shape)
         row_bytes = math.prod(logical_shape[1:]) * src.dtype.itemsize
-        full_gpu_bytes = int(src.nbytes)
+        full_vram_bytes = int(src.nbytes)
         layout_key = ("dense", logical_shape[1:], str(src.dtype))
         raw_fields = [src._raw]
         dtype = src.dtype
@@ -331,8 +331,8 @@ def build_table_entry(
         row_shape=logical_shape[1:],
         dtype=dtype,
         row_bytes=row_bytes,
-        full_gpu_bytes=full_gpu_bytes,
-        shared_gpu_bytes=shared_bytes,
+        full_vram_bytes=full_vram_bytes,
+        shared_vram_bytes=shared_bytes,
         layout_key=layout_key,
         src=src,
         quant=q_layout,
@@ -350,8 +350,8 @@ def _make_field_slab(
         return u8, None, 0
     padded_w = align_up(row_bytes, 16)
     pad = torch.empty((num_rows, padded_w), dtype=torch.uint8, device=device)
-    extra_vram = 0 if device.type == "meta" else int(pad.nbytes)
-    return pad, (u8, pad, row_bytes), extra_vram
+    extra_vram_bytes = 0 if device.type == "meta" else int(pad.nbytes)
+    return pad, (u8, pad, row_bytes), extra_vram_bytes
 
 
 def alloc_table_buffer(device: torch.device, entry: TableEntry, num_rows: int) -> TableBuffer:
@@ -366,21 +366,21 @@ def alloc_table_buffer(device: torch.device, entry: TableEntry, num_rows: int) -
             slabs: list[torch.Tensor] = []
             unpads: list[tuple[torch.Tensor, torch.Tensor, int]] = []
             extra_owned: list[torch.Tensor] = []
-            extra_vram = 0
+            extra_vram_bytes = 0
             for f, off in zip(q.fields, offs, strict=True):
-                nbytes = num_rows * f.row_bytes
+                field_bytes = num_rows * f.row_bytes
                 v = (
                     torch.empty((0, *f.row_shape), dtype=f.dtype, device=device)
                     if num_rows == 0
-                    else backing[off : off + nbytes].view(f.dtype).view(num_rows, *f.row_shape)
+                    else backing[off : off + field_bytes].view(f.dtype).view(num_rows, *f.row_shape)
                 )
                 views[f.name] = v
-                slab, unpad, pad_vram = _make_field_slab(device, v, num_rows, f.row_bytes)
+                slab, unpad, pad_vram_bytes = _make_field_slab(device, v, num_rows, f.row_bytes)
                 slabs.append(slab)
                 if unpad is not None:
                     unpads.append(unpad)
                     extra_owned.append(slab)
-                    extra_vram += pad_vram
+                    extra_vram_bytes += pad_vram_bytes
             shared_dev: Mapping[str, torch.Tensor] = (
                 entry.shared_dev if entry.shared_dev is not None else MappingProxyType({})
             )
@@ -388,11 +388,11 @@ def alloc_table_buffer(device: torch.device, entry: TableEntry, num_rows: int) -
             wrapped = q.wrapper_type.from_storage(views, q.metadata)
             if device.type == "meta":
                 owned_tensors: tuple[torch.Tensor, ...] = (backing, *extra_owned)
-                vbytes = 0
+                vram_bytes = 0
             else:
-                base_owned, base_vram = _quantized_slot_owned_storage(wrapped, backing, shared_dev)
+                base_owned, base_vram_bytes = _quantized_buffer_owned_storage(wrapped, backing, shared_dev)
                 owned_tensors = (*base_owned, *extra_owned)
-                vbytes = base_vram + extra_vram
+                vram_bytes = base_vram_bytes + extra_vram_bytes
             return TableBuffer(
                 layout_key=entry.layout_key,
                 num_rows=num_rows,
@@ -401,14 +401,14 @@ def alloc_table_buffer(device: torch.device, entry: TableEntry, num_rows: int) -
                 owned_gpu_tensors=owned_tensors,
                 slab_tensors=tuple(slabs),
                 unpad_copies=tuple(unpads),
-                vram_bytes=vbytes,
+                vram_bytes=vram_bytes,
                 ready_event=ready_ev,
                 reader_event=reader_ev,
             )
 
         buf = torch.empty((num_rows, *entry.row_shape), dtype=entry.dtype, device=device)
-        slab, unpad, pad_vram = _make_field_slab(device, buf, num_rows, entry.row_bytes)
-        vbytes = 0 if device.type == "meta" else int(buf.nbytes) + pad_vram
+        slab, unpad, pad_vram_bytes = _make_field_slab(device, buf, num_rows, entry.row_bytes)
+        vram_bytes = 0 if device.type == "meta" else int(buf.nbytes) + pad_vram_bytes
         owned = (buf, slab) if unpad is not None else (buf,)
         return TableBuffer(
             layout_key=entry.layout_key,
@@ -418,7 +418,7 @@ def alloc_table_buffer(device: torch.device, entry: TableEntry, num_rows: int) -
             owned_gpu_tensors=owned,
             slab_tensors=(slab,),
             unpad_copies=() if unpad is None else (unpad,),
-            vram_bytes=vbytes,
+            vram_bytes=vram_bytes,
             ready_event=ready_ev,
             reader_event=reader_ev,
         )
@@ -461,7 +461,7 @@ def launch_table_stage(
     device: torch.device,
     mb: MailboxHandle,
     streams: StreamPair,
-    slot: TableBuffer,
+    buf: TableBuffer,
     ids_i32: torch.Tensor,
     num_rows: int,
     tag: int,
@@ -470,31 +470,31 @@ def launch_table_stage(
     wait_reader: bool,
 ) -> None:
     copy_obj = streams.copy
-    keep_alive = (*slot.owned_gpu_tensors, slot.wrapped) if capturing else ()
+    keep_alive = (*buf.owned_gpu_tensors, buf.wrapped) if capturing else ()
 
     with torch.inference_mode(False), device_ctx(device):
-        if copy_obj is not None and wait_reader and slot.reader_event is not None:
-            copy_obj.wait_event(slot.reader_event)
+        if copy_obj is not None and wait_reader and buf.reader_event is not None:
+            copy_obj.wait_event(buf.reader_event)
         stream_ctx: contextlib.AbstractContextManager[object] = (
             torch.cuda.stream(copy_obj) if copy_obj is not None else contextlib.nullcontext()
         )
         with stream_ctx:
-            mb.fetch_slabs(slot.slab_tensors, ids_i32, num_rows, tag, keep_alive=keep_alive)
-            for dst_u8, pad_u8, raw_rb in slot.unpad_copies:
+            mb.fetch_slabs(buf.slab_tensors, ids_i32, num_rows, tag, keep_alive=keep_alive)
+            for dst_u8, pad_u8, raw_rb in buf.unpad_copies:
                 dst_u8.copy_(pad_u8[:, :raw_rb])
         if copy_obj is not None:
             if not capturing:
                 ids_i32.record_stream(copy_obj)
-                for t in slot.owned_gpu_tensors:
+                for t in buf.owned_gpu_tensors:
                     t.record_stream(copy_obj)
-            if slot.ready_event is not None:
-                slot.ready_event.record(copy_obj)
+            if buf.ready_event is not None:
+                buf.ready_event.record(copy_obj)
 
 
-def yield_staged_slot(
+def yield_staged_buffer(
     device: torch.device,
     entry: TableEntry,
-    slot: TableBuffer,
+    buf: TableBuffer,
     ids_shape: tuple[int, ...],
     comp_obj: torch.cuda.Stream | None,
     used_in_scope: set[int],
@@ -510,21 +510,21 @@ def yield_staged_slot(
                 cm = contextlib.suppress(BaseException) if suppress else contextlib.nullcontext()
                 with cm:
                     if not capturing:
-                        for tensor in slot.owned_gpu_tensors:
+                        for tensor in buf.owned_gpu_tensors:
                             tensor.record_stream(comp_obj)
-                    if slot.reader_event is not None:
-                        slot.reader_event.record(comp_obj)
+                    if buf.reader_event is not None:
+                        buf.reader_event.record(comp_obj)
                         recorded = True
         if not capturing and recorded:
-            slot.has_reader = True
-        used_in_scope.add(id(slot))
+            buf.has_reader = True
+        used_in_scope.add(id(buf))
 
     with device_ctx(device):
-        if comp_obj is not None and slot.ready_event is not None:
-            comp_obj.wait_event(slot.ready_event)
+        if comp_obj is not None and buf.ready_event is not None:
+            comp_obj.wait_event(buf.ready_event)
         if entry.quant is not None or copy_dense_output:
             try:
-                base = slot.wrapped.dequantize() if entry.quant is not None else slot.wrapped
+                base = buf.wrapped.dequantize() if entry.quant is not None else buf.wrapped
                 out = base.reshape((*ids_shape, *entry.row_shape))
                 if entry.quant is None:
                     out = out.clone()
@@ -532,7 +532,7 @@ def yield_staged_slot(
                 _finish_reader()
             yield out
             return
-        out = slot.wrapped.reshape((*ids_shape, *entry.row_shape))
+        out = buf.wrapped.reshape((*ids_shape, *entry.row_shape))
     try:
         yield out
     finally:
@@ -548,7 +548,7 @@ def cleanup_pending_staged(
 ) -> None:
     cm = contextlib.suppress(BaseException) if exc_active else contextlib.nullcontext()
     with device_ctx(device):
-        for pending_slot in staged_by_pos.values():
-            if comp_obj is not None and pending_slot.ready_event is not None:
+        for pending_buf in staged_by_pos.values():
+            if comp_obj is not None and pending_buf.ready_event is not None:
                 with cm:
-                    comp_obj.wait_event(pending_slot.ready_event)
+                    comp_obj.wait_event(pending_buf.ready_event)

@@ -48,9 +48,9 @@ class WaveStreams:
 
 @dataclass(frozen=True)
 class SliceStorageIds:
-    fixed_wids: Sequence[int]
-    payload_wids: Sequence[Sequence[int]]
-    item_payload_nbytes: Sequence[tuple[int, ...]]
+    fixed_entry_ids: Sequence[int]
+    payload_entry_ids: Sequence[Sequence[int]]
+    item_payload_bytes: Sequence[tuple[int, ...]]
 
 
 @dataclass(frozen=True)
@@ -59,9 +59,9 @@ class OffloadRuntime:
     dev_slabs: tuple[torch.Tensor, ...]
     slot_offsets: tuple[torch.Tensor | None, ...]
     directory: SlotDirectory
-    res_counts: tuple[int, ...]
+    tier_num_resident: tuple[int, ...]
     item_bytes_gpu: tuple[torch.Tensor | None, ...]
-    slot_bytes: tuple[int, ...]
+    slab_transfer_bytes: tuple[int, ...]
     fetch_items_gpu: torch.Tensor
     dst_slots_gpu: torch.Tensor
     num_ops_gpu: torch.Tensor
@@ -105,7 +105,7 @@ class OffloadRuntime:
             mb.mailbox,
             plan=plan,
             slot_offsets=self.slot_offsets,
-            slot_bytes=self.slot_bytes,
+            slot_bytes=self.slab_transfer_bytes,
             item_bytes=self.item_bytes_gpu,
             slot_start=0 if plan.dst_slots is not None else dst_slot_base,
             slice_start=range_start,
@@ -119,14 +119,14 @@ class OffloadRuntime:
         tag: int,
         plan: ExchangePlan,
         wave: int,
-        slot_idx: int,
+        wave_buf_idx: int,
         *,
         wave_slots: int,
         max_misses: int,
         double_buffer: bool,
     ) -> None:
         cache_build_wave_map_(
-            plan, self.directory, wave, out=self.wave_maps[slot_idx], double_buffer=double_buffer
+            plan, self.directory, wave, out=self.wave_maps[wave_buf_idx], double_buffer=double_buffer
         )
         w_start = wave * wave_slots
         self.stage_slices(
@@ -135,7 +135,7 @@ class OffloadRuntime:
             plan,
             w_start,
             min(w_start + wave_slots, max_misses),
-            self.directory.num_resident + (slot_idx * wave_slots if double_buffer else 0),
+            self.directory.num_resident + (wave_buf_idx * wave_slots if double_buffer else 0),
         )
 
     def _resolve_num_waves(
@@ -231,8 +231,8 @@ class OffloadRuntime:
                 streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
             )
             for w in range(num_waves):
-                slot_idx = w & 1
-                compute_stream.wait_event(streams.wave_ready[slot_idx])
+                wave_buf_idx = w & 1
+                compute_stream.wait_event(streams.wave_ready[wave_buf_idx])
                 if w + 1 < num_waves:
                     next_idx = (w + 1) & 1
                     if w >= 1:
@@ -249,8 +249,8 @@ class OffloadRuntime:
                             double_buffer=True,
                         )
                         streams.wave_ready[next_idx].record(copy_stream)
-                yield views, ids, self.wave_maps[slot_idx][lo:hi], True
-                streams.wave_done[slot_idx].record(compute_stream)
+                yield views, ids, self.wave_maps[wave_buf_idx][lo:hi], True
+                streams.wave_done[wave_buf_idx].record(compute_stream)
         except BaseException:
             exc_active = True
             raise
@@ -288,9 +288,14 @@ class OffloadRuntime:
             yield views, ids, self.directory.item_to_slot[lo:hi], False
             return
 
-        n_scr = self.directory.num_scratch
-        eff_db = streams is not None and self.copy_mb is not None and n_scr >= 2 and n_scr % 2 == 0
-        wave_slots = n_scr // 2 if eff_db else n_scr
+        num_scratch = self.directory.num_scratch
+        eff_db = (
+            streams is not None
+            and self.copy_mb is not None
+            and num_scratch >= 2
+            and num_scratch % 2 == 0
+        )
+        wave_slots = num_scratch // 2 if eff_db else num_scratch
         with device_ctx(self.device):
             capturing = store.runtime.is_stream_capturing(current_stream_handle(self.device))
         if not eff_db or streams is None or self.copy_mb is None:
@@ -333,16 +338,20 @@ def build_offload_runtime(
     guard: EntryGuard,
     cfg: SliceBudgetConfig,
     storage_ids: SliceStorageIds,
-    res_counts: tuple[int, ...],
-    scr_strides: tuple[int, ...],
+    tier_num_resident: tuple[int, ...],
+    scr_stride_bytes: tuple[int, ...],
     directory: SlotDirectory,
     dev_slabs: tuple[torch.Tensor, ...],
     dev_offsets: Sequence[torch.Tensor],
 ) -> OffloadRuntime:
-    num_tables = cfg.schema.num_offset_tables
-    off_tiers = [t for t, rc in zip(cfg.tiers, res_counts, strict=True) if not t.pinned and rc < t.count]
+    num_tables = cfg.layout.num_offset_tables
+    off_tiers = [
+        t
+        for t, nr in zip(cfg.tiers, tier_num_resident, strict=True)
+        if not t.always_resident and nr < t.count
+    ]
     off_items = {e for t in off_tiers for e in t.item_ids}
-    slot_bytes = (cfg.schema.record_stride, *scr_strides)
+    slab_transfer_bytes = (cfg.layout.record_stride_bytes, *scr_stride_bytes)
     pin, host_dev = device.type == "cuda", "meta" if device.type == "meta" else "cpu"
 
     with torch.inference_mode(False):
@@ -350,7 +359,7 @@ def build_offload_runtime(
             None,
             *(
                 torch.tensor(
-                    [storage_ids.item_payload_nbytes[e][k] if e in off_items else 0 for e in range(cfg.num_items)],
+                    [storage_ids.item_payload_bytes[e][k] if e in off_items else 0 for e in range(cfg.num_items)],
                     dtype=torch.int32,
                     device=device,
                 )
@@ -366,14 +375,14 @@ def build_offload_runtime(
         )
         num_h = torch.zeros((1,), dtype=torch.int32, device=host_dev, pin_memory=pin)
 
-    n_slabs = len(slot_bytes)
+    num_slabs = len(slab_transfer_bytes)
     compute_mb = MailboxHandle(
         store,
         device,
         num_slots=2,
         max_items=mailbox_max_items(cfg.max_active),
-        max_slabs=n_slabs,
-        slab_max_bytes=slot_bytes,
+        max_slabs=num_slabs,
+        max_slab_bytes=slab_transfer_bytes,
         max_bounce_items=min(cfg.max_active, mailbox_max_items(cfg.max_active)),
         enable_evict=False,
         guard=guard,
@@ -388,8 +397,8 @@ def build_offload_runtime(
                 device,
                 num_slots=2,
                 max_items=copy_max_items,
-                max_slabs=n_slabs,
-                slab_max_bytes=slot_bytes,
+                max_slabs=num_slabs,
+                max_slab_bytes=slab_transfer_bytes,
                 max_bounce_items=min(wave_slots, copy_max_items),
                 enable_evict=False,
                 guard=guard,
@@ -398,11 +407,11 @@ def build_offload_runtime(
         compute_tag = 0
         copy_tag = 0
         first_off = next(t.item_ids[0] for t in off_tiers if t.item_ids)
-        all_wids = [
-            list(storage_ids.fixed_wids),
+        all_entry_ids = [
+            list(storage_ids.fixed_entry_ids),
             *(
                 [
-                    storage_ids.payload_wids[e if e in off_items else first_off][k]
+                    storage_ids.payload_entry_ids[e if e in off_items else first_off][k]
                     for e in range(cfg.num_items)
                 ]
                 for k in range(num_tables)
@@ -423,12 +432,12 @@ def build_offload_runtime(
         if directory.item_tier is not None:
             keep_alive.append(directory.item_tier)
         if compute_mb.stager is not None:
-            compute_tag = compute_mb.stager.register_indexed_weights(
-                all_wids, list(slot_bytes), keep_alive
+            compute_tag = compute_mb.stager.register_indexed_entries(
+                all_entry_ids, list(slab_transfer_bytes), keep_alive
             )
         if copy_mb is not None and copy_mb.stager is not None:
-            copy_tag = copy_mb.stager.register_indexed_weights(
-                all_wids, list(slot_bytes), keep_alive
+            copy_tag = copy_mb.stager.register_indexed_entries(
+                all_entry_ids, list(slab_transfer_bytes), keep_alive
             )
     except BaseException:
         if copy_mb is not None:
@@ -443,9 +452,9 @@ def build_offload_runtime(
         dev_slabs=dev_slabs,
         slot_offsets=(None, *dev_offsets),
         directory=directory,
-        res_counts=res_counts,
+        tier_num_resident=tier_num_resident,
         item_bytes_gpu=item_bytes_gpu,
-        slot_bytes=slot_bytes,
+        slab_transfer_bytes=slab_transfer_bytes,
         fetch_items_gpu=fetch_g,
         dst_slots_gpu=dst_g,
         num_ops_gpu=num_g,

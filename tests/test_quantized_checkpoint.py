@@ -684,7 +684,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
         with torch.inference_mode():
             assert torch.equal(_run_slice_moe_ffn(x, u_mod, ldr, ids, w), y_ref)
         ldr.unload()
-        ldr.load(vram_bytes=ldr.min_vram_bytes)
+        ldr.load(max_vram_bytes=ldr.min_vram_bytes)
         assert ldr.is_offloaded
         ids_f = torch.tensor([[0, 5]], dtype=torch.int32, device=device)
         w_f = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
@@ -744,9 +744,9 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
             store=host,
             device="cpu",
             offload_tables=(emb,),
-            table_cache_bytes=1024,
+            max_table_cache_bytes=1024,
         ) as loader:
-            loader.load(vram_bytes=loader.min_vram_bytes)
+            loader.load(max_vram_bytes=loader.min_vram_bytes)
             bs_rows = lookup_rows(emb, loader, idx)
             tstats = loader.table_stats
             assert tstats is not None and bs_rows.shape == (9, 80) and tstats.deduped_rows == 1

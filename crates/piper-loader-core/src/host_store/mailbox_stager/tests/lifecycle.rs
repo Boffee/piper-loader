@@ -1,7 +1,7 @@
 use super::*;
 use crate::gpu_ffi::StreamHandle;
 use crate::host_store::EntryBacking;
-use crate::host_store::ram_cache::EntryReadPin;
+use crate::host_store::ram_cache::EntryReadLease;
 
 #[test]
 fn mailbox_drain_bounds_and_non_idle_state_delete() {
@@ -14,7 +14,7 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: true,
         },
@@ -74,7 +74,7 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
         let _pin;
         {
             let mut guard = store.cache().lock();
-            _pin = EntryReadPin::acquire(store.cache(), &mut guard, eid);
+            _pin = EntryReadLease::acquire(store.cache(), &mut guard, eid);
             assert!(guard.delete_state_no_gpu_api(eid));
         }
         assert_eq!(store.stats().num_state_entries, 0);
@@ -104,7 +104,7 @@ fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: true,
         },
@@ -193,7 +193,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
                 Some(0),
             )
             .unwrap();
-        store.sync_ticket(Some(0), tk).unwrap();
+        store.sync_ticket(tk, Some(0)).unwrap();
     }
     let map = Arc::new(HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap());
     map.set_pinned_reservation(2); // allocates 8 KiB slab alongside 32 KiB weight slab
@@ -214,7 +214,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![4096],
+            max_slab_bytes: vec![4096],
             max_bounce_items: 4,
             enable_evict: true,
         },
@@ -275,7 +275,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
         let tk = store2
             .transfer_batch_to_gpu(&[s1], &[b4.as_mut_ptr() as usize], StreamHandle(1), Some(0))
             .unwrap();
-        store2.sync_ticket(Some(0), tk).unwrap();
+        store2.sync_ticket(tk, Some(0)).unwrap();
     }
     store2.reserve_pinned_for(&[s2]);
     store2.unregister_entry(s1).unwrap();
@@ -292,7 +292,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
             num_slots: 2,
             max_items: 16,
             max_slabs: 1,
-            slab_max_bytes: vec![8 * 1024],
+            max_slab_bytes: vec![8 * 1024],
             max_bounce_items: 4,
             enable_evict: true,
         },
@@ -353,7 +353,7 @@ fn state_reload_writing_guard_tail_zeroing_and_leaked_clear_safety() {
                 Some(0),
             )
             .unwrap();
-        store4.sync_ticket(Some(0), tk).unwrap();
+        store4.sync_ticket(tk, Some(0)).unwrap();
     }
     store4.unregister_entry(dirty).unwrap();
     let (writing_id, dev_ptr) = store4
@@ -383,7 +383,7 @@ fn state_reload_writing_guard_tail_zeroing_and_leaked_clear_safety() {
     let eid = map5.entries.lock()[0].unwrap();
     let pin = {
         let mut guard = store5.cache().lock();
-        EntryReadPin::acquire(store5.cache(), &mut guard, eid)
+        EntryReadLease::acquire(store5.cache(), &mut guard, eid)
     };
     map5.clear();
     assert_eq!(map5.num_entries(), 0);
@@ -514,17 +514,17 @@ impl GpuRuntime for GatedSyncRuntime {
         self.inner
             .device_enable_peer_access(device_id, peer_device_id)
     }
-    unsafe fn host_alloc_mapped(&self, size: usize) -> Result<*mut u8> {
+    unsafe fn host_alloc_mapped(&self, size_bytes: usize) -> Result<*mut u8> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_alloc_mapped(size) }
+        unsafe { self.inner.host_alloc_mapped(size_bytes) }
     }
-    unsafe fn host_free_mapped(&self, ptr: *mut u8, size: usize) -> Result<()> {
+    unsafe fn host_free_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<()> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_free_mapped(ptr, size) }
+        unsafe { self.inner.host_free_mapped(ptr, size_bytes) }
     }
-    unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
+    unsafe fn host_get_device_ptr(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_get_device_pointer(host_ptr, device_id) }
+        unsafe { self.inner.host_get_device_ptr(host_ptr, device_id) }
     }
 }
 
@@ -555,7 +555,7 @@ fn assert_concurrent_close(fail_sync: bool) {
                 num_slots: 2,
                 max_items: 16,
                 max_slabs: 1,
-                slab_max_bytes: vec![4096],
+                max_slab_bytes: vec![4096],
                 max_bounce_items: 4,
                 enable_evict: false,
             },

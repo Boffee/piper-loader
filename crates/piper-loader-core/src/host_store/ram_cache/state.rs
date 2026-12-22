@@ -256,7 +256,7 @@ impl RamCache {
     }
 
     /// Delete a `State` entry with zero GPU API calls (used by `MailboxStager` on
-    /// `promoted_mask == 1` after releasing its `EntryReadPin`).
+    /// `promoted_mask == 1` after releasing its `EntryReadLease`).
     ///
     /// Always removes `id` from `self.registry` once verified as `State` so any transiently
     /// non-idle entry immediately becomes unregistered/discardable (never leaking as a

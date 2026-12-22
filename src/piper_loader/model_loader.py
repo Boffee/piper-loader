@@ -1,4 +1,4 @@
-"""Module-first `ModelLoader` coordinating blocks, slice pools, and disk-backed tables."""
+"""Module-first `ModelLoader` coordinating blocks, slice loaders, and disk-backed tables."""
 
 from __future__ import annotations
 
@@ -84,15 +84,15 @@ class _SubLoader(Protocol):
 
 
 class ModelLoader[M: nn.Module = nn.Module]:
-    """Module-first weight loader with hybrid VRAM residency, `vram_bytes`, and `unload()`.
+    """Module-first weight loader with hybrid VRAM residency, `max_vram_bytes`, and `unload()`.
 
     Walks `model.named_modules()` once at construction to bind only keys present
-    in `weights` (plus `{key: None}` for adapter-materialized `meta` slots) with
+    in `weights` (plus `{key: None}` for adapter-materialized `meta` placeholders) with
     zero hidden `nn.Module` hooks or `ContextVar` state:
 
     - Parameters/buffers outside `offload_blocks`, `offload_slices`, and
       `offload_tables` stay resident while loaded.
-    - Offloaded blocks stay resident in order up to `vram_bytes` and stream only
+    - Offloaded blocks stay resident in order up to `max_vram_bytes` and stream only
       the overflow through reusable per-layout ping-pong GPU buffers via
       :func:`stream_blocks` and :func:`use_block` (including CUDA/HIP Graph
       capture via `HostMailbox`).
@@ -102,18 +102,18 @@ class ModelLoader[M: nn.Module = nn.Module]:
       :func:`stream_slices`. `resident_slices` specifies slice indices kept
       permanently resident in VRAM.
     - Modules in `offload_tables` bind a unified table loader (auto-excluded
-      from enclosing `offload_blocks`) participating in `vram_bytes` (keeping
+      from enclosing `offload_blocks`) participating in `max_vram_bytes` (keeping
       tables resident in VRAM when budget allows, spilling tables first to
       shared `S3FifoRowCache` / Direct NVMe + `HostMailbox` streaming when
       tight), accessed via :func:`stream_rows` and :func:`lookup_rows`.
-    - `load(vram_bytes=None)` keeps every weight (including `offload_tables`)
+    - `load(max_vram_bytes=None)` keeps every weight (including `offload_tables`)
       resident on `device` with zero forward offload overhead (100% CUDA/HIP
       Graph safe).
     - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
       and restores `meta` placeholders while keeping registered records warm in
       `HostStore` RAM.
     - `close()` (also invoked on `with` exit) unloads GPU buffers, closes
-      `offload_tables`, and unregisters private CPU weight IDs.
+      `offload_tables`, and unregisters private CPU entry IDs.
     - Each `ModelLoader` owns one `nn.Module` instance; for single-process
       multi-GPU execution, create one `ModelLoader` per GPU replica sharing one
       :class:`HostStore`.
@@ -132,7 +132,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         num_block_buffers: int = _DEFAULT_NUM_BLOCK_BUFFERS,
         max_active_slices: int = 8,
         resident_slices: Sequence[int] = (),
-        table_cache_bytes: int = 0,
+        max_table_cache_bytes: int = 0,
     ) -> None:
         self._num_block_buffers = require_pos_int(num_block_buffers, "num_block_buffers")
         config = OffloadConfig(
@@ -141,7 +141,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             offload_tables=offload_tables,
             max_active_slices=require_pos_int(max_active_slices, "max_active_slices"),
             resident_slices=validate_resident_slices(resident_slices),
-            table_cache_bytes=require_nonneg_int(table_cache_bytes, "table_cache_bytes"),
+            max_table_cache_bytes=require_nonneg_int(max_table_cache_bytes, "max_table_cache_bytes"),
         )
         self._model: M = model
         self.store = store
@@ -253,37 +253,37 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 )
 
     def _reserve_pinned_for_offloaded(self) -> None:
-        """Pre-grow pinned RAM slabs for offloaded blocks/slices so `MailboxStager` workers
+        """Pre-grow pinned RAM chunks for offloaded blocks/slices so `MailboxStager` workers
         can utilize the full pinned budget without invoking `host_register` during capture/replay."""
         if self.device.type == "meta":
             return
-        if not (self._blocks.is_offloaded or any(p.is_offloaded for p in self._slice_loaders)):
+        if not (self._blocks.is_offloaded or any(ld.is_offloaded for ld in self._slice_loaders)):
             return
-        wids = self._blocks.all_weight_ids() + self._adapter_plan.weight_ids()
-        for pool in self._slice_loaders:
-            wids.extend(pool.all_weight_ids())
-        self.store._reserve_pinned_for(wids)
+        entry_ids = self._blocks.all_entry_ids() + self._adapter_plan.entry_ids()
+        for loader in self._slice_loaders:
+            entry_ids.extend(loader.all_entry_ids())
+        self.store._reserve_pinned_for(entry_ids)
 
     def _quiesce_gpu(self) -> None:
         # Drain every sub-loader independently so one sync failure never skips pending cleanup.
         run_best_effort(sub.drain for sub in self._sub_loaders)
 
-    def _cool_plan_wids(
+    def _cool_plan_entries(
         self, plan: AdapterPlan, *, keep: AdapterPlan | None = None
     ) -> None:
         if self.device.type == "meta":
             return
-        wids = plan.weight_ids()
-        if keep is not None and wids:
-            keep_set = set(keep.weight_ids())
-            wids = [w for w in wids if w not in keep_set]
-        if wids:
-            self.store._cool_entries(wids)
+        entry_ids = plan.entry_ids()
+        if keep is not None and entry_ids:
+            keep_set = set(keep.entry_ids())
+            entry_ids = [eid for eid in entry_ids if eid not in keep_set]
+        if entry_ids:
+            self.store._cool_entries(entry_ids)
 
     def _cleanup_gpu_state(self) -> None:
         steps: list[Callable[[], object]] = [*(sub.unload for sub in self._sub_loaders)]
         if self._loaded:
-            steps.insert(0, lambda: self._cool_plan_wids(self._adapter_plan))
+            steps.insert(0, lambda: self._cool_plan_entries(self._adapter_plan))
         try:
             run_best_effort(steps)
         finally:
@@ -296,33 +296,39 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     def _resize_loaded(
         self,
-        new_k: int,
-        new_pool_plans: Sequence[tuple[int, ...] | None],
-        new_t_k: int,
+        new_num_res_blocks: int,
+        new_slice_plans: Sequence[tuple[int, ...] | None],
+        new_num_res_tables: int,
     ) -> None:
-        old_k = self._blocks.num_resident_blocks
-        old_t_k = 0 if self._table_loader is None else self._table_loader.num_resident_tables
-        changed_pools = [
+        old_num_res_blocks = self._blocks.num_resident_blocks
+        old_num_res_tables = (
+            0 if self._table_loader is None else self._table_loader.num_resident_tables
+        )
+        changed_loaders = [
             i
-            for i, (p, np) in enumerate(zip(self._slice_loaders, new_pool_plans, strict=True))
-            if p.current_res_counts != np
+            for i, (ld, np) in enumerate(zip(self._slice_loaders, new_slice_plans, strict=True))
+            if ld.current_tier_num_resident != np
         ]
-        if new_k == old_k and not changed_pools and new_t_k == old_t_k:
+        if (
+            new_num_res_blocks == old_num_res_blocks
+            and not changed_loaders
+            and new_num_res_tables == old_num_res_tables
+        ):
             return
 
         try:
             self._quiesce_gpu()
             # Free shrinking resident tables & changed slices first (avoid 2x peak OOM).
-            if self._table_loader is not None and new_t_k < old_t_k:
-                self._table_loader.resize(new_t_k)
-            for i in changed_pools:
+            if self._table_loader is not None and new_num_res_tables < old_num_res_tables:
+                self._table_loader.resize(new_num_res_tables)
+            for i in changed_loaders:
                 self._slice_loaders[i].unload()
-            if new_k != old_k:
-                self._blocks.resize(new_k, plan=self._adapter_plan)
-            for i in changed_pools:
-                self._slice_loaders[i].load(new_pool_plans[i])
-            if self._table_loader is not None and new_t_k > old_t_k:
-                self._table_loader.resize(new_t_k)
+            if new_num_res_blocks != old_num_res_blocks:
+                self._blocks.resize(new_num_res_blocks, plan=self._adapter_plan)
+            for i in changed_loaders:
+                self._slice_loaders[i].load(new_slice_plans[i])
+            if self._table_loader is not None and new_num_res_tables > old_num_res_tables:
+                self._table_loader.resize(new_num_res_tables)
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
@@ -330,13 +336,17 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
         self._reserve_pinned_for_offloaded()
 
-    def load(self, *, vram_bytes: int | None = None) -> Self:
+    def load(self, *, max_vram_bytes: int | None = None) -> Self:
         """Load bound weights onto `self.device` (or live-resize VRAM in place if already loaded)."""
         self._require_open("load")
-        budget = None if vram_bytes is None else require_nonneg_int(vram_bytes, "vram_bytes")
+        budget = (
+            None
+            if max_vram_bytes is None
+            else require_nonneg_int(max_vram_bytes, "max_vram_bytes")
+        )
         self._require_idle("load")
 
-        k, pool_plans, t_k = plan_vram_budget(
+        num_res_blocks, slice_plans, num_res_tables = plan_vram_budget(
             self._blocks,
             self._slice_loaders,
             self._table_loader,
@@ -344,18 +354,18 @@ class ModelLoader[M: nn.Module = nn.Module]:
             num_block_buffers=self._num_block_buffers,
         )
         if self._loaded and not self._blocks.needs_adapter_refresh:
-            self._resize_loaded(k, pool_plans, t_k)
+            self._resize_loaded(num_res_blocks, slice_plans, num_res_tables)
             return self
 
         try:
             if self._loaded:
                 self._cleanup_gpu_state()
             self._blocks.validate_all_cpu_slots()
-            self._blocks.load(k, plan=self._adapter_plan)
-            for pool, plan in zip(self._slice_loaders, pool_plans, strict=True):
-                pool.load(plan)
+            self._blocks.load(num_res_blocks, plan=self._adapter_plan)
+            for loader, plan in zip(self._slice_loaders, slice_plans, strict=True):
+                loader.load(plan)
             if self._table_loader is not None:
-                self._table_loader.load(t_k)
+                self._table_loader.load(num_res_tables)
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._cleanup_gpu_state()
@@ -389,8 +399,8 @@ class ModelLoader[M: nn.Module = nn.Module]:
             current_plan=old_plan,
             next_epoch=self._adapter_epoch_seq + 1,
         )
-        if new_plan_created and new_plan.owned_mem_wids:
-            self._guard.track_wids(new_plan.owned_mem_wids)
+        if new_plan_created and new_plan.owned_mem_entry_ids:
+            self._guard.track_entries(new_plan.owned_mem_entry_ids)
         if not new_plan_created and not self._blocks.needs_adapter_refresh:
             return
         try:
@@ -402,14 +412,14 @@ class ModelLoader[M: nn.Module = nn.Module]:
             self._adapter_plan = new_plan
             self._adapter_epoch_seq = max(self._adapter_epoch_seq, new_plan.epoch)
             if new_plan_created:
-                self._cool_plan_wids(old_plan, keep=new_plan)
-                self._guard.unregister_wids(old_plan.owned_mem_wids)
+                self._cool_plan_entries(old_plan, keep=new_plan)
+                self._guard.unregister_entries(old_plan.owned_mem_entry_ids)
                 if self._loaded:
                     self._reserve_pinned_for_offloaded()
         except BaseException:
             if new_plan_created and self._adapter_plan is not new_plan:
                 with contextlib.suppress(BaseException):
-                    self._guard.unregister_wids(new_plan.owned_mem_wids)
+                    self._guard.unregister_entries(new_plan.owned_mem_entry_ids)
             raise
 
     def unload(self) -> None:
@@ -420,7 +430,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._cleanup_gpu_state()
 
     def close(self) -> None:
-        """Unload GPU buffers, close `offload_tables`, and unregister private CPU weight IDs."""
+        """Unload GPU buffers, close `offload_tables`, and unregister private CPU entry IDs."""
         if self._closed:
             return
         self._require_idle("close")
@@ -568,7 +578,7 @@ def stream_slices(
     binding = loader._slices_by_mod_id.get(id(raw))
     if binding is None:
         raise ValueError(f"Module {type(raw).__name__} is not registered in offload_slices.")
-    yield from binding.pool.stream_slices(binding.span, ids, promote=promote)
+    yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
 
 
 def _resolve_table_target(
@@ -597,8 +607,8 @@ def stream_rows(
 
     - `loader is None` or resident tables outside `offload_tables`: evaluates each module's
       weight directly on `ids`.
-    - `offload_tables` kept resident by `vram_bytes`: evaluates the GPU-resident table
-      directly with zero disk I/O or Host Nodes.
+    - `offload_tables` kept resident by `max_vram_bytes`: evaluates the GPU-resident table
+      directly with zero disk I/O or host staging.
     - `offload_tables` spilled to disk/RAM: prefetches the next table asynchronously on a
       side stream into 2 shared ping-pong GPU buffers (1-DMA H2D per batch size, captured
       `dequantize()` inside CUDA/HIP Graphs) and yields plain floating-point/dense tensors.

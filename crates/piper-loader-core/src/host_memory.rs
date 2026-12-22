@@ -45,7 +45,7 @@ pub const fn align_down(size: usize, align: usize) -> usize {
     size & !(align - 1)
 }
 
-/// Minimum host slab/span alignment granularity (4 KiB).
+/// Minimum host chunk/span alignment granularity (4 KiB).
 pub(crate) const SPAN_ALIGNMENT: usize = 4096;
 
 /// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
@@ -211,7 +211,7 @@ impl AlignedRegion {
     }
 
     /// Allocate and immediately register with `host_register` so all 2–4 local
-    /// GPUs can DMA directly from this slab.
+    /// GPUs can DMA directly from this chunk.
     pub fn allocate_pinned(len: usize, runtime: Arc<dyn GpuRuntime>) -> Result<Self> {
         let mut region = Self::allocate(len)?;
         region.register_portable(runtime)?;
@@ -236,7 +236,7 @@ impl AlignedRegion {
         let uva_dev_base = if is_mapped {
             let probe_dev = device_id.unwrap_or(0);
             // SAFETY: `self.ptr` was just registered via `host_register_mapped` returning `true`.
-            match unsafe { runtime.host_get_device_pointer(self.ptr, probe_dev) } {
+            match unsafe { runtime.host_get_device_ptr(self.ptr, probe_dev) } {
                 Ok(dev_ptr) if dev_ptr == self.ptr as usize => Some(dev_ptr as u64),
                 _ => None,
             }

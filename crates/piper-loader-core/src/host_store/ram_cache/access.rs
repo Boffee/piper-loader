@@ -70,7 +70,7 @@ impl RamCache {
         if let Some(entry) = self.cached.get(&id).filter(|e| !e.writing) {
             let ptr = self.tier_ref(entry.tier).arena.ptr(entry.span);
             // SAFETY: `&self` guarantees exclusive mutex access, keeping `entry`'s
-            // slab live and immutable for `entry.nbytes` bytes.
+            // chunk live and immutable for `entry.nbytes` bytes.
             return Ok(ReadOrBacking::Cached(
                 unsafe { std::slice::from_raw_parts(ptr, entry.nbytes) }.to_vec(),
             ));
@@ -79,7 +79,7 @@ impl RamCache {
     }
 
     /// Return `(tier, host_ptr)` for any cached entry; caller must acquire an
-    /// `EntryReadPin` before dropping the cache lock.
+    /// `EntryReadLease` before dropping the cache lock.
     pub(in crate::host_store) fn lookup_any_cached(
         &mut self,
         id: EntryId,
@@ -101,9 +101,9 @@ impl RamCache {
     /// pageable -> existing-pinned promotion on hot reads.
     ///
     /// Records the access in the frequency scoreboard and increments hit stats when
-    /// `record_stats` is `true` (pass `src_off == 0` for multi-chunk reads so one weight
-    /// counts as one logical access rather than `N_chunks` accesses).
-    /// Caller must acquire an `EntryReadPin` on `Some(_)` before unlocking.
+    /// `record_stats` is `true` (pass `src_off == 0` for multi-segment reads so one entry
+    /// counts as one logical access rather than `N_segments` accesses).
+    /// Caller must acquire an `EntryReadLease` on `Some(_)` before unlocking.
     pub(in crate::host_store) fn lookup_mailbox_read(
         &mut self,
         id: EntryId,
@@ -191,7 +191,7 @@ impl RamCache {
     /// Look up an existing pinned-tier hit for zero-copy H2D DMA outside the lock.
     ///
     /// Records the access in the frequency scoreboard, touches LRU, and increments
-    /// `pinned_hits`. Caller must immediately acquire an `EntryReadPin` before unlocking.
+    /// `pinned_hits`. Caller must immediately acquire an `EntryReadLease` before unlocking.
     pub(in crate::host_store) fn lookup_pinned_hit(
         &mut self,
         id: EntryId,
@@ -216,7 +216,7 @@ impl RamCache {
     /// hits to `pinned` when Door 1 (`pinned` free space or strictly hotter) allows it.
     ///
     /// Caller must have called `record_access(id, expected_nbytes)` once before invoking
-    /// and must acquire an `EntryReadPin` on `Done(Some(_))` before unlocking.
+    /// and must acquire an `EntryReadLease` on `Done(Some(_))` before unlocking.
     pub(in crate::host_store) fn lookup_or_promote_cached(
         &mut self,
         id: EntryId,
@@ -312,7 +312,7 @@ impl RamCache {
     /// `id` was concurrently unregistered or cached.
     ///
     /// Returns `CacheStep::Done(Some(pinned_ptr))` if `id` is now resident in `pinned`;
-    /// caller must immediately acquire an `EntryReadPin` before unlocking.
+    /// caller must immediately acquire an `EntryReadLease` before unlocking.
     pub(in crate::host_store) fn insert_after_disk_read(
         &mut self,
         id: EntryId,
@@ -365,7 +365,7 @@ impl RamCache {
 
     /// GPU-API-free admission for `MailboxStager` worker threads (`read_cpu_ranges`).
     ///
-    /// Reuses existing pinned slabs (`allow_new_pinned = false`, never calls `host_register`,
+    /// Reuses existing pinned chunks (`allow_new_pinned = false`, never calls `host_register`,
     /// `host_unregister`, or `event_query`) and falls back to `pageable` RAM. `record_access`
     /// must already have been called for every miss before reading from disk.
     pub(in crate::host_store) fn admit_from_worker(&mut self, items: &[(EntryId, &[u8])]) {

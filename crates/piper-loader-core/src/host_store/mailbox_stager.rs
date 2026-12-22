@@ -7,13 +7,13 @@
 //! - **Zero GPU API calls in the worker thread:** Structurally enforced — the worker thread
 //!   never receives `&dyn GpuRuntime`, only `Arc<HostStore>`'s `RamCache` + `DirectFileReader`,
 //!   `RowStore`, and raw `MappedHostBuffer` host/device pointers.
-//! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned slabs expose verified UVA
+//! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks expose verified UVA
 //!   mapped pointers (CUDA), `src_ptrs` and `dst_ptrs` point directly into `HostStore` pinned
-//!   slabs with `EntryReadPin` / reserved-write pins held until `done_seq`.
+//!   chunks with `EntryReadLease` / reserved-write leases held until `done_seq`.
 //! - **Coherent bounce fallback:** Pageable RAM hits, NVMe misses, `RowStore` gathers, and
 //!   non-mapped drivers (HIP / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
 //!   bounce slots (128B base / 64B stride alignment satisfying 128-bit `vec16` kernels).
-//! - **Exclusive `StateCache` 1× RAM ordering:** On `done_seq`, releases `EntryReadPin`s and
+//! - **Exclusive `StateCache` 1× RAM ordering:** On `done_seq`, releases `EntryReadLease`s and
 //!   deletes `promoted_mask == 1` entries from `HostStore` BEFORE inserting evicted victims.
 //! - **Deadlock-free abort & leak-over-UAF teardown:** `close()` sets `abort = true` (worker
 //!   immediately NACKs any in-flight `req_seq` with `status = -1` without waiting for
@@ -55,7 +55,7 @@ pub struct MailboxConfig {
     pub max_items: usize,
     pub max_slabs: usize,
     /// Per-slab maximum slot byte size for bounce buffer sizing (length `1..=max_slabs`).
-    pub slab_max_bytes: Vec<usize>,
+    pub max_slab_bytes: Vec<usize>,
     /// Maximum items needing bounce slots in a single doorbell (`1..=max_items`).
     pub max_bounce_items: usize,
     /// Whether to allocate a coherent D2H bounce buffer for evictions (`StateCache`).
@@ -65,15 +65,15 @@ pub struct MailboxConfig {
 /// Target descriptor registered under an integer `tag` on a [`MailboxStager`].
 pub enum MailboxTargetSpec {
     /// `offload_slices`: 1..=16 slabs, per-slab `Vec<EntryId>` indexed by `item_id`.
-    IndexedWeights {
+    IndexedEntries {
         slab_entry_ids: Vec<Vec<EntryId>>,
         slab_slot_bytes: Vec<usize>,
     },
-    /// `offload_blocks` / adapters: 1 slab of `chunk_bytes`, `fetch_items[i]` indexes
-    /// `(entry_id, src_offset, len)` placed at byte 0 of the chunk (tail zero-filled).
-    ChunkedBatch {
-        chunk_bytes: usize,
-        chunks: Vec<(EntryId, usize, usize)>,
+    /// `offload_blocks` / adapters: 1 slab of `segment_bytes`, `fetch_items[i]` indexes
+    /// `(entry_id, src_offset, len)` placed at byte 0 of the segment (tail zero-filled).
+    SegmentedBatch {
+        segment_bytes: usize,
+        segments: Vec<(EntryId, usize, usize)>,
     },
     /// `offload_tables`: 1..=16 fields of a `RowStore` table, `fetch_items[i]` is `dim=0` row ID.
     RowTable {
@@ -141,10 +141,10 @@ impl MailboxStager {
                 cfg.max_slabs
             )));
         }
-        if cfg.slab_max_bytes.is_empty() || cfg.slab_max_bytes.len() > cfg.max_slabs {
+        if cfg.max_slab_bytes.is_empty() || cfg.max_slab_bytes.len() > cfg.max_slabs {
             return Err(LoaderError::InvalidArgument(format!(
-                "slab_max_bytes length ({}) must be in [1, {}]",
-                cfg.slab_max_bytes.len(),
+                "max_slab_bytes length ({}) must be in [1, {}]",
+                cfg.max_slab_bytes.len(),
                 cfg.max_slabs
             )));
         }
@@ -173,14 +173,14 @@ impl MailboxStager {
             .checked_mul(cfg.num_slots)
             .ok_or_else(|| LoaderError::InvalidArgument("ring size overflow".into()))?;
         let ring_buf = MappedHostBuffer::alloc(Arc::clone(&runtime), ring_bytes)?;
-        let ring_device_ptr = ring_buf.device_pointer(dev)? as u64;
+        let ring_device_ptr = ring_buf.device_ptr(dev)? as u64;
         let ring_host_ptr = ring_buf.host_ptr();
 
         let (bounce_fetch_buf, bounce_fetch) =
-            BounceRegion::allocate(&runtime, dev, &cfg.slab_max_bytes, cfg.max_bounce_items)?;
+            BounceRegion::allocate(&runtime, dev, &cfg.max_slab_bytes, cfg.max_bounce_items)?;
         let (bounce_evict_buf, bounce_evict) = if cfg.enable_evict {
             let (b, r) =
-                BounceRegion::allocate(&runtime, dev, &cfg.slab_max_bytes, cfg.max_bounce_items)?;
+                BounceRegion::allocate(&runtime, dev, &cfg.max_slab_bytes, cfg.max_bounce_items)?;
             (Some(b), Some(r))
         } else {
             (None, None)
@@ -297,7 +297,7 @@ impl MailboxStager {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         }
         let kind = match spec {
-            MailboxTargetSpec::IndexedWeights {
+            MailboxTargetSpec::IndexedEntries {
                 slab_entry_ids,
                 slab_slot_bytes,
             } => {
@@ -306,46 +306,46 @@ impl MailboxStager {
                     || slab_entry_ids.len() > self.shared.max_slabs
                 {
                     return Err(LoaderError::InvalidArgument(
-                        "IndexedWeights slabs mismatch or exceed max_slabs".into(),
+                        "IndexedEntries slabs mismatch or exceed max_slabs".into(),
                     ));
                 }
                 for (s, &sb) in slab_slot_bytes.iter().enumerate() {
                     if sb == 0 || !sb.is_multiple_of(4) {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "IndexedWeights slab {s} slot_bytes ({sb}) must be a positive multiple of 4"
+                            "IndexedEntries slab {s} slot_bytes ({sb}) must be a positive multiple of 4"
                         )));
                     }
                     if s >= self.shared.bounce_fetch.slab_strides.len()
                         || sb > self.shared.bounce_fetch.slab_strides[s]
                     {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "IndexedWeights slab {s} slot_bytes ({sb}) exceeds bounce buffer"
+                            "IndexedEntries slab {s} slot_bytes ({sb}) exceeds bounce buffer"
                         )));
                     }
                 }
-                TargetKind::IndexedWeights {
+                TargetKind::IndexedEntries {
                     slab_entry_ids,
                     slab_slot_bytes,
                 }
             }
-            MailboxTargetSpec::ChunkedBatch {
-                chunk_bytes,
-                chunks,
+            MailboxTargetSpec::SegmentedBatch {
+                segment_bytes,
+                segments,
             } => {
-                if chunk_bytes == 0 || !chunk_bytes.is_multiple_of(4) {
+                if segment_bytes == 0 || !segment_bytes.is_multiple_of(4) {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "ChunkedBatch chunk_bytes ({chunk_bytes}) must be a positive multiple of 4"
+                        "SegmentedBatch segment_bytes ({segment_bytes}) must be a positive multiple of 4"
                     )));
                 }
-                if chunk_bytes > self.shared.bounce_fetch.slab_strides[0] {
+                if segment_bytes > self.shared.bounce_fetch.slab_strides[0] {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "ChunkedBatch chunk_bytes ({chunk_bytes}) exceeds bounce buffer ({})",
+                        "SegmentedBatch segment_bytes ({segment_bytes}) exceeds bounce buffer ({})",
                         self.shared.bounce_fetch.slab_strides[0]
                     )));
                 }
-                TargetKind::ChunkedBatch {
-                    chunk_bytes,
-                    chunks,
+                TargetKind::SegmentedBatch {
+                    segment_bytes,
+                    segments,
                 }
             }
             MailboxTargetSpec::RowTable {
@@ -422,7 +422,7 @@ impl MailboxStager {
     /// 1. `closed = true`, `abort = true` (unblocks any in-flight GPU doorbell with NACK).
     /// 2. `device_synchronize(device_id)` (ensures ZERO GPU kernels still touch buffers).
     /// 3. If sync failed, set `sync_failed = true` before `stop = true` so the worker leaks
-    ///    any active `EntryReadPin` / direct-D2H reservation instead of releasing slabs under
+    ///    any active `EntryReadLease` / direct-D2H reservation instead of releasing chunks under
     ///    live GPU DMA.
     /// 4. `stop = true` + `worker.join()`.
     /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` and
@@ -454,7 +454,7 @@ impl MailboxStager {
         if let Err(err) = sync_res {
             inner.close_state = CloseState::ClosedErr(err.to_string());
             // Leak-over-UAF: GPU may still hold pointers to mapped host buffers, registered
-            // targets, or `HostStore` mapped pinned slabs if `device_synchronize` failed.
+            // targets, or `HostStore` mapped pinned chunks if `device_synchronize` failed.
             std::mem::forget((
                 Arc::clone(&self.shared),
                 ring_buf,

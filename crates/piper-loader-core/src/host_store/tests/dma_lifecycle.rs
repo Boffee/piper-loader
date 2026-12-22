@@ -33,7 +33,7 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     let mut dst1 = vec![0u8; 4096];
 
     let t0 = transfer_into(&store, wa, &mut dst0, StreamHandle(10), Some(0)).unwrap();
-    assert!(!store.is_ticket_complete(Some(0), t0).unwrap());
+    assert!(!store.is_ticket_complete(t0, Some(0)).unwrap());
     assert_eq!(store.stats().num_pinned_entries, 1);
 
     for _ in 0..3 {
@@ -55,7 +55,7 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     let syncs_before_unreg = gpu.stats().event_syncs;
     store.unregister_entry(wa).unwrap();
     assert!(gpu.stats().event_syncs > syncs_before_unreg);
-    assert!(store.is_ticket_complete(Some(0), t0).unwrap());
+    assert!(store.is_ticket_complete(t0, Some(0)).unwrap());
     assert_eq!(store.stats().num_pinned_entries, 0);
 }
 
@@ -247,7 +247,7 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     assert!(matches!(err, LoaderError::Gpu(_)));
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.read_cpu_bytes(wa).unwrap(), vec![0x11; SZ]);
-    // Zero leaked EntryReadPins -> clear_idle reclaims `wa` cleanly.
+    // Zero leaked EntryReadLeases -> clear_idle reclaims `wa` cleanly.
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 0);
 
@@ -276,7 +276,7 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     let mut b2 = vec![0u8; SZ];
     for (id, buf) in [(wa, &mut b0), (wb, &mut b1), (wc, &mut b2)] {
         let t = transfer_into(&store, id, buf, s, None).unwrap();
-        store.sync_ticket(None, t).unwrap();
+        store.sync_ticket(t, None).unwrap();
     }
     let syncs_before = gpu.stats().stream_syncs;
     gpu.set_fail_h2d_on_call(2);
@@ -325,11 +325,11 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
         Err(LoaderError::InvalidArgument(_))
     ));
     assert!(matches!(
-        store.sync_ticket(Some(-1), 0),
+        store.sync_ticket(0, Some(-1)),
         Err(LoaderError::InvalidArgument(_))
     ));
     assert!(matches!(
-        store.is_ticket_complete(Some(-1), 0),
+        store.is_ticket_complete(0, Some(-1)),
         Err(LoaderError::InvalidArgument(_))
     ));
     // SAFETY: `transfer_*` rejects `Some(-1)` before dereferencing pointers.
@@ -374,10 +374,10 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
 
     // clear_idle() must preserve per-device rings so tickets stay monotonic and syncable.
     store.clear_idle().unwrap();
-    store.sync_ticket(Some(0), t0_a).unwrap();
-    assert!(store.is_ticket_complete(Some(0), t0_a).unwrap());
-    assert!(!store.is_ticket_complete(Some(0), t0_b).unwrap());
-    assert!(!store.is_ticket_complete(Some(1), t1).unwrap());
+    store.sync_ticket(t0_a, Some(0)).unwrap();
+    assert!(store.is_ticket_complete(t0_a, Some(0)).unwrap());
+    assert!(!store.is_ticket_complete(t0_b, Some(0)).unwrap());
+    assert!(!store.is_ticket_complete(t1, Some(1)).unwrap());
 
     let t0_c = transfer_into(&store, w, &mut dst_a, StreamHandle(10), Some(0)).unwrap();
     assert_eq!(t0_c, 3);
@@ -459,11 +459,11 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
     transfer_into(&store, w, &mut dst, StreamHandle(1), None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
 
-    // Hold a live EntryReadPin while unregister removes `w` from `registry`:
+    // Hold a live EntryReadLease while unregister removes `w` from `registry`:
     // `cached` still retains the span until the pin drops, yet `read_cpu_bytes` must reject `w`.
     let pin = {
         let mut g = store.cache.lock();
-        let p = EntryReadPin::acquire(&store.cache, &mut g, w);
+        let p = EntryReadLease::acquire(&store.cache, &mut g, w);
         g.begin_unregister(w);
         p
     };

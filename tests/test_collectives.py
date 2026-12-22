@@ -80,10 +80,10 @@ def _run_parallel(worker: Callable[[int], None], world_size: int) -> None:
 def test_fake_runtime_mapped_host_buffer_and_peer_ffi() -> None:
     rt = GpuRuntime.fake()
     buf = rt.alloc_mapped_host(4096)
-    assert buf.size == 4096
+    assert buf.size_bytes == 4096
     assert buf.host_ptr % 128 == 0
-    assert buf.device_pointer(0) == buf.host_ptr
-    assert buf.device_pointer(1) == buf.host_ptr
+    assert buf.device_ptr(0) == buf.host_ptr
+    assert buf.device_ptr(1) == buf.host_ptr
     assert not buf.is_closed
     assert rt.fake_stats()["live_mapped_allocs"] == 1
 
@@ -93,7 +93,7 @@ def test_fake_runtime_mapped_host_buffer_and_peer_ffi() -> None:
     assert buf.is_closed
     assert rt.fake_stats()["live_mapped_allocs"] == 0
     with pytest.raises(RuntimeError, match="closed"):
-        buf.device_pointer(0)
+        buf.device_ptr(0)
     with pytest.raises(RuntimeError, match="closed"):
         buf.zero()
 

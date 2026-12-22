@@ -58,7 +58,7 @@ class GpuRuntime:
   classmethod fake(cls) -> GpuRuntime
   classmethod hip(cls) -> GpuRuntime
   def __init__(self) -> None
-  def alloc_mapped_host(self, size: int) -> MappedHostBuffer
+  def alloc_mapped_host(self, size_bytes: int) -> MappedHostBuffer
   def device_can_access_peer(self, device_id: int, peer_device_id: int) -> bool
   def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None
   def device_synchronize(self, device_id: int) -> None
@@ -92,16 +92,16 @@ class HostStoreStats:
 class MappedHostBuffer:
   attr host_ptr: getset_descriptor
   attr is_closed: getset_descriptor
-  attr size: getset_descriptor
+  attr size_bytes: getset_descriptor
   def close(self, /)
-  def device_pointer(self, /, device_id)
+  def device_ptr(self, /, device_id)
   def zero(self, /)
 class ModelLoader[M: Module = Module]:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, model: M, weights: WeightMapping, *, store: HostStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), table_cache_bytes: int = 0) -> None
+  def __init__(self, model: M, weights: WeightMapping, *, store: HostStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), max_table_cache_bytes: int = 0) -> None
   def close(self) -> None
-  def load(self, *, vram_bytes: int | None = None) -> Self
+  def load(self, *, max_vram_bytes: int | None = None) -> Self
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None) -> None
   def unload(self) -> None
   property adapter_epoch -> int
@@ -164,7 +164,7 @@ class StateCache:
   def allocate_buffer(self, num_entries: int = 1) -> StateBuffer
   def delete(self, ids: Sequence[int] | torch.Tensor) -> None
   def fetch(self, ids: torch.Tensor) -> torch.Tensor
-  def load(self, *, vram_bytes: int | None = None) -> Self
+  def load(self, *, max_vram_bytes: int | None = None) -> Self
   def put(self, ids: torch.Tensor, sources: StateBuffer | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
   def reset(self) -> None
   def unload(self, *, preserve: bool = False) -> None

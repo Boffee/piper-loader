@@ -36,7 +36,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
             let mem = vec![0x80u8.wrapping_add(i as u8); 32];
             let w = store
                 .register_entry(EntryBacking::PackedRecord {
-                    record_stride: 128,
+                    record_stride_bytes: 128,
                     fields: vec![
                         PackedField {
                             record_offset: 0,
@@ -111,7 +111,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
         let mut gpu_region = vec![0xCCu8; total_region];
         let h2d_before = gpu.stats().h2d_calls;
         let t = transfer_region_into(&store, &mut gpu_region, &targets, s, None).unwrap();
-        store.sync_ticket(None, t).unwrap();
+        store.sync_ticket(t, None).unwrap();
         let h2d_used = gpu.stats().h2d_calls - h2d_before;
         // 34 items total -> coalesced to <= 6 H2D calls (not 34)!
         assert!(
@@ -362,7 +362,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
 
     // 1. Cold load admits all 70 items into pinned RAM.
     let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
-    store.sync_ticket(None, t).unwrap();
+    store.sync_ticket(t, None).unwrap();
     assert_eq!(dst, expected);
     let st1 = store.stats();
     assert_eq!(st1.num_pinned_entries, num_items);
@@ -373,7 +373,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     dst.fill(0);
     let events_before = gpu.stats().events_recorded;
     let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
-    store.sync_ticket(None, t).unwrap();
+    store.sync_ticket(t, None).unwrap();
     assert_eq!(dst, expected);
     let st2 = store.stats();
     assert_eq!(st2.disk_reads, st1.disk_reads);
@@ -399,7 +399,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     let mut rival_dst = vec![0u8; stride];
     for &rid in &rival_ids {
         let rt = transfer_into(&store, rid, &mut rival_dst, s, None).unwrap();
-        store.sync_ticket(None, rt).unwrap();
+        store.sync_ticket(rt, None).unwrap();
     }
     let st_after_rival = store.stats();
     assert_eq!(st_after_rival.demotions, rival_count as u64);
@@ -408,7 +408,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     store.cool_entries(&rival_ids);
     dst.fill(0);
     let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
-    store.sync_ticket(None, t).unwrap();
+    store.sync_ticket(t, None).unwrap();
     assert_eq!(dst, expected);
     let st3 = store.stats();
     assert_eq!(st3.disk_reads, st_after_rival.disk_reads);
@@ -558,7 +558,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
         let s = StreamHandle(1);
 
         let t1 = transfer_region_into(&store, &mut region, &targets, s, None).unwrap();
-        store.sync_ticket(None, t1).unwrap();
+        store.sync_ticket(t1, None).unwrap();
         let st1 = store.stats();
         assert_eq!(st1.disk_reads, 3);
         if max_pinned > 0 {
@@ -572,7 +572,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
 
         region.fill(0x55);
         let t2 = transfer_region_into(&store, &mut region, &targets, s, None).unwrap();
-        store.sync_ticket(None, t2).unwrap();
+        store.sync_ticket(t2, None).unwrap();
         let st2 = store.stats();
         assert_eq!(st2.disk_reads, 3); // 0 re-reads on warm reload
         if max_pinned > 0 {

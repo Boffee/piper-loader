@@ -7,11 +7,11 @@ fn mapped_host_buffer_alloc_zero_devptr_and_raii_drop() {
 
     {
         let buf = MappedHostBuffer::alloc(rt.clone(), 4096).expect("alloc");
-        assert_eq!(buf.size(), 4096);
+        assert_eq!(buf.size_bytes(), 4096);
         assert!(!buf.is_closed());
         assert_eq!(buf.host_ptr() % MAPPED_HOST_ALIGNMENT, 0);
-        let dev0 = buf.device_pointer(0).expect("dev0");
-        let dev1 = buf.device_pointer(1).expect("dev1");
+        let dev0 = buf.device_ptr(0).expect("dev0");
+        let dev1 = buf.device_ptr(1).expect("dev1");
         assert_eq!(dev0, buf.host_ptr());
         assert_eq!(dev1, buf.host_ptr());
 
@@ -32,7 +32,7 @@ fn mapped_host_buffer_alloc_zero_devptr_and_raii_drop() {
         // Double close is idempotent.
         buf.close().expect("second close");
         assert!(buf.is_closed());
-        assert!(buf.device_pointer(0).is_err());
+        assert!(buf.device_ptr(0).is_err());
         assert!(buf.zero().is_err());
     }
 
@@ -79,15 +79,15 @@ fn fake_host_register_mapped_and_fallback() {
     unsafe {
         assert!(fake.host_register_mapped(ptr, 4096).expect("mapped"));
         assert_eq!(
-            fake.host_get_device_pointer(ptr, 0).expect("devptr"),
+            fake.host_get_device_ptr(ptr, 0).expect("devptr"),
             ptr as usize
         );
         fake.host_unregister(ptr).expect("unreg");
-        assert!(fake.host_get_device_pointer(ptr, 0).is_err());
+        assert!(fake.host_get_device_ptr(ptr, 0).is_err());
 
         fake.set_fail_host_register_mapped(true);
         assert!(!fake.host_register_mapped(ptr, 4096).expect("fallback"));
-        assert!(fake.host_get_device_pointer(ptr, 0).is_err());
+        assert!(fake.host_get_device_ptr(ptr, 0).is_err());
         fake.host_unregister(ptr).expect("unreg2");
     }
     assert_eq!(fake.stats().registered_regions, 0);
@@ -117,7 +117,7 @@ fn mapped_host_buffer_concurrent_zero_devptr_and_close_is_race_free() {
                     if tid == 0 {
                         let _ = b.zero();
                     } else if tid == 1 {
-                        let _ = b.device_pointer(0);
+                        let _ = b.device_ptr(0);
                     } else {
                         let _ = b.close();
                     }

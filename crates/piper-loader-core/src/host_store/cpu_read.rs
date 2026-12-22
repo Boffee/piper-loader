@@ -12,7 +12,7 @@ use super::entry::{
     CpuReadRange, EntryBacking, EntryId, PackedFieldSource, RegisteredEntry,
     packed_field_actual_len,
 };
-use super::ram_cache::{EntryReadPin, RamCache, RamTier};
+use super::ram_cache::{EntryReadLease, RamCache, RamTier};
 use crate::direct_io::{DirectFileReader, check_disjoint_ranges};
 use crate::error::{LoaderError, Result};
 use crate::io_pool::{IoPool, SendMutPtr};
@@ -28,7 +28,7 @@ struct SendConstPtr(*const u8);
 
 // SAFETY: `SendConstPtr` is only used inside `parallel_memcpy_into`, where every source
 // pointer is kept live and immutable for the entire duration of `IoPool::parallel_for`
-// by live `EntryReadPin`s or cloned `Arc<Vec<u8>>` backings on the caller stack.
+// by live `EntryReadLease`s or cloned `Arc<Vec<u8>>` backings on the caller stack.
 unsafe impl Send for SendConstPtr {}
 // SAFETY: Same lifetime and immutability invariant as `Send` above.
 unsafe impl Sync for SendConstPtr {}
@@ -97,11 +97,11 @@ pub(super) enum CpuReadMode {
     /// stats, frequency, LRU, or admitting misses.
     ReadOnly,
     /// Coalesced GPU region staging (`transfer_region_to_gpu`): counts stats on hits/misses;
-    /// caller runs `admit_or_promote_batch` right after with pinned slab allocation allowed.
+    /// caller runs `admit_or_promote_batch` right after with pinned chunk allocation allowed.
     CountStatsOnly,
     /// `MailboxStager` worker thread (`read_cpu_ranges`): counts stats, updates frequency
-    /// and LRU on hits/misses, and admits qualifying misses (full or chunked head reads)
-    /// using existing pinned slabs or pageable RAM with zero GPU API calls.
+    /// and LRU on hits/misses, and admits qualifying misses (full or segmented head reads)
+    /// using existing pinned chunks or pageable RAM with zero GPU API calls.
     WorkerCache,
 }
 
@@ -167,7 +167,7 @@ pub(super) fn read_ranges_gpu_api_free(
     let count_stats = mode != CpuReadMode::ReadOnly;
     let update_cache = mode == CpuReadMode::WorkerCache;
 
-    let mut pins: Vec<EntryReadPin<'_>> = Vec::new();
+    let mut leases: Vec<EntryReadLease<'_>> = Vec::new();
     let mut mem_copies: Vec<MemCopySpan> = Vec::new();
     let mut misses: Vec<(EntryId, RegisteredEntry, usize, usize, usize, bool)> = Vec::new();
     let mut partial_admits: Vec<PartialAdmit> = Vec::new();
@@ -177,7 +177,7 @@ pub(super) fn read_ranges_gpu_api_free(
     {
         let mut guard = cache.lock();
         for &t in targets {
-            let entry_len = guard.entry_nbytes(t.id)?;
+            let entry_len = guard.entry_bytes(t.id)?;
             let src_end = t.src_offset.checked_add(t.len).ok_or_else(|| {
                 LoaderError::InvalidArgument("source offset + length overflowed".into())
             })?;
@@ -215,11 +215,11 @@ pub(super) fn read_ranges_gpu_api_free(
                         RamTier::Pageable => add_pageable_hits += 1,
                     }
                 }
-                pins.reserve(1);
+                leases.reserve(1);
                 mem_copies.reserve(1);
-                pins.push(EntryReadPin::acquire(cache, &mut guard, t.id));
+                leases.push(EntryReadLease::acquire(cache, &mut guard, t.id));
                 // SAFETY: `t.src_offset + t.len <= entry_len` was checked above and `ptr`
-                // points to a live cached span of `entry_len` bytes pinned by `EntryReadPin`.
+                // points to a live cached span of `entry_len` bytes leased by `EntryReadLease`.
                 let src = SendConstPtr(unsafe { ptr.add(t.src_offset) });
                 mem_copies.push(MemCopySpan {
                     src,
@@ -264,16 +264,16 @@ pub(super) fn read_ranges_gpu_api_free(
     }
 
     if !mem_copies.is_empty() {
-        // SAFETY: Every `MemCopySpan` is backed either by a live `EntryReadPin` in `pins` or an
+        // SAFETY: Every `MemCopySpan` is backed either by a live `EntryReadLease` in `leases` or an
         // owned `Arc<Vec<u8>>` in `misses`, and `check_disjoint_ranges` + `validate_packed_fields`
         // guarantee all destination ranges are in-bounds and pairwise disjoint.
         unsafe { parallel_memcpy_into(dst, &mem_copies)? };
     }
     let no_misses = misses.is_empty() && partial_admits.is_empty();
-    if !pins.is_empty() {
+    if !leases.is_empty() {
         let mut guard = cache.lock();
-        for pin in pins {
-            pin.release_locked(&mut guard);
+        for lease in leases {
+            lease.release_locked(&mut guard);
         }
         if no_misses && (add_pinned_hits > 0 || add_pageable_hits > 0) {
             guard.record_stats(add_pinned_hits, add_pageable_hits, 0);

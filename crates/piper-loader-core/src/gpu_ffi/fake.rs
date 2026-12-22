@@ -227,7 +227,7 @@ impl GpuRuntime for FakeGpuRuntime {
         GpuBackendKind::Fake
     }
 
-    unsafe fn host_register(&self, ptr: *mut u8, _size: usize) -> Result<()> {
+    unsafe fn host_register(&self, ptr: *mut u8, _size_bytes: usize) -> Result<()> {
         self.host_register_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_host_register.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu("injected host_register failure".into()));
@@ -236,9 +236,9 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
-        // SAFETY: Caller guarantees `[ptr, ptr + size)` is a live page-aligned allocation.
-        unsafe { self.host_register(ptr, size)? };
+    unsafe fn host_register_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<bool> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size_bytes)` is a live page-aligned allocation.
+        unsafe { self.host_register(ptr, size_bytes)? };
         if self.fail_host_register_mapped.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -261,9 +261,9 @@ impl GpuRuntime for FakeGpuRuntime {
 
     unsafe fn memcpy_h2d_async(
         &self,
-        dst_gpu: usize,
+        dst_gpu_ptr: usize,
         src_host: *const u8,
-        size: usize,
+        size_bytes: usize,
         _stream: StreamHandle,
     ) -> Result<()> {
         let mut cur = self.fail_h2d_countdown.load(Ordering::Acquire);
@@ -283,12 +283,13 @@ impl GpuRuntime for FakeGpuRuntime {
         }
         self.last_h2d_device
             .store(self.thread_device(), Ordering::Release);
-        if size > 0 {
-            // SAFETY: Caller guarantees `src_host` and `dst_gpu` are valid non-overlapping buffers of `size` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(src_host, dst_gpu as *mut u8, size) };
+        if size_bytes > 0 {
+            // SAFETY: Caller guarantees `src_host` and `dst_gpu_ptr` are valid non-overlapping buffers of `size_bytes` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(src_host, dst_gpu_ptr as *mut u8, size_bytes) };
         }
         self.h2d_calls.fetch_add(1, Ordering::Relaxed);
-        self.h2d_bytes.fetch_add(size as u64, Ordering::Relaxed);
+        self.h2d_bytes
+            .fetch_add(size_bytes as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -462,8 +463,8 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    unsafe fn host_alloc_mapped(&self, size: usize) -> Result<*mut u8> {
-        let layout = Layout::from_size_align(size, MAPPED_HOST_ALIGNMENT).map_err(|e| {
+    unsafe fn host_alloc_mapped(&self, size_bytes: usize) -> Result<*mut u8> {
+        let layout = Layout::from_size_align(size_bytes, MAPPED_HOST_ALIGNMENT).map_err(|e| {
             LoaderError::InvalidArgument(format!("invalid mapped host layout: {e}"))
         })?;
         // SAFETY: `layout` has non-zero size (validated by caller / Layout) and valid power-of-two
@@ -471,24 +472,24 @@ impl GpuRuntime for FakeGpuRuntime {
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err(LoaderError::Capacity(format!(
-                "failed to allocate {size} bytes of mapped host memory"
+                "failed to allocate {size_bytes} bytes of mapped host memory"
             )));
         }
-        self.mapped_live.lock().insert(ptr as usize, size);
+        self.mapped_live.lock().insert(ptr as usize, size_bytes);
         self.mapped_allocs.fetch_add(1, Ordering::Relaxed);
         Ok(ptr)
     }
 
-    unsafe fn host_free_mapped(&self, ptr: *mut u8, size: usize) -> Result<()> {
+    unsafe fn host_free_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<()> {
         let recorded = self.mapped_live.lock().remove(&(ptr as usize));
-        let Some(recorded_size) = recorded else {
+        let Some(recorded_size_bytes) = recorded else {
             return Err(LoaderError::State(
                 "host_free_mapped called for unknown or already-freed pointer".into(),
             ));
         };
-        debug_assert_eq!(recorded_size, size);
+        debug_assert_eq!(recorded_size_bytes, size_bytes);
         let layout =
-            Layout::from_size_align(recorded_size, MAPPED_HOST_ALIGNMENT).map_err(|e| {
+            Layout::from_size_align(recorded_size_bytes, MAPPED_HOST_ALIGNMENT).map_err(|e| {
                 LoaderError::InvalidArgument(format!("invalid mapped host layout: {e}"))
             })?;
         // SAFETY: `ptr` was removed from `self.mapped_live`, proving it was allocated by
@@ -498,13 +499,13 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    unsafe fn host_get_device_pointer(&self, host_ptr: *mut u8, _device_id: i32) -> Result<usize> {
+    unsafe fn host_get_device_ptr(&self, host_ptr: *mut u8, _device_id: i32) -> Result<usize> {
         let addr = host_ptr as usize;
         let is_mapped = self.mapped_live.lock().contains_key(&addr)
             || self.registered_mapped.lock().contains(&addr);
         if !is_mapped {
             return Err(LoaderError::State(
-                "host_get_device_pointer called for unknown host pointer".into(),
+                "host_get_device_ptr called for unknown host pointer".into(),
             ));
         }
         Ok(addr)

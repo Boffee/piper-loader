@@ -79,13 +79,13 @@ impl BounceRegion {
     pub(super) fn allocate(
         runtime: &Arc<dyn GpuRuntime>,
         device_id: i32,
-        slab_max_bytes: &[usize],
+        max_slab_bytes: &[usize],
         max_items: usize,
     ) -> Result<(MappedHostBuffer, Self)> {
-        let mut slab_offsets = Vec::with_capacity(slab_max_bytes.len());
-        let mut slab_strides = Vec::with_capacity(slab_max_bytes.len());
+        let mut slab_offsets = Vec::with_capacity(max_slab_bytes.len());
+        let mut slab_strides = Vec::with_capacity(max_slab_bytes.len());
         let mut cursor = 0usize;
-        for &raw_sb in slab_max_bytes {
+        for &raw_sb in max_slab_bytes {
             let stride = align_up(raw_sb.max(MAILBOX_ALIGNMENT), MAILBOX_ALIGNMENT)
                 .ok_or_else(|| LoaderError::InvalidArgument("bounce stride overflow".into()))?;
             let slab_total = stride.checked_mul(max_items).ok_or_else(|| {
@@ -99,11 +99,11 @@ impl BounceRegion {
         }
         let alloc_len = cursor.max(MAILBOX_ALIGNMENT);
         let buf = MappedHostBuffer::alloc(Arc::clone(runtime), alloc_len)?;
-        let dev_ptr = buf.device_pointer(device_id)? as u64;
+        let dev_ptr = buf.device_ptr(device_id)? as u64;
         let region = Self {
             host_ptr: buf.host_ptr(),
             dev_ptr,
-            len: buf.size(),
+            len: buf.size_bytes(),
             slab_offsets,
             slab_strides,
             max_items,

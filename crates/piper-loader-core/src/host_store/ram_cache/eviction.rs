@@ -67,21 +67,21 @@ impl RamCache {
         if max_pageable == 0 {
             return Ok(0);
         }
-        let mut pinned_down = 0usize;
+        let mut locked_bytes = 0usize;
         for (&id, entry) in &mut self.cached {
             if entry.tier != RamTier::Pageable {
                 continue;
             }
             let is_live_state = entry.is_state && self.registry.contains_key(&id);
             if is_live_state || exclude.contains(&id) || !entry.is_idle_mode(gpu_api_allowed)? {
-                pinned_down = pinned_down.saturating_add(entry.span.alloc_len());
+                locked_bytes = locked_bytes.saturating_add(entry.span.alloc_len());
             }
         }
-        Ok(max_pageable.saturating_sub(pinned_down))
+        Ok(max_pageable.saturating_sub(locked_bytes))
     }
 
     /// Plan an ordered list of qualifying idle LRU victims in `tier` proven to yield either a
-    /// contiguous free span `>= aligned_need` or enough emptied slab capacity to grow a fresh
+    /// contiguous free span `>= aligned_need` or enough emptied chunk capacity to grow a fresh
     /// chunk, returning `None` (with zero mutations!) if no qualifying plan can succeed.
     pub(super) fn plan_evictions(
         &mut self,
@@ -237,7 +237,7 @@ impl RamCache {
         exclude: &[EntryId],
         deferred_demotes: Option<&mut Vec<(EntryId, Vec<u8>)>>,
     ) -> Result<bool> {
-        let Some((entry_span, entry_nbytes, entry_is_state)) = self
+        let Some((entry_span, entry_bytes, entry_is_state)) = self
             .cached
             .get(&victim_id)
             .filter(|e| e.tier == RamTier::Pinned)
@@ -266,7 +266,7 @@ impl RamCache {
                 exclude,
             };
             let pageable_span =
-                match self.alloc_in_tier(RamTier::Pageable, entry_nbytes, policy, None)? {
+                match self.alloc_in_tier(RamTier::Pageable, entry_bytes, policy, None)? {
                     CacheStep::Done(Some(sp)) => sp,
                     CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => return Ok(false),
                 };
@@ -295,15 +295,15 @@ impl RamCache {
         let demote_span = if let Some(deferred) = deferred_demotes {
             if !pageable_fits {
                 None
-            } else if let Some(span) = self.pageable.arena.try_alloc_pageable(entry_nbytes)? {
+            } else if let Some(span) = self.pageable.arena.try_alloc_pageable(entry_bytes)? {
                 Some(span)
             } else {
                 let mut staged = Vec::new();
-                if staged.try_reserve_exact(entry_nbytes).is_ok() {
+                if staged.try_reserve_exact(entry_bytes).is_ok() {
                     let src_ptr = self.pinned.arena.ptr(entry_span);
-                    // SAFETY: `entry_span` is live in `pinned` for `entry_nbytes` bytes
+                    // SAFETY: `entry_span` is live in `pinned` for `entry_bytes` bytes
                     // under exclusive `&mut self` lock.
-                    let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, entry_nbytes) };
+                    let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, entry_bytes) };
                     staged.extend_from_slice(src_slice);
                     self.drop_cached(victim_id);
                     deferred.push((victim_id, staged));
@@ -324,7 +324,7 @@ impl RamCache {
                 discardable_only: true,
                 exclude,
             };
-            match self.alloc_in_tier(RamTier::Pageable, entry_nbytes, policy, None)? {
+            match self.alloc_in_tier(RamTier::Pageable, entry_bytes, policy, None)? {
                 CacheStep::Done(span) => span,
                 CacheStep::NeedPinnedChunk(_) => None,
             }
@@ -356,7 +356,7 @@ impl RamCache {
     }
 
     /// Attempt to allocate `nbytes` in `tier` without evicting live entries (trimming empty
-    /// slabs only when growing a new chunk is permitted and needed).
+    /// chunks only when growing a new chunk is permitted and needed).
     fn try_alloc_tier(
         &mut self,
         tier: RamTier,

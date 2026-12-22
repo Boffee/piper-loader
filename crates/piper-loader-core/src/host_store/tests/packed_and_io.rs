@@ -20,7 +20,7 @@ fn packed_record_assembles_fields_into_single_dma() {
 
     let rec_id = store
         .register_entry(EntryBacking::PackedRecord {
-            record_stride: 128,
+            record_stride_bytes: 128,
             fields: vec![
                 PackedField {
                     record_offset: 0,
@@ -87,7 +87,7 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
         .unwrap();
     let w_packed = store
         .register_entry(EntryBacking::PackedRecord {
-            record_stride: 128,
+            record_stride_bytes: 128,
             fields: vec![
                 PackedField {
                     record_offset: 0,
@@ -251,7 +251,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     // 1. Tight-cover multi-file concatenation (9500B > 4096B RAM budget, > 2048B bounce slot).
     let concat_id = store
         .register_entry(EntryBacking::PackedRecord {
-            record_stride: 9500,
+            record_stride_bytes: 9500,
             fields: vec![
                 PackedField {
                     record_offset: 0,
@@ -276,7 +276,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         .unwrap();
     let mut dst = vec![0xAAu8; 9500];
     let tk = transfer_into(&store, concat_id, &mut dst, StreamHandle(1), None).unwrap();
-    store.sync_ticket(None, tk).unwrap();
+    store.sync_ticket(tk, None).unwrap();
     assert_eq!(&dst[..5000], &f1_bytes[..]);
     assert_eq!(&dst[5000..], &f2_bytes[..]);
     assert_eq!(store.stats().num_pinned_entries, 0);
@@ -285,7 +285,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     let mem_tail: Vec<u8> = (0..1000usize).map(|i| ((i * 5 + 1) % 256) as u8).collect();
     let padded_id = store
         .register_entry(EntryBacking::PackedRecord {
-            record_stride: 6000,
+            record_stride_bytes: 6000,
             fields: vec![
                 PackedField {
                     record_offset: 0,
@@ -306,7 +306,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         .unwrap();
     let mut dst2 = vec![0xCCu8; 6000];
     let tk2 = transfer_into(&store, padded_id, &mut dst2, StreamHandle(1), None).unwrap();
-    store.sync_ticket(None, tk2).unwrap();
+    store.sync_ticket(tk2, None).unwrap();
     assert_eq!(&dst2[..3000], &f1_bytes[100..3100]);
     assert!(dst2[3000..4000].iter().all(|&b| b == 0));
     assert_eq!(&dst2[4000..5000], &mem_tail[..]);
@@ -316,7 +316,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     // 3. Invalid PackedRecord definitions fail fast at registration before any transfer.
     assert!(matches!(
         store.register_entry(EntryBacking::PackedRecord {
-            record_stride: 6000,
+            record_stride_bytes: 6000,
             fields: vec![
                 PackedField {
                     record_offset: 0,
@@ -338,7 +338,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     ));
     assert!(matches!(
         store.register_entry(EntryBacking::PackedRecord {
-            record_stride: 512,
+            record_stride_bytes: 512,
             fields: vec![PackedField {
                 record_offset: 400,
                 nbytes: 200,
@@ -349,7 +349,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     ));
     assert!(matches!(
         store.register_entry(EntryBacking::PackedRecord {
-            record_stride: 512,
+            record_stride_bytes: 512,
             fields: vec![PackedField {
                 record_offset: 0,
                 nbytes: 64,
@@ -360,7 +360,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
     ));
     assert!(matches!(
         store.register_entry(EntryBacking::PackedRecord {
-            record_stride: (isize::MAX as usize) + 1,
+            record_stride_bytes: (isize::MAX as usize) + 1,
             fields: vec![],
         }),
         Err(LoaderError::InvalidArgument(_))

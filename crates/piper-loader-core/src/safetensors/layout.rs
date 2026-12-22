@@ -139,7 +139,7 @@ pub(super) fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
     })
 }
 
-/// One physical file segment inside a concatenated [`super::TensorSlice`].
+/// One physical file segment inside a concatenated [`super::FileSlice`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileSegment {
     pub fp: Arc<FileFingerprint>,
