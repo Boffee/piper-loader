@@ -63,7 +63,7 @@ reportUnknownVariableType = false
 reportUnnecessaryIsInstance = false
 reportUnnecessaryComparison = false
 # Python lacks pub(crate); internal collaborators access `_`-prefixed internals on public
-# facade classes (`HostStore`, `ModelLoader`, `FileSlice`, `Adapter`). Private access to
+# facade classes (`HostStore`, `ModelLoader`, `FileTensor`, `Adapter`). Private access to
 # `torch` and `piper_kernels` is blocked in `tests/test_architecture.py`.
 reportPrivateUsage = false
 

@@ -140,7 +140,7 @@ fn multi_field_packed_and_sharded_cat_gather() {
     write_multi_field_st(&p2, &[("b", &[4, 80], &b_bytes)]);
     let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
     let idx2 = SafetensorsIndex::open(&p2, false).unwrap();
-    let cat = FileSlice::cat(&[idx1.get("a").unwrap(), idx2.get("b").unwrap()], 0).unwrap();
+    let cat = FileTensor::cat(&[idx1.get("a").unwrap(), idx2.get("b").unwrap()], 0).unwrap();
 
     let pool = RowStore::new(
         vec![vec![cat, idx1.get("s").unwrap().clone()]],

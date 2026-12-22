@@ -87,7 +87,7 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
     # Cold w2 enters free pageable slot without evicting pinned w0.
     transfer_one(host, w2, dst, stream=1)
     torch.testing.assert_close(dst, t2)
-    assert rt.fake_stats()["h2d_calls"] >= 5
+    assert rt._fake_stats()["h2d_calls"] >= 5
 
 
 class _MiniDit(nn.Module):

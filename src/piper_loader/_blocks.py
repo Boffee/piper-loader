@@ -35,7 +35,7 @@ from ._staging import (
     register_source,
     transfer_tensors,
 )
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec
+from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec
 from .host_store import HostStore
 
 __all__ = [
@@ -55,7 +55,7 @@ def _layout_key(weights: Sequence[BoundWeight]) -> tuple[object, ...]:
             None
             if q is None
             else (
-                q.spec.wrapper_type,
+                q.spec.weight_type,
                 q.resolved_active_type,
                 q.slot_names,
                 q.slot_shapes,
@@ -77,7 +77,7 @@ def _streaming_bytes(blocks: Sequence[BlockSpec], buffers_per_layout: int) -> in
 
 
 def _meta_tensor_for_value(val: CheckpointValue) -> torch.Tensor:
-    if isinstance(val, QuantizedSpec):
+    if isinstance(val, QuantizedWeightSpec):
         return meta_active_for_spec(val)
     return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
 
@@ -147,12 +147,12 @@ def bind_weight(
         return BoundWeight(
             full_name, rel_name, targets, ph_shape, ph_dtype, ph_shape, ph_dtype, 0, (), is_meta=True
         )
-    if isinstance(src, (QuantizedSpec, QuantizedWeight)):
-        if isinstance(src, QuantizedSpec):
+    if isinstance(src, (QuantizedWeightSpec, QuantizedWeight)):
+        if isinstance(src, QuantizedWeightSpec):
             reg, sh, dt = register_quantized(store, src), ph_shape, torch.uint8
         else:
             reg, sh, dt = (
-                register_quantized(store, QuantizedSpec.from_weight(src)),
+                register_quantized(store, QuantizedWeightSpec.from_weight(src)),
                 tuple(src.shape),
                 src.dtype,
             )
@@ -171,7 +171,7 @@ def bind_weight(
         )
     sh, dt, nb = (
         (src.shape, src.dtype, src.nbytes)
-        if isinstance(src, FileSlice)
+        if isinstance(src, FileTensor)
         else (tuple(src.shape), src.dtype, src.nbytes)
     )
     owned: list[int] = []
@@ -256,7 +256,7 @@ class BlockLoader:
         w = self._offload_weights_by_name.get(param_name)
         if w is None or w.is_meta:
             return
-        if w.quantized is not None or isinstance(val, QuantizedSpec):
+        if w.quantized is not None or isinstance(val, QuantizedWeightSpec):
             raise ValueError(
                 f"Complete-value adapter entry for offloaded concrete parameter {param_name!r} "
                 "cannot replace or introduce a quantized weight; keep the parameter resident "

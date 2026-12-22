@@ -11,7 +11,7 @@ from piper_kernels.cache import HostMailbox, cache_exchange_slabs_, host_mailbox
 
 from . import _core
 from ._packing import align_up, allocated_device_bytes
-from .checkpoint import FileSlice, WeightSource
+from .checkpoint import FileTensor, WeightSource
 from .host_store import HostStore
 
 StageBatchFn = Callable[[Sequence[int], Sequence[torch.Tensor], int], None]
@@ -55,8 +55,8 @@ def mailbox_vram_bytes(max_items: int, max_slabs: int) -> int:
 
 
 def register_source(store: HostStore, src: WeightSource, owned_entry_ids: list[int]) -> int:
-    """Register `FileSlice` (deduplicated) or CPU `Tensor` (tracked in `owned_entry_ids`)."""
-    if isinstance(src, FileSlice):
+    """Register `FileTensor` (deduplicated) or CPU `Tensor` (tracked in `owned_entry_ids`)."""
+    if isinstance(src, FileTensor):
         return store._register_cached_file(src)
     entry_id = store._register(src)
     owned_entry_ids.append(entry_id)

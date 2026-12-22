@@ -24,7 +24,7 @@ from ._staging import (
     unregister_entries,
 )
 from .adapters import Adapter, AdapterStrength, _LoRAPair, resolve_path_strength
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, WeightSource
 from .host_store import HostStore
 
 _SCALABLE_FLOAT_DTYPES: frozenset[torch.dtype] = frozenset(
@@ -40,7 +40,7 @@ def _require_additive_dtype(dtype: torch.dtype) -> None:
 def _validate_value_strength(param_name: str, val: CheckpointValue, strength: float) -> None:
     if strength == 1.0:
         return
-    if isinstance(val, QuantizedSpec):
+    if isinstance(val, QuantizedWeightSpec):
         raise ValueError(
             f"Quantized complete-value adapter entry for {param_name!r} requires strength == 1.0; "
             f"got {strength}."
@@ -84,9 +84,9 @@ class ParamPlan:
 
 @dataclass(frozen=True)
 class AdapterPlan:
-    """Resolved per-parameter adapter schedule with monotonic `adapter_epoch`."""
+    """Resolved per-parameter adapter schedule with monotonic `adapter_version`."""
 
-    epoch: int
+    version: int
     per_param: Mapping[str, ParamPlan]
     owned_mem_entry_ids: tuple[int, ...] = ()
     signature: tuple[object, ...] = ()
@@ -126,7 +126,7 @@ def _register_param_plan(
     planned_val: _PlannedValue | None = None
     if raw_value is not None:
         strength, src = raw_value
-        if isinstance(src, QuantizedSpec):
+        if isinstance(src, QuantizedWeightSpec):
             reg = register_quantized(store, src)
             owned_entry_ids.extend(reg.owned_mem_entry_ids)
             validate_cpu_slots_if_required(store, reg)
@@ -177,16 +177,16 @@ def _resolve_canonical_param(
 
 
 def _weight_source_key(src: WeightSource) -> object:
-    if isinstance(src, FileSlice):
+    if isinstance(src, FileTensor):
         return ("file", src._identity_key(), src.shape, src.dtype)
     return ("tensor", id(src))
 
 
 def _checkpoint_value_key(val: CheckpointValue) -> object:
-    if isinstance(val, QuantizedSpec):
+    if isinstance(val, QuantizedWeightSpec):
         return (
             "quant",
-            val.wrapper_type,
+            val.weight_type,
             val.active_type,
             tuple(sorted((k, _weight_source_key(s)) for k, s in val.storage.items())),
             repr(sorted(val.metadata.items())),
@@ -204,7 +204,7 @@ def plan_adapters(
     unsupported_params: Mapping[str, str] | None = None,
     validate_value: Callable[[str, CheckpointValue], None] | None = None,
     current_plan: AdapterPlan | None = None,
-    next_epoch: int = 1,
+    next_version: int = 1,
 ) -> tuple[AdapterPlan, bool]:
     """Validate, deduplicate against `current_plan`, and pre-register all adapter sources."""
     resolved_strengths: Sequence[AdapterStrength] = (
@@ -262,7 +262,7 @@ def plan_adapters(
     signature = tuple(sig_entries)
     if current_plan is not None and signature == current_plan.signature:
         return current_plan, False
-    epoch = 0 if not all_params else next_epoch
+    version = 0 if not all_params else next_version
 
     owned_entry_ids: list[int] = []
     try:
@@ -279,7 +279,7 @@ def plan_adapters(
 
     return (
         AdapterPlan(
-            epoch=epoch,
+            version=version,
             per_param=per_param,
             owned_mem_entry_ids=tuple(owned_entry_ids),
             signature=signature,
@@ -337,7 +337,7 @@ def _materialize_value(
         transcode_staged_on_stream(reg, raw_bufs, active)
         return active
 
-    assert not isinstance(val.source, QuantizedSpec)
+    assert not isinstance(val.source, QuantizedWeightSpec)
     assert val.entry_id is not None
     out = _load_source_to_device(
         val.source,

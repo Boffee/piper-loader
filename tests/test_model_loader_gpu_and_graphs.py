@@ -14,7 +14,7 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     lookup_rows,
     stream_blocks,
@@ -83,7 +83,7 @@ def _build_compile_checkpoint(
         "head.weight": idx["head.weight"],
     }
     for key, (wtype, slot_names, meta) in q_specs.items():
-        weights[key] = QuantizedSpec(wtype, {s: idx[f"{key}.{s}"] for s in slot_names}, meta)
+        weights[key] = QuantizedWeightSpec(wtype, {s: idx[f"{key}.{s}"] for s in slot_names}, meta)
     return weights
 
 
@@ -229,7 +229,7 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         assert torch.cuda.current_device() == 0
         torch.testing.assert_close(y0.cpu(), expected, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(y1.cpu(), expected, rtol=1e-4, atol=1e-4)
-        assert host.stats.disk_reads == len(loader0.bound_names)
+        assert host.stats.disk_reads == len(loader0.param_names)
 
         loader0.set_adapters([adapter], [1.0])
         loader1.set_adapters([adapter], [1.0])
@@ -442,7 +442,7 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
 def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path) -> None:
     """Live GPU test for ModelLoader(offload_tables=...) with stream_rows and lookup_rows."""
     from piper_kernels.weights import ConvRotInt8Tensor
-    from piper_loader import open_checkpoint, prepare_quantized_export
+    from piper_loader import open_checkpoint, unfold_quantized_checkpoint
 
     rt = GpuRuntime.auto()
     torch.manual_seed(207)
@@ -450,7 +450,7 @@ def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path
     q_ple = ConvRotInt8Tensor.from_hp(ref.layers[1].ple.weight.detach().to(torch.bfloat16), group_size=64)
     raw_weights: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     raw_weights["layers.1.ple.weight"] = q_ple
-    flat, meta = prepare_quantized_export(raw_weights)
+    flat, meta = unfold_quantized_checkpoint(raw_weights)
     ckpt = tmp_path / "gpu_ple.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)

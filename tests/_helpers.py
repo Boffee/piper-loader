@@ -11,7 +11,7 @@ import pytest
 import torch
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
-from piper_loader import GpuRuntime, HostStore, QuantizedSpec
+from piper_loader import GpuRuntime, HostStore, QuantizedWeightSpec
 from piper_loader.host_store import _tensor_to_bytes as tensor_to_bytes
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
@@ -174,8 +174,8 @@ def make_custom_varrow_trellis_experts(
     block_size: int = 256,
     group_size: int = 64,
     seed: int = 101,
-) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
-    """Construct 3-D reference + per-expert `QuantizedSpec` dicts from explicit row widths."""
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedWeightSpec]]]:
+    """Construct 3-D reference + per-expert `QuantizedWeightSpec` dicts from explicit row widths."""
     assert len(gu_row_widths) == len(dn_row_widths)
     num_experts = len(gu_row_widths)
     gen = torch.Generator().manual_seed(seed)
@@ -183,7 +183,7 @@ def make_custom_varrow_trellis_experts(
 
     def _proj(
         widths_list: list[torch.Tensor], out_f: int, blocks: int
-    ) -> tuple[ConvRotTrellisTensor, list[QuantizedSpec]]:
+    ) -> tuple[ConvRotTrellisTensor, list[QuantizedWeightSpec]]:
         q_list: list[torch.Tensor] = []
         row_offs = torch.zeros((num_experts, out_f + 1), dtype=torch.int32)
         slot_offs: list[int] = []
@@ -209,8 +209,8 @@ def make_custom_varrow_trellis_experts(
             meta,
         )
         per_expert = [
-            QuantizedSpec(
-                wrapper_type=ConvRotTrellisTensor,
+            QuantizedWeightSpec(
+                weight_type=ConvRotTrellisTensor,
                 storage={
                     "bitstreams": q_list[e],
                     "block_scales": bscales[e],
@@ -239,8 +239,8 @@ def make_varrow_trellis_experts(
     widths_pattern: tuple[int, ...] = (64, 96, 128),
     mixed_per_expert: bool = False,
     seed: int = 17,
-) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedSpec]]]:
-    """Construct 3-D variable-row `ConvRotTrellisTensor` pair + per-expert `QuantizedSpec` dicts."""
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, list[dict[str, QuantizedWeightSpec]]]:
+    """Construct 3-D variable-row `ConvRotTrellisTensor` pair + per-expert `QuantizedWeightSpec` dicts."""
 
     def _widths(out_f: int) -> list[torch.Tensor]:
         return [

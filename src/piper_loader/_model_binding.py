@@ -21,7 +21,7 @@ from ._slices import (
     plan_loader_budgets,
 )
 from ._tables import TableLoader
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, SafetensorsIndex
+from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, SafetensorsIndex
 
 WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
 _OwnerKey = tuple[str, int]  # ("res", 0) | ("blk", idx) | ("slice", idx) | ("tbl", idx)
@@ -109,15 +109,15 @@ def _expand_module_groups(
 def _sources_equivalent(a: CheckpointValue | None, b: CheckpointValue | None) -> bool:
     if a is b:
         return True
-    if isinstance(a, FileSlice) and isinstance(b, FileSlice):
+    if isinstance(a, FileTensor) and isinstance(b, FileTensor):
         return (
             a._identity_key() == b._identity_key()
             and a.shape == b.shape
             and a.dtype == b.dtype
         )
-    if isinstance(a, QuantizedSpec) and isinstance(b, QuantizedSpec):
+    if isinstance(a, QuantizedWeightSpec) and isinstance(b, QuantizedWeightSpec):
         return (
-            a.wrapper_type is b.wrapper_type
+            a.weight_type is b.weight_type
             and a.active_type is b.active_type
             and dict(a.metadata) == dict(b.metadata)
             and set(a.storage) == set(b.storage)
@@ -252,7 +252,7 @@ def _bind_tables(
     if not expanded_tables:
         return None, set()
     validated: list[
-        tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
+        tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileTensor | QuantizedWeightSpec]
     ] = []
     for (tbl_mod, tbl_path), entries in zip(expanded_tables, table_entries, strict=True):
         if len(entries) != 1:
@@ -261,10 +261,10 @@ def _bind_tables(
                 f"weights; found {len(entries)}."
             )
         full_name, targets, tensor, src = entries[0]
-        if not isinstance(src, (FileSlice, QuantizedSpec)):
+        if not isinstance(src, (FileTensor, QuantizedWeightSpec)):
             raise ValueError(
                 f"offload_tables module {tbl_path!r} weight {full_name!r} must be a "
-                f"disk-backed FileSlice or QuantizedSpec; got {type(src).__name__}."
+                f"disk-backed FileTensor or QuantizedWeightSpec; got {type(src).__name__}."
             )
         validated.append((tbl_mod, full_name, targets, tensor, src))
 

@@ -112,7 +112,7 @@ fn reshape_and_dim1_slicing_and_chaining() {
     assert_eq!(d0_half.nbytes, d1_half.nbytes);
     assert_ne!(d0_half.segments, d1_half.segments);
 
-    let read_u16s = |sl: &FileSlice| -> Vec<u16> {
+    let read_u16s = |sl: &FileTensor| -> Vec<u16> {
         sl.read_bytes()
             .unwrap()
             .as_chunks::<2>()
@@ -179,7 +179,7 @@ fn element_span_slice_helpers() {
     write_test_safetensors(&p, &[("w", "U16", &[4, 6], &payload)]);
     let idx = SafetensorsIndex::open(&p, false).unwrap();
     let w = idx.get("w").unwrap();
-    let read_u16s = |sl: &FileSlice| -> Vec<u16> {
+    let read_u16s = |sl: &FileTensor| -> Vec<u16> {
         sl.read_bytes()
             .unwrap()
             .as_chunks::<2>()
@@ -629,8 +629,8 @@ fn cat_chained_dim1_narrow_and_strided_overlap_rejection() {
     let sb = idx2.get("b").unwrap();
 
     // Chained dim=1 narrowing on concatenated multi-file slice matches dense oracle.
-    let cat = FileSlice::cat(&[sa, sb], 0).unwrap();
-    assert_eq!(FileSlice::cat(&[sa], 0).unwrap(), *sa);
+    let cat = FileTensor::cat(&[sa, sb], 0).unwrap();
+    assert_eq!(FileTensor::cat(&[sa], 0).unwrap(), *sa);
     assert_eq!(cat.narrow(0, 4, 4).unwrap(), *sb);
     assert_eq!(cat.files(), vec![p1.clone(), p2.clone()]);
     assert_eq!(cat.narrow(0, 4, 4).unwrap().files(), vec![p2.clone()]);

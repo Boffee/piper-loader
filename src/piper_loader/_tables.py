@@ -48,7 +48,7 @@ from ._table_ops import (
     validate_table_ids,
     yield_staged_buffer,
 )
-from .checkpoint import FileSlice, QuantizedSpec
+from .checkpoint import FileTensor, QuantizedWeightSpec
 from .host_store import HostStore
 
 _TABLE_MAILBOX_MAX_ITEMS = 64
@@ -76,7 +76,7 @@ class TableLoader:
         store: HostStore,
         device: torch.device,
         entries_spec: Sequence[
-            tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileSlice | QuantizedSpec]
+            tuple[nn.Module, str, tuple[ParamTarget, ...], torch.Tensor, FileTensor | QuantizedWeightSpec]
         ],
         *,
         max_table_cache_bytes: int = 0,
@@ -93,7 +93,7 @@ class TableLoader:
         self._entries: list[TableEntry] = []
         self._by_mod_id: dict[int, TableEntry] = {}
         self._param_names: set[str] = set()
-        raw_tables: list[list[_core.FileSlice]] = []
+        raw_tables: list[list[_core.FileTensor]] = []
         for t_idx, (mod, full_name, targets, placeholder, src) in enumerate(entries_spec):
             entry, raw_fields = build_table_entry(t_idx, mod, full_name, targets, placeholder, src)
             self._entries.append(entry)
@@ -221,7 +221,7 @@ class TableLoader:
     # --- Resident / Offload Load, Resize, Unload, Close ---------------------
 
     def _ensure_resident_registered(self, entry: TableEntry) -> None:
-        if isinstance(entry.src, QuantizedSpec):
+        if isinstance(entry.src, QuantizedWeightSpec):
             if entry.resident_reg is None:
                 reg = register_quantized(self.store, entry.src)
                 entry.resident_reg = reg
@@ -266,7 +266,7 @@ class TableLoader:
                 for entry in entries:
                     val: torch.Tensor = (
                         entry.src.to_meta()
-                        if isinstance(entry.src, QuantizedSpec)
+                        if isinstance(entry.src, QuantizedWeightSpec)
                         else torch.empty(entry.logical_shape, dtype=entry.dtype, device="meta")
                     )
                     entry.resident_tensor = val

@@ -1,4 +1,4 @@
-"""Tests for FileSlice.reshape, dim=0/dim=1 slicing, and format-agnostic QuantizedSpec sharding."""
+"""Tests for FileTensor.reshape, dim=0/dim=1 slicing, and format-agnostic QuantizedWeightSpec sharding."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ from torch import nn
 from piper_loader import (
     Adapter,
     CheckpointError,
-    FileSlice,
+    FileTensor,
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
 )
 from piper_loader.checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES as MAX_CPU_VALIDATED_SLOT_BYTES
@@ -40,24 +40,24 @@ from tests._helpers import (
 def _spec_from_index(
     idx: SafetensorsIndex,
     prefix: str,
-    wrapper_type: type[torch.Tensor],
+    weight_type: type[torch.Tensor],
     slot_names: tuple[str, ...],
     metadata: dict[str, object],
     *,
     active_type: type[torch.Tensor] | None = None,
-) -> QuantizedSpec:
-    return QuantizedSpec(
-        wrapper_type=wrapper_type,
+) -> QuantizedWeightSpec:
+    return QuantizedWeightSpec(
+        weight_type=weight_type,
         storage={name: idx[f"{prefix}.{name}"] for name in slot_names},
         metadata=metadata,
         active_type=active_type,
     )
 
 
-def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Tensor:
+def _materialize_spec_via_host(host: HostStore, spec: QuantizedWeightSpec) -> torch.Tensor:
     bufs: dict[str, torch.Tensor] = {}
     for name, src in spec.storage.items():
-        if isinstance(src, FileSlice):
+        if isinstance(src, FileTensor):
             wid = host._register_cached_file(src)
             bufs[name] = host._read_cpu_tensor(wid, dtype=src.dtype, shape=src.shape)
         else:
@@ -66,7 +66,7 @@ def _materialize_spec_via_host(host: HostStore, spec: QuantizedSpec) -> torch.Te
                 bufs[name] = host._read_cpu_tensor(wid, dtype=src.dtype, shape=tuple(src.shape))
             finally:
                 host._unregister(wid)
-    return spec.wrapper_type.from_storage(bufs, dict(spec.metadata))
+    return spec.weight_type.from_storage(bufs, dict(spec.metadata))
 
 
 def _assert_quantized_storage_parity(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -86,7 +86,7 @@ def _assert_quantized_storage_parity(actual: torch.Tensor, expected: torch.Tenso
         getattr(actual, "validate_cpu_slots")({"row_offsets": sa["row_offsets"].cpu()})  # noqa: B009
 
 
-def test_fileslice_reshape_metadata_only(tmp_path: Path) -> None:
+def test_file_tensor_reshape_metadata_only(tmp_path: Path) -> None:
     t = torch.arange(64, dtype=torch.bfloat16).reshape(16, 4, 1, 1)
     ckpt = tmp_path / "vae.safetensors"
     save_file({"conv.weight": t, "scalar": torch.tensor([7.0], dtype=torch.float32)}, ckpt)
@@ -134,7 +134,7 @@ def test_fileslice_reshape_metadata_only(tmp_path: Path) -> None:
     assert torch.equal(lin.weight.detach(), t.reshape(16, 4))
 
 
-def test_fileslice_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> None:
+def test_file_tensor_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> None:
     bf16 = torch.arange(16 * 24, dtype=torch.int32).to(torch.bfloat16).reshape(16, 24)
     fp16 = torch.arange(4 * 6 * 8, dtype=torch.int32).to(torch.float16).reshape(4, 6, 8)
     ckpt = tmp_path / "dense.safetensors"
@@ -243,12 +243,12 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     big_col = idx["big"].narrow(1, 512, 1024)
     wid_big = host._register_cached_file(big_col)
     dst_big = torch.empty(big_col.shape, dtype=big_col.dtype)
-    h2d_before = rt.fake_stats()["h2d_calls"]
+    h2d_before = rt._fake_stats()["h2d_calls"]
     transfer_one(host, wid_big, dst_big, stream=1)
-    assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
+    assert rt._fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(dst_big, big[:, 512:1536])
 
-    # Strided FileSlice transfer compacts cleanly into pinned RAM in 1 H2D DMA.
+    # Strided FileTensor transfer compacts cleanly into pinned RAM in 1 H2D DMA.
     pinned_before = host.stats.num_pinned_entries
     wid_strided = host._register(idx["small"].narrow(1, 8, 8))
     dst_strided = torch.empty((16, 8), dtype=torch.int16)
@@ -256,18 +256,18 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     assert torch.equal(dst_strided, small[:, 8:])
     assert host.stats.num_pinned_entries == pinned_before + 1
 
-    # PackedRecord with a strided FileSlice field transfers in 1 single H2D DMA.
+    # PackedRecord with a strided FileTensor field transfers in 1 single H2D DMA.
     col_slice = idx["small"].narrow(1, 4, 8)  # 16 * 8 * 2 = 256 bytes
     rec_id = host._register_packed_record(512, [(0, col_slice), (256, d0)])
     rec_dst = torch.empty(512, dtype=torch.uint8)
-    h2d_before = rt.fake_stats()["h2d_calls"]
+    h2d_before = rt._fake_stats()["h2d_calls"]
     transfer_one(host, rec_id, rec_dst, stream=1)
-    assert rt.fake_stats()["h2d_calls"] - h2d_before == 1
+    assert rt._fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(rec_dst[:256].view(torch.int16).reshape(16, 8), small[:, 4:12])
     assert torch.equal(rec_dst[256:].view(torch.int16).reshape(8, 16), small[:8, :])
 
 
-def test_quantized_spec_slicing_cpu_parity_all_formats(
+def test_quantized_weight_spec_slicing_cpu_parity_all_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     torch.manual_seed(42)
@@ -293,7 +293,7 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     for prefix, (wtype, slot_names, metadata, ref_qw) in meta_map.items():
         file_spec = _spec_from_index(idx, prefix, wtype, slot_names, metadata)
         mem_st, _ = getattr(ref_qw, "as_storage")()  # noqa: B009
-        mem_spec = QuantizedSpec(wtype, dict(mem_st), dict(metadata))
+        mem_spec = QuantizedWeightSpec(wtype, dict(mem_st), dict(metadata))
 
         for spec_kind, spec in (("file", file_spec), ("cpu", mem_spec)):
             # Verify dim=0 split (two unequal halves) and dim=1 split (TP=2) against shard_quantized_weight.
@@ -340,14 +340,14 @@ def test_quantized_spec_slicing_cpu_parity_all_formats(
     # - INT8 performs ZERO disk reads.
     # - Variable-row Trellis split(2, dim=1) reads ONLY row_offsets ONCE (never bitstreams!).
     read_shapes: list[tuple[int, ...]] = []
-    orig_read_cpu = FileSlice.read_cpu
+    orig_read_cpu = FileTensor.read_cpu
 
-    def _spy_read_cpu(self: FileSlice, *, max_bytes: int | None = None) -> torch.Tensor:
+    def _spy_read_cpu(self: FileTensor, *, max_bytes: int | None = None) -> torch.Tensor:
         assert max_bytes == MAX_CPU_VALIDATED_SLOT_BYTES
         read_shapes.append(self.shape)
         return orig_read_cpu(self, max_bytes=max_bytes)
 
-    monkeypatch.setattr(FileSlice, "read_cpu", _spy_read_cpu)
+    monkeypatch.setattr(FileTensor, "read_cpu", _spy_read_cpu)
 
     _spec_from_index(idx, "int8", *meta_map["int8"][:3]).split(128, dim=1)
     assert read_shapes == []
@@ -407,9 +407,9 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
     for sl, ref in ((d_r0, w_dense[:, :64]), (d_r1, w_dense[:, 64:])):
         wid = host._register_cached_file(sl)
         dst = torch.empty(sl.shape, dtype=sl.dtype)
-        before = rt.fake_stats()["h2d_calls"]
+        before = rt._fake_stats()["h2d_calls"]
         transfer_one(host, wid, dst, stream=1)
-        assert rt.fake_stats()["h2d_calls"] - before == 1
+        assert rt._fake_stats()["h2d_calls"] - before == 1
         assert torch.equal(dst, ref)
 
     # pinned RAM cached entries for d_r0 + d_r1: 2 entries, each holding half of w_dense (aligned to 4 KiB).
@@ -658,7 +658,7 @@ def test_safetensors_checkpoint_error_taxonomy(tmp_path: Path) -> None:
         SafetensorsIndex.open(bad_meta)
 
 
-def test_quantized_spec_logical_metadata_properties(tmp_path: Path) -> None:
+def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> None:
     torch.manual_seed(31)
     q_int8_2d = ConvRotInt8Tensor.from_hp(torch.randn(64, 128, dtype=torch.bfloat16), group_size=64)
     q_int8_5d = ConvRotInt8Tensor.from_hp(
@@ -754,7 +754,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         with pytest.raises(CheckpointError, match="regular file"):
             SafetensorsIndex.open(fifo)
 
-    # 2. Public QuantizedSpec.narrow()/split() and validate_cpu_slots_if_required() cap
+    # 2. Public QuantizedWeightSpec.narrow()/split() and validate_cpu_slots_if_required() cap
     # oversized `row_offsets` reads on a real ConvRotTrellisTensor before touching disk.
     rows = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
     slots_meta: list[tuple[str, str, list[int], int]] = [
@@ -774,7 +774,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
 
     from piper_loader._quantized import register_quantized, validate_cpu_slots_if_required
 
-    spec = QuantizedSpec(
+    spec = QuantizedWeightSpec(
         ConvRotTrellisTensor,
         {sname: big_idx[sname] for sname, _, _, _ in slots_meta},
         {"block_size": 256, "group_size": 64, "dtype": torch.bfloat16},
@@ -790,7 +790,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         validate_cpu_slots_if_required(host, reg)
 
-    spec_3d = QuantizedSpec(
+    spec_3d = QuantizedWeightSpec(
         ConvRotTrellisTensor,
         {
             "bitstreams": big_idx["bitstreams"],

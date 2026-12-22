@@ -28,7 +28,7 @@ pub use host_store::{
 pub use row_cache::RowCacheStats;
 pub use row_store::{RowStore, RowStoreConfig, RowStoreStats};
 pub use safetensors::{
-    DType, FileFingerprint, FileSegment, FileSlice, SafetensorsIndex, SliceLayout,
+    DType, FileFingerprint, FileSegment, FileTensor, SafetensorsIndex, SliceLayout,
 };
 
 #[cfg(test)]

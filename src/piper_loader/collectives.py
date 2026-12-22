@@ -439,7 +439,7 @@ class CollectiveGroup:
         with device_ctx(dev, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()):
             handle = current_stream_handle(dev) if stream is None else int(stream)
             if not self._runtime.is_stream_capturing(handle):
-                self._runtime.stream_query(handle)
+                self._runtime.is_stream_complete(handle)
 
     def poisoned_ranks(self) -> tuple[int, ...]:
         """Synchronize all ranks and return indices whose timeout poison latch is nonzero."""

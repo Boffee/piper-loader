@@ -407,7 +407,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.check(code, "StreamSynchronize")
     }
 
-    fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
+    fn is_stream_complete(&self, stream: StreamHandle) -> Result<bool> {
         // SAFETY: `stream` is either `0` (default stream) or an opaque live CUDA/HIP stream handle.
         let code = unsafe { (self.syms.stream_query)(stream.0 as *mut c_void) };
         self.check_query(code, "StreamQuery")

@@ -15,11 +15,11 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     lookup_rows,
     open_checkpoint,
-    prepare_quantized_export,
+    unfold_quantized_checkpoint,
     stack_checkpoint_values,
     stream_blocks,
     stream_slices,
@@ -175,7 +175,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
 
     loader.load()
     assert not loader.is_offloaded
-    assert "layers.0.experts.gate_up" in loader.bound_names
+    assert "layers.0.experts.gate_up" in loader.param_names
     with pytest.raises(ValueError, match="not registered in offload_slices"):
         list(stream_slices(s.stem, loader, ids))
 
@@ -289,10 +289,10 @@ def test_offload_slices_mixed_bitrate_trellis_meta_tiers_and_autopinned() -> Non
     sh_gu = make_uniform_trellis(rows=2 * inter, cols=hidden, bytes_per_block=144, seed=72)
     sh_dn = make_uniform_trellis(rows=hidden, cols=inter, bytes_per_block=144, seed=73)
 
-    r_gu_sp = QuantizedSpec.from_weight(r_gu)
-    r_dn_sp = QuantizedSpec.from_weight(r_dn)
-    sh_gu_sp = QuantizedSpec.from_weight(sh_gu).align_storage_layout(r_gu_sp)
-    sh_dn_sp = QuantizedSpec.from_weight(sh_dn).align_storage_layout(r_dn_sp)
+    r_gu_sp = QuantizedWeightSpec.from_weight(r_gu)
+    r_dn_sp = QuantizedWeightSpec.from_weight(r_dn)
+    sh_gu_sp = QuantizedWeightSpec.from_weight(sh_gu).align_storage_layout(r_gu_sp)
+    sh_dn_sp = QuantizedWeightSpec.from_weight(sh_dn).align_storage_layout(r_dn_sp)
     weights: dict[str, CheckpointValue] = {
         "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp)),
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp)),
@@ -617,7 +617,7 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_and_waves(tmp_path: Path) -> N
     sh_gu = make_uniform_trellis(rows=2 * inter, cols=hidden, bytes_per_block=144, seed=322)
     sh_dn = make_uniform_trellis(rows=hidden, cols=inter, bytes_per_block=144, seed=323)
 
-    flat, meta = prepare_quantized_export(
+    flat, meta = unfold_quantized_checkpoint(
         {"r_gu": r_gu, "r_dn": r_dn, "sh_gu": sh_gu, "sh_dn": sh_dn}
     )
     ckpt = tmp_path / "trellis_slices.safetensors"
@@ -625,8 +625,8 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_and_waves(tmp_path: Path) -> N
     opened = open_checkpoint(ckpt)
     r_gu_sp, r_dn_sp = opened["r_gu"], opened["r_dn"]
     sh_gu_sp, sh_dn_sp = opened["sh_gu"], opened["sh_dn"]
-    assert isinstance(r_gu_sp, QuantizedSpec) and isinstance(r_dn_sp, QuantizedSpec)
-    assert isinstance(sh_gu_sp, QuantizedSpec) and isinstance(sh_dn_sp, QuantizedSpec)
+    assert isinstance(r_gu_sp, QuantizedWeightSpec) and isinstance(r_dn_sp, QuantizedWeightSpec)
+    assert isinstance(sh_gu_sp, QuantizedWeightSpec) and isinstance(sh_dn_sp, QuantizedWeightSpec)
     weights: dict[str, CheckpointValue] = {
         "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp.align_storage_layout(r_gu_sp))),
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp.align_storage_layout(r_dn_sp))),

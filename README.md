@@ -7,10 +7,10 @@ online LoRA hot-swapping for **Piper Engine**.
   covering **Linux + Windows** and **NVIDIA (CUDA) + AMD (ROCm/HIP)** via
   runtime dynamic loading of `cudart` / `amdhip64` (no build-time GPU SDK).
 - **Disk-native `.safetensors` ingestion:** single and sharded checkpoints with
-  file-identity fingerprinting, metadata-only `FileSlice` reshaping and
+  file-identity fingerprinting, metadata-only `FileTensor` reshaping and
   `dim=0`/`dim=1` slicing (`narrow`, `split`, `unbind`, `cat`, `stack`),
   format-agnostic `piper_quantization` v3 folding/export (`open_checkpoint()`,
-  `prepare_quantized_export()`, `QuantizedSpec`), and optional in-memory CPU
+  `unfold_quantized_checkpoint()`, `QuantizedWeightSpec`), and optional in-memory CPU
   tensor registration.
 - **Unified 3-tier `HostStore`** shared across models, `StateCache`s, and 2–4
   local GPUs:
@@ -32,7 +32,7 @@ online LoRA hot-swapping for **Piper Engine**.
   - `StateCache` — read/write exclusive fixed-size GPU + `HostStore` cache for
     runtime inference state (e.g. KV cache entries, latent pages, recurrent
     states) supporting full-VRAM and GPU-driven offloaded execution,
-    `load(max_vram_bytes=...)`, `unload(preserve=...)`, `entry_bytes_for()`,
+    `load(max_vram_bytes=...)`, `unload(preserve=...)`, `close()`, `entry_bytes_for()`,
     `allocate_buffer()`, `put()`, `fetch()`, `delete()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** integrates with
   `piper-kernels` `QuantizedWeight` transcoding and online multi-LoRA, delta,

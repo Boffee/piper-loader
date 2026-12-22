@@ -13,7 +13,7 @@ use self::engine::{FieldSpec, MAX_FIELDS, TableGatherEngine, TableSpec, parse_fi
 use crate::async_page_io::{AsyncPageReader, OpenedShardFile};
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
-use crate::safetensors::{FileFingerprint, FileSlice};
+use crate::safetensors::{FileFingerprint, FileTensor};
 
 pub(crate) const FIELD_ALIGN: usize = 64;
 
@@ -131,7 +131,7 @@ pub struct RowStore {
 
 impl RowStore {
     /// Construct a multi-table row store from `tables[table_id][field_id]`.
-    pub fn new(tables_spec: Vec<Vec<FileSlice>>, config: RowStoreConfig) -> Result<Self> {
+    pub fn new(tables_spec: Vec<Vec<FileTensor>>, config: RowStoreConfig) -> Result<Self> {
         if tables_spec.is_empty() {
             return Err(LoaderError::InvalidArgument(
                 "RowStore requires non-empty tables".into(),

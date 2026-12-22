@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use piper_loader_core::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
-    FileSlice, HostStateMap, HostStore, HostStoreConfig, LoaderError, PackedField,
+    FileTensor, HostStateMap, HostStore, HostStoreConfig, LoaderError, PackedField,
     PackedFieldSource, StreamHandle, default_ram_budgets,
 };
 use pyo3::exceptions::PyValueError;
@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::gpu::PyGpuRuntime;
-use crate::safetensors::PyFileSlice;
+use crate::safetensors::PyFileTensor;
 use crate::{host_slice_mut, host_slice_ref, to_py_err, validate_host_ptr_range};
 
 #[pyclass(name = "HostStore")]
@@ -57,11 +57,11 @@ impl PyHostStore {
         })
     }
 
-    fn register_file_slice(&self, file_slice: &PyFileSlice) -> PyResult<u64> {
-        let nbytes = usize::try_from(file_slice.inner.nbytes)
-            .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
-        match file_slice.inner.segments.as_ref() {
-            [] => Err(PyValueError::new_err("empty FileSlice segments")),
+    fn register_file_tensor(&self, file_tensor: &PyFileTensor) -> PyResult<u64> {
+        let nbytes = usize::try_from(file_tensor.inner.nbytes)
+            .map_err(|_| PyValueError::new_err("file tensor nbytes exceeds addressable memory"))?;
+        match file_tensor.inner.segments.as_ref() {
+            [] => Err(PyValueError::new_err("empty FileTensor segments")),
             [only] => self
                 .inner
                 .register_entry(EntryBacking::File {
@@ -73,7 +73,7 @@ impl PyHostStore {
                 .map_err(to_py_err),
             segs => {
                 let mut fields = Vec::with_capacity(segs.len());
-                push_slice_segments(&mut fields, 0, nbytes, &file_slice.inner)?;
+                push_tensor_segments(&mut fields, 0, nbytes, &file_tensor.inner)?;
                 self.inner
                     .register_entry(EntryBacking::PackedRecord {
                         record_stride_bytes: nbytes,
@@ -101,18 +101,18 @@ impl PyHostStore {
     fn register_packed_record(
         &self,
         record_stride_bytes: usize,
-        file_fields: Vec<(usize, PyRef<'_, PyFileSlice>)>,
+        file_fields: Vec<(usize, PyRef<'_, PyFileTensor>)>,
         mem_fields: Vec<(usize, Vec<u8>)>,
     ) -> PyResult<u64> {
         let mut fields = Vec::with_capacity(file_fields.len() + mem_fields.len());
-        for (record_offset, sl) in file_fields {
-            let nbytes = usize::try_from(sl.inner.nbytes).map_err(|_| {
+        for (record_offset, ft) in file_fields {
+            let nbytes = usize::try_from(ft.inner.nbytes).map_err(|_| {
                 PyValueError::new_err("packed field nbytes exceeds addressable memory")
             })?;
             let end = record_offset
                 .checked_add(nbytes)
                 .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride_bytes"))?;
-            push_slice_segments(&mut fields, record_offset, end, &sl.inner)?;
+            push_tensor_segments(&mut fields, record_offset, end, &ft.inner)?;
         }
         for (record_offset, data) in mem_fields {
             let nbytes = data.len();
@@ -385,16 +385,16 @@ impl PyHostStateMap {
     }
 }
 
-fn push_slice_segments(
+fn push_tensor_segments(
     fields: &mut Vec<PackedField>,
     start_offset: usize,
     limit_offset: usize,
-    slice: &FileSlice,
+    tensor: &FileTensor,
 ) -> PyResult<()> {
     let mut cursor = start_offset;
-    for seg in slice.segments.iter() {
+    for seg in tensor.segments.iter() {
         let seg_bytes = usize::try_from(seg.nbytes)
-            .map_err(|_| PyValueError::new_err("slice nbytes exceeds addressable memory"))?;
+            .map_err(|_| PyValueError::new_err("file tensor nbytes exceeds addressable memory"))?;
         let next = cursor
             .checked_add(seg_bytes)
             .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
