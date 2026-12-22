@@ -178,6 +178,12 @@ class TableLoader:
             count += 1
         return count
 
+    def vram_bytes_for(self, num_resident: int) -> int:
+        return sum(
+            e.full_vram_bytes if i < num_resident else e.shared_vram_bytes
+            for i, e in enumerate(self._entries)
+        )
+
     @property
     def vram_bytes(self) -> int:
         if not self._loaded or self.device.type == "meta":

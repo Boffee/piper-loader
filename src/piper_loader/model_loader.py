@@ -28,7 +28,7 @@ from ._packing import (
     run_best_effort,
     validate_id_tensor,
 )
-from ._slices import validate_resident_slices
+from ._slices import SliceLoader, validate_resident_slices
 from ._tables import (
     TableEntry,
     TableStats,
@@ -160,6 +160,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         )
         self._adapter_plan = AdapterPlan(version=0, per_param={})
         self._adapter_version_seq = 0
+        self._max_vram_bytes: int | None = None
         self._loaded = self._closed = False
 
         try:
@@ -252,6 +253,16 @@ class ModelLoader[M: nn.Module = nn.Module]:
                     f"Cannot call ModelLoader.{op}() while {sub.active_stream_label} is active."
                 )
 
+    def _require_not_capturing(self, op: str) -> None:
+        if self.device.type != "cuda":
+            return
+        with torch.cuda.device(self.device):
+            stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+            if self.store.runtime.is_stream_capturing(stream):
+                raise RuntimeError(
+                    f"Cannot call ModelLoader.{op}() during CUDA/HIP Graph capture."
+                )
+
     def _reserve_pinned_for_offloaded(self) -> None:
         """Pre-grow pinned RAM chunks for offloaded blocks/slices so `MailboxStager` workers
         can utilize the full pinned budget without invoking `host_register` during capture/replay."""
@@ -288,6 +299,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             run_best_effort(steps)
         finally:
             self._loaded = False
+            self._max_vram_bytes = None
 
     def _clear_adapter_plan(self) -> None:
         self._adapter_plan = AdapterPlan(version=0, per_param={})
@@ -355,6 +367,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         )
         if self._loaded and not self._blocks.needs_adapter_refresh:
             self._resize_loaded(num_res_blocks, slice_plans, num_res_tables)
+            self._max_vram_bytes = budget
             return self
 
         try:
@@ -372,8 +385,79 @@ class ModelLoader[M: nn.Module = nn.Module]:
             raise
 
         self._loaded = True
+        self._max_vram_bytes = budget
         self._reserve_pinned_for_offloaded()
         return self
+
+    def rebalance(self) -> bool:
+        """Rebalance mixed-bitrate `offload_slices` VRAM tiers between turns using EWMA heat.
+
+        Strictly a between-turn / idle operation (never called during forward or CUDA/HIP Graph
+        capture). Single-tier uniform pools, all-VRAM models, unloaded loaders, and
+        already-balanced multi-tier pools return `False` with zero VRAM reallocation (preserving
+        captured CUDA/HIP Graph validity). Returns `True` when one or more slice pools repacked
+        their VRAM slabs (callers must re-capture CUDA/HIP Graphs).
+        """
+        self._require_open("rebalance")
+        self._require_idle("rebalance")
+        self._require_not_capturing("rebalance")
+        if not self._loaded or self._max_vram_bytes is None:
+            return False
+        if not any(ld.can_rebalance for ld in self._slice_loaders):
+            return False
+
+        self._quiesce_gpu()
+
+        blocks_used = self._blocks.vram_bytes_for(self._blocks.num_resident_blocks)
+        tables_used = (
+            0
+            if self._table_loader is None
+            else self._table_loader.vram_bytes_for(self._table_loader.num_resident_tables)
+        )
+        total_slice_budget = self._max_vram_bytes - blocks_used - tables_used
+        cur_used = [ld.vram_bytes_for(ld.current_tier_num_resident) for ld in self._slice_loaders]
+        reserved = [
+            max(u, ld.min_vram_bytes) for u, ld in zip(cur_used, self._slice_loaders, strict=True)
+        ]
+        if sum(reserved) > total_slice_budget:
+            reserved = list(cur_used)
+        slack = max(0, total_slice_budget - sum(reserved))
+
+        plans: list[tuple[SliceLoader, tuple[int, ...], list[int]]] = []
+        for ld, resv in zip(self._slice_loaders, reserved, strict=True):
+            if not ld.can_rebalance:
+                continue
+            loader_budget = min(resv + slack, ld.full_vram_bytes - 1)
+            planned = ld.plan_rebalance(loader_budget)
+            if planned is None:
+                continue
+            new_res, res_items = planned
+            new_resv = max(ld.vram_bytes_for(new_res), ld.min_vram_bytes)
+            slack = max(0, slack - (new_resv - resv))
+            plans.append((ld, new_res, res_items))
+        if not plans:
+            return False
+
+        released = []
+        try:
+            # Release old slabs across all repacking pools first to avoid 2x peak VRAM OOM,
+            # keeping only the small SlotDirectory handles (~KB) for EWMA score continuity.
+            released = [
+                (ld, ld.release_for_rebalance(), new_res, res_items)
+                for ld, new_res, res_items in plans
+            ]
+            while released:
+                ld, old_dir, new_res, res_items = released.pop(0)
+                ld.load(new_res, resident_items=res_items, prev_directory=old_dir)
+                del old_dir
+        except BaseException:
+            released.clear()
+            with contextlib.suppress(BaseException):
+                self._cleanup_gpu_state()
+            raise
+
+        self._reserve_pinned_for_offloaded()
+        return True
 
     def set_adapters(
         self,
