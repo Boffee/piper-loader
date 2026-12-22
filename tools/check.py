@@ -4,9 +4,9 @@ Runs named validation suites with fast-fail ordering so CI and local checks
 cannot drift:
 
 - ``rust``: ``cargo fmt --check``, core ``cargo clippy``, core ``cargo test``
-- ``python``: architecture check, ``ruff``, ``pyright``, PyO3 ``cargo clippy``,
-  ``maturin develop --release --locked``, and full ``pytest``
-- ``docs``: architecture check + ``tests/test_architecture.py``
+- ``python``: architecture check, vocabulary check, ``ruff``, ``pyright``, PyO3
+  ``cargo clippy``, ``maturin develop --release --locked``, and full ``pytest``
+- ``docs``: architecture check, vocabulary check, and ``tests/test_architecture.py``
 - ``miri``: core crate under Miri (uses ``cargo-nextest`` when installed)
 - ``audit``: ``uv.lock`` (OSV) + ``Cargo.lock`` (RustSec) dependency audits
 - ``all`` (default): ``rust`` followed by ``python``
@@ -89,6 +89,10 @@ def _python_steps(uv: str, cargo: str) -> list[CheckStep]:
             "architecture check",
             (uv, "run", "--no-sync", "python", "tools/check_architecture.py", "--check-doc"),
         ),
+        CheckStep(
+            "vocabulary check",
+            (uv, "run", "--no-sync", "python", "tools/check_vocabulary.py"),
+        ),
         CheckStep("ruff check", (uv, "run", "--no-sync", "ruff", "check", ".")),
         CheckStep("pyright", (uv, "run", "--no-sync", "pyright")),
         CheckStep(
@@ -105,6 +109,10 @@ def _docs_steps(uv: str) -> list[CheckStep]:
         CheckStep(
             "architecture check",
             (uv, "run", "--no-sync", "python", "tools/check_architecture.py", "--check-doc"),
+        ),
+        CheckStep(
+            "vocabulary check",
+            (uv, "run", "--no-sync", "python", "tools/check_vocabulary.py"),
         ),
         CheckStep("architecture tests", (uv, "run", "--no-sync", "pytest", "tests/test_architecture.py", "-q")),
     ]

@@ -356,6 +356,7 @@ def test_check_build_plan_expands_and_deduplicates_suites(monkeypatch: pytest.Mo
         "cargo clippy (core)",
         "cargo test (core)",
         "architecture check",
+        "vocabulary check",
         "ruff check",
         "pyright",
         "cargo clippy (pyo3)",
@@ -366,9 +367,10 @@ def test_check_build_plan_expands_and_deduplicates_suites(monkeypatch: pytest.Mo
     pyo3_clippy = next(s for s in all_steps if s.name == "cargo clippy (pyo3)")
     assert pyo3_clippy.cmd[:4] == ("/usr/bin/uv", "run", "--no-sync", "/usr/bin/cargo")
 
-    # Combining docs + python deduplicates the shared architecture check step.
+    # Combining docs + python deduplicates shared architecture and vocabulary checks.
     combined = check.build_plan(["docs", "python"])
     assert [s.name for s in combined].count("architecture check") == 1
+    assert [s.name for s in combined].count("vocabulary check") == 1
     assert "architecture tests" in [s.name for s in combined]
 
     audit_steps = check.build_plan(["audit"])

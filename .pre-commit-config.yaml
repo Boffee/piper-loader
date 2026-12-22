@@ -35,6 +35,13 @@ repos:
         files: ^(src/|crates/|architecture\.toml$|ARCHITECTURE\.md$|tools/check_architecture\.py$)
         pass_filenames: false
 
+      - id: check-vocabulary
+        name: Rust + Python vocabulary dictionaries
+        entry: uv run --no-sync python tools/check_vocabulary.py
+        language: system
+        files: ^(src/|crates/|architecture\.toml$|vocabulary/.*\.toml$|tools/check_vocabulary\.py$)
+        pass_filenames: false
+
       - id: architecture-guardrails
         name: architecture and doc guardrails
         entry: uv run --no-sync pytest tests/test_architecture.py -q
