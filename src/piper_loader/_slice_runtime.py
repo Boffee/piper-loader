@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
+import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -16,9 +18,18 @@ from piper_kernels.cache import (
 )
 
 from ._packing import run_best_effort
-from ._slice_layout import SliceBudgetConfig, SliceModuleSpan
+from ._slice_layout import (
+    SliceBudgetConfig,
+    SliceModuleSpan,
+    fit_tier_surplus,
+    offload_vram_bytes,
+    tier_slot_vram_bytes,
+)
 from ._staging import EntryGuard, MailboxHandle, current_stream_handle, device_ctx, mailbox_max_items
 from .host_store import HostStore
+
+_REBALANCE_MIN_MISS_REDUCTION = 0.05
+_REBALANCE_MIN_TRAFFIC_GAIN = 0.01
 
 
 @dataclass(frozen=True)
@@ -465,3 +476,221 @@ def build_offload_runtime(
         copy_mb=copy_mb,
         copy_tag=copy_tag,
     )
+
+
+def _candidate_full_subsets(rebalance_idxs: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
+    """Proper subsets of rebalanceable tiers to saturate (unlocking variable scratch savings)."""
+    n = len(rebalance_idxs)
+    if n <= 4:
+        return tuple(combo for k in range(n) for combo in itertools.combinations(rebalance_idxs, k))
+    return tuple(
+        dict.fromkeys(
+            ((), *(rebalance_idxs[k:] for k in range(1, n)), *((i,) for i in rebalance_idxs))
+        )
+    )
+
+
+def _greedy_linear(
+    alloc: dict[int, int],
+    rem: int,
+    free_idxs: Sequence[int],
+    limits: Mapping[int, int],
+    vals: Mapping[int, list[float]],
+    slot_vram: Mapping[int, int],
+) -> int:
+    while True:
+        best_i, best_key = -1, (-1.0, -1.0, 0)
+        for i in free_idxs:
+            r = alloc[i]
+            if r < limits[i] and (s := slot_vram[i]) <= rem:
+                v = vals[i][r]
+                if (key := (v / s, v, -s)) > best_key:
+                    best_i, best_key = i, key
+        if best_i < 0:
+            return rem
+        alloc[best_i] += 1
+        rem -= slot_vram[best_i]
+
+
+def _solve_two_linear(
+    t0: int,
+    t1: int,
+    rem: int,
+    limits: Mapping[int, int],
+    prefix_val: Mapping[int, list[float]],
+    slot_vram: Mapping[int, int],
+) -> tuple[dict[int, int], float, int]:
+    """Exact O(min(hi0, hi1)) optimum for two strictly-linear non-full tiers."""
+    s0, s1 = slot_vram[t0], slot_vram[t1]
+    hi0, hi1 = min(limits[t0], rem // s0), min(limits[t1], rem // s1)
+    if hi0 > hi1:
+        t0, t1, s0, s1, hi0, hi1 = t1, t0, s1, s0, hi1, hi0
+    best_r0, best_r1, best_key = 0, 0, (-1.0, 0)
+    for r0 in range(hi0 + 1):
+        c0 = r0 * s0
+        r1 = min(hi1, (rem - c0) // s1)
+        key = (prefix_val[t0][r0] + prefix_val[t1][r1], -(c0 + r1 * s1))
+        if key > best_key:
+            best_r0, best_r1, best_key = r0, r1, key
+    return {t0: best_r0, t1: best_r1}, best_key[0], -best_key[1]
+
+
+def _solve_multi_linear(
+    free_idxs: Sequence[int],
+    rem: int,
+    limits: Mapping[int, int],
+    vals: Mapping[int, list[float]],
+    prefix_val: Mapping[int, list[float]],
+    slot_vram: Mapping[int, int],
+) -> tuple[dict[int, int], float, int]:
+    """Pure-linear greedy plus single-tier Dantzig seeds for 3+ non-full tiers."""
+    best_alloc = dict.fromkeys(free_idxs, 0)
+    best_key = (-1.0, 0)
+    seeds: list[tuple[int, int] | None] = [
+        None,
+        *((g, min(limits[g], rem // slot_vram[g])) for g in free_idxs),
+    ]
+    for seed in seeds:
+        alloc = dict.fromkeys(free_idxs, 0)
+        cand_rem = rem
+        if seed is not None:
+            g, n_g = seed
+            if n_g == 0:
+                continue
+            alloc[g] = n_g
+            cand_rem -= n_g * slot_vram[g]
+        cand_rem = _greedy_linear(alloc, cand_rem, free_idxs, limits, vals, slot_vram)
+        key = (sum(prefix_val[i][alloc[i]] for i in free_idxs), -(rem - cand_rem))
+        if key > best_key:
+            best_alloc, best_key = alloc, key
+    return best_alloc, best_key[0], -best_key[1]
+
+
+def _solve_rebalance_regimes(
+    cfg: SliceBudgetConfig,
+    rebalance_idxs: tuple[int, ...],
+    vals: Mapping[int, list[float]],
+    prefix_val: Mapping[int, list[float]],
+    slot_vram: Mapping[int, int],
+    budget: int,
+) -> list[int]:
+    """Enumerate full-tier scratch-shrink regimes and solve each linear remainder."""
+    base = cfg.base_tier_num_resident
+    assert all(base[i] == 0 for i in rebalance_idxs)
+    limits = {
+        i: min(cfg.tiers[i].count - 1, sum(1 for v in vals[i] if v > 0.0))
+        for i in rebalance_idxs
+    }
+    best_res = list(base)
+    best_key = (-1.0, 0)  # (saved_bytes, -total_cost)
+    for full_subset in _candidate_full_subsets(rebalance_idxs):
+        cand = list(base)
+        for i in full_subset:
+            cand[i] = cfg.tiers[i].count
+        base_cost = offload_vram_bytes(cfg, cand)
+        if base_cost > budget:
+            continue
+        rem = budget - base_cost
+        free_idxs = tuple(i for i in rebalance_idxs if i not in full_subset)
+        if len(free_idxs) == 1:
+            j = free_idxs[0]
+            r = min(limits[j], rem // slot_vram[j])
+            alloc, free_saved, extra = {j: r}, prefix_val[j][r], r * slot_vram[j]
+        elif len(free_idxs) == 2:
+            alloc, free_saved, extra = _solve_two_linear(
+                free_idxs[0], free_idxs[1], rem, limits, prefix_val, slot_vram
+            )
+        else:
+            alloc, free_saved, extra = _solve_multi_linear(
+                free_idxs, rem, limits, vals, prefix_val, slot_vram
+            )
+        full_saved = sum(prefix_val[i][cfg.tiers[i].count] for i in full_subset)
+        if (key := (full_saved + free_saved, -(base_cost + extra))) > best_key:
+            for i, r in alloc.items():
+                cand[i] = r
+            best_res, best_key = cand, key
+    return best_res
+
+
+def plan_tier_rebalance(
+    cfg: SliceBudgetConfig,
+    cur_tier_num_resident: tuple[int, ...],
+    ewma_scores: Sequence[float],
+    item_payload_bytes: Sequence[tuple[int, ...]],
+    *,
+    budget: int,
+    min_miss_reduction: float = _REBALANCE_MIN_MISS_REDUCTION,
+    min_traffic_gain: float = _REBALANCE_MIN_TRAFFIC_GAIN,
+) -> tuple[tuple[int, ...], list[int]] | None:
+    """Plan cross-tier VRAM slot reallocation maximizing saved PCIe miss bytes per VRAM byte.
+
+    Returns `(new_tier_num_resident, new_resident_items)` when shifting tier slot counts
+    reduces expected cross-tier miss bytes above hysteresis thresholds within `budget`, or
+    `None` when the current allocation should stay untouched (zero reallocation).
+    """
+    rebalance_idxs = cfg.rebalanceable_tier_indices
+    if len(rebalance_idxs) < 2 or budget < cfg.min_vram_bytes:
+        return None
+    if len(ewma_scores) != cfg.num_items:
+        raise ValueError(
+            f"ewma_scores length ({len(ewma_scores)}) must match num_items ({cfg.num_items})."
+        )
+
+    raw_scores = [
+        s if math.isfinite(s := float(raw)) and s > 0.0 else 0.0
+        for raw in ewma_scores
+    ]
+    max_score = max(
+        (raw_scores[e] for i in rebalance_idxs for e in cfg.tiers[i].item_ids),
+        default=0.0,
+    )
+    if max_score <= 0.0:
+        return None
+    scores = [s / max_score for s in raw_scores]
+
+    rec_bytes = cfg.layout.record_stride_bytes
+    transfer_bytes = [rec_bytes + sum(pb) for pb in item_payload_bytes]
+    slot_vram = {i: tier_slot_vram_bytes(cfg, cfg.tiers[i]) for i in rebalance_idxs}
+
+    sorted_items: dict[int, list[int]] = {}
+    vals: dict[int, list[float]] = {}
+    prefix_val: dict[int, list[float]] = {}
+    for i in rebalance_idxs:
+        ordered = sorted(
+            cfg.tiers[i].item_ids,
+            key=lambda e: (-scores[e], -transfer_bytes[e], e),
+        )
+        sorted_items[i] = ordered
+        t_vals = [scores[e] * transfer_bytes[e] for e in ordered]
+        vals[i] = t_vals
+        prefix_val[i] = list(itertools.accumulate(t_vals, initial=0.0))
+
+    total_traffic = sum(prefix_val[i][-1] for i in rebalance_idxs)
+    cur_saved = sum(prefix_val[i][cur_tier_num_resident[i]] for i in rebalance_idxs)
+    cur_miss = total_traffic - cur_saved
+    if total_traffic <= 0.0 or cur_miss <= 0.0:
+        return None
+
+    res = _solve_rebalance_regimes(cfg, rebalance_idxs, vals, prefix_val, slot_vram, budget)
+    fit_tier_surplus(cfg, res, rebalance_idxs, budget, floor=tuple(res))
+
+    new_res = tuple(res)
+    if (
+        new_res == cur_tier_num_resident
+        or all(r >= t.count for r, t in zip(new_res, cfg.tiers, strict=True))
+        or offload_vram_bytes(cfg, new_res) > budget
+    ):
+        return None
+
+    gain = sum(prefix_val[i][new_res[i]] for i in rebalance_idxs) - cur_saved
+    if (
+        gain <= 0.0
+        or gain < min_miss_reduction * cur_miss
+        or gain < min_traffic_gain * total_traffic
+    ):
+        return None
+
+    res_items: list[int] = []
+    for i, (tier, nr) in enumerate(zip(cfg.tiers, new_res, strict=True)):
+        res_items.extend(sorted_items[i][:nr] if i in sorted_items else tier.item_ids[:nr])
+    return new_res, res_items

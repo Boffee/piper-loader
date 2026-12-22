@@ -43,6 +43,7 @@ from ._slice_runtime import (
     SliceStorageIds,
     WaveStreams,
     build_offload_runtime,
+    plan_tier_rebalance,
 )
 from ._staging import (
     EntryGuard,
@@ -187,6 +188,36 @@ class SliceLoader:
             else self._state.offload.tier_num_resident
         )
 
+    @property
+    def can_rebalance(self) -> bool:
+        return (
+            self.device.type == "cuda"
+            and self._state is not None
+            and self._state.offload is not None
+            and len(self._budget.rebalanceable_tier_indices) >= 2
+        )
+
+    def plan_rebalance(self, budget: int) -> tuple[tuple[int, ...], list[int]] | None:
+        st = self._state
+        if st is None or st.offload is None or not self.can_rebalance:
+            return None
+        ewma_scores = st.offload.directory.ewma.detach().cpu().tolist()
+        return plan_tier_rebalance(
+            self._budget,
+            st.offload.tier_num_resident,
+            ewma_scores,
+            self._item_payload_bytes,
+            budget=budget,
+        )
+
+    def release_for_rebalance(self) -> SlotDirectory:
+        st = self._state
+        assert st is not None
+        assert st.offload is not None
+        old_dir = st.offload.directory
+        self.unload(cool=False)
+        return old_dir
+
     def _populate_slots(
         self,
         dev_slabs: Sequence[torch.Tensor],
@@ -279,7 +310,13 @@ class SliceLoader:
             allocated_device_bytes((*dev_slabs, *dev_offsets)),
         )
 
-    def _load_offloaded(self, tier_num_resident: tuple[int, ...]) -> LoadedSliceState:
+    def _load_offloaded(
+        self,
+        tier_num_resident: tuple[int, ...],
+        *,
+        resident_items: Sequence[int] | None = None,
+        prev_directory: SlotDirectory | None = None,
+    ) -> LoadedSliceState:
         self.validate_offload_device()
         if self.device.type == "cuda" and self._streams is None:
             self._streams = WaveStreams.create(self.device)
@@ -287,9 +324,15 @@ class SliceLoader:
         cfg = self._budget
         num_tables = self.layout.num_offset_tables
         total_res = sum(tier_num_resident)
-        res_items = [
-            e for t, nr in zip(cfg.tiers, tier_num_resident, strict=True) for e in t.item_ids[:nr]
-        ]
+        res_items = (
+            list(resident_items)
+            if resident_items is not None
+            else [
+                e
+                for t, nr in zip(cfg.tiers, tier_num_resident, strict=True)
+                for e in t.item_ids[:nr]
+            ]
+        )
         scr_strides = scratch_stride_bytes(cfg.tiers, tier_num_resident, num_tables)
         pay_plans = [
             pack_dev_offsets(
@@ -324,6 +367,8 @@ class SliceLoader:
                 tier_resident_counts=tier_num_resident if len(cfg.tiers) > 1 else None,
                 item_tier=item_tier,
             )
+            if prev_directory is not None:
+                directory.copy_scores_from_(prev_directory)
         self._populate_slots(dev_slabs, dev_offsets_host, res_items, range(total_res))
         storage_ids = SliceStorageIds(
             self._fixed_entry_ids, self._payload_entry_ids, self._item_payload_bytes
@@ -378,12 +423,22 @@ class SliceLoader:
                 for _, targets, shape, dtype in rel_targets:
                     set_targets(targets, torch.empty(shape, dtype=dtype, device="meta"))
 
-    def load(self, tier_num_resident: tuple[int, ...] | None) -> None:
-        self.unload()
+    def load(
+        self,
+        tier_num_resident: tuple[int, ...] | None,
+        *,
+        resident_items: Sequence[int] | None = None,
+        prev_directory: SlotDirectory | None = None,
+    ) -> None:
+        self.unload(cool=prev_directory is None)
         self._state = (
             self._load_all_vram()
             if tier_num_resident is None
-            else self._load_offloaded(tier_num_resident)
+            else self._load_offloaded(
+                tier_num_resident,
+                resident_items=resident_items,
+                prev_directory=prev_directory,
+            )
         )
         try:
             self._install_views()
@@ -414,7 +469,7 @@ class SliceLoader:
         if steps:
             run_best_effort(steps)
 
-    def unload(self) -> None:
+    def unload(self, *, cool: bool = True) -> None:
         st = self._state
         if st is None:
             return
@@ -422,7 +477,7 @@ class SliceLoader:
         def _reset_state() -> None:
             self._state = None
             self._restore_meta()
-            if not self._closed and self.device.type != "meta":
+            if cool and not self._closed and self.device.type != "meta":
                 self.store._cool_entries(self.all_entry_ids())
 
         steps: list[Callable[[], object]] = [self._sync_cuda_streams, _reset_state]

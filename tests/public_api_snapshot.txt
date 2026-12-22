@@ -101,6 +101,7 @@ class ModelLoader[M: Module = Module]:
   def __init__(self, model: M, weights: WeightMapping, *, store: HostStore, device: torch.device | str = 'cuda', offload_blocks: Sequence[nn.Module] = (), offload_slices: Sequence[nn.Module] = (), offload_tables: Sequence[nn.Module] = (), num_block_buffers: int = 2, max_active_slices: int = 8, resident_slices: Sequence[int] = (), max_table_cache_bytes: int = 0) -> None
   def close(self) -> None
   def load(self, *, max_vram_bytes: int | None = None) -> Self
+  def rebalance(self) -> bool
   def set_adapters(self, adapters: Sequence[Adapter] = (), strengths: Sequence[AdapterStrength] | None = None) -> None
   def unload(self) -> None
   property adapter_version -> int

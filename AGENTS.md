@@ -53,7 +53,7 @@ caller overview; docstrings own internal symbol contracts.
   zero host syncs during capture/replay. Never call `is_stream_complete` or drop
   `MappedHostBuffer` handles while capturing (`hipHostFree`/`cudaFreeHost`
   invalidates capture).
-- **Step-boundary mutations:** `ModelLoader.unload()` / `load()` / `close()`,
+- **Step-boundary mutations:** `ModelLoader.unload()` / `load()` / `rebalance()` / `close()`,
   `StateCache.unload()` / `load()` / `delete()` / `reset()` / `close()`,
   `HostStore.set_budgets()`, and `CollectiveGroup.reset()` / `close()`
   synchronize in-flight GPU work before mutating or freeing backing buffers.

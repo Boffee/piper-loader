@@ -113,6 +113,7 @@ class SliceBudgetConfig:
     max_active: int
     max_ctrl_items: int
     mailbox_ctrl_bytes: int
+    dir_slot_bytes: int
     full_vram_bytes: int
     base_tier_num_resident: tuple[int, ...]
     min_vram_bytes: int
@@ -124,6 +125,14 @@ class SliceBudgetConfig:
     @property
     def has_copy_mailbox(self) -> bool:
         return self.max_active >= 2 and self.max_active % 2 == 0
+
+    @property
+    def rebalanceable_tier_indices(self) -> tuple[int, ...]:
+        return tuple(
+            i
+            for i, t in enumerate(self.tiers)
+            if not t.always_resident and self.base_tier_num_resident[i] < t.count
+        )
 
 
 def _require_plain(value: object, label: str) -> WeightSource:
@@ -634,6 +643,12 @@ def build_budget_config(
         if all(r >= t.count for r, t in zip(base_res, tiers, strict=True))
         else min(_cost(base_res), full_vram_bytes)
     )
+    has_item_tier = len(tiers) > 1 or any(t.always_resident for t in tiers)
+    dir_slot_bytes = _slot_directory_dir_bytes(
+        num_items, 1, max_active, has_item_tier=has_item_tier, num_tiers=len(tiers)
+    ) - _slot_directory_dir_bytes(
+        num_items, 0, max_active, has_item_tier=has_item_tier, num_tiers=len(tiers)
+    )
     return SliceBudgetConfig(
         num_items=num_items,
         layout=layout,
@@ -641,32 +656,47 @@ def build_budget_config(
         max_active=max_active,
         max_ctrl_items=max_ctrl_items,
         mailbox_ctrl_bytes=mailbox_ctrl_bytes,
+        dir_slot_bytes=dir_slot_bytes,
         full_vram_bytes=full_vram_bytes,
         base_tier_num_resident=base_res,
         min_vram_bytes=min_vram_bytes,
     )
 
 
-def _fit_tier_surplus(
-    cfg: SliceBudgetConfig, res: list[int], off_idxs: list[int], budget: int
+def tier_slot_vram_bytes(cfg: SliceBudgetConfig, tier: _TierSpec) -> int:
+    """Marginal VRAM bytes for one resident slot in an evictable tier."""
+    return (
+        cfg.layout.record_stride_bytes
+        + tier.total_payload_bytes
+        + 8 * cfg.layout.num_offset_tables
+        + cfg.dir_slot_bytes
+    )
+
+
+def fit_tier_surplus(
+    cfg: SliceBudgetConfig,
+    res: list[int],
+    off_idxs: Sequence[int],
+    budget: int,
+    *,
+    floor: Sequence[int] | None = None,
 ) -> None:
     surplus = budget - offload_vram_bytes(cfg, res)
     if surplus <= 0:
         return
-    total_w = sum(cfg.tiers[i].count for i in off_idxs)
+    min_res = cfg.base_tier_num_resident if floor is None else floor
+    slot_bytes = {i: tier_slot_vram_bytes(cfg, cfg.tiers[i]) for i in off_idxs}
+    total_demand = sum((cfg.tiers[i].count - res[i]) * slot_bytes[i] for i in off_idxs)
+    if total_demand <= 0:
+        return
     for i in off_idxs:
         t = cfg.tiers[i]
-        tier_slot_vram_bytes = (
-            cfg.layout.record_stride_bytes
-            + t.total_payload_bytes
-            + 8 * cfg.layout.num_offset_tables
-            + 4
-        )
-        res[i] = min(
-            t.count, res[i] + max(0, int((surplus * t.count / total_w) // tier_slot_vram_bytes))
-        )
+        rem = t.count - res[i]
+        # Demand-weighted split gives every tier the same initial residency fraction
+        # instead of starving higher-bitrate tiers.
+        res[i] = min(t.count, res[i] + (surplus * rem) // total_demand)
     while offload_vram_bytes(cfg, res) > budget:
-        shrunk = next((i for i in reversed(off_idxs) if res[i] > cfg.base_tier_num_resident[i]), -1)
+        shrunk = next((i for i in reversed(off_idxs) if res[i] > min_res[i]), -1)
         if shrunk < 0:
             break
         res[shrunk] -= 1
@@ -693,8 +723,8 @@ def plan_tier_num_resident(cfg: SliceBudgetConfig, budget: int | None) -> tuple[
             f"max_active_slices={cfg.max_active} scratch slots and SlotDirectory metadata."
         )
     res = list(cfg.base_tier_num_resident)
-    off_idxs = [i for i, t in enumerate(cfg.tiers) if not t.always_resident and res[i] < t.count]
+    off_idxs = cfg.rebalanceable_tier_indices
     if not off_idxs:
         return None
-    _fit_tier_surplus(cfg, res, off_idxs, budget)
+    fit_tier_surplus(cfg, res, off_idxs, budget)
     return None if all(r >= t.count for r, t in zip(res, cfg.tiers, strict=True)) else tuple(res)

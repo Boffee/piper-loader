@@ -24,8 +24,11 @@ from piper_loader import (
     stream_blocks,
     stream_slices,
 )
+from piper_loader._slice_layout import offload_vram_bytes, tier_slot_vram_bytes
+from piper_loader._slice_runtime import plan_tier_rebalance
 from tests._helpers import (
     GPU,
+    make_custom_varrow_trellis_experts,
     make_fake_host,
     make_uniform_trellis,
     make_varrow_trellis_experts,
@@ -503,6 +506,261 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
         )
 
 
+def _make_mixed_bitrate_trellis_weights(
+    num_routed: int,
+    *,
+    hidden: int = 256,
+    inter: int = 256,
+    widths_pattern: tuple[int, ...] = (64, 128),
+    seed: int = 350,
+    with_pinned_shared: bool = True,
+) -> dict[str, CheckpointValue]:
+    n_pat = len(widths_pattern)
+    gu_w = [torch.full((2 * inter,), widths_pattern[e % n_pat], dtype=torch.int32) for e in range(num_routed)]
+    dn_w = [torch.full((hidden,), widths_pattern[e % n_pat], dtype=torch.int32) for e in range(num_routed)]
+    r_gu, r_dn, _ = make_custom_varrow_trellis_experts(
+        gu_w, dn_w, hidden_size=hidden, intermediate_size=inter, seed=seed
+    )
+    r_gu_sp = QuantizedWeightSpec.from_weight(r_gu)
+    r_dn_sp = QuantizedWeightSpec.from_weight(r_dn)
+    if not with_pinned_shared:
+        return {"gate_up": r_gu_sp, "down": r_dn_sp}
+    sh_gu = make_uniform_trellis(rows=2 * inter, cols=hidden, bytes_per_block=144, seed=seed + 1)
+    sh_dn = make_uniform_trellis(rows=hidden, cols=inter, bytes_per_block=144, seed=seed + 2)
+    sh_gu_sp = QuantizedWeightSpec.from_weight(sh_gu).align_storage_layout(r_gu_sp)
+    sh_dn_sp = QuantizedWeightSpec.from_weight(sh_dn).align_storage_layout(r_dn_sp)
+    return {
+        "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp)),
+        "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp)),
+    }
+
+
+def test_mixed_bitrate_initial_split_and_rebalance_planner() -> None:
+    """Verify demand-weighted initial split, byte-weighted scoring, tail swaps, and hysteresis."""
+    hidden, inter, num_routed = 256, 256, 16
+    weights = _make_mixed_bitrate_trellis_weights(
+        num_routed, hidden=hidden, inter=inter, widths_pattern=(64, 128), seed=350
+    )
+    _, host = make_fake_host()
+    with torch.device("meta"):
+        mod = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
+    with ModelLoader(
+        mod,
+        weights,
+        store=host,
+        device="meta",
+        offload_slices=(mod,),
+        max_active_slices=2,
+        resident_slices=(num_routed,),
+    ) as ldr:
+        sl = ldr._slice_loaders[0]
+        cfg = sl._budget
+        assert len(cfg.tiers) == 3  # tier 0 (2-bit, 8 items), tier 1 (4-bit, 8 items), tier 2 (pinned, 1 item)
+        assert cfg.rebalanceable_tier_indices == (0, 1)
+        assert cfg.tiers[2].always_resident and cfg.tiers[2].item_ids == (num_routed,)
+
+        s0 = tier_slot_vram_bytes(cfg, cfg.tiers[0])
+        s1 = tier_slot_vram_bytes(cfg, cfg.tiers[1])
+        assert s1 > s0 * 1.4  # 4-bit tier slots cost substantially more VRAM than 2-bit slots
+
+        # 50% demand-weighted initial budget gives both tiers equal residency fraction (4, 4, 1).
+        half_budget = offload_vram_bytes(cfg, (4, 4, 1))
+        init_plan = sl.plan_tier_num_resident(half_budget)
+        assert init_plan == (4, 4, 1)
+
+        # Byte-weighted density: 4-bit ewma=1.5 has LOWER ewma/slot_bytes than 2-bit ewma=1.0
+        # (1.5 / s1 < 1.0 / s0, so naive ewma/slot_bytes would shift the wrong way toward 2-bit!),
+        # yet saves more PCIe miss bytes per VRAM byte and shifts slots toward 4-bit.
+        assert (1.5 / s1) < (1.0 / s0)
+        ewma_4bit_sub = [1.0 if i % 2 == 0 else 1.2 for i in range(num_routed)] + [0.0]
+        assert (
+            plan_tier_rebalance(
+                cfg, init_plan, ewma_4bit_sub, sl._item_payload_bytes, budget=half_budget
+            )
+            is None
+        )
+        ewma_4bit_wins = [1.0 if i % 2 == 0 else 1.5 for i in range(num_routed)] + [0.0]
+        planned = plan_tier_rebalance(
+            cfg, init_plan, ewma_4bit_wins, sl._item_payload_bytes, budget=half_budget
+        )
+        assert planned is not None
+        new_res, res_items = planned
+        assert new_res[1] > init_plan[1] and new_res[0] < init_plan[0] and new_res[2] == 1
+        assert offload_vram_bytes(cfg, new_res) <= half_budget
+        assert res_items[-1] == num_routed and len(res_items) == sum(new_res)
+
+        # Idempotent: calling again at the optimal plan returns None.
+        assert (
+            plan_tier_rebalance(
+                cfg, new_res, ewma_4bit_wins, sl._item_payload_bytes, budget=half_budget
+            )
+            is None
+        )
+
+        # Zero / non-finite / huge-balanced / balanced / sub-threshold noise all short-circuit as None.
+        tiny_tail = [100.0 if i in (0, 2, 4, 6, 1, 3, 5, 7) else 0.0 for i in range(num_routed)] + [0.0]
+        tiny_tail[9] = 0.05  # < 1% of total traffic even though 100% of cur_miss
+        for noop_scores in (
+            [0.0] * 17,
+            [float("nan"), float("-inf"), float("inf"), -1.0] + [0.0] * 13,
+            [1.0] * num_routed + [0.0],
+            [1e305] * num_routed + [0.0],  # huge finite scores must not overflow to NaN
+            tiny_tail,
+        ):
+            assert plan_tier_rebalance(cfg, init_plan, noop_scores, sl._item_payload_bytes, budget=half_budget) is None
+        # Tiny rebalanceable scores paired with a huge pinned-tier score stay scale-invariant.
+        tiny_skew = [1e-305 if i % 2 == 0 else 1.5e-305 for i in range(num_routed)] + [1e305]
+        assert plan_tier_rebalance(
+            cfg, init_plan, tiny_skew, sl._item_payload_bytes, budget=half_budget
+        ) == planned
+
+        # Wrong ewma length raises ValueError.
+        with pytest.raises(ValueError, match="ewma_scores length"):
+            plan_tier_rebalance(cfg, init_plan, [1.0, 2.0], sl._item_payload_bytes, budget=half_budget)
+
+        # Knapsack tail swap & multi-slot boundary: exact 2-tier planning finds both (0, 1, 1)
+        # and (0, 3, 1) where greedy + 1-slot swaps get stuck at (1, 0, 1) / (5, 0, 1).
+        one_big_budget = offload_vram_bytes(cfg, (0, 1, 1))
+        ewma_tail_trap = [10.0, 9.0] + [0.0] * (num_routed - 1)
+        assert plan_tier_rebalance(
+            cfg, (1, 0, 1), ewma_tail_trap, sl._item_payload_bytes, budget=one_big_budget
+        ) == ((0, 1, 1), [1, num_routed])
+
+        multi_budget = offload_vram_bytes(cfg, (0, 3, 1))
+        t0_b = cfg.layout.record_stride_bytes + sum(sl._item_payload_bytes[0])
+        t1_b = cfg.layout.record_stride_bytes + sum(sl._item_payload_bytes[1])
+        e0_dense = 1.005 * (t1_b / s1) / (t0_b / s0)
+        max_t0 = (multi_budget - offload_vram_bytes(cfg, (0, 0, 1))) // s0
+        ewma_multi = [0.0] * (num_routed + 1)
+        for e in cfg.tiers[0].item_ids[:max_t0]:
+            ewma_multi[e] = e0_dense
+        for e in cfg.tiers[1].item_ids[:3]:
+            ewma_multi[e] = 1.0
+        multi_plan = plan_tier_rebalance(
+            cfg, (max_t0, 0, 1), ewma_multi, sl._item_payload_bytes, budget=multi_budget
+        )
+        assert multi_plan is not None and multi_plan[0] == (0, 3, 1)
+
+
+def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
+    """Verify full-tier scratch-shrink cliffs (2-tier & 3-tier), 3-tier rebalancing, and auto-pinned tiers."""
+    _, host = make_fake_host()
+
+    # 2-tier scratch-shrink cliff: (0, 2) fits, (0, 3) exceeds budget, (0, 4) fits by shrinking scratch!
+    w2 = _make_mixed_bitrate_trellis_weights(
+        8, hidden=256, inter=256, widths_pattern=(64, 128), seed=353, with_pinned_shared=False
+    )
+    with torch.device("meta"):
+        m2 = _MoeExperts(8, 256, 256, dtype=torch.bfloat16)
+    with ModelLoader(m2, w2, store=host, device="meta", offload_slices=(m2,), max_active_slices=4) as l2:
+        sl2 = l2._slice_loaders[0]
+        cfg2 = sl2._budget
+        c02, c03, c04 = (offload_vram_bytes(cfg2, r) for r in ((0, 2), (0, 3), (0, 4)))
+        assert c02 < c04 < c03
+        cliff_ewma = [0.0 if i % 2 == 0 else 1.0 for i in range(8)]
+        cliff_plan = plan_tier_rebalance(cfg2, (0, 2), cliff_ewma, sl2._item_payload_bytes, budget=c04)
+        assert cliff_plan is not None and cliff_plan[0] == (0, 4)
+
+    # 3-tier mixed-bitrate (2-bit, 3-bit, 4-bit + pinned shared): verifies K >= 3 solver + cliff.
+    w3 = _make_mixed_bitrate_trellis_weights(
+        12, hidden=256, inter=256, widths_pattern=(64, 96, 128), seed=354, with_pinned_shared=True
+    )
+    with torch.device("meta"):
+        m3 = _MoeExperts(13, 256, 256, dtype=torch.bfloat16)
+    with ModelLoader(
+        m3, w3, store=host, device="meta", offload_slices=(m3,), max_active_slices=8, resident_slices=(12,)
+    ) as l3:
+        sl3 = l3._slice_loaders[0]
+        cfg3 = sl3._budget
+        assert len(cfg3.tiers) == 4 and cfg3.rebalanceable_tier_indices == (0, 1, 2)
+        mid3 = offload_vram_bytes(cfg3, (2, 2, 2, 1))
+        ewma_3t = [10.0 if i % 3 == 2 else 0.1 for i in range(12)] + [0.0]
+        p3 = plan_tier_rebalance(cfg3, (2, 2, 2, 1), ewma_3t, sl3._item_payload_bytes, budget=mid3)
+        assert p3 is not None and p3[0][2] == 4 and p3[0][3] == 1 and offload_vram_bytes(cfg3, p3[0]) <= mid3
+
+        # 3-tier scratch-shrink cliff: (0, 0, 2, 1) fits, (0, 0, 3, 1) exceeds budget, (0, 0, 4, 1) fits!
+        c3_2, c3_3, c3_4 = (
+            offload_vram_bytes(cfg3, r) for r in ((0, 0, 2, 1), (0, 0, 3, 1), (0, 0, 4, 1))
+        )
+        assert c3_2 < c3_4 < c3_3
+        ewma_3c = [1.0 if i % 3 == 2 else 0.0 for i in range(12)] + [0.0]
+        p3c = plan_tier_rebalance(cfg3, (0, 0, 2, 1), ewma_3c, sl3._item_payload_bytes, budget=c3_4)
+        assert p3c is not None and p3c[0][2] == 4 and p3c[0][3] == 1
+
+    # Auto-pinned giant tier: 16 routed (14 small 2-bit + 2 giant 4-bit) with max_active=8 ->
+    # full residency of the 2 giant items costs less than 8 giant scratch slots, so tier 1 is
+    # auto-pinned in base_tier_num_resident and excluded from rebalanceable_tier_indices.
+    widths_ap = (64,) * 14 + (128,) * 2
+    w_ap = _make_mixed_bitrate_trellis_weights(
+        16, hidden=256, inter=256, widths_pattern=widths_ap, seed=355, with_pinned_shared=False
+    )
+    with torch.device("meta"):
+        m_ap = _MoeExperts(16, 256, 256, dtype=torch.bfloat16)
+    with ModelLoader(m_ap, w_ap, store=host, device="meta", offload_slices=(m_ap,), max_active_slices=8) as l_ap:
+        sl_ap = l_ap._slice_loaders[0]
+        cfg_ap = sl_ap._budget
+        assert len(cfg_ap.tiers) == 2 and cfg_ap.base_tier_num_resident == (0, 2)
+        assert cfg_ap.rebalanceable_tier_indices == (0,)
+        assert (
+            plan_tier_rebalance(
+                cfg_ap, (4, 2), [1.0] * 16, sl_ap._item_payload_bytes, budget=cfg_ap.full_vram_bytes - 1
+            )
+            is None
+        )
+
+
+def test_model_loader_rebalance_lifecycle_guards_and_noops(tmp_path: Path) -> None:
+    """Validate `rebalance()` guards (closed, active stream) and zero-op cases (unloaded, all-VRAM, meta)."""
+    torch.manual_seed(351)
+    hidden, inter, num_routed = 256, 256, 8
+    weights = _make_mixed_bitrate_trellis_weights(
+        num_routed, hidden=hidden, inter=inter, widths_pattern=(64, 128), seed=352
+    )
+    _, host = make_fake_host()
+
+    with torch.device("meta"):
+        mod = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
+    ldr = ModelLoader(
+        mod,
+        weights,
+        store=host,
+        device="meta",
+        offload_slices=(mod,),
+        max_active_slices=2,
+        resident_slices=(num_routed,),
+    )
+    # Unloaded -> False.
+    assert ldr.rebalance() is False
+    # All-VRAM -> False.
+    ldr.load(max_vram_bytes=None)
+    assert ldr.rebalance() is False
+    # Offloaded on meta -> False (cannot readback meta ewma).
+    ldr.load(max_vram_bytes=(ldr.min_vram_bytes + ldr.full_vram_bytes) // 2)
+    assert ldr.is_offloaded and ldr.rebalance() is False
+    # Active stream_slices() -> raises.
+    gen = stream_slices(mod, ldr, torch.empty((2,), dtype=torch.int32, device="meta"))
+    next(gen)
+    with pytest.raises(RuntimeError, match="while stream_slices\\(\\) is active"):
+        ldr.rebalance()
+    gen.close()
+    # Closed -> raises.
+    ldr.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        ldr.rebalance()
+
+    # Single-tier dense model loaded on CPU -> False.
+    ref = _HybridMoeModel(n_layers=1, num_experts=4, hidden=64, inter=64, vocab=8, dtype=torch.float32)
+    ckpt = tmp_path / "dense_rebal.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    with torch.device("meta"):
+        shell = _HybridMoeModel(n_layers=1, num_experts=4, hidden=64, inter=64, vocab=8, dtype=torch.float32)
+    with ModelLoader(
+        shell, idx, store=host, device="cpu", offload_slices=(shell.layers[0].experts,)
+    ).load() as cpu_ldr:
+        assert cpu_ldr.rebalance() is False
+
+
 # --- Live GPU (RTX 5090 / CUDA / ROCm) tests --------------------------------
 
 
@@ -828,3 +1086,391 @@ def test_gpu_offload_slices_compiled_kernel_and_captured_wave_bound(tmp_path: Pa
         del g_bound
 
     loader.close()
+
+
+def _warm_slice_pairs(
+    x: torch.Tensor,
+    mod: nn.Module,
+    loader: ModelLoader,
+    w_dec: torch.Tensor,
+    pairs: tuple[tuple[int, int], ...],
+    *,
+    repeats: int,
+) -> None:
+    for _ in range(repeats):
+        for pair in pairs:
+            ids = torch.tensor([pair], dtype=torch.int32, device=x.device)
+            _run_slice_moe(x, mod, loader, ids, w_dec)
+
+
+def _build_gpu_mixed_bitrate_fixture(
+    tmp_path: Path, host: HostStore, device: torch.device, *, num_routed: int = 12, hidden: int = 256, inter: int = 256
+) -> tuple[nn.Module, _MoeExperts, ModelLoader]:
+    r_gu, r_dn, _ = make_varrow_trellis_experts(
+        num_routed,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        widths_pattern=(64, 128),
+        mixed_per_expert=True,
+        seed=361,
+    )
+    sh_gu = make_uniform_trellis(rows=2 * inter, cols=hidden, bytes_per_block=144, seed=362)
+    sh_dn = make_uniform_trellis(rows=hidden, cols=inter, bytes_per_block=144, seed=363)
+    ple_w = torch.randn((16, hidden), dtype=torch.bfloat16)
+    flat, meta = unfold_quantized_checkpoint(
+        {"r_gu": r_gu, "r_dn": r_dn, "sh_gu": sh_gu, "sh_dn": sh_dn, "ple.weight": ple_w}
+    )
+    ckpt = tmp_path / "trellis_rebal.safetensors"
+    save_file(flat, ckpt, metadata=meta)
+    opened = open_checkpoint(ckpt)
+    r_gu_sp, r_dn_sp = opened["r_gu"], opened["r_dn"]
+    sh_gu_sp, sh_dn_sp = opened["sh_gu"], opened["sh_dn"]
+    assert isinstance(r_gu_sp, QuantizedWeightSpec)
+    assert isinstance(r_dn_sp, QuantizedWeightSpec)
+    assert isinstance(sh_gu_sp, QuantizedWeightSpec)
+    assert isinstance(sh_dn_sp, QuantizedWeightSpec)
+    weights: dict[str, CheckpointValue] = {
+        "experts.gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp.align_storage_layout(r_gu_sp))),
+        "experts.down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp.align_storage_layout(r_dn_sp))),
+        "ple.weight": opened["ple.weight"],
+    }
+    with torch.device("meta"):
+        container = nn.Module()
+        experts = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
+        ple = nn.Embedding(16, hidden, dtype=torch.bfloat16)
+        container.experts = experts
+        container.ple = ple
+    loader = ModelLoader(
+        container,
+        weights,
+        store=host,
+        device=device,
+        offload_slices=(experts,),
+        offload_tables=(ple,),
+        max_active_slices=2,
+        resident_slices=(num_routed,),
+    )
+    return container, experts, loader
+
+
+@GPU
+def test_gpu_rebalance_uniform_noop_and_graph_preserve(tmp_path: Path) -> None:
+    """Single-tier uniform MoE short-circuits `rebalance()` as zero-alloc no-op keeping CUDA Graph valid."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(360)
+    hidden, inter = 256, 256
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+
+    u_ref = _MoeExperts(8, hidden, inter, dtype=torch.bfloat16)
+    u_ckpt = tmp_path / "uniform_rebal.safetensors"
+    save_file({k: v.detach().clone() for k, v in u_ref.state_dict().items()}, u_ckpt)
+    u_idx = SafetensorsIndex.open(u_ckpt)
+    with torch.device("meta"):
+        u_mod = _MoeExperts(8, hidden, inter, dtype=torch.bfloat16)
+    with ModelLoader(u_mod, u_idx, store=host, device=device, offload_slices=(u_mod,), max_active_slices=2) as u_ldr:
+        u_ldr.load(max_vram_bytes=(u_ldr.min_vram_bytes + u_ldr.full_vram_bytes) // 2)
+        u_ptr = int(u_mod.gate_up.data_ptr())
+        x_u = torch.randn((1, hidden), dtype=torch.bfloat16, device=device) * 0.1
+        ids_u = torch.tensor([[0, 3]], dtype=torch.int32, device=device)
+        w_u = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
+        out_u = torch.empty_like(x_u)
+        with torch.inference_mode():
+            out_u.copy_(_run_slice_moe(x_u, u_mod, u_ldr, ids_u, w_u))
+            torch.cuda.synchronize(device)
+            g_u = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_u):
+                out_u.copy_(_run_slice_moe(x_u, u_mod, u_ldr, ids_u, w_u))
+            g_bad = torch.cuda.CUDAGraph()
+            with pytest.raises(RuntimeError, match="during CUDA/HIP Graph capture"):
+                with torch.cuda.graph(g_bad):
+                    out_u.zero_()
+                    u_ldr.rebalance()
+            del g_bad
+            assert u_ldr.rebalance() is False
+            assert int(u_mod.gate_up.data_ptr()) == u_ptr
+            ids_u.copy_(torch.tensor([[5, 7]], dtype=torch.int32, device=device))
+            g_u.replay()
+            torch.cuda.synchronize(device)
+            u_ref_gpu = u_ref.to(device)
+            torch.testing.assert_close(
+                out_u, moe_ffn(x_u, u_ref_gpu.gate_up, u_ref_gpu.down, ids_u, w_u), rtol=2e-2, atol=2e-2
+            )
+            del g_u
+
+
+def _assert_rebalance_balanced_and_capture_guard(
+    mod: _MoeExperts,
+    loader: ModelLoader,
+    x1: torch.Tensor,
+    w_dec: torch.Tensor,
+    ids_4b: torch.Tensor,
+    ref_dec_4b: torch.Tensor,
+) -> None:
+    out_g = torch.empty_like(x1)
+    ptr_before = int(mod.gate_up.bitstreams.data_ptr())
+    out_g.copy_(_run_slice_moe(x1, mod, loader, ids_4b, w_dec))
+    torch.cuda.synchronize(x1.device)
+    g_keep = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_keep):
+        out_g.copy_(_run_slice_moe(x1, mod, loader, ids_4b, w_dec))
+    g_bad = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="during CUDA/HIP Graph capture"):
+        with torch.cuda.graph(g_bad):
+            out_g.zero_()
+            loader.rebalance()
+    del g_bad
+    _warm_slice_pairs(x1, mod, loader, w_dec, ((0, 1), (2, 3), (4, 5), (6, 7), (8, 9), (10, 11)), repeats=1)
+    assert loader.rebalance() is False
+    assert int(mod.gate_up.bitstreams.data_ptr()) == ptr_before
+    g_keep.replay()
+    torch.cuda.synchronize(x1.device)
+    assert torch.equal(out_g, ref_dec_4b)
+    del g_keep
+
+
+def _assert_rebalance_oom_cleanup(
+    mod: _MoeExperts,
+    loader: ModelLoader,
+    x1: torch.Tensor,
+    w_dec: torch.Tensor,
+    ids_4b: torch.Tensor,
+    ref_dec_4b: torch.Tensor,
+    mid_budget: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sl = loader._slice_loaders[0]
+    _warm_slice_pairs(x1, mod, loader, w_dec, ((1, 3), (5, 7), (9, 11)), repeats=40)
+    orig_alloc = sl._alloc_slabs
+    monkeypatch.setattr(
+        sl,
+        "_alloc_slabs",
+        lambda *a, **kw: (_ for _ in ()).throw(torch.OutOfMemoryError("injected OOM")),
+    )
+    with pytest.raises(torch.OutOfMemoryError, match="injected OOM"):
+        loader.rebalance()
+    monkeypatch.setattr(sl, "_alloc_slabs", orig_alloc)
+    assert not loader.is_loaded
+    assert loader.vram_bytes == 0
+    assert mod.gate_up.device.type == "meta"
+    assert mod.down.device.type == "meta"
+    loader.load(max_vram_bytes=mid_budget)
+    assert torch.equal(_run_slice_moe(x1, mod, loader, ids_4b, w_dec), ref_dec_4b)
+
+
+def _assert_rebalance_4b_continuity_and_graph(
+    mod: _MoeExperts,
+    loader: ModelLoader,
+    x: torch.Tensor,
+    weights_pair: tuple[torch.Tensor, torch.Tensor],
+    ids_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    refs_quad: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    num_routed: int,
+    after_4b: tuple[int, ...],
+) -> None:
+    w_dec, w_pre = weights_pair
+    ids_4b, ids_2b, ids_pre = ids_triple
+    ref_dec_4b, ref_dec_2b, ref_pre, ref_pre_abs = refs_quad
+    sl = loader._slice_loaders[0]
+    assert sl._state is not None
+    assert sl._state.offload is not None
+    dir_4b = sl._state.offload.directory
+    res_set = set(dir_4b.slot_to_item.cpu().tolist())
+    hot_resident = {1, 3, 5, 7, 9} & res_set
+    assert num_routed in res_set and len(hot_resident) == min(5, after_4b[1])
+    _run_slice_moe(x[:1], mod, loader, torch.tensor([[11, num_routed]], dtype=torch.int32, device=x.device), w_dec)
+    assert hot_resident.issubset(set(dir_4b.slot_to_item.cpu().tolist()))
+    ptr_after_4b = int(mod.gate_up.bitstreams.data_ptr())
+    assert loader.rebalance() is False
+    assert int(mod.gate_up.bitstreams.data_ptr()) == ptr_after_4b
+
+    assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_4b, w_dec), ref_dec_4b)
+    assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_2b, w_dec), ref_dec_2b)
+    got_pre = _run_slice_moe(x, mod, loader, ids_pre, w_pre)
+    assert bool(((got_pre.float() - ref_pre.float()).abs() <= 0.02 * ref_pre_abs + 1e-2).all())
+
+    g_post = torch.cuda.CUDAGraph()
+    out_post = torch.empty_like(x[:1])
+    out_post.copy_(_run_slice_moe(x[:1], mod, loader, ids_4b, w_dec))
+    torch.cuda.synchronize(x.device)
+    with torch.cuda.graph(g_post):
+        out_post.copy_(_run_slice_moe(x[:1], mod, loader, ids_4b, w_dec))
+    g_post.replay()
+    torch.cuda.synchronize(x.device)
+    assert torch.equal(out_post, ref_dec_4b)
+    del g_post
+
+
+@GPU
+def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end GPU mixed-bitrate `ModelLoader.rebalance()`: balanced no-op, bidirectional skew, graphs, OOM."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(365)
+    hidden, num_routed = 256, 12
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    _, mod, loader = _build_gpu_mixed_bitrate_fixture(tmp_path, host, device, num_routed=num_routed, hidden=hidden)
+
+    x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
+    w_dec = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
+    ids_4b = torch.tensor([[1, num_routed]], dtype=torch.int32, device=device)
+    ids_2b = torch.tensor([[0, num_routed]], dtype=torch.int32, device=device)
+    ids_pre = torch.tensor([[0, 1], [3, 5], [7, num_routed]], dtype=torch.int32, device=device)
+    w_pre = torch.full((3, 2), 0.5, dtype=torch.bfloat16, device=device)
+
+    loader.load(max_vram_bytes=None)
+    with torch.inference_mode():
+        ref_pre = _run_slice_moe(x, mod, loader, ids_pre, w_pre)
+        ref_pre_abs = sum(
+            _run_slice_moe(x, mod, loader, ids_pre[:, k : k + 1].contiguous(), w_pre[:, k : k + 1].contiguous())
+            .float()
+            .abs()
+            for k in range(2)
+        )
+        ref_dec_4b = _run_slice_moe(x[:1], mod, loader, ids_4b, w_dec)
+        ref_dec_2b = _run_slice_moe(x[:1], mod, loader, ids_2b, w_dec)
+
+    sl = loader._slice_loaders[0]
+    assert loader._table_loader is not None
+    mid_budget = offload_vram_bytes(sl._budget, (3, 3, 1)) + loader._table_loader.full_vram_bytes
+    loader.load(max_vram_bytes=mid_budget)
+    assert sl.current_tier_num_resident == (3, 3, 1) and loader._table_loader.num_resident_tables == 1
+    assert loader.vram_bytes <= mid_budget
+
+    with torch.inference_mode():
+        _assert_rebalance_balanced_and_capture_guard(mod, loader, x[:1], w_dec, ids_4b, ref_dec_4b)
+
+        _warm_slice_pairs(x[:1], mod, loader, w_dec, ((1, 3), (5, 7), (9, 1)), repeats=12)
+        assert loader.rebalance() is True
+        after_4b = sl.current_tier_num_resident
+        assert after_4b is not None and after_4b[1] > 3 and after_4b[0] < 3 and after_4b[2] == 1
+        assert loader.vram_bytes <= mid_budget
+
+        _assert_rebalance_4b_continuity_and_graph(
+            mod,
+            loader,
+            x,
+            (w_dec, w_pre),
+            (ids_4b, ids_2b, ids_pre),
+            (ref_dec_4b, ref_dec_2b, ref_pre, ref_pre_abs),
+            num_routed=num_routed,
+            after_4b=after_4b,
+        )
+
+        # Bidirectional shift: heat up 2-bit experts -> shifts slots back to tier 0.
+        _warm_slice_pairs(x[:1], mod, loader, w_dec, ((0, 2), (4, 6), (8, 10)), repeats=40)
+        assert loader.rebalance() is True
+        after_2b = sl.current_tier_num_resident
+        assert after_2b is not None and after_2b[0] > after_4b[0] and after_2b[1] < after_4b[1] and after_2b[2] == 1
+        assert loader.vram_bytes <= mid_budget
+        assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_2b, w_dec), ref_dec_2b)
+
+        _assert_rebalance_oom_cleanup(mod, loader, x[:1], w_dec, ids_4b, ref_dec_4b, mid_budget, monkeypatch)
+    loader.close()
+
+
+def _assert_multi_pool_outputs(
+    loader: ModelLoader,
+    mods: tuple[_MoeExperts, _MoeExperts],
+    x: torch.Tensor,
+    weights_pair: tuple[torch.Tensor, torch.Tensor],
+    ids_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    refs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+) -> None:
+    mod_a, mod_b = mods
+    w_dec, w_pre = weights_pair
+    ids_4b, ids_2b, ids_pre = ids_triple
+    ref_a_4b, ref_a_2b, ref_b_4b, ref_b_2b, ref_a_pre, ref_a_abs = refs
+    assert torch.equal(_run_slice_moe(x[:1], mod_a, loader, ids_4b, w_dec), ref_a_4b)
+    assert torch.equal(_run_slice_moe(x[:1], mod_a, loader, ids_2b, w_dec), ref_a_2b)
+    assert torch.equal(_run_slice_moe(x[:1], mod_b, loader, ids_4b, w_dec), ref_b_4b)
+    assert torch.equal(_run_slice_moe(x[:1], mod_b, loader, ids_2b, w_dec), ref_b_2b)
+    got_pre = _run_slice_moe(x, mod_a, loader, ids_pre, w_pre)
+    assert bool(((got_pre.float() - ref_a_pre.float()).abs() <= 0.02 * ref_a_abs + 1e-2).all())
+
+
+@GPU
+def test_gpu_rebalance_full_tier_scratch_shrink_reexpand_and_multi_pool() -> None:
+    """Verify live GPU full-tier saturation (scratch shrink -> re-expand) and multi-pool rebalance."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(370)
+    hidden, num_routed = 256, 12
+    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+
+    w_a = _make_mixed_bitrate_trellis_weights(num_routed, hidden=hidden, inter=256, widths_pattern=(64, 128), seed=371)
+    w_b = _make_mixed_bitrate_trellis_weights(num_routed, hidden=hidden, inter=512, widths_pattern=(64, 128), seed=375)
+    weights: dict[str, CheckpointValue] = {
+        **{f"a.{k}": v for k, v in w_a.items()},
+        **{f"b.{k}": v for k, v in w_b.items()},
+    }
+    with torch.device("meta"):
+        root = nn.Module()
+        mod_a = _MoeExperts(num_routed + 1, hidden, 256, dtype=torch.bfloat16)
+        mod_b = _MoeExperts(num_routed + 1, hidden, 512, dtype=torch.bfloat16)
+        root.a, root.b = mod_a, mod_b
+
+    with ModelLoader(
+        root,
+        weights,
+        store=host,
+        device=device,
+        offload_slices=(mod_a, mod_b),
+        max_active_slices=4,
+        resident_slices=(num_routed,),
+    ) as loader:
+        assert len(loader._slice_loaders) == 2
+        sl_a, sl_b = loader._slice_loaders
+        x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
+        w_dec, w_pre = (
+            torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device),
+            torch.full((3, 2), 0.5, dtype=torch.bfloat16, device=device),
+        )
+        ids_4b = torch.tensor([[1, num_routed]], dtype=torch.int32, device=device)
+        ids_2b = torch.tensor([[0, num_routed]], dtype=torch.int32, device=device)
+        ids_pre = torch.tensor([[0, 1], [2, 3], [5, num_routed]], dtype=torch.int32, device=device)
+
+        loader.load(max_vram_bytes=None)
+        with torch.inference_mode():
+            refs = (
+                _run_slice_moe(x[:1], mod_a, loader, ids_4b, w_dec),
+                _run_slice_moe(x[:1], mod_a, loader, ids_2b, w_dec),
+                _run_slice_moe(x[:1], mod_b, loader, ids_4b, w_dec),
+                _run_slice_moe(x[:1], mod_b, loader, ids_2b, w_dec),
+                _run_slice_moe(x, mod_a, loader, ids_pre, w_pre),
+                sum(
+                    _run_slice_moe(
+                        x, mod_a, loader, ids_pre[:, k : k + 1].contiguous(), w_pre[:, k : k + 1].contiguous()
+                    )
+                    .float()
+                    .abs()
+                    for k in range(2)
+                ),
+            )
+
+        budget = offload_vram_bytes(sl_a._budget, (3, 3, 1)) + offload_vram_bytes(sl_b._budget, (3, 3, 1))
+        loader.load(max_vram_bytes=budget)
+        assert sl_a._state is not None and sl_a._state.offload is not None
+        init_scratch_a = sl_a._state.offload.slab_transfer_bytes
+
+        with torch.inference_mode():
+            # Pool A saturates tier 1 (6/6 -> scratch shrinks from 4-bit to 2-bit); pool B shifts to tier 0.
+            _warm_slice_pairs(x[:1], mod_a, loader, w_dec, ((1, 3), (5, 7), (9, 11)), repeats=16)
+            _warm_slice_pairs(x[:1], mod_b, loader, w_dec, ((0, 2), (4, 6), (8, 10)), repeats=16)
+            assert loader.rebalance() is True and loader.vram_bytes <= budget
+            assert sl_a.current_tier_num_resident is not None and sl_a.current_tier_num_resident[1] == 6
+            assert sl_b.current_tier_num_resident is not None and sl_b.current_tier_num_resident[0] == 6
+            assert sl_a._state is not None and sl_a._state.offload is not None
+            assert sum(sl_a._state.offload.slab_transfer_bytes[1:]) < sum(init_scratch_a[1:])
+            item_tier_a = sl_a._state.offload.directory.item_tier
+            assert item_tier_a is not None
+            assert all(int(item_tier_a[e].item()) == -1 for e in (1, 3, 5, 7, 9, 11))
+            _assert_multi_pool_outputs(loader, (mod_a, mod_b), x, (w_dec, w_pre), (ids_4b, ids_2b, ids_pre), refs)
+
+            # Heat 2-bit experts on pool A -> tier 1 drops < 6 and scratch re-expands to 4-bit!
+            _warm_slice_pairs(x[:1], mod_a, loader, w_dec, ((0, 2), (4, 6), (8, 10)), repeats=40)
+            assert loader.rebalance() is True and loader.vram_bytes <= budget
+            assert sl_a.current_tier_num_resident is not None and sl_a.current_tier_num_resident[1] < 6
+            assert sl_a._state is not None and sl_a._state.offload is not None
+            assert sl_a._state.offload.slab_transfer_bytes == init_scratch_a
+            _assert_multi_pool_outputs(loader, (mod_a, mod_b), x, (w_dec, w_pre), (ids_4b, ids_2b, ids_pre), refs)
