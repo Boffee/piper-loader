@@ -159,7 +159,7 @@ class StateBuffer:
 class StateCache:
   def __enter__(self) -> Self
   def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None
-  def __init__(self, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, store: HostStore, max_active: int = 64, device: torch.device | str = 'cuda') -> None
+  def __init__(self, entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_entries: int, store: HostStore, max_active: int = 64, device: torch.device | str = 'cuda') -> None
   def allocate_buffer(self, num_entries: int = 1) -> StateBuffer
   def close(self) -> None
   def delete(self, ids: Sequence[int] | torch.Tensor) -> None
@@ -181,7 +181,7 @@ class StateCache:
   property slot_map -> torch.Tensor
   property views -> Mapping[str, torch.Tensor]
   property vram_bytes -> int
-  staticmethod entry_bytes_for(specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]]) -> int
+  staticmethod entry_bytes_for(entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]]) -> int
 class TableStats:
   def __init__(self, num_tables: int, num_resident_tables: int, num_streamed_tables: int, num_open_files: int, max_cached_rows: int, num_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_ops: int, deduped_rows: int) -> None
   field cache_evictions: int

@@ -34,6 +34,7 @@ from ._packing import (
 from ._staging import MailboxHandle, mailbox_max_items, mailbox_vram_bytes
 from .host_store import HostStore, resolve_device
 
+_INT32_MAX = (1 << 31) - 1
 _SAVE_BATCH_BYTES = 16 * 1024 * 1024
 
 
@@ -46,38 +47,37 @@ class _PackedLayout:
     entry_bytes: int
 
     @classmethod
-    def from_entry_specs(
-        cls, specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]]
-    ) -> tuple[int, Self]:
-        if not isinstance(specs, Mapping):
-            raise TypeError(f"specs must be a Mapping; got {type(specs).__name__}.")
-        if not specs:
-            raise ValueError("specs must contain at least one field.")
-        max_entries: int | None = None
+    def from_entry_fields(
+        cls, entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]]
+    ) -> Self:
+        if not isinstance(entry_fields, Mapping):
+            raise TypeError(
+                f"entry_fields must be a Mapping; got {type(entry_fields).__name__}."
+            )
+        if not entry_fields:
+            raise ValueError("entry_fields must contain at least one field.")
         fields: list[PackedField] = []
         offset = 0
-        for name, (raw_shape, dtype) in specs.items():
+        for name, field in entry_fields.items():
             if not isinstance(name, str) or not name:
                 raise ValueError(f"Field name must be a non-empty str; got {name!r}.")
+            if not isinstance(field, tuple) or len(field) != 2:
+                got = f"{len(field)}-tuple" if isinstance(field, tuple) else type(field).__name__
+                raise TypeError(f"Field {name!r} must be a (shape, dtype) 2-tuple; got {got}.")
+            raw_shape, dtype = field
+            if isinstance(raw_shape, (str, bytes, bytearray, memoryview)) or not isinstance(
+                raw_shape, Sequence
+            ):
+                raise TypeError(
+                    f"Field {name!r} shape must be a Sequence of positive ints; got {type(raw_shape).__name__}."
+                )
             if not isinstance(dtype, torch.dtype):
                 raise TypeError(f"Field {name!r} dtype must be a torch.dtype; got {dtype!r}.")
-            if not raw_shape:
-                raise ValueError(
-                    f"Spec field {name!r} must have leading max_entries dim; got shape=()."
-                )
-            lead = require_pos_int(raw_shape[0], f"Spec field {name!r} leading dim")
-            if max_entries is None:
-                max_entries = lead
-            elif lead != max_entries:
-                raise ValueError(
-                    f"Spec field {name!r} leading dim ({lead}) != expected max_entries ({max_entries})."
-                )
-            shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape[1:])
+            shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape)
             field_bytes = math.prod(shape) * dtype.itemsize
             fields.append(PackedField(name, dtype, shape, field_bytes, offset))
             offset = align_up(offset + field_bytes)
-        assert max_entries is not None
-        return max_entries, cls(tuple(fields), frozenset(f.name for f in fields), offset)
+        return cls(tuple(fields), frozenset(f.name for f in fields), offset)
 
     def make_views(self, buf_u8: torch.Tensor) -> Mapping[str, torch.Tensor]:
         return MappingProxyType({f.name: make_strided_view(buf_u8, f) for f in self.fields})
@@ -135,7 +135,7 @@ def _budget_bounds(max_entries: int, num_scratch: int, entry_bytes: int) -> tupl
 def _plan_resident_slots(
     *, max_entries: int, num_scratch: int, entry_bytes: int, max_vram_bytes: int
 ) -> int:
-    lo, hi, best_r = 0, max_entries - 1, 0
+    lo, hi, best_r = 0, max_entries - num_scratch, 0
     while lo <= hi:
         mid = (lo + hi) // 2
         needed = (mid + num_scratch) * entry_bytes + _slot_dir_bytes(
@@ -190,15 +190,19 @@ class StateCache:
 
     def __init__(
         self,
-        specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
+        entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
         *,
+        max_entries: int,
         store: HostStore,
         max_active: int = 64,
         device: torch.device | str = "cuda",
     ) -> None:
         if not isinstance(store, HostStore):
             raise TypeError(f"store must be a HostStore; got {type(store).__name__}.")
-        max_entries, layout = _PackedLayout.from_entry_specs(specs)
+        max_entries = require_pos_int(max_entries, "max_entries")
+        if max_entries > _INT32_MAX:
+            raise ValueError(f"max_entries must be <= {_INT32_MAX}; got {max_entries}.")
+        layout = _PackedLayout.from_entry_fields(entry_fields)
         num_scratch = min(require_pos_int(max_active, "max_active"), max_entries)
 
         self.store = store
@@ -220,10 +224,10 @@ class StateCache:
 
     @staticmethod
     def entry_bytes_for(
-        specs: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
+        entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
     ) -> int:
-        """Return exact 64B-aligned packed bytes per entry for `specs` without a `HostStore`."""
-        return _PackedLayout.from_entry_specs(specs)[1].entry_bytes
+        """Return exact 64B-aligned packed bytes per entry for `entry_fields` without a `HostStore`."""
+        return _PackedLayout.from_entry_fields(entry_fields).entry_bytes
 
     def _batch_entries(self) -> int:
         return max(1, _SAVE_BATCH_BYTES // self._layout.entry_bytes)
@@ -531,12 +535,17 @@ class StateCache:
         if isinstance(sources, StateBuffer):
             buf = sources.buffer
             if (
-                buf.device != self.device
+                not isinstance(buf, torch.Tensor)
+                or buf.device != self.device
                 or buf.dtype is not torch.uint8
                 or tuple(buf.shape) != expected
             ):
                 raise ValueError(f"StateBuffer.buffer must be uint8 {expected} on {self.device}.")
             return buf
+        if not isinstance(sources, Mapping):
+            raise TypeError(
+                f"sources must be a StateBuffer or Mapping[str, torch.Tensor]; got {type(sources).__name__}."
+            )
         if sources.keys() != self._layout.field_names:
             raise ValueError(
                 f"sources keys {sorted(sources)} != cache fields {sorted(self._layout.field_names)}."
@@ -545,6 +554,10 @@ class StateCache:
         dst_views = self._layout.make_views(buf)
         for f in self._layout.fields:
             src = sources[f.name]
+            if not isinstance(src, torch.Tensor):
+                raise TypeError(
+                    f"source field {f.name!r} must be a torch.Tensor; got {type(src).__name__}."
+                )
             if (
                 src.device != self.device
                 or src.dtype is not f.dtype
