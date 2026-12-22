@@ -386,7 +386,7 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
+    fn is_stream_complete(&self, stream: StreamHandle) -> Result<bool> {
         self.stream_queries.fetch_add(1, Ordering::Relaxed);
         let events = self.events.lock();
         let all_ready = events

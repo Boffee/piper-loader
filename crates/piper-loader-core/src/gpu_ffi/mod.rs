@@ -96,9 +96,9 @@ pub trait GpuRuntime: Send + Sync {
     fn event_synchronize(&self, event: EventHandle) -> Result<()>;
     fn stream_wait_event(&self, stream: StreamHandle, event: EventHandle) -> Result<()>;
     fn stream_synchronize(&self, stream: StreamHandle) -> Result<()>;
-    /// Non-blocking stream query (`Ok(true)` if complete, `Ok(false)` if still running).
+    /// Non-blocking stream completion check (`Ok(true)` if complete, `Ok(false)` if still running).
     /// On Windows WDDM, calling this flushes queued GPU command buffers to the scheduler.
-    fn stream_query(&self, stream: StreamHandle) -> Result<bool>;
+    fn is_stream_complete(&self, stream: StreamHandle) -> Result<bool>;
     fn is_stream_capturing(&self, stream: StreamHandle) -> Result<bool>;
     fn get_device(&self) -> Result<i32>;
     fn set_device(&self, device_id: i32) -> Result<()>;

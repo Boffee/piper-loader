@@ -19,18 +19,18 @@ from piper_loader import (
     PIPER_QUANT_FORMAT_VERSION,
     PIPER_QUANT_METADATA_KEY,
     CheckpointValue,
-    FileSlice,
+    FileTensor,
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     decode_checkpoint_quantization,
     encode_checkpoint_quantization,
     fold_quantized_checkpoint,
     lookup_rows,
     open_checkpoint,
-    prepare_quantized_export,
+    unfold_quantized_checkpoint,
     stack_checkpoint_values,
     stream_slices,
 )
@@ -128,7 +128,7 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
     with pytest.raises(ValueError, match="byte limit"):
         encode_checkpoint_quantization({huge_key: spec_i8})
     with pytest.raises(ValueError, match="byte limit"):
-        prepare_quantized_export({huge_key: q_int8})
+        unfold_quantized_checkpoint({huge_key: q_int8})
     # Deeply nested untrusted JSON always fails closed with ValueError (never raw RecursionError).
     with pytest.raises(ValueError, match=r"Invalid|must contain only"):
         decode_checkpoint_quantization('{"a":' * 50_000 + "1" + "}" * 50_000)
@@ -174,7 +174,7 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
             decode_checkpoint_quantization(payload)
 
 
-def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Path) -> None:
+def test_unfold_and_open_checkpoint_single_file_all_formats(tmp_path: Path) -> None:
     torch.manual_seed(13)
     norm_w = torch.randn((64,), dtype=torch.bfloat16)
     q_i8_static = ConvRotInt8Tensor.from_hp(
@@ -197,7 +197,7 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
         "mlp.up_proj.weight": q_tr_2d,
         "moe_tr.gate_up": q_tr_3d,
     }
-    flat, meta = prepare_quantized_export(state_in)
+    flat, meta = unfold_quantized_checkpoint(state_in)
     assert PIPER_QUANT_METADATA_KEY in meta
     assert "norm.weight" in flat and "attn.q_proj.weight.act_per_tensor_scale" in flat
     assert "moe_tr.gate_up.slot_offsets" in flat
@@ -207,27 +207,27 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
 
     for loaded in (open_checkpoint(ckpt), open_checkpoint(SafetensorsIndex.open(ckpt))):
         assert set(loaded.keys()) == set(state_in.keys())
-        assert isinstance(loaded["norm.weight"], FileSlice)
+        assert isinstance(loaded["norm.weight"], FileTensor)
         torch.testing.assert_close(loaded["norm.weight"].read_cpu(), norm_w)
 
         for key, orig in state_in.items():
             if key == "norm.weight":
                 continue
             spec = loaded[key]
-            assert isinstance(spec, QuantizedSpec)
-            assert spec.wrapper_type is type(orig)
+            assert isinstance(spec, QuantizedWeightSpec)
+            assert spec.weight_type is type(orig)
             assert spec.shape == tuple(orig.shape) and spec.dtype is orig.dtype
             orig_st, orig_meta = orig.as_storage()
             assert set(spec.storage.keys()) == set(orig_st.keys())
             assert dict(spec.metadata) == dict(orig_meta)
 
-    # Pure dense checkpoint produces empty metadata and passes through as FileSlices.
-    dense_flat, dense_meta = prepare_quantized_export({"w": norm_w})
+    # Pure dense checkpoint produces empty metadata and passes through as FileTensors.
+    dense_flat, dense_meta = unfold_quantized_checkpoint({"w": norm_w})
     assert dense_meta == {} and set(dense_flat.keys()) == {"w"}
     dense_ckpt = tmp_path / "dense.safetensors"
     save_file(dense_flat, dense_ckpt, metadata=dense_meta)
     dense_loaded = open_checkpoint(dense_ckpt)
-    assert list(dense_loaded.keys()) == ["w"] and isinstance(dense_loaded["w"], FileSlice)
+    assert list(dense_loaded.keys()) == ["w"] and isinstance(dense_loaded["w"], FileTensor)
 
     # Export collision (required + absent optional slots in both orders) & type guards.
     q_i8_dyn = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
@@ -243,11 +243,11 @@ def test_prepare_export_and_open_checkpoint_single_file_all_formats(tmp_path: Pa
         {"a.slot_offsets": torch.zeros((1,), dtype=torch.int64), "a": q_tr_2d},
     ):
         with pytest.raises(ValueError, match="collision"):
-            prepare_quantized_export(bad_export)
+            unfold_quantized_checkpoint(bad_export)
     with pytest.raises(TypeError, match=r"torch\.Tensor or QuantizedWeight"):
-        prepare_quantized_export({"a": "bad"})  # type: ignore[dict-item]
+        unfold_quantized_checkpoint({"a": "bad"})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="non-empty strings"):
-        prepare_quantized_export({"": norm_w})
+        unfold_quantized_checkpoint({"": norm_w})
 
 
 def test_open_checkpoint_sharded_per_shard_replicated_cross_shard_and_conflicts(tmp_path: Path) -> None:
@@ -259,8 +259,8 @@ def test_open_checkpoint_sharded_per_shard_replicated_cross_shard_and_conflicts(
     # 1. Per-shard headers (shard 0 has A, shard 1 has B, shard 2 is dense-only with no metadata).
     dir_per = tmp_path / "per_shard"
     dir_per.mkdir()
-    flat0, meta0 = prepare_quantized_export({"a.weight": q_a})
-    flat1, meta1 = prepare_quantized_export({"b.weight": q_b})
+    flat0, meta0 = unfold_quantized_checkpoint({"a.weight": q_a})
+    flat1, meta1 = unfold_quantized_checkpoint({"b.weight": q_b})
     idx_per = _write_sharded_checkpoint(
         dir_per,
         [
@@ -272,19 +272,19 @@ def test_open_checkpoint_sharded_per_shard_replicated_cross_shard_and_conflicts(
     opened_per = open_checkpoint(idx_per)
     assert set(opened_per.keys()) == {"a.weight", "b.weight", "norm.weight"}
     assert (
-        isinstance(opened_per["a.weight"], QuantizedSpec)
-        and opened_per["a.weight"].wrapper_type is ConvRotInt8Tensor
+        isinstance(opened_per["a.weight"], QuantizedWeightSpec)
+        and opened_per["a.weight"].weight_type is ConvRotInt8Tensor
     )
     assert (
-        isinstance(opened_per["b.weight"], QuantizedSpec)
-        and opened_per["b.weight"].wrapper_type is ConvRotTrellisTensor
+        isinstance(opened_per["b.weight"], QuantizedWeightSpec)
+        and opened_per["b.weight"].weight_type is ConvRotTrellisTensor
     )
-    assert isinstance(opened_per["norm.weight"], FileSlice)
+    assert isinstance(opened_per["norm.weight"], FileTensor)
 
     # 2. Replicated headers + storage slots split across shards.
     dir_cross = tmp_path / "cross_shard"
     dir_cross.mkdir()
-    all_flat, all_meta = prepare_quantized_export({"a.weight": q_a, "b.weight": q_b})
+    all_flat, all_meta = unfold_quantized_checkpoint({"a.weight": q_a, "b.weight": q_b})
     shard0_tensors = {
         "a.weight.qdata": all_flat["a.weight.qdata"],
         "b.weight.bitstreams": all_flat["b.weight.bitstreams"],
@@ -304,8 +304,8 @@ def test_open_checkpoint_sharded_per_shard_replicated_cross_shard_and_conflicts(
     )
     opened_cross = open_checkpoint(idx_cross)
     assert set(opened_cross.keys()) == {"a.weight", "b.weight"}
-    assert isinstance(opened_cross["a.weight"], QuantizedSpec) and opened_cross["a.weight"].shape == (64, 64)
-    assert isinstance(opened_cross["b.weight"], QuantizedSpec) and opened_cross["b.weight"].shape == (64, 256)
+    assert isinstance(opened_cross["a.weight"], QuantizedWeightSpec) and opened_cross["a.weight"].shape == (64, 64)
+    assert isinstance(opened_cross["b.weight"], QuantizedWeightSpec) and opened_cross["b.weight"].shape == (64, 256)
 
     # 3. Conflicting metadata for the same weight key across shards must fail closed.
     dir_conflict = tmp_path / "conflict"
@@ -349,7 +349,7 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
     torch.manual_seed(23)
     q_i8 = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
     q_tr = _make_2d_trellis(out_features=64, in_features=256, seed=24)
-    flat, meta = prepare_quantized_export({"a.w": q_i8, "b.w": q_tr})
+    flat, meta = unfold_quantized_checkpoint({"a.w": q_i8, "b.w": q_tr})
     specs = decode_checkpoint_quantization(meta[PIPER_QUANT_METADATA_KEY])
 
     # Missing required slot fails closed.
@@ -375,8 +375,8 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
     idx = SafetensorsIndex.open(ckpt)
     ckpt.unlink()
     folded = open_checkpoint(idx)
-    assert isinstance(folded["a.w"], QuantizedSpec) and folded["a.w"].shape == (64, 64)
-    assert isinstance(folded["b.w"], QuantizedSpec) and folded["b.w"].shape == (64, 256)
+    assert isinstance(folded["a.w"], QuantizedWeightSpec) and folded["a.w"].shape == (64, 64)
+    assert isinstance(folded["b.w"], QuantizedWeightSpec) and folded["b.w"].shape == (64, 256)
 
 
 def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path: Path) -> None:
@@ -402,12 +402,12 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
                 dict(tr_experts[e][proj].metadata),
             )
 
-    flat, meta = prepare_quantized_export(export_state)
+    flat, meta = unfold_quantized_checkpoint(export_state)
     ckpt = tmp_path / "e2e_v3.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
 
-    # 1. ModelLoader consumes folded dense + INT8 + Trellis QuantizedSpecs directly.
+    # 1. ModelLoader consumes folded dense + INT8 + Trellis QuantizedWeightSpecs directly.
     class _MiniModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -456,7 +456,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
 
 @GPU
 def test_gpu_export_open_checkpoint_slice_loader_moe_ffn_bit_exact(tmp_path: Path) -> None:
-    """End-to-end prepare_quantized_export -> open_checkpoint -> ModelLoader(offload_slices) -> moe_ffn."""
+    """End-to-end unfold_quantized_checkpoint -> open_checkpoint -> ModelLoader(offload_slices) -> moe_ffn."""
     device = torch.device("cuda:0")
     torch.manual_seed(43)
     num_e, hidden, inter = 4, 256, 256
@@ -480,7 +480,7 @@ def test_gpu_export_open_checkpoint_slice_loader_moe_ffn_bit_exact(tmp_path: Pat
                 dict(tr_exps[e][proj].metadata),
             )
 
-    flat, meta = prepare_quantized_export(export_state)
+    flat, meta = unfold_quantized_checkpoint(export_state)
     ckpt = tmp_path / "gpu_moe_v3.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
@@ -515,7 +515,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
     q_3d, _, _ = _make_uniform_trellis_experts(
         3, hidden_size=256, intermediate_size=256, block_size=256, group_size=64, bytes_per_block=80, seed=52
     )
-    flat, meta = prepare_quantized_export({"lin.weight": q_2d, "moe.gate_up": q_3d})
+    flat, meta = unfold_quantized_checkpoint({"lin.weight": q_2d, "moe.gate_up": q_3d})
 
     assert set(flat.keys()) == {
         "lin.weight.bitstreams",
@@ -538,8 +538,8 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
     idx = SafetensorsIndex.open(ckpt)
     opened = open_checkpoint(idx)
     lin_spec, moe_spec = opened["lin.weight"], opened["moe.gate_up"]
-    assert isinstance(lin_spec, QuantizedSpec) and lin_spec.shape == (32, 512)
-    assert isinstance(moe_spec, QuantizedSpec) and moe_spec.shape == (3, 512, 256)
+    assert isinstance(lin_spec, QuantizedWeightSpec) and lin_spec.shape == (32, 512)
+    assert isinstance(moe_spec, QuantizedWeightSpec) and moe_spec.shape == (3, 512, 256)
     assert "row_offsets" not in lin_spec.storage
     assert "row_offsets" not in moe_spec.storage and "slot_offsets" not in moe_spec.storage
 
@@ -573,7 +573,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
     # Zero-disk-I/O slicing proof: unlinking file after open still supports open_checkpoint + narrow + split.
     ckpt.unlink()
     zero_spec = open_checkpoint(idx)["lin.weight"]
-    assert isinstance(zero_spec, QuantizedSpec)
+    assert isinstance(zero_spec, QuantizedWeightSpec)
     assert zero_spec.narrow(0, 8, 16).shape == (16, 512) and zero_spec.narrow(1, 256, 256).shape == (32, 256)
     assert tuple(p.shape for p in zero_spec.split([12, 20], dim=0)) == ((12, 512), (20, 512))
 
@@ -581,7 +581,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
 def test_uniform_trellis_fold_rejects_1d_bitstreams_without_row_offsets() -> None:
     """Folding uniform Trellis fails closed if 1-D ragged bitstreams omit `row_offsets`."""
     q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=53)
-    flat, meta = prepare_quantized_export({"lin.weight": q_2d})
+    flat, meta = unfold_quantized_checkpoint({"lin.weight": q_2d})
     decoded_specs = decode_checkpoint_quantization(meta[PIPER_QUANT_METADATA_KEY])
     with pytest.raises(ValueError, match="2-D uint8 tensor"):
         fold_quantized_checkpoint(
@@ -605,14 +605,14 @@ def _run_slice_moe_ffn(
 
 def _assert_uniform_trellis_linear_parity(
     q_lin: ConvRotTrellisTensor,
-    lin_spec: QuantizedSpec,
+    lin_spec: QuantizedWeightSpec,
     host: HostStore,
     device: torch.device,
 ) -> None:
     x_lin = torch.randn((4, 256), dtype=torch.bfloat16, device=device)
     lin_ref = torch.nn.functional.linear(x_lin, q_lin.to(device))
-    lin_transcode_spec = QuantizedSpec(
-        wrapper_type=lin_spec.wrapper_type,
+    lin_transcode_spec = QuantizedWeightSpec(
+        weight_type=lin_spec.weight_type,
         storage=lin_spec.storage,
         metadata=lin_spec.metadata,
         active_type=ConvRotInt8Tensor,
@@ -650,7 +650,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
         "lin.weight": q_lin,
         **{f"moe.e{e}.{p}": u_exps[e][p] for e in range(num_e) for p in ("gate_up", "down")},
     }
-    flat, meta = prepare_quantized_export(export_state)
+    flat, meta = unfold_quantized_checkpoint(export_state)
     assert all("row_offsets" not in k and "slot_offsets" not in k for k in flat)
     ckpt = tmp_path / "gpu_uniform_trellis.safetensors"
     save_file(flat, ckpt, metadata=meta)
@@ -658,7 +658,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
     host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     lin_spec = opened["lin.weight"]
-    assert isinstance(lin_spec, QuantizedSpec)
+    assert isinstance(lin_spec, QuantizedWeightSpec)
     _assert_uniform_trellis_linear_parity(q_lin, lin_spec, host, device)
 
     # 2. ModelLoader(offload_slices=...) uniform Trellis: single fixed slab, full-VRAM & offloaded waves.
@@ -701,8 +701,8 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
 def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> None:
     w0 = _make_uniform_trellis(rows=64, cols=128, block_size=128, group_size=64, bytes_per_block=80, seed=41)
     w1 = _make_uniform_trellis(rows=64, cols=128, block_size=128, group_size=64, bytes_per_block=80, seed=42)
-    flat0, hdr0 = prepare_quantized_export({"emb.shard_0.weight": w0})
-    flat1, hdr1 = prepare_quantized_export({"emb.shard_1.weight": w1})
+    flat0, hdr0 = unfold_quantized_checkpoint({"emb.shard_0.weight": w0})
+    flat1, hdr1 = unfold_quantized_checkpoint({"emb.shard_1.weight": w1})
     index_path = _write_sharded_checkpoint(
         tmp_path,
         [("shard_0.safetensors", flat0, hdr0), ("shard_1.safetensors", flat1, hdr1)],
@@ -710,16 +710,16 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
 
     ckpt = open_checkpoint(index_path)
     specs = [ckpt["emb.shard_0.weight"], ckpt["emb.shard_1.weight"]]
-    bs_slices: list[FileSlice] = []
+    bs_slices: list[FileTensor] = []
     for sp in specs:
-        assert isinstance(sp, QuantizedSpec) and sp.wrapper_type is ConvRotTrellisTensor
+        assert isinstance(sp, QuantizedWeightSpec) and sp.weight_type is ConvRotTrellisTensor
         assert sp.shape == (64, 128) and "row_offsets" not in sp.storage and "slot_offsets" not in sp.storage
         bs_sl = sp.storage["bitstreams"]
-        assert isinstance(bs_sl, FileSlice) and bs_sl.shape == (64, 80)
+        assert isinstance(bs_sl, FileTensor) and bs_sl.shape == (64, 80)
         bs_slices.append(bs_sl)
 
     s0, s1 = specs
-    assert isinstance(s0, QuantizedSpec) and isinstance(s1, QuantizedSpec)
+    assert isinstance(s0, QuantizedWeightSpec) and isinstance(s1, QuantizedWeightSpec)
     all_bscales = torch.cat([s0.storage["block_scales"].read_cpu(), s1.storage["block_scales"].read_cpu()], dim=0)
     all_scales = torch.cat([s0.storage["scale"].read_cpu(), s1.storage["scale"].read_cpu()], dim=0)
     ref_bs = torch.cat([w0.as_storage()[0]["bitstreams"], w1.as_storage()[0]["bitstreams"]], dim=0)
@@ -732,7 +732,7 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
     )
 
     rt = GpuRuntime.fake()
-    cat_bs = FileSlice.cat(bs_slices, dim=0)
+    cat_bs = FileTensor.cat(bs_slices, dim=0)
     for direct_io in (True, False):
         host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0, direct_io=direct_io)
         with torch.device("meta"):

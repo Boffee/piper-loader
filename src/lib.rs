@@ -18,7 +18,7 @@ use crate::guards::{PyDeviceSyncGuard, PyEntryGuard};
 use crate::host_store::{PyHostStateMap, PyHostStore};
 use crate::mailbox::PyMailboxStager;
 use crate::row_store::PyRowStore;
-use crate::safetensors::{PyFileSlice, PySafetensorsIndex, PySliceIdentity};
+use crate::safetensors::{PyFileTensor, PyFileTensorIdentity, PySafetensorsIndex};
 
 create_exception!(piper_loader._core, CheckpointError, PyRuntimeError);
 
@@ -93,8 +93,8 @@ fn default_ram_budgets() -> (usize, usize) {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CheckpointError", m.py().get_type::<CheckpointError>())?;
     m.add_function(wrap_pyfunction!(default_ram_budgets, m)?)?;
-    m.add_class::<PySliceIdentity>()?;
-    m.add_class::<PyFileSlice>()?;
+    m.add_class::<PyFileTensorIdentity>()?;
+    m.add_class::<PyFileTensor>()?;
     m.add_class::<PySafetensorsIndex>()?;
     m.add_class::<PyGpuRuntime>()?;
     m.add_class::<PyMappedHostBuffer>()?;

@@ -79,9 +79,9 @@ impl PyGpuRuntime {
             .map_err(to_py_err)
     }
 
-    fn stream_query(&self, stream: usize) -> PyResult<bool> {
+    fn is_stream_complete(&self, stream: usize) -> PyResult<bool> {
         self.inner
-            .stream_query(StreamHandle(stream))
+            .is_stream_complete(StreamHandle(stream))
             .map_err(to_py_err)
     }
 

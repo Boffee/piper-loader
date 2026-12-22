@@ -10,21 +10,21 @@ use crate::error::{LoaderError, Result};
 
 /// Handle-free byte-layout descriptor pointing into one or more indexed checkpoint files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FileSlice {
+pub struct FileTensor {
     pub segments: Arc<[FileSegment]>,
     pub nbytes: u64,
     pub dtype: DType,
     pub shape: Vec<usize>,
 }
 
-impl FileSlice {
+impl FileTensor {
     fn first_segment(&self) -> Result<&FileSegment> {
         self.segments
             .first()
-            .ok_or_else(|| LoaderError::InvalidArgument("empty FileSlice segments".into()))
+            .ok_or_else(|| LoaderError::InvalidArgument("empty FileTensor segments".into()))
     }
 
-    /// Starting byte offset of this slice's first span.
+    /// Starting byte offset of this tensor's first span.
     #[must_use]
     pub fn offset(&self) -> u64 {
         self.segments
@@ -32,13 +32,13 @@ impl FileSlice {
             .map_or(0, |seg| seg.layout.first_offset())
     }
 
-    /// Whether this slice maps to a single contiguous byte range in one file.
+    /// Whether this tensor maps to a single contiguous byte range in one file.
     #[must_use]
     pub fn is_contiguous(&self) -> bool {
         matches!(self.segments.as_ref(), [only] if only.layout.is_contiguous())
     }
 
-    /// Unique backing file paths referenced by this slice in segment order.
+    /// Unique backing file paths referenced by this tensor in segment order.
     #[must_use]
     pub fn files(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = Vec::with_capacity(self.segments.len());
@@ -80,17 +80,17 @@ impl FileSlice {
         ))
     }
 
-    /// Zero-read concatenation of slices along `dim=0` across one or more checkpoint files.
-    pub fn cat(parts: &[&FileSlice], dim: isize) -> Result<Self> {
+    /// Zero-read concatenation of tensors along `dim=0` across one or more checkpoint files.
+    pub fn cat(parts: &[&FileTensor], dim: isize) -> Result<Self> {
         let Some(&first) = parts.first() else {
             return Err(LoaderError::InvalidArgument(
-                "FileSlice::cat requires a non-empty sequence of slices".into(),
+                "FileTensor::cat requires a non-empty sequence of tensors".into(),
             ));
         };
         let d = normalize_dim(dim, first.shape.len())?;
         if d != 0 {
             return Err(LoaderError::InvalidArgument(format!(
-                "FileSlice::cat only supports dim=0; got dim={dim}"
+                "FileTensor::cat only supports dim=0; got dim={dim}"
             )));
         }
         let first_seg = first.first_segment()?;
@@ -101,19 +101,19 @@ impl FileSlice {
         for (idx, &sl) in parts.iter().enumerate() {
             if sl.dtype != first.dtype {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "FileSlice::cat entry {idx} dtype {:?} != entry 0 dtype {:?}",
+                    "FileTensor::cat entry {idx} dtype {:?} != entry 0 dtype {:?}",
                     sl.dtype, first.dtype
                 )));
             }
             if sl.shape.len() != first.shape.len() || sl.shape[1..] != *tail {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "FileSlice::cat entry {idx} shape {:?} incompatible with entry 0 shape {:?}",
+                    "FileTensor::cat entry {idx} shape {:?} incompatible with entry 0 shape {:?}",
                     sl.shape, first.shape
                 )));
             }
             if sl.segments.is_empty() {
                 return Err(LoaderError::InvalidArgument(
-                    "empty FileSlice segments".into(),
+                    "empty FileTensor segments".into(),
                 ));
             }
             total_dim0 = total_dim0.checked_add(sl.shape[0]).ok_or_else(|| {

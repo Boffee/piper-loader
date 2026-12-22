@@ -1,11 +1,11 @@
 //! Stateful property tests for Tier-1 `piper-loader-core` public state machines:
-//! - `FileSlice` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
+//! - `FileTensor` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
 //! - `HostStore` pinned/pageable eviction, promotion, mutable non-discardable state, budget resizing, `clear_idle`, and `unregister`
 
 use std::sync::Arc;
 
 use piper_loader_core::{
-    DType, EntryBacking, EntryId, FakeGpuRuntime, FileFingerprint, FileSegment, FileSlice,
+    DType, EntryBacking, EntryId, FakeGpuRuntime, FileFingerprint, FileSegment, FileTensor,
     GpuRuntime, HostStateMap, HostStore, HostStoreConfig, LoaderError, SliceLayout, StreamHandle,
 };
 use proptest::prelude::*;
@@ -29,7 +29,7 @@ fn proptest_cfg(normal_cases: u32, miri_cases: u32) -> ProptestConfig {
 }
 
 // ============================================================================
-// 1. FileSlice / SliceLayout chained slicing & reshape oracle
+// 1. FileTensor / SliceLayout chained slicing & reshape oracle
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -150,7 +150,7 @@ fn materialize_single_layout(file_buf: &[u8], layout: &SliceLayout, nbytes: usiz
     }
 }
 
-fn materialize_slice(file_bufs: &[Vec<u8>], slice: &FileSlice) -> Vec<u8> {
+fn materialize_slice(file_bufs: &[Vec<u8>], slice: &FileTensor) -> Vec<u8> {
     let mut out = Vec::with_capacity(slice.nbytes as usize);
     for seg in slice.segments.iter() {
         let fidx = seg.fp.identity_lo as usize;
@@ -210,7 +210,7 @@ fn make_split_sizes(dim_size: usize, cuts: &[usize]) -> Vec<usize> {
 }
 
 fn apply_slice_op(
-    cur_slice: &mut FileSlice,
+    cur_slice: &mut FileTensor,
     cur_data: &mut Vec<u8>,
     cur_shape: &mut Vec<usize>,
     op: &SliceOp,
@@ -780,7 +780,7 @@ proptest! {
             identity_hi: 1,
             identity_lo: 0,
         });
-        let mut cur_slice = FileSlice {
+        let mut cur_slice = FileTensor {
             segments: Arc::from([FileSegment {
                 fp,
                 layout: SliceLayout::Contiguous {
@@ -836,7 +836,7 @@ proptest! {
             let mut sh = Vec::with_capacity(1 + tail.len());
             sh.push(r);
             sh.extend_from_slice(&tail);
-            part_slices.push(FileSlice {
+            part_slices.push(FileTensor {
                 segments: Arc::from([FileSegment {
                     fp,
                     layout: SliceLayout::Contiguous { offset: base as u64 },
@@ -848,8 +848,8 @@ proptest! {
             });
             file_bufs.push(buf);
         }
-        let cat_inputs: Vec<&FileSlice> = part_slices.iter().collect();
-        let mut cur_slice = FileSlice::cat(&cat_inputs, 0).unwrap();
+        let cat_inputs: Vec<&FileTensor> = part_slices.iter().collect();
+        let mut cur_slice = FileTensor::cat(&cat_inputs, 0).unwrap();
         let mut cur_shape = cur_slice.shape.clone();
 
         for op in &ops {

@@ -10,7 +10,7 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 
 from ._packing import require_bool, require_finite_float
-from .checkpoint import CheckpointValue, FileSlice, QuantizedSpec, WeightSource
+from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, WeightSource
 
 AdapterStrength = float | Mapping[str, float]
 
@@ -67,7 +67,7 @@ def _read_scalar_float(src: WeightSource) -> float:
     shape = tuple(src.shape)
     if math.prod(shape) != 1:
         raise ValueError(f"LoRA .alpha must be a 1-element scalar; got shape {shape}.")
-    t = src.read_cpu(max_bytes=_MAX_SCALAR_BYTES) if isinstance(src, FileSlice) else src
+    t = src.read_cpu(max_bytes=_MAX_SCALAR_BYTES) if isinstance(src, FileTensor) else src
     val = float(t.item())
     if not math.isfinite(val):
         raise ValueError(f"LoRA .alpha must be finite; got {val!r}.")
@@ -93,13 +93,13 @@ def _parse_deltas(
     for key, val in deltas.items():
         if not isinstance(key, str) or not key:
             raise ValueError(f"Adapter delta keys must be non-empty strings; got {key!r}.")
-        if isinstance(val, (QuantizedSpec, QuantizedWeight)):
+        if isinstance(val, (QuantizedWeightSpec, QuantizedWeight)):
             raise ValueError(
                 f"Additive adapter entry {key!r} cannot be quantized; pass quantized weights via values=."
             )
-        if not isinstance(val, (FileSlice, torch.Tensor)):
+        if not isinstance(val, (FileTensor, torch.Tensor)):
             raise TypeError(
-                f"Adapter delta {key!r} must be a Tensor or FileSlice; got {type(val).__name__}."
+                f"Adapter delta {key!r} must be a Tensor or FileTensor; got {type(val).__name__}."
             )
         if key.endswith(_LORA_A_SUFFIX):
             lora_a_map[key[: -len(_LORA_A_SUFFIX)] + ".weight"] = val
@@ -131,12 +131,12 @@ def _parse_values(
         if key in delta_map:
             raise ValueError(f"Adapter target {key!r} cannot appear in both deltas and values.")
         if isinstance(val, QuantizedWeight):
-            value_map[key] = QuantizedSpec.from_weight(val)
-        elif isinstance(val, (FileSlice, QuantizedSpec, torch.Tensor)):
+            value_map[key] = QuantizedWeightSpec.from_weight(val)
+        elif isinstance(val, (FileTensor, QuantizedWeightSpec, torch.Tensor)):
             value_map[key] = val
         else:
             raise TypeError(
-                f"Adapter value {key!r} must be a Tensor, FileSlice, or QuantizedSpec; "
+                f"Adapter value {key!r} must be a Tensor, FileTensor, or QuantizedWeightSpec; "
                 f"got {type(val).__name__}."
             )
     return value_map

@@ -621,7 +621,7 @@ class BlockStreamer:
         with device_ctx(self.device):
             copy_s = self._streams.copy_handle()
             for next_block in next_blocks:
-                key = (next_block.block_id, plan.epoch)
+                key = (next_block.block_id, plan.version)
                 buf = self._claim_buffer_for_prefetch(next_block, key, protected=protected)
                 if buf is None:
                     continue
@@ -716,7 +716,7 @@ class BlockStreamer:
             if block is None:
                 self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
             else:
-                key = (block.block_id, plan.epoch)
+                key = (block.block_id, plan.version)
                 buf, is_hit = self._claim_buffer_for_enter(block, key)
                 if is_hit:
                     try:

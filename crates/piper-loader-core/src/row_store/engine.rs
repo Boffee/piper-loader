@@ -8,7 +8,7 @@ use crate::async_page_io::{AsyncPageReader, MissTask, OpenedShardFile, plan_read
 use crate::direct_io::check_disjoint_ranges;
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
-use crate::safetensors::{FileFingerprint, FileSlice, SliceLayout};
+use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout};
 
 const STACK_DEDUP_LIMIT: usize = 32;
 pub(super) const MAX_FIELDS: usize = 64;
@@ -362,7 +362,7 @@ pub(super) struct ParsedField {
 }
 
 pub(super) fn parse_field_slice(
-    slice: &FileSlice,
+    slice: &FileTensor,
     direct_io: bool,
     file_map: &mut HashMap<FileFingerprint, u32>,
     opened_files: &mut Vec<OpenedShardFile>,

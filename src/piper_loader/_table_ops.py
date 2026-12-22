@@ -18,7 +18,7 @@ from . import _core
 from ._packing import ParamTarget, align_up, packed_field_offsets
 from ._quantized import RegisteredQuantized
 from ._staging import MailboxHandle, StreamPair, device_ctx
-from .checkpoint import FileSlice, QuantizedSpec, _read_bounded_cpu_slot
+from .checkpoint import FileTensor, QuantizedWeightSpec, _read_bounded_cpu_slot
 from .host_store import _tensor_to_bytes
 
 _INT32_MAX = (1 << 31) - 1
@@ -56,7 +56,7 @@ class _QuantizedFieldLayout:
 
 @dataclass(frozen=True)
 class _QuantizedTableLayout:
-    wrapper_type: type[QuantizedWeight]
+    weight_type: type[QuantizedWeight]
     metadata: Mapping[str, object]
     fields: tuple[_QuantizedFieldLayout, ...]
     shared_cpu: Mapping[str, torch.Tensor]
@@ -77,7 +77,7 @@ class TableEntry:
     full_vram_bytes: int
     shared_vram_bytes: int
     layout_key: tuple[object, ...]
-    src: FileSlice | QuantizedSpec
+    src: FileTensor | QuantizedWeightSpec
     quant: _QuantizedTableLayout | None
     resident_entry_id: int | None = None
     resident_reg: RegisteredQuantized | None = None
@@ -132,15 +132,15 @@ def normalize_cpu_ids_flat(ids: torch.Tensor) -> torch.Tensor:
 
 
 def _inspect_quantized_table(
-    spec: QuantizedSpec,
-) -> tuple[list[_QuantizedFieldLayout], list[_core.FileSlice], dict[str, torch.Tensor], dict[str, object]]:
+    spec: QuantizedWeightSpec,
+) -> tuple[list[_QuantizedFieldLayout], list[_core.FileTensor], dict[str, torch.Tensor], dict[str, object]]:
     if spec.needs_transcode:
         raise ValueError(
-            f"QuantizedSpec specifies active_type={spec.resolved_active_type.__name__} != "
-            f"wrapper_type={spec.wrapper_type.__name__}; offload_tables wraps weights zero-copy."
+            f"QuantizedWeightSpec specifies active_type={spec.resolved_active_type.__name__} != "
+            f"weight_type={spec.weight_type.__name__}; offload_tables wraps weights zero-copy."
         )
     if spec.ndim < 1 or spec.shape[0] <= 0:
-        raise ValueError(f"QuantizedSpec tables must have ndim >= 1 and >= 1 row; got shape {spec.shape}.")
+        raise ValueError(f"QuantizedWeightSpec tables must have ndim >= 1 and >= 1 row; got shape {spec.shape}.")
     num_rows = int(spec.shape[0])
     shell = spec.to_meta()
     cpu_slots = spec._validate_cpu_slots()
@@ -149,40 +149,40 @@ def _inspect_quantized_table(
     if plan1 is not None and (
         plan1.slots.keys() != plan0.slots.keys() or dict(plan1.metadata) != dict(plan0.metadata)
     ):
-        raise ValueError("offload_tables only supports fixed-row QuantizedSpec with uniform metadata.")
+        raise ValueError("offload_tables only supports fixed-row QuantizedWeightSpec with uniform metadata.")
 
     fields: list[_QuantizedFieldLayout] = []
-    raw_fields: list[_core.FileSlice] = []
+    raw_fields: list[_core.FileTensor] = []
     shared: dict[str, torch.Tensor] = {}
     for slot_name, span0 in plan0.slots.items():
         if slot_name not in spec.storage:
             raise RuntimeError(
-                f"{spec.wrapper_type.__name__} row_slice_plan referenced unknown slot {slot_name!r}."
+                f"{spec.weight_type.__name__} row_slice_plan referenced unknown slot {slot_name!r}."
             )
         src = spec.storage[slot_name]
         if span0 is None:
             if plan1 is not None and plan1.slots.get(slot_name) is not None:
-                raise ValueError(f"QuantizedSpec slot {slot_name!r} has non-uniform shared slice plan.")
+                raise ValueError(f"QuantizedWeightSpec slot {slot_name!r} has non-uniform shared slice plan.")
             shared[slot_name] = _read_bounded_cpu_slot(src, slot_name)
             continue
         if not isinstance(span0, SlotSpan) or span0.offset != 0 or not span0.shape or span0.shape[0] != 1:
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedSpec (slot {slot_name!r} is not fixed-row)."
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} is not fixed-row)."
             )
         slot_row_shape = tuple(int(d) for d in span0.shape[1:])
         slot_row_elems = math.prod(slot_row_shape)
         if plan1 is not None and plan1.slots.get(slot_name) != SlotSpan(slot_row_elems, span0.shape):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedSpec (slot {slot_name!r} has variable stride)."
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} has variable stride)."
             )
-        if not isinstance(src, FileSlice):
+        if not isinstance(src, FileTensor):
             raise ValueError(
-                f"offload_tables requires disk-backed FileSlice for per-row slot {slot_name!r}; "
+                f"offload_tables requires disk-backed FileTensor for per-row slot {slot_name!r}; "
                 f"got {type(src).__name__}."
             )
         if tuple(src.shape) != (num_rows, *slot_row_shape):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedSpec (slot {slot_name!r} shape "
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} shape "
                 f"{tuple(src.shape)} != expected {(num_rows, *slot_row_shape)})."
             )
         fields.append(
@@ -195,7 +195,7 @@ def _inspect_quantized_table(
         )
         raw_fields.append(src._raw)
     if not fields:
-        raise ValueError("QuantizedSpec must have at least one per-row storage slot.")
+        raise ValueError("QuantizedWeightSpec must have at least one per-row storage slot.")
     return fields, raw_fields, shared, dict(plan0.metadata)
 
 
@@ -272,9 +272,9 @@ def build_table_entry(
     full_name: str,
     targets: tuple[ParamTarget, ...],
     placeholder: torch.Tensor,
-    src: FileSlice | QuantizedSpec,
-) -> tuple[TableEntry, list[_core.FileSlice]]:
-    if isinstance(src, QuantizedSpec):
+    src: FileTensor | QuantizedWeightSpec,
+) -> tuple[TableEntry, list[_core.FileTensor]]:
+    if isinstance(src, QuantizedWeightSpec):
         q_fields, q_raw_fields, shared_cpu, meta0 = _inspect_quantized_table(src)
         with torch.inference_mode(False):
             shared_clean = {
@@ -282,7 +282,7 @@ def build_table_entry(
             }
         shared_bytes = sum(int(v.nbytes) for v in shared_clean.values())
         q_layout: _QuantizedTableLayout | None = _QuantizedTableLayout(
-            wrapper_type=src.wrapper_type,
+            weight_type=src.weight_type,
             metadata=MappingProxyType(meta0),
             fields=tuple(q_fields),
             shared_cpu=MappingProxyType(shared_clean),
@@ -296,7 +296,7 @@ def build_table_entry(
         )
         layout_key: tuple[object, ...] = (
             "quant",
-            src.wrapper_type,
+            src.weight_type,
             tuple((f.name, str(f.dtype), f.row_shape) for f in q_fields),
             tuple(sorted((k, repr(v)) for k, v in meta0.items())),
             _shared_layout_signature(shared_clean),
@@ -305,7 +305,7 @@ def build_table_entry(
         dtype = src.dtype
     else:
         if src.ndim < 1:
-            raise ValueError(f"offload_tables slice {full_name!r} must have ndim >= 1.")
+            raise ValueError(f"offload_tables tensor {full_name!r} must have ndim >= 1.")
         q_layout = None
         shared_bytes = 0
         logical_shape = tuple(int(d) for d in src.shape)
@@ -385,7 +385,7 @@ def alloc_table_buffer(device: torch.device, entry: TableEntry, num_rows: int) -
                 entry.shared_dev if entry.shared_dev is not None else MappingProxyType({})
             )
             views.update(shared_dev)
-            wrapped = q.wrapper_type.from_storage(views, q.metadata)
+            wrapped = q.weight_type.from_storage(views, q.metadata)
             if device.type == "meta":
                 owned_tensors: tuple[torch.Tensor, ...] = (backing, *extra_owned)
                 vram_bytes = 0

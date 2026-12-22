@@ -85,13 +85,13 @@ def test_fake_runtime_mapped_host_buffer_and_peer_ffi() -> None:
     assert buf.device_ptr(0) == buf.host_ptr
     assert buf.device_ptr(1) == buf.host_ptr
     assert not buf.is_closed
-    assert rt.fake_stats()["live_mapped_allocs"] == 1
+    assert rt._fake_stats()["live_mapped_allocs"] == 1
 
     buf.zero()
     buf.close()
     buf.close()  # idempotent
     assert buf.is_closed
-    assert rt.fake_stats()["live_mapped_allocs"] == 0
+    assert rt._fake_stats()["live_mapped_allocs"] == 0
     with pytest.raises(RuntimeError, match="closed"):
         buf.device_ptr(0)
     with pytest.raises(RuntimeError, match="closed"):
@@ -99,20 +99,20 @@ def test_fake_runtime_mapped_host_buffer_and_peer_ffi() -> None:
 
     # RAII drop without explicit close frees automatically.
     buf2 = rt.alloc_mapped_host(1024)
-    assert rt.fake_stats()["live_mapped_allocs"] == 1
+    assert rt._fake_stats()["live_mapped_allocs"] == 1
     del buf2
     gc.collect()
-    assert rt.fake_stats()["live_mapped_allocs"] == 0
-    assert rt.fake_stats()["mapped_frees"] == 2
+    assert rt._fake_stats()["live_mapped_allocs"] == 0
+    assert rt._fake_stats()["mapped_frees"] == 2
 
-    # Peer access + stream_query telemetry.
+    # Peer access + is_stream_complete telemetry.
     assert not rt.device_can_access_peer(0, 1)
     rt._raw.fake_set_peer_access(0, 1, True)
     assert rt.device_can_access_peer(0, 1)
     rt.device_enable_peer_access(0, 1)
-    assert rt.fake_stats()["enabled_peer_pairs"] == 1
-    assert rt.stream_query(0) is True
-    assert rt.fake_stats()["stream_queries"] == 1
+    assert rt._fake_stats()["enabled_peer_pairs"] == 1
+    assert rt.is_stream_complete(0) is True
+    assert rt._fake_stats()["stream_queries"] == 1
 
 
 def test_collective_group_validation_and_transport_selection(
@@ -153,11 +153,11 @@ def test_collective_group_validation_and_transport_selection(
             assert group.transport == "host_mapped"
             assert group.world_size == 2
             assert len(group) == 2
-            assert rt.fake_stats()["live_mapped_allocs"] == 4  # 2 data + 2 flag
+            assert rt._fake_stats()["live_mapped_allocs"] == 4  # 2 data + 2 flag
             assert group[0].rank == 0
             assert group[1].rank == 1
         assert group.is_closed
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        assert rt._fake_stats()["live_mapped_allocs"] == 0
         with pytest.raises(RuntimeError, match="closed"):
             _ = group[0]
 
@@ -171,14 +171,14 @@ def test_collective_group_validation_and_transport_selection(
         rt._raw.fake_set_fail_enable_peer(True)
         with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
             assert group.transport == "host_mapped"
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        assert rt._fake_stats()["live_mapped_allocs"] == 0
 
         # Auto picks p2p_push once symmetric P2P enables cleanly.
         rt._raw.fake_set_fail_enable_peer(False)
         with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
             assert group.transport == "p2p_push"
-            assert rt.fake_stats()["enabled_peer_pairs"] == 2
-            assert rt.fake_stats()["live_mapped_allocs"] == 0
+            assert rt._fake_stats()["enabled_peer_pairs"] == 2
+            assert rt._fake_stats()["live_mapped_allocs"] == 0
 
 
 def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
@@ -208,22 +208,22 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
             [0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt
         ) as group:
             assert group.requires_host_stream_flush is True
-            before = rt.fake_stats()["stream_queries"]
+            before = rt._fake_stats()["stream_queries"]
             group.flush_stream(0, stream=1234)
-            assert rt.fake_stats()["stream_queries"] == before + 1
+            assert rt._fake_stats()["stream_queries"] == before + 1
 
-            # Must skip stream_query during CUDA/HIP Graph capture.
+            # Must skip is_stream_complete during CUDA/HIP Graph capture.
             rt._raw.fake_set_capturing(True)
             group.flush_stream(0, stream=1234)
-            assert rt.fake_stats()["stream_queries"] == before + 1
+            assert rt._fake_stats()["stream_queries"] == before + 1
             rt._raw.fake_set_capturing(False)
 
         # Rust RAII DeviceSyncGuard releases buffers if caller drops group without close().
         leaked = CollectiveGroup([0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt)
-        assert rt.fake_stats()["live_mapped_allocs"] == 4
+        assert rt._fake_stats()["live_mapped_allocs"] == 4
         del leaked
         gc.collect()
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        assert rt._fake_stats()["live_mapped_allocs"] == 0
 
         # Public invalid timeout_ns=-1 triggers CollectiveMailbox validation failure after
         # mapped host buffers are allocated, verifying deterministic rollback with zero leaks.
@@ -235,7 +235,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
                 allow_unvalidated=True,
                 runtime=rt,
             )
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        assert rt._fake_stats()["live_mapped_allocs"] == 0
 
 
 def test_collective_group_close_retains_buffers_on_sync_failure(
@@ -251,8 +251,8 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
             for mb in group.mailboxes
             for t in (mb.state, mb.data_ptrs, mb.flag_ptrs)
         ]
-        assert rt.fake_stats()["live_mapped_allocs"] == 4
-        assert rt.fake_stats()["device_syncs"] == 2  # initial sync on 2 ranks
+        assert rt._fake_stats()["live_mapped_allocs"] == 4
+        assert rt._fake_stats()["device_syncs"] == 2  # initial sync on 2 ranks
 
         # If device_synchronize fails (e.g. active graph capture), close() must raise, keep the
         # group open/retryable, and retain all mapped host buffers rather than risking GPU UAF.
@@ -260,7 +260,7 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
         with pytest.raises(RuntimeError, match="injected device_synchronize failure"):
             group.close()
         assert not group.is_closed
-        assert rt.fake_stats()["live_mapped_allocs"] == 4
+        assert rt._fake_stats()["live_mapped_allocs"] == 4
         assert group[0].rank == 0
 
         # Once synchronization succeeds, retrying close() releases both buffers and control tensors.
@@ -268,7 +268,7 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
         group.close()
         gc.collect()
         assert group.is_closed
-        assert rt.fake_stats()["live_mapped_allocs"] == 0
+        assert rt._fake_stats()["live_mapped_allocs"] == 0
         assert all(ref() is None for ref in group_control_refs)
 
         # If synchronization still fails during Rust Drop, both mapped buffers and mailbox
@@ -288,11 +288,11 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
             for mb in group2.mailboxes
             for t in (mb.state, mb.data_ptrs, mb.flag_ptrs)
         ]
-        assert rt2.fake_stats()["live_mapped_allocs"] == 4
+        assert rt2._fake_stats()["live_mapped_allocs"] == 4
         rt2._raw.fake_set_fail_device_sync(True)
         del group2
         gc.collect()
-        assert rt2.fake_stats()["live_mapped_allocs"] == 4
+        assert rt2._fake_stats()["live_mapped_allocs"] == 4
         assert all(ref() is not None for ref in control_refs)
 
 

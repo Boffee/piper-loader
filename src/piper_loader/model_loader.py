@@ -158,8 +158,8 @@ class ModelLoader[M: nn.Module = nn.Module]:
             num_block_buffers=self._num_block_buffers,
             guard=self._guard,
         )
-        self._adapter_plan = AdapterPlan(epoch=0, per_param={})
-        self._adapter_epoch_seq = 0
+        self._adapter_plan = AdapterPlan(version=0, per_param={})
+        self._adapter_version_seq = 0
         self._loaded = self._closed = False
 
         try:
@@ -221,11 +221,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
         return self._blocks.num_streamed_blocks
 
     @property
-    def adapter_epoch(self) -> int:
-        return self._adapter_plan.epoch
+    def adapter_version(self) -> int:
+        return self._adapter_plan.version
 
     @property
-    def bound_names(self) -> frozenset[str]:
+    def param_names(self) -> frozenset[str]:
         return frozenset(self._known_params | self._slice_param_names | self._table_param_names)
 
     @property
@@ -290,7 +290,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             self._loaded = False
 
     def _clear_adapter_plan(self) -> None:
-        self._adapter_plan = AdapterPlan(epoch=0, per_param={})
+        self._adapter_plan = AdapterPlan(version=0, per_param={})
 
     # --- Public lifecycle API -----------------------------------------------
 
@@ -397,7 +397,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             unsupported_params=unsupported or None,
             validate_value=self._blocks.validate_value_target,
             current_plan=old_plan,
-            next_epoch=self._adapter_epoch_seq + 1,
+            next_version=self._adapter_version_seq + 1,
         )
         if new_plan_created and new_plan.owned_mem_entry_ids:
             self._guard.track_entries(new_plan.owned_mem_entry_ids)
@@ -410,7 +410,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 loaded=self._loaded,
             )
             self._adapter_plan = new_plan
-            self._adapter_epoch_seq = max(self._adapter_epoch_seq, new_plan.epoch)
+            self._adapter_version_seq = max(self._adapter_version_seq, new_plan.version)
             if new_plan_created:
                 self._cool_plan_entries(old_plan, keep=new_plan)
                 self._guard.unregister_entries(old_plan.owned_mem_entry_ids)

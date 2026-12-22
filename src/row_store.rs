@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use piper_loader_core::{FileSlice, RowStore, RowStoreConfig};
+use piper_loader_core::{FileTensor, RowStore, RowStoreConfig};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::safetensors::PyFileSlice;
+use crate::safetensors::PyFileTensor;
 use crate::{host_slice_mut, to_py_err, validate_host_ptr_range};
 
 #[pyclass(name = "RowStore")]
@@ -21,11 +21,11 @@ impl PyRowStore {
     #[pyo3(signature = (tables, direct_io = true, max_cache_bytes = 0))]
     fn new(
         py: Python<'_>,
-        tables: Vec<Vec<Py<PyFileSlice>>>,
+        tables: Vec<Vec<Py<PyFileTensor>>>,
         direct_io: bool,
         max_cache_bytes: usize,
     ) -> PyResult<Self> {
-        let resolved: Vec<Vec<FileSlice>> = tables
+        let resolved: Vec<Vec<FileTensor>> = tables
             .into_iter()
             .map(|fields| {
                 fields

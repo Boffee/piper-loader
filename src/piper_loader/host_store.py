@@ -12,7 +12,7 @@ import torch
 
 from . import _core
 from ._core import MappedHostBuffer
-from .checkpoint import FileSlice, WeightSource
+from .checkpoint import FileTensor, WeightSource
 
 
 def default_ram_budgets() -> tuple[int, int]:
@@ -114,8 +114,8 @@ class GpuRuntime:
     def is_stream_capturing(self, stream: int) -> bool:
         return self._raw.is_stream_capturing(stream)
 
-    def stream_query(self, stream: int) -> bool:
-        return self._raw.stream_query(stream)
+    def is_stream_complete(self, stream: int) -> bool:
+        return self._raw.is_stream_complete(stream)
 
     def device_synchronize(self, device_id: int) -> None:
         self._raw.device_synchronize(device_id)
@@ -129,7 +129,7 @@ class GpuRuntime:
     def alloc_mapped_host(self, size_bytes: int) -> MappedHostBuffer:
         return self._raw.alloc_mapped_host(size_bytes)
 
-    def fake_stats(self) -> dict[str, int]:
+    def _fake_stats(self) -> dict[str, int]:
         return self._raw.fake_stats()
 
 
@@ -184,17 +184,17 @@ class HostStore:
             direct_io,
         )
         self._file_cache_lock = threading.RLock()
-        self._file_cache: dict[_core.SliceIdentity, int] = {}
-        self._entry_id_to_file_key: dict[int, _core.SliceIdentity] = {}
+        self._file_cache: dict[_core.FileTensorIdentity, int] = {}
+        self._entry_id_to_file_key: dict[int, _core.FileTensorIdentity] = {}
 
     def _register(self, source: WeightSource) -> int:
-        if isinstance(source, FileSlice):
-            return self._raw.register_file_slice(source._raw)
+        if isinstance(source, FileTensor):
+            return self._raw.register_file_tensor(source._raw)
         contig = _validate_frozen_cpu_tensor(source)
         return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
 
-    def _register_cached_file(self, source: FileSlice) -> int:
-        """Deduplicate a `FileSlice` by OS identity (non-refcounted store-lifetime entry)."""
+    def _register_cached_file(self, source: FileTensor) -> int:
+        """Deduplicate a `FileTensor` by OS identity (non-refcounted store-lifetime entry)."""
         key = source._identity_key()
         with self._file_cache_lock:
             entry_id = self._file_cache.get(key)
@@ -209,10 +209,10 @@ class HostStore:
         record_stride_bytes: int,
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
-        file_fields: list[tuple[int, _core.FileSlice]] = []
+        file_fields: list[tuple[int, _core.FileTensor]] = []
         mem_fields: list[tuple[int, bytes]] = []
         for offset, src in fields:
-            if isinstance(src, FileSlice):
+            if isinstance(src, FileTensor):
                 file_fields.append((offset, src._raw))
             else:
                 mem_fields.append((offset, _tensor_to_bytes(src)))

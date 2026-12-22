@@ -58,8 +58,8 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     # min_vram_bytes = resident (2048) + 2*4096 (double ping-pong) + 2*2048 (single ping-pong)
     assert loader.min_vram_bytes == 2048 + 2 * 4096 + 2 * 2048
     assert not loader.is_loaded and not loader.is_offloaded
-    assert "rope_scale" not in loader.bound_names
-    assert "moe.experts.0.w" not in loader.bound_names
+    assert "rope_scale" not in loader.param_names
+    assert "moe.experts.0.w" not in loader.param_names
 
     # Unloaded forward fails loudly instead of hitting meta tensors.
     with pytest.raises(RuntimeError, match="not loaded"):
@@ -655,10 +655,10 @@ def test_use_prefetch_sequence_validation() -> None:
 
 
 def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(tmp_path: Path) -> None:
-    """#62: close() frees private CPU HostStore entries, preserves shared FileSlice IDs, and drops refs."""
+    """#62: close() frees private CPU HostStore entries, preserves shared FileTensor IDs, and drops refs."""
     from piper_kernels.weights import ConvRotInt8Tensor
 
-    from piper_loader import open_checkpoint, prepare_quantized_export
+    from piper_loader import open_checkpoint, unfold_quantized_checkpoint
 
     class _Mini(nn.Module):
         def __init__(self) -> None:
@@ -670,7 +670,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     torch.manual_seed(620)
     w_file, w_mem = torch.randn(16, 16), torch.randn(16, 16)
     q_w = ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
-    flat, meta = prepare_quantized_export({"file_lin.weight": w_file, "quant_lin.weight": q_w})
+    flat, meta = unfold_quantized_checkpoint({"file_lin.weight": w_file, "quant_lin.weight": q_w})
     save_file(flat, tmp_path / "shared_62.safetensors", metadata=meta)
     opened = open_checkpoint(tmp_path / "shared_62.safetensors")
 
@@ -718,7 +718,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     st_both = host.stats
     assert st_both.num_pinned_entries == 7  # +2 file-backed quant slots + 1 private mem slot
 
-    # Close loader1: its 3 private CPU entries disappear from HostStore; shared FileSlice stays warm!
+    # Close loader1: its 3 private CPU entries disappear from HostStore; shared FileTensor stays warm!
     loader1.close()
     assert loader1.is_closed and not loader1.is_loaded
     assert host.stats.num_pinned_entries == 4 and host.stats.pinned_used_bytes < st_both.pinned_used_bytes
@@ -741,7 +741,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     assert torch.equal(m2.file_lin.weight, w_file) and torch.equal(m2.mem_lin.weight, w_mem)
     assert isinstance(m2.quant_lin.weight, ConvRotInt8Tensor)
     loader2.close()
-    assert host.stats.num_pinned_entries == 3  # only the 3 shared FileSlice entries remain
+    assert host.stats.num_pinned_entries == 3  # only the 3 shared FileTensor entries remain
 
 
 def test_model_loader_partial_init_rollback_unregisters_private_memory() -> None:
@@ -859,7 +859,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     for blk in stream_blocks(mod.blocks, ldr):
         slot_refs.append(weakref.ref(blk.weight.data))
 
-    assert rt.fake_stats()["events_recorded"] > 0
+    assert rt._fake_stats()["events_recorded"] > 0
     assert host.stats.num_pinned_entries > 0
     assert host.stats.pinned_used_bytes > 0
     del blk, ldr, ad, mod
@@ -870,7 +870,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     assert host.stats.pinned_used_bytes == 0
     del host
     gc.collect()
-    st = rt.fake_stats()
+    st = rt._fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
     assert st["registered_regions"] == 0
 

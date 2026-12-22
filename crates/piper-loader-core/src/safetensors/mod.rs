@@ -13,7 +13,7 @@ use crate::error::{LoaderError, Result};
 
 pub use index::SafetensorsIndex;
 pub use layout::{FileSegment, SliceLayout};
-pub use slice::FileSlice;
+pub use slice::FileTensor;
 
 /// Tensor element data types supported by `.safetensors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

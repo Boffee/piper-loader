@@ -479,8 +479,8 @@ impl GpuRuntime for GatedSyncRuntime {
     fn stream_synchronize(&self, stream: StreamHandle) -> Result<()> {
         self.inner.stream_synchronize(stream)
     }
-    fn stream_query(&self, stream: StreamHandle) -> Result<bool> {
-        self.inner.stream_query(stream)
+    fn is_stream_complete(&self, stream: StreamHandle) -> Result<bool> {
+        self.inner.is_stream_complete(stream)
     }
     fn is_stream_capturing(&self, stream: StreamHandle) -> Result<bool> {
         self.inner.is_stream_capturing(stream)

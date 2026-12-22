@@ -22,8 +22,8 @@ from ._packing import (
 )
 from .checkpoint import (
     CheckpointValue,
-    FileSlice,
-    QuantizedSpec,
+    FileTensor,
+    QuantizedWeightSpec,
     WeightSource,
     _read_bounded_cpu_slot,
 )
@@ -55,7 +55,7 @@ class _QuantizedProjectionLayout:
     """Packed metadata + optional variable-byte arena layout for one `QuantizedWeight` field."""
 
     name: str
-    wrapper_type: type[QuantizedWeight]
+    weight_type: type[QuantizedWeight]
     metadata: Mapping[str, object]
     fixed_slot_fields: tuple[tuple[str, PackedField], ...]
     variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_idx)
@@ -127,22 +127,22 @@ class SliceBudgetConfig:
 
 
 def _require_plain(value: object, label: str) -> WeightSource:
-    if isinstance(value, FileSlice) or (
+    if isinstance(value, FileTensor) or (
         isinstance(value, torch.Tensor) and not isinstance(value, QuantizedWeight)
     ):
         return value
-    raise TypeError(f"{label} expected Tensor or FileSlice; got {type(value).__name__}.")
+    raise TypeError(f"{label} expected Tensor or FileTensor; got {type(value).__name__}.")
 
 
-def _normalize_quantized(value: object, label: str) -> QuantizedSpec:
+def _normalize_quantized(value: object, label: str) -> QuantizedWeightSpec:
     if isinstance(value, QuantizedWeight):
-        return QuantizedSpec.from_weight(value)
-    if not isinstance(value, QuantizedSpec):
-        raise TypeError(f"{label} expected QuantizedSpec or QuantizedWeight; got {type(value).__name__}.")
+        return QuantizedWeightSpec.from_weight(value)
+    if not isinstance(value, QuantizedWeightSpec):
+        raise TypeError(f"{label} expected QuantizedWeightSpec or QuantizedWeight; got {type(value).__name__}.")
     if value.needs_transcode:
         raise ValueError(
             f"{label} specifies active_type={value.resolved_active_type.__name__} != "
-            f"wrapper_type={value.wrapper_type.__name__}; offload_slices wraps weights zero-copy."
+            f"weight_type={value.weight_type.__name__}; offload_slices wraps weights zero-copy."
         )
     return value
 
@@ -185,7 +185,7 @@ def _wrap_quantized_slab(
         for payload_slot, offset_slot, table_idx in proj.variable_slots:
             tensors[payload_slot] = payload_arenas[table_idx]
             tensors[offset_slot] = slot_offsets[table_idx]
-    return proj.wrapper_type.from_storage(tensors, proj.metadata)
+    return proj.weight_type.from_storage(tensors, proj.metadata)
 
 
 def make_weight_views(
@@ -213,7 +213,7 @@ def _validate_quantized_column_items(
     name: str,
     wtype: type[QuantizedWeight],
     meta: dict[str, object],
-    specs: Sequence[QuantizedSpec],
+    specs: Sequence[QuantizedWeightSpec],
     fixed_fields: Sequence[tuple[str, PackedField]],
     var_slots: Sequence[tuple[str, str, int]],
 ) -> None:
@@ -247,13 +247,13 @@ def _validate_quantized_column_items(
                 shell.validate_cpu_slots(cpu_slots)
 
 
-def _align_quantized_column(name: str, specs: Sequence[QuantizedSpec]) -> list[QuantizedSpec]:
+def _align_quantized_column(name: str, specs: Sequence[QuantizedWeightSpec]) -> list[QuantizedWeightSpec]:
     """Validate format/metadata parity and auto-align mixed storage layouts (e.g. uniform + variable-row)."""
-    wtype, meta = specs[0].wrapper_type, dict(specs[0].metadata)
+    wtype, meta = specs[0].weight_type, dict(specs[0].metadata)
     if not (isinstance(wtype, type) and issubclass(wtype, QuantizedWeight)) or not specs[0].storage:
         raise TypeError(f"Projection {name!r} must use a QuantizedWeight subclass with non-empty storage.")
     for idx, sp in enumerate(specs[1:], start=1):
-        if sp.wrapper_type is not wtype or sp.metadata != meta:
+        if sp.weight_type is not wtype or sp.metadata != meta:
             raise ValueError(f"Item {idx} projection {name!r} is incompatible with item 0.")
 
     var_map = dict(wtype.variable_storage_slots)
@@ -266,7 +266,7 @@ def _align_quantized_column(name: str, specs: Sequence[QuantizedSpec]) -> list[Q
         specs[0],
     )
     target_keys = target.storage.keys()
-    aligned_list: list[QuantizedSpec] = []
+    aligned_list: list[QuantizedWeightSpec] = []
     for idx, sp in enumerate(specs):
         aligned = sp
         if aligned.storage.keys() != target_keys:
@@ -284,14 +284,14 @@ def _align_quantized_column(name: str, specs: Sequence[QuantizedSpec]) -> list[Q
 
 def _process_quantized_column(
     name: str,
-    specs: Sequence[QuantizedSpec],
+    specs: Sequence[QuantizedWeightSpec],
     offset: int,
     num_tables: int,
     item_fixed: list[list[tuple[int, WeightSource]]],
     item_vars: list[list[WeightSource]],
 ) -> tuple[_QuantizedProjectionLayout, int, int]:
     aligned = _align_quantized_column(name, specs)
-    wtype, meta, slot_keys = aligned[0].wrapper_type, dict(aligned[0].metadata), tuple(aligned[0].storage)
+    wtype, meta, slot_keys = aligned[0].weight_type, dict(aligned[0].metadata), tuple(aligned[0].storage)
 
     var_map = dict(wtype.variable_storage_slots)
     fixed_fields: list[tuple[str, PackedField]] = []
@@ -344,7 +344,7 @@ def _infer_and_validate_items(
     for name in first_keys:
         if not isinstance(name, str) or not name:
             raise ValueError(f"Field name must be a non-empty str; got {name!r}.")
-        if isinstance(items[0][name], (QuantizedSpec, QuantizedWeight)):
+        if isinstance(items[0][name], (QuantizedWeightSpec, QuantizedWeight)):
             specs = [_normalize_quantized(it[name], f"Item {i} field {name!r}") for i, it in enumerate(items)]
             proj, offset, num_tables = _process_quantized_column(
                 name, specs, offset, num_tables, item_fixed, item_vars
@@ -398,10 +398,10 @@ def validate_resident_slices(resident_slices: Sequence[int]) -> tuple[int, ...]:
 def _unbind_slice_source(full_name: str, src: CheckpointValue | None) -> tuple[CheckpointValue, ...]:
     if src is None:
         raise ValueError(f"offload_slices parameter {full_name!r} cannot be None (meta-only).")
-    if isinstance(src, (FileSlice, QuantizedSpec)):
+    if isinstance(src, (FileTensor, QuantizedWeightSpec)):
         return src.unbind(dim=0)
     if isinstance(src, QuantizedWeight):
-        return QuantizedSpec.from_weight(src).unbind(dim=0)
+        return QuantizedWeightSpec.from_weight(src).unbind(dim=0)
     if src.ndim < 1 or src.shape[0] < 1:
         raise ValueError(
             f"offload_slices parameter {full_name!r} must have non-empty dim 0; got shape {tuple(src.shape)}."
@@ -418,7 +418,7 @@ def layout_grouping_key(layout: SliceLayout) -> tuple[object, ...]:
             assert isinstance(e, _QuantizedProjectionLayout)
             meta = tuple(sorted((k, repr(v)) for k, v in e.metadata.items()))
             fixed = tuple((sn, f.dtype, f.shape, f.offset) for sn, f in e.fixed_slot_fields)
-            parts.append(("quant", e.name, e.wrapper_type, meta, fixed, e.variable_slots))
+            parts.append(("quant", e.name, e.weight_type, meta, fixed, e.variable_slots))
     return tuple(parts)
 
 

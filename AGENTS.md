@@ -50,13 +50,13 @@ caller overview; docstrings own internal symbol contracts.
   any GPU kernel or async H2D DMA ticket/event referencing it may be in flight.
 - **CUDA/HIP Graph safety:** `stream_slices()`, `StateCache.put()` / `fetch()`,
   and captured `ModelLoader` `stream_blocks()` / `use_block()` paths must do
-  zero host syncs during capture/replay. Never call `stream_query` or drop
+  zero host syncs during capture/replay. Never call `is_stream_complete` or drop
   `MappedHostBuffer` handles while capturing (`hipHostFree`/`cudaFreeHost`
   invalidates capture).
-- **Step-boundary mutations:** `ModelLoader.unload()` / `load()`,
-  `StateCache.unload()` / `load()` / `delete()` / `reset()`,
-  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` synchronize in-flight
-  GPU work before mutating or freeing backing buffers.
+- **Step-boundary mutations:** `ModelLoader.unload()` / `load()` / `close()`,
+  `StateCache.unload()` / `load()` / `delete()` / `reset()` / `close()`,
+  `HostStore.set_budgets()`, and `CollectiveGroup.reset()` / `close()`
+  synchronize in-flight GPU work before mutating or freeing backing buffers.
 - **Inference-mode safety:** allocate internal mutable GPU control/state buffers
   under `torch.inference_mode(False)` so later `reset()`/`zero_()` calls work
   even when constructed inside `torch.inference_mode()`.
@@ -71,7 +71,10 @@ caller overview; docstrings own internal symbol contracts.
   - `slab`: `HostMailbox` / `RowStore` per-field tensor plane
   - `segment`: sub-tensor transfer piece when streaming a large tensor through `HostMailbox`
   - `pinned` = CPU page-locked RAM only; `resident` = GPU VRAM only (never use `pinned` for GPU residency)
-- **Conventions:** `num_*` counts, `max_*` upper bounds/budgets (`max_vram_bytes`, `max_table_cache_bytes`, `max_slab_bytes`, `max_cache_bytes`), `*_bytes` byte sizes, `*_ptr` raw pointers/device addresses, bare plurals for item/ID collections, leading `_` on internal modules (`_*.py`) and module-private helpers (package-internal exports from `_*.py` stay unprefixed).
+- **Conventions:**
+  - `max_*` upper bounds/budgets (`max_vram_bytes`, `max_table_cache_bytes`, `max_slab_bytes`, `max_cache_bytes`), `num_*` instantaneous gauge counts, bare plurals for monotonic counters (`hits`, `misses`, `disk_reads`) and ID collections, `*_bytes` byte sizes, `*_ptr` raw pointers/device addresses, `is_*` boolean predicates (`is_loaded`, `is_closed`, `is_stream_complete`).
+  - Execution verbs: `use_*` context manager, `stream_*` iterator, `lookup_*` direct return; stateful resources (`ModelLoader`, `StateCache`, `CollectiveGroup`, `MappedHostBuffer`) expose `close()` and `is_closed`, and resource context managers (`ModelLoader`, `StateCache`, `CollectiveGroup`) close on `__exit__`.
+  - Leading `_` on internal modules (`_*.py`) and module-private helpers (package-internal exports from `_*.py` stay unprefixed).
 
 ## Validation, reviews, and shipping
 

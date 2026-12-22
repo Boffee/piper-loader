@@ -1,4 +1,4 @@
-"""Contract tests for `ModelLoader` tickets, adapter error recovery/epochs, and quantized validation."""
+"""Contract tests for `ModelLoader` tickets, adapter error recovery/versions, and quantized validation."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     stream_blocks,
     use_block,
@@ -34,7 +34,7 @@ def _make_direct_trellis_spec(
     blocks: int = 1,
     block_size: int = 64,
     group_size: int = 64,
-) -> QuantizedSpec:
+) -> QuantizedWeightSpec:
     from piper_kernels.weights import ConvRotTrellisTensor
 
     save_file(
@@ -47,7 +47,7 @@ def _make_direct_trellis_spec(
         path,
     )
     idx = SafetensorsIndex.open(path)
-    return QuantizedSpec(
+    return QuantizedWeightSpec(
         ConvRotTrellisTensor,
         {k: idx[k] for k in ("bitstreams", "block_scales", "scale", "row_offsets")},
         {"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
@@ -148,7 +148,7 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     ldr_a.close()
     del ldr_a, ldr_b, host
     gc.collect()
-    st = rt.fake_stats()
+    st = rt._fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
 
 
@@ -327,13 +327,13 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
 
     _, host = _fake_host()
     m = _FourQBlocks()
-    spec0 = QuantizedSpec(
+    spec0 = QuantizedWeightSpec(
         _FakeQuantWrapper,
         {"packed": torch.zeros(16, dtype=torch.uint8)},
         {"fill": 1.0},
         active_type=_FakeActiveTensor,
     )
-    spec1 = QuantizedSpec(
+    spec1 = QuantizedWeightSpec(
         _FakeQuantWrapper,
         {"packed": torch.zeros(32, dtype=torch.uint8)},
         {"fill": 2.0},
@@ -367,10 +367,10 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
         assert isinstance(m.blocks[1].weight, _FakeActiveTensor)
         assert float(m.blocks[1].weight.dense[0, 0].item()) == 2.0
 
-    # 2) Swapping a QuantizedSpec adapter on an is_meta slot to a second QuantizedSpec must cleanly
+    # 2) Swapping a QuantizedWeightSpec adapter on an is_meta slot to a second QuantizedWeightSpec must cleanly
     #    re-materialize instead of routing into _apply_quantized_terms!
-    qa = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 7, dtype=torch.uint8)}, {})
-    qb = QuantizedSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 9, dtype=torch.uint8)}, {})
+    qa = QuantizedWeightSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 7, dtype=torch.uint8)}, {})
+    qb = QuantizedWeightSpec(_FakeQuantWrapper, {"packed": torch.full((16,), 9, dtype=torch.uint8)}, {})
     loader.set_adapters([Adapter(values={"opt.weight": qa})], [1.0])
     assert isinstance(m.opt.weight, _FakeQuantWrapper)
     assert int(m.opt.weight.packed[0].item()) == 7
@@ -382,7 +382,7 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
     bad = Adapter({"opt.weight": torch.randn(3, 3)})
     with pytest.raises((ValueError, RuntimeError)):
         loader.set_adapters([bad], [1.0])
-    # Retrying the same bad adapter must still raise (not silently short-circuit on cached epoch!).
+    # Retrying the same bad adapter must still raise (not silently short-circuit on cached version!).
     with pytest.raises((ValueError, RuntimeError)):
         loader.set_adapters([bad], [1.0])
     # Recovering to empty adapters restores meta cleanly!
@@ -506,14 +506,14 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
 def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1 #6: QuantizedSpec meta adapter registers/validates once at step boundary (zero leak & capture I/O)."""
+    """P1 #6: QuantizedWeightSpec meta adapter registers/validates once at step boundary (zero leak & capture I/O)."""
     from piper_kernels.weights import ConvRotInt8Tensor
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     valid_ro = torch.arange(0, 17 * 24, 24, dtype=torch.int32)
     t_spec = _make_direct_trellis_spec(valid_ro, int(valid_ro[-1].item()), tmp_path / "meta_tr.safetensors")
-    q_spec = QuantizedSpec.from_weight(
+    q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
     with torch.device("meta"):
@@ -563,7 +563,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
 
     rt = GpuRuntime.fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
-    q_spec = QuantizedSpec.from_weight(
+    q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
     q_adapter = Adapter(values={"blocks.0.weight": q_spec})
@@ -621,7 +621,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     from piper_kernels.weights import ConvRotInt8Tensor
 
     host = HostStore(GpuRuntime.fake(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)
-    q_spec = QuantizedSpec.from_weight(
+    q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
     q_adapter = Adapter(values={"blocks.0.weight": q_spec})
@@ -649,14 +649,14 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     # Pre-load swap unregisters superseded adapter wids and deduplicates identical repeat calls.
     ldr.set_adapters([delta_adapter], [1.0])
     delta_wids = list(registered)
-    assert len(delta_wids) == 1 and ldr.adapter_epoch == 1
+    assert len(delta_wids) == 1 and ldr.adapter_version == 1
     ldr.set_adapters([delta_adapter], [1.0])
-    assert len(registered) == 1 and ldr.adapter_epoch == 1
+    assert len(registered) == 1 and ldr.adapter_version == 1
 
     registered.clear()
     ldr.set_adapters([q_adapter], [1.0])
     q_wids = list(registered)
-    assert len(q_wids) > 0 and ldr.adapter_epoch == 2
+    assert len(q_wids) > 0 and ldr.adapter_version == 2
     for wid in delta_wids:
         with pytest.raises(ValueError, match="unknown EntryId"):
             host._raw.entry_bytes(wid)
@@ -664,7 +664,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     # Failed load() rolls back GPU state while preserving pre-configured adapter plan for retry.
     with pytest.raises(ValueError, match="max_vram_bytes"):
         ldr.load(max_vram_bytes=0)
-    assert not ldr.is_loaded and ldr.adapter_epoch == 2
+    assert not ldr.is_loaded and ldr.adapter_version == 2
 
     orig_blocks_load = ldr._blocks.load
     failed_load = False
@@ -679,11 +679,11 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     monkeypatch.setattr(ldr._blocks, "load", _boom_load)
     with pytest.raises(RuntimeError, match="boom during blocks load"):
         ldr.load(max_vram_bytes=ldr.min_vram_bytes)
-    assert not ldr.is_loaded and ldr.adapter_epoch == 2 and shell.blocks[0].weight.device.type == "meta"
+    assert not ldr.is_loaded and ldr.adapter_version == 2 and shell.blocks[0].weight.device.type == "meta"
 
     # Retry succeeds with q_adapter active; close() unregisters its owned wids cleanly.
     ldr.load(max_vram_bytes=ldr.min_vram_bytes)
-    assert ldr.is_loaded and ldr.adapter_epoch == 2
+    assert ldr.is_loaded and ldr.adapter_version == 2
     with use_block(shell.blocks[0], ldr):
         assert isinstance(shell.blocks[0].weight, ConvRotInt8Tensor)
     ldr.close()
@@ -692,14 +692,14 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
             host._raw.entry_bytes(wid)
 
 
-def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:
-    """Adapter epoch deduplicates active plans, increments monotonically, and distinguishes reshaped FileSlices."""
+def test_adapter_version_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:
+    """Adapter version deduplicates active plans, increments monotonically, and distinguishes reshaped FileTensors."""
     _, host = _fake_host()
     with torch.device("meta"):
         mod = nn.Sequential(nn.Linear(8, 8, bias=False))
     base = torch.zeros((8, 8))
     ldr = ModelLoader(mod, {"0.weight": base}, store=host, device="cpu").load()
-    assert ldr.adapter_epoch == 0
+    assert ldr.adapter_version == 0
 
     d1 = torch.ones((8, 8))
     d2 = torch.full((8, 8), 2.0)
@@ -707,25 +707,25 @@ def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path)
     a2 = Adapter({"0.weight": d2})
 
     ldr.set_adapters([a1], [0.5])
-    assert ldr.adapter_epoch == 1
+    assert ldr.adapter_version == 1
     torch.testing.assert_close(mod[0].weight.detach(), torch.full((8, 8), 0.5))
 
-    # Identical active plan is a no-op with the same epoch.
+    # Identical active plan is a no-op with the same version.
     ldr.set_adapters([a1], [0.5])
-    assert ldr.adapter_epoch == 1
+    assert ldr.adapter_version == 1
 
-    # Clearing returns to epoch 0; re-applying a1 gets a fresh monotonic epoch (never reusing 1).
+    # Clearing returns to version 0; re-applying a1 gets a fresh monotonic version (never reusing 1).
     ldr.set_adapters([])
-    assert ldr.adapter_epoch == 0
+    assert ldr.adapter_version == 0
     ldr.set_adapters([a1], [0.5])
-    assert ldr.adapter_epoch == 2
+    assert ldr.adapter_version == 2
 
-    # Swapping to a2 advances epoch and updates weights cleanly.
+    # Swapping to a2 advances version and updates weights cleanly.
     ldr.set_adapters([a2], [1.0])
-    assert ldr.adapter_epoch == 3
+    assert ldr.adapter_version == 3
     torch.testing.assert_close(mod[0].weight.detach(), d2)
 
-    # Distinct reshaped views of the same backing FileSlice must NOT deduplicate as a no-op.
+    # Distinct reshaped views of the same backing FileTensor must NOT deduplicate as a no-op.
     ckpt = tmp_path / "reshaped_adapter.safetensors"
     raw = torch.arange(64, dtype=torch.float32)
     save_file({"w": raw}, ckpt)
@@ -734,8 +734,8 @@ def test_adapter_epoch_deduplicates_and_increments_monotonically(tmp_path: Path)
     r_8x8 = Adapter(values={"0.weight": sl.reshape(8, 8)})
 
     ldr.set_adapters([r_4x16])
-    assert ldr.adapter_epoch == 4 and tuple(mod[0].weight.shape) == (4, 16)
+    assert ldr.adapter_version == 4 and tuple(mod[0].weight.shape) == (4, 16)
     ldr.set_adapters([r_8x8])
-    assert ldr.adapter_epoch == 5 and tuple(mod[0].weight.shape) == (8, 8)
+    assert ldr.adapter_version == 5 and tuple(mod[0].weight.shape) == (8, 8)
     torch.testing.assert_close(mod[0].weight.detach(), raw.reshape(8, 8))
     ldr.close()

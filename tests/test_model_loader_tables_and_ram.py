@@ -68,14 +68,14 @@ def _assert_offload_table_validation(opened: dict[str, object], host: HostStore)
 def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp_path: Path) -> None:
     """`offload_tables` auto-excludes tables from `offload_blocks`, participates in `max_vram_bytes`, and cleans up."""
     from piper_kernels.weights import ConvRotInt8Tensor
-    from piper_loader import open_checkpoint, prepare_quantized_export
+    from piper_loader import open_checkpoint, unfold_quantized_checkpoint
 
     torch.manual_seed(204)
     ref = _HybridPleModel(n_layers=3, dim=64, vocab=16)
     q_ple = ConvRotInt8Tensor.from_hp(ref.layers[1].ple.weight.detach().to(torch.bfloat16), group_size=64)
     raw_weights: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     raw_weights["layers.1.ple.weight"] = q_ple
-    flat, meta = prepare_quantized_export(raw_weights)
+    flat, meta = unfold_quantized_checkpoint(raw_weights)
     save_file(flat, tmp_path / "ple_model.safetensors", metadata=meta)
     opened = open_checkpoint(tmp_path / "ple_model.safetensors")
 
@@ -101,7 +101,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
         ref.stem.weight.nbytes + proj_bytes,
         ref.stem.weight.nbytes + 3 * proj_bytes + tables_full,
     )
-    assert all(f"layers.{i}.ple.weight" in loader.bound_names for i in range(3))
+    assert all(f"layers.{i}.ple.weight" in loader.param_names for i in range(3))
 
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     tstats = loader.table_stats
@@ -214,20 +214,20 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
     # Meta device validates max_table_cache_bytes without eagerly allocating RAM or pinned staging.
     with torch.device("meta"):
         s_meta = _TwoTableModel()
-    regs_before = rt.fake_stats()["registered_regions"]
+    regs_before = rt._fake_stats()["registered_regions"]
     with ModelLoader(
         s_meta, idx, store=host, device="meta",
         offload_tables=(s_meta.big_tbl,), max_table_cache_bytes=512 << 20,
     ) as ldr_meta:
         assert ldr_meta.table_stats is not None and ldr_meta.table_stats.max_cached_rows == 0
-        assert rt.fake_stats()["registered_regions"] == regs_before
+        assert rt._fake_stats()["registered_regions"] == regs_before
         ldr_meta.close()
 
 
 def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path: Path) -> None:
     """Same-`row_bytes` tables share one unified cache; distinct `row_bytes` groups split proportionally."""
     from piper_kernels.weights import ConvRotInt8Tensor
-    from piper_loader import open_checkpoint, prepare_quantized_export
+    from piper_loader import open_checkpoint, unfold_quantized_checkpoint
 
     torch.manual_seed(210)
     ref = _TwoTableModel()
@@ -264,7 +264,7 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
     q_big = ConvRotInt8Tensor.from_hp(ref.big_tbl.weight.detach(), group_size=64)
     q_weights: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     q_weights["big_tbl.weight"] = q_big
-    flat, meta = prepare_quantized_export(q_weights)
+    flat, meta = unfold_quantized_checkpoint(q_weights)
     q_ckpt = tmp_path / "two_tables_quant.safetensors"
     save_file(flat, q_ckpt, metadata=meta)
     q_opened = open_checkpoint(q_ckpt)

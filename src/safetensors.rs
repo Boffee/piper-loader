@@ -1,10 +1,10 @@
-//! PyO3 bindings for `SafetensorsIndex`, `FileSlice`, and `SliceIdentity`.
+//! PyO3 bindings for `SafetensorsIndex`, `FileTensor`, and `FileTensorIdentity`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use piper_loader_core::{FileSlice, SafetensorsIndex, SliceLayout};
+use piper_loader_core::{FileTensor, SafetensorsIndex, SliceLayout};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -12,20 +12,20 @@ use crate::to_py_err;
 
 type FileIdTuple = (u64, u64, u64, i128);
 
-#[pyclass(name = "SliceIdentity", frozen, eq, hash)]
+#[pyclass(name = "FileTensorIdentity", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PySliceIdentity {
+pub(crate) struct PyFileTensorIdentity {
     entries: Vec<(FileIdTuple, SliceLayout, u64)>,
 }
 
-#[pyclass(name = "FileSlice", frozen, eq, hash)]
+#[pyclass(name = "FileTensor", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PyFileSlice {
-    pub(crate) inner: FileSlice,
+pub(crate) struct PyFileTensor {
+    pub(crate) inner: FileTensor,
 }
 
 #[pymethods]
-impl PyFileSlice {
+impl PyFileTensor {
     #[getter]
     fn files(&self) -> Vec<PathBuf> {
         self.inner.files()
@@ -65,9 +65,9 @@ impl PyFileSlice {
         self.inner.numel()
     }
 
-    /// Canonical segment-level identity for deduplicating slices across indices/files.
-    fn identity(&self) -> PySliceIdentity {
-        PySliceIdentity {
+    /// Canonical segment-level identity for deduplicating file tensors across indices/files.
+    fn identity(&self) -> PyFileTensorIdentity {
+        PyFileTensorIdentity {
             entries: self
                 .inner
                 .segments
@@ -90,9 +90,9 @@ impl PyFileSlice {
 
     #[staticmethod]
     #[pyo3(signature = (parts, dim = 0))]
-    fn cat(parts: Vec<PyRef<'_, PyFileSlice>>, dim: isize) -> PyResult<Self> {
-        let refs: Vec<&FileSlice> = parts.iter().map(|sl| &sl.inner).collect();
-        FileSlice::cat(&refs, dim)
+    fn cat(parts: Vec<PyRef<'_, PyFileTensor>>, dim: isize) -> PyResult<Self> {
+        let refs: Vec<&FileTensor> = parts.iter().map(|t| &t.inner).collect();
+        FileTensor::cat(&refs, dim)
             .map(|inner| Self { inner })
             .map_err(to_py_err)
     }
@@ -206,10 +206,10 @@ impl PySafetensorsIndex {
             .collect()
     }
 
-    fn get(&self, name: &str) -> Option<PyFileSlice> {
+    fn get(&self, name: &str) -> Option<PyFileTensor> {
         self.inner
             .get(name)
             .cloned()
-            .map(|inner| PyFileSlice { inner })
+            .map(|inner| PyFileTensor { inner })
     }
 }

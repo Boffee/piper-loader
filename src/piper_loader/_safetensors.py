@@ -1,4 +1,4 @@
-"""Handle-free `.safetensors` index and byte-slice algebra (`FileSlice`, `SafetensorsIndex`)."""
+"""Handle-free `.safetensors` index and lazy tensor algebra (`FileTensor`, `SafetensorsIndex`)."""
 
 from __future__ import annotations
 
@@ -103,22 +103,22 @@ def _bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ..
     return out
 
 
-class FileSlice:
-    """Self-contained, handle-free byte-layout slice into one or more `.safetensors` files."""
+class FileTensor:
+    """Self-contained, handle-free lazy tensor descriptor over one or more `.safetensors` files."""
 
-    _raw: _core.FileSlice
+    _raw: _core.FileTensor
 
     def __init__(self) -> None:
-        raise TypeError("Obtain FileSlice from SafetensorsIndex or open_checkpoint()")
+        raise TypeError("Obtain FileTensor from SafetensorsIndex or open_checkpoint()")
 
     @classmethod
-    def _create(cls, raw: _core.FileSlice) -> FileSlice:
+    def _create(cls, raw: _core.FileTensor) -> FileTensor:
         inst = object.__new__(cls)
         inst._raw = raw
         return inst
 
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, FileSlice):
+        if isinstance(other, FileTensor):
             return self._raw == other._raw
         return NotImplemented
 
@@ -126,14 +126,14 @@ class FileSlice:
         return hash(self._raw)
 
     def __repr__(self) -> str:
-        return f"FileSlice(shape={self.shape}, dtype={self.dtype}, nbytes={self.nbytes})"
+        return f"FileTensor(shape={self.shape}, dtype={self.dtype}, nbytes={self.nbytes})"
 
-    def _identity_key(self) -> _core.SliceIdentity:
+    def _identity_key(self) -> _core.FileTensorIdentity:
         return self._raw.identity()
 
     @property
     def files(self) -> tuple[Path, ...]:
-        """Unique backing checkpoint file paths referenced by this slice in segment order."""
+        """Unique backing checkpoint file paths referenced by this tensor in segment order."""
         return tuple(self._raw.files)
 
     @property
@@ -164,34 +164,34 @@ class FileSlice:
         return self._raw.numel()
 
     @classmethod
-    def cat(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:
-        """Zero-read concatenation of :class:`FileSlice`s along ``dim=0`` (across shards/files)."""
-        validate_nonempty_seq(slices, FileSlice, op="FileSlice.cat", type_label="FileSlice")
+    def cat(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
+        """Zero-read concatenation of :class:`FileTensor`s along ``dim=0`` (across shards/files)."""
+        validate_nonempty_seq(tensors, FileTensor, op="FileTensor.cat", type_label="FileTensor")
         d = _require_int(dim, "dim")
-        return cls._create(_core.FileSlice.cat([sl._raw for sl in slices], d))
+        return cls._create(_core.FileTensor.cat([t._raw for t in tensors], d))
 
     @classmethod
-    def stack(cls, slices: Sequence[FileSlice], dim: int = 0) -> FileSlice:
-        """Zero-read stacking of matching :class:`FileSlice`s along a new leading ``dim=0``."""
-        validate_nonempty_seq(slices, FileSlice, op="FileSlice.stack", type_label="FileSlice")
-        first = slices[0]
+    def stack(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
+        """Zero-read stacking of matching :class:`FileTensor`s along a new leading ``dim=0``."""
+        validate_nonempty_seq(tensors, FileTensor, op="FileTensor.stack", type_label="FileTensor")
+        first = tensors[0]
         if normalize_dim(dim, first.ndim + 1) != 0:
-            raise ValueError(f"FileSlice.stack() only supports dim=0; got dim={dim}.")
-        for idx, sl in enumerate(slices[1:], start=1):
-            if sl.shape != first.shape:
+            raise ValueError(f"FileTensor.stack() only supports dim=0; got dim={dim}.")
+        for idx, t in enumerate(tensors[1:], start=1):
+            if t.shape != first.shape:
                 raise ValueError(
-                    f"FileSlice.stack() entry {idx} shape {sl.shape} != entry 0 shape {first.shape}."
+                    f"FileTensor.stack() entry {idx} shape {t.shape} != entry 0 shape {first.shape}."
                 )
-            if sl.dtype is not first.dtype:
+            if t.dtype is not first.dtype:
                 raise ValueError(
-                    f"FileSlice.stack() entry {idx} dtype {sl.dtype} != entry 0 dtype {first.dtype}."
+                    f"FileTensor.stack() entry {idx} dtype {t.dtype} != entry 0 dtype {first.dtype}."
                 )
-        return cls.cat([sl.reshape((1, *sl.shape)) for sl in slices], dim=0)
+        return cls.cat([t.reshape((1, *t.shape)) for t in tensors], dim=0)
 
-    def reshape(self, *shape: int | Sequence[int]) -> FileSlice:
+    def reshape(self, *shape: int | Sequence[int]) -> FileTensor:
         """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
 
-        Accepts either ``slice.reshape(a, b)`` or ``slice.reshape((a, b))``,
+        Accepts either ``tensor.reshape(a, b)`` or ``tensor.reshape((a, b))``,
         supporting at most one ``-1`` inferred dimension.
         """
         if not shape:
@@ -204,22 +204,22 @@ class FileSlice:
             dims = [_require_int(d, "shape dim") for d in shape[0]]
         else:
             dims = [_require_int(d, "shape dim") for d in shape]
-        return FileSlice._create(self._raw.reshape(dims))
+        return FileTensor._create(self._raw.reshape(dims))
 
-    def narrow(self, dim: int, start: int, length: int) -> FileSlice:
+    def narrow(self, dim: int, start: int, length: int) -> FileTensor:
         """Zero-read slice along ``dim`` (supports ``dim=0``, ``dim=1``, and negative dims)."""
         d = _require_int(dim, "dim")
         s = _require_nonneg_int(start, "start")
         ln = _require_nonneg_int(length, "length")
-        return FileSlice._create(self._raw.narrow(d, s, ln))
+        return FileTensor._create(self._raw.narrow(d, s, ln))
 
-    def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileSlice, ...]:
-        """Split along ``dim`` into :class:`FileSlice` parts (section sizes or chunk size)."""
+    def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileTensor, ...]:
+        """Split along ``dim`` into :class:`FileTensor` parts (section sizes or chunk size)."""
         norm_dim = normalize_dim(dim, self.ndim)
         resolved = resolve_split_sizes(sizes, self.shape[norm_dim])
-        return tuple(FileSlice._create(s) for s in self._raw.split(resolved, norm_dim))
+        return tuple(FileTensor._create(t) for t in self._raw.split(resolved, norm_dim))
 
-    def unbind(self, dim: int = 0) -> tuple[FileSlice, ...]:
+    def unbind(self, dim: int = 0) -> tuple[FileTensor, ...]:
         """Zero-read unbind along ``dim`` (removes ``dim``, matching ``torch.Tensor.unbind``)."""
         norm_dim = normalize_dim(dim, self.ndim)
         out_shape = (*self.shape[:norm_dim], *self.shape[norm_dim + 1 :])
@@ -272,10 +272,10 @@ class SafetensorsIndex:
     def keys(self) -> list[str]:
         return self._raw.keys()
 
-    def values(self) -> list[FileSlice]:
+    def values(self) -> list[FileTensor]:
         return [self[k] for k in self]
 
-    def items(self) -> list[tuple[str, FileSlice]]:
+    def items(self) -> list[tuple[str, FileTensor]]:
         return [(k, self[k]) for k in self]
 
     def metadata(self) -> dict[str, str]:
@@ -285,18 +285,18 @@ class SafetensorsIndex:
         """Return per-shard ``__metadata__`` keyed by each shard's :class:`Path` in shard order."""
         return dict(self._raw.shard_metadata())
 
-    def __getitem__(self, key: str) -> FileSlice:
-        sl = self._raw.get(key)
-        if sl is None:
+    def __getitem__(self, key: str) -> FileTensor:
+        ft = self._raw.get(key)
+        if ft is None:
             raise KeyError(key)
-        return FileSlice._create(sl)
+        return FileTensor._create(ft)
 
-    def get(self, key: str) -> FileSlice | None:
-        sl = self._raw.get(key)
-        return None if sl is None else FileSlice._create(sl)
+    def get(self, key: str) -> FileTensor | None:
+        ft = self._raw.get(key)
+        return None if ft is None else FileTensor._create(ft)
 
 
-WeightSource = torch.Tensor | FileSlice
+WeightSource = torch.Tensor | FileTensor
 
 
 def read_bounded_cpu_slot(
@@ -311,7 +311,7 @@ def read_bounded_cpu_slot(
             f"Quantized metadata slot {label!r} byte size ({src.nbytes}) exceeds "
             f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
         )
-    if isinstance(src, FileSlice):
+    if isinstance(src, FileTensor):
         return src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
     if require_frozen_cpu and (src.device.type != "cpu" or src.requires_grad):
         raise ValueError(f"Host tensor {label!r} must be a frozen CPU tensor.")

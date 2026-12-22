@@ -25,7 +25,7 @@ use self::plan::{
 use crate::error::{LoaderError, Result};
 use crate::host_memory::align_up;
 use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
-use crate::safetensors::{FileFingerprint, FileSlice, SliceLayout, open_regular_file};
+use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout, open_regular_file};
 
 const MAX_CACHED_HANDLES: usize = 32;
 
@@ -455,21 +455,21 @@ impl DirectFileReader {
     }
 }
 
-impl FileSlice {
-    /// Read this slice's exact bytes into a new CPU buffer after verifying file identity.
+impl FileTensor {
+    /// Read this tensor's exact bytes into a new CPU buffer after verifying file identity.
     #[cfg(test)]
     pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
         self.read_bytes_bounded(None)
     }
 
-    /// Read this slice's exact bytes, rejecting slices exceeding `max_bytes`
+    /// Read this tensor's exact bytes, rejecting tensors exceeding `max_bytes`
     /// before touching disk or allocating the destination buffer.
     pub fn read_bytes_bounded(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
         if let Some(limit) = max_bytes
             && self.nbytes > limit
         {
             return Err(LoaderError::InvalidArgument(format!(
-                "slice byte size ({}) exceeds max_bytes limit ({limit})",
+                "file tensor byte size ({}) exceeds max_bytes limit ({limit})",
                 self.nbytes
             )));
         }
@@ -484,7 +484,7 @@ impl FileSlice {
         let segs = self.segments.as_ref();
         if segs.is_empty() {
             return Err(LoaderError::InvalidArgument(
-                "empty FileSlice segments".into(),
+                "empty FileTensor segments".into(),
             ));
         }
         let mut reads = Vec::with_capacity(segs.len());

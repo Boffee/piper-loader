@@ -12,17 +12,17 @@ from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from torch import nn
 
 from piper_loader import (
-    FileSlice,
+    FileTensor,
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     TableStats,
     cat_checkpoint_values,
     lookup_rows,
     open_checkpoint,
-    prepare_quantized_export,
+    unfold_quantized_checkpoint,
     stream_blocks,
     stream_rows,
 )
@@ -92,7 +92,7 @@ def _save_ple_model(
             ref_deq[i] = w  # dequantize on GPU for exact reference in GPU tests
         else:
             ref_deq[i] = w.clone()
-    flat, meta = prepare_quantized_export(raw)
+    flat, meta = unfold_quantized_checkpoint(raw)
     path = tmp_path / name
     save_file(flat, path, metadata=meta)
     return dict(open_checkpoint(path).items()), ref_deq
@@ -108,7 +108,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     ckpt, _ = _save_ple_model(tmp_path, ref, name="shared_fd.safetensors")
 
     rt, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
-    regs_before = rt.fake_stats()["registered_regions"]
+    regs_before = rt._fake_stats()["registered_regions"]
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=64, vocab=64, dtype=torch.bfloat16)
@@ -121,7 +121,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
         max_table_cache_bytes=16 * 1024,
     )
     # Construction allocates zero pinned staging regions (lazy eager worker).
-    assert rt.fake_stats()["registered_regions"] == regs_before
+    assert rt._fake_stats()["registered_regions"] == regs_before
     st0 = loader.table_stats
     assert isinstance(st0, TableStats)
     assert st0.num_tables == 4 and st0.num_open_files == 1
@@ -248,7 +248,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
     idx0 = SafetensorsIndex.open(tmp_path / "sh0.safetensors")
     idx1 = SafetensorsIndex.open(tmp_path / "sh1.safetensors")
 
-    cat_w = FileSlice.cat((idx0["a"], idx1["b"]), dim=0)
+    cat_w = FileTensor.cat((idx0["a"], idx1["b"]), dim=0)
     strided_w = cat_w.narrow(1, 16, 32)  # non-contiguous dim-1 TP shard
     ref_strided = torch.cat((w_a, w_b), dim=0)[:, 16:48]
 
@@ -303,7 +303,7 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
 
     # Negative validation: variable-row Trellis rejected; active_type transcode rejected.
     var_tr = make_varrow_trellis(16, 1024, seed=9)
-    flat_v, meta_v = prepare_quantized_export({"weight": var_tr})
+    flat_v, meta_v = unfold_quantized_checkpoint({"weight": var_tr})
     save_file(flat_v, tmp_path / "var_tr.safetensors", metadata=meta_v)
     var_spec = open_checkpoint(tmp_path / "var_tr.safetensors")["weight"]
     with torch.device("meta"):
@@ -312,9 +312,9 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
         ModelLoader(bad_emb, {"weight": var_spec}, store=host, device="cpu", offload_tables=(bad_emb,))
 
     q_spec = ckpt["layers.0.ple.weight"]
-    assert isinstance(q_spec, QuantizedSpec)
-    trans_spec = QuantizedSpec(
-        q_spec.wrapper_type, q_spec.storage, q_spec.metadata, active_type=torch.Tensor
+    assert isinstance(q_spec, QuantizedWeightSpec)
+    trans_spec = QuantizedWeightSpec(
+        q_spec.weight_type, q_spec.storage, q_spec.metadata, active_type=torch.Tensor
     )
     with torch.device("meta"):
         bad_emb2 = nn.Embedding(32, 64, dtype=torch.bfloat16)
@@ -475,7 +475,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
     rt, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
-    regs_before = rt.fake_stats()["registered_regions"]
+    regs_before = rt._fake_stats()["registered_regions"]
     with torch.device("meta"):
         m_shell = _MultiShapeTablesModel()
     with pytest.raises(ValueError, match="isize::MAX"):
@@ -497,7 +497,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     ) as meta_loader:
         meta_loader.load(max_vram_bytes=meta_loader.min_vram_bytes)
         assert meta_loader.vram_bytes == 0
-        assert rt.fake_stats()["registered_regions"] == regs_before
+        assert rt._fake_stats()["registered_regions"] == regs_before
         out = lookup_rows(m_shell.t0, meta_loader, torch.empty((2, 3), dtype=torch.int64, device="meta"))
         assert out.device.type == "meta" and out.shape == (2, 3, 64)
         meta_loader.close()
@@ -578,7 +578,7 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
     if quantize == "trellis":
         for i in range(4):
             sp = ckpt[f"layers.{i}.ple.weight"]
-            assert isinstance(sp, QuantizedSpec)
+            assert isinstance(sp, QuantizedWeightSpec)
             w_gpu = ConvRotTrellisTensor.from_storage(
                 {k: v.read_cpu().to(device) for k, v in sp.storage.items()}, sp.metadata
             )
@@ -808,8 +808,8 @@ def test_gpu_cat_quantized_checkpoint_tables(tmp_path: Path) -> None:
     torch.manual_seed(104)
     w0 = make_uniform_trellis(32, 256, seed=41)
     w1 = make_uniform_trellis(32, 256, seed=42)
-    f0, m0 = prepare_quantized_export({"w": w0})
-    f1, m1 = prepare_quantized_export({"w": w1})
+    f0, m0 = unfold_quantized_checkpoint({"w": w0})
+    f1, m1 = unfold_quantized_checkpoint({"w": w1})
     save_file(f0, tmp_path / "qsh0.safetensors", metadata=m0)
     save_file(f1, tmp_path / "qsh1.safetensors", metadata=m1)
     sp0 = open_checkpoint(tmp_path / "qsh0.safetensors")["w"]
@@ -867,9 +867,9 @@ def test_offload_tables_rejects_rows_exceeding_int32_max(tmp_path: Path) -> None
     path = tmp_path / "chunk4m.safetensors"
     save_file({"w": torch.zeros((chunk_rows, 1), dtype=torch.bfloat16)}, path)
     sl = open_checkpoint(path)["w"]
-    cat_too_big = FileSlice.cat([sl] * 1024, dim=0)
+    cat_too_big = FileTensor.cat([sl] * 1024, dim=0)
     assert cat_too_big.shape == (1 << 31, 1)
-    cat_exact_max = FileSlice.cat([sl] * 1023 + [sl.narrow(0, 0, chunk_rows - 1)], dim=0)
+    cat_exact_max = FileTensor.cat([sl] * 1023 + [sl.narrow(0, 0, chunk_rows - 1)], dim=0)
     assert cat_exact_max.shape == ((1 << 31) - 1, 1)
 
     _, host = make_fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)

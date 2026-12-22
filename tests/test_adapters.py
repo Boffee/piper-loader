@@ -15,7 +15,7 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     stream_blocks,
     use_block,
@@ -104,7 +104,7 @@ def test_adapter_init_validation_and_deltas_vs_values_separation() -> None:
 
     # Quantized weights are rejected in `deltas` and accepted (both Spec & live Tensor) in `values`.
     qw = ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
-    qspec = QuantizedSpec.from_weight(qw)
+    qspec = QuantizedWeightSpec.from_weight(qw)
     with pytest.raises(ValueError, match="cannot be quantized"):
         Adapter({"head.weight": qspec})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="cannot be quantized"):
@@ -134,9 +134,9 @@ def test_adapter_init_validation_and_deltas_vs_values_separation() -> None:
         Adapter({"": torch.zeros(2)})
     with pytest.raises(ValueError, match="non-empty strings"):
         Adapter(values={"": torch.zeros(2)})
-    with pytest.raises(TypeError, match="Tensor or FileSlice"):
+    with pytest.raises(TypeError, match="Tensor or FileTensor"):
         Adapter({"a.weight": 123})  # type: ignore[dict-item]
-    with pytest.raises(TypeError, match="Tensor, FileSlice, or QuantizedSpec"):
+    with pytest.raises(TypeError, match="Tensor, FileTensor, or QuantizedWeightSpec"):
         Adapter(values={"a.weight": 123})  # type: ignore[dict-item]
 
 
@@ -325,7 +325,7 @@ def test_value_float8_nonfloat_and_strength_restrictions() -> None:
     loader.close()
 
 
-def _make_trellis_spec(path: Path) -> QuantizedSpec:
+def _make_trellis_spec(path: Path) -> QuantizedWeightSpec:
     from piper_kernels.weights import ConvRotTrellisTensor
 
     ro = torch.arange(0, 17 * 24, 24, dtype=torch.int32)
@@ -339,7 +339,7 @@ def _make_trellis_spec(path: Path) -> QuantizedSpec:
         path,
     )
     tr_idx = SafetensorsIndex.open(path)
-    return QuantizedSpec(
+    return QuantizedWeightSpec(
         ConvRotTrellisTensor,
         {k: tr_idx[k] for k in ("bitstreams", "block_scales", "scale", "row_offsets")},
         {"block_size": 64, "group_size": 64, "dtype": torch.bfloat16},
@@ -347,7 +347,7 @@ def _make_trellis_spec(path: Path) -> QuantizedSpec:
     )
 
 
-def _make_cpu_updatable_quant(raw: torch.Tensor) -> QuantizedSpec:
+def _make_cpu_updatable_quant(raw: torch.Tensor) -> QuantizedWeightSpec:
     from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
     class _CpuUpdatableQuant(QuantizedWeight):
@@ -384,7 +384,7 @@ def _make_cpu_updatable_quant(raw: torch.Tensor) -> QuantizedSpec:
             self.raw.add_(other, alpha=alpha)
             return self
 
-    return QuantizedSpec.from_weight(_CpuUpdatableQuant(raw.clone()))
+    return QuantizedWeightSpec.from_weight(_CpuUpdatableQuant(raw.clone()))
 
 
 def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) -> None:
@@ -410,7 +410,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     loader = ModelLoader(mod, {"head.weight": base_bf16}, store=host, device="cpu").load()
 
     with pytest.raises(ValueError, match=r"requires strength == 1\.0"):
-        loader.set_adapters([Adapter(values={"head.weight": QuantizedSpec.from_weight(q_int8_1)})], [0.5])
+        loader.set_adapters([Adapter(values={"head.weight": QuantizedWeightSpec.from_weight(q_int8_1)})], [0.5])
 
     lora_a = torch.randn((4, 64), dtype=torch.bfloat16) * 0.05
     lora_b = torch.randn((16, 4), dtype=torch.bfloat16) * 0.05
@@ -427,7 +427,7 @@ def test_resident_quantized_value_replacement_and_lora_stacking(tmp_path: Path) 
     expected_q = q_raw.clone().addmm_(lora_b, lora_a, alpha=1.0).add_(delta_full, alpha=0.5)
     torch.testing.assert_close(merged_order_1, expected_q)
 
-    # Shape-changing quantized value (live ConvRotInt8Tensor normalized to QuantizedSpec!).
+    # Shape-changing quantized value (live ConvRotInt8Tensor normalized to QuantizedWeightSpec!).
     loader.set_adapters([Adapter(values={"head.weight": q_int8_2})], [1.0])
     assert isinstance(mod.head.weight, ConvRotInt8Tensor) and mod.head.weight.shape == (32, 64)
     st_q2, _ = q_int8_2.as_storage()
@@ -643,7 +643,7 @@ def test_offloaded_concrete_value_static_boundary_fail_fast() -> None:
     loader = ModelLoader(
         shell, base_sd, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
     )
-    q_spec = QuantizedSpec.from_weight(
+    q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
     bad_adapters = (
@@ -754,7 +754,7 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
     orig_reg = host._register
     monkeypatch.setattr(host, "_register", lambda src: (registered.append(w := orig_reg(src)) or w))
 
-    q_spec = QuantizedSpec.from_weight(
+    q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
     loader.set_adapters([Adapter(values={"head.weight": q_spec})], [1.0])
@@ -912,7 +912,7 @@ def test_gpu_resident_value_shape_and_quant_swap_zero_block_recompiles(tmp_path:
 
     # 2) Swap resident `proj_out` to quantized `ConvRotInt8Tensor` + stacked LoRA (both orders).
     q_head = ConvRotInt8Tensor.from_hp(torch.randn((dim, dim), dtype=torch.bfloat16) * 0.1, group_size=64)
-    ad_q = Adapter(values={"proj_out.weight": QuantizedSpec.from_weight(q_head)})
+    ad_q = Adapter(values={"proj_out.weight": QuantizedWeightSpec.from_weight(q_head)})
     loader.set_adapters([ad_q, ad_lora], [1.0, 1.0])
     assert isinstance(shell.proj_out.weight, ConvRotInt8Tensor)
     with torch.inference_mode():
@@ -1001,7 +1001,7 @@ def test_gpu_cuda_graph_streamed_concrete_value_and_resident_bank(tmp_path: Path
 
 
 def test_resident_value_adapter_cooled_for_step1_eviction(tmp_path: Path) -> None:
-    """Resident complete-value and replaced FileSlice adapters are cooled for Step-1 eviction."""
+    """Resident complete-value and replaced FileTensor adapters are cooled for Step-1 eviction."""
     torch.manual_seed(8404)
     w_base = torch.randn(32, 32, dtype=torch.float32)  # 4096 B
     w_val = torch.randn(32, 32, dtype=torch.float32)  # 4096 B

@@ -285,7 +285,7 @@ def test_public_api_signatures_are_self_contained() -> None:
 @pytest.mark.parametrize(
     ("cls", "expected_factory"),
     [
-        (piper_loader.FileSlice, "SafetensorsIndex"),
+        (piper_loader.FileTensor, "SafetensorsIndex"),
         (piper_loader.GpuRuntime, "GpuRuntime.auto"),
         (piper_loader.SafetensorsIndex, "SafetensorsIndex.open"),
     ],

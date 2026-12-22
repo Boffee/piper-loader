@@ -51,7 +51,7 @@ fn mapped_host_buffer_alloc_zero_devptr_and_raii_drop() {
 }
 
 #[test]
-fn fake_peer_access_and_stream_query() {
+fn fake_peer_access_and_is_stream_complete() {
     let fake = FakeGpuRuntime::new();
     assert!(!fake.device_can_access_peer(0, 1).expect("can_access"));
     assert!(fake.device_enable_peer_access(0, 1).is_err());
@@ -66,7 +66,7 @@ fn fake_peer_access_and_stream_query() {
     fake.set_fail_enable_peer(true);
     assert!(fake.device_enable_peer_access(0, 1).is_err());
 
-    assert!(fake.stream_query(StreamHandle(0)).expect("query"));
+    assert!(fake.is_stream_complete(StreamHandle(0)).expect("query"));
     assert_eq!(fake.stats().stream_queries, 1);
 }
 

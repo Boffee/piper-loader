@@ -184,6 +184,8 @@ class StateCache:
     - `unload(preserve=True)` streams only occupied VRAM entries into cooled `HostStore`
       entries in bounded batches (~1x peak host RAM), letting active weights of another
       model demote preserved state `pinned -> pageable` without ever dropping live state.
+    - `close()` (also invoked on `with` exit) frees VRAM, `HostMailbox`, and `HostStore`
+      entries and permanently marks the cache closed (idempotent).
     """
 
     def __init__(
@@ -214,6 +216,7 @@ class StateCache:
         # Rust RAII map deterministically deletes owned HostStore state entries on Drop.
         self._state_map = _core.HostStateMap(store._raw, max_entries, layout.entry_bytes)
         self._state: _LoadedState | None = None
+        self._closed = False
 
     @staticmethod
     def entry_bytes_for(
@@ -387,6 +390,7 @@ class StateCache:
 
     def load(self, *, max_vram_bytes: int | None = None) -> Self:
         """Allocate VRAM (and `HostMailbox` if offloaded), restoring any preserved `HostStore` entries."""
+        self._require_open("load")
         budget = (
             None
             if max_vram_bytes is None
@@ -441,10 +445,19 @@ class StateCache:
         )
         return self
 
+    def _require_open(self, op: str) -> None:
+        if self._closed:
+            raise RuntimeError(f"StateCache is closed; cannot call {op}().")
+
     def _require_loaded(self, op: str) -> _LoadedState:
+        self._require_open(op)
         if self._state is None:
             raise RuntimeError(f"StateCache is not loaded; call load() before {op}().")
         return self._state
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     @property
     def is_loaded(self) -> bool:
@@ -615,6 +628,7 @@ class StateCache:
         matching `put()` and `fetch()`). Safe when loaded (all-VRAM or offloaded) or unloaded
         with preserved `HostStore` entries; empty inputs, duplicates, and absent IDs are no-ops.
         """
+        self._require_open("delete")
         norm = _normalize_delete_ids(ids, self._max_entries, self.device)
         if norm is None:
             return
@@ -645,6 +659,7 @@ class StateCache:
 
     def reset(self) -> None:
         """Clear logical session state (drains GPU + worker, resets directory/mask, deletes host entries)."""
+        self._require_open("reset")
         st = self._state
         if st is not None:
             self._drain_state(st)
@@ -674,6 +689,10 @@ class StateCache:
         demote preserved state `pinned -> pageable` without ever dropping live data.
         """
         require_bool(preserve, "preserve")
+        if self._closed:
+            if preserve:
+                self._require_open("unload")
+            return
         st = self._state
         if st is None:
             self._state_map.set_pinned_reservation(0)
@@ -689,7 +708,20 @@ class StateCache:
             sync_if_live_cuda(self.device, st.dev_buf)
         self._detach_state(st, clear_host=not preserve)
 
+    def close(self) -> None:
+        """Free all VRAM, `HostMailbox`, and `HostStore` entries and mark closed (idempotent).
+
+        If all-VRAM device synchronization fails (for example, during CUDA/HIP Graph capture),
+        backing VRAM buffers stay attached and the cache stays open so `close()` can be retried
+        once GPU work has quiesced.
+        """
+        if self._closed:
+            return
+        self.unload(preserve=False)
+        self._closed = True
+
     def __enter__(self) -> Self:
+        self._require_open("__enter__")
         return self
 
     def __exit__(
@@ -699,4 +731,4 @@ class StateCache:
         tb: TracebackType | None,
     ) -> None:
         del exc_type, exc, tb
-        self.unload()
+        self.close()

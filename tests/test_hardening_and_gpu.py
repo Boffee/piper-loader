@@ -16,7 +16,7 @@ from piper_loader import (
     GpuRuntime,
     HostStore,
     ModelLoader,
-    QuantizedSpec,
+    QuantizedWeightSpec,
     SafetensorsIndex,
     resolve_device,
     resolve_path_strength,
@@ -193,7 +193,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
     for public_name in ("set_budgets", "clear_idle", "stats"):
         assert hasattr(HostStore, public_name)
 
-    # 8 threads racing on the same FileSlice must register only 1 weight_id.
+    # 8 threads racing on the same FileTensor must register only 1 weight_id.
     bar = threading.Barrier(8)
 
     def _reg() -> int:
@@ -287,7 +287,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
         group_size=64,
     )
 
-    # Save raw storage tensors to .safetensors (handle-free QuantizedSpec!).
+    # Save raw storage tensors to .safetensors (handle-free QuantizedWeightSpec!).
     i8_storage, i8_meta = q_int8.as_storage()
     tr_storage, tr_meta = q_trellis.as_storage()
     flat_save: dict[str, torch.Tensor] = {}
@@ -299,12 +299,12 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
     save_file(flat_save, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    i8_spec = QuantizedSpec(
+    i8_spec = QuantizedWeightSpec(
         ConvRotInt8Tensor,
         {k: idx[f"i8.{k}"] for k in i8_storage},
         i8_meta,
     )
-    tr_spec = QuantizedSpec(
+    tr_spec = QuantizedWeightSpec(
         ConvRotTrellisTensor,
         {k: idx[f"tr.{k}"] for k in tr_storage},
         tr_meta,
@@ -563,7 +563,7 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     assert not loader.is_loaded and loader.vram_bytes == 0
 
 
-def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
+def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
     from piper_kernels.weights import QuantizedWeight
 
     class _Active(torch.Tensor):
@@ -590,7 +590,7 @@ def test_quantized_spec_active_type_and_inference_mode_probe() -> None:
             return torch.empty(self.shape, dtype=self.dtype, device=device)
 
     q = torch.zeros((4, 4), dtype=torch.uint8)
-    spec = QuantizedSpec(wrapper_type=_PropWrapper, storage={"q": q}, metadata={}, active_type=_Active)
+    spec = QuantizedWeightSpec(weight_type=_PropWrapper, storage={"q": q}, metadata={}, active_type=_Active)
     assert spec.resolved_active_type is _Active
     assert spec.needs_transcode is True
 
