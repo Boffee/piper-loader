@@ -4,10 +4,28 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0rc11] - 2026-12-21
+
+### Added
+
+- **Mixed-Bitrate Tier Rebalancing (`ModelLoader.rebalance()` — #89, #111):**
+  Added between-turn / idle `ModelLoader.rebalance() -> bool` for mixed-bitrate
+  `offload_slices` pools (e.g., variable-row Trellis MoE experts), ranking
+  cross-tier VRAM slot shifts by expected PCIe miss bytes saved per VRAM byte
+  across full-tier scratch-shrink regimes with exact 2-tier linear optimization,
+  dual hysteresis gating (zero reallocation and preserved CUDA/HIP Graphs on
+  single-tier, all-VRAM, or already-balanced pools), `SlotDirectory.copy_scores_from_`
+  EWMA score continuity, active `max_vram_bytes` tracking across blocks/tables/slices,
+  and deterministic OOM cleanup. Also fixed initial tier VRAM splitting in
+  `fit_tier_surplus()` to weight by remaining VRAM demand rather than expert count.
+- **Per-ID `StateCache` Reclamation & Standalone Sizing (#98, #105):** Added
+  `StateCache.delete(ids)` for step-boundary reclamation of recycled entry IDs
+  and standalone `StateCache.entry_bytes_for(entry_fields)`.
+
 ### Changed
 
 - **Breaking (Unified `HostStore`, `HostMailbox` Transport, and Exclusive
-  `StateCache` — #88):** Replaced `WeightStore`, `GraphStager`
+  `StateCache` — #88, #90):** Replaced `WeightStore`, `GraphStager`
   (`launchHostFunc`), and inclusive `StateCache` with a single unified
   `HostStore` + GPU-driven `HostMailbox` architecture (zero legacy shims):
   - Renamed `WeightStore` / `WeightStoreStats` → `HostStore` / `HostStoreStats`
@@ -23,16 +41,34 @@ All notable changes to Piper Loader are documented here.
     `StateCache`), enabling zero-copy UVA mapped pinned host pointers on CUDA
     with coherent bounce fallback on HIP/non-UVA, single-stream ownership, and
     zero CPU wakeups on GPU hits or empty ops.
-  - Rewrote `StateCache(specs, *, store: HostStore, max_active=64,
-    device="cuda")` as an **exclusive** cache over `HostStore` +
+  - Rewrote `StateCache` as an **exclusive** cache over `HostStore` +
     `SlotDirectory(policy="s3_fifo")` + `HostMailbox`: VRAM-resident entries
     consume 0 host RAM, promotions delete the host copy via `promoted_mask`,
     and `unload(preserve=True)` streams only occupied entries in bounded chunks
     into cooled `HostStore` entries (~1× peak host RAM).
-  - Removed legacy `ModelLoader.rebalance()` and `ModelLoader.reset_scores()`
-    (real between-turn mixed-bitrate tier rebalancing is tracked in #89).
-- Bumped minimum `piper-kernels` dependency to `>=0.10.0,<0.11` (adopting
-  `HostMailbox`, `cache_exchange_slabs_`, and `Norm.rms`).
+  - Removed legacy `ModelLoader.reset_scores()` and legacy per-step
+    `ModelLoader.rebalance()` (replaced by real between-turn tier rebalancing
+    above).
+- **Breaking (Public API Cleanup & Naming Alignment — #106–#110):**
+  - Refactored `StateCache(entry_fields, *, max_entries, store, ...)` and
+    `StateCache.entry_bytes_for(entry_fields)` to take per-entry field shapes
+    plus explicit `max_entries` (allowing 0-D scalar fields and enforcing
+    `1 <= max_entries <= i32::MAX` in both Python and Rust `HostStateMap`).
+  - Renamed `FileSlice` → `FileTensor`, `QuantizedSpec` → `QuantizedWeightSpec`
+    (`weight_type`), `prepare_quantized_export` → `unfold_quantized_checkpoint`,
+    `ModelLoader.adapter_epoch` → `adapter_version`, and aligned naming across
+    Rust core, PyO3 FFI, and Python (`entry`/`slot`/`buffer`/`chunk`/`slab`/
+    `segment`, `num_*`/`max_*`/`*_bytes`/`*_ptr`/`is_*`, `ModelLoader.param_names`,
+    `GpuRuntime.is_stream_complete()`).
+  - Unified `ModelLoader.load(max_vram_bytes=...)` for in-place live VRAM
+    resizing, added `StateCache.close()` / `is_closed`, and aligned context
+    manager `__exit__()` across `ModelLoader`, `StateCache`, and `CollectiveGroup`.
+- **Architecture, Packaging, & CI Hardening (#91–#104):** Split pure-Rust
+  `piper-loader-core` from the PyO3 FFI crate, decomposed Rust and Python
+  monoliths under an enforced 800-LOC zero-debt unified DAG, enabled strict
+  Pyright and Rust MSRV 1.95 checks, unified local/CI checks under
+  `tools/check.py`, and bumped minimum `piper-kernels` dependency to
+  `>=0.10.1,<0.11`.
 
 ## [0.2.0rc10] - 2026-12-18
 

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "piper-loader"
-version = "0.2.0rc10"
+version = "0.2.0rc11"
 description = "End-to-end Rust-backed weight store, GPU model loader, and runtime state cache for Piper Engine."
 readme = "README.md"
 license = "Apache-2.0"
