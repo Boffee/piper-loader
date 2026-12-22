@@ -669,14 +669,10 @@ class StateCache:
                 st.written_mask.zero_()
         self._state_map.clear()
 
-    def _detach_state(
-        self, st: _LoadedState, *, clear_host: bool = False, sync_vram: bool = False
-    ) -> None:
+    def _detach_state(self, st: _LoadedState, *, clear_host: bool = False) -> None:
         try:
             if st.mb is not None:
                 st.mb.close()
-            elif sync_vram:
-                sync_if_live_cuda(self.device, st.dev_buf)
         finally:
             self._state_map.set_pinned_reservation(0)
             self._state = None
@@ -708,16 +704,21 @@ class StateCache:
             occupied = self._collect_occupied_pairs(st)
             self._save_slots_to_host(st.dev_buf, occupied, cooled=True)
             self._state_map.cool_all()
-        self._detach_state(st, clear_host=not preserve, sync_vram=not preserve)
+        elif st.mb is None:
+            sync_if_live_cuda(self.device, st.dev_buf)
+        self._detach_state(st, clear_host=not preserve)
 
     def close(self) -> None:
-        """Free all VRAM, `HostMailbox`, and `HostStore` entries and mark closed (idempotent)."""
+        """Free all VRAM, `HostMailbox`, and `HostStore` entries and mark closed (idempotent).
+
+        If all-VRAM device synchronization fails (for example, during CUDA/HIP Graph capture),
+        backing VRAM buffers stay attached and the cache stays open so `close()` can be retried
+        once GPU work has quiesced.
+        """
         if self._closed:
             return
-        try:
-            self.unload(preserve=False)
-        finally:
-            self._closed = True
+        self.unload(preserve=False)
+        self._closed = True
 
     def __enter__(self) -> Self:
         self._require_open("__enter__")

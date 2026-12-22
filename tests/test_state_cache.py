@@ -180,10 +180,10 @@ def test_state_cache_close_guards_and_idempotency_cpu() -> None:
             op()
 
 
-def test_state_cache_close_failure_still_detaches_and_clears_host_cpu(
+def test_state_cache_close_failure_retains_vram_and_stays_retryable_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Sync/mailbox failures during `close()` propagate yet still detach state, clear host RAM, and mark closed."""
+    """All-VRAM sync failure retains buffers & stays open for retry; mailbox failure detaches & clears host."""
     from dataclasses import replace
 
     import piper_loader.state_cache as sc_mod
@@ -191,9 +191,10 @@ def test_state_cache_close_failure_still_detaches_and_clears_host_cpu(
     _, store = make_fake_host()
     specs = {"k": ((4, 2, 8), torch.float32)}
 
-    # 1. All-VRAM close when sync_if_live_cuda raises must still clear `_state` (never closed + loaded).
+    # 1. All-VRAM close when sync_if_live_cuda raises must retain VRAM buffers (no UAF) and stay retryable.
     cache = StateCache(specs, store=store, max_active=2, device="cpu").load()
-    cache.put(torch.tensor([0], dtype=torch.int32), {"k": torch.ones((1, 2, 8))})
+    expected = torch.ones((1, 2, 8))
+    cache.put(torch.tensor([0], dtype=torch.int32), {"k": expected})
     monkeypatch.setattr(
         sc_mod,
         "sync_if_live_cuda",
@@ -202,16 +203,19 @@ def test_state_cache_close_failure_still_detaches_and_clears_host_cpu(
     with pytest.raises(RuntimeError, match="injected sync failure"):
         cache.close()
     monkeypatch.undo()
+    assert not cache.is_closed and cache.is_loaded and cache.vram_bytes == cache.full_vram_bytes
+    torch.testing.assert_close(cache.views["k"][0], expected[0])
+    # Once GPU work quiesces, retrying close() frees VRAM and marks closed cleanly.
+    cache.close()
     assert cache.is_closed and not cache.is_loaded and cache.vram_bytes == 0 and cache.ram_bytes == 0
     assert store.stats.num_state_entries == 0
-    cache.close()  # idempotent no-op after failed close
 
-    # 2. Mailbox-backed close failure must still clear `_state`, release pinned reservation, and clear HostStore.
+    # 2. Mailbox-backed close failure still detaches `_state` & clears HostStore (PyMailboxStager leaks VRAM);
+    #    retrying close() finishes cleanly and marks closed.
     cache2 = StateCache(specs, store=store, max_active=2, device="cpu").load()
-    cache2.put(torch.tensor([0], dtype=torch.int32), {"k": torch.ones((1, 2, 8))})
+    cache2.put(torch.tensor([0], dtype=torch.int32), {"k": expected})
     cache2.unload(preserve=True)
     assert cache2.ram_bytes == cache2.entry_bytes
-    # Simulate an offloaded loaded state holding both a failing MailboxHandle and live HostStore entries.
     cache2._state = cache2._build_all_vram()
     cache2._save_slots_to_host(cache2._state.dev_buf, [(0, 0)], cooled=False)
     assert cache2.ram_bytes == cache2.entry_bytes
@@ -223,9 +227,10 @@ def test_state_cache_close_failure_still_detaches_and_clears_host_cpu(
     cache2._state = replace(cache2._state, mb=_FailingMailbox())  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="injected mailbox close failure"):
         cache2.close()
-    assert cache2.is_closed and not cache2.is_loaded and cache2.vram_bytes == 0 and cache2.ram_bytes == 0
+    assert not cache2.is_closed and not cache2.is_loaded and cache2.vram_bytes == 0 and cache2.ram_bytes == 0
     assert store.stats.num_state_entries == 0
     cache2.close()
+    assert cache2.is_closed
 
 
 def test_state_cache_oom_unload_and_host_budget_exhaustion_recovery_cpu(
