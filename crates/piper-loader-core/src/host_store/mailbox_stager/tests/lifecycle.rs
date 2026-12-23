@@ -163,7 +163,7 @@ fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
 }
 
 #[test]
-fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clear() {
+fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
     // 1. `clear_idle` trims excess empty weight slabs while keeping active state reservation;
     //    `set_budgets` keeps/re-reserves active state slabs on Linux (`max_pageable_bytes=0`).
     let rt = Arc::new(FakeGpuRuntime::new());
