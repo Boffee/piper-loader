@@ -355,19 +355,7 @@ impl PyHostStateMap {
         py.detach(move || -> Result<Vec<usize>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buffer = unsafe { slice_host(pointer, source_bytes) };
-            let mut newly_inserted = Vec::new();
-            for (index, entry_id) in ids.into_iter().enumerate() {
-                let offset = index * entry_bytes;
-                match map.put_bytes(entry_id, &buffer[offset..offset + entry_bytes], cooled) {
-                    Ok(true) => newly_inserted.push(entry_id),
-                    Ok(false) => {}
-                    Err(error) => {
-                        map.delete(&newly_inserted);
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(newly_inserted)
+            map.put_batch(&ids, buffer, cooled)
         })
         .map_err(to_python_error)
     }
@@ -391,14 +379,7 @@ impl PyHostStateMap {
         py.detach(move || -> Result<Vec<bool>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buffer = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
-            let mut present = Vec::with_capacity(ids.len());
-            for (index, entry_id) in ids.into_iter().enumerate() {
-                let offset = index * entry_bytes;
-                present.push(
-                    map.read_bytes_into(entry_id, &mut buffer[offset..offset + entry_bytes])?,
-                );
-            }
-            Ok(present)
+            map.read_batch_into(&ids, buffer)
         })
         .map_err(to_python_error)
     }

@@ -495,18 +495,20 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
 #[test]
 fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
-        gpu,
-        HostStoreConfig {
-            max_pinned_bytes: 8192,
-            max_pageable_bytes: 8192,
-            chunk_bytes: 4096,
-            num_io_buffers: 2,
-            io_buffer_bytes: 4096,
-            direct_io: false,
-        },
-    )
-    .unwrap();
+    let store = Arc::new(
+        HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 8192,
+                max_pageable_bytes: 8192,
+                chunk_bytes: 4096,
+                num_io_buffers: 2,
+                io_buffer_bytes: 4096,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
 
     // Direct registration of EntryBacking::State is rejected; state entries are owned by HostStateMap.
     assert!(
@@ -515,17 +517,18 @@ fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
             .is_err()
     );
 
+    let state_map = HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap();
     let s1_data = vec![0xA1u8; 4096];
     let s2_data = vec![0xB2u8; 4096];
-    let s1 = store.insert_state(&s1_data, false).unwrap();
-    let s2 = store.insert_state(&s2_data, false).unwrap();
+    state_map.put_bytes(0, &s1_data, false).unwrap();
+    state_map.put_bytes(1, &s2_data, false).unwrap();
     assert_eq!(store.stats().num_state_entries, 2);
     assert_eq!(store.stats().state_used_bytes, 8192);
     assert_eq!(store.stats().num_pinned_entries, 2);
 
     // Cool state entries (simulating `StateCache.unload(preserve=True)`) and stream active
     // diffusion weights -> state demotes pinned -> pageable with zero data loss!
-    store.cool_entries(&[s1, s2]);
+    state_map.cool_all();
     let w1 = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 4096])))
         .unwrap();
@@ -559,18 +562,17 @@ fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
 
     let mut out1 = vec![0u8; 4096];
     let mut out2 = vec![0u8; 4096];
-    store.read_state_into(s1, &mut out1).unwrap();
-    store.read_state_into(s2, &mut out2).unwrap();
+    assert!(state_map.read_bytes_into(0, &mut out1).unwrap());
+    assert!(state_map.read_bytes_into(1, &mut out2).unwrap());
     assert_eq!(out1, s1_data);
     assert_eq!(out2, s2_data);
 
     // Overwrite in place and delete cleanly.
     let s1_new = vec![0xF9u8; 4096];
-    store.overwrite_state(s1, &s1_new, false).unwrap();
-    store.read_state_into(s1, &mut out1).unwrap();
+    state_map.put_bytes(0, &s1_new, false).unwrap();
+    assert!(state_map.read_bytes_into(0, &mut out1).unwrap());
     assert_eq!(out1, s1_new);
-    store.delete_state(s1).unwrap();
-    store.delete_state(s2).unwrap();
+    state_map.delete(&[0, 1]);
     assert_eq!(store.stats().num_state_entries, 0);
     assert_eq!(store.stats().state_used_bytes, 0);
 }
@@ -578,18 +580,20 @@ fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
 #[test]
 fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = HostStore::new(
-        gpu,
-        HostStoreConfig {
-            max_pinned_bytes: 8192,
-            max_pageable_bytes: 0, // Linux default!
-            chunk_bytes: 4096,
-            num_io_buffers: 2,
-            io_buffer_bytes: 4096,
-            direct_io: false,
-        },
-    )
-    .unwrap();
+    let store = Arc::new(
+        HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 8192,
+                max_pageable_bytes: 0, // Linux default!
+                chunk_bytes: 4096,
+                num_io_buffers: 2,
+                io_buffer_bytes: 4096,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
 
     // Fill pinned RAM with hot weights (freq = 7).
     let w1 = store
@@ -606,18 +610,21 @@ fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity()
     assert_eq!(store.stats().num_pinned_entries, 2);
 
     // Mandatory state insertion (Pass 2) displaces even hot discardable weights!
-    let s1 = store.insert_state(&vec![0xA0u8; 4096], false).unwrap();
-    let s2 = store.insert_state(&vec![0xB0u8; 4096], true).unwrap();
+    let state_map = HostStateMap::new(Arc::clone(&store), 3, 4096).unwrap();
+    state_map.put_bytes(0, &vec![0xA0u8; 4096], false).unwrap();
+    state_map.put_bytes(1, &vec![0xB0u8; 4096], true).unwrap();
     assert_eq!(store.stats().num_state_entries, 2);
     assert_eq!(store.stats().num_pinned_entries, 2);
 
     // Now total RAM is 100% live state: a 3rd state entry returns LoaderError::Capacity
-    // while leaving s1 and s2 intact!
-    let err = store.insert_state(&vec![0xC0u8; 4096], false).unwrap_err();
+    // while leaving entries 0 and 1 intact!
+    let err = state_map
+        .put_bytes(2, &vec![0xC0u8; 4096], false)
+        .unwrap_err();
     assert!(matches!(err, LoaderError::Capacity(_)));
 
     // Weights and `reserve_pinned_for` MUST NOT drop cooled state when max_pageable_bytes == 0!
-    store.cool_entries(&[s1, s2]);
+    state_map.cool_all();
     let big = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![0x99u8; 8192])))
         .unwrap();
@@ -625,9 +632,9 @@ fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity()
     transfer_into(&store, w1, &mut dst, StreamHandle(1), None).unwrap();
     assert_eq!(store.stats().num_state_entries, 2);
     let mut check = vec![0u8; 4096];
-    store.read_state_into(s1, &mut check).unwrap();
+    assert!(state_map.read_bytes_into(0, &mut check).unwrap());
     assert_eq!(check, vec![0xA0u8; 4096]);
-    store.read_state_into(s2, &mut check).unwrap();
+    assert!(state_map.read_bytes_into(1, &mut check).unwrap());
     assert_eq!(check, vec![0xB0u8; 4096]);
 }
 
@@ -637,21 +644,24 @@ fn reserve_pinned_with_cooled_live_state_and_mixed_weights_does_not_livelock() {
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let store = HostStore::new(
-            gpu,
-            HostStoreConfig {
-                max_pinned_bytes: 4 * SZ,
-                max_pageable_bytes: SZ,
-                chunk_bytes: SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
-                direct_io: false,
-            },
-        )
-        .unwrap();
-        let s0 = store.insert_state(&vec![0x11; SZ], true).unwrap();
-        let s1 = store.insert_state(&vec![0x22; SZ], true).unwrap();
-        let s2 = store.insert_state(&vec![0x33; SZ], true).unwrap();
+        let store = Arc::new(
+            HostStore::new(
+                gpu,
+                HostStoreConfig {
+                    max_pinned_bytes: 4 * SZ,
+                    max_pageable_bytes: SZ,
+                    chunk_bytes: SZ,
+                    num_io_buffers: 1,
+                    io_buffer_bytes: SZ,
+                    direct_io: false,
+                },
+            )
+            .unwrap(),
+        );
+        let state_map = HostStateMap::new(Arc::clone(&store), 3, SZ).unwrap();
+        state_map.put_bytes(0, &vec![0x11; SZ], true).unwrap();
+        state_map.put_bytes(1, &vec![0x22; SZ], true).unwrap();
+        state_map.put_bytes(2, &vec![0x33; SZ], true).unwrap();
         let w_big = store
             .register_entry(EntryBacking::Memory(Arc::new(vec![0xAA; 3 * SZ])))
             .unwrap();
@@ -662,8 +672,8 @@ fn reserve_pinned_with_cooled_live_state_and_mixed_weights_does_not_livelock() {
         store.reserve_pinned_for(&[w_big, w_small]);
 
         let mut buf = vec![0u8; SZ];
-        for (sid, byte) in [(s0, 0x11), (s1, 0x22), (s2, 0x33)] {
-            store.read_state_into(sid, &mut buf).unwrap();
+        for (idx, byte) in [(0, 0x11), (1, 0x22), (2, 0x33)] {
+            assert!(state_map.read_bytes_into(idx, &mut buf).unwrap());
             assert_eq!(buf, vec![byte; SZ]);
         }
         let _ = tx.send(());
@@ -744,4 +754,81 @@ fn host_state_map_rejects_out_of_range_max_entries() {
             "expected InvalidArgument for max_entries={bad}, got {err:?}"
         );
     }
+    let bad_bytes = HostStateMap::new(Arc::clone(&store), 4, (isize::MAX as usize) + 1);
+    assert!(matches!(bad_bytes, Err(LoaderError::InvalidArgument(_))));
+}
+
+#[test]
+fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
+    use crate::host_store::HostStateMap;
+
+    // 1. Duplicate new IDs & duplicate overwrites in one `put_batch`, plus partial OOM rollback.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = Arc::new(
+        HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 8192,
+                max_pageable_bytes: 0,
+                chunk_bytes: 4096,
+                num_io_buffers: 1,
+                io_buffer_bytes: 4096,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
+    let map = HostStateMap::new(Arc::clone(&store), 4, 4096).unwrap();
+
+    // Duplicate new ID `1` in one batch: last write wins, counts as 1 entry.
+    let mut dup_data = vec![0xAAu8; 4096];
+    dup_data.extend(std::iter::repeat_n(0xBBu8, 4096));
+    let inserted = map.put_batch(&[1, 1], &dup_data, false).unwrap();
+    assert_eq!(inserted, vec![1]);
+    assert_eq!(map.num_entries(), 1);
+    assert_eq!(store.stats().num_state_entries, 1);
+    assert_eq!(store.stats().state_used_bytes, 4096);
+    let mut check = vec![0u8; 4096];
+    assert!(map.read_bytes_into(1, &mut check).unwrap());
+    assert_eq!(check, vec![0xBBu8; 4096]);
+
+    // Partial OOM rollback: budget only holds 1 more 4 KiB entry, asking for 2 new IDs must fail
+    // cleanly without leaking the first allocated slab or mutating entry 1.
+    let two_new = vec![0xCCu8; 2 * 4096];
+    let err = map.put_batch(&[2, 3], &two_new, false).unwrap_err();
+    assert!(matches!(err, LoaderError::Capacity(_)));
+    assert_eq!(map.num_entries(), 1);
+    assert_eq!(store.stats().num_state_entries, 1);
+    assert_eq!(store.stats().state_used_bytes, 4096);
+    assert_eq!(store.stats().pinned_used_bytes, 4096);
+    assert!(map.read_bytes_into(1, &mut check).unwrap());
+    assert_eq!(check, vec![0xBBu8; 4096]);
+    assert!(!map.read_bytes_into(2, &mut check).unwrap());
+    assert!(!map.read_bytes_into(3, &mut check).unwrap());
+
+    // 2. Small `max_pinned_bytes` (< 1 MiB TARGET_STATE_SLAB_BYTES) with default 256 MiB
+    //    `chunk_bytes` must still pre-reserve up to `max_pinned_bytes` (including after shrink).
+    let store_small = Arc::new(
+        HostStore::new(
+            Arc::new(FakeGpuRuntime::new()),
+            HostStoreConfig {
+                max_pinned_bytes: 512 * 1024,
+                max_pageable_bytes: 0,
+                chunk_bytes: 256 * 1024 * 1024,
+                num_io_buffers: 1,
+                io_buffer_bytes: 4096,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
+    let map_small = HostStateMap::new(Arc::clone(&store_small), 16, 64 * 1024).unwrap();
+    map_small.set_pinned_reservation(16);
+    assert_eq!(
+        store_small.stats().pinned_reserved_bytes,
+        512 * 1024,
+        "reservation must clamp slab unit to max_pinned_bytes when chunk_bytes > max_pinned_bytes"
+    );
+    store_small.set_budgets(256 * 1024, 0).unwrap();
+    assert_eq!(store_small.stats().pinned_reserved_bytes, 256 * 1024);
 }

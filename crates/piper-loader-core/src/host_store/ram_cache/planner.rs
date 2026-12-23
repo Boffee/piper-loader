@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::chunk_arena::{ChunkArena, ChunkSpan};
 use super::{RamCache, RamTier};
-use crate::host_memory::checked_align_span;
+use crate::host_memory::{SPAN_ALIGNMENT, align_down, checked_align_span, get_os_page_bytes};
 use crate::host_store::{EntryId, RegisteredEntry};
 
 struct ReclaimablePinned {
@@ -42,22 +42,48 @@ impl RamCache {
             *demand_map.entry(aligned).or_default() += 1;
         }
         if !self.state_reservations.is_empty() {
-            let mut live_by_owner: HashMap<u64, usize> = HashMap::new();
+            let mut live_bytes_by_owner: HashMap<u64, usize> = HashMap::new();
             for (&id, entry) in &self.cached {
                 if entry.tier == RamTier::Pinned
                     && entry.is_state
                     && let Some(registered) = self.registry.get(&id)
                     && registered.state_owner != 0
                 {
-                    *live_by_owner.entry(registered.state_owner).or_default() += 1;
+                    let used = live_bytes_by_owner
+                        .entry(registered.state_owner)
+                        .or_default();
+                    *used = used.saturating_add(entry.span.allocated_bytes());
                 }
             }
-            for (&reservation_id, &(aligned, max_entries)) in &self.state_reservations {
-                let live = live_by_owner.get(&reservation_id).copied().unwrap_or(0);
-                let unpopulated = max_entries.saturating_sub(live);
-                if unpopulated > 0 {
-                    let entry = demand_map.entry(aligned).or_default();
-                    *entry = entry.saturating_add(unpopulated);
+            let page = get_os_page_bytes().max(SPAN_ALIGNMENT);
+            let max_unit = align_down(self.pinned.arena.effective_max_bytes(), page);
+            for (&reservation_id, &reservation) in &self.state_reservations {
+                if max_unit < reservation.min_unit_bytes {
+                    continue;
+                }
+                let unit_bytes = reservation
+                    .unit_bytes
+                    .min(max_unit)
+                    .max(reservation.min_unit_bytes);
+                let live = live_bytes_by_owner
+                    .get(&reservation_id)
+                    .copied()
+                    .unwrap_or(0);
+                let remaining = reservation.total_bytes.saturating_sub(live);
+                if remaining == 0 {
+                    continue;
+                }
+                let full_units = remaining / unit_bytes;
+                if full_units > 0 {
+                    let entry = demand_map.entry(unit_bytes).or_default();
+                    *entry = entry.saturating_add(full_units);
+                }
+                let tail = remaining % unit_bytes;
+                if tail > 0
+                    && let Some(aligned_tail) = checked_align_span(tail)
+                {
+                    let entry = demand_map.entry(aligned_tail).or_default();
+                    *entry = entry.saturating_add(1);
                 }
             }
         }

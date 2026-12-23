@@ -197,21 +197,18 @@ impl HostStore {
         }
     }
 
-    /// Insert an unowned mutable `State` entry (internal test helper; production callers use
-    /// [`HostStateMap`]).
-    #[cfg(test)]
-    pub(in crate::host_store) fn insert_state(&self, data: &[u8], cooled: bool) -> Result<EntryId> {
-        self.insert_state_owned(data, cooled, 0)
+    pub(in crate::host_store) fn chunk_bytes(&self) -> usize {
+        self.cache.lock().chunk_bytes()
     }
 
-    pub(in crate::host_store) fn insert_state_owned(
+    pub(in crate::host_store) fn allocate_state_slab_blocking(
         &self,
-        data: &[u8],
+        slab_bytes: usize,
         cooled: bool,
         state_owner: u64,
     ) -> Result<EntryId> {
         self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
-            guard.insert_state(data, cooled, state_owner, allow_new_pinned, true, &[])
+            guard.allocate_state_slab(slab_bytes, cooled, state_owner, allow_new_pinned, true, &[])
         })
     }
 
@@ -222,13 +219,17 @@ impl HostStore {
     pub(in crate::host_store) fn set_state_reservation(
         &self,
         reservation_id: u64,
-        entry_bytes: usize,
-        num_entries: usize,
+        min_unit_bytes: usize,
+        unit_bytes: usize,
+        total_bytes: usize,
     ) {
-        self.cache
-            .lock()
-            .set_state_reservation(reservation_id, entry_bytes, num_entries);
-        if entry_bytes > 0 && num_entries > 0 {
+        self.cache.lock().set_state_reservation(
+            reservation_id,
+            min_unit_bytes,
+            unit_bytes,
+            total_bytes,
+        );
+        if min_unit_bytes > 0 && unit_bytes > 0 && total_bytes > 0 {
             self.reserve_pinned_chunks(&[]);
         }
     }
@@ -236,45 +237,7 @@ impl HostStore {
     pub(in crate::host_store) fn clear_state_reservation(&self, reservation_id: u64) {
         self.cache
             .lock()
-            .set_state_reservation(reservation_id, 0, 0);
-    }
-
-    /// Overwrite an existing idle `State` entry in place (used by [`HostStateMap`]).
-    pub(in crate::host_store) fn overwrite_state(
-        &self,
-        id: EntryId,
-        data: &[u8],
-        cooled: bool,
-    ) -> Result<()> {
-        self.cache.lock().overwrite_state(id, data, cooled, true)
-    }
-
-    /// Copy the current bytes of a live `State` entry into `destination` (used by [`HostStateMap`]).
-    pub(in crate::host_store) fn read_state_into(
-        &self,
-        id: EntryId,
-        destination: &mut [u8],
-    ) -> Result<()> {
-        self.cache.lock().read_state_into(id, destination)
-    }
-
-    /// Delete a `State` entry once any in-flight readers or DMA leases complete (internal test helper).
-    #[cfg(test)]
-    pub(in crate::host_store) fn delete_state(&self, id: EntryId) -> Result<()> {
-        self.unregister_entry(id)
-    }
-
-    /// Non-blocking batch delete for `HostStateMap`-owned `State` entries: immediately frees
-    /// idle spans, and for any entry with a leaked active reader (e.g. after failed
-    /// `synchronize_device`) unregisters it without spin-hanging or freeing memory under DMA.
-    pub(in crate::host_store) fn delete_states_nonblocking(&self, ids: &[EntryId]) {
-        if ids.is_empty() {
-            return;
-        }
-        let mut guard = self.cache.lock();
-        for &id in ids {
-            guard.delete_state_no_gpu_api(id);
-        }
+            .set_state_reservation(reservation_id, 0, 0, 0);
     }
 
     pub fn get_entry_bytes(&self, id: EntryId) -> Result<usize> {

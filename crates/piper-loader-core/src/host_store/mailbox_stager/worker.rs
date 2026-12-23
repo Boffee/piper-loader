@@ -2,29 +2,38 @@
 //! (zero GPU API calls).
 
 mod handlers;
+mod state_exchange;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use self::handlers::{
-    stage_exclusive_state, stage_indexed_entries, stage_row_table, stage_segmented_batch,
+use self::handlers::{stage_indexed_entries, stage_row_table, stage_segmented_batch};
+use self::state_exchange::{
+    PendingStateExchange, StateExchangeScratch, abort_exclusive_state, finish_exclusive_state,
+    stage_exclusive_state,
 };
-use super::super::ram_cache::{CacheStep, EntryReadLease, RamCache};
-use super::super::{EntryId, HostStateMap, HostStore};
+use super::super::ram_cache::{EntryReadLease, RamCache};
+use super::super::state_map::HostStateMap;
+use super::super::{EntryId, HostStore};
 use super::wire::{BounceRegion, SlotView};
 use crate::error::{LoaderError, Result};
 use crate::row_store::RowStore;
 
-const SPIN_IDLE_ITERATIONS: u32 = 4096;
-const YIELD_IDLE_ITERATIONS: u32 = 64;
-pub(super) const SPIN_DONE_ITERATIONS: u32 = 65536;
+/// Active busy-wait window after the last mailbox request before sleeping, avoiding OS sleep
+/// wakeups between layers during live decode while dropping to ~0% CPU when genuinely idle.
+#[cfg(not(miri))]
+const IDLE_SPIN_LIMIT: Duration = Duration::from_millis(2);
+#[cfg(miri)]
+const IDLE_SPIN_LIMIT: Duration = Duration::ZERO;
+const IDLE_CHECK_INTERVAL: u32 = 1024;
 const IDLE_SLEEP: Duration = Duration::from_micros(50);
+pub(super) const SPIN_DONE_ITERATIONS: u32 = 65536;
 pub(super) const DONE_SLEEP: Duration = Duration::from_micros(10);
 
 pub(super) enum TargetKind {
@@ -89,33 +98,16 @@ impl SharedState {
     }
 }
 
-struct PendingEvictBounce {
-    entry_index: usize,
-    bounce_index: usize,
-    nbytes: usize,
-}
-
-struct PendingEvictDirect {
-    entry_index: usize,
-    entry_id: EntryId,
-}
-
 struct ActiveExchange<'a> {
     read_leases: Vec<EntryReadLease<'a>>,
-    state_map: Option<Arc<HostStateMap>>,
-    promoted_entry_ids: Vec<usize>,
-    direct_evicts: Vec<PendingEvictDirect>,
-    bounce_evicts: Vec<PendingEvictBounce>,
+    state: PendingStateExchange,
 }
 
 impl<'a> ActiveExchange<'a> {
     fn new() -> Self {
         Self {
             read_leases: Vec::new(),
-            state_map: None,
-            promoted_entry_ids: Vec::new(),
-            direct_evicts: Vec::new(),
-            bounce_evicts: Vec::new(),
+            state: PendingStateExchange::new(),
         }
     }
 
@@ -133,139 +125,30 @@ impl<'a> ActiveExchange<'a> {
             .push(EntryReadLease::acquire(store.cache(), guard, entry_id));
     }
 
-    fn abort_before_ack(mut self, store: &HostStore) {
-        let mut guard = store.cache().lock();
-        for lease in self.read_leases.drain(..) {
-            lease.release_locked(&mut guard);
+    fn abort_before_ack(&mut self, store: &HostStore) {
+        if self.state.is_active() {
+            abort_exclusive_state(self);
+            return;
         }
-        for evict in self.direct_evicts.drain(..) {
-            guard.abort_pinned_state_write(evict.entry_id);
-        }
-        let retired = guard.take_retired_pageable();
-        drop(guard);
-        drop(retired);
-    }
-
-    fn finish_after_done(mut self, shared: &SharedState) -> Result<()> {
-        let store = &shared.store;
-        // 1. Release all read leases first so promoted entries become idle immediately.
-        {
+        if !self.read_leases.is_empty() {
             let mut guard = store.cache().lock();
             for lease in self.read_leases.drain(..) {
                 lease.release_locked(&mut guard);
             }
+            let retired = guard.take_retired_pageable();
+            drop(guard);
+            drop(retired);
         }
+    }
 
-        let Some(state_map) = self.state_map.take() else {
-            return Ok(());
-        };
-
-        // 2. Exclusive deletion: free host copies of promoted entries BEFORE committing
-        //    or inserting newly evicted entries so swap host RAM stays strictly ~1x.
-        if !self.promoted_entry_ids.is_empty() {
-            let mut to_delete: Vec<EntryId> = Vec::with_capacity(self.promoted_entry_ids.len());
-            {
-                let mut entries = state_map.entries.lock();
-                for &entry_index in &self.promoted_entry_ids {
-                    if let Some(entry_id) = entries[entry_index].take() {
-                        to_delete.push(entry_id);
-                    }
-                }
-            }
-            if !to_delete.is_empty() {
-                let mut guard = store.cache().lock();
-                for entry_id in to_delete {
-                    guard.delete_state_no_gpu_api(entry_id);
-                }
-            }
+    fn finish_after_done(&mut self, shared: &SharedState) -> Result<()> {
+        if self.state.is_active() {
+            return finish_exclusive_state(shared, self);
         }
-
-        // 3. Commit direct zero-copy D2H pinned writes and install into `HostStateMap`.
-        if !self.direct_evicts.is_empty() {
-            {
-                let mut guard = store.cache().lock();
-                for evict in &self.direct_evicts {
-                    guard.commit_pinned_state_write(evict.entry_id);
-                }
-            }
-            let mut replaced_old: Vec<EntryId> = Vec::new();
-            {
-                let mut entries = state_map.entries.lock();
-                for evict in self.direct_evicts.drain(..) {
-                    if let Some(old) = entries[evict.entry_index].replace(evict.entry_id) {
-                        replaced_old.push(old);
-                    }
-                }
-            }
-            if !replaced_old.is_empty() {
-                let mut guard = store.cache().lock();
-                for old in replaced_old {
-                    guard.delete_state_no_gpu_api(old);
-                }
-            }
-        }
-
-        // 4. Drain bounce-buffered D2H writes into `HostStore` (mandatory 2-pass state
-        //    allocator, zero GPU API calls).
-        if !self.bounce_evicts.is_empty() {
-            let bounce_evict = shared
-                .bounce_evict
-                .as_ref()
-                .ok_or_else(|| LoaderError::State("missing bounce_evict buffer".into()))?;
-            let mut first_error: Option<LoaderError> = None;
-            for evict in self.bounce_evicts.drain(..) {
-                let (pointer, _, stride) = bounce_evict.get_slot_pointers(0, evict.bounce_index)?;
-                debug_assert!(evict.nbytes <= stride);
-                // SAFETY: GPU wrote `done_sequence` with Release (observed with Acquire),
-                // so `[pointer .. pointer + evict.nbytes)` is fully visible and exclusively owned
-                // by CPU until `free_generation` is written.
-                let data =
-                    unsafe { std::slice::from_raw_parts(pointer as *const u8, evict.nbytes) };
-                let existing = state_map.entries.lock()[evict.entry_index];
-                let result = if let Some(entry_id) = existing {
-                    let mut guard = store.cache().lock();
-                    let overwrite_result = guard.overwrite_state(entry_id, data, false, false);
-                    let retired = guard.take_retired_pageable();
-                    drop(guard);
-                    drop(retired);
-                    overwrite_result
-                } else {
-                    let (step, retired) = {
-                        let mut guard = store.cache().lock();
-                        let insert_step = guard.insert_state(
-                            data,
-                            false,
-                            state_map.reservation_id,
-                            false,
-                            false,
-                            &[],
-                        );
-                        let retired = guard.take_retired_pageable();
-                        (insert_step, retired)
-                    };
-                    drop(retired);
-                    match step {
-                        Ok(CacheStep::Done(new_id)) => {
-                            let old = state_map.entries.lock()[evict.entry_index].replace(new_id);
-                            if let Some(old_id) = old {
-                                store.cache().lock().delete_state_no_gpu_api(old_id);
-                            }
-                            Ok(())
-                        }
-                        Ok(CacheStep::NeedPinnedChunk(_)) => Err(LoaderError::State(
-                            "unexpected NeedPinnedChunk in mailbox worker".into(),
-                        )),
-                        Err(error) => Err(error),
-                    }
-                };
-                if let Err(error) = result
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
-            }
-            if let Some(error) = first_error {
-                return Err(error);
+        if !self.read_leases.is_empty() {
+            let mut guard = shared.store.cache().lock();
+            for lease in self.read_leases.drain(..) {
+                lease.release_locked(&mut guard);
             }
         }
         Ok(())
@@ -286,6 +169,9 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
     let mut fetch_entries: Vec<i32> = Vec::with_capacity(shared.max_entries);
     let mut evict_entries: Vec<i32> = Vec::with_capacity(shared.max_entries);
     let mut row_scratch: Vec<u8> = Vec::new();
+    let mut state_scratch = StateExchangeScratch::new();
+    let mut active = ActiveExchange::new();
+    let mut last_active: Option<Instant> = None;
     let mut idle_spins: u32 = 0;
 
     let wait_until_stop = |shared: &SharedState| {
@@ -303,15 +189,18 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         let slot = shared.get_slot_view(slot_index);
 
         if slot.read_request_sequence() != expected_sequence {
-            if idle_spins < SPIN_IDLE_ITERATIONS {
-                idle_spins += 1;
-                std::hint::spin_loop();
-            } else if idle_spins < SPIN_IDLE_ITERATIONS + YIELD_IDLE_ITERATIONS {
-                idle_spins += 1;
-                thread::yield_now();
-            } else {
-                thread::sleep(IDLE_SLEEP);
+            if let Some(since) = last_active {
+                idle_spins = idle_spins.wrapping_add(1);
+                if idle_spins.is_multiple_of(IDLE_CHECK_INTERVAL)
+                    && since.elapsed() >= IDLE_SPIN_LIMIT
+                {
+                    last_active = None;
+                } else {
+                    std::hint::spin_loop();
+                    continue;
+                }
             }
+            thread::sleep(IDLE_SLEEP);
             continue;
         }
         idle_spins = 0;
@@ -325,7 +214,6 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             break;
         }
 
-        let mut active = ActiveExchange::new();
         let prepare_result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let (raw_num_fetch, raw_num_evict, raw_num_slabs, tag, _flags, promoted_mask) =
                 slot.read_header();
@@ -382,7 +270,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                     &mut row_scratch,
                 ),
                 TargetKind::ExclusiveState { state_map } => {
-                    stage_exclusive_state(&context, state_map, &mut active)
+                    stage_exclusive_state(&context, state_map, &mut active, &mut state_scratch)
                 }
             }
         }));
@@ -432,12 +320,12 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         if !saw_done {
             if shared.synchronize_failed.load(Ordering::Acquire) {
                 // Leak-over-UAF: `synchronize_device()` failed in `close()`, so GPU may still
-                // hold zero-copy pointers into `HostStore` chunks. Keep read leases & reserved D2H
-                // spans alive forever rather than letting them be reused or unmapped.
+                // hold zero-copy pointers into `HostStore` chunks. Keep read leases alive forever
+                // rather than letting chunks be reused or unmapped.
                 std::mem::forget(active);
             } else {
                 // `close()` finished `synchronize_device()`, so GPU is idle; release read leases
-                // and discard any uncommitted direct D2H writes cleanly before exiting.
+                // and return any uncommitted direct D2H slots cleanly before exiting.
                 active.abort_before_ack(&shared.store);
             }
             break;
@@ -460,5 +348,8 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             .completed_sequence
             .store(expected_sequence, Ordering::Release);
         expected_sequence += 1;
+        if !IDLE_SPIN_LIMIT.is_zero() {
+            last_active = Some(Instant::now());
+        }
     }
 }

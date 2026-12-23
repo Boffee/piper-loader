@@ -1,5 +1,5 @@
-//! Mutable, non-discardable `EntryBacking::State` lifecycle and direct
-//! zero-copy D2H write reservation for [`RamCache`].
+//! Mutable, non-discardable `EntryBacking::State` slab allocation and access
+//! primitives for [`RamCache`] (backing `HostStateMap` coarse state slabs).
 
 use super::chunk_arena::ChunkSpan;
 use super::eviction::EvictionPolicy;
@@ -9,32 +9,33 @@ use crate::host_memory::checked_align_span;
 use crate::host_store::{EntryId, RegisteredEntry};
 
 impl RamCache {
-    /// Insert a new mutable, non-discardable `EntryBacking::State` entry into `pinned`
+    /// Allocate an opaque mutable, non-discardable `EntryBacking::State` slab in `pinned`
     /// or `pageable` RAM using the 2-pass mandatory state allocator (Pass 1 frequency-gated;
     /// Pass 2 evicts coldest idle discardable weights before returning `LoaderError::Capacity`).
-    pub(in crate::host_store) fn insert_state(
+    ///
+    /// Slabs are NOT zero-filled: `HostStateMap` only exposes sub-slots after writing them.
+    pub(in crate::host_store) fn allocate_state_slab(
         &mut self,
-        data: &[u8],
+        slab_bytes: usize,
         cooled: bool,
         state_owner: u64,
         allow_new_pinned: bool,
         gpu_api_allowed: bool,
         exclude: &[EntryId],
     ) -> Result<CacheStep<EntryId>> {
-        let nbytes = data.len();
-        if nbytes == 0 {
+        if slab_bytes == 0 {
             return Err(LoaderError::InvalidArgument(
-                "state entry must be non-empty".into(),
+                "state slab must be non-empty".into(),
             ));
         }
-        if nbytes > isize::MAX as usize {
+        if slab_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(format!(
-                "state entry byte size ({nbytes}) exceeds isize::MAX"
+                "state slab byte size ({slab_bytes}) exceeds isize::MAX"
             )));
         }
         let initial_frequency = u8::from(!cooled);
         let (tier, span) = match self.allocate_for_state(
-            nbytes,
+            slab_bytes,
             initial_frequency,
             allow_new_pinned,
             gpu_api_allowed,
@@ -46,135 +47,26 @@ impl RamCache {
             CacheStep::Done((tier, span)) => (tier, span),
         };
         let id = self.register(RegisteredEntry::build_state(
-            nbytes,
+            slab_bytes,
             initial_frequency,
             state_owner,
         ));
-        self.write_cached_slice(id, tier, span, data);
+        self.register_cached_span(id, tier, span, slab_bytes, true);
         Ok(CacheStep::Done(id))
     }
 
-    /// Overwrite an existing idle `State` entry in place without reallocating its span.
-    pub(in crate::host_store) fn overwrite_state(
+    /// Allocate a mapped pinned state slab from already-reserved chunks inside `MailboxStager`
+    /// (zero GPU API calls, `allow_new_pinned = false`, zero tail zero-fill).
+    pub(in crate::host_store) fn allocate_mapped_pinned_state_slab(
         &mut self,
-        id: EntryId,
-        data: &[u8],
-        cooled: bool,
-        gpu_api_allowed: bool,
-    ) -> Result<()> {
-        let expected = match self.registry.get(&id) {
-            Some(registered) if registered.is_state() => registered.nbytes(),
-            Some(_) => {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "EntryId {} is not a mutable state entry",
-                    id.0
-                )));
-            }
-            None => {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "unknown EntryId {}",
-                    id.0
-                )));
-            }
-        };
-        if data.len() != expected {
-            return Err(LoaderError::InvalidArgument(format!(
-                "state overwrite length ({}B) != registered length ({expected}B)",
-                data.len()
-            )));
-        }
-        let (tier, span) = {
-            let entry = self.cached.get_mut(&id).ok_or_else(|| {
-                LoaderError::State(format!("state EntryId {} is missing from RamCache", id.0))
-            })?;
-            if entry.writing || !entry.is_idle_mode(gpu_api_allowed)? {
-                return Err(LoaderError::State(format!(
-                    "state EntryId {} is busy and cannot be overwritten",
-                    id.0
-                )));
-            }
-            (entry.tier, entry.span)
-        };
-        let destination_pointer = self.get_tier_mut(tier).arena.get_mut_pointer(span);
-        // SAFETY: `&mut self` guarantees exclusive access to `span`, `entry` is idle,
-        // and `span` holds at least `data.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), destination_pointer, data.len()) };
-        if let Some(registered) = self.registry.get_mut(&id) {
-            registered.frequency = if cooled {
-                0
-            } else {
-                registered.frequency.max(1)
-            };
-        }
-        self.touch_lru(id);
-        Ok(())
-    }
-
-    /// Copy the current bytes of a live `State` entry into `destination` (CPU read path).
-    pub(in crate::host_store) fn read_state_into(
-        &mut self,
-        id: EntryId,
-        destination: &mut [u8],
-    ) -> Result<()> {
-        let expected = match self.registry.get(&id) {
-            Some(registered) if registered.is_state() => registered.nbytes(),
-            Some(_) => {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "EntryId {} is not a mutable state entry",
-                    id.0
-                )));
-            }
-            None => {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "unknown EntryId {}",
-                    id.0
-                )));
-            }
-        };
-        if destination.len() != expected {
-            return Err(LoaderError::InvalidArgument(format!(
-                "state read buffer length ({}B) != registered length ({expected}B)",
-                destination.len()
-            )));
-        }
-        let (tier, span) = {
-            let entry = self.cached.get_mut(&id).ok_or_else(|| {
-                LoaderError::State(format!("state EntryId {} is missing from RamCache", id.0))
-            })?;
-            if entry.writing {
-                return Err(LoaderError::State(format!(
-                    "state EntryId {} has an uncommitted GPU write in flight",
-                    id.0
-                )));
-            }
-            (entry.tier, entry.span)
-        };
-        let source_pointer = self.get_tier(tier).arena.get_pointer(span);
-        // SAFETY: `&mut self` keeps `span` live and immutable for `expected` bytes,
-        // and `destination` is disjoint from `self`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(source_pointer, destination.as_mut_ptr(), expected)
-        };
-        self.touch_lru(id);
-        Ok(())
-    }
-
-    /// Reserve an existing mapped pinned span for direct zero-copy GPU D2H writes
-    /// inside `MailboxStager` (zero GPU API calls, `allow_new_pinned = false`).
-    ///
-    /// The returned `EntryId` is held pinned with `active_readers = 1` until the caller
-    /// calls either [`Self::commit_pinned_state_write`] (after `done_sequence`) or
-    /// [`Self::abort_pinned_state_write`] (if D2H was never issued or after `synchronize_device`).
-    pub(in crate::host_store) fn reserve_pinned_state_write(
-        &mut self,
-        nbytes: usize,
+        slab_bytes: usize,
         state_owner: u64,
         exclude: &[EntryId],
     ) -> Result<Option<(EntryId, u64)>> {
-        if nbytes == 0 || !self.pinned.arena.has_mapped_chunk() {
+        if slab_bytes == 0 || !self.pinned.arena.has_mapped_chunk() {
             return Ok(None);
         }
-        let mut span = self.pinned.arena.try_allocate_existing_mapped(nbytes);
+        let mut span = self.pinned.arena.try_allocate_existing_mapped(slab_bytes);
         if span.is_none() {
             let pass1 = EvictionPolicy {
                 incoming_frequency: 1,
@@ -192,7 +84,7 @@ impl RamCache {
             };
             for policy in [pass1, pass2] {
                 if let CacheStep::Done(Some(candidate_span)) =
-                    self.allocate_in_tier(RamTier::Pinned, nbytes, policy, None)?
+                    self.allocate_in_tier(RamTier::Pinned, slab_bytes, policy, None)?
                 {
                     if self
                         .pinned
@@ -214,65 +106,109 @@ impl RamCache {
             self.pinned.arena.free(span);
             return Ok(None);
         };
-        let tail = span.allocated_bytes().saturating_sub(nbytes);
-        if tail > 0 {
-            let destination_pointer = self.pinned.arena.get_mut_pointer(span);
-            // SAFETY: `span` was freshly allocated from `self.pinned.arena` (exclusively
-            // owned under `&mut self`) and `nbytes + tail == span.allocated_bytes()`.
-            unsafe { std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail) };
-        }
-        let id = self.register(RegisteredEntry::build_state(nbytes, 1, state_owner));
-        self.register_cached_span(id, RamTier::Pinned, span, nbytes, true);
-        if let Some(entry) = self.cached.get_mut(&id) {
-            entry.writing = true;
-        }
-        self.acquire_reader(id);
+        let id = self.register(RegisteredEntry::build_state(slab_bytes, 1, state_owner));
+        self.register_cached_span(id, RamTier::Pinned, span, slab_bytes, true);
         Ok(Some((id, device_pointer)))
     }
 
-    /// Finalize a direct zero-copy D2H state write after GPU `done_sequence` completes.
-    pub(in crate::host_store) fn commit_pinned_state_write(&mut self, id: EntryId) {
-        if let Some(entry) = self.cached.get_mut(&id) {
-            entry.writing = false;
+    /// Whether at least one pinned chunk exposes a verified mapped GPU device pointer.
+    #[inline]
+    pub(in crate::host_store) fn has_mapped_pinned_chunk(&self) -> bool {
+        self.pinned.arena.has_mapped_chunk()
+    }
+
+    /// Return the UVA mapped device base pointer if `id` is currently resident in a mapped
+    /// pinned chunk (O(1), zero mutations).
+    #[inline]
+    pub(in crate::host_store) fn lookup_mapped_pinned_device_pointer(
+        &self,
+        id: EntryId,
+    ) -> Option<u64> {
+        let entry = self.cached.get(&id)?;
+        (entry.tier == RamTier::Pinned)
+            .then(|| self.pinned.arena.get_mapped_device_pointer(entry.span))
+            .flatten()
+    }
+
+    fn require_state_slab_bytes(&self, id: EntryId) -> Result<usize> {
+        match self.registry.get(&id) {
+            Some(registered) if registered.is_state() => Ok(registered.nbytes()),
+            Some(_) => Err(LoaderError::InvalidArgument(format!(
+                "EntryId {} is not a mutable state slab",
+                id.0
+            ))),
+            None => Err(LoaderError::InvalidArgument(format!(
+                "unknown EntryId {}",
+                id.0
+            ))),
         }
-        self.release_reader(id);
+    }
+
+    /// Resolve a live state slab's readable host base pointer and byte length while holding
+    /// `RamCache` lock, touching LRU once per slab.
+    ///
+    /// Pointer remains valid while `RamCache` stays locked without intervening allocations,
+    /// evictions, or deletions.
+    pub(in crate::host_store) fn resolve_readable_state_slab(
+        &mut self,
+        id: EntryId,
+    ) -> Result<(*const u8, usize)> {
+        let slab_bytes = self.require_state_slab_bytes(id)?;
+        let (tier, span) = self
+            .cached
+            .get(&id)
+            .map(|entry| (entry.tier, entry.span))
+            .ok_or_else(|| {
+                LoaderError::State(format!("state EntryId {} is missing from RamCache", id.0))
+            })?;
+        let base = self.get_tier(tier).arena.get_pointer(span);
         self.touch_lru(id);
+        Ok((base, slab_bytes))
     }
 
-    fn demote_deleted_state(&mut self, id: EntryId) {
-        let mut untrack_bytes = 0usize;
-        let mut drop_now = false;
-        if let Some(entry) = self.cached.get_mut(&id) {
-            if entry.is_state {
-                entry.is_state = false;
-                untrack_bytes = entry.span.allocated_bytes();
+    /// Resolve an idle state slab's writable host base pointer and byte length while holding
+    /// `RamCache` lock, updating `frequency` (when `cooled` is `Some(_)`) and touching LRU once
+    /// per slab.
+    ///
+    /// Pointer remains valid while `RamCache` stays locked without intervening allocations,
+    /// evictions, or deletions.
+    pub(in crate::host_store) fn resolve_writable_state_slab(
+        &mut self,
+        id: EntryId,
+        cooled: Option<bool>,
+        gpu_api_allowed: bool,
+    ) -> Result<(*mut u8, usize)> {
+        let slab_bytes = self.require_state_slab_bytes(id)?;
+        let (tier, span) = {
+            let entry = self.cached.get_mut(&id).ok_or_else(|| {
+                LoaderError::State(format!("state EntryId {} is missing from RamCache", id.0))
+            })?;
+            if !entry.is_idle_mode(gpu_api_allowed)? {
+                return Err(LoaderError::State(format!(
+                    "state EntryId {} is busy and cannot be overwritten",
+                    id.0
+                )));
             }
-            drop_now = entry.is_idle_no_gpu_api();
+            (entry.tier, entry.span)
+        };
+        let base = self.get_tier_mut(tier).arena.get_mut_pointer(span);
+        if let Some(is_cooled) = cooled
+            && let Some(registered) = self.registry.get_mut(&id)
+        {
+            registered.frequency = if is_cooled {
+                0
+            } else {
+                registered.frequency.max(1)
+            };
         }
-        if untrack_bytes > 0 {
-            self.untrack_state_accounting(untrack_bytes);
-        }
-        if drop_now {
-            self.evict_cached(id);
-        }
+        self.touch_lru(id);
+        Ok((base, slab_bytes))
     }
 
-    /// Abort and free a reserved zero-copy D2H state write (only safe before GPU
-    /// receives the pointer or after `synchronize_device()`).
-    pub(in crate::host_store) fn abort_pinned_state_write(&mut self, id: EntryId) {
-        if let Some(entry) = self.cached.get_mut(&id) {
-            entry.writing = false;
-        }
-        self.release_reader(id);
-        self.registry.remove(&id);
-        self.demote_deleted_state(id);
-    }
-
-    /// Delete a `State` entry with zero GPU API calls (used by `MailboxStager` on
-    /// `promoted_mask == 1` after releasing its `EntryReadLease`).
+    /// Delete a `State` slab with zero GPU API calls.
     ///
     /// Always removes `id` from `self.registry` once verified as `State` so any transiently
-    /// non-idle entry immediately becomes unregistered/discardable (never leaking as a
+    /// non-idle slab immediately becomes unregistered/discardable (never leaking as a
     /// permanent non-discardable orphan) and is reclaimed once its lease completes.
     pub(in crate::host_store) fn delete_state_no_gpu_api(&mut self, id: EntryId) -> bool {
         let is_state = self
@@ -283,11 +219,19 @@ impl RamCache {
             return false;
         }
         self.registry.remove(&id);
-        self.demote_deleted_state(id);
+        let drop_now = if let Some(entry) = self.cached.get_mut(&id) {
+            entry.is_state = false;
+            entry.is_idle_no_gpu_api()
+        } else {
+            false
+        };
+        if drop_now {
+            self.evict_cached(id);
+        }
         true
     }
 
-    /// Two-pass mandatory allocator for non-discardable `State` entries:
+    /// Two-pass mandatory allocator for non-discardable `State` slabs:
     /// - Pass 1 (frequency-gated): `pinned` -> `pageable`.
     /// - Pass 2 (mandatory fallback): evict coldest idle discardable weights
     ///   (`pageable` first, then `pinned`, ignoring `beats_victim`).
@@ -301,20 +245,18 @@ impl RamCache {
     ) -> Result<CacheStep<(RamTier, ChunkSpan)>> {
         let Some(aligned) = checked_align_span(nbytes) else {
             return Err(LoaderError::InvalidArgument(format!(
-                "state entry byte size ({nbytes}) exceeds maximum aligned span"
+                "state slab byte size ({nbytes}) exceeds maximum aligned span"
             )));
         };
         let pinned_max = self.pinned.arena.max_bytes();
         let pageable_max = self.pageable.arena.max_bytes();
         if aligned > pinned_max && aligned > pageable_max {
             return Err(LoaderError::Capacity(format!(
-                "state entry ({nbytes}B, aligned {aligned}B) exceeds HostStore tier budgets \
+                "state slab ({nbytes}B, aligned {aligned}B) exceeds HostStore tier budgets \
                  (max_pinned_bytes={pinned_max}, max_pageable_bytes={pageable_max})"
             )));
         }
 
-        // Pass 1: frequency-gated `pinned` -> `pageable`.
-        // Pass 2: mandatory fallback — coldest idle discardable weights (`pageable` -> `pinned`).
         let pinned_pass1 = EvictionPolicy {
             incoming_frequency,
             allow_zero_tie: false,
@@ -364,7 +306,7 @@ impl RamCache {
         }
 
         Err(LoaderError::Capacity(format!(
-            "HostStore capacity exhausted for {nbytes}B state entry \
+            "HostStore capacity exhausted for {nbytes}B state slab \
              (pinned={}/{pinned_max}, pageable={}/{pageable_max}, state={})",
             self.pinned.arena.used_bytes(),
             self.pageable.arena.used_bytes(),

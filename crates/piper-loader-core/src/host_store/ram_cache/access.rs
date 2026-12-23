@@ -68,7 +68,7 @@ impl RamCache {
             .registry
             .get(&id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown EntryId {}", id.0)))?;
-        if let Some(entry) = self.cached.get(&id).filter(|entry| !entry.writing) {
+        if let Some(entry) = self.cached.get(&id) {
             let pointer = self.get_tier(entry.tier).arena.get_pointer(entry.span);
             // SAFETY: `&self` guarantees exclusive mutex access, keeping `entry`'s
             // chunk live and immutable for `entry.nbytes` bytes.
@@ -86,11 +86,7 @@ impl RamCache {
         id: EntryId,
         touch_lru: bool,
     ) -> Option<(RamTier, *const u8)> {
-        let (tier, span) = self
-            .cached
-            .get(&id)
-            .filter(|entry| !entry.writing)
-            .map(|entry| (entry.tier, entry.span))?;
+        let (tier, span) = self.cached.get(&id).map(|entry| (entry.tier, entry.span))?;
         let pointer = self.get_tier(tier).arena.get_pointer(span);
         if touch_lru {
             self.touch_lru(id);
@@ -119,7 +115,7 @@ impl RamCache {
         let Some((tier, span)) = self
             .cached
             .get(&id)
-            .filter(|entry| !entry.writing && entry.nbytes == expected_nbytes)
+            .filter(|entry| entry.nbytes == expected_nbytes)
             .map(|entry| (entry.tier, entry.span))
         else {
             return Ok(None);
@@ -134,6 +130,7 @@ impl RamCache {
                 Some(device_pointer) => MailboxReadHit::MappedPinned { device_pointer },
                 None => MailboxReadHit::HostCopy {
                     host_pointer: self.pinned.arena.get_pointer(span),
+                    tier: RamTier::Pinned,
                 },
             }
         } else {
@@ -165,7 +162,7 @@ impl RamCache {
                     }
                     match mapped_device {
                         Some(device_pointer) => MailboxReadHit::MappedPinned { device_pointer },
-                        None => MailboxReadHit::HostCopy { host_pointer },
+                        None => MailboxReadHit::HostCopy { host_pointer, tier },
                     }
                 }
                 CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => {
@@ -175,6 +172,7 @@ impl RamCache {
                     self.touch_lru(id);
                     MailboxReadHit::HostCopy {
                         host_pointer: self.pageable.arena.get_pointer(span),
+                        tier,
                     }
                 }
             }
@@ -204,9 +202,7 @@ impl RamCache {
         let span = self
             .cached
             .get(&id)
-            .filter(|entry| {
-                !entry.writing && entry.tier == RamTier::Pinned && entry.nbytes == expected_nbytes
-            })
+            .filter(|entry| entry.tier == RamTier::Pinned && entry.nbytes == expected_nbytes)
             .map(|entry| entry.span)?;
         let source_host = self.pinned.arena.get_pointer(span);
         self.record_access(id, expected_nbytes);
@@ -232,7 +228,7 @@ impl RamCache {
         let Some((tier, source_span)) = self
             .cached
             .get(&id)
-            .filter(|entry| !entry.writing && entry.nbytes == expected_nbytes)
+            .filter(|entry| entry.nbytes == expected_nbytes)
             .map(|entry| (entry.tier, entry.span))
         else {
             return Ok(CacheStep::Done(None));
