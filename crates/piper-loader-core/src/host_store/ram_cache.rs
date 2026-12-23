@@ -3,22 +3,22 @@
 //!
 //! Enforces strict layer purity via Rust visibility: `chunk_arena` is a private
 //! submodule owned exclusively here, and `RamCache` never performs file I/O,
-//! H2D DMA submission, `TicketRing::stamp`, or `host_register`/`host_unregister`.
+//! H2D DMA submission, `TicketRing::stamp`, or `register_host`/`unregister_host`.
 //!
 //! Policy:
-//! - Exact 3-bit decaying frequency counter (`freq: 0..=7`) stored directly on
+//! - Exact 3-bit decaying frequency counter (`frequency: 0..=7`) stored directly on
 //!   each `RegisteredEntry` (agnostic to `pinned`, `pageable`, or Disk), halved
 //!   (`>>= 1`) every `~8x` total RAM budget bytes accessed.
 //! - Two O(1)-amortized LRU tiers (`pinned` and `pageable`), each guarded by
 //!   strict frequency gating (`incoming >= victim + 2` for active victims, or
-//!   `incoming > 0` against cooled `freq == 0` victims) so cyclic dense loops
+//!   `incoming > 0` against cooled `frequency == 0` victims) so cyclic dense loops
 //!   never thrash `pinned <-> pageable` or `RAM <-> Disk`.
 //! - Supports both discardable read-only weights (`File`, `Memory`, `PackedRecord`)
 //!   and mutable, non-discardable runtime state (`EntryBacking::State`). Live
 //!   state entries may demote `pinned -> pageable` under pressure (displacing
 //!   discardable weights from `pageable` first), but are NEVER silently dropped
 //!   by eviction, `set_budgets()`, `reserve_pinned_for()`, or `clear_idle()`.
-//! - `cool_entries()` zeroes `freq` without evicting bytes, allowing VRAM-resident
+//! - `cool_entries()` zeroes `frequency` without evicting bytes, allowing VRAM-resident
 //!   copies or preserved state to stay warm when RAM has headroom while demoting
 //!   or evicting immediately on Step 1 under pressure.
 
@@ -56,7 +56,7 @@ pub(super) enum RamTier {
 /// Raw host pointer returned by a `RamCache` lookup before pairing with an
 /// `EntryReadLease` inside the same lock acquisition.
 #[derive(Clone, Copy)]
-pub(super) enum CachedHitPtr {
+pub(super) enum CachedHitPointer {
     Pinned(*const u8),
     Pageable(*const u8),
 }
@@ -65,9 +65,9 @@ pub(super) enum CachedHitPtr {
 #[derive(Clone, Copy)]
 pub(super) enum MailboxReadHit {
     /// Mapped pinned span with verified UVA GPU device pointer (4096B-aligned).
-    MappedPinned { dev_ptr: u64 },
+    MappedPinned { device_pointer: u64 },
     /// Non-mapped pinned or pageable span (worker copies into a mapped bounce slot).
-    HostCopy { host_ptr: *const u8 },
+    HostCopy { host_pointer: *const u8 },
 }
 
 #[cfg(test)]
@@ -89,23 +89,29 @@ struct CachedEntry {
     span: ChunkSpan,
     nbytes: usize,
     is_state: bool,
-    inflight: Vec<TicketLease>,
+    in_flight: Vec<TicketLease>,
     active_readers: u32,
     writing: bool,
-    lru_gen: u64,
+    lru_generation: u64,
 }
 
 impl CachedEntry {
-    fn new(tier: RamTier, span: ChunkSpan, nbytes: usize, is_state: bool, lru_gen: u64) -> Self {
+    fn new(
+        tier: RamTier,
+        span: ChunkSpan,
+        nbytes: usize,
+        is_state: bool,
+        lru_generation: u64,
+    ) -> Self {
         Self {
             tier,
             span,
             nbytes,
             is_state,
-            inflight: Vec::new(),
+            in_flight: Vec::new(),
             active_readers: 0,
             writing: false,
-            lru_gen,
+            lru_generation,
         }
     }
 
@@ -113,28 +119,32 @@ impl CachedEntry {
         if ticket == 0 {
             return;
         }
-        if let Some(existing) = self.inflight.iter_mut().find(|l| l.matches(ring, stream)) {
+        if let Some(existing) = self
+            .in_flight
+            .iter_mut()
+            .find(|lease| lease.matches(ring, stream))
+        {
             existing.extend_ticket(ticket);
         } else {
-            self.inflight.push(TicketLease::new(ring, stream, ticket));
+            self.in_flight.push(TicketLease::new(ring, stream, ticket));
         }
-        self.inflight
-            .retain(|l| l.matches(ring, stream) || !l.is_complete().unwrap_or(false));
+        self.in_flight
+            .retain(|lease| lease.matches(ring, stream) || !lease.is_complete().unwrap_or(false));
     }
 
     fn is_idle(&mut self) -> Result<bool> {
         if self.active_readers > 0 {
             return Ok(false);
         }
-        let mut i = 0;
-        while i < self.inflight.len() {
-            if self.inflight[i].is_complete()? {
-                self.inflight.swap_remove(i);
+        let mut index = 0;
+        while index < self.in_flight.len() {
+            if self.in_flight[index].is_complete()? {
+                self.in_flight.swap_remove(index);
             } else {
-                i += 1;
+                index += 1;
             }
         }
-        Ok(self.inflight.is_empty())
+        Ok(self.in_flight.is_empty())
     }
 
     /// Pure CPU/atomic idle check with zero GPU API calls (safe in mailbox worker threads).
@@ -142,8 +152,8 @@ impl CachedEntry {
         if self.active_readers > 0 {
             return false;
         }
-        self.inflight.retain(|l| !l.is_known_complete());
-        self.inflight.is_empty()
+        self.in_flight.retain(|lease| !lease.is_known_complete());
+        self.in_flight.is_empty()
     }
 
     fn is_idle_mode(&mut self, gpu_api_allowed: bool) -> Result<bool> {
@@ -160,7 +170,7 @@ impl CachedEntry {
 struct TierCache {
     arena: ChunkArena,
     lru: VecDeque<(EntryId, u64)>,
-    live_count: usize,
+    num_live: usize,
     retired: Vec<AlignedRegion>,
 }
 
@@ -169,26 +179,26 @@ impl TierCache {
         Self {
             arena: ChunkArena::new(pinned, max_bytes, aligned_chunk_bytes),
             lru: VecDeque::new(),
-            live_count: 0,
+            num_live: 0,
             retired: Vec::new(),
         }
     }
 
-    fn push_new(&mut self, id: EntryId, lru_gen: u64) {
-        self.lru.push_back((id, lru_gen));
-        self.live_count += 1;
+    fn push_new(&mut self, id: EntryId, lru_generation: u64) {
+        self.lru.push_back((id, lru_generation));
+        self.num_live += 1;
     }
 
-    fn touch(&mut self, id: EntryId, new_gen: u64) {
-        self.lru.push_back((id, new_gen));
+    fn touch(&mut self, id: EntryId, new_generation: u64) {
+        self.lru.push_back((id, new_generation));
     }
 
     fn remove_live(&mut self) {
-        self.live_count = self.live_count.saturating_sub(1);
+        self.num_live = self.num_live.saturating_sub(1);
     }
 
     fn needs_compact(&self) -> bool {
-        self.lru.len() > self.live_count.saturating_mul(2).max(64)
+        self.lru.len() > self.num_live.saturating_mul(2).max(64)
     }
 
     fn trim_empty(&mut self) {
@@ -239,8 +249,8 @@ impl Drop for EntryReadLease<'_> {
 /// admission/demotion.
 pub(super) struct RamCache {
     next_id: u64,
-    next_state_res_id: u64,
-    lru_seq: u64,
+    next_state_reservation_id: u64,
+    lru_sequence: u64,
     bytes_since_decay: u64,
     registry: HashMap<EntryId, RegisteredEntry>,
     cached: HashMap<EntryId, CachedEntry>,
@@ -257,16 +267,16 @@ pub(super) struct RamCache {
 }
 
 impl RamCache {
-    pub(super) fn new(cfg: &HostStoreConfig, aligned_chunk_bytes: usize) -> Self {
+    pub(super) fn new(config: &HostStoreConfig, aligned_chunk_bytes: usize) -> Self {
         Self {
             next_id: 1,
-            next_state_res_id: 1,
-            lru_seq: 1,
+            next_state_reservation_id: 1,
+            lru_sequence: 1,
             bytes_since_decay: 0,
             registry: HashMap::new(),
             cached: HashMap::new(),
-            pinned: TierCache::new(true, cfg.max_pinned_bytes, aligned_chunk_bytes),
-            pageable: TierCache::new(false, cfg.max_pageable_bytes, aligned_chunk_bytes),
+            pinned: TierCache::new(true, config.max_pinned_bytes, aligned_chunk_bytes),
+            pageable: TierCache::new(false, config.max_pageable_bytes, aligned_chunk_bytes),
             state_reservations: HashMap::new(),
             state_used_bytes: 0,
             num_state_entries: 0,
@@ -278,19 +288,25 @@ impl RamCache {
         }
     }
 
-    pub(super) fn alloc_state_res_id(&mut self) -> u64 {
-        let id = self.next_state_res_id;
-        self.next_state_res_id += 1;
+    pub(super) fn allocate_state_reservation_id(&mut self) -> u64 {
+        let id = self.next_state_reservation_id;
+        self.next_state_reservation_id += 1;
         id
     }
 
-    pub(super) fn set_state_reservation(&mut self, res_id: u64, entry_bytes: usize, count: usize) {
-        if entry_bytes == 0 || count == 0 {
-            self.state_reservations.remove(&res_id);
+    pub(super) fn set_state_reservation(
+        &mut self,
+        reservation_id: u64,
+        entry_bytes: usize,
+        num_entries: usize,
+    ) {
+        if entry_bytes == 0 || num_entries == 0 {
+            self.state_reservations.remove(&reservation_id);
             return;
         }
         if let Some(aligned) = checked_align_span(entry_bytes) {
-            self.state_reservations.insert(res_id, (aligned, count));
+            self.state_reservations
+                .insert(reservation_id, (aligned, num_entries));
         }
     }
 
@@ -302,15 +318,15 @@ impl RamCache {
         )
     }
 
-    pub(super) fn note_pinned_alloc_failed(
+    pub(super) fn record_pinned_allocation_failed(
         &mut self,
         epoch: u64,
         reserved_at_attempt: usize,
-        failed_cap: usize,
+        failed_capacity: usize,
     ) {
         self.pinned
             .arena
-            .note_alloc_failed(epoch, reserved_at_attempt, failed_cap);
+            .record_allocation_failed(epoch, reserved_at_attempt, failed_capacity);
     }
 
     pub(super) fn reset_pinned_growth_ceiling(&mut self) {
@@ -330,19 +346,19 @@ impl RamCache {
     }
 
     /// Take only detached pageable empty chunks (structurally guaranteed never to hold pinned
-    /// chunks, so mailbox workers can never trigger `host_unregister`).
+    /// chunks, so mailbox workers can never trigger `unregister_host`).
     pub(super) fn take_retired_pageable(&mut self) -> Vec<AlignedRegion> {
         std::mem::take(&mut self.pageable.retired)
     }
 
-    pub(super) fn register(&mut self, reg: RegisteredEntry) -> EntryId {
+    pub(super) fn register(&mut self, registered: RegisteredEntry) -> EntryId {
         let id = EntryId(self.next_id);
         self.next_id += 1;
-        self.registry.insert(id, reg);
+        self.registry.insert(id, registered);
         id
     }
 
-    pub(super) fn begin_unregister(&mut self, id: EntryId) {
+    pub(super) fn start_unregister(&mut self, id: EntryId) {
         self.registry.remove(&id);
     }
 
@@ -352,11 +368,11 @@ impl RamCache {
         };
         if !entry.is_idle()? {
             return Ok(UnregisterStep::Wait {
-                leases: entry.inflight.clone(),
+                leases: entry.in_flight.clone(),
                 has_readers: entry.active_readers > 0,
             });
         }
-        self.drop_cached(id);
+        self.evict_cached(id);
         Ok(UnregisterStep::Removed)
     }
 
@@ -367,7 +383,7 @@ impl RamCache {
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown EntryId {}", id.0)))
     }
 
-    pub(super) fn entry_bytes(&self, id: EntryId) -> Result<usize> {
+    pub(super) fn get_entry_bytes(&self, id: EntryId) -> Result<usize> {
         self.registry
             .get(&id)
             .map(RegisteredEntry::nbytes)
@@ -377,7 +393,7 @@ impl RamCache {
     pub(super) fn is_pinned_cached(&self, id: EntryId) -> bool {
         self.cached
             .get(&id)
-            .is_some_and(|e| e.tier == RamTier::Pinned)
+            .is_some_and(|entry| entry.tier == RamTier::Pinned)
     }
 
     pub(super) fn record_lease(
@@ -414,7 +430,7 @@ impl RamCache {
                     break;
                 }
                 if self.is_discardable(victim) {
-                    self.drop_cached(victim);
+                    self.evict_cached(victim);
                 }
             }
         }
@@ -432,7 +448,7 @@ impl RamCache {
                     break;
                 }
                 if self.is_discardable(victim) {
-                    self.drop_cached(victim);
+                    self.evict_cached(victim);
                 }
             }
         }
@@ -455,16 +471,16 @@ impl RamCache {
                 .get_mut(&id)
                 .map_or(Ok(false), CachedEntry::is_idle)?;
             if idle {
-                self.drop_cached(id);
-                if let Some(reg) = self.registry.get_mut(&id) {
-                    reg.freq = 0;
+                self.evict_cached(id);
+                if let Some(registered) = self.registry.get_mut(&id) {
+                    registered.frequency = 0;
                 }
             }
         }
         if self.cached.is_empty() {
             self.bytes_since_decay = 0;
-            for reg in self.registry.values_mut() {
-                reg.freq = 0;
+            for registered in self.registry.values_mut() {
+                registered.frequency = 0;
             }
         }
         self.pinned.arena.reset_growth_ceiling();
@@ -485,8 +501,8 @@ impl RamCache {
             io_buffer_reserved_bytes,
             max_pinned_bytes: self.pinned.arena.max_bytes(),
             max_pageable_bytes: self.pageable.arena.max_bytes(),
-            num_pinned_entries: self.pinned.live_count,
-            num_pageable_entries: self.pageable.live_count,
+            num_pinned_entries: self.pinned.num_live,
+            num_pageable_entries: self.pageable.num_live,
             num_state_entries: self.num_state_entries,
             pinned_hits: self.pinned_hits,
             pageable_hits: self.pageable_hits,
@@ -499,8 +515,10 @@ impl RamCache {
     // --- Shared private cache mechanics (visible to child submodules) -------
 
     #[inline]
-    fn freq_of(&self, id: EntryId) -> u8 {
-        self.registry.get(&id).map_or(0, |r| r.freq)
+    fn get_frequency(&self, id: EntryId) -> u8 {
+        self.registry
+            .get(&id)
+            .map_or(0, |registered| registered.frequency)
     }
 
     /// True for read-only weights (reconstructable from disk/memory) and unregistered entries;
@@ -529,39 +547,39 @@ impl RamCache {
         }
     }
 
-    fn tier_ref(&self, tier: RamTier) -> &TierCache {
+    fn get_tier(&self, tier: RamTier) -> &TierCache {
         match tier {
             RamTier::Pinned => &self.pinned,
             RamTier::Pageable => &self.pageable,
         }
     }
 
-    fn tier_mut(&mut self, tier: RamTier) -> &mut TierCache {
+    fn get_tier_mut(&mut self, tier: RamTier) -> &mut TierCache {
         match tier {
             RamTier::Pinned => &mut self.pinned,
             RamTier::Pageable => &mut self.pageable,
         }
     }
 
-    fn next_lru_gen(&mut self) -> u64 {
-        self.lru_seq += 1;
-        self.lru_seq
+    fn allocate_lru_generation(&mut self) -> u64 {
+        self.lru_sequence += 1;
+        self.lru_sequence
     }
 
     fn touch_lru(&mut self, id: EntryId) {
-        let new_gen = self.next_lru_gen();
-        let Some(tier) = self.cached.get_mut(&id).map(|e| {
-            e.lru_gen = new_gen;
-            e.tier
+        let new_generation = self.allocate_lru_generation();
+        let Some(tier) = self.cached.get_mut(&id).map(|entry| {
+            entry.lru_generation = new_generation;
+            entry.tier
         }) else {
             return;
         };
-        self.tier_mut(tier).touch(id, new_gen);
+        self.get_tier_mut(tier).touch(id, new_generation);
         self.compact_lru_if_needed(tier);
     }
 
     fn compact_lru_if_needed(&mut self, tier: RamTier) {
-        if !self.tier_ref(tier).needs_compact() {
+        if !self.get_tier(tier).needs_compact() {
             return;
         }
         let cached = &self.cached;
@@ -569,31 +587,31 @@ impl RamCache {
             RamTier::Pinned => &mut self.pinned.lru,
             RamTier::Pageable => &mut self.pageable.lru,
         };
-        lru.retain(|&(id, lru_gen)| {
+        lru.retain(|&(id, lru_generation)| {
             cached
                 .get(&id)
-                .is_some_and(|e| e.tier == tier && e.lru_gen == lru_gen)
+                .is_some_and(|entry| entry.tier == tier && entry.lru_generation == lru_generation)
         });
     }
 
     #[inline]
-    fn untrack_state_accounting(&mut self, alloc_len: usize) {
+    fn untrack_state_accounting(&mut self, allocated_bytes: usize) {
         self.num_state_entries = self.num_state_entries.saturating_sub(1);
-        self.state_used_bytes = self.state_used_bytes.saturating_sub(alloc_len);
+        self.state_used_bytes = self.state_used_bytes.saturating_sub(allocated_bytes);
     }
 
     fn remove_cached_entry(&mut self, id: EntryId) -> Option<CachedEntry> {
         let entry = self.cached.remove(&id)?;
         if entry.is_state {
-            self.untrack_state_accounting(entry.span.alloc_len());
+            self.untrack_state_accounting(entry.span.allocated_bytes());
         }
-        self.tier_mut(entry.tier).remove_live();
+        self.get_tier_mut(entry.tier).remove_live();
         Some(entry)
     }
 
-    fn drop_cached(&mut self, id: EntryId) {
+    fn evict_cached(&mut self, id: EntryId) {
         if let Some(entry) = self.remove_cached_entry(id) {
-            self.tier_mut(entry.tier).arena.free(entry.span);
+            self.get_tier_mut(entry.tier).arena.free(entry.span);
         }
     }
 
@@ -605,85 +623,90 @@ impl RamCache {
         nbytes: usize,
         is_state: bool,
     ) {
-        let lru_gen = self.next_lru_gen();
-        let prev = self
-            .cached
-            .insert(id, CachedEntry::new(tier, span, nbytes, is_state, lru_gen));
-        if let Some(old) = prev
+        let lru_generation = self.allocate_lru_generation();
+        let previous = self.cached.insert(
+            id,
+            CachedEntry::new(tier, span, nbytes, is_state, lru_generation),
+        );
+        if let Some(old) = previous
             && old.is_state
         {
-            self.untrack_state_accounting(old.span.alloc_len());
+            self.untrack_state_accounting(old.span.allocated_bytes());
         }
         if is_state {
             self.num_state_entries += 1;
-            self.state_used_bytes = self.state_used_bytes.saturating_add(span.alloc_len());
+            self.state_used_bytes = self.state_used_bytes.saturating_add(span.allocated_bytes());
         }
-        self.tier_mut(tier).push_new(id, lru_gen);
+        self.get_tier_mut(tier).push_new(id, lru_generation);
         self.compact_lru_if_needed(tier);
     }
 
-    /// Copy `src` into freshly allocated `(tier, span)`, zero-fill any sub-page alignment tail
+    /// Copy `source` into freshly allocated `(tier, span)`, zero-fill any sub-page alignment tail
     /// (preventing stale recycled span bytes from leaking on direct mapped reads), and register `id`.
     fn write_cached_slice(
         &mut self,
         id: EntryId,
         tier: RamTier,
         span: ChunkSpan,
-        src: &[u8],
+        source: &[u8],
     ) -> *const u8 {
         let is_state = !self.is_discardable(id);
-        let dst_ptr = self.tier_mut(tier).arena.mut_ptr(span);
-        // SAFETY: `&mut self` and `src: &[u8]` are provably disjoint by Rust's borrow checker,
-        // and `span` was freshly allocated for `span.alloc_len() >= src.len()` bytes.
+        let destination_pointer = self.get_tier_mut(tier).arena.get_mut_pointer(span);
+        // SAFETY: `&mut self` and `source: &[u8]` are provably disjoint by Rust's borrow checker,
+        // and `span` was freshly allocated for `span.allocated_bytes() >= source.len()` bytes.
         unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
-            let tail = span.alloc_len().saturating_sub(src.len());
+            std::ptr::copy_nonoverlapping(source.as_ptr(), destination_pointer, source.len());
+            let tail = span.allocated_bytes().saturating_sub(source.len());
             if tail > 0 {
-                std::ptr::write_bytes(dst_ptr.add(src.len()), 0, tail);
+                std::ptr::write_bytes(destination_pointer.add(source.len()), 0, tail);
             }
         }
-        self.register_cached_span(id, tier, span, src.len(), is_state);
-        dst_ptr as *const u8
+        self.register_cached_span(id, tier, span, source.len(), is_state);
+        destination_pointer as *const u8
     }
 
-    /// Copy `nbytes` across disjoint tiers (`src_tier != dst_tier`), zero-fill any sub-page tail,
-    /// and register `id` in `dst_tier`.
+    /// Copy `nbytes` across disjoint tiers (`source_tier != destination_tier`), zero-fill any
+    /// sub-page tail, and register `id` in `destination_tier`.
     #[allow(clippy::too_many_arguments)]
     fn copy_cached_between_tiers(
         &mut self,
         id: EntryId,
-        src_tier: RamTier,
-        src_span: ChunkSpan,
-        dst_tier: RamTier,
-        dst_span: ChunkSpan,
+        source_tier: RamTier,
+        source_span: ChunkSpan,
+        destination_tier: RamTier,
+        destination_span: ChunkSpan,
         nbytes: usize,
         is_state: bool,
     ) -> *const u8 {
         assert_ne!(
-            src_tier, dst_tier,
+            source_tier, destination_tier,
             "cross-tier copy requires distinct tiers"
         );
-        let src_ptr = self.tier_ref(src_tier).arena.ptr(src_span);
-        let dst_ptr = self.tier_mut(dst_tier).arena.mut_ptr(dst_span);
-        // SAFETY: `src_tier != dst_tier` guarantees `src_span` and `dst_span` live in
-        // disjoint arenas, valid for `nbytes` and `dst_span.alloc_len() >= nbytes` bytes.
+        let source_pointer = self.get_tier(source_tier).arena.get_pointer(source_span);
+        let destination_pointer = self
+            .get_tier_mut(destination_tier)
+            .arena
+            .get_mut_pointer(destination_span);
+        // SAFETY: `source_tier != destination_tier` guarantees `source_span` and
+        // `destination_span` live in disjoint arenas, valid for `nbytes` and
+        // `destination_span.allocated_bytes() >= nbytes` bytes.
         unsafe {
-            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, nbytes);
-            let tail = dst_span.alloc_len().saturating_sub(nbytes);
+            std::ptr::copy_nonoverlapping(source_pointer, destination_pointer, nbytes);
+            let tail = destination_span.allocated_bytes().saturating_sub(nbytes);
             if tail > 0 {
-                std::ptr::write_bytes(dst_ptr.add(nbytes), 0, tail);
+                std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail);
             }
         }
-        self.register_cached_span(id, dst_tier, dst_span, nbytes, is_state);
-        dst_ptr as *const u8
+        self.register_cached_span(id, destination_tier, destination_span, nbytes, is_state);
+        destination_pointer as *const u8
     }
 }
 
 impl Drop for RamCache {
     fn drop(&mut self) {
         for entry in self.cached.values_mut() {
-            for lease in entry.inflight.drain(..) {
-                let _ = lease.sync_host();
+            for lease in entry.in_flight.drain(..) {
+                let _ = lease.synchronize_host();
             }
         }
     }

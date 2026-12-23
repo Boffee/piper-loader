@@ -93,10 +93,10 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
         _ = m_b[0](x)
 
     synced: list[tuple[int, object]] = []
-    orig_sync = HostStore._sync_ticket
+    orig_sync = HostStore._synchronize_ticket
     monkeypatch.setattr(
         HostStore,
-        "_sync_ticket",
+        "_synchronize_ticket",
         lambda self, ticket, *, device=None: (
             synced.append((ticket, device)),
             orig_sync(self, ticket, device=device),
@@ -108,7 +108,7 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     assert len(synced) == 1 and synced[0][0] > 0 and synced[0][1] == torch.device("cpu")
     tk_a = synced[0][0]
 
-    # Reloading resident-only and unloading again performs zero extra _sync_ticket calls.
+    # Reloading resident-only and unloading again performs zero extra _synchronize_ticket calls.
     synced.clear()
     ldr_a.load()
     assert len(synced) == 1
@@ -116,18 +116,18 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     ldr_a.unload()
     assert synced == []
 
-    # Failed _sync_ticket during unload() still tears down GPU state and retains the failed ticket
+    # Failed _synchronize_ticket during unload() still tears down GPU state and retains the failed ticket
     # so subsequent close() retries and drains it cleanly.
     ldr_b_tickets: list[int] = []
     monkeypatch.setattr(
         HostStore,
-        "_sync_ticket",
+        "_synchronize_ticket",
         lambda _self, ticket, *, device=None: (
             ldr_b_tickets.append(ticket),
-            (_ for _ in ()).throw(RuntimeError("injected sync_ticket failure")),
+            (_ for _ in ()).throw(RuntimeError("injected synchronize_ticket failure")),
         )[1],
     )
-    with pytest.raises(RuntimeError, match="injected sync_ticket failure"):
+    with pytest.raises(RuntimeError, match="injected synchronize_ticket failure"):
         ldr_b.unload()
     assert not ldr_b.is_loaded and m_b[0].weight.device.type == "meta"
     assert len(ldr_b_tickets) == 1 and ldr_b_tickets[0] > tk_a
@@ -135,7 +135,7 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     synced.clear()
     monkeypatch.setattr(
         HostStore,
-        "_sync_ticket",
+        "_synchronize_ticket",
         lambda self, ticket, *, device=None: (
             synced.append((ticket, device)),
             orig_sync(self, ticket, device=device),
@@ -148,30 +148,30 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     ldr_a.close()
     del ldr_a, ldr_b, host
     gc.collect()
-    st = rt._fake_stats()
+    st = rt._get_fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
 
 
 def test_failed_adapter_apply_still_tracks_and_drains_stamped_tickets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mid-merge exceptions in apply_param_plan still record earlier stamped tickets for unload()."""
+    """Mid-merge exceptions in apply_parameter_plan still record earlier stamped tickets for unload()."""
     _, host = _fake_host()
     with torch.device("meta"):
         mod = nn.Sequential(nn.Linear(8, 1, bias=False))
     ldr = ModelLoader(mod, {"0.weight": torch.randn(1, 8)}, store=host, device="cpu").load()
 
-    # Valid LoRA A/B shapes (rank 2 -> 4x8) that broadcast-expand (1, 8) inside _check_update_shape
+    # Valid LoRA A/B shapes (rank 2 -> 4x8) that broadcast-expand (1, 8) inside _validate_update_shape
     # *after* both A and B tensors are transferred via HostStore.
     bad_lora = Adapter({"0.lora_A.weight": torch.randn(2, 8), "0.lora_B.weight": torch.randn(4, 2)})
     with pytest.raises(ValueError, match="would expand target shape"):
         ldr.set_adapters([bad_lora], [1.0])
 
     synced: list[int] = []
-    orig_sync = host._sync_ticket
+    orig_sync = host._synchronize_ticket
     monkeypatch.setattr(
         host,
-        "_sync_ticket",
+        "_synchronize_ticket",
         lambda ticket, *, device=None: (synced.append(ticket), orig_sync(ticket, device=device))[1],
     )
     ldr.unload()
@@ -243,7 +243,7 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
     assert ldr.is_offloaded
 
     new_head = torch.full((8, 8), 5.0)
-    orig_setup = ldr._blocks.streamer._setup_mailbox
+    orig_setup = ldr._blocks.streamer._open_mailbox
     fail_once = True
 
     def _boom_once(overflow: list[object]) -> None:
@@ -253,14 +253,14 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
             raise RuntimeError("injected mailbox restore failure")
         orig_setup(overflow)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks.streamer, "_setup_mailbox", _boom_once)
+    monkeypatch.setattr(ldr._blocks.streamer, "_open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": new_head})], [1.0])
 
     # Retrying previous (empty) adapters must NOT no-op: it restores base resident weight and mailbox.
     ldr.set_adapters([])
     torch.testing.assert_close(shell.head.weight.data, base_head)
-    assert ldr._blocks.streamer._mb is not None and ldr._blocks.streamer._mb.is_open
+    assert ldr._blocks.streamer._mailbox is not None and ldr._blocks.streamer._mailbox.is_open
     ldr.close()
 
 
@@ -409,7 +409,7 @@ def test_direct_trellis_validates_row_offsets_and_rejects_malformed(
         ("negative_base", valid_ro - 24, valid_bytes, "non-negative"),
     ]
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     # 1. Every malformed direct-execution Trellis weight must fail closed on resident & streamed load.
@@ -509,7 +509,7 @@ def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
     """P1 #6: QuantizedWeightSpec meta adapter registers/validates once at step boundary (zero leak & capture I/O)."""
     from piper_kernels.weights import ConvRotInt8Tensor
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     valid_ro = torch.arange(0, 17 * 24, 24, dtype=torch.int32)
     t_spec = _make_direct_trellis_spec(valid_ro, int(valid_ro[-1].item()), tmp_path / "meta_tr.safetensors")
@@ -542,11 +542,11 @@ def test_model_loader_quantized_meta_adapter_zero_leak_and_zero_capture_io(
     wid_mark = host._register(torch.zeros(1))
     host._unregister(wid_mark)
 
-    rt._raw.fake_set_capturing(True)
+    rt._raw.set_fake_capturing(True)
     for _ in range(3):
         for blk in stream_blocks(m_meta.blocks, ldr):
             assert blk.weight is not None
-    rt._raw.fake_set_capturing(False)
+    rt._raw.set_fake_capturing(False)
     assert read_calls == 1
     wid_after = host._register(torch.zeros(1))
     host._unregister(wid_after)
@@ -561,7 +561,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader.checkpoint import WeightSource
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
@@ -610,7 +610,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
     assert len(registered) > 0
     for wid in registered:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_bytes(wid)
+            host._raw.get_entry_bytes(wid)
     ldr.close()
 
 
@@ -620,7 +620,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     """Pre-load `set_adapters()` deduplicates, unregisters replaced wids, and survives `load()` rollback."""
     from piper_kernels.weights import ConvRotInt8Tensor
 
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     q_spec = QuantizedWeightSpec.from_weight(
         ConvRotInt8Tensor.from_hp(torch.randn((16, 64), dtype=torch.bfloat16), group_size=64)
     )
@@ -659,7 +659,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     assert len(q_wids) > 0 and ldr.adapter_version == 2
     for wid in delta_wids:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_bytes(wid)
+            host._raw.get_entry_bytes(wid)
 
     # Failed load() rolls back GPU state while preserving pre-configured adapter plan for retry.
     with pytest.raises(ValueError, match="max_vram_bytes"):
@@ -689,7 +689,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
     ldr.close()
     for wid in q_wids:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_bytes(wid)
+            host._raw.get_entry_bytes(wid)
 
 
 def test_adapter_version_deduplicates_and_increments_monotonically(tmp_path: Path) -> None:

@@ -87,7 +87,7 @@ def test_host_store_pinned_pageable_and_sp_multi_gpu_fanout(tmp_path: Path) -> N
     # Cold w2 enters free pageable slot without evicting pinned w0.
     transfer_one(host, w2, dst, stream=1)
     torch.testing.assert_close(dst, t2)
-    assert rt._fake_stats()["h2d_calls"] >= 5
+    assert rt._get_fake_stats()["h2d_calls"] >= 5
 
 
 class _MiniDit(nn.Module):
@@ -235,7 +235,7 @@ def test_gpu_cuda_graph_capture_and_replay_resident_modes(tmp_path: Path) -> Non
     save_file({k: v.cpu() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     shell = _MiniDit(dim=32, num_blocks=3)

@@ -8,18 +8,19 @@
 //!   never receives `&dyn GpuRuntime`, only `Arc<HostStore>`'s `RamCache` + `DirectFileReader`,
 //!   `RowStore`, and raw `MappedHostBuffer` host/device pointers.
 //! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks expose verified UVA
-//!   mapped pointers (CUDA), `src_ptrs` and `dst_ptrs` point directly into `HostStore` pinned
-//!   chunks with `EntryReadLease` / reserved-write leases held until `done_seq`.
+//!   mapped pointers (CUDA), `source_pointers` and `destination_pointers` point directly into
+//!   `HostStore` pinned chunks with `EntryReadLease` / reserved-write leases held until
+//!   `done_sequence`.
 //! - **Coherent bounce fallback:** Pageable RAM hits, NVMe misses, `RowStore` gathers, and
 //!   non-mapped drivers (HIP / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
 //!   bounce slots (128B base / 64B stride alignment satisfying 128-bit `vec16` kernels).
-//! - **Exclusive `StateCache` 1× RAM ordering:** On `done_seq`, releases `EntryReadLease`s and
-//!   deletes `promoted_mask == 1` entries from `HostStore` BEFORE inserting evicted victims.
+//! - **Exclusive `StateCache` 1× RAM ordering:** On `done_sequence`, releases `EntryReadLease`s
+//!   and deletes `promoted_mask == 1` entries from `HostStore` BEFORE inserting evicted victims.
 //! - **Deadlock-free abort & leak-over-UAF teardown:** `close()` sets `abort = true` (worker
-//!   immediately NACKs any in-flight `req_seq` with `status = -1` without waiting for
-//!   `done_seq`), calls `runtime.device_synchronize(device_id)` so all GPU traffic finishes,
+//!   immediately NACKs any in-flight `request_sequence` with `status = -1` without waiting for
+//!   `done_sequence`), calls `runtime.synchronize_device(device_id)` so all GPU traffic finishes,
 //!   then sets `stop = true` and joins the worker before releasing `MappedHostBuffer`s. If
-//!   `device_synchronize` fails, mapped buffers are intentionally leaked rather than UAF'd.
+//!   `synchronize_device` fails, mapped buffers are intentionally leaked rather than UAF'd.
 
 mod sim;
 #[cfg(test)]
@@ -36,13 +37,14 @@ use parking_lot::Mutex;
 
 use self::wire::{BounceRegion, align_up};
 pub use self::wire::{
-    MAILBOX_ALIGNMENT, MAILBOX_MAX_ITEMS, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ITEMS,
-    MAILBOX_MIN_SLOTS, MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ, MAILBOX_OFF_FETCH_ITEMS,
-    MAILBOX_OFF_FLAGS, MAILBOX_OFF_FREE_GEN, MAILBOX_OFF_NUM_EVICT, MAILBOX_OFF_NUM_FETCH,
-    MAILBOX_OFF_NUM_SLABS, MAILBOX_OFF_PROMOTED_MASK, MAILBOX_OFF_REQ_SEQ, MAILBOX_OFF_STATUS,
-    MAILBOX_OFF_TAG, mailbox_slot_layout,
+    MAILBOX_ALIGNMENT, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS,
+    MAILBOX_MIN_ENTRIES, MAILBOX_MIN_SLOTS, MAILBOX_OFFSET_ACK_SEQUENCE,
+    MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FETCH_ENTRIES, MAILBOX_OFFSET_FLAGS,
+    MAILBOX_OFFSET_FREE_GENERATION, MAILBOX_OFFSET_NUM_EVICT, MAILBOX_OFFSET_NUM_FETCH,
+    MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_PROMOTED_MASK, MAILBOX_OFFSET_REQUEST_SEQUENCE,
+    MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, compute_mailbox_slot_layout,
 };
-use self::worker::{DONE_SLEEP, SPIN_DONE_ITERS, SharedState, TargetKind, worker_loop};
+use self::worker::{DONE_SLEEP, SPIN_DONE_ITERS, SharedState, TargetKind, run_worker_loop};
 use super::{EntryId, HostStateMap, HostStore};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, MappedHostBuffer};
@@ -52,30 +54,30 @@ use crate::row_store::RowStore;
 #[derive(Debug, Clone)]
 pub struct MailboxConfig {
     pub num_slots: usize,
-    pub max_items: usize,
+    pub max_entries: usize,
     pub max_slabs: usize,
     /// Per-slab maximum slot byte size for bounce buffer sizing (length `1..=max_slabs`).
     pub max_slab_bytes: Vec<usize>,
-    /// Maximum items needing bounce slots in a single doorbell (`1..=max_items`).
-    pub max_bounce_items: usize,
+    /// Maximum entries needing bounce slots in a single doorbell (`1..=max_entries`).
+    pub max_bounce_entries: usize,
     /// Whether to allocate a coherent D2H bounce buffer for evictions (`StateCache`).
     pub enable_evict: bool,
 }
 
 /// Target descriptor registered under an integer `tag` on a [`MailboxStager`].
 pub enum MailboxTargetSpec {
-    /// `offload_slices`: 1..=16 slabs, per-slab `Vec<EntryId>` indexed by `item_id`.
+    /// `offload_slices`: 1..=16 slabs, per-slab `Vec<EntryId>` indexed by `entry_index`.
     IndexedEntries {
         slab_entry_ids: Vec<Vec<EntryId>>,
         slab_slot_bytes: Vec<usize>,
     },
-    /// `offload_blocks` / adapters: 1 slab of `segment_bytes`, `fetch_items[i]` indexes
-    /// `(entry_id, src_offset, len)` placed at byte 0 of the segment (tail zero-filled).
+    /// `offload_blocks` / adapters: 1 slab of `segment_bytes`, `fetch_entries[i]` indexes
+    /// `(entry_id, source_offset, size_bytes)` placed at byte 0 of the segment (tail zero-filled).
     SegmentedBatch {
         segment_bytes: usize,
         segments: Vec<(EntryId, usize, usize)>,
     },
-    /// `offload_tables`: 1..=16 fields of a `RowStore` table, `fetch_items[i]` is `dim=0` row ID.
+    /// `offload_tables`: 1..=16 fields of a `RowStore` table, `fetch_entries[i]` is `dim=0` row ID.
     RowTable {
         row_store: Arc<RowStore>,
         table_id: usize,
@@ -88,17 +90,17 @@ pub enum MailboxTargetSpec {
 enum CloseState {
     Open,
     ClosedOk,
-    ClosedErr(String),
+    ClosedError(String),
 }
 
 struct StagerInner {
     close_state: CloseState,
     worker: Option<JoinHandle<()>>,
-    ring_buf: Option<Arc<MappedHostBuffer>>,
-    bounce_fetch_buf: Option<Arc<MappedHostBuffer>>,
-    bounce_evict_buf: Option<Arc<MappedHostBuffer>>,
+    ring_buffer: Option<Arc<MappedHostBuffer>>,
+    bounce_fetch_buffer: Option<Arc<MappedHostBuffer>>,
+    bounce_evict_buffer: Option<Arc<MappedHostBuffer>>,
     next_tag: i32,
-    sim_seq: i64,
+    simulation_sequence: i64,
 }
 
 impl StagerInner {
@@ -113,126 +115,142 @@ impl StagerInner {
 pub struct MailboxStager {
     runtime: Arc<dyn GpuRuntime>,
     device_id: i32,
-    ring_device_ptr: u64,
+    ring_device_pointer: u64,
     closed: AtomicBool,
     shared: Arc<SharedState>,
     inner: Mutex<StagerInner>,
 }
 
 impl MailboxStager {
-    pub fn new(store: Arc<HostStore>, device_id: Option<i32>, cfg: MailboxConfig) -> Result<Self> {
-        if !(MAILBOX_MIN_SLOTS..=MAILBOX_MAX_SLOTS).contains(&cfg.num_slots) {
+    pub fn new(
+        store: Arc<HostStore>,
+        device_id: Option<i32>,
+        config: MailboxConfig,
+    ) -> Result<Self> {
+        if !(MAILBOX_MIN_SLOTS..=MAILBOX_MAX_SLOTS).contains(&config.num_slots) {
             return Err(LoaderError::InvalidArgument(format!(
                 "num_slots ({}) must be in [{MAILBOX_MIN_SLOTS}, {MAILBOX_MAX_SLOTS}]",
-                cfg.num_slots
+                config.num_slots
             )));
         }
-        if !(MAILBOX_MIN_ITEMS..=MAILBOX_MAX_ITEMS).contains(&cfg.max_items)
-            || !cfg.max_items.is_power_of_two()
+        if !(MAILBOX_MIN_ENTRIES..=MAILBOX_MAX_ENTRIES).contains(&config.max_entries)
+            || !config.max_entries.is_power_of_two()
         {
             return Err(LoaderError::InvalidArgument(format!(
-                "max_items ({}) must be a power of two in [{MAILBOX_MIN_ITEMS}, {MAILBOX_MAX_ITEMS}]",
-                cfg.max_items
+                "max_entries ({}) must be a power of two in [{MAILBOX_MIN_ENTRIES}, {MAILBOX_MAX_ENTRIES}]",
+                config.max_entries
             )));
         }
-        if !(1..=MAILBOX_MAX_SLABS).contains(&cfg.max_slabs) {
+        if !(1..=MAILBOX_MAX_SLABS).contains(&config.max_slabs) {
             return Err(LoaderError::InvalidArgument(format!(
                 "max_slabs ({}) must be in [1, {MAILBOX_MAX_SLABS}]",
-                cfg.max_slabs
+                config.max_slabs
             )));
         }
-        if cfg.max_slab_bytes.is_empty() || cfg.max_slab_bytes.len() > cfg.max_slabs {
+        if config.max_slab_bytes.is_empty() || config.max_slab_bytes.len() > config.max_slabs {
             return Err(LoaderError::InvalidArgument(format!(
                 "max_slab_bytes length ({}) must be in [1, {}]",
-                cfg.max_slab_bytes.len(),
-                cfg.max_slabs
+                config.max_slab_bytes.len(),
+                config.max_slabs
             )));
         }
-        if cfg.max_bounce_items == 0 || cfg.max_bounce_items > cfg.max_items {
+        if config.max_bounce_entries == 0 || config.max_bounce_entries > config.max_entries {
             return Err(LoaderError::InvalidArgument(format!(
-                "max_bounce_items ({}) must be in [1, {}]",
-                cfg.max_bounce_items, cfg.max_items
+                "max_bounce_entries ({}) must be in [1, {}]",
+                config.max_bounce_entries, config.max_entries
             )));
         }
 
         let runtime = Arc::clone(store.runtime());
-        let dev = match device_id {
-            Some(d) if d < 0 => {
+        let device = match device_id {
+            Some(device) if device < 0 => {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "device_id must be >= 0, got {d}"
+                    "device_id must be >= 0, got {device}"
                 )));
             }
-            Some(d) => d,
+            Some(device) => device,
             None => runtime.get_device()?,
         };
-        let _dev_guard = DeviceGuard::enter(runtime.as_ref(), dev)?;
+        let _device_guard = DeviceGuard::enter(runtime.as_ref(), device)?;
 
-        let (off_evict_items, off_src_ptrs, off_dst_ptrs, slot_stride_bytes) =
-            mailbox_slot_layout(cfg.max_items, cfg.max_slabs);
+        let (
+            offset_evict_entries,
+            offset_source_pointers,
+            offset_destination_pointers,
+            slot_stride_bytes,
+        ) = compute_mailbox_slot_layout(config.max_entries, config.max_slabs);
         let ring_bytes = slot_stride_bytes
-            .checked_mul(cfg.num_slots)
+            .checked_mul(config.num_slots)
             .ok_or_else(|| LoaderError::InvalidArgument("ring size overflow".into()))?;
-        let ring_buf = MappedHostBuffer::alloc(Arc::clone(&runtime), ring_bytes)?;
-        let ring_device_ptr = ring_buf.device_ptr(dev)? as u64;
-        let ring_host_ptr = ring_buf.host_ptr();
+        let ring_buffer = MappedHostBuffer::allocate(Arc::clone(&runtime), ring_bytes)?;
+        let ring_device_pointer = ring_buffer.get_device_pointer(device)? as u64;
+        let ring_host_pointer = ring_buffer.host_pointer();
 
-        let (bounce_fetch_buf, bounce_fetch) =
-            BounceRegion::allocate(&runtime, dev, &cfg.max_slab_bytes, cfg.max_bounce_items)?;
-        let (bounce_evict_buf, bounce_evict) = if cfg.enable_evict {
-            let (b, r) =
-                BounceRegion::allocate(&runtime, dev, &cfg.max_slab_bytes, cfg.max_bounce_items)?;
-            (Some(b), Some(r))
+        let (bounce_fetch_buffer, bounce_fetch) = BounceRegion::allocate(
+            &runtime,
+            device,
+            &config.max_slab_bytes,
+            config.max_bounce_entries,
+        )?;
+        let (bounce_evict_buffer, bounce_evict) = if config.enable_evict {
+            let (buffer, region) = BounceRegion::allocate(
+                &runtime,
+                device,
+                &config.max_slab_bytes,
+                config.max_bounce_entries,
+            )?;
+            (Some(buffer), Some(region))
         } else {
             (None, None)
         };
         let shared = Arc::new(SharedState {
             store,
-            ring_host_ptr,
-            num_slots: cfg.num_slots,
-            max_items: cfg.max_items,
-            max_slabs: cfg.max_slabs,
-            off_evict_items,
-            off_src_ptrs,
-            off_dst_ptrs,
+            ring_host_pointer,
+            num_slots: config.num_slots,
+            max_entries: config.max_entries,
+            max_slabs: config.max_slabs,
+            offset_evict_entries,
+            offset_source_pointers,
+            offset_destination_pointers,
             slot_stride_bytes,
             bounce_fetch,
             bounce_evict,
             targets: Mutex::new(HashMap::new()),
             abort: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            sync_failed: AtomicBool::new(false),
-            completed_seq: AtomicI64::new(0),
+            synchronize_failed: AtomicBool::new(false),
+            completed_sequence: AtomicI64::new(0),
             latched_error: Mutex::new(None),
         });
 
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("piper-mailbox".into())
-            .spawn(move || worker_loop(worker_shared))
+            .spawn(move || run_worker_loop(worker_shared))
             .map_err(LoaderError::Io)?;
-        drop(_dev_guard);
+        drop(_device_guard);
 
         Ok(Self {
             runtime,
-            device_id: dev,
-            ring_device_ptr,
+            device_id: device,
+            ring_device_pointer,
             closed: AtomicBool::new(false),
             shared,
             inner: Mutex::new(StagerInner {
                 close_state: CloseState::Open,
                 worker: Some(worker),
-                ring_buf: Some(Arc::new(ring_buf)),
-                bounce_fetch_buf: Some(Arc::new(bounce_fetch_buf)),
-                bounce_evict_buf: bounce_evict_buf.map(Arc::new),
+                ring_buffer: Some(Arc::new(ring_buffer)),
+                bounce_fetch_buffer: Some(Arc::new(bounce_fetch_buffer)),
+                bounce_evict_buffer: bounce_evict_buffer.map(Arc::new),
                 next_tag: 1,
-                sim_seq: 1,
+                simulation_sequence: 1,
             }),
         })
     }
 
     #[must_use]
-    pub const fn ring_device_ptr(&self) -> u64 {
-        self.ring_device_ptr
+    pub const fn ring_device_pointer(&self) -> u64 {
+        self.ring_device_pointer
     }
 
     #[must_use]
@@ -246,15 +264,17 @@ impl MailboxStager {
     }
 
     /// Return the first latched worker error, if any.
-    pub fn check_error(&self) -> Result<()> {
-        if let Some(msg) = self.shared.latched_error.lock().as_ref() {
-            return Err(LoaderError::State(format!("MailboxStager error: {msg}")));
+    pub fn validate_status(&self) -> Result<()> {
+        if let Some(message) = self.shared.latched_error.lock().as_ref() {
+            return Err(LoaderError::State(format!(
+                "MailboxStager error: {message}"
+            )));
         }
         Ok(())
     }
 
-    /// Synchronize the GPU device and wait for the background worker to finish post-`done_seq`
-    /// host cleanup (`finish_after_done` / `free_gen`) for every request issued so far.
+    /// Synchronize the GPU device and wait for the background worker to finish post-`done_sequence`
+    /// host cleanup (`finish_after_done` / `free_generation`) for every request issued so far.
     ///
     /// Step-boundary operation required before inspecting or mutating `HostStateMap` on the main
     /// thread (`StateCache.delete()`, `reset()`, `unload(preserve=True)`, and live `load()` resize).
@@ -262,20 +282,24 @@ impl MailboxStager {
         let ring_keep = {
             let inner = self.inner.lock();
             if !inner.is_open() {
-                return self.check_error();
+                return self.validate_status();
             }
-            inner.ring_buf.as_ref().map(Arc::clone)
+            inner.ring_buffer.as_ref().map(Arc::clone)
         };
         let Some(_ring_keep) = ring_keep else {
-            return self.check_error();
+            return self.validate_status();
         };
-        self.runtime.device_synchronize(self.device_id)?;
-        let mut max_req: i64 = 0;
-        for slot_idx in 0..self.shared.num_slots {
-            max_req = max_req.max(self.shared.slot_view(slot_idx).read_req_seq());
+        self.runtime.synchronize_device(self.device_id)?;
+        let mut max_request: i64 = 0;
+        for slot_index in 0..self.shared.num_slots {
+            max_request = max_request.max(
+                self.shared
+                    .get_slot_view(slot_index)
+                    .read_request_sequence(),
+            );
         }
         let mut spins: u32 = 0;
-        while self.shared.completed_seq.load(Ordering::Acquire) < max_req {
+        while self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
             if self.shared.abort.load(Ordering::Acquire) || self.shared.stop.load(Ordering::Acquire)
             {
                 break;
@@ -287,7 +311,7 @@ impl MailboxStager {
                 thread::sleep(DONE_SLEEP);
             }
         }
-        self.check_error()
+        self.validate_status()
     }
 
     /// Register a target under a fresh monotonic positive `tag` (`1, 2, ...`).
@@ -309,17 +333,17 @@ impl MailboxStager {
                         "IndexedEntries slabs mismatch or exceed max_slabs".into(),
                     ));
                 }
-                for (s, &sb) in slab_slot_bytes.iter().enumerate() {
-                    if sb == 0 || !sb.is_multiple_of(4) {
+                for (slab_index, &slot_bytes) in slab_slot_bytes.iter().enumerate() {
+                    if slot_bytes == 0 || !slot_bytes.is_multiple_of(4) {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "IndexedEntries slab {s} slot_bytes ({sb}) must be a positive multiple of 4"
+                            "IndexedEntries slab {slab_index} slot_bytes ({slot_bytes}) must be a positive multiple of 4"
                         )));
                     }
-                    if s >= self.shared.bounce_fetch.slab_strides.len()
-                        || sb > self.shared.bounce_fetch.slab_strides[s]
+                    if slab_index >= self.shared.bounce_fetch.slab_strides.len()
+                        || slot_bytes > self.shared.bounce_fetch.slab_strides[slab_index]
                     {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "IndexedEntries slab {s} slot_bytes ({sb}) exceeds bounce buffer"
+                            "IndexedEntries slab {slab_index} slot_bytes ({slot_bytes}) exceeds bounce buffer"
                         )));
                     }
                 }
@@ -353,7 +377,7 @@ impl MailboxStager {
                 table_id,
                 field_row_bytes,
             } => {
-                let (total_rows, actual) = row_store.table_layout(table_id)?;
+                let (total_rows, actual) = row_store.get_table_layout(table_id)?;
                 if total_rows > i32::MAX as u64 {
                     return Err(LoaderError::InvalidArgument(format!(
                         "RowTable total_rows ({total_rows}) exceeds HostMailbox int32 index limit ({})",
@@ -371,15 +395,15 @@ impl MailboxStager {
                     ));
                 }
                 let mut field_aligned_strides = Vec::with_capacity(field_row_bytes.len());
-                for (s, &rb) in field_row_bytes.iter().enumerate() {
-                    let aligned = align_up(rb, 16).ok_or_else(|| {
+                for (slab_index, &row_bytes) in field_row_bytes.iter().enumerate() {
+                    let aligned = align_up(row_bytes, 16).ok_or_else(|| {
                         LoaderError::InvalidArgument("RowTable row_bytes overflow".into())
                     })?;
-                    if s >= self.shared.bounce_fetch.slab_strides.len()
-                        || aligned > self.shared.bounce_fetch.slab_strides[s]
+                    if slab_index >= self.shared.bounce_fetch.slab_strides.len()
+                        || aligned > self.shared.bounce_fetch.slab_strides[slab_index]
                     {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "RowTable field {s} aligned row bytes ({aligned}) exceeds bounce buffer"
+                            "RowTable field {slab_index} aligned row bytes ({aligned}) exceeds bounce buffer"
                         )));
                     }
                     field_aligned_strides.push(aligned);
@@ -420,30 +444,32 @@ impl MailboxStager {
     ///
     /// Ordering invariant (held under `self.inner`; worker thread only accesses `self.shared`):
     /// 1. `closed = true`, `abort = true` (unblocks any in-flight GPU doorbell with NACK).
-    /// 2. `device_synchronize(device_id)` (ensures ZERO GPU kernels still touch buffers).
-    /// 3. If sync failed, set `sync_failed = true` before `stop = true` so the worker leaks
-    ///    any active `EntryReadLease` / direct-D2H reservation instead of releasing chunks under
-    ///    live GPU DMA.
+    /// 2. `synchronize_device(device_id)` (ensures ZERO GPU kernels still touch buffers).
+    /// 3. If synchronize failed, set `synchronize_failed = true` before `stop = true` so the
+    ///    worker leaks any active `EntryReadLease` / direct-D2H reservation instead of releasing
+    ///    chunks under live GPU DMA.
     /// 4. `stop = true` + `worker.join()`.
     /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` and
-    ///    latch `ClosedErr` if `device_synchronize` failed: leak-over-UAF).
+    ///    latch `ClosedError` if `synchronize_device` failed: leak-over-UAF).
     pub fn close(&self) -> Result<()> {
         let mut inner = self.inner.lock();
         match &inner.close_state {
             CloseState::ClosedOk => return Ok(()),
-            CloseState::ClosedErr(msg) => return Err(LoaderError::Gpu(msg.clone())),
+            CloseState::ClosedError(message) => return Err(LoaderError::Gpu(message.clone())),
             CloseState::Open => {}
         }
         self.closed.store(true, Ordering::Release);
         self.shared.abort.store(true, Ordering::Release);
         let worker = inner.worker.take();
-        let ring_buf = inner.ring_buf.take();
-        let bounce_fetch_buf = inner.bounce_fetch_buf.take();
-        let bounce_evict_buf = inner.bounce_evict_buf.take();
+        let ring_buffer = inner.ring_buffer.take();
+        let bounce_fetch_buffer = inner.bounce_fetch_buffer.take();
+        let bounce_evict_buffer = inner.bounce_evict_buffer.take();
 
-        let sync_res = self.runtime.device_synchronize(self.device_id);
-        if sync_res.is_err() {
-            self.shared.sync_failed.store(true, Ordering::Release);
+        let synchronize_result = self.runtime.synchronize_device(self.device_id);
+        if synchronize_result.is_err() {
+            self.shared
+                .synchronize_failed
+                .store(true, Ordering::Release);
         }
 
         self.shared.stop.store(true, Ordering::Release);
@@ -451,17 +477,17 @@ impl MailboxStager {
             let _ = handle.join();
         }
 
-        if let Err(err) = sync_res {
-            inner.close_state = CloseState::ClosedErr(err.to_string());
+        if let Err(error) = synchronize_result {
+            inner.close_state = CloseState::ClosedError(error.to_string());
             // Leak-over-UAF: GPU may still hold pointers to mapped host buffers, registered
-            // targets, or `HostStore` mapped pinned chunks if `device_synchronize` failed.
+            // targets, or `HostStore` mapped pinned chunks if `synchronize_device` failed.
             std::mem::forget((
                 Arc::clone(&self.shared),
-                ring_buf,
-                bounce_fetch_buf,
-                bounce_evict_buf,
+                ring_buffer,
+                bounce_fetch_buffer,
+                bounce_evict_buffer,
             ));
-            return Err(err);
+            return Err(error);
         }
         self.shared.targets.lock().clear();
         inner.close_state = CloseState::ClosedOk;

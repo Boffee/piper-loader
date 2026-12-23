@@ -9,7 +9,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::to_py_err;
+use crate::to_python_error;
 
 #[pyclass(name = "GpuRuntime")]
 #[derive(Clone)]
@@ -29,38 +29,38 @@ impl PyGpuRuntime {
 #[pymethods]
 impl PyGpuRuntime {
     #[staticmethod]
-    fn auto() -> PyResult<Self> {
-        let rt = DynamicGpuRuntime::load_auto().map_err(to_py_err)?;
+    fn create_auto() -> PyResult<Self> {
+        let runtime = DynamicGpuRuntime::load_auto().map_err(to_python_error)?;
         Ok(Self {
-            inner: Arc::new(rt),
+            inner: Arc::new(runtime),
             fake: None,
         })
     }
 
     #[staticmethod]
-    fn cuda() -> PyResult<Self> {
-        let rt = DynamicGpuRuntime::load_cuda().map_err(to_py_err)?;
+    fn create_cuda() -> PyResult<Self> {
+        let runtime = DynamicGpuRuntime::load_cuda().map_err(to_python_error)?;
         Ok(Self {
-            inner: Arc::new(rt),
+            inner: Arc::new(runtime),
             fake: None,
         })
     }
 
     #[staticmethod]
-    fn hip() -> PyResult<Self> {
-        let rt = DynamicGpuRuntime::load_hip().map_err(to_py_err)?;
+    fn create_hip() -> PyResult<Self> {
+        let runtime = DynamicGpuRuntime::load_hip().map_err(to_python_error)?;
         Ok(Self {
-            inner: Arc::new(rt),
+            inner: Arc::new(runtime),
             fake: None,
         })
     }
 
     #[staticmethod]
-    fn fake() -> Self {
-        let f = Arc::new(FakeGpuRuntime::new());
+    fn create_fake() -> Self {
+        let fake_runtime = Arc::new(FakeGpuRuntime::new());
         Self {
-            inner: f.clone(),
-            fake: Some(f),
+            inner: fake_runtime.clone(),
+            fake: Some(fake_runtime),
         }
     }
 
@@ -76,44 +76,45 @@ impl PyGpuRuntime {
     fn is_stream_capturing(&self, stream: usize) -> PyResult<bool> {
         self.inner
             .is_stream_capturing(StreamHandle(stream))
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
     fn is_stream_complete(&self, stream: usize) -> PyResult<bool> {
         self.inner
             .is_stream_complete(StreamHandle(stream))
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
-    fn device_synchronize(&self, py: Python<'_>, device_id: i32) -> PyResult<()> {
-        let rt = self.inner.clone();
-        py.detach(move || rt.device_synchronize(device_id))
-            .map_err(to_py_err)
+    fn synchronize_device(&self, py: Python<'_>, device_id: i32) -> PyResult<()> {
+        let runtime = self.inner.clone();
+        py.detach(move || runtime.synchronize_device(device_id))
+            .map_err(to_python_error)
     }
 
-    fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> PyResult<bool> {
+    fn can_access_peer(&self, device_id: i32, peer_device_id: i32) -> PyResult<bool> {
         self.inner
-            .device_can_access_peer(device_id, peer_device_id)
-            .map_err(to_py_err)
+            .can_access_peer(device_id, peer_device_id)
+            .map_err(to_python_error)
     }
 
-    fn device_enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> PyResult<()> {
+    fn enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> PyResult<()> {
         self.inner
-            .device_enable_peer_access(device_id, peer_device_id)
-            .map_err(to_py_err)
+            .enable_peer_access(device_id, peer_device_id)
+            .map_err(to_python_error)
     }
 
-    fn alloc_mapped_host(&self, size_bytes: usize) -> PyResult<PyMappedHostBuffer> {
-        let inner = MappedHostBuffer::alloc(self.inner.clone(), size_bytes).map_err(to_py_err)?;
+    fn allocate_mapped_host(&self, size_bytes: usize) -> PyResult<PyMappedHostBuffer> {
+        let inner =
+            MappedHostBuffer::allocate(self.inner.clone(), size_bytes).map_err(to_python_error)?;
         Ok(PyMappedHostBuffer { inner })
     }
 
-    fn fake_set_capturing(&self, capturing: bool) -> PyResult<()> {
+    fn set_fake_capturing(&self, capturing: bool) -> PyResult<()> {
         self.require_fake()?.set_capturing(capturing);
         Ok(())
     }
 
-    fn fake_set_peer_access(
+    fn set_fake_peer_access(
         &self,
         device_id: i32,
         peer_device_id: i32,
@@ -124,40 +125,40 @@ impl PyGpuRuntime {
         Ok(())
     }
 
-    fn fake_set_fail_enable_peer(&self, fail: bool) -> PyResult<()> {
+    fn set_fake_fail_enable_peer(&self, fail: bool) -> PyResult<()> {
         self.require_fake()?.set_fail_enable_peer(fail);
         Ok(())
     }
 
-    fn fake_set_fail_device_sync(&self, fail: bool) -> PyResult<()> {
-        self.require_fake()?.set_fail_device_sync(fail);
+    fn set_fake_fail_device_synchronize(&self, fail: bool) -> PyResult<()> {
+        self.require_fake()?.set_fail_device_synchronize(fail);
         Ok(())
     }
 
-    fn fake_set_fail_host_register_mapped(&self, fail: bool) -> PyResult<()> {
-        self.require_fake()?.set_fail_host_register_mapped(fail);
+    fn set_fake_fail_register_mapped_host(&self, fail: bool) -> PyResult<()> {
+        self.require_fake()?.set_fail_register_mapped_host(fail);
         Ok(())
     }
 
-    fn fake_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let st = self.require_fake()?.stats();
-        let d = PyDict::new(py);
-        d.set_item("h2d_calls", st.h2d_calls)?;
-        d.set_item("h2d_bytes", st.h2d_bytes)?;
-        d.set_item("events_created", st.events_created)?;
-        d.set_item("events_destroyed", st.events_destroyed)?;
-        d.set_item("events_recorded", st.events_recorded)?;
-        d.set_item("stream_waits", st.stream_waits)?;
-        d.set_item("event_syncs", st.event_syncs)?;
-        d.set_item("stream_syncs", st.stream_syncs)?;
-        d.set_item("stream_queries", st.stream_queries)?;
-        d.set_item("device_syncs", st.device_syncs)?;
-        d.set_item("registered_regions", st.registered_regions)?;
-        d.set_item("mapped_allocs", st.mapped_allocs)?;
-        d.set_item("mapped_frees", st.mapped_frees)?;
-        d.set_item("live_mapped_allocs", st.live_mapped_allocs)?;
-        d.set_item("enabled_peer_pairs", st.enabled_peer_pairs)?;
-        Ok(d)
+    fn get_fake_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = self.require_fake()?.stats();
+        let dict = PyDict::new(py);
+        dict.set_item("h2d_calls", stats.h2d_calls)?;
+        dict.set_item("h2d_bytes", stats.h2d_bytes)?;
+        dict.set_item("events_created", stats.events_created)?;
+        dict.set_item("events_destroyed", stats.events_destroyed)?;
+        dict.set_item("events_recorded", stats.events_recorded)?;
+        dict.set_item("stream_waits", stats.stream_waits)?;
+        dict.set_item("event_synchronizations", stats.event_synchronizations)?;
+        dict.set_item("stream_synchronizations", stats.stream_synchronizations)?;
+        dict.set_item("stream_queries", stats.stream_queries)?;
+        dict.set_item("device_synchronizations", stats.device_synchronizations)?;
+        dict.set_item("registered_regions", stats.registered_regions)?;
+        dict.set_item("mapped_allocations", stats.mapped_allocations)?;
+        dict.set_item("mapped_frees", stats.mapped_frees)?;
+        dict.set_item("live_mapped_allocations", stats.live_mapped_allocations)?;
+        dict.set_item("enabled_peer_pairs", stats.enabled_peer_pairs)?;
+        Ok(dict)
     }
 }
 
@@ -174,8 +175,8 @@ impl PyMappedHostBuffer {
     }
 
     #[getter]
-    fn host_ptr(&self) -> usize {
-        self.inner.host_ptr()
+    fn host_pointer(&self) -> usize {
+        self.inner.host_pointer()
     }
 
     #[getter]
@@ -183,15 +184,17 @@ impl PyMappedHostBuffer {
         self.inner.is_closed()
     }
 
-    fn device_ptr(&self, device_id: i32) -> PyResult<usize> {
-        self.inner.device_ptr(device_id).map_err(to_py_err)
+    fn get_device_pointer(&self, device_id: i32) -> PyResult<usize> {
+        self.inner
+            .get_device_pointer(device_id)
+            .map_err(to_python_error)
     }
 
     fn zero(&self) -> PyResult<()> {
-        self.inner.zero().map_err(to_py_err)
+        self.inner.zero().map_err(to_python_error)
     }
 
     fn close(&self) -> PyResult<()> {
-        self.inner.close().map_err(to_py_err)
+        self.inner.close().map_err(to_python_error)
     }
 }

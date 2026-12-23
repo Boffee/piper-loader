@@ -25,32 +25,40 @@ class RegisteredQuantized:
     slot_dtypes: tuple[torch.dtype, ...]
     resolved_active_type: type[torch.Tensor]
     vram_bytes: int
-    owned_mem_entry_ids: tuple[int, ...] = ()
+    owned_memory_entry_ids: tuple[int, ...] = ()
 
 
-def tensor_storage_bytes(tensor: torch.Tensor) -> int:
+def compute_tensor_storage_bytes(tensor: torch.Tensor) -> int:
     """Return GPU/host storage byte size for a plain `Tensor` or `QuantizedWeight`."""
     if isinstance(tensor, QuantizedWeight):
         storage_map, _ = tensor.as_storage()
-        return sum(int(t.numel() * t.element_size()) for t in storage_map.values())
+        return sum(int(slot.numel() * slot.element_size()) for slot in storage_map.values())
     return int(tensor.numel() * tensor.element_size())
 
 
-def meta_active_for_spec(spec: QuantizedWeightSpec) -> torch.Tensor:
+def build_meta_active_for_spec(spec: QuantizedWeightSpec) -> torch.Tensor:
     """Construct the zero-VRAM `meta` tensor matching `spec.resolved_active_type`."""
     with torch.inference_mode(False):
         shell = spec.to_meta()
         target_type = spec.resolved_active_type
-        return shell if target_type is type(shell) else shell.empty_active(target_type, device="meta")
+        return (
+            shell
+            if target_type is type(shell)
+            else shell.empty_active(target_type, device="meta")
+        )
 
 
-def _probe_active_target(spec: QuantizedWeightSpec, raw_bytes: int) -> tuple[type[torch.Tensor], int]:
+def _probe_active_target(
+    spec: QuantizedWeightSpec, raw_bytes: int
+) -> tuple[type[torch.Tensor], int]:
     """Resolve active target type and GPU slot bytes using a zero-VRAM `meta` shell when transcoding."""
     target_type = spec.resolved_active_type
     if target_type is spec.weight_type:
         return target_type, raw_bytes
     try:
-        return target_type, raw_bytes + tensor_storage_bytes(meta_active_for_spec(spec))
+        return target_type, raw_bytes + compute_tensor_storage_bytes(
+            build_meta_active_for_spec(spec)
+        )
     except (NotImplementedError, RuntimeError, TypeError, ValueError):
         return target_type, raw_bytes
 
@@ -58,10 +66,11 @@ def _probe_active_target(spec: QuantizedWeightSpec, raw_bytes: int) -> tuple[typ
 def register_quantized(store: HostStore, spec: QuantizedWeightSpec) -> RegisteredQuantized:
     """Register every storage slot of a :class:`QuantizedWeightSpec` in `store`."""
     names = tuple(spec.storage.keys())
-    shapes_t = tuple(tuple(spec.storage[name].shape) for name in names)
-    dtypes_t = tuple(spec.storage[name].dtype for name in names)
+    slot_shapes = tuple(tuple(spec.storage[name].shape) for name in names)
+    slot_dtypes = tuple(spec.storage[name].dtype for name in names)
     raw_bytes = sum(
-        dt.itemsize * math.prod(sh) for dt, sh in zip(dtypes_t, shapes_t, strict=True)
+        dtype.itemsize * math.prod(shape)
+        for dtype, shape in zip(slot_dtypes, slot_shapes, strict=True)
     )
     # Probe active target before HostStore registration so probe errors leak zero entry IDs.
     resolved_active, vram_bytes = _probe_active_target(spec, raw_bytes)
@@ -71,34 +80,34 @@ def register_quantized(store: HostStore, spec: QuantizedWeightSpec) -> Registere
             spec.weight_type,
             {
                 name: torch.empty(shape, dtype=dtype, device="meta")
-                for name, shape, dtype in zip(names, shapes_t, dtypes_t, strict=True)
+                for name, shape, dtype in zip(names, slot_shapes, slot_dtypes, strict=True)
             },
             spec.metadata,
             active_type=spec.active_type,
         )
 
     entry_ids: list[int] = []
-    owned_mem_entry_ids: list[int] = []
+    owned_memory_entry_ids: list[int] = []
     try:
         for name in names:
-            entry_ids.append(register_source(store, spec.storage[name], owned_mem_entry_ids))
+            entry_ids.append(register_source(store, spec.storage[name], owned_memory_entry_ids))
     except BaseException:
-        unregister_entries(store, owned_mem_entry_ids)
+        unregister_entries(store, owned_memory_entry_ids)
         raise
     return RegisteredQuantized(
         spec=meta_spec,
         slot_names=names,
         slot_entry_ids=tuple(entry_ids),
-        slot_shapes=shapes_t,
-        slot_dtypes=dtypes_t,
+        slot_shapes=slot_shapes,
+        slot_dtypes=slot_dtypes,
         resolved_active_type=resolved_active,
         vram_bytes=vram_bytes,
-        owned_mem_entry_ids=tuple(owned_mem_entry_ids),
+        owned_memory_entry_ids=tuple(owned_memory_entry_ids),
     )
 
 
 def allocate_quantized_buffers(
-    reg: RegisteredQuantized,
+    registered: RegisteredQuantized,
     device: torch.device,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Allocate device storage buffers and reconstruct the active quantized wrapper.
@@ -108,29 +117,38 @@ def allocate_quantized_buffers(
     `active_wrapper_tensor` is the pre-allocated target produced by `empty_active()`.
     """
     with torch.inference_mode(False):
-        raw_bufs = {
+        raw_buffers = {
             name: torch.empty(shape, dtype=dtype, device=device)
             for name, shape, dtype in zip(
-                reg.slot_names, reg.slot_shapes, reg.slot_dtypes, strict=True
+                registered.slot_names,
+                registered.slot_shapes,
+                registered.slot_dtypes,
+                strict=True,
             )
         }
-        wrapper = reg.spec.weight_type.from_storage(raw_bufs, dict(reg.spec.metadata))
-        target_type = reg.spec.resolved_active_type
+        wrapper = registered.spec.weight_type.from_storage(
+            raw_buffers, dict(registered.spec.metadata)
+        )
+        target_type = registered.spec.resolved_active_type
         if target_type is not type(wrapper):
-            return raw_bufs, wrapper.empty_active(target_type, device=device)
-        return raw_bufs, wrapper
+            return raw_buffers, wrapper.empty_active(target_type, device=device)
+        return raw_buffers, wrapper
 
 
-def validate_cpu_slots_if_required(store: HostStore, reg: RegisteredQuantized) -> None:
+def validate_cpu_slots_if_required(store: HostStore, registered: RegisteredQuantized) -> None:
     """Validate untrusted host metadata slots (e.g., variable-row Trellis `row_offsets`)."""
-    req_slots = reg.spec.weight_type.cpu_validated_slots
-    if not req_slots or not any(name in req_slots for name in reg.slot_names):
+    required_slots = registered.spec.weight_type.cpu_validated_slots
+    if not required_slots or not any(name in required_slots for name in registered.slot_names):
         return
     cpu_slots: dict[str, torch.Tensor] = {}
     for name, entry_id, shape, dtype in zip(
-        reg.slot_names, reg.slot_entry_ids, reg.slot_shapes, reg.slot_dtypes, strict=True
+        registered.slot_names,
+        registered.slot_entry_ids,
+        registered.slot_shapes,
+        registered.slot_dtypes,
+        strict=True,
     ):
-        if name in req_slots:
+        if name in required_slots:
             slot_bytes = math.prod(shape) * dtype.itemsize
             if slot_bytes > _MAX_CPU_VALIDATED_SLOT_BYTES:
                 raise ValueError(
@@ -139,16 +157,18 @@ def validate_cpu_slots_if_required(store: HostStore, reg: RegisteredQuantized) -
                 )
             cpu_slots[name] = store._read_cpu_tensor(entry_id, dtype=dtype, shape=shape)
     if cpu_slots:
-        reg.spec._validate_cpu_slots(cpu_slots)
+        registered.spec._validate_cpu_slots(cpu_slots)
 
 
 def transcode_staged_on_stream(
-    reg: RegisteredQuantized,
-    raw_bufs: Mapping[str, torch.Tensor],
+    registered: RegisteredQuantized,
+    raw_buffers: Mapping[str, torch.Tensor],
     active_target: torch.Tensor,
 ) -> None:
-    """Run `piper-kernels` GPU transcode if `reg` requires a distinct active type."""
-    if not reg.spec.needs_transcode:
+    """Run `piper-kernels` GPU transcode if `registered` requires a distinct active type."""
+    if not registered.spec.needs_transcode:
         return
-    staged_wrapper = reg.spec.weight_type.from_storage(raw_bufs, dict(reg.spec.metadata))
+    staged_wrapper = registered.spec.weight_type.from_storage(
+        raw_buffers, dict(registered.spec.metadata)
+    )
     staged_wrapper.transcode_into(active_target)

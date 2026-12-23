@@ -15,29 +15,30 @@ use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{FileFingerprint, FileTensor};
 
-pub(crate) const FIELD_ALIGN: usize = 64;
+pub(crate) const FIELD_ALIGNMENT: usize = 64;
 
 #[inline]
-fn align_up_64(n: usize) -> Option<usize> {
-    n.checked_add(FIELD_ALIGN - 1)
-        .map(|v| v & !(FIELD_ALIGN - 1))
+fn align_up_64(value: usize) -> Option<usize> {
+    value
+        .checked_add(FIELD_ALIGNMENT - 1)
+        .map(|rounded| rounded & !(FIELD_ALIGNMENT - 1))
 }
 
 pub(crate) fn compute_packed_field_offsets(
     field_row_bytes: &[usize],
     num_rows: usize,
 ) -> Result<(Vec<usize>, usize)> {
-    let mut offs = Vec::with_capacity(field_row_bytes.len());
+    let mut offsets = Vec::with_capacity(field_row_bytes.len());
     let mut cursor = 0usize;
-    for (idx, &row_bytes) in field_row_bytes.iter().enumerate() {
-        let f_bytes = num_rows
+    for (index, &row_bytes) in field_row_bytes.iter().enumerate() {
+        let field_bytes = num_rows
             .checked_mul(row_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
         let end = cursor
-            .checked_add(f_bytes)
+            .checked_add(field_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
-        offs.push(cursor);
-        cursor = if idx + 1 < field_row_bytes.len() {
+        offsets.push(cursor);
+        cursor = if index + 1 < field_row_bytes.len() {
             align_up_64(end)
                 .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?
         } else {
@@ -49,45 +50,45 @@ pub(crate) fn compute_packed_field_offsets(
             "gather byte size exceeds isize::MAX".into(),
         ));
     }
-    Ok((offs, cursor))
+    Ok((offsets, cursor))
 }
 
 fn distribute_proportional(weights: &[u128], total: usize) -> Vec<usize> {
-    let n = weights.len();
-    if n == 0 || total == 0 {
-        return vec![0; n];
+    let num_weights = weights.len();
+    if num_weights == 0 || total == 0 {
+        return vec![0; num_weights];
     }
-    if n == 1 {
+    if num_weights == 1 {
         return vec![total];
     }
-    let max_w = weights.iter().copied().max().unwrap_or(0);
-    if max_w == 0 {
-        return vec![0; n];
+    let max_weight = weights.iter().copied().max().unwrap_or(0);
+    if max_weight == 0 {
+        return vec![0; num_weights];
     }
-    // Shift every weight so `sum(w >> shift) <= u64::MAX` (no saturation, and `total * w_s`
+    // Shift every weight so `sum(weight >> shift) <= u64::MAX` (no saturation, and `total * shifted`
     // fits in `u128` without overflow even when `total == isize::MAX`).
-    let max_bits = 128 - max_w.leading_zeros();
-    let count_bits = usize::BITS - n.leading_zeros();
+    let max_bits = 128 - max_weight.leading_zeros();
+    let count_bits = usize::BITS - num_weights.leading_zeros();
     let shift = (max_bits + count_bits).saturating_sub(64);
-    let total_w_s: u128 = weights.iter().map(|&w| w >> shift).sum();
-    if total_w_s == 0 {
-        return vec![0; n];
+    let total_shifted_weight: u128 = weights.iter().map(|&weight| weight >> shift).sum();
+    if total_shifted_weight == 0 {
+        return vec![0; num_weights];
     }
     let total_u128 = total as u128;
-    let mut alloc: Vec<usize> = weights
+    let mut budgets: Vec<usize> = weights
         .iter()
-        .map(|&w| ((total_u128 * (w >> shift)) / total_w_s) as usize)
+        .map(|&weight| ((total_u128 * (weight >> shift)) / total_shifted_weight) as usize)
         .collect();
-    let allocated: usize = alloc.iter().copied().sum();
-    let rem = total.saturating_sub(allocated);
-    if rem > 0 {
-        let mut order: Vec<usize> = (0..n).collect();
+    let allocated: usize = budgets.iter().copied().sum();
+    let remaining = total.saturating_sub(allocated);
+    if remaining > 0 {
+        let mut order: Vec<usize> = (0..num_weights).collect();
         order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
-        for idx in order.into_iter().take(rem) {
-            alloc[idx] += 1;
+        for index in order.into_iter().take(remaining) {
+            budgets[index] += 1;
         }
     }
-    alloc
+    budgets
 }
 
 /// Configuration for [`RowStore`].
@@ -113,8 +114,8 @@ pub struct RowStoreStats {
     pub num_open_files: usize,
     pub cache: RowCacheStats,
     pub disk_reads: u64,
-    pub io_ops: u64,
-    pub deduped_rows: u64,
+    pub io_operations: u64,
+    pub deduplicated_rows: u64,
     pub is_closed: bool,
 }
 
@@ -147,15 +148,15 @@ impl RowStore {
         let mut opened_files: Vec<OpenedShardFile> = Vec::new();
         let mut tables: Vec<TableSpec> = Vec::with_capacity(tables_spec.len());
 
-        for (t_idx, field_slices) in tables_spec.iter().enumerate() {
+        for (table_index, field_slices) in tables_spec.iter().enumerate() {
             if field_slices.is_empty() {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "table {t_idx} requires non-empty fields"
+                    "table {table_index} requires non-empty fields"
                 )));
             }
             if field_slices.len() > MAX_FIELDS {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "table {t_idx} supports at most {MAX_FIELDS} fields; got {}",
+                    "table {table_index} supports at most {MAX_FIELDS} fields; got {}",
                     field_slices.len()
                 )));
             }
@@ -164,14 +165,14 @@ impl RowStore {
             let mut expected_total_rows: Option<u64> = None;
             let mut record_bytes = 0usize;
 
-            for (f_idx, slice) in field_slices.iter().enumerate() {
+            for (field_index, slice) in field_slices.iter().enumerate() {
                 let parsed =
                     parse_field_slice(slice, config.direct_io, &mut file_map, &mut opened_files)?;
                 match expected_total_rows {
                     None => expected_total_rows = Some(parsed.total_rows),
-                    Some(exp) if exp != parsed.total_rows => {
+                    Some(expected) if expected != parsed.total_rows => {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "table {t_idx} field {f_idx} total rows {} != field 0 total rows {exp}",
+                            "table {table_index} field {field_index} total rows {} != field 0 total rows {expected}",
                             parsed.total_rows
                         )));
                     }
@@ -180,7 +181,7 @@ impl RowStore {
                 let cache_offset = record_bytes;
                 record_bytes = record_bytes
                     .checked_add(parsed.row_bytes)
-                    .filter(|&b| b <= isize::MAX as usize)
+                    .filter(|&bytes| bytes <= isize::MAX as usize)
                     .ok_or_else(|| {
                         LoaderError::InvalidArgument("combined field row bytes overflowed".into())
                     })?;
@@ -205,42 +206,48 @@ impl RowStore {
         // Group tables with identical `row_bytes` into shared S3-FIFO caches with collision-free
         // contiguous `cache_base_row` key spaces and proportional disk-byte budget splits.
         let mut by_row_bytes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (t_idx, table) in tables.iter().enumerate() {
-            by_row_bytes.entry(table.row_bytes).or_default().push(t_idx);
+        for (table_index, table) in tables.iter().enumerate() {
+            by_row_bytes
+                .entry(table.row_bytes)
+                .or_default()
+                .push(table_index);
         }
         let groups: Vec<(usize, Vec<usize>)> = by_row_bytes.into_iter().collect();
         let group_disk_bytes: Vec<u128> = groups
             .iter()
-            .map(|(rb, idxs)| {
-                idxs.iter()
-                    .map(|&i| (tables[i].total_rows as u128).saturating_mul(*rb as u128))
+            .map(|(row_bytes, table_indices)| {
+                table_indices
+                    .iter()
+                    .map(|&index| {
+                        (tables[index].total_rows as u128).saturating_mul(*row_bytes as u128)
+                    })
                     .fold(0u128, u128::saturating_add)
             })
             .collect();
         let group_budgets = distribute_proportional(&group_disk_bytes, config.max_cache_bytes);
 
         let mut caches: Vec<Mutex<S3FifoRowCache>> = Vec::new();
-        for ((row_bytes, idxs), budget) in groups.into_iter().zip(group_budgets) {
+        for ((row_bytes, table_indices), budget) in groups.into_iter().zip(group_budgets) {
             if budget == 0 {
                 continue;
             }
             let mut total_group_rows = 0u64;
-            for &t_idx in &idxs {
+            for &table_index in &table_indices {
                 let next_total = total_group_rows
-                    .checked_add(tables[t_idx].total_rows)
+                    .checked_add(tables[table_index].total_rows)
                     .ok_or_else(|| {
                         LoaderError::InvalidArgument("combined table cache rows overflowed".into())
                     })?;
-                tables[t_idx].cache_base_row = total_group_rows;
+                tables[table_index].cache_base_row = total_group_rows;
                 total_group_rows = next_total;
             }
             let max_rows = usize::try_from(total_group_rows).unwrap_or(usize::MAX);
             let cache = S3FifoRowCache::try_new(row_bytes, budget, max_rows)?;
             if cache.is_enabled() {
-                let cache_idx = caches.len();
+                let cache_index = caches.len();
                 caches.push(Mutex::new(cache));
-                for &t_idx in &idxs {
-                    tables[t_idx].cache_group = Some(cache_idx);
+                for &table_index in &table_indices {
+                    tables[table_index].cache_group = Some(cache_index);
                 }
             }
         }
@@ -254,8 +261,8 @@ impl RowStore {
             files,
             caches,
             disk_reads: AtomicU64::new(0),
-            io_ops: AtomicU64::new(0),
-            deduped_rows: AtomicU64::new(0),
+            io_operations: AtomicU64::new(0),
+            deduplicated_rows: AtomicU64::new(0),
         });
 
         Ok(Self {
@@ -264,65 +271,69 @@ impl RowStore {
         })
     }
 
-    pub(crate) fn table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
+    pub(crate) fn get_table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
         let guard = self.engine.read();
-        let eng = guard
+        let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let table = eng.table(table_id)?;
+        let table = engine.get_table(table_id)?;
         Ok((table.total_rows, table.field_row_bytes.clone()))
     }
 
     pub fn validate_i64_indices(&self, table_id: usize, indices: &[i64]) -> Result<Vec<u64>> {
         let guard = self.engine.read();
-        let eng = guard
+        let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        eng.table(table_id)?.validate_i64_indices(indices)
+        engine.get_table(table_id)?.validate_i64_indices(indices)
     }
 
-    /// Gather pre-validated `u64` `indices` into packed `dst` at `field_dst_offsets`.
+    /// Gather pre-validated `u64` `indices` into packed `destination` at
+    /// `field_destination_offsets`.
     ///
-    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager` workers.
+    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager`
+    /// workers.
     pub fn gather_packed(
         &self,
         table_id: usize,
         indices: &[u64],
-        dst: &mut [u8],
-        field_dst_offsets: &[usize],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
     ) -> Result<()> {
         let guard = self.engine.read();
-        let eng = guard
+        let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        eng.gather_packed(table_id, indices, dst, field_dst_offsets)
+        engine.gather_packed(table_id, indices, destination, field_destination_offsets)
     }
 
-    /// Validate signed `i64` `indices` and gather into packed `dst` under a single read lock.
+    /// Validate signed `i64` `indices` and gather into packed `destination` under a single read
+    /// lock.
     ///
-    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager` workers.
+    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager`
+    /// workers.
     pub fn gather_packed_i64(
         &self,
         table_id: usize,
         indices: &[i64],
-        dst: &mut [u8],
-        field_dst_offsets: &[usize],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
     ) -> Result<()> {
         let guard = self.engine.read();
-        let eng = guard
+        let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let validated = eng.table(table_id)?.validate_i64_indices(indices)?;
-        eng.gather_packed(table_id, &validated, dst, field_dst_offsets)
+        let validated = engine.get_table(table_id)?.validate_i64_indices(indices)?;
+        engine.gather_packed(table_id, &validated, destination, field_destination_offsets)
     }
 
     /// Clear all cached rows while keeping open shard file descriptors ready for subsequent gathers.
     pub fn clear_idle(&self) -> Result<()> {
         let guard = self.engine.read();
-        let eng = guard
+        let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        eng.clear_caches();
+        engine.clear_caches();
         Ok(())
     }
 
@@ -336,13 +347,13 @@ impl RowStore {
     pub fn stats(&self) -> RowStoreStats {
         let guard = self.engine.read();
         match guard.as_ref() {
-            Some(eng) => RowStoreStats {
+            Some(engine) => RowStoreStats {
                 num_tables: self.num_tables,
-                num_open_files: eng.files.len(),
-                cache: eng.aggregate_cache_stats(),
-                disk_reads: eng.disk_reads.load(Ordering::Relaxed),
-                io_ops: eng.io_ops.load(Ordering::Relaxed),
-                deduped_rows: eng.deduped_rows.load(Ordering::Relaxed),
+                num_open_files: engine.files.len(),
+                cache: engine.collect_cache_stats(),
+                disk_reads: engine.disk_reads.load(Ordering::Relaxed),
+                io_operations: engine.io_operations.load(Ordering::Relaxed),
+                deduplicated_rows: engine.deduplicated_rows.load(Ordering::Relaxed),
                 is_closed: false,
             },
             None => RowStoreStats {
@@ -350,8 +361,8 @@ impl RowStore {
                 num_open_files: 0,
                 cache: RowCacheStats::default(),
                 disk_reads: 0,
-                io_ops: 0,
-                deduped_rows: 0,
+                io_operations: 0,
+                deduplicated_rows: 0,
                 is_closed: true,
             },
         }

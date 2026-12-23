@@ -47,14 +47,14 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert!(store.stats().io_buffer_reserved_bytes > 0);
 
-    let syncs_before = gpu.stats().event_syncs;
+    let syncs_before = gpu.stats().event_synchronizations;
     transfer_into(&store, wc, &mut dst0, StreamHandle(10), Some(0)).unwrap();
-    assert!(gpu.stats().event_syncs > syncs_before);
+    assert!(gpu.stats().event_synchronizations > syncs_before);
     assert_eq!(dst0, vec![0x33; 4096]);
 
-    let syncs_before_unreg = gpu.stats().event_syncs;
+    let syncs_before_unreg = gpu.stats().event_synchronizations;
     store.unregister_entry(wa).unwrap();
-    assert!(gpu.stats().event_syncs > syncs_before_unreg);
+    assert!(gpu.stats().event_synchronizations > syncs_before_unreg);
     assert!(store.is_ticket_complete(t0, Some(0)).unwrap());
     assert_eq!(store.stats().num_pinned_entries, 0);
 }
@@ -86,11 +86,11 @@ fn cached_weight_tracks_distinct_streams_on_same_ring() {
 
     transfer_into(&store, wa, &mut dst1, s1, None).unwrap();
     transfer_into(&store, wa, &mut dst2, s2, None).unwrap();
-    gpu.stream_synchronize(s2).unwrap();
+    gpu.synchronize_stream(s2).unwrap();
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
 
-    gpu.stream_synchronize(s1).unwrap();
+    gpu.synchronize_stream(s1).unwrap();
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 0);
 }
@@ -158,7 +158,7 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
     assert_eq!(d2, vec![0x22; 64]);
 
     // Failure on item 2 must synchronize `copy` so item 1's DMA finishes before returning Err.
-    let syncs_before = gpu.stats().stream_syncs;
+    let syncs_before = gpu.stats().stream_synchronizations;
     // SAFETY: `d1` and `d2` are live writable 64-byte CPU buffers passed to `FakeGpuRuntime`.
     let res = unsafe {
         store.transfer_batch_to_gpu(
@@ -169,7 +169,7 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
         )
     };
     assert!(res.is_err());
-    assert_eq!(gpu.stats().stream_syncs, syncs_before + 1);
+    assert_eq!(gpu.stats().stream_synchronizations, syncs_before + 1);
 }
 
 #[test]
@@ -276,9 +276,9 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     let mut b2 = vec![0u8; SZ];
     for (id, buf) in [(wa, &mut b0), (wb, &mut b1), (wc, &mut b2)] {
         let t = transfer_into(&store, id, buf, s, None).unwrap();
-        store.sync_ticket(t, None).unwrap();
+        store.synchronize_ticket(t, None).unwrap();
     }
-    let syncs_before = gpu.stats().stream_syncs;
+    let syncs_before = gpu.stats().stream_synchronizations;
     gpu.set_fail_h2d_on_call(2);
     let ptrs = [
         b0.as_mut_ptr() as usize,
@@ -288,7 +288,7 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
     // SAFETY: `ptrs` point to live writable `FakeGpuRuntime` buffers of `SZ` bytes.
     let err = unsafe { store.transfer_batch_to_gpu(&[wa, wb, wc], &ptrs, s, None) }.unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
-    assert!(gpu.stats().stream_syncs > syncs_before);
+    assert!(gpu.stats().stream_synchronizations > syncs_before);
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 0);
 }
@@ -321,11 +321,11 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
 
     // Negative device_id is rejected everywhere, including empty/zero-byte/ticket=0 calls.
     assert!(matches!(
-        store.ticket_ring(Some(-1)),
+        store.get_ticket_ring(Some(-1)),
         Err(LoaderError::InvalidArgument(_))
     ));
     assert!(matches!(
-        store.sync_ticket(0, Some(-1)),
+        store.synchronize_ticket(0, Some(-1)),
         Err(LoaderError::InvalidArgument(_))
     ));
     assert!(matches!(
@@ -351,12 +351,12 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
     // Per-device ring cache reuses the exact same ring per device, resolves `None` to active device,
     // and isolates distinct devices.
     gpu.set_device(0).unwrap();
-    let r0_a = store.ticket_ring(Some(0)).unwrap();
-    let r0_b = store.ticket_ring(Some(0)).unwrap();
-    let r_none_0 = store.ticket_ring(None).unwrap();
-    let r1 = store.ticket_ring(Some(1)).unwrap();
+    let r0_a = store.get_ticket_ring(Some(0)).unwrap();
+    let r0_b = store.get_ticket_ring(Some(0)).unwrap();
+    let r_none_0 = store.get_ticket_ring(None).unwrap();
+    let r1 = store.get_ticket_ring(Some(1)).unwrap();
     gpu.set_device(1).unwrap();
-    let r_none_1 = store.ticket_ring(None).unwrap();
+    let r_none_1 = store.get_ticket_ring(None).unwrap();
     gpu.set_device(0).unwrap();
     assert!(Arc::ptr_eq(&r0_a, &r0_b));
     assert!(Arc::ptr_eq(&r0_a, &r_none_0));
@@ -374,7 +374,7 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
 
     // clear_idle() must preserve per-device rings so tickets stay monotonic and syncable.
     store.clear_idle().unwrap();
-    store.sync_ticket(t0_a, Some(0)).unwrap();
+    store.synchronize_ticket(t0_a, Some(0)).unwrap();
     assert!(store.is_ticket_complete(t0_a, Some(0)).unwrap());
     assert!(!store.is_ticket_complete(t0_b, Some(0)).unwrap());
     assert!(!store.is_ticket_complete(t1, Some(1)).unwrap());
@@ -464,7 +464,7 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
     let pin = {
         let mut g = store.cache.lock();
         let p = EntryReadLease::acquire(&store.cache, &mut g, w);
-        g.begin_unregister(w);
+        g.start_unregister(w);
         p
     };
     assert!(matches!(
@@ -513,17 +513,17 @@ fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
     let regs_after_first_fail = gpu.stats().host_register_calls;
     assert_eq!(regs_after_first_fail, 2);
 
-    // Subsequent misses must NOT keep retrying doomed host_register syscalls!
+    // Subsequent misses must NOT keep retrying doomed register_host syscalls!
     for &w in &[w2, w3, w1, w2] {
         transfer_into(&store, w, &mut dst, s, None).unwrap();
     }
     assert_eq!(
         gpu.stats().host_register_calls,
         regs_after_first_fail,
-        "latched driver pin ceiling must prevent repeated failed host_register calls"
+        "latched driver pin ceiling must prevent repeated failed register_host calls"
     );
 
-    // Existing pinned slab is still reused cleanly when `w0` cools (zero new host_register calls).
+    // Existing pinned slab is still reused cleanly when `w0` cools (zero new register_host calls).
     store.cool_entries(&[w0]);
     transfer_into(&store, w1, &mut dst, s, None).unwrap();
     assert_eq!(gpu.stats().host_register_calls, regs_after_first_fail);
@@ -559,13 +559,13 @@ fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
     assert_eq!(store.stats().num_pinned_entries, 1);
     assert_eq!(store.stats().pinned_reserved_bytes, SZ);
 
-    // Stale `note_pinned_alloc_failed` from before a concurrent `clear_idle()` is ignored.
+    // Stale `record_pinned_allocation_failed` from before a concurrent `clear_idle()` is ignored.
     let (_, stale_epoch, stale_res) = store.cache.lock().pinned_growth_state();
     store.clear_idle().unwrap();
     store
         .cache
         .lock()
-        .note_pinned_alloc_failed(stale_epoch, stale_res, SZ);
+        .record_pinned_allocation_failed(stale_epoch, stale_res, SZ);
     transfer_into(&store, w0, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
 }

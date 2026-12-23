@@ -5,7 +5,7 @@ use crate::gpu_ffi::{DeviceGuard, GpuRuntime};
 
 /// OS page size (at least 4096 bytes).
 #[must_use]
-pub fn os_page_size() -> usize {
+pub fn get_os_page_size() -> usize {
     #[cfg(miri)]
     {
         4096
@@ -62,8 +62,8 @@ pub(crate) fn checked_align_span(nbytes: usize) -> Option<usize> {
 /// - Linux: 80% pinned / 0% pageable of available memory (bounded by cgroup limit).
 /// - Windows: 45% pinned / 30% pageable of physical RAM (leaving WDDM commit headroom).
 #[must_use]
-pub fn default_ram_budgets() -> (usize, usize) {
-    let page = os_page_size().max(4096);
+pub fn resolve_default_ram_budgets() -> (usize, usize) {
+    let page = get_os_page_size().max(4096);
     let total = available_host_ram_bytes().unwrap_or(0);
     #[cfg(windows)]
     let (pin_pct, page_pct) = (45usize, 30usize);
@@ -169,9 +169,9 @@ const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 struct PinnedRegion {
     runtime: Arc<dyn GpuRuntime>,
     device_id: Option<i32>,
-    /// Verified UVA device base address (`dev_ptr == host_ptr`) for zero-copy GPU kernel
+    /// Verified UVA device base address (`device_pointer == host_pointer`) for zero-copy GPU kernel
     /// access without runtime FFI calls; `None` if mapped registration is unavailable.
-    uva_dev_base: Option<u64>,
+    uva_device_base: Option<u64>,
 }
 
 /// Page-aligned OS memory region (`mmap` on Unix, `VirtualAlloc` on Windows)
@@ -181,8 +181,8 @@ struct PinnedRegion {
 /// `MADV_HUGEPAGE` so kernel page faulting and `HostRegister` operate on 2 MiB
 /// transparent huge pages when available.
 pub struct AlignedRegion {
-    ptr: *mut u8,
-    len: usize,
+    pointer: *mut u8,
+    size_bytes: usize,
     pinned: Option<PinnedRegion>,
 }
 
@@ -192,28 +192,28 @@ unsafe impl Send for AlignedRegion {}
 unsafe impl Sync for AlignedRegion {}
 
 impl AlignedRegion {
-    /// Allocate `len` bytes (rounded up to OS page size) of page-aligned host RAM.
-    pub fn allocate(len: usize) -> Result<Self> {
-        let page = os_page_size().max(4096);
-        let max_len = (isize::MAX as usize) - (page - 1);
-        if len == 0 || len > max_len {
+    /// Allocate `size_bytes` bytes (rounded up to OS page size) of page-aligned host RAM.
+    pub fn allocate(size_bytes: usize) -> Result<Self> {
+        let page = get_os_page_size().max(4096);
+        let max_size_bytes = (isize::MAX as usize) - (page - 1);
+        if size_bytes == 0 || size_bytes > max_size_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "AlignedRegion size {len} must be in 1..={max_len}"
+                "AlignedRegion size {size_bytes} must be in 1..={max_size_bytes}"
             )));
         }
-        let alloc_len = align_up(len, page);
-        let ptr = os_alloc_aligned(alloc_len, page)?;
+        let allocated_bytes = align_up(size_bytes, page);
+        let pointer = allocate_os_aligned(allocated_bytes, page)?;
         Ok(Self {
-            ptr,
-            len: alloc_len,
+            pointer,
+            size_bytes: allocated_bytes,
             pinned: None,
         })
     }
 
-    /// Allocate and immediately register with `host_register` so all 2–4 local
+    /// Allocate and immediately register with `register_host` so all 2–4 local
     /// GPUs can DMA directly from this chunk.
-    pub fn allocate_pinned(len: usize, runtime: Arc<dyn GpuRuntime>) -> Result<Self> {
-        let mut region = Self::allocate(len)?;
+    pub fn allocate_pinned(size_bytes: usize, runtime: Arc<dyn GpuRuntime>) -> Result<Self> {
+        let mut region = Self::allocate(size_bytes)?;
         region.register_portable(runtime)?;
         Ok(region)
     }
@@ -221,7 +221,7 @@ impl AlignedRegion {
     /// Register this region with `PORTABLE | MAPPED` GPU pinning (falling back to
     /// `PORTABLE` DMA-only registration when mapped access is unavailable).
     pub fn register_portable(&mut self, runtime: Arc<dyn GpuRuntime>) -> Result<()> {
-        if self.ptr.is_null() {
+        if self.pointer.is_null() {
             return Err(LoaderError::State("AlignedRegion is closed".into()));
         }
         if self.pinned.is_some() {
@@ -229,15 +229,17 @@ impl AlignedRegion {
                 "AlignedRegion is already GPU-registered".into(),
             ));
         }
-        // SAFETY: `self.ptr` is a live page-aligned allocation of `self.len` bytes owned by
+        // SAFETY: `self.pointer` is a live page-aligned allocation of `self.size_bytes` bytes owned by
         // `self`, and `close()`/`Drop` unregisters it before unmapping.
-        let is_mapped = unsafe { runtime.host_register_mapped(self.ptr, self.len)? };
+        let is_mapped = unsafe { runtime.register_mapped_host(self.pointer, self.size_bytes)? };
         let device_id = runtime.get_device().ok();
-        let uva_dev_base = if is_mapped {
-            let probe_dev = device_id.unwrap_or(0);
-            // SAFETY: `self.ptr` was just registered via `host_register_mapped` returning `true`.
-            match unsafe { runtime.host_get_device_ptr(self.ptr, probe_dev) } {
-                Ok(dev_ptr) if dev_ptr == self.ptr as usize => Some(dev_ptr as u64),
+        let uva_device_base = if is_mapped {
+            let probe_device = device_id.unwrap_or(0);
+            // SAFETY: `self.pointer` was just registered via `register_mapped_host` returning `true`.
+            match unsafe { runtime.get_mapped_device_pointer(self.pointer, probe_device) } {
+                Ok(device_pointer) if device_pointer == self.pointer as usize => {
+                    Some(device_pointer as u64)
+                }
                 _ => None,
             }
         } else {
@@ -246,7 +248,7 @@ impl AlignedRegion {
         self.pinned = Some(PinnedRegion {
             runtime,
             device_id,
-            uva_dev_base,
+            uva_device_base,
         });
         Ok(())
     }
@@ -254,29 +256,29 @@ impl AlignedRegion {
     /// Return the verified portable UVA GPU device base address if this region is mapped
     /// for zero-copy GPU kernel reads/writes (`None` for pageable or DMA-only regions).
     #[must_use]
-    pub fn mapped_device_ptr(&self) -> Option<u64> {
-        self.pinned.as_ref().and_then(|p| p.uva_dev_base)
+    pub fn mapped_device_pointer(&self) -> Option<u64> {
+        self.pinned.as_ref().and_then(|p| p.uva_device_base)
     }
 
     #[must_use]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
+    pub fn as_pointer(&self) -> *const u8 {
+        self.pointer
     }
 
     #[must_use]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
+    pub fn as_mut_pointer(&mut self) -> *mut u8 {
+        self.pointer
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn size_bytes(&self) -> usize {
+        self.size_bytes
     }
 
     #[cfg(test)]
     #[must_use]
     fn is_empty(&self) -> bool {
-        self.len == 0
+        self.size_bytes == 0
     }
 
     #[cfg(test)]
@@ -290,22 +292,22 @@ impl AlignedRegion {
     /// If GPU unregistration fails, retains the OS mapping safely instead of unmapping
     /// memory the GPU driver may still consider pinned, and returns the GPU error.
     pub fn close(&mut self) -> Result<()> {
-        if self.ptr.is_null() {
+        if self.pointer.is_null() {
             return Ok(());
         }
         if let Some(pin) = self.pinned.take() {
-            let _dev = DeviceGuard::enter_optional(pin.runtime.as_ref(), pin.device_id).ok();
-            // SAFETY: `self.ptr` was registered on `pin.runtime`; caller ensures no in-flight
+            let _device = DeviceGuard::enter_optional(pin.runtime.as_ref(), pin.device_id).ok();
+            // SAFETY: `self.pointer` was registered on `pin.runtime`; caller ensures no in-flight
             // DMA/GPU access.
-            if let Err(err) = unsafe { pin.runtime.host_unregister(self.ptr) } {
-                self.ptr = std::ptr::null_mut();
-                self.len = 0;
-                return Err(err);
+            if let Err(error) = unsafe { pin.runtime.unregister_host(self.pointer) } {
+                self.pointer = std::ptr::null_mut();
+                self.size_bytes = 0;
+                return Err(error);
             }
         }
-        os_free_aligned(self.ptr, self.len);
-        self.ptr = std::ptr::null_mut();
-        self.len = 0;
+        free_os_aligned(self.pointer, self.size_bytes);
+        self.pointer = std::ptr::null_mut();
+        self.size_bytes = 0;
         Ok(())
     }
 }
@@ -317,36 +319,37 @@ impl Drop for AlignedRegion {
 }
 
 #[cfg(miri)]
-fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
-    debug_assert!(len > 0);
-    let layout = std::alloc::Layout::from_size_align(len, page)
-        .map_err(|e| LoaderError::InvalidArgument(format!("invalid aligned layout: {e}")))?;
-    // SAFETY: `len` is non-zero and rounded up to power-of-two `page` by `AlignedRegion::allocate`.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
+fn allocate_os_aligned(size_bytes: usize, page: usize) -> Result<*mut u8> {
+    debug_assert!(size_bytes > 0);
+    let layout = std::alloc::Layout::from_size_align(size_bytes, page).map_err(|error| {
+        LoaderError::InvalidArgument(format!("invalid aligned layout: {error}"))
+    })?;
+    // SAFETY: `size_bytes` is non-zero and rounded up to power-of-two `page` by `AlignedRegion::allocate`.
+    let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
+    if pointer.is_null() {
         return Err(LoaderError::Capacity(format!(
-            "failed to allocate {len} bytes of aligned host memory"
+            "failed to allocate {size_bytes} bytes of aligned host memory"
         )));
     }
-    Ok(ptr)
+    Ok(pointer)
 }
 
 #[cfg(miri)]
-fn os_free_aligned(ptr: *mut u8, len: usize) {
-    let page = os_page_size().max(4096);
-    if let Ok(layout) = std::alloc::Layout::from_size_align(len, page) {
-        // SAFETY: `ptr` was allocated by `os_alloc_aligned(len, page)` above and freed at most once.
-        unsafe { std::alloc::dealloc(ptr, layout) };
+fn free_os_aligned(pointer: *mut u8, size_bytes: usize) {
+    let page = get_os_page_size().max(4096);
+    if let Ok(layout) = std::alloc::Layout::from_size_align(size_bytes, page) {
+        // SAFETY: `pointer` was allocated by `allocate_os_aligned(size_bytes, page)` above and freed at most once.
+        unsafe { std::alloc::dealloc(pointer, layout) };
     }
 }
 
 #[cfg(all(unix, not(miri)))]
-fn mmap_anon(len: usize) -> *mut libc::c_void {
-    // SAFETY: Anonymous private mapping of `len` page-aligned bytes.
+fn map_anonymous(size_bytes: usize) -> *mut libc::c_void {
+    // SAFETY: Anonymous private mapping of `size_bytes` page-aligned bytes.
     unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            len,
+            size_bytes,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
@@ -356,23 +359,23 @@ fn mmap_anon(len: usize) -> *mut libc::c_void {
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
-fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
-    if len >= HUGE_PAGE_BYTES
+fn allocate_os_aligned(size_bytes: usize, page: usize) -> Result<*mut u8> {
+    if size_bytes >= HUGE_PAGE_BYTES
         && HUGE_PAGE_BYTES.is_multiple_of(page)
-        && let Some(reserve) = len
+        && let Some(reserve) = size_bytes
             .checked_add(HUGE_PAGE_BYTES)
             .filter(|&r| r <= isize::MAX as usize)
     {
-        let raw_void = mmap_anon(reserve);
+        let raw_void = map_anonymous(reserve);
         if raw_void != libc::MAP_FAILED && !raw_void.is_null() {
             let raw = raw_void.cast::<u8>();
-            let raw_addr = raw as usize;
-            let aligned_addr = align_up(raw_addr, HUGE_PAGE_BYTES);
-            let head = aligned_addr - raw_addr;
-            let tail = reserve - head - len;
-            // SAFETY: `head < HUGE_PAGE_BYTES` and `head + len + tail == reserve`, with `head`,
-            // `len`, and `tail` all multiples of `page`. Unmapping the leading/trailing slivers
-            // leaves an exact `[aligned, aligned + len)` VMA, and `MADV_HUGEPAGE` is a best-effort
+            let raw_address = raw as usize;
+            let aligned_address = align_up(raw_address, HUGE_PAGE_BYTES);
+            let head = aligned_address - raw_address;
+            let tail = reserve - head - size_bytes;
+            // SAFETY: `head < HUGE_PAGE_BYTES` and `head + size_bytes + tail == reserve`, with `head`,
+            // `size_bytes`, and `tail` all multiples of `page`. Unmapping the leading/trailing slivers
+            // leaves an exact `[aligned, aligned + size_bytes)` VMA, and `MADV_HUGEPAGE` is a best-effort
             // hint on that live mapping.
             let aligned = unsafe {
                 let aligned = raw.add(head);
@@ -380,61 +383,61 @@ fn os_alloc_aligned(len: usize, page: usize) -> Result<*mut u8> {
                     let _ = libc::munmap(raw.cast(), head);
                 }
                 if tail > 0 {
-                    let _ = libc::munmap(aligned.add(len).cast(), tail);
+                    let _ = libc::munmap(aligned.add(size_bytes).cast(), tail);
                 }
-                let _ = libc::madvise(aligned.cast(), len, libc::MADV_HUGEPAGE);
+                let _ = libc::madvise(aligned.cast(), size_bytes, libc::MADV_HUGEPAGE);
                 aligned
             };
             return Ok(aligned);
         }
     }
-    let ptr = mmap_anon(len);
-    if ptr == libc::MAP_FAILED || ptr.is_null() {
+    let pointer = map_anonymous(size_bytes);
+    if pointer == libc::MAP_FAILED || pointer.is_null() {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(ptr.cast::<u8>())
+    Ok(pointer.cast::<u8>())
 }
 
 #[cfg(all(unix, not(target_os = "linux"), not(miri)))]
-fn os_alloc_aligned(len: usize, _page: usize) -> Result<*mut u8> {
-    let ptr = mmap_anon(len);
-    if ptr == libc::MAP_FAILED || ptr.is_null() {
+fn allocate_os_aligned(size_bytes: usize, _page: usize) -> Result<*mut u8> {
+    let pointer = map_anonymous(size_bytes);
+    if pointer == libc::MAP_FAILED || pointer.is_null() {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(ptr.cast::<u8>())
+    Ok(pointer.cast::<u8>())
 }
 
 #[cfg(all(unix, not(miri)))]
-fn os_free_aligned(ptr: *mut u8, len: usize) {
-    // SAFETY: `ptr` and `len` were returned by `os_alloc_aligned` and are unmapped at most once.
-    let _ = unsafe { libc::munmap(ptr.cast(), len) };
+fn free_os_aligned(pointer: *mut u8, size_bytes: usize) {
+    // SAFETY: `pointer` and `size_bytes` were returned by `allocate_os_aligned` and are unmapped at most once.
+    let _ = unsafe { libc::munmap(pointer.cast(), size_bytes) };
 }
 
 #[cfg(all(windows, not(miri)))]
-fn os_alloc_aligned(len: usize, _page: usize) -> Result<*mut u8> {
+fn allocate_os_aligned(size_bytes: usize, _page: usize) -> Result<*mut u8> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
-    // SAFETY: Requests a fresh anonymous read/write virtual allocation of `len` bytes from Win32.
-    let ptr = unsafe {
+    // SAFETY: Requests a fresh anonymous read/write virtual allocation of `size_bytes` bytes from Win32.
+    let pointer = unsafe {
         VirtualAlloc(
             std::ptr::null(),
-            len,
+            size_bytes,
             MEM_COMMIT | MEM_RESERVE,
             PAGE_READWRITE,
         )
     };
-    if ptr.is_null() {
+    if pointer.is_null() {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(ptr.cast::<u8>())
+    Ok(pointer.cast::<u8>())
 }
 
 #[cfg(all(windows, not(miri)))]
-fn os_free_aligned(ptr: *mut u8, _len: usize) {
+fn free_os_aligned(pointer: *mut u8, _size_bytes: usize) {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-    // SAFETY: `ptr` was returned by `VirtualAlloc` above and is released at most once.
-    let _ = unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+    // SAFETY: `pointer` was returned by `VirtualAlloc` above and is released at most once.
+    let _ = unsafe { VirtualFree(pointer.cast(), 0, MEM_RELEASE) };
 }
 
 #[cfg(test)]
@@ -446,14 +449,14 @@ mod tests {
     fn aligned_region_allocates_pins_and_unpins_cleanly() {
         let gpu = Arc::new(FakeGpuRuntime::new());
         {
-            let mut reg = AlignedRegion::allocate_pinned(8192, gpu.clone()).unwrap();
-            assert!(reg.is_pinned());
-            assert_eq!(reg.as_ptr() as usize % 4096, 0);
+            let mut region = AlignedRegion::allocate_pinned(8192, gpu.clone()).unwrap();
+            assert!(region.is_pinned());
+            assert_eq!(region.as_pointer() as usize % 4096, 0);
             assert_eq!(gpu.stats().registered_regions, 1);
-            // SAFETY: `reg` owns a live `reg.len()`-byte page-aligned allocation uniquely borrowed here.
+            // SAFETY: `region` owns a live `region.size_bytes()`-byte page-aligned allocation uniquely borrowed here.
             unsafe {
-                std::ptr::write_bytes(reg.as_mut_ptr(), 0xAB, reg.len());
-                assert_eq!(*reg.as_ptr(), 0xAB);
+                std::ptr::write_bytes(region.as_mut_pointer(), 0xAB, region.size_bytes());
+                assert_eq!(*region.as_pointer(), 0xAB);
             }
         }
         assert_eq!(gpu.stats().registered_regions, 0);
@@ -462,8 +465,8 @@ mod tests {
     #[cfg_attr(miri, ignore = "reads /proc and cgroup memory limits")]
     #[test]
     fn default_budgets_are_page_aligned() {
-        let page = os_page_size();
-        let (pinned, pageable) = default_ram_budgets();
+        let page = get_os_page_size();
+        let (pinned, pageable) = resolve_default_ram_budgets();
         assert_eq!(pinned % page, 0);
         assert_eq!(pageable % page, 0);
     }
@@ -481,70 +484,72 @@ mod tests {
         ));
 
         // 2 MiB + 4 KiB allocation exercises the Linux 2 MiB THP alignment path.
-        let big_len = (2 * 1024 * 1024) + 4096;
-        let mut reg = AlignedRegion::allocate(big_len).expect("allocate >= 2 MiB");
-        assert!(reg.len() >= big_len);
-        assert!(!reg.is_pinned());
+        let big_bytes = (2 * 1024 * 1024) + 4096;
+        let mut region = AlignedRegion::allocate(big_bytes).expect("allocate >= 2 MiB");
+        assert!(region.size_bytes() >= big_bytes);
+        assert!(!region.is_pinned());
         #[cfg(all(target_os = "linux", not(miri)))]
-        assert_eq!(reg.as_ptr() as usize % HUGE_PAGE_BYTES, 0);
+        assert_eq!(region.as_pointer() as usize % HUGE_PAGE_BYTES, 0);
 
         // Failed registration leaves region cleanly unpinned and recoverable.
         gpu.set_fail_host_register(true);
         assert!(matches!(
-            reg.register_portable(gpu.clone()),
+            region.register_portable(gpu.clone()),
             Err(LoaderError::Gpu(_))
         ));
-        assert!(!reg.is_pinned());
+        assert!(!region.is_pinned());
         assert_eq!(gpu.stats().registered_regions, 0);
         gpu.set_fail_host_register(false);
 
-        reg.register_portable(gpu.clone())
+        region
+            .register_portable(gpu.clone())
             .expect("register_portable");
-        assert!(reg.is_pinned());
+        assert!(region.is_pinned());
         assert_eq!(gpu.stats().registered_regions, 1);
         assert!(matches!(
-            reg.register_portable(gpu.clone()),
+            region.register_portable(gpu.clone()),
             Err(LoaderError::State(_))
         ));
 
-        reg.close().expect("close");
-        reg.close().expect("idempotent close");
-        assert!(reg.is_empty());
+        region.close().expect("close");
+        region.close().expect("idempotent close");
+        assert!(region.is_empty());
         assert_eq!(gpu.stats().registered_regions, 0);
     }
 
     #[cfg_attr(
         miri,
-        ignore = "intentionally retains mapping on host_unregister failure"
+        ignore = "intentionally retains mapping on unregister_host failure"
     )]
     #[test]
     fn aligned_region_retains_mapping_on_unregister_failure() {
         let gpu = Arc::new(FakeGpuRuntime::new());
         // Unregister failure returns Err and retains mapping safely (no double-unregister on Drop).
-        let mut reg_fail = AlignedRegion::allocate(4096).expect("alloc fail");
-        reg_fail
+        let mut region_fail = AlignedRegion::allocate(4096).expect("allocate fail");
+        region_fail
             .register_portable(gpu.clone())
             .expect("register_portable");
         gpu.set_fail_host_unregister(true);
-        assert!(matches!(reg_fail.close(), Err(LoaderError::Gpu(_))));
-        assert!(reg_fail.as_ptr().is_null());
-        assert!(reg_fail.is_empty());
+        assert!(matches!(region_fail.close(), Err(LoaderError::Gpu(_))));
+        assert!(region_fail.as_pointer().is_null());
+        assert!(region_fail.is_empty());
         gpu.set_fail_host_unregister(false);
-        drop(reg_fail);
+        drop(region_fail);
         assert_eq!(gpu.stats().registered_regions, 1);
     }
 
     #[test]
     fn aligned_region_unregisters_on_registration_device_and_restores_caller_device() {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let mut reg = AlignedRegion::allocate(4096).expect("alloc");
-        gpu.set_device(1).expect("set dev 1");
-        reg.register_portable(gpu.clone())
-            .expect("register on dev 1");
+        let mut region = AlignedRegion::allocate(4096).expect("allocate");
+        gpu.set_device(1).expect("set device 1");
+        region
+            .register_portable(gpu.clone())
+            .expect("register on device 1");
 
-        gpu.set_device(0).expect("set dev 0");
-        reg.close().expect("close");
+        gpu.set_device(0).expect("set device 0");
+        region.close().expect("close");
         assert_eq!(gpu.last_unregister_device(), 1);
-        assert_eq!(gpu.get_device().expect("get dev"), 0);
+        assert_eq!(gpu.get_device().expect("get device"), 0);
     }
 }

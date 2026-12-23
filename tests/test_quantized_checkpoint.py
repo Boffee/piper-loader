@@ -34,7 +34,7 @@ from piper_loader import (
     stack_checkpoint_values,
     stream_slices,
 )
-from piper_loader.checkpoint import _MAX_QUANT_METADATA_BYTES as MAX_QUANT_METADATA_BYTES
+from piper_loader.checkpoint import _MAX_QUANTIZATION_METADATA_BYTES as MAX_QUANT_METADATA_BYTES
 from tests._helpers import (
     GPU,
     make_int8_experts as _make_int8_experts,
@@ -417,7 +417,7 @@ def test_end_to_end_export_open_checkpoint_model_loader_and_slices_cpu(tmp_path:
 
     with torch.device("meta"):
         model = _MiniModel()
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     loader = ModelLoader(
         model,
@@ -491,7 +491,7 @@ def test_gpu_export_open_checkpoint_slice_loader_moe_ffn_bit_exact(tmp_path: Pat
             self.gate_up = nn.Parameter(torch.empty((num_e, 2 * inter, hidden), dtype=torch.bfloat16))
             self.down = nn.Parameter(torch.empty((num_e, hidden, inter), dtype=torch.bfloat16))
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     for prefix, ref_gu, ref_dn in (("i8", ref_gu_i8, ref_dn_i8), ("tr", ref_gu_tr, ref_dn_tr)):
         y_ref = moe_ffn(x, ref_gu.to(device), ref_dn.to(device), topk_ids, topk_w)
         with torch.device("meta"):
@@ -553,7 +553,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
                 "col_s": nn.Linear(256, 32, bias=False, dtype=torch.bfloat16),
             }
         )
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with ModelLoader(
         model,
@@ -655,7 +655,7 @@ def test_gpu_uniform_trellis_checkpoint_model_loader_transcode_and_slice_loader_
     ckpt = tmp_path / "gpu_uniform_trellis.safetensors"
     save_file(flat, ckpt, metadata=meta)
     opened = open_checkpoint(ckpt)
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     lin_spec = opened["lin.weight"]
     assert isinstance(lin_spec, QuantizedWeightSpec)
@@ -731,7 +731,7 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
         else None
     )
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     cat_bs = FileTensor.cat(bs_slices, dim=0)
     for direct_io in (True, False):
         host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0, direct_io=direct_io)
@@ -749,7 +749,7 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
             loader.load(max_vram_bytes=loader.min_vram_bytes)
             bs_rows = lookup_rows(emb, loader, idx)
             tstats = loader.table_stats
-            assert tstats is not None and bs_rows.shape == (9, 80) and tstats.deduped_rows == 1
+            assert tstats is not None and bs_rows.shape == (9, 80) and tstats.deduplicated_rows == 1
             assert torch.equal(bs_rows, ref_bs[idx])
             gathered = ConvRotTrellisTensor.from_storage(
                 {"bitstreams": bs_rows, "block_scales": all_bscales[idx], "scale": all_scales[idx]},

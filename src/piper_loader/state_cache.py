@@ -22,16 +22,16 @@ from . import _core
 from ._packing import (
     PackedField,
     align_up,
-    allocated_device_bytes,
-    make_strided_view,
+    build_strided_view,
+    compute_allocated_device_bytes,
     require_bool,
     require_int,
-    require_nonneg_int,
-    require_pos_int,
-    sync_if_live_cuda,
+    require_nonnegative_int,
+    require_positive_int,
+    synchronize_if_live_cuda,
     validate_id_tensor,
 )
-from ._staging import MailboxHandle, mailbox_max_items, mailbox_vram_bytes
+from ._staging import MailboxHandle, compute_mailbox_max_entries, compute_mailbox_vram_bytes
 from .host_store import HostStore, resolve_device
 
 _INT32_MAX = (1 << 31) - 1
@@ -73,22 +73,28 @@ class _PackedLayout:
                 )
             if not isinstance(dtype, torch.dtype):
                 raise TypeError(f"Field {name!r} dtype must be a torch.dtype; got {dtype!r}.")
-            shape = tuple(require_pos_int(d, f"Field {name!r} dim") for d in raw_shape)
+            shape = tuple(require_positive_int(dim, f"Field {name!r} dim") for dim in raw_shape)
             field_bytes = math.prod(shape) * dtype.itemsize
             fields.append(PackedField(name, dtype, shape, field_bytes, offset))
             offset = align_up(offset + field_bytes)
-        return cls(tuple(fields), frozenset(f.name for f in fields), offset)
+        return cls(tuple(fields), frozenset(field.name for field in fields), offset)
 
-    def make_views(self, buf_u8: torch.Tensor) -> Mapping[str, torch.Tensor]:
-        return MappingProxyType({f.name: make_strided_view(buf_u8, f) for f in self.fields})
+    def build_views(self, buffer_uint8: torch.Tensor) -> Mapping[str, torch.Tensor]:
+        return MappingProxyType(
+            {field.name: build_strided_view(buffer_uint8, field) for field in self.fields}
+        )
 
 
-def _slot_dir_bytes(num_items: int, num_resident: int, num_scratch: int) -> int:
+def _compute_slot_directory_bytes(num_entries: int, num_resident: int, num_scratch: int) -> int:
     specs = slot_directory_storage_specs(
-        num_items=num_items, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
+        num_items=num_entries, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
     )
-    dir_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
-    return dir_bytes + mailbox_vram_bytes(mailbox_max_items(num_scratch), 1)
+    directory_bytes = sum(
+        math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values()
+    )
+    return directory_bytes + compute_mailbox_vram_bytes(
+        compute_mailbox_max_entries(num_scratch), 1
+    )
 
 
 def _is_live_tensor(tensor: torch.Tensor) -> bool:
@@ -96,16 +102,16 @@ def _is_live_tensor(tensor: torch.Tensor) -> bool:
 
 
 def _iter_contiguous_runs(indices: Sequence[int]) -> Iterator[tuple[int, int, int]]:
-    """Yield `(start_pos, end_pos, start_idx)` for maximal contiguous index runs."""
-    n = len(indices)
-    pos = 0
-    while pos < n:
-        idx0 = indices[pos]
-        end = pos + 1
-        while end < n and indices[end] == idx0 + (end - pos):
+    """Yield `(start_position, end_position, start_index)` for maximal contiguous index runs."""
+    num_indices = len(indices)
+    position = 0
+    while position < num_indices:
+        first_index = indices[position]
+        end = position + 1
+        while end < num_indices and indices[end] == first_index + (end - position):
             end += 1
-        yield pos, end, idx0
-        pos = end
+        yield position, end, first_index
+        position = end
 
 
 def _normalize_delete_ids(
@@ -117,35 +123,37 @@ def _normalize_delete_ids(
         return None if flat.numel() == 0 else flat
     if isinstance(ids, (str, bytes, bytearray, memoryview)) or not isinstance(ids, Sequence):
         raise TypeError(f"ids must be a Sequence[int] or torch.Tensor; got {type(ids).__name__}.")
-    out: list[int] = []
-    for idx, elem in enumerate(ids):
-        val = require_int(elem, f"ids[{idx}]")
-        if val < 0 or val >= max_entries:
-            raise ValueError(f"ids[{idx}]={val} out of range [0, {max_entries}).")
-        out.append(val)
-    return out or None
+    output: list[int] = []
+    for index, element in enumerate(ids):
+        value = require_int(element, f"ids[{index}]")
+        if value < 0 or value >= max_entries:
+            raise ValueError(f"ids[{index}]={value} out of range [0, {max_entries}).")
+        output.append(value)
+    return output or None
 
 
-def _budget_bounds(max_entries: int, num_scratch: int, entry_bytes: int) -> tuple[int, int]:
+def _compute_budget_limits(max_entries: int, num_scratch: int, entry_bytes: int) -> tuple[int, int]:
     full = (max_entries + 1) * entry_bytes + max_entries * 4 + (max_entries + 1)
-    min_offload = num_scratch * entry_bytes + _slot_dir_bytes(max_entries, 0, num_scratch)
+    min_offload = num_scratch * entry_bytes + _compute_slot_directory_bytes(
+        max_entries, 0, num_scratch
+    )
     return min(min_offload, full), full
 
 
 def _plan_resident_slots(
     *, max_entries: int, num_scratch: int, entry_bytes: int, max_vram_bytes: int
 ) -> int:
-    lo, hi, best_r = 0, max_entries - num_scratch, 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        needed = (mid + num_scratch) * entry_bytes + _slot_dir_bytes(
+    low, high, best_resident = 0, max_entries - num_scratch, 0
+    while low <= high:
+        mid = (low + high) // 2
+        needed = (mid + num_scratch) * entry_bytes + _compute_slot_directory_bytes(
             max_entries, mid, num_scratch
         )
         if needed <= max_vram_bytes:
-            best_r, lo = mid, mid + 1
+            best_resident, low = mid, mid + 1
         else:
-            hi = mid - 1
-    return best_r
+            high = mid - 1
+    return best_resident
 
 
 @dataclass(frozen=True)
@@ -158,11 +166,11 @@ class StateBuffer:
 
 @dataclass(frozen=True)
 class _LoadedState:
-    dev_backing: torch.Tensor | None
-    dev_buf: torch.Tensor
+    device_backing: torch.Tensor | None
+    device_buffer: torch.Tensor
     written_mask: torch.Tensor | None
     directory: SlotDirectory | None
-    mb: MailboxHandle | None
+    mailbox: MailboxHandle | None
     tag: int
     views: Mapping[str, torch.Tensor]
     slot_map: torch.Tensor
@@ -180,7 +188,7 @@ class StateCache:
     - Offloaded mode uses `SlotDirectory(policy="s3_fifo")` + `HostMailbox` +
       `cache_exchange_slabs_` so 0-miss hits perform zero CPU wakeups, evictions spill
       directly into `HostStore` (sharing `pinned <-> pageable` RAM with weights), and
-      promoted entries delete their `HostStore` copies immediately on `done_seq`.
+      promoted entries delete their `HostStore` copies immediately on `done_sequence`.
     - `unload(preserve=True)` streams only occupied VRAM entries into cooled `HostStore`
       entries in bounded batches (~1x peak host RAM), letting active weights of another
       model demote preserved state `pinned -> pageable` without ever dropping live state.
@@ -199,11 +207,11 @@ class StateCache:
     ) -> None:
         if not isinstance(store, HostStore):
             raise TypeError(f"store must be a HostStore; got {type(store).__name__}.")
-        max_entries = require_pos_int(max_entries, "max_entries")
+        max_entries = require_positive_int(max_entries, "max_entries")
         if max_entries > _INT32_MAX:
             raise ValueError(f"max_entries must be <= {_INT32_MAX}; got {max_entries}.")
         layout = _PackedLayout.from_entry_fields(entry_fields)
-        num_scratch = min(require_pos_int(max_active, "max_active"), max_entries)
+        num_scratch = min(require_positive_int(max_active, "max_active"), max_entries)
 
         self.store = store
         self.device = resolve_device(device)
@@ -214,7 +222,7 @@ class StateCache:
         self._layout = layout
         self._max_entries = max_entries
         self._max_active = num_scratch
-        self._min_vram_bytes, self._full_vram_bytes = _budget_bounds(
+        self._min_vram_bytes, self._full_vram_bytes = _compute_budget_limits(
             max_entries, num_scratch, layout.entry_bytes
         )
         # Rust RAII map deterministically deletes owned HostStore state entries on Drop.
@@ -223,49 +231,52 @@ class StateCache:
         self._closed = False
 
     @staticmethod
-    def entry_bytes_for(
+    def compute_entry_bytes(
         entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]],
     ) -> int:
         """Return exact 64B-aligned packed bytes per entry for `entry_fields` without a `HostStore`."""
         return _PackedLayout.from_entry_fields(entry_fields).entry_bytes
 
-    def _batch_entries(self) -> int:
+    def _compute_batch_entries(self) -> int:
         return max(1, _SAVE_BATCH_BYTES // self._layout.entry_bytes)
 
-    def _drain_state(self, st: _LoadedState) -> None:
-        if st.mb is not None:
-            st.mb.drain()
+    def _drain_state(self, state: _LoadedState) -> None:
+        if state.mailbox is not None:
+            state.mailbox.drain()
         else:
-            sync_if_live_cuda(self.device, st.dev_buf)
+            synchronize_if_live_cuda(self.device, state.device_buffer)
 
     def _save_slots_to_host(
         self,
-        dev_buf: torch.Tensor,
+        device_buffer: torch.Tensor,
         slot_entry_pairs: Sequence[tuple[int, int]],
         *,
         cooled: bool,
     ) -> None:
-        """Stream `(physical_slot, logical_entry_id)` entries from `dev_buf` into `HostStore`."""
-        if not slot_entry_pairs or not _is_live_tensor(dev_buf):
+        """Stream `(physical_slot, logical_entry_id)` entries from `device_buffer` into `HostStore`."""
+        if not slot_entry_pairs or not _is_live_tensor(device_buffer):
             return
         stride_bytes = self._layout.entry_bytes
-        batch_k = min(len(slot_entry_pairs), self._batch_entries())
+        batch_size = min(len(slot_entry_pairs), self._compute_batch_entries())
         newly_inserted: list[int] = []
         try:
             with torch.inference_mode(False):
-                stage_cpu = torch.empty((batch_k, stride_bytes), dtype=torch.uint8, device="cpu")
-                for start in range(0, len(slot_entry_pairs), batch_k):
-                    batch = slot_entry_pairs[start : start + batch_k]
-                    slots = [s for s, _ in batch]
-                    entry_ids = [eid for _, eid in batch]
-                    n = len(batch)
+                stage_cpu = torch.empty((batch_size, stride_bytes), dtype=torch.uint8, device="cpu")
+                for start in range(0, len(slot_entry_pairs), batch_size):
+                    batch = slot_entry_pairs[start : start + batch_size]
+                    slots = [slot for slot, _ in batch]
+                    entry_ids = [entry_id for _, entry_id in batch]
                     # Copy contiguous physical-slot runs with zero extra GPU allocations.
-                    for pos, end, s0 in _iter_contiguous_runs(slots):
-                        stage_cpu[pos:end].copy_(
-                            dev_buf[s0 : s0 + (end - pos)], non_blocking=False
+                    for position, end, first_slot in _iter_contiguous_runs(slots):
+                        stage_cpu[position:end].copy_(
+                            device_buffer[first_slot : first_slot + (end - position)],
+                            non_blocking=False,
                         )
-                    inserted = self._state_map.put_batch_ptr(
-                        entry_ids, int(stage_cpu.data_ptr()), n * stride_bytes, cooled=cooled
+                    inserted = self._state_map.put_batch_pointer(
+                        entry_ids,
+                        int(stage_cpu.data_ptr()),
+                        len(batch) * stride_bytes,
+                        cooled=cooled,
                     )
                     newly_inserted.extend(inserted)
         except BaseException:
@@ -276,38 +287,45 @@ class StateCache:
 
     def _restore_host_into_all_vram(
         self,
-        dev_buf: torch.Tensor,
+        device_buffer: torch.Tensor,
         written_mask: torch.Tensor,
     ) -> None:
-        """Stream all preserved `HostStore` entries into `dev_buf`, clearing host state only on success."""
-        if not _is_live_tensor(dev_buf):
+        """Stream all preserved `HostStore` entries into `device_buffer`, clearing host state only on success."""
+        if not _is_live_tensor(device_buffer):
             return
-        live_ids = self._state_map.live_ids()
+        live_ids = self._state_map.list_live_ids()
         if not live_ids:
             return
         stride_bytes = self._layout.entry_bytes
-        batch_k = min(len(live_ids), self._batch_entries())
+        batch_size = min(len(live_ids), self._compute_batch_entries())
         with torch.inference_mode(False):
-            stage_cpu = torch.zeros((batch_k, stride_bytes), dtype=torch.uint8, device="cpu")
-            for start in range(0, len(live_ids), batch_k):
-                entry_ids = live_ids[start : start + batch_k]
-                n = len(entry_ids)
-                self._state_map.read_batch_ptr(entry_ids, int(stage_cpu.data_ptr()), n * stride_bytes)
+            stage_cpu = torch.zeros((batch_size, stride_bytes), dtype=torch.uint8, device="cpu")
+            for start in range(0, len(live_ids), batch_size):
+                entry_ids = live_ids[start : start + batch_size]
+                self._state_map.read_batch_pointer(
+                    entry_ids, int(stage_cpu.data_ptr()), len(entry_ids) * stride_bytes
+                )
                 # Copy contiguous logical-ID runs with zero extra GPU allocations.
-                for pos, end, id0 in _iter_contiguous_runs(entry_ids):
-                    dev_buf[id0 : id0 + (end - pos)].copy_(stage_cpu[pos:end], non_blocking=False)
-                    written_mask[id0 : id0 + (end - pos)].fill_(1)
+                for position, end, first_id in _iter_contiguous_runs(entry_ids):
+                    device_buffer[first_id : first_id + (end - position)].copy_(
+                        stage_cpu[position:end], non_blocking=False
+                    )
+                    written_mask[first_id : first_id + (end - position)].fill_(1)
         self._state_map.clear()
 
-    def _collect_occupied_pairs(self, st: _LoadedState) -> list[tuple[int, int]]:
-        if not _is_live_tensor(st.dev_buf):
+    def _collect_occupied_pairs(self, state: _LoadedState) -> list[tuple[int, int]]:
+        if not _is_live_tensor(state.device_buffer):
             return []
-        if st.directory is not None:
-            s2i = st.directory.slot_to_item.detach().cpu().tolist()
-            return [(slot, int(item_id)) for slot, item_id in enumerate(s2i) if int(item_id) >= 0]
-        assert st.written_mask is not None
-        mask = st.written_mask[: self._max_entries].detach().cpu().tolist()
-        return [(i, i) for i, flag in enumerate(mask) if flag]
+        if state.directory is not None:
+            slot_to_entry = state.directory.slot_to_item.detach().cpu().tolist()
+            return [
+                (slot, int(entry_id))
+                for slot, entry_id in enumerate(slot_to_entry)
+                if int(entry_id) >= 0
+            ]
+        assert state.written_mask is not None
+        mask = state.written_mask[: self._max_entries].detach().cpu().tolist()
+        return [(index, index) for index, flag in enumerate(mask) if flag]
 
     def _build_all_vram(self) -> _LoadedState:
         stride_bytes = self._layout.entry_bytes
@@ -315,31 +333,31 @@ class StateCache:
             backing = torch.empty(
                 (self._max_entries + 1, stride_bytes), dtype=torch.uint8, device=self.device
             )
-            dev_buf = backing[: self._max_entries]
+            device_buffer = backing[: self._max_entries]
             written_mask = torch.zeros(
                 (self._max_entries + 1,), dtype=torch.uint8, device=self.device
             )
             slot_map = torch.arange(self._max_entries, dtype=torch.int32, device=self.device)
-            views = self._layout.make_views(dev_buf)
-            self._restore_host_into_all_vram(dev_buf, written_mask)
+            views = self._layout.build_views(device_buffer)
+            self._restore_host_into_all_vram(device_buffer, written_mask)
         self._state_map.set_pinned_reservation(0)
         return _LoadedState(
-            dev_backing=backing,
-            dev_buf=dev_buf,
+            device_backing=backing,
+            device_buffer=device_buffer,
             written_mask=written_mask,
             directory=None,
-            mb=None,
+            mailbox=None,
             tag=0,
             views=views,
             slot_map=slot_map,
-            vram_bytes=allocated_device_bytes((backing, slot_map, written_mask)),
+            vram_bytes=compute_allocated_device_bytes((backing, slot_map, written_mask)),
         )
 
     def _build_offloaded(self, num_resident: int) -> _LoadedState:
         stride_bytes = self._layout.entry_bytes
-        mb_max_items = mailbox_max_items(self._max_active)
+        mailbox_max_entries = compute_mailbox_max_entries(self._max_active)
         with torch.inference_mode(False):
-            dev_buf = torch.empty(
+            device_buffer = torch.empty(
                 (num_resident + self._max_active, stride_bytes),
                 dtype=torch.uint8,
                 device=self.device,
@@ -351,41 +369,42 @@ class StateCache:
                 policy="s3_fifo",
                 device=self.device,
             )
-            views = self._layout.make_views(dev_buf)
-        mb = MailboxHandle(
+            views = self._layout.build_views(device_buffer)
+        mailbox = MailboxHandle(
             self.store,
             self.device,
             num_slots=2,
-            max_items=mb_max_items,
+            max_entries=mailbox_max_entries,
             max_slabs=1,
             max_slab_bytes=(stride_bytes,),
-            max_bounce_items=mb_max_items,
+            max_bounce_entries=mailbox_max_entries,
             enable_evict=True,
         )
         tag = 0
         try:
-            if mb.stager is not None:
-                tag = mb.stager.register_exclusive_state(
+            if mailbox.stager is not None:
+                tag = mailbox.stager.register_exclusive_state(
                     self._state_map,
-                    (dev_buf, *directory.directory_tensors(), self._state_map),
+                    (device_buffer, *directory.directory_tensors(), self._state_map),
                 )
-            if _is_live_tensor(dev_buf):
+            if _is_live_tensor(device_buffer):
                 self._state_map.set_pinned_reservation(self._max_entries)
-                sync_if_live_cuda(self.device, dev_buf)
+                synchronize_if_live_cuda(self.device, device_buffer)
         except BaseException:
             self._state_map.set_pinned_reservation(0)
             with contextlib.suppress(BaseException):
-                mb.close()
+                mailbox.close()
             raise
         vram_bytes = (
-            allocated_device_bytes((dev_buf, *directory.directory_tensors())) + mb.vram_bytes
+            compute_allocated_device_bytes((device_buffer, *directory.directory_tensors()))
+            + mailbox.vram_bytes
         )
         return _LoadedState(
-            dev_backing=None,
-            dev_buf=dev_buf,
+            device_backing=None,
+            device_buffer=device_buffer,
             written_mask=None,
             directory=directory,
-            mb=mb,
+            mailbox=mailbox,
             tag=tag,
             views=views,
             slot_map=directory.item_to_slot,
@@ -398,7 +417,7 @@ class StateCache:
         budget = (
             None
             if max_vram_bytes is None
-            else require_nonneg_int(max_vram_bytes, "max_vram_bytes")
+            else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         )
         num_resident: int | None = None
         if budget is not None and budget < self._full_vram_bytes:
@@ -418,8 +437,8 @@ class StateCache:
                 max_vram_bytes=budget,
             )
 
-        st = self._state
-        if st is None:
+        state = self._state
+        if state is None:
             self._state = (
                 self._build_all_vram()
                 if num_resident is None
@@ -430,16 +449,18 @@ class StateCache:
         target_slots = (
             self._max_entries if num_resident is None else num_resident + self._max_active
         )
-        if (st.directory is None) is (num_resident is None) and int(st.dev_buf.shape[0]) == target_slots:
+        if (state.directory is None) is (num_resident is None) and int(
+            state.device_buffer.shape[0]
+        ) == target_slots:
             return self
 
         # Live resize: drain GPU + worker post-done cleanup, save only occupied VRAM slots into
         # HostStore, close old mailbox & release old VRAM before allocating new VRAM (~1x RAM/VRAM).
-        self._drain_state(st)
-        occupied = self._collect_occupied_pairs(st)
-        self._save_slots_to_host(st.dev_buf, occupied, cooled=False)
-        self._detach_state(st)
-        del st
+        self._drain_state(state)
+        occupied = self._collect_occupied_pairs(state)
+        self._save_slots_to_host(state.device_buffer, occupied, cooled=False)
+        self._detach_state(state)
+        del state
 
         # On VRAM OOM during new allocation, live entries remain safely preserved in HostStore!
         self._state = (
@@ -449,14 +470,14 @@ class StateCache:
         )
         return self
 
-    def _require_open(self, op: str) -> None:
+    def _require_open(self, operation: str) -> None:
         if self._closed:
-            raise RuntimeError(f"StateCache is closed; cannot call {op}().")
+            raise RuntimeError(f"StateCache is closed; cannot call {operation}().")
 
-    def _require_loaded(self, op: str) -> _LoadedState:
-        self._require_open(op)
+    def _require_loaded(self, operation: str) -> _LoadedState:
+        self._require_open(operation)
         if self._state is None:
-            raise RuntimeError(f"StateCache is not loaded; call load() before {op}().")
+            raise RuntimeError(f"StateCache is not loaded; call load() before {operation}().")
         return self._state
 
     @property
@@ -502,16 +523,20 @@ class StateCache:
 
     @property
     def num_vram_slots(self) -> int:
-        return int(self._require_loaded("num_vram_slots").dev_buf.shape[0])
+        return int(self._require_loaded("num_vram_slots").device_buffer.shape[0])
 
     @property
     def views(self) -> Mapping[str, torch.Tensor]:
         """Immutable zero-copy per-field GPU views indexed by physical slot."""
-        st = self._require_loaded("views")
+        state = self._require_loaded("views")
         if torch.compiler.is_compiling():
-            buf = st.dev_buf if st.dev_backing is None else st.dev_backing[: self._max_entries]
-            return self._layout.make_views(buf)
-        return st.views
+            buffer = (
+                state.device_buffer
+                if state.device_backing is None
+                else state.device_backing[: self._max_entries]
+            )
+            return self._layout.build_views(buffer)
+        return state.views
 
     @property
     def slot_map(self) -> torch.Tensor:
@@ -521,27 +546,27 @@ class StateCache:
     def allocate_buffer(self, num_entries: int = 1) -> StateBuffer:
         """Allocate a packed GPU staging buffer matching this cache's layout for zero-copy `put()`."""
         self._require_loaded("allocate_buffer")
-        count = require_pos_int(num_entries, "num_entries")
+        num_allocated = require_positive_int(num_entries, "num_entries")
         with torch.inference_mode(False):
-            buf = torch.empty(
-                (count, self._layout.entry_bytes), dtype=torch.uint8, device=self.device
+            buffer = torch.empty(
+                (num_allocated, self._layout.entry_bytes), dtype=torch.uint8, device=self.device
             )
-            return StateBuffer(buffer=buf, views=self._layout.make_views(buf))
+            return StateBuffer(buffer=buffer, views=self._layout.build_views(buffer))
 
     def _resolve_source_buffer(
         self, sources: StateBuffer | Mapping[str, torch.Tensor], num_entries: int
     ) -> torch.Tensor:
         expected = (num_entries, self._layout.entry_bytes)
         if isinstance(sources, StateBuffer):
-            buf = sources.buffer
+            buffer = sources.buffer
             if (
-                not isinstance(buf, torch.Tensor)
-                or buf.device != self.device
-                or buf.dtype is not torch.uint8
-                or tuple(buf.shape) != expected
+                not isinstance(buffer, torch.Tensor)
+                or buffer.device != self.device
+                or buffer.dtype is not torch.uint8
+                or tuple(buffer.shape) != expected
             ):
                 raise ValueError(f"StateBuffer.buffer must be uint8 {expected} on {self.device}.")
-            return buf
+            return buffer
         if not isinstance(sources, Mapping):
             raise TypeError(
                 f"sources must be a StateBuffer or Mapping[str, torch.Tensor]; got {type(sources).__name__}."
@@ -550,24 +575,24 @@ class StateCache:
             raise ValueError(
                 f"sources keys {sorted(sources)} != cache fields {sorted(self._layout.field_names)}."
             )
-        buf = torch.empty(expected, dtype=torch.uint8, device=self.device)
-        dst_views = self._layout.make_views(buf)
-        for f in self._layout.fields:
-            src = sources[f.name]
-            if not isinstance(src, torch.Tensor):
+        buffer = torch.empty(expected, dtype=torch.uint8, device=self.device)
+        destination_views = self._layout.build_views(buffer)
+        for field in self._layout.fields:
+            source = sources[field.name]
+            if not isinstance(source, torch.Tensor):
                 raise TypeError(
-                    f"source field {f.name!r} must be a torch.Tensor; got {type(src).__name__}."
+                    f"source field {field.name!r} must be a torch.Tensor; got {type(source).__name__}."
                 )
             if (
-                src.device != self.device
-                or src.dtype is not f.dtype
-                or tuple(src.shape) != (num_entries, *f.shape)
+                source.device != self.device
+                or source.dtype is not field.dtype
+                or tuple(source.shape) != (num_entries, *field.shape)
             ):
                 raise ValueError(
-                    f"source field {f.name!r} must be {f.dtype} {(num_entries, *f.shape)} on {self.device}."
+                    f"source field {field.name!r} must be {field.dtype} {(num_entries, *field.shape)} on {self.device}."
                 )
-            dst_views[f.name].copy_(src)
-        return buf
+            destination_views[field.name].copy_(source)
+        return buffer
 
     def put(
         self,
@@ -583,52 +608,52 @@ class StateCache:
         calling `delete()` first preserves correctness but retains its prior host entry until
         re-evicted, `delete()`, `unload()`, or `reset()`.
         """
-        st = self._require_loaded("put")
+        state = self._require_loaded("put")
         require_bool(admit, "admit")
         validate_id_tensor(ids, self.device, "ids")
         num_put = int(ids.numel())
-        src_buf = self._resolve_source_buffer(sources, num_put)
+        source_buffer = self._resolve_source_buffer(sources, num_put)
         if num_put == 0:
             return
-        if st.directory is not None:
-            assert st.mb is not None
-            assert st.mb.mailbox is not None
+        if state.directory is not None:
+            assert state.mailbox is not None
+            assert state.mailbox.mailbox is not None
             if not torch.compiler.is_compiling():
-                st.mb.check_error()
-            plan = cache_plan_put_(ids, st.directory, admit=admit)
+                state.mailbox.validate_status()
+            plan = cache_plan_put_(ids, state.directory, admit=admit)
             cache_exchange_slabs_(
-                (st.dev_buf,),
-                st.mb.mailbox,
+                (state.device_buffer,),
+                state.mailbox.mailbox,
                 plan=plan,
-                put_sources=(src_buf,),
-                tag=st.tag,
+                put_sources=(source_buffer,),
+                tag=state.tag,
             )
             return
-        assert st.dev_backing is not None
-        assert st.written_mask is not None
+        assert state.device_backing is not None
+        assert state.written_mask is not None
         flat = ids.reshape(-1)
         safe = torch.where(
             (flat >= 0) & (flat < self._max_entries), flat, self._max_entries
         ).to(torch.int64)
-        st.dev_backing.index_copy_(0, safe, src_buf)
-        st.written_mask.index_fill_(0, safe, 1)
+        state.device_backing.index_copy_(0, safe, source_buffer)
+        state.written_mask.index_fill_(0, safe, 1)
 
     def fetch(self, ids: torch.Tensor) -> torch.Tensor:
         """Ensure needed entries (`<= max_active`) reside in VRAM and return GPU `int32` slot IDs."""
-        st = self._require_loaded("fetch")
+        state = self._require_loaded("fetch")
         validate_id_tensor(ids, self.device, "ids")
-        if st.directory is not None:
-            assert st.mb is not None
-            assert st.mb.mailbox is not None
+        if state.directory is not None:
+            assert state.mailbox is not None
+            assert state.mailbox.mailbox is not None
             if not torch.compiler.is_compiling():
-                st.mb.check_error()
-            plan = cache_plan_fetch_(ids, st.directory, record_evictions=True)
+                state.mailbox.validate_status()
+            plan = cache_plan_fetch_(ids, state.directory, record_evictions=True)
             assert plan.slot_ids is not None
             cache_exchange_slabs_(
-                (st.dev_buf,),
-                st.mb.mailbox,
+                (state.device_buffer,),
+                state.mailbox.mailbox,
                 plan=plan,
-                tag=st.tag,
+                tag=state.tag,
             )
             return plan.slot_ids
         return torch.where((ids >= 0) & (ids < self._max_entries), ids, -1).to(torch.int32)
@@ -642,50 +667,56 @@ class StateCache:
         with preserved `HostStore` entries; empty inputs, duplicates, and absent IDs are no-ops.
         """
         self._require_open("delete")
-        norm = _normalize_delete_ids(ids, self._max_entries, self.device)
-        if norm is None:
+        normalized = _normalize_delete_ids(ids, self._max_entries, self.device)
+        if normalized is None:
             return
 
-        st = self._state
-        if st is not None:
-            self._drain_state(st)
+        state = self._state
+        if state is not None:
+            self._drain_state(state)
             with torch.inference_mode(False):
-                if st.directory is not None:
-                    st.directory.invalidate_(norm)
+                if state.directory is not None:
+                    state.directory.invalidate_(normalized)
                 else:
-                    assert st.written_mask is not None
-                    if isinstance(norm, torch.Tensor):
+                    assert state.written_mask is not None
+                    if isinstance(normalized, torch.Tensor):
                         safe = torch.where(
-                            (norm >= 0) & (norm < self._max_entries), norm, self._max_entries
+                            (normalized >= 0) & (normalized < self._max_entries),
+                            normalized,
+                            self._max_entries,
                         ).to(torch.int64)
                     else:
-                        safe = torch.tensor(norm, dtype=torch.int64, device=self.device)
-                    st.written_mask.index_fill_(0, safe, 0)
+                        safe = torch.tensor(normalized, dtype=torch.int64, device=self.device)
+                    state.written_mask.index_fill_(0, safe, 0)
 
         if self._state_map.num_entries > 0:
-            if isinstance(norm, list):
-                self._state_map.delete(norm)
-            elif _is_live_tensor(norm):
-                valid_ids = [i for i in norm.detach().cpu().tolist() if 0 <= i < self._max_entries]
+            if isinstance(normalized, list):
+                self._state_map.delete(normalized)
+            elif _is_live_tensor(normalized):
+                valid_ids = [
+                    entry_id
+                    for entry_id in normalized.detach().cpu().tolist()
+                    if 0 <= entry_id < self._max_entries
+                ]
                 if valid_ids:
                     self._state_map.delete(valid_ids)
 
     def reset(self) -> None:
         """Clear logical session state (drains GPU + worker, resets directory/mask, deletes host entries)."""
         self._require_open("reset")
-        st = self._state
-        if st is not None:
-            self._drain_state(st)
-            if st.directory is not None:
-                st.directory.reset_()
-            elif st.written_mask is not None:
-                st.written_mask.zero_()
+        state = self._state
+        if state is not None:
+            self._drain_state(state)
+            if state.directory is not None:
+                state.directory.reset_()
+            elif state.written_mask is not None:
+                state.written_mask.zero_()
         self._state_map.clear()
 
-    def _detach_state(self, st: _LoadedState, *, clear_host: bool = False) -> None:
+    def _detach_state(self, state: _LoadedState, *, clear_host: bool = False) -> None:
         try:
-            if st.mb is not None:
-                st.mb.close()
+            if state.mailbox is not None:
+                state.mailbox.close()
         finally:
             self._state_map.set_pinned_reservation(0)
             self._state = None
@@ -706,20 +737,20 @@ class StateCache:
             if preserve:
                 self._require_open("unload")
             return
-        st = self._state
-        if st is None:
+        state = self._state
+        if state is None:
             self._state_map.set_pinned_reservation(0)
             if not preserve:
                 self._state_map.clear()
             return
         if preserve:
-            self._drain_state(st)
-            occupied = self._collect_occupied_pairs(st)
-            self._save_slots_to_host(st.dev_buf, occupied, cooled=True)
+            self._drain_state(state)
+            occupied = self._collect_occupied_pairs(state)
+            self._save_slots_to_host(state.device_buffer, occupied, cooled=True)
             self._state_map.cool_all()
-        elif st.mb is None:
-            sync_if_live_cuda(self.device, st.dev_buf)
-        self._detach_state(st, clear_host=not preserve)
+        elif state.mailbox is None:
+            synchronize_if_live_cuda(self.device, state.device_buffer)
+        self._detach_state(state, clear_host=not preserve)
 
     def close(self) -> None:
         """Free all VRAM, `HostMailbox`, and `HostStore` entries and mark closed (idempotent).
@@ -739,9 +770,9 @@ class StateCache:
 
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
     ) -> None:
-        del exc_type, exc, tb
+        del exception_type, exception, traceback
         self.close()

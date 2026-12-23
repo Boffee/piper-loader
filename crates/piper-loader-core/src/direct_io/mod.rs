@@ -14,9 +14,9 @@ use parking_lot::Mutex;
 
 pub(crate) use os::{
     DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, open_file_maybe_direct,
-    pread_direct_some, pread_exact,
+    read_direct_some, read_positional_exact,
 };
-pub(crate) use plan::check_disjoint_ranges;
+pub(crate) use plan::validate_disjoint_ranges;
 
 use self::plan::{
     ScatterSpan, ScatterWindow, align_down_u64, can_coalesce_span, expand_layout_range,
@@ -24,7 +24,7 @@ use self::plan::{
 };
 use crate::error::{LoaderError, Result};
 use crate::host_memory::align_up;
-use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
+use crate::io_pool::{IoPool, SendMutPointer, WorkerScratch};
 use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout, open_regular_file};
 
 const MAX_CACHED_HANDLES: usize = 32;
@@ -33,11 +33,11 @@ const MAX_CACHED_HANDLES: usize = 32;
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ScatterRead {
-    pub(crate) fp: Arc<FileFingerprint>,
+    pub(crate) fingerprint: Arc<FileFingerprint>,
     pub(crate) layout: SliceLayout,
-    /// Byte offset within the caller's destination slice (`dst`).
-    pub(crate) dst_offset: usize,
-    pub(crate) len: usize,
+    /// Byte offset within the caller's destination slice (`destination`).
+    pub(crate) destination_offset: usize,
+    pub(crate) size_bytes: usize,
 }
 
 struct ShardFallback {
@@ -63,21 +63,21 @@ impl ShardFallback {
     fn get_or_open(
         &self,
         reader: &DirectFileReader,
-        fp: &FileFingerprint,
+        fingerprint: &FileFingerprint,
     ) -> Result<Arc<CachedHandle>> {
         let mut guard = self.handle.lock();
         if let Some(ref existing) = *guard {
             return Ok(Arc::clone(existing));
         }
-        let fb = reader.open_buffered_fallback(fp)?;
-        *guard = Some(Arc::clone(&fb));
+        let fallback = reader.open_buffered_fallback(fingerprint)?;
+        *guard = Some(Arc::clone(&fallback));
         self.active.store(true, Ordering::Release);
-        Ok(fb)
+        Ok(fallback)
     }
 }
 
 struct CachedHandle {
-    fp: FileFingerprint,
+    fingerprint: FileFingerprint,
     file: File,
     direct: bool,
 }
@@ -89,8 +89,8 @@ struct HandlePool {
 
 impl HandlePool {
     fn insert(&mut self, path: PathBuf, handle: Arc<CachedHandle>) {
-        if let Some(pos) = self.lru.iter().position(|p| p == &path) {
-            self.lru.remove(pos);
+        if let Some(position) = self.lru.iter().position(|candidate| candidate == &path) {
+            self.lru.remove(position);
         }
         self.by_path.insert(path.clone(), handle);
         self.lru.push_back(path);
@@ -131,102 +131,123 @@ impl DirectFileReader {
         pool.lru.clear();
     }
 
-    fn get_or_open(&self, fp: &FileFingerprint) -> Result<Arc<CachedHandle>> {
+    fn get_or_open(&self, fingerprint: &FileFingerprint) -> Result<Arc<CachedHandle>> {
         let cached = {
             let mut pool = self.handles.lock();
-            if let Some(existing) = pool.by_path.get(&fp.path)
-                && &existing.fp == fp
+            if let Some(existing) = pool.by_path.get(&fingerprint.path)
+                && &existing.fingerprint == fingerprint
             {
-                let h = existing.clone();
-                if let Some(pos) = pool.lru.iter().position(|p| p == &fp.path) {
-                    pool.lru.remove(pos);
+                let handle = existing.clone();
+                if let Some(position) = pool
+                    .lru
+                    .iter()
+                    .position(|candidate| candidate == &fingerprint.path)
+                {
+                    pool.lru.remove(position);
                 }
-                pool.lru.push_back(fp.path.clone());
-                Some(h)
+                pool.lru.push_back(fingerprint.path.clone());
+                Some(handle)
             } else {
                 None
             }
         };
-        if let Some(h) = cached {
-            if let Err(err) = fp.verify_open_file(&h.file) {
+        if let Some(handle) = cached {
+            if let Err(error) = fingerprint.verify_open_file(&handle.file) {
                 let mut pool = self.handles.lock();
                 if pool
                     .by_path
-                    .get(&fp.path)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &h))
+                    .get(&fingerprint.path)
+                    .is_some_and(|current| Arc::ptr_eq(current, &handle))
                 {
-                    pool.by_path.remove(&fp.path);
-                    if let Some(pos) = pool.lru.iter().position(|p| p == &fp.path) {
-                        pool.lru.remove(pos);
+                    pool.by_path.remove(&fingerprint.path);
+                    if let Some(position) = pool
+                        .lru
+                        .iter()
+                        .position(|candidate| candidate == &fingerprint.path)
+                    {
+                        pool.lru.remove(position);
                     }
                 }
-                return Err(err);
+                return Err(error);
             }
-            return Ok(h);
+            return Ok(handle);
         }
 
-        let (file, direct) = open_file_maybe_direct(&fp.path, self.enable_direct)?;
-        fp.verify_open_file(&file)?;
+        let (file, direct) = open_file_maybe_direct(&fingerprint.path, self.enable_direct)?;
+        fingerprint.verify_open_file(&file)?;
         let handle = Arc::new(CachedHandle {
-            fp: fp.clone(),
+            fingerprint: fingerprint.clone(),
             file,
             direct,
         });
 
         let mut pool = self.handles.lock();
-        pool.insert(fp.path.clone(), handle.clone());
+        pool.insert(fingerprint.path.clone(), handle.clone());
         Ok(handle)
     }
 
-    /// Read `dst.len()` exact bytes starting at `offset` from the fingerprinted file.
+    /// Read `destination.len()` exact bytes starting at `offset` from the fingerprinted file.
     #[cfg(test)]
     pub(crate) fn read_exact_at(
         &self,
-        fp: &FileFingerprint,
+        fingerprint: &FileFingerprint,
         offset: u64,
-        dst: &mut [u8],
+        destination: &mut [u8],
     ) -> Result<()> {
+        let size_bytes = destination.len();
         self.read_scatter_inner(
-            dst,
+            destination,
             [(
-                fp,
+                fingerprint,
                 &SliceLayout::Contiguous { offset },
                 0,
                 0,
-                dst.len(),
+                size_bytes,
                 false,
             )],
         )
     }
 
-    /// Read a contiguous, 2-D strided, or gathered byte layout into `dst`.
+    /// Read a contiguous, 2-D strided, or gathered byte layout into `destination`.
     #[cfg(test)]
     pub(crate) fn read_layout(
         &self,
-        fp: &FileFingerprint,
+        fingerprint: &FileFingerprint,
         layout: &SliceLayout,
-        dst: &mut [u8],
+        destination: &mut [u8],
     ) -> Result<()> {
-        self.read_scatter_inner(dst, [(fp, layout, 0, 0, dst.len(), true)])
+        let size_bytes = destination.len();
+        self.read_scatter_inner(destination, [(fingerprint, layout, 0, 0, size_bytes, true)])
     }
 
-    /// Execute a batch of file-backed reads into disjoint ranges of `dst` in parallel
-    /// via [`IoPool::global()`], sorting and coalescing nearby spans per shard while
+    /// Execute a batch of file-backed reads into disjoint ranges of `destination` in parallel
+    /// via [`IoPool::get_global()`], sorting and coalescing nearby spans per shard while
     /// opening and verifying each unique shard at most once per batch.
     #[cfg(test)]
-    pub(crate) fn read_scatter_into(&self, dst: &mut [u8], reads: &[ScatterRead]) -> Result<()> {
+    pub(crate) fn read_scatter_into(
+        &self,
+        destination: &mut [u8],
+        reads: &[ScatterRead],
+    ) -> Result<()> {
         self.read_scatter_inner(
-            dst,
-            reads
-                .iter()
-                .map(|r| (r.fp.as_ref(), &r.layout, 0, r.dst_offset, r.len, true)),
+            destination,
+            reads.iter().map(|read| {
+                (
+                    read.fingerprint.as_ref(),
+                    &read.layout,
+                    0,
+                    read.destination_offset,
+                    read.size_bytes,
+                    true,
+                )
+            }),
         )
     }
 
-    /// Execute a batch of ranged file-backed reads into disjoint ranges of `dst` in parallel.
+    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination` in parallel.
     pub(crate) fn read_scatter_ranges<'a>(
         &self,
-        dst: &mut [u8],
+        destination: &mut [u8],
         reads: &[(
             &'a FileFingerprint,
             &'a SliceLayout,
@@ -236,10 +257,10 @@ impl DirectFileReader {
             bool,
         )],
     ) -> Result<()> {
-        self.read_scatter_inner(dst, reads.iter().copied())
+        self.read_scatter_inner(destination, reads.iter().copied())
     }
 
-    fn read_scatter_inner<'a, I>(&self, dst: &mut [u8], reads: I) -> Result<()>
+    fn read_scatter_inner<'a, I>(&self, destination: &mut [u8], reads: I) -> Result<()>
     where
         I: IntoIterator<
             Item = (
@@ -254,203 +275,222 @@ impl DirectFileReader {
     {
         let mut unique_files: Vec<&'a FileFingerprint> = Vec::new();
         let mut file_map: HashMap<&'a FileFingerprint, u32> = HashMap::new();
-        let mut last_fp: Option<(*const FileFingerprint, u32)> = None;
-        let mut dst_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut last_fingerprint: Option<(*const FileFingerprint, u32)> = None;
+        let mut destination_ranges: Vec<(usize, usize)> = Vec::new();
         let mut spans: Vec<ScatterSpan> = Vec::new();
 
-        for (fp, layout, start_byte, dst_offset, len, require_full) in reads {
-            let dst_end = dst_offset.checked_add(len).ok_or_else(|| {
-                LoaderError::InvalidArgument("scatter destination offset + len overflowed".into())
+        for (fingerprint, layout, start_byte, destination_offset, size_bytes, require_full) in reads
+        {
+            let destination_end = destination_offset.checked_add(size_bytes).ok_or_else(|| {
+                LoaderError::InvalidArgument("scatter destination offset + size overflowed".into())
             })?;
-            if dst_end > dst.len() {
+            if destination_end > destination.len() {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "scatter destination range [{dst_offset}..{dst_end}) exceeds buffer length {}",
-                    dst.len()
+                    "scatter destination range [{destination_offset}..{destination_end}) exceeds buffer length {}",
+                    destination.len()
                 )));
             }
-            let file_idx = match last_fp {
-                Some((ptr, idx)) if std::ptr::eq(ptr, fp) => idx,
+            let file_index = match last_fingerprint {
+                Some((pointer, index)) if std::ptr::eq(pointer, fingerprint) => index,
                 _ => {
-                    let idx = if let Some(&existing) = file_map.get(fp) {
+                    let index = if let Some(&existing) = file_map.get(fingerprint) {
                         existing
                     } else {
                         let next = u32::try_from(unique_files.len()).map_err(|_| {
                             LoaderError::InvalidArgument("too many unique files in batch".into())
                         })?;
-                        unique_files.push(fp);
-                        file_map.insert(fp, next);
+                        unique_files.push(fingerprint);
+                        file_map.insert(fingerprint, next);
                         next
                     };
-                    last_fp = Some((fp, idx));
-                    idx
+                    last_fingerprint = Some((fingerprint, index));
+                    index
                 }
             };
 
-            if len > 0 {
-                dst_ranges.push((dst_offset, dst_end));
+            if size_bytes > 0 {
+                destination_ranges.push((destination_offset, destination_end));
             }
             expand_layout_range(
-                fp,
+                fingerprint,
                 layout,
                 start_byte,
-                dst_offset,
-                len,
+                destination_offset,
+                size_bytes,
                 require_full,
-                file_idx,
+                file_index,
                 &mut spans,
             )?;
         }
 
         // Verify strict disjointness of all destination ranges before launching workers.
-        check_disjoint_ranges(&mut dst_ranges, "read_scatter_into")?;
+        validate_disjoint_ranges(&mut destination_ranges, "read_scatter_into")?;
 
         if spans.is_empty() {
             return Ok(());
         }
 
         if spans.len() > 1 {
-            spans.sort_unstable_by_key(|s| (s.file_idx, s.file_offset));
+            spans.sort_unstable_by_key(|span| (span.file_index, span.file_offset));
         }
 
         // Coalesce sorted spans per shard into <= WINDOW_BYTES windows.
         let mut windows: Vec<ScatterWindow> = Vec::new();
-        for (i, sp) in spans.iter().enumerate() {
-            let sp_end = sp.file_offset + sp.len as u64;
-            if let Some(cur) = windows.last_mut()
-                && cur.file_idx == sp.file_idx
-                && can_coalesce_span(cur.start, cur.end, sp.file_offset, sp_end)
+        for (index, span) in spans.iter().enumerate() {
+            let span_end = span.file_offset + span.size_bytes as u64;
+            if let Some(current) = windows.last_mut()
+                && current.file_index == span.file_index
+                && can_coalesce_span(current.start, current.end, span.file_offset, span_end)
             {
-                cur.end = cur.end.max(sp_end);
-                cur.span_end = i + 1;
+                current.end = current.end.max(span_end);
+                current.span_end = index + 1;
             } else {
                 windows.push(ScatterWindow {
-                    file_idx: sp.file_idx,
-                    start: sp.file_offset,
-                    end: sp_end,
-                    span_start: i,
-                    span_end: i + 1,
+                    file_index: span.file_index,
+                    start: span.file_offset,
+                    end: span_end,
+                    span_start: index,
+                    span_end: index + 1,
                 });
             }
         }
 
-        let base_ptr = SendMutPtr(dst.as_mut_ptr());
-        let pool = IoPool::global();
-        let mut win_lo = 0usize;
+        let base_pointer = SendMutPointer(destination.as_mut_ptr());
+        let pool = IoPool::get_global();
+        let mut window_start = 0usize;
 
         // Open/verify shards in bounded <= MAX_CACHED_HANDLES waves so 40+ shard
         // checkpoints neither thrash the handle LRU nor exceed OS FD limits.
         for batch_start in (0..unique_files.len()).step_by(MAX_CACHED_HANDLES) {
             let batch_end = (batch_start + MAX_CACHED_HANDLES).min(unique_files.len());
-            let mut win_hi = win_lo;
-            while win_hi < windows.len() && (windows[win_hi].file_idx as usize) < batch_end {
-                win_hi += 1;
+            let mut window_end = window_start;
+            while window_end < windows.len()
+                && (windows[window_end].file_index as usize) < batch_end
+            {
+                window_end += 1;
             }
-            if win_lo == win_hi {
+            if window_start == window_end {
                 continue;
             }
-            let chunk_windows = &windows[win_lo..win_hi];
+            let chunk_windows = &windows[window_start..window_end];
             let mut handles: Vec<Option<Arc<CachedHandle>>> = vec![None; batch_end - batch_start];
             let fallbacks: Vec<ShardFallback> = (0..batch_end - batch_start)
                 .map(|_| ShardFallback::new())
                 .collect();
-            for w in chunk_windows {
-                let local = w.file_idx as usize - batch_start;
+            for window in chunk_windows {
+                let local = window.file_index as usize - batch_start;
                 if handles[local].is_none() {
-                    handles[local] = Some(self.get_or_open(unique_files[w.file_idx as usize])?);
+                    handles[local] =
+                        Some(self.get_or_open(unique_files[window.file_index as usize])?);
                 }
             }
 
-            pool.parallel_for(chunk_windows.len(), 1, |idx, scratch| {
-                let w = &chunk_windows[idx];
-                let fidx = w.file_idx as usize;
-                let local = fidx - batch_start;
+            pool.run_parallel(chunk_windows.len(), 1, |index, scratch| {
+                let window = &chunk_windows[index];
+                let file_index = window.file_index as usize;
+                let local = file_index - batch_start;
                 let handle = handles[local].as_ref().expect("handle opened above");
-                self.exec_scatter_window(
-                    unique_files[fidx],
+                self.read_scatter_window(
+                    unique_files[file_index],
                     handle,
                     &fallbacks[local],
-                    w,
-                    &spans[w.span_start..w.span_end],
-                    base_ptr,
+                    window,
+                    &spans[window.span_start..window.span_end],
+                    base_pointer,
                     scratch,
                 )
             })?;
-            win_lo = win_hi;
+            window_start = window_end;
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_scatter_window(
+    fn read_scatter_window(
         &self,
-        fp: &FileFingerprint,
+        fingerprint: &FileFingerprint,
         handle: &Arc<CachedHandle>,
         fallback: &ShardFallback,
-        w: &ScatterWindow,
-        w_spans: &[ScatterSpan],
-        base_ptr: SendMutPtr,
+        window: &ScatterWindow,
+        window_spans: &[ScatterSpan],
+        base_pointer: SendMutPointer,
         scratch: &mut WorkerScratch,
     ) -> Result<()> {
-        let win_len = (w.end - w.start) as usize;
+        let window_bytes = (window.end - window.start) as usize;
         let downgraded = handle.direct.then(|| fallback.current()).flatten();
         let active = downgraded.as_ref().unwrap_or(handle);
 
         // Single-span fast paths avoid bounce copies when buffered or 4 KiB-aligned direct.
-        if w_spans.len() == 1 {
-            let sp = w_spans[0];
-            // SAFETY: `sp` lies in bounds of `dst`, is uniquely owned by this window,
-            // and `dst` stays live until `IoPool::parallel_for` drains.
-            let dst_slice =
-                unsafe { std::slice::from_raw_parts_mut(base_ptr.0.add(sp.dst_offset), sp.len) };
+        if window_spans.len() == 1 {
+            let span = window_spans[0];
+            // SAFETY: `span` lies in bounds of `destination`, is uniquely owned by this window,
+            // and `destination` stays live until `IoPool::run_parallel` drains.
+            let destination_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base_pointer.0.add(span.destination_offset),
+                    span.size_bytes,
+                )
+            };
             if !active.direct {
-                return pread_exact(&active.file, sp.file_offset, dst_slice);
+                return read_positional_exact(&active.file, span.file_offset, destination_slice);
             }
             let mask = DIRECT_ALIGNMENT - 1;
-            if ((dst_slice.as_ptr() as usize) & mask) == 0
-                && (sp.file_offset & (DIRECT_ALIGNMENT_U64 - 1)) == 0
-                && (sp.len & mask) == 0
-                && pread_exact(&active.file, sp.file_offset, dst_slice).is_ok()
+            if ((destination_slice.as_ptr() as usize) & mask) == 0
+                && (span.file_offset & (DIRECT_ALIGNMENT_U64 - 1)) == 0
+                && (span.size_bytes & mask) == 0
+                && read_positional_exact(&active.file, span.file_offset, destination_slice).is_ok()
             {
                 return Ok(());
             }
-            // If direct `pread` into `dst_slice` failed (e.g. GPU-mapped host VM_IO/VM_PFNMAP
+            // If direct `pread` into `destination_slice` failed (e.g. GPU-mapped host VM_IO/VM_PFNMAP
             // pages), fall through to `WorkerScratch` `O_DIRECT` before downgrading to buffered.
         }
 
-        let buf_handle = if active.direct {
-            let aligned_start = align_down_u64(w.start, DIRECT_ALIGNMENT_U64);
-            let skip = (w.start - aligned_start) as usize;
-            let aligned_len = align_up(skip + win_len, DIRECT_ALIGNMENT);
-            let bounce = scratch.bounce_mut(aligned_len)?;
-            if let Ok(got) = pread_direct_some(&active.file, fp.len, aligned_start, bounce) {
+        let fallback_handle = if active.direct {
+            let aligned_start = align_down_u64(window.start, DIRECT_ALIGNMENT_U64);
+            let skip = (window.start - aligned_start) as usize;
+            let aligned_bytes = align_up(skip + window_bytes, DIRECT_ALIGNMENT);
+            let bounce = scratch.prepare_bounce_mut(aligned_bytes)?;
+            if let Ok(bytes_read) =
+                read_direct_some(&active.file, fingerprint.size_bytes, aligned_start, bounce)
+            {
                 let valid_limit =
-                    usize::try_from(fp.len.saturating_sub(aligned_start)).unwrap_or(usize::MAX);
-                if got.min(valid_limit) >= skip + win_len {
-                    scatter_copy_from_window(bounce, skip, w.start, w_spans, base_ptr);
+                    usize::try_from(fingerprint.size_bytes.saturating_sub(aligned_start))
+                        .unwrap_or(usize::MAX);
+                if bytes_read.min(valid_limit) >= skip + window_bytes {
+                    scatter_copy_from_window(
+                        bounce,
+                        skip,
+                        window.start,
+                        window_spans,
+                        base_pointer,
+                    );
                     return Ok(());
                 }
             }
-            Some(fallback.get_or_open(self, fp)?)
+            Some(fallback.get_or_open(self, fingerprint)?)
         } else {
             None
         };
 
-        let file = &buf_handle.as_ref().unwrap_or(active).file;
-        let buf = scratch.bounce_mut(win_len)?;
-        pread_exact(file, w.start, buf)?;
-        scatter_copy_from_window(buf, 0, w.start, w_spans, base_ptr);
+        let file = &fallback_handle.as_ref().unwrap_or(active).file;
+        let buffer = scratch.prepare_bounce_mut(window_bytes)?;
+        read_positional_exact(file, window.start, buffer)?;
+        scatter_copy_from_window(buffer, 0, window.start, window_spans, base_pointer);
         Ok(())
     }
 
-    fn open_buffered_fallback(&self, fp: &FileFingerprint) -> Result<Arc<CachedHandle>> {
-        let file = open_regular_file(&fp.path)?;
-        fp.verify_open_file(&file)?;
+    fn open_buffered_fallback(&self, fingerprint: &FileFingerprint) -> Result<Arc<CachedHandle>> {
+        let file = open_regular_file(&fingerprint.path)?;
+        fingerprint.verify_open_file(&file)?;
         let handle = Arc::new(CachedHandle {
-            fp: fp.clone(),
+            fingerprint: fingerprint.clone(),
             file,
             direct: false,
         });
-        self.handles.lock().insert(fp.path.clone(), handle.clone());
+        self.handles
+            .lock()
+            .insert(fingerprint.path.clone(), handle.clone());
         Ok(handle)
     }
 }
@@ -459,12 +499,12 @@ impl FileTensor {
     /// Read this tensor's exact bytes into a new CPU buffer after verifying file identity.
     #[cfg(test)]
     pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
-        self.read_bytes_bounded(None)
+        self.read_bytes_limited(None)
     }
 
     /// Read this tensor's exact bytes, rejecting tensors exceeding `max_bytes`
     /// before touching disk or allocating the destination buffer.
-    pub fn read_bytes_bounded(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
+    pub fn read_bytes_limited(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
         if let Some(limit) = max_bytes
             && self.nbytes > limit
         {
@@ -481,40 +521,49 @@ impl FileTensor {
                 "slice nbytes exceeds isize::MAX".into(),
             ));
         }
-        let segs = self.segments.as_ref();
-        if segs.is_empty() {
+        let segments = self.segments.as_ref();
+        if segments.is_empty() {
             return Err(LoaderError::InvalidArgument(
                 "empty FileTensor segments".into(),
             ));
         }
-        let mut reads = Vec::with_capacity(segs.len());
-        let mut dst_off = 0usize;
-        for seg in segs {
-            let seg_len = usize::try_from(seg.nbytes).map_err(|_| {
+        let mut reads = Vec::with_capacity(segments.len());
+        let mut destination_offset = 0usize;
+        for segment in segments {
+            let segment_bytes = usize::try_from(segment.nbytes).map_err(|_| {
                 LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
             })?;
-            let next_off = dst_off.checked_add(seg_len).ok_or_else(|| {
-                LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
-            })?;
-            if next_off > nbytes {
+            let next_offset = destination_offset
+                .checked_add(segment_bytes)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
+                })?;
+            if next_offset > nbytes {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "segment byte sum ({next_off}) exceeds slice nbytes ({nbytes})"
+                    "segment byte sum ({next_offset}) exceeds slice nbytes ({nbytes})"
                 )));
             }
-            if seg_len > 0 {
-                reads.push((seg.fp.as_ref(), &seg.layout, 0, dst_off, seg_len, true));
+            if segment_bytes > 0 {
+                reads.push((
+                    segment.fingerprint.as_ref(),
+                    &segment.layout,
+                    0,
+                    destination_offset,
+                    segment_bytes,
+                    true,
+                ));
             }
-            dst_off = next_off;
+            destination_offset = next_offset;
         }
-        if dst_off != nbytes {
+        if destination_offset != nbytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "segment byte sum ({dst_off}) != slice nbytes ({nbytes})"
+                "segment byte sum ({destination_offset}) != slice nbytes ({nbytes})"
             )));
         }
-        let mut buf = vec![0u8; nbytes];
+        let mut buffer = vec![0u8; nbytes];
         if !reads.is_empty() {
-            DirectFileReader::new(false).read_scatter_ranges(&mut buf, &reads)?;
+            DirectFileReader::new(false).read_scatter_ranges(&mut buffer, &reads)?;
         }
-        Ok(buf)
+        Ok(buffer)
     }
 }

@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 
 use crate::host_store::{PyHostStateMap, PyHostStore};
 use crate::row_store::PyRowStore;
-use crate::{run_detached_if_attached, to_py_err, validate_host_ptr_range};
+use crate::{run_detached_if_attached, to_python_error, validate_host_pointer_range};
 
 #[pyclass(name = "MailboxStager")]
 pub(crate) struct PyMailboxStager {
@@ -19,7 +19,7 @@ pub(crate) struct PyMailboxStager {
 }
 
 impl PyMailboxStager {
-    fn retain_objs(&self, objs: Vec<Py<PyAny>>) {
+    fn retain_objects(&self, objects: Vec<Py<PyAny>>) {
         if self.inner.is_closed() {
             return;
         }
@@ -30,9 +30,9 @@ impl PyMailboxStager {
         if self.inner.is_closed() {
             return;
         }
-        for obj in objs {
-            if guard.0.insert(obj.as_ptr() as usize) {
-                guard.1.push(obj);
+        for object in objects {
+            if guard.0.insert(object.as_ptr() as usize) {
+                guard.1.push(object);
             }
         }
     }
@@ -49,7 +49,7 @@ impl PyMailboxStager {
         drop(dropped);
     }
 
-    fn leak_keep_alive_on_sync_failure(&self) {
+    fn leak_keep_alive_on_synchronize_failure(&self) {
         // Tier-1 leak-over-UAF: GPU sync failed, so retain stager + all retained GPU tensors.
         std::mem::forget(Arc::clone(&self.inner));
         let leaked = {
@@ -63,14 +63,14 @@ impl PyMailboxStager {
         std::mem::forget(leaked);
     }
 
-    fn finish_close(&self, res: Result<(), LoaderError>) -> PyResult<()> {
-        if res.is_ok() {
+    fn finish_close(&self, result: Result<(), LoaderError>) -> PyResult<()> {
+        if result.is_ok() {
             self.close_succeeded.store(true, Ordering::Release);
             self.release_keep_alive();
         } else {
-            self.leak_keep_alive_on_sync_failure();
+            self.leak_keep_alive_on_synchronize_failure();
         }
-        res.map_err(to_py_err)
+        result.map_err(to_python_error)
     }
 }
 
@@ -91,10 +91,10 @@ impl PyMailboxStager {
     #[pyo3(signature = (
         store,
         num_slots,
-        max_items,
+        max_entries,
         max_slabs,
         max_slab_bytes,
-        max_bounce_items,
+        max_bounce_entries,
         enable_evict = false,
         device_id = None
     ))]
@@ -102,25 +102,25 @@ impl PyMailboxStager {
         py: Python<'_>,
         store: &PyHostStore,
         num_slots: usize,
-        max_items: usize,
+        max_entries: usize,
         max_slabs: usize,
         max_slab_bytes: Vec<usize>,
-        max_bounce_items: usize,
+        max_bounce_entries: usize,
         enable_evict: bool,
         device_id: Option<i32>,
     ) -> PyResult<Self> {
         let host = Arc::clone(&store.inner);
-        let cfg = MailboxConfig {
+        let config = MailboxConfig {
             num_slots,
-            max_items,
+            max_entries,
             max_slabs,
             max_slab_bytes,
-            max_bounce_items,
+            max_bounce_entries,
             enable_evict,
         };
         let inner = py
-            .detach(move || MailboxStager::new(host, device_id, cfg))
-            .map_err(to_py_err)?;
+            .detach(move || MailboxStager::new(host, device_id, config))
+            .map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),
             close_succeeded: AtomicBool::new(false),
@@ -129,8 +129,8 @@ impl PyMailboxStager {
     }
 
     #[getter]
-    fn ring_device_ptr(&self) -> u64 {
-        self.inner.ring_device_ptr()
+    fn ring_device_pointer(&self) -> u64 {
+        self.inner.ring_device_pointer()
     }
 
     #[getter]
@@ -143,8 +143,8 @@ impl PyMailboxStager {
         self.inner.is_closed()
     }
 
-    fn retain(&self, objs: Vec<Py<PyAny>>) {
-        self.retain_objs(objs);
+    fn retain(&self, objects: Vec<Py<PyAny>>) {
+        self.retain_objects(objects);
     }
 
     #[pyo3(signature = (slab_entry_ids, slab_slot_bytes, keep_alive = None))]
@@ -156,7 +156,7 @@ impl PyMailboxStager {
     ) -> PyResult<i32> {
         let converted: Vec<Vec<EntryId>> = slab_entry_ids
             .into_iter()
-            .map(|v| v.into_iter().map(EntryId).collect())
+            .map(|slab_ids| slab_ids.into_iter().map(EntryId).collect())
             .collect();
         let tag = self
             .inner
@@ -164,9 +164,9 @@ impl PyMailboxStager {
                 slab_entry_ids: converted,
                 slab_slot_bytes,
             })
-            .map_err(to_py_err)?;
-        if let Some(objs) = keep_alive {
-            self.retain_objs(objs);
+            .map_err(to_python_error)?;
+        if let Some(objects) = keep_alive {
+            self.retain_objects(objects);
         }
         Ok(tag)
     }
@@ -180,7 +180,9 @@ impl PyMailboxStager {
     ) -> PyResult<i32> {
         let specs: Vec<(EntryId, usize, usize)> = segments
             .into_iter()
-            .map(|(eid, src_off, len)| (EntryId(eid), src_off, len))
+            .map(|(entry_id, source_offset, size_bytes)| {
+                (EntryId(entry_id), source_offset, size_bytes)
+            })
             .collect();
         let tag = self
             .inner
@@ -188,9 +190,9 @@ impl PyMailboxStager {
                 segment_bytes,
                 segments: specs,
             })
-            .map_err(to_py_err)?;
-        if let Some(objs) = keep_alive {
-            self.retain_objs(objs);
+            .map_err(to_python_error)?;
+        if let Some(objects) = keep_alive {
+            self.retain_objects(objects);
         }
         Ok(tag)
     }
@@ -210,9 +212,9 @@ impl PyMailboxStager {
                 table_id,
                 field_row_bytes,
             })
-            .map_err(to_py_err)?;
-        if let Some(objs) = keep_alive {
-            self.retain_objs(objs);
+            .map_err(to_python_error)?;
+        if let Some(objects) = keep_alive {
+            self.retain_objects(objects);
         }
         Ok(tag)
     }
@@ -228,9 +230,9 @@ impl PyMailboxStager {
             .register_target(MailboxTargetSpec::ExclusiveState {
                 state_map: Arc::clone(&state_map.inner),
             })
-            .map_err(to_py_err)?;
-        if let Some(objs) = keep_alive {
-            self.retain_objs(objs);
+            .map_err(to_python_error)?;
+        if let Some(objects) = keep_alive {
+            self.retain_objects(objects);
         }
         Ok(tag)
     }
@@ -240,25 +242,25 @@ impl PyMailboxStager {
         &self,
         py: Python<'_>,
         tag: i32,
-        fetch_items: Vec<i32>,
-        evict_items: Vec<i32>,
+        fetch_entries: Vec<i32>,
+        evict_entries: Vec<i32>,
         promoted_mask: (u64, u64, u64, u64),
         slab_copy_bytes: Vec<usize>,
-        fetch_dst_ptrs: Vec<Vec<usize>>,
-        evict_src_ptrs: Vec<Vec<usize>>,
+        fetch_destination_pointers: Vec<Vec<usize>>,
+        evict_source_pointers: Vec<Vec<usize>>,
     ) -> PyResult<()> {
-        for (s, &copy_bytes) in slab_copy_bytes.iter().enumerate() {
-            if let Some(dsts) = fetch_dst_ptrs.get(s) {
-                for &p in dsts {
-                    if p != 0 {
-                        validate_host_ptr_range(p, copy_bytes)?;
+        for (slab_index, &copy_bytes) in slab_copy_bytes.iter().enumerate() {
+            if let Some(destinations) = fetch_destination_pointers.get(slab_index) {
+                for &pointer in destinations {
+                    if pointer != 0 {
+                        validate_host_pointer_range(pointer, copy_bytes)?;
                     }
                 }
             }
-            if let Some(srcs) = evict_src_ptrs.get(s) {
-                for &p in srcs {
-                    if p != 0 {
-                        validate_host_ptr_range(p, copy_bytes)?;
+            if let Some(sources) = evict_source_pointers.get(slab_index) {
+                for &pointer in sources {
+                    if pointer != 0 {
+                        validate_host_pointer_range(pointer, copy_bytes)?;
                     }
                 }
             }
@@ -275,24 +277,24 @@ impl PyMailboxStager {
         py.detach(move || unsafe {
             stager.simulate_gpu_exchange(
                 tag,
-                &fetch_items,
-                &evict_items,
+                &fetch_entries,
+                &evict_entries,
                 mask,
                 &slab_copy_bytes,
-                &fetch_dst_ptrs,
-                &evict_src_ptrs,
+                &fetch_destination_pointers,
+                &evict_source_pointers,
             )
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
-    fn check_error(&self) -> PyResult<()> {
-        self.inner.check_error().map_err(to_py_err)
+    fn validate_status(&self) -> PyResult<()> {
+        self.inner.validate_status().map_err(to_python_error)
     }
 
     fn drain(&self, py: Python<'_>) -> PyResult<()> {
         let stager = Arc::clone(&self.inner);
-        py.detach(move || stager.drain()).map_err(to_py_err)
+        py.detach(move || stager.drain()).map_err(to_python_error)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

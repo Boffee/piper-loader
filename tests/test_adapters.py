@@ -762,7 +762,7 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
     loader.set_adapters([])
     for leaked_wid in registered:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_bytes(leaked_wid)
+            host._raw.get_entry_bytes(leaked_wid)
 
     registered.clear()
     loader.set_adapters(
@@ -788,7 +788,7 @@ def test_value_adapters_cool_resident_unsupported_kinds_and_zero_wid_leak(
 def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidation() -> None:
     torch.manual_seed(7112)
     dim = 16
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     ref = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
@@ -806,18 +806,18 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
     # Pre-registered plain CPU value performs ZERO HostStore registrations during capture!
     wid_mark = host._register(torch.zeros(1))
     host._unregister(wid_mark)
-    rt._raw.fake_set_capturing(True)
+    rt._raw.set_fake_capturing(True)
     x = torch.randn((2, dim), dtype=torch.float32)
     for _ in range(2):
         _ = shell(x, loader=loader)
-    rt._raw.fake_set_capturing(False)
+    rt._raw.set_fake_capturing(False)
     wid_after = host._register(torch.zeros(1))
     host._unregister(wid_after)
     assert wid_after == wid_mark + 1
     loader.close()
 
     # Bounce-fallback mode (no mapped pinned UVA) still invalidates idle slots cleanly across set_adapters().
-    rt._raw.fake_set_fail_host_register_mapped(True)
+    rt._raw.set_fake_fail_register_mapped_host(True)
     try:
         with torch.device("meta"):
             shell2 = _DitWithProjOut(dim=dim, n_blocks=2, dtype=torch.float32)
@@ -842,7 +842,7 @@ def test_offloaded_plain_value_zero_capture_registration_and_no_stager_invalidat
         assert loader2.block_stats.misses == misses_before + 1
         loader2.close()
     finally:
-        rt._raw.fake_set_fail_host_register_mapped(False)
+        rt._raw.set_fake_fail_register_mapped_host(False)
 
 
 def _compile_blocks_with_counts(blocks: nn.ModuleList) -> list[int]:
@@ -874,7 +874,7 @@ def test_gpu_resident_value_shape_and_quant_swap_zero_block_recompiles(tmp_path:
     ref = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
     save_file({k: v.detach().cpu() for k, v in ref.state_dict().items()}, tmp_path / "gpu_dit.safetensors")
     idx = SafetensorsIndex.open(tmp_path / "gpu_dit.safetensors")
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
@@ -957,7 +957,7 @@ def test_gpu_cuda_graph_streamed_concrete_value_and_resident_bank(tmp_path: Path
         },
     )
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _DitWithProjOut(dim=dim, n_blocks=4, dtype=torch.bfloat16)
@@ -1028,7 +1028,7 @@ def test_resident_value_adapter_cooled_for_step1_eviction(tmp_path: Path) -> Non
 
     # Because `w_val` was cooled after materializing in VRAM, `w_rival` demotes it on Step 1!
     dst = torch.empty_like(w_rival)
-    host._sync_ticket(
+    host._synchronize_ticket(
         host._transfer_batch_to_gpu((wid_rival,), (int(dst.data_ptr()),), stream=1, device=dst.device)
     )
     assert host.stats.demotions == 1

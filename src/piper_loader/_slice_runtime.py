@@ -21,11 +21,17 @@ from ._packing import run_best_effort
 from ._slice_layout import (
     SliceBudgetConfig,
     SliceModuleSpan,
+    compute_offload_vram_bytes,
+    compute_tier_slot_vram_bytes,
     fit_tier_surplus,
-    offload_vram_bytes,
-    tier_slot_vram_bytes,
 )
-from ._staging import EntryGuard, MailboxHandle, current_stream_handle, device_ctx, mailbox_max_items
+from ._staging import (
+    EntryGuard,
+    MailboxHandle,
+    compute_mailbox_max_entries,
+    enter_device_context,
+    get_current_stream_handle,
+)
 from .host_store import HostStore
 
 _REBALANCE_MIN_MISS_REDUCTION = 0.05
@@ -36,24 +42,24 @@ _REBALANCE_MIN_TRAFFIC_GAIN = 0.01
 class WaveStreams:
     copy_stream: torch.cuda.Stream
     plan_ready: torch.cuda.Event
-    ctrl_d2h: torch.cuda.Event
+    control_d2h: torch.cuda.Event
     copy_join: torch.cuda.Event
     wave_ready: tuple[torch.cuda.Event, torch.cuda.Event]
     wave_done: tuple[torch.cuda.Event, torch.cuda.Event]
 
     @classmethod
     def create(cls, device: torch.device) -> WaveStreams:
-        def _ev() -> torch.cuda.Event:
+        def _create_event() -> torch.cuda.Event:
             return torch.cuda.Event(enable_timing=False)
 
         with torch.cuda.device(device):
             return cls(
                 torch.cuda.Stream(device=device),
-                _ev(),
-                _ev(),
-                _ev(),
-                (_ev(), _ev()),
-                (_ev(), _ev()),
+                _create_event(),
+                _create_event(),
+                _create_event(),
+                (_create_event(), _create_event()),
+                (_create_event(), _create_event()),
             )
 
 
@@ -61,64 +67,64 @@ class WaveStreams:
 class SliceStorageIds:
     fixed_entry_ids: Sequence[int]
     payload_entry_ids: Sequence[Sequence[int]]
-    item_payload_bytes: Sequence[tuple[int, ...]]
+    slice_payload_bytes: Sequence[tuple[int, ...]]
 
 
 @dataclass(frozen=True)
 class OffloadRuntime:
     device: torch.device
-    dev_slabs: tuple[torch.Tensor, ...]
+    device_slabs: tuple[torch.Tensor, ...]
     slot_offsets: tuple[torch.Tensor | None, ...]
     directory: SlotDirectory
     tier_num_resident: tuple[int, ...]
-    item_bytes_gpu: tuple[torch.Tensor | None, ...]
+    slice_bytes_gpu: tuple[torch.Tensor | None, ...]
     slab_transfer_bytes: tuple[int, ...]
-    fetch_items_gpu: torch.Tensor
-    dst_slots_gpu: torch.Tensor
-    num_ops_gpu: torch.Tensor
-    num_ops_host: torch.Tensor
+    fetch_slices_gpu: torch.Tensor
+    destination_slots_gpu: torch.Tensor
+    num_operations_gpu: torch.Tensor
+    num_operations_host: torch.Tensor
     wave_maps: tuple[torch.Tensor, torch.Tensor]
-    compute_mb: MailboxHandle
+    compute_mailbox: MailboxHandle
     compute_tag: int
-    copy_mb: MailboxHandle | None
+    copy_mailbox: MailboxHandle | None
     copy_tag: int
 
     def drain(self) -> None:
         steps: list[Callable[[], None]] = []
-        if self.copy_mb is not None:
-            steps.append(self.copy_mb.drain)
-        steps.append(self.compute_mb.drain)
+        if self.copy_mailbox is not None:
+            steps.append(self.copy_mailbox.drain)
+        steps.append(self.compute_mailbox.drain)
         run_best_effort(steps)
 
     def close(self) -> None:
         close_steps: list[Callable[[], None]] = []
-        if self.copy_mb is not None:
-            close_steps.append(self.copy_mb.close)
-        close_steps.append(self.compute_mb.close)
+        if self.copy_mailbox is not None:
+            close_steps.append(self.copy_mailbox.close)
+        close_steps.append(self.compute_mailbox.close)
         run_best_effort(close_steps)
 
     def stage_slices(
         self,
-        mb: MailboxHandle,
+        mailbox: MailboxHandle,
         tag: int,
         plan: ExchangePlan,
         range_start: int,
         range_end: int,
-        dst_slot_base: int,
+        destination_slot_base: int,
     ) -> None:
         if range_start >= range_end:
             return
-        mb.check_error()
-        if mb.mailbox is None:
+        mailbox.validate_status()
+        if mailbox.mailbox is None:
             return
         cache_exchange_slabs_(
-            self.dev_slabs,
-            mb.mailbox,
+            self.device_slabs,
+            mailbox.mailbox,
             plan=plan,
             slot_offsets=self.slot_offsets,
             slot_bytes=self.slab_transfer_bytes,
-            item_bytes=self.item_bytes_gpu,
-            slot_start=0 if plan.dst_slots is not None else dst_slot_base,
+            item_bytes=self.slice_bytes_gpu,
+            slot_start=0 if plan.dst_slots is not None else destination_slot_base,
             slice_start=range_start,
             slice_len=range_end - range_start,
             tag=tag,
@@ -126,27 +132,31 @@ class OffloadRuntime:
 
     def _stage_wave(
         self,
-        mb: MailboxHandle,
+        mailbox: MailboxHandle,
         tag: int,
         plan: ExchangePlan,
         wave: int,
-        wave_buf_idx: int,
+        wave_buffer_index: int,
         *,
         wave_slots: int,
         max_misses: int,
         double_buffer: bool,
     ) -> None:
         cache_build_wave_map_(
-            plan, self.directory, wave, out=self.wave_maps[wave_buf_idx], double_buffer=double_buffer
+            plan,
+            self.directory,
+            wave,
+            out=self.wave_maps[wave_buffer_index],
+            double_buffer=double_buffer,
         )
-        w_start = wave * wave_slots
+        wave_start = wave * wave_slots
         self.stage_slices(
-            mb,
+            mailbox,
             tag,
             plan,
-            w_start,
-            min(w_start + wave_slots, max_misses),
-            self.directory.num_resident + (wave_buf_idx * wave_slots if double_buffer else 0),
+            wave_start,
+            min(wave_start + wave_slots, max_misses),
+            self.directory.num_resident + (wave_buffer_index * wave_slots if double_buffer else 0),
         )
 
     def _resolve_num_waves(
@@ -160,8 +170,8 @@ class OffloadRuntime:
         if capturing or self.device.type == "meta":
             return max_waves
         if streams is not None:
-            streams.ctrl_d2h.synchronize()
-        actual = int(self.num_ops_host[0].item())
+            streams.control_d2h.synchronize()
+        actual = int(self.num_operations_host[0].item())
         return 0 if actual <= 0 else min(max_waves, (actual + wave_slots - 1) // wave_slots)
 
     def _stream_waves_single(
@@ -176,29 +186,29 @@ class OffloadRuntime:
         wave_slots: int,
         max_misses: int,
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-        lo, hi = span.item_offset, span.item_offset + span.item_count
+        start, end = span.slice_offset, span.slice_offset + span.num_slices
         max_waves = (max_misses + wave_slots - 1) // wave_slots
         if not capturing and self.device.type == "cuda":
             with torch.inference_mode(False):
-                self.num_ops_host.copy_(plan.num_ops, non_blocking=True)
+                self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
             if streams is not None:
-                streams.ctrl_d2h.record(torch.cuda.current_stream(self.device))
-        yield views, ids, self.directory.item_to_slot[lo:hi], False
+                streams.control_d2h.record(torch.cuda.current_stream(self.device))
+        yield views, ids, self.directory.item_to_slot[start:end], False
         num_waves = self._resolve_num_waves(
             streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
         )
-        for w in range(num_waves):
+        for wave in range(num_waves):
             self._stage_wave(
-                self.compute_mb,
+                self.compute_mailbox,
                 self.compute_tag,
                 plan,
-                w,
+                wave,
                 0,
                 wave_slots=wave_slots,
                 max_misses=max_misses,
                 double_buffer=False,
             )
-            yield views, ids, self.wave_maps[0][lo:hi], True
+            yield views, ids, self.wave_maps[0][start:end], True
 
     def _stream_waves_double(
         self,
@@ -212,21 +222,21 @@ class OffloadRuntime:
         wave_slots: int,
         max_misses: int,
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-        assert self.copy_mb is not None
-        lo, hi = span.item_offset, span.item_offset + span.item_count
+        assert self.copy_mailbox is not None
+        start, end = span.slice_offset, span.slice_offset + span.num_slices
         max_waves = (max_misses + wave_slots - 1) // wave_slots
         compute_stream, copy_stream = torch.cuda.current_stream(self.device), streams.copy_stream
         streams.plan_ready.record(compute_stream)
         copy_stream.wait_event(streams.plan_ready)
-        exc_active = False
+        exception_active = False
         try:
             with torch.cuda.stream(copy_stream):
                 if not capturing:
                     with torch.inference_mode(False):
-                        self.num_ops_host.copy_(plan.num_ops, non_blocking=True)
-                    streams.ctrl_d2h.record(copy_stream)
+                        self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
+                    streams.control_d2h.record(copy_stream)
                 self._stage_wave(
-                    self.copy_mb,
+                    self.copy_mailbox,
                     self.copy_tag,
                     plan,
                     0,
@@ -237,40 +247,40 @@ class OffloadRuntime:
                 )
                 streams.wave_ready[0].record(copy_stream)
 
-            yield views, ids, self.directory.item_to_slot[lo:hi], False
+            yield views, ids, self.directory.item_to_slot[start:end], False
             num_waves = self._resolve_num_waves(
                 streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
             )
-            for w in range(num_waves):
-                wave_buf_idx = w & 1
-                compute_stream.wait_event(streams.wave_ready[wave_buf_idx])
-                if w + 1 < num_waves:
-                    next_idx = (w + 1) & 1
-                    if w >= 1:
-                        copy_stream.wait_event(streams.wave_done[next_idx])
+            for wave in range(num_waves):
+                wave_buffer_index = wave & 1
+                compute_stream.wait_event(streams.wave_ready[wave_buffer_index])
+                if wave + 1 < num_waves:
+                    next_index = (wave + 1) & 1
+                    if wave >= 1:
+                        copy_stream.wait_event(streams.wave_done[next_index])
                     with torch.cuda.stream(copy_stream):
                         self._stage_wave(
-                            self.copy_mb,
+                            self.copy_mailbox,
                             self.copy_tag,
                             plan,
-                            w + 1,
-                            next_idx,
+                            wave + 1,
+                            next_index,
                             wave_slots=wave_slots,
                             max_misses=max_misses,
                             double_buffer=True,
                         )
-                        streams.wave_ready[next_idx].record(copy_stream)
-                yield views, ids, self.wave_maps[wave_buf_idx][lo:hi], True
-                streams.wave_done[wave_buf_idx].record(compute_stream)
+                        streams.wave_ready[next_index].record(copy_stream)
+                yield views, ids, self.wave_maps[wave_buffer_index][start:end], True
+                streams.wave_done[wave_buffer_index].record(compute_stream)
         except BaseException:
-            exc_active = True
+            exception_active = True
             raise
         finally:
             try:
                 streams.copy_join.record(copy_stream)
                 compute_stream.wait_event(streams.copy_join)
             except BaseException:
-                if not exc_active:
+                if not exception_active:
                     raise
 
     def stream_waves(
@@ -283,33 +293,33 @@ class OffloadRuntime:
         *,
         decay: float,
     ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-        lo, hi = span.item_offset, span.item_offset + span.item_count
+        start, end = span.slice_offset, span.slice_offset + span.num_slices
         plan = cache_plan_waves_(
             ids,
             self.directory,
-            item_offset=lo,
-            item_count=span.item_count,
+            item_offset=start,
+            item_count=span.num_slices,
             update_stats=True,
             decay=decay,
-            out_fetch_items=self.fetch_items_gpu,
-            out_num_ops=self.num_ops_gpu,
+            out_fetch_items=self.fetch_slices_gpu,
+            out_num_ops=self.num_operations_gpu,
         )
-        max_misses = min(int(ids.numel()), span.offloadable_count)
+        max_misses = min(int(ids.numel()), span.num_offloadable)
         if max_misses == 0:
-            yield views, ids, self.directory.item_to_slot[lo:hi], False
+            yield views, ids, self.directory.item_to_slot[start:end], False
             return
 
         num_scratch = self.directory.num_scratch
-        eff_db = (
+        use_double_buffer = (
             streams is not None
-            and self.copy_mb is not None
+            and self.copy_mailbox is not None
             and num_scratch >= 2
             and num_scratch % 2 == 0
         )
-        wave_slots = num_scratch // 2 if eff_db else num_scratch
-        with device_ctx(self.device):
-            capturing = store.runtime.is_stream_capturing(current_stream_handle(self.device))
-        if not eff_db or streams is None or self.copy_mb is None:
+        wave_slots = num_scratch // 2 if use_double_buffer else num_scratch
+        with enter_device_context(self.device):
+            capturing = store.runtime.is_stream_capturing(get_current_stream_handle(self.device))
+        if not use_double_buffer or streams is None or self.copy_mailbox is None:
             yield from self._stream_waves_single(
                 streams,
                 plan,
@@ -335,9 +345,9 @@ class OffloadRuntime:
 
 @dataclass(frozen=True)
 class LoadedSliceState:
-    dev_slabs: tuple[torch.Tensor, ...]  # (dev_fixed, *dev_payloads)
-    dev_offsets: tuple[torch.Tensor, ...]
-    dev_offsets_host: tuple[tuple[int, ...], ...]
+    device_slabs: tuple[torch.Tensor, ...]  # (device_fixed, *device_payloads)
+    device_offsets: tuple[torch.Tensor, ...]
+    device_offsets_host: tuple[tuple[int, ...], ...]
     views: Mapping[str, torch.Tensor]
     offload: OffloadRuntime | None
     vram_bytes: int
@@ -347,276 +357,313 @@ def build_offload_runtime(
     store: HostStore,
     device: torch.device,
     guard: EntryGuard,
-    cfg: SliceBudgetConfig,
+    config: SliceBudgetConfig,
     storage_ids: SliceStorageIds,
     tier_num_resident: tuple[int, ...],
-    scr_stride_bytes: tuple[int, ...],
+    scratch_strides: tuple[int, ...],
     directory: SlotDirectory,
-    dev_slabs: tuple[torch.Tensor, ...],
-    dev_offsets: Sequence[torch.Tensor],
+    device_slabs: tuple[torch.Tensor, ...],
+    device_offsets: Sequence[torch.Tensor],
 ) -> OffloadRuntime:
-    num_tables = cfg.layout.num_offset_tables
-    off_tiers = [
-        t
-        for t, nr in zip(cfg.tiers, tier_num_resident, strict=True)
-        if not t.always_resident and nr < t.count
+    num_tables = config.layout.num_offset_tables
+    offloaded_tiers = [
+        tier
+        for tier, num_resident in zip(config.tiers, tier_num_resident, strict=True)
+        if not tier.always_resident and num_resident < tier.num_slices
     ]
-    off_items = {e for t in off_tiers for e in t.item_ids}
-    slab_transfer_bytes = (cfg.layout.record_stride_bytes, *scr_stride_bytes)
-    pin, host_dev = device.type == "cuda", "meta" if device.type == "meta" else "cpu"
+    offloaded_slices = {slice_id for tier in offloaded_tiers for slice_id in tier.slice_ids}
+    slab_transfer_bytes = (config.layout.record_stride_bytes, *scratch_strides)
+    pin_host = device.type == "cuda"
+    host_device = "meta" if device.type == "meta" else "cpu"
 
     with torch.inference_mode(False):
-        item_bytes_gpu: tuple[torch.Tensor | None, ...] = (
+        slice_bytes_gpu: tuple[torch.Tensor | None, ...] = (
             None,
             *(
                 torch.tensor(
-                    [storage_ids.item_payload_bytes[e][k] if e in off_items else 0 for e in range(cfg.num_items)],
+                    [
+                        storage_ids.slice_payload_bytes[slice_id][table_index]
+                        if slice_id in offloaded_slices
+                        else 0
+                        for slice_id in range(config.num_slices)
+                    ],
                     dtype=torch.int32,
                     device=device,
                 )
-                for k in range(num_tables)
+                for table_index in range(num_tables)
             ),
         )
-        fetch_g = torch.empty((cfg.max_ctrl_items,), dtype=torch.int32, device=device)
-        dst_g = torch.empty((cfg.max_ctrl_items,), dtype=torch.int32, device=device)
-        num_g = torch.empty((1,), dtype=torch.int32, device=device)
-        wmaps = (
-            torch.empty((cfg.num_items,), dtype=torch.int32, device=device),
-            torch.empty((cfg.num_items,), dtype=torch.int32, device=device),
+        fetch_gpu = torch.empty((config.max_control_slices,), dtype=torch.int32, device=device)
+        destination_gpu = torch.empty((config.max_control_slices,), dtype=torch.int32, device=device)
+        num_operations_gpu = torch.empty((1,), dtype=torch.int32, device=device)
+        wave_maps = (
+            torch.empty((config.num_slices,), dtype=torch.int32, device=device),
+            torch.empty((config.num_slices,), dtype=torch.int32, device=device),
         )
-        num_h = torch.zeros((1,), dtype=torch.int32, device=host_dev, pin_memory=pin)
+        num_operations_host = torch.zeros(
+            (1,), dtype=torch.int32, device=host_device, pin_memory=pin_host
+        )
 
     num_slabs = len(slab_transfer_bytes)
-    compute_mb = MailboxHandle(
+    compute_mailbox = MailboxHandle(
         store,
         device,
         num_slots=2,
-        max_items=mailbox_max_items(cfg.max_active),
+        max_entries=compute_mailbox_max_entries(config.max_active),
         max_slabs=num_slabs,
         max_slab_bytes=slab_transfer_bytes,
-        max_bounce_items=min(cfg.max_active, mailbox_max_items(cfg.max_active)),
+        max_bounce_entries=min(config.max_active, compute_mailbox_max_entries(config.max_active)),
         enable_evict=False,
         guard=guard,
     )
-    copy_mb: MailboxHandle | None = None
+    copy_mailbox: MailboxHandle | None = None
     try:
-        if cfg.has_copy_mailbox:
-            wave_slots = cfg.max_active // 2
-            copy_max_items = mailbox_max_items(wave_slots)
-            copy_mb = MailboxHandle(
+        if config.has_copy_mailbox:
+            wave_slots = config.max_active // 2
+            copy_max_entries = compute_mailbox_max_entries(wave_slots)
+            copy_mailbox = MailboxHandle(
                 store,
                 device,
                 num_slots=2,
-                max_items=copy_max_items,
+                max_entries=copy_max_entries,
                 max_slabs=num_slabs,
                 max_slab_bytes=slab_transfer_bytes,
-                max_bounce_items=min(wave_slots, copy_max_items),
+                max_bounce_entries=min(wave_slots, copy_max_entries),
                 enable_evict=False,
                 guard=guard,
             )
 
         compute_tag = 0
         copy_tag = 0
-        first_off = next(t.item_ids[0] for t in off_tiers if t.item_ids)
+        first_offloaded = next(tier.slice_ids[0] for tier in offloaded_tiers if tier.slice_ids)
         all_entry_ids = [
             list(storage_ids.fixed_entry_ids),
             *(
                 [
-                    storage_ids.payload_entry_ids[e if e in off_items else first_off][k]
-                    for e in range(cfg.num_items)
+                    storage_ids.payload_entry_ids[
+                        slice_id if slice_id in offloaded_slices else first_offloaded
+                    ][table_index]
+                    for slice_id in range(config.num_slices)
                 ]
-                for k in range(num_tables)
+                for table_index in range(num_tables)
             ),
         ]
         keep_alive: list[object] = [
             guard,
-            num_h,
-            *dev_slabs,
-            *dev_offsets,
-            *(t for t in item_bytes_gpu if t is not None),
-            fetch_g,
-            dst_g,
-            num_g,
-            *wmaps,
+            num_operations_host,
+            *device_slabs,
+            *device_offsets,
+            *(tensor for tensor in slice_bytes_gpu if tensor is not None),
+            fetch_gpu,
+            destination_gpu,
+            num_operations_gpu,
+            *wave_maps,
             *directory.directory_tensors(),
         ]
         if directory.item_tier is not None:
             keep_alive.append(directory.item_tier)
-        if compute_mb.stager is not None:
-            compute_tag = compute_mb.stager.register_indexed_entries(
+        if compute_mailbox.stager is not None:
+            compute_tag = compute_mailbox.stager.register_indexed_entries(
                 all_entry_ids, list(slab_transfer_bytes), keep_alive
             )
-        if copy_mb is not None and copy_mb.stager is not None:
-            copy_tag = copy_mb.stager.register_indexed_entries(
+        if copy_mailbox is not None and copy_mailbox.stager is not None:
+            copy_tag = copy_mailbox.stager.register_indexed_entries(
                 all_entry_ids, list(slab_transfer_bytes), keep_alive
             )
     except BaseException:
-        if copy_mb is not None:
+        if copy_mailbox is not None:
             with contextlib.suppress(BaseException):
-                copy_mb.close()
+                copy_mailbox.close()
         with contextlib.suppress(BaseException):
-            compute_mb.close()
+            compute_mailbox.close()
         raise
 
     return OffloadRuntime(
         device=device,
-        dev_slabs=dev_slabs,
-        slot_offsets=(None, *dev_offsets),
+        device_slabs=device_slabs,
+        slot_offsets=(None, *device_offsets),
         directory=directory,
         tier_num_resident=tier_num_resident,
-        item_bytes_gpu=item_bytes_gpu,
+        slice_bytes_gpu=slice_bytes_gpu,
         slab_transfer_bytes=slab_transfer_bytes,
-        fetch_items_gpu=fetch_g,
-        dst_slots_gpu=dst_g,
-        num_ops_gpu=num_g,
-        num_ops_host=num_h,
-        wave_maps=wmaps,
-        compute_mb=compute_mb,
+        fetch_slices_gpu=fetch_gpu,
+        destination_slots_gpu=destination_gpu,
+        num_operations_gpu=num_operations_gpu,
+        num_operations_host=num_operations_host,
+        wave_maps=wave_maps,
+        compute_mailbox=compute_mailbox,
         compute_tag=compute_tag,
-        copy_mb=copy_mb,
+        copy_mailbox=copy_mailbox,
         copy_tag=copy_tag,
     )
 
 
-def _candidate_full_subsets(rebalance_idxs: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
+def _build_candidate_full_subsets(rebalance_indices: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
     """Proper subsets of rebalanceable tiers to saturate (unlocking variable scratch savings)."""
-    n = len(rebalance_idxs)
-    if n <= 4:
-        return tuple(combo for k in range(n) for combo in itertools.combinations(rebalance_idxs, k))
+    num_tiers = len(rebalance_indices)
+    if num_tiers <= 4:
+        return tuple(
+            combination
+            for subset_size in range(num_tiers)
+            for combination in itertools.combinations(rebalance_indices, subset_size)
+        )
     return tuple(
         dict.fromkeys(
-            ((), *(rebalance_idxs[k:] for k in range(1, n)), *((i,) for i in rebalance_idxs))
+            (
+                (),
+                *(rebalance_indices[start:] for start in range(1, num_tiers)),
+                *((index,) for index in rebalance_indices),
+            )
         )
     )
 
 
-def _greedy_linear(
-    alloc: dict[int, int],
-    rem: int,
-    free_idxs: Sequence[int],
+def _solve_greedy_linear(
+    allocated: dict[int, int],
+    remaining: int,
+    free_indices: Sequence[int],
     limits: Mapping[int, int],
-    vals: Mapping[int, list[float]],
+    values: Mapping[int, list[float]],
     slot_vram: Mapping[int, int],
 ) -> int:
     while True:
-        best_i, best_key = -1, (-1.0, -1.0, 0)
-        for i in free_idxs:
-            r = alloc[i]
-            if r < limits[i] and (s := slot_vram[i]) <= rem:
-                v = vals[i][r]
-                if (key := (v / s, v, -s)) > best_key:
-                    best_i, best_key = i, key
-        if best_i < 0:
-            return rem
-        alloc[best_i] += 1
-        rem -= slot_vram[best_i]
+        best_index, best_key = -1, (-1.0, -1.0, 0)
+        for index in free_indices:
+            resident = allocated[index]
+            if resident < limits[index] and (slot_cost := slot_vram[index]) <= remaining:
+                value = values[index][resident]
+                if (key := (value / slot_cost, value, -slot_cost)) > best_key:
+                    best_index, best_key = index, key
+        if best_index < 0:
+            return remaining
+        allocated[best_index] += 1
+        remaining -= slot_vram[best_index]
 
 
 def _solve_two_linear(
-    t0: int,
-    t1: int,
-    rem: int,
+    first_tier: int,
+    second_tier: int,
+    remaining: int,
     limits: Mapping[int, int],
-    prefix_val: Mapping[int, list[float]],
+    prefix_values: Mapping[int, list[float]],
     slot_vram: Mapping[int, int],
 ) -> tuple[dict[int, int], float, int]:
-    """Exact O(min(hi0, hi1)) optimum for two strictly-linear non-full tiers."""
-    s0, s1 = slot_vram[t0], slot_vram[t1]
-    hi0, hi1 = min(limits[t0], rem // s0), min(limits[t1], rem // s1)
-    if hi0 > hi1:
-        t0, t1, s0, s1, hi0, hi1 = t1, t0, s1, s0, hi1, hi0
-    best_r0, best_r1, best_key = 0, 0, (-1.0, 0)
-    for r0 in range(hi0 + 1):
-        c0 = r0 * s0
-        r1 = min(hi1, (rem - c0) // s1)
-        key = (prefix_val[t0][r0] + prefix_val[t1][r1], -(c0 + r1 * s1))
+    """Exact O(min(high0, high1)) optimum for two strictly-linear non-full tiers."""
+    first_cost, second_cost = slot_vram[first_tier], slot_vram[second_tier]
+    first_high = min(limits[first_tier], remaining // first_cost)
+    second_high = min(limits[second_tier], remaining // second_cost)
+    if first_high > second_high:
+        first_tier, second_tier = second_tier, first_tier
+        first_cost, second_cost = second_cost, first_cost
+        first_high, second_high = second_high, first_high
+    best_first, best_second, best_key = 0, 0, (-1.0, 0)
+    for first_resident in range(first_high + 1):
+        used_first = first_resident * first_cost
+        second_resident = min(second_high, (remaining - used_first) // second_cost)
+        key = (
+            prefix_values[first_tier][first_resident]
+            + prefix_values[second_tier][second_resident],
+            -(used_first + second_resident * second_cost),
+        )
         if key > best_key:
-            best_r0, best_r1, best_key = r0, r1, key
-    return {t0: best_r0, t1: best_r1}, best_key[0], -best_key[1]
+            best_first, best_second, best_key = first_resident, second_resident, key
+    return {first_tier: best_first, second_tier: best_second}, best_key[0], -best_key[1]
 
 
 def _solve_multi_linear(
-    free_idxs: Sequence[int],
-    rem: int,
+    free_indices: Sequence[int],
+    remaining: int,
     limits: Mapping[int, int],
-    vals: Mapping[int, list[float]],
-    prefix_val: Mapping[int, list[float]],
+    values: Mapping[int, list[float]],
+    prefix_values: Mapping[int, list[float]],
     slot_vram: Mapping[int, int],
 ) -> tuple[dict[int, int], float, int]:
     """Pure-linear greedy plus single-tier Dantzig seeds for 3+ non-full tiers."""
-    best_alloc = dict.fromkeys(free_idxs, 0)
+    best_allocated = dict.fromkeys(free_indices, 0)
     best_key = (-1.0, 0)
     seeds: list[tuple[int, int] | None] = [
         None,
-        *((g, min(limits[g], rem // slot_vram[g])) for g in free_idxs),
+        *(
+            (tier_index, min(limits[tier_index], remaining // slot_vram[tier_index]))
+            for tier_index in free_indices
+        ),
     ]
     for seed in seeds:
-        alloc = dict.fromkeys(free_idxs, 0)
-        cand_rem = rem
+        allocated = dict.fromkeys(free_indices, 0)
+        candidate_remaining = remaining
         if seed is not None:
-            g, n_g = seed
-            if n_g == 0:
+            tier_index, seed_slots = seed
+            if seed_slots == 0:
                 continue
-            alloc[g] = n_g
-            cand_rem -= n_g * slot_vram[g]
-        cand_rem = _greedy_linear(alloc, cand_rem, free_idxs, limits, vals, slot_vram)
-        key = (sum(prefix_val[i][alloc[i]] for i in free_idxs), -(rem - cand_rem))
+            allocated[tier_index] = seed_slots
+            candidate_remaining -= seed_slots * slot_vram[tier_index]
+        candidate_remaining = _solve_greedy_linear(
+            allocated, candidate_remaining, free_indices, limits, values, slot_vram
+        )
+        key = (
+            sum(prefix_values[index][allocated[index]] for index in free_indices),
+            -(remaining - candidate_remaining),
+        )
         if key > best_key:
-            best_alloc, best_key = alloc, key
-    return best_alloc, best_key[0], -best_key[1]
+            best_allocated, best_key = allocated, key
+    return best_allocated, best_key[0], -best_key[1]
 
 
 def _solve_rebalance_regimes(
-    cfg: SliceBudgetConfig,
-    rebalance_idxs: tuple[int, ...],
-    vals: Mapping[int, list[float]],
-    prefix_val: Mapping[int, list[float]],
+    config: SliceBudgetConfig,
+    rebalance_indices: tuple[int, ...],
+    values: Mapping[int, list[float]],
+    prefix_values: Mapping[int, list[float]],
     slot_vram: Mapping[int, int],
     budget: int,
 ) -> list[int]:
     """Enumerate full-tier scratch-shrink regimes and solve each linear remainder."""
-    base = cfg.base_tier_num_resident
-    assert all(base[i] == 0 for i in rebalance_idxs)
+    base = config.base_tier_num_resident
+    assert all(base[index] == 0 for index in rebalance_indices)
     limits = {
-        i: min(cfg.tiers[i].count - 1, sum(1 for v in vals[i] if v > 0.0))
-        for i in rebalance_idxs
+        index: min(config.tiers[index].num_slices - 1, sum(1 for value in values[index] if value > 0.0))
+        for index in rebalance_indices
     }
-    best_res = list(base)
+    best_resident = list(base)
     best_key = (-1.0, 0)  # (saved_bytes, -total_cost)
-    for full_subset in _candidate_full_subsets(rebalance_idxs):
-        cand = list(base)
-        for i in full_subset:
-            cand[i] = cfg.tiers[i].count
-        base_cost = offload_vram_bytes(cfg, cand)
+    for full_subset in _build_candidate_full_subsets(rebalance_indices):
+        candidate = list(base)
+        for index in full_subset:
+            candidate[index] = config.tiers[index].num_slices
+        base_cost = compute_offload_vram_bytes(config, candidate)
         if base_cost > budget:
             continue
-        rem = budget - base_cost
-        free_idxs = tuple(i for i in rebalance_idxs if i not in full_subset)
-        if len(free_idxs) == 1:
-            j = free_idxs[0]
-            r = min(limits[j], rem // slot_vram[j])
-            alloc, free_saved, extra = {j: r}, prefix_val[j][r], r * slot_vram[j]
-        elif len(free_idxs) == 2:
-            alloc, free_saved, extra = _solve_two_linear(
-                free_idxs[0], free_idxs[1], rem, limits, prefix_val, slot_vram
+        remaining = budget - base_cost
+        free_indices = tuple(index for index in rebalance_indices if index not in full_subset)
+        if len(free_indices) == 1:
+            only = free_indices[0]
+            resident_slots = min(limits[only], remaining // slot_vram[only])
+            allocated = {only: resident_slots}
+            free_saved = prefix_values[only][resident_slots]
+            extra = resident_slots * slot_vram[only]
+        elif len(free_indices) == 2:
+            allocated, free_saved, extra = _solve_two_linear(
+                free_indices[0], free_indices[1], remaining, limits, prefix_values, slot_vram
             )
         else:
-            alloc, free_saved, extra = _solve_multi_linear(
-                free_idxs, rem, limits, vals, prefix_val, slot_vram
+            allocated, free_saved, extra = _solve_multi_linear(
+                free_indices, remaining, limits, values, prefix_values, slot_vram
             )
-        full_saved = sum(prefix_val[i][cfg.tiers[i].count] for i in full_subset)
+        full_saved = sum(
+            prefix_values[index][config.tiers[index].num_slices] for index in full_subset
+        )
         if (key := (full_saved + free_saved, -(base_cost + extra))) > best_key:
-            for i, r in alloc.items():
-                cand[i] = r
-            best_res, best_key = cand, key
-    return best_res
+            for index, resident_slots in allocated.items():
+                candidate[index] = resident_slots
+            best_resident, best_key = candidate, key
+    return best_resident
 
 
 def plan_tier_rebalance(
-    cfg: SliceBudgetConfig,
-    cur_tier_num_resident: tuple[int, ...],
+    config: SliceBudgetConfig,
+    current_tier_num_resident: tuple[int, ...],
     ewma_scores: Sequence[float],
-    item_payload_bytes: Sequence[tuple[int, ...]],
+    slice_payload_bytes: Sequence[tuple[int, ...]],
     *,
     budget: int,
     min_miss_reduction: float = _REBALANCE_MIN_MISS_REDUCTION,
@@ -624,73 +671,90 @@ def plan_tier_rebalance(
 ) -> tuple[tuple[int, ...], list[int]] | None:
     """Plan cross-tier VRAM slot reallocation maximizing saved PCIe miss bytes per VRAM byte.
 
-    Returns `(new_tier_num_resident, new_resident_items)` when shifting tier slot counts
+    Returns `(new_tier_num_resident, new_resident_slices)` when shifting tier slot counts
     reduces expected cross-tier miss bytes above hysteresis thresholds within `budget`, or
     `None` when the current allocation should stay untouched (zero reallocation).
     """
-    rebalance_idxs = cfg.rebalanceable_tier_indices
-    if len(rebalance_idxs) < 2 or budget < cfg.min_vram_bytes:
+    rebalance_indices = config.rebalanceable_tier_indices
+    if len(rebalance_indices) < 2 or budget < config.min_vram_bytes:
         return None
-    if len(ewma_scores) != cfg.num_items:
+    if len(ewma_scores) != config.num_slices:
         raise ValueError(
-            f"ewma_scores length ({len(ewma_scores)}) must match num_items ({cfg.num_items})."
+            f"ewma_scores length ({len(ewma_scores)}) must match num_slices ({config.num_slices})."
         )
 
     raw_scores = [
-        s if math.isfinite(s := float(raw)) and s > 0.0 else 0.0
+        score if math.isfinite(score := float(raw)) and score > 0.0 else 0.0
         for raw in ewma_scores
     ]
     max_score = max(
-        (raw_scores[e] for i in rebalance_idxs for e in cfg.tiers[i].item_ids),
+        (raw_scores[slice_id] for index in rebalance_indices for slice_id in config.tiers[index].slice_ids),
         default=0.0,
     )
     if max_score <= 0.0:
         return None
-    scores = [s / max_score for s in raw_scores]
+    scores = [score / max_score for score in raw_scores]
 
-    rec_bytes = cfg.layout.record_stride_bytes
-    transfer_bytes = [rec_bytes + sum(pb) for pb in item_payload_bytes]
-    slot_vram = {i: tier_slot_vram_bytes(cfg, cfg.tiers[i]) for i in rebalance_idxs}
+    record_bytes = config.layout.record_stride_bytes
+    transfer_bytes = [record_bytes + sum(payload) for payload in slice_payload_bytes]
+    slot_vram = {
+        index: compute_tier_slot_vram_bytes(config, config.tiers[index])
+        for index in rebalance_indices
+    }
 
-    sorted_items: dict[int, list[int]] = {}
-    vals: dict[int, list[float]] = {}
-    prefix_val: dict[int, list[float]] = {}
-    for i in rebalance_idxs:
+    sorted_slices: dict[int, list[int]] = {}
+    values: dict[int, list[float]] = {}
+    prefix_values: dict[int, list[float]] = {}
+    for index in rebalance_indices:
         ordered = sorted(
-            cfg.tiers[i].item_ids,
-            key=lambda e: (-scores[e], -transfer_bytes[e], e),
+            config.tiers[index].slice_ids,
+            key=lambda slice_id: (-scores[slice_id], -transfer_bytes[slice_id], slice_id),
         )
-        sorted_items[i] = ordered
-        t_vals = [scores[e] * transfer_bytes[e] for e in ordered]
-        vals[i] = t_vals
-        prefix_val[i] = list(itertools.accumulate(t_vals, initial=0.0))
+        sorted_slices[index] = ordered
+        tier_values = [scores[slice_id] * transfer_bytes[slice_id] for slice_id in ordered]
+        values[index] = tier_values
+        prefix_values[index] = list(itertools.accumulate(tier_values, initial=0.0))
 
-    total_traffic = sum(prefix_val[i][-1] for i in rebalance_idxs)
-    cur_saved = sum(prefix_val[i][cur_tier_num_resident[i]] for i in rebalance_idxs)
-    cur_miss = total_traffic - cur_saved
-    if total_traffic <= 0.0 or cur_miss <= 0.0:
+    total_traffic = sum(prefix_values[index][-1] for index in rebalance_indices)
+    current_saved = sum(
+        prefix_values[index][current_tier_num_resident[index]] for index in rebalance_indices
+    )
+    current_miss = total_traffic - current_saved
+    if total_traffic <= 0.0 or current_miss <= 0.0:
         return None
 
-    res = _solve_rebalance_regimes(cfg, rebalance_idxs, vals, prefix_val, slot_vram, budget)
-    fit_tier_surplus(cfg, res, rebalance_idxs, budget, floor=tuple(res))
+    resident = _solve_rebalance_regimes(
+        config, rebalance_indices, values, prefix_values, slot_vram, budget
+    )
+    fit_tier_surplus(config, resident, rebalance_indices, budget, floor=tuple(resident))
 
-    new_res = tuple(res)
+    new_resident = tuple(resident)
     if (
-        new_res == cur_tier_num_resident
-        or all(r >= t.count for r, t in zip(new_res, cfg.tiers, strict=True))
-        or offload_vram_bytes(cfg, new_res) > budget
+        new_resident == current_tier_num_resident
+        or all(
+            num_resident >= tier.num_slices
+            for num_resident, tier in zip(new_resident, config.tiers, strict=True)
+        )
+        or compute_offload_vram_bytes(config, new_resident) > budget
     ):
         return None
 
-    gain = sum(prefix_val[i][new_res[i]] for i in rebalance_idxs) - cur_saved
+    gain = (
+        sum(prefix_values[index][new_resident[index]] for index in rebalance_indices)
+        - current_saved
+    )
     if (
         gain <= 0.0
-        or gain < min_miss_reduction * cur_miss
+        or gain < min_miss_reduction * current_miss
         or gain < min_traffic_gain * total_traffic
     ):
         return None
 
-    res_items: list[int] = []
-    for i, (tier, nr) in enumerate(zip(cfg.tiers, new_res, strict=True)):
-        res_items.extend(sorted_items[i][:nr] if i in sorted_items else tier.item_ids[:nr])
-    return new_res, res_items
+    resident_slices: list[int] = []
+    for index, (tier, num_resident) in enumerate(zip(config.tiers, new_resident, strict=True)):
+        resident_slices.extend(
+            sorted_slices[index][:num_resident]
+            if index in sorted_slices
+            else tier.slice_ids[:num_resident]
+        )
+    return new_resident, resident_slices

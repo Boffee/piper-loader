@@ -15,7 +15,7 @@ use crate::error::{LoaderError, Result};
 /// owned `HostStore` state entries and reservations on `Drop` (eliminating Python `__del__`).
 pub struct HostStateMap {
     pub(in crate::host_store) store: Arc<HostStore>,
-    pub(in crate::host_store) res_id: u64,
+    pub(in crate::host_store) reservation_id: u64,
     pub(in crate::host_store) max_entries: usize,
     pub(in crate::host_store) entry_bytes: usize,
     pub(in crate::host_store) entries: Mutex<Vec<Option<EntryId>>>,
@@ -34,10 +34,10 @@ impl HostStateMap {
                 "HostStateMap entry_bytes ({entry_bytes}) must be a positive multiple of 4"
             )));
         }
-        let res_id = store.alloc_state_res_id();
+        let reservation_id = store.allocate_state_reservation_id();
         Ok(Self {
             store,
-            res_id,
+            reservation_id,
             max_entries,
             entry_bytes,
             entries: Mutex::new(vec![None; max_entries]),
@@ -60,12 +60,16 @@ impl HostStateMap {
     pub fn set_pinned_reservation(&self, num_entries: usize) {
         let clamped = num_entries.min(self.max_entries);
         self.store
-            .set_state_reservation(self.res_id, self.entry_bytes, clamped);
+            .set_state_reservation(self.reservation_id, self.entry_bytes, clamped);
     }
 
     #[must_use]
     pub fn num_entries(&self) -> usize {
-        self.entries.lock().iter().filter(|e| e.is_some()).count()
+        self.entries
+            .lock()
+            .iter()
+            .filter(|entry| entry.is_some())
+            .count()
     }
 
     #[must_use]
@@ -79,20 +83,25 @@ impl HostStateMap {
             .lock()
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| e.is_some().then_some(i))
+            .filter_map(|(index, entry)| entry.is_some().then_some(index))
             .collect()
     }
 
-    fn validate_entry_buf(&self, entry_id: usize, buf_len: usize, label: &str) -> Result<()> {
+    fn validate_entry_buffer(
+        &self,
+        entry_id: usize,
+        buffer_bytes: usize,
+        label: &str,
+    ) -> Result<()> {
         if entry_id >= self.max_entries {
             return Err(LoaderError::InvalidArgument(format!(
                 "state entry_id {entry_id} out of range [0, {})",
                 self.max_entries
             )));
         }
-        if buf_len != self.entry_bytes {
+        if buffer_bytes != self.entry_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "state {label} length ({buf_len}B) != entry_bytes ({}B)",
+                "state {label} length ({buffer_bytes}B) != entry_bytes ({}B)",
                 self.entry_bytes
             )));
         }
@@ -103,13 +112,15 @@ impl HostStateMap {
     /// Returns `Ok(true)` if a new entry was inserted, or `Ok(false)` if an existing entry
     /// was overwritten in place.
     pub fn put_bytes(&self, entry_id: usize, data: &[u8], cooled: bool) -> Result<bool> {
-        self.validate_entry_buf(entry_id, data.len(), "payload")?;
+        self.validate_entry_buffer(entry_id, data.len(), "payload")?;
         let existing = self.entries.lock()[entry_id];
-        if let Some(eid) = existing {
-            self.store.overwrite_state(eid, data, cooled)?;
+        if let Some(host_entry_id) = existing {
+            self.store.overwrite_state(host_entry_id, data, cooled)?;
             return Ok(false);
         }
-        let new_id = self.store.insert_state_owned(data, cooled, self.res_id)?;
+        let new_id = self
+            .store
+            .insert_state_owned(data, cooled, self.reservation_id)?;
         let replaced = {
             let mut guard = self.entries.lock();
             guard[entry_id].replace(new_id)
@@ -121,14 +132,14 @@ impl HostStateMap {
         Ok(true)
     }
 
-    /// Non-destructively read `entry_id`'s host copy into `dst`.
+    /// Non-destructively read `entry_id`'s host copy into `destination`.
     /// Returns `Ok(false)` if `entry_id` is not present in `HostStore`.
-    pub fn read_bytes_into(&self, entry_id: usize, dst: &mut [u8]) -> Result<bool> {
-        self.validate_entry_buf(entry_id, dst.len(), "destination")?;
-        let Some(eid) = self.entries.lock()[entry_id] else {
+    pub fn read_bytes_into(&self, entry_id: usize, destination: &mut [u8]) -> Result<bool> {
+        self.validate_entry_buffer(entry_id, destination.len(), "destination")?;
+        let Some(host_entry_id) = self.entries.lock()[entry_id] else {
             return Ok(false);
         };
-        self.store.read_state_into(eid, dst)?;
+        self.store.read_state_into(host_entry_id, destination)?;
         Ok(true)
     }
 
@@ -139,16 +150,16 @@ impl HostStateMap {
             let mut guard = self.entries.lock();
             for &entry_id in ids {
                 if let Some(slot) = guard.get_mut(entry_id)
-                    && let Some(eid) = slot.take()
+                    && let Some(host_entry_id) = slot.take()
                 {
-                    to_delete.push(eid);
+                    to_delete.push(host_entry_id);
                 }
             }
         }
         self.store.delete_states_nonblocking(&to_delete);
     }
 
-    /// Cool all live entries owned by this map (`freq = 0`) without moving bytes.
+    /// Cool all live entries owned by this map (`frequency = 0`) without moving bytes.
     pub fn cool_all(&self) {
         let ids: Vec<EntryId> = self.entries.lock().iter().flatten().copied().collect();
         if !ids.is_empty() {
@@ -162,8 +173,8 @@ impl HostStateMap {
             let mut guard = self.entries.lock();
             let mut out = Vec::new();
             for slot in guard.iter_mut() {
-                if let Some(eid) = slot.take() {
-                    out.push(eid);
+                if let Some(host_entry_id) = slot.take() {
+                    out.push(host_entry_id);
                 }
             }
             out
@@ -174,7 +185,7 @@ impl HostStateMap {
 
 impl Drop for HostStateMap {
     fn drop(&mut self) {
-        self.store.clear_state_reservation(self.res_id);
+        self.store.clear_state_reservation(self.reservation_id);
         self.clear();
     }
 }

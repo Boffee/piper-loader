@@ -24,7 +24,7 @@ impl SliceLayout {
     /// Construct a canonical `Strided2D` layout, collapsing empty, single-chunk,
     /// or unit-stride layouts to `Contiguous`.
     #[must_use]
-    pub fn strided_2d(
+    pub fn build_strided_2d(
         offset: u64,
         chunk_bytes: usize,
         stride_bytes: u64,
@@ -47,35 +47,35 @@ impl SliceLayout {
     #[must_use]
     pub fn gather(fallback_offset: u64, spans: impl IntoIterator<Item = (u64, usize)>) -> Self {
         let mut merged: Vec<(u64, usize)> = Vec::new();
-        for (off, len) in spans {
-            if len == 0 {
+        for (offset, size_bytes) in spans {
+            if size_bytes == 0 {
                 continue;
             }
             if let Some(last) = merged.last_mut()
-                && last.0.checked_add(last.1 as u64) == Some(off)
-                && let Some(new_len) = last.1.checked_add(len)
+                && last.0.checked_add(last.1 as u64) == Some(offset)
+                && let Some(new_size) = last.1.checked_add(size_bytes)
             {
-                last.1 = new_len;
+                last.1 = new_size;
                 continue;
             }
-            merged.push((off, len));
+            merged.push((offset, size_bytes));
         }
         match merged.as_slice() {
             [] => Self::Contiguous {
                 offset: fallback_offset,
             },
             &[(offset, _)] => Self::Contiguous { offset },
-            &[(first_off, chunk), (second_off, _), ..] => {
-                if let Some(stride) = second_off.checked_sub(first_off)
-                    && merged.iter().enumerate().all(|(i, &(off, len))| {
-                        len == chunk
-                            && (i as u64)
+            &[(first_offset, chunk), (second_offset, _), ..] => {
+                if let Some(stride) = second_offset.checked_sub(first_offset)
+                    && merged.iter().enumerate().all(|(index, &(offset, size))| {
+                        size == chunk
+                            && (index as u64)
                                 .checked_mul(stride)
-                                .and_then(|d| first_off.checked_add(d))
-                                == Some(off)
+                                .and_then(|delta| first_offset.checked_add(delta))
+                                == Some(offset)
                     })
                 {
-                    return Self::strided_2d(first_off, chunk, stride, merged.len());
+                    return Self::build_strided_2d(first_offset, chunk, stride, merged.len());
                 }
                 Self::Gather {
                     spans: Arc::from(merged),
@@ -89,7 +89,7 @@ impl SliceLayout {
     pub fn first_offset(&self) -> u64 {
         match self {
             Self::Contiguous { offset } | Self::Strided2D { offset, .. } => *offset,
-            Self::Gather { spans } => spans.first().map_or(0, |&(off, _)| off),
+            Self::Gather { spans } => spans.first().map_or(0, |&(offset, _)| offset),
         }
     }
 
@@ -105,17 +105,20 @@ pub(super) fn add_u64(a: u64, b: u64) -> Result<u64> {
         .ok_or_else(|| LoaderError::InvalidArgument("slice arithmetic overflowed".into()))
 }
 
-pub(super) fn mul_u64(a: u64, b: u64) -> Result<u64> {
+pub(super) fn multiply_u64(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)
         .ok_or_else(|| LoaderError::InvalidArgument("slice arithmetic overflowed".into()))
 }
 
-pub(super) fn to_usize(v: u64) -> Result<usize> {
-    usize::try_from(v).map_err(|_| LoaderError::InvalidArgument("slice size exceeds usize".into()))
+pub(super) fn to_usize(value: u64) -> Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| LoaderError::InvalidArgument("slice size exceeds usize".into()))
 }
 
-pub(super) fn checked_prod_u64(dims: &[usize]) -> Result<u64> {
-    dims.iter().try_fold(1u64, |acc, &d| mul_u64(acc, d as u64))
+pub(super) fn compute_product_u64(dims: &[usize]) -> Result<u64> {
+    dims.iter().try_fold(1u64, |accumulator, &dim| {
+        multiply_u64(accumulator, dim as u64)
+    })
 }
 
 pub(super) fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
@@ -124,16 +127,16 @@ pub(super) fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
             "cannot slice a 0-D scalar tensor".into(),
         ));
     }
-    let ndim_i = isize::try_from(ndim)
+    let ndim_signed = isize::try_from(ndim)
         .map_err(|_| LoaderError::InvalidArgument("tensor rank overflowed".into()))?;
-    if dim < -ndim_i || dim >= ndim_i {
+    if dim < -ndim_signed || dim >= ndim_signed {
         return Err(LoaderError::InvalidArgument(format!(
             "dimension out of range (expected to be in range of [-{ndim}, {}], but got {dim})",
             ndim - 1
         )));
     }
     Ok(if dim < 0 {
-        (dim + ndim_i) as usize
+        (dim + ndim_signed) as usize
     } else {
         dim as usize
     })
@@ -142,38 +145,42 @@ pub(super) fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
 /// One physical file segment inside a concatenated [`super::FileTensor`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileSegment {
-    pub fp: Arc<FileFingerprint>,
+    pub fingerprint: Arc<FileFingerprint>,
     pub layout: SliceLayout,
     pub nbytes: u64,
 }
 
 pub(super) fn coalesce_segments(
-    segs: Vec<FileSegment>,
-    fallback_fp: Arc<FileFingerprint>,
+    segments: Vec<FileSegment>,
+    fallback_fingerprint: Arc<FileFingerprint>,
     fallback_offset: u64,
 ) -> Arc<[FileSegment]> {
-    let mut merged: Vec<FileSegment> = Vec::with_capacity(segs.len());
-    for seg in segs {
-        if seg.nbytes == 0 {
+    let mut merged: Vec<FileSegment> = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if segment.nbytes == 0 {
             continue;
         }
         if let Some(last) = merged.last_mut()
-            && last.fp == seg.fp
+            && last.fingerprint == segment.fingerprint
             && let (
-                SliceLayout::Contiguous { offset: last_off },
-                SliceLayout::Contiguous { offset: seg_off },
-            ) = (&last.layout, &seg.layout)
-            && last_off.checked_add(last.nbytes) == Some(*seg_off)
-            && let Some(new_len) = last.nbytes.checked_add(seg.nbytes)
+                SliceLayout::Contiguous {
+                    offset: last_offset,
+                },
+                SliceLayout::Contiguous {
+                    offset: segment_offset,
+                },
+            ) = (&last.layout, &segment.layout)
+            && last_offset.checked_add(last.nbytes) == Some(*segment_offset)
+            && let Some(new_size) = last.nbytes.checked_add(segment.nbytes)
         {
-            last.nbytes = new_len;
+            last.nbytes = new_size;
             continue;
         }
-        merged.push(seg);
+        merged.push(segment);
     }
     if merged.is_empty() {
         Arc::from([FileSegment {
-            fp: fallback_fp,
+            fingerprint: fallback_fingerprint,
             layout: SliceLayout::Contiguous {
                 offset: fallback_offset,
             },
@@ -186,12 +193,12 @@ pub(super) fn coalesce_segments(
 
 fn slice_single_layout_contiguous(
     layout: &SliceLayout,
-    start_b: u64,
-    len_b: u64,
+    start_bytes: u64,
+    size_bytes: u64,
 ) -> Result<SliceLayout> {
     match layout {
         SliceLayout::Contiguous { offset } => Ok(SliceLayout::Contiguous {
-            offset: add_u64(*offset, start_b)?,
+            offset: add_u64(*offset, start_bytes)?,
         }),
         SliceLayout::Strided2D {
             offset,
@@ -199,41 +206,50 @@ fn slice_single_layout_contiguous(
             stride_bytes,
             ..
         } => {
-            if len_b == 0 {
+            if size_bytes == 0 {
                 Ok(SliceLayout::Contiguous { offset: *offset })
             } else {
-                let cb = *chunk_bytes as u64;
-                if cb == 0 || !start_b.is_multiple_of(cb) || !len_b.is_multiple_of(cb) {
+                let chunk_bytes_u64 = *chunk_bytes as u64;
+                if chunk_bytes_u64 == 0
+                    || !start_bytes.is_multiple_of(chunk_bytes_u64)
+                    || !size_bytes.is_multiple_of(chunk_bytes_u64)
+                {
                     return Err(LoaderError::InvalidArgument(
                         "cannot slice across non-contiguous strided chunk boundaries".into(),
                     ));
                 }
-                let new_off = add_u64(*offset, mul_u64(start_b / cb, *stride_bytes)?)?;
-                Ok(SliceLayout::strided_2d(
-                    new_off,
+                let new_offset = add_u64(
+                    *offset,
+                    multiply_u64(start_bytes / chunk_bytes_u64, *stride_bytes)?,
+                )?;
+                Ok(SliceLayout::build_strided_2d(
+                    new_offset,
                     *chunk_bytes,
                     *stride_bytes,
-                    to_usize(len_b / cb)?,
+                    to_usize(size_bytes / chunk_bytes_u64)?,
                 ))
             }
         }
         SliceLayout::Gather { spans } => {
-            if len_b == 0 {
+            if size_bytes == 0 {
                 Ok(SliceLayout::Contiguous {
                     offset: layout.first_offset(),
                 })
             } else {
-                let mut pos = 0u64;
-                let end_b = add_u64(start_b, len_b)?;
+                let mut position = 0u64;
+                let end_bytes = add_u64(start_bytes, size_bytes)?;
                 let mut out = Vec::new();
-                for &(sp_off, sp_len) in spans.iter() {
-                    let sp_end = add_u64(pos, sp_len as u64)?;
-                    if sp_end > start_b && pos < end_b {
-                        let lo = start_b.max(pos);
-                        let hi = end_b.min(sp_end);
-                        out.push((add_u64(sp_off, lo - pos)?, to_usize(hi - lo)?));
+                for &(span_offset, span_bytes) in spans.iter() {
+                    let span_end = add_u64(position, span_bytes as u64)?;
+                    if span_end > start_bytes && position < end_bytes {
+                        let overlap_start = start_bytes.max(position);
+                        let overlap_end = end_bytes.min(span_end);
+                        out.push((
+                            add_u64(span_offset, overlap_start - position)?,
+                            to_usize(overlap_end - overlap_start)?,
+                        ));
                     }
-                    pos = sp_end;
+                    position = span_end;
                 }
                 Ok(SliceLayout::gather(layout.first_offset(), out))
             }
@@ -242,30 +258,34 @@ fn slice_single_layout_contiguous(
 }
 
 pub(super) fn slice_segments_contiguous(
-    segs: &[FileSegment],
-    start_b: u64,
-    len_b: u64,
+    segments: &[FileSegment],
+    start_bytes: u64,
+    size_bytes: u64,
 ) -> Result<Vec<FileSegment>> {
-    if len_b == 0 {
+    if size_bytes == 0 {
         return Ok(Vec::new());
     }
-    let end_b = add_u64(start_b, len_b)?;
-    let mut pos = 0u64;
+    let end_bytes = add_u64(start_bytes, size_bytes)?;
+    let mut position = 0u64;
     let mut out = Vec::new();
-    for seg in segs {
-        let seg_end = add_u64(pos, seg.nbytes)?;
-        if seg_end > start_b && pos < end_b {
-            let lo = start_b.max(pos);
-            let hi = end_b.min(seg_end);
-            let take_b = hi - lo;
+    for segment in segments {
+        let segment_end = add_u64(position, segment.nbytes)?;
+        if segment_end > start_bytes && position < end_bytes {
+            let overlap_start = start_bytes.max(position);
+            let overlap_end = end_bytes.min(segment_end);
+            let take_bytes = overlap_end - overlap_start;
             out.push(FileSegment {
-                fp: Arc::clone(&seg.fp),
-                layout: slice_single_layout_contiguous(&seg.layout, lo - pos, take_b)?,
-                nbytes: take_b,
+                fingerprint: Arc::clone(&segment.fingerprint),
+                layout: slice_single_layout_contiguous(
+                    &segment.layout,
+                    overlap_start - position,
+                    take_bytes,
+                )?,
+                nbytes: take_bytes,
             });
         }
-        pos = seg_end;
-        if pos >= end_b {
+        position = segment_end;
+        if position >= end_bytes {
             break;
         }
     }

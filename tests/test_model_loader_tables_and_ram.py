@@ -79,7 +79,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     save_file(flat, tmp_path / "ple_model.safetensors", metadata=meta)
     opened = open_checkpoint(tmp_path / "ple_model.safetensors")
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
@@ -101,7 +101,7 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
         ref.stem.weight.nbytes + proj_bytes,
         ref.stem.weight.nbytes + 3 * proj_bytes + tables_full,
     )
-    assert all(f"layers.{i}.ple.weight" in loader.param_names for i in range(3))
+    assert all(f"layers.{i}.ple.weight" in loader.parameter_names for i in range(3))
 
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     tstats = loader.table_stats
@@ -167,7 +167,7 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
@@ -214,13 +214,13 @@ def test_model_loader_table_cache_bytes_validation_caching_and_meta(tmp_path: Pa
     # Meta device validates max_table_cache_bytes without eagerly allocating RAM or pinned staging.
     with torch.device("meta"):
         s_meta = _TwoTableModel()
-    regs_before = rt._fake_stats()["registered_regions"]
+    regs_before = rt._get_fake_stats()["registered_regions"]
     with ModelLoader(
         s_meta, idx, store=host, device="meta",
         offload_tables=(s_meta.big_tbl,), max_table_cache_bytes=512 << 20,
     ) as ldr_meta:
         assert ldr_meta.table_stats is not None and ldr_meta.table_stats.max_cached_rows == 0
-        assert rt._fake_stats()["registered_regions"] == regs_before
+        assert rt._get_fake_stats()["registered_regions"] == regs_before
         ldr_meta.close()
 
 
@@ -235,7 +235,7 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     total_budget = 10_000
@@ -293,7 +293,7 @@ def test_model_loader_offload_tables_allows_zero_strength_adapter_targets(tmp_pa
     ckpt = tmp_path / "ple_zero_strength.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
@@ -351,7 +351,7 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
     # 1. Tight RAM: 5 blocks (20 KiB total), VRAM holds 2 resident + 2 streaming slots (16 KiB),
     #    RAM holds ONLY 3 blocks (12 KiB < 20 KiB model!). Cooling resident blocks on load lets
     #    the 3 offloaded blocks evict them on Step 1 -> 0 disk reads on Steps 2..5!
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     store_tight = HostStore(
         rt, max_pinned_bytes=3 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
     )
@@ -394,7 +394,7 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
 
 def test_model_loader_auto_pinned_reserve_tables_and_all_vram_skip(tmp_path: Path) -> None:
     """Auto pinned pre-growth skips RowStore-only offload_tables and all-VRAM models."""
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     store_tbl = HostStore(
         rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
     )
@@ -436,7 +436,7 @@ def test_model_loader_model_switch_unload_cools_into_pageable_and_admits_model_b
     idx_a = SafetensorsIndex.open(tmp_path / "ma.safetensors")
     idx_b = SafetensorsIndex.open(tmp_path / "mb.safetensors")
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     store = HostStore(
         rt,
         max_pinned_bytes=4 * 4096,
@@ -476,12 +476,12 @@ def test_model_loader_model_switch_unload_cools_into_pageable_and_admits_model_b
 
 
 def test_default_ram_budgets_linux_zero_pageable() -> None:
-    """On Linux, default_ram_budgets() allocates 80% pinned and 0 pageable."""
+    """On Linux, resolve_default_ram_budgets() allocates 80% pinned and 0 pageable."""
     import sys
 
-    from piper_loader import default_ram_budgets
+    from piper_loader import resolve_default_ram_budgets
 
-    pinned, pageable = default_ram_budgets()
+    pinned, pageable = resolve_default_ram_budgets()
     assert pinned > 0
     if sys.platform == "linux":
         assert pageable == 0

@@ -40,7 +40,7 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     let mut gpu_dst2 = vec![0u8; SZ];
     // Put w_done (synced -> known complete) and w_inflight (still pending!) in pinned, cool both.
     let t_done = transfer_into(&store, w_done, &mut gpu_dst1, s, None).unwrap();
-    store.sync_ticket(t_done, None).unwrap();
+    store.synchronize_ticket(t_done, None).unwrap();
     let _t_inflight = transfer_into(&store, w_inflight, &mut gpu_dst2, s, None).unwrap();
     store.cool_entries(&[w_done, w_inflight]);
 
@@ -59,21 +59,21 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
             &[
                 CpuReadRange {
                     id: w_new1,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SZ,
                 },
                 CpuReadRange {
                     id: w_new2,
-                    src_offset: 0,
-                    dst_offset: SZ,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: SZ,
+                    size_bytes: SZ,
                 },
                 CpuReadRange {
                     id: w_new3,
-                    src_offset: 0,
-                    dst_offset: 2 * SZ,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: 2 * SZ,
+                    size_bytes: SZ,
                 },
             ],
         )
@@ -93,9 +93,9 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
             &mut one_buf,
             &[CpuReadRange {
                 id: w_new1,
-                src_offset: 0,
-                dst_offset: 0,
-                len: SZ,
+                source_offset: 0,
+                destination_offset: 0,
+                size_bytes: SZ,
             }],
         )
         .unwrap();
@@ -113,9 +113,9 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
                 &mut one_buf,
                 &[CpuReadRange {
                     id: w_climb,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SZ,
                 }],
             )
             .unwrap();
@@ -128,9 +128,9 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
             &mut one_buf,
             &[CpuReadRange {
                 id: w_climb,
-                src_offset: 0,
-                dst_offset: 0,
-                len: SZ,
+                source_offset: 0,
+                destination_offset: 0,
+                size_bytes: SZ,
             }],
         )
         .unwrap();
@@ -142,8 +142,11 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     assert_eq!(after.host_register_calls, before.host_register_calls);
     assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
     assert_eq!(after.event_queries, before.event_queries);
-    assert_eq!(after.event_syncs, before.event_syncs);
-    assert_eq!(after.stream_syncs, before.stream_syncs);
+    assert_eq!(after.event_synchronizations, before.event_synchronizations);
+    assert_eq!(
+        after.stream_synchronizations,
+        before.stream_synchronizations
+    );
     assert_eq!(after.stream_queries, before.stream_queries);
     assert_eq!(after.h2d_calls, before.h2d_calls);
     assert_eq!(after.events_created, before.events_created);
@@ -194,7 +197,7 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
             .unwrap()
     };
     assert_eq!(last_tk, 2);
-    store.sync_ticket(last_tk, None).unwrap();
+    store.synchronize_ticket(last_tk, None).unwrap();
     store.cool_entries(&[w0, w1]);
 
     let before = gpu.stats();
@@ -205,15 +208,15 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
             &[
                 CpuReadRange {
                     id: w2,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SZ,
                 },
                 CpuReadRange {
                     id: w3,
-                    src_offset: 0,
-                    dst_offset: SZ,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: SZ,
+                    size_bytes: SZ,
                 },
             ],
         )
@@ -234,15 +237,15 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
             &[
                 CpuReadRange {
                     id: w2,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SZ,
                 },
                 CpuReadRange {
                     id: w3,
-                    src_offset: 0,
-                    dst_offset: SZ,
-                    len: SZ,
+                    source_offset: 0,
+                    destination_offset: SZ,
+                    size_bytes: SZ,
                 },
             ],
         )
@@ -269,9 +272,9 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
             &mut b0,
             &[CpuReadRange {
                 id: w0,
-                src_offset: 0,
-                dst_offset: 0,
-                len: SZ,
+                source_offset: 0,
+                destination_offset: 0,
+                size_bytes: SZ,
             }],
         )
         .unwrap();
@@ -325,9 +328,9 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
                 &mut chunk_buf,
                 &[CpuReadRange {
                     id: w_big,
-                    src_offset: c * SZ,
-                    dst_offset: 0,
-                    len: SZ,
+                    source_offset: c * SZ,
+                    destination_offset: 0,
+                    size_bytes: SZ,
                 }],
             )
             .unwrap();
@@ -345,9 +348,9 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
                 &mut chunk_buf,
                 &[CpuReadRange {
                     id: w_big,
-                    src_offset: c * SZ,
-                    dst_offset: 0,
-                    len: SZ,
+                    source_offset: c * SZ,
+                    destination_offset: 0,
+                    size_bytes: SZ,
                 }],
             )
             .unwrap();
@@ -372,9 +375,9 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     let ranges: Vec<CpuReadRange> = (0..3usize)
         .map(|c| CpuReadRange {
             id: w_batched,
-            src_offset: c * SZ,
-            dst_offset: c * SZ,
-            len: SZ,
+            source_offset: c * SZ,
+            destination_offset: c * SZ,
+            size_bytes: SZ,
         })
         .collect();
     store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
@@ -425,14 +428,14 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
     .unwrap();
     let wa = store
         .register_entry(EntryBacking::File {
-            fp: fp_a,
+            fingerprint: fp_a,
             layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 3 * SZ,
         })
         .unwrap();
     let wb = store
         .register_entry(EntryBacking::File {
-            fp: fp_b,
+            fingerprint: fp_b,
             layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 3 * SZ,
         })
@@ -449,9 +452,9 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
                     &mut buf,
                     &[CpuReadRange {
                         id: eid,
-                        src_offset: c * SZ,
-                        dst_offset: 0,
-                        len: SZ,
+                        source_offset: c * SZ,
+                        destination_offset: 0,
+                        size_bytes: SZ,
                     }],
                 )
                 .unwrap();

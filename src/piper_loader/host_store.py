@@ -15,9 +15,9 @@ from ._core import MappedHostBuffer
 from .checkpoint import FileTensor, WeightSource
 
 
-def default_ram_budgets() -> tuple[int, int]:
+def resolve_default_ram_budgets() -> tuple[int, int]:
     """Return OS/cgroup/WDDM-derived `(max_pinned_bytes, max_pageable_bytes)`."""
-    return _core.default_ram_budgets()
+    return _core.resolve_default_ram_budgets()
 
 
 def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -28,30 +28,34 @@ def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().contiguous()
 
 
-def _validate_dst_tensor(dst: torch.Tensor, expected_dev: str, op: str) -> None:
-    if dst.device.type != expected_dev:
-        raise ValueError(f"{op} destination must live on {expected_dev}; got {dst.device}.")
-    if dst.requires_grad:
-        raise ValueError(f"{op} destination must not require gradients.")
-    if not dst.is_contiguous():
-        raise ValueError(f"{op} destination must be contiguous.")
+def _validate_destination_tensor(
+    destination: torch.Tensor, expected_device: str, operation: str
+) -> None:
+    if destination.device.type != expected_device:
+        raise ValueError(
+            f"{operation} destination must live on {expected_device}; got {destination.device}."
+        )
+    if destination.requires_grad:
+        raise ValueError(f"{operation} destination must not require gradients.")
+    if not destination.is_contiguous():
+        raise ValueError(f"{operation} destination must be contiguous.")
 
 
-def _tensor_to_bytes(tensor: torch.Tensor) -> bytes:
+def convert_tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
-    contig = _validate_frozen_cpu_tensor(tensor)
-    if contig.nbytes == 0:
+    contiguous = _validate_frozen_cpu_tensor(tensor)
+    if contiguous.nbytes == 0:
         return b""
-    return ctypes.string_at(int(contig.data_ptr()), int(contig.nbytes))
+    return ctypes.string_at(int(contiguous.data_ptr()), int(contiguous.nbytes))
 
 
 def resolve_device(device: torch.device | str) -> torch.device:
     """Resolve `device`, pinning unindexed `"cuda"` to the concrete current CUDA/HIP index."""
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
-        return torch.device("cuda", idx)
-    return dev
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        index = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+        return torch.device("cuda", index)
+    return resolved
 
 
 def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int | None:
@@ -64,48 +68,50 @@ def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int |
         if device < 0:
             raise ValueError(f"device index must be >= 0; got {device}.")
         return device
-    dev = resolve_device(device)
-    if dev.type == "cuda":
-        assert dev.index is not None
-        return int(dev.index)
-    if dev.type == "cpu":
+    resolved = resolve_device(device)
+    if resolved.type == "cuda":
+        assert resolved.index is not None
+        return int(resolved.index)
+    if resolved.type == "cpu":
         return None
-    raise ValueError(f"Unsupported device type for HostStore: {dev}.")
+    raise ValueError(f"Unsupported device type for HostStore: {resolved}.")
 
 
 class GpuRuntime:
-    """Runtime-loaded CUDA/ROCm backend or deterministic CPU `fake()` test runtime."""
+    """Runtime-loaded CUDA/ROCm backend or deterministic CPU `create_fake()` test runtime."""
 
     _raw: _core.GpuRuntime
 
     def __init__(self) -> None:
-        raise TypeError("Construct GpuRuntime via GpuRuntime.auto(), .cuda(), .hip(), or .fake()")
+        raise TypeError(
+            "Construct GpuRuntime via GpuRuntime.create_auto(), .create_cuda(), .create_hip(), or .create_fake()"
+        )
 
     @classmethod
     def _from_raw(cls, raw: _core.GpuRuntime) -> GpuRuntime:
-        inst = object.__new__(cls)
-        inst._raw = raw
-        return inst
+        instance = object.__new__(cls)
+        instance._raw = raw
+        return instance
 
     @classmethod
-    def auto(cls) -> GpuRuntime:
+    def create_auto(cls) -> GpuRuntime:
         if getattr(torch.version, "hip", None) is not None:
-            return cls._from_raw(_core.GpuRuntime.hip())
+            return cls._from_raw(_core.GpuRuntime.create_hip())
         if getattr(torch.version, "cuda", None) is not None:
-            return cls._from_raw(_core.GpuRuntime.cuda())
-        return cls._from_raw(_core.GpuRuntime.auto())
+            return cls._from_raw(_core.GpuRuntime.create_cuda())
+        return cls._from_raw(_core.GpuRuntime.create_auto())
 
     @classmethod
-    def cuda(cls) -> GpuRuntime:
-        return cls._from_raw(_core.GpuRuntime.cuda())
+    def create_cuda(cls) -> GpuRuntime:
+        return cls._from_raw(_core.GpuRuntime.create_cuda())
 
     @classmethod
-    def hip(cls) -> GpuRuntime:
-        return cls._from_raw(_core.GpuRuntime.hip())
+    def create_hip(cls) -> GpuRuntime:
+        return cls._from_raw(_core.GpuRuntime.create_hip())
 
     @classmethod
-    def fake(cls) -> GpuRuntime:
-        return cls._from_raw(_core.GpuRuntime.fake())
+    def create_fake(cls) -> GpuRuntime:
+        return cls._from_raw(_core.GpuRuntime.create_fake())
 
     @property
     def backend(self) -> str:
@@ -117,20 +123,20 @@ class GpuRuntime:
     def is_stream_complete(self, stream: int) -> bool:
         return self._raw.is_stream_complete(stream)
 
-    def device_synchronize(self, device_id: int) -> None:
-        self._raw.device_synchronize(device_id)
+    def synchronize_device(self, device_id: int) -> None:
+        self._raw.synchronize_device(device_id)
 
-    def device_can_access_peer(self, device_id: int, peer_device_id: int) -> bool:
-        return self._raw.device_can_access_peer(device_id, peer_device_id)
+    def can_access_peer(self, device_id: int, peer_device_id: int) -> bool:
+        return self._raw.can_access_peer(device_id, peer_device_id)
 
-    def device_enable_peer_access(self, device_id: int, peer_device_id: int) -> None:
-        self._raw.device_enable_peer_access(device_id, peer_device_id)
+    def enable_peer_access(self, device_id: int, peer_device_id: int) -> None:
+        self._raw.enable_peer_access(device_id, peer_device_id)
 
-    def alloc_mapped_host(self, size_bytes: int) -> MappedHostBuffer:
-        return self._raw.alloc_mapped_host(size_bytes)
+    def allocate_mapped_host(self, size_bytes: int) -> MappedHostBuffer:
+        return self._raw.allocate_mapped_host(size_bytes)
 
-    def _fake_stats(self) -> dict[str, int]:
-        return self._raw.fake_stats()
+    def _get_fake_stats(self) -> dict[str, int]:
+        return self._raw.get_fake_stats()
 
 
 @dataclass(frozen=True)
@@ -171,11 +177,11 @@ class HostStore:
         io_buffer_bytes: int = 4 * 1024 * 1024,
         direct_io: bool = True,
     ) -> None:
-        resolved_rt = GpuRuntime.auto() if runtime is None else runtime
-        self.runtime = resolved_rt
+        resolved_runtime = GpuRuntime.create_auto() if runtime is None else runtime
+        self.runtime = resolved_runtime
         self._direct_io = bool(direct_io)
         self._raw = _core.HostStore(
-            resolved_rt._raw,
+            resolved_runtime._raw,
             max_pinned_bytes,
             max_pageable_bytes,
             chunk_bytes,
@@ -190,12 +196,12 @@ class HostStore:
     def _register(self, source: WeightSource) -> int:
         if isinstance(source, FileTensor):
             return self._raw.register_file_tensor(source._raw)
-        contig = _validate_frozen_cpu_tensor(source)
-        return self._raw.register_cpu_ptr(int(contig.data_ptr()), int(contig.nbytes))
+        contiguous = _validate_frozen_cpu_tensor(source)
+        return self._raw.register_cpu_pointer(int(contiguous.data_ptr()), int(contiguous.nbytes))
 
     def _register_cached_file(self, source: FileTensor) -> int:
         """Deduplicate a `FileTensor` by OS identity (non-refcounted store-lifetime entry)."""
-        key = source._identity_key()
+        key = source._get_identity_key()
         with self._file_cache_lock:
             entry_id = self._file_cache.get(key)
             if entry_id is None:
@@ -210,13 +216,13 @@ class HostStore:
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
         file_fields: list[tuple[int, _core.FileTensor]] = []
-        mem_fields: list[tuple[int, bytes]] = []
-        for offset, src in fields:
-            if isinstance(src, FileTensor):
-                file_fields.append((offset, src._raw))
+        memory_fields: list[tuple[int, bytes]] = []
+        for offset, source in fields:
+            if isinstance(source, FileTensor):
+                file_fields.append((offset, source._raw))
             else:
-                mem_fields.append((offset, _tensor_to_bytes(src)))
-        return self._raw.register_packed_record(record_stride_bytes, file_fields, mem_fields)
+                memory_fields.append((offset, convert_tensor_to_bytes(source)))
+        return self._raw.register_packed_record(record_stride_bytes, file_fields, memory_fields)
 
     def _unregister(self, entry_id: int) -> None:
         """Unregister `entry_id`; production callers only unregister private non-cached IDs."""
@@ -234,7 +240,7 @@ class HostStore:
         shape: tuple[int, ...],
     ) -> torch.Tensor:
         expected = math.prod(shape) * dtype.itemsize
-        actual = self._raw.entry_bytes(entry_id)
+        actual = self._raw.get_entry_bytes(entry_id)
         if actual != expected:
             raise ValueError(
                 f"Registered entry size ({actual}B) does not match shape {shape} "
@@ -242,29 +248,29 @@ class HostStore:
             )
         with torch.inference_mode(False):
             # Zero-init so Rust `&mut [u8]` never observes uninitialized host memory.
-            out = torch.zeros(shape, dtype=dtype, device="cpu")
+            output = torch.zeros(shape, dtype=dtype, device="cpu")
         if expected > 0:
-            self._read_cpu_region((entry_id,), out, (0,))
-        return out
+            self._read_cpu_region((entry_id,), output, (0,))
+        return output
 
     def _read_cpu_region(
         self,
         entry_ids: Sequence[int],
-        dst: torch.Tensor,
-        dst_offsets: Sequence[int],
+        destination: torch.Tensor,
+        destination_offsets: Sequence[int],
     ) -> None:
-        _validate_dst_tensor(dst, "cpu", "read_cpu_region")
+        _validate_destination_tensor(destination, "cpu", "read_cpu_region")
         self._raw.read_cpu_region(
             entry_ids,
-            dst_offsets,
-            int(dst.data_ptr()),
-            int(dst.nbytes),
+            destination_offsets,
+            int(destination.data_ptr()),
+            int(destination.nbytes),
         )
 
     def _resolve_gpu_device_id(
         self,
         device: torch.device | str | int | None,
-        op: str,
+        operation: str,
     ) -> int | None:
         if device is None:
             if self.runtime.backend == "fake":
@@ -273,11 +279,13 @@ class HostStore:
         device_id = _resolve_cuda_device_index(device)
         if self.runtime.backend == "fake":
             if not isinstance(device, int) and device_id is not None:
-                raise ValueError(f"{op} cannot target CUDA/HIP device {device!r} on fake runtime.")
+                raise ValueError(
+                    f"{operation} cannot target CUDA/HIP device {device!r} on fake runtime."
+                )
             return device_id
         if device_id is None:
             raise ValueError(
-                f"{op} requires a CUDA/HIP device on {self.runtime.backend} "
+                f"{operation} requires a CUDA/HIP device on {self.runtime.backend} "
                 f"runtime; got {device!r}."
             )
         return device_id
@@ -285,7 +293,7 @@ class HostStore:
     def _transfer_batch_to_gpu(
         self,
         entry_ids: Sequence[int],
-        dst_gpu_ptrs: Sequence[int],
+        destination_gpu_pointers: Sequence[int],
         *,
         stream: int,
         device: torch.device | str | int | None = None,
@@ -293,7 +301,7 @@ class HostStore:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
             entry_ids,
-            dst_gpu_ptrs,
+            destination_gpu_pointers,
             stream,
             device_id,
         )
@@ -301,19 +309,19 @@ class HostStore:
     def _transfer_region_to_gpu(
         self,
         entry_ids: Sequence[int],
-        dst: torch.Tensor,
-        dst_offsets: Sequence[int],
+        destination: torch.Tensor,
+        destination_offsets: Sequence[int],
         *,
         stream: int,
     ) -> int:
-        expected_dev = "cpu" if self.runtime.backend == "fake" else "cuda"
-        _validate_dst_tensor(dst, expected_dev, "transfer_region_to_gpu")
-        device_id = _resolve_cuda_device_index(dst.device)
+        expected_device = "cpu" if self.runtime.backend == "fake" else "cuda"
+        _validate_destination_tensor(destination, expected_device, "transfer_region_to_gpu")
+        device_id = _resolve_cuda_device_index(destination.device)
         return self._raw.transfer_region_to_gpu(
             entry_ids,
-            dst_offsets,
-            int(dst.data_ptr()),
-            int(dst.nbytes),
+            destination_offsets,
+            int(destination.data_ptr()),
+            int(destination.nbytes),
             stream,
             device_id,
         )
@@ -326,7 +334,7 @@ class HostStore:
         if entry_ids:
             self._raw.reserve_pinned_for(entry_ids)
 
-    def _sync_ticket(
+    def _synchronize_ticket(
         self,
         ticket: int,
         *,
@@ -336,12 +344,12 @@ class HostStore:
             raise TypeError(f"ticket must be an int; got {type(ticket).__name__}.")
         if ticket < 0:
             raise ValueError(f"ticket must be >= 0; got {ticket}.")
-        device_id = self._resolve_gpu_device_id(device, "sync_ticket")
-        self._raw.sync_ticket(ticket, device_id)
+        device_id = self._resolve_gpu_device_id(device, "synchronize_ticket")
+        self._raw.synchronize_ticket(ticket, device_id)
 
-    def _new_guard(self, device: torch.device) -> _core.EntryGuard:
-        dev_id = device.index if device.type == "cuda" else None
-        return _core.EntryGuard(self._raw, dev_id)
+    def _create_guard(self, device: torch.device) -> _core.EntryGuard:
+        device_id = device.index if device.type == "cuda" else None
+        return _core.EntryGuard(self._raw, device_id)
 
     def set_budgets(
         self,
@@ -355,4 +363,4 @@ class HostStore:
 
     @property
     def stats(self) -> HostStoreStats:
-        return HostStoreStats(**self._raw.stats())
+        return HostStoreStats(**self._raw.stats)

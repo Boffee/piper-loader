@@ -34,21 +34,21 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
 
     let wa = store
         .register_entry(EntryBacking::File {
-            fp: fp.clone(),
+            fingerprint: fp.clone(),
             layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 4096,
         })
         .unwrap();
     let wb = store
         .register_entry(EntryBacking::File {
-            fp: fp.clone(),
+            fingerprint: fp.clone(),
             layout: SliceLayout::Contiguous { offset: 4096 },
             nbytes: 4096,
         })
         .unwrap();
     let wc = store
         .register_entry(EntryBacking::File {
-            fp,
+            fingerprint: fp,
             layout: SliceLayout::Contiguous { offset: 8192 },
             nbytes: 4096,
         })
@@ -406,7 +406,7 @@ fn hot_moe_expert_climbs_and_promotes_and_periodic_decay_ages_out_stale_weights(
     assert_eq!(store.stats().disk_reads, reads_before);
     assert_eq!(dst, vec![0x30; SZ]);
 
-    // 2. Saturate pinned residents `[e1, e2]` to `MAX_FREQ = 7`, then stop touching them.
+    // 2. Saturate pinned residents `[e1, e2]` to `MAX_FREQUENCY = 7`, then stop touching them.
     //    Without calling `cool_entries`, repeated reads of `e_new` trigger periodic halvings
     //    that age `[e1, e2]` down until `e_new` beats them and promotes into pinned RAM.
     for _ in 0..8 {
@@ -559,9 +559,9 @@ fn fragmented_slab_eviction_does_not_destroy_cold_entries_when_contiguous_fit_im
             &mut big_dst,
             &[CpuReadRange {
                 id: w_big,
-                src_offset: 0,
-                dst_offset: 0,
-                len: 2 * SZ,
+                source_offset: 0,
+                destination_offset: 0,
+                size_bytes: 2 * SZ,
             }],
         )
         .unwrap();

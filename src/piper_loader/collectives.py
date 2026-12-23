@@ -24,7 +24,7 @@ from piper_kernels.collectives import (
 )
 
 from . import _core
-from ._staging import current_stream_handle, device_ctx
+from ._staging import enter_device_context, get_current_stream_handle
 from .host_store import GpuRuntime
 
 CollectiveTransportSelection = Literal["auto", "p2p_push", "host_mapped"]
@@ -33,9 +33,9 @@ _I64_SIGN_BIT = 1 << 63
 _U64_MODULUS = 1 << 64
 
 
-def _u64_to_i64(ptr: int) -> int:
+def _convert_u64_to_i64(pointer: int) -> int:
     """Pack an unsigned 64-bit pointer into signed int64 without losing bit 63."""
-    return ptr - _U64_MODULUS if ptr >= _I64_SIGN_BIT else ptr
+    return pointer - _U64_MODULUS if pointer >= _I64_SIGN_BIT else pointer
 
 
 def _normalize_devices(
@@ -46,29 +46,31 @@ def _normalize_devices(
     resolved: list[torch.device] = []
     device_ids: list[int] = []
     seen_indices: set[int] = set()
-    for item in devices:
-        if isinstance(item, bool):
+    for entry in devices:
+        if isinstance(entry, bool):
             raise TypeError("device entry must be a torch.device, str, or int, got bool.")
-        if isinstance(item, int):
-            if item < 0:
-                raise ValueError(f"device index must be non-negative, got {item}.")
-            dev = torch.device("cuda", item)
+        if isinstance(entry, int):
+            if entry < 0:
+                raise ValueError(f"device index must be non-negative, got {entry}.")
+            device = torch.device("cuda", entry)
         else:
-            dev = torch.device(item)
-        if dev.type != "cuda":
-            raise ValueError(f"CollectiveGroup requires CUDA/HIP devices; got {dev}.")
-        if dev.index is None:
+            device = torch.device(entry)
+        if device.type != "cuda":
+            raise ValueError(f"CollectiveGroup requires CUDA/HIP devices; got {device}.")
+        if device.index is None:
             raise ValueError(
-                f"CollectiveGroup requires explicit device indices (e.g. 'cuda:0'); got {dev}."
+                f"CollectiveGroup requires explicit device indices (e.g. 'cuda:0'); got {device}."
             )
-        idx = int(dev.index)
-        if idx in seen_indices:
-            raise ValueError(f"Duplicate device index {idx} in CollectiveGroup devices.")
-        seen_indices.add(idx)
-        resolved.append(dev)
-        device_ids.append(idx)
+        index = int(device.index)
+        if index in seen_indices:
+            raise ValueError(f"Duplicate device index {index} in CollectiveGroup devices.")
+        seen_indices.add(index)
+        resolved.append(device)
+        device_ids.append(index)
     if len(resolved) < 2:
-        raise ValueError(f"CollectiveGroup requires at least 2 distinct GPUs; got {len(resolved)}.")
+        raise ValueError(
+            f"CollectiveGroup requires at least 2 distinct GPUs; got {len(resolved)}."
+        )
     return tuple(resolved), tuple(device_ids)
 
 
@@ -77,20 +79,26 @@ def _try_enable_full_mesh_p2p(
     device_ids: Sequence[int],
 ) -> tuple[bool, str | None]:
     """Probe and enable symmetric P2P peer access across every distinct ordered device pair."""
-    for src in device_ids:
-        for dst in device_ids:
-            if src == dst:
+    for source_device in device_ids:
+        for destination_device in device_ids:
+            if source_device == destination_device:
                 continue
-            if not runtime.device_can_access_peer(src, dst):
-                return False, f"GPU {src} cannot directly access peer GPU {dst}"
-    for src in device_ids:
-        for dst in device_ids:
-            if src == dst:
+            if not runtime.can_access_peer(source_device, destination_device):
+                return (
+                    False,
+                    f"GPU {source_device} cannot directly access peer GPU {destination_device}",
+                )
+    for source_device in device_ids:
+        for destination_device in device_ids:
+            if source_device == destination_device:
                 continue
             try:
-                runtime.device_enable_peer_access(src, dst)
-            except RuntimeError as exc:
-                return False, f"enabling P2P from GPU {src} to GPU {dst} failed: {exc}"
+                runtime.enable_peer_access(source_device, destination_device)
+            except RuntimeError as error:
+                return (
+                    False,
+                    f"enabling P2P from GPU {source_device} to GPU {destination_device} failed: {error}",
+                )
     return True, None
 
 
@@ -99,25 +107,27 @@ def _probe_capabilities(
     *,
     allow_unvalidated: bool,
 ) -> tuple[CollectiveCapabilities, ...]:
-    caps = tuple(collective_capabilities(dev) for dev in devices)
-    for dev, cap in zip(devices, caps, strict=True):
-        if not cap.supported:
-            raise ValueError(f"GPU collectives are unsupported on {dev}: {cap.reason}")
-        if not cap.default_enabled and not allow_unvalidated:
+    capabilities = tuple(collective_capabilities(device) for device in devices)
+    for device, capability in zip(devices, capabilities, strict=True):
+        if not capability.supported:
+            raise ValueError(f"GPU collectives are unsupported on {device}: {capability.reason}")
+        if not capability.default_enabled and not allow_unvalidated:
             raise ValueError(
-                f"GPU collectives on {dev} require allow_unvalidated=True: {cap.reason}"
+                f"GPU collectives on {device} require allow_unvalidated=True: {capability.reason}"
             )
-    return caps
+    return capabilities
 
 
 def _resolve_transport(
     transport: CollectiveTransportSelection,
-    caps: tuple[CollectiveCapabilities, ...],
+    capabilities: tuple[CollectiveCapabilities, ...],
     runtime: GpuRuntime,
     device_ids: tuple[int, ...],
 ) -> CollectiveTransport:
-    all_support_p2p = all("p2p_push" in cap.supported_transports for cap in caps)
-    all_support_host = all("host_mapped" in cap.supported_transports for cap in caps)
+    all_support_p2p = all("p2p_push" in capability.supported_transports for capability in capabilities)
+    all_support_host = all(
+        "host_mapped" in capability.supported_transports for capability in capabilities
+    )
 
     if transport == "p2p_push":
         if not all_support_p2p:
@@ -146,25 +156,34 @@ def _allocate_vram_buffers(
     devices: tuple[torch.device, ...],
     specs: CollectiveMailboxSpecs,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[list[int]], list[list[int]]]:
-    data_bufs: list[torch.Tensor] = []
-    flag_bufs: list[torch.Tensor] = []
-    dptrs_all: list[int] = []
-    fptrs_all: list[int] = []
+    data_buffers: list[torch.Tensor] = []
+    flag_buffers: list[torch.Tensor] = []
+    data_pointers: list[int] = []
+    flag_pointers: list[int] = []
     is_fake = runtime.backend == "fake"
-    for dev in devices:
-        data_buf = torch.empty(specs.data_bytes_per_rank, dtype=torch.uint8, device=dev)
-        flag_buf = torch.zeros(specs.flag_shape_per_rank, dtype=specs.flag_dtype, device=dev)
-        dptr = 0 if is_fake else int(data_buf.data_ptr())
-        fptr = 0 if is_fake else int(flag_buf.data_ptr())
-        if dptr % specs.alignment_bytes != 0:
-            raise RuntimeError(f"VRAM data buffer on {dev} is not {specs.alignment_bytes}-byte aligned.")
-        if fptr % specs.alignment_bytes != 0:
-            raise RuntimeError(f"VRAM flag buffer on {dev} is not {specs.alignment_bytes}-byte aligned.")
-        data_bufs.append(data_buf)
-        flag_bufs.append(flag_buf)
-        dptrs_all.append(_u64_to_i64(dptr))
-        fptrs_all.append(_u64_to_i64(fptr))
-    return data_bufs, flag_bufs, [dptrs_all for _ in devices], [fptrs_all for _ in devices]
+    for device in devices:
+        data_buffer = torch.empty(specs.data_bytes_per_rank, dtype=torch.uint8, device=device)
+        flag_buffer = torch.zeros(specs.flag_shape_per_rank, dtype=specs.flag_dtype, device=device)
+        data_pointer = 0 if is_fake else int(data_buffer.data_ptr())
+        flag_pointer = 0 if is_fake else int(flag_buffer.data_ptr())
+        if data_pointer % specs.alignment_bytes != 0:
+            raise RuntimeError(
+                f"VRAM data buffer on {device} is not {specs.alignment_bytes}-byte aligned."
+            )
+        if flag_pointer % specs.alignment_bytes != 0:
+            raise RuntimeError(
+                f"VRAM flag buffer on {device} is not {specs.alignment_bytes}-byte aligned."
+            )
+        data_buffers.append(data_buffer)
+        flag_buffers.append(flag_buffer)
+        data_pointers.append(_convert_u64_to_i64(data_pointer))
+        flag_pointers.append(_convert_u64_to_i64(flag_pointer))
+    return (
+        data_buffers,
+        flag_buffers,
+        [data_pointers for _ in devices],
+        [flag_pointers for _ in devices],
+    )
 
 
 def _allocate_mapped_host_buffers(
@@ -172,22 +191,26 @@ def _allocate_mapped_host_buffers(
     devices: tuple[torch.device, ...],
     device_ids: tuple[int, ...],
     specs: CollectiveMailboxSpecs,
-    host_data_bufs: list[_core.MappedHostBuffer],
-    host_flag_bufs: list[_core.MappedHostBuffer],
+    host_data_buffers: list[_core.MappedHostBuffer],
+    host_flag_buffers: list[_core.MappedHostBuffer],
 ) -> tuple[list[list[int]], list[list[int]]]:
     # Run cudaHostAlloc/hipHostMalloc under a participating GPU context rather than whatever
     # unrelated device (e.g. default GPU 0 or an iGPU) happens to be active on this thread.
-    with device_ctx(devices[0], enabled=runtime.backend != "fake" and torch.cuda.is_available()):
+    with enter_device_context(
+        devices[0], enabled=runtime.backend != "fake" and torch.cuda.is_available()
+    ):
         for _ in device_ids:
-            host_data_bufs.append(runtime.alloc_mapped_host(specs.data_bytes_per_rank))
-            host_flag_bufs.append(runtime.alloc_mapped_host(specs.flag_bytes_per_rank))
-    dptrs_per_rank = [
-        [_u64_to_i64(buf.device_ptr(dev_id)) for buf in host_data_bufs] for dev_id in device_ids
+            host_data_buffers.append(runtime.allocate_mapped_host(specs.data_bytes_per_rank))
+            host_flag_buffers.append(runtime.allocate_mapped_host(specs.flag_bytes_per_rank))
+    data_pointers_per_rank = [
+        [_convert_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_data_buffers]
+        for device_id in device_ids
     ]
-    fptrs_per_rank = [
-        [_u64_to_i64(buf.device_ptr(dev_id)) for buf in host_flag_bufs] for dev_id in device_ids
+    flag_pointers_per_rank = [
+        [_convert_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_flag_buffers]
+        for device_id in device_ids
     ]
-    return dptrs_per_rank, fptrs_per_rank
+    return data_pointers_per_rank, flag_pointers_per_rank
 
 
 class CollectiveGroup:
@@ -200,7 +223,7 @@ class CollectiveGroup:
     and synchronized teardown.
 
     Callers pass `group[rank]` directly to `piper_kernels.collectives.*` and fused
-    mailbox ops (`prepare_input`, `linear_projections`), followed by
+    mailbox operations (`prepare_input`, `linear_projections`), followed by
     `group.flush_stream(rank)` when submitting work on Windows WDDM.
 
     Lifecycle contract: `reset()` and `close()` are step-boundary operations.
@@ -216,33 +239,35 @@ class CollectiveGroup:
         slot_bytes: int = 256 * 1024,
         num_slots: int = 2,
         max_blocks: int = 16,
-        timeout_ns: int | None = None,
+        timeout_nanoseconds: int | None = None,
         allow_unvalidated: bool = False,
         runtime: GpuRuntime | None = None,
         warmup: bool = False,
     ) -> None:
         self._closed = True
-        self._vram_data_bufs: list[torch.Tensor] = []
-        self._vram_flag_bufs: list[torch.Tensor] = []
-        self._host_data_bufs: list[_core.MappedHostBuffer] = []
-        self._host_flag_bufs: list[_core.MappedHostBuffer] = []
+        self._vram_data_buffers: list[torch.Tensor] = []
+        self._vram_flag_buffers: list[torch.Tensor] = []
+        self._host_data_buffers: list[_core.MappedHostBuffer] = []
+        self._host_flag_buffers: list[_core.MappedHostBuffer] = []
         self._states: list[torch.Tensor] = []
         self._mailboxes: tuple[CollectiveMailbox, ...] = ()
-        self._guard: _core.DeviceSyncGuard | None = None
+        self._guard: _core.DeviceSynchronizeGuard | None = None
 
         if transport not in ("auto", "p2p_push", "host_mapped"):
             raise ValueError(
                 f"transport must be 'auto', 'p2p_push', or 'host_mapped'; got {transport!r}."
             )
         if not isinstance(allow_unvalidated, bool):
-            raise TypeError(f"allow_unvalidated must be bool, got {type(allow_unvalidated).__name__}.")
+            raise TypeError(
+                f"allow_unvalidated must be bool, got {type(allow_unvalidated).__name__}."
+            )
 
         self._devices, self._device_ids = _normalize_devices(devices)
         self._capabilities = _probe_capabilities(self._devices, allow_unvalidated=allow_unvalidated)
         self._requires_host_stream_flush = any(
-            cap.requires_host_stream_flush for cap in self._capabilities
+            capability.requires_host_stream_flush for capability in self._capabilities
         )
-        self._runtime = GpuRuntime.auto() if runtime is None else runtime
+        self._runtime = GpuRuntime.create_auto() if runtime is None else runtime
 
         resolved_transport = _resolve_transport(
             transport, self._capabilities, self._runtime, self._device_ids
@@ -259,38 +284,42 @@ class CollectiveGroup:
             with torch.inference_mode(False):
                 if resolved_transport == "p2p_push":
                     (
-                        self._vram_data_bufs,
-                        self._vram_flag_bufs,
-                        dptrs_per_rank,
-                        fptrs_per_rank,
+                        self._vram_data_buffers,
+                        self._vram_flag_buffers,
+                        data_pointers_per_rank,
+                        flag_pointers_per_rank,
                     ) = _allocate_vram_buffers(self._runtime, self._devices, self._specs)
                 else:
-                    dptrs_per_rank, fptrs_per_rank = _allocate_mapped_host_buffers(
+                    data_pointers_per_rank, flag_pointers_per_rank = _allocate_mapped_host_buffers(
                         self._runtime,
                         self._devices,
                         self._device_ids,
                         self._specs,
-                        self._host_data_bufs,
-                        self._host_flag_bufs,
+                        self._host_data_buffers,
+                        self._host_flag_buffers,
                     )
 
                 mailboxes: list[CollectiveMailbox] = []
-                for rank, dev in enumerate(self._devices):
+                for rank, device in enumerate(self._devices):
                     state = torch.zeros(
-                        self._specs.state_shape, dtype=self._specs.state_dtype, device=dev
+                        self._specs.state_shape, dtype=self._specs.state_dtype, device=device
                     )
-                    data_ptrs = torch.tensor(dptrs_per_rank[rank], dtype=torch.int64).to(device=dev)
-                    flag_ptrs = torch.tensor(fptrs_per_rank[rank], dtype=torch.int64).to(device=dev)
+                    data_pointers = torch.tensor(
+                        data_pointers_per_rank[rank], dtype=torch.int64
+                    ).to(device=device)
+                    flag_pointers = torch.tensor(
+                        flag_pointers_per_rank[rank], dtype=torch.int64
+                    ).to(device=device)
                     self._states.append(state)
                     mailboxes.append(
                         CollectiveMailbox(
                             rank=rank,
-                            device=dev,
-                            data_ptrs=data_ptrs,
-                            flag_ptrs=flag_ptrs,
+                            device=device,
+                            data_ptrs=data_pointers,
+                            flag_ptrs=flag_pointers,
                             state=state,
                             specs=self._specs,
-                            timeout_ns=timeout_ns,
+                            timeout_ns=timeout_nanoseconds,
                             allow_unvalidated=allow_unvalidated,
                         )
                     )
@@ -301,14 +330,14 @@ class CollectiveGroup:
             self._synchronize_all_devices()
             if warmup:
                 self.warmup()
-            self._guard = _core.DeviceSyncGuard(
+            self._guard = _core.DeviceSynchronizeGuard(
                 self._runtime._raw,
                 list(self._device_ids),
                 [
-                    *self._host_data_bufs,
-                    *self._host_flag_bufs,
-                    *self._vram_data_bufs,
-                    *self._vram_flag_bufs,
+                    *self._host_data_buffers,
+                    *self._host_flag_buffers,
+                    *self._vram_data_buffers,
+                    *self._vram_flag_buffers,
                     *self._states,
                     *self._mailboxes,
                 ],
@@ -358,7 +387,7 @@ class CollectiveGroup:
         return len(self._devices)
 
     def __getitem__(self, rank: int) -> CollectiveMailbox:
-        return self.mailbox(rank)
+        return self.get_mailbox(rank)
 
     def __iter__(self) -> Iterator[CollectiveMailbox]:
         return iter(self.mailboxes)
@@ -369,10 +398,11 @@ class CollectiveGroup:
 
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
     ) -> None:
+        del exception_type, exception, traceback
         self.close()
 
     def _require_open(self) -> None:
@@ -381,30 +411,30 @@ class CollectiveGroup:
 
     def _synchronize_all_devices(self) -> None:
         first_error: BaseException | None = None
-        for dev_id in self._device_ids:
+        for device_id in self._device_ids:
             try:
-                self._runtime.device_synchronize(dev_id)
-            except BaseException as exc:
+                self._runtime.synchronize_device(device_id)
+            except BaseException as error:
                 if first_error is None:
-                    first_error = exc
+                    first_error = error
         if first_error is not None:
             raise first_error
 
     def _clear_handles(self) -> None:
-        self._vram_data_bufs.clear()
-        self._vram_flag_bufs.clear()
+        self._vram_data_buffers.clear()
+        self._vram_flag_buffers.clear()
         self._states.clear()
         self._mailboxes = ()
 
     def _release_host_buffers(self) -> None:
-        bufs = (*self._host_data_bufs, *self._host_flag_bufs)
-        self._host_data_bufs.clear()
-        self._host_flag_bufs.clear()
-        for buf in bufs:
+        buffers = (*self._host_data_buffers, *self._host_flag_buffers)
+        self._host_data_buffers.clear()
+        self._host_flag_buffers.clear()
+        for buffer in buffers:
             with suppress(RuntimeError):
-                buf.close()
+                buffer.close()
 
-    def mailbox(self, rank: int) -> CollectiveMailbox:
+    def get_mailbox(self, rank: int) -> CollectiveMailbox:
         """Return the validated :class:`CollectiveMailbox` for `rank`."""
         self._require_open()
         if isinstance(rank, bool) or not isinstance(rank, int):
@@ -415,38 +445,40 @@ class CollectiveGroup:
 
     def warmup_only(self, rank: int) -> AbstractContextManager[None]:
         """Context manager compiling fused/mailbox Triton kernels on `rank` without launching."""
-        return self.mailbox(rank).warmup_only()
+        return self.get_mailbox(rank).warmup_only()
 
     def warmup(
         self,
-        ops: Sequence[CollectiveOp] | Literal["all"] = "all",
+        operations: Sequence[CollectiveOp] | Literal["all"] = "all",
         *,
         dtypes: Sequence[torch.dtype] = (torch.bfloat16,),
         include_unaligned: bool = False,
     ) -> None:
-        """Precompile plain collective Triton modules on all ranks and sync all devices."""
+        """Precompile plain collective Triton modules on all ranks and synchronize all devices."""
         self._require_open()
-        for mb in self._mailboxes:
-            mb.warmup(ops=ops, dtypes=dtypes, include_unaligned=include_unaligned)
+        for mailbox in self._mailboxes:
+            mailbox.warmup(ops=operations, dtypes=dtypes, include_unaligned=include_unaligned)
         self._synchronize_all_devices()
 
     def flush_stream(self, rank: int, stream: int | None = None) -> None:
         """Submit queued GPU commands on Windows WDDM (no-op on Linux or during graph capture)."""
-        dev = self.mailbox(rank).device
+        device = self.get_mailbox(rank).device
         if not self._requires_host_stream_flush:
             return
         # Switch active device so stream 0 (default stream) always queries `rank`'s GPU.
-        with device_ctx(dev, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()):
-            handle = current_stream_handle(dev) if stream is None else int(stream)
+        with enter_device_context(
+            device, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()
+        ):
+            handle = get_current_stream_handle(device) if stream is None else int(stream)
             if not self._runtime.is_stream_capturing(handle):
                 self._runtime.is_stream_complete(handle)
 
-    def poisoned_ranks(self) -> tuple[int, ...]:
+    def read_poisoned_ranks(self) -> tuple[int, ...]:
         """Synchronize all ranks and return indices whose timeout poison latch is nonzero."""
         self._require_open()
         self._synchronize_all_devices()
         return tuple(
-            rank for rank, mb in enumerate(self._mailboxes) if int(mb.status.item()) != 0
+            rank for rank, mailbox in enumerate(self._mailboxes) if int(mailbox.status.item()) != 0
         )
 
     def reset(self) -> None:
@@ -460,10 +492,10 @@ class CollectiveGroup:
         with torch.inference_mode(False):
             for state in self._states:
                 state.zero_()
-            for flag_buf in self._vram_flag_bufs:
-                flag_buf.zero_()
-        for host_flag_buf in self._host_flag_bufs:
-            host_flag_buf.zero()
+            for flag_buffer in self._vram_flag_buffers:
+                flag_buffer.zero_()
+        for host_flag_buffer in self._host_flag_buffers:
+            host_flag_buffer.zero()
         self._synchronize_all_devices()
 
     def close(self) -> None:

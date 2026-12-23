@@ -78,7 +78,7 @@ abbreviations (only cross-language universal terms belong in the dictionaries).
   - `segment`: sub-tensor transfer piece when streaming a large tensor through `HostMailbox`
   - `pinned` = CPU page-locked RAM only; `resident` = GPU VRAM only (never use `pinned` for GPU residency)
 - **Conventions:**
-  - `max_*` upper bounds/budgets (`max_vram_bytes`, `max_table_cache_bytes`, `max_slab_bytes`, `max_cache_bytes`), `num_*` instantaneous gauge counts, bare plurals for monotonic counters (`hits`, `misses`, `disk_reads`) and ID collections, `*_bytes` byte sizes, `*_ptr` raw pointers/device addresses, `is_*` boolean predicates (`is_loaded`, `is_closed`, `is_stream_complete`).
+  - `max_*` upper bounds/budgets (`max_vram_bytes`, `max_table_cache_bytes`, `max_slab_bytes`, `max_cache_bytes`), `num_*` instantaneous gauge counts, bare plurals for monotonic counters (`hits`, `misses`, `disk_reads`) and ID collections, `*_bytes` byte sizes, `*_pointer` raw pointers/device addresses, `is_*` boolean predicates (`is_loaded`, `is_closed`, `is_stream_complete`).
   - Execution verbs: `use_*` context manager, `stream_*` iterator, `lookup_*` direct return; stateful resources (`ModelLoader`, `StateCache`, `CollectiveGroup`, `MappedHostBuffer`) expose `close()` and `is_closed`, and resource context managers (`ModelLoader`, `StateCache`, `CollectiveGroup`) close on `__exit__`.
   - Leading `_` on internal modules (`_*.py`) and module-private helpers (package-internal exports from `_*.py` stay unprefixed).
 

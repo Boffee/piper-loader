@@ -75,59 +75,62 @@ pub(crate) fn advise_random(file: &File) {
 }
 
 #[cfg(unix)]
-fn pread_once(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
+fn read_positional_once(file: &File, offset: u64, destination: &mut [u8]) -> Result<usize> {
     use std::os::unix::fs::FileExt;
     loop {
-        match file.read_at(dst, offset) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+        match file.read_at(destination, offset) {
+            Ok(bytes_read) => return Ok(bytes_read),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
 #[cfg(windows)]
-fn pread_once(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
+fn read_positional_once(file: &File, offset: u64, destination: &mut [u8]) -> Result<usize> {
     use std::os::windows::fs::FileExt;
     loop {
-        match file.seek_read(dst, offset) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+        match file.seek_read(destination, offset) {
+            Ok(bytes_read) => return Ok(bytes_read),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn pread_some(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
+fn read_positional_some(file: &File, offset: u64, destination: &mut [u8]) -> Result<usize> {
     let mut total = 0usize;
-    while total < dst.len() {
-        let n = pread_once(file, offset + total as u64, &mut dst[total..])?;
-        if n == 0 {
+    while total < destination.len() {
+        let bytes_read =
+            read_positional_once(file, offset + total as u64, &mut destination[total..])?;
+        if bytes_read == 0 {
             break;
         }
-        total += n;
+        total += bytes_read;
     }
     Ok(total)
 }
 
 /// Positional read loop safe for `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` where
-/// reading past an unaligned EOF returns a short unaligned tail (`< dst.len()`).
+/// reading past an unaligned EOF returns a short unaligned tail (`< destination.len()`).
 /// Issuing a second read at that unaligned offset/pointer would fail with
 /// `EINVAL` / `ERROR_INVALID_PARAMETER`, so stop at EOF or any unaligned boundary.
-pub(crate) fn pread_direct_some(
+pub(crate) fn read_direct_some(
     file: &File,
-    file_len: u64,
+    file_bytes: u64,
     offset: u64,
-    dst: &mut [u8],
+    destination: &mut [u8],
 ) -> Result<usize> {
     let mut total = 0usize;
-    while total < dst.len() {
-        let n = pread_once(file, offset + total as u64, &mut dst[total..])?;
-        if n == 0 {
+    while total < destination.len() {
+        let bytes_read =
+            read_positional_once(file, offset + total as u64, &mut destination[total..])?;
+        if bytes_read == 0 {
             break;
         }
-        total += n;
-        if offset.saturating_add(total as u64) >= file_len || (total & (DIRECT_ALIGNMENT - 1)) != 0
+        total += bytes_read;
+        if offset.saturating_add(total as u64) >= file_bytes
+            || (total & (DIRECT_ALIGNMENT - 1)) != 0
         {
             break;
         }
@@ -135,12 +138,19 @@ pub(crate) fn pread_direct_some(
     Ok(total)
 }
 
-pub(crate) fn pread_exact(file: &File, offset: u64, dst: &mut [u8]) -> Result<()> {
-    let got = pread_some(file, offset, dst)?;
-    if got != dst.len() {
+pub(crate) fn read_positional_exact(
+    file: &File,
+    offset: u64,
+    destination: &mut [u8],
+) -> Result<()> {
+    let bytes_read = read_positional_some(file, offset, destination)?;
+    if bytes_read != destination.len() {
         return Err(LoaderError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            format!("short positional read: got {got}, expected {}", dst.len()),
+            format!(
+                "short positional read: got {bytes_read}, expected {}",
+                destination.len()
+            ),
         )));
     }
     Ok(())

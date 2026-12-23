@@ -12,7 +12,7 @@ import torch
 
 from . import _core
 from ._packing import require_int as _require_int
-from ._packing import require_nonneg_int as _require_nonneg_int
+from ._packing import require_nonnegative_int as _require_nonnegative_int
 
 # Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
 # Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
@@ -39,23 +39,23 @@ _DTYPE_BY_NAME: Mapping[str, torch.dtype] = MappingProxyType(
 )
 
 
-def _torch_dtype_from_name(name: str) -> torch.dtype:
-    """Resolve a canonical Rust `DType::torch_name()` into a `torch.dtype`."""
+def _resolve_torch_dtype(name: str) -> torch.dtype:
+    """Resolve a canonical Rust `DType::to_torch_name()` into a `torch.dtype`."""
     try:
         return _DTYPE_BY_NAME[name]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported torch dtype name: {name!r}") from exc
+    except KeyError as error:
+        raise ValueError(f"Unsupported torch dtype name: {name!r}") from error
 
 
 def normalize_dim(dim: int, ndim: int) -> int:
-    d = _require_int(dim, "dim")
+    normalized = _require_int(dim, "dim")
     if ndim == 0:
         raise ValueError("Cannot slice a 0-D scalar tensor.")
-    if d < -ndim or d >= ndim:
+    if normalized < -ndim or normalized >= ndim:
         raise ValueError(
-            f"Dimension out of range (expected to be in range of [-{ndim}, {ndim - 1}], got {d})."
+            f"Dimension out of range (expected to be in range of [-{ndim}, {ndim - 1}], got {normalized})."
         )
-    return d + ndim if d < 0 else d
+    return normalized + ndim if normalized < 0 else normalized
 
 
 def resolve_split_sizes(sizes: int | Sequence[int], dim_size: int) -> list[int]:
@@ -64,43 +64,47 @@ def resolve_split_sizes(sizes: int | Sequence[int], dim_size: int) -> list[int]:
             raise ValueError(f"split size must be > 0; got {sizes}.")
         if dim_size == 0:
             return [0]
-        full, rem = divmod(dim_size, sizes)
-        return [sizes] * full + ([rem] if rem else [])
+        full, remaining = divmod(dim_size, sizes)
+        return [sizes] * full + ([remaining] if remaining else [])
     if isinstance(sizes, Sequence) and not isinstance(sizes, (str, bytes)):
-        return [_require_nonneg_int(s, "split size") for s in sizes]
+        return [_require_nonnegative_int(size, "split size") for size in sizes]
     raise TypeError(f"split sizes must be an int or sequence of ints; got {type(sizes).__name__}.")
 
 
-def validate_nonempty_seq(
-    items: object,
+def validate_nonempty_sequence(
+    values: object,
     expected_type: type | tuple[type, ...],
     *,
-    op: str,
+    operation: str,
     type_label: str,
     entry_label: str | None = None,
 ) -> None:
-    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence) or not items:
-        raise ValueError(f"{op}() expects a non-empty sequence of {type_label}.")
-    elabel = type_label if entry_label is None else entry_label
-    for idx, item in enumerate(items):
-        if not isinstance(item, expected_type):
-            raise TypeError(f"{op}() entry {idx} must be a {elabel}; got {type(item).__name__}.")
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
+        raise ValueError(f"{operation}() expects a non-empty sequence of {type_label}.")
+    resolved_label = type_label if entry_label is None else entry_label
+    for index, entry in enumerate(values):
+        if not isinstance(entry, expected_type):
+            raise TypeError(
+                f"{operation}() entry {index} must be a {resolved_label}; got {type(entry).__name__}."
+            )
 
 
-def _bytes_to_cpu_tensor(raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+def _copy_bytes_to_cpu_tensor(
+    raw: bytes, *, dtype: torch.dtype, shape: tuple[int, ...]
+) -> torch.Tensor:
     """Convert raw little-endian bytes into a fresh resizable CPU tensor (1-copy)."""
     if not isinstance(raw, bytes):
-        raise TypeError(f"_bytes_to_cpu_tensor expects bytes; got {type(raw).__name__}.")
+        raise TypeError(f"_copy_bytes_to_cpu_tensor expects bytes; got {type(raw).__name__}.")
     expected = math.prod(shape) * dtype.itemsize
     if len(raw) != expected:
         raise ValueError(
             f"Raw buffer size ({len(raw)}B) does not match shape {shape} and dtype {dtype} ({expected}B)."
         )
     with torch.inference_mode(False):
-        out = torch.empty(shape, dtype=dtype, device="cpu")
+        output = torch.empty(shape, dtype=dtype, device="cpu")
     if expected > 0:
-        ctypes.memmove(int(out.data_ptr()), raw, expected)
-    return out
+        ctypes.memmove(int(output.data_ptr()), raw, expected)
+    return output
 
 
 class FileTensor:
@@ -113,9 +117,9 @@ class FileTensor:
 
     @classmethod
     def _create(cls, raw: _core.FileTensor) -> FileTensor:
-        inst = object.__new__(cls)
-        inst._raw = raw
-        return inst
+        instance = object.__new__(cls)
+        instance._raw = raw
+        return instance
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, FileTensor):
@@ -128,8 +132,8 @@ class FileTensor:
     def __repr__(self) -> str:
         return f"FileTensor(shape={self.shape}, dtype={self.dtype}, nbytes={self.nbytes})"
 
-    def _identity_key(self) -> _core.FileTensorIdentity:
-        return self._raw.identity()
+    def _get_identity_key(self) -> _core.FileTensorIdentity:
+        return self._raw.identity
 
     @property
     def files(self) -> tuple[Path, ...]:
@@ -150,7 +154,7 @@ class FileTensor:
 
     @property
     def dtype(self) -> torch.dtype:
-        return _torch_dtype_from_name(self._raw.dtype)
+        return _resolve_torch_dtype(self._raw.dtype)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -161,32 +165,36 @@ class FileTensor:
         return self._raw.ndim
 
     def numel(self) -> int:
-        return self._raw.numel()
+        return self._raw.num_elements
 
     @classmethod
     def cat(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
         """Zero-read concatenation of :class:`FileTensor`s along ``dim=0`` (across shards/files)."""
-        validate_nonempty_seq(tensors, FileTensor, op="FileTensor.cat", type_label="FileTensor")
-        d = _require_int(dim, "dim")
-        return cls._create(_core.FileTensor.cat([t._raw for t in tensors], d))
+        validate_nonempty_sequence(
+            tensors, FileTensor, operation="FileTensor.cat", type_label="FileTensor"
+        )
+        normalized_dim = _require_int(dim, "dim")
+        return cls._create(_core.FileTensor.cat([tensor._raw for tensor in tensors], normalized_dim))
 
     @classmethod
     def stack(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
         """Zero-read stacking of matching :class:`FileTensor`s along a new leading ``dim=0``."""
-        validate_nonempty_seq(tensors, FileTensor, op="FileTensor.stack", type_label="FileTensor")
+        validate_nonempty_sequence(
+            tensors, FileTensor, operation="FileTensor.stack", type_label="FileTensor"
+        )
         first = tensors[0]
         if normalize_dim(dim, first.ndim + 1) != 0:
             raise ValueError(f"FileTensor.stack() only supports dim=0; got dim={dim}.")
-        for idx, t in enumerate(tensors[1:], start=1):
-            if t.shape != first.shape:
+        for index, tensor in enumerate(tensors[1:], start=1):
+            if tensor.shape != first.shape:
                 raise ValueError(
-                    f"FileTensor.stack() entry {idx} shape {t.shape} != entry 0 shape {first.shape}."
+                    f"FileTensor.stack() entry {index} shape {tensor.shape} != entry 0 shape {first.shape}."
                 )
-            if t.dtype is not first.dtype:
+            if tensor.dtype is not first.dtype:
                 raise ValueError(
-                    f"FileTensor.stack() entry {idx} dtype {t.dtype} != entry 0 dtype {first.dtype}."
+                    f"FileTensor.stack() entry {index} dtype {tensor.dtype} != entry 0 dtype {first.dtype}."
                 )
-        return cls.cat([t.reshape((1, *t.shape)) for t in tensors], dim=0)
+        return cls.cat([tensor.reshape((1, *tensor.shape)) for tensor in tensors], dim=0)
 
     def reshape(self, *shape: int | Sequence[int]) -> FileTensor:
         """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
@@ -201,30 +209,33 @@ class FileTensor:
             and isinstance(shape[0], Sequence)
             and not isinstance(shape[0], (str, bytes))
         ):
-            dims = [_require_int(d, "shape dim") for d in shape[0]]
+            dims = [_require_int(dim, "shape dim") for dim in shape[0]]
         else:
-            dims = [_require_int(d, "shape dim") for d in shape]
+            dims = [_require_int(dim, "shape dim") for dim in shape]
         return FileTensor._create(self._raw.reshape(dims))
 
     def narrow(self, dim: int, start: int, length: int) -> FileTensor:
         """Zero-read slice along ``dim`` (supports ``dim=0``, ``dim=1``, and negative dims)."""
-        d = _require_int(dim, "dim")
-        s = _require_nonneg_int(start, "start")
-        ln = _require_nonneg_int(length, "length")
-        return FileTensor._create(self._raw.narrow(d, s, ln))
+        normalized_dim = _require_int(dim, "dim")
+        normalized_start = _require_nonnegative_int(start, "start")
+        normalized_length = _require_nonnegative_int(length, "length")
+        return FileTensor._create(
+            self._raw.narrow(normalized_dim, normalized_start, normalized_length)
+        )
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileTensor, ...]:
         """Split along ``dim`` into :class:`FileTensor` parts (section sizes or chunk size)."""
-        norm_dim = normalize_dim(dim, self.ndim)
-        resolved = resolve_split_sizes(sizes, self.shape[norm_dim])
-        return tuple(FileTensor._create(t) for t in self._raw.split(resolved, norm_dim))
+        normalized_dim = normalize_dim(dim, self.ndim)
+        resolved = resolve_split_sizes(sizes, self.shape[normalized_dim])
+        return tuple(FileTensor._create(part) for part in self._raw.split(resolved, normalized_dim))
 
     def unbind(self, dim: int = 0) -> tuple[FileTensor, ...]:
         """Zero-read unbind along ``dim`` (removes ``dim``, matching ``torch.Tensor.unbind``)."""
-        norm_dim = normalize_dim(dim, self.ndim)
-        out_shape = (*self.shape[:norm_dim], *self.shape[norm_dim + 1 :])
+        normalized_dim = normalize_dim(dim, self.ndim)
+        output_shape = (*self.shape[:normalized_dim], *self.shape[normalized_dim + 1 :])
         return tuple(
-            self.narrow(norm_dim, idx, 1).reshape(out_shape) for idx in range(self.shape[norm_dim])
+            self.narrow(normalized_dim, index, 1).reshape(output_shape)
+            for index in range(self.shape[normalized_dim])
         )
 
     def read_bytes(self, *, max_bytes: int | None = None) -> bytes:
@@ -232,14 +243,14 @@ class FileTensor:
         limit = (
             None
             if max_bytes is None
-            else min(_require_nonneg_int(max_bytes, "max_bytes"), (1 << 64) - 1)
+            else min(_require_nonnegative_int(max_bytes, "max_bytes"), (1 << 64) - 1)
         )
         return self._raw.read_bytes(limit)
 
     def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
         """Read exact bytes from disk into a fresh resizable CPU tensor."""
         raw = self.read_bytes(max_bytes=max_bytes)
-        return _bytes_to_cpu_tensor(raw, dtype=self.dtype, shape=self.shape)
+        return _copy_bytes_to_cpu_tensor(raw, dtype=self.dtype, shape=self.shape)
 
 
 class SafetensorsIndex:
@@ -252,9 +263,9 @@ class SafetensorsIndex:
 
     @classmethod
     def _from_raw(cls, raw: _core.SafetensorsIndex) -> SafetensorsIndex:
-        inst = object.__new__(cls)
-        inst._raw = raw
-        return inst
+        instance = object.__new__(cls)
+        instance._raw = raw
+        return instance
 
     @classmethod
     def open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex:
@@ -267,52 +278,54 @@ class SafetensorsIndex:
         return isinstance(key, str) and self._raw.get(key) is not None
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._raw.keys())
+        return iter(self._raw.list_keys())
 
     def keys(self) -> list[str]:
-        return self._raw.keys()
+        return self._raw.list_keys()
 
     def values(self) -> list[FileTensor]:
-        return [self[k] for k in self]
+        return [self[key] for key in self]
 
     def items(self) -> list[tuple[str, FileTensor]]:
-        return [(k, self[k]) for k in self]
+        return [(key, self[key]) for key in self]
 
+    @property
     def metadata(self) -> dict[str, str]:
-        return self._raw.metadata()
+        return self._raw.metadata
 
+    @property
     def shard_metadata(self) -> dict[Path, dict[str, str]]:
         """Return per-shard ``__metadata__`` keyed by each shard's :class:`Path` in shard order."""
-        return dict(self._raw.shard_metadata())
+        return dict(self._raw.shard_metadata)
 
     def __getitem__(self, key: str) -> FileTensor:
-        ft = self._raw.get(key)
-        if ft is None:
+        file_tensor = self._raw.get(key)
+        if file_tensor is None:
             raise KeyError(key)
-        return FileTensor._create(ft)
+        return FileTensor._create(file_tensor)
 
     def get(self, key: str) -> FileTensor | None:
-        ft = self._raw.get(key)
-        return None if ft is None else FileTensor._create(ft)
+        file_tensor = self._raw.get(key)
+        return None if file_tensor is None else FileTensor._create(file_tensor)
 
 
 WeightSource = torch.Tensor | FileTensor
 
 
-def read_bounded_cpu_slot(
-    src: WeightSource,
+def read_limited_cpu_slot(
+    source: WeightSource,
     label: str,
     *,
     require_frozen_cpu: bool = False,
 ) -> torch.Tensor:
     """Read a host metadata slot enforcing `MAX_CPU_VALIDATED_SLOT_BYTES`."""
-    if src.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
+    if source.nbytes > MAX_CPU_VALIDATED_SLOT_BYTES:
         raise ValueError(
-            f"Quantized metadata slot {label!r} byte size ({src.nbytes}) exceeds "
+            f"Quantized metadata slot {label!r} byte size ({source.nbytes}) exceeds "
             f"max_bytes limit ({MAX_CPU_VALIDATED_SLOT_BYTES})."
         )
-    if isinstance(src, FileTensor):
-        return src.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
-    if require_frozen_cpu and (src.device.type != "cpu" or src.requires_grad):
+    if isinstance(source, FileTensor):
+        return source.read_cpu(max_bytes=MAX_CPU_VALIDATED_SLOT_BYTES)
+    if require_frozen_cpu and (source.device.type != "cpu" or source.requires_grad):
         raise ValueError(f"Host tensor {label!r} must be a frozen CPU tensor.")
-    return src.detach().to("cpu").contiguous()
+    return source.detach().to("cpu").contiguous()
