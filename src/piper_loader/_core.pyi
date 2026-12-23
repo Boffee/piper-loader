@@ -255,7 +255,7 @@ class MailboxStager:
         tag: int,
         fetch_entries: Sequence[int],
         evict_entries: Sequence[int],
-        promoted_mask: tuple[int, int, int, int],
+        promoted_flags: Sequence[int],
         slab_copy_bytes: Sequence[int],
         fetch_destination_pointers: Sequence[Sequence[int]],
         evict_source_pointers: Sequence[Sequence[int]],

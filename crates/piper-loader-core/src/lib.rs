@@ -18,12 +18,8 @@ pub use gpu_ffi::{
 pub use host_memory::resolve_default_ram_budgets;
 pub use host_store::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
-    HostStateMap, HostStore, HostStoreConfig, HostStoreStats, MAILBOX_ALIGNMENT,
-    MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FETCH_ENTRIES,
-    MAILBOX_OFFSET_FLAGS, MAILBOX_OFFSET_FREE_GENERATION, MAILBOX_OFFSET_NUM_EVICT,
-    MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_PROMOTED_MASK,
-    MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, MailboxConfig,
-    MailboxStager, MailboxTargetSpec, PackedField, PackedFieldSource, compute_mailbox_slot_layout,
+    HostStateMap, HostStore, HostStoreConfig, HostStoreStats, MailboxConfig, MailboxStager,
+    MailboxTargetSpec, PackedField, PackedFieldSource,
 };
 pub use row_cache::RowCacheStats;
 pub use row_store::{RowStore, RowStoreConfig, RowStoreStats};

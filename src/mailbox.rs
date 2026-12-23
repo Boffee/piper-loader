@@ -244,7 +244,7 @@ impl PyMailboxStager {
         tag: i32,
         fetch_entries: Vec<i32>,
         evict_entries: Vec<i32>,
-        promoted_mask: (u64, u64, u64, u64),
+        promoted_flags: Vec<u8>,
         slab_copy_bytes: Vec<usize>,
         fetch_destination_pointers: Vec<Vec<usize>>,
         evict_source_pointers: Vec<Vec<usize>>,
@@ -266,12 +266,6 @@ impl PyMailboxStager {
             }
         }
         let stager = Arc::clone(&self.inner);
-        let mask = [
-            promoted_mask.0,
-            promoted_mask.1,
-            promoted_mask.2,
-            promoted_mask.3,
-        ];
         // SAFETY: Validated non-wrapping CPU pointers on `FakeGpuRuntime`; caller keeps
         // destination/source buffers alive across this synchronous call.
         py.detach(move || unsafe {
@@ -279,7 +273,7 @@ impl PyMailboxStager {
                 tag,
                 &fetch_entries,
                 &evict_entries,
-                mask,
+                &promoted_flags,
                 &slab_copy_bytes,
                 &fetch_destination_pointers,
                 &evict_source_pointers,

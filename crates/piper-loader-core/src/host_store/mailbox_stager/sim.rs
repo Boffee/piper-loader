@@ -8,12 +8,60 @@ use super::MailboxStager;
 use super::wire::{
     MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FETCH_ENTRIES,
     MAILBOX_OFFSET_FLAGS, MAILBOX_OFFSET_FREE_GENERATION, MAILBOX_OFFSET_NUM_EVICT,
-    MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_PROMOTED_MASK,
-    MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG,
+    MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_REQUEST_SEQUENCE,
+    MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, SlotView,
 };
 use super::worker::TargetKind;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::GpuBackendKind;
+
+/// Write Cacheline 0 metadata plus `fetch_entries`, `promoted_flags`, and `evict_entries`.
+///
+/// # Safety
+/// Caller guarantees exclusive ownership of `slot` until `request_sequence` Release,
+/// `fetch_entries.len() <= slot.max_entries`, `evict_entries.len() <= slot.max_entries`,
+/// and `promoted_flags.is_empty() || promoted_flags.len() == fetch_entries.len()`.
+unsafe fn write_simulation_request(
+    slot: SlotView,
+    tag: i32,
+    num_slabs: usize,
+    fetch_entries: &[i32],
+    evict_entries: &[i32],
+    promoted_flags: &[u8],
+) {
+    // SAFETY: Caller guarantees exclusive ownership of `slot` until `request_sequence` Release.
+    unsafe {
+        *((slot.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = fetch_entries.len() as i32;
+        *((slot.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = evict_entries.len() as i32;
+        *((slot.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = num_slabs as i32;
+        *((slot.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
+        *((slot.base + MAILBOX_OFFSET_FLAGS) as *mut i32) = 0;
+        if !fetch_entries.is_empty() {
+            std::ptr::copy_nonoverlapping(
+                fetch_entries.as_ptr(),
+                (slot.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32,
+                fetch_entries.len(),
+            );
+            let flags_destination = (slot.base + slot.offset_promoted_flags) as *mut u8;
+            if promoted_flags.is_empty() {
+                std::ptr::write_bytes(flags_destination, 0, fetch_entries.len());
+            } else {
+                std::ptr::copy_nonoverlapping(
+                    promoted_flags.as_ptr(),
+                    flags_destination,
+                    promoted_flags.len(),
+                );
+            }
+        }
+        if !evict_entries.is_empty() {
+            std::ptr::copy_nonoverlapping(
+                evict_entries.as_ptr(),
+                (slot.base + slot.offset_evict_entries) as *mut i32,
+                evict_entries.len(),
+            );
+        }
+    }
+}
 
 impl MailboxStager {
     fn validate_simulation_target_slab_bytes(
@@ -57,11 +105,13 @@ impl MailboxStager {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_simulation_exchange(
         &self,
         tag: i32,
         fetch_entries: &[i32],
         evict_entries: &[i32],
+        promoted_flags: &[u8],
         slab_copy_bytes: &[usize],
         fetch_destination_pointers: &[Vec<usize>],
         evict_source_pointers: &[Vec<usize>],
@@ -72,6 +122,13 @@ impl MailboxStager {
             ));
         }
         self.validate_status()?;
+        if !promoted_flags.is_empty() && promoted_flags.len() != fetch_entries.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "promoted_flags len ({}) must be empty or match fetch_entries len ({})",
+                promoted_flags.len(),
+                fetch_entries.len()
+            )));
+        }
         let num_slabs = slab_copy_bytes.len();
         if num_slabs == 0 || num_slabs > self.shared.max_slabs {
             return Err(LoaderError::InvalidArgument(format!(
@@ -148,7 +205,7 @@ impl MailboxStager {
 
     /// Execute one GPU-side doorbell round-trip on CPU for deterministic `FakeGpuRuntime`
     /// testing (exercises the real ring buffer, worker thread, zero-copy/bounce paths,
-    /// `promoted_mask`, and error latching without GPU hardware).
+    /// `promoted_flags`, and error latching without GPU hardware).
     ///
     /// # Safety
     /// Every nonzero pointer in `fetch_destination_pointers[s][i]` must point to a writable CPU
@@ -161,7 +218,7 @@ impl MailboxStager {
         tag: i32,
         fetch_entries: &[i32],
         evict_entries: &[i32],
-        promoted_mask: [u64; 4],
+        promoted_flags: &[u8],
         slab_copy_bytes: &[usize],
         fetch_destination_pointers: &[Vec<usize>],
         evict_source_pointers: &[Vec<usize>],
@@ -170,6 +227,7 @@ impl MailboxStager {
             tag,
             fetch_entries,
             evict_entries,
+            promoted_flags,
             slab_copy_bytes,
             fetch_destination_pointers,
             evict_source_pointers,
@@ -217,33 +275,17 @@ impl MailboxStager {
             }
         }
 
-        // Write Cacheline 0 payload + entry arrays.
         // SAFETY: `FakeGpuRuntime` host memory is kept alive by `_ring_keep` and exclusively
         // owned by this GPU simulator until `request_sequence` is published with Release.
         unsafe {
-            *((slot.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = fetch_entries.len() as i32;
-            *((slot.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = evict_entries.len() as i32;
-            *((slot.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = num_slabs as i32;
-            *((slot.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
-            *((slot.base + MAILBOX_OFFSET_FLAGS) as *mut i32) = 0;
-            let mask_pointer = (slot.base + MAILBOX_OFFSET_PROMOTED_MASK) as *mut u64;
-            for (word_index, &word) in promoted_mask.iter().enumerate() {
-                *mask_pointer.add(word_index) = word;
-            }
-            if !fetch_entries.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    fetch_entries.as_ptr(),
-                    (slot.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32,
-                    fetch_entries.len(),
-                );
-            }
-            if !evict_entries.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    evict_entries.as_ptr(),
-                    (slot.base + slot.offset_evict_entries) as *mut i32,
-                    evict_entries.len(),
-                );
-            }
+            write_simulation_request(
+                slot,
+                tag,
+                num_slabs,
+                fetch_entries,
+                evict_entries,
+                promoted_flags,
+            );
         }
 
         slot.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)

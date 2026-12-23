@@ -7,25 +7,24 @@ use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{GpuRuntime, MappedHostBuffer};
 
-pub const MAILBOX_ALIGNMENT: usize = 64;
-pub const MAILBOX_MIN_SLOTS: usize = 2;
-pub const MAILBOX_MAX_SLOTS: usize = 64;
-pub const MAILBOX_MIN_ENTRIES: usize = 16;
-pub const MAILBOX_MAX_ENTRIES: usize = 256;
-pub const MAILBOX_MAX_SLABS: usize = 16;
+const MAILBOX_ALIGNMENT: usize = 64;
+pub(super) const MAILBOX_MIN_SLOTS: usize = 2;
+pub(super) const MAILBOX_MAX_SLOTS: usize = 64;
+pub(super) const MAILBOX_MIN_ENTRIES: usize = 16;
+pub(super) const MAILBOX_MAX_ENTRIES: usize = 2048;
+pub(super) const MAILBOX_MAX_SLABS: usize = 16;
 
-pub const MAILBOX_OFFSET_REQUEST_SEQUENCE: usize = 0;
-pub const MAILBOX_OFFSET_NUM_FETCH: usize = 8;
-pub const MAILBOX_OFFSET_NUM_EVICT: usize = 12;
-pub const MAILBOX_OFFSET_NUM_SLABS: usize = 16;
-pub const MAILBOX_OFFSET_TAG: usize = 20;
-pub const MAILBOX_OFFSET_FLAGS: usize = 24;
-pub const MAILBOX_OFFSET_PROMOTED_MASK: usize = 32; // [u64; 4] = 256 bits
-pub const MAILBOX_OFFSET_ACK_SEQUENCE: usize = 64;
-pub const MAILBOX_OFFSET_STATUS: usize = 72;
-pub const MAILBOX_OFFSET_DONE_SEQUENCE: usize = 128;
-pub const MAILBOX_OFFSET_FREE_GENERATION: usize = 192;
-pub const MAILBOX_OFFSET_FETCH_ENTRIES: usize = 256;
+pub(super) const MAILBOX_OFFSET_REQUEST_SEQUENCE: usize = 0;
+pub(super) const MAILBOX_OFFSET_NUM_FETCH: usize = 8;
+pub(super) const MAILBOX_OFFSET_NUM_EVICT: usize = 12;
+pub(super) const MAILBOX_OFFSET_NUM_SLABS: usize = 16;
+pub(super) const MAILBOX_OFFSET_TAG: usize = 20;
+pub(super) const MAILBOX_OFFSET_FLAGS: usize = 24;
+pub(super) const MAILBOX_OFFSET_ACK_SEQUENCE: usize = 64;
+pub(super) const MAILBOX_OFFSET_STATUS: usize = 72;
+pub(super) const MAILBOX_OFFSET_DONE_SEQUENCE: usize = 128;
+pub(super) const MAILBOX_OFFSET_FREE_GENERATION: usize = 192;
+pub(super) const MAILBOX_OFFSET_FETCH_ENTRIES: usize = 256;
 
 #[inline]
 pub(super) const fn align_up(value: usize, alignment: usize) -> Option<usize> {
@@ -35,15 +34,17 @@ pub(super) const fn align_up(value: usize, alignment: usize) -> Option<usize> {
     }
 }
 
-/// Compute `(offset_evict_entries, offset_source_pointers, offset_destination_pointers, slot_stride_bytes)`
-/// matching `piper_kernels.cache.host_mailbox_specs(num_slots, max_items, max_slabs)`.
+/// Compute `(offset_evict_entries, offset_promoted_flags, offset_source_pointers,
+/// offset_destination_pointers, slot_stride_bytes)` matching
+/// `piper_kernels.cache.host_mailbox_specs(num_slots, max_items, max_slabs)`.
 #[must_use]
-pub fn compute_mailbox_slot_layout(
+pub(super) fn compute_mailbox_slot_layout(
     max_entries: usize,
     max_slabs: usize,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize, usize, usize) {
     let entries_raw = max_entries.checked_mul(4).expect("mailbox layout overflow");
     let entries_bytes = align_up(entries_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
+    let promoted_bytes = align_up(max_entries, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
     let pointers_raw = max_slabs
         .checked_mul(max_entries)
         .and_then(|count| count.checked_mul(8))
@@ -53,8 +54,11 @@ pub fn compute_mailbox_slot_layout(
     let offset_evict = MAILBOX_OFFSET_FETCH_ENTRIES
         .checked_add(entries_bytes)
         .expect("mailbox layout overflow");
-    let offset_source = offset_evict
+    let offset_promoted = offset_evict
         .checked_add(entries_bytes)
+        .expect("mailbox layout overflow");
+    let offset_source = offset_promoted
+        .checked_add(promoted_bytes)
         .expect("mailbox layout overflow");
     let offset_destination = offset_source
         .checked_add(pointers_bytes)
@@ -62,7 +66,13 @@ pub fn compute_mailbox_slot_layout(
     let stride = offset_destination
         .checked_add(pointers_bytes)
         .expect("mailbox layout overflow");
-    (offset_evict, offset_source, offset_destination, stride)
+    (
+        offset_evict,
+        offset_promoted,
+        offset_source,
+        offset_destination,
+        stride,
+    )
 }
 
 pub(super) struct BounceRegion {
@@ -161,6 +171,7 @@ impl BounceRegion {
 pub(super) struct SlotView {
     pub(super) base: usize,
     pub(super) offset_evict_entries: usize,
+    pub(super) offset_promoted_flags: usize,
     pub(super) offset_source_pointers: usize,
     pub(super) offset_destination_pointers: usize,
     pub(super) max_entries: usize,
@@ -171,6 +182,7 @@ impl SlotView {
     pub(super) fn from_parts(
         base: usize,
         offset_evict_entries: usize,
+        offset_promoted_flags: usize,
         offset_source_pointers: usize,
         offset_destination_pointers: usize,
         max_entries: usize,
@@ -178,6 +190,7 @@ impl SlotView {
         Self {
             base,
             offset_evict_entries,
+            offset_promoted_flags,
             offset_source_pointers,
             offset_destination_pointers,
             max_entries,
@@ -225,7 +238,7 @@ impl SlotView {
     }
 
     #[inline]
-    pub(super) fn read_header(&self) -> (i32, i32, i32, i32, i32, [u64; 4]) {
+    pub(super) fn read_header(&self) -> (i32, i32, i32, i32, i32) {
         // SAFETY: Called only after `read_request_sequence()` Acquire fence observed GPU's Release
         // store; GPU does not write Cacheline 0 again until CPU writes `free_generation`.
         unsafe {
@@ -234,47 +247,39 @@ impl SlotView {
             let num_slabs = *((self.base + MAILBOX_OFFSET_NUM_SLABS) as *const i32);
             let tag = *((self.base + MAILBOX_OFFSET_TAG) as *const i32);
             let flags = *((self.base + MAILBOX_OFFSET_FLAGS) as *const i32);
-            let mask_pointer = (self.base + MAILBOX_OFFSET_PROMOTED_MASK) as *const u64;
-            let mask = [
-                *mask_pointer,
-                *mask_pointer.add(1),
-                *mask_pointer.add(2),
-                *mask_pointer.add(3),
-            ];
-            (num_fetch, num_evict, num_slabs, tag, flags, mask)
+            (num_fetch, num_evict, num_slabs, tag, flags)
         }
+    }
+
+    #[inline]
+    fn read_slot_span<T: Copy>(&self, offset: usize, num_entries: usize, output: &mut Vec<T>) {
+        output.clear();
+        if num_entries == 0 {
+            return;
+        }
+        debug_assert!(num_entries <= self.max_entries);
+        debug_assert!((self.base + offset).is_multiple_of(std::mem::align_of::<T>()));
+        // SAFETY: Caller guarantees `num_entries <= max_entries`, `self.base + offset` is
+        // 64B-aligned and valid for `num_entries` elements of `T`, and synchronized by
+        // `request_sequence` Acquire load.
+        let source =
+            unsafe { std::slice::from_raw_parts((self.base + offset) as *const T, num_entries) };
+        output.extend_from_slice(source);
+    }
+
+    #[inline]
+    pub(super) fn read_promoted_flags(&self, num_entries: usize, output: &mut Vec<u8>) {
+        self.read_slot_span(self.offset_promoted_flags, num_entries, output);
     }
 
     #[inline]
     pub(super) fn read_fetch_entries(&self, num_entries: usize, output: &mut Vec<i32>) {
-        output.clear();
-        if num_entries == 0 {
-            return;
-        }
-        // SAFETY: `num_entries <= max_entries`, synchronized by `request_sequence` Acquire load.
-        let source = unsafe {
-            std::slice::from_raw_parts(
-                (self.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *const i32,
-                num_entries,
-            )
-        };
-        output.extend_from_slice(source);
+        self.read_slot_span(MAILBOX_OFFSET_FETCH_ENTRIES, num_entries, output);
     }
 
     #[inline]
     pub(super) fn read_evict_entries(&self, num_entries: usize, output: &mut Vec<i32>) {
-        output.clear();
-        if num_entries == 0 {
-            return;
-        }
-        // SAFETY: `num_entries <= max_entries`, synchronized by `request_sequence` Acquire load.
-        let source = unsafe {
-            std::slice::from_raw_parts(
-                (self.base + self.offset_evict_entries) as *const i32,
-                num_entries,
-            )
-        };
-        output.extend_from_slice(source);
+        self.read_slot_span(self.offset_evict_entries, num_entries, output);
     }
 
     #[inline]

@@ -7,7 +7,7 @@ import math
 from collections.abc import Callable, Iterable, Sequence
 
 import torch
-from piper_kernels.cache import HostMailbox, cache_exchange_slabs_, host_mailbox_specs
+from piper_kernels.cache import ExchangePlan, HostMailbox, cache_exchange_slabs_, host_mailbox_specs
 
 from . import _core
 from ._packing import align_up, compute_allocated_device_bytes
@@ -42,9 +42,24 @@ def can_use_mailbox(store: HostStore, device: torch.device) -> bool:
     return device.type == "cuda" or (device.type == "cpu" and store.runtime.backend == "fake")
 
 
-def compute_mailbox_max_entries(requested: int) -> int:
-    """Round `requested` up to a valid `HostMailbox` power-of-two capacity in `[16, 256]`."""
-    clamped = max(16, min(256, int(requested)))
+_MAILBOX_MIN_ENTRIES = 16
+_MAILBOX_BASE_MAX_ENTRIES = 256
+_MAILBOX_MAX_ENTRIES = 2048
+_MAILBOX_BOUNCE_BUDGET_BYTES = 20 * 1024 * 1024
+
+
+def compute_mailbox_max_entries(requested: int, *, entry_bytes: int | None = None) -> int:
+    """Round `requested` up to a valid `HostMailbox` power-of-two capacity in `[16, 2048]`.
+
+    Scales above 256 (up to 2048) only when `entry_bytes` fits within the ~20 MiB per-direction
+    coherent bounce budget, preventing large-entry caches from over-allocating bounce RAM.
+    """
+    limit = _MAILBOX_BASE_MAX_ENTRIES
+    if entry_bytes is not None and entry_bytes > 0:
+        budget_slots = _MAILBOX_BOUNCE_BUDGET_BYTES // align_up(entry_bytes, 64)
+        if budget_slots >= _MAILBOX_BASE_MAX_ENTRIES:
+            limit = min(_MAILBOX_MAX_ENTRIES, 1 << (budget_slots.bit_length() - 1))
+    clamped = max(_MAILBOX_MIN_ENTRIES, min(limit, int(requested)))
     return 1 << (clamped - 1).bit_length()
 
 
@@ -213,7 +228,8 @@ class MailboxHandle:
         self.store = store
         self.device = device
         self._guard = guard
-        self.max_entries = compute_mailbox_max_entries(max_entries)
+        bounce_entry_bytes = sum(align_up(max(int(slab_bytes), 64), 64) for slab_bytes in max_slab_bytes)
+        self.max_entries = compute_mailbox_max_entries(max_entries, entry_bytes=bounce_entry_bytes)
         self.max_slabs = int(max_slabs)
         self.specs = host_mailbox_specs(
             num_slots=num_slots,
@@ -341,13 +357,8 @@ class MailboxHandle:
         """Fetch `num_entries` rows into `slabs` via live `HostMailbox` or `FakeGpuRuntime` CPU."""
         if self._mailbox is not None:
             num_operations = torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
-            cache_exchange_slabs_(
-                slabs,
-                self._mailbox,
-                num_ops=num_operations,
-                fetch_items=ids_int32,
-                tag=tag,
-            )
+            plan = ExchangePlan(num_ops=num_operations, fetch_items=ids_int32)
+            cache_exchange_slabs_(slabs, self._mailbox, plan=plan, tag=tag)
             if self._stager is not None and keep_alive:
                 self._stager.retain((*keep_alive, ids_int32, num_operations))
             return
@@ -367,7 +378,7 @@ class MailboxHandle:
                 tag,
                 ids_list[offset : offset + batch_size],
                 [],
-                (0, 0, 0, 0),
+                (),
                 slab_bytes,
                 destination_pointers,
                 [],
