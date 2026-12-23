@@ -42,13 +42,13 @@ unsafe fn write_simulation_request(
                 (slot.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32,
                 fetch_entries.len(),
             );
-            let flags_dst = (slot.base + slot.offset_promoted_flags) as *mut u8;
+            let flags_destination = (slot.base + slot.offset_promoted_flags) as *mut u8;
             if promoted_flags.is_empty() {
-                std::ptr::write_bytes(flags_dst, 0, fetch_entries.len());
+                std::ptr::write_bytes(flags_destination, 0, fetch_entries.len());
             } else {
                 std::ptr::copy_nonoverlapping(
                     promoted_flags.as_ptr(),
-                    flags_dst,
+                    flags_destination,
                     promoted_flags.len(),
                 );
             }

@@ -523,22 +523,51 @@ def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
     assert cache.is_offloaded and cache._state is not None and cache._state.plan_buffers is not None
     plan_id, num_id = id(cache._state.plan_buffers[0]), id(cache._state.plan_buffers[3])
     dup_ids = torch.empty((4, 16), dtype=torch.int32, device="meta")
+    small_ids = torch.empty((3,), dtype=torch.int32, device="meta")
     src64 = {"x": torch.empty((64, 2176), dtype=torch.uint8, device="meta")}
     for fetch_ids, kwargs in (
         (dup_ids, {}),
-        (dup_ids, {}),
+        (small_ids, {}),
+        (dup_ids, {"entry_offset": 0, "num_entries": 5}),
         (torch.empty((0,), dtype=torch.int32, device="meta"), {}),
         (dup_ids, {"entry_offset": 0, "num_entries": 0}),
     ):
         cache.fetch(fetch_ids, **kwargs)
-    assert seen_fetch == [(8, 8, plan_id)] * 4
+    assert seen_fetch == [(8, 8, plan_id)] * 5
     cache.put(dup_ids, src64, entry_offset=0, num_entries=8)
     cache.put(dup_ids, src64, entry_offset=0, num_entries=0)
     cache.put(dup_ids, src64)
     assert seen_put[:2] == [(8, plan_id, num_id), (8, plan_id, num_id)]
     assert seen_put[2][0] == 64 and seen_put[2][1] != plan_id and seen_put[2][2] == num_id
-    assert exchange_slices == [8, 8, 8, 64]
+    assert exchange_slices == [8, 3, 5, 8, 64]
     cache.close()
+
+
+def test_state_cache_fetch_symint_slice_len_no_specialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SymInt ids.numel() keeps concrete slice_len = min(count, max_active) without specializing."""
+    import piper_loader.state_cache as sc_mod
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    _, store = make_fake_host()
+    sym_slices: list[int | None] = []
+    real_exchange = sc_mod.cache_exchange_slabs_
+    monkeypatch.setattr(
+        sc_mod,
+        "cache_exchange_slabs_",
+        lambda *args, **kwargs: sym_slices.append(kwargs.get("slice_len")) or real_exchange(*args, **kwargs),  # type: ignore[misc]
+    )
+    raw_ids = torch.empty((12,), dtype=torch.int32, device="meta")
+    mode = FakeTensorMode(shape_env=ShapeEnv())
+    with mode:
+        sym_cache = StateCache({"x": ((2176,), torch.uint8)}, max_entries=128, store=store, max_active=8, device="meta")
+        sym_cache.load(max_vram_bytes=sym_cache.min_vram_bytes + 16 * sym_cache.entry_bytes)
+        sym_ids = mode.from_tensor(raw_ids)
+        assert isinstance(sym_ids.numel(), torch.SymInt)
+        sym_out = sym_cache.fetch(sym_ids)
+        sym_out_sub = sym_cache.fetch(sym_ids, entry_offset=0, num_entries=5)
+        assert tuple(sym_out.shape) == tuple(sym_ids.shape) and tuple(sym_out_sub.shape) == tuple(sym_ids.shape)
+        assert sym_slices == [8, 5] and all(type(x) is int for x in sym_slices)
+        sym_cache.close()
 
 
 def test_shared_host_store_llm_kv_preserve_and_diffusion_weight_contention_cpu(tmp_path: Path) -> None:

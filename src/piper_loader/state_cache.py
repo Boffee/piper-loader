@@ -624,7 +624,7 @@ class StateCache:
 
         When `entry_offset` / `num_entries` are specified, `ids` are local indices in
         `[0, num_entries)` mapped to global entries `[entry_offset, entry_offset + num_entries)`.
-        Planned operations are capped at `max_active` via `max_ops`.
+        At most `max_active` unique misses are fetched per call; excess misses map to `-1`.
         """
         state = self._require_loaded("fetch")
         offset, count = self._resolve_entry_range(entry_offset, num_entries)
