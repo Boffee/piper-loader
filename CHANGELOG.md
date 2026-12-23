@@ -4,9 +4,32 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Added
+
+- **Offloaded `StateCache` Small-Entry Performance & 2048-Item `HostMailbox`
+  (#115, #116, #117):**
+  - Packed fixed-size `HostStateMap` entries into coarse ~1 MiB `RamCache`
+    state slabs with O(1) slot allocation/recycling, step-boundary sparse
+    compaction, per-slab write caching, zero-allocation `ExclusiveState`
+    worker staging, and a 2 ms adaptive busy-wait worker spin window.
+  - Raised `HostMailbox` capacity from 256 to 2048 items with byte-capped
+    mailbox sizing (~20 MiB/direction coherent bounce budget), adopting the
+    64B-aligned `promoted_flags` (`uint8[max_items]`) wire ABI and lazy
+    `ExclusiveState`-only flag reads from `piper-kernels==0.11.0`.
+  - Added optional `entry_offset` / `num_entries` scoping to `StateCache.put()`
+    and `StateCache.fetch()`, pre-allocated reusable `[max_active]` plan
+    buffers with `max_ops=max_active` capping and `SymInt`-safe `slice_len`
+    bounds, and disabled degenerate 0-resident offload when
+    `max_active >= max_entries`.
+- **Cross-Language Vocabulary Enforcement (#112, #114):** Added
+  `vocabulary/verbs.toml` and `vocabulary/terms.toml` dictionaries with CI
+  enforcement via `tools/check_vocabulary.py`.
+
 ### Changed
 
-- **Breaking (Codebase-Wide Vocabulary Standardization):** Completed the
+- **Breaking (Codebase-Wide Vocabulary Standardization — #113, #114):** Completed the
   one-time naming standardization across Rust core, PyO3 FFI, and Python,
   retiring all legacy synonym verbs, non-verb-leading functions, and
   non-universal abbreviations in `vocabulary/verbs.toml` and
@@ -38,6 +61,11 @@ All notable changes to Piper Loader are documented here.
     `ensure`→`require`/`prepare`, `make`→`build`, `setup`→`prepare`/`open`/
     `allocate`, `sync`→`synchronize`), and disambiguated `bound` strictly for
     model parameter binding.
+- **Dependency & Wire ABI Update (#117):** Bumped minimum `piper-kernels`
+  dependency to `>=0.11.0,<0.12` (adopting 2048-item `HostMailbox`
+  `promoted_flags`, `max_ops`, and `ExchangePlan`-only
+  `cache_exchange_slabs_`), and tightened internal `MAILBOX_*` Rust constants
+  and layout helpers to module-private visibility.
 
 ## [0.2.0rc11] - 2026-12-21
 
