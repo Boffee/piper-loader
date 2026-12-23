@@ -13,7 +13,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use self::handlers::{
-    prepare_exclusive_state, prepare_indexed_entries, prepare_row_table, prepare_segmented_batch,
+    stage_exclusive_state, stage_indexed_entries, stage_row_table, stage_segmented_batch,
 };
 use super::super::ram_cache::{CacheStep, EntryReadLease, RamCache};
 use super::super::{EntryId, HostStateMap, HostStore};
@@ -21,9 +21,9 @@ use super::wire::{BounceRegion, SlotView};
 use crate::error::{LoaderError, Result};
 use crate::row_store::RowStore;
 
-const SPIN_IDLE_ITERS: u32 = 4096;
-const YIELD_IDLE_ITERS: u32 = 64;
-pub(super) const SPIN_DONE_ITERS: u32 = 65536;
+const SPIN_IDLE_ITERATIONS: u32 = 4096;
+const YIELD_IDLE_ITERATIONS: u32 = 64;
+pub(super) const SPIN_DONE_ITERATIONS: u32 = 65536;
 const IDLE_SLEEP: Duration = Duration::from_micros(50);
 pub(super) const DONE_SLEEP: Duration = Duration::from_micros(10);
 
@@ -303,10 +303,10 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         let slot = shared.get_slot_view(slot_index);
 
         if slot.read_request_sequence() != expected_sequence {
-            if idle_spins < SPIN_IDLE_ITERS {
+            if idle_spins < SPIN_IDLE_ITERATIONS {
                 idle_spins += 1;
                 std::hint::spin_loop();
-            } else if idle_spins < SPIN_IDLE_ITERS + YIELD_IDLE_ITERS {
+            } else if idle_spins < SPIN_IDLE_ITERATIONS + YIELD_IDLE_ITERATIONS {
                 idle_spins += 1;
                 thread::yield_now();
             } else {
@@ -363,19 +363,17 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                 TargetKind::IndexedEntries {
                     slab_entry_ids,
                     slab_slot_bytes,
-                } => {
-                    prepare_indexed_entries(&context, slab_entry_ids, slab_slot_bytes, &mut active)
-                }
+                } => stage_indexed_entries(&context, slab_entry_ids, slab_slot_bytes, &mut active),
                 TargetKind::SegmentedBatch {
                     segment_bytes,
                     segments,
-                } => prepare_segmented_batch(&context, *segment_bytes, segments, &mut active),
+                } => stage_segmented_batch(&context, *segment_bytes, segments, &mut active),
                 TargetKind::RowTable {
                     row_store,
                     table_id,
                     field_row_bytes,
                     field_aligned_strides,
-                } => prepare_row_table(
+                } => stage_row_table(
                     &context,
                     row_store,
                     *table_id,
@@ -384,7 +382,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                     &mut row_scratch,
                 ),
                 TargetKind::ExclusiveState { state_map } => {
-                    prepare_exclusive_state(&context, state_map, &mut active)
+                    stage_exclusive_state(&context, state_map, &mut active)
                 }
             }
         }));
@@ -423,7 +421,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             if shared.stop.load(Ordering::Acquire) {
                 break;
             }
-            if done_spins < SPIN_DONE_ITERS {
+            if done_spins < SPIN_DONE_ITERATIONS {
                 done_spins += 1;
                 std::hint::spin_loop();
             } else {

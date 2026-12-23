@@ -37,7 +37,7 @@ def get_current_stream_handle(device: torch.device) -> int:
     return 0
 
 
-def uses_mailbox(store: HostStore, device: torch.device) -> bool:
+def can_use_mailbox(store: HostStore, device: torch.device) -> bool:
     """Return True when `device` + `store` back offload transfers with a `MailboxStager`."""
     return device.type == "cuda" or (device.type == "cpu" and store.runtime.backend == "fake")
 

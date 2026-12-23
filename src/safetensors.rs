@@ -191,7 +191,7 @@ impl PySafetensorsIndex {
         self.inner.len()
     }
 
-    fn list_keys(&self) -> Vec<String> {
+    fn collect_keys(&self) -> Vec<String> {
         self.inner.keys().map(str::to_owned).collect()
     }
 

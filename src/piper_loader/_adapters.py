@@ -180,13 +180,13 @@ def _resolve_canonical_parameter(
     return canonical
 
 
-def _get_weight_source_key(source: WeightSource) -> object:
+def _build_weight_source_key(source: WeightSource) -> object:
     if isinstance(source, FileTensor):
         return ("file", source._get_identity_key(), source.shape, source.dtype)
     return ("tensor", id(source))
 
 
-def _get_checkpoint_value_key(value: CheckpointValue) -> object:
+def _build_checkpoint_value_key(value: CheckpointValue) -> object:
     if isinstance(value, QuantizedWeightSpec):
         return (
             "quantized",
@@ -194,13 +194,13 @@ def _get_checkpoint_value_key(value: CheckpointValue) -> object:
             value.active_type,
             tuple(
                 sorted(
-                    (slot_name, _get_weight_source_key(slot_source))
+                    (slot_name, _build_weight_source_key(slot_source))
                     for slot_name, slot_source in value.storage.items()
                 )
             ),
             repr(sorted(value.metadata.items())),
         )
-    return _get_weight_source_key(value)
+    return _build_weight_source_key(value)
 
 
 def plan_adapters(
@@ -259,17 +259,17 @@ def plan_adapters(
                     effective_strength,
                     None
                     if contribution.value is None
-                    else _get_checkpoint_value_key(contribution.value),
+                    else _build_checkpoint_value_key(contribution.value),
                     None
                     if contribution.lora is None
                     else (
                         contribution.lora.scale,
-                        _get_weight_source_key(contribution.lora.lora_a),
-                        _get_weight_source_key(contribution.lora.lora_b),
+                        _build_weight_source_key(contribution.lora.lora_a),
+                        _build_weight_source_key(contribution.lora.lora_b),
                     ),
                     None
                     if contribution.delta is None
-                    else _get_weight_source_key(contribution.delta),
+                    else _build_weight_source_key(contribution.delta),
                 )
             )
 

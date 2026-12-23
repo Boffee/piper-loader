@@ -45,7 +45,7 @@ impl RamCache {
             }
             CacheStep::Done((tier, span)) => (tier, span),
         };
-        let id = self.register(RegisteredEntry::create_state(
+        let id = self.register(RegisteredEntry::build_state(
             nbytes,
             initial_frequency,
             state_owner,
@@ -221,7 +221,7 @@ impl RamCache {
             // owned under `&mut self`) and `nbytes + tail == span.allocated_bytes()`.
             unsafe { std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail) };
         }
-        let id = self.register(RegisteredEntry::create_state(nbytes, 1, state_owner));
+        let id = self.register(RegisteredEntry::build_state(nbytes, 1, state_owner));
         self.register_cached_span(id, RamTier::Pinned, span, nbytes, true);
         if let Some(entry) = self.cached.get_mut(&id) {
             entry.writing = true;

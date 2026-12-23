@@ -189,7 +189,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
 
     # Unsigned 64-bit pointer packing preserves bit-63 addresses cleanly in torch.int64.
     high_ptr = (1 << 63) + 0x180
-    packed = collectives_mod._convert_u64_to_i64(high_ptr)
+    packed = collectives_mod._pack_u64_to_i64(high_ptr)
     assert packed < 0
     assert (packed & ((1 << 64) - 1)) == high_ptr
     t_ptr = torch.tensor([packed], dtype=torch.int64)

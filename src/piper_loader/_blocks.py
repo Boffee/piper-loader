@@ -345,7 +345,7 @@ class BlockLoader:
     @property
     def needs_adapter_refresh(self) -> bool:
         return bool(self._dirty_resident_parameters) or (
-            self.streamer.uses_mailbox
+            self.streamer.can_use_mailbox
             and self.streamer.is_offloaded
             and not self.streamer.has_open_mailbox
         )
@@ -377,7 +377,7 @@ class BlockLoader:
                 torch.cuda.current_stream(self.device).synchronize()
 
     def _drain_pending_tickets(self) -> None:
-        pending = self._guard.list_pending_tickets()
+        pending = self._guard.collect_pending_tickets()
         first_error: BaseException | None = None
         for stream, ticket in pending:
             try:

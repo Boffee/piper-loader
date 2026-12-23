@@ -402,11 +402,10 @@ def _consume_rust_fn(
         return None
     rp = _skip_group(tokens, k)
     param_toks = tokens[k + 1 : rp - 1]
-    if not _is_dunder(fn_name):
+    if not _is_dunder(fn_name) and not in_std:
         rec.word(fn_name)
         if not (
-            in_std
-            or fn_name in _RUST_EXEMPT_LEADING_FNS
+            fn_name in _RUST_EXEMPT_LEADING_FNS
             or bool(attrs & _RUST_PYO3_SKIP_LEADING_ATTRS)
             or _is_rust_infallible_getter(tokens, rp, param_toks)
         ):

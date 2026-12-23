@@ -152,7 +152,7 @@ impl DirectFileReader {
             }
         };
         if let Some(handle) = cached {
-            if let Err(error) = fingerprint.verify_open_file(&handle.file) {
+            if let Err(error) = fingerprint.validate_open_file(&handle.file) {
                 let mut pool = self.handles.lock();
                 if pool
                     .by_path
@@ -174,7 +174,7 @@ impl DirectFileReader {
         }
 
         let (file, direct) = open_file_maybe_direct(&fingerprint.path, self.enable_direct)?;
-        fingerprint.verify_open_file(&file)?;
+        fingerprint.validate_open_file(&file)?;
         let handle = Arc::new(CachedHandle {
             fingerprint: fingerprint.clone(),
             file,
@@ -482,7 +482,7 @@ impl DirectFileReader {
 
     fn open_buffered_fallback(&self, fingerprint: &FileFingerprint) -> Result<Arc<CachedHandle>> {
         let file = open_regular_file(&fingerprint.path)?;
-        fingerprint.verify_open_file(&file)?;
+        fingerprint.validate_open_file(&file)?;
         let handle = Arc::new(CachedHandle {
             fingerprint: fingerprint.clone(),
             file,

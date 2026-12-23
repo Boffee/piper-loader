@@ -1,4 +1,4 @@
-//! Per-target request preparation handlers (`IndexedEntries`, `SegmentedBatch`,
+//! Per-target request staging handlers (`IndexedEntries`, `SegmentedBatch`,
 //! `RowTable`, `ExclusiveState`) and [`BounceBatch`] staging helper for the
 //! mailbox worker thread (zero GPU API calls).
 
@@ -91,7 +91,7 @@ impl BounceBatch {
     }
 }
 
-pub(super) fn prepare_indexed_entries<'a>(
+pub(super) fn stage_indexed_entries<'a>(
     context: &RequestContext<'a, '_>,
     slab_entry_ids: &[Vec<EntryId>],
     slab_slot_bytes: &[usize],
@@ -194,7 +194,7 @@ pub(super) fn prepare_indexed_entries<'a>(
     Ok(())
 }
 
-pub(super) fn prepare_segmented_batch<'a>(
+pub(super) fn stage_segmented_batch<'a>(
     context: &RequestContext<'a, '_>,
     segment_bytes: usize,
     segments: &[(EntryId, usize, usize)],
@@ -293,7 +293,7 @@ pub(super) fn prepare_segmented_batch<'a>(
     batch.flush(store, &shared.bounce_fetch)
 }
 
-pub(super) fn prepare_row_table(
+pub(super) fn stage_row_table(
     context: &RequestContext<'_, '_>,
     row_store: &RowStore,
     table_id: usize,
@@ -418,7 +418,7 @@ pub(super) fn prepare_row_table(
     Ok(())
 }
 
-pub(super) fn prepare_exclusive_state<'a>(
+pub(super) fn stage_exclusive_state<'a>(
     context: &RequestContext<'a, '_>,
     state_map: &Arc<HostStateMap>,
     active: &mut ActiveExchange<'a>,

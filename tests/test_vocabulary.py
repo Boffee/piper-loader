@@ -666,3 +666,71 @@ pub fn build_buffer() {}
     assert {"turbo", "widget"}.issubset(shared)
     assert "bogus" not in shared
 
+
+def test_rust_std_trait_method_names_exempt_from_words_while_params_scanned(tmp_path: Path) -> None:
+    vocab_dir = tmp_path / "vocabulary"
+    _write_minimal_dictionaries(
+        vocab_dir,
+        verbs='[core]\nbuild = "Assemble."\n',
+        terms='[core]\nbuffer = "Buffer."\n',
+    )
+    manifest = _write_minimal_manifest(
+        tmp_path,
+        """
+[components.rust_a]
+path = "crates/core/src/a.rs"
+[components.rust_b]
+path = "crates/core/src/b.rs"
+[components.rust_c]
+path = "crates/core/src/c.rs"
+""",
+    )
+    base_source = """
+pub struct Item;
+impl Drop for Item {
+    fn drop(&mut self) {
+        fn rogue_nested() {}
+        rogue_nested();
+    }
+}
+impl std::fmt::Display for Item {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = formatter;
+        Ok(())
+    }
+}
+pub fn build_buffer() {}
+"""
+    for mod in ("a", "b", "c"):
+        _write_file(tmp_path / "crates" / "core" / "src" / f"{mod}.rs", base_source)
+
+    issues = check_vocabulary(vocab_dir, manifest, tmp_path)
+    shared = {i.message.split("'")[1] for i in issues if i.category == "shared_word"}
+    leading = {i.message.split("'")[1] for i in issues if i.category == "leading_word"}
+    # `drop` and `fmt` on std-trait impls do not pollute `words` or `leading`, while
+    # parameter names (`formatter`) and nested functions (`rogue_nested`) inside
+    # std-trait impl bodies are still scanned.
+    assert "drop" not in shared and "fmt" not in shared
+    assert leading == {"rogue"}
+    assert {"formatter", "rogue", "nested"}.issubset(shared)
+
+    # Outside std-trait impls (standalone functions, inherent methods, and non-std traits),
+    # `drop` and `fmt` remain enforced in both `leading` and `words`.
+    extra_source = (
+        base_source
+        + """
+pub fn drop_buffer() {}
+impl Item {
+    pub fn fmt_buffer(&self) {}
+}
+"""
+    )
+    for mod in ("a", "b", "c"):
+        _write_file(tmp_path / "crates" / "core" / "src" / f"{mod}.rs", extra_source)
+
+    issues_after = check_vocabulary(vocab_dir, manifest, tmp_path)
+    shared_after = {i.message.split("'")[1] for i in issues_after if i.category == "shared_word"}
+    leading_after = {i.message.split("'")[1] for i in issues_after if i.category == "leading_word"}
+    assert {"drop", "fmt", "rogue"} == leading_after
+    assert {"drop", "fmt", "formatter", "rogue", "nested"}.issubset(shared_after)
+

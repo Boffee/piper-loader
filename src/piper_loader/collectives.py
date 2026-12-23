@@ -33,7 +33,7 @@ _I64_SIGN_BIT = 1 << 63
 _U64_MODULUS = 1 << 64
 
 
-def _convert_u64_to_i64(pointer: int) -> int:
+def _pack_u64_to_i64(pointer: int) -> int:
     """Pack an unsigned 64-bit pointer into signed int64 without losing bit 63."""
     return pointer - _U64_MODULUS if pointer >= _I64_SIGN_BIT else pointer
 
@@ -176,8 +176,8 @@ def _allocate_vram_buffers(
             )
         data_buffers.append(data_buffer)
         flag_buffers.append(flag_buffer)
-        data_pointers.append(_convert_u64_to_i64(data_pointer))
-        flag_pointers.append(_convert_u64_to_i64(flag_pointer))
+        data_pointers.append(_pack_u64_to_i64(data_pointer))
+        flag_pointers.append(_pack_u64_to_i64(flag_pointer))
     return (
         data_buffers,
         flag_buffers,
@@ -203,11 +203,11 @@ def _allocate_mapped_host_buffers(
             host_data_buffers.append(runtime.allocate_mapped_host(specs.data_bytes_per_rank))
             host_flag_buffers.append(runtime.allocate_mapped_host(specs.flag_bytes_per_rank))
     data_pointers_per_rank = [
-        [_convert_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_data_buffers]
+        [_pack_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_data_buffers]
         for device_id in device_ids
     ]
     flag_pointers_per_rank = [
-        [_convert_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_flag_buffers]
+        [_pack_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_flag_buffers]
         for device_id in device_ids
     ]
     return data_pointers_per_rank, flag_pointers_per_rank

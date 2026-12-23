@@ -22,9 +22,9 @@ from ._staging import (
     MailboxHandle,
     StageBatchCallback,
     StreamPair,
+    can_use_mailbox,
     enter_device_context,
     transfer_tensors,
-    uses_mailbox,
 )
 from .host_store import HostStore
 
@@ -200,8 +200,8 @@ class BlockStreamer:
         return len(self._streamed_by_module_id)
 
     @property
-    def uses_mailbox(self) -> bool:
-        return uses_mailbox(self.store, self.device)
+    def can_use_mailbox(self) -> bool:
+        return can_use_mailbox(self.store, self.device)
 
     @property
     def has_open_mailbox(self) -> bool:
@@ -230,7 +230,7 @@ class BlockStreamer:
         return tuple(self._streamed_by_module_id.values())
 
     def _open_mailbox(self, overflow: Sequence[BlockSpec]) -> None:
-        if not overflow or not self.uses_mailbox:
+        if not overflow or not self.can_use_mailbox:
             return
         if self._mailbox is not None and self._mailbox.is_open:
             return

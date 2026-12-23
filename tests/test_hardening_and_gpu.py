@@ -606,7 +606,7 @@ def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
 def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
     from piper_loader._safetensors import _copy_bytes_to_cpu_tensor as bytes_to_cpu_tensor
     from piper_loader._staging import MailboxHandle
-    from piper_loader.host_store import convert_tensor_to_bytes as tensor_to_bytes
+    from piper_loader.host_store import copy_tensor_bytes as tensor_to_bytes
 
     for dtype, shape in (
         (torch.uint8, (0,)),

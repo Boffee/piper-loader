@@ -7,7 +7,7 @@ use std::thread;
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{LoaderError, Result};
-use crate::host_memory::{AlignedRegion, get_os_page_size};
+use crate::host_memory::{AlignedRegion, get_os_page_bytes};
 
 const DEFAULT_MAX_WORKERS: usize = if cfg!(miri) { 3 } else { 16 };
 const MAX_RETAINED_BOUNCE_BYTES: usize = 1024 * 1024;
@@ -34,7 +34,7 @@ impl WorkerScratch {
     /// Ensure the worker's aligned bounce buffer is at least `aligned_bytes` bytes
     /// and return a mutable slice of exactly `aligned_bytes` bytes.
     pub fn prepare_bounce_mut(&mut self, aligned_bytes: usize) -> Result<&mut [u8]> {
-        let page = get_os_page_size().max(4096);
+        let page = get_os_page_bytes().max(4096);
         let max_bytes = (isize::MAX as usize) - (page - 1);
         if aligned_bytes == 0 || aligned_bytes > max_bytes {
             return Err(LoaderError::InvalidArgument(format!(
@@ -86,7 +86,7 @@ struct PoolJob {
     /// removes this job from the queue and drains `active_workers` to 0.
     callback: *const ErasedTaskCallback,
     num_tasks: usize,
-    chunk_size: usize,
+    tasks_per_batch: usize,
     next_index: AtomicUsize,
     has_error: AtomicBool,
     first_error: Mutex<Option<LoaderError>>,
@@ -109,7 +109,7 @@ impl PoolJob {
         self.has_error.store(true, Ordering::Release);
     }
 
-    fn run_chunks(&self, scratch: &mut WorkerScratch) {
+    fn run_batches(&self, scratch: &mut WorkerScratch) {
         // SAFETY: Caller's `ScopeGuard` guarantees `self.callback` remains valid while
         // this worker (or caller) executes.
         let callback = unsafe { &*self.callback };
@@ -122,11 +122,13 @@ impl PoolJob {
             }
             let start = self
                 .next_index
-                .fetch_add(self.chunk_size, Ordering::Relaxed);
+                .fetch_add(self.tasks_per_batch, Ordering::Relaxed);
             if start >= self.num_tasks {
                 return;
             }
-            let end = start.saturating_add(self.chunk_size).min(self.num_tasks);
+            let end = start
+                .saturating_add(self.tasks_per_batch)
+                .min(self.num_tasks);
             for index in start..end {
                 if self.has_error.load(Ordering::Acquire) {
                     return;
@@ -253,7 +255,12 @@ impl IoPool {
 
     /// Execute `callback(index, &mut scratch)` for every `index` in `0..num_tasks` in parallel,
     /// stopping early on the first error.
-    pub fn run_parallel<F>(&self, num_tasks: usize, chunk_size: usize, callback: F) -> Result<()>
+    pub fn run_parallel<F>(
+        &self,
+        num_tasks: usize,
+        tasks_per_batch: usize,
+        callback: F,
+    ) -> Result<()>
     where
         F: Fn(usize, &mut WorkerScratch) -> Result<()> + Sync,
     {
@@ -265,9 +272,9 @@ impl IoPool {
                 "run_parallel num_tasks exceeds isize::MAX".into(),
             ));
         }
-        let effective_chunk_size = chunk_size.clamp(1, 64);
-        let num_chunks = num_tasks.div_ceil(effective_chunk_size);
-        if num_chunks <= 1 || self.num_workers == 1 {
+        let effective_tasks_per_batch = tasks_per_batch.clamp(1, 64);
+        let num_batches = num_tasks.div_ceil(effective_tasks_per_batch);
+        if num_batches <= 1 || self.num_workers == 1 {
             return self.with_caller_scratch(|local_scratch| {
                 for index in 0..num_tasks {
                     callback(index, local_scratch)?;
@@ -289,7 +296,7 @@ impl IoPool {
         let job = Arc::new(PoolJob {
             callback: erased,
             num_tasks,
-            chunk_size: effective_chunk_size,
+            tasks_per_batch: effective_tasks_per_batch,
             next_index: AtomicUsize::new(0),
             has_error: AtomicBool::new(false),
             first_error: Mutex::new(None),
@@ -304,7 +311,7 @@ impl IoPool {
         {
             let mut queue = self.queue.lock();
             queue.push_back(Arc::clone(&job));
-            let needed = (num_chunks - 1).min(self.num_workers - 1);
+            let needed = (num_batches - 1).min(self.num_workers - 1);
             if needed >= self.num_workers - 1 {
                 self.work_condvar.notify_all();
             } else {
@@ -314,7 +321,7 @@ impl IoPool {
             }
         }
         self.with_caller_scratch(|local_scratch| {
-            job.run_chunks(local_scratch);
+            job.run_batches(local_scratch);
         });
         guard.completed_normally = true;
         drop(guard);
@@ -353,7 +360,7 @@ fn run_worker_loop(queue: Arc<Mutex<VecDeque<Arc<PoolJob>>>>, work_condvar: Arc<
         };
         let _done = WorkerGuard { job: &job };
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.run_chunks(&mut scratch);
+            job.run_batches(&mut scratch);
         }))
         .is_err()
         {
@@ -367,7 +374,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parallel_chunks_and_concurrent_callers_succeed() {
+    fn parallel_batches_and_concurrent_callers_succeed() {
         let pool = IoPool::get_global();
         let num_tasks = if cfg!(miri) { 32usize } else { 200 };
         let task_bytes = if cfg!(miri) { 4usize } else { 16 };

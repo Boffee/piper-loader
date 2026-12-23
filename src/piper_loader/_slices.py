@@ -42,7 +42,7 @@ from ._slice_runtime import (
     LoadedSliceState,
     SliceStorageIds,
     WaveStreams,
-    build_offload_runtime,
+    open_offload_runtime,
     plan_tier_rebalance,
 )
 from ._staging import (
@@ -399,7 +399,7 @@ class SliceLoader:
         storage_ids = SliceStorageIds(
             self._fixed_entry_ids, self._payload_entry_ids, self._slice_payload_bytes
         )
-        runtime = build_offload_runtime(
+        runtime = open_offload_runtime(
             self.store,
             self.device,
             self._guard,

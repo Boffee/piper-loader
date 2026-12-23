@@ -19,7 +19,7 @@ use crate::direct_io::{
     read_direct_some, read_positional_exact, validate_disjoint_ranges,
 };
 use crate::error::{LoaderError, Result};
-use crate::host_memory::get_os_page_size;
+use crate::host_memory::get_os_page_bytes;
 use crate::io_pool::{IoPool, SendMutPointer, WorkerScratch};
 use crate::safetensors::FileFingerprint;
 
@@ -49,7 +49,7 @@ pub(crate) struct OpenedShardFile {
 impl OpenedShardFile {
     pub(crate) fn open(fingerprint: FileFingerprint, direct_io: bool) -> Result<Self> {
         let (file, is_direct) = open_file_maybe_direct(&fingerprint.path, direct_io)?;
-        fingerprint.verify_open_file(&file)?;
+        fingerprint.validate_open_file(&file)?;
         if !is_direct {
             advise_random(&file);
         }
@@ -71,7 +71,7 @@ impl OpenedShardFile {
             return Ok(file);
         }
         let (file, _) = open_file_maybe_direct(&self.fingerprint.path, false)?;
-        self.fingerprint.verify_open_file(&file)?;
+        self.fingerprint.validate_open_file(&file)?;
         advise_random(&file);
         let _ = self.fallback.set(file);
         self.primary_is_direct.store(false, Ordering::Release);
@@ -102,7 +102,7 @@ pub(crate) struct ReadOperation {
 /// `ReadOperation`s, merging misses that share a 4 KiB page or touch adjacent pages up to
 /// `MAX_ASYNC_OPERATION_BYTES` with zero wasted gap bytes.
 pub(crate) fn plan_read_operations(misses: &[MissTask]) -> Result<Vec<ReadOperation>> {
-    let page = get_os_page_size().max(DIRECT_ALIGNMENT);
+    let page = get_os_page_bytes().max(DIRECT_ALIGNMENT);
     let max_bytes = (isize::MAX as usize) - (page - 1);
     let mut operations: Vec<ReadOperation> = Vec::new();
     operations

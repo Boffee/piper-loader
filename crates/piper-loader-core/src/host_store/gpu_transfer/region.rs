@@ -57,7 +57,7 @@ impl HostStore {
         } else {
             None
         };
-        let chunk_capacity = bounce.as_ref().map_or_else(
+        let segment_capacity = bounce.as_ref().map_or_else(
             || self.io_buffer_bytes_config.max(SPAN_ALIGNMENT),
             |ring| ring.buffer_bytes(),
         );
@@ -90,7 +90,7 @@ impl HostStore {
                 index = end_index;
                 continue;
             }
-            if first.nbytes > chunk_capacity {
+            if first.nbytes > segment_capacity {
                 // SAFETY: `[destination_gpu_pointer + first.offset .. +first.nbytes)` lies within
                 // caller's verified GPU region and is non-overlapping.
                 let ticket = unsafe {
@@ -114,12 +114,12 @@ impl HostStore {
             let mut end_index = index + 1;
             while end_index < resolved.len() {
                 let next = resolved[end_index];
-                if next.is_pinned || next.nbytes > chunk_capacity {
+                if next.is_pinned || next.nbytes > segment_capacity {
                     break;
                 }
                 let gap = next.offset - batch_end;
                 let candidate_end = next.offset + next.nbytes;
-                if gap > MAX_GPU_COALESCE_GAP || candidate_end - batch_base > chunk_capacity {
+                if gap > MAX_GPU_COALESCE_GAP || candidate_end - batch_base > segment_capacity {
                     break;
                 }
                 batch_end = candidate_end;
@@ -136,7 +136,7 @@ impl HostStore {
             // SAFETY: `[destination_gpu_pointer + batch_base .. +batch_bytes)` lies inside
             // caller's verified GPU region.
             let ticket = unsafe {
-                self.stage_chunk_to_gpu(
+                self.stage_segment_to_gpu(
                     bounce.as_deref(),
                     &mut pageable_buffer,
                     batch_bytes,

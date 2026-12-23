@@ -79,9 +79,9 @@ class _PackedLayout:
             offset = align_up(offset + field_bytes)
         return cls(tuple(fields), frozenset(field.name for field in fields), offset)
 
-    def build_views(self, buffer_uint8: torch.Tensor) -> Mapping[str, torch.Tensor]:
+    def build_views(self, byte_buffer: torch.Tensor) -> Mapping[str, torch.Tensor]:
         return MappingProxyType(
-            {field.name: build_strided_view(buffer_uint8, field) for field in self.fields}
+            {field.name: build_strided_view(byte_buffer, field) for field in self.fields}
         )
 
 
@@ -293,7 +293,7 @@ class StateCache:
         """Stream all preserved `HostStore` entries into `device_buffer`, clearing host state only on success."""
         if not _is_live_tensor(device_buffer):
             return
-        live_ids = self._state_map.list_live_ids()
+        live_ids = self._state_map.collect_live_ids()
         if not live_ids:
             return
         stride_bytes = self._layout.entry_bytes
@@ -327,7 +327,7 @@ class StateCache:
         mask = state.written_mask[: self._max_entries].detach().cpu().tolist()
         return [(index, index) for index, flag in enumerate(mask) if flag]
 
-    def _build_all_vram(self) -> _LoadedState:
+    def _load_all_vram(self) -> _LoadedState:
         stride_bytes = self._layout.entry_bytes
         with torch.inference_mode(False):
             backing = torch.empty(
@@ -353,7 +353,7 @@ class StateCache:
             vram_bytes=compute_allocated_device_bytes((backing, slot_map, written_mask)),
         )
 
-    def _build_offloaded(self, num_resident: int) -> _LoadedState:
+    def _load_offloaded(self, num_resident: int) -> _LoadedState:
         stride_bytes = self._layout.entry_bytes
         mailbox_max_entries = compute_mailbox_max_entries(self._max_active)
         with torch.inference_mode(False):
@@ -440,9 +440,9 @@ class StateCache:
         state = self._state
         if state is None:
             self._state = (
-                self._build_all_vram()
+                self._load_all_vram()
                 if num_resident is None
-                else self._build_offloaded(num_resident)
+                else self._load_offloaded(num_resident)
             )
             return self
 
@@ -464,9 +464,9 @@ class StateCache:
 
         # On VRAM OOM during new allocation, live entries remain safely preserved in HostStore!
         self._state = (
-            self._build_all_vram()
+            self._load_all_vram()
             if num_resident is None
-            else self._build_offloaded(num_resident)
+            else self._load_offloaded(num_resident)
         )
         return self
 
