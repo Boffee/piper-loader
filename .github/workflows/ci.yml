@@ -247,5 +247,5 @@ jobs:
           assert (pkg_dir / "_core.pyi").is_file(), "Wheel missing _core.pyi stub"
           for sym in ("HostStore", "ModelLoader", "StateCache", "CollectiveGroup", "SafetensorsIndex"):
               assert hasattr(piper_loader, sym), f"Missing exported symbol {sym}"
-          assert _core.GpuRuntime.fake().backend == "fake"
+          assert _core.GpuRuntime.create_fake().backend == "fake"
           PY
