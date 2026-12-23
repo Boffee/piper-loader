@@ -33,7 +33,7 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
             tag,
             &[0],
             &[],
-            [0; 4],
+            &[],
             &[8192],
             &[vec![dst.as_mut_ptr() as usize]],
             &[],
@@ -41,9 +41,8 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
     };
     assert!(bad_size.is_err());
     // SAFETY: Validation rejects before any pointer dereference.
-    let bad_ptrs = unsafe {
-        stager.simulate_gpu_exchange(tag, &[0, 1], &[], [0; 4], &[4096], &[vec![0]], &[])
-    };
+    let bad_ptrs =
+        unsafe { stager.simulate_gpu_exchange(tag, &[0, 1], &[], &[], &[4096], &[vec![0]], &[]) };
     assert!(bad_ptrs.is_err());
     assert!(stager.validate_status().is_ok());
 
@@ -57,7 +56,7 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
                 tag,
                 &[0],
                 &[],
-                [1, 0, 0, 0],
+                &[1],
                 &[4096],
                 &[vec![dst.as_mut_ptr() as usize]],
                 &[],
@@ -132,7 +131,7 @@ fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
                 tag1,
                 &[],
                 &[0, 1],
-                [0; 4],
+                &[],
                 &[4096],
                 &[],
                 &[vec![p1.as_ptr() as usize, p2.as_ptr() as usize]],
@@ -143,7 +142,7 @@ fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
                 tag2,
                 &[],
                 &[0, 1],
-                [0; 4],
+                &[],
                 &[4096],
                 &[],
                 &[vec![p1.as_ptr() as usize, p2.as_ptr() as usize]],
@@ -236,7 +235,7 @@ fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
                 tag,
                 &[],
                 &[0, 1],
-                [0; 4],
+                &[],
                 &[4096],
                 &[],
                 &[vec![p0.as_ptr() as usize, p1.as_ptr() as usize]],
@@ -314,7 +313,7 @@ fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
                 tag2,
                 &[],
                 &[0, 1],
-                [0; 4],
+                &[],
                 &[8 * 1024],
                 &[],
                 &[vec![e0.as_ptr() as usize, e1.as_ptr() as usize]],
@@ -672,7 +671,7 @@ fn mailbox_stage_exchange_error_rolls_back_in_flight_writes_and_new_slabs() {
                 tag,
                 &[],
                 &[0, 1, 2],
-                [0; 4],
+                &[],
                 &[ENTRY_BYTES],
                 &[],
                 &[vec![

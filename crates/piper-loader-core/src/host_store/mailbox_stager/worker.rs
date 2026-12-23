@@ -63,6 +63,7 @@ pub(super) struct SharedState {
     pub(super) max_entries: usize,
     pub(super) max_slabs: usize,
     pub(super) offset_evict_entries: usize,
+    pub(super) offset_promoted_flags: usize,
     pub(super) offset_source_pointers: usize,
     pub(super) offset_destination_pointers: usize,
     pub(super) slot_stride_bytes: usize,
@@ -82,6 +83,7 @@ impl SharedState {
         SlotView::from_parts(
             self.ring_host_pointer + slot_index * self.slot_stride_bytes,
             self.offset_evict_entries,
+            self.offset_promoted_flags,
             self.offset_source_pointers,
             self.offset_destination_pointers,
             self.max_entries,
@@ -161,7 +163,6 @@ struct RequestContext<'a, 'b> {
     num_slabs: usize,
     fetch_entries: &'b [i32],
     evict_entries: &'b [i32],
-    promoted_mask: [u64; 4],
 }
 
 pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
@@ -215,8 +216,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         }
 
         let prepare_result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-            let (raw_num_fetch, raw_num_evict, raw_num_slabs, tag, _flags, promoted_mask) =
-                slot.read_header();
+            let (raw_num_fetch, raw_num_evict, raw_num_slabs, tag, _flags) = slot.read_header();
             if raw_num_fetch < 0
                 || raw_num_evict < 0
                 || raw_num_slabs <= 0
@@ -244,7 +244,6 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                 num_slabs,
                 fetch_entries: &fetch_entries,
                 evict_entries: &evict_entries,
-                promoted_mask,
             };
 
             match target.as_ref() {

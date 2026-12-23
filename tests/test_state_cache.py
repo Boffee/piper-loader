@@ -472,6 +472,75 @@ def test_state_cache_entry_subrange_all_vram_and_offloaded(monkeypatch: pytest.M
     off.close()
 
 
+def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Byte-capped mailbox sizing scales small entries to 2048 and reuses plan buffers across fetch/put."""
+    import piper_loader.state_cache as sc_mod
+    from piper_loader._staging import MailboxHandle, compute_mailbox_max_entries
+
+    assert [
+        compute_mailbox_max_entries(2048, entry_bytes=eb)
+        for eb in (None, 2176, 8448, 16896, 33792, 262144)
+    ] == [256, 2048, 2048, 1024, 512, 256]
+
+    _, store = make_fake_host()
+    # Multi-slab MailboxHandle aligns each slab up to 64B before byte-capping (10177B + 1B -> 10304B/entry -> 1024).
+    mb = MailboxHandle(store, torch.device("meta"), max_entries=2048, max_slabs=2, max_slab_bytes=(10177, 1))
+    assert mb.max_entries == 1024
+    mb.close()
+
+    seen_fetch: list[tuple[int | None, int, int]] = []
+    seen_put: list[tuple[int, int, int]] = []
+    exchange_slices: list[int | None] = []
+    real_plan_fetch, real_plan_put, real_exchange = (
+        sc_mod.cache_plan_fetch_,
+        sc_mod.cache_plan_put_,
+        sc_mod.cache_exchange_slabs_,
+    )
+
+    def _spy_plan_fetch(*args: object, **kwargs: object) -> object:
+        plan = real_plan_fetch(*args, **kwargs)  # type: ignore[misc]
+        assert plan.fetch_items is not None
+        seen_fetch.append((kwargs.get("max_ops"), int(plan.fetch_items.shape[0]), id(plan.fetch_items)))  # type: ignore[arg-type]
+        return plan
+
+    def _spy_plan_put(*args: object, **kwargs: object) -> object:
+        plan = real_plan_put(*args, **kwargs)  # type: ignore[misc]
+        assert plan.src_indices is not None
+        seen_put.append((int(plan.src_indices.shape[0]), id(plan.src_indices), id(plan.num_ops)))
+        return plan
+
+    def _spy_exchange(*args: object, **kwargs: object) -> None:
+        exchange_slices.append(kwargs.get("slice_len"))  # type: ignore[arg-type]
+        real_exchange(*args, **kwargs)  # type: ignore[misc]
+
+    monkeypatch.setattr(sc_mod, "cache_plan_fetch_", _spy_plan_fetch)
+    monkeypatch.setattr(sc_mod, "cache_plan_put_", _spy_plan_put)
+    monkeypatch.setattr(sc_mod, "cache_exchange_slabs_", _spy_exchange)
+    cache = StateCache({"x": ((2176,), torch.uint8)}, max_entries=128, store=store, max_active=8, device="meta")
+    cache.load(max_vram_bytes=cache.min_vram_bytes + 16 * cache.entry_bytes)
+    assert cache.is_offloaded and cache._state is not None and cache._state.plan_buffers is not None
+    plan_id, num_id = id(cache._state.plan_buffers[0]), id(cache._state.plan_buffers[3])
+    dup_ids = torch.empty((4, 16), dtype=torch.int32, device="meta")
+    src64 = {"x": torch.empty((64, 2176), dtype=torch.uint8, device="meta")}
+    for fetch_ids, kwargs in (
+        (dup_ids, {}),
+        (dup_ids, {}),
+        (torch.empty((0,), dtype=torch.int32, device="meta"), {}),
+        (dup_ids, {"entry_offset": 0, "num_entries": 0}),
+    ):
+        cache.fetch(fetch_ids, **kwargs)
+    assert seen_fetch == [(8, 8, plan_id)] * 4
+    cache.put(dup_ids, src64, entry_offset=0, num_entries=8)
+    cache.put(dup_ids, src64, entry_offset=0, num_entries=0)
+    cache.put(dup_ids, src64)
+    assert seen_put[:2] == [(8, plan_id, num_id), (8, plan_id, num_id)]
+    assert seen_put[2][0] == 64 and seen_put[2][1] != plan_id and seen_put[2][2] == num_id
+    assert exchange_slices == [8, 8, 8, 64]
+    cache.close()
+
+
 def test_shared_host_store_llm_kv_preserve_and_diffusion_weight_contention_cpu(tmp_path: Path) -> None:
     """Shared HostStore demotes cooled LLM KV pinned->pageable under diffusion weight pressure with 0 loss."""
     torch.manual_seed(41)
@@ -764,7 +833,7 @@ def test_gpu_state_cache_exclusive_invariant_and_scratch_retention() -> None:
         assert cache.ram_bytes == expected_spilled
         assert store.stats.state_used_bytes == expected_spilled
 
-        # Repeatedly fetch host-resident pages -> promotions delete from HostStore via promoted_mask,
+        # Repeatedly fetch host-resident pages -> promotions delete from HostStore via promoted_flags,
         # while evictions insert victims into HostStore, keeping total host occupancy strictly constant!
         for probe in ([0, 1], [max_entries - 2, max_entries - 1], [0, max_entries - 1], [3, 7]):
             pids = torch.tensor(probe, dtype=torch.int32, device=device)
@@ -791,7 +860,7 @@ def test_gpu_state_cache_exclusive_invariant_and_scratch_retention() -> None:
         torch.cuda.synchronize(device)
         assert scratch_cache.ram_bytes == 4 * scratch_cache.entry_bytes
 
-        # Fetch the same pages twice into scratch slots -> promoted_mask==0 keeps all 4 entries in HostStore!
+        # Fetch the same pages twice into scratch slots -> promoted_flags==0 keeps all 4 entries in HostStore!
         for _ in range(2):
             pids = torch.tensor([0, 3], dtype=torch.int32, device=device)
             slots = scratch_cache.fetch(pids).to(torch.int64)
@@ -1499,4 +1568,109 @@ def test_gpu_state_cache_entry_subrange_all_vram_and_offloaded() -> None:
     finally:
         all_vram.close()
         offloaded.close()
+    assert store.stats.state_used_bytes == 0
+
+
+@GPU
+def test_gpu_state_cache_2048_single_chunk_graph_swap() -> None:
+    """Live GPU parity for 1-chunk 2048-entry HostMailbox swaps under CUDA/HIP Graph."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(606)
+    store = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=128 << 20, max_pageable_bytes=128 << 20)
+    eb, max_entries, max_active = 2176, 4096, 2048
+    big = StateCache(
+        {"k": ((eb,), torch.uint8)}, max_entries=max_entries, store=store, max_active=max_active, device=device
+    )
+    big.load(max_vram_bytes=big.min_vram_bytes + 1024 * big.entry_bytes)
+    assert big.is_offloaded
+    assert big._state is not None and big._state.mailbox is not None
+    assert big._state.mailbox.max_entries == 2048
+    num_res = big.num_vram_slots - max_active
+    assert num_res > 256  # exercises promoted_flags past the legacy 256-bit mask limit
+    expected_host_bytes = (max_entries - num_res) * big.entry_bytes
+    ref = torch.randint(0, 251, (max_entries, eb), dtype=torch.uint8, device=device)
+    try:
+        with torch.inference_mode():
+            for start in range(0, max_entries, max_active):
+                ids = torch.arange(start, start + max_active, dtype=torch.int32, device=device)
+                big.put(ids, {"k": ref[start : start + max_active]})
+            big._state.mailbox.drain()
+            assert big.ram_bytes == expected_host_bytes
+
+            batch_a = torch.arange(0, max_active, dtype=torch.int32, device=device)
+            batch_b = torch.arange(max_active, max_entries, dtype=torch.int32, device=device)
+            slots_a = big.fetch(batch_a)
+            assert torch.equal(big.views["k"].index_select(0, slots_a.to(torch.int64)), ref[:max_active])
+            big._state.mailbox.drain()
+            assert big.ram_bytes == expected_host_bytes
+            slots_b = big.fetch(batch_b)
+            assert torch.equal(big.views["k"].index_select(0, slots_b.to(torch.int64)), ref[max_active:])
+            big._state.mailbox.drain()
+            assert big.ram_bytes == expected_host_bytes
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                g_slots_a = big.fetch(batch_a)
+                g_slots_b = big.fetch(batch_b)
+            g.replay()
+            big._state.mailbox.drain()
+            assert torch.equal(big.views["k"].index_select(0, g_slots_b.to(torch.int64)), ref[max_active:])
+            assert g_slots_a.shape == (max_active,)
+            assert big.ram_bytes == expected_host_bytes
+    finally:
+        big.close()
+    assert store.stats.state_used_bytes == 0
+
+
+@GPU
+def test_gpu_state_cache_duplicate_heavy_and_overflow_max_ops() -> None:
+    """Live GPU parity for duplicate-heavy IDs (> max_active), empty/zero-count ranges, and max_ops capping."""
+    device = torch.device("cuda:0")
+    store = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
+    small = StateCache({"k": ((64,), torch.int32)}, max_entries=64, store=store, max_active=8, device=device)
+    small.load(max_vram_bytes=small.min_vram_bytes + 16 * small.entry_bytes)
+    assert small._state is not None and small._state.mailbox is not None
+    num_res = small.num_vram_slots - small.max_active
+    expected_host_bytes = (64 - num_res) * small.entry_bytes
+    ref_small = torch.arange(64 * 64, dtype=torch.int32, device=device).reshape(64, 64)
+    try:
+        with torch.inference_mode():
+            small.put(torch.arange(64, dtype=torch.int32, device=device), {"k": ref_small})
+            small._state.mailbox.drain()
+            assert small.ram_bytes == expected_host_bytes
+
+            dup_8 = torch.tensor(
+                [[0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, -1]] * 4,
+                dtype=torch.int32,
+                device=device,
+            )
+            slots = small.fetch(dup_8)
+            valid = dup_8 >= 0
+            assert torch.equal(slots >= 0, valid)
+            assert torch.equal(
+                small.views["k"].index_select(0, slots[valid].to(torch.int64)),
+                ref_small.index_select(0, dup_8[valid].to(torch.int64)),
+            )
+
+            host_only = [i for i in range(64) if int(small.slot_map[i].item()) < 0][:12]
+            assert len(host_only) == 12
+            over_q = torch.tensor(host_only, dtype=torch.int32, device=device)
+            over_slots = small.fetch(over_q)
+            mapped = over_slots >= 0
+            assert int(mapped.sum().item()) == 8
+            assert torch.equal(
+                small.views["k"].index_select(0, over_slots[mapped].to(torch.int64)),
+                ref_small.index_select(0, over_q[mapped].to(torch.int64)),
+            )
+
+            # Empty IDs and zero-count subrange clear scratch cleanly without waking HostMailbox.
+            empty_slots = small.fetch(torch.empty((0,), dtype=torch.int32, device=device))
+            assert empty_slots.shape == (0,) and empty_slots.dtype is torch.int32
+            zero_range = small.fetch(torch.tensor([0, 1], dtype=torch.int32, device=device), num_entries=0)
+            assert zero_range.tolist() == [-1, -1]
+            small.put(torch.tensor([0, 1], dtype=torch.int32, device=device), {"k": ref_small[:2]}, num_entries=0)
+            small._state.mailbox.drain()
+            assert small.ram_bytes == expected_host_bytes
+    finally:
+        small.close()
     assert store.stats.state_used_bytes == 0

@@ -25,14 +25,7 @@ pub use self::entry::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
     HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource,
 };
-pub use self::mailbox_stager::{
-    MAILBOX_ALIGNMENT, MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE,
-    MAILBOX_OFFSET_FETCH_ENTRIES, MAILBOX_OFFSET_FLAGS, MAILBOX_OFFSET_FREE_GENERATION,
-    MAILBOX_OFFSET_NUM_EVICT, MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS,
-    MAILBOX_OFFSET_PROMOTED_MASK, MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS,
-    MAILBOX_OFFSET_TAG, MailboxConfig, MailboxStager, MailboxTargetSpec,
-    compute_mailbox_slot_layout,
-};
+pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec};
 pub use self::state_map::HostStateMap;
 
 #[cfg(test)]

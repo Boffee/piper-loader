@@ -85,12 +85,16 @@ class _PackedLayout:
         )
 
 
-def _compute_slot_directory_bytes(num_entries: int, num_resident: int, num_scratch: int) -> int:
+def _compute_slot_directory_bytes(
+    num_entries: int, num_resident: int, num_scratch: int, entry_bytes: int
+) -> int:
     specs = slot_directory_storage_specs(
         num_items=num_entries, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
     )
     directory_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
-    return directory_bytes + compute_mailbox_vram_bytes(compute_mailbox_max_entries(num_scratch), 1)
+    mailbox_entries = compute_mailbox_max_entries(num_scratch, entry_bytes=entry_bytes)
+    plan_bytes = (3 * num_scratch + 1) * 4
+    return directory_bytes + compute_mailbox_vram_bytes(mailbox_entries, 1) + plan_bytes
 
 
 def _is_live_tensor(tensor: torch.Tensor) -> bool:
@@ -138,7 +142,9 @@ def _compute_budget_limits(max_entries: int, num_scratch: int, entry_bytes: int)
     full = (max_entries + 1) * entry_bytes + max_entries * 4 + (max_entries + 1)
     if num_scratch >= max_entries:
         return full, full
-    min_offload = num_scratch * entry_bytes + _compute_slot_directory_bytes(max_entries, 0, num_scratch)
+    min_offload = num_scratch * entry_bytes + _compute_slot_directory_bytes(
+        max_entries, 0, num_scratch, entry_bytes
+    )
     return min(min_offload, full), full
 
 
@@ -146,7 +152,9 @@ def _plan_resident_slots(*, max_entries: int, num_scratch: int, entry_bytes: int
     low, high, best_resident = 0, max_entries - num_scratch, 0
     while low <= high:
         mid = (low + high) // 2
-        needed = (mid + num_scratch) * entry_bytes + _compute_slot_directory_bytes(max_entries, mid, num_scratch)
+        needed = (mid + num_scratch) * entry_bytes + _compute_slot_directory_bytes(
+            max_entries, mid, num_scratch, entry_bytes
+        )
         if needed <= max_vram_bytes:
             best_resident, low = mid, mid + 1
         else:
@@ -169,6 +177,7 @@ class _LoadedState:
     written_mask: torch.Tensor | None
     directory: SlotDirectory | None
     mailbox: MailboxHandle | None
+    plan_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
     tag: int
     views: Mapping[str, torch.Tensor]
     slot_map: torch.Tensor
@@ -316,62 +325,46 @@ class StateCache:
     def _load_all_vram(self) -> _LoadedState:
         stride_bytes = self._layout.entry_bytes
         with torch.inference_mode(False):
-            backing = torch.empty(
-                (self._max_entries + 1, stride_bytes), dtype=torch.uint8, device=self.device
-            )
+            backing = torch.empty((self._max_entries + 1, stride_bytes), dtype=torch.uint8, device=self.device)
             device_buffer = backing[: self._max_entries]
-            written_mask = torch.zeros(
-                (self._max_entries + 1,), dtype=torch.uint8, device=self.device
-            )
+            written_mask = torch.zeros((self._max_entries + 1,), dtype=torch.uint8, device=self.device)
             slot_map = torch.arange(self._max_entries, dtype=torch.int32, device=self.device)
             views = self._layout.build_views(device_buffer)
             self._restore_host_into_all_vram(device_buffer, written_mask)
         self._state_map.set_pinned_reservation(0)
         return _LoadedState(
-            device_backing=backing,
-            device_buffer=device_buffer,
-            written_mask=written_mask,
-            directory=None,
-            mailbox=None,
-            tag=0,
-            views=views,
-            slot_map=slot_map,
+            device_backing=backing, device_buffer=device_buffer, written_mask=written_mask,
+            directory=None, mailbox=None, plan_buffers=None, tag=0, views=views, slot_map=slot_map,
             vram_bytes=compute_allocated_device_bytes((backing, slot_map, written_mask)),
         )
 
     def _load_offloaded(self, num_resident: int) -> _LoadedState:
         stride_bytes = self._layout.entry_bytes
-        mailbox_max_entries = compute_mailbox_max_entries(self._max_active)
         with torch.inference_mode(False):
             device_buffer = torch.empty(
-                (num_resident + self._max_active, stride_bytes),
-                dtype=torch.uint8,
-                device=self.device,
+                (num_resident + self._max_active, stride_bytes), dtype=torch.uint8, device=self.device
             )
             directory = SlotDirectory.empty(
-                num_items=self._max_entries,
-                num_resident=num_resident,
-                num_scratch=self._max_active,
-                policy="s3_fifo",
-                device=self.device,
+                num_items=self._max_entries, num_resident=num_resident,
+                num_scratch=self._max_active, policy="s3_fifo", device=self.device,
+            )
+            plan_buffers = (
+                torch.empty((self._max_active,), dtype=torch.int32, device=self.device),
+                torch.empty((self._max_active,), dtype=torch.int32, device=self.device),
+                torch.empty((self._max_active,), dtype=torch.int32, device=self.device),
+                torch.zeros((1,), dtype=torch.int32, device=self.device),
             )
             views = self._layout.build_views(device_buffer)
         mailbox = MailboxHandle(
-            self.store,
-            self.device,
-            num_slots=2,
-            max_entries=mailbox_max_entries,
-            max_slabs=1,
-            max_slab_bytes=(stride_bytes,),
-            max_bounce_entries=mailbox_max_entries,
-            enable_evict=True,
+            self.store, self.device, num_slots=2, max_entries=self._max_active, max_slabs=1,
+            max_slab_bytes=(stride_bytes,), enable_evict=True,
         )
         tag = 0
         try:
             if mailbox.stager is not None:
                 tag = mailbox.stager.register_exclusive_state(
                     self._state_map,
-                    (device_buffer, *directory.directory_tensors(), self._state_map),
+                    (device_buffer, *directory.directory_tensors(), *plan_buffers, self._state_map),
                 )
             if _is_live_tensor(device_buffer):
                 self._state_map.set_pinned_reservation(self._max_entries)
@@ -382,29 +375,19 @@ class StateCache:
                 mailbox.close()
             raise
         vram_bytes = (
-            compute_allocated_device_bytes((device_buffer, *directory.directory_tensors()))
+            compute_allocated_device_bytes((device_buffer, *directory.directory_tensors(), *plan_buffers))
             + mailbox.vram_bytes
         )
         return _LoadedState(
-            device_backing=None,
-            device_buffer=device_buffer,
-            written_mask=None,
-            directory=directory,
-            mailbox=mailbox,
-            tag=tag,
-            views=views,
-            slot_map=directory.item_to_slot,
-            vram_bytes=vram_bytes,
+            device_backing=None, device_buffer=device_buffer, written_mask=None,
+            directory=directory, mailbox=mailbox, plan_buffers=plan_buffers, tag=tag,
+            views=views, slot_map=directory.item_to_slot, vram_bytes=vram_bytes,
         )
 
     def load(self, *, max_vram_bytes: int | None = None) -> Self:
         """Allocate VRAM (and `HostMailbox` if offloaded), restoring any preserved `HostStore` entries."""
         self._require_open("load")
-        budget = (
-            None
-            if max_vram_bytes is None
-            else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
-        )
+        budget = None if max_vram_bytes is None else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         num_resident: int | None = None
         if budget is not None and budget < self._full_vram_bytes:
             if budget < self._min_vram_bytes:
@@ -417,27 +400,17 @@ class StateCache:
                     f"Offloaded StateCache requires a CUDA/ROCm GPU or meta device; got {self.device}."
                 )
             num_resident = _plan_resident_slots(
-                max_entries=self._max_entries,
-                num_scratch=self._max_active,
-                entry_bytes=self._layout.entry_bytes,
-                max_vram_bytes=budget,
+                max_entries=self._max_entries, num_scratch=self._max_active,
+                entry_bytes=self._layout.entry_bytes, max_vram_bytes=budget,
             )
 
         state = self._state
         if state is None:
-            self._state = (
-                self._load_all_vram()
-                if num_resident is None
-                else self._load_offloaded(num_resident)
-            )
+            self._state = self._load_all_vram() if num_resident is None else self._load_offloaded(num_resident)
             return self
 
-        target_slots = (
-            self._max_entries if num_resident is None else num_resident + self._max_active
-        )
-        if (state.directory is None) is (num_resident is None) and int(
-            state.device_buffer.shape[0]
-        ) == target_slots:
+        target_slots = self._max_entries if num_resident is None else num_resident + self._max_active
+        if (state.directory is None) is (num_resident is None) and int(state.device_buffer.shape[0]) == target_slots:
             return self
 
         # Live resize: drain GPU + worker post-done cleanup, save only occupied VRAM slots into
@@ -449,11 +422,7 @@ class StateCache:
         del state
 
         # On VRAM OOM during new allocation, live entries remain safely preserved in HostStore!
-        self._state = (
-            self._load_all_vram()
-            if num_resident is None
-            else self._load_offloaded(num_resident)
-        )
+        self._state = self._load_all_vram() if num_resident is None else self._load_offloaded(num_resident)
         return self
 
     def _require_open(self, operation: str) -> None:
@@ -623,18 +592,24 @@ class StateCache:
         if state.directory is not None:
             assert state.mailbox is not None
             assert state.mailbox.mailbox is not None
+            assert state.plan_buffers is not None
             if not torch.compiler.is_compiling():
                 state.mailbox.validate_status()
+            put_cap = min(num_put, count)
+            reuse_plan = put_cap <= self._max_active
+            out_src, out_slots, out_evict, out_num = state.plan_buffers
             plan = cache_plan_put_(
-                ids, state.directory, item_offset=offset, item_count=count, admit=admit
+                ids, state.directory, item_offset=offset, item_count=count, admit=admit,
+                out_src_indices=out_src if reuse_plan else None,
+                out_dst_slots=out_slots if reuse_plan else None,
+                out_evict_items=out_evict if reuse_plan else None,
+                out_num_ops=out_num,
             )
-            cache_exchange_slabs_(
-                (state.device_buffer,),
-                state.mailbox.mailbox,
-                plan=plan,
-                put_sources=(source_buffer,),
-                tag=state.tag,
-            )
+            if put_cap > 0:
+                cache_exchange_slabs_(
+                    (state.device_buffer,), state.mailbox.mailbox, plan=plan,
+                    put_sources=(source_buffer,), slice_len=put_cap, tag=state.tag,
+                )
             return
         assert state.device_backing is not None
         assert state.written_mask is not None
@@ -643,17 +618,13 @@ class StateCache:
         state.written_mask.index_fill_(0, safe, 1)
 
     def fetch(
-        self,
-        ids: torch.Tensor,
-        *,
-        entry_offset: int = 0,
-        num_entries: int | None = None,
+        self, ids: torch.Tensor, *, entry_offset: int = 0, num_entries: int | None = None
     ) -> torch.Tensor:
         """Ensure needed entries (`<= max_active`) reside in VRAM and return GPU `int32` slot IDs.
 
         When `entry_offset` / `num_entries` are specified, `ids` are local indices in
-        `[0, num_entries)` mapped to global entries `[entry_offset, entry_offset + num_entries)`
-        and the exchange plan capacity is bounded by `num_entries`.
+        `[0, num_entries)` mapped to global entries `[entry_offset, entry_offset + num_entries)`.
+        Planned operations are capped at `max_active` via `max_ops`.
         """
         state = self._require_loaded("fetch")
         offset, count = self._resolve_entry_range(entry_offset, num_entries)
@@ -661,15 +632,24 @@ class StateCache:
         if state.directory is not None:
             assert state.mailbox is not None
             assert state.mailbox.mailbox is not None
+            assert state.plan_buffers is not None
             if not torch.compiler.is_compiling():
                 state.mailbox.validate_status()
+            out_fetch, out_slots, out_evict, out_num = state.plan_buffers
             plan = cache_plan_fetch_(
-                ids, state.directory, item_offset=offset, item_count=count, record_evictions=True
+                ids, state.directory, item_offset=offset, item_count=count, max_ops=self._max_active,
+                record_evictions=True, out_fetch_items=out_fetch, out_dst_slots=out_slots,
+                out_evict_items=out_evict, out_num_ops=out_num,
             )
             assert plan.slot_ids is not None
-            cache_exchange_slabs_(
-                (state.device_buffer,), state.mailbox.mailbox, plan=plan, tag=state.tag
-            )
+            num_requested = ids.numel()
+            fetch_cap = min(count, self._max_active)
+            if isinstance(num_requested, int):
+                fetch_cap = min(num_requested, fetch_cap)
+            if fetch_cap > 0:
+                cache_exchange_slabs_(
+                    (state.device_buffer,), state.mailbox.mailbox, plan=plan, slice_len=fetch_cap, tag=state.tag
+                )
             return plan.slot_ids
         return _resolve_global_ids(ids, offset, count, -1).to(torch.int32)
 

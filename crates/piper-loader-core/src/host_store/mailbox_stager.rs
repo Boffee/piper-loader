@@ -14,7 +14,7 @@
 //!   non-mapped drivers (HIP / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
 //!   bounce slots (128B base / 64B stride alignment satisfying 128-bit `vec16` kernels).
 //! - **Exclusive `StateCache` 1× RAM ordering:** On `done_sequence`, releases `EntryReadLease`s
-//!   and deletes `promoted_mask == 1` entries from `HostStore` BEFORE inserting evicted victims.
+//!   and deletes `promoted_flags[i] != 0` entries from `HostStore` BEFORE inserting evicted victims.
 //! - **Deadlock-free abort & leak-over-UAF teardown:** `close()` sets `abort = true` (worker
 //!   immediately NACKs any in-flight `request_sequence` with `status = -1` without waiting for
 //!   `done_sequence`), calls `runtime.synchronize_device(device_id)` so all GPU traffic finishes,
@@ -34,14 +34,9 @@ use std::thread::{self, JoinHandle};
 
 use parking_lot::Mutex;
 
-use self::wire::{BounceRegion, align_up};
-pub use self::wire::{
-    MAILBOX_ALIGNMENT, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS,
-    MAILBOX_MIN_ENTRIES, MAILBOX_MIN_SLOTS, MAILBOX_OFFSET_ACK_SEQUENCE,
-    MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FETCH_ENTRIES, MAILBOX_OFFSET_FLAGS,
-    MAILBOX_OFFSET_FREE_GENERATION, MAILBOX_OFFSET_NUM_EVICT, MAILBOX_OFFSET_NUM_FETCH,
-    MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_PROMOTED_MASK, MAILBOX_OFFSET_REQUEST_SEQUENCE,
-    MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, compute_mailbox_slot_layout,
+use self::wire::{
+    BounceRegion, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ENTRIES,
+    MAILBOX_MIN_SLOTS, align_up, compute_mailbox_slot_layout,
 };
 use self::worker::{DONE_SLEEP, SPIN_DONE_ITERATIONS, SharedState, TargetKind, run_worker_loop};
 use super::{EntryId, HostStateMap, HostStore};
@@ -174,6 +169,7 @@ impl MailboxStager {
 
         let (
             offset_evict_entries,
+            offset_promoted_flags,
             offset_source_pointers,
             offset_destination_pointers,
             slot_stride_bytes,
@@ -209,6 +205,7 @@ impl MailboxStager {
             max_entries: config.max_entries,
             max_slabs: config.max_slabs,
             offset_evict_entries,
+            offset_promoted_flags,
             offset_source_pointers,
             offset_destination_pointers,
             slot_stride_bytes,

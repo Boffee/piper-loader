@@ -44,7 +44,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
                 tag,
                 &[0, 1],
                 &[],
-                [0; 4],
+                &[],
                 &[4096],
                 &[vec![dst0.as_mut_ptr() as usize, dst1.as_mut_ptr() as usize]],
                 &[],
@@ -64,7 +64,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
                 tag,
                 &[1, -1, 0],
                 &[],
-                [0; 4],
+                &[],
                 &[4096],
                 &[vec![
                     dst1.as_mut_ptr() as usize,
@@ -125,7 +125,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
                 tag2,
                 &[0],
                 &[],
-                [0; 4],
+                &[],
                 &[4096],
                 &[vec![dst0.as_mut_ptr() as usize]],
                 &[],
@@ -138,7 +138,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
 }
 
 #[test]
-fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
+fn mailbox_exclusive_state_promoted_flags_and_1x_swap_ordering() {
     let (rt, store) = make_store(8192, 0);
     rt.set_fail_register_mapped_host(true);
 
@@ -179,7 +179,7 @@ fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
                 tag,
                 &[1],
                 &[],
-                [0, 0, 0, 0],
+                &[0],
                 &[4096],
                 &[vec![dst.as_mut_ptr() as usize]],
                 &[],
@@ -197,7 +197,7 @@ fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
                 tag,
                 &[0],
                 &[2],
-                [1, 0, 0, 0],
+                &[1],
                 &[4096],
                 &[vec![dst.as_mut_ptr() as usize]],
                 &[vec![v2.as_ptr() as usize]],
@@ -251,7 +251,7 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
                 state_tag,
                 &[],
                 &[3],
-                [0; 4],
+                &[],
                 &[4096],
                 &[],
                 &[vec![v3.as_ptr() as usize]],
@@ -269,7 +269,7 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
                 state_tag,
                 &[3],
                 &[],
-                [1, 0, 0, 0],
+                &[1],
                 &[4096],
                 &[vec![dst.as_mut_ptr() as usize]],
                 &[],
@@ -299,7 +299,7 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
                 batch_tag,
                 &[0, 1],
                 &[],
-                [0; 4],
+                &[],
                 &[4096],
                 &[vec![c0.as_mut_ptr() as usize, c1.as_mut_ptr() as usize]],
                 &[],
@@ -337,7 +337,7 @@ fn mailbox_nack_error_does_not_hang_and_latches() {
             999,
             &[0],
             &[],
-            [0; 4],
+            &[],
             &[4096],
             &[vec![dst.as_mut_ptr() as usize]],
             &[],
@@ -352,7 +352,7 @@ fn mailbox_nack_error_does_not_hang_and_latches() {
             999,
             &[0],
             &[],
-            [0; 4],
+            &[],
             &[4096],
             &[vec![dst.as_mut_ptr() as usize]],
             &[],
@@ -412,7 +412,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     // SAFETY: `ptrs` point into disjoint 4096-byte chunks of `out`.
     unsafe {
         stager
-            .simulate_gpu_exchange(tag, &[0, 1, 2, 3], &[], [0; 4], &[4096], &[ptrs], &[])
+            .simulate_gpu_exchange(tag, &[0, 1, 2, 3], &[], &[], &[4096], &[ptrs], &[])
             .unwrap();
     }
     assert_eq!(out, big);
@@ -480,7 +480,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
                 idx_tag,
                 &[0],
                 &[],
-                [0; 4],
+                &[],
                 &[4096],
                 &[vec![dst4k.as_mut_ptr() as usize]],
                 &[],
@@ -541,7 +541,7 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
     // SAFETY: Every pointer in `all_ptrs` points to a live readable `ENTRY_BYTES`-byte Vec.
     unsafe {
         stager
-            .simulate_gpu_exchange(tag, &[], &all_ids, [0; 4], &[ENTRY_BYTES], &[], &[all_ptrs])
+            .simulate_gpu_exchange(tag, &[], &all_ids, &[], &[ENTRY_BYTES], &[], &[all_ptrs])
             .unwrap();
     }
     let st = store.stats();
@@ -566,7 +566,7 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
         .map(|i| vec![(i as u8).wrapping_add(0xA0); ENTRY_BYTES])
         .collect();
     // Swap entries 0..12 out (promoted) and verify exact contents, then re-evict updated bytes.
-    let mask_12 = [(1u64 << 12) - 1, 0, 0, 0];
+    let promoted_12 = [1u8; 12];
     // SAFETY: `fetch_ptrs` are live writable `ENTRY_BYTES`-byte buffers.
     unsafe {
         stager
@@ -574,7 +574,7 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
                 tag,
                 &fetch_ids,
                 &[],
-                mask_12,
+                &promoted_12,
                 &[ENTRY_BYTES],
                 &[fetch_ptrs],
                 &[],
@@ -599,7 +599,7 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
                 tag,
                 &[],
                 &fetch_ids,
-                [0; 4],
+                &[],
                 &[ENTRY_BYTES],
                 &[],
                 &[reevict_ptrs],
@@ -662,7 +662,7 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
     // SAFETY: All pointers point to live `ENTRY_BYTES`-byte buffers.
     unsafe {
         stager
-            .simulate_gpu_exchange(tag, &[], &ids, [0; 4], &[ENTRY_BYTES], &[], &[evict_ptrs])
+            .simulate_gpu_exchange(tag, &[], &ids, &[], &[ENTRY_BYTES], &[], &[evict_ptrs])
             .unwrap();
     }
     assert_eq!(store.stats().num_pinned_entries, 1);
@@ -676,7 +676,7 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
     // SAFETY: All pointers point to live writable `ENTRY_BYTES`-byte buffers.
     unsafe {
         stager
-            .simulate_gpu_exchange(tag, &ids, &[], [0; 4], &[ENTRY_BYTES], &[fetch_ptrs], &[])
+            .simulate_gpu_exchange(tag, &ids, &[], &[], &[ENTRY_BYTES], &[fetch_ptrs], &[])
             .unwrap();
     }
     for i in 0..NUM_ENTRIES {
@@ -707,7 +707,7 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
                 tag,
                 &[0],
                 &[],
-                [0; 4],
+                &[],
                 &[ENTRY_BYTES],
                 &[vec![fetched2.as_mut_ptr() as usize]],
                 &[],
@@ -722,6 +722,104 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
     );
     assert_eq!(st_promoted.num_pinned_entries, 1);
     assert_eq!(st_promoted.pageable_hits, 1);
+
+    stager.close().unwrap();
+    state_map.clear();
+}
+
+#[test]
+fn mailbox_exclusive_state_2048_entries_single_doorbell_and_promoted_flags() {
+    // Verify exact 64B-aligned wire layout matching `piper_kernels.cache.host_mailbox_specs`
+    // at `max_entries = 2048` and exercise per-item `promoted_flags` past the old 256 limit.
+    assert_eq!(
+        compute_mailbox_slot_layout(16, 1),
+        (320, 384, 448, 576, 704)
+    );
+    assert_eq!(
+        compute_mailbox_slot_layout(2048, 1),
+        (8448, 16640, 18688, 35072, 51456)
+    );
+
+    const ENTRY_BYTES: usize = 64;
+    const NUM_ITEMS: usize = if cfg!(miri) { 300 } else { 2048 };
+    let (_rt, store) = make_store(512 * 1024, 0);
+    let state_map =
+        Arc::new(HostStateMap::new(Arc::clone(&store), NUM_ITEMS, ENTRY_BYTES).unwrap());
+    state_map.set_pinned_reservation(NUM_ITEMS);
+
+    let stager = MailboxStager::new(
+        Arc::clone(&store),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 2048,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 2048,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    let payloads: Vec<u8> = (0..NUM_ITEMS)
+        .flat_map(|i| std::iter::repeat_n(((i * 13 + 7) & 0xFF) as u8, ENTRY_BYTES))
+        .collect();
+    let ids: Vec<i32> = (0..NUM_ITEMS as i32).collect();
+    let evict_ptrs: Vec<usize> = (0..NUM_ITEMS)
+        .map(|i| payloads.as_ptr() as usize + i * ENTRY_BYTES)
+        .collect();
+
+    // Evict all NUM_ITEMS (> 256) in a single doorbell.
+    // SAFETY: Every pointer in `evict_ptrs` points into live readable `payloads`.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &[], &ids, &[], &[ENTRY_BYTES], &[], &[evict_ptrs])
+            .unwrap();
+    }
+    assert_eq!(state_map.num_entries(), NUM_ITEMS);
+
+    // Fetch all NUM_ITEMS in one doorbell, promoting even indices (including > 256) and retaining odd.
+    let mut fetched = vec![0u8; NUM_ITEMS * ENTRY_BYTES];
+    let fetch_ptrs: Vec<usize> = (0..NUM_ITEMS)
+        .map(|i| fetched.as_mut_ptr() as usize + i * ENTRY_BYTES)
+        .collect();
+    let flags: Vec<u8> = (0..NUM_ITEMS).map(|i| u8::from(i % 2 == 0)).collect();
+    // SAFETY: Every pointer in `fetch_ptrs` points into live writable `fetched`.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &ids, &[], &flags, &[ENTRY_BYTES], &[fetch_ptrs], &[])
+            .unwrap();
+    }
+    assert_eq!(fetched, payloads);
+    assert_eq!(state_map.num_entries(), NUM_ITEMS / 2);
+    let expected_retained: Vec<usize> = (0..NUM_ITEMS).filter(|i| i % 2 == 1).collect();
+    assert_eq!(state_map.live_ids(), expected_retained);
+
+    // Mismatched `promoted_flags` length (including non-empty flags with empty fetches) must fail
+    // validation cleanly without latching an error.
+    // SAFETY: Rejected before any pointer dereference.
+    let bad = unsafe {
+        stager.simulate_gpu_exchange(
+            tag,
+            &[1, 3],
+            &[],
+            &[1],
+            &[ENTRY_BYTES],
+            &[vec![fetched.as_mut_ptr() as usize; 2]],
+            &[],
+        )
+    };
+    assert!(bad.is_err());
+    // SAFETY: Rejected before any pointer dereference.
+    let bad_empty_fetch =
+        unsafe { stager.simulate_gpu_exchange(tag, &[], &[], &[1], &[ENTRY_BYTES], &[], &[]) };
+    assert!(bad_empty_fetch.is_err());
+    assert!(stager.validate_status().is_ok());
 
     stager.close().unwrap();
     state_map.clear();

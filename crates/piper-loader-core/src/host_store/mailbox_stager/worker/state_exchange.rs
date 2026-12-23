@@ -52,6 +52,7 @@ pub(super) struct StateExchangeScratch {
     slabs: Vec<SlabScratch>,
     dirty: Vec<usize>,
     protect_ids: Vec<EntryId>,
+    promoted_flags: Vec<u8>,
     host_copies: Vec<(*const u8, *mut u8)>,
     zero_fills: Vec<*mut u8>,
 }
@@ -113,11 +114,6 @@ fn next_bounce_slot(
     Ok((idx, host_ptr, dev_ptr))
 }
 
-#[inline]
-const fn is_promoted_bit(mask: &[u64; 4], index: usize) -> bool {
-    ((mask[index >> 6] >> (index & 63)) & 1) != 0
-}
-
 fn stage_fetches_locked<'a>(
     context: &RequestContext<'a, '_>,
     state_map: &HostStateMap,
@@ -171,7 +167,7 @@ fn stage_fetches_locked<'a>(
             context.slot.write_source_pointer(0, position, dev_ptr);
             continue;
         }
-        if is_promoted_bit(&context.promoted_mask, position) {
+        if scratch.promoted_flags[position] != 0 {
             active.state.promoted_ids.push(entry_index);
         }
         let offset = (loc.slot_index as usize) * entry_bytes;
@@ -393,6 +389,9 @@ pub(super) fn stage_exclusive_state<'a>(
 
     active.state.clear();
     active.state.state_map = Some(Arc::clone(state_map));
+    context
+        .slot
+        .read_promoted_flags(context.fetch_entries.len(), &mut scratch.promoted_flags);
 
     let retired = {
         let mut inner = state_map.lock_inner();

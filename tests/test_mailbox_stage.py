@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from piper_kernels.cache import HostMailbox, cache_exchange_slabs_, host_mailbox_specs
+from piper_kernels.cache import ExchangePlan, HostMailbox, cache_exchange_slabs_, host_mailbox_specs
 
 from piper_loader import GpuRuntime, HostStore, _core, open_checkpoint
 
@@ -48,7 +48,7 @@ def test_mailbox_stager_cpu_indexed_mapped_vs_bounce_and_error_latching(
             tag,
             [0, 5, 7],
             [],
-            (0, 0, 0, 0),
+            (),
             [1024],
             [ptrs],
             [],
@@ -61,7 +61,7 @@ def test_mailbox_stager_cpu_indexed_mapped_vs_bounce_and_error_latching(
         # OOB item ID NACKs and latches error cleanly without hanging or panicking.
         with pytest.raises(RuntimeError, match="out of bounds"):
             stager.simulate_gpu_exchange(
-                tag, [99], [], (0, 0, 0, 0), [1024], [[int(dst[0].data_ptr())]], []
+                tag, [99], [], (), [1024], [[int(dst[0].data_ptr())]], []
             )
         with pytest.raises(RuntimeError, match="out of bounds"):
             stager.validate_status()
@@ -116,7 +116,7 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     def run_batch(s: _core.MailboxStager) -> None:
         dst0.zero_()
         dst1.zero_()
-        s.simulate_gpu_exchange(tag, [0, 1, 2, 3, 4, 5], [], (0, 0, 0, 0), [chunk_bytes], [ptrs], [])
+        s.simulate_gpu_exchange(tag, [0, 1, 2, 3, 4, 5], [], (), [chunk_bytes], [ptrs], [])
         s.validate_status()
         assert torch.equal(dst0, a0) and torch.equal(dst1, a1)
 
@@ -172,7 +172,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
         row_tag,
         ids,
         [],
-        (0, 0, 0, 0),
+        (),
         [32, 16],
         [[int(dst0[i].data_ptr()) for i in range(5)], [int(dst1[i].data_ptr()) for i in range(5)]],
         [],
@@ -180,7 +180,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     q = torch.tensor(ids, dtype=torch.int64)
     assert torch.equal(dst0, f0[q]) and torch.equal(dst1, f1[q])
 
-    # ExclusiveState: evict 2 entries, fetch with promoted_mask bit 0 set (deletes item 1, retains item 2).
+    # ExclusiveState: evict 2 entries, fetch with promoted_flags[0]==1 (deletes item 1, retains item 2).
     state_map = _core.HostStateMap(host._raw, 8, 64)
     st_tag = stager.register_exclusive_state(state_map, [state_map])
     e1 = torch.full((64,), 11, dtype=torch.uint8)
@@ -189,7 +189,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
         st_tag,
         [],
         [1, 2],
-        (0, 0, 0, 0),
+        (),
         [64],
         [],
         [[int(e1.data_ptr()), int(e2.data_ptr())]],
@@ -198,12 +198,12 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
 
     out1 = torch.zeros((64,), dtype=torch.uint8)
     out2 = torch.zeros((64,), dtype=torch.uint8)
-    # bit 0 set -> item 1 promoted (deleted from HostStore); bit 1 clear -> item 2 scratch (retained!).
+    # flag 0 set -> item 1 promoted (deleted from HostStore); flag 1 clear -> item 2 scratch (retained!).
     stager.simulate_gpu_exchange(
         st_tag,
         [1, 2],
         [],
-        (1, 0, 0, 0),
+        [1, 0],
         [64],
         [[int(out1.data_ptr()), int(out2.data_ptr())]],
         [],
@@ -215,7 +215,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     # OOB row id latches cleanly on RowTable.
     with pytest.raises(RuntimeError, match="out of bounds"):
         stager.simulate_gpu_exchange(
-            row_tag, [99], [], (0, 0, 0, 0), [32, 16], [[int(dst0[0].data_ptr())], [int(dst1[0].data_ptr())]], []
+            row_tag, [99], [], (), [32, 16], [[int(dst0[0].data_ptr())], [int(dst1[0].data_ptr())]], []
         )
     stager.close()
     pool.close()
@@ -259,12 +259,12 @@ def _capture_3layer_mailbox_graph(
     num_ops: torch.Tensor,
 ) -> torch.cuda.CUDAGraph:
     def run_step() -> None:
+        plan = ExchangePlan(num_ops=num_ops, fetch_items=fetch_ids)
         for layer_i, (slot_i, inp, dst) in enumerate(((0, x_gpu, out_gpu), (1, out_gpu, h_gpu), (0, h_gpu, out_gpu))):
             cache_exchange_slabs_(
                 (slots[slot_i].view(torch.uint8).reshape(4, chunk_bytes),),
                 mb,
-                num_ops=num_ops,
-                fetch_items=fetch_ids,
+                plan=plan,
                 tag=tags[layer_i],
             )
             torch.mm(inp, slots[slot_i].T, out=dst)
@@ -380,8 +380,7 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
         cache_exchange_slabs_(
             (scratch.view(torch.uint8).reshape(8, expert_bytes),),
             mb,
-            num_ops=cnt_gpu,
-            fetch_items=ids_gpu,
+            plan=ExchangePlan(num_ops=cnt_gpu, fetch_items=ids_gpu),
             tag=tag,
         )
         return torch.einsum("bh,erh->ber", x, scratch)
