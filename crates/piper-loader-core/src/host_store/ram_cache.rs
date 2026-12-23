@@ -38,7 +38,7 @@ use super::io_ring::TicketLease;
 use super::{EntryId, HostStoreConfig, HostStoreStats, RegisteredEntry};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::StreamHandle;
-use crate::host_memory::{AlignedRegion, checked_align_span};
+use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT, checked_align_span};
 use crate::ticket_ring::TicketRing;
 
 /// Step outcome for `RamCache` mutations that may require pinning a new chunk outside `cache.lock()`.
@@ -66,8 +66,12 @@ pub(super) enum CachedHitPointer {
 pub(super) enum MailboxReadHit {
     /// Mapped pinned span with verified UVA GPU device pointer (4096B-aligned).
     MappedPinned { device_pointer: u64 },
-    /// Non-mapped pinned or pageable span (worker copies into a mapped bounce slot).
-    HostCopy { host_pointer: *const u8 },
+    /// Non-mapped pinned or pageable span (worker copies into a mapped bounce slot),
+    /// carrying the pre-lookup tier for accurate `pinned_hits` vs `pageable_hits` accounting.
+    HostCopy {
+        host_pointer: *const u8,
+        tier: RamTier,
+    },
 }
 
 #[cfg(test)]
@@ -91,7 +95,6 @@ struct CachedEntry {
     is_state: bool,
     in_flight: Vec<TicketLease>,
     active_readers: u32,
-    writing: bool,
     lru_generation: u64,
 }
 
@@ -110,7 +113,6 @@ impl CachedEntry {
             is_state,
             in_flight: Vec::new(),
             active_readers: 0,
-            writing: false,
             lru_generation,
         }
     }
@@ -243,6 +245,13 @@ impl Drop for EntryReadLease<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StateReservation {
+    min_unit_bytes: usize,
+    unit_bytes: usize,
+    total_bytes: usize,
+}
+
 /// Pure host RAM cache state machine: `pinned` + `pageable` `TierCache`s,
 /// unified entry registry (read-only weights + mutable non-discardable state)
 /// with exact 3-bit decaying frequency counters, and frequency-gated LRU
@@ -256,7 +265,7 @@ pub(super) struct RamCache {
     cached: HashMap<EntryId, CachedEntry>,
     pinned: TierCache,
     pageable: TierCache,
-    state_reservations: HashMap<u64, (usize, usize)>,
+    state_reservations: HashMap<u64, StateReservation>,
     state_used_bytes: usize,
     num_state_entries: usize,
     pinned_hits: u64,
@@ -288,6 +297,10 @@ impl RamCache {
         }
     }
 
+    pub(super) const fn chunk_bytes(&self) -> usize {
+        self.pinned.arena.chunk_bytes()
+    }
+
     pub(super) fn allocate_state_reservation_id(&mut self) -> u64 {
         let id = self.next_state_reservation_id;
         self.next_state_reservation_id += 1;
@@ -297,16 +310,50 @@ impl RamCache {
     pub(super) fn set_state_reservation(
         &mut self,
         reservation_id: u64,
-        entry_bytes: usize,
-        num_entries: usize,
+        min_unit_bytes: usize,
+        unit_bytes: usize,
+        total_bytes: usize,
     ) {
-        if entry_bytes == 0 || num_entries == 0 {
+        if min_unit_bytes == 0 || unit_bytes == 0 || total_bytes == 0 {
             self.state_reservations.remove(&reservation_id);
             return;
         }
-        if let Some(aligned) = checked_align_span(entry_bytes) {
-            self.state_reservations
-                .insert(reservation_id, (aligned, num_entries));
+        let Some(aligned_min) = checked_align_span(min_unit_bytes) else {
+            return;
+        };
+        let Some(aligned_unit) = checked_align_span(unit_bytes) else {
+            return;
+        };
+        let max_aligned = (isize::MAX as usize) & !(SPAN_ALIGNMENT - 1);
+        let aligned_total = checked_align_span(total_bytes).unwrap_or(max_aligned);
+        self.state_reservations.insert(
+            reservation_id,
+            StateReservation {
+                min_unit_bytes: aligned_min,
+                unit_bytes: aligned_unit.max(aligned_min),
+                total_bytes: aligned_total,
+            },
+        );
+    }
+
+    pub(in crate::host_store) fn record_state_stats(
+        &mut self,
+        inserted: usize,
+        deleted: usize,
+        entry_bytes: usize,
+    ) {
+        if inserted >= deleted {
+            let delta = inserted - deleted;
+            self.num_state_entries = self.num_state_entries.saturating_add(delta);
+            self.state_used_bytes = self
+                .state_used_bytes
+                .saturating_add(delta.saturating_mul(entry_bytes));
+        } else {
+            let delta = deleted - inserted;
+            self.num_state_entries = self.num_state_entries.saturating_sub(delta);
+            self.state_used_bytes = self
+                .state_used_bytes
+                .saturating_sub(delta.saturating_mul(entry_bytes));
         }
     }
 
@@ -594,17 +641,8 @@ impl RamCache {
         });
     }
 
-    #[inline]
-    fn untrack_state_accounting(&mut self, allocated_bytes: usize) {
-        self.num_state_entries = self.num_state_entries.saturating_sub(1);
-        self.state_used_bytes = self.state_used_bytes.saturating_sub(allocated_bytes);
-    }
-
     fn remove_cached_entry(&mut self, id: EntryId) -> Option<CachedEntry> {
         let entry = self.cached.remove(&id)?;
-        if entry.is_state {
-            self.untrack_state_accounting(entry.span.allocated_bytes());
-        }
         self.get_tier_mut(entry.tier).remove_live();
         Some(entry)
     }
@@ -624,19 +662,10 @@ impl RamCache {
         is_state: bool,
     ) {
         let lru_generation = self.allocate_lru_generation();
-        let previous = self.cached.insert(
+        self.cached.insert(
             id,
             CachedEntry::new(tier, span, nbytes, is_state, lru_generation),
         );
-        if let Some(old) = previous
-            && old.is_state
-        {
-            self.untrack_state_accounting(old.span.allocated_bytes());
-        }
-        if is_state {
-            self.num_state_entries += 1;
-            self.state_used_bytes = self.state_used_bytes.saturating_add(span.allocated_bytes());
-        }
         self.get_tier_mut(tier).push_live(id, lru_generation);
         self.compact_lru_if_needed(tier);
     }

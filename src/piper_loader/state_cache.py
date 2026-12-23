@@ -89,12 +89,8 @@ def _compute_slot_directory_bytes(num_entries: int, num_resident: int, num_scrat
     specs = slot_directory_storage_specs(
         num_items=num_entries, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
     )
-    directory_bytes = sum(
-        math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values()
-    )
-    return directory_bytes + compute_mailbox_vram_bytes(
-        compute_mailbox_max_entries(num_scratch), 1
-    )
+    directory_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
+    return directory_bytes + compute_mailbox_vram_bytes(compute_mailbox_max_entries(num_scratch), 1)
 
 
 def _is_live_tensor(tensor: torch.Tensor) -> bool:
@@ -132,23 +128,25 @@ def _normalize_delete_ids(
     return output or None
 
 
+def _resolve_global_ids(ids: torch.Tensor, offset: int, count: int, invalid_value: int) -> torch.Tensor:
+    valid = (ids >= 0) & (ids < count)
+    global_ids = torch.where(valid, ids, 0) + offset if offset else ids
+    return torch.where(valid, global_ids, invalid_value)
+
+
 def _compute_budget_limits(max_entries: int, num_scratch: int, entry_bytes: int) -> tuple[int, int]:
     full = (max_entries + 1) * entry_bytes + max_entries * 4 + (max_entries + 1)
-    min_offload = num_scratch * entry_bytes + _compute_slot_directory_bytes(
-        max_entries, 0, num_scratch
-    )
+    if num_scratch >= max_entries:
+        return full, full
+    min_offload = num_scratch * entry_bytes + _compute_slot_directory_bytes(max_entries, 0, num_scratch)
     return min(min_offload, full), full
 
 
-def _plan_resident_slots(
-    *, max_entries: int, num_scratch: int, entry_bytes: int, max_vram_bytes: int
-) -> int:
+def _plan_resident_slots(*, max_entries: int, num_scratch: int, entry_bytes: int, max_vram_bytes: int) -> int:
     low, high, best_resident = 0, max_entries - num_scratch, 0
     while low <= high:
         mid = (low + high) // 2
-        needed = (mid + num_scratch) * entry_bytes + _compute_slot_directory_bytes(
-            max_entries, mid, num_scratch
-        )
+        needed = (mid + num_scratch) * entry_bytes + _compute_slot_directory_bytes(max_entries, mid, num_scratch)
         if needed <= max_vram_bytes:
             best_resident, low = mid, mid + 1
         else:
@@ -247,11 +245,7 @@ class StateCache:
             synchronize_if_live_cuda(self.device, state.device_buffer)
 
     def _save_slots_to_host(
-        self,
-        device_buffer: torch.Tensor,
-        slot_entry_pairs: Sequence[tuple[int, int]],
-        *,
-        cooled: bool,
+        self, device_buffer: torch.Tensor, slot_entry_pairs: Sequence[tuple[int, int]], *, cooled: bool
     ) -> None:
         """Stream `(physical_slot, logical_entry_id)` entries from `device_buffer` into `HostStore`."""
         if not slot_entry_pairs or not _is_live_tensor(device_buffer):
@@ -269,14 +263,10 @@ class StateCache:
                     # Copy contiguous physical-slot runs with zero extra GPU allocations.
                     for position, end, first_slot in _iter_contiguous_runs(slots):
                         stage_cpu[position:end].copy_(
-                            device_buffer[first_slot : first_slot + (end - position)],
-                            non_blocking=False,
+                            device_buffer[first_slot : first_slot + (end - position)], non_blocking=False
                         )
                     inserted = self._state_map.put_batch_pointer(
-                        entry_ids,
-                        int(stage_cpu.data_ptr()),
-                        len(batch) * stride_bytes,
-                        cooled=cooled,
+                        entry_ids, int(stage_cpu.data_ptr()), len(batch) * stride_bytes, cooled=cooled
                     )
                     newly_inserted.extend(inserted)
         except BaseException:
@@ -285,11 +275,7 @@ class StateCache:
                     self._state_map.delete(newly_inserted)
             raise
 
-    def _restore_host_into_all_vram(
-        self,
-        device_buffer: torch.Tensor,
-        written_mask: torch.Tensor,
-    ) -> None:
+    def _restore_host_into_all_vram(self, device_buffer: torch.Tensor, written_mask: torch.Tensor) -> None:
         """Stream all preserved `HostStore` entries into `device_buffer`, clearing host state only on success."""
         if not _is_live_tensor(device_buffer):
             return
@@ -594,22 +580,41 @@ class StateCache:
             destination_views[field.name].copy_(source)
         return buffer
 
+    def _resolve_entry_range(self, entry_offset: int, num_entries: int | None) -> tuple[int, int]:
+        offset = require_nonnegative_int(entry_offset, "entry_offset")
+        if offset > self._max_entries:
+            raise ValueError(f"entry_offset ({offset}) exceeds max_entries ({self._max_entries}).")
+        count = (
+            self._max_entries - offset
+            if num_entries is None
+            else require_nonnegative_int(num_entries, "num_entries")
+        )
+        if offset + count > self._max_entries:
+            raise ValueError(
+                f"entry_offset + num_entries ({offset + count}) exceeds max_entries ({self._max_entries})."
+            )
+        return offset, count
+
     def put(
         self,
         ids: torch.Tensor,
         sources: StateBuffer | Mapping[str, torch.Tensor],
         *,
         admit: bool = True,
+        entry_offset: int = 0,
+        num_entries: int | None = None,
     ) -> None:
         """Write finalized entries (exclusive S3-FIFO + `HostMailbox` if offloaded, scatter if all-VRAM).
 
         Logical IDs are expected to be freshly allocated or reclaimed via `delete()` (or
         `reset()`); overwriting an already-evicted host-resident ID with `admit=True` without
         calling `delete()` first preserves correctness but retains its prior host entry until
-        re-evicted, `delete()`, `unload()`, or `reset()`.
+        re-evicted, `delete()`, `unload()`, or `reset()`. When `entry_offset` / `num_entries` are
+        given, `ids` are local indices in `[0, num_entries)` mapped onto `[entry_offset, ...)`.
         """
         state = self._require_loaded("put")
         require_bool(admit, "admit")
+        offset, count = self._resolve_entry_range(entry_offset, num_entries)
         validate_id_tensor(ids, self.device, "ids")
         num_put = int(ids.numel())
         source_buffer = self._resolve_source_buffer(sources, num_put)
@@ -620,7 +625,9 @@ class StateCache:
             assert state.mailbox.mailbox is not None
             if not torch.compiler.is_compiling():
                 state.mailbox.validate_status()
-            plan = cache_plan_put_(ids, state.directory, admit=admit)
+            plan = cache_plan_put_(
+                ids, state.directory, item_offset=offset, item_count=count, admit=admit
+            )
             cache_exchange_slabs_(
                 (state.device_buffer,),
                 state.mailbox.mailbox,
@@ -631,32 +638,40 @@ class StateCache:
             return
         assert state.device_backing is not None
         assert state.written_mask is not None
-        flat = ids.reshape(-1)
-        safe = torch.where(
-            (flat >= 0) & (flat < self._max_entries), flat, self._max_entries
-        ).to(torch.int64)
+        safe = _resolve_global_ids(ids.reshape(-1), offset, count, self._max_entries).to(torch.int64)
         state.device_backing.index_copy_(0, safe, source_buffer)
         state.written_mask.index_fill_(0, safe, 1)
 
-    def fetch(self, ids: torch.Tensor) -> torch.Tensor:
-        """Ensure needed entries (`<= max_active`) reside in VRAM and return GPU `int32` slot IDs."""
+    def fetch(
+        self,
+        ids: torch.Tensor,
+        *,
+        entry_offset: int = 0,
+        num_entries: int | None = None,
+    ) -> torch.Tensor:
+        """Ensure needed entries (`<= max_active`) reside in VRAM and return GPU `int32` slot IDs.
+
+        When `entry_offset` / `num_entries` are specified, `ids` are local indices in
+        `[0, num_entries)` mapped to global entries `[entry_offset, entry_offset + num_entries)`
+        and the exchange plan capacity is bounded by `num_entries`.
+        """
         state = self._require_loaded("fetch")
+        offset, count = self._resolve_entry_range(entry_offset, num_entries)
         validate_id_tensor(ids, self.device, "ids")
         if state.directory is not None:
             assert state.mailbox is not None
             assert state.mailbox.mailbox is not None
             if not torch.compiler.is_compiling():
                 state.mailbox.validate_status()
-            plan = cache_plan_fetch_(ids, state.directory, record_evictions=True)
+            plan = cache_plan_fetch_(
+                ids, state.directory, item_offset=offset, item_count=count, record_evictions=True
+            )
             assert plan.slot_ids is not None
             cache_exchange_slabs_(
-                (state.device_buffer,),
-                state.mailbox.mailbox,
-                plan=plan,
-                tag=state.tag,
+                (state.device_buffer,), state.mailbox.mailbox, plan=plan, tag=state.tag
             )
             return plan.slot_ids
-        return torch.where((ids >= 0) & (ids < self._max_entries), ids, -1).to(torch.int32)
+        return _resolve_global_ids(ids, offset, count, -1).to(torch.int32)
 
     def delete(self, ids: Sequence[int] | torch.Tensor) -> None:
         """Reclaim specific logical entry IDs from VRAM and `HostStore` (step-boundary operation).

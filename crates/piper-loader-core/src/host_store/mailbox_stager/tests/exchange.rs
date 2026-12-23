@@ -495,3 +495,234 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     stager2.close().unwrap();
     stager.close().unwrap();
 }
+
+#[test]
+fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste() {
+    // 24 * 2,176 B = 52,224 B (< 64 KiB). Without slab pooling, 4 KiB per-entry alignment
+    // would need 96 KiB (> 64 KiB budget) and fail / register 24 separate RamCache entries.
+    const ENTRY_BYTES: usize = 2176;
+    const NUM_ENTRIES: usize = 24;
+    let (_rt, store) = make_store(64 * 1024, 0);
+    let state_map =
+        Arc::new(HostStateMap::new(Arc::clone(&store), NUM_ENTRIES, ENTRY_BYTES).unwrap());
+    state_map.set_pinned_reservation(NUM_ENTRIES);
+    assert!(
+        store.stats().pinned_reserved_bytes <= 56 * 1024,
+        "expected coarse slab reservation <= 56 KiB, got {}",
+        store.stats().pinned_reserved_bytes
+    );
+
+    let stager = MailboxStager::new(
+        Arc::clone(&store),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 32,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 32,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    let payloads: Vec<Vec<u8>> = (0..NUM_ENTRIES)
+        .map(|i| vec![(i as u8).wrapping_mul(17).wrapping_add(3); ENTRY_BYTES])
+        .collect();
+    let all_ids: Vec<i32> = (0..NUM_ENTRIES as i32).collect();
+    let all_ptrs: Vec<usize> = payloads.iter().map(|p| p.as_ptr() as usize).collect();
+
+    // Evict all 24 small entries into 1 coarse mapped pinned slab (< 64 KiB total).
+    // SAFETY: Every pointer in `all_ptrs` points to a live readable `ENTRY_BYTES`-byte Vec.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &[], &all_ids, [0; 4], &[ENTRY_BYTES], &[], &[all_ptrs])
+            .unwrap();
+    }
+    let st = store.stats();
+    assert_eq!(state_map.num_entries(), NUM_ENTRIES);
+    assert_eq!(state_map.ram_bytes(), NUM_ENTRIES * ENTRY_BYTES);
+    assert_eq!(st.num_state_entries, NUM_ENTRIES);
+    assert_eq!(st.state_used_bytes, NUM_ENTRIES * ENTRY_BYTES);
+    assert_eq!(
+        st.num_pinned_entries, 1,
+        "24 small entries must pack into 1 coarse state slab"
+    );
+    assert!(st.pinned_used_bytes <= 56 * 1024);
+
+    // Promote first 12 entries while simultaneously evicting replacement bytes into their map.
+    let mut fetched: Vec<Vec<u8>> = (0..12).map(|_| vec![0u8; ENTRY_BYTES]).collect();
+    let fetch_ids: Vec<i32> = (0..12).collect();
+    let fetch_ptrs: Vec<usize> = fetched
+        .iter_mut()
+        .map(|b| b.as_mut_ptr() as usize)
+        .collect();
+    let mut updated_first_half: Vec<Vec<u8>> = (0..12)
+        .map(|i| vec![(i as u8).wrapping_add(0xA0); ENTRY_BYTES])
+        .collect();
+    // Swap entries 0..12 out (promoted) and verify exact contents, then re-evict updated bytes.
+    let mask_12 = [(1u64 << 12) - 1, 0, 0, 0];
+    // SAFETY: `fetch_ptrs` are live writable `ENTRY_BYTES`-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag,
+                &fetch_ids,
+                &[],
+                mask_12,
+                &[ENTRY_BYTES],
+                &[fetch_ptrs],
+                &[],
+            )
+            .unwrap();
+    }
+    for i in 0..12 {
+        assert_eq!(fetched[i], payloads[i]);
+    }
+    assert_eq!(state_map.num_entries(), 12);
+    assert_eq!(store.stats().num_state_entries, 12);
+    assert_eq!(store.stats().state_used_bytes, 12 * ENTRY_BYTES);
+
+    let reevict_ptrs: Vec<usize> = updated_first_half
+        .iter()
+        .map(|p| p.as_ptr() as usize)
+        .collect();
+    // SAFETY: `reevict_ptrs` are live readable `ENTRY_BYTES`-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag,
+                &[],
+                &fetch_ids,
+                [0; 4],
+                &[ENTRY_BYTES],
+                &[],
+                &[reevict_ptrs],
+            )
+            .unwrap();
+    }
+    for (i, expected) in updated_first_half.iter_mut().enumerate() {
+        let mut check = vec![0u8; ENTRY_BYTES];
+        assert!(state_map.read_bytes_into(i, &mut check).unwrap());
+        assert_eq!(&check, expected);
+    }
+
+    stager.close().unwrap();
+    state_map.clear();
+    assert_eq!(store.stats().num_state_entries, 0);
+    assert_eq!(store.stats().state_used_bytes, 0);
+    assert_eq!(store.stats().pinned_used_bytes, 0);
+}
+
+#[test]
+fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion() {
+    // Non-mapped pinned driver (ROCm / WDDM fallback): bounce-evicted entries in pinned slabs
+    // must credit `pinned_hits` (not `pageable_hits`), and cooled slabs demoted to pageable RAM
+    // must promote back to pinned on their first reload fetch.
+    const ENTRY_BYTES: usize = 2048;
+    const NUM_ENTRIES: usize = 8;
+    let (rt, store) = make_store(16 * 1024, 32 * 1024);
+    rt.set_fail_register_mapped_host(true);
+
+    let state_map =
+        Arc::new(HostStateMap::new(Arc::clone(&store), NUM_ENTRIES, ENTRY_BYTES).unwrap());
+    state_map.set_pinned_reservation(NUM_ENTRIES);
+
+    let stager = MailboxStager::new(
+        Arc::clone(&store),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 16,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    let payloads: Vec<Vec<u8>> = (0..NUM_ENTRIES)
+        .map(|i| vec![(i as u8).wrapping_add(0x40); ENTRY_BYTES])
+        .collect();
+    let ids: Vec<i32> = (0..NUM_ENTRIES as i32).collect();
+    let evict_ptrs: Vec<usize> = payloads.iter().map(|p| p.as_ptr() as usize).collect();
+
+    // 1. Bounce-evict all 8 entries into a non-mapped pinned slab, then scratch-fetch them.
+    // SAFETY: All pointers point to live `ENTRY_BYTES`-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &[], &ids, [0; 4], &[ENTRY_BYTES], &[], &[evict_ptrs])
+            .unwrap();
+    }
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 0);
+
+    let mut fetched: Vec<Vec<u8>> = (0..NUM_ENTRIES).map(|_| vec![0u8; ENTRY_BYTES]).collect();
+    let fetch_ptrs: Vec<usize> = fetched
+        .iter_mut()
+        .map(|b| b.as_mut_ptr() as usize)
+        .collect();
+    // SAFETY: All pointers point to live writable `ENTRY_BYTES`-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &ids, &[], [0; 4], &[ENTRY_BYTES], &[fetch_ptrs], &[])
+            .unwrap();
+    }
+    for i in 0..NUM_ENTRIES {
+        assert_eq!(fetched[i], payloads[i]);
+    }
+    let st_pinned = store.stats();
+    assert_eq!(
+        st_pinned.pinned_hits, NUM_ENTRIES as u64,
+        "non-mapped pinned slab fetch must credit pinned_hits"
+    );
+    assert_eq!(st_pinned.pageable_hits, 0);
+
+    // 2. Cool state slab and push it into pageable via `set_budgets(0, 32 KiB)`, then restore
+    //    pinned budget and re-reserve; first fetch must promote the cooled slab back to pinned.
+    state_map.cool_all();
+    state_map.set_pinned_reservation(0);
+    store.set_budgets(0, 32 * 1024).unwrap();
+    assert_eq!(store.stats().num_pageable_entries, 1);
+    assert_eq!(store.stats().num_pinned_entries, 0);
+
+    store.set_budgets(16 * 1024, 32 * 1024).unwrap();
+    state_map.set_pinned_reservation(NUM_ENTRIES);
+    let mut fetched2 = vec![0u8; ENTRY_BYTES];
+    // SAFETY: `fetched2` is a live writable `ENTRY_BYTES`-byte buffer.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag,
+                &[0],
+                &[],
+                [0; 4],
+                &[ENTRY_BYTES],
+                &[vec![fetched2.as_mut_ptr() as usize]],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!(fetched2, payloads[0]);
+    let st_promoted = store.stats();
+    assert_eq!(
+        st_promoted.promotions, 1,
+        "cooled pageable state slab must promote back to pinned on first reload fetch"
+    );
+    assert_eq!(st_promoted.num_pinned_entries, 1);
+    assert_eq!(st_promoted.pageable_hits, 1);
+
+    stager.close().unwrap();
+    state_map.clear();
+}

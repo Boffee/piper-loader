@@ -65,11 +65,6 @@ pub fn compute_mailbox_slot_layout(
     (offset_evict, offset_source, offset_destination, stride)
 }
 
-#[inline]
-pub(super) const fn is_promoted_bit(mask: &[u64; 4], index: usize) -> bool {
-    ((mask[index >> 6] >> (index & 63)) & 1) != 0
-}
-
 pub(super) struct BounceRegion {
     pub(super) host_pointer: usize,
     pub(super) device_pointer: u64,

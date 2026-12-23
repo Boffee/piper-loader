@@ -368,6 +368,110 @@ def test_state_cache_scalar_fields_and_int32_bounds_cpu() -> None:
     assert 0 <= r_max <= int32_max - 64
 
 
+def test_state_cache_max_active_equals_max_entries_disables_degenerate_offload() -> None:
+    """When `max_active >= max_entries`, `min_vram_bytes == full_vram_bytes` (no 0-resident offload)."""
+    _, store = make_fake_host()
+    large_fields = {"x": ((33792,), torch.uint8)}
+    for dev in ("meta", "cpu"):
+        cache = StateCache(large_fields, max_entries=512, store=store, max_active=512, device=dev)
+        assert cache.min_vram_bytes == cache.full_vram_bytes
+        with pytest.raises(ValueError, match="below minimum required"):
+            cache.load(max_vram_bytes=cache.full_vram_bytes - 1)
+        cache.load(max_vram_bytes=cache.min_vram_bytes)
+        assert cache.is_loaded and not cache.is_offloaded
+        cache.close()
+
+
+def test_state_cache_entry_subrange_all_vram_and_offloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`entry_offset` / `num_entries` bound plan capacity on duplicate-heavy IDs and match all-VRAM."""
+    import piper_loader.state_cache as sc_mod
+
+    _, store = make_fake_host()
+    fields = {"x": ((8,), torch.int32)}
+    cache = StateCache(fields, max_entries=16, store=store, max_active=4, device="cpu").load()
+
+    layer1_data = torch.arange(8 * 8, dtype=torch.int32).view(8, 8) + 100
+    cache.put(
+        torch.tensor([0, 3, 7, -1, 8, 99], dtype=torch.int32),
+        {"x": torch.cat((layer1_data[[0, 3, 7]], torch.full((3, 8), -999, dtype=torch.int32)))},
+        entry_offset=8,
+        num_entries=8,
+    )
+    slots = cache.fetch(
+        torch.tensor([-1, 0, 3, 7, 8, 15, 0, 3], dtype=torch.int32),
+        entry_offset=8,
+        num_entries=8,
+    )
+    assert slots.tolist() == [-1, 8, 11, 15, -1, -1, 8, 11]
+    assert torch.equal(cache.views["x"][8], layer1_data[0])
+    assert torch.equal(cache.views["x"][11], layer1_data[3])
+    assert torch.equal(cache.views["x"][15], layer1_data[7])
+
+    # Validation edge cases (bad types / bounds) for both fetch() and put().
+    one_src = {"x": torch.zeros((1, 8), dtype=torch.int32)}
+    for kwargs, pattern in (
+        ({"entry_offset": -1}, "must be >= 0"),
+        ({"entry_offset": 17}, "exceeds max_entries"),
+        ({"entry_offset": 10, "num_entries": 7}, "exceeds max_entries"),
+        ({"num_entries": -1}, "must be >= 0"),
+        ({"num_entries": 17}, "exceeds max_entries"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            cache.fetch(torch.tensor([0], dtype=torch.int32), **kwargs)
+        with pytest.raises(ValueError, match=pattern):
+            cache.put(torch.tensor([0], dtype=torch.int32), one_src, **kwargs)
+    with pytest.raises(TypeError, match="must be an int"):
+        cache.fetch(torch.tensor([0], dtype=torch.int32), entry_offset=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an int"):
+        cache.fetch(torch.tensor([0], dtype=torch.int32), num_entries=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an int"):
+        cache.put(torch.tensor([0], dtype=torch.int32), one_src, entry_offset=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an int"):
+        cache.put(torch.tensor([0], dtype=torch.int32), one_src, num_entries=True)  # type: ignore[arg-type]
+    cache.close()
+
+    # Offloaded meta mode: verify `cache_plan_fetch_` and `cache_plan_put_` receive
+    # `item_offset`/`item_count` and cap plan buffers to `num_entries=8` on 32-element IDs.
+    seen_fetch_caps: list[tuple[int, int | None, int]] = []
+    seen_put_caps: list[tuple[int, int | None, int]] = []
+    real_plan_fetch = sc_mod.cache_plan_fetch_
+    real_plan_put = sc_mod.cache_plan_put_
+
+    def _spy_plan_fetch(*args: object, **kwargs: object) -> object:
+        plan = real_plan_fetch(*args, **kwargs)  # type: ignore[misc]
+        assert plan.fetch_items is not None
+        seen_fetch_caps.append(
+            (int(kwargs["item_offset"]), kwargs["item_count"], int(plan.fetch_items.shape[0]))  # type: ignore[arg-type]
+        )
+        return plan
+
+    def _spy_plan_put(*args: object, **kwargs: object) -> object:
+        plan = real_plan_put(*args, **kwargs)  # type: ignore[misc]
+        assert plan.evict_items is not None
+        seen_put_caps.append(
+            (int(kwargs["item_offset"]), kwargs["item_count"], int(plan.evict_items.shape[0]))  # type: ignore[arg-type]
+        )
+        return plan
+
+    monkeypatch.setattr(sc_mod, "cache_plan_fetch_", _spy_plan_fetch)
+    monkeypatch.setattr(sc_mod, "cache_plan_put_", _spy_plan_put)
+    off = StateCache({"x": ((2048,), torch.uint8)}, max_entries=80, store=store, max_active=8, device="meta")
+    off.load(max_vram_bytes=off.min_vram_bytes + 16 * off.entry_bytes)
+    assert off.is_offloaded
+    dup_ids = torch.empty((4, 8), dtype=torch.int32, device="meta")
+    off.put(
+        dup_ids,
+        {"x": torch.empty((32, 2048), dtype=torch.uint8, device="meta")},
+        entry_offset=16,
+        num_entries=8,
+    )
+    out = off.fetch(dup_ids, entry_offset=16, num_entries=8)
+    assert tuple(out.shape) == (4, 8)
+    assert seen_put_caps == [(16, 8, 8)]
+    assert seen_fetch_caps == [(16, 8, 8)]
+    off.close()
+
+
 def test_shared_host_store_llm_kv_preserve_and_diffusion_weight_contention_cpu(tmp_path: Path) -> None:
     """Shared HostStore demotes cooled LLM KV pinned->pageable under diffusion weight pressure with 0 loss."""
     torch.manual_seed(41)
@@ -1326,3 +1430,73 @@ def test_gpu_state_cache_delete_warmup_and_tight_multiturn_recycling() -> None:
         _assert_gpu_pages(tight_cache, k_all, v_all, probe=(0, 1))
     tight_cache.unload()
     assert tight_store.stats.state_used_bytes == 0
+
+
+@GPU
+def test_gpu_state_cache_entry_subrange_all_vram_and_offloaded() -> None:
+    """Live GPU parity for multi-layer `entry_offset`/`num_entries` with duplicate-heavy IDs."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(505)
+    store = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=32 << 20)
+    num_layers, pages_per_layer = 4, 8
+    max_entries = num_layers * pages_per_layer
+    fields = {"k": ((2, 16, 32), torch.bfloat16), "v": ((2, 16, 32), torch.bfloat16)}
+    k_all = torch.randn((max_entries, 2, 16, 32), dtype=torch.bfloat16, device=device)
+    v_all = torch.randn((max_entries, 2, 16, 32), dtype=torch.bfloat16, device=device)
+
+    all_vram = StateCache(fields, max_entries=max_entries, store=store, max_active=8, device=device).load()
+    offloaded = StateCache(fields, max_entries=max_entries, store=store, max_active=8, device=device)
+    offloaded.load(max_vram_bytes=offloaded.min_vram_bytes + 8 * offloaded.entry_bytes)
+    assert not all_vram.is_offloaded and offloaded.is_offloaded
+
+    try:
+        with torch.inference_mode():
+            # Populate all 4 layers using local IDs [0..8) + sentinels (-1, 8, 99) per layer.
+            for layer in range(num_layers):
+                offset = layer * pages_per_layer
+                local_ids = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, -1, 8], dtype=torch.int32, device=device)
+                junk = torch.full((2, 2, 16, 32), -77.0, dtype=torch.bfloat16, device=device)
+                src = {
+                    "k": torch.cat((k_all[offset : offset + pages_per_layer], junk), dim=0),
+                    "v": torch.cat((v_all[offset : offset + pages_per_layer], junk), dim=0),
+                }
+                all_vram.put(local_ids, src, entry_offset=offset, num_entries=pages_per_layer)
+                offloaded.put(local_ids, src, entry_offset=offset, num_entries=pages_per_layer)
+
+            # Duplicate-heavy 2D query (32 elements > max_active=8, > pages_per_layer=8) with OOB sentinels.
+            dup_local = torch.tensor(
+                [
+                    [0, 3, 7, 0, 3, 7, -1, 8],
+                    [7, 3, 0, 7, 3, 0, 1, 5],
+                    [1, 5, 1, 5, 2, 6, 2, 6],
+                    [4, 4, 4, 4, -1, 9, 0, 7],
+                ],
+                dtype=torch.int32,
+                device=device,
+            )
+            valid_mask = (dup_local >= 0) & (dup_local < pages_per_layer)
+            for layer in range(num_layers):
+                offset = layer * pages_per_layer
+                slots_ref = all_vram.fetch(dup_local, entry_offset=offset, num_entries=pages_per_layer)
+                slots_off = offloaded.fetch(dup_local, entry_offset=offset, num_entries=pages_per_layer)
+                assert torch.equal(slots_ref >= 0, valid_mask)
+                assert torch.equal(slots_off >= 0, valid_mask)
+                valid_ref = slots_ref[valid_mask].to(torch.int64)
+                valid_off = slots_off[valid_mask].to(torch.int64)
+                expected_global = (dup_local[valid_mask] + offset).to(torch.int64)
+                torch.testing.assert_close(
+                    all_vram.views["k"].index_select(0, valid_ref),
+                    k_all.index_select(0, expected_global),
+                )
+                torch.testing.assert_close(
+                    offloaded.views["k"].index_select(0, valid_off),
+                    k_all.index_select(0, expected_global),
+                )
+                torch.testing.assert_close(
+                    offloaded.views["v"].index_select(0, valid_off),
+                    v_all.index_select(0, expected_global),
+                )
+    finally:
+        all_vram.close()
+        offloaded.close()
+    assert store.stats.state_used_bytes == 0

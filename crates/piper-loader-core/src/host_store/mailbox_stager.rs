@@ -9,8 +9,7 @@
 //!   `RowStore`, and raw `MappedHostBuffer` host/device pointers.
 //! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks expose verified UVA
 //!   mapped pointers (CUDA), `source_pointers` and `destination_pointers` point directly into
-//!   `HostStore` pinned chunks with `EntryReadLease` / reserved-write leases held until
-//!   `done_sequence`.
+//!   `HostStore` pinned chunks with per-slab `EntryReadLease`s held until `done_sequence`.
 //! - **Coherent bounce fallback:** Pageable RAM hits, NVMe misses, `RowStore` gathers, and
 //!   non-mapped drivers (HIP / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
 //!   bounce slots (128B base / 64B stride alignment satisfying 128-bit `vec16` kernels).
@@ -446,8 +445,8 @@ impl MailboxStager {
     /// 1. `closed = true`, `abort = true` (unblocks any in-flight GPU doorbell with NACK).
     /// 2. `synchronize_device(device_id)` (ensures ZERO GPU kernels still touch buffers).
     /// 3. If synchronize failed, set `synchronize_failed = true` before `stop = true` so the
-    ///    worker leaks any active `EntryReadLease` / direct-D2H reservation instead of releasing
-    ///    chunks under live GPU DMA.
+    ///    worker leaks any active `EntryReadLease`s and uncommitted direct-D2H slots instead of
+    ///    releasing chunks under live GPU DMA.
     /// 4. `stop = true` + `worker.join()`.
     /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` and
     ///    latch `ClosedError` if `synchronize_device` failed: leak-over-UAF).

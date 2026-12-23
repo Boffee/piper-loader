@@ -69,14 +69,16 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
     assert_eq!(state_map.num_entries(), 0);
     stager.close().unwrap();
 
-    let eid = store.insert_state(&payload, false).unwrap();
+    let map_non_idle = Arc::new(HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap());
+    map_non_idle.put_bytes(0, &payload, false).unwrap();
+    let eid = map_non_idle.first_slab_entry_id().expect("live state slab");
     {
         let _pin;
         {
             let mut guard = store.cache().lock();
             _pin = EntryReadLease::acquire(store.cache(), &mut guard, eid);
-            assert!(guard.delete_state_no_gpu_api(eid));
         }
+        map_non_idle.clear();
         assert_eq!(store.stats().num_state_entries, 0);
         assert_eq!(store.stats().state_used_bytes, 0);
     }
@@ -161,7 +163,7 @@ fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
 }
 
 #[test]
-fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clear() {
+fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
     // 1. `clear_idle` trims excess empty weight slabs while keeping active state reservation;
     //    `set_budgets` keeps/re-reserves active state slabs on Linux (`max_pageable_bytes=0`).
     let rt = Arc::new(FakeGpuRuntime::new());
@@ -324,8 +326,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
 }
 
 #[test]
-fn state_reload_writing_guard_tail_zeroing_and_leaked_clear_safety() {
-    let mut b4 = vec![0u8; 4096];
+fn state_reload_compaction_and_leaked_clear_safety() {
     // 3. Reloaded cooled state entries with active reservation are NOT double-counted or demoted.
     let (_rt3, store3) = make_store(16 * 1024, 16 * 1024);
     let map3 = Arc::new(HostStateMap::new(Arc::clone(&store3), 4, 4096).unwrap());
@@ -337,50 +338,40 @@ fn state_reload_writing_guard_tail_zeroing_and_leaked_clear_safety() {
     assert_eq!(store3.stats().pinned_reserved_bytes, 16 * 1024);
     assert_eq!(store3.stats().demotions, 0);
 
-    // 4. `reserve_pinned_state_write` zeroes recycled tail `[nbytes..alloc_len)` and
-    //    `lookup_any_cached` skips uncommitted `writing == true` entries.
-    let (_rt4, store4) = make_store(4096, 0);
-    let dirty = store4
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0xFFu8; 4096])))
-        .unwrap();
-    // SAFETY: `b4` is live writable 4 KiB.
-    unsafe {
-        let tk = store4
-            .transfer_batch_to_gpu(
-                &[dirty],
-                &[b4.as_mut_ptr() as usize],
-                StreamHandle(1),
-                Some(0),
-            )
-            .unwrap();
-        store4.synchronize_ticket(tk, Some(0)).unwrap();
+    // 4. Step-boundary sparse delete compacts multi-slab slack and frees emptied slabs.
+    let (_rt4, store4) = make_store(128 * 1024, 0);
+    let map4 = Arc::new(HostStateMap::new(Arc::clone(&store4), 8, 4096).unwrap());
+    let mut batch_a = Vec::with_capacity(4 * 4096);
+    let mut batch_b = Vec::with_capacity(4 * 4096);
+    for i in 0..4u8 {
+        batch_a.extend(std::iter::repeat_n(i + 1, 4096));
+        batch_b.extend(std::iter::repeat_n(i + 5, 4096));
     }
-    store4.unregister_entry(dirty).unwrap();
-    let (writing_id, dev_ptr) = store4
-        .cache()
-        .lock()
-        .reserve_pinned_state_write(1024, 0, &[])
-        .unwrap()
-        .expect("recycled mapped pinned span available");
-    // Verify recycled tail [1024..4096) was zeroed.
-    // SAFETY: `dev_ptr` is a valid 4 KiB mapped pinned span on `FakeGpuRuntime` kept pinned by `writing_id`.
-    let tail_slice = unsafe { std::slice::from_raw_parts((dev_ptr as *const u8).add(1024), 3072) };
-    assert!(tail_slice.iter().all(|&b| b == 0));
-    // `lookup_any_cached` must skip `writing == true` entries.
-    assert!(
-        store4
-            .cache()
-            .lock()
-            .lookup_any_cached(writing_id, false)
-            .is_none()
-    );
-    store4.cache().lock().abort_pinned_state_write(writing_id);
+    map4.put_batch(&[0, 1, 2, 3], &batch_a, false).unwrap();
+    map4.put_batch(&[4, 5, 6, 7], &batch_b, false).unwrap();
+    assert_eq!(map4.num_entries(), 8);
+    assert_eq!(map4.num_live_slabs(), 2);
+    assert_eq!(store4.stats().num_pinned_entries, 2);
 
-    // 5. `HostStateMap::clear()` never spin-hangs even if an entry has a leaked active reader.
+    // Delete 2 entries from each 4-slot slab -> sparse compaction packs the 4 survivors into 1 slab!
+    map4.delete(&[0, 2, 4, 6]);
+    assert_eq!(map4.num_entries(), 4);
+    assert_eq!(map4.num_live_slabs(), 1);
+    assert_eq!(store4.stats().num_pinned_entries, 1);
+    assert_eq!(store4.stats().num_state_entries, 4);
+    assert_eq!(store4.stats().state_used_bytes, 16 * 1024);
+    let mut check = vec![0u8; 4096];
+    for (id, expected_byte) in [(1, 2u8), (3, 4u8), (5, 6u8), (7, 8u8)] {
+        assert!(map4.read_bytes_into(id, &mut check).unwrap());
+        assert_eq!(check, vec![expected_byte; 4096]);
+    }
+    map4.clear();
+
+    // 5. `HostStateMap::clear()` never spin-hangs even if a slab has a leaked active reader.
     let (_rt5, store5) = make_store(8 * 1024, 0);
     let map5 = Arc::new(HostStateMap::new(Arc::clone(&store5), 2, 4096).unwrap());
     map5.put_bytes(0, &[0x55u8; 4096], false).unwrap();
-    let eid = map5.entries.lock()[0].unwrap();
+    let eid = map5.first_slab_entry_id().expect("live state slab");
     let pin = {
         let mut guard = store5.cache().lock();
         EntryReadLease::acquire(store5.cache(), &mut guard, eid)
@@ -639,4 +630,69 @@ fn mailbox_concurrent_close_waits_for_sync() {
 #[test]
 fn mailbox_concurrent_close_preserves_sync_failure_and_leaks() {
     assert_concurrent_close(true);
+}
+
+#[test]
+fn mailbox_stage_exchange_error_rolls_back_in_flight_writes_and_new_slabs() {
+    // 1 pinned 4 KiB chunk fits 1 direct-evict slot; 2nd + 3rd evicts fall back to bounce_evict
+    // which only has max_bounce_entries=1, forcing a mid-staging error after direct slot #0 claimed
+    // a brand-new mapped pinned slab with `in_flight_writes == 1`.
+    const ENTRY_BYTES: usize = 4096;
+    let (_rt, store) = make_store(ENTRY_BYTES, 0);
+    let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 4, ENTRY_BYTES).unwrap());
+    state_map.set_pinned_reservation(1);
+    assert_eq!(store.stats().pinned_reserved_bytes, ENTRY_BYTES);
+
+    let stager = MailboxStager::new(
+        Arc::clone(&store),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 1,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    let p0 = vec![0x11u8; ENTRY_BYTES];
+    let p1 = vec![0x22u8; ENTRY_BYTES];
+    let p2 = vec![0x33u8; ENTRY_BYTES];
+    // SAFETY: All pointers point to live `ENTRY_BYTES`-byte buffers.
+    let err = unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag,
+                &[],
+                &[0, 1, 2],
+                [0; 4],
+                &[ENTRY_BYTES],
+                &[],
+                &[vec![
+                    p0.as_ptr() as usize,
+                    p1.as_ptr() as usize,
+                    p2.as_ptr() as usize,
+                ]],
+            )
+            .unwrap_err()
+    };
+    assert!(
+        matches!(err, LoaderError::State(_)),
+        "expected NACK error from bounce overflow, got {err:?}"
+    );
+    stager.close().unwrap();
+    // `abort_exchange` must have released leases, decremented `in_flight_writes` back to 0,
+    // and freed the newly allocated empty mapped slab.
+    assert_eq!(state_map.total_in_flight_writes(), 0);
+    assert_eq!(state_map.num_live_slabs(), 0);
+    assert_eq!(state_map.num_entries(), 0);
+    assert_eq!(store.stats().num_state_entries, 0);
+    assert_eq!(store.stats().pinned_used_bytes, 0);
 }

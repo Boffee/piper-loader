@@ -231,6 +231,10 @@ impl ChunkArena {
         self.max_bytes
     }
 
+    pub(super) const fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
     pub(super) fn effective_max_bytes(&self) -> usize {
         self.growth_ceiling
             .map_or(self.max_bytes, |ceiling| self.max_bytes.min(ceiling))

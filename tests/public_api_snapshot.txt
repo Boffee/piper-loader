@@ -164,9 +164,9 @@ class StateCache:
   def allocate_buffer(self, num_entries: int = 1) -> StateBuffer
   def close(self) -> None
   def delete(self, ids: Sequence[int] | torch.Tensor) -> None
-  def fetch(self, ids: torch.Tensor) -> torch.Tensor
+  def fetch(self, ids: torch.Tensor, *, entry_offset: int = 0, num_entries: int | None = None) -> torch.Tensor
   def load(self, *, max_vram_bytes: int | None = None) -> Self
-  def put(self, ids: torch.Tensor, sources: StateBuffer | Mapping[str, torch.Tensor], *, admit: bool = True) -> None
+  def put(self, ids: torch.Tensor, sources: StateBuffer | Mapping[str, torch.Tensor], *, admit: bool = True, entry_offset: int = 0, num_entries: int | None = None) -> None
   def reset(self) -> None
   def unload(self, *, preserve: bool = False) -> None
   property entry_bytes -> int
