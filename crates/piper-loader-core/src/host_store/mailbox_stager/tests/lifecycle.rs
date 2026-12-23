@@ -12,10 +12,10 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: true,
         },
     )
@@ -45,7 +45,7 @@ fn mailbox_drain_bounds_and_non_idle_state_delete() {
         stager.simulate_gpu_exchange(tag, &[0, 1], &[], [0; 4], &[4096], &[vec![0]], &[])
     };
     assert!(bad_ptrs.is_err());
-    assert!(stager.check_error().is_ok());
+    assert!(stager.validate_status().is_ok());
 
     let payload = vec![0x3Cu8; 4096];
     assert!(state_map.put_bytes(0, &payload, false).unwrap());
@@ -102,10 +102,10 @@ fn mailbox_multi_state_maps_linux_zero_pageable_reserve_cumulatively() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: true,
         },
     )
@@ -193,7 +193,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
                 Some(0),
             )
             .unwrap();
-        store.sync_ticket(tk, Some(0)).unwrap();
+        store.synchronize_ticket(tk, Some(0)).unwrap();
     }
     let map = Arc::new(HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap());
     map.set_pinned_reservation(2); // allocates 8 KiB slab alongside 32 KiB weight slab
@@ -212,10 +212,10 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: true,
         },
     )
@@ -275,7 +275,7 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
         let tk = store2
             .transfer_batch_to_gpu(&[s1], &[b4.as_mut_ptr() as usize], StreamHandle(1), Some(0))
             .unwrap();
-        store2.sync_ticket(tk, Some(0)).unwrap();
+        store2.synchronize_ticket(tk, Some(0)).unwrap();
     }
     store2.reserve_pinned_for(&[s2]);
     store2.unregister_entry(s1).unwrap();
@@ -290,10 +290,10 @@ fn state_reservation_edge_cases_budgets_multislab_reload_writing_and_leaked_clea
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![8 * 1024],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: true,
         },
     )
@@ -353,7 +353,7 @@ fn state_reload_writing_guard_tail_zeroing_and_leaked_clear_safety() {
                 Some(0),
             )
             .unwrap();
-        store4.sync_ticket(tk, Some(0)).unwrap();
+        store4.synchronize_ticket(tk, Some(0)).unwrap();
     }
     store4.unregister_entry(dirty).unwrap();
     let (writing_id, dev_ptr) = store4
@@ -432,52 +432,59 @@ impl GpuRuntime for GatedSyncRuntime {
     fn backend(&self) -> crate::gpu_ffi::GpuBackendKind {
         self.inner.backend()
     }
-    unsafe fn host_register(&self, ptr: *mut u8, size: usize) -> Result<()> {
+    unsafe fn register_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_register(ptr, size) }
+        unsafe { self.inner.register_host(pointer, size_bytes) }
     }
-    unsafe fn host_register_mapped(&self, ptr: *mut u8, size: usize) -> Result<bool> {
+    unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_register_mapped(ptr, size) }
+        unsafe { self.inner.register_mapped_host(pointer, size_bytes) }
     }
-    unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_unregister(ptr) }
+        unsafe { self.inner.unregister_host(pointer) }
     }
-    unsafe fn memcpy_h2d_async(
+    unsafe fn copy_h2d_async(
         &self,
-        dst_gpu: usize,
-        src_host: *const u8,
-        size: usize,
+        destination_gpu_pointer: usize,
+        source_host_pointer: *const u8,
+        size_bytes: usize,
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.memcpy_h2d_async(dst_gpu, src_host, size, stream) }
+        unsafe {
+            self.inner.copy_h2d_async(
+                destination_gpu_pointer,
+                source_host_pointer,
+                size_bytes,
+                stream,
+            )
+        }
     }
-    fn event_create_disable_timing(&self) -> Result<crate::gpu_ffi::EventHandle> {
-        self.inner.event_create_disable_timing()
+    fn create_event(&self) -> Result<crate::gpu_ffi::EventHandle> {
+        self.inner.create_event()
     }
-    fn event_destroy(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
-        self.inner.event_destroy(event)
+    fn destroy_event(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
+        self.inner.destroy_event(event)
     }
-    fn event_record(&self, event: crate::gpu_ffi::EventHandle, stream: StreamHandle) -> Result<()> {
-        self.inner.event_record(event, stream)
+    fn record_event(&self, event: crate::gpu_ffi::EventHandle, stream: StreamHandle) -> Result<()> {
+        self.inner.record_event(event, stream)
     }
-    fn event_query(&self, event: crate::gpu_ffi::EventHandle) -> Result<bool> {
-        self.inner.event_query(event)
+    fn is_event_complete(&self, event: crate::gpu_ffi::EventHandle) -> Result<bool> {
+        self.inner.is_event_complete(event)
     }
-    fn event_synchronize(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
-        self.inner.event_synchronize(event)
+    fn synchronize_event(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
+        self.inner.synchronize_event(event)
     }
-    fn stream_wait_event(
+    fn wait_stream_event(
         &self,
         stream: StreamHandle,
         event: crate::gpu_ffi::EventHandle,
     ) -> Result<()> {
-        self.inner.stream_wait_event(stream, event)
+        self.inner.wait_stream_event(stream, event)
     }
-    fn stream_synchronize(&self, stream: StreamHandle) -> Result<()> {
-        self.inner.stream_synchronize(stream)
+    fn synchronize_stream(&self, stream: StreamHandle) -> Result<()> {
+        self.inner.synchronize_stream(stream)
     }
     fn is_stream_complete(&self, stream: StreamHandle) -> Result<bool> {
         self.inner.is_stream_complete(stream)
@@ -491,7 +498,7 @@ impl GpuRuntime for GatedSyncRuntime {
     fn set_device(&self, device_id: i32) -> Result<()> {
         self.inner.set_device(device_id)
     }
-    fn device_synchronize(&self, device_id: i32) -> Result<()> {
+    fn synchronize_device(&self, device_id: i32) -> Result<()> {
         {
             let mut g = self.entered.lock().unwrap();
             *g = true;
@@ -503,34 +510,40 @@ impl GpuRuntime for GatedSyncRuntime {
                 g = self.release_cv.wait(g).unwrap();
             }
         }
-        let res = self.inner.device_synchronize(device_id);
+        let res = self.inner.synchronize_device(device_id);
         self.sync_finished.store(true, Ordering::Release);
         res
     }
-    fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
-        self.inner.device_can_access_peer(device_id, peer_device_id)
+    fn can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
+        self.inner.can_access_peer(device_id, peer_device_id)
     }
-    fn device_enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> Result<()> {
-        self.inner
-            .device_enable_peer_access(device_id, peer_device_id)
+    fn enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> Result<()> {
+        self.inner.enable_peer_access(device_id, peer_device_id)
     }
-    unsafe fn host_alloc_mapped(&self, size_bytes: usize) -> Result<*mut u8> {
+    unsafe fn allocate_mapped_host(&self, size_bytes: usize) -> Result<*mut u8> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_alloc_mapped(size_bytes) }
+        unsafe { self.inner.allocate_mapped_host(size_bytes) }
     }
-    unsafe fn host_free_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<()> {
+    unsafe fn free_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_free_mapped(ptr, size_bytes) }
+        unsafe { self.inner.free_mapped_host(pointer, size_bytes) }
     }
-    unsafe fn host_get_device_ptr(&self, host_ptr: *mut u8, device_id: i32) -> Result<usize> {
+    unsafe fn get_mapped_device_pointer(
+        &self,
+        host_pointer: *mut u8,
+        device_id: i32,
+    ) -> Result<usize> {
         // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.host_get_device_ptr(host_ptr, device_id) }
+        unsafe {
+            self.inner
+                .get_mapped_device_pointer(host_pointer, device_id)
+        }
     }
 }
 
 fn assert_concurrent_close(fail_sync: bool) {
     let fake = Arc::new(FakeGpuRuntime::new());
-    fake.set_fail_device_sync(fail_sync);
+    fake.set_fail_device_synchronize(fail_sync);
     let gated = Arc::new(GatedSyncRuntime::new(Arc::clone(&fake)));
     let rt: Arc<dyn GpuRuntime> = gated.clone();
     let store = Arc::new(
@@ -553,10 +566,10 @@ fn assert_concurrent_close(fail_sync: bool) {
             Some(0),
             MailboxConfig {
                 num_slots: 2,
-                max_items: 16,
+                max_entries: 16,
                 max_slabs: 1,
                 max_slab_bytes: vec![4096],
-                max_bounce_items: 4,
+                max_bounce_entries: 4,
                 enable_evict: false,
             },
         )
@@ -568,7 +581,7 @@ fn assert_concurrent_close(fail_sync: bool) {
     gated.wait_entered();
     assert!(stager.is_closed());
 
-    // Thread 2 calls `close()` while Thread 1 is blocked inside `device_synchronize`.
+    // Thread 2 calls `close()` while Thread 1 is blocked inside `synchronize_device`.
     let s2 = Arc::clone(&stager);
     let g2 = Arc::clone(&gated);
     let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
@@ -580,7 +593,7 @@ fn assert_concurrent_close(fail_sync: bool) {
         b_done_tx.send((res, saw_sync_done)).unwrap();
     });
     b_started_rx.recv().unwrap();
-    // Thread 2 must still be waiting while `device_synchronize` is gated.
+    // Thread 2 must still be waiting while `synchronize_device` is gated.
     assert!(matches!(
         b_done_rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -592,7 +605,7 @@ fn assert_concurrent_close(fail_sync: bool) {
     t2.join().unwrap();
     assert!(
         b_saw_sync_done,
-        "concurrent close returned before device_synchronize finished"
+        "concurrent close returned before synchronize_device finished"
     );
 
     if fail_sync {
@@ -603,14 +616,14 @@ fn assert_concurrent_close(fail_sync: bool) {
             "repeat close after failed sync must keep returning Err"
         );
         assert!(
-            fake.stats().live_mapped_allocs > 0,
+            fake.stats().live_mapped_allocations > 0,
             "mapped buffers must remain leaked on sync failure"
         );
     } else {
         r1.unwrap();
         r2.unwrap();
         stager.close().unwrap();
-        assert_eq!(fake.stats().live_mapped_allocs, 0);
+        assert_eq!(fake.stats().live_mapped_allocations, 0);
     }
 }
 
@@ -621,7 +634,7 @@ fn mailbox_concurrent_close_waits_for_sync() {
 
 #[cfg_attr(
     miri,
-    ignore = "intentionally leaks mapped buffers on device_synchronize failure (leak-over-UAF)"
+    ignore = "intentionally leaks mapped buffers on synchronize_device failure (leak-over-UAF)"
 )]
 #[test]
 fn mailbox_concurrent_close_preserves_sync_failure_and_leaks() {

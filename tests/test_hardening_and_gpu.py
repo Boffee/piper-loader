@@ -187,7 +187,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
         "transfer_to_gpu",
         "transfer_batch_to_gpu",
         "transfer_region_to_gpu",
-        "sync_ticket",
+        "synchronize_ticket",
     ):
         assert not hasattr(HostStore, private_name), f"HostStore should not expose {private_name}"
     for public_name in ("set_budgets", "clear_idle", "stats"):
@@ -264,7 +264,7 @@ def test_model_loader_offload_slices_populate_and_stream_cpu() -> None:
 
 @GPU
 def test_gpu_dynamic_runtime_auto_detects_hip_or_cuda() -> None:
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     expected = "hip" if getattr(torch.version, "hip", None) is not None else "cuda"
     assert rt.backend == expected
 
@@ -311,7 +311,7 @@ def test_gpu_quantized_convrot_int8_and_trellis_transcode_with_lora(tmp_path: Pa
         active_type=ConvRotInt8Tensor,
     )
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _QuantModel(nn.Module):
@@ -373,7 +373,7 @@ def test_gpu_model_loader_offload_slices_resident_and_offloaded_graph(tmp_path: 
     save_file({"experts.up": up, "experts.scale": scale}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
 
     class _SliceHost(nn.Module):
@@ -435,7 +435,7 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
     save_file({"block.w": w}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     wid = host._register(idx["block.w"])
 
@@ -453,8 +453,8 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
         tk1 = transfer_one(host, wid, t1, stream=s1)
         assert torch.cuda.current_device() == 0
 
-    host._sync_ticket(tk0, device=d0)
-    host._sync_ticket(tk1, device=d1)
+    host._synchronize_ticket(tk0, device=d0)
+    host._synchronize_ticket(tk1, device=d1)
     torch.testing.assert_close(t0.cpu(), w)
     torch.testing.assert_close(t1.cpu(), w)
     assert host.stats.disk_reads == 1
@@ -463,8 +463,8 @@ def test_multi_gpu_sp_fanout_one_portable_host_store(tmp_path: Path) -> None:
 
 @GPU
 def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
-    """Verify default active-device _sync_ticket and CPU/meta rejection on real CUDA/ROCm."""
-    rt = GpuRuntime.auto()
+    """Verify default active-device _synchronize_ticket and CPU/meta rejection on real CUDA/ROCm."""
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
     src = torch.randn((32, 32), dtype=torch.float32)
     wid = host._register(src)
@@ -473,7 +473,7 @@ def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
     stream = int(torch.cuda.current_stream(dst.device).cuda_stream)
     tk = transfer_one(host, wid, dst, stream=stream)
     assert tk > 0
-    host._sync_ticket(tk)
+    host._synchronize_ticket(tk)
     torch.testing.assert_close(dst.cpu(), src)
 
     with pytest.raises(ValueError, match="requires a CUDA/HIP device"):
@@ -481,21 +481,21 @@ def test_gpu_host_store_owned_ticket_sync_and_device_validation() -> None:
     with pytest.raises(ValueError, match="Unsupported device type"):
         host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=stream, device="meta")
     with pytest.raises(ValueError, match="requires a CUDA/HIP device"):
-        host._sync_ticket(tk, device="cpu")
+        host._synchronize_ticket(tk, device="cpu")
     with pytest.raises(ValueError, match="Unsupported device type"):
-        host._sync_ticket(tk, device="meta")
+        host._synchronize_ticket(tk, device="meta")
 
 
 def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
     from piper_loader import _core
 
-    rt = _core.GpuRuntime.fake()
+    rt = _core.GpuRuntime.create_fake()
     store = _core.HostStore(rt, 0, 0, 4096, 1, 4096, False)
     with pytest.raises(ValueError, match="non-null"):
-        store.register_cpu_ptr(0, 16)
+        store.register_cpu_pointer(0, 16)
     with pytest.raises(ValueError, match="isize::MAX"):
-        store.register_cpu_ptr(4096, (1 << 63))
-    wid = store.register_cpu_ptr(0, 0)
+        store.register_cpu_pointer(4096, (1 << 63))
+    wid = store.register_cpu_pointer(0, 0)
     store.read_cpu_region([wid], [0], 0, 0)
 
 
@@ -517,19 +517,19 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
         host._transfer_region_to_gpu([wid], undersized_dst, [0], stream=1)
 
     with pytest.raises(TypeError, match="ticket must be an int"):
-        host._sync_ticket(True)  # type: ignore[arg-type]
+        host._synchronize_ticket(True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="ticket must be >= 0"):
-        host._sync_ticket(-1)
+        host._synchronize_ticket(-1)
     with pytest.raises(TypeError, match="device must be"):
-        host._sync_ticket(0, device=True)  # type: ignore[arg-type]
+        host._synchronize_ticket(0, device=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="device index must be >= 0"):
-        host._sync_ticket(0, device=-1)
+        host._synchronize_ticket(0, device=-1)
     with pytest.raises(ValueError, match="Unsupported device type"):
-        host._sync_ticket(0, device="mps")
+        host._synchronize_ticket(0, device="mps")
     with pytest.raises(ValueError, match="Unsupported device type"):
-        host._sync_ticket(0, device="meta")
+        host._synchronize_ticket(0, device="meta")
     with pytest.raises(OverflowError):
-        host._sync_ticket(0, device=1 << 40)
+        host._synchronize_ticket(0, device=1 << 40)
     with pytest.raises(ValueError, match="device index must be >= 0"):
         host._transfer_batch_to_gpu([], [], stream=1, device=-1)
     with pytest.raises(ValueError, match="Unsupported device type"):
@@ -603,10 +603,10 @@ def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
     assert reg.vram_bytes == 32
 
 
-def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
-    from piper_loader._safetensors import _bytes_to_cpu_tensor as bytes_to_cpu_tensor
+def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
+    from piper_loader._safetensors import _copy_bytes_to_cpu_tensor as bytes_to_cpu_tensor
     from piper_loader._staging import MailboxHandle
-    from piper_loader.host_store import _tensor_to_bytes as tensor_to_bytes
+    from piper_loader.host_store import convert_tensor_to_bytes as tensor_to_bytes
 
     for dtype, shape in (
         (torch.uint8, (0,)),
@@ -643,21 +643,21 @@ def test_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
     with pytest.raises(ValueError, match="fake runtime"):
         host._transfer_batch_to_gpu([], [], stream=1, device="cuda:0")
     with pytest.raises(ValueError, match="fake runtime"):
-        host._sync_ticket(0, device="cuda:0")
+        host._synchronize_ticket(0, device="cuda:0")
     m = nn.Linear(4, 4, bias=False)
     with pytest.raises(ValueError, match="fake HostStore"):
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
-    # MailboxHandle.close() enforces leak-over-UAF on device_synchronize failure and marks closed.
-    mb = MailboxHandle(host, torch.device("cpu"), num_slots=2, max_items=4, max_slabs=1, max_slab_bytes=(256,))
+    # MailboxHandle.close() enforces leak-over-UAF on synchronize_device failure and marks closed.
+    mb = MailboxHandle(host, torch.device("cpu"), num_slots=2, max_entries=4, max_slabs=1, max_slab_bytes=(256,))
     assert mb.is_open
-    rt._raw.fake_set_fail_device_sync(True)
+    rt._raw.set_fake_fail_device_synchronize(True)
     try:
-        with pytest.raises(RuntimeError, match="device_synchronize"):
+        with pytest.raises(RuntimeError, match="synchronize_device"):
             mb.close()
         assert not mb.is_open
     finally:
-        rt._raw.fake_set_fail_device_sync(False)
+        rt._raw.set_fake_fail_device_synchronize(False)
     mb.close()
     assert not mb.is_open
 
@@ -668,7 +668,7 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
 ) -> None:
     from piper_loader._staging import StreamPair
 
-    # Failure inside StreamPair.ensure_cuda() leaves state untouched so retry succeeds atomically.
+    # Failure inside StreamPair.prepare_cuda() leaves state untouched so retry succeeds atomically.
     pair = StreamPair(torch.device("cuda:0"))
     orig_event = torch.cuda.Event
 
@@ -677,14 +677,14 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
 
     monkeypatch.setattr(torch.cuda, "Event", _fail_event)
     with pytest.raises(RuntimeError, match="injected fork event creation failure"):
-        pair.ensure_cuda()
+        pair.prepare_cuda()
     assert pair.copy is None
     monkeypatch.undo()
     assert orig_event is torch.cuda.Event
-    pair.ensure_cuda()
+    pair.prepare_cuda()
     assert pair.copy is not None and pair.fork_copy_from_compute() is not None
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     class _SmallNet(nn.Module):

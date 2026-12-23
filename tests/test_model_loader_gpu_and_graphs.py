@@ -117,7 +117,7 @@ def test_gpu_torch_compile_fullgraph_dynamic_zero_recompiles_on_ping_pong(
     del ref_gpu
     torch.cuda.empty_cache()
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _CompileDit()
@@ -198,7 +198,7 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
 ) -> None:
     """Two ModelLoaders on cuda:0 & cuda:1 sharing one HostStore while active device stays cuda:0."""
     ref, idx, adapter, x_cpu, expected, expected_lora = _make_mgpu_reference(tmp_path)
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
     d0, d1 = torch.device("cuda:0"), torch.device("cuda:1")
 
@@ -229,7 +229,7 @@ def test_multi_gpu_model_loader_strict_device_scoping_and_shared_host_store(
         assert torch.cuda.current_device() == 0
         torch.testing.assert_close(y0.cpu(), expected, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(y1.cpu(), expected, rtol=1e-4, atol=1e-4)
-        assert host.stats.disk_reads == len(loader0.param_names)
+        assert host.stats.disk_reads == len(loader0.parameter_names)
 
         loader0.set_adapters([adapter], [1.0])
         loader1.set_adapters([adapter], [1.0])
@@ -256,7 +256,7 @@ def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) 
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, tmp_path / "three_lin.safetensors")
     idx = SafetensorsIndex.open(tmp_path / "three_lin.safetensors")
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(
         rt, max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, chunk_bytes=32 * 1024
     )
@@ -279,9 +279,9 @@ def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) 
         return h
 
     torch.testing.assert_close(forward_stream(), expected)
-    rt._raw.fake_set_capturing(True)
+    rt._raw.set_fake_capturing(True)
     y_cap = forward_stream()
-    rt._raw.fake_set_capturing(False)
+    rt._raw.set_fake_capturing(False)
     torch.testing.assert_close(y_cap, expected)
     torch.testing.assert_close(forward_stream(), expected)
 
@@ -291,29 +291,29 @@ def test_model_loader_cpu_graphed_offload_fake_capture_and_lora(tmp_path: Path) 
     w1_lora = ref.blocks[1].weight + 0.5 * (lora_b @ lora_a)
     expected_lora = ref.blocks[2](torch.nn.functional.linear(ref.blocks[0](x), w1_lora))
 
-    rt._raw.fake_set_capturing(True)
+    rt._raw.set_fake_capturing(True)
     y_lora = forward_stream()
-    rt._raw.fake_set_capturing(False)
+    rt._raw.set_fake_capturing(False)
     torch.testing.assert_close(y_lora, expected_lora, atol=1e-5, rtol=1e-5)
     loader.close()
 
     # Bounce-fallback path (no mapped pinned UVA) still captures and streams identically.
-    rt._raw.fake_set_fail_host_register_mapped(True)
+    rt._raw.set_fake_fail_register_mapped_host(True)
     try:
         with torch.device("meta"):
             shell2 = _ThreeBlockLinear(in_f=dim, rows=dim)
         ldr2 = ModelLoader(shell2, idx, store=host, device="cpu", offload_blocks=(shell2.blocks,))
         ldr2.load(max_vram_bytes=ldr2.min_vram_bytes)
-        rt._raw.fake_set_capturing(True)
+        rt._raw.set_fake_capturing(True)
         h2 = x
         for blk in stream_blocks(shell2.blocks, ldr2):
             h2 = blk(h2)
-        rt._raw.fake_set_capturing(False)
+        rt._raw.set_fake_capturing(False)
         torch.testing.assert_close(h2, expected)
         ldr2.close()
     finally:
-        rt._raw.fake_set_capturing(False)
-        rt._raw.fake_set_fail_host_register_mapped(False)
+        rt._raw.set_fake_capturing(False)
+        rt._raw.set_fake_fail_register_mapped_host(False)
 
 
 class _StemAndBlocks(nn.Module):
@@ -354,7 +354,7 @@ def _replay_stream_graph(
 @GPU
 def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp_path: Path) -> None:
     """Capture ONE offloaded ModelLoader CUDA Graph and replay across Pinned -> Pageable -> Direct NVMe + LoRA."""
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
 
     torch.manual_seed(206)
     dim = 512  # 1 MiB per float32 linear
@@ -399,7 +399,7 @@ def test_live_gpu_model_loader_offload_cuda_graph_survives_eviction_and_lora(tmp
     # without recapturing the CUDA Graph, then verify rival loads without affecting replay.
     host.set_budgets(0, 8 * 1024 * 1024)
     cur_s = int(torch.cuda.current_stream().cuda_stream)
-    host._sync_ticket(
+    host._synchronize_ticket(
         transfer_one(host, wid_rival, torch.empty_like(rival, device="cuda:0"), stream=cur_s),
         device="cuda:0",
     )
@@ -444,7 +444,7 @@ def test_live_gpu_model_loader_offload_tables_dense_and_quantized(tmp_path: Path
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader import open_checkpoint, unfold_quantized_checkpoint
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     torch.manual_seed(207)
     ref = _HybridPleModel(n_layers=2, dim=64, vocab=32)
     q_ple = ConvRotInt8Tensor.from_hp(ref.layers[1].ple.weight.detach().to(torch.bfloat16), group_size=64)
@@ -494,7 +494,7 @@ def test_model_loader_unload_after_close_and_resident_capture_bounce_fallback(tm
     ckpt = tmp_path / "ple_close.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
@@ -507,26 +507,26 @@ def test_model_loader_unload_after_close_and_resident_capture_bounce_fallback(tm
     assert ldr1.is_closed and not ldr1.is_loaded
     ldr1.unload()
 
-    rt._raw.fake_set_fail_host_register_mapped(True)
+    rt._raw.set_fake_fail_register_mapped_host(True)
     try:
         with torch.device("meta"):
             s3 = _HybridPleModel(n_layers=2, dim=64, vocab=16)
         ldr3 = ModelLoader(s3, idx, store=host, device="cpu", offload_blocks=(s3.layers,))
         ldr3.load(max_vram_bytes=ldr3.min_vram_bytes)
-        rt._raw.fake_set_capturing(True)
+        rt._raw.set_fake_capturing(True)
         with use_block(s3.stem, ldr3):
             _ = s3.stem(torch.randn(1, 64))
-        rt._raw.fake_set_capturing(False)
+        rt._raw.set_fake_capturing(False)
         ldr3.close()
     finally:
-        rt._raw.fake_set_capturing(False)
-        rt._raw.fake_set_fail_host_register_mapped(False)
+        rt._raw.set_fake_capturing(False)
+        rt._raw.set_fake_fail_register_mapped_host(False)
 
 
 @GPU
 def test_live_gpu_model_loader_no_false_hits_after_replay_or_set_adapters(tmp_path: Path) -> None:
     """P0 #1/#2: Eager prefetch or set_adapters A->B->A across graph.replay() never causes false hits."""
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     torch.manual_seed(209)
     dim = 128
     ref = _StemAndBlocks(n_blocks=4, dim=dim)
@@ -574,7 +574,7 @@ def test_live_gpu_model_loader_no_false_hits_after_replay_or_set_adapters(tmp_pa
 @GPU
 def test_live_gpu_model_loader_capture_unjoined_prefetches_and_invalidation_recovery(tmp_path: Path) -> None:
     """P1 #3/#4: Unconsumed prefetch/next/early-break capture cleanly; capture-invalidation still releases slots."""
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     torch.manual_seed(210)
     dim = 128
     ref = _StemAndBlocks(n_blocks=4, dim=dim)
@@ -643,7 +643,7 @@ def test_live_gpu_offload_slices_auto_pinned_reserve_and_host_node_caching(tmp_p
     from piper_loader import stream_slices
 
     torch.manual_seed(8403)
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     store = HostStore(
         rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
     )
@@ -690,7 +690,7 @@ def test_live_gpu_captured_stream_blocks_caches_large_weights_over_4mib(tmp_path
     save_file(weights, tmp_path / "big_blocks.safetensors")
     idx = SafetensorsIndex.open(tmp_path / "big_blocks.safetensors")
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     store = HostStore(
         rt,
         max_pinned_bytes=64 * 1024 * 1024,
@@ -755,7 +755,7 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
     idx_a = SafetensorsIndex.open(tmp_path / "a.safetensors")
     idx_b = SafetensorsIndex.open(tmp_path / "b.safetensors")
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     store = HostStore(
         rt,
         max_pinned_bytes=32 * 1024 * 1024,

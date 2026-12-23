@@ -44,7 +44,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
     store.clear_idle().unwrap();
     assert_eq!(gpu.stats().registered_regions, 0);
 
-    // Best-effort under host_register failure: stops cleanly with 0 leaked regions.
+    // Best-effort under register_host failure: stops cleanly with 0 leaked regions.
     gpu.set_fail_host_register(true);
     store.reserve_pinned_for(&[w1, w2, w_big]);
     assert_eq!(store.stats().pinned_reserved_bytes, 0);
@@ -113,15 +113,15 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                 &[
                     CpuReadRange {
                         id: b0,
-                        src_offset: 0,
-                        dst_offset: 0,
-                        len: SZ,
+                        source_offset: 0,
+                        destination_offset: 0,
+                        size_bytes: SZ,
                     },
                     CpuReadRange {
                         id: b1,
-                        src_offset: 0,
-                        dst_offset: SZ,
-                        len: SZ,
+                        source_offset: 0,
+                        destination_offset: SZ,
+                        size_bytes: SZ,
                     },
                 ],
             )
@@ -159,15 +159,15 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                 &[
                     CpuReadRange {
                         id: w0,
-                        src_offset: 0,
-                        dst_offset: 0,
-                        len: 2 * SZ,
+                        source_offset: 0,
+                        destination_offset: 0,
+                        size_bytes: 2 * SZ,
                     },
                     CpuReadRange {
                         id: w1,
-                        src_offset: 0,
-                        dst_offset: 2 * SZ,
-                        len: 2 * SZ,
+                        source_offset: 0,
+                        destination_offset: 2 * SZ,
+                        size_bytes: 2 * SZ,
                     },
                 ],
             )
@@ -211,9 +211,9 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                 &mut buf,
                 &[CpuReadRange {
                     id: w_big,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: 3 * SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: 3 * SZ,
                 }],
             )
             .unwrap();
@@ -265,9 +265,9 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
                 &mut buf,
                 &[CpuReadRange {
                     id: w8,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: 2 * SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: 2 * SZ,
                 }],
             )
             .unwrap();
@@ -349,9 +349,9 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
                 &mut buf,
                 &[CpuReadRange {
                     id: big,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: 3 * SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: 3 * SZ,
                 }],
             )
             .unwrap();
@@ -423,7 +423,7 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         assert_eq!(store.stats().num_pinned_entries, 3);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
 
-        // Unload Model A (cool without explicit sync_ticket) and reserve Model B.
+        // Unload Model A (cool without explicit synchronize_ticket) and reserve Model B.
         store.cool_entries(&model_a);
         store.reserve_pinned_for(&[model_b]);
         let st = store.stats();
@@ -439,9 +439,9 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
                 &mut buf,
                 &[CpuReadRange {
                     id: model_b,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: 3 * SZ,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: 3 * SZ,
                 }],
             )
             .unwrap();
@@ -484,7 +484,7 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         assert_eq!(gpu.stats().host_unregister_calls, 0);
         assert_eq!(store.stats().num_pinned_entries, 1);
 
-        store.sync_ticket(t, None).unwrap();
+        store.synchronize_ticket(t, None).unwrap();
         store.reserve_pinned_for(&[big]);
         assert_eq!(gpu.stats().host_unregister_calls, 3);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);

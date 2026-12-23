@@ -279,14 +279,14 @@ def test_file_tensor_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> No
     assert host._register_cached_file(rejoined_b) == host._register_cached_file(idx2["b"])
     assert host._register_cached_file(second_file_only) == host._register_cached_file(idx2["b"])
     dst = torch.empty(cat_sl.shape, dtype=cat_sl.dtype)
-    host._sync_ticket(transfer_one(host, wid, dst, stream=1))
+    host._synchronize_ticket(transfer_one(host, wid, dst, stream=1))
     assert torch.equal(dst, expected)
     host.clear_idle()
     assert host.stats.pinned_used_bytes == 0 and host.stats.pageable_used_bytes == 0
 
     host.set_budgets(0, 0)
     dst_uncached = torch.empty(cat_sl.shape, dtype=cat_sl.dtype)
-    host._sync_ticket(transfer_one(host, wid, dst_uncached, stream=1))
+    host._synchronize_ticket(transfer_one(host, wid, dst_uncached, stream=1))
     assert torch.equal(dst_uncached, expected)
     assert host.stats.pinned_used_bytes == 0 and host.stats.pageable_used_bytes == 0
 
@@ -309,10 +309,10 @@ def test_file_tensor_cat_unlinked_zero_io_and_validation(tmp_path: Path) -> None
         (lambda: FileTensor.cat([]), ValueError, "non-empty"),
         (lambda: cat_sl.split([2, 2], dim=0), ValueError, "split sizes sum"),
         (lambda: cat_sl.split([], dim=0), ValueError, "split sizes sum"),
-        (lambda: cat_sl._raw.slice_contiguous_elems(0, [-2, -16]), OverflowError, "negative"),
-        (lambda: cat_sl._raw.slice_strided_elems(0, 2, -2, 3, [6]), OverflowError, "negative"),
-        (lambda: cat_sl._raw.slice_strided_elems(0, 2, 1, 3, [6]), ValueError, "stride"),
-        (lambda: cat_sl._raw.slice_gather_elems([cat_sl.numel() + 1], [0], [0]), ValueError, "exceeds"),
+        (lambda: cat_sl._raw.slice_contiguous_elements(0, [-2, -16]), OverflowError, "negative"),
+        (lambda: cat_sl._raw.slice_strided_elements(0, 2, -2, 3, [6]), OverflowError, "negative"),
+        (lambda: cat_sl._raw.slice_strided_elements(0, 2, 1, 3, [6]), ValueError, "stride"),
+        (lambda: cat_sl._raw.slice_gather_elements([cat_sl.numel() + 1], [0], [0]), ValueError, "exceeds"),
     ):
         with pytest.raises(exc_type, match=match):
             bad_call()
@@ -342,7 +342,7 @@ def test_quantized_weight_spec_cat_sharded_same_offset_no_aliasing(tmp_path: Pat
     assert isinstance(g_q, FileTensor) and isinstance(u_q, FileTensor)
     assert g_q.files != u_q.files
     assert g_q.offset == u_q.offset and g_q.nbytes == u_q.nbytes and g_q.is_contiguous and u_q.is_contiguous
-    assert g_q._raw.identity() != u_q._raw.identity()
+    assert g_q._raw.identity != u_q._raw.identity
 
     combined = QuantizedWeightSpec.cat((gate_s, up_s), dim=0)
     torch.testing.assert_close(
@@ -608,7 +608,7 @@ def test_e2e_format_agnostic_moe_slice_loader_gpu_parity(tmp_path: Path, mode: s
     weights = _build_fused_moe_weights(ckpt)
     mod = _make_moe_shell(num_routed + 1, hidden, inter)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=64 * 1024 * 1024)
     loader = ModelLoader(
         mod, weights, store=host, device="cuda", offload_slices=(mod,), resident_slices=(num_routed,)

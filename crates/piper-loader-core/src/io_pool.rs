@@ -7,7 +7,7 @@ use std::thread;
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{LoaderError, Result};
-use crate::host_memory::{AlignedRegion, os_page_size};
+use crate::host_memory::{AlignedRegion, get_os_page_size};
 
 const DEFAULT_MAX_WORKERS: usize = if cfg!(miri) { 3 } else { 16 };
 const MAX_RETAINED_BOUNCE_BYTES: usize = 1024 * 1024;
@@ -31,101 +31,108 @@ impl WorkerScratch {
         Self { bounce: None }
     }
 
-    /// Ensure the worker's aligned bounce buffer is at least `aligned_len` bytes
-    /// and return a mutable slice of exactly `aligned_len` bytes.
-    pub fn bounce_mut(&mut self, aligned_len: usize) -> Result<&mut [u8]> {
-        let page = os_page_size().max(4096);
-        let max_len = (isize::MAX as usize) - (page - 1);
-        if aligned_len == 0 || aligned_len > max_len {
+    /// Ensure the worker's aligned bounce buffer is at least `aligned_bytes` bytes
+    /// and return a mutable slice of exactly `aligned_bytes` bytes.
+    pub fn prepare_bounce_mut(&mut self, aligned_bytes: usize) -> Result<&mut [u8]> {
+        let page = get_os_page_size().max(4096);
+        let max_bytes = (isize::MAX as usize) - (page - 1);
+        if aligned_bytes == 0 || aligned_bytes > max_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "bounce buffer size {aligned_len} must be in 1..={max_len}"
+                "bounce buffer size {aligned_bytes} must be in 1..={max_bytes}"
             )));
         }
-        if self.bounce.as_ref().is_none_or(|b| b.len() < aligned_len) {
-            self.bounce = Some(AlignedRegion::allocate(aligned_len)?);
+        if self
+            .bounce
+            .as_ref()
+            .is_none_or(|buffer| buffer.size_bytes() < aligned_bytes)
+        {
+            self.bounce = Some(AlignedRegion::allocate(aligned_bytes)?);
         }
         let region = self.bounce.as_mut().expect("bounce allocated above");
-        // SAFETY: `region` is exclusively owned by this worker and `aligned_len <= region.len() <= isize::MAX`.
-        Ok(unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr(), aligned_len) })
+        // SAFETY: `region` is exclusively owned by this worker and
+        // `aligned_bytes <= region.size_bytes() <= isize::MAX`.
+        Ok(unsafe { std::slice::from_raw_parts_mut(region.as_mut_pointer(), aligned_bytes) })
     }
 
     fn trim_oversized(&mut self) {
         if self
             .bounce
             .as_ref()
-            .is_some_and(|b| b.len() > MAX_RETAINED_BOUNCE_BYTES)
+            .is_some_and(|buffer| buffer.size_bytes() > MAX_RETAINED_BOUNCE_BYTES)
         {
             self.bounce = None;
         }
     }
 }
 
-type ErasedTaskFn = dyn Fn(usize, &mut WorkerScratch) -> Result<()> + Sync + 'static;
+type ErasedTaskCallback = dyn Fn(usize, &mut WorkerScratch) -> Result<()> + Sync + 'static;
 
-/// Wrapper allowing disjoint raw destination pointers to be shared across [`IoPool::parallel_for`]
+/// Wrapper allowing disjoint raw destination pointers to be shared across [`IoPool::run_parallel`]
 /// worker closures.
 ///
 /// Callers must verify that every worker writes to strictly disjoint, in-bounds byte ranges of
-/// a destination buffer that outlives the [`IoPool::parallel_for`] call.
+/// a destination buffer that outlives the [`IoPool::run_parallel`] call.
 #[derive(Clone, Copy)]
-pub(crate) struct SendMutPtr(pub(crate) *mut u8);
+pub(crate) struct SendMutPointer(pub(crate) *mut u8);
 
-// SAFETY: Callers verify disjoint destination byte ranges per worker and `IoPool::parallel_for`
+// SAFETY: Callers verify disjoint destination byte ranges per worker and `IoPool::run_parallel`
 // drains all workers before the backing destination buffer can be dropped or re-borrowed.
-unsafe impl Send for SendMutPtr {}
+unsafe impl Send for SendMutPointer {}
 // SAFETY: Same disjoint-range and worker-drain invariant as `Send` above.
-unsafe impl Sync for SendMutPtr {}
+unsafe impl Sync for SendMutPointer {}
 
 struct PoolJob {
     /// Lifetime-erased borrowed closure; strictly valid until `ScopeGuard::drop`
     /// removes this job from the queue and drains `active_workers` to 0.
-    func: *const ErasedTaskFn,
-    num_items: usize,
+    callback: *const ErasedTaskCallback,
+    num_tasks: usize,
     chunk_size: usize,
-    next_idx: AtomicUsize,
-    has_err: AtomicBool,
-    first_err: Mutex<Option<LoaderError>>,
+    next_index: AtomicUsize,
+    has_error: AtomicBool,
+    first_error: Mutex<Option<LoaderError>>,
     active_workers: Mutex<usize>,
-    done_cvar: Condvar,
+    done_condvar: Condvar,
 }
 
-// SAFETY: `func` points to a `Sync` closure whose stack frame outlives all workers
+// SAFETY: `callback` points to a `Sync` closure whose stack frame outlives all workers
 // touching this `PoolJob` (enforced by `ScopeGuard::drop`).
 unsafe impl Send for PoolJob {}
-// SAFETY: Shared fields use atomics/mutexes, and `func` is `Sync` and outlives all workers.
+// SAFETY: Shared fields use atomics/mutexes, and `callback` is `Sync` and outlives all workers.
 unsafe impl Sync for PoolJob {}
 
 impl PoolJob {
-    fn record_err(&self, err: LoaderError) {
-        let mut first = self.first_err.lock();
+    fn record_error(&self, error: LoaderError) {
+        let mut first = self.first_error.lock();
         if first.is_none() {
-            *first = Some(err);
+            *first = Some(error);
         }
-        self.has_err.store(true, Ordering::Release);
+        self.has_error.store(true, Ordering::Release);
     }
 
     fn run_chunks(&self, scratch: &mut WorkerScratch) {
-        // SAFETY: Caller's `ScopeGuard` guarantees `self.func` remains valid while
+        // SAFETY: Caller's `ScopeGuard` guarantees `self.callback` remains valid while
         // this worker (or caller) executes.
-        let func = unsafe { &*self.func };
+        let callback = unsafe { &*self.callback };
         loop {
-            if self.has_err.load(Ordering::Acquire) {
+            if self.has_error.load(Ordering::Acquire) {
                 return;
             }
-            if self.next_idx.load(Ordering::Relaxed) >= self.num_items {
+            if self.next_index.load(Ordering::Relaxed) >= self.num_tasks {
                 return;
             }
-            let start = self.next_idx.fetch_add(self.chunk_size, Ordering::Relaxed);
-            if start >= self.num_items {
+            let start = self
+                .next_index
+                .fetch_add(self.chunk_size, Ordering::Relaxed);
+            if start >= self.num_tasks {
                 return;
             }
-            let end = start.saturating_add(self.chunk_size).min(self.num_items);
-            for idx in start..end {
-                if self.has_err.load(Ordering::Acquire) {
+            let end = start.saturating_add(self.chunk_size).min(self.num_tasks);
+            for index in start..end {
+                if self.has_error.load(Ordering::Acquire) {
                     return;
                 }
-                if let Err(err) = func(idx, scratch) {
-                    self.record_err(err);
+                if let Err(error) = callback(index, scratch) {
+                    self.record_error(error);
                     return;
                 }
             }
@@ -142,7 +149,7 @@ impl Drop for WorkerGuard<'_> {
         let mut active = self.job.active_workers.lock();
         *active -= 1;
         if *active == 0 {
-            self.job.done_cvar.notify_all();
+            self.job.done_condvar.notify_all();
         }
     }
 }
@@ -157,16 +164,16 @@ impl Drop for ScopeGuard<'_> {
     fn drop(&mut self) {
         if !self.completed_normally {
             // Unwinding: abort any remaining worker iterations early before draining.
-            self.job.has_err.store(true, Ordering::Release);
+            self.job.has_error.store(true, Ordering::Release);
         }
         {
             let mut queue = self.pool.queue.lock();
-            queue.retain(|j| !Arc::ptr_eq(j, self.job));
+            queue.retain(|entry| !Arc::ptr_eq(entry, self.job));
         }
         // Wait for every worker that acquired this job before returning/unwinding.
         let mut active = self.job.active_workers.lock();
         while *active > 0 {
-            self.job.done_cvar.wait(&mut active);
+            self.job.done_condvar.wait(&mut active);
         }
     }
 }
@@ -177,7 +184,7 @@ impl Drop for ScopeGuard<'_> {
 /// callers can never deadlock even when all background workers are busy.
 pub struct IoPool {
     queue: Arc<Mutex<VecDeque<Arc<PoolJob>>>>,
-    work_cvar: Arc<Condvar>,
+    work_condvar: Arc<Condvar>,
     num_workers: usize,
 }
 
@@ -192,41 +199,41 @@ impl Drop for CallerScratchGuard<'_> {
 impl IoPool {
     /// Return the lazily initialized process-wide I/O worker pool.
     #[must_use]
-    pub fn global() -> &'static Self {
-        GLOBAL_IO_POOL.get_or_init(Self::new_default)
+    pub fn get_global() -> &'static Self {
+        GLOBAL_IO_POOL.get_or_init(Self::create_default)
     }
 
-    /// Run `f` with this thread's reusable [`WorkerScratch`] (avoiding per-call
+    /// Run `callback` with this thread's reusable [`WorkerScratch`] (avoiding per-call
     /// aligned bounce allocation/munmap), trimming oversized buffers on exit.
-    pub fn with_caller_scratch<R, F>(&self, f: F) -> R
+    pub fn with_caller_scratch<R, F>(&self, callback: F) -> R
     where
         F: FnOnce(&mut WorkerScratch) -> R,
     {
         CALLER_SCRATCH.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 let trim = CallerScratchGuard(&mut guard);
-                f(trim.0)
+                callback(trim.0)
             } else {
                 let mut scratch = WorkerScratch::new();
-                f(&mut scratch)
+                callback(&mut scratch)
             }
         })
     }
 
-    fn new_default() -> Self {
+    fn create_default() -> Self {
         let target = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(1, DEFAULT_MAX_WORKERS);
         let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let work_cvar = Arc::new(Condvar::new());
+        let work_condvar = Arc::new(Condvar::new());
         let mut spawned = 0usize;
-        for idx in 1..target {
-            let q = Arc::clone(&queue);
-            let cv = Arc::clone(&work_cvar);
+        for index in 1..target {
+            let shared_queue = Arc::clone(&queue);
+            let shared_condvar = Arc::clone(&work_condvar);
             if thread::Builder::new()
-                .name(format!("piper-io-{idx}"))
-                .spawn(move || worker_loop(q, cv))
+                .name(format!("piper-io-{index}"))
+                .spawn(move || run_worker_loop(shared_queue, shared_condvar))
                 .is_ok()
             {
                 spawned += 1;
@@ -234,7 +241,7 @@ impl IoPool {
         }
         Self {
             queue,
-            work_cvar,
+            work_condvar,
             num_workers: 1 + spawned,
         }
     }
@@ -244,50 +251,50 @@ impl IoPool {
         self.num_workers
     }
 
-    /// Execute `f(idx, &mut scratch)` for every `idx` in `0..num_items` in parallel,
+    /// Execute `callback(index, &mut scratch)` for every `index` in `0..num_tasks` in parallel,
     /// stopping early on the first error.
-    pub fn parallel_for<F>(&self, num_items: usize, chunk_size: usize, f: F) -> Result<()>
+    pub fn run_parallel<F>(&self, num_tasks: usize, chunk_size: usize, callback: F) -> Result<()>
     where
         F: Fn(usize, &mut WorkerScratch) -> Result<()> + Sync,
     {
-        if num_items == 0 {
+        if num_tasks == 0 {
             return Ok(());
         }
-        if num_items > isize::MAX as usize {
+        if num_tasks > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(
-                "parallel_for num_items exceeds isize::MAX".into(),
+                "run_parallel num_tasks exceeds isize::MAX".into(),
             ));
         }
-        let eff_chunk = chunk_size.clamp(1, 64);
-        let num_chunks = num_items.div_ceil(eff_chunk);
+        let effective_chunk_size = chunk_size.clamp(1, 64);
+        let num_chunks = num_tasks.div_ceil(effective_chunk_size);
         if num_chunks <= 1 || self.num_workers == 1 {
             return self.with_caller_scratch(|local_scratch| {
-                for idx in 0..num_items {
-                    f(idx, local_scratch)?;
+                for index in 0..num_tasks {
+                    callback(index, local_scratch)?;
                 }
                 Ok(())
             });
         }
 
-        let trait_obj: &(dyn Fn(usize, &mut WorkerScratch) -> Result<()> + Sync) = &f;
+        let trait_object: &(dyn Fn(usize, &mut WorkerScratch) -> Result<()> + Sync) = &callback;
         // SAFETY: `ScopeGuard::drop` removes `job` from `self.queue` and waits until
         // `active_workers == 0` before this function returns or unwinds, so workers
-        // can never dereference `erased` past `f`'s lifetime.
-        let erased: *const ErasedTaskFn = unsafe {
+        // can never dereference `erased` past `callback`'s lifetime.
+        let erased: *const ErasedTaskCallback = unsafe {
             std::mem::transmute::<
                 *const (dyn Fn(usize, &mut WorkerScratch) -> Result<()> + Sync),
-                *const ErasedTaskFn,
-            >(trait_obj as *const _)
+                *const ErasedTaskCallback,
+            >(trait_object as *const _)
         };
         let job = Arc::new(PoolJob {
-            func: erased,
-            num_items,
-            chunk_size: eff_chunk,
-            next_idx: AtomicUsize::new(0),
-            has_err: AtomicBool::new(false),
-            first_err: Mutex::new(None),
+            callback: erased,
+            num_tasks,
+            chunk_size: effective_chunk_size,
+            next_index: AtomicUsize::new(0),
+            has_error: AtomicBool::new(false),
+            first_error: Mutex::new(None),
             active_workers: Mutex::new(0),
-            done_cvar: Condvar::new(),
+            done_condvar: Condvar::new(),
         });
         let mut guard = ScopeGuard {
             pool: self,
@@ -295,14 +302,14 @@ impl IoPool {
             completed_normally: false,
         };
         {
-            let mut q = self.queue.lock();
-            q.push_back(Arc::clone(&job));
+            let mut queue = self.queue.lock();
+            queue.push_back(Arc::clone(&job));
             let needed = (num_chunks - 1).min(self.num_workers - 1);
             if needed >= self.num_workers - 1 {
-                self.work_cvar.notify_all();
+                self.work_condvar.notify_all();
             } else {
                 for _ in 0..needed {
-                    self.work_cvar.notify_one();
+                    self.work_condvar.notify_one();
                 }
             }
         }
@@ -311,37 +318,37 @@ impl IoPool {
         });
         guard.completed_normally = true;
         drop(guard);
-        if let Some(err) = job.first_err.lock().take() {
-            return Err(err);
+        if let Some(error) = job.first_error.lock().take() {
+            return Err(error);
         }
         Ok(())
     }
 }
 
-fn worker_loop(queue: Arc<Mutex<VecDeque<Arc<PoolJob>>>>, work_cvar: Arc<Condvar>) {
+fn run_worker_loop(queue: Arc<Mutex<VecDeque<Arc<PoolJob>>>>, work_condvar: Arc<Condvar>) {
     let mut scratch = WorkerScratch::default();
     loop {
         let job = {
-            let mut q = queue.lock();
+            let mut guard = queue.lock();
             loop {
-                // Pick the front job that still has unclaimed items; drop finished ones.
+                // Pick the front job that still has unclaimed tasks; drop finished ones.
                 let mut picked = None;
-                while let Some(front) = q.front() {
-                    if front.has_err.load(Ordering::Acquire)
-                        || front.next_idx.load(Ordering::Relaxed) >= front.num_items
+                while let Some(front) = guard.front() {
+                    if front.has_error.load(Ordering::Acquire)
+                        || front.next_index.load(Ordering::Relaxed) >= front.num_tasks
                     {
-                        q.pop_front();
+                        guard.pop_front();
                         continue;
                     }
                     *front.active_workers.lock() += 1;
                     picked = Some(Arc::clone(front));
                     break;
                 }
-                if let Some(j) = picked {
-                    break j;
+                if let Some(selected) = picked {
+                    break selected;
                 }
                 scratch.trim_oversized();
-                work_cvar.wait(&mut q);
+                work_condvar.wait(&mut guard);
             }
         };
         let _done = WorkerGuard { job: &job };
@@ -350,7 +357,7 @@ fn worker_loop(queue: Arc<Mutex<VecDeque<Arc<PoolJob>>>>, work_cvar: Arc<Condvar
         }))
         .is_err()
         {
-            job.record_err(LoaderError::State("shared I/O pool worker panicked".into()));
+            job.record_error(LoaderError::State("shared I/O pool worker panicked".into()));
         }
     }
 }
@@ -361,58 +368,61 @@ mod tests {
 
     #[test]
     fn parallel_chunks_and_concurrent_callers_succeed() {
-        let pool = IoPool::global();
-        let num_items = if cfg!(miri) { 32usize } else { 200 };
-        let item_len = if cfg!(miri) { 4usize } else { 16 };
+        let pool = IoPool::get_global();
+        let num_tasks = if cfg!(miri) { 32usize } else { 200 };
+        let task_bytes = if cfg!(miri) { 4usize } else { 16 };
         let mut threads = Vec::new();
-        for tid in 0..4usize {
+        for thread_index in 0..4usize {
             threads.push(thread::spawn(move || {
-                let mut buf = vec![0u8; num_items * item_len];
-                let base = SendMutPtr(buf.as_mut_ptr());
-                pool.parallel_for(num_items, 4, |idx, _| {
-                    let ptr = base;
-                    // SAFETY: Each `idx` in `0..num_items` is claimed once and targets a disjoint
-                    // `item_len`-byte slice of `buf`.
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(ptr.0.add(idx * item_len), item_len)
+                let mut buffer = vec![0u8; num_tasks * task_bytes];
+                let base = SendMutPointer(buffer.as_mut_ptr());
+                pool.run_parallel(num_tasks, 4, |index, _| {
+                    let pointer = base;
+                    // SAFETY: Each `index` in `0..num_tasks` is claimed once and targets a disjoint
+                    // `task_bytes`-byte slice of `buffer`.
+                    let destination = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            pointer.0.add(index * task_bytes),
+                            task_bytes,
+                        )
                     };
-                    for (b, byte) in dst.iter_mut().enumerate() {
-                        *byte = ((tid * 37 + idx * 13 + b) & 0xFF) as u8;
+                    for (offset, byte) in destination.iter_mut().enumerate() {
+                        *byte = ((thread_index * 37 + index * 13 + offset) & 0xFF) as u8;
                     }
                     Ok(())
                 })
                 .unwrap();
-                for idx in 0..num_items {
-                    for b in 0..item_len {
+                for index in 0..num_tasks {
+                    for offset in 0..task_bytes {
                         assert_eq!(
-                            buf[idx * item_len + b],
-                            ((tid * 37 + idx * 13 + b) & 0xFF) as u8
+                            buffer[index * task_bytes + offset],
+                            ((thread_index * 37 + index * 13 + offset) & 0xFF) as u8
                         );
                     }
                 }
             }));
         }
-        for h in threads {
-            h.join().unwrap();
+        for handle in threads {
+            handle.join().unwrap();
         }
     }
 
     #[test]
     fn error_propagates_and_worker_scratch_reuses_bounce() {
-        let pool = IoPool::global();
-        let err = pool
-            .parallel_for(64, 2, |idx, _| {
-                if idx == 17 {
+        let pool = IoPool::get_global();
+        let error = pool
+            .run_parallel(64, 2, |index, _| {
+                if index == 17 {
                     return Err(LoaderError::InvalidArgument("boom".into()));
                 }
                 Ok(())
             })
             .unwrap_err();
-        assert!(err.to_string().contains("boom"));
+        assert!(error.to_string().contains("boom"));
 
         let mut scratch = WorkerScratch::default();
-        let p1 = scratch.bounce_mut(4096).unwrap().as_ptr();
-        let p2 = scratch.bounce_mut(4096).unwrap().as_ptr();
-        assert_eq!(p1, p2);
+        let pointer1 = scratch.prepare_bounce_mut(4096).unwrap().as_ptr();
+        let pointer2 = scratch.prepare_bounce_mut(4096).unwrap().as_ptr();
+        assert_eq!(pointer1, pointer2);
     }
 }

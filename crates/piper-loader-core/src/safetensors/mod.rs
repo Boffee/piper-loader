@@ -62,7 +62,7 @@ impl DType {
 
     /// Size of one element in bytes.
     #[must_use]
-    pub const fn elem_bytes(self) -> usize {
+    pub const fn element_bytes(&self) -> usize {
         match self {
             Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 | Self::F8E5M2 => 1,
             Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 2,
@@ -73,7 +73,7 @@ impl DType {
 
     /// Canonical PyTorch dtype attribute name (e.g. `"bfloat16"`, `"float8_e4m3fn"`).
     #[must_use]
-    pub const fn torch_name(self) -> &'static str {
+    pub const fn to_torch_name(self) -> &'static str {
         match self {
             Self::Bool => "bool",
             Self::U8 => "uint8",
@@ -98,10 +98,10 @@ impl DType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileFingerprint {
     pub path: PathBuf,
-    pub len: u64,
-    pub modified_ns: i128,
-    pub identity_hi: u64,
-    pub identity_lo: u64,
+    pub size_bytes: u64,
+    pub modified_nanoseconds: i128,
+    pub identity_high: u64,
+    pub identity_low: u64,
 }
 
 /// Open `path` read-only without blocking on Unix FIFOs and verify via `fstat`
@@ -138,36 +138,36 @@ impl FileFingerprint {
 
     /// Capture file metadata and OS identity from an already-open file handle.
     pub fn from_open_file(path: PathBuf, file: &File) -> Result<Self> {
-        let meta = file.metadata()?;
-        if !meta.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(LoaderError::Checkpoint(format!(
                 "checkpoint path is not a regular file: {}",
                 path.display()
             )));
         }
-        let modified_ns = meta
+        let modified_nanoseconds = metadata
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i128)
+            .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as i128)
             .unwrap_or(0);
-        let (identity_hi, identity_lo) = os_file_identity(file, &meta)?;
+        let (identity_high, identity_low) = read_os_file_identity(file, &metadata)?;
         Ok(Self {
             path,
-            len: meta.len(),
-            modified_ns,
-            identity_hi,
-            identity_lo,
+            size_bytes: metadata.len(),
+            modified_nanoseconds,
+            identity_high,
+            identity_low,
         })
     }
 
     /// Verify that an open file still matches this fingerprint.
     pub fn verify_open_file(&self, file: &File) -> Result<()> {
         let current = Self::from_open_file(self.path.clone(), file)?;
-        if current.len != self.len
-            || current.modified_ns != self.modified_ns
-            || current.identity_hi != self.identity_hi
-            || current.identity_lo != self.identity_lo
+        if current.size_bytes != self.size_bytes
+            || current.modified_nanoseconds != self.modified_nanoseconds
+            || current.identity_high != self.identity_high
+            || current.identity_low != self.identity_low
         {
             return Err(LoaderError::Checkpoint(format!(
                 "checkpoint file changed on disk: {}",
@@ -179,13 +179,13 @@ impl FileFingerprint {
 }
 
 #[cfg(unix)]
-fn os_file_identity(_file: &File, meta: &std::fs::Metadata) -> Result<(u64, u64)> {
+fn read_os_file_identity(_file: &File, metadata: &std::fs::Metadata) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    Ok((meta.dev(), meta.ino()))
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(windows)]
-fn os_file_identity(file: &File, _meta: &std::fs::Metadata) -> Result<(u64, u64)> {
+fn read_os_file_identity(file: &File, _metadata: &std::fs::Metadata) -> Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -198,6 +198,6 @@ fn os_file_identity(file: &File, _meta: &std::fs::Metadata) -> Result<(u64, u64)
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-    Ok((info.dwVolumeSerialNumber as u64, idx))
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Ok((info.dwVolumeSerialNumber as u64, file_index))
 }

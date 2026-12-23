@@ -4,6 +4,41 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (Codebase-Wide Vocabulary Standardization):** Completed the
+  one-time naming standardization across Rust core, PyO3 FFI, and Python,
+  retiring all legacy synonym verbs, non-verb-leading functions, and
+  non-universal abbreviations in `vocabulary/verbs.toml` and
+  `vocabulary/terms.toml` to zero:
+  - `GpuRuntime`: renamed `auto()` / `cuda()` / `hip()` / `fake()` →
+    `create_auto()` / `create_cuda()` / `create_hip()` / `create_fake()`,
+    `alloc_mapped_host()` → `allocate_mapped_host()`, `device_synchronize()` →
+    `synchronize_device()`, `device_can_access_peer()` → `can_access_peer()`,
+    and `device_enable_peer_access()` → `enable_peer_access()`.
+  - `MappedHostBuffer`: renamed `host_ptr` → `host_pointer` and `device_ptr()`
+    → `get_device_pointer()`.
+  - `CollectiveGroup`: renamed `mailbox()` → `get_mailbox()`, `poisoned_ranks()`
+    → `read_poisoned_ranks()`, `warmup(ops=...)` → `warmup(operations=...)`,
+    and `__init__(..., timeout_ns=...)` → `timeout_nanoseconds=...`.
+  - `ModelLoader` / `StateCache` / `SafetensorsIndex` / `TableStats` / helpers:
+    renamed `ModelLoader.param_names` → `parameter_names`,
+    `StateCache.entry_bytes_for()` → `compute_entry_bytes()`,
+    `default_ram_budgets()` → `resolve_default_ram_budgets()`,
+    `resolve_path_strength(param_name, ...)` → `parameter_name`,
+    `TableStats.io_ops` / `deduped_rows` → `io_operations` /
+    `deduplicated_rows`, and converted `SafetensorsIndex.metadata()` /
+    `shard_metadata()` into read-only properties.
+  - Standardized internal Rust and Python identifiers (eliminating
+    non-universal abbreviations like `ptr`, `op`/`ops`, `buf`, `dst`, `src`,
+    `off`, `idx`, `len`, `fp`, `item`, `seq`, `param`, `dev`, `dir`, `err`,
+    `exc`, `tb`, `mb`, `mem`, `mod`, `pos`, `reg`, `rel`, `res`, `val`, `cap`,
+    `ctx`, `dedup`), collapsed verb synonyms (`alloc`→`allocate`,
+    `begin`→`start`, `check`→`validate`/`require`, `cleanup`→`clear`/`release`,
+    `ensure`→`require`/`prepare`, `make`→`build`, `setup`→`prepare`/`open`/
+    `allocate`, `sync`→`synchronize`), and disambiguated `bound` strictly for
+    model parameter binding.
+
 ## [0.2.0rc11] - 2026-12-21
 
 ### Added

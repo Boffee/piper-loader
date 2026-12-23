@@ -58,8 +58,8 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     # min_vram_bytes = resident (2048) + 2*4096 (double ping-pong) + 2*2048 (single ping-pong)
     assert loader.min_vram_bytes == 2048 + 2 * 4096 + 2 * 2048
     assert not loader.is_loaded and not loader.is_offloaded
-    assert "rope_scale" not in loader.param_names
-    assert "moe.experts.0.w" not in loader.param_names
+    assert "rope_scale" not in loader.parameter_names
+    assert "moe.experts.0.w" not in loader.parameter_names
 
     # Unloaded forward fails loudly instead of hitting meta tensors.
     with pytest.raises(RuntimeError, match="not loaded"):
@@ -395,7 +395,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
     ctx_entered = threading.Event()
     ctx_release = threading.Event()
-    orig_device_ctx = _block_stream.device_ctx
+    orig_device_ctx = _block_stream.enter_device_context
     block_prefetch_thread = threading.local()
 
     def gating_device_ctx(device: torch.device, *, enabled: bool = True):
@@ -404,7 +404,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
             assert ctx_release.wait(timeout=5.0)
         return orig_device_ctx(device, enabled=enabled)
 
-    _block_stream.device_ctx = gating_device_ctx
+    _block_stream.enter_device_context = gating_device_ctx
     racer_err: list[BaseException] = []
 
     def run_paused_prefetch() -> None:
@@ -428,7 +428,7 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
     finally:
         ctx_release.set()
         racer.join(timeout=5.0)
-        _block_stream.device_ctx = orig_device_ctx
+        _block_stream.enter_device_context = orig_device_ctx
     assert not racer_err
 
 
@@ -523,7 +523,7 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     x = torch.randn(2, 16)
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
@@ -585,7 +585,7 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
     ref = _DualLayoutModel(n_blocks=4)
     weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     x = torch.randn(2, 16)
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
         shell2 = _DualLayoutModel(n_blocks=4)
@@ -622,7 +622,7 @@ def test_use_prefetch_sequence_validation() -> None:
     """`use_block(..., prefetch=...)` rejects ModuleList, generators, non-modules, and foreign modules."""
     ref = _DualLayoutModel()
     weights = {k: v.detach().clone() for k, v in ref.state_dict().items()}
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _DualLayoutModel()
     loader = ModelLoader(
@@ -674,7 +674,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
     save_file(flat, tmp_path / "shared_62.safetensors", metadata=meta)
     opened = open_checkpoint(tmp_path / "shared_62.safetensors")
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     def _make_loader1() -> tuple[ModelLoader, _Mini, weakref.ref[torch.Tensor]]:
@@ -746,7 +746,7 @@ def test_model_loader_close_unregisters_private_memory_and_drops_quantized_refs(
 
 def test_model_loader_partial_init_rollback_unregisters_private_memory() -> None:
     """#62: Atomic partial-init rollback unregisters early private Memory IDs on later failure."""
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
     class _Pair(nn.Module):
@@ -789,7 +789,7 @@ def test_model_loader_generic_model_property_and_type_params() -> None:
     assert typing.get_origin(ModelLoader[nn.Linear]) is ModelLoader
     assert typing.get_args(ModelLoader[nn.Linear]) == (nn.Linear,)
 
-    store = HostStore(GpuRuntime.fake())
+    store = HostStore(GpuRuntime.create_fake())
     with torch.device("meta"):
         shell = nn.Linear(4, 4, bias=False)
     weights = {"weight": torch.eye(4)}
@@ -859,7 +859,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     for blk in stream_blocks(mod.blocks, ldr):
         slot_refs.append(weakref.ref(blk.weight.data))
 
-    assert rt._fake_stats()["events_recorded"] > 0
+    assert rt._get_fake_stats()["events_recorded"] > 0
     assert host.stats.num_pinned_entries > 0
     assert host.stats.pinned_used_bytes > 0
     del blk, ldr, ad, mod
@@ -870,7 +870,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
     assert host.stats.pinned_used_bytes == 0
     del host
     gc.collect()
-    st = rt._fake_stats()
+    st = rt._get_fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
     assert st["registered_regions"] == 0
 
@@ -878,7 +878,7 @@ def test_unclosed_model_loader_rust_raii_cleanup_drains_tickets_and_unregisters_
 def test_entry_guard_unregister_all_rejects_pending_tickets() -> None:
     """EntryGuard refuses unregister_all with pending tickets (with or without owned IDs)."""
     _, host = _fake_host()
-    guard = host._new_guard(torch.device("cpu"))
+    guard = host._create_guard(torch.device("cpu"))
     guard.record_ticket(1, 41, None)
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_all()
@@ -893,15 +893,15 @@ def test_entry_guard_unregister_all_rejects_pending_tickets() -> None:
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_entries((wid,))
     guard.unregister_entries(())  # empty selection is a no-op
-    assert host._raw.entry_bytes(wid) == 8 * 8 * 4
+    assert host._raw.get_entry_bytes(wid) == 8 * 8 * 4
     guard.clear_ticket(1, 42)
     guard.unregister_entries((wid,))
     with pytest.raises(ValueError, match="unknown EntryId"):
-        host._raw.entry_bytes(wid)
-    assert host._raw.entry_bytes(wid2) == 8 * 8 * 4
+        host._raw.get_entry_bytes(wid)
+    assert host._raw.get_entry_bytes(wid2) == 8 * 8 * 4
     guard.unregister_all()
     with pytest.raises(ValueError, match="unknown EntryId"):
-        host._raw.entry_bytes(wid2)
+        host._raw.get_entry_bytes(wid2)
 
 
 def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
@@ -932,14 +932,14 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
     assert ldr.is_offloaded and host.stats.num_pinned_entries > 0
     pinned_before = host.stats.num_pinned_entries
 
-    rt._raw.fake_set_fail_device_sync(True)
+    rt._raw.set_fake_fail_device_synchronize(True)
     try:
-        with pytest.raises(RuntimeError, match="device_synchronize"):
+        with pytest.raises(RuntimeError, match="synchronize_device"):
             ldr.close()
         assert ldr.is_closed
         assert host.stats.num_pinned_entries == pinned_before
     finally:
-        rt._raw.fake_set_fail_device_sync(False)
+        rt._raw.set_fake_fail_device_synchronize(False)
 
     # Repeat close() and GC drop must NOT unregister leaked entries or hang on leaked pins.
     ldr.close()
@@ -954,13 +954,13 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
     ldr2.load(max_vram_bytes=ldr2.min_vram_bytes)
     pinned_after_ldr2 = host.stats.num_pinned_entries
     assert pinned_after_ldr2 > pinned_before
-    rt._raw.fake_set_fail_device_sync(True)
+    rt._raw.set_fake_fail_device_synchronize(True)
     try:
-        with pytest.raises(RuntimeError, match="device_synchronize"):
+        with pytest.raises(RuntimeError, match="synchronize_device"):
             ldr2.unload()
         assert not ldr2.is_loaded
     finally:
-        rt._raw.fake_set_fail_device_sync(False)
+        rt._raw.set_fake_fail_device_synchronize(False)
     ldr2.set_adapters([])
     assert host.stats.num_pinned_entries == pinned_after_ldr2
     ldr2.close()
@@ -1012,7 +1012,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
 
     # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
     ldr.set_adapters([])
-    orig_setup = ldr._blocks.streamer._setup_mailbox
+    orig_setup = ldr._blocks.streamer._open_mailbox
     fail_once = True
 
     def _boom_once(overflow: list[object]) -> None:
@@ -1022,7 +1022,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
             raise RuntimeError("injected mailbox restore failure")
         orig_setup(overflow)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks.streamer, "_setup_mailbox", _boom_once)
+    monkeypatch.setattr(ldr._blocks.streamer, "_open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": torch.full((8, 8), 5.0)})])
 
@@ -1035,7 +1035,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
 
     # 3) On device="cpu" with a real GPU HostStore, offloaded blocks need no mailbox -> live resize stays in-place.
     if torch.cuda.is_available():
-        gpu_host = HostStore(GpuRuntime.auto(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+        gpu_host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=4 << 20, max_pageable_bytes=0)
         with torch.device("meta"):
             cpu_shell = _Net()
         cpu_ldr = ModelLoader(

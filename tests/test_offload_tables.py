@@ -108,7 +108,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     ckpt, _ = _save_ple_model(tmp_path, ref, name="shared_fd.safetensors")
 
     rt, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
-    regs_before = rt._fake_stats()["registered_regions"]
+    regs_before = rt._get_fake_stats()["registered_regions"]
 
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=64, vocab=64, dtype=torch.bfloat16)
@@ -121,7 +121,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
         max_table_cache_bytes=16 * 1024,
     )
     # Construction allocates zero pinned staging regions (lazy eager worker).
-    assert rt._fake_stats()["registered_regions"] == regs_before
+    assert rt._get_fake_stats()["registered_regions"] == regs_before
     st0 = loader.table_stats
     assert isinstance(st0, TableStats)
     assert st0.num_tables == 4 and st0.num_open_files == 1
@@ -139,7 +139,7 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
         assert t.shape == (2, 3, 64)
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
     st2 = loader.table_stats
-    assert st2 is not None and st2.deduped_rows == 4 * 2 and st2.disk_reads == 4 * 4
+    assert st2 is not None and st2.deduplicated_rows == 4 * 2 and st2.disk_reads == 4 * 4
 
     # Second pass hits the shared unified S3-FIFO cache across all 4 tables with 0 new disk reads.
     got2 = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
@@ -216,8 +216,8 @@ def test_table_pool_vram_budget_priority_and_live_resize(tmp_path: Path) -> None
     assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
     st_min = loader.table_stats
     assert st_min is not None and st_min.num_resident_tables == 0 and st_min.num_streamed_tables == 3
-    assert loader._table_loader is not None and loader._table_loader._mb is not None
-    tbl_mb_before = loader._table_loader._mb
+    assert loader._table_loader is not None and loader._table_loader._mailbox is not None
+    tbl_mb_before = loader._table_loader._mailbox
     outs_min = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
@@ -225,7 +225,7 @@ def test_table_pool_vram_budget_priority_and_live_resize(tmp_path: Path) -> None
     # Block-only resize (0 -> 1 resident block, tables unchanged at 0) keeps table mailbox intact.
     loader.load(max_vram_bytes=loader.min_vram_bytes + proj_bytes)
     assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
-    assert loader._table_loader._mb is tbl_mb_before
+    assert loader._table_loader._mailbox is tbl_mb_before
 
     # Grow partially to 2 tables (blocks stay 3 resident) -> verifies table-only resize keeps mailbox healthy.
     loader.load(max_vram_bytes=stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
@@ -350,7 +350,7 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
         loader.close()
 
     if torch.cuda.is_available():
-        live_host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
+        live_host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 10, max_pageable_bytes=0)
         cpu_mod = _make_1d()
         with ModelLoader(cpu_mod, ckpt, store=live_host, device="cpu", offload_tables=(cpu_mod,)) as cpu_ldr:
             cpu_ldr.load(max_vram_bytes=0)
@@ -411,7 +411,7 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
     mixed_gen.close()
 
     # FakeGpuRuntime capture mode exercises MailboxStager RowTable + OOB error latching + early break.
-    rt._raw.fake_set_capturing(True)
+    rt._raw.set_fake_capturing(True)
     try:
         cap_outs = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
         for i, t in enumerate(cap_outs):
@@ -426,7 +426,7 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
         with pytest.raises(RuntimeError, match="out of bounds"):
             _ = lookup_rows(shell.layers[0].ple, loader, ids)
     finally:
-        rt._raw.fake_set_capturing(False)
+        rt._raw.set_fake_capturing(False)
 
     loader.close()
 
@@ -452,17 +452,17 @@ def test_table_pool_partial_load_failure_restores_resident_meta(
     assert loader._table_loader is not None
     monkeypatch.setattr(
         loader._table_loader,
-        "_setup_mailbox",
+        "_open_mailbox",
         lambda _off: (_ for _ in ()).throw(RuntimeError("injected mailbox setup failure")),
     )
-    # Budget fits 1 resident table + 1 offloaded table so table 0 is loaded before `_setup_mailbox`.
+    # Budget fits 1 resident table + 1 offloaded table so table 0 is loaded before `_open_mailbox`.
     ple_bytes = int(ref.layers[0].ple.weight.nbytes)
     with pytest.raises(RuntimeError, match="injected mailbox setup failure"):
         loader.load(max_vram_bytes=loader.min_vram_bytes + ple_bytes)
     assert not loader.is_loaded
     assert shell.layers[0].ple.weight.device.type == "meta"
     assert shell.layers[1].ple.weight.device.type == "meta"
-    assert all(e.resident_tensor is None and e.shared_dev is None for e in loader._table_loader._entries)
+    assert all(e.resident_tensor is None and e.shared_device is None for e in loader._table_loader._entries)
     loader.close()
 
 
@@ -475,7 +475,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     idx = SafetensorsIndex.open(ckpt)
     rt, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
 
-    regs_before = rt._fake_stats()["registered_regions"]
+    regs_before = rt._get_fake_stats()["registered_regions"]
     with torch.device("meta"):
         m_shell = _MultiShapeTablesModel()
     with pytest.raises(ValueError, match="isize::MAX"):
@@ -497,7 +497,7 @@ def test_table_pool_meta_device_and_gc_teardown(tmp_path: Path) -> None:
     ) as meta_loader:
         meta_loader.load(max_vram_bytes=meta_loader.min_vram_bytes)
         assert meta_loader.vram_bytes == 0
-        assert rt._fake_stats()["registered_regions"] == regs_before
+        assert rt._get_fake_stats()["registered_regions"] == regs_before
         out = lookup_rows(m_shell.t0, meta_loader, torch.empty((2, 3), dtype=torch.int64, device="meta"))
         assert out.device.type == "meta" and out.shape == (2, 3, 64)
         meta_loader.close()
@@ -586,7 +586,7 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
     else:
         ref_deq = {i: t.to(device) for i, t in ref_deq.items()}
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=dim, vocab=64, dtype=torch.bfloat16)
@@ -654,7 +654,7 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
     ref = _PleModel(n_layers=4, dim=128, vocab=64, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="dual_offload.safetensors")
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _PleModel(n_layers=4, dim=128, vocab=64, dtype=torch.bfloat16)
@@ -736,7 +736,7 @@ def test_gpu_eager_staging_pool_stays_bounded_across_varying_prefill_lengths(tmp
     torch.manual_seed(103)
     ref = _PleModel(n_layers=2, dim=512, vocab=256, dtype=torch.bfloat16)  # 1 KiB/row
     ckpt, _ = _save_ple_model(tmp_path, ref, name="bounded_lru.safetensors")
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):
@@ -816,7 +816,7 @@ def test_gpu_cat_quantized_checkpoint_tables(tmp_path: Path) -> None:
     sp1 = open_checkpoint(tmp_path / "qsh1.safetensors")["w"]
     cat_q = cat_checkpoint_values((sp0, sp1), dim=0)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         emb = nn.Embedding(64, 256, dtype=torch.bfloat16)
@@ -835,7 +835,7 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
     torch.manual_seed(105)
     ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="mgpu_tbl.safetensors")
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
     with torch.device("meta"):

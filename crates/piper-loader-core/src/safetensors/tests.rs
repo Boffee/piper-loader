@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use super::index::{MAX_JSON_DEPTH, MAX_TENSOR_NDIM, check_json_depth};
+use super::index::{MAX_JSON_DEPTH, MAX_TENSOR_NDIM, validate_json_depth};
 use super::*;
 
 fn write_test_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
@@ -190,31 +190,31 @@ fn element_span_slice_helpers() {
     };
 
     // Element-span helpers (SlotSpan, StridedSlotSpan, GatherSlotSpan).
-    let sp_contig = w.slice_contiguous_elems(6, vec![2, 6]).unwrap();
+    let sp_contig = w.slice_contiguous_elements(6, vec![2, 6]).unwrap();
     assert_eq!(
         read_u16s(&sp_contig),
         read_u16s(&w.narrow(0, 1, 2).unwrap())
     );
 
-    let sp_strided = w.slice_strided_elems(2, 3, 6, 4, vec![4, 3]).unwrap();
+    let sp_strided = w.slice_strided_elements(2, 3, 6, 4, vec![4, 3]).unwrap();
     assert_eq!(
         read_u16s(&sp_strided),
         read_u16s(&w.narrow(1, 2, 3).unwrap())
     );
 
     let sp_gather = w
-        .slice_gather_elems(&[1, 8, 19], &[2, 3, 2], vec![7])
+        .slice_gather_elements(&[1, 8, 19], &[2, 3, 2], vec![7])
         .unwrap();
     assert_eq!(read_u16s(&sp_gather), vec![1, 2, 12, 13, 14, 31, 32]);
 
     // Adjacent gather spans collapse automatically into Contiguous.
-    let sp_adj = w.slice_gather_elems(&[2, 5], &[3, 4], vec![7]).unwrap();
+    let sp_adj = w.slice_gather_elements(&[2, 5], &[3, 4], vec![7]).unwrap();
     assert!(sp_adj.is_contiguous());
     assert_eq!(read_u16s(&sp_adj), vec![2, 3, 4, 5, 10, 11, 12]);
 
     // Uniform-stride gather collapses canonically into Strided2D!
     let sp_unif_gather = w
-        .slice_gather_elems(&[2, 8, 14, 20], &[3, 3, 3, 3], vec![4, 3])
+        .slice_gather_elements(&[2, 8, 14, 20], &[3, 3, 3, 3], vec![4, 3])
         .unwrap();
     assert_eq!(sp_unif_gather.segments, sp_strided.segments);
 
@@ -261,7 +261,7 @@ fn sharded_index_and_path_traversal_rejected() {
 fn rejects_deep_json_and_detects_file_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
-    assert!(check_json_depth(deep.as_bytes(), MAX_JSON_DEPTH).is_err());
+    assert!(validate_json_depth(deep.as_bytes(), MAX_JSON_DEPTH).is_err());
 
     let p = dir.path().join("mut.safetensors");
     write_test_safetensors(&p, &[("w", "U8", &[4], &[9, 8, 7, 6])]);
@@ -328,10 +328,10 @@ fn sharded_metadata_preserved_per_shard() {
     );
 
     let a = idx.get("a").unwrap();
-    assert_eq!(a.read_bytes_bounded(Some(4)).unwrap(), &[1, 2, 3, 4]);
+    assert_eq!(a.read_bytes_limited(Some(4)).unwrap(), &[1, 2, 3, 4]);
     // Exceeding max_bytes rejects before touching disk (even after removing the file).
     std::fs::remove_file(&s0).unwrap();
-    let err = a.read_bytes_bounded(Some(3)).unwrap_err();
+    let err = a.read_bytes_limited(Some(3)).unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
 }
 
@@ -648,11 +648,11 @@ fn cat_chained_dim1_narrow_and_strided_overlap_rejection() {
     // Overlapping / zero-stride strided slice amplification must be rejected upfront.
     let tiny = sa.narrow(0, 0, 1).unwrap().narrow(1, 0, 1).unwrap();
     assert!(matches!(
-        tiny.slice_strided_elems(0, 1, 0, 4, vec![4]),
+        tiny.slice_strided_elements(0, 1, 0, 4, vec![4]),
         Err(LoaderError::InvalidArgument(_))
     ));
     assert!(matches!(
-        sa.slice_strided_elems(0, 4, 2, 3, vec![12]),
+        sa.slice_strided_elements(0, 4, 2, 3, vec![12]),
         Err(LoaderError::InvalidArgument(_))
     ));
 }

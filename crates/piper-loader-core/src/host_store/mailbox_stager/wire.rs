@@ -10,69 +10,73 @@ use crate::gpu_ffi::{GpuRuntime, MappedHostBuffer};
 pub const MAILBOX_ALIGNMENT: usize = 64;
 pub const MAILBOX_MIN_SLOTS: usize = 2;
 pub const MAILBOX_MAX_SLOTS: usize = 64;
-pub const MAILBOX_MIN_ITEMS: usize = 16;
-pub const MAILBOX_MAX_ITEMS: usize = 256;
+pub const MAILBOX_MIN_ENTRIES: usize = 16;
+pub const MAILBOX_MAX_ENTRIES: usize = 256;
 pub const MAILBOX_MAX_SLABS: usize = 16;
 
-pub const MAILBOX_OFF_REQ_SEQ: usize = 0;
-pub const MAILBOX_OFF_NUM_FETCH: usize = 8;
-pub const MAILBOX_OFF_NUM_EVICT: usize = 12;
-pub const MAILBOX_OFF_NUM_SLABS: usize = 16;
-pub const MAILBOX_OFF_TAG: usize = 20;
-pub const MAILBOX_OFF_FLAGS: usize = 24;
-pub const MAILBOX_OFF_PROMOTED_MASK: usize = 32; // [u64; 4] = 256 bits
-pub const MAILBOX_OFF_ACK_SEQ: usize = 64;
-pub const MAILBOX_OFF_STATUS: usize = 72;
-pub const MAILBOX_OFF_DONE_SEQ: usize = 128;
-pub const MAILBOX_OFF_FREE_GEN: usize = 192;
-pub const MAILBOX_OFF_FETCH_ITEMS: usize = 256;
+pub const MAILBOX_OFFSET_REQUEST_SEQUENCE: usize = 0;
+pub const MAILBOX_OFFSET_NUM_FETCH: usize = 8;
+pub const MAILBOX_OFFSET_NUM_EVICT: usize = 12;
+pub const MAILBOX_OFFSET_NUM_SLABS: usize = 16;
+pub const MAILBOX_OFFSET_TAG: usize = 20;
+pub const MAILBOX_OFFSET_FLAGS: usize = 24;
+pub const MAILBOX_OFFSET_PROMOTED_MASK: usize = 32; // [u64; 4] = 256 bits
+pub const MAILBOX_OFFSET_ACK_SEQUENCE: usize = 64;
+pub const MAILBOX_OFFSET_STATUS: usize = 72;
+pub const MAILBOX_OFFSET_DONE_SEQUENCE: usize = 128;
+pub const MAILBOX_OFFSET_FREE_GENERATION: usize = 192;
+pub const MAILBOX_OFFSET_FETCH_ENTRIES: usize = 256;
 
 #[inline]
-pub(super) const fn align_up(value: usize, align: usize) -> Option<usize> {
-    match value.checked_add(align - 1) {
-        Some(v) => Some(v & !(align - 1)),
+pub(super) const fn align_up(value: usize, alignment: usize) -> Option<usize> {
+    match value.checked_add(alignment - 1) {
+        Some(rounded) => Some(rounded & !(alignment - 1)),
         None => None,
     }
 }
 
-/// Compute `(off_evict_items, off_src_ptrs, off_dst_ptrs, slot_stride_bytes)` matching
-/// `piper_kernels.cache.host_mailbox_specs(num_slots, max_items, max_slabs)`.
+/// Compute `(offset_evict_entries, offset_source_pointers, offset_destination_pointers, slot_stride_bytes)`
+/// matching `piper_kernels.cache.host_mailbox_specs(num_slots, max_items, max_slabs)`.
 #[must_use]
-pub fn mailbox_slot_layout(max_items: usize, max_slabs: usize) -> (usize, usize, usize, usize) {
-    let items_raw = max_items.checked_mul(4).expect("mailbox layout overflow");
-    let items_bytes = align_up(items_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
-    let ptrs_raw = max_slabs
-        .checked_mul(max_items)
-        .and_then(|n| n.checked_mul(8))
+pub fn compute_mailbox_slot_layout(
+    max_entries: usize,
+    max_slabs: usize,
+) -> (usize, usize, usize, usize) {
+    let entries_raw = max_entries.checked_mul(4).expect("mailbox layout overflow");
+    let entries_bytes = align_up(entries_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
+    let pointers_raw = max_slabs
+        .checked_mul(max_entries)
+        .and_then(|count| count.checked_mul(8))
         .expect("mailbox layout overflow");
-    let ptrs_bytes = align_up(ptrs_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
-    let off_evict = MAILBOX_OFF_FETCH_ITEMS
-        .checked_add(items_bytes)
+    let pointers_bytes =
+        align_up(pointers_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
+    let offset_evict = MAILBOX_OFFSET_FETCH_ENTRIES
+        .checked_add(entries_bytes)
         .expect("mailbox layout overflow");
-    let off_src = off_evict
-        .checked_add(items_bytes)
+    let offset_source = offset_evict
+        .checked_add(entries_bytes)
         .expect("mailbox layout overflow");
-    let off_dst = off_src
-        .checked_add(ptrs_bytes)
+    let offset_destination = offset_source
+        .checked_add(pointers_bytes)
         .expect("mailbox layout overflow");
-    let stride = off_dst
-        .checked_add(ptrs_bytes)
+    let stride = offset_destination
+        .checked_add(pointers_bytes)
         .expect("mailbox layout overflow");
-    (off_evict, off_src, off_dst, stride)
+    (offset_evict, offset_source, offset_destination, stride)
 }
 
 #[inline]
-pub(super) const fn promoted_bit(mask: &[u64; 4], idx: usize) -> bool {
-    ((mask[idx >> 6] >> (idx & 63)) & 1) != 0
+pub(super) const fn is_promoted_bit(mask: &[u64; 4], index: usize) -> bool {
+    ((mask[index >> 6] >> (index & 63)) & 1) != 0
 }
 
 pub(super) struct BounceRegion {
-    pub(super) host_ptr: usize,
-    pub(super) dev_ptr: u64,
-    pub(super) len: usize,
+    pub(super) host_pointer: usize,
+    pub(super) device_pointer: u64,
+    pub(super) size_bytes: usize,
     pub(super) slab_offsets: Vec<usize>,
     pub(super) slab_strides: Vec<usize>,
-    pub(super) max_items: usize,
+    pub(super) max_entries: usize,
 }
 
 impl BounceRegion {
@@ -80,15 +84,15 @@ impl BounceRegion {
         runtime: &Arc<dyn GpuRuntime>,
         device_id: i32,
         max_slab_bytes: &[usize],
-        max_items: usize,
+        max_entries: usize,
     ) -> Result<(MappedHostBuffer, Self)> {
         let mut slab_offsets = Vec::with_capacity(max_slab_bytes.len());
         let mut slab_strides = Vec::with_capacity(max_slab_bytes.len());
         let mut cursor = 0usize;
-        for &raw_sb in max_slab_bytes {
-            let stride = align_up(raw_sb.max(MAILBOX_ALIGNMENT), MAILBOX_ALIGNMENT)
+        for &raw_slab_bytes in max_slab_bytes {
+            let stride = align_up(raw_slab_bytes.max(MAILBOX_ALIGNMENT), MAILBOX_ALIGNMENT)
                 .ok_or_else(|| LoaderError::InvalidArgument("bounce stride overflow".into()))?;
-            let slab_total = stride.checked_mul(max_items).ok_or_else(|| {
+            let slab_total = stride.checked_mul(max_entries).ok_or_else(|| {
                 LoaderError::InvalidArgument("bounce region size overflow".into())
             })?;
             slab_offsets.push(cursor);
@@ -97,52 +101,56 @@ impl BounceRegion {
                 LoaderError::InvalidArgument("bounce region total overflow".into())
             })?;
         }
-        let alloc_len = cursor.max(MAILBOX_ALIGNMENT);
-        let buf = MappedHostBuffer::alloc(Arc::clone(runtime), alloc_len)?;
-        let dev_ptr = buf.device_ptr(device_id)? as u64;
+        let allocated_bytes = cursor.max(MAILBOX_ALIGNMENT);
+        let buffer = MappedHostBuffer::allocate(Arc::clone(runtime), allocated_bytes)?;
+        let device_pointer = buffer.get_device_pointer(device_id)? as u64;
         let region = Self {
-            host_ptr: buf.host_ptr(),
-            dev_ptr,
-            len: buf.size_bytes(),
+            host_pointer: buffer.host_pointer(),
+            device_pointer,
+            size_bytes: buffer.size_bytes(),
             slab_offsets,
             slab_strides,
-            max_items,
+            max_entries,
         };
-        Ok((buf, region))
+        Ok((buffer, region))
     }
 
     #[inline]
-    pub(super) fn slot_ptrs(&self, slab: usize, idx: usize) -> Result<(*mut u8, u64, usize)> {
-        if slab >= self.slab_offsets.len() || idx >= self.max_items {
+    pub(super) fn get_slot_pointers(
+        &self,
+        slab: usize,
+        index: usize,
+    ) -> Result<(*mut u8, u64, usize)> {
+        if slab >= self.slab_offsets.len() || index >= self.max_entries {
             return Err(LoaderError::InvalidArgument(format!(
-                "bounce slot ({slab}, {idx}) out of bounds ({}, {})",
+                "bounce slot ({slab}, {index}) out of bounds ({}, {})",
                 self.slab_offsets.len(),
-                self.max_items
+                self.max_entries
             )));
         }
         let stride = self.slab_strides[slab];
-        let off = self.slab_offsets[slab] + idx * stride;
-        debug_assert!(off + stride <= self.len);
+        let offset = self.slab_offsets[slab] + index * stride;
+        debug_assert!(offset + stride <= self.size_bytes);
         Ok((
-            (self.host_ptr + off) as *mut u8,
-            self.dev_ptr + off as u64,
+            (self.host_pointer + offset) as *mut u8,
+            self.device_pointer + offset as u64,
             stride,
         ))
     }
 
     #[inline]
-    pub(super) fn slab_base_ptrs(&self, slab: usize) -> Result<(*mut u8, u64, usize)> {
+    pub(super) fn get_slab_base_pointers(&self, slab: usize) -> Result<(*mut u8, u64, usize)> {
         if slab >= self.slab_offsets.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "bounce slab {slab} out of bounds ({})",
                 self.slab_offsets.len()
             )));
         }
-        let off = self.slab_offsets[slab];
-        let total = self.slab_strides[slab] * self.max_items;
+        let offset = self.slab_offsets[slab];
+        let total = self.slab_strides[slab] * self.max_entries;
         Ok((
-            (self.host_ptr + off) as *mut u8,
-            self.dev_ptr + off as u64,
+            (self.host_pointer + offset) as *mut u8,
+            self.device_pointer + offset as u64,
             total,
         ))
     }
@@ -152,138 +160,145 @@ impl BounceRegion {
 ///
 /// # Safety invariant
 /// Every offset is validated against `slot_stride_bytes` and 64B/8B/4B aligned by
-/// [`mailbox_slot_layout`]. Atomic accesses on `req_seq`, `ack_seq`, `done_seq`,
-/// `free_gen`, and `status` synchronize GPU <-> CPU visibility across PCIe.
+/// [`compute_mailbox_slot_layout`]. Atomic accesses on `request_sequence`, `ack_sequence`,
+/// `done_sequence`, `free_generation`, and `status` synchronize GPU <-> CPU visibility across PCIe.
 #[derive(Clone, Copy)]
 pub(super) struct SlotView {
     pub(super) base: usize,
-    pub(super) off_evict_items: usize,
-    pub(super) off_src_ptrs: usize,
-    pub(super) off_dst_ptrs: usize,
-    pub(super) max_items: usize,
+    pub(super) offset_evict_entries: usize,
+    pub(super) offset_source_pointers: usize,
+    pub(super) offset_destination_pointers: usize,
+    pub(super) max_entries: usize,
 }
 
 impl SlotView {
     #[inline]
     pub(super) fn from_parts(
         base: usize,
-        off_evict_items: usize,
-        off_src_ptrs: usize,
-        off_dst_ptrs: usize,
-        max_items: usize,
+        offset_evict_entries: usize,
+        offset_source_pointers: usize,
+        offset_destination_pointers: usize,
+        max_entries: usize,
     ) -> Self {
         Self {
             base,
-            off_evict_items,
-            off_src_ptrs,
-            off_dst_ptrs,
-            max_items,
+            offset_evict_entries,
+            offset_source_pointers,
+            offset_destination_pointers,
+            max_entries,
         }
     }
 
     #[inline]
-    pub(super) fn atomic_i64(&self, off: usize) -> &AtomicI64 {
+    pub(super) fn get_atomic_i64(&self, offset: usize) -> &AtomicI64 {
         // SAFETY: `self.base` is 64B-aligned (`slot_stride_bytes` is a multiple of 64B from a
-        // 128B-aligned `MappedHostBuffer`) and `off` is a 64B-aligned cacheline offset within the
-        // live ring slot (satisfying 8B alignment for `AtomicI64`).
-        unsafe { AtomicI64::from_ptr((self.base + off) as *mut i64) }
+        // 128B-aligned `MappedHostBuffer`) and `offset` is a 64B-aligned cacheline offset within
+        // the live ring slot (satisfying 8B alignment for `AtomicI64`).
+        unsafe { AtomicI64::from_ptr((self.base + offset) as *mut i64) }
     }
 
     #[inline]
-    pub(super) fn atomic_i32(&self, off: usize) -> &AtomicI32 {
-        // SAFETY: `self.base + off` is 4B-aligned within the live ring slot.
-        unsafe { AtomicI32::from_ptr((self.base + off) as *mut i32) }
+    pub(super) fn get_atomic_i32(&self, offset: usize) -> &AtomicI32 {
+        // SAFETY: `self.base + offset` is 4B-aligned within the live ring slot.
+        unsafe { AtomicI32::from_ptr((self.base + offset) as *mut i32) }
     }
 
     #[inline]
-    pub(super) fn read_req_seq(&self) -> i64 {
-        self.atomic_i64(MAILBOX_OFF_REQ_SEQ).load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub(super) fn read_done_seq(&self) -> i64 {
-        self.atomic_i64(MAILBOX_OFF_DONE_SEQ)
+    pub(super) fn read_request_sequence(&self) -> i64 {
+        self.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
             .load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(super) fn write_ack(&self, seq: i64, status: i32) {
-        self.atomic_i32(MAILBOX_OFF_STATUS)
-            .store(status, Ordering::Relaxed);
-        self.atomic_i64(MAILBOX_OFF_ACK_SEQ)
-            .store(seq, Ordering::Release);
+    pub(super) fn read_done_sequence(&self) -> i64 {
+        self.get_atomic_i64(MAILBOX_OFFSET_DONE_SEQUENCE)
+            .load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(super) fn write_free_gen(&self, next_gen: i64) {
-        self.atomic_i64(MAILBOX_OFF_FREE_GEN)
-            .store(next_gen, Ordering::Release);
+    pub(super) fn write_ack(&self, sequence: i64, status: i32) {
+        self.get_atomic_i32(MAILBOX_OFFSET_STATUS)
+            .store(status, Ordering::Relaxed);
+        self.get_atomic_i64(MAILBOX_OFFSET_ACK_SEQUENCE)
+            .store(sequence, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn write_free_generation(&self, next_generation: i64) {
+        self.get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION)
+            .store(next_generation, Ordering::Release);
     }
 
     #[inline]
     pub(super) fn read_header(&self) -> (i32, i32, i32, i32, i32, [u64; 4]) {
-        // SAFETY: Called only after `read_req_seq()` Acquire fence observed GPU's Release
-        // store; GPU does not write Cacheline 0 again until CPU writes `free_gen`.
+        // SAFETY: Called only after `read_request_sequence()` Acquire fence observed GPU's Release
+        // store; GPU does not write Cacheline 0 again until CPU writes `free_generation`.
         unsafe {
-            let num_fetch = *((self.base + MAILBOX_OFF_NUM_FETCH) as *const i32);
-            let num_evict = *((self.base + MAILBOX_OFF_NUM_EVICT) as *const i32);
-            let num_slabs = *((self.base + MAILBOX_OFF_NUM_SLABS) as *const i32);
-            let tag = *((self.base + MAILBOX_OFF_TAG) as *const i32);
-            let flags = *((self.base + MAILBOX_OFF_FLAGS) as *const i32);
-            let mask_ptr = (self.base + MAILBOX_OFF_PROMOTED_MASK) as *const u64;
+            let num_fetch = *((self.base + MAILBOX_OFFSET_NUM_FETCH) as *const i32);
+            let num_evict = *((self.base + MAILBOX_OFFSET_NUM_EVICT) as *const i32);
+            let num_slabs = *((self.base + MAILBOX_OFFSET_NUM_SLABS) as *const i32);
+            let tag = *((self.base + MAILBOX_OFFSET_TAG) as *const i32);
+            let flags = *((self.base + MAILBOX_OFFSET_FLAGS) as *const i32);
+            let mask_pointer = (self.base + MAILBOX_OFFSET_PROMOTED_MASK) as *const u64;
             let mask = [
-                *mask_ptr,
-                *mask_ptr.add(1),
-                *mask_ptr.add(2),
-                *mask_ptr.add(3),
+                *mask_pointer,
+                *mask_pointer.add(1),
+                *mask_pointer.add(2),
+                *mask_pointer.add(3),
             ];
             (num_fetch, num_evict, num_slabs, tag, flags, mask)
         }
     }
 
     #[inline]
-    pub(super) fn read_fetch_items(&self, count: usize, out: &mut Vec<i32>) {
-        out.clear();
-        if count == 0 {
+    pub(super) fn read_fetch_entries(&self, num_entries: usize, output: &mut Vec<i32>) {
+        output.clear();
+        if num_entries == 0 {
             return;
         }
-        // SAFETY: `count <= max_items`, synchronized by `req_seq` Acquire load.
-        let src = unsafe {
-            std::slice::from_raw_parts((self.base + MAILBOX_OFF_FETCH_ITEMS) as *const i32, count)
+        // SAFETY: `num_entries <= max_entries`, synchronized by `request_sequence` Acquire load.
+        let source = unsafe {
+            std::slice::from_raw_parts(
+                (self.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *const i32,
+                num_entries,
+            )
         };
-        out.extend_from_slice(src);
+        output.extend_from_slice(source);
     }
 
     #[inline]
-    pub(super) fn read_evict_items(&self, count: usize, out: &mut Vec<i32>) {
-        out.clear();
-        if count == 0 {
+    pub(super) fn read_evict_entries(&self, num_entries: usize, output: &mut Vec<i32>) {
+        output.clear();
+        if num_entries == 0 {
             return;
         }
-        // SAFETY: `count <= max_items`, synchronized by `req_seq` Acquire load.
-        let src = unsafe {
-            std::slice::from_raw_parts((self.base + self.off_evict_items) as *const i32, count)
+        // SAFETY: `num_entries <= max_entries`, synchronized by `request_sequence` Acquire load.
+        let source = unsafe {
+            std::slice::from_raw_parts(
+                (self.base + self.offset_evict_entries) as *const i32,
+                num_entries,
+            )
         };
-        out.extend_from_slice(src);
+        output.extend_from_slice(source);
     }
 
     #[inline]
-    pub(super) fn write_src_ptr(&self, slab: usize, idx: usize, ptr: u64) {
-        // SAFETY: `slab < max_slabs && idx < max_items`; exclusive CPU ownership between
-        // `req_seq` and `ack_seq`.
+    pub(super) fn write_source_pointer(&self, slab: usize, index: usize, pointer: u64) {
+        // SAFETY: `slab < max_slabs && index < max_entries`; exclusive CPU ownership between
+        // `request_sequence` and `ack_sequence`.
         unsafe {
-            let dst = (self.base + self.off_src_ptrs) as *mut u64;
-            *dst.add(slab * self.max_items + idx) = ptr;
+            let destination = (self.base + self.offset_source_pointers) as *mut u64;
+            *destination.add(slab * self.max_entries + index) = pointer;
         }
     }
 
     #[inline]
-    pub(super) fn write_dst_ptr(&self, slab: usize, idx: usize, ptr: u64) {
-        // SAFETY: `slab < max_slabs && idx < max_items`; exclusive CPU ownership between
-        // `req_seq` and `ack_seq`.
+    pub(super) fn write_destination_pointer(&self, slab: usize, index: usize, pointer: u64) {
+        // SAFETY: `slab < max_slabs && index < max_entries`; exclusive CPU ownership between
+        // `request_sequence` and `ack_sequence`.
         unsafe {
-            let dst = (self.base + self.off_dst_ptrs) as *mut u64;
-            *dst.add(slab * self.max_items + idx) = ptr;
+            let destination = (self.base + self.offset_destination_pointers) as *mut u64;
+            *destination.add(slab * self.max_entries + index) = pointer;
         }
     }
 }

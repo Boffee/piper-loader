@@ -17,16 +17,16 @@ pub struct FakeGpuStats {
     pub events_recorded: u64,
     pub event_queries: u64,
     pub stream_waits: u64,
-    pub event_syncs: u64,
-    pub stream_syncs: u64,
+    pub event_synchronizations: u64,
+    pub stream_synchronizations: u64,
     pub stream_queries: u64,
-    pub device_syncs: u64,
+    pub device_synchronizations: u64,
     pub host_register_calls: u64,
     pub host_unregister_calls: u64,
     pub registered_regions: usize,
-    pub mapped_allocs: u64,
+    pub mapped_allocations: u64,
     pub mapped_frees: u64,
-    pub live_mapped_allocs: usize,
+    pub live_mapped_allocations: usize,
     pub enabled_peer_pairs: usize,
 }
 
@@ -34,21 +34,21 @@ struct FakeEventState {
     ready: bool,
     stream: Option<StreamHandle>,
     device_id: i32,
-    record_seq: u64,
+    record_sequence: u64,
 }
 
 /// CPU-backed deterministic GPU runtime for testing without a physical GPU.
 ///
-/// Treats `dst_gpu` / `src_gpu` addresses as ordinary CPU memory pointers (matching
+/// Treats GPU destination/source addresses as ordinary CPU memory pointers (matching
 /// CPU PyTorch tensors or `Vec<u8>` buffers) and records full event/stream telemetry.
 pub struct FakeGpuRuntime {
     auto_ready: AtomicBool,
     capturing: AtomicBool,
     fail_host_register: AtomicBool,
-    fail_host_register_mapped: AtomicBool,
+    fail_register_mapped_host: AtomicBool,
     fail_host_unregister: AtomicBool,
     fail_enable_peer: AtomicBool,
-    fail_device_sync: AtomicBool,
+    fail_device_synchronize: AtomicBool,
     fail_h2d_countdown: AtomicU64,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
     last_h2d_device: AtomicI32,
@@ -62,13 +62,13 @@ pub struct FakeGpuRuntime {
     events_recorded: AtomicU64,
     event_queries: AtomicU64,
     stream_waits: AtomicU64,
-    event_syncs: AtomicU64,
-    stream_syncs: AtomicU64,
+    event_synchronizations: AtomicU64,
+    stream_synchronizations: AtomicU64,
     stream_queries: AtomicU64,
-    device_syncs: AtomicU64,
+    device_synchronizations: AtomicU64,
     host_register_calls: AtomicU64,
     host_unregister_calls: AtomicU64,
-    mapped_allocs: AtomicU64,
+    mapped_allocations: AtomicU64,
     mapped_frees: AtomicU64,
     events: Mutex<HashMap<EventHandle, FakeEventState>>,
     registered: Mutex<HashSet<usize>>,
@@ -91,10 +91,10 @@ impl FakeGpuRuntime {
             auto_ready: AtomicBool::new(true),
             capturing: AtomicBool::new(false),
             fail_host_register: AtomicBool::new(false),
-            fail_host_register_mapped: AtomicBool::new(false),
+            fail_register_mapped_host: AtomicBool::new(false),
             fail_host_unregister: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
-            fail_device_sync: AtomicBool::new(false),
+            fail_device_synchronize: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
             current_devices: Mutex::new(HashMap::new()),
             last_h2d_device: AtomicI32::new(-1),
@@ -108,13 +108,13 @@ impl FakeGpuRuntime {
             events_recorded: AtomicU64::new(0),
             event_queries: AtomicU64::new(0),
             stream_waits: AtomicU64::new(0),
-            event_syncs: AtomicU64::new(0),
-            stream_syncs: AtomicU64::new(0),
+            event_synchronizations: AtomicU64::new(0),
+            stream_synchronizations: AtomicU64::new(0),
             stream_queries: AtomicU64::new(0),
-            device_syncs: AtomicU64::new(0),
+            device_synchronizations: AtomicU64::new(0),
             host_register_calls: AtomicU64::new(0),
             host_unregister_calls: AtomicU64::new(0),
-            mapped_allocs: AtomicU64::new(0),
+            mapped_allocations: AtomicU64::new(0),
             mapped_frees: AtomicU64::new(0),
             events: Mutex::new(HashMap::new()),
             registered: Mutex::new(HashSet::new()),
@@ -162,8 +162,8 @@ impl FakeGpuRuntime {
         self.fail_host_register.store(fail, Ordering::Release);
     }
 
-    pub fn set_fail_host_register_mapped(&self, fail: bool) {
-        self.fail_host_register_mapped
+    pub fn set_fail_register_mapped_host(&self, fail: bool) {
+        self.fail_register_mapped_host
             .store(fail, Ordering::Release);
     }
 
@@ -184,11 +184,11 @@ impl FakeGpuRuntime {
         self.fail_enable_peer.store(fail, Ordering::Release);
     }
 
-    pub fn set_fail_device_sync(&self, fail: bool) {
-        self.fail_device_sync.store(fail, Ordering::Release);
+    pub fn set_fail_device_synchronize(&self, fail: bool) {
+        self.fail_device_synchronize.store(fail, Ordering::Release);
     }
 
-    /// Inject a one-shot failure on the `call_index`-th subsequent `memcpy_h2d_async`
+    /// Inject a one-shot failure on the `call_index`-th subsequent `copy_h2d_async`
     /// (`0` disables injection, `1` fails the very next H2D, `2` succeeds once then fails).
     pub fn set_fail_h2d_on_call(&self, call_index: u64) {
         self.fail_h2d_countdown.store(call_index, Ordering::Release);
@@ -197,7 +197,7 @@ impl FakeGpuRuntime {
     #[must_use]
     pub fn stats(&self) -> FakeGpuStats {
         let registered_regions = self.registered.lock().len();
-        let live_mapped_allocs = self.mapped_live.lock().len();
+        let live_mapped_allocations = self.mapped_live.lock().len();
         let enabled_peer_pairs = self.enabled_peers.lock().len();
         FakeGpuStats {
             h2d_calls: self.h2d_calls.load(Ordering::Relaxed),
@@ -207,16 +207,16 @@ impl FakeGpuRuntime {
             events_recorded: self.events_recorded.load(Ordering::Relaxed),
             event_queries: self.event_queries.load(Ordering::Relaxed),
             stream_waits: self.stream_waits.load(Ordering::Relaxed),
-            event_syncs: self.event_syncs.load(Ordering::Relaxed),
-            stream_syncs: self.stream_syncs.load(Ordering::Relaxed),
+            event_synchronizations: self.event_synchronizations.load(Ordering::Relaxed),
+            stream_synchronizations: self.stream_synchronizations.load(Ordering::Relaxed),
             stream_queries: self.stream_queries.load(Ordering::Relaxed),
-            device_syncs: self.device_syncs.load(Ordering::Relaxed),
+            device_synchronizations: self.device_synchronizations.load(Ordering::Relaxed),
             host_register_calls: self.host_register_calls.load(Ordering::Relaxed),
             host_unregister_calls: self.host_unregister_calls.load(Ordering::Relaxed),
             registered_regions,
-            mapped_allocs: self.mapped_allocs.load(Ordering::Relaxed),
+            mapped_allocations: self.mapped_allocations.load(Ordering::Relaxed),
             mapped_frees: self.mapped_frees.load(Ordering::Relaxed),
-            live_mapped_allocs,
+            live_mapped_allocations,
             enabled_peer_pairs,
         }
     }
@@ -227,65 +227,71 @@ impl GpuRuntime for FakeGpuRuntime {
         GpuBackendKind::Fake
     }
 
-    unsafe fn host_register(&self, ptr: *mut u8, _size_bytes: usize) -> Result<()> {
+    unsafe fn register_host(&self, pointer: *mut u8, _size_bytes: usize) -> Result<()> {
         self.host_register_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_host_register.load(Ordering::Acquire) {
-            return Err(LoaderError::Gpu("injected host_register failure".into()));
+            return Err(LoaderError::Gpu("injected register_host failure".into()));
         }
-        self.registered.lock().insert(ptr as usize);
+        self.registered.lock().insert(pointer as usize);
         Ok(())
     }
 
-    unsafe fn host_register_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<bool> {
-        // SAFETY: Caller guarantees `[ptr, ptr + size_bytes)` is a live page-aligned allocation.
-        unsafe { self.host_register(ptr, size_bytes)? };
-        if self.fail_host_register_mapped.load(Ordering::Acquire) {
+    unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
+        // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned allocation.
+        unsafe { self.register_host(pointer, size_bytes)? };
+        if self.fail_register_mapped_host.load(Ordering::Acquire) {
             return Ok(false);
         }
-        self.registered_mapped.lock().insert(ptr as usize);
+        self.registered_mapped.lock().insert(pointer as usize);
         Ok(true)
     }
 
-    unsafe fn host_unregister(&self, ptr: *mut u8) -> Result<()> {
+    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()> {
         self.host_unregister_calls.fetch_add(1, Ordering::Relaxed);
         self.last_unregister_device
             .store(self.thread_device(), Ordering::Release);
         if self.fail_host_unregister.load(Ordering::Acquire) {
-            return Err(LoaderError::Gpu("injected host_unregister failure".into()));
+            return Err(LoaderError::Gpu("injected unregister_host failure".into()));
         }
-        let addr = ptr as usize;
-        self.registered.lock().remove(&addr);
-        self.registered_mapped.lock().remove(&addr);
+        let address = pointer as usize;
+        self.registered.lock().remove(&address);
+        self.registered_mapped.lock().remove(&address);
         Ok(())
     }
 
-    unsafe fn memcpy_h2d_async(
+    unsafe fn copy_h2d_async(
         &self,
-        dst_gpu_ptr: usize,
-        src_host: *const u8,
+        destination_gpu_pointer: usize,
+        source_host: *const u8,
         size_bytes: usize,
         _stream: StreamHandle,
     ) -> Result<()> {
-        let mut cur = self.fail_h2d_countdown.load(Ordering::Acquire);
-        while cur > 0 {
+        let mut current = self.fail_h2d_countdown.load(Ordering::Acquire);
+        while current > 0 {
             match self.fail_h2d_countdown.compare_exchange_weak(
-                cur,
-                cur - 1,
+                current,
+                current - 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(1) => {
-                    return Err(LoaderError::Gpu("injected memcpy_h2d_async failure".into()));
+                    return Err(LoaderError::Gpu("injected copy_h2d_async failure".into()));
                 }
                 Ok(_) => break,
-                Err(actual) => cur = actual,
+                Err(actual) => current = actual,
             }
         }
         self.last_h2d_device
             .store(self.thread_device(), Ordering::Release);
         if size_bytes > 0 {
-            // SAFETY: Caller guarantees `src_host` and `dst_gpu_ptr` are valid non-overlapping buffers of `size_bytes` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(src_host, dst_gpu_ptr as *mut u8, size_bytes) };
+            // SAFETY: Caller guarantees `source_host` and `destination_gpu_pointer` are valid non-overlapping buffers of `size_bytes` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    source_host,
+                    destination_gpu_pointer as *mut u8,
+                    size_bytes,
+                )
+            };
         }
         self.h2d_calls.fetch_add(1, Ordering::Relaxed);
         self.h2d_bytes
@@ -293,9 +299,9 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    fn event_create_disable_timing(&self) -> Result<EventHandle> {
-        let dev = self.thread_device();
-        self.last_event_device.store(dev, Ordering::Release);
+    fn create_event(&self) -> Result<EventHandle> {
+        let device_id = self.thread_device();
+        self.last_event_device.store(device_id, Ordering::Release);
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
         let handle = EventHandle(id);
         self.events.lock().insert(
@@ -303,70 +309,73 @@ impl GpuRuntime for FakeGpuRuntime {
             FakeEventState {
                 ready: true,
                 stream: None,
-                device_id: dev,
-                record_seq: 0,
+                device_id,
+                record_sequence: 0,
             },
         );
         self.events_created.fetch_add(1, Ordering::Relaxed);
         Ok(handle)
     }
 
-    fn event_destroy(&self, event: EventHandle) -> Result<()> {
+    fn destroy_event(&self, event: EventHandle) -> Result<()> {
         self.events.lock().remove(&event);
         self.events_destroyed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
-        let cur = self.thread_device();
+    fn record_event(&self, event: EventHandle, stream: StreamHandle) -> Result<()> {
+        let current = self.thread_device();
         let mut events = self.events.lock();
-        let st = events
+        let state = events
             .get_mut(&event)
             .ok_or_else(|| LoaderError::Gpu("unknown fake event".into()))?;
-        if st.device_id != cur {
+        if state.device_id != current {
             return Err(LoaderError::Gpu(format!(
-                "fake event created on device {} recorded while active device is {cur}",
-                st.device_id
+                "fake event created on device {} recorded while active device is {current}",
+                state.device_id
             )));
         }
-        self.last_event_device.store(cur, Ordering::Release);
-        st.ready = self.auto_ready.load(Ordering::Acquire);
-        st.stream = Some(stream);
-        st.record_seq = self.events_recorded.fetch_add(1, Ordering::Relaxed) + 1;
+        self.last_event_device.store(current, Ordering::Release);
+        state.ready = self.auto_ready.load(Ordering::Acquire);
+        state.stream = Some(stream);
+        state.record_sequence = self.events_recorded.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(())
     }
 
-    fn event_query(&self, event: EventHandle) -> Result<bool> {
+    fn is_event_complete(&self, event: EventHandle) -> Result<bool> {
         self.event_queries.fetch_add(1, Ordering::Relaxed);
         let events = self.events.lock();
-        let st = events
+        let state = events
             .get(&event)
             .ok_or_else(|| LoaderError::Gpu("unknown fake event".into()))?;
-        Ok(st.ready)
+        Ok(state.ready)
     }
 
-    fn event_synchronize(&self, event: EventHandle) -> Result<()> {
+    fn synchronize_event(&self, event: EventHandle) -> Result<()> {
         let mut events = self.events.lock();
-        let (dev, stream, seq) = {
-            let st = events
+        let (device_id, stream, sequence) = {
+            let state = events
                 .get_mut(&event)
                 .ok_or_else(|| LoaderError::Gpu("unknown fake event".into()))?;
-            st.ready = true;
-            (st.device_id, st.stream, st.record_seq)
+            state.ready = true;
+            (state.device_id, state.stream, state.record_sequence)
         };
         // FIFO stream semantics: syncing an event also completes all earlier events on the same stream.
         if let Some(stream) = stream {
-            for st in events.values_mut() {
-                if st.device_id == dev && st.stream == Some(stream) && st.record_seq <= seq {
-                    st.ready = true;
+            for state in events.values_mut() {
+                if state.device_id == device_id
+                    && state.stream == Some(stream)
+                    && state.record_sequence <= sequence
+                {
+                    state.ready = true;
                 }
             }
         }
-        self.event_syncs.fetch_add(1, Ordering::Relaxed);
+        self.event_synchronizations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn stream_wait_event(&self, _stream: StreamHandle, event: EventHandle) -> Result<()> {
+    fn wait_stream_event(&self, _stream: StreamHandle, event: EventHandle) -> Result<()> {
         let events = self.events.lock();
         if !events.contains_key(&event) {
             return Err(LoaderError::Gpu("unknown fake event".into()));
@@ -375,14 +384,14 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    fn stream_synchronize(&self, stream: StreamHandle) -> Result<()> {
+    fn synchronize_stream(&self, stream: StreamHandle) -> Result<()> {
         let mut events = self.events.lock();
-        for st in events.values_mut() {
-            if st.stream == Some(stream) {
-                st.ready = true;
+        for state in events.values_mut() {
+            if state.stream == Some(stream) {
+                state.ready = true;
             }
         }
-        self.stream_syncs.fetch_add(1, Ordering::Relaxed);
+        self.stream_synchronizations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -391,8 +400,8 @@ impl GpuRuntime for FakeGpuRuntime {
         let events = self.events.lock();
         let all_ready = events
             .values()
-            .filter(|st| st.stream == Some(stream))
-            .all(|st| st.ready);
+            .filter(|state| state.stream == Some(stream))
+            .all(|state| state.ready);
         Ok(all_ready)
     }
 
@@ -411,23 +420,23 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    fn device_synchronize(&self, device_id: i32) -> Result<()> {
-        self.device_syncs.fetch_add(1, Ordering::Relaxed);
-        if self.fail_device_sync.load(Ordering::Acquire) {
+    fn synchronize_device(&self, device_id: i32) -> Result<()> {
+        self.device_synchronizations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_device_synchronize.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu(
-                "injected device_synchronize failure".into(),
+                "injected synchronize_device failure".into(),
             ));
         }
         let mut events = self.events.lock();
-        for ev in events.values_mut() {
-            if ev.device_id == device_id {
-                ev.ready = true;
+        for event in events.values_mut() {
+            if event.device_id == device_id {
+                event.ready = true;
             }
         }
         Ok(())
     }
 
-    fn device_can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
+    fn can_access_peer(&self, device_id: i32, peer_device_id: i32) -> Result<bool> {
         if device_id == peer_device_id {
             return Ok(false);
         }
@@ -437,7 +446,7 @@ impl GpuRuntime for FakeGpuRuntime {
             .contains(&(device_id, peer_device_id)))
     }
 
-    fn device_enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> Result<()> {
+    fn enable_peer_access(&self, device_id: i32, peer_device_id: i32) -> Result<()> {
         if device_id == peer_device_id {
             return Err(LoaderError::InvalidArgument(
                 "cannot enable peer access from a device to itself".into(),
@@ -445,7 +454,7 @@ impl GpuRuntime for FakeGpuRuntime {
         }
         if self.fail_enable_peer.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu(
-                "injected device_enable_peer_access failure".into(),
+                "injected enable_peer_access failure".into(),
             ));
         }
         if !self
@@ -463,51 +472,55 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    unsafe fn host_alloc_mapped(&self, size_bytes: usize) -> Result<*mut u8> {
-        let layout = Layout::from_size_align(size_bytes, MAPPED_HOST_ALIGNMENT).map_err(|e| {
-            LoaderError::InvalidArgument(format!("invalid mapped host layout: {e}"))
-        })?;
+    unsafe fn allocate_mapped_host(&self, size_bytes: usize) -> Result<*mut u8> {
+        let layout =
+            Layout::from_size_align(size_bytes, MAPPED_HOST_ALIGNMENT).map_err(|error| {
+                LoaderError::InvalidArgument(format!("invalid mapped host layout: {error}"))
+            })?;
         // SAFETY: `layout` has non-zero size (validated by caller / Layout) and valid power-of-two
         // alignment `MAPPED_HOST_ALIGNMENT`; returned pointer is checked for null before tracking.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
+        let pointer = unsafe { alloc_zeroed(layout) };
+        if pointer.is_null() {
             return Err(LoaderError::Capacity(format!(
                 "failed to allocate {size_bytes} bytes of mapped host memory"
             )));
         }
-        self.mapped_live.lock().insert(ptr as usize, size_bytes);
-        self.mapped_allocs.fetch_add(1, Ordering::Relaxed);
-        Ok(ptr)
+        self.mapped_live.lock().insert(pointer as usize, size_bytes);
+        self.mapped_allocations.fetch_add(1, Ordering::Relaxed);
+        Ok(pointer)
     }
 
-    unsafe fn host_free_mapped(&self, ptr: *mut u8, size_bytes: usize) -> Result<()> {
-        let recorded = self.mapped_live.lock().remove(&(ptr as usize));
+    unsafe fn free_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
+        let recorded = self.mapped_live.lock().remove(&(pointer as usize));
         let Some(recorded_size_bytes) = recorded else {
             return Err(LoaderError::State(
-                "host_free_mapped called for unknown or already-freed pointer".into(),
+                "free_mapped_host called for unknown or already-freed pointer".into(),
             ));
         };
         debug_assert_eq!(recorded_size_bytes, size_bytes);
-        let layout =
-            Layout::from_size_align(recorded_size_bytes, MAPPED_HOST_ALIGNMENT).map_err(|e| {
-                LoaderError::InvalidArgument(format!("invalid mapped host layout: {e}"))
-            })?;
-        // SAFETY: `ptr` was removed from `self.mapped_live`, proving it was allocated by
+        let layout = Layout::from_size_align(recorded_size_bytes, MAPPED_HOST_ALIGNMENT).map_err(
+            |error| LoaderError::InvalidArgument(format!("invalid mapped host layout: {error}")),
+        )?;
+        // SAFETY: `pointer` was removed from `self.mapped_live`, proving it was allocated by
         // `alloc_zeroed(layout)` above and is deallocated exactly once with the identical layout.
-        unsafe { dealloc(ptr, layout) };
+        unsafe { dealloc(pointer, layout) };
         self.mapped_frees.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    unsafe fn host_get_device_ptr(&self, host_ptr: *mut u8, _device_id: i32) -> Result<usize> {
-        let addr = host_ptr as usize;
-        let is_mapped = self.mapped_live.lock().contains_key(&addr)
-            || self.registered_mapped.lock().contains(&addr);
+    unsafe fn get_mapped_device_pointer(
+        &self,
+        host_pointer: *mut u8,
+        _device_id: i32,
+    ) -> Result<usize> {
+        let address = host_pointer as usize;
+        let is_mapped = self.mapped_live.lock().contains_key(&address)
+            || self.registered_mapped.lock().contains(&address);
         if !is_mapped {
             return Err(LoaderError::State(
-                "host_get_device_ptr called for unknown host pointer".into(),
+                "get_mapped_device_pointer called for unknown host pointer".into(),
             ));
         }
-        Ok(addr)
+        Ok(address)
     }
 }

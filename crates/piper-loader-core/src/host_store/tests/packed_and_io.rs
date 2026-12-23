@@ -69,10 +69,10 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
     .unwrap();
 
     // Columns [4..12) across 8 rows (8 × 8 = 64B).
-    let strided_layout = SliceLayout::strided_2d(4, 8, 16, 8);
+    let strided_layout = SliceLayout::build_strided_2d(4, 8, 16, 8);
     let w_strided = store
         .register_entry(EntryBacking::File {
-            fp: fp.clone(),
+            fingerprint: fp.clone(),
             layout: strided_layout.clone(),
             nbytes: 64,
         })
@@ -80,7 +80,7 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
     let gather_layout = SliceLayout::gather(0, [(1, 5), (22, 7), (99, 4)]);
     let w_gather = store
         .register_entry(EntryBacking::File {
-            fp: fp.clone(),
+            fingerprint: fp.clone(),
             layout: gather_layout.clone(),
             nbytes: 16,
         })
@@ -93,7 +93,7 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
                     record_offset: 0,
                     nbytes: 64,
                     source: PackedFieldSource::File {
-                        fp: fp.clone(),
+                        fingerprint: fp.clone(),
                         layout: strided_layout,
                         nbytes: 64,
                     },
@@ -102,7 +102,7 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
                     record_offset: 64,
                     nbytes: 16,
                     source: PackedFieldSource::File {
-                        fp,
+                        fingerprint: fp,
                         layout: gather_layout,
                         nbytes: 16,
                     },
@@ -159,7 +159,7 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
     File::create(&p).unwrap().write_all(&data).unwrap();
     let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
 
-    let strided = SliceLayout::strided_2d(100, 250, 512, 40);
+    let strided = SliceLayout::build_strided_2d(100, 250, 512, 40);
     let mut exp_strided = Vec::with_capacity(10_000);
     for r in 0..40 {
         exp_strided.extend_from_slice(&data[100 + r * 512..350 + r * 512]);
@@ -190,14 +190,14 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
 
         let ws = store
             .register_entry(EntryBacking::File {
-                fp: fp.clone(),
+                fingerprint: fp.clone(),
                 layout: strided.clone(),
                 nbytes: 10_000,
             })
             .unwrap();
         let wg = store
             .register_entry(EntryBacking::File {
-                fp: fp.clone(),
+                fingerprint: fp.clone(),
                 layout: gather.clone(),
                 nbytes: 9500,
             })
@@ -257,7 +257,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
                     record_offset: 0,
                     nbytes: 5000,
                     source: PackedFieldSource::File {
-                        fp: Arc::clone(&fp1),
+                        fingerprint: Arc::clone(&fp1),
                         layout: SliceLayout::Contiguous { offset: 0 },
                         nbytes: 5000,
                     },
@@ -266,7 +266,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
                     record_offset: 5000,
                     nbytes: 4500,
                     source: PackedFieldSource::File {
-                        fp: Arc::clone(&fp2),
+                        fingerprint: Arc::clone(&fp2),
                         layout: SliceLayout::Contiguous { offset: 0 },
                         nbytes: 4500,
                     },
@@ -276,7 +276,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         .unwrap();
     let mut dst = vec![0xAAu8; 9500];
     let tk = transfer_into(&store, concat_id, &mut dst, StreamHandle(1), None).unwrap();
-    store.sync_ticket(tk, None).unwrap();
+    store.synchronize_ticket(tk, None).unwrap();
     assert_eq!(&dst[..5000], &f1_bytes[..]);
     assert_eq!(&dst[5000..], &f2_bytes[..]);
     assert_eq!(store.stats().num_pinned_entries, 0);
@@ -291,7 +291,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
                     record_offset: 0,
                     nbytes: 3000,
                     source: PackedFieldSource::File {
-                        fp: Arc::clone(&fp1),
+                        fingerprint: Arc::clone(&fp1),
                         layout: SliceLayout::Contiguous { offset: 100 },
                         nbytes: 3000,
                     },
@@ -306,7 +306,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
         .unwrap();
     let mut dst2 = vec![0xCCu8; 6000];
     let tk2 = transfer_into(&store, padded_id, &mut dst2, StreamHandle(1), None).unwrap();
-    store.sync_ticket(tk2, None).unwrap();
+    store.synchronize_ticket(tk2, None).unwrap();
     assert_eq!(&dst2[..3000], &f1_bytes[100..3100]);
     assert!(dst2[3000..4000].iter().all(|&b| b == 0));
     assert_eq!(&dst2[4000..5000], &mem_tail[..]);
@@ -322,7 +322,7 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
                     record_offset: 0,
                     nbytes: 3000,
                     source: PackedFieldSource::File {
-                        fp: Arc::clone(&fp1),
+                        fingerprint: Arc::clone(&fp1),
                         layout: SliceLayout::Contiguous { offset: 0 },
                         nbytes: 3000,
                     },

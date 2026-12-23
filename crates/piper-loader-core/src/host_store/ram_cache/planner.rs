@@ -14,8 +14,8 @@ struct ReclaimablePinned {
 }
 
 impl RamCache {
-    /// Build sorted descending `(aligned_size, count)` pinned demand covering unique uncached
-    /// `ids` plus all active unpopulated `HostStateMap` reservations.
+    /// Build sorted descending `(aligned_size, num_entries)` pinned demand covering unique
+    /// uncached `ids` plus all active unpopulated `HostStateMap` reservations.
     fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<(usize, usize)>, HashSet<EntryId>) {
         let mut seen = HashSet::with_capacity(ids.len());
         let mut demand_map: HashMap<usize, usize> = HashMap::new();
@@ -35,7 +35,7 @@ impl RamCache {
             if self
                 .cached
                 .get(&id)
-                .is_some_and(|e| e.tier == RamTier::Pinned)
+                .is_some_and(|entry| entry.tier == RamTier::Pinned)
             {
                 continue;
             }
@@ -46,15 +46,15 @@ impl RamCache {
             for (&id, entry) in &self.cached {
                 if entry.tier == RamTier::Pinned
                     && entry.is_state
-                    && let Some(reg) = self.registry.get(&id)
-                    && reg.state_owner != 0
+                    && let Some(registered) = self.registry.get(&id)
+                    && registered.state_owner != 0
                 {
-                    *live_by_owner.entry(reg.state_owner).or_default() += 1;
+                    *live_by_owner.entry(registered.state_owner).or_default() += 1;
                 }
             }
-            for (&res_id, &(aligned, max_count)) in &self.state_reservations {
-                let live = live_by_owner.get(&res_id).copied().unwrap_or(0);
-                let unpopulated = max_count.saturating_sub(live);
+            for (&reservation_id, &(aligned, max_entries)) in &self.state_reservations {
+                let live = live_by_owner.get(&reservation_id).copied().unwrap_or(0);
+                let unpopulated = max_entries.saturating_sub(live);
                 if unpopulated > 0 {
                     let entry = demand_map.entry(aligned).or_default();
                     *entry = entry.saturating_add(unpopulated);
@@ -62,7 +62,7 @@ impl RamCache {
             }
         }
         let mut demand: Vec<(usize, usize)> = demand_map.into_iter().collect();
-        demand.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        demand.sort_unstable_by_key(|pair| std::cmp::Reverse(pair.0));
         (demand, seen)
     }
 
@@ -84,7 +84,7 @@ impl RamCache {
     fn collect_reclaimable_pinned(
         &mut self,
         exclude_set: &HashSet<EntryId>,
-        pageable_state_cap: usize,
+        pageable_state_capacity: usize,
     ) -> ReclaimablePinned {
         let mut entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64, bool)>> = HashMap::new();
         let mut cooled_state_candidates: Vec<(u64, usize, ChunkSpan)> = Vec::new();
@@ -93,54 +93,92 @@ impl RamCache {
             if entry.tier != RamTier::Pinned || exclude_set.contains(&id) {
                 continue;
             }
-            let reg = self.registry.get(&id);
+            let registered = self.registry.get(&id);
             // Active `HostStateMap` reservations already count their own pinned entries
             // as live in `collect_pinned_demand`; never treat them as reclaimable or
             // demotable here (unloaded `preserve=True` state has no active reservation).
             if entry.is_state
-                && reg.is_some_and(|r| {
-                    r.state_owner != 0 && self.state_reservations.contains_key(&r.state_owner)
+                && registered.is_some_and(|item| {
+                    item.state_owner != 0 && self.state_reservations.contains_key(&item.state_owner)
                 })
             {
                 continue;
             }
-            if reg.map_or(0, |r| r.freq) != 0
+            if registered.map_or(0, |item| item.frequency) != 0
                 || entry.active_readers != 0
                 || !entry.is_idle().unwrap_or(false)
             {
                 continue;
             }
-            let is_live_state = entry.is_state && reg.is_some();
-            let cidx = entry.span.chunk_idx();
-            entries
-                .entry(cidx)
-                .or_default()
-                .push((id, entry.span, entry.lru_gen, is_live_state));
+            let is_live_state = entry.is_state && registered.is_some();
+            let chunk_index = entry.span.chunk_index();
+            entries.entry(chunk_index).or_default().push((
+                id,
+                entry.span,
+                entry.lru_generation,
+                is_live_state,
+            ));
             if is_live_state {
-                cooled_state_candidates.push((entry.lru_gen, cidx, entry.span));
+                cooled_state_candidates.push((entry.lru_generation, chunk_index, entry.span));
             } else {
-                spans.entry(cidx).or_default().push(entry.span);
+                spans.entry(chunk_index).or_default().push(entry.span);
             }
         }
         // Only count as many oldest cooled state spans as `pageable` can actually absorb.
-        cooled_state_candidates.sort_unstable_by_key(|&(lru_gen, cidx, _)| (lru_gen, cidx));
-        let mut state_cap_rem = pageable_state_cap;
-        for (_, cidx, span) in cooled_state_candidates {
-            if span.alloc_len() <= state_cap_rem {
-                state_cap_rem -= span.alloc_len();
-                spans.entry(cidx).or_default().push(span);
+        cooled_state_candidates.sort_unstable_by_key(|&(lru_generation, chunk_index, _)| {
+            (lru_generation, chunk_index)
+        });
+        let mut state_capacity_remaining = pageable_state_capacity;
+        for (_, chunk_index, span) in cooled_state_candidates {
+            if span.allocated_bytes() <= state_capacity_remaining {
+                state_capacity_remaining -= span.allocated_bytes();
+                spans.entry(chunk_index).or_default().push(span);
             }
         }
         ReclaimablePinned { entries, spans }
     }
 
+    fn collect_cooled_reclaimable_chunks(
+        &self,
+        reclaimable_entries: &HashMap<usize, Vec<(EntryId, ChunkSpan, u64, bool)>>,
+        pageable_state_capacity: usize,
+    ) -> Vec<(u64, usize, usize, usize)> {
+        let mut cooled_chunks: Vec<(u64, usize, usize, usize)> = reclaimable_entries
+            .iter()
+            .filter_map(|(&chunk_index, entries)| {
+                let mut freed = 0usize;
+                let mut state_bytes = 0usize;
+                let mut min_generation = u64::MAX;
+                for &(_, span, generation, is_state) in entries {
+                    freed = freed.saturating_add(span.allocated_bytes());
+                    if is_state {
+                        state_bytes = state_bytes.saturating_add(span.allocated_bytes());
+                    }
+                    min_generation = min_generation.min(generation);
+                }
+                if state_bytes > pageable_state_capacity {
+                    return None;
+                }
+                let reclaimed = self
+                    .pinned
+                    .arena
+                    .compute_reclaim_bytes_if_emptied(chunk_index, freed);
+                (reclaimed > 0).then_some((min_generation, chunk_index, reclaimed, state_bytes))
+            })
+            .collect();
+        cooled_chunks.sort_unstable_by_key(|&(min_generation, chunk_index, _, _)| {
+            (min_generation, chunk_index)
+        });
+        cooled_chunks
+    }
+
     /// Single-pass pinned chunk planner for `ids` plus all active `HostStateMap` reservations.
     ///
     /// Reclaims cooled idle undersized chunks at most once — strictly bounded by aggregate
-    /// `pageable_capacity_for_state_demotes` — and trims undersized empty chunks only when doing
-    /// so strictly increases how much of `overflow` can be packed, returning a finite list of
+    /// `compute_pageable_capacity_for_state_demotes` — and trims undersized empty chunks only when
+    /// doing so strictly increases how much of `overflow` can be packed, returning a finite list of
     /// chunk capacities to allocate outside `cache.lock()`.
-    pub(in crate::host_store) fn plan_reserve_pinned_caps(
+    pub(in crate::host_store) fn plan_reserve_pinned_capacities(
         &mut self,
         ids: &[EntryId],
     ) -> Vec<usize> {
@@ -148,137 +186,131 @@ impl RamCache {
         if demand.is_empty() {
             return Vec::new();
         }
-        let pageable_state_cap = self
-            .pageable_capacity_for_state_demotes(true, ids)
+        let pageable_state_capacity = self
+            .compute_pageable_capacity_for_state_demotes(true, ids)
             .unwrap_or(0);
         let ReclaimablePinned {
             entries: mut reclaimable_entries,
             spans: mut reclaimable_spans,
-        } = self.collect_reclaimable_pinned(&exclude_set, pageable_state_cap);
+        } = self.collect_reclaimable_pinned(&exclude_set, pageable_state_capacity);
 
         let mut overflow = self
             .pinned
             .arena
-            .reserve_overflow(&demand, &reclaimable_spans);
+            .plan_reserve_overflow(&demand, &reclaimable_spans);
         if overflow.is_empty() {
             return Vec::new();
         }
 
         let current_headroom = self.pinned.arena.current_headroom();
-        let (current_caps, rem_overflow) = self
+        let (current_capacities, remaining_overflow) = self
             .pinned
             .arena
-            .pack_chunk_caps_into_budget(&overflow, current_headroom);
-        if rem_overflow.is_empty() {
-            return current_caps;
+            .pack_chunk_capacities_into_budget(&overflow, current_headroom);
+        if remaining_overflow.is_empty() {
+            return current_capacities;
         }
-        let current_packed_bytes: usize = current_caps.iter().sum();
-        let eff_max = self.pinned.arena.effective_max_bytes();
+        let current_packed_bytes: usize = current_capacities.iter().sum();
+        let effective_max = self.pinned.arena.effective_max_bytes();
         let desired_headroom: usize = self
             .pinned
             .arena
-            .pack_chunk_caps_into_budget(&overflow, eff_max)
+            .pack_chunk_capacities_into_budget(&overflow, effective_max)
             .0
             .iter()
             .sum();
 
         // Current headroom cannot cover all overflowing demand; check once whether reclaiming
-        // undersized empty chunks and oldest fully-cooled idle chunks (within `pageable_state_cap`)
-        // strictly increases how much of `overflow` we can pack.
-        let mut cooled_chunks: Vec<(u64, usize, usize, usize)> = reclaimable_entries
-            .iter()
-            .filter_map(|(&cidx, items)| {
-                let mut freed = 0usize;
-                let mut state_bytes = 0usize;
-                let mut min_gen = u64::MAX;
-                for &(_, sp, g, is_state) in items {
-                    freed = freed.saturating_add(sp.alloc_len());
-                    if is_state {
-                        state_bytes = state_bytes.saturating_add(sp.alloc_len());
-                    }
-                    min_gen = min_gen.min(g);
-                }
-                if state_bytes > pageable_state_cap {
-                    return None;
-                }
-                let reclaimed = self.pinned.arena.chunk_reclaim_if_emptied(cidx, freed);
-                (reclaimed > 0).then_some((min_gen, cidx, reclaimed, state_bytes))
-            })
-            .collect();
-        cooled_chunks.sort_unstable_by_key(|&(min_gen, cidx, _, _)| (min_gen, cidx));
+        // undersized empty chunks and oldest fully-cooled idle chunks (within
+        // `pageable_state_capacity`) strictly increases how much of `overflow` we can pack.
+        let cooled_chunks =
+            self.collect_cooled_reclaimable_chunks(&reclaimable_entries, pageable_state_capacity);
 
-        let useful_headroom_for = |arena: &ChunkArena,
-                                   overflow: &[(usize, usize)],
-                                   sz: usize,
-                                   rem_cnt: usize,
-                                   budget: usize|
+        let compute_useful_headroom = |arena: &ChunkArena,
+                                       overflow: &[(usize, usize)],
+                                       size: usize,
+                                       remaining_entries: usize,
+                                       budget: usize|
          -> Option<usize> {
-            let (caps, next_rem) = arena.pack_chunk_caps_into_budget(overflow, budget);
-            let next_cnt = next_rem
+            let (capacities, next_remaining) =
+                arena.pack_chunk_capacities_into_budget(overflow, budget);
+            let next_entries = next_remaining
                 .iter()
-                .find(|&&(s, _)| s == sz)
-                .map_or(0, |&(_, c)| c);
-            let packed: usize = caps.iter().sum();
-            (next_cnt < rem_cnt && packed > current_packed_bytes).then_some(packed)
+                .find(|&&(candidate_size, _)| candidate_size == size)
+                .map_or(0, |&(_, count)| count);
+            let packed: usize = capacities.iter().sum();
+            (next_entries < remaining_entries && packed > current_packed_bytes).then_some(packed)
         };
 
-        let chosen_plan = rem_overflow.iter().find_map(|&(sz, rem_cnt)| {
-            let min_chunk = ChunkArena::min_chunk_bytes(sz)?;
-            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_chunk);
-            let mut total_lt = empty_lt;
-            let mut rem_state = pageable_state_cap;
-            let mut chosen: Vec<(usize, usize)> = Vec::new();
-            if current_headroom.saturating_add(total_lt) < desired_headroom {
-                for &(_, cidx, reclaimed, st_bytes) in &cooled_chunks {
-                    if reclaimed >= min_chunk || st_bytes > rem_state {
-                        continue;
+        let chosen_plan = remaining_overflow
+            .iter()
+            .find_map(|&(size, remaining_entries)| {
+                let min_chunk = ChunkArena::compute_min_chunk_bytes(size)?;
+                let empty_below = self
+                    .pinned
+                    .arena
+                    .compute_empty_chunks_bytes_below(min_chunk);
+                let mut total_below = empty_below;
+                let mut remaining_state = pageable_state_capacity;
+                let mut chosen: Vec<(usize, usize)> = Vec::new();
+                if current_headroom.saturating_add(total_below) < desired_headroom {
+                    for &(_, chunk_index, reclaimed, state_bytes) in &cooled_chunks {
+                        if reclaimed >= min_chunk || state_bytes > remaining_state {
+                            continue;
+                        }
+                        remaining_state -= state_bytes;
+                        total_below = total_below.saturating_add(reclaimed);
+                        chosen.push((chunk_index, reclaimed));
+                        if current_headroom.saturating_add(total_below) >= desired_headroom {
+                            break;
+                        }
                     }
-                    rem_state -= st_bytes;
-                    total_lt = total_lt.saturating_add(reclaimed);
-                    chosen.push((cidx, reclaimed));
-                    if current_headroom.saturating_add(total_lt) >= desired_headroom {
+                }
+                if total_below == 0 {
+                    return None;
+                }
+                let achievable_headroom = current_headroom
+                    .saturating_add(total_below)
+                    .min(effective_max);
+                let useful_headroom = compute_useful_headroom(
+                    &self.pinned.arena,
+                    &overflow,
+                    size,
+                    remaining_entries,
+                    achievable_headroom,
+                )?;
+                // Drop any trailing cooled chunks not needed to reach `useful_headroom`.
+                let mut trimmed_total_below = total_below;
+                while let Some(&(_, reclaimed)) = chosen.last() {
+                    if current_headroom.saturating_add(trimmed_total_below - reclaimed)
+                        >= useful_headroom
+                    {
+                        trimmed_total_below -= reclaimed;
+                        chosen.pop();
+                    } else {
                         break;
                     }
                 }
-            }
-            if total_lt == 0 {
-                return None;
-            }
-            let achievable_headroom = current_headroom.saturating_add(total_lt).min(eff_max);
-            let useful_headroom = useful_headroom_for(
-                &self.pinned.arena,
-                &overflow,
-                sz,
-                rem_cnt,
-                achievable_headroom,
-            )?;
-            // Drop any trailing cooled chunks not needed to reach `useful_headroom`.
-            let mut trimmed_total_lt = total_lt;
-            while let Some(&(_, rec)) = chosen.last() {
-                if current_headroom.saturating_add(trimmed_total_lt - rec) >= useful_headroom {
-                    trimmed_total_lt -= rec;
-                    chosen.pop();
-                } else {
-                    break;
-                }
-            }
-            let chosen_cidxs: Vec<usize> = chosen.into_iter().map(|(cidx, _)| cidx).collect();
-            Some((sz, rem_cnt, min_chunk, chosen_cidxs))
-        });
+                let chosen_chunk_indices: Vec<usize> = chosen
+                    .into_iter()
+                    .map(|(chunk_index, _)| chunk_index)
+                    .collect();
+                Some((size, remaining_entries, min_chunk, chosen_chunk_indices))
+            });
 
-        if let Some((sz, rem_cnt, min_chunk, chosen_chunks)) = chosen_plan {
+        if let Some((size, remaining_entries, min_chunk, chosen_chunks)) = chosen_plan {
             let mut did_reclaim = !chosen_chunks.is_empty();
-            for cidx in chosen_chunks {
-                reclaimable_spans.remove(&cidx);
-                if let Some(items) = reclaimable_entries.remove(&cidx) {
-                    for (vid, _, _, _) in items {
-                        let discardable = self.is_discardable(vid);
-                        match self.evict_pinned_to_pageable(vid, true, ids, None) {
+            for chunk_index in chosen_chunks {
+                reclaimable_spans.remove(&chunk_index);
+                if let Some(entries) = reclaimable_entries.remove(&chunk_index) {
+                    for (victim_id, _, _, _) in entries {
+                        let discardable = self.is_discardable(victim_id);
+                        match self.evict_pinned_to_pageable(victim_id, true, ids, None) {
                             Ok(true) => {}
                             Ok(false) | Err(_) => {
                                 // NEVER drop non-discardable state entries.
                                 if discardable {
-                                    self.drop_cached(vid);
+                                    self.evict_cached(victim_id);
                                 }
                             }
                         }
@@ -286,16 +318,23 @@ impl RamCache {
                 }
             }
             self.compact_lru_if_needed(RamTier::Pinned);
-            let empty_lt = self.pinned.arena.empty_chunks_bytes_smaller_than(min_chunk);
+            let empty_below = self
+                .pinned
+                .arena
+                .compute_empty_chunks_bytes_below(min_chunk);
             let max_headroom = self
                 .pinned
                 .arena
                 .current_headroom()
-                .saturating_add(empty_lt)
-                .min(eff_max);
-            if let Some(useful_headroom) =
-                useful_headroom_for(&self.pinned.arena, &overflow, sz, rem_cnt, max_headroom)
-            {
+                .saturating_add(empty_below)
+                .min(effective_max);
+            if let Some(useful_headroom) = compute_useful_headroom(
+                &self.pinned.arena,
+                &overflow,
+                size,
+                remaining_entries,
+                max_headroom,
+            ) {
                 self.pinned.arena.trim_empty_chunks_below_to_headroom(
                     min_chunk,
                     useful_headroom,
@@ -307,10 +346,10 @@ impl RamCache {
                 overflow = self
                     .pinned
                     .arena
-                    .reserve_overflow(&demand, &reclaimable_spans);
+                    .plan_reserve_overflow(&demand, &reclaimable_spans);
             }
         }
 
-        self.pinned.arena.pack_all_chunk_caps(&overflow)
+        self.pinned.arena.pack_all_chunk_capacities(&overflow)
     }
 }

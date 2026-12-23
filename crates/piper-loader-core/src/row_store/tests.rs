@@ -85,7 +85,7 @@ fn shared_multi_table_fd_dedup_unified_cache_and_sharded_cat() {
     assert_eq!(&out2[64..128], &t2[7 * 64..8 * 64]);
 
     let st1 = pool.stats();
-    assert_eq!(st1.deduped_rows, 1);
+    assert_eq!(st1.deduplicated_rows, 1);
     assert_eq!(st1.disk_reads, 7);
 
     // Repeat reads hit unified caches with 0 new disk reads.

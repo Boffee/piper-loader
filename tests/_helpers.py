@@ -12,7 +12,7 @@ import torch
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from piper_loader import GpuRuntime, HostStore, QuantizedWeightSpec
-from piper_loader.host_store import _tensor_to_bytes as tensor_to_bytes
+from piper_loader.host_store import convert_tensor_to_bytes as tensor_to_bytes
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
 MULTI_GPU = pytest.mark.skipif(
@@ -75,7 +75,7 @@ def make_fake_host(
     io_buffer_bytes: int = 64 * 1024,
 ) -> tuple[GpuRuntime, HostStore]:
     """Create a deterministic CPU `FakeGpuRuntime` + `HostStore` stack."""
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(
         rt,
         max_pinned_bytes=max_pinned_bytes,

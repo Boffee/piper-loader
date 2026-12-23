@@ -27,7 +27,7 @@ from .host_store import (
     GpuRuntime,
     HostStore,
     HostStoreStats,
-    default_ram_budgets,
+    resolve_default_ram_budgets,
     resolve_device,
 )
 from .model_loader import (
@@ -68,11 +68,11 @@ __all__ = [
     "WeightSource",
     "cat_checkpoint_values",
     "decode_checkpoint_quantization",
-    "default_ram_budgets",
     "encode_checkpoint_quantization",
     "fold_quantized_checkpoint",
     "lookup_rows",
     "open_checkpoint",
+    "resolve_default_ram_budgets",
     "resolve_device",
     "resolve_path_strength",
     "stack_checkpoint_values",

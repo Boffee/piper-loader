@@ -101,7 +101,7 @@ def test_file_tensor_reshape_metadata_only(tmp_path: Path) -> None:
     assert r2.shape == (16, 4)
     assert r3.shape == (64,)
     assert r1.offset == sl.offset and r1.nbytes == sl.nbytes and r1.is_contiguous
-    assert r1._raw.identity() == sl._raw.identity()
+    assert r1._raw.identity == sl._raw.identity
     assert torch.equal(r1.read_cpu(), t.reshape(16, 4))
     assert torch.equal(r2.read_cpu(), t.reshape(16, 4))
     assert torch.equal(r3.read_cpu(), t.reshape(-1))
@@ -128,7 +128,7 @@ def test_file_tensor_reshape_metadata_only(tmp_path: Path) -> None:
 
     # Load reshaped slice directly through ModelLoader (e.g., VAE 1x1 conv -> Linear).
     lin = nn.Linear(4, 16, bias=False, dtype=torch.bfloat16, device="meta")
-    host = HostStore(GpuRuntime.fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     loader = ModelLoader(lin, {"weight": sl.reshape(16, 4)}, store=host, device="cpu")
     loader.load()
     assert torch.equal(lin.weight.detach(), t.reshape(16, 4))
@@ -166,7 +166,7 @@ def test_file_tensor_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> 
     # Chaining dim=0 <-> dim=1 and dim=1 -> dim=1.
     a = w2.narrow(1, 4, 12).narrow(0, 2, 6)
     b = w2.narrow(0, 2, 6).narrow(1, 4, 12)
-    assert a._raw.identity() == b._raw.identity()
+    assert a._raw.identity == b._raw.identity
     assert torch.equal(a.read_cpu(), bf16[2:8, 4:16])
     assert torch.equal(b.read_cpu(), bf16[2:8, 4:16])
     sub = w2.narrow(1, 4, 12).narrow(1, 3, 5)
@@ -209,9 +209,9 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     d1 = idx["small"].narrow(1, 0, 8)
     assert d0.offset == d1.offset and d0.nbytes == d1.nbytes
     assert d0.is_contiguous and not d1.is_contiguous
-    assert d0._raw.identity() != d1._raw.identity()
+    assert d0._raw.identity != d1._raw.identity
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0, direct_io=True)
 
     wid0 = host._register_cached_file(d0)
@@ -243,9 +243,9 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     big_col = idx["big"].narrow(1, 512, 1024)
     wid_big = host._register_cached_file(big_col)
     dst_big = torch.empty(big_col.shape, dtype=big_col.dtype)
-    h2d_before = rt._fake_stats()["h2d_calls"]
+    h2d_before = rt._get_fake_stats()["h2d_calls"]
     transfer_one(host, wid_big, dst_big, stream=1)
-    assert rt._fake_stats()["h2d_calls"] - h2d_before == 1
+    assert rt._get_fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(dst_big, big[:, 512:1536])
 
     # Strided FileTensor transfer compacts cleanly into pinned RAM in 1 H2D DMA.
@@ -260,9 +260,9 @@ def test_host_store_cache_key_multi_window_bounce_and_packed_record(tmp_path: Pa
     col_slice = idx["small"].narrow(1, 4, 8)  # 16 * 8 * 2 = 256 bytes
     rec_id = host._register_packed_record(512, [(0, col_slice), (256, d0)])
     rec_dst = torch.empty(512, dtype=torch.uint8)
-    h2d_before = rt._fake_stats()["h2d_calls"]
+    h2d_before = rt._get_fake_stats()["h2d_calls"]
     transfer_one(host, rec_id, rec_dst, stream=1)
-    assert rt._fake_stats()["h2d_calls"] - h2d_before == 1
+    assert rt._get_fake_stats()["h2d_calls"] - h2d_before == 1
     assert torch.equal(rec_dst[:256].view(torch.int16).reshape(16, 8), small[:, 4:12])
     assert torch.equal(rec_dst[256:].view(torch.int16).reshape(8, 16), small[:8, :])
 
@@ -287,7 +287,7 @@ def test_quantized_weight_spec_slicing_cpu_parity_all_formats(
     save_file(all_tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
 
     for prefix, (wtype, slot_names, metadata, ref_qw) in meta_map.items():
@@ -390,7 +390,7 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
         idx, "tv", ConvRotTrellisTensor, tuple(st_tv), dict(m_tv)
     ).split(512, dim=1)
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     # Register both TP ranks on the SAME HostStore: shared `scale` and `row_offsets` deduplicate!
@@ -407,9 +407,9 @@ def test_simulated_tp2_host_store_caches_only_1x_bytes_and_1_dma_per_shard(tmp_p
     for sl, ref in ((d_r0, w_dense[:, :64]), (d_r1, w_dense[:, 64:])):
         wid = host._register_cached_file(sl)
         dst = torch.empty(sl.shape, dtype=sl.dtype)
-        before = rt._fake_stats()["h2d_calls"]
+        before = rt._get_fake_stats()["h2d_calls"]
         transfer_one(host, wid, dst, stream=1)
-        assert rt._fake_stats()["h2d_calls"] - before == 1
+        assert rt._get_fake_stats()["h2d_calls"] - before == 1
         assert torch.equal(dst, ref)
 
     # pinned RAM cached entries for d_r0 + d_r1: 2 entries, each holding half of w_dense (aligned to 4 KiB).
@@ -435,7 +435,7 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
     save_file(tensors, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     # Dense BF16 & FP16 dim=1 parity on GPU.
     for name, ref_w in (("bf16", w_dense_bf16), ("fp16", w_dense_fp16)):
@@ -528,7 +528,7 @@ def test_multi_gpu_tp2_row_and_col_sharding_isolation(tmp_path: Path) -> None:
             self.fc2 = nn.Linear(256, 64, bias=False, dtype=torch.bfloat16, device="meta")
             self.fc3 = nn.Linear(512, 32, bias=False, dtype=torch.bfloat16, device="meta")
 
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     ranks: list[TpRankBlock] = []
     loaders: list[ModelLoader] = []
     for rank in range(2):
@@ -587,8 +587,8 @@ def test_safetensors_sharded_metadata_items_and_errors(tmp_path: Path) -> None:
     payload = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
     save_file({"a": payload}, single, metadata={"piper_quantization": "v2"})
     idx_single = SafetensorsIndex.open(single)
-    assert idx_single.metadata() == {"piper_quantization": "v2"}
-    assert idx_single.shard_metadata() == {single: {"piper_quantization": "v2"}}
+    assert idx_single.metadata == {"piper_quantization": "v2"}
+    assert idx_single.shard_metadata == {single: {"piper_quantization": "v2"}}
     assert [k for k, _ in idx_single.items()] == ["a"]
     assert len(idx_single.values()) == 1
     assert idx_single["a"].read_bytes(max_bytes=4) == bytes([1, 2, 3, 4])
@@ -622,8 +622,8 @@ def test_safetensors_sharded_metadata_items_and_errors(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     idx = SafetensorsIndex.open(idx_path)
-    assert idx.metadata() == {"piper_quantization": "v2", "shard_tag": "0", "extra": "yes"}
-    shard_meta = idx.shard_metadata()
+    assert idx.metadata == {"piper_quantization": "v2", "shard_tag": "0", "extra": "yes"}
+    shard_meta = idx.shard_metadata
     assert list(shard_meta.keys()) == [s0, s1]
     assert shard_meta[s0] == {"piper_quantization": "v2", "shard_tag": "0"}
     assert shard_meta[s1] == {"piper_quantization": "v2", "shard_tag": "1", "extra": "yes"}
@@ -784,7 +784,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         spec.split([1, rows - 1], dim=0)
 
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):

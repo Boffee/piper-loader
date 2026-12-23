@@ -17,14 +17,14 @@ from ._model_binding import (
     OffloadConfig,
     WeightMapping,
     bind_model,
-    module_slice_views,
+    collect_module_slice_views,
     normalize_module_targets,
     plan_vram_budget,
 )
 from ._packing import (
     require_bool,
-    require_nonneg_int,
-    require_pos_int,
+    require_nonnegative_int,
+    require_positive_int,
     run_best_effort,
     validate_id_tensor,
 )
@@ -32,7 +32,7 @@ from ._slices import SliceLoader, validate_resident_slices
 from ._tables import (
     TableEntry,
     TableStats,
-    eval_standalone_table_module,
+    evaluate_standalone_table_module,
     validate_table_ids,
 )
 from .adapters import Adapter, AdapterStrength
@@ -134,14 +134,16 @@ class ModelLoader[M: nn.Module = nn.Module]:
         resident_slices: Sequence[int] = (),
         max_table_cache_bytes: int = 0,
     ) -> None:
-        self._num_block_buffers = require_pos_int(num_block_buffers, "num_block_buffers")
+        self._num_block_buffers = require_positive_int(num_block_buffers, "num_block_buffers")
         config = OffloadConfig(
             offload_blocks=offload_blocks,
             offload_slices=offload_slices,
             offload_tables=offload_tables,
-            max_active_slices=require_pos_int(max_active_slices, "max_active_slices"),
+            max_active_slices=require_positive_int(max_active_slices, "max_active_slices"),
             resident_slices=validate_resident_slices(resident_slices),
-            max_table_cache_bytes=require_nonneg_int(max_table_cache_bytes, "max_table_cache_bytes"),
+            max_table_cache_bytes=require_nonnegative_int(
+                max_table_cache_bytes, "max_table_cache_bytes"
+            ),
         )
         self._model: M = model
         self.store = store
@@ -151,15 +153,15 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 f"ModelLoader cannot target CUDA/HIP device {self.device} on a fake HostStore."
             )
 
-        self._guard = store._new_guard(self.device)
+        self._guard = store._create_guard(self.device)
         self._blocks = BlockLoader(
             store,
             self.device,
             num_block_buffers=self._num_block_buffers,
             guard=self._guard,
         )
-        self._adapter_plan = AdapterPlan(version=0, per_param={})
-        self._adapter_version_seq = 0
+        self._adapter_plan = AdapterPlan(version=0, per_parameter={})
+        self._adapter_version_sequence = 0
         self._max_vram_bytes: int | None = None
         self._loaded = self._closed = False
 
@@ -170,13 +172,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
             raise
 
         self._slice_loaders = bound.slice_loaders
-        self._slices_by_mod_id = bound.slices_by_mod_id
-        self._slice_param_names = bound.slice_param_names
+        self._slices_by_module_id = bound.slices_by_module_id
+        self._slice_parameter_names = bound.slice_parameter_names
         self._table_loader = bound.table_loader
-        self._table_param_names = bound.table_param_names
-        self._known_model_mods = bound.known_model_mods
-        self._known_params = bound.known_params
-        self._param_aliases = bound.param_aliases
+        self._table_parameter_names = bound.table_parameter_names
+        self._known_model_modules = bound.known_model_modules
+        self._known_parameters = bound.known_parameters
+        self._parameter_aliases = bound.parameter_aliases
         self._sub_loaders: tuple[_SubLoader, ...] = (
             self._blocks,
             *self._slice_loaders,
@@ -226,8 +228,10 @@ class ModelLoader[M: nn.Module = nn.Module]:
         return self._adapter_plan.version
 
     @property
-    def param_names(self) -> frozenset[str]:
-        return frozenset(self._known_params | self._slice_param_names | self._table_param_names)
+    def parameter_names(self) -> frozenset[str]:
+        return frozenset(
+            self._known_parameters | self._slice_parameter_names | self._table_parameter_names
+        )
 
     @property
     def block_stats(self) -> BlockStats:
@@ -242,40 +246,40 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     # --- Internal coordination helpers --------------------------------------
 
-    def _require_open(self, op: str) -> None:
+    def _require_open(self, operation: str) -> None:
         if self._closed:
-            raise RuntimeError(f"ModelLoader is closed; cannot call {op}().")
+            raise RuntimeError(f"ModelLoader is closed; cannot call {operation}().")
 
-    def _require_idle(self, op: str) -> None:
+    def _require_idle(self, operation: str) -> None:
         for sub in self._sub_loaders:
             if sub.has_active_stream:
                 raise RuntimeError(
-                    f"Cannot call ModelLoader.{op}() while {sub.active_stream_label} is active."
+                    f"Cannot call ModelLoader.{operation}() while {sub.active_stream_label} is active."
                 )
 
-    def _require_not_capturing(self, op: str) -> None:
+    def _require_not_capturing(self, operation: str) -> None:
         if self.device.type != "cuda":
             return
         with torch.cuda.device(self.device):
             stream = int(torch.cuda.current_stream(self.device).cuda_stream)
             if self.store.runtime.is_stream_capturing(stream):
                 raise RuntimeError(
-                    f"Cannot call ModelLoader.{op}() during CUDA/HIP Graph capture."
+                    f"Cannot call ModelLoader.{operation}() during CUDA/HIP Graph capture."
                 )
 
     def _reserve_pinned_for_offloaded(self) -> None:
         """Pre-grow pinned RAM chunks for offloaded blocks/slices so `MailboxStager` workers
-        can utilize the full pinned budget without invoking `host_register` during capture/replay."""
+        can utilize the full pinned budget without invoking `register_host` during capture/replay."""
         if self.device.type == "meta":
             return
-        if not (self._blocks.is_offloaded or any(ld.is_offloaded for ld in self._slice_loaders)):
+        if not (self._blocks.is_offloaded or any(loader.is_offloaded for loader in self._slice_loaders)):
             return
-        entry_ids = self._blocks.all_entry_ids() + self._adapter_plan.entry_ids()
+        entry_ids = self._blocks.collect_all_entry_ids() + self._adapter_plan.collect_entry_ids()
         for loader in self._slice_loaders:
-            entry_ids.extend(loader.all_entry_ids())
+            entry_ids.extend(loader.collect_all_entry_ids())
         self.store._reserve_pinned_for(entry_ids)
 
-    def _quiesce_gpu(self) -> None:
+    def _drain_gpu(self) -> None:
         # Drain every sub-loader independently so one sync failure never skips pending cleanup.
         run_best_effort(sub.drain for sub in self._sub_loaders)
 
@@ -284,14 +288,14 @@ class ModelLoader[M: nn.Module = nn.Module]:
     ) -> None:
         if self.device.type == "meta":
             return
-        entry_ids = plan.entry_ids()
+        entry_ids = plan.collect_entry_ids()
         if keep is not None and entry_ids:
-            keep_set = set(keep.entry_ids())
-            entry_ids = [eid for eid in entry_ids if eid not in keep_set]
+            keep_set = set(keep.collect_entry_ids())
+            entry_ids = [entry_id for entry_id in entry_ids if entry_id not in keep_set]
         if entry_ids:
             self.store._cool_entries(entry_ids)
 
-    def _cleanup_gpu_state(self) -> None:
+    def _release_gpu_state(self) -> None:
         steps: list[Callable[[], object]] = [*(sub.unload for sub in self._sub_loaders)]
         if self._loaded:
             steps.insert(0, lambda: self._cool_plan_entries(self._adapter_plan))
@@ -302,48 +306,50 @@ class ModelLoader[M: nn.Module = nn.Module]:
             self._max_vram_bytes = None
 
     def _clear_adapter_plan(self) -> None:
-        self._adapter_plan = AdapterPlan(version=0, per_param={})
+        self._adapter_plan = AdapterPlan(version=0, per_parameter={})
 
     # --- Public lifecycle API -----------------------------------------------
 
     def _resize_loaded(
         self,
-        new_num_res_blocks: int,
+        new_num_resident_blocks: int,
         new_slice_plans: Sequence[tuple[int, ...] | None],
-        new_num_res_tables: int,
+        new_num_resident_tables: int,
     ) -> None:
-        old_num_res_blocks = self._blocks.num_resident_blocks
-        old_num_res_tables = (
+        old_num_resident_blocks = self._blocks.num_resident_blocks
+        old_num_resident_tables = (
             0 if self._table_loader is None else self._table_loader.num_resident_tables
         )
         changed_loaders = [
-            i
-            for i, (ld, np) in enumerate(zip(self._slice_loaders, new_slice_plans, strict=True))
-            if ld.current_tier_num_resident != np
+            index
+            for index, (loader, new_plan) in enumerate(
+                zip(self._slice_loaders, new_slice_plans, strict=True)
+            )
+            if loader.current_tier_num_resident != new_plan
         ]
         if (
-            new_num_res_blocks == old_num_res_blocks
+            new_num_resident_blocks == old_num_resident_blocks
             and not changed_loaders
-            and new_num_res_tables == old_num_res_tables
+            and new_num_resident_tables == old_num_resident_tables
         ):
             return
 
         try:
-            self._quiesce_gpu()
+            self._drain_gpu()
             # Free shrinking resident tables & changed slices first (avoid 2x peak OOM).
-            if self._table_loader is not None and new_num_res_tables < old_num_res_tables:
-                self._table_loader.resize(new_num_res_tables)
-            for i in changed_loaders:
-                self._slice_loaders[i].unload()
-            if new_num_res_blocks != old_num_res_blocks:
-                self._blocks.resize(new_num_res_blocks, plan=self._adapter_plan)
-            for i in changed_loaders:
-                self._slice_loaders[i].load(new_slice_plans[i])
-            if self._table_loader is not None and new_num_res_tables > old_num_res_tables:
-                self._table_loader.resize(new_num_res_tables)
+            if self._table_loader is not None and new_num_resident_tables < old_num_resident_tables:
+                self._table_loader.resize(new_num_resident_tables)
+            for index in changed_loaders:
+                self._slice_loaders[index].unload()
+            if new_num_resident_blocks != old_num_resident_blocks:
+                self._blocks.resize(new_num_resident_blocks, plan=self._adapter_plan)
+            for index in changed_loaders:
+                self._slice_loaders[index].load(new_slice_plans[index])
+            if self._table_loader is not None and new_num_resident_tables > old_num_resident_tables:
+                self._table_loader.resize(new_num_resident_tables)
         except BaseException:
             with contextlib.suppress(BaseException):
-                self._cleanup_gpu_state()
+                self._release_gpu_state()
             raise
 
         self._reserve_pinned_for_offloaded()
@@ -354,11 +360,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
         budget = (
             None
             if max_vram_bytes is None
-            else require_nonneg_int(max_vram_bytes, "max_vram_bytes")
+            else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         )
         self._require_idle("load")
 
-        num_res_blocks, slice_plans, num_res_tables = plan_vram_budget(
+        num_resident_blocks, slice_plans, num_resident_tables = plan_vram_budget(
             self._blocks,
             self._slice_loaders,
             self._table_loader,
@@ -366,22 +372,22 @@ class ModelLoader[M: nn.Module = nn.Module]:
             num_block_buffers=self._num_block_buffers,
         )
         if self._loaded and not self._blocks.needs_adapter_refresh:
-            self._resize_loaded(num_res_blocks, slice_plans, num_res_tables)
+            self._resize_loaded(num_resident_blocks, slice_plans, num_resident_tables)
             self._max_vram_bytes = budget
             return self
 
         try:
             if self._loaded:
-                self._cleanup_gpu_state()
+                self._release_gpu_state()
             self._blocks.validate_all_cpu_slots()
-            self._blocks.load(num_res_blocks, plan=self._adapter_plan)
+            self._blocks.load(num_resident_blocks, plan=self._adapter_plan)
             for loader, plan in zip(self._slice_loaders, slice_plans, strict=True):
                 loader.load(plan)
             if self._table_loader is not None:
-                self._table_loader.load(num_res_tables)
+                self._table_loader.load(num_resident_tables)
         except BaseException:
             with contextlib.suppress(BaseException):
-                self._cleanup_gpu_state()
+                self._release_gpu_state()
             raise
 
         self._loaded = True
@@ -403,38 +409,42 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._require_not_capturing("rebalance")
         if not self._loaded or self._max_vram_bytes is None:
             return False
-        if not any(ld.can_rebalance for ld in self._slice_loaders):
+        if not any(loader.can_rebalance for loader in self._slice_loaders):
             return False
 
-        self._quiesce_gpu()
+        self._drain_gpu()
 
-        blocks_used = self._blocks.vram_bytes_for(self._blocks.num_resident_blocks)
+        blocks_used = self._blocks.compute_vram_bytes(self._blocks.num_resident_blocks)
         tables_used = (
             0
             if self._table_loader is None
-            else self._table_loader.vram_bytes_for(self._table_loader.num_resident_tables)
+            else self._table_loader.compute_vram_bytes(self._table_loader.num_resident_tables)
         )
         total_slice_budget = self._max_vram_bytes - blocks_used - tables_used
-        cur_used = [ld.vram_bytes_for(ld.current_tier_num_resident) for ld in self._slice_loaders]
+        current_used = [
+            loader.compute_vram_bytes(loader.current_tier_num_resident)
+            for loader in self._slice_loaders
+        ]
         reserved = [
-            max(u, ld.min_vram_bytes) for u, ld in zip(cur_used, self._slice_loaders, strict=True)
+            max(used, loader.min_vram_bytes)
+            for used, loader in zip(current_used, self._slice_loaders, strict=True)
         ]
         if sum(reserved) > total_slice_budget:
-            reserved = list(cur_used)
+            reserved = list(current_used)
         slack = max(0, total_slice_budget - sum(reserved))
 
         plans: list[tuple[SliceLoader, tuple[int, ...], list[int]]] = []
-        for ld, resv in zip(self._slice_loaders, reserved, strict=True):
-            if not ld.can_rebalance:
+        for loader, reservation in zip(self._slice_loaders, reserved, strict=True):
+            if not loader.can_rebalance:
                 continue
-            loader_budget = min(resv + slack, ld.full_vram_bytes - 1)
-            planned = ld.plan_rebalance(loader_budget)
+            loader_budget = min(reservation + slack, loader.full_vram_bytes - 1)
+            planned = loader.plan_rebalance(loader_budget)
             if planned is None:
                 continue
-            new_res, res_items = planned
-            new_resv = max(ld.vram_bytes_for(new_res), ld.min_vram_bytes)
-            slack = max(0, slack - (new_resv - resv))
-            plans.append((ld, new_res, res_items))
+            new_resident, resident_slices = planned
+            new_reservation = max(loader.compute_vram_bytes(new_resident), loader.min_vram_bytes)
+            slack = max(0, slack - (new_reservation - reservation))
+            plans.append((loader, new_resident, resident_slices))
         if not plans:
             return False
 
@@ -443,17 +453,21 @@ class ModelLoader[M: nn.Module = nn.Module]:
             # Release old slabs across all repacking pools first to avoid 2x peak VRAM OOM,
             # keeping only the small SlotDirectory handles (~KB) for EWMA score continuity.
             released = [
-                (ld, ld.release_for_rebalance(), new_res, res_items)
-                for ld, new_res, res_items in plans
+                (loader, loader.release_for_rebalance(), new_resident, resident_slices)
+                for loader, new_resident, resident_slices in plans
             ]
             while released:
-                ld, old_dir, new_res, res_items = released.pop(0)
-                ld.load(new_res, resident_items=res_items, prev_directory=old_dir)
-                del old_dir
+                loader, old_directory, new_resident, resident_slices = released.pop(0)
+                loader.load(
+                    new_resident,
+                    resident_slices=resident_slices,
+                    previous_directory=old_directory,
+                )
+                del old_directory
         except BaseException:
             released.clear()
             with contextlib.suppress(BaseException):
-                self._cleanup_gpu_state()
+                self._release_gpu_state()
             raise
 
         self._reserve_pinned_for_offloaded()
@@ -469,41 +483,41 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._require_idle("set_adapters")
         old_plan = self._adapter_plan
         unsupported: dict[str, str] = {
-            **dict.fromkeys(self._table_param_names, "offload_tables"),
-            **dict.fromkeys(self._slice_param_names, "offload_slices"),
+            **dict.fromkeys(self._table_parameter_names, "offload_tables"),
+            **dict.fromkeys(self._slice_parameter_names, "offload_slices"),
         }
         new_plan, new_plan_created = plan_adapters(
             adapters,
             strengths,
             store=self.store,
-            known_params=frozenset(self._known_params),
-            aliases=self._param_aliases,
-            unsupported_params=unsupported or None,
+            known_parameters=frozenset(self._known_parameters),
+            aliases=self._parameter_aliases,
+            unsupported_parameters=unsupported or None,
             validate_value=self._blocks.validate_value_target,
             current_plan=old_plan,
-            next_version=self._adapter_version_seq + 1,
+            next_version=self._adapter_version_sequence + 1,
         )
-        if new_plan_created and new_plan.owned_mem_entry_ids:
-            self._guard.track_entries(new_plan.owned_mem_entry_ids)
+        if new_plan_created and new_plan.owned_memory_entry_ids:
+            self._guard.track_entries(new_plan.owned_memory_entry_ids)
         if not new_plan_created and not self._blocks.needs_adapter_refresh:
             return
         try:
             self._blocks.apply_adapter_change(
                 new_plan,
-                old_plan.affected_params | new_plan.affected_params,
+                old_plan.affected_parameters | new_plan.affected_parameters,
                 loaded=self._loaded,
             )
             self._adapter_plan = new_plan
-            self._adapter_version_seq = max(self._adapter_version_seq, new_plan.version)
+            self._adapter_version_sequence = max(self._adapter_version_sequence, new_plan.version)
             if new_plan_created:
                 self._cool_plan_entries(old_plan, keep=new_plan)
-                self._guard.unregister_entries(old_plan.owned_mem_entry_ids)
+                self._guard.unregister_entries(old_plan.owned_memory_entry_ids)
                 if self._loaded:
                     self._reserve_pinned_for_offloaded()
         except BaseException:
             if new_plan_created and self._adapter_plan is not new_plan:
                 with contextlib.suppress(BaseException):
-                    self._guard.unregister_entries(new_plan.owned_mem_entry_ids)
+                    self._guard.unregister_entries(new_plan.owned_memory_entry_ids)
             raise
 
     def unload(self) -> None:
@@ -511,7 +525,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if self._closed:
             return
         self._require_idle("unload")
-        self._cleanup_gpu_state()
+        self._release_gpu_state()
 
     def close(self) -> None:
         """Unload GPU buffers, close `offload_tables`, and unregister private CPU entry IDs."""
@@ -519,7 +533,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             return
         self._require_idle("close")
         steps: list[Callable[[], object]] = [
-            self._cleanup_gpu_state,
+            self._release_gpu_state,
             *(sub.close for sub in self._sub_loaders),
             self._clear_adapter_plan,
         ]
@@ -538,11 +552,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
     ) -> None:
-        del exc_type, exc, tb
+        del exception_type, exception, traceback
         self.close()
 
     @contextlib.contextmanager
@@ -550,7 +564,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self,
         module: nn.Module,
         *,
-        prefetch_mods: tuple[nn.Module, ...] = (),
+        prefetch_modules: tuple[nn.Module, ...] = (),
         allow_capture_prefetch: bool = False,
     ) -> Generator[None]:
         self._require_open("use_block")
@@ -559,7 +573,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         with self._blocks.streamer.enter_module(
             module,
             plan=self._adapter_plan,
-            prefetch_mods=prefetch_mods,
+            prefetch_modules=prefetch_modules,
             allow_capture_prefetch=allow_capture_prefetch,
         ):
             yield
@@ -578,13 +592,13 @@ def use_block(
     of modules to best-effort prefetch in order without evicting earlier targets in the
     same call. `nn.ModuleList` is rejected to avoid ambiguity with `stream_blocks(..., prefetch=...)`.
     """
-    prefetch_mods = normalize_module_targets(
+    prefetch_modules = normalize_module_targets(
         prefetch, label="use_block(..., prefetch=...)", allow_module_list=False
     )
     if loader is None:
         yield
         return
-    with loader._enter_module(module, prefetch_mods=prefetch_mods):
+    with loader._enter_module(module, prefetch_modules=prefetch_modules):
         yield
 
 
@@ -609,26 +623,28 @@ def stream_blocks[T: nn.Module](
         yield from blocks
         return
 
-    mod_list = list(blocks)
-    last = len(mod_list) - 1
+    module_list = list(blocks)
+    last = len(module_list) - 1
     loader._blocks.streamer.enter_stream_scope()
-    exc_active = False
+    exception_active = False
     try:
-        for i, blk in enumerate(mod_list):
-            has_internal_next = i < last
-            prefetch_mod: nn.Module | None = mod_list[i + 1] if has_internal_next else tail_prefetch
-            prefetch_mods = (prefetch_mod,) if prefetch_mod is not None else ()
+        for index, block in enumerate(module_list):
+            has_internal_next = index < last
+            prefetch_module: nn.Module | None = (
+                module_list[index + 1] if has_internal_next else tail_prefetch
+            )
+            prefetch_modules = (prefetch_module,) if prefetch_module is not None else ()
             with loader._enter_module(
-                blk,
-                prefetch_mods=prefetch_mods,
+                block,
+                prefetch_modules=prefetch_modules,
                 allow_capture_prefetch=has_internal_next,
             ):
-                yield blk
+                yield block
     except BaseException:
-        exc_active = True
+        exception_active = True
         raise
     finally:
-        loader._blocks.streamer.exit_stream_scope(exc_active=exc_active)
+        loader._blocks.streamer.exit_stream_scope(exception_active=exception_active)
 
 
 def stream_slices(
@@ -652,14 +668,14 @@ def stream_slices(
     require_bool(promote, "promote")
     if loader is None:
         validate_id_tensor(ids, None, "ids")
-        yield module_slice_views(module), ids, None, False
+        yield collect_module_slice_views(module), ids, None, False
         return
     loader._require_open("stream_slices")
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
     validate_id_tensor(ids, loader.device, "ids")
     raw = unwrap_module(module)
-    binding = loader._slices_by_mod_id.get(id(raw))
+    binding = loader._slices_by_module_id.get(id(raw))
     if binding is None:
         raise ValueError(f"Module {type(raw).__name__} is not registered in offload_slices.")
     yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
@@ -669,9 +685,12 @@ def _resolve_table_target(
     loader: ModelLoader, module: nn.Module
 ) -> tuple[TableEntry | None, nn.Module]:
     raw = unwrap_module(module)
-    if loader._table_loader is not None and (entry := loader._table_loader.get_entry(raw)) is not None:
+    if (
+        loader._table_loader is not None
+        and (entry := loader._table_loader.get_entry(raw)) is not None
+    ):
         return entry, raw
-    if id(raw) not in loader._known_model_mods:
+    if id(raw) not in loader._known_model_modules:
         raise ValueError(
             f"Module {type(raw).__name__} does not belong to this ModelLoader's model."
         )
@@ -697,28 +716,28 @@ def stream_rows(
       side stream into 2 shared ping-pong GPU buffers (1-DMA H2D per batch size, captured
       `dequantize()` inside CUDA/HIP Graphs) and yields plain floating-point/dense tensors.
     """
-    mod_list = list(tables)
+    module_list = list(tables)
     validate_table_ids(ids)
     if loader is None:
-        for mod in mod_list:
-            yield eval_standalone_table_module(unwrap_module(mod), ids)
+        for module in module_list:
+            yield evaluate_standalone_table_module(unwrap_module(module), ids)
         return
     loader._require_open("stream_rows")
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-    if not mod_list:
+    if not module_list:
         return
 
-    resolved = [_resolve_table_target(loader, mod) for mod in mod_list]
+    resolved = [_resolve_table_target(loader, module) for module in module_list]
     if loader._table_loader is not None and any(entry is not None for entry, _ in resolved):
-        items: list[TableEntry | nn.Module] = [
+        targets: list[TableEntry | nn.Module] = [
             entry if entry is not None else raw for entry, raw in resolved
         ]
-        yield from loader._table_loader.stream_rows(items, ids)
+        yield from loader._table_loader.stream_rows(targets, ids)
         return
 
     for _, raw in resolved:
-        yield eval_standalone_table_module(raw, ids)
+        yield evaluate_standalone_table_module(raw, ids)
 
 
 def lookup_rows(
@@ -729,12 +748,12 @@ def lookup_rows(
     """Materialize a single table's rows (resident or `offload_tables`, eager or CUDA Graph)."""
     validate_table_ids(ids)
     if loader is None:
-        return eval_standalone_table_module(unwrap_module(table), ids)
+        return evaluate_standalone_table_module(unwrap_module(table), ids)
     loader._require_open("lookup_rows")
     if not loader.is_loaded:
         raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
     entry, raw = _resolve_table_target(loader, table)
     if entry is None:
-        return eval_standalone_table_module(raw, ids)
+        return evaluate_standalone_table_module(raw, ids)
     assert loader._table_loader is not None
     return loader._table_loader.lookup_rows(entry, ids)

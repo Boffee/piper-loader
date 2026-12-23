@@ -9,40 +9,40 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-FIELD_ALIGN = 64
+FIELD_ALIGNMENT = 64
 
-ParamTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_param)
-
-
-def align_up(n: int, align: int = FIELD_ALIGN) -> int:
-    return (n + align - 1) & ~(align - 1)
+ParameterTarget = tuple[nn.Module, str, bool]  # (parent_module, leaf_name, is_parameter)
 
 
-def packed_field_offsets(
+def align_up(size: int, alignment: int = FIELD_ALIGNMENT) -> int:
+    return (size + alignment - 1) & ~(alignment - 1)
+
+
+def compute_packed_field_offsets(
     field_row_bytes: Sequence[int], num_rows: int
 ) -> tuple[tuple[int, ...], int]:
     """Return 64B-aligned byte offsets and total packed byte size for `num_rows` across fields."""
-    offs: list[int] = []
+    offsets: list[int] = []
     cursor = 0
-    for i, rb in enumerate(field_row_bytes):
-        offs.append(cursor)
-        end = cursor + num_rows * rb
-        cursor = align_up(end) if i + 1 < len(field_row_bytes) else end
-    return tuple(offs), cursor
+    for index, row_bytes in enumerate(field_row_bytes):
+        offsets.append(cursor)
+        end = cursor + num_rows * row_bytes
+        cursor = align_up(end) if index + 1 < len(field_row_bytes) else end
+    return tuple(offsets), cursor
 
 
-def set_targets(targets: Sequence[ParamTarget], value: torch.Tensor) -> None:
-    """Install `value` onto every bound parameter/buffer target (preserving shared tied params)."""
-    param_val: nn.Parameter | None = None
-    for parent, leaf, is_param in targets:
-        if is_param:
-            if param_val is None:
-                param_val = (
+def set_targets(targets: Sequence[ParameterTarget], value: torch.Tensor) -> None:
+    """Install `value` onto every bound parameter/buffer target (preserving shared tied parameters)."""
+    parameter_value: nn.Parameter | None = None
+    for parent, leaf, is_parameter in targets:
+        if is_parameter:
+            if parameter_value is None:
+                parameter_value = (
                     value
                     if isinstance(value, nn.Parameter)
                     else nn.Parameter(value, requires_grad=False)
                 )
-            parent._parameters[leaf] = param_val
+            parent._parameters[leaf] = parameter_value
         else:
             parent._buffers[leaf] = value
 
@@ -53,18 +53,18 @@ def require_int(value: object, name: str) -> int:
     return value
 
 
-def require_nonneg_int(value: object, name: str) -> int:
-    val = require_int(value, name)
-    if val < 0:
-        raise ValueError(f"{name} must be >= 0; got {val}.")
-    return val
+def require_nonnegative_int(value: object, name: str) -> int:
+    parsed = require_int(value, name)
+    if parsed < 0:
+        raise ValueError(f"{name} must be >= 0; got {parsed}.")
+    return parsed
 
 
-def require_pos_int(value: object, name: str) -> int:
-    val = require_nonneg_int(value, name)
-    if val < 1:
-        raise ValueError(f"{name} must be >= 1; got {val}.")
-    return val
+def require_positive_int(value: object, name: str) -> int:
+    parsed = require_nonnegative_int(value, name)
+    if parsed < 1:
+        raise ValueError(f"{name} must be >= 1; got {parsed}.")
+    return parsed
 
 
 def require_bool(value: object, name: str) -> bool:
@@ -77,32 +77,32 @@ def require_finite_float(
     value: object,
     name: str,
     *,
-    ge: float | None = None,
+    min_value: float | None = None,
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a real number; got {type(value).__name__}.")
-    val = float(value)
-    if not math.isfinite(val):
+    parsed = float(value)
+    if not math.isfinite(parsed):
         raise ValueError(f"{name} must be finite; got {value!r}.")
-    if ge is not None and not (val >= ge):
-        raise ValueError(f"{name} must be >= {ge}; got {value!r}.")
-    return val
+    if min_value is not None and not (parsed >= min_value):
+        raise ValueError(f"{name} must be >= {min_value}; got {value!r}.")
+    return parsed
 
 
 def run_best_effort(steps: Iterable[Callable[[], object]]) -> None:
     """Execute every cleanup step, re-raising the first exception encountered."""
-    first_err: BaseException | None = None
+    first_error: BaseException | None = None
     for step in steps:
         try:
             step()
-        except BaseException as exc:
-            if first_err is None:
-                first_err = exc
-    if first_err is not None:
-        raise first_err
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
 
 
-def allocated_device_bytes(tensors: Iterable[torch.Tensor | None]) -> int:
+def compute_allocated_device_bytes(tensors: Iterable[torch.Tensor | None]) -> int:
     """Sum exact byte sizes of unique non-None tensors."""
     seen: set[int] = set()
     total = 0
@@ -122,7 +122,7 @@ def validate_id_tensor(ids: torch.Tensor, device: torch.device | None, name: str
         raise ValueError(f"{name} must have dtype int32 or int64; got {ids.dtype}.")
 
 
-def sync_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
+def synchronize_if_live_cuda(device: torch.device, probe: torch.Tensor | None) -> None:
     if (
         device.type == "cuda"
         and probe is not None
@@ -143,14 +143,14 @@ class PackedField:
     offset: int
 
 
-def make_strided_view(slab_u8: torch.Tensor, field: PackedField) -> torch.Tensor:
+def build_strided_view(slab_uint8: torch.Tensor, field: PackedField) -> torch.Tensor:
     """Build a zero-copy `[num_slots, *field.shape]` view inside a 2-D uint8 slab (compile-safe)."""
-    num_slots, stride_bytes = int(slab_u8.shape[0]), int(slab_u8.shape[1])
-    elem_bytes = field.dtype.itemsize
-    if field.offset % elem_bytes != 0 or stride_bytes % elem_bytes != 0:
+    num_slots, stride_bytes = int(slab_uint8.shape[0]), int(slab_uint8.shape[1])
+    element_bytes = field.dtype.itemsize
+    if field.offset % element_bytes != 0 or stride_bytes % element_bytes != 0:
         raise ValueError(
-            f"Field {field.name!r} alignment incompatible with dtype {field.dtype} ({elem_bytes}B)."
+            f"Field {field.name!r} alignment incompatible with dtype {field.dtype} ({element_bytes}B)."
         )
-    return slab_u8[:, field.offset : field.offset + field.field_bytes].view(field.dtype).view(
+    return slab_uint8[:, field.offset : field.offset + field.field_bytes].view(field.dtype).view(
         num_slots, *field.shape
     )

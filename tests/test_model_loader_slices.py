@@ -24,7 +24,10 @@ from piper_loader import (
     stream_blocks,
     stream_slices,
 )
-from piper_loader._slice_layout import offload_vram_bytes, tier_slot_vram_bytes
+from piper_loader._slice_layout import (
+    compute_offload_vram_bytes as offload_vram_bytes,
+    compute_tier_slot_vram_bytes as tier_slot_vram_bytes,
+)
 from piper_loader._slice_runtime import plan_tier_rebalance
 from tests._helpers import (
     GPU,
@@ -178,7 +181,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
 
     loader.load()
     assert not loader.is_offloaded
-    assert "layers.0.experts.gate_up" in loader.param_names
+    assert "layers.0.experts.gate_up" in loader.parameter_names
     with pytest.raises(ValueError, match="not registered in offload_slices"):
         list(stream_slices(s.stem, loader, ids))
 
@@ -282,7 +285,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     assert len(packed_registered) == 30
     for wid in packed_registered:
         with pytest.raises(ValueError, match="unknown EntryId"):
-            host._raw.entry_bytes(wid)
+            host._raw.get_entry_bytes(wid)
 
 
 def test_offload_slices_mixed_bitrate_trellis_meta_tiers_and_autopinned() -> None:
@@ -557,7 +560,7 @@ def test_mixed_bitrate_initial_split_and_rebalance_planner() -> None:
         cfg = sl._budget
         assert len(cfg.tiers) == 3  # tier 0 (2-bit, 8 items), tier 1 (4-bit, 8 items), tier 2 (pinned, 1 item)
         assert cfg.rebalanceable_tier_indices == (0, 1)
-        assert cfg.tiers[2].always_resident and cfg.tiers[2].item_ids == (num_routed,)
+        assert cfg.tiers[2].always_resident and cfg.tiers[2].slice_ids == (num_routed,)
 
         s0 = tier_slot_vram_bytes(cfg, cfg.tiers[0])
         s1 = tier_slot_vram_bytes(cfg, cfg.tiers[1])
@@ -575,13 +578,13 @@ def test_mixed_bitrate_initial_split_and_rebalance_planner() -> None:
         ewma_4bit_sub = [1.0 if i % 2 == 0 else 1.2 for i in range(num_routed)] + [0.0]
         assert (
             plan_tier_rebalance(
-                cfg, init_plan, ewma_4bit_sub, sl._item_payload_bytes, budget=half_budget
+                cfg, init_plan, ewma_4bit_sub, sl._slice_payload_bytes, budget=half_budget
             )
             is None
         )
         ewma_4bit_wins = [1.0 if i % 2 == 0 else 1.5 for i in range(num_routed)] + [0.0]
         planned = plan_tier_rebalance(
-            cfg, init_plan, ewma_4bit_wins, sl._item_payload_bytes, budget=half_budget
+            cfg, init_plan, ewma_4bit_wins, sl._slice_payload_bytes, budget=half_budget
         )
         assert planned is not None
         new_res, res_items = planned
@@ -592,7 +595,7 @@ def test_mixed_bitrate_initial_split_and_rebalance_planner() -> None:
         # Idempotent: calling again at the optimal plan returns None.
         assert (
             plan_tier_rebalance(
-                cfg, new_res, ewma_4bit_wins, sl._item_payload_bytes, budget=half_budget
+                cfg, new_res, ewma_4bit_wins, sl._slice_payload_bytes, budget=half_budget
             )
             is None
         )
@@ -607,37 +610,37 @@ def test_mixed_bitrate_initial_split_and_rebalance_planner() -> None:
             [1e305] * num_routed + [0.0],  # huge finite scores must not overflow to NaN
             tiny_tail,
         ):
-            assert plan_tier_rebalance(cfg, init_plan, noop_scores, sl._item_payload_bytes, budget=half_budget) is None
+            assert plan_tier_rebalance(cfg, init_plan, noop_scores, sl._slice_payload_bytes, budget=half_budget) is None
         # Tiny rebalanceable scores paired with a huge pinned-tier score stay scale-invariant.
         tiny_skew = [1e-305 if i % 2 == 0 else 1.5e-305 for i in range(num_routed)] + [1e305]
         assert plan_tier_rebalance(
-            cfg, init_plan, tiny_skew, sl._item_payload_bytes, budget=half_budget
+            cfg, init_plan, tiny_skew, sl._slice_payload_bytes, budget=half_budget
         ) == planned
 
         # Wrong ewma length raises ValueError.
         with pytest.raises(ValueError, match="ewma_scores length"):
-            plan_tier_rebalance(cfg, init_plan, [1.0, 2.0], sl._item_payload_bytes, budget=half_budget)
+            plan_tier_rebalance(cfg, init_plan, [1.0, 2.0], sl._slice_payload_bytes, budget=half_budget)
 
         # Knapsack tail swap & multi-slot boundary: exact 2-tier planning finds both (0, 1, 1)
         # and (0, 3, 1) where greedy + 1-slot swaps get stuck at (1, 0, 1) / (5, 0, 1).
         one_big_budget = offload_vram_bytes(cfg, (0, 1, 1))
         ewma_tail_trap = [10.0, 9.0] + [0.0] * (num_routed - 1)
         assert plan_tier_rebalance(
-            cfg, (1, 0, 1), ewma_tail_trap, sl._item_payload_bytes, budget=one_big_budget
+            cfg, (1, 0, 1), ewma_tail_trap, sl._slice_payload_bytes, budget=one_big_budget
         ) == ((0, 1, 1), [1, num_routed])
 
         multi_budget = offload_vram_bytes(cfg, (0, 3, 1))
-        t0_b = cfg.layout.record_stride_bytes + sum(sl._item_payload_bytes[0])
-        t1_b = cfg.layout.record_stride_bytes + sum(sl._item_payload_bytes[1])
+        t0_b = cfg.layout.record_stride_bytes + sum(sl._slice_payload_bytes[0])
+        t1_b = cfg.layout.record_stride_bytes + sum(sl._slice_payload_bytes[1])
         e0_dense = 1.005 * (t1_b / s1) / (t0_b / s0)
         max_t0 = (multi_budget - offload_vram_bytes(cfg, (0, 0, 1))) // s0
         ewma_multi = [0.0] * (num_routed + 1)
-        for e in cfg.tiers[0].item_ids[:max_t0]:
+        for e in cfg.tiers[0].slice_ids[:max_t0]:
             ewma_multi[e] = e0_dense
-        for e in cfg.tiers[1].item_ids[:3]:
+        for e in cfg.tiers[1].slice_ids[:3]:
             ewma_multi[e] = 1.0
         multi_plan = plan_tier_rebalance(
-            cfg, (max_t0, 0, 1), ewma_multi, sl._item_payload_bytes, budget=multi_budget
+            cfg, (max_t0, 0, 1), ewma_multi, sl._slice_payload_bytes, budget=multi_budget
         )
         assert multi_plan is not None and multi_plan[0] == (0, 3, 1)
 
@@ -658,7 +661,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
         c02, c03, c04 = (offload_vram_bytes(cfg2, r) for r in ((0, 2), (0, 3), (0, 4)))
         assert c02 < c04 < c03
         cliff_ewma = [0.0 if i % 2 == 0 else 1.0 for i in range(8)]
-        cliff_plan = plan_tier_rebalance(cfg2, (0, 2), cliff_ewma, sl2._item_payload_bytes, budget=c04)
+        cliff_plan = plan_tier_rebalance(cfg2, (0, 2), cliff_ewma, sl2._slice_payload_bytes, budget=c04)
         assert cliff_plan is not None and cliff_plan[0] == (0, 4)
 
     # 3-tier mixed-bitrate (2-bit, 3-bit, 4-bit + pinned shared): verifies K >= 3 solver + cliff.
@@ -675,7 +678,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
         assert len(cfg3.tiers) == 4 and cfg3.rebalanceable_tier_indices == (0, 1, 2)
         mid3 = offload_vram_bytes(cfg3, (2, 2, 2, 1))
         ewma_3t = [10.0 if i % 3 == 2 else 0.1 for i in range(12)] + [0.0]
-        p3 = plan_tier_rebalance(cfg3, (2, 2, 2, 1), ewma_3t, sl3._item_payload_bytes, budget=mid3)
+        p3 = plan_tier_rebalance(cfg3, (2, 2, 2, 1), ewma_3t, sl3._slice_payload_bytes, budget=mid3)
         assert p3 is not None and p3[0][2] == 4 and p3[0][3] == 1 and offload_vram_bytes(cfg3, p3[0]) <= mid3
 
         # 3-tier scratch-shrink cliff: (0, 0, 2, 1) fits, (0, 0, 3, 1) exceeds budget, (0, 0, 4, 1) fits!
@@ -684,7 +687,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
         )
         assert c3_2 < c3_4 < c3_3
         ewma_3c = [1.0 if i % 3 == 2 else 0.0 for i in range(12)] + [0.0]
-        p3c = plan_tier_rebalance(cfg3, (0, 0, 2, 1), ewma_3c, sl3._item_payload_bytes, budget=c3_4)
+        p3c = plan_tier_rebalance(cfg3, (0, 0, 2, 1), ewma_3c, sl3._slice_payload_bytes, budget=c3_4)
         assert p3c is not None and p3c[0][2] == 4 and p3c[0][3] == 1
 
     # Auto-pinned giant tier: 16 routed (14 small 2-bit + 2 giant 4-bit) with max_active=8 ->
@@ -703,7 +706,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
         assert cfg_ap.rebalanceable_tier_indices == (0,)
         assert (
             plan_tier_rebalance(
-                cfg_ap, (4, 2), [1.0] * 16, sl_ap._item_payload_bytes, budget=cfg_ap.full_vram_bytes - 1
+                cfg_ap, (4, 2), [1.0] * 16, sl_ap._slice_payload_bytes, budget=cfg_ap.full_vram_bytes - 1
             )
             is None
         )
@@ -799,7 +802,7 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_and_resize(tmp_path: Path) -> N
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=128 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         shell = _HybridMoeModel(n_layers, num_e, hidden, inter, vocab, dtype=torch.bfloat16)
@@ -889,7 +892,7 @@ def test_gpu_mixed_bitrate_trellis_slices_offload_and_waves(tmp_path: Path) -> N
         "gate_up": stack_checkpoint_values((*r_gu_sp.unbind(0), sh_gu_sp.align_storage_layout(r_gu_sp))),
         "down": stack_checkpoint_values((*r_dn_sp.unbind(0), sh_dn_sp.align_storage_layout(r_dn_sp))),
     }
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_routed + 1, hidden, inter, dtype=torch.bfloat16)
     loader = ModelLoader(
@@ -967,7 +970,7 @@ def test_gpu_offload_slices_cuda_graph_tiers_and_partial_eviction(tmp_path: Path
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     budgets = {
         "pageable_only": (0, 64 << 20, 4 << 20),
         "nvme_only": (0, 0, 4 << 20),
@@ -1038,7 +1041,7 @@ def test_gpu_offload_slices_compiled_kernel_and_captured_wave_bound(tmp_path: Pa
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
 
-    rt = GpuRuntime.auto()
+    rt = GpuRuntime.create_auto()
     host = HostStore(rt, max_pinned_bytes=32 << 20, max_pageable_bytes=0)
     with torch.device("meta"):
         mod = _MoeExperts(num_e, hidden, inter, dtype=torch.bfloat16)
@@ -1159,7 +1162,7 @@ def test_gpu_rebalance_uniform_noop_and_graph_preserve(tmp_path: Path) -> None:
     device = torch.device("cuda:0")
     torch.manual_seed(360)
     hidden, inter = 256, 256
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     u_ref = _MoeExperts(8, hidden, inter, dtype=torch.bfloat16)
     u_ckpt = tmp_path / "uniform_rebal.safetensors"
@@ -1240,15 +1243,15 @@ def _assert_rebalance_oom_cleanup(
 ) -> None:
     sl = loader._slice_loaders[0]
     _warm_slice_pairs(x1, mod, loader, w_dec, ((1, 3), (5, 7), (9, 11)), repeats=40)
-    orig_alloc = sl._alloc_slabs
+    orig_alloc = sl._allocate_slabs
     monkeypatch.setattr(
         sl,
-        "_alloc_slabs",
+        "_allocate_slabs",
         lambda *a, **kw: (_ for _ in ()).throw(torch.OutOfMemoryError("injected OOM")),
     )
     with pytest.raises(torch.OutOfMemoryError, match="injected OOM"):
         loader.rebalance()
-    monkeypatch.setattr(sl, "_alloc_slabs", orig_alloc)
+    monkeypatch.setattr(sl, "_allocate_slabs", orig_alloc)
     assert not loader.is_loaded
     assert loader.vram_bytes == 0
     assert mod.gate_up.device.type == "meta"
@@ -1309,7 +1312,7 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
     device = torch.device("cuda:0")
     torch.manual_seed(365)
     hidden, num_routed = 256, 12
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
     _, mod, loader = _build_gpu_mixed_bitrate_fixture(tmp_path, host, device, num_routed=num_routed, hidden=hidden)
 
     x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
@@ -1396,7 +1399,7 @@ def test_gpu_rebalance_full_tier_scratch_shrink_reexpand_and_multi_pool() -> Non
     device = torch.device("cuda:0")
     torch.manual_seed(370)
     hidden, num_routed = 256, 12
-    host = HostStore(GpuRuntime.auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
 
     w_a = _make_mixed_bitrate_trellis_weights(num_routed, hidden=hidden, inter=256, widths_pattern=(64, 128), seed=371)
     w_b = _make_mixed_bitrate_trellis_weights(num_routed, hidden=hidden, inter=512, widths_pattern=(64, 128), seed=375)

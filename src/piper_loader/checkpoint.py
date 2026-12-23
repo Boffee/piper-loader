@@ -25,30 +25,30 @@ from piper_kernels.weights import (
 
 from . import _safetensors
 from ._packing import require_int as _require_int
-from ._packing import require_nonneg_int as _require_nonneg_int
+from ._packing import require_nonnegative_int as _require_nonnegative_int
 from ._safetensors import (
     FileTensor,
     SafetensorsIndex,
     WeightSource,
 )
 from ._safetensors import normalize_dim as _normalize_dim
-from ._safetensors import read_bounded_cpu_slot as _read_bounded_cpu_slot
+from ._safetensors import read_limited_cpu_slot as _read_limited_cpu_slot
 from ._safetensors import resolve_split_sizes as _resolve_split_sizes
-from ._safetensors import validate_nonempty_seq as _validate_nonempty_seq
+from ._safetensors import validate_nonempty_sequence as _validate_nonempty_sequence
 
 _MAX_CPU_VALIDATED_SLOT_BYTES: int = _safetensors.MAX_CPU_VALIDATED_SLOT_BYTES
 
 PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
 PIPER_QUANT_FORMAT_VERSION: int = 3
-_MAX_QUANT_METADATA_BYTES: int = 16 * 1024 * 1024
+_MAX_QUANTIZATION_METADATA_BYTES: int = 16 * 1024 * 1024
 _PIPER_QUANT_ROOT_KEYS: frozenset[str] = frozenset({"format_version", "weights"})
 
 
 def _apply_tensor_span(
-    src: torch.Tensor,
+    source: torch.Tensor,
     span: SlotSpan | StridedSlotSpan | GatherSlotSpan,
 ) -> torch.Tensor:
-    flat = src.detach().contiguous().reshape(-1)
+    flat = source.detach().contiguous().reshape(-1)
     if isinstance(span, SlotSpan):
         return flat[span.offset : span.offset + math.prod(span.shape)].reshape(span.shape).clone()
     if isinstance(span, StridedSlotSpan):
@@ -61,41 +61,47 @@ def _apply_tensor_span(
             storage_offset=flat.storage_offset() + span.offset,
         )
         return view.clone(memory_format=torch.contiguous_format).reshape(span.shape)
-    offs: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
-    lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
-    pieces = [flat[o : o + ln] for o, ln in zip(offs, lens, strict=True) if ln > 0]
+    offsets: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
+    lengths: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
+    pieces = [
+        flat[offset : offset + length]
+        for offset, length in zip(offsets, lengths, strict=True)
+        if length > 0
+    ]
     return (torch.cat(pieces, dim=0) if pieces else flat.new_empty((0,))).reshape(span.shape)
 
 
-def _apply_slot_span(src: WeightSource, span: SliceSpan) -> WeightSource:
+def _apply_slot_span(source: WeightSource, span: SliceSpan) -> WeightSource:
     """Apply a `piper_kernels.weights` slice plan span to a `FileTensor` or CPU `Tensor`."""
     if span is None:
-        return src
+        return source
     if not isinstance(span, (SlotSpan, StridedSlotSpan, GatherSlotSpan)):
         raise TypeError(f"Unsupported slice span type: {type(span).__name__}.")
-    if not isinstance(src, FileTensor):
-        return _apply_tensor_span(src, span)
+    if not isinstance(source, FileTensor):
+        return _apply_tensor_span(source, span)
     if isinstance(span, SlotSpan):
-        raw = src._raw.slice_contiguous_elems(span.offset, list(span.shape))
+        raw = source._raw.slice_contiguous_elements(span.offset, list(span.shape))
     elif isinstance(span, StridedSlotSpan):
-        raw = src._raw.slice_strided_elems(
+        raw = source._raw.slice_strided_elements(
             span.offset, span.chunk, span.stride, span.num_chunks, list(span.shape)
         )
     else:
-        offs: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
-        lens: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
-        raw = src._raw.slice_gather_elems(offs, lens, list(span.shape))
+        offsets: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
+        lengths: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
+        raw = source._raw.slice_gather_elements(offsets, lengths, list(span.shape))
     return FileTensor._create(raw)
 
 
-def _concat_weight_sources(parts: Sequence[WeightSource], *, shape: tuple[int, ...]) -> WeightSource:
+def _concatenate_weight_sources(
+    parts: Sequence[WeightSource], *, shape: tuple[int, ...]
+) -> WeightSource:
     """Concatenate slot sources along `dim=0` (zero-I/O when all parts are `FileTensor`s)."""
-    if all(isinstance(p, FileTensor) for p in parts):
-        file_parts = [p for p in parts if isinstance(p, FileTensor)]
+    if all(isinstance(part, FileTensor) for part in parts):
+        file_parts = [part for part in parts if isinstance(part, FileTensor)]
         return FileTensor.cat(file_parts, dim=0).reshape(shape)
     cpu_parts = [
-        p.read_cpu() if isinstance(p, FileTensor) else p.detach().to("cpu").contiguous()
-        for p in parts
+        part.read_cpu() if isinstance(part, FileTensor) else part.detach().to("cpu").contiguous()
+        for part in parts
     ]
     return (
         cpu_parts[0].clone(memory_format=torch.contiguous_format)
@@ -104,12 +110,12 @@ def _concat_weight_sources(parts: Sequence[WeightSource], *, shape: tuple[int, .
     ).reshape(shape)
 
 
-def _source_cache_key(src: WeightSource) -> object:
-    if isinstance(src, FileTensor):
-        return ("file", src._identity_key(), src.shape, src.dtype)
-    if src.device.type != "meta" and src.numel() > 0:
-        return ("tensor", src.device, int(src.data_ptr()), tuple(src.shape), src.dtype)
-    return ("tensor", id(src))
+def _get_source_cache_key(source: WeightSource) -> object:
+    if isinstance(source, FileTensor):
+        return ("file", source._get_identity_key(), source.shape, source.dtype)
+    if source.device.type != "meta" and source.numel() > 0:
+        return ("tensor", source.device, int(source.data_ptr()), tuple(source.shape), source.dtype)
+    return ("tensor", id(source))
 
 
 @dataclass(frozen=True)
@@ -123,7 +129,7 @@ class QuantizedWeightSpec:
 
     def _resolve_logical_meta(self) -> tuple[tuple[int, ...], torch.dtype]:
         shell = self.to_meta()
-        return (tuple(int(d) for d in shell.shape), shell.dtype)
+        return (tuple(int(dim) for dim in shell.shape), shell.dtype)
 
     @classmethod
     def from_weight(
@@ -173,16 +179,20 @@ class QuantizedWeightSpec:
     def _to_meta_cached(self, shared: dict[object, torch.Tensor] | None = None) -> QuantizedWeight:
         with torch.inference_mode(False):
             meta_slots: dict[str, torch.Tensor] = {}
-            for name, src in self.storage.items():
+            for name, source in self.storage.items():
                 if shared is None:
-                    meta_slots[name] = torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
+                    meta_slots[name] = torch.empty(
+                        tuple(source.shape), dtype=source.dtype, device="meta"
+                    )
                 else:
-                    key = _source_cache_key(src)
-                    buf = shared.get(key)
-                    if buf is None:
-                        buf = torch.empty(tuple(src.shape), dtype=src.dtype, device="meta")
-                        shared[key] = buf
-                    meta_slots[name] = buf
+                    key = _get_source_cache_key(source)
+                    buffer = shared.get(key)
+                    if buffer is None:
+                        buffer = torch.empty(
+                            tuple(source.shape), dtype=source.dtype, device="meta"
+                        )
+                        shared[key] = buffer
+                    meta_slots[name] = buffer
             return self.weight_type.from_storage(meta_slots, dict(self.metadata))
 
     def to_meta(self) -> QuantizedWeight:
@@ -191,10 +201,10 @@ class QuantizedWeightSpec:
 
     def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
-        req_slots = self.weight_type.cpu_validated_slots
+        required_slots = self.weight_type.cpu_validated_slots
         cpu_slots = {
-            name: _read_bounded_cpu_slot(self.storage[name], name)
-            for name in req_slots
+            name: _read_limited_cpu_slot(self.storage[name], name)
+            for name in required_slots
             if name in self.storage
         }
         return cpu_slots or None
@@ -210,8 +220,8 @@ class QuantizedWeightSpec:
 
     def read_cpu(self, *, max_bytes: int | None = None) -> QuantizedWeight:
         """Read all storage slots to CPU, validate CPU metadata slots, and wrap zero-copy."""
-        limit = None if max_bytes is None else _require_nonneg_int(max_bytes, "max_bytes")
-        total_bytes = sum(src.nbytes for src in self.storage.values())
+        limit = None if max_bytes is None else _require_nonnegative_int(max_bytes, "max_bytes")
+        total_bytes = sum(source.nbytes for source in self.storage.values())
         if limit is not None and total_bytes > limit:
             raise ValueError(
                 f"{self.weight_type.__name__} storage byte size ({total_bytes}) exceeds "
@@ -219,20 +229,20 @@ class QuantizedWeightSpec:
             )
         with torch.inference_mode(False):
             cpu_slots = self._validate_cpu_slots()
-            bufs: dict[str, torch.Tensor] = {}
-            for name, src in self.storage.items():
+            buffers: dict[str, torch.Tensor] = {}
+            for name, source in self.storage.items():
                 if name in cpu_slots:
-                    bufs[name] = cpu_slots[name]
-                elif isinstance(src, FileTensor):
-                    bufs[name] = src.read_cpu(max_bytes=limit)
+                    buffers[name] = cpu_slots[name]
+                elif isinstance(source, FileTensor):
+                    buffers[name] = source.read_cpu(max_bytes=limit)
                 else:
-                    detached = src.detach()
-                    bufs[name] = (
+                    detached = source.detach()
+                    buffers[name] = (
                         detached
                         if detached.device.type == "cpu" and detached.is_contiguous()
                         else detached.to("cpu").contiguous()
                     )
-            return self.weight_type.from_storage(bufs, dict(self.metadata))
+            return self.weight_type.from_storage(buffers, dict(self.metadata))
 
     @classmethod
     def _materialize_plan(
@@ -244,33 +254,33 @@ class QuantizedWeightSpec:
     ) -> QuantizedWeightSpec:
         with torch.inference_mode(False):
             new_storage: dict[str, WeightSource] = {}
-            wname = specs[0].weight_type.__name__
+            weight_name = specs[0].weight_type.__name__
             for name, slot_spec in plan.slots.items():
                 if isinstance(slot_spec, torch.Tensor):
                     new_storage[name] = slot_spec
                 elif isinstance(slot_spec, ConcatSlotSpan):
                     parts: list[WeightSource] = []
-                    for idx, span in slot_spec.parts:
-                        if name not in specs[idx].storage:
+                    for index, span in slot_spec.parts:
+                        if name not in specs[index].storage:
                             raise RuntimeError(
-                                f"{wname} storage plan referenced unknown slot {name!r} on input {idx}."
+                                f"{weight_name} storage plan referenced unknown slot {name!r} on input {index}."
                             )
-                        parts.append(_apply_slot_span(specs[idx].storage[name], span))
-                    new_storage[name] = _concat_weight_sources(parts, shape=slot_spec.shape)
+                        parts.append(_apply_slot_span(specs[index].storage[name], span))
+                    new_storage[name] = _concatenate_weight_sources(parts, shape=slot_spec.shape)
                 else:
                     if name not in specs[0].storage:
                         raise RuntimeError(
-                            f"{wname} storage plan referenced unknown slot {name!r}."
+                            f"{weight_name} storage plan referenced unknown slot {name!r}."
                         )
                     new_storage[name] = _apply_slot_span(specs[0].storage[name], slot_spec)
             # Keep all in-memory tensor slots on a consistent device (never mix CPU + CUDA).
             if any(
-                isinstance(v, torch.Tensor) and v.device.type == "cpu"
-                for v in new_storage.values()
+                isinstance(value, torch.Tensor) and value.device.type == "cpu"
+                for value in new_storage.values()
             ):
-                for name, val in new_storage.items():
-                    if isinstance(val, torch.Tensor) and val.device.type != "cpu":
-                        new_storage[name] = val.detach().to("cpu").contiguous()
+                for name, value in new_storage.items():
+                    if isinstance(value, torch.Tensor) and value.device.type != "cpu":
+                        new_storage[name] = value.detach().to("cpu").contiguous()
             return cls(
                 weight_type=specs[0].weight_type,
                 storage=new_storage,
@@ -282,55 +292,63 @@ class QuantizedWeightSpec:
         self,
         shell: QuantizedWeight,
         cpu_slots: dict[str, torch.Tensor] | None,
-        norm_dim: int,
+        normalized_dim: int,
         start: int,
         length: int,
     ) -> QuantizedWeightSpec:
         end = start + length
-        if norm_dim == 0:
+        if normalized_dim == 0:
             plan = shell.row_slice_plan(start, end, cpu_slots=cpu_slots)
-        elif norm_dim == 1:
+        elif normalized_dim == 1:
             plan = shell.col_slice_plan(start, end, cpu_slots=cpu_slots)
         else:
-            raise ValueError(f"QuantizedWeightSpec slicing only supports dim 0 or 1; got dim={norm_dim}.")
+            raise ValueError(
+                f"QuantizedWeightSpec slicing only supports dim 0 or 1; got dim={normalized_dim}."
+            )
         return QuantizedWeightSpec._materialize_plan((self,), plan, active_type=self.active_type)
 
     def narrow(self, dim: int, start: int, length: int) -> QuantizedWeightSpec:
         """Format-agnostic row (`dim=0`) or column (`dim=1`) shard via `piper-kernels` slice plans."""
-        s = _require_nonneg_int(start, "start")
-        ln = _require_nonneg_int(length, "length")
+        normalized_start = _require_nonnegative_int(start, "start")
+        normalized_length = _require_nonnegative_int(length, "length")
         shell = self.to_meta()
-        norm_dim = _normalize_dim(dim, int(shell.ndim))
-        if norm_dim not in (0, 1):
-            raise ValueError(f"QuantizedWeightSpec.narrow() only supports dim 0 or 1; got dim={dim}.")
+        normalized_dim = _normalize_dim(dim, int(shell.ndim))
+        if normalized_dim not in (0, 1):
+            raise ValueError(
+                f"QuantizedWeightSpec.narrow() only supports dim 0 or 1; got dim={dim}."
+            )
         cpu_slots = self._read_cpu_slots()
-        return self._apply_slice_plan(shell, cpu_slots, norm_dim, s, ln)
+        return self._apply_slice_plan(
+            shell, cpu_slots, normalized_dim, normalized_start, normalized_length
+        )
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedWeightSpec, ...]:
         """Format-agnostic split along `dim=0` or `dim=1`, reading any CPU metadata slot once."""
         shell = self.to_meta()
-        norm_dim = _normalize_dim(dim, int(shell.ndim))
-        if norm_dim not in (0, 1):
-            raise ValueError(f"QuantizedWeightSpec.split() only supports dim 0 or 1; got dim={dim}.")
-        dim_size = int(shell.shape[norm_dim])
+        normalized_dim = _normalize_dim(dim, int(shell.ndim))
+        if normalized_dim not in (0, 1):
+            raise ValueError(
+                f"QuantizedWeightSpec.split() only supports dim 0 or 1; got dim={dim}."
+            )
+        dim_size = int(shell.shape[normalized_dim])
         resolved = _resolve_split_sizes(sizes, dim_size)
         if sum(resolved) != dim_size:
             raise ValueError(
-                f"split sizes sum ({sum(resolved)}) does not match dim {norm_dim} size ({dim_size})."
+                f"split sizes sum ({sum(resolved)}) does not match dim {normalized_dim} size ({dim_size})."
             )
         cpu_slots = self._read_cpu_slots()
         parts: list[QuantizedWeightSpec] = []
         cursor = 0
-        for sz in resolved:
-            parts.append(self._apply_slice_plan(shell, cpu_slots, norm_dim, cursor, sz))
-            cursor += sz
+        for size in resolved:
+            parts.append(self._apply_slice_plan(shell, cpu_slots, normalized_dim, cursor, size))
+            cursor += size
         return tuple(parts)
 
     def unbind(self, dim: int = 0) -> tuple[QuantizedWeightSpec, ...]:
         """Format-agnostic zero-payload-I/O 3-D→2-D unbind along ``dim=0`` via ``slot_slice_plans``."""
         shell = self.to_meta()
-        norm_dim = _normalize_dim(dim, int(shell.ndim))
-        if norm_dim != 0:
+        normalized_dim = _normalize_dim(dim, int(shell.ndim))
+        if normalized_dim != 0:
             raise ValueError(f"QuantizedWeightSpec.unbind() only supports dim=0; got dim={dim}.")
         if shell.ndim != 3:
             shell.slot_slice_plans()
@@ -341,7 +359,9 @@ class QuantizedWeightSpec:
             for plan in plans
         )
 
-    def align_storage_layout(self, target: QuantizedWeightSpec | QuantizedWeight) -> QuantizedWeightSpec:
+    def align_storage_layout(
+        self, target: QuantizedWeightSpec | QuantizedWeight
+    ) -> QuantizedWeightSpec:
         """Align storage layout to ``target`` with zero payload I/O (returns ``self`` if matching)."""
         if isinstance(target, QuantizedWeightSpec):
             target_meta = target.to_meta()
@@ -367,36 +387,38 @@ class QuantizedWeightSpec:
         *,
         stack: bool,
     ) -> QuantizedWeightSpec:
-        op = "stack" if stack else "cat"
-        _validate_nonempty_seq(
+        operation = "stack" if stack else "cat"
+        _validate_nonempty_sequence(
             specs,
             QuantizedWeightSpec,
-            op=f"QuantizedWeightSpec.{op}",
+            operation=f"QuantizedWeightSpec.{operation}",
             type_label="QuantizedWeightSpec",
         )
-        d = _require_int(dim, "dim")
+        normalized_dim = _require_int(dim, "dim")
         active_type = specs[0].active_type
-        for idx, sp in enumerate(specs[1:], start=1):
-            if sp.active_type is not active_type:
+        for index, spec in enumerate(specs[1:], start=1):
+            if spec.active_type is not active_type:
                 raise ValueError(
-                    f"QuantizedWeightSpec.{op}() entry {idx} active_type {sp.active_type!r} "
+                    f"QuantizedWeightSpec.{operation}() entry {index} active_type {spec.active_type!r} "
                     f"!= entry 0 active_type {active_type!r}."
                 )
         shared_meta: dict[object, torch.Tensor] = {}
-        shells = [sp._to_meta_cached(shared_meta) for sp in specs]
-        plan_fn = QuantizedWeight.stack_plan if stack else QuantizedWeight.cat_plan
+        shells = [spec._to_meta_cached(shared_meta) for spec in specs]
+        plan_callback = QuantizedWeight.stack_plan if stack else QuantizedWeight.cat_plan
         # Fail fast on obvious cross-format/rank mismatches before reading any CPU metadata slots.
-        ndim0 = int(shells[0].ndim)
+        first_ndim = int(shells[0].ndim)
         invalid_rank = (
-            any(int(sh.ndim) != 2 for sh in shells) or d not in (-3, 0)
+            any(int(shell.ndim) != 2 for shell in shells) or normalized_dim not in (-3, 0)
             if stack
-            else ndim0 not in (2, 3) or any(int(sh.ndim) != ndim0 for sh in shells[1:]) or d not in (-ndim0, 0)
+            else first_ndim not in (2, 3)
+            or any(int(shell.ndim) != first_ndim for shell in shells[1:])
+            or normalized_dim not in (-first_ndim, 0)
         )
-        if any(sp.weight_type is not specs[0].weight_type for sp in specs[1:]) or invalid_rank:
-            plan_fn(shells, dim=d)
+        if any(spec.weight_type is not specs[0].weight_type for spec in specs[1:]) or invalid_rank:
+            plan_callback(shells, dim=normalized_dim)
         with torch.inference_mode(False):
-            cpu_slots = [sp._read_cpu_slots() for sp in specs]
-            plan = plan_fn(shells, dim=d, cpu_slots=cpu_slots)
+            cpu_slots = [spec._read_cpu_slots() for spec in specs]
+            plan = plan_callback(shells, dim=normalized_dim, cpu_slots=cpu_slots)
             return cls._materialize_plan(specs, plan, active_type=active_type)
 
     @classmethod
@@ -427,43 +449,55 @@ def _merge_checkpoint_values(
     *,
     stack: bool,
 ) -> CheckpointValue:
-    op = "stack_checkpoint_values" if stack else "cat_checkpoint_values"
-    _validate_nonempty_seq(
+    operation = "stack_checkpoint_values" if stack else "cat_checkpoint_values"
+    _validate_nonempty_sequence(
         values,
         (FileTensor, QuantizedWeightSpec, torch.Tensor),
-        op=op,
+        operation=operation,
         type_label="CheckpointValue",
         entry_label="Tensor, FileTensor, or QuantizedWeightSpec",
     )
-    d = _require_int(dim, "dim")
-    has_quant = any(isinstance(v, (QuantizedWeightSpec, QuantizedWeight)) for v in values)
-    if has_quant:
-        if not all(isinstance(v, (QuantizedWeightSpec, QuantizedWeight)) for v in values):
-            raise TypeError(f"{op}() cannot mix quantized and dense checkpoint values.")
-        if all(isinstance(v, QuantizedWeight) for v in values):
-            q_weights = tuple(v for v in values if isinstance(v, QuantizedWeight))
+    normalized_dim = _require_int(dim, "dim")
+    has_quantized = any(isinstance(value, (QuantizedWeightSpec, QuantizedWeight)) for value in values)
+    if has_quantized:
+        if not all(isinstance(value, (QuantizedWeightSpec, QuantizedWeight)) for value in values):
+            raise TypeError(f"{operation}() cannot mix quantized and dense checkpoint values.")
+        if all(isinstance(value, QuantizedWeight) for value in values):
+            quantized_weights = tuple(value for value in values if isinstance(value, QuantizedWeight))
             with torch.inference_mode(False):
-                return torch.stack(q_weights, dim=d) if stack else torch.cat(q_weights, dim=d)
-        q_specs = [
-            v if isinstance(v, QuantizedWeightSpec) else QuantizedWeightSpec.from_weight(v)
-            for v in values
-            if isinstance(v, (QuantizedWeightSpec, QuantizedWeight))
+                return (
+                    torch.stack(quantized_weights, dim=normalized_dim)
+                    if stack
+                    else torch.cat(quantized_weights, dim=normalized_dim)
+                )
+        quantized_specs = [
+            value if isinstance(value, QuantizedWeightSpec) else QuantizedWeightSpec.from_weight(value)
+            for value in values
+            if isinstance(value, (QuantizedWeightSpec, QuantizedWeight))
         ]
-        return QuantizedWeightSpec.stack(q_specs, dim=d) if stack else QuantizedWeightSpec.cat(q_specs, dim=d)
+        return (
+            QuantizedWeightSpec.stack(quantized_specs, dim=normalized_dim)
+            if stack
+            else QuantizedWeightSpec.cat(quantized_specs, dim=normalized_dim)
+        )
 
-    if all(isinstance(v, FileTensor) for v in values):
-        f_slices = [v for v in values if isinstance(v, FileTensor)]
-        return FileTensor.stack(f_slices, dim=d) if stack else FileTensor.cat(f_slices, dim=d)
+    if all(isinstance(value, FileTensor) for value in values):
+        file_tensors = [value for value in values if isinstance(value, FileTensor)]
+        return (
+            FileTensor.stack(file_tensors, dim=normalized_dim)
+            if stack
+            else FileTensor.cat(file_tensors, dim=normalized_dim)
+        )
 
     with torch.inference_mode(False):
         tensors = [
-            v.read_cpu() if isinstance(v, FileTensor) else v
-            for v in values
-            if isinstance(v, (FileTensor, torch.Tensor))
+            value.read_cpu() if isinstance(value, FileTensor) else value
+            for value in values
+            if isinstance(value, (FileTensor, torch.Tensor))
         ]
-        if any(isinstance(v, FileTensor) for v in values):
-            tensors = [t.detach().to("cpu").contiguous() for t in tensors]
-        return torch.stack(tensors, dim=d) if stack else torch.cat(tensors, dim=d)
+        if any(isinstance(value, FileTensor) for value in values):
+            tensors = [tensor.detach().to("cpu").contiguous() for tensor in tensors]
+        return torch.stack(tensors, dim=normalized_dim) if stack else torch.cat(tensors, dim=normalized_dim)
 
 
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue:
@@ -476,17 +510,21 @@ def stack_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> 
     return _merge_checkpoint_values(values, dim, stack=True)
 
 
-def _strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError(f"Duplicate JSON key {k!r} in {PIPER_QUANT_METADATA_KEY!r} metadata.")
-        out[k] = v
-    return out
+def _build_strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    output: dict[str, object] = {}
+    for key, value in pairs:
+        if key in output:
+            raise ValueError(
+                f"Duplicate JSON key {key!r} in {PIPER_QUANT_METADATA_KEY!r} metadata."
+            )
+        output[key] = value
+    return output
 
 
 def _reject_json_constant(token: str) -> NoReturn:
-    raise ValueError(f"Non-standard JSON constant {token!r} in {PIPER_QUANT_METADATA_KEY!r} metadata.")
+    raise ValueError(
+        f"Non-standard JSON constant {token!r} in {PIPER_QUANT_METADATA_KEY!r} metadata."
+    )
 
 
 def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
@@ -495,33 +533,37 @@ def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
         raise TypeError(
             f"{PIPER_QUANT_METADATA_KEY!r} metadata must be a str; got {type(raw).__name__}."
         )
-    if len(raw) > _MAX_QUANT_METADATA_BYTES or len(raw.encode("utf-8")) > _MAX_QUANT_METADATA_BYTES:
+    if (
+        len(raw) > _MAX_QUANTIZATION_METADATA_BYTES
+        or len(raw.encode("utf-8")) > _MAX_QUANTIZATION_METADATA_BYTES
+    ):
         raise ValueError(
-            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {_MAX_QUANT_METADATA_BYTES}-byte limit."
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
+            f"{_MAX_QUANTIZATION_METADATA_BYTES}-byte limit."
         )
     try:
-        doc = json.loads(
+        document = json.loads(
             raw,
-            object_pairs_hook=_strict_json_object,
+            object_pairs_hook=_build_strict_json_object,
             parse_constant=_reject_json_constant,
         )
-    except (json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError(f"Invalid {PIPER_QUANT_METADATA_KEY!r} JSON document: {exc}") from exc
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ValueError(f"Invalid {PIPER_QUANT_METADATA_KEY!r} JSON document: {error}") from error
 
-    if not isinstance(doc, dict):
+    if not isinstance(document, dict):
         raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} document must be a JSON object.")
-    if doc.keys() != _PIPER_QUANT_ROOT_KEYS:
+    if document.keys() != _PIPER_QUANT_ROOT_KEYS:
         raise ValueError(
             f"{PIPER_QUANT_METADATA_KEY!r} document must contain only "
-            f"{sorted(_PIPER_QUANT_ROOT_KEYS)}; got {sorted(doc.keys())}."
+            f"{sorted(_PIPER_QUANT_ROOT_KEYS)}; got {sorted(document.keys())}."
         )
-    version = doc["format_version"]
+    version = document["format_version"]
     if type(version) is not int or version != PIPER_QUANT_FORMAT_VERSION:
         raise ValueError(
             f"{PIPER_QUANT_METADATA_KEY!r} document must declare "
             f"format_version={PIPER_QUANT_FORMAT_VERSION}; got {version!r}."
         )
-    weights = doc["weights"]
+    weights = document["weights"]
     if not isinstance(weights, dict) or not weights:
         raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} document must declare non-empty 'weights'.")
 
@@ -531,8 +573,8 @@ def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
             raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
         try:
             decoded[key] = decode_weight_metadata(leaf)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid quantization metadata for {key!r}: {exc}") from exc
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Invalid quantization metadata for {key!r}: {error}") from error
     return decoded
 
 
@@ -556,11 +598,12 @@ def encode_checkpoint_quantization(
         allow_nan=False,
     )
     if (
-        len(encoded) > _MAX_QUANT_METADATA_BYTES
-        or len(encoded.encode("utf-8")) > _MAX_QUANT_METADATA_BYTES
+        len(encoded) > _MAX_QUANTIZATION_METADATA_BYTES
+        or len(encoded.encode("utf-8")) > _MAX_QUANTIZATION_METADATA_BYTES
     ):
         raise ValueError(
-            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds {_MAX_QUANT_METADATA_BYTES}-byte limit; "
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
+            f"{_MAX_QUANTIZATION_METADATA_BYTES}-byte limit; "
             "export per-shard headers for very large checkpoints."
         )
     return encoded
@@ -570,8 +613,8 @@ def _merge_shard_quantization(index: SafetensorsIndex) -> dict[str, WeightMetada
     """Decode and consistency-check `piper_quantization` across all shards of `index`."""
     merged: dict[str, WeightMetadataSpec] = {}
     seen_raw: set[str] = set()
-    for shard_path, shard_meta in index.shard_metadata().items():
-        raw = shard_meta.get(PIPER_QUANT_METADATA_KEY)
+    for shard_path, shard_metadata in index.shard_metadata.items():
+        raw = shard_metadata.get(PIPER_QUANT_METADATA_KEY)
         if raw is None or raw in seen_raw:
             continue
         shard_specs = decode_checkpoint_quantization(raw)
@@ -589,7 +632,7 @@ def _merge_shard_quantization(index: SafetensorsIndex) -> dict[str, WeightMetada
 
 def _extract_weight_storage(
     key: str,
-    meta_spec: WeightMetadataSpec,
+    metadata_spec: WeightMetadataSpec,
     state: Mapping[str, CheckpointValue],
     consumed: set[str],
 ) -> QuantizedWeightSpec:
@@ -597,13 +640,13 @@ def _extract_weight_storage(
         raise ValueError(
             f"Quantized weight {key!r} collides with an existing tensor key in checkpoint."
         )
-    required = meta_spec.required_slots
+    required = metadata_spec.required_slots
     missing = [slot for slot in required if f"{key}.{slot}" not in state]
     if missing:
         raise ValueError(f"Quantized weight {key!r} missing required storage slot(s): {missing}.")
 
     storage: dict[str, WeightSource] = {}
-    for slot in (*required, *meta_spec.optional_slots):
+    for slot in (*required, *metadata_spec.optional_slots):
         flat_key = f"{key}.{slot}"
         if flat_key not in state:
             continue
@@ -611,22 +654,22 @@ def _extract_weight_storage(
             raise ValueError(
                 f"Storage slot {flat_key!r} is claimed by multiple quantized weights."
             )
-        val = state[flat_key]
-        if isinstance(val, (QuantizedWeightSpec, QuantizedWeight)):
+        value = state[flat_key]
+        if isinstance(value, (QuantizedWeightSpec, QuantizedWeight)):
             raise TypeError(
                 f"Storage slot {flat_key!r} for quantized weight {key!r} must be a raw tensor or FileTensor."
             )
         consumed.add(flat_key)
-        storage[slot] = val
+        storage[slot] = value
 
-    qspec = QuantizedWeightSpec(
-        weight_type=meta_spec.weight_type,
+    spec = QuantizedWeightSpec(
+        weight_type=metadata_spec.weight_type,
         storage=storage,
-        metadata=meta_spec.metadata,
+        metadata=metadata_spec.metadata,
     )
     # Zero-I/O structural validation (shapes, dtypes, alignment, metadata) on `meta`.
-    qspec._resolve_logical_meta()
-    return qspec
+    spec._resolve_logical_meta()
+    return spec
 
 
 def fold_quantized_checkpoint(
@@ -638,11 +681,11 @@ def fold_quantized_checkpoint(
         return dict(state)
     consumed: set[str] = set()
     folded_specs = {
-        key: _extract_weight_storage(key, meta_spec, state, consumed)
-        for key, meta_spec in quantized.items()
+        key: _extract_weight_storage(key, metadata_spec, state, consumed)
+        for key, metadata_spec in quantized.items()
     }
     result: dict[str, CheckpointValue] = {
-        k: v for k, v in state.items() if k not in consumed
+        key: value for key, value in state.items() if key not in consumed
     }
     result.update(folded_specs)
     return result
@@ -688,11 +731,11 @@ def unfold_quantized_checkpoint(
             raise ValueError("Checkpoint tensor keys must be non-empty strings.")
         if isinstance(value, QuantizedWeight):
             storage, _ = value.as_storage()
-            opt_slots = type(value).optional_tensor_data_names
+            optional_slots = type(value).optional_tensor_data_names
             claimed = {
                 key,
                 *(f"{key}.{slot}" for slot in storage),
-                *(f"{key}.{slot}" for slot in opt_slots),
+                *(f"{key}.{slot}" for slot in optional_slots),
             }
             if conflict := claimed & reserved:
                 raise ValueError(f"Export key collision on {sorted(conflict)[0]!r}.")

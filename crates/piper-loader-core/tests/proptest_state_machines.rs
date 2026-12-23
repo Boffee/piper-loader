@@ -153,7 +153,7 @@ fn materialize_single_layout(file_buf: &[u8], layout: &SliceLayout, nbytes: usiz
 fn materialize_slice(file_bufs: &[Vec<u8>], slice: &FileTensor) -> Vec<u8> {
     let mut out = Vec::with_capacity(slice.nbytes as usize);
     for seg in slice.segments.iter() {
-        let fidx = seg.fp.identity_lo as usize;
+        let fidx = seg.fingerprint.identity_low as usize;
         out.extend_from_slice(&materialize_single_layout(
             &file_bufs[fidx],
             &seg.layout,
@@ -215,7 +215,7 @@ fn apply_slice_op(
     cur_shape: &mut Vec<usize>,
     op: &SliceOp,
 ) -> Result<(), TestCaseError> {
-    let eb = cur_slice.dtype.elem_bytes();
+    let eb = cur_slice.dtype.element_bytes();
     let ndim = cur_shape.len();
     match op {
         SliceOp::Narrow {
@@ -333,7 +333,7 @@ fn apply_slice_op(
                 oracle.extend_from_slice(&cur_data[off * eb..(off + len) * eb]);
             }
             let out_elems = oracle.len() / eb;
-            match cur_slice.slice_gather_elems(&offs, &lens, vec![out_elems]) {
+            match cur_slice.slice_gather_elements(&offs, &lens, vec![out_elems]) {
                 Ok(next) => {
                     *cur_slice = next;
                     *cur_data = oracle;
@@ -557,7 +557,9 @@ fn record_or_sync_ticket(
         return;
     }
     if sync_now {
-        store.sync_ticket(ticket, device_id).expect("sync_ticket");
+        store
+            .synchronize_ticket(ticket, device_id)
+            .expect("synchronize_ticket");
     } else {
         pending_tickets.push((device_id, ticket));
     }
@@ -708,7 +710,9 @@ fn run_host_op(
         }
         HostOp::SyncPending => {
             for (dev, ticket) in pending_tickets.drain(..) {
-                store.sync_ticket(ticket, dev).expect("sync_ticket");
+                store
+                    .synchronize_ticket(ticket, dev)
+                    .expect("synchronize_ticket");
             }
         }
         HostOp::UnregisterAndReregister { idx, salt } => {
@@ -766,7 +770,7 @@ proptest! {
         base_offset in 0usize..64,
         ops in prop::collection::vec(arb_slice_op(), 1..=10),
     ) {
-        let eb = dtype.elem_bytes();
+        let eb = dtype.element_bytes();
         let numel: usize = shape.iter().product();
         let nbytes = numel * eb;
         let file_buf: Vec<u8> = (0..base_offset + nbytes + 16)
@@ -775,14 +779,14 @@ proptest! {
 
         let fp = Arc::new(FileFingerprint {
             path: std::path::PathBuf::from("single.safetensors"),
-            len: file_buf.len() as u64,
-            modified_ns: 0,
-            identity_hi: 1,
-            identity_lo: 0,
+            size_bytes: file_buf.len() as u64,
+            modified_nanoseconds: 0,
+            identity_high: 1,
+            identity_low: 0,
         });
         let mut cur_slice = FileTensor {
             segments: Arc::from([FileSegment {
-                fp,
+                fingerprint: fp,
                 layout: SliceLayout::Contiguous {
                     offset: base_offset as u64,
                 },
@@ -814,7 +818,7 @@ proptest! {
         dim0_parts in prop::collection::vec(1usize..=4, 2..=3),
         ops in prop::collection::vec(arb_slice_op(), 1..=10),
     ) {
-        let eb = dtype.elem_bytes();
+        let eb = dtype.element_bytes();
         let tail_elems: usize = tail.iter().product();
         let mut file_bufs = Vec::with_capacity(dim0_parts.len());
         let mut part_slices = Vec::with_capacity(dim0_parts.len());
@@ -828,17 +832,17 @@ proptest! {
             cur_data.extend_from_slice(&buf[base..base + nb]);
             let fp = Arc::new(FileFingerprint {
                 path: std::path::PathBuf::from(format!("shard_{i}.safetensors")),
-                len: buf.len() as u64,
-                modified_ns: i as i128,
-                identity_hi: 1,
-                identity_lo: i as u64,
+                size_bytes: buf.len() as u64,
+                modified_nanoseconds: i as i128,
+                identity_high: 1,
+                identity_low: i as u64,
             });
             let mut sh = Vec::with_capacity(1 + tail.len());
             sh.push(r);
             sh.extend_from_slice(&tail);
             part_slices.push(FileTensor {
                 segments: Arc::from([FileSegment {
-                    fp,
+                    fingerprint: fp,
                     layout: SliceLayout::Contiguous { offset: base as u64 },
                     nbytes: nb as u64,
                 }]),
@@ -925,7 +929,7 @@ proptest! {
         // Quiesce every stamped ticket, drop live state maps, and clear_idle: every cached entry
         // and slab must reclaim cleanly, and subsequent reads must match backing storage.
         for (dev, ticket) in pending_tickets.drain(..) {
-            store.sync_ticket(ticket, dev).expect("sync_ticket");
+            store.synchronize_ticket(ticket, dev).expect("synchronize_ticket");
         }
         live_state.clear();
         store.clear_idle().expect("clear_idle");

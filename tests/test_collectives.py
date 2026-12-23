@@ -78,47 +78,47 @@ def _run_parallel(worker: Callable[[int], None], world_size: int) -> None:
 
 
 def test_fake_runtime_mapped_host_buffer_and_peer_ffi() -> None:
-    rt = GpuRuntime.fake()
-    buf = rt.alloc_mapped_host(4096)
+    rt = GpuRuntime.create_fake()
+    buf = rt.allocate_mapped_host(4096)
     assert buf.size_bytes == 4096
-    assert buf.host_ptr % 128 == 0
-    assert buf.device_ptr(0) == buf.host_ptr
-    assert buf.device_ptr(1) == buf.host_ptr
+    assert buf.host_pointer % 128 == 0
+    assert buf.get_device_pointer(0) == buf.host_pointer
+    assert buf.get_device_pointer(1) == buf.host_pointer
     assert not buf.is_closed
-    assert rt._fake_stats()["live_mapped_allocs"] == 1
+    assert rt._get_fake_stats()["live_mapped_allocations"] == 1
 
     buf.zero()
     buf.close()
     buf.close()  # idempotent
     assert buf.is_closed
-    assert rt._fake_stats()["live_mapped_allocs"] == 0
+    assert rt._get_fake_stats()["live_mapped_allocations"] == 0
     with pytest.raises(RuntimeError, match="closed"):
-        buf.device_ptr(0)
+        buf.get_device_pointer(0)
     with pytest.raises(RuntimeError, match="closed"):
         buf.zero()
 
     # RAII drop without explicit close frees automatically.
-    buf2 = rt.alloc_mapped_host(1024)
-    assert rt._fake_stats()["live_mapped_allocs"] == 1
+    buf2 = rt.allocate_mapped_host(1024)
+    assert rt._get_fake_stats()["live_mapped_allocations"] == 1
     del buf2
     gc.collect()
-    assert rt._fake_stats()["live_mapped_allocs"] == 0
-    assert rt._fake_stats()["mapped_frees"] == 2
+    assert rt._get_fake_stats()["live_mapped_allocations"] == 0
+    assert rt._get_fake_stats()["mapped_frees"] == 2
 
     # Peer access + is_stream_complete telemetry.
-    assert not rt.device_can_access_peer(0, 1)
-    rt._raw.fake_set_peer_access(0, 1, True)
-    assert rt.device_can_access_peer(0, 1)
-    rt.device_enable_peer_access(0, 1)
-    assert rt._fake_stats()["enabled_peer_pairs"] == 1
+    assert not rt.can_access_peer(0, 1)
+    rt._raw.set_fake_peer_access(0, 1, True)
+    assert rt.can_access_peer(0, 1)
+    rt.enable_peer_access(0, 1)
+    assert rt._get_fake_stats()["enabled_peer_pairs"] == 1
     assert rt.is_stream_complete(0) is True
-    assert rt._fake_stats()["stream_queries"] == 1
+    assert rt._get_fake_stats()["stream_queries"] == 1
 
 
 def test_collective_group_validation_and_transport_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
 
     # Input device validation.
@@ -153,11 +153,11 @@ def test_collective_group_validation_and_transport_selection(
             assert group.transport == "host_mapped"
             assert group.world_size == 2
             assert len(group) == 2
-            assert rt._fake_stats()["live_mapped_allocs"] == 4  # 2 data + 2 flag
+            assert rt._get_fake_stats()["live_mapped_allocations"] == 4  # 2 data + 2 flag
             assert group[0].rank == 0
             assert group[1].rank == 1
         assert group.is_closed
-        assert rt._fake_stats()["live_mapped_allocs"] == 0
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
         with pytest.raises(RuntimeError, match="closed"):
             _ = group[0]
 
@@ -166,30 +166,30 @@ def test_collective_group_validation_and_transport_selection(
             CollectiveGroup([0, 1], transport="p2p_push", runtime=rt)
 
         # Auto falls back to host_mapped when can_access_peer is true but enable fails.
-        rt._raw.fake_set_peer_access(0, 1, True)
-        rt._raw.fake_set_peer_access(1, 0, True)
-        rt._raw.fake_set_fail_enable_peer(True)
+        rt._raw.set_fake_peer_access(0, 1, True)
+        rt._raw.set_fake_peer_access(1, 0, True)
+        rt._raw.set_fake_fail_enable_peer(True)
         with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
             assert group.transport == "host_mapped"
-        assert rt._fake_stats()["live_mapped_allocs"] == 0
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
 
         # Auto picks p2p_push once symmetric P2P enables cleanly.
-        rt._raw.fake_set_fail_enable_peer(False)
+        rt._raw.set_fake_fail_enable_peer(False)
         with CollectiveGroup([0, 1], transport="auto", runtime=rt) as group:
             assert group.transport == "p2p_push"
-            assert rt._fake_stats()["enabled_peer_pairs"] == 2
-            assert rt._fake_stats()["live_mapped_allocs"] == 0
+            assert rt._get_fake_stats()["enabled_peer_pairs"] == 2
+            assert rt._get_fake_stats()["live_mapped_allocations"] == 0
 
 
 def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
 
     # Unsigned 64-bit pointer packing preserves bit-63 addresses cleanly in torch.int64.
     high_ptr = (1 << 63) + 0x180
-    packed = collectives_mod._u64_to_i64(high_ptr)
+    packed = collectives_mod._convert_u64_to_i64(high_ptr)
     assert packed < 0
     assert (packed & ((1 << 64) - 1)) == high_ptr
     t_ptr = torch.tensor([packed], dtype=torch.int64)
@@ -208,40 +208,40 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
             [0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt
         ) as group:
             assert group.requires_host_stream_flush is True
-            before = rt._fake_stats()["stream_queries"]
+            before = rt._get_fake_stats()["stream_queries"]
             group.flush_stream(0, stream=1234)
-            assert rt._fake_stats()["stream_queries"] == before + 1
+            assert rt._get_fake_stats()["stream_queries"] == before + 1
 
             # Must skip is_stream_complete during CUDA/HIP Graph capture.
-            rt._raw.fake_set_capturing(True)
+            rt._raw.set_fake_capturing(True)
             group.flush_stream(0, stream=1234)
-            assert rt._fake_stats()["stream_queries"] == before + 1
-            rt._raw.fake_set_capturing(False)
+            assert rt._get_fake_stats()["stream_queries"] == before + 1
+            rt._raw.set_fake_capturing(False)
 
-        # Rust RAII DeviceSyncGuard releases buffers if caller drops group without close().
+        # Rust RAII DeviceSynchronizeGuard releases buffers if caller drops group without close().
         leaked = CollectiveGroup([0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt)
-        assert rt._fake_stats()["live_mapped_allocs"] == 4
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 4
         del leaked
         gc.collect()
-        assert rt._fake_stats()["live_mapped_allocs"] == 0
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
 
-        # Public invalid timeout_ns=-1 triggers CollectiveMailbox validation failure after
+        # Public invalid timeout_nanoseconds=-1 triggers CollectiveMailbox validation failure after
         # mapped host buffers are allocated, verifying deterministic rollback with zero leaks.
         with pytest.raises(ValueError, match="timeout_ns"):
             CollectiveGroup(
                 [0, 1],
                 transport="host_mapped",
-                timeout_ns=-1,
+                timeout_nanoseconds=-1,
                 allow_unvalidated=True,
                 runtime=rt,
             )
-        assert rt._fake_stats()["live_mapped_allocs"] == 0
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
 
 
 def test_collective_group_close_retains_buffers_on_sync_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rt = GpuRuntime.fake()
+    rt = GpuRuntime.create_fake()
     _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
 
     with FakeTensorMode():
@@ -251,30 +251,30 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
             for mb in group.mailboxes
             for t in (mb.state, mb.data_ptrs, mb.flag_ptrs)
         ]
-        assert rt._fake_stats()["live_mapped_allocs"] == 4
-        assert rt._fake_stats()["device_syncs"] == 2  # initial sync on 2 ranks
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 4
+        assert rt._get_fake_stats()["device_synchronizations"] == 2  # initial sync on 2 ranks
 
-        # If device_synchronize fails (e.g. active graph capture), close() must raise, keep the
+        # If synchronize_device fails (e.g. active graph capture), close() must raise, keep the
         # group open/retryable, and retain all mapped host buffers rather than risking GPU UAF.
-        rt._raw.fake_set_fail_device_sync(True)
-        with pytest.raises(RuntimeError, match="injected device_synchronize failure"):
+        rt._raw.set_fake_fail_device_synchronize(True)
+        with pytest.raises(RuntimeError, match="injected synchronize_device failure"):
             group.close()
         assert not group.is_closed
-        assert rt._fake_stats()["live_mapped_allocs"] == 4
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 4
         assert group[0].rank == 0
 
         # Once synchronization succeeds, retrying close() releases both buffers and control tensors.
-        rt._raw.fake_set_fail_device_sync(False)
+        rt._raw.set_fake_fail_device_synchronize(False)
         group.close()
         gc.collect()
         assert group.is_closed
-        assert rt._fake_stats()["live_mapped_allocs"] == 0
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
         assert all(ref() is None for ref in group_control_refs)
 
         # If synchronization still fails during Rust Drop, both mapped buffers and mailbox
         # control tensors (state, data_ptrs, flag_ptrs) must stay alive without any caller strong
         # references rather than being recycled while GPU kernels may still access them.
-        rt2 = GpuRuntime.fake()
+        rt2 = GpuRuntime.create_fake()
         group2 = CollectiveGroup(
             [0, 1],
             transport="host_mapped",
@@ -288,11 +288,11 @@ def test_collective_group_close_retains_buffers_on_sync_failure(
             for mb in group2.mailboxes
             for t in (mb.state, mb.data_ptrs, mb.flag_ptrs)
         ]
-        assert rt2._fake_stats()["live_mapped_allocs"] == 4
-        rt2._raw.fake_set_fail_device_sync(True)
+        assert rt2._get_fake_stats()["live_mapped_allocations"] == 4
+        rt2._raw.set_fake_fail_device_synchronize(True)
         del group2
         gc.collect()
-        assert rt2._fake_stats()["live_mapped_allocs"] == 4
+        assert rt2._get_fake_stats()["live_mapped_allocations"] == 4
         assert all(ref() is not None for ref in control_refs)
 
 
@@ -393,7 +393,7 @@ def test_live_2gpu_all_reduce_and_fused_epilogue(transport: str) -> None:
             out_r = fused_outs[r]
             assert out_r is not None
             torch.testing.assert_close(out_r.cpu(), expected_norm, atol=3e-2, rtol=3e-2)
-        assert group.poisoned_ranks() == ()
+        assert group.read_poisoned_ranks() == ()
 
 
 @REQUIRES_MULTI_GPU
@@ -432,7 +432,7 @@ def test_live_2gpu_reduce_scatter_all_gather_and_barrier(transport: str) -> None
             assert shard_r is not None and ag_r is not None
             torch.testing.assert_close(shard_r.cpu(), rs_sum[r * 4 : (r + 1) * 4], atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(ag_r.cpu(), rs_sum, atol=2e-2, rtol=2e-2)
-        assert group.poisoned_ranks() == ()
+        assert group.read_poisoned_ranks() == ()
 
 
 @REQUIRES_MULTI_GPU
@@ -490,16 +490,16 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
             for r in range(2):
                 torch.testing.assert_close(out_bufs[r].cpu(), expected, atol=1e-2, rtol=1e-2)
 
-        assert group.poisoned_ranks() == ()
+        assert group.read_poisoned_ranks() == ()
 
         # 2. Trigger a short timeout on rank 0 only, verify poison detection, reset inside
         # torch.inference_mode(), and confirm live collective recovery on both transports.
         with torch.cuda.device(devs[0]):
             barrier(group[0], timeout_ns=1_000_000)  # 1 ms timeout with idle peer -> poisons rank 0
-        assert group.poisoned_ranks() == (0,)
+        assert group.read_poisoned_ranks() == (0,)
 
         group.reset()
-        assert group.poisoned_ranks() == ()
+        assert group.read_poisoned_ranks() == ()
 
         # Confirm healthy live collective after reset.
         x0 = torch.full((2, 512), 1.5, dtype=torch.bfloat16, device=devs[0])
@@ -525,4 +525,4 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
             rec_r = recovered[r]
             assert rec_r is not None
             torch.testing.assert_close(rec_r.cpu(), expected_rec, atol=1e-2, rtol=1e-2)
-        assert group.poisoned_ranks() == ()
+        assert group.read_poisoned_ranks() == ()

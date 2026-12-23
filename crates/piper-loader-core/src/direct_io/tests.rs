@@ -24,7 +24,7 @@ fn reads_aligned_and_unaligned_slices_with_direct_or_fallback() {
     // Aligned 4 KiB read straight into an AlignedRegion.
     let mut aligned = AlignedRegion::allocate(8192).unwrap();
     // SAFETY: `aligned` owns a live 8192-byte page-aligned allocation uniquely borrowed here.
-    let slice = unsafe { std::slice::from_raw_parts_mut(aligned.as_mut_ptr(), 8192) };
+    let slice = unsafe { std::slice::from_raw_parts_mut(aligned.as_mut_pointer(), 8192) };
     reader.read_exact_at(&fp, 4096, slice).unwrap();
     assert_eq!(slice, &data[4096..12288]);
 }
@@ -219,12 +219,12 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
         let big_off = 137usize;
         let big_len = WINDOW_BYTES + 4097;
         reads.push(ScatterRead {
-            fp: Arc::clone(&fps[0]),
+            fingerprint: Arc::clone(&fps[0]),
             layout: SliceLayout::Contiguous {
                 offset: big_off as u64,
             },
-            dst_offset: cursor,
-            len: big_len,
+            destination_offset: cursor,
+            size_bytes: big_len,
         });
         expected.extend_from_slice(&shard_data[0][big_off..big_off + big_len]);
         cursor += big_len;
@@ -235,10 +235,10 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
             // Two adjacent small slices + one duplicate source offset into distinct destinations.
             for &(off, len) in &[(73usize, 311usize), (410, 509), (73, 311)] {
                 reads.push(ScatterRead {
-                    fp: Arc::clone(&fps[s]),
+                    fingerprint: Arc::clone(&fps[s]),
                     layout: SliceLayout::Contiguous { offset: off as u64 },
-                    dst_offset: cursor,
-                    len,
+                    destination_offset: cursor,
+                    size_bytes: len,
                 });
                 expected.extend_from_slice(&shard_data[s][off..off + len]);
                 cursor += len;
@@ -247,10 +247,10 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
             let st_off = 1024usize;
             let (chunk, stride, rows) = (120usize, 256usize, 8usize);
             reads.push(ScatterRead {
-                fp: Arc::clone(&fps[s]),
-                layout: SliceLayout::strided_2d(st_off as u64, chunk, stride as u64, rows),
-                dst_offset: cursor,
-                len: chunk * rows,
+                fingerprint: Arc::clone(&fps[s]),
+                layout: SliceLayout::build_strided_2d(st_off as u64, chunk, stride as u64, rows),
+                destination_offset: cursor,
+                size_bytes: chunk * rows,
             });
             for r in 0..rows {
                 let o = st_off + r * stride;
@@ -261,10 +261,10 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
             // Gather slice.
             let gspans = [(4096u64, 211usize), (9001, 333)];
             reads.push(ScatterRead {
-                fp: Arc::clone(&fps[s]),
+                fingerprint: Arc::clone(&fps[s]),
                 layout: SliceLayout::gather(0, gspans),
-                dst_offset: cursor,
-                len: 544,
+                destination_offset: cursor,
+                size_bytes: 544,
             });
             for (o, l) in gspans {
                 expected.extend_from_slice(&shard_data[s][o as usize..o as usize + l]);
@@ -298,16 +298,16 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
             &mut dst,
             &[
                 ScatterRead {
-                    fp: Arc::clone(&fp),
+                    fingerprint: Arc::clone(&fp),
                     layout: SliceLayout::Contiguous { offset: 0 },
-                    dst_offset: 0,
-                    len: 64,
+                    destination_offset: 0,
+                    size_bytes: 64,
                 },
                 ScatterRead {
-                    fp: Arc::clone(&fp),
+                    fingerprint: Arc::clone(&fp),
                     layout: SliceLayout::Contiguous { offset: 64 },
-                    dst_offset: 32,
-                    len: 64,
+                    destination_offset: 32,
+                    size_bytes: 64,
                 },
             ],
         )
@@ -319,10 +319,10 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         .read_scatter_into(
             &mut dst,
             &[ScatterRead {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 0 },
-                dst_offset: 200,
-                len: 64,
+                destination_offset: 200,
+                size_bytes: 64,
             }],
         )
         .unwrap_err();
@@ -331,10 +331,10 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         .read_scatter_into(
             &mut dst,
             &[ScatterRead {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 0 },
-                dst_offset: usize::MAX,
-                len: 4,
+                destination_offset: usize::MAX,
+                size_bytes: 4,
             }],
         )
         .unwrap_err();
@@ -345,10 +345,10 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         .read_scatter_into(
             &mut dst,
             &[ScatterRead {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 8150 },
-                dst_offset: 0,
-                len: 64,
+                destination_offset: 0,
+                size_bytes: 64,
             }],
         )
         .unwrap_err();
@@ -359,10 +359,10 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         .read_scatter_into(
             &mut dst,
             &[ScatterRead {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 0 },
-                dst_offset: 0,
-                len: 64,
+                destination_offset: 0,
+                size_bytes: 64,
             }],
         )
         .unwrap();
@@ -375,10 +375,10 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         .read_scatter_into(
             &mut dst,
             &[ScatterRead {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 0 },
-                dst_offset: 0,
-                len: 64,
+                destination_offset: 0,
+                size_bytes: 64,
             }],
         )
         .unwrap_err();

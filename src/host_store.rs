@@ -5,7 +5,7 @@ use std::sync::Arc;
 use piper_loader_core::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
     FileTensor, HostStateMap, HostStore, HostStoreConfig, LoaderError, PackedField,
-    PackedFieldSource, StreamHandle, default_ram_budgets,
+    PackedFieldSource, StreamHandle, resolve_default_ram_budgets,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -13,7 +13,7 @@ use pyo3::types::PyDict;
 
 use crate::gpu::PyGpuRuntime;
 use crate::safetensors::PyFileTensor;
-use crate::{host_slice_mut, host_slice_ref, to_py_err, validate_host_ptr_range};
+use crate::{slice_host, slice_host_mut, to_python_error, validate_host_pointer_range};
 
 #[pyclass(name = "HostStore")]
 #[derive(Clone)]
@@ -42,16 +42,16 @@ impl PyHostStore {
         io_buffer_bytes: usize,
         direct_io: bool,
     ) -> PyResult<Self> {
-        let (def_pin, def_page) = default_ram_budgets();
-        let cfg = HostStoreConfig {
-            max_pinned_bytes: max_pinned_bytes.unwrap_or(def_pin),
-            max_pageable_bytes: max_pageable_bytes.unwrap_or(def_page),
+        let (default_pinned, default_pageable) = resolve_default_ram_budgets();
+        let config = HostStoreConfig {
+            max_pinned_bytes: max_pinned_bytes.unwrap_or(default_pinned),
+            max_pageable_bytes: max_pageable_bytes.unwrap_or(default_pageable),
             chunk_bytes,
             num_io_buffers,
             io_buffer_bytes,
             direct_io,
         };
-        let inner = HostStore::new(runtime.inner.clone(), cfg).map_err(to_py_err)?;
+        let inner = HostStore::new(runtime.inner.clone(), config).map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -65,14 +65,14 @@ impl PyHostStore {
             [only] => self
                 .inner
                 .register_entry(EntryBacking::File {
-                    fp: Arc::clone(&only.fp),
+                    fingerprint: Arc::clone(&only.fingerprint),
                     layout: only.layout.clone(),
                     nbytes,
                 })
                 .map(|id| id.0)
-                .map_err(to_py_err),
-            segs => {
-                let mut fields = Vec::with_capacity(segs.len());
+                .map_err(to_python_error),
+            segments => {
+                let mut fields = Vec::with_capacity(segments.len());
                 push_tensor_segments(&mut fields, 0, nbytes, &file_tensor.inner)?;
                 self.inner
                     .register_entry(EntryBacking::PackedRecord {
@@ -80,41 +80,46 @@ impl PyHostStore {
                         fields,
                     })
                     .map(|id| id.0)
-                    .map_err(to_py_err)
+                    .map_err(to_python_error)
             }
         }
     }
 
-    fn register_cpu_ptr(&self, py: Python<'_>, ptr: usize, size_bytes: usize) -> PyResult<u64> {
-        validate_host_ptr_range(ptr, size_bytes)?;
+    fn register_cpu_pointer(
+        &self,
+        py: Python<'_>,
+        pointer: usize,
+        size_bytes: usize,
+    ) -> PyResult<u64> {
+        validate_host_pointer_range(pointer, size_bytes)?;
         let host = self.inner.clone();
         py.detach(move || {
-            // SAFETY: `validate_host_ptr_range` checked non-null, non-wrapping, and `<= isize::MAX`;
+            // SAFETY: `validate_host_pointer_range` checked non-null, non-wrapping, and `<= isize::MAX`;
             // Python caller passes `data_ptr()` and `nbytes` of a live contiguous CPU tensor.
-            let data = unsafe { host_slice_ref(ptr, size_bytes) }.to_vec();
+            let data = unsafe { slice_host(pointer, size_bytes) }.to_vec();
             host.register_entry(EntryBacking::Memory(Arc::new(data)))
                 .map(|id| id.0)
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
     fn register_packed_record(
         &self,
         record_stride_bytes: usize,
         file_fields: Vec<(usize, PyRef<'_, PyFileTensor>)>,
-        mem_fields: Vec<(usize, Vec<u8>)>,
+        memory_fields: Vec<(usize, Vec<u8>)>,
     ) -> PyResult<u64> {
-        let mut fields = Vec::with_capacity(file_fields.len() + mem_fields.len());
-        for (record_offset, ft) in file_fields {
-            let nbytes = usize::try_from(ft.inner.nbytes).map_err(|_| {
+        let mut fields = Vec::with_capacity(file_fields.len() + memory_fields.len());
+        for (record_offset, file_tensor) in file_fields {
+            let nbytes = usize::try_from(file_tensor.inner.nbytes).map_err(|_| {
                 PyValueError::new_err("packed field nbytes exceeds addressable memory")
             })?;
             let end = record_offset
                 .checked_add(nbytes)
                 .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride_bytes"))?;
-            push_tensor_segments(&mut fields, record_offset, end, &ft.inner)?;
+            push_tensor_segments(&mut fields, record_offset, end, &file_tensor.inner)?;
         }
-        for (record_offset, data) in mem_fields {
+        for (record_offset, data) in memory_fields {
             let nbytes = data.len();
             fields.push(PackedField {
                 record_offset,
@@ -128,21 +133,21 @@ impl PyHostStore {
                 fields,
             })
             .map(|id| id.0)
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
     fn unregister_entry(&self, py: Python<'_>, entry_id: u64) -> PyResult<()> {
         let host = self.inner.clone();
         py.detach(move || host.unregister_entry(EntryId(entry_id)))
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, dst_gpu_ptrs, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
         entry_ids: Vec<u64>,
-        dst_gpu_ptrs: Vec<usize>,
+        destination_gpu_pointers: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
     ) -> PyResult<u64> {
@@ -151,9 +156,14 @@ impl PyHostStore {
         // SAFETY: Python caller passes live destination GPU allocations of sufficient size
         // for each entry in `ids` and a valid stream handle belonging to `device_id`.
         py.detach(move || unsafe {
-            host.transfer_batch_to_gpu(&ids, &dst_gpu_ptrs, StreamHandle(stream), device_id)
+            host.transfer_batch_to_gpu(
+                &ids,
+                &destination_gpu_pointers,
+                StreamHandle(stream),
+                device_id,
+            )
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
     fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
@@ -168,64 +178,72 @@ impl PyHostStore {
         py.detach(move || host.reserve_pinned_for(&ids));
     }
 
-    fn entry_bytes(&self, entry_id: u64) -> PyResult<usize> {
-        self.inner.entry_bytes(EntryId(entry_id)).map_err(to_py_err)
+    fn get_entry_bytes(&self, entry_id: u64) -> PyResult<usize> {
+        self.inner
+            .get_entry_bytes(EntryId(entry_id))
+            .map_err(to_python_error)
     }
 
     fn read_cpu_region(
         &self,
         py: Python<'_>,
         entry_ids: Vec<u64>,
-        dst_offsets: Vec<usize>,
-        dst_ptr: usize,
-        dst_bytes: usize,
+        destination_offsets: Vec<usize>,
+        destination_pointer: usize,
+        destination_bytes: usize,
     ) -> PyResult<()> {
-        let targets = zip_entry_targets(entry_ids, dst_offsets)?;
-        validate_host_ptr_range(dst_ptr, dst_bytes)?;
+        let targets = build_entry_targets(entry_ids, destination_offsets)?;
+        validate_host_pointer_range(destination_pointer, destination_bytes)?;
         let host = self.inner.clone();
         py.detach(move || {
             // SAFETY: Caller passes a valid, initialized, exclusively writable contiguous
-            // CPU buffer of `dst_bytes <= isize::MAX` kept alive across this synchronous
+            // CPU buffer of `destination_bytes <= isize::MAX` kept alive across this synchronous
             // call, and `read_cpu_region` validates every target bound and disjointness.
-            let dst = unsafe { host_slice_mut(dst_ptr, dst_bytes) };
-            host.read_cpu_region(dst, &targets)
+            let destination = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
+            host.read_cpu_region(destination, &targets)
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (entry_ids, dst_offsets, dst_gpu_ptr, dst_bytes, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, destination_offsets, destination_gpu_pointer, destination_bytes, stream, device_id = None))]
     fn transfer_region_to_gpu(
         &self,
         py: Python<'_>,
         entry_ids: Vec<u64>,
-        dst_offsets: Vec<usize>,
-        dst_gpu_ptr: usize,
-        dst_bytes: usize,
+        destination_offsets: Vec<usize>,
+        destination_gpu_pointer: usize,
+        destination_bytes: usize,
         stream: usize,
         device_id: Option<i32>,
     ) -> PyResult<u64> {
-        let targets = zip_entry_targets(entry_ids, dst_offsets)?;
+        let targets = build_entry_targets(entry_ids, destination_offsets)?;
         let host = self.inner.clone();
-        // SAFETY: Python caller passes a live contiguous destination GPU region `[dst_gpu_ptr, dst_gpu_ptr + dst_bytes)`
-        // and a valid stream handle on `device_id`; `transfer_region_to_gpu` validates target bounds and disjointness.
+        // SAFETY: Python caller passes a live contiguous destination GPU region
+        // `[destination_gpu_pointer, destination_gpu_pointer + destination_bytes)` and a valid
+        // stream handle on `device_id`; `transfer_region_to_gpu` validates bounds and disjointness.
         py.detach(move || unsafe {
             host.transfer_region_to_gpu(
-                dst_gpu_ptr,
-                dst_bytes,
+                destination_gpu_pointer,
+                destination_bytes,
                 &targets,
                 StreamHandle(stream),
                 device_id,
             )
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
     #[pyo3(signature = (ticket, device_id = None))]
-    fn sync_ticket(&self, py: Python<'_>, ticket: u64, device_id: Option<i32>) -> PyResult<()> {
+    fn synchronize_ticket(
+        &self,
+        py: Python<'_>,
+        ticket: u64,
+        device_id: Option<i32>,
+    ) -> PyResult<()> {
         let host = self.inner.clone();
-        py.detach(move || host.sync_ticket(ticket, device_id))
-            .map_err(to_py_err)
+        py.detach(move || host.synchronize_ticket(ticket, device_id))
+            .map_err(to_python_error)
     }
 
     fn set_budgets(
@@ -236,34 +254,36 @@ impl PyHostStore {
     ) -> PyResult<()> {
         let host = self.inner.clone();
         py.detach(move || host.set_budgets(max_pinned_bytes, max_pageable_bytes))
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
     fn clear_idle(&self, py: Python<'_>) -> PyResult<()> {
         let host = self.inner.clone();
-        py.detach(move || host.clear_idle()).map_err(to_py_err)
+        py.detach(move || host.clear_idle())
+            .map_err(to_python_error)
     }
 
+    #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let st = self.inner.stats();
-        let d = PyDict::new(py);
-        d.set_item("pinned_used_bytes", st.pinned_used_bytes)?;
-        d.set_item("pinned_reserved_bytes", st.pinned_reserved_bytes)?;
-        d.set_item("pageable_used_bytes", st.pageable_used_bytes)?;
-        d.set_item("pageable_reserved_bytes", st.pageable_reserved_bytes)?;
-        d.set_item("state_used_bytes", st.state_used_bytes)?;
-        d.set_item("io_buffer_reserved_bytes", st.io_buffer_reserved_bytes)?;
-        d.set_item("max_pinned_bytes", st.max_pinned_bytes)?;
-        d.set_item("max_pageable_bytes", st.max_pageable_bytes)?;
-        d.set_item("num_pinned_entries", st.num_pinned_entries)?;
-        d.set_item("num_pageable_entries", st.num_pageable_entries)?;
-        d.set_item("num_state_entries", st.num_state_entries)?;
-        d.set_item("pinned_hits", st.pinned_hits)?;
-        d.set_item("pageable_hits", st.pageable_hits)?;
-        d.set_item("disk_reads", st.disk_reads)?;
-        d.set_item("promotions", st.promotions)?;
-        d.set_item("demotions", st.demotions)?;
-        Ok(d)
+        let stats = self.inner.stats();
+        let dict = PyDict::new(py);
+        dict.set_item("pinned_used_bytes", stats.pinned_used_bytes)?;
+        dict.set_item("pinned_reserved_bytes", stats.pinned_reserved_bytes)?;
+        dict.set_item("pageable_used_bytes", stats.pageable_used_bytes)?;
+        dict.set_item("pageable_reserved_bytes", stats.pageable_reserved_bytes)?;
+        dict.set_item("state_used_bytes", stats.state_used_bytes)?;
+        dict.set_item("io_buffer_reserved_bytes", stats.io_buffer_reserved_bytes)?;
+        dict.set_item("max_pinned_bytes", stats.max_pinned_bytes)?;
+        dict.set_item("max_pageable_bytes", stats.max_pageable_bytes)?;
+        dict.set_item("num_pinned_entries", stats.num_pinned_entries)?;
+        dict.set_item("num_pageable_entries", stats.num_pageable_entries)?;
+        dict.set_item("num_state_entries", stats.num_state_entries)?;
+        dict.set_item("pinned_hits", stats.pinned_hits)?;
+        dict.set_item("pageable_hits", stats.pageable_hits)?;
+        dict.set_item("disk_reads", stats.disk_reads)?;
+        dict.set_item("promotions", stats.promotions)?;
+        dict.set_item("demotions", stats.demotions)?;
+        Ok(dict)
     }
 }
 
@@ -279,7 +299,7 @@ impl PyHostStateMap {
     #[new]
     fn new(store: &PyHostStore, max_entries: usize, entry_bytes: usize) -> PyResult<Self> {
         let inner = HostStateMap::new(Arc::clone(&store.inner), max_entries, entry_bytes)
-            .map_err(to_py_err)?;
+            .map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -305,7 +325,7 @@ impl PyHostStateMap {
         self.inner.ram_bytes()
     }
 
-    fn live_ids(&self) -> Vec<usize> {
+    fn list_live_ids(&self) -> Vec<usize> {
         self.inner.live_ids()
     }
 
@@ -314,59 +334,73 @@ impl PyHostStateMap {
         py.detach(move || map.set_pinned_reservation(num_entries));
     }
 
-    #[pyo3(signature = (ids, ptr, src_bytes, cooled = false))]
-    fn put_batch_ptr(
+    #[pyo3(signature = (ids, pointer, source_bytes, cooled = false))]
+    fn put_batch_pointer(
         &self,
         py: Python<'_>,
         ids: Vec<usize>,
-        ptr: usize,
-        src_bytes: usize,
+        pointer: usize,
+        source_bytes: usize,
         cooled: bool,
     ) -> PyResult<Vec<usize>> {
         let entry_bytes = self.inner.entry_bytes();
-        validate_state_batch(entry_bytes, ids.len(), ptr, src_bytes, "put_batch_ptr")?;
+        validate_state_batch(
+            entry_bytes,
+            ids.len(),
+            pointer,
+            source_bytes,
+            "put_batch_pointer",
+        )?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<usize>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
-            let buf = unsafe { host_slice_ref(ptr, src_bytes) };
+            let buffer = unsafe { slice_host(pointer, source_bytes) };
             let mut newly_inserted = Vec::new();
-            for (idx, entry_id) in ids.into_iter().enumerate() {
-                let off = idx * entry_bytes;
-                match map.put_bytes(entry_id, &buf[off..off + entry_bytes], cooled) {
+            for (index, entry_id) in ids.into_iter().enumerate() {
+                let offset = index * entry_bytes;
+                match map.put_bytes(entry_id, &buffer[offset..offset + entry_bytes], cooled) {
                     Ok(true) => newly_inserted.push(entry_id),
                     Ok(false) => {}
-                    Err(err) => {
+                    Err(error) => {
                         map.delete(&newly_inserted);
-                        return Err(err);
+                        return Err(error);
                     }
                 }
             }
             Ok(newly_inserted)
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
-    fn read_batch_ptr(
+    fn read_batch_pointer(
         &self,
         py: Python<'_>,
         ids: Vec<usize>,
-        dst_ptr: usize,
-        dst_bytes: usize,
+        destination_pointer: usize,
+        destination_bytes: usize,
     ) -> PyResult<Vec<bool>> {
         let entry_bytes = self.inner.entry_bytes();
-        validate_state_batch(entry_bytes, ids.len(), dst_ptr, dst_bytes, "read_batch_ptr")?;
+        validate_state_batch(
+            entry_bytes,
+            ids.len(),
+            destination_pointer,
+            destination_bytes,
+            "read_batch_pointer",
+        )?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<bool>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
-            let buf = unsafe { host_slice_mut(dst_ptr, dst_bytes) };
+            let buffer = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
             let mut present = Vec::with_capacity(ids.len());
-            for (idx, entry_id) in ids.into_iter().enumerate() {
-                let off = idx * entry_bytes;
-                present.push(map.read_bytes_into(entry_id, &mut buf[off..off + entry_bytes])?);
+            for (index, entry_id) in ids.into_iter().enumerate() {
+                let offset = index * entry_bytes;
+                present.push(
+                    map.read_bytes_into(entry_id, &mut buffer[offset..offset + entry_bytes])?,
+                );
             }
             Ok(present)
         })
-        .map_err(to_py_err)
+        .map_err(to_python_error)
     }
 
     fn delete(&self, py: Python<'_>, ids: Vec<usize>) {
@@ -392,22 +426,22 @@ fn push_tensor_segments(
     tensor: &FileTensor,
 ) -> PyResult<()> {
     let mut cursor = start_offset;
-    for seg in tensor.segments.iter() {
-        let seg_bytes = usize::try_from(seg.nbytes)
+    for segment in tensor.segments.iter() {
+        let segment_bytes = usize::try_from(segment.nbytes)
             .map_err(|_| PyValueError::new_err("file tensor nbytes exceeds addressable memory"))?;
         let next = cursor
-            .checked_add(seg_bytes)
+            .checked_add(segment_bytes)
             .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
         if next > limit_offset {
             return Err(PyValueError::new_err("packed segment exceeds field nbytes"));
         }
         fields.push(PackedField {
             record_offset: cursor,
-            nbytes: seg_bytes,
+            nbytes: segment_bytes,
             source: PackedFieldSource::File {
-                fp: Arc::clone(&seg.fp),
-                layout: seg.layout.clone(),
-                nbytes: seg_bytes,
+                fingerprint: Arc::clone(&segment.fingerprint),
+                layout: segment.layout.clone(),
+                nbytes: segment_bytes,
             },
         });
         cursor = next;
@@ -415,36 +449,36 @@ fn push_tensor_segments(
     Ok(())
 }
 
-fn zip_entry_targets(
+fn build_entry_targets(
     entry_ids: Vec<u64>,
-    dst_offsets: Vec<usize>,
+    destination_offsets: Vec<usize>,
 ) -> PyResult<Vec<(EntryId, usize)>> {
-    if entry_ids.len() != dst_offsets.len() {
+    if entry_ids.len() != destination_offsets.len() {
         return Err(PyValueError::new_err(
-            "entry_ids and dst_offsets must have the same length",
+            "entry_ids and destination_offsets must have the same length",
         ));
     }
     Ok(entry_ids
         .into_iter()
-        .zip(dst_offsets)
-        .map(|(eid, off)| (EntryId(eid), off))
+        .zip(destination_offsets)
+        .map(|(entry_id, offset)| (EntryId(entry_id), offset))
         .collect())
 }
 
 fn validate_state_batch(
     entry_bytes: usize,
     num_entries: usize,
-    ptr: usize,
+    pointer: usize,
     size_bytes: usize,
-    op: &str,
+    operation: &str,
 ) -> PyResult<()> {
     let expected = num_entries
         .checked_mul(entry_bytes)
         .ok_or_else(|| PyValueError::new_err("batch byte length overflow"))?;
     if size_bytes != expected {
         return Err(PyValueError::new_err(format!(
-            "{op} size_bytes ({size_bytes}) != len(ids) * entry_bytes ({expected})"
+            "{operation} size_bytes ({size_bytes}) != len(ids) * entry_bytes ({expected})"
         )));
     }
-    validate_host_ptr_range(ptr, size_bytes)
+    validate_host_pointer_range(pointer, size_bytes)
 }

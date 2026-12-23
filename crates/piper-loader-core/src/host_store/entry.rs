@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use crate::direct_io::check_disjoint_ranges;
+use crate::direct_io::validate_disjoint_ranges;
 use crate::error::{LoaderError, Result};
-use crate::host_memory::default_ram_budgets;
+use crate::host_memory::resolve_default_ram_budgets;
 use crate::safetensors::{FileFingerprint, SliceLayout};
 
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
@@ -20,16 +20,16 @@ pub struct EntryId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CpuReadRange {
     pub(super) id: EntryId,
-    pub(super) src_offset: usize,
-    pub(super) dst_offset: usize,
-    pub(super) len: usize,
+    pub(super) source_offset: usize,
+    pub(super) destination_offset: usize,
+    pub(super) size_bytes: usize,
 }
 
 /// One source field inside a contiguous 1-DMA packed record.
 #[derive(Debug, Clone)]
 pub enum PackedFieldSource {
     File {
-        fp: Arc<FileFingerprint>,
+        fingerprint: Arc<FileFingerprint>,
         layout: SliceLayout,
         nbytes: usize,
     },
@@ -48,7 +48,7 @@ pub struct PackedField {
 #[derive(Debug, Clone)]
 pub enum EntryBacking {
     File {
-        fp: Arc<FileFingerprint>,
+        fingerprint: Arc<FileFingerprint>,
         layout: SliceLayout,
         nbytes: usize,
     },
@@ -68,7 +68,7 @@ impl EntryBacking {
     pub fn nbytes(&self) -> usize {
         match self {
             Self::File { nbytes, .. } | Self::State { nbytes } => *nbytes,
-            Self::Memory(v) => v.len(),
+            Self::Memory(bytes) => bytes.len(),
             Self::PackedRecord {
                 record_stride_bytes,
                 ..
@@ -93,7 +93,7 @@ impl EntryBacking {
 pub(super) struct RegisteredEntry {
     pub(super) backing: EntryBacking,
     pub(super) packed_full_tight_cover: bool,
-    pub(super) freq: u8,
+    pub(super) frequency: u8,
     /// Owning `HostStateMap` reservation ID (`0` for weights and standalone state entries).
     pub(super) state_owner: u64,
 }
@@ -123,16 +123,16 @@ impl RegisteredEntry {
         Ok(Self {
             backing,
             packed_full_tight_cover,
-            freq: 0,
+            frequency: 0,
             state_owner: 0,
         })
     }
 
-    pub(super) fn new_state(nbytes: usize, freq: u8, state_owner: u64) -> Self {
+    pub(super) fn create_state(nbytes: usize, frequency: u8, state_owner: u64) -> Self {
         Self {
             backing: EntryBacking::State { nbytes },
             packed_full_tight_cover: false,
-            freq,
+            frequency,
             state_owner,
         }
     }
@@ -166,7 +166,7 @@ pub struct HostStoreConfig {
 
 impl Default for HostStoreConfig {
     fn default() -> Self {
-        let (pinned, pageable) = default_ram_budgets();
+        let (pinned, pageable) = resolve_default_ram_budgets();
         Self {
             max_pinned_bytes: pinned,
             max_pageable_bytes: pageable,
@@ -199,50 +199,53 @@ pub struct HostStoreStats {
     pub demotions: u64,
 }
 
-pub(super) fn packed_field_actual_len(field: &PackedField) -> usize {
+pub(super) fn get_packed_field_bytes(field: &PackedField) -> usize {
     match &field.source {
         PackedFieldSource::File { nbytes, .. } => *nbytes,
-        PackedFieldSource::Memory(src) => src.len(),
+        PackedFieldSource::Memory(source) => source.len(),
     }
 }
 
 /// Validate all `PackedField` ranges against `record_stride_bytes` and reject overlaps.
 /// Returns `true` iff sorted disjoint fields tightly cover `[0..record_stride_bytes)` with no gaps.
 fn validate_packed_fields(record_stride_bytes: usize, fields: &[PackedField]) -> Result<bool> {
-    let (mut prev_end, mut sorted_disjoint, mut full_tight_cover) = (0usize, true, true);
-    for f in fields {
-        let end = f.record_offset.checked_add(f.nbytes).ok_or_else(|| {
-            LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
-        })?;
+    let (mut previous_end, mut sorted_disjoint, mut full_tight_cover) = (0usize, true, true);
+    for field in fields {
+        let end = field
+            .record_offset
+            .checked_add(field.nbytes)
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("packed field offset + nbytes overflowed".into())
+            })?;
         if end > record_stride_bytes {
             return Err(LoaderError::InvalidArgument(format!(
                 "packed field range [{}..{end}) exceeds record_stride_bytes {record_stride_bytes}",
-                f.record_offset
+                field.record_offset
             )));
         }
-        let actual = packed_field_actual_len(f);
-        if actual > f.nbytes {
+        let actual = get_packed_field_bytes(field);
+        if actual > field.nbytes {
             return Err(LoaderError::InvalidArgument(format!(
                 "packed field {actual}B exceeds field {}B",
-                f.nbytes
+                field.nbytes
             )));
         }
-        if f.record_offset < prev_end {
+        if field.record_offset < previous_end {
             sorted_disjoint = false;
         }
-        full_tight_cover &= f.record_offset == prev_end && actual == f.nbytes;
-        prev_end = prev_end.max(end);
+        full_tight_cover &= field.record_offset == previous_end && actual == field.nbytes;
+        previous_end = previous_end.max(end);
     }
-    full_tight_cover &= sorted_disjoint && prev_end == record_stride_bytes;
+    full_tight_cover &= sorted_disjoint && previous_end == record_stride_bytes;
     if !sorted_disjoint {
         let mut ranges: Vec<(usize, usize)> = fields
             .iter()
-            .filter_map(|f| {
-                let actual = packed_field_actual_len(f);
-                (actual > 0).then_some((f.record_offset, f.record_offset + actual))
+            .filter_map(|field| {
+                let actual = get_packed_field_bytes(field);
+                (actual > 0).then_some((field.record_offset, field.record_offset + actual))
             })
             .collect();
-        check_disjoint_ranges(&mut ranges, "packed record fields")?;
+        validate_disjoint_ranges(&mut ranges, "packed record fields")?;
     }
     Ok(full_tight_cover)
 }

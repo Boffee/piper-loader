@@ -8,14 +8,14 @@ use piper_loader_core::{FileTensor, SafetensorsIndex, SliceLayout};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::to_py_err;
+use crate::to_python_error;
 
-type FileIdTuple = (u64, u64, u64, i128);
+type FileIdentityTuple = (u64, u64, u64, i128);
 
 #[pyclass(name = "FileTensorIdentity", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PyFileTensorIdentity {
-    entries: Vec<(FileIdTuple, SliceLayout, u64)>,
+    entries: Vec<(FileIdentityTuple, SliceLayout, u64)>,
 }
 
 #[pyclass(name = "FileTensor", frozen, eq, hash)]
@@ -48,7 +48,7 @@ impl PyFileTensor {
 
     #[getter]
     fn dtype(&self) -> &'static str {
-        self.inner.dtype.torch_name()
+        self.inner.dtype.to_torch_name()
     }
 
     #[getter]
@@ -61,27 +61,29 @@ impl PyFileTensor {
         self.inner.shape.len()
     }
 
-    fn numel(&self) -> usize {
+    #[getter]
+    fn num_elements(&self) -> usize {
         self.inner.numel()
     }
 
     /// Canonical segment-level identity for deduplicating file tensors across indices/files.
+    #[getter]
     fn identity(&self) -> PyFileTensorIdentity {
         PyFileTensorIdentity {
             entries: self
                 .inner
                 .segments
                 .iter()
-                .map(|seg| {
+                .map(|segment| {
                     (
                         (
-                            seg.fp.identity_hi,
-                            seg.fp.identity_lo,
-                            seg.fp.len,
-                            seg.fp.modified_ns,
+                            segment.fingerprint.identity_high,
+                            segment.fingerprint.identity_low,
+                            segment.fingerprint.size_bytes,
+                            segment.fingerprint.modified_nanoseconds,
                         ),
-                        seg.layout.clone(),
-                        seg.nbytes,
+                        segment.layout.clone(),
+                        segment.nbytes,
                     )
                 })
                 .collect(),
@@ -91,10 +93,10 @@ impl PyFileTensor {
     #[staticmethod]
     #[pyo3(signature = (parts, dim = 0))]
     fn cat(parts: Vec<PyRef<'_, PyFileTensor>>, dim: isize) -> PyResult<Self> {
-        let refs: Vec<&FileTensor> = parts.iter().map(|t| &t.inner).collect();
+        let refs: Vec<&FileTensor> = parts.iter().map(|tensor| &tensor.inner).collect();
         FileTensor::cat(&refs, dim)
             .map(|inner| Self { inner })
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
     #[pyo3(signature = (max_bytes = None))]
@@ -103,10 +105,10 @@ impl PyFileTensor {
         py: Python<'py>,
         max_bytes: Option<u64>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let sl = self.inner.clone();
+        let slice = self.inner.clone();
         let data = py
-            .detach(move || sl.read_bytes_bounded(max_bytes))
-            .map_err(to_py_err)?;
+            .detach(move || slice.read_bytes_limited(max_bytes))
+            .map_err(to_python_error)?;
         Ok(PyBytes::new(py, &data))
     }
 
@@ -114,32 +116,32 @@ impl PyFileTensor {
         self.inner
             .reshape(&shape)
             .map(|inner| Self { inner })
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
     fn narrow(&self, dim: isize, start: usize, length: usize) -> PyResult<Self> {
         self.inner
             .narrow(dim, start, length)
             .map(|inner| Self { inner })
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
     #[pyo3(signature = (sizes, dim = 0))]
     fn split(&self, sizes: Vec<usize>, dim: isize) -> PyResult<Vec<Self>> {
         self.inner
             .split(&sizes, dim)
-            .map(|v| v.into_iter().map(|inner| Self { inner }).collect())
-            .map_err(to_py_err)
+            .map(|parts| parts.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(to_python_error)
     }
 
-    fn slice_contiguous_elems(&self, offset: usize, shape: Vec<usize>) -> PyResult<Self> {
+    fn slice_contiguous_elements(&self, offset: usize, shape: Vec<usize>) -> PyResult<Self> {
         self.inner
-            .slice_contiguous_elems(offset, shape)
+            .slice_contiguous_elements(offset, shape)
             .map(|inner| Self { inner })
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
-    fn slice_strided_elems(
+    fn slice_strided_elements(
         &self,
         offset: usize,
         chunk: usize,
@@ -148,21 +150,21 @@ impl PyFileTensor {
         shape: Vec<usize>,
     ) -> PyResult<Self> {
         self.inner
-            .slice_strided_elems(offset, chunk, stride, num_chunks, shape)
+            .slice_strided_elements(offset, chunk, stride, num_chunks, shape)
             .map(|inner| Self { inner })
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 
-    fn slice_gather_elems(
+    fn slice_gather_elements(
         &self,
         offsets: Vec<i64>,
         lengths: Vec<i64>,
         shape: Vec<usize>,
     ) -> PyResult<Self> {
         self.inner
-            .slice_gather_elems(&offsets, &lengths, shape)
+            .slice_gather_elements(&offsets, &lengths, shape)
             .map(|inner| Self { inner })
-            .map_err(to_py_err)
+            .map_err(to_python_error)
     }
 }
 
@@ -176,10 +178,10 @@ impl PySafetensorsIndex {
     #[staticmethod]
     #[pyo3(signature = (path, allow_external_symlinks = true))]
     fn open(py: Python<'_>, path: &str, allow_external_symlinks: bool) -> PyResult<Self> {
-        let p = path.to_owned();
+        let owned_path = path.to_owned();
         let inner = py
-            .detach(move || SafetensorsIndex::open(p, allow_external_symlinks))
-            .map_err(to_py_err)?;
+            .detach(move || SafetensorsIndex::open(owned_path, allow_external_symlinks))
+            .map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -189,20 +191,22 @@ impl PySafetensorsIndex {
         self.inner.len()
     }
 
-    fn keys(&self) -> Vec<String> {
+    fn list_keys(&self) -> Vec<String> {
         self.inner.keys().map(str::to_owned).collect()
     }
 
+    #[getter]
     fn metadata(&self) -> BTreeMap<String, String> {
         self.inner.metadata().clone()
     }
 
+    #[getter]
     fn shard_metadata(&self) -> Vec<(PathBuf, BTreeMap<String, String>)> {
         self.inner
             .files()
             .iter()
             .zip(self.inner.shard_metadata())
-            .map(|(fp, meta)| (fp.path.clone(), meta.clone()))
+            .map(|(fingerprint, metadata)| (fingerprint.path.clone(), metadata.clone()))
             .collect()
     }
 

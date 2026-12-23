@@ -38,40 +38,42 @@ class _TargetContribution:
 def _validate_strength_path(path: str) -> None:
     if path == "":
         return
-    if any(not seg or seg.strip() != seg for seg in path.split(".")):
+    if any(not segment or segment.strip() != segment for segment in path.split(".")):
         raise ValueError(f"Invalid adapter strength path: {path!r}")
 
 
-def resolve_path_strength(param_name: str, strength: AdapterStrength) -> float:
-    """Resolve effective strength for `param_name` via longest `.`-segment prefix match."""
+def resolve_path_strength(parameter_name: str, strength: AdapterStrength) -> float:
+    """Resolve effective strength for `parameter_name` via longest `.`-segment prefix match."""
     if not isinstance(strength, Mapping):
         return require_finite_float(strength, "Adapter strength")
-    best_len = -1
-    best_val = 0.0
-    for prefix, raw_val in strength.items():
+    best_length = -1
+    best_value = 0.0
+    for prefix, raw_value in strength.items():
         _validate_strength_path(prefix)
-        fval = require_finite_float(raw_val, "Adapter strength")
+        parsed = require_finite_float(raw_value, "Adapter strength")
         if prefix == "":
-            if best_len < 0:
-                best_len = 0
-                best_val = fval
-        elif param_name == prefix or param_name.startswith(prefix + "."):
-            seg_len = len(prefix)
-            if seg_len > best_len:
-                best_len = seg_len
-                best_val = fval
-    return best_val
+            if best_length < 0:
+                best_length = 0
+                best_value = parsed
+        elif parameter_name == prefix or parameter_name.startswith(prefix + "."):
+            prefix_length = len(prefix)
+            if prefix_length > best_length:
+                best_length = prefix_length
+                best_value = parsed
+    return best_value
 
 
-def _read_scalar_float(src: WeightSource) -> float:
-    shape = tuple(src.shape)
+def _read_scalar_float(source: WeightSource) -> float:
+    shape = tuple(source.shape)
     if math.prod(shape) != 1:
         raise ValueError(f"LoRA .alpha must be a 1-element scalar; got shape {shape}.")
-    t = src.read_cpu(max_bytes=_MAX_SCALAR_BYTES) if isinstance(src, FileTensor) else src
-    val = float(t.item())
-    if not math.isfinite(val):
-        raise ValueError(f"LoRA .alpha must be finite; got {val!r}.")
-    return val
+    tensor = (
+        source.read_cpu(max_bytes=_MAX_SCALAR_BYTES) if isinstance(source, FileTensor) else source
+    )
+    value = float(tensor.item())
+    if not math.isfinite(value):
+        raise ValueError(f"LoRA .alpha must be finite; got {value!r}.")
+    return value
 
 
 def _parse_deltas(
@@ -90,25 +92,25 @@ def _parse_deltas(
         return lora_a_map, lora_b_map, alpha_map, delta_map
     if not isinstance(deltas, Mapping):
         raise TypeError(f"deltas must be a Mapping or None; got {type(deltas).__name__}.")
-    for key, val in deltas.items():
+    for key, value in deltas.items():
         if not isinstance(key, str) or not key:
             raise ValueError(f"Adapter delta keys must be non-empty strings; got {key!r}.")
-        if isinstance(val, (QuantizedWeightSpec, QuantizedWeight)):
+        if isinstance(value, (QuantizedWeightSpec, QuantizedWeight)):
             raise ValueError(
                 f"Additive adapter entry {key!r} cannot be quantized; pass quantized weights via values=."
             )
-        if not isinstance(val, (FileTensor, torch.Tensor)):
+        if not isinstance(value, (FileTensor, torch.Tensor)):
             raise TypeError(
-                f"Adapter delta {key!r} must be a Tensor or FileTensor; got {type(val).__name__}."
+                f"Adapter delta {key!r} must be a Tensor or FileTensor; got {type(value).__name__}."
             )
         if key.endswith(_LORA_A_SUFFIX):
-            lora_a_map[key[: -len(_LORA_A_SUFFIX)] + ".weight"] = val
+            lora_a_map[key[: -len(_LORA_A_SUFFIX)] + ".weight"] = value
         elif key.endswith(_LORA_B_SUFFIX):
-            lora_b_map[key[: -len(_LORA_B_SUFFIX)] + ".weight"] = val
+            lora_b_map[key[: -len(_LORA_B_SUFFIX)] + ".weight"] = value
         elif key.endswith(_ALPHA_SUFFIX):
-            alpha_map[key[: -len(_ALPHA_SUFFIX)] + ".weight"] = val
+            alpha_map[key[: -len(_ALPHA_SUFFIX)] + ".weight"] = value
         else:
-            delta_map[key] = val
+            delta_map[key] = value
     return lora_a_map, lora_b_map, alpha_map, delta_map
 
 
@@ -121,7 +123,7 @@ def _parse_values(
         return value_map
     if not isinstance(values, Mapping):
         raise TypeError(f"values must be a Mapping or None; got {type(values).__name__}.")
-    for key, val in values.items():
+    for key, value in values.items():
         if not isinstance(key, str) or not key:
             raise ValueError(f"Adapter value keys must be non-empty strings; got {key!r}.")
         if key.endswith(_LORA_SUFFIXES):
@@ -130,14 +132,14 @@ def _parse_values(
             )
         if key in delta_map:
             raise ValueError(f"Adapter target {key!r} cannot appear in both deltas and values.")
-        if isinstance(val, QuantizedWeight):
-            value_map[key] = QuantizedWeightSpec.from_weight(val)
-        elif isinstance(val, (FileTensor, QuantizedWeightSpec, torch.Tensor)):
-            value_map[key] = val
+        if isinstance(value, QuantizedWeight):
+            value_map[key] = QuantizedWeightSpec.from_weight(value)
+        elif isinstance(value, (FileTensor, QuantizedWeightSpec, torch.Tensor)):
+            value_map[key] = value
         else:
             raise TypeError(
                 f"Adapter value {key!r} must be a Tensor, FileTensor, or QuantizedWeightSpec; "
-                f"got {type(val).__name__}."
+                f"got {type(value).__name__}."
             )
     return value_map
 
@@ -171,23 +173,23 @@ class Adapter:
         for target_name in sorted(all_lora_targets | set(delta_map) | set(value_map)):
             lora_pair: _LoRAPair | None = None
             if target_name in all_lora_targets:
-                a = lora_a_map.get(target_name)
-                b = lora_b_map.get(target_name)
-                if a is None or b is None:
+                lora_a = lora_a_map.get(target_name)
+                lora_b = lora_b_map.get(target_name)
+                if lora_a is None or lora_b is None:
                     raise ValueError(
                         f"Incomplete LoRA pair for {target_name!r}: requires both lora_A and lora_B."
                     )
-                sa, sb = tuple(a.shape), tuple(b.shape)
-                if len(sa) != 2 or len(sb) != 2 or sa[0] != sb[1] or sa[0] == 0:
+                shape_a, shape_b = tuple(lora_a.shape), tuple(lora_b.shape)
+                if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1] or shape_a[0] == 0:
                     raise ValueError(
-                        f"Incompatible LoRA shapes for {target_name!r}: A={sa}, B={sb}."
+                        f"Incompatible LoRA shapes for {target_name!r}: A={shape_a}, B={shape_b}."
                     )
                 scale = (
-                    _read_scalar_float(alpha_map[target_name]) / sa[0]
+                    _read_scalar_float(alpha_map[target_name]) / shape_a[0]
                     if target_name in alpha_map
                     else 1.0
                 )
-                lora_pair = _LoRAPair(lora_a=a, lora_b=b, scale=scale)
+                lora_pair = _LoRAPair(lora_a=lora_a, lora_b=lora_b, scale=scale)
             targets[target_name] = _TargetContribution(
                 lora=lora_pair,
                 delta=delta_map.get(target_name),

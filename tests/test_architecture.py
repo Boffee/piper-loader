@@ -286,7 +286,7 @@ def test_public_api_signatures_are_self_contained() -> None:
     ("cls", "expected_factory"),
     [
         (piper_loader.FileTensor, "SafetensorsIndex"),
-        (piper_loader.GpuRuntime, "GpuRuntime.auto"),
+        (piper_loader.GpuRuntime, "GpuRuntime.create_auto"),
         (piper_loader.SafetensorsIndex, "SafetensorsIndex.open"),
     ],
 )

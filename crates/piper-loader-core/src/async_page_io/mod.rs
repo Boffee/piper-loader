@@ -15,29 +15,31 @@ use linux_uring::PlatformAsyncReader;
 use windows_iocp::PlatformAsyncReader;
 
 use crate::direct_io::{
-    DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, check_disjoint_ranges,
-    open_file_maybe_direct, pread_direct_some, pread_exact,
+    DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, open_file_maybe_direct,
+    read_direct_some, read_positional_exact, validate_disjoint_ranges,
 };
 use crate::error::{LoaderError, Result};
-use crate::host_memory::os_page_size;
-use crate::io_pool::{IoPool, SendMutPtr, WorkerScratch};
+use crate::host_memory::get_os_page_size;
+use crate::io_pool::{IoPool, SendMutPointer, WorkerScratch};
 use crate::safetensors::FileFingerprint;
 
 /// Maximum byte length of one coalesced fixed-slot async `O_DIRECT` / overlapped read.
-const MAX_ASYNC_OP_BYTES: usize = 16 * 1024;
+const MAX_ASYNC_OPERATION_BYTES: usize = 16 * 1024;
 #[cfg(any(target_os = "linux", windows))]
 const ASYNC_QUEUE_DEPTH: usize = 128;
 
 #[inline]
-fn align_up_u64(value: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
-    value.checked_add(align - 1).map(|v| v & !(align - 1))
+fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
+    debug_assert!(alignment.is_power_of_two());
+    value
+        .checked_add(alignment - 1)
+        .map(|rounded| rounded & !(alignment - 1))
 }
 
 /// One opened shard file held for the lifetime of a `RowStore`, with
 /// lazy buffered fallback if `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` fails at runtime.
 pub(crate) struct OpenedShardFile {
-    pub(crate) fp: FileFingerprint,
+    pub(crate) fingerprint: FileFingerprint,
     pub(crate) primary: File,
     pub(crate) primary_is_direct: AtomicBool,
     pub(crate) fallback: OnceLock<File>,
@@ -45,14 +47,14 @@ pub(crate) struct OpenedShardFile {
 }
 
 impl OpenedShardFile {
-    pub(crate) fn open(fp: FileFingerprint, direct_io: bool) -> Result<Self> {
-        let (file, is_direct) = open_file_maybe_direct(&fp.path, direct_io)?;
-        fp.verify_open_file(&file)?;
+    pub(crate) fn open(fingerprint: FileFingerprint, direct_io: bool) -> Result<Self> {
+        let (file, is_direct) = open_file_maybe_direct(&fingerprint.path, direct_io)?;
+        fingerprint.verify_open_file(&file)?;
         if !is_direct {
             advise_random(&file);
         }
         Ok(Self {
-            fp,
+            fingerprint,
             primary: file,
             primary_is_direct: AtomicBool::new(is_direct),
             fallback: OnceLock::new(),
@@ -60,18 +62,18 @@ impl OpenedShardFile {
         })
     }
 
-    fn buffered_fallback(&self) -> Result<&File> {
-        if let Some(f) = self.fallback.get() {
-            return Ok(f);
+    fn get_or_open_buffered_fallback(&self) -> Result<&File> {
+        if let Some(file) = self.fallback.get() {
+            return Ok(file);
         }
         let _guard = self.fallback_lock.lock();
-        if let Some(f) = self.fallback.get() {
-            return Ok(f);
+        if let Some(file) = self.fallback.get() {
+            return Ok(file);
         }
-        let (f, _) = open_file_maybe_direct(&self.fp.path, false)?;
-        self.fp.verify_open_file(&f)?;
-        advise_random(&f);
-        let _ = self.fallback.set(f);
+        let (file, _) = open_file_maybe_direct(&self.fingerprint.path, false)?;
+        self.fingerprint.verify_open_file(&file)?;
+        advise_random(&file);
+        let _ = self.fallback.set(file);
         self.primary_is_direct.store(false, Ordering::Release);
         Ok(self.fallback.get().expect("fallback populated above"))
     }
@@ -79,307 +81,351 @@ impl OpenedShardFile {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MissTask {
-    pub(crate) file_idx: u32,
+    pub(crate) file_index: u32,
     pub(crate) offset: u64,
-    pub(crate) dst_offset: usize,
-    pub(crate) len: usize,
+    pub(crate) destination_offset: usize,
+    pub(crate) size_bytes: usize,
 }
 
 /// One 4 KiB-aligned disk read covering one or more sorted misses in `[miss_start..miss_end)`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReadOp {
-    file_idx: u32,
+pub(crate) struct ReadOperation {
+    file_index: u32,
     aligned_start: u64,
-    aligned_len: usize,
+    aligned_bytes: usize,
     needed_end: usize,
     miss_start: usize,
     miss_end: usize,
 }
 
-/// Collapse sorted `misses` (ordered by `(file_idx, offset)`) into 4 KiB-aligned `ReadOp`s,
-/// merging misses that share a 4 KiB page or touch adjacent pages up to `MAX_ASYNC_OP_BYTES`
-/// with zero wasted gap bytes.
-pub(crate) fn plan_read_ops(misses: &[MissTask]) -> Result<Vec<ReadOp>> {
-    let page = os_page_size().max(DIRECT_ALIGNMENT);
-    let max_len = (isize::MAX as usize) - (page - 1);
-    let mut ops: Vec<ReadOp> = Vec::new();
-    ops.try_reserve(misses.len().min(4096))
-        .map_err(|_| LoaderError::InvalidArgument("read op plan allocation failed".into()))?;
+/// Collapse sorted `misses` (ordered by `(file_index, offset)`) into 4 KiB-aligned
+/// `ReadOperation`s, merging misses that share a 4 KiB page or touch adjacent pages up to
+/// `MAX_ASYNC_OPERATION_BYTES` with zero wasted gap bytes.
+pub(crate) fn plan_read_operations(misses: &[MissTask]) -> Result<Vec<ReadOperation>> {
+    let page = get_os_page_size().max(DIRECT_ALIGNMENT);
+    let max_bytes = (isize::MAX as usize) - (page - 1);
+    let mut operations: Vec<ReadOperation> = Vec::new();
+    operations
+        .try_reserve(misses.len().min(4096))
+        .map_err(|_| {
+            LoaderError::InvalidArgument("read operation plan allocation failed".into())
+        })?;
 
-    for (i, m) in misses.iter().enumerate() {
-        let aligned_start = m.offset & !(DIRECT_ALIGNMENT_U64 - 1);
-        let miss_end_off = m
+    for (index, miss) in misses.iter().enumerate() {
+        let aligned_start = miss.offset & !(DIRECT_ALIGNMENT_U64 - 1);
+        let miss_end_offset = miss
             .offset
-            .checked_add(m.len as u64)
+            .checked_add(miss.size_bytes as u64)
             .ok_or_else(|| LoaderError::InvalidArgument("read miss offset overflowed".into()))?;
-        let aligned_end = align_up_u64(miss_end_off, DIRECT_ALIGNMENT_U64)
+        let aligned_end = align_up_u64(miss_end_offset, DIRECT_ALIGNMENT_U64)
             .ok_or_else(|| LoaderError::InvalidArgument("aligned read end overflowed".into()))?;
-        let aligned_len = usize::try_from(aligned_end - aligned_start)
+        let aligned_bytes = usize::try_from(aligned_end - aligned_start)
             .ok()
-            .filter(|&n| n <= max_len)
+            .filter(|&size| size <= max_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("direct read size overflowed".into()))?;
-        let needed_end = usize::try_from(miss_end_off - aligned_start)
+        let needed_end = usize::try_from(miss_end_offset - aligned_start)
             .ok()
-            .filter(|&n| n <= aligned_len)
+            .filter(|&size| size <= aligned_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("read miss span overflowed".into()))?;
 
-        if let Some(cur) = ops.last_mut() {
-            let cur_end = cur.aligned_start + cur.aligned_len as u64;
-            let merged_end = cur_end.max(aligned_end);
-            if cur.file_idx == m.file_idx
-                && aligned_start <= cur_end
-                && merged_end - cur.aligned_start <= MAX_ASYNC_OP_BYTES as u64
+        if let Some(current) = operations.last_mut() {
+            let current_end = current.aligned_start + current.aligned_bytes as u64;
+            let merged_end = current_end.max(aligned_end);
+            if current.file_index == miss.file_index
+                && aligned_start <= current_end
+                && merged_end - current.aligned_start <= MAX_ASYNC_OPERATION_BYTES as u64
             {
-                cur.aligned_len = (merged_end - cur.aligned_start) as usize;
-                cur.needed_end = cur
+                current.aligned_bytes = (merged_end - current.aligned_start) as usize;
+                current.needed_end = current
                     .needed_end
-                    .max((miss_end_off - cur.aligned_start) as usize);
-                cur.miss_end = i + 1;
+                    .max((miss_end_offset - current.aligned_start) as usize);
+                current.miss_end = index + 1;
                 continue;
             }
         }
-        ops.try_reserve(1)
-            .map_err(|_| LoaderError::InvalidArgument("read op plan allocation failed".into()))?;
-        ops.push(ReadOp {
-            file_idx: m.file_idx,
+        operations.try_reserve(1).map_err(|_| {
+            LoaderError::InvalidArgument("read operation plan allocation failed".into())
+        })?;
+        operations.push(ReadOperation {
+            file_index: miss.file_index,
             aligned_start,
-            aligned_len,
+            aligned_bytes,
             needed_end,
-            miss_start: i,
-            miss_end: i + 1,
+            miss_start: index,
+            miss_end: index + 1,
         });
     }
-    Ok(ops)
+    Ok(operations)
 }
 
 #[cfg(any(target_os = "linux", windows))]
 struct AsyncSlots {
     free: [u8; ASYNC_QUEUE_DEPTH],
-    nfree: usize,
-    slot_to_op: [usize; ASYNC_QUEUE_DEPTH],
+    num_free: usize,
+    slot_to_operation: [usize; ASYNC_QUEUE_DEPTH],
 }
 
 #[cfg(any(target_os = "linux", windows))]
 impl AsyncSlots {
     fn new() -> Self {
         Self {
-            free: std::array::from_fn(|i| i as u8),
-            nfree: ASYNC_QUEUE_DEPTH,
-            slot_to_op: [0; ASYNC_QUEUE_DEPTH],
+            free: std::array::from_fn(|index| index as u8),
+            num_free: ASYNC_QUEUE_DEPTH,
+            slot_to_operation: [0; ASYNC_QUEUE_DEPTH],
         }
     }
 
     #[inline]
-    fn take(&mut self, op_idx: usize) -> usize {
-        self.nfree -= 1;
-        let slot = self.free[self.nfree] as usize;
-        self.slot_to_op[slot] = op_idx;
+    fn take(&mut self, operation_index: usize) -> usize {
+        self.num_free -= 1;
+        let slot = self.free[self.num_free] as usize;
+        self.slot_to_operation[slot] = operation_index;
         slot
     }
 
     #[inline]
     fn release(&mut self, slot: usize) {
-        self.free[self.nfree] = slot as u8;
-        self.nfree += 1;
+        self.free[self.num_free] = slot as u8;
+        self.num_free += 1;
     }
 
-    /// Scatter a completed async slot into `dst` if `bytes_read` covers all misses in the op,
-    /// otherwise push the op index onto `fallback`.
+    /// Scatter a completed async slot into `destination` if `bytes_read` covers all misses in
+    /// the operation, otherwise push the operation index onto `fallback`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn finish(
         &mut self,
         slot: usize,
         bytes_read: Option<usize>,
-        buf_base: *const u8,
+        buffer_base: *const u8,
         files: &[OpenedShardFile],
-        ops: &[ReadOp],
+        operations: &[ReadOperation],
         misses: &[MissTask],
-        dst: &mut [u8],
+        destination: &mut [u8],
         fallback: &mut Vec<usize>,
     ) {
-        let op_idx = self.slot_to_op[slot];
-        let op = ops[op_idx];
-        let op_misses = &misses[op.miss_start..op.miss_end];
-        let needed_end = op.needed_end;
+        let operation_index = self.slot_to_operation[slot];
+        let operation = operations[operation_index];
+        let operation_misses = &misses[operation.miss_start..operation.miss_end];
+        let needed_end = operation.needed_end;
         let valid_limit = usize::try_from(
-            files[op.file_idx as usize]
-                .fp
-                .len
-                .saturating_sub(op.aligned_start),
+            files[operation.file_index as usize]
+                .fingerprint
+                .size_bytes
+                .saturating_sub(operation.aligned_start),
         )
         .unwrap_or(usize::MAX);
         if let Some(got) = bytes_read
             && got.min(valid_limit) >= needed_end
         {
             // SAFETY: Completion arrived for `slot`, so this slice is exclusively readable on the
-            // caller thread and `needed_end <= op.aligned_len <= MAX_ASYNC_OP_BYTES`.
-            let src = unsafe {
-                std::slice::from_raw_parts(buf_base.add(slot * MAX_ASYNC_OP_BYTES), needed_end)
+            // caller thread and `needed_end <= operation.aligned_bytes <= MAX_ASYNC_OPERATION_BYTES`.
+            let source = unsafe {
+                std::slice::from_raw_parts(
+                    buffer_base.add(slot * MAX_ASYNC_OPERATION_BYTES),
+                    needed_end,
+                )
             };
-            for m in op_misses {
-                let rel = (m.offset - op.aligned_start) as usize;
-                dst[m.dst_offset..m.dst_offset + m.len].copy_from_slice(&src[rel..rel + m.len]);
+            for miss in operation_misses {
+                let relative = (miss.offset - operation.aligned_start) as usize;
+                destination[miss.destination_offset..miss.destination_offset + miss.size_bytes]
+                    .copy_from_slice(&source[relative..relative + miss.size_bytes]);
             }
         } else {
-            fallback.push(op_idx);
+            fallback.push(operation_index);
         }
         self.release(slot);
     }
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn partition_ops(
-    ops: &[ReadOp],
+fn partition_operations(
+    operations: &[ReadOperation],
     files: &[OpenedShardFile],
-    mut is_eligible: impl FnMut(&ReadOp, &OpenedShardFile) -> bool,
+    mut is_eligible: impl FnMut(&ReadOperation, &OpenedShardFile) -> bool,
 ) -> (Vec<usize>, Vec<usize>) {
-    let mut eligible = Vec::with_capacity(ops.len());
+    let mut eligible = Vec::with_capacity(operations.len());
     let mut fallback = Vec::new();
-    for (idx, op) in ops.iter().enumerate() {
-        let f = &files[op.file_idx as usize];
-        if op.aligned_len <= MAX_ASYNC_OP_BYTES
-            && f.primary_is_direct.load(Ordering::Acquire)
-            && is_eligible(op, f)
+    for (index, operation) in operations.iter().enumerate() {
+        let file = &files[operation.file_index as usize];
+        if operation.aligned_bytes <= MAX_ASYNC_OPERATION_BYTES
+            && file.primary_is_direct.load(Ordering::Acquire)
+            && is_eligible(operation, file)
         {
-            eligible.push(idx);
+            eligible.push(index);
         } else {
-            fallback.push(idx);
+            fallback.push(index);
         }
     }
     (eligible, fallback)
 }
 
 #[inline]
-unsafe fn scatter_ptr(src: &[u8], base_offset: u64, op_misses: &[MissTask], base_ptr: SendMutPtr) {
-    for m in op_misses {
-        let rel = (m.offset - base_offset) as usize;
-        // SAFETY: Caller verified all miss ranges are disjoint and within `dst`, which stays live
-        // until all workers drain.
-        let dst_slice =
-            unsafe { std::slice::from_raw_parts_mut(base_ptr.0.add(m.dst_offset), m.len) };
-        dst_slice.copy_from_slice(&src[rel..rel + m.len]);
+unsafe fn scatter_pointer(
+    source: &[u8],
+    base_offset: u64,
+    operation_misses: &[MissTask],
+    base_pointer: SendMutPointer,
+) {
+    for miss in operation_misses {
+        let relative = (miss.offset - base_offset) as usize;
+        // SAFETY: Caller verified all miss ranges are disjoint and within `destination`, which
+        // stays live until all workers drain.
+        let destination_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                base_pointer.0.add(miss.destination_offset),
+                miss.size_bytes,
+            )
+        };
+        destination_slice.copy_from_slice(&source[relative..relative + miss.size_bytes]);
     }
 }
 
-/// Execute one `ReadOp` synchronously into `base_ptr` using `O_DIRECT` when active, falling back
-/// to buffered `pread_exact` on short/failed direct reads.
-unsafe fn read_single_op_ptr(
+/// Execute one `ReadOperation` synchronously into `base_pointer` using `O_DIRECT` when active,
+/// falling back to buffered `read_positional_exact` on short/failed direct reads.
+unsafe fn read_single_operation_pointer(
     file: &OpenedShardFile,
-    op: ReadOp,
-    op_misses: &[MissTask],
-    base_ptr: SendMutPtr,
+    operation: ReadOperation,
+    operation_misses: &[MissTask],
+    base_pointer: SendMutPointer,
     scratch: &mut WorkerScratch,
 ) -> Result<()> {
     if file.primary_is_direct.load(Ordering::Acquire) {
-        let needed_end = op.needed_end;
-        let stage = scratch.bounce_mut(op.aligned_len)?;
-        if let Ok(got) = pread_direct_some(&file.primary, file.fp.len, op.aligned_start, stage) {
-            let valid_limit =
-                usize::try_from(file.fp.len.saturating_sub(op.aligned_start)).unwrap_or(usize::MAX);
+        let needed_end = operation.needed_end;
+        let stage = scratch.prepare_bounce_mut(operation.aligned_bytes)?;
+        if let Ok(got) = read_direct_some(
+            &file.primary,
+            file.fingerprint.size_bytes,
+            operation.aligned_start,
+            stage,
+        ) {
+            let valid_limit = usize::try_from(
+                file.fingerprint
+                    .size_bytes
+                    .saturating_sub(operation.aligned_start),
+            )
+            .unwrap_or(usize::MAX);
             if got.min(valid_limit) >= needed_end {
                 // SAFETY: Caller verified disjoint in-bounds destination slices.
-                unsafe { scatter_ptr(stage, op.aligned_start, op_misses, base_ptr) };
+                unsafe {
+                    scatter_pointer(
+                        stage,
+                        operation.aligned_start,
+                        operation_misses,
+                        base_pointer,
+                    )
+                };
                 return Ok(());
             }
         }
-        let _ = file.buffered_fallback()?;
+        let _ = file.get_or_open_buffered_fallback()?;
     }
-    let f = file.fallback.get().unwrap_or(&file.primary);
-    if op_misses.len() == 1 {
-        let m = op_misses[0];
-        // SAFETY: Caller verified `[m.dst_offset..m.dst_offset + m.len)` is disjoint & in bounds.
-        let dst_slice =
-            unsafe { std::slice::from_raw_parts_mut(base_ptr.0.add(m.dst_offset), m.len) };
-        return pread_exact(f, m.offset, dst_slice);
+    let active_file = file.fallback.get().unwrap_or(&file.primary);
+    if operation_misses.len() == 1 {
+        let miss = operation_misses[0];
+        // SAFETY: Caller verified `[miss.destination_offset..miss.destination_offset + miss.size_bytes)`
+        // is disjoint & in bounds.
+        let destination_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                base_pointer.0.add(miss.destination_offset),
+                miss.size_bytes,
+            )
+        };
+        return read_positional_exact(active_file, miss.offset, destination_slice);
     }
-    let span_start = op_misses[0].offset;
-    let span_end = op_misses
+    let span_start = operation_misses[0].offset;
+    let span_end = operation_misses
         .iter()
-        .map(|m| m.offset + m.len as u64)
+        .map(|miss| miss.offset + miss.size_bytes as u64)
         .max()
         .unwrap_or(span_start);
-    let span_len = usize::try_from(span_end - span_start)
+    let span_bytes = usize::try_from(span_end - span_start)
         .map_err(|_| LoaderError::InvalidArgument("buffered read span overflowed".into()))?;
-    let buf = scratch.bounce_mut(span_len)?;
-    pread_exact(f, span_start, buf)?;
+    let buffer = scratch.prepare_bounce_mut(span_bytes)?;
+    read_positional_exact(active_file, span_start, buffer)?;
     // SAFETY: Caller verified disjoint in-bounds destination slices.
-    unsafe { scatter_ptr(buf, span_start, op_misses, base_ptr) };
+    unsafe { scatter_pointer(buffer, span_start, operation_misses, base_pointer) };
     Ok(())
 }
 
-fn verify_miss_bounds(misses: &[MissTask], dst_len: usize) -> Result<()> {
-    for m in misses {
-        let end = m.dst_offset.checked_add(m.len).ok_or_else(|| {
-            LoaderError::InvalidArgument("miss destination offset overflowed".into())
-        })?;
-        if end > dst_len {
+fn validate_miss_ranges(misses: &[MissTask], destination_bytes: usize) -> Result<()> {
+    for miss in misses {
+        let end = miss
+            .destination_offset
+            .checked_add(miss.size_bytes)
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("miss destination offset overflowed".into())
+            })?;
+        if end > destination_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "miss destination range [{}..{end}) exceeds buffer length {dst_len}",
-                m.dst_offset
+                "miss destination range [{}..{end}) exceeds buffer length {destination_bytes}",
+                miss.destination_offset
             )));
         }
     }
     Ok(())
 }
 
-fn verify_disjoint_dst_ranges(misses: &[MissTask]) -> Result<()> {
+fn validate_disjoint_destination_ranges(misses: &[MissTask]) -> Result<()> {
     if misses.len() > 1 {
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         ranges
             .try_reserve_exact(misses.len())
             .map_err(|_| LoaderError::InvalidArgument("offset check allocation failed".into()))?;
-        for m in misses {
-            let end = m.dst_offset.checked_add(m.len).ok_or_else(|| {
-                LoaderError::InvalidArgument("miss destination offset overflowed".into())
-            })?;
-            ranges.push((m.dst_offset, end));
+        for miss in misses {
+            let end = miss
+                .destination_offset
+                .checked_add(miss.size_bytes)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument("miss destination offset overflowed".into())
+                })?;
+            ranges.push((miss.destination_offset, end));
         }
-        check_disjoint_ranges(&mut ranges, "async_page_io")?;
+        validate_disjoint_ranges(&mut ranges, "async_page_io")?;
     }
     Ok(())
 }
 
-fn read_ops_via_pool(
+fn read_operations_via_pool(
     files: &[OpenedShardFile],
-    ops: &[ReadOp],
-    op_indices: Option<&[usize]>,
+    operations: &[ReadOperation],
+    operation_indices: Option<&[usize]>,
     misses: &[MissTask],
-    dst: &mut [u8],
+    destination: &mut [u8],
 ) -> Result<()> {
-    let count = op_indices.map_or(ops.len(), |v| v.len());
-    if count == 0 {
+    let num_operations = operation_indices.map_or(operations.len(), |indices| indices.len());
+    if num_operations == 0 {
         return Ok(());
     }
-    verify_disjoint_dst_ranges(misses)?;
-    let base_ptr = SendMutPtr(dst.as_mut_ptr());
-    let pool = IoPool::global();
-    let exec_one = |i: usize, scratch: &mut WorkerScratch| {
-        let op = ops[op_indices.map_or(i, |v| v[i])];
-        // SAFETY: Disjoint in-bounds destination slices verified above, and `parallel_for` drains
+    validate_disjoint_destination_ranges(misses)?;
+    let base_pointer = SendMutPointer(destination.as_mut_ptr());
+    let pool = IoPool::get_global();
+    let run_one = |index: usize, scratch: &mut WorkerScratch| {
+        let operation = operations[operation_indices.map_or(index, |indices| indices[index])];
+        // SAFETY: Disjoint in-bounds destination slices verified above, and `run_parallel` drains
         // every worker before returning.
         unsafe {
-            read_single_op_ptr(
-                &files[op.file_idx as usize],
-                op,
-                &misses[op.miss_start..op.miss_end],
-                base_ptr,
+            read_single_operation_pointer(
+                &files[operation.file_index as usize],
+                operation,
+                &misses[operation.miss_start..operation.miss_end],
+                base_pointer,
                 scratch,
             )
         }
     };
-    if count == 1 {
-        return pool.with_caller_scratch(|scratch| exec_one(0, scratch));
+    if num_operations == 1 {
+        return pool.with_caller_scratch(|scratch| run_one(0, scratch));
     }
-    pool.parallel_for(count, 1, exec_one)
+    pool.run_parallel(num_operations, 1, run_one)
 }
 
-/// Outcome of a platform async batch attempt; any remaining fallback op indices are executed
+/// Outcome of a platform async batch attempt; any remaining fallback operation indices are executed
 /// via `IoPool` after releasing the ring mutex.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 enum AsyncBatchOutcome {
     Done,
     FallbackAll,
-    FallbackOps(Vec<usize>),
+    FallbackOperations(Vec<usize>),
 }
 
 // --- Fallback platform stub (macOS / BSD) -----------------------------------
@@ -393,12 +439,12 @@ impl PlatformAsyncReader {
         None
     }
 
-    fn read_ops(
+    fn read_operations(
         &mut self,
         _files: &[OpenedShardFile],
-        _ops: &[ReadOp],
+        _operations: &[ReadOperation],
         _misses: &[MissTask],
-        _dst: &mut [u8],
+        _destination: &mut [u8],
     ) -> Result<AsyncBatchOutcome> {
         Ok(AsyncBatchOutcome::FallbackAll)
     }
@@ -419,32 +465,40 @@ impl AsyncPageReader {
         }
     }
 
-    pub(crate) fn read_ops(
+    pub(crate) fn read_operations(
         &self,
         files: &[OpenedShardFile],
-        ops: &[ReadOp],
+        operations: &[ReadOperation],
         misses: &[MissTask],
-        dst: &mut [u8],
+        destination: &mut [u8],
     ) -> Result<()> {
-        if ops.is_empty() {
+        if operations.is_empty() {
             return Ok(());
         }
-        verify_miss_bounds(misses, dst.len())?;
-        // Single op avoids mutex acquisition and runs directly on the caller thread.
-        if ops.len() == 1 {
-            return read_ops_via_pool(files, ops, None, misses, dst);
+        validate_miss_ranges(misses, destination.len())?;
+        // Single operation avoids mutex acquisition and runs directly on the caller thread.
+        if operations.len() == 1 {
+            return read_operations_via_pool(files, operations, None, misses, destination);
         }
         if let Some(ref locked) = self.inner {
-            let outcome = locked.lock().read_ops(files, ops, misses, dst)?;
+            let outcome = locked
+                .lock()
+                .read_operations(files, operations, misses, destination)?;
             // Ring mutex is released before executing any `IoPool` fallback.
             return match outcome {
                 AsyncBatchOutcome::Done => Ok(()),
-                AsyncBatchOutcome::FallbackAll => read_ops_via_pool(files, ops, None, misses, dst),
-                AsyncBatchOutcome::FallbackOps(fallback) => {
-                    read_ops_via_pool(files, ops, Some(&fallback), misses, dst)
+                AsyncBatchOutcome::FallbackAll => {
+                    read_operations_via_pool(files, operations, None, misses, destination)
                 }
+                AsyncBatchOutcome::FallbackOperations(fallback) => read_operations_via_pool(
+                    files,
+                    operations,
+                    Some(&fallback),
+                    misses,
+                    destination,
+                ),
             };
         }
-        read_ops_via_pool(files, ops, None, misses, dst)
+        read_operations_via_pool(files, operations, None, misses, destination)
     }
 }

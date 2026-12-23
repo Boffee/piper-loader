@@ -42,7 +42,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
                             record_offset: 0,
                             nbytes: 40,
                             source: PackedFieldSource::File {
-                                fp: Arc::clone(&fp),
+                                fingerprint: Arc::clone(&fp),
                                 layout: SliceLayout::Contiguous { offset: off },
                                 nbytes: 40,
                             },
@@ -59,14 +59,14 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
         }
         let w_pinned = store
             .register_entry(EntryBacking::File {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 40_000 },
                 nbytes: 256,
             })
             .unwrap();
         let w_big = store
             .register_entry(EntryBacking::File {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 50_000 },
                 nbytes: 12_000, // > 8192B bounce slot
             })
@@ -111,7 +111,7 @@ fn bulk_gpu_region_coalesces_preserves_pinned_gaps_wddm_and_oversized() {
         let mut gpu_region = vec![0xCCu8; total_region];
         let h2d_before = gpu.stats().h2d_calls;
         let t = transfer_region_into(&store, &mut gpu_region, &targets, s, None).unwrap();
-        store.sync_ticket(t, None).unwrap();
+        store.synchronize_ticket(t, None).unwrap();
         let h2d_used = gpu.stats().h2d_calls - h2d_before;
         // 34 items total -> coalesced to <= 6 H2D calls (not 34)!
         assert!(
@@ -200,14 +200,14 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
 
     let w1 = store
         .register_entry(EntryBacking::File {
-            fp: fp_ok,
+            fingerprint: fp_ok,
             layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 4096,
         })
         .unwrap();
     let w2 = store
         .register_entry(EntryBacking::File {
-            fp: fp_bad,
+            fingerprint: fp_bad,
             layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 4096,
         })
@@ -251,7 +251,7 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     f.set_len(128).unwrap();
     drop(f);
 
-    let syncs_before = gpu.stats().stream_syncs;
+    let syncs_before = gpu.stats().stream_synchronizations;
     let err = transfer_region_into(
         &store,
         &mut buf,
@@ -261,7 +261,7 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     )
     .unwrap_err();
     assert!(matches!(err, LoaderError::Checkpoint(_)));
-    assert!(gpu.stats().stream_syncs > syncs_before);
+    assert!(gpu.stats().stream_synchronizations > syncs_before);
 
     // Pure pinned-hit bulk transfer must NOT eagerly allocate IoBufferRing.
     let gpu2 = Arc::new(FakeGpuRuntime::new());
@@ -362,7 +362,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
 
     // 1. Cold load admits all 70 items into pinned RAM.
     let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
-    store.sync_ticket(t, None).unwrap();
+    store.synchronize_ticket(t, None).unwrap();
     assert_eq!(dst, expected);
     let st1 = store.stats();
     assert_eq!(st1.num_pinned_entries, num_items);
@@ -373,7 +373,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     dst.fill(0);
     let events_before = gpu.stats().events_recorded;
     let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
-    store.sync_ticket(t, None).unwrap();
+    store.synchronize_ticket(t, None).unwrap();
     assert_eq!(dst, expected);
     let st2 = store.stats();
     assert_eq!(st2.disk_reads, st1.disk_reads);
@@ -399,7 +399,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     let mut rival_dst = vec![0u8; stride];
     for &rid in &rival_ids {
         let rt = transfer_into(&store, rid, &mut rival_dst, s, None).unwrap();
-        store.sync_ticket(rt, None).unwrap();
+        store.synchronize_ticket(rt, None).unwrap();
     }
     let st_after_rival = store.stats();
     assert_eq!(st_after_rival.demotions, rival_count as u64);
@@ -408,7 +408,7 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     store.cool_entries(&rival_ids);
     dst.fill(0);
     let t = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap();
-    store.sync_ticket(t, None).unwrap();
+    store.synchronize_ticket(t, None).unwrap();
     assert_eq!(dst, expected);
     let st3 = store.stats();
     assert_eq!(st3.disk_reads, st_after_rival.disk_reads);
@@ -417,11 +417,11 @@ fn bulk_gpu_region_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     assert_eq!(st3.num_pinned_entries, num_items);
 
     // 4. Mid-batch H2D failure in transfer_pinned_region_run syncs stream and leaks zero pins.
-    let syncs_before = gpu.stats().stream_syncs;
+    let syncs_before = gpu.stats().stream_synchronizations;
     gpu.set_fail_h2d_on_call(4);
     let err = transfer_region_into(&store, &mut dst, &targets, s, None).unwrap_err();
     assert!(matches!(err, LoaderError::Gpu(_)));
-    assert!(gpu.stats().stream_syncs > syncs_before);
+    assert!(gpu.stats().stream_synchronizations > syncs_before);
     // Zero leaked active_readers pins -> clear_idle() reclaims every cached entry!
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 0);
@@ -534,21 +534,21 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
 
         let w0 = store
             .register_entry(EntryBacking::File {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 0 },
                 nbytes: 2048,
             })
             .unwrap();
         let w1 = store
             .register_entry(EntryBacking::File {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 4096 },
                 nbytes: 2048,
             })
             .unwrap();
         let w_big = store
             .register_entry(EntryBacking::File {
-                fp: Arc::clone(&fp),
+                fingerprint: Arc::clone(&fp),
                 layout: SliceLayout::Contiguous { offset: 16_384 },
                 nbytes: 12_288, // > 8192B bounce slot
             })
@@ -558,7 +558,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
         let s = StreamHandle(1);
 
         let t1 = transfer_region_into(&store, &mut region, &targets, s, None).unwrap();
-        store.sync_ticket(t1, None).unwrap();
+        store.synchronize_ticket(t1, None).unwrap();
         let st1 = store.stats();
         assert_eq!(st1.disk_reads, 3);
         if max_pinned > 0 {
@@ -572,7 +572,7 @@ fn bulk_gpu_region_caches_file_oversized_and_wddm_pageable() {
 
         region.fill(0x55);
         let t2 = transfer_region_into(&store, &mut region, &targets, s, None).unwrap();
-        store.sync_ticket(t2, None).unwrap();
+        store.synchronize_ticket(t2, None).unwrap();
         let st2 = store.stats();
         assert_eq!(st2.disk_reads, 3); // 0 re-reads on warm reload
         if max_pinned > 0 {

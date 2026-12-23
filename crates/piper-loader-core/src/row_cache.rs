@@ -6,8 +6,8 @@ use crate::error::{LoaderError, Result};
 
 const EMPTY_SLOT: u32 = u32::MAX;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
-/// Lower bound on fixed per-row metadata bytes: `keys(8) + freq(1) + queue(4) + buckets(>=6)`.
-const MIN_META_BYTES_PER_ROW: usize = 19;
+/// Lower bound on fixed per-row metadata bytes: `keys(8) + frequencies(1) + queue(4) + buckets(>=6)`.
+const MIN_METADATA_BYTES_PER_ROW: usize = 19;
 
 /// Observable statistics for [`S3FifoRowCache`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,11 +29,11 @@ const fn hash_u64(mut x: u64) -> u64 {
 }
 
 #[inline]
-const fn probe_dist(home: usize, pos: usize, len: usize) -> usize {
-    if pos >= home {
-        pos - home
+const fn probe_distance(home: usize, position: usize, length: usize) -> usize {
+    if position >= home {
+        position - home
     } else {
-        len - home + pos
+        length - home + position
     }
 }
 
@@ -47,60 +47,61 @@ const fn split_capacities(capacity: usize) -> (usize, usize) {
     }
 }
 
-/// Open-addressing bucket count (`<= 66.7%` load factor, always `>= cap + 1` so an
+/// Open-addressing bucket count (`<= 66.7%` load factor, always `>= capacity + 1` so an
 /// `EMPTY_SLOT` sentinel always exists, with no power-of-2 doubling cliffs).
-fn bucket_count(cap: usize) -> Option<usize> {
-    if cap == 0 {
+fn compute_num_buckets(capacity: usize) -> Option<usize> {
+    if capacity == 0 {
         return Some(0);
     }
     Some(
-        cap.checked_mul(3)?
+        capacity
+            .checked_mul(3)?
             .div_ceil(2)
-            .max(cap.checked_add(1)?)
+            .max(capacity.checked_add(1)?)
             .max(4),
     )
 }
 
-/// Strict total host RAM footprint (payload slab + keys + freq + queues + flat bucket table)
-/// for a cache holding `cap` rows of `row_bytes` bytes each.
-fn estimated_total_bytes(cap: usize, row_bytes: usize) -> Option<usize> {
-    if cap == 0 {
+/// Strict total host RAM footprint (payload slab + keys + frequencies + queues + flat bucket table)
+/// for a cache holding `capacity` rows of `row_bytes` bytes each.
+fn estimated_total_bytes(capacity: usize, row_bytes: usize) -> Option<usize> {
+    if capacity == 0 {
         return Some(0);
     }
-    let buckets = bucket_count(cap)?;
-    let slab = cap.checked_mul(row_bytes)?;
-    let keys = cap.checked_mul(std::mem::size_of::<u64>())?;
-    let queues = cap
+    let buckets = compute_num_buckets(capacity)?;
+    let slab = capacity.checked_mul(row_bytes)?;
+    let keys = capacity.checked_mul(std::mem::size_of::<u64>())?;
+    let queues = capacity
         .checked_add(4)?
         .checked_mul(std::mem::size_of::<u32>())?;
     let index = buckets.checked_mul(std::mem::size_of::<u32>())?;
     slab.checked_add(keys)?
-        .checked_add(cap)?
+        .checked_add(capacity)?
         .checked_add(queues)?
         .checked_add(index)
 }
 
-fn try_vec<T: Clone>(len: usize, fill: T, label: &str) -> Result<Vec<T>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| {
+fn try_vec<T: Clone>(length: usize, fill: T, label: &str) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(length).map_err(|_| {
         LoaderError::InvalidArgument(format!("row cache {label} allocation failed"))
     })?;
-    v.resize(len, fill);
-    Ok(v)
+    values.resize(length, fill);
+    Ok(values)
 }
 
-fn try_deque(cap: usize, label: &str) -> Result<VecDeque<u32>> {
-    let mut q = VecDeque::new();
-    q.try_reserve_exact(cap).map_err(|_| {
+fn try_deque(capacity: usize, label: &str) -> Result<VecDeque<u32>> {
+    let mut queue = VecDeque::new();
+    queue.try_reserve_exact(capacity).map_err(|_| {
         LoaderError::InvalidArgument(format!("row cache {label} allocation failed"))
     })?;
-    Ok(q)
+    Ok(queue)
 }
 
 struct RowCacheStorage {
     slab: Vec<u8>,
     keys: Vec<u64>,
-    freq: Vec<u8>,
+    frequencies: Vec<u8>,
     buckets: Vec<u32>,
     small: VecDeque<u32>,
     main: VecDeque<u32>,
@@ -110,10 +111,10 @@ impl RowCacheStorage {
     fn try_new(
         row_bytes: usize,
         capacity: usize,
-        small_cap: usize,
-        main_cap: usize,
+        small_capacity: usize,
+        main_capacity: usize,
     ) -> Result<Self> {
-        let num_buckets = bucket_count(capacity).ok_or_else(|| {
+        let num_buckets = compute_num_buckets(capacity).ok_or_else(|| {
             LoaderError::InvalidArgument("row cache bucket size overflowed".into())
         })?;
         let slab_bytes = capacity
@@ -122,14 +123,14 @@ impl RowCacheStorage {
         Ok(Self {
             slab: try_vec(slab_bytes, 0u8, "slab")?,
             keys: try_vec(capacity, 0u64, "keys")?,
-            freq: try_vec(capacity, 0u8, "freq")?,
+            frequencies: try_vec(capacity, 0u8, "frequencies")?,
             buckets: try_vec(num_buckets, EMPTY_SLOT, "index")?,
-            small: if small_cap == 0 {
+            small: if small_capacity == 0 {
                 VecDeque::new()
             } else {
-                try_deque(small_cap.saturating_add(1), "small queue")?
+                try_deque(small_capacity.saturating_add(1), "small queue")?
             },
-            main: try_deque(main_cap.saturating_add(1), "main queue")?,
+            main: try_deque(main_capacity.saturating_add(1), "main queue")?,
         })
     }
 
@@ -141,71 +142,71 @@ impl RowCacheStorage {
 
     #[inline]
     fn lookup(&self, key: u64, hash_seed: u64) -> Option<u32> {
-        let len = self.buckets.len();
-        let mut pos = self.bucket_index(key, hash_seed);
+        let length = self.buckets.len();
+        let mut position = self.bucket_index(key, hash_seed);
         loop {
-            let slot = self.buckets[pos];
+            let slot = self.buckets[position];
             if slot == EMPTY_SLOT {
                 return None;
             }
             if self.keys[slot as usize] == key {
                 return Some(slot);
             }
-            pos += 1;
-            if pos == len {
-                pos = 0;
+            position += 1;
+            if position == length {
+                position = 0;
             }
         }
     }
 
     #[inline]
     fn insert_bucket(&mut self, key: u64, slot: u32, hash_seed: u64) {
-        let len = self.buckets.len();
-        let mut pos = self.bucket_index(key, hash_seed);
-        while self.buckets[pos] != EMPTY_SLOT {
-            pos += 1;
-            if pos == len {
-                pos = 0;
+        let length = self.buckets.len();
+        let mut position = self.bucket_index(key, hash_seed);
+        while self.buckets[position] != EMPTY_SLOT {
+            position += 1;
+            if position == length {
+                position = 0;
             }
         }
-        self.buckets[pos] = slot;
+        self.buckets[position] = slot;
     }
 
     fn remove_bucket(&mut self, key: u64, hash_seed: u64) {
-        let len = self.buckets.len();
-        let mut pos = self.bucket_index(key, hash_seed);
+        let length = self.buckets.len();
+        let mut position = self.bucket_index(key, hash_seed);
         loop {
-            let slot = self.buckets[pos];
+            let slot = self.buckets[position];
             if slot == EMPTY_SLOT {
                 return;
             }
             if self.keys[slot as usize] == key {
                 break;
             }
-            pos += 1;
-            if pos == len {
-                pos = 0;
+            position += 1;
+            if position == length {
+                position = 0;
             }
         }
 
         // Backward-shift subsequent entries in the cluster to preserve linear-probing chains
         // with zero tombstones.
-        let mut hole = pos;
-        let mut cur = if hole + 1 == len { 0 } else { hole + 1 };
+        let mut hole = position;
+        let mut current = if hole + 1 == length { 0 } else { hole + 1 };
         loop {
-            let slot = self.buckets[cur];
+            let slot = self.buckets[current];
             if slot == EMPTY_SLOT {
                 self.buckets[hole] = EMPTY_SLOT;
                 return;
             }
             let home = self.bucket_index(self.keys[slot as usize], hash_seed);
-            if probe_dist(home, hole, len) < probe_dist(home, cur, len) {
+            if probe_distance(home, hole, length) < probe_distance(home, current, length) {
                 self.buckets[hole] = slot;
-                hole = cur;
+                hole = current;
             }
-            cur += 1;
-            if cur == len {
-                cur = 0;
+            current += 1;
+            if current == length {
+                current = 0;
             }
         }
     }
@@ -213,15 +214,15 @@ impl RowCacheStorage {
     fn evict_small(
         &mut self,
         hash_seed: u64,
-        main_cap: usize,
+        main_capacity: usize,
         filled: &mut usize,
         evictions: &mut u64,
     ) -> u32 {
         let slot = self.small.pop_front().expect("Small queue non-empty");
         let s = slot as usize;
-        if self.freq[s] > 0 {
-            self.freq[s] = 0;
-            if self.main.len() == main_cap {
+        if self.frequencies[s] > 0 {
+            self.frequencies[s] = 0;
+            if self.main.len() == main_capacity {
                 let evicted = self.evict_main(hash_seed, evictions);
                 self.main.push_back(slot);
                 return evicted;
@@ -241,8 +242,8 @@ impl RowCacheStorage {
         loop {
             let slot = self.main.pop_front().expect("Main queue non-empty");
             let s = slot as usize;
-            if self.freq[s] > 0 {
-                self.freq[s] -= 1;
+            if self.frequencies[s] > 0 {
+                self.frequencies[s] -= 1;
                 self.main.push_back(slot);
             } else {
                 let evicted_key = self.keys[s];
@@ -265,8 +266,8 @@ impl RowCacheStorage {
 pub struct S3FifoRowCache {
     row_bytes: usize,
     capacity: usize,
-    small_cap: usize,
-    main_cap: usize,
+    small_capacity: usize,
+    main_capacity: usize,
     filled: usize,
     hash_seed: u64,
     storage: Option<RowCacheStorage>,
@@ -279,18 +280,18 @@ impl S3FifoRowCache {
     /// Create a row cache holding at most `max_rows` rows whose total RAM footprint
     /// (payload + metadata) fits in `max_bytes`.
     pub fn try_new(row_bytes: usize, max_bytes: usize, max_rows: usize) -> Result<Self> {
-        let cap_limit = MAX_CAPACITY.min(max_rows);
-        if row_bytes == 0 || max_bytes == 0 || cap_limit == 0 {
+        let capacity_limit = MAX_CAPACITY.min(max_rows);
+        if row_bytes == 0 || max_bytes == 0 || capacity_limit == 0 {
             return Ok(Self {
                 row_bytes,
                 ..Self::default()
             });
         }
 
-        // `estimated_total_bytes(c, r) > c * (r + MIN_META_BYTES_PER_ROW)` for all `c >= 1`,
+        // `estimated_total_bytes(c, r) > c * (r + MIN_METADATA_BYTES_PER_ROW)` for all `c >= 1`,
         // so this upper bound reaches the exact maximum capacity in <= 2 steps.
-        let per_row_lb = row_bytes.saturating_add(MIN_META_BYTES_PER_ROW);
-        let mut capacity = (max_bytes / per_row_lb).min(cap_limit);
+        let per_row_lower_bound = row_bytes.saturating_add(MIN_METADATA_BYTES_PER_ROW);
+        let mut capacity = (max_bytes / per_row_lower_bound).min(capacity_limit);
         while capacity > 0
             && estimated_total_bytes(capacity, row_bytes).is_none_or(|b| b > max_bytes)
         {
@@ -303,17 +304,17 @@ impl S3FifoRowCache {
             });
         }
 
-        let (small_cap, main_cap) = if capacity == max_rows {
+        let (small_capacity, main_capacity) = if capacity == max_rows {
             (0, capacity)
         } else {
             split_capacities(capacity)
         };
-        let storage = RowCacheStorage::try_new(row_bytes, capacity, small_cap, main_cap)?;
+        let storage = RowCacheStorage::try_new(row_bytes, capacity, small_capacity, main_capacity)?;
         Ok(Self {
             row_bytes,
             capacity,
-            small_cap,
-            main_cap,
+            small_capacity,
+            main_capacity,
             filled: 0,
             hash_seed: RandomState::new().hash_one(0u64),
             storage: Some(storage),
@@ -326,7 +327,7 @@ impl S3FifoRowCache {
     /// Drop all cached rows and release backing host RAM back to the allocator.
     ///
     /// The cache retains its configured capacity and lazily re-allocates backing
-    /// storage on the next [`Self::insert`].
+    /// storage on the next [`Self::insert_with`].
     pub fn clear(&mut self) {
         self.filled = 0;
         self.storage = None;
@@ -342,16 +343,16 @@ impl S3FifoRowCache {
         if self.capacity == 0 {
             return None;
         }
-        let Some(st) = self.storage.as_mut() else {
+        let Some(storage) = self.storage.as_mut() else {
             self.misses += 1;
             return None;
         };
-        if let Some(slot) = st.lookup(key, self.hash_seed) {
+        if let Some(slot) = storage.lookup(key, self.hash_seed) {
             let s = slot as usize;
-            st.freq[s] = (st.freq[s] + 1).min(3);
-            let off = s * self.row_bytes;
+            storage.frequencies[s] = (storage.frequencies[s] + 1).min(3);
+            let offset = s * self.row_bytes;
             self.hits += 1;
-            Some(&st.slab[off..off + self.row_bytes])
+            Some(&storage.slab[offset..offset + self.row_bytes])
         } else {
             self.misses += 1;
             None
@@ -360,10 +361,10 @@ impl S3FifoRowCache {
 
     #[cfg(test)]
     #[inline]
-    fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
-        debug_assert_eq!(dst.len(), self.row_bytes);
-        if let Some(src) = self.get_slice(key) {
-            dst.copy_from_slice(src);
+    fn get_copy(&mut self, key: u64, destination: &mut [u8]) -> bool {
+        debug_assert_eq!(destination.len(), self.row_bytes);
+        if let Some(source) = self.get_slice(key) {
+            destination.copy_from_slice(source);
             true
         } else {
             false
@@ -371,52 +372,52 @@ impl S3FifoRowCache {
     }
 
     #[cfg(test)]
-    fn insert(&mut self, key: u64, src: &[u8]) {
-        assert_eq!(src.len(), self.row_bytes);
-        self.insert_with(key, |dst| dst.copy_from_slice(src));
+    fn insert(&mut self, key: u64, source: &[u8]) {
+        assert_eq!(source.len(), self.row_bytes);
+        self.insert_with(key, |destination| destination.copy_from_slice(source));
     }
 
     pub fn insert_with(&mut self, key: u64, fill: impl FnOnce(&mut [u8])) {
         if self.capacity == 0 {
             return;
         }
-        let st = match self.storage.as_mut() {
-            Some(st) => st,
+        let storage = match self.storage.as_mut() {
+            Some(storage) => storage,
             None => match RowCacheStorage::try_new(
                 self.row_bytes,
                 self.capacity,
-                self.small_cap,
-                self.main_cap,
+                self.small_capacity,
+                self.main_capacity,
             ) {
-                Ok(st) => self.storage.insert(st),
+                Ok(storage) => self.storage.insert(storage),
                 Err(_) => return,
             },
         };
-        if let Some(slot) = st.lookup(key, self.hash_seed) {
+        if let Some(slot) = storage.lookup(key, self.hash_seed) {
             let s = slot as usize;
-            st.freq[s] = (st.freq[s] + 1).min(3);
+            storage.frequencies[s] = (storage.frequencies[s] + 1).min(3);
             return;
         }
 
         // Invariants preserved by both branches:
-        //   small.len() <= small_cap, main.len() <= main_cap,
+        //   small.len() <= small_capacity, main.len() <= main_capacity,
         //   small.len() + main.len() == filled <= capacity.
-        let slot = if self.small_cap == 0 {
-            if st.main.len() < self.main_cap {
+        let slot = if self.small_capacity == 0 {
+            if storage.main.len() < self.main_capacity {
                 let fresh = self.filled as u32;
                 self.filled += 1;
                 fresh
             } else {
-                st.evict_main(self.hash_seed, &mut self.evictions)
+                storage.evict_main(self.hash_seed, &mut self.evictions)
             }
-        } else if st.small.len() < self.small_cap {
+        } else if storage.small.len() < self.small_capacity {
             let fresh = self.filled as u32;
             self.filled += 1;
             fresh
         } else {
-            st.evict_small(
+            storage.evict_small(
                 self.hash_seed,
-                self.main_cap,
+                self.main_capacity,
                 &mut self.filled,
                 &mut self.evictions,
             )
@@ -431,17 +432,17 @@ impl S3FifoRowCache {
         }
         let guard = UnwindReset(self);
         let s = slot as usize;
-        let off = s * guard.0.row_bytes;
+        let offset = s * guard.0.row_bytes;
         let row_bytes = guard.0.row_bytes;
-        let st = guard.0.storage.as_mut().expect("storage initialized");
-        fill(&mut st.slab[off..off + row_bytes]);
-        st.keys[s] = key;
-        st.freq[s] = 0;
-        st.insert_bucket(key, slot, guard.0.hash_seed);
-        if guard.0.small_cap == 0 {
-            st.main.push_back(slot);
+        let storage = guard.0.storage.as_mut().expect("storage initialized");
+        fill(&mut storage.slab[offset..offset + row_bytes]);
+        storage.keys[s] = key;
+        storage.frequencies[s] = 0;
+        storage.insert_bucket(key, slot, guard.0.hash_seed);
+        if guard.0.small_capacity == 0 {
+            storage.main.push_back(slot);
         } else {
-            st.small.push_back(slot);
+            storage.small.push_back(slot);
         }
         std::mem::forget(guard);
     }
@@ -509,15 +510,15 @@ mod tests {
         let twelve_budget = estimated_total_bytes(12, 32).unwrap();
         let mut cache = S3FifoRowCache::try_new(32, twelve_budget, usize::MAX).unwrap();
         assert_eq!(cache.stats().max_cached_rows, 12);
-        assert_eq!((cache.small_cap, cache.main_cap), (3, 9));
+        assert_eq!((cache.small_capacity, cache.main_capacity), (3, 9));
 
         let mut b32 = [0u8; 32];
-        // Warmup under cold scan must keep small <= small_cap (never bloat small to capacity).
+        // Warmup under cold scan must keep small <= small_capacity (never bloat small to capacity).
         for k in 0..50u64 {
             cache.insert(k, &row_data(k, 32));
             let st = cache.storage.as_ref().unwrap();
-            assert!(st.small.len() <= cache.small_cap);
-            assert!(st.main.len() <= cache.main_cap);
+            assert!(st.small.len() <= cache.small_capacity);
+            assert!(st.main.len() <= cache.main_capacity);
         }
         assert_eq!(cache.storage.as_ref().unwrap().small.len(), 3);
         assert_eq!(cache.storage.as_ref().unwrap().main.len(), 0);
@@ -532,8 +533,8 @@ mod tests {
             assert!(!cache.get_copy(k, &mut b32));
             cache.insert(k, &row_data(k, 32));
             let st = cache.storage.as_ref().unwrap();
-            assert!(st.small.len() <= cache.small_cap);
-            assert!(st.main.len() <= cache.main_cap);
+            assert!(st.small.len() <= cache.small_capacity);
+            assert!(st.main.len() <= cache.main_capacity);
         }
         for k in 200..208u64 {
             assert!(
@@ -655,7 +656,7 @@ mod tests {
     const PROP_MAX_OPS: usize = if cfg!(miri) { 48 } else { 140 };
 
     proptest::proptest! {
-        #![proptest_config(crate::proptest_cfg(96, 4))]
+        #![proptest_config(crate::build_proptest_config(96, 4))]
 
         #[test]
         fn prop_s3_fifo_row_cache_preserves_bytes_and_capacity(

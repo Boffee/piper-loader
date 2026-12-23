@@ -15,15 +15,15 @@ pub use gpu_ffi::{
     DynamicGpuRuntime, EventHandle, FakeGpuRuntime, FakeGpuStats, GpuBackendKind, GpuRuntime,
     MappedHostBuffer, StreamHandle,
 };
-pub use host_memory::default_ram_budgets;
+pub use host_memory::resolve_default_ram_budgets;
 pub use host_store::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
     HostStateMap, HostStore, HostStoreConfig, HostStoreStats, MAILBOX_ALIGNMENT,
-    MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ, MAILBOX_OFF_FETCH_ITEMS, MAILBOX_OFF_FLAGS,
-    MAILBOX_OFF_FREE_GEN, MAILBOX_OFF_NUM_EVICT, MAILBOX_OFF_NUM_FETCH, MAILBOX_OFF_NUM_SLABS,
-    MAILBOX_OFF_PROMOTED_MASK, MAILBOX_OFF_REQ_SEQ, MAILBOX_OFF_STATUS, MAILBOX_OFF_TAG,
-    MailboxConfig, MailboxStager, MailboxTargetSpec, PackedField, PackedFieldSource,
-    mailbox_slot_layout,
+    MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FETCH_ENTRIES,
+    MAILBOX_OFFSET_FLAGS, MAILBOX_OFFSET_FREE_GENERATION, MAILBOX_OFFSET_NUM_EVICT,
+    MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_PROMOTED_MASK,
+    MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, MailboxConfig,
+    MailboxStager, MailboxTargetSpec, PackedField, PackedFieldSource, compute_mailbox_slot_layout,
 };
 pub use row_cache::RowCacheStats;
 pub use row_store::{RowStore, RowStoreConfig, RowStoreStats};
@@ -32,7 +32,7 @@ pub use safetensors::{
 };
 
 #[cfg(test)]
-pub(crate) fn proptest_cfg(
+pub(crate) fn build_proptest_config(
     normal_cases: u32,
     miri_cases: u32,
 ) -> proptest::prelude::ProptestConfig {

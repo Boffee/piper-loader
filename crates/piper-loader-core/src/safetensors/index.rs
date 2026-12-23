@@ -39,22 +39,25 @@ impl SafetensorsIndex {
     /// the checkpoint's parent directory.
     pub fn open(path: impl AsRef<Path>, allow_external_symlinks: bool) -> Result<Self> {
         let path = path.as_ref();
-        let parent_dir = path
+        let parent_directory = path
             .parent()
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let canonical_parent = if !allow_external_symlinks {
-            Some(parent_dir.canonicalize()?)
+            Some(parent_directory.canonicalize()?)
         } else {
             None
         };
 
-        let name_str = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name_str.to_ascii_lowercase().ends_with(".index.json") {
-            Self::open_sharded(path, parent_dir, canonical_parent.as_deref())
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if file_name.to_ascii_lowercase().ends_with(".index.json") {
+            Self::open_sharded(path, parent_directory, canonical_parent.as_deref())
         } else {
             if let Some(root) = canonical_parent.as_deref() {
-                check_within_dir(path, root)?;
+                validate_within_directory(path, root)?;
             }
             let mut files = Vec::with_capacity(1);
             let mut tensors = BTreeMap::new();
@@ -71,15 +74,15 @@ impl SafetensorsIndex {
 
     fn open_sharded(
         index_path: &Path,
-        parent_dir: &Path,
+        parent_directory: &Path,
         canonical_root: Option<&Path>,
     ) -> Result<Self> {
         if let Some(root) = canonical_root {
-            check_within_dir(index_path, root)?;
+            validate_within_directory(index_path, root)?;
         }
         let file = open_regular_file(index_path)?;
-        let meta = file.metadata()?;
-        if meta.len() > MAX_HEADER_BYTES {
+        let file_metadata = file.metadata()?;
+        if file_metadata.len() > MAX_HEADER_BYTES {
             return Err(LoaderError::Checkpoint(
                 "sharded index JSON exceeds maximum permitted header size".into(),
             ));
@@ -91,9 +94,10 @@ impl SafetensorsIndex {
                 "sharded index JSON exceeds maximum permitted header size".into(),
             ));
         }
-        check_json_depth(&raw, MAX_JSON_DEPTH)?;
-        let parsed: ShardedIndexJson = serde_json::from_slice(&raw)
-            .map_err(|e| LoaderError::Checkpoint(format!("invalid sharded index JSON: {e}")))?;
+        validate_json_depth(&raw, MAX_JSON_DEPTH)?;
+        let parsed: ShardedIndexJson = serde_json::from_slice(&raw).map_err(|error| {
+            LoaderError::Checkpoint(format!("invalid sharded index JSON: {error}"))
+        })?;
         let weight_map = parsed.weight_map.0;
         if weight_map.is_empty() {
             return Err(LoaderError::Checkpoint(
@@ -105,16 +109,16 @@ impl SafetensorsIndex {
         let mut normalized_shards: BTreeSet<PathBuf> = BTreeSet::new();
         let mut key_to_shard: Vec<(String, PathBuf)> = Vec::with_capacity(weight_map.len());
         for (key, shard) in weight_map {
-            let norm = validate_relative_shard_path(&shard)?;
-            normalized_shards.insert(norm.clone());
-            key_to_shard.push((key, norm));
+            let normalized = validate_relative_shard_path(&shard)?;
+            normalized_shards.insert(normalized.clone());
+            key_to_shard.push((key, normalized));
         }
 
         let shard_paths: Vec<PathBuf> = normalized_shards.into_iter().collect();
-        let shard_to_idx: BTreeMap<PathBuf, usize> = shard_paths
+        let shard_to_index: BTreeMap<PathBuf, usize> = shard_paths
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.clone(), i))
+            .map(|(index, shard_path)| (shard_path.clone(), index))
             .collect();
 
         let mut files = Vec::with_capacity(shard_paths.len());
@@ -122,23 +126,28 @@ impl SafetensorsIndex {
             Vec::with_capacity(shard_paths.len());
         let mut shard_metadata: Vec<BTreeMap<String, String>> =
             Vec::with_capacity(shard_paths.len());
-        for shard_rel in &shard_paths {
-            let shard_path = parent_dir.join(shard_rel);
+        for shard_relative in &shard_paths {
+            let shard_path = parent_directory.join(shard_relative);
             if let Some(root) = canonical_root {
-                check_within_dir(&shard_path, root)?;
+                validate_within_directory(&shard_path, root)?;
             }
             let mut shard_map = BTreeMap::new();
-            let mut shard_meta = BTreeMap::new();
-            parse_single_safetensors(&shard_path, &mut files, &mut shard_map, &mut shard_meta)?;
-            shard_metadata.push(shard_meta);
+            let mut shard_metadata_map = BTreeMap::new();
+            parse_single_safetensors(
+                &shard_path,
+                &mut files,
+                &mut shard_map,
+                &mut shard_metadata_map,
+            )?;
+            shard_metadata.push(shard_metadata_map);
             all_shard_tensors.push(shard_map);
         }
 
         let merged_metadata = if shard_metadata.len() > 1 {
             let mut merged = BTreeMap::new();
-            for shard_meta in &shard_metadata {
-                for (k, v) in shard_meta {
-                    merged.entry(k.clone()).or_insert_with(|| v.clone());
+            for shard_entry in &shard_metadata {
+                for (key, value) in shard_entry {
+                    merged.entry(key.clone()).or_insert_with(|| value.clone());
                 }
             }
             Some(merged)
@@ -147,12 +156,12 @@ impl SafetensorsIndex {
         };
 
         let mut tensors = BTreeMap::new();
-        for (key, shard_rel) in key_to_shard {
-            let shard_idx = shard_to_idx[&shard_rel];
-            let slice = all_shard_tensors[shard_idx].get(&key).ok_or_else(|| {
+        for (key, shard_relative) in key_to_shard {
+            let shard_index = shard_to_index[&shard_relative];
+            let slice = all_shard_tensors[shard_index].get(&key).ok_or_else(|| {
                 LoaderError::Checkpoint(format!(
                     "tensor {key:?} listed in index weight_map is missing from shard {:?}",
-                    shard_rel.display()
+                    shard_relative.display()
                 ))
             })?;
             tensors.insert(key, slice.clone());
@@ -224,11 +233,11 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
                 mut access: M,
             ) -> std::result::Result<Self::Value, M::Error> {
                 let mut map = BTreeMap::new();
-                while let Some((key, val)) = access.next_entry::<String, V>()? {
+                while let Some((key, value)) = access.next_entry::<String, V>()? {
                     if map.contains_key(&key) {
                         return Err(de::Error::custom(format!("duplicate JSON key {key:?}")));
                     }
-                    map.insert(key, val);
+                    map.insert(key, value);
                 }
                 Ok(UniqueMap(map))
             }
@@ -306,7 +315,7 @@ impl<'de> Deserialize<'de> for ParsedSafetensorsHeader {
     }
 }
 
-fn check_within_dir(path: &Path, canonical_root: &Path) -> Result<()> {
+fn validate_within_directory(path: &Path, canonical_root: &Path) -> Result<()> {
     let resolved = path.canonicalize()?;
     if !resolved.starts_with(canonical_root) {
         return Err(LoaderError::Checkpoint(format!(
@@ -318,48 +327,48 @@ fn check_within_dir(path: &Path, canonical_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_relative_shard_path(rel: &str) -> Result<PathBuf> {
-    let p = Path::new(rel);
-    if p.is_absolute() || !rel.to_ascii_lowercase().ends_with(".safetensors") {
+fn validate_relative_shard_path(relative: &str) -> Result<PathBuf> {
+    let path = Path::new(relative);
+    if path.is_absolute() || !relative.to_ascii_lowercase().ends_with(".safetensors") {
         return Err(LoaderError::Checkpoint(format!(
-            "shard entry must be a relative .safetensors path: {rel:?}"
+            "shard entry must be a relative .safetensors path: {relative:?}"
         )));
     }
     let mut normalized = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::Normal(seg) => normalized.push(seg),
+    for component in path.components() {
+        match component {
+            Component::Normal(segment) => normalized.push(segment),
             _ => {
                 return Err(LoaderError::Checkpoint(format!(
-                    "shard entry contains disallowed path component: {rel:?}"
+                    "shard entry contains disallowed path component: {relative:?}"
                 )));
             }
         }
     }
     if normalized.as_os_str().is_empty() {
         return Err(LoaderError::Checkpoint(format!(
-            "shard entry must not be empty: {rel:?}"
+            "shard entry must not be empty: {relative:?}"
         )));
     }
     Ok(normalized)
 }
 
-pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
+pub(super) fn validate_json_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    for &b in bytes {
+    for &byte in bytes {
         if in_string {
             if escaped {
                 escaped = false;
-            } else if b == b'\\' {
+            } else if byte == b'\\' {
                 escaped = true;
-            } else if b == b'"' {
+            } else if byte == b'"' {
                 in_string = false;
             }
             continue;
         }
-        match b {
+        match byte {
             b'"' => in_string = true,
             b'{' | b'[' => {
                 depth += 1;
@@ -381,38 +390,40 @@ pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
 fn parse_single_safetensors(
     path: &Path,
     files: &mut Vec<Arc<FileFingerprint>>,
-    out_tensors: &mut BTreeMap<String, FileTensor>,
-    out_metadata: &mut BTreeMap<String, String>,
+    output_tensors: &mut BTreeMap<String, FileTensor>,
+    output_metadata: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let mut file = open_regular_file(path)?;
-    let fp = Arc::new(FileFingerprint::from_open_file(path.to_path_buf(), &file)?);
-    if fp.len < 8 {
+    let fingerprint = Arc::new(FileFingerprint::from_open_file(path.to_path_buf(), &file)?);
+    if fingerprint.size_bytes < 8 {
         return Err(LoaderError::Checkpoint(format!(
             "safetensors file too small (< 8 bytes): {}",
             path.display()
         )));
     }
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)?;
-    let header_len = u64::from_le_bytes(len_buf);
+    let mut header_size_bytes = [0u8; 8];
+    file.read_exact(&mut header_size_bytes)?;
+    let header_size = u64::from_le_bytes(header_size_bytes);
     let data_base = 8u64
-        .checked_add(header_len)
+        .checked_add(header_size)
         .ok_or_else(|| LoaderError::Checkpoint("safetensors header length overflowed".into()))?;
-    if header_len == 0 || header_len > MAX_HEADER_BYTES || data_base > fp.len {
+    if header_size == 0 || header_size > MAX_HEADER_BYTES || data_base > fingerprint.size_bytes {
         return Err(LoaderError::Checkpoint(format!(
             "invalid safetensors header length in {}",
             path.display()
         )));
     }
-    let mut header_bytes = vec![0u8; header_len as usize];
+    let mut header_bytes = vec![0u8; header_size as usize];
     file.read_exact(&mut header_bytes)?;
-    check_json_depth(&header_bytes, MAX_JSON_DEPTH)?;
+    validate_json_depth(&header_bytes, MAX_JSON_DEPTH)?;
 
-    let parsed: ParsedSafetensorsHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| LoaderError::Checkpoint(format!("invalid safetensors header JSON: {e}")))?;
-    out_metadata.extend(parsed.metadata);
+    let parsed: ParsedSafetensorsHeader =
+        serde_json::from_slice(&header_bytes).map_err(|error| {
+            LoaderError::Checkpoint(format!("invalid safetensors header JSON: {error}"))
+        })?;
+    output_metadata.extend(parsed.metadata);
 
-    let payload_len = fp.len - data_base;
+    let payload_bytes = fingerprint.size_bytes - data_base;
     let mut spans: Vec<(u64, u64)> = Vec::with_capacity(parsed.tensors.len());
     for (name, raw) in parsed.tensors {
         if raw.shape.len() > MAX_TENSOR_NDIM {
@@ -422,62 +433,62 @@ fn parse_single_safetensors(
             )));
         }
         let mut shape = Vec::with_capacity(raw.shape.len());
-        let mut expected_elems = 1u64;
-        for &d in &raw.shape {
-            if d > i64::MAX as u64 {
+        let mut expected_elements = 1u64;
+        for &raw_dim in &raw.shape {
+            if raw_dim > i64::MAX as u64 {
                 return Err(LoaderError::Checkpoint(format!(
-                    "tensor {name:?} dimension {d} exceeds i64::MAX"
+                    "tensor {name:?} dimension {raw_dim} exceeds i64::MAX"
                 )));
             }
-            let dim = usize::try_from(d).map_err(|_| {
+            let dim = usize::try_from(raw_dim).map_err(|_| {
                 LoaderError::Checkpoint(format!(
-                    "tensor {name:?} dimension {d} exceeds addressable memory"
+                    "tensor {name:?} dimension {raw_dim} exceeds addressable memory"
                 ))
             })?;
-            expected_elems = expected_elems.checked_mul(d).ok_or_else(|| {
+            expected_elements = expected_elements.checked_mul(raw_dim).ok_or_else(|| {
                 LoaderError::Checkpoint(format!("tensor {name:?} shape product overflowed"))
             })?;
             shape.push(dim);
         }
         // Validate ATen contiguous stride accumulation over trailing dims even when an
         // earlier dimension is 0 (e.g. `[0, 1<<62, 2]`), so PyTorch never overflows later.
-        let mut stride_prod = 1u64;
-        for &d in raw.shape.iter().skip(1).rev() {
-            stride_prod = stride_prod.checked_mul(d.max(1)).ok_or_else(|| {
+        let mut stride_product = 1u64;
+        for &raw_dim in raw.shape.iter().skip(1).rev() {
+            stride_product = stride_product.checked_mul(raw_dim.max(1)).ok_or_else(|| {
                 LoaderError::Checkpoint(format!("tensor {name:?} contiguous stride overflowed"))
             })?;
-            if stride_prod > i64::MAX as u64 {
+            if stride_product > i64::MAX as u64 {
                 return Err(LoaderError::Checkpoint(format!(
                     "tensor {name:?} contiguous stride exceeds i64::MAX"
                 )));
             }
         }
         let dtype = DType::parse_safetensors(&raw.dtype)?;
-        let [rel_start, rel_end] = raw.data_offsets;
-        if rel_start > rel_end || rel_end > payload_len {
+        let [relative_start, relative_end] = raw.data_offsets;
+        if relative_start > relative_end || relative_end > payload_bytes {
             return Err(LoaderError::Checkpoint(format!(
-                "tensor {name:?} data_offsets [{rel_start}, {rel_end}] out of payload bounds ({payload_len})"
+                "tensor {name:?} data_offsets [{relative_start}, {relative_end}] out of payload bounds ({payload_bytes})"
             )));
         }
-        let expected_bytes = expected_elems
-            .checked_mul(dtype.elem_bytes() as u64)
+        let expected_bytes = expected_elements
+            .checked_mul(dtype.element_bytes() as u64)
             .ok_or_else(|| {
                 LoaderError::Checkpoint(format!("tensor {name:?} byte size overflowed"))
             })?;
-        let actual_bytes = rel_end - rel_start;
+        let actual_bytes = relative_end - relative_start;
         if actual_bytes != expected_bytes {
             return Err(LoaderError::Checkpoint(format!(
                 "tensor {name:?} byte span {actual_bytes} != expected {expected_bytes}"
             )));
         }
-        spans.push((rel_start, rel_end));
-        out_tensors.insert(
+        spans.push((relative_start, relative_end));
+        output_tensors.insert(
             name,
             FileTensor {
                 segments: Arc::from([FileSegment {
-                    fp: Arc::clone(&fp),
+                    fingerprint: Arc::clone(&fingerprint),
                     layout: SliceLayout::Contiguous {
-                        offset: data_base + rel_start,
+                        offset: data_base + relative_start,
                     },
                     nbytes: actual_bytes,
                 }]),
@@ -490,22 +501,22 @@ fn parse_single_safetensors(
 
     spans.sort_unstable();
     let mut cursor = 0u64;
-    for (s, e) in spans {
-        if s != cursor {
+    for (start, end) in spans {
+        if start != cursor {
             return Err(LoaderError::Checkpoint(format!(
-                "safetensors data_offsets are not contiguous/disjoint at byte {cursor} (got [{s}, {e})) in {}",
+                "safetensors data_offsets are not contiguous/disjoint at byte {cursor} (got [{start}, {end})) in {}",
                 path.display()
             )));
         }
-        cursor = e;
+        cursor = end;
     }
-    if cursor != payload_len {
+    if cursor != payload_bytes {
         return Err(LoaderError::Checkpoint(format!(
-            "safetensors data_offsets cover {cursor} bytes, expected full payload {payload_len} in {}",
+            "safetensors data_offsets cover {cursor} bytes, expected full payload {payload_bytes} in {}",
             path.display()
         )));
     }
 
-    files.push(fp);
+    files.push(fingerprint);
     Ok(())
 }

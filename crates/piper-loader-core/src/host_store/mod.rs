@@ -26,10 +26,12 @@ pub use self::entry::{
     HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource,
 };
 pub use self::mailbox_stager::{
-    MAILBOX_ALIGNMENT, MAILBOX_OFF_ACK_SEQ, MAILBOX_OFF_DONE_SEQ, MAILBOX_OFF_FETCH_ITEMS,
-    MAILBOX_OFF_FLAGS, MAILBOX_OFF_FREE_GEN, MAILBOX_OFF_NUM_EVICT, MAILBOX_OFF_NUM_FETCH,
-    MAILBOX_OFF_NUM_SLABS, MAILBOX_OFF_PROMOTED_MASK, MAILBOX_OFF_REQ_SEQ, MAILBOX_OFF_STATUS,
-    MAILBOX_OFF_TAG, MailboxConfig, MailboxStager, MailboxTargetSpec, mailbox_slot_layout,
+    MAILBOX_ALIGNMENT, MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE,
+    MAILBOX_OFFSET_FETCH_ENTRIES, MAILBOX_OFFSET_FLAGS, MAILBOX_OFFSET_FREE_GENERATION,
+    MAILBOX_OFFSET_NUM_EVICT, MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS,
+    MAILBOX_OFFSET_PROMOTED_MASK, MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS,
+    MAILBOX_OFFSET_TAG, MailboxConfig, MailboxStager, MailboxTargetSpec,
+    compute_mailbox_slot_layout,
 };
 pub use self::state_map::HostStateMap;
 
@@ -65,25 +67,25 @@ use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
     reader: DirectFileReader,
-    num_io_buffers_cfg: usize,
-    io_buffer_bytes_cfg: usize,
+    num_io_buffers_config: usize,
+    io_buffer_bytes_config: usize,
     bounce: Mutex<Option<Arc<IoBufferRing>>>,
     cache: Mutex<RamCache>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
 
 impl HostStore {
-    pub fn new(runtime: Arc<dyn GpuRuntime>, cfg: HostStoreConfig) -> Result<Self> {
-        let aligned_chunk_bytes = checked_align_span(cfg.chunk_bytes.max(SPAN_ALIGNMENT))
+    pub fn new(runtime: Arc<dyn GpuRuntime>, config: HostStoreConfig) -> Result<Self> {
+        let aligned_chunk_bytes = checked_align_span(config.chunk_bytes.max(SPAN_ALIGNMENT))
             .ok_or_else(|| {
                 LoaderError::InvalidArgument("chunk_bytes exceeds maximum aligned span size".into())
             })?;
-        let cache = RamCache::new(&cfg, aligned_chunk_bytes);
+        let cache = RamCache::new(&config, aligned_chunk_bytes);
         Ok(Self {
             runtime,
-            reader: DirectFileReader::new(cfg.direct_io),
-            num_io_buffers_cfg: cfg.num_io_buffers,
-            io_buffer_bytes_cfg: cfg.io_buffer_bytes,
+            reader: DirectFileReader::new(config.direct_io),
+            num_io_buffers_config: config.num_io_buffers,
+            io_buffer_bytes_config: config.io_buffer_bytes,
             bounce: Mutex::new(None),
             cache: Mutex::new(cache),
             ticket_rings: Mutex::new(HashMap::new()),
@@ -101,10 +103,10 @@ impl HostStore {
 
     fn resolve_device_id(&self, device_id: Option<i32>) -> Result<i32> {
         match device_id {
-            Some(d) if d < 0 => Err(LoaderError::InvalidArgument(format!(
-                "device_id must be >= 0, got {d}"
+            Some(device) if device < 0 => Err(LoaderError::InvalidArgument(format!(
+                "device_id must be >= 0, got {device}"
             ))),
-            Some(d) => Ok(d),
+            Some(device) => Ok(device),
             None => self.runtime.get_device(),
         }
     }
@@ -114,30 +116,30 @@ impl HostStore {
     /// When `device_id` is `None`, resolves to `runtime.get_device()`.
     /// Rings live for the lifetime of `HostStore` (never dropped by `clear_idle`)
     /// so ticket numbers stay strictly monotonic per device.
-    fn ticket_ring(&self, device_id: Option<i32>) -> Result<Arc<TicketRing>> {
-        let dev = self.resolve_device_id(device_id)?;
+    fn get_ticket_ring(&self, device_id: Option<i32>) -> Result<Arc<TicketRing>> {
+        let device = self.resolve_device_id(device_id)?;
         let mut rings = self.ticket_rings.lock();
-        if let Some(ring) = rings.get(&dev) {
+        if let Some(ring) = rings.get(&device) {
             return Ok(Arc::clone(ring));
         }
         let ring = Arc::new(TicketRing::new(
             Arc::clone(&self.runtime),
             DEFAULT_RING_CAPACITY,
-            dev,
+            device,
         )?);
-        rings.insert(dev, Arc::clone(&ring));
+        rings.insert(device, Arc::clone(&ring));
         Ok(ring)
     }
 
     /// Block the host thread until `ticket` on `device_id` has finished on the GPU.
-    pub fn sync_ticket(&self, ticket: u64, device_id: Option<i32>) -> Result<()> {
-        let dev = self.resolve_device_id(device_id)?;
+    pub fn synchronize_ticket(&self, ticket: u64, device_id: Option<i32>) -> Result<()> {
+        let device = self.resolve_device_id(device_id)?;
         if ticket == 0 {
             return Ok(());
         }
-        let ring = self.ticket_rings.lock().get(&dev).cloned();
+        let ring = self.ticket_rings.lock().get(&device).cloned();
         if let Some(ring) = ring {
-            ring.sync_host(ticket)?;
+            ring.synchronize_host(ticket)?;
         }
         Ok(())
     }
@@ -145,22 +147,22 @@ impl HostStore {
     /// Lock-free completed ticket watermark for `device_id` (pure atomic read with zero GPU
     /// API calls when `device_id` is `Some(_)`; `None` queries `runtime.get_device()`).
     #[must_use]
-    pub fn completed_watermark(&self, device_id: Option<i32>) -> u64 {
-        let Ok(dev) = self.resolve_device_id(device_id) else {
+    pub fn get_completed_watermark(&self, device_id: Option<i32>) -> u64 {
+        let Ok(device) = self.resolve_device_id(device_id) else {
             return 0;
         };
-        let ring = self.ticket_rings.lock().get(&dev).cloned();
-        ring.map_or(0, |r| r.completed_watermark())
+        let ring = self.ticket_rings.lock().get(&device).cloned();
+        ring.map_or(0, |ring| ring.completed_watermark())
     }
 
     /// Non-blocking check whether `ticket` on `device_id` has finished on the GPU.
     #[cfg(test)]
     fn is_ticket_complete(&self, ticket: u64, device_id: Option<i32>) -> Result<bool> {
-        let dev = self.resolve_device_id(device_id)?;
+        let device = self.resolve_device_id(device_id)?;
         if ticket == 0 {
             return Ok(true);
         }
-        let ring = self.ticket_rings.lock().get(&dev).cloned();
+        let ring = self.ticket_rings.lock().get(&device).cloned();
         match ring {
             Some(ring) => ring.is_complete(ticket),
             None => Ok(true),
@@ -169,14 +171,14 @@ impl HostStore {
 
     /// Validate and register a read-only weight or packed record and return its opaque `EntryId`.
     pub fn register_entry(&self, backing: EntryBacking) -> Result<EntryId> {
-        let reg = RegisteredEntry::validate(backing)?;
-        Ok(self.cache.lock().register(reg))
+        let registered = RegisteredEntry::validate(backing)?;
+        Ok(self.cache.lock().register(registered))
     }
 
     /// Unregister an entry and release its cached span once all in-flight DMA
     /// leases and readers complete.
     pub fn unregister_entry(&self, id: EntryId) -> Result<()> {
-        self.cache.lock().begin_unregister(id);
+        self.cache.lock().start_unregister(id);
         loop {
             match self.cache.lock().poll_unregister(id)? {
                 UnregisterStep::Removed => return Ok(()),
@@ -185,7 +187,7 @@ impl HostStore {
                     has_readers,
                 } => {
                     for lease in leases {
-                        lease.sync_host()?;
+                        lease.synchronize_host()?;
                     }
                     if has_readers {
                         std::thread::yield_now();
@@ -208,31 +210,33 @@ impl HostStore {
         cooled: bool,
         state_owner: u64,
     ) -> Result<EntryId> {
-        self.with_cache_pinned_alloc(|guard, allow_new_pinned| {
+        self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
             guard.insert_state(data, cooled, state_owner, allow_new_pinned, true, &[])
         })
     }
 
-    pub(in crate::host_store) fn alloc_state_res_id(&self) -> u64 {
-        self.cache.lock().alloc_state_res_id()
+    pub(in crate::host_store) fn allocate_state_reservation_id(&self) -> u64 {
+        self.cache.lock().allocate_state_reservation_id()
     }
 
     pub(in crate::host_store) fn set_state_reservation(
         &self,
-        res_id: u64,
+        reservation_id: u64,
         entry_bytes: usize,
-        count: usize,
+        num_entries: usize,
     ) {
         self.cache
             .lock()
-            .set_state_reservation(res_id, entry_bytes, count);
-        if entry_bytes > 0 && count > 0 {
+            .set_state_reservation(reservation_id, entry_bytes, num_entries);
+        if entry_bytes > 0 && num_entries > 0 {
             self.reserve_pinned_chunks(&[]);
         }
     }
 
-    pub(in crate::host_store) fn clear_state_reservation(&self, res_id: u64) {
-        self.cache.lock().set_state_reservation(res_id, 0, 0);
+    pub(in crate::host_store) fn clear_state_reservation(&self, reservation_id: u64) {
+        self.cache
+            .lock()
+            .set_state_reservation(reservation_id, 0, 0);
     }
 
     /// Overwrite an existing idle `State` entry in place (used by [`HostStateMap`]).
@@ -245,9 +249,13 @@ impl HostStore {
         self.cache.lock().overwrite_state(id, data, cooled, true)
     }
 
-    /// Copy the current bytes of a live `State` entry into `dst` (used by [`HostStateMap`]).
-    pub(in crate::host_store) fn read_state_into(&self, id: EntryId, dst: &mut [u8]) -> Result<()> {
-        self.cache.lock().read_state_into(id, dst)
+    /// Copy the current bytes of a live `State` entry into `destination` (used by [`HostStateMap`]).
+    pub(in crate::host_store) fn read_state_into(
+        &self,
+        id: EntryId,
+        destination: &mut [u8],
+    ) -> Result<()> {
+        self.cache.lock().read_state_into(id, destination)
     }
 
     /// Delete a `State` entry once any in-flight readers or DMA leases complete (internal test helper).
@@ -258,7 +266,7 @@ impl HostStore {
 
     /// Non-blocking batch delete for `HostStateMap`-owned `State` entries: immediately frees
     /// idle spans, and for any entry with a leaked active reader (e.g. after failed
-    /// `device_synchronize`) unregisters it without spin-hanging or freeing memory under DMA.
+    /// `synchronize_device`) unregisters it without spin-hanging or freeing memory under DMA.
     pub(in crate::host_store) fn delete_states_nonblocking(&self, ids: &[EntryId]) {
         if ids.is_empty() {
             return;
@@ -269,23 +277,23 @@ impl HostStore {
         }
     }
 
-    pub fn entry_bytes(&self, id: EntryId) -> Result<usize> {
-        self.cache.lock().entry_bytes(id)
+    pub fn get_entry_bytes(&self, id: EntryId) -> Result<usize> {
+        self.cache.lock().get_entry_bytes(id)
     }
 
     /// Read a registered entry's exact bytes into a CPU `Vec<u8>`.
     #[cfg(test)]
     fn read_cpu_bytes(&self, id: EntryId) -> Result<Vec<u8>> {
-        let reg = match self.cache.lock().read_or_get_backing(id)? {
+        let registered = match self.cache.lock().read_or_get_backing(id)? {
             ReadOrBacking::Cached(bytes) => return Ok(bytes),
-            ReadOrBacking::Backing(reg) => reg,
+            ReadOrBacking::Backing(registered) => registered,
         };
-        let mut out = vec![0u8; reg.nbytes()];
-        self.read_backing_range_into(&reg, 0, &mut out)?;
+        let mut out = vec![0u8; registered.nbytes()];
+        self.read_backing_range_into(&registered, 0, &mut out)?;
         Ok(out)
     }
 
-    /// Cool `ids` in the frequency scoreboard (`freq = 0`) without evicting cached bytes.
+    /// Cool `ids` in the frequency scoreboard (`frequency = 0`) without evicting cached bytes.
     pub fn cool_entries(&self, ids: &[EntryId]) {
         if ids.is_empty() {
             return;
@@ -294,23 +302,23 @@ impl HostStore {
     }
 
     fn reserve_pinned_chunks(&self, ids: &[EntryId]) {
-        let (caps, retired, mut epoch, mut reserved) = {
+        let (capacities, retired, mut epoch, mut reserved) = {
             let mut guard = self.cache.lock();
             guard.reset_pinned_growth_ceiling();
-            let caps = guard.plan_reserve_pinned_caps(ids);
+            let capacities = guard.plan_reserve_pinned_capacities(ids);
             let retired = guard.take_retired_chunks();
             let (_, epoch, reserved) = guard.pinned_growth_state();
-            (caps, retired, epoch, reserved)
+            (capacities, retired, epoch, reserved)
         };
         drop(retired);
-        for cap in caps {
-            match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
+        for capacity in capacities {
+            match AlignedRegion::allocate_pinned(capacity, Arc::clone(&self.runtime)) {
                 Ok(region) => {
                     let (excess, next_epoch, next_reserved) = {
                         let mut guard = self.cache.lock();
                         let excess = guard.install_pinned_chunk(region);
-                        let (_, e, r) = guard.pinned_growth_state();
-                        (excess, e, r)
+                        let (_, epoch, reserved) = guard.pinned_growth_state();
+                        (excess, epoch, reserved)
                     };
                     let stopped = excess.is_some();
                     drop(excess);
@@ -323,7 +331,7 @@ impl HostStore {
                 Err(_) => {
                     self.cache
                         .lock()
-                        .note_pinned_alloc_failed(epoch, reserved, cap);
+                        .record_pinned_allocation_failed(epoch, reserved, capacity);
                     break;
                 }
             }
@@ -333,20 +341,24 @@ impl HostStore {
     /// Best-effort pre-reservation of pinned RAM chunks sized to pack unique registered `ids`
     /// plus active `HostStateMap` reservations (clamped to `max_pinned_bytes` and growing on
     /// top of active entries held by other models) so `MailboxStager` workers can cache misses
-    /// without invoking `host_register`.
+    /// without invoking `register_host`.
     pub fn reserve_pinned_for(&self, ids: &[EntryId]) {
         if !ids.is_empty() {
             self.reserve_pinned_chunks(ids);
         }
     }
 
-    /// Read multiple `(entry_id, dst_offset)` targets into `dst` in parallel
+    /// Read multiple `(entry_id, destination_offset)` targets into `destination` in parallel
     /// via `DirectFileReader::read_scatter_ranges` without admitting copies into RAM.
-    pub fn read_cpu_region(&self, dst: &mut [u8], targets: &[(EntryId, usize)]) -> Result<()> {
-        self.read_cpu_region_inner(dst, targets, CpuReadMode::ReadOnly)
+    pub fn read_cpu_region(
+        &self,
+        destination: &mut [u8],
+        targets: &[(EntryId, usize)],
+    ) -> Result<()> {
+        self.read_cpu_region_inner(destination, targets, CpuReadMode::ReadOnly)
     }
 
-    /// Read ranged entry slices into `dst` from Pinned RAM, Pageable RAM, or Direct
+    /// Read ranged entry slices into `destination` from Pinned RAM, Pageable RAM, or Direct
     /// NVMe without touching [`GpuRuntime`], updating frequency/LRU and admitting
     /// qualifying misses (including segmented head reads) into existing pinned chunks or
     /// pageable RAM.
@@ -356,13 +368,13 @@ impl HostStore {
     /// compile time that zero CUDA/HIP APIs can ever be called.
     pub(in crate::host_store) fn read_cpu_ranges(
         &self,
-        dst: &mut [u8],
+        destination: &mut [u8],
         targets: &[CpuReadRange],
     ) -> Result<()> {
         read_ranges_gpu_api_free(
             &self.cache,
             &self.reader,
-            dst,
+            destination,
             targets,
             CpuReadMode::WorkerCache,
         )
@@ -372,15 +384,15 @@ impl HostStore {
     /// demoting state entries `pinned -> pageable` down to the new budgets (never dropping
     /// live state entries).
     pub fn set_budgets(&self, max_pinned_bytes: usize, max_pageable_bytes: usize) -> Result<()> {
-        let (res, retired) = {
+        let (result, retired) = {
             let mut guard = self.cache.lock();
-            let res = guard.set_budgets(max_pinned_bytes, max_pageable_bytes);
+            let result = guard.set_budgets(max_pinned_bytes, max_pageable_bytes);
             let retired = guard.take_retired_chunks();
-            (res, retired)
+            (result, retired)
         };
-        // Drop emptied chunks (`host_unregister`) strictly outside `self.cache.lock()`.
+        // Drop emptied chunks (`unregister_host`) strictly outside `self.cache.lock()`.
         drop(retired);
-        res?;
+        result?;
         if max_pinned_bytes == 0 {
             self.try_release_idle_bounce()?;
         } else if self.cache.lock().has_state_reservations() {
@@ -392,15 +404,15 @@ impl HostStore {
     /// Clear all idle discardable cached entries, trim empty chunks, and release
     /// the bounce ring if idle (live `State` entries remain intact).
     pub fn clear_idle(&self) -> Result<()> {
-        let (res, retired) = {
+        let (result, retired) = {
             let mut guard = self.cache.lock();
-            let res = guard.clear_idle();
+            let result = guard.clear_idle();
             let retired = guard.take_retired_chunks();
-            (res, retired)
+            (result, retired)
         };
-        // Drop emptied chunks (`host_unregister`) strictly outside `self.cache.lock()`.
+        // Drop emptied chunks (`unregister_host`) strictly outside `self.cache.lock()`.
         drop(retired);
-        res?;
+        result?;
         self.try_release_idle_bounce()?;
         self.reader.clear_handles();
         Ok(())
@@ -409,14 +421,18 @@ impl HostStore {
     /// Return current memory accounting and hit/miss counters.
     #[must_use]
     pub fn stats(&self) -> HostStoreStats {
-        let io_buffer_reserved_bytes = self.bounce.lock().as_ref().map_or(0, |b| b.bytes());
+        let io_buffer_reserved_bytes = self
+            .bounce
+            .lock()
+            .as_ref()
+            .map_or(0, |ring| ring.total_bytes());
         self.cache.lock().stats(io_buffer_reserved_bytes)
     }
 
     /// Execute a `RamCache` mutation loop that performs all `cudaHostRegister` /
     /// `cudaHostUnregister` (`AlignedRegion::allocate_pinned` / `drop`) calls strictly
     /// OUTSIDE `self.cache.lock()`, eliminating AB-BA lock inversion with worker threads.
-    fn with_cache_pinned_alloc<R, F>(&self, mut op: F) -> Result<R>
+    fn with_cache_pinned_allocation<R, F>(&self, mut operation: F) -> Result<R>
     where
         F: FnMut(&mut RamCache, bool) -> Result<CacheStep<R>>,
     {
@@ -424,16 +440,16 @@ impl HostStore {
         loop {
             let (step, retired, epoch, reserved) = {
                 let mut guard = self.cache.lock();
-                let step = op(&mut guard, allow_new_pinned);
+                let step = operation(&mut guard, allow_new_pinned);
                 let retired = guard.take_retired_chunks();
                 let (_, epoch, reserved) = guard.pinned_growth_state();
                 (step, retired, epoch, reserved)
             };
             drop(retired);
             match step? {
-                CacheStep::Done(val) => return Ok(val),
-                CacheStep::NeedPinnedChunk(cap) => {
-                    match AlignedRegion::allocate_pinned(cap, Arc::clone(&self.runtime)) {
+                CacheStep::Done(value) => return Ok(value),
+                CacheStep::NeedPinnedChunk(capacity) => {
+                    match AlignedRegion::allocate_pinned(capacity, Arc::clone(&self.runtime)) {
                         Ok(region) => {
                             let excess = self.cache.lock().install_pinned_chunk(region);
                             if excess.is_some() {
@@ -444,7 +460,7 @@ impl HostStore {
                         Err(_) => {
                             self.cache
                                 .lock()
-                                .note_pinned_alloc_failed(epoch, reserved, cap);
+                                .record_pinned_allocation_failed(epoch, reserved, capacity);
                             allow_new_pinned = false;
                         }
                     }
@@ -455,7 +471,7 @@ impl HostStore {
 
     fn read_cpu_region_inner(
         &self,
-        dst: &mut [u8],
+        destination: &mut [u8],
         targets: &[(EntryId, usize)],
         mode: CpuReadMode,
     ) -> Result<()> {
@@ -465,26 +481,26 @@ impl HostStore {
         let ranged = {
             let guard = self.cache.lock();
             let mut out = Vec::with_capacity(targets.len());
-            for &(id, dst_offset) in targets {
-                let len = guard.entry_bytes(id)?;
+            for &(id, destination_offset) in targets {
+                let size_bytes = guard.get_entry_bytes(id)?;
                 out.push(CpuReadRange {
                     id,
-                    src_offset: 0,
-                    dst_offset,
-                    len,
+                    source_offset: 0,
+                    destination_offset,
+                    size_bytes,
                 });
             }
             out
         };
-        read_ranges_gpu_api_free(&self.cache, &self.reader, dst, &ranged, mode)
+        read_ranges_gpu_api_free(&self.cache, &self.reader, destination, &ranged, mode)
     }
 
     fn read_backing_range_into(
         &self,
-        reg: &RegisteredEntry,
-        src_off: usize,
-        dst: &mut [u8],
+        registered: &RegisteredEntry,
+        source_offset: usize,
+        destination: &mut [u8],
     ) -> Result<()> {
-        read_backing_range_with(&self.reader, reg, src_off, dst)
+        read_backing_range_with(&self.reader, registered, source_offset, destination)
     }
 }

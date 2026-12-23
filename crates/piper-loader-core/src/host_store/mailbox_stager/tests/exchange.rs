@@ -20,10 +20,10 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: false,
         },
     )
@@ -79,7 +79,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     assert_eq!(dst1, p1);
     assert_eq!(store.stats().pinned_hits, 2);
 
-    rt.set_fail_host_register_mapped(true);
+    rt.set_fail_register_mapped_host(true);
     let store2 = Arc::new(
         HostStore::new(
             rt.clone(),
@@ -103,10 +103,10 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: false,
         },
     )
@@ -140,7 +140,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
 #[test]
 fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
     let (rt, store) = make_store(8192, 0);
-    rt.set_fail_host_register_mapped(true);
+    rt.set_fail_register_mapped_host(true);
 
     let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 8, 4096).unwrap());
     state_map.set_pinned_reservation(2);
@@ -157,10 +157,10 @@ fn mailbox_exclusive_state_promoted_mask_and_1x_swap_ordering() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: true,
         },
     )
@@ -229,10 +229,10 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: true,
         },
     )
@@ -321,10 +321,10 @@ fn mailbox_nack_error_does_not_hang_and_latches() {
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: false,
         },
     )
@@ -344,7 +344,7 @@ fn mailbox_nack_error_does_not_hang_and_latches() {
         )
     };
     assert!(err.is_err());
-    assert!(stager.check_error().is_err());
+    assert!(stager.validate_status().is_err());
 
     // SAFETY: `dst` is a live writable 4096-byte CPU buffer on `FakeGpuRuntime`.
     let err2 = unsafe {
@@ -383,7 +383,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
             )
             .unwrap();
     }
-    store.sync_ticket(1, Some(0)).unwrap();
+    store.synchronize_ticket(1, Some(0)).unwrap();
     let hits_before = store.stats().pinned_hits;
 
     let stager = MailboxStager::new(
@@ -391,10 +391,10 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: false,
         },
     )
@@ -437,7 +437,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
                 Some(0),
             )
             .unwrap();
-        store2.sync_ticket(tk, Some(0)).unwrap();
+        store2.synchronize_ticket(tk, Some(0)).unwrap();
     }
     store2.unregister_entry(dirty).unwrap();
     let mut tmp1k = vec![0u8; 1024];
@@ -451,17 +451,17 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
                 Some(0),
             )
             .unwrap();
-        store2.sync_ticket(tk, Some(0)).unwrap();
+        store2.synchronize_ticket(tk, Some(0)).unwrap();
     }
     let stager2 = MailboxStager::new(
         Arc::clone(&store2),
         Some(0),
         MailboxConfig {
             num_slots: 2,
-            max_items: 16,
+            max_entries: 16,
             max_slabs: 1,
             max_slab_bytes: vec![4096],
-            max_bounce_items: 4,
+            max_bounce_entries: 4,
             enable_evict: false,
         },
     )
