@@ -183,14 +183,14 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
 
 
 def _wrap_quantized_slab(
-    slab_uint8: torch.Tensor,
+    byte_slab: torch.Tensor,
     projection: _QuantizedProjectionLayout,
     *,
     payload_arenas: Sequence[torch.Tensor] = (),
     slot_offsets: Sequence[torch.Tensor] = (),
 ) -> QuantizedWeight:
     tensors: dict[str, torch.Tensor] = {
-        slot_name: build_strided_view(slab_uint8, field_spec)
+        slot_name: build_strided_view(byte_slab, field_spec)
         for slot_name, field_spec in projection.fixed_slot_fields
     }
     if projection.variable_slots:
@@ -203,7 +203,7 @@ def _wrap_quantized_slab(
 
 
 def build_weight_views(
-    slab_uint8: torch.Tensor,
+    byte_slab: torch.Tensor,
     layout: SliceLayout,
     *,
     payload_arenas: Sequence[torch.Tensor] = (),
@@ -212,10 +212,10 @@ def build_weight_views(
     return MappingProxyType(
         {
             entry.name: (
-                build_strided_view(slab_uint8, entry)
+                build_strided_view(byte_slab, entry)
                 if isinstance(entry, PackedField)
                 else _wrap_quantized_slab(
-                    slab_uint8, entry, payload_arenas=payload_arenas, slot_offsets=slot_offsets
+                    byte_slab, entry, payload_arenas=payload_arenas, slot_offsets=slot_offsets
                 )
             )
             for entry in layout.entries
@@ -710,13 +710,13 @@ def compute_tier_slot_vram_bytes(config: SliceBudgetConfig, tier: _TierSpec) -> 
 
 def fit_tier_surplus(
     config: SliceBudgetConfig,
-    resident_counts: list[int],
+    tier_num_resident: list[int],
     offloaded_indices: Sequence[int],
     budget: int,
     *,
     floor: Sequence[int] | None = None,
 ) -> None:
-    surplus = budget - compute_offload_vram_bytes(config, resident_counts)
+    surplus = budget - compute_offload_vram_bytes(config, tier_num_resident)
     if surplus <= 0:
         return
     min_resident = config.base_tier_num_resident if floor is None else floor
@@ -725,36 +725,36 @@ def fit_tier_surplus(
         for index in offloaded_indices
     }
     total_demand = sum(
-        (config.tiers[index].num_slices - resident_counts[index]) * slot_bytes[index]
+        (config.tiers[index].num_slices - tier_num_resident[index]) * slot_bytes[index]
         for index in offloaded_indices
     )
     if total_demand <= 0:
         return
     for index in offloaded_indices:
         tier = config.tiers[index]
-        remaining = tier.num_slices - resident_counts[index]
+        remaining = tier.num_slices - tier_num_resident[index]
         # Demand-weighted split gives every tier the same initial residency fraction
         # instead of starving higher-bitrate tiers.
-        resident_counts[index] = min(
-            tier.num_slices, resident_counts[index] + (surplus * remaining) // total_demand
+        tier_num_resident[index] = min(
+            tier.num_slices, tier_num_resident[index] + (surplus * remaining) // total_demand
         )
-    while compute_offload_vram_bytes(config, resident_counts) > budget:
+    while compute_offload_vram_bytes(config, tier_num_resident) > budget:
         shrunk = next(
-            (index for index in reversed(offloaded_indices) if resident_counts[index] > min_resident[index]),
+            (index for index in reversed(offloaded_indices) if tier_num_resident[index] > min_resident[index]),
             -1,
         )
         if shrunk < 0:
             break
-        resident_counts[shrunk] -= 1
+        tier_num_resident[shrunk] -= 1
     while True:
         progressed = False
         for index in offloaded_indices:
-            if resident_counts[index] < config.tiers[index].num_slices:
-                resident_counts[index] += 1
-                if compute_offload_vram_bytes(config, resident_counts) <= budget:
+            if tier_num_resident[index] < config.tiers[index].num_slices:
+                tier_num_resident[index] += 1
+                if compute_offload_vram_bytes(config, tier_num_resident) <= budget:
                     progressed = True
                 else:
-                    resident_counts[index] -= 1
+                    tier_num_resident[index] -= 1
         if not progressed:
             break
 

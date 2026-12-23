@@ -89,10 +89,10 @@ def _apply_slot_span(source: WeightSource, span: SliceSpan) -> WeightSource:
         offsets: list[int] = span.offsets.detach().to(device="cpu", dtype=torch.int64).tolist()
         lengths: list[int] = span.lengths.detach().to(device="cpu", dtype=torch.int64).tolist()
         raw = source._raw.slice_gather_elements(offsets, lengths, list(span.shape))
-    return FileTensor._create(raw)
+    return FileTensor._from_raw(raw)
 
 
-def _concatenate_weight_sources(
+def _cat_weight_sources(
     parts: Sequence[WeightSource], *, shape: tuple[int, ...]
 ) -> WeightSource:
     """Concatenate slot sources along `dim=0` (zero-I/O when all parts are `FileTensor`s)."""
@@ -110,7 +110,7 @@ def _concatenate_weight_sources(
     ).reshape(shape)
 
 
-def _get_source_cache_key(source: WeightSource) -> object:
+def _build_source_cache_key(source: WeightSource) -> object:
     if isinstance(source, FileTensor):
         return ("file", source._get_identity_key(), source.shape, source.dtype)
     if source.device.type != "meta" and source.numel() > 0:
@@ -185,7 +185,7 @@ class QuantizedWeightSpec:
                         tuple(source.shape), dtype=source.dtype, device="meta"
                     )
                 else:
-                    key = _get_source_cache_key(source)
+                    key = _build_source_cache_key(source)
                     buffer = shared.get(key)
                     if buffer is None:
                         buffer = torch.empty(
@@ -266,7 +266,7 @@ class QuantizedWeightSpec:
                                 f"{weight_name} storage plan referenced unknown slot {name!r} on input {index}."
                             )
                         parts.append(_apply_slot_span(specs[index].storage[name], span))
-                    new_storage[name] = _concatenate_weight_sources(parts, shape=slot_spec.shape)
+                    new_storage[name] = _cat_weight_sources(parts, shape=slot_spec.shape)
                 else:
                     if name not in specs[0].storage:
                         raise RuntimeError(

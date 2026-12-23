@@ -19,8 +19,8 @@ use crate::safetensors::{FileFingerprint, SliceLayout};
 
 /// Minimum total host-to-host byte count before splitting host copy work across `IoPool`.
 const PARALLEL_COPY_THRESHOLD: usize = 512 * 1024;
-/// Per-task slice size when parallelizing large RAM copies across `IoPool` workers.
-const PARALLEL_COPY_CHUNK_BYTES: usize = 256 * 1024;
+/// Per-task span size when parallelizing large RAM copies across `IoPool` workers.
+const PARALLEL_COPY_SPAN_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 struct SendConstPointer(*const u8);
@@ -67,13 +67,13 @@ unsafe fn copy_spans_parallel(destination: &mut [u8], spans: &[HostCopySpan]) ->
         return Ok(());
     }
 
-    let mut chunks: Vec<HostCopySpan> =
-        Vec::with_capacity(spans.len() + total_bytes.div_ceil(PARALLEL_COPY_CHUNK_BYTES));
+    let mut split_spans: Vec<HostCopySpan> =
+        Vec::with_capacity(spans.len() + total_bytes.div_ceil(PARALLEL_COPY_SPAN_BYTES));
     for span in spans {
         let mut offset = 0usize;
         while offset < span.size_bytes {
-            let take = (span.size_bytes - offset).min(PARALLEL_COPY_CHUNK_BYTES);
-            chunks.push(HostCopySpan {
+            let take = (span.size_bytes - offset).min(PARALLEL_COPY_SPAN_BYTES);
+            split_spans.push(HostCopySpan {
                 // SAFETY: `offset + take <= span.size_bytes`, staying within the valid source span.
                 source: SendConstPointer(unsafe { span.source.0.add(offset) }),
                 destination_offset: span.destination_offset + offset,
@@ -83,17 +83,17 @@ unsafe fn copy_spans_parallel(destination: &mut [u8], spans: &[HostCopySpan]) ->
         }
     }
     let destination_base = SendMutPointer(destination.as_mut_ptr());
-    IoPool::get_global().run_parallel(chunks.len(), 1, |index, _scratch| {
+    IoPool::get_global().run_parallel(split_spans.len(), 1, |index, _scratch| {
         let base = destination_base;
-        let chunk = chunks[index];
-        // SAFETY: `chunk.source` is valid and immutable until `run_parallel` joins all workers;
-        // every chunk's `[chunk.destination_offset .. chunk.destination_offset + chunk.size_bytes)`
+        let part = split_spans[index];
+        // SAFETY: `part.source` is valid and immutable until `run_parallel` joins all workers;
+        // every part's `[part.destination_offset .. part.destination_offset + part.size_bytes)`
         // is strictly disjoint and in bounds.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                chunk.source.0,
-                base.0.add(chunk.destination_offset),
-                chunk.size_bytes,
+                part.source.0,
+                base.0.add(part.destination_offset),
+                part.size_bytes,
             );
         }
         Ok(())

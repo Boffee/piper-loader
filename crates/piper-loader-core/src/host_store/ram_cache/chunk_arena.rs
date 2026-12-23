@@ -5,13 +5,13 @@ use std::collections::HashMap;
 
 use crate::error::Result;
 use crate::host_memory::{
-    AlignedRegion, SPAN_ALIGNMENT, align_down, align_up, checked_align_span, get_os_page_size,
+    AlignedRegion, SPAN_ALIGNMENT, align_down, align_up, checked_align_span, get_os_page_bytes,
 };
 
 /// Effective OS allocation granularity (`>= SPAN_ALIGNMENT`) and max page-aligned allocation size.
 #[inline]
 fn get_page_limits() -> (usize, usize) {
-    let page = get_os_page_size().max(SPAN_ALIGNMENT);
+    let page = get_os_page_bytes().max(SPAN_ALIGNMENT);
     (page, (isize::MAX as usize) - (page - 1))
 }
 

@@ -5,7 +5,7 @@ use crate::gpu_ffi::{DeviceGuard, GpuRuntime};
 
 /// OS page size (at least 4096 bytes).
 #[must_use]
-pub fn get_os_page_size() -> usize {
+pub fn get_os_page_bytes() -> usize {
     #[cfg(miri)]
     {
         4096
@@ -63,7 +63,7 @@ pub(crate) fn checked_align_span(nbytes: usize) -> Option<usize> {
 /// - Windows: 45% pinned / 30% pageable of physical RAM (leaving WDDM commit headroom).
 #[must_use]
 pub fn resolve_default_ram_budgets() -> (usize, usize) {
-    let page = get_os_page_size().max(4096);
+    let page = get_os_page_bytes().max(4096);
     let total = available_host_ram_bytes().unwrap_or(0);
     #[cfg(windows)]
     let (pin_pct, page_pct) = (45usize, 30usize);
@@ -194,7 +194,7 @@ unsafe impl Sync for AlignedRegion {}
 impl AlignedRegion {
     /// Allocate `size_bytes` bytes (rounded up to OS page size) of page-aligned host RAM.
     pub fn allocate(size_bytes: usize) -> Result<Self> {
-        let page = get_os_page_size().max(4096);
+        let page = get_os_page_bytes().max(4096);
         let max_size_bytes = (isize::MAX as usize) - (page - 1);
         if size_bytes == 0 || size_bytes > max_size_bytes {
             return Err(LoaderError::InvalidArgument(format!(
@@ -336,7 +336,7 @@ fn allocate_os_aligned(size_bytes: usize, page: usize) -> Result<*mut u8> {
 
 #[cfg(miri)]
 fn free_os_aligned(pointer: *mut u8, size_bytes: usize) {
-    let page = get_os_page_size().max(4096);
+    let page = get_os_page_bytes().max(4096);
     if let Ok(layout) = std::alloc::Layout::from_size_align(size_bytes, page) {
         // SAFETY: `pointer` was allocated by `allocate_os_aligned(size_bytes, page)` above and freed at most once.
         unsafe { std::alloc::dealloc(pointer, layout) };
@@ -465,7 +465,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "reads /proc and cgroup memory limits")]
     #[test]
     fn default_budgets_are_page_aligned() {
-        let page = get_os_page_size();
+        let page = get_os_page_bytes();
         let (pinned, pageable) = resolve_default_ram_budgets();
         assert_eq!(pinned % page, 0);
         assert_eq!(pageable % page, 0);

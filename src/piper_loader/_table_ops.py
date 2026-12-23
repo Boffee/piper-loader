@@ -19,7 +19,7 @@ from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
 from ._quantized import RegisteredQuantized
 from ._staging import MailboxHandle, StreamPair, enter_device_context
 from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_slot
-from .host_store import convert_tensor_to_bytes
+from .host_store import copy_tensor_bytes
 
 _INT32_MAX = (1 << 31) - 1
 
@@ -83,6 +83,14 @@ class TableEntry:
     resident_registered: RegisteredQuantized | None = None
     resident_tensor: torch.Tensor | None = None
     shared_device: Mapping[str, torch.Tensor] | None = None
+
+    @property
+    def field_row_bytes(self) -> list[int]:
+        return (
+            [field.row_bytes for field in self.quantized.fields]
+            if self.quantized is not None
+            else [self.row_bytes]
+        )
 
 
 @dataclass
@@ -282,7 +290,7 @@ def evaluate_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> to
 
 def _build_shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tuple[object, ...]:
     return tuple(
-        (key, str(value.dtype), tuple(value.shape), convert_tensor_to_bytes(value))
+        (key, str(value.dtype), tuple(value.shape), copy_tensor_bytes(value))
         for key, value in sorted(shared_cpu.items())
     )
 
@@ -493,7 +501,7 @@ def prepare_ids_for_mailbox(
         return compute_stream, ids_int32
 
 
-def launch_table_stage(
+def stage_table_buffer(
     device: torch.device,
     mailbox: MailboxHandle,
     streams: StreamPair,
@@ -518,8 +526,8 @@ def launch_table_stage(
             mailbox.fetch_slabs(
                 buffer.slab_tensors, ids_int32, num_rows, tag, keep_alive=keep_alive
             )
-            for destination_uint8, padded_uint8, raw_row_bytes in buffer.unpad_copies:
-                destination_uint8.copy_(padded_uint8[:, :raw_row_bytes])
+            for destination_raw, padded_raw, raw_row_bytes in buffer.unpad_copies:
+                destination_raw.copy_(padded_raw[:, :raw_row_bytes])
         if copy_stream is not None:
             if not capturing:
                 ids_int32.record_stream(copy_stream)

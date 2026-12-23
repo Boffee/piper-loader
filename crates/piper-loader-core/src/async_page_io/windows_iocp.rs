@@ -139,7 +139,7 @@ impl PlatformAsyncReader {
                         .open(&shard.fingerprint.path)
                         .ok()
                         .filter(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()))
-                        .filter(|file| shard.fingerprint.verify_open_file(file).is_ok())
+                        .filter(|file| shard.fingerprint.validate_open_file(file).is_ok())
                 })
                 .flatten()
                 .filter(|file| {

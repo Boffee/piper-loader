@@ -29,9 +29,9 @@ from ._staging import (
     EntryGuard,
     MailboxHandle,
     StreamPair,
+    can_use_mailbox,
     enter_device_context,
     transfer_tensors_synchronized,
-    uses_mailbox,
 )
 from ._table_ops import (
     TableBuffer,
@@ -42,9 +42,9 @@ from ._table_ops import (
     clear_pending_staged,
     evaluate_resident_weight,
     evaluate_standalone_table_module,
-    launch_table_stage,
     normalize_cpu_ids_flat,
     prepare_ids_for_mailbox,
+    stage_table_buffer,
     validate_table_ids,
     yield_staged_buffer,
 )
@@ -320,25 +320,17 @@ class TableLoader:
             if need_synchronize and torch.cuda.is_available():
                 torch.cuda.current_stream(self.device).synchronize()
 
-    @staticmethod
-    def _get_entry_field_row_bytes(entry: TableEntry) -> list[int]:
-        return (
-            [field.row_bytes for field in entry.quantized.fields]
-            if entry.quantized is not None
-            else [entry.row_bytes]
-        )
-
     def _open_mailbox(self, offloaded: Sequence[TableEntry]) -> None:
         if (
             not offloaded
-            or not uses_mailbox(self.store, self.device)
+            or not can_use_mailbox(self.store, self.device)
             or (self._mailbox is not None and self._mailbox.is_open)
         ):
             return
-        max_slabs = max(len(self._get_entry_field_row_bytes(entry)) for entry in offloaded)
+        max_slabs = max(len(entry.field_row_bytes) for entry in offloaded)
         max_slab_bytes = [0] * max_slabs
         for entry in offloaded:
-            for slab_index, row_bytes in enumerate(self._get_entry_field_row_bytes(entry)):
+            for slab_index, row_bytes in enumerate(entry.field_row_bytes):
                 max_slab_bytes[slab_index] = max(max_slab_bytes[slab_index], align_up(row_bytes, 16))
         self._streams.prepare_cuda()
         mailbox = MailboxHandle(
@@ -359,7 +351,7 @@ class TableLoader:
                     tags[entry.table_id] = mailbox.stager.register_row_table(
                         self._raw,
                         entry.table_id,
-                        self._get_entry_field_row_bytes(entry),
+                        entry.field_row_bytes,
                         (self._raw, self._guard),
                     )
         except BaseException:
@@ -655,7 +647,7 @@ class TableLoader:
                 pair, cursor = pairs[entry.layout_key], cursors[entry.layout_key]
                 buffer = pair[cursor % len(pair)]
                 cursors[entry.layout_key] = cursor + 1
-                launch_table_stage(
+                stage_table_buffer(
                     self.device,
                     mailbox,
                     self._streams,
@@ -716,7 +708,7 @@ class TableLoader:
                 f"ids device {ids.device} does not match ModelLoader device {self.device}."
             )
 
-        use_mailbox = uses_mailbox(self.store, self.device)
+        use_mailbox = can_use_mailbox(self.store, self.device)
         with enter_device_context(self.device):
             capturing = use_mailbox and self.store.runtime.is_stream_capturing(
                 self._streams.get_compute_handle()

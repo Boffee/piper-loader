@@ -353,7 +353,7 @@ class LoadedSliceState:
     vram_bytes: int
 
 
-def build_offload_runtime(
+def open_offload_runtime(
     store: HostStore,
     device: torch.device,
     guard: EntryGuard,

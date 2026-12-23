@@ -162,7 +162,7 @@ impl FileFingerprint {
     }
 
     /// Verify that an open file still matches this fingerprint.
-    pub fn verify_open_file(&self, file: &File) -> Result<()> {
+    pub fn validate_open_file(&self, file: &File) -> Result<()> {
         let current = Self::from_open_file(self.path.clone(), file)?;
         if current.size_bytes != self.size_bytes
             || current.modified_nanoseconds != self.modified_nanoseconds

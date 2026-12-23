@@ -41,7 +41,7 @@ def _validate_destination_tensor(
         raise ValueError(f"{operation} destination must be contiguous.")
 
 
-def convert_tensor_to_bytes(tensor: torch.Tensor) -> bytes:
+def copy_tensor_bytes(tensor: torch.Tensor) -> bytes:
     """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
     contiguous = _validate_frozen_cpu_tensor(tensor)
     if contiguous.nbytes == 0:
@@ -221,7 +221,7 @@ class HostStore:
             if isinstance(source, FileTensor):
                 file_fields.append((offset, source._raw))
             else:
-                memory_fields.append((offset, convert_tensor_to_bytes(source)))
+                memory_fields.append((offset, copy_tensor_bytes(source)))
         return self._raw.register_packed_record(record_stride_bytes, file_fields, memory_fields)
 
     def _unregister(self, entry_id: int) -> None:

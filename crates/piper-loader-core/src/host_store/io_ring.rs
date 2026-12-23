@@ -220,27 +220,27 @@ impl IoBufferRing {
         Ok(all_idle)
     }
 
-    /// Acquire the next I/O buffer, fill `chunk_bytes <= buffer_bytes` bytes via `fill_chunk`,
+    /// Acquire the next I/O buffer, fill `segment_bytes <= buffer_bytes` bytes via `fill_segment`,
     /// launch one async H2D to `destination_gpu_pointer`, and attach its `TicketLease` to the
     /// buffer.
     ///
     /// # Safety
-    /// `[destination_gpu_pointer .. destination_gpu_pointer + chunk_bytes)` must be a valid
+    /// `[destination_gpu_pointer .. destination_gpu_pointer + segment_bytes)` must be a valid
     /// writable GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
-    pub(super) unsafe fn stream_chunk<F>(
+    pub(super) unsafe fn stream_segment<F>(
         &self,
-        chunk_bytes: usize,
+        segment_bytes: usize,
         destination_gpu_pointer: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
-        fill_chunk: F,
+        fill_segment: F,
     ) -> Result<u64>
     where
         F: FnOnce(&mut [u8]) -> Result<()>,
     {
-        if chunk_bytes > self.buffer_bytes {
+        if segment_bytes > self.buffer_bytes {
             return Err(LoaderError::InvalidArgument(format!(
-                "I/O staging chunk {chunk_bytes}B exceeds io_buffer_bytes {}B",
+                "I/O staging segment {segment_bytes}B exceeds io_buffer_bytes {}B",
                 self.buffer_bytes
             )));
         }
@@ -252,33 +252,33 @@ impl IoBufferRing {
         }
         let offset = buffer_index * self.buffer_bytes;
         if offset
-            .checked_add(chunk_bytes)
+            .checked_add(segment_bytes)
             .is_none_or(|end| end > self.region.size_bytes())
         {
             return Err(LoaderError::State(format!(
-                "I/O buffer range [{offset}..+{chunk_bytes}) exceeds region {}B",
+                "I/O buffer range [{offset}..+{segment_bytes}) exceeds region {}B",
                 self.region.size_bytes()
             )));
         }
         // SAFETY: `self.buffers[buffer_index]` exclusively guards this disjoint
-        // I/O buffer, `offset + chunk_bytes <= self.region.size_bytes()`, and any
+        // I/O buffer, `offset + segment_bytes <= self.region.size_bytes()`, and any
         // previous DMA lease on it has completed above.
         let (pointer, buffer) = unsafe {
             let pointer = self.region.as_pointer().add(offset).cast_mut();
-            let buffer = std::slice::from_raw_parts_mut(pointer, chunk_bytes);
+            let buffer = std::slice::from_raw_parts_mut(pointer, segment_bytes);
             (pointer, buffer)
         };
-        fill_chunk(buffer)?;
+        fill_segment(buffer)?;
 
-        // SAFETY: `pointer` points into this pinned I/O buffer for `chunk_bytes`
+        // SAFETY: `pointer` points into this pinned I/O buffer for `segment_bytes`
         // bytes; `*buffer_lease` records the returned `TicketLease` so the buffer is
         // neither reused nor dropped until the DMA completes, and `destination_gpu_pointer`
-        // is valid for `chunk_bytes` bytes per caller contract.
+        // is valid for `segment_bytes` bytes per caller contract.
         let ticket = unsafe {
             copy_h2d_and_stamp(
                 destination_gpu_pointer,
                 pointer,
-                chunk_bytes,
+                segment_bytes,
                 stream,
                 ticket_ring,
             )?

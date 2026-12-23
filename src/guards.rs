@@ -308,7 +308,7 @@ impl PyEntryGuard {
         !state.pending_tickets.is_empty()
     }
 
-    fn list_pending_tickets(&self) -> Vec<(u64, u64)> {
+    fn collect_pending_tickets(&self) -> Vec<(u64, u64)> {
         let state = self
             .state
             .lock()

@@ -210,7 +210,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     )
     assert torch.equal(out1, e1) and torch.equal(out2, e2)
     assert state_map.ram_bytes == 64 and host.stats.num_state_entries == 1
-    assert state_map.list_live_ids() == [2]
+    assert state_map.collect_live_ids() == [2]
 
     # OOB row id latches cleanly on RowTable.
     with pytest.raises(RuntimeError, match="out of bounds"):

@@ -184,7 +184,7 @@ impl TierCache {
         }
     }
 
-    fn push_new(&mut self, id: EntryId, lru_generation: u64) {
+    fn push_live(&mut self, id: EntryId, lru_generation: u64) {
         self.lru.push_back((id, lru_generation));
         self.num_live += 1;
     }
@@ -637,7 +637,7 @@ impl RamCache {
             self.num_state_entries += 1;
             self.state_used_bytes = self.state_used_bytes.saturating_add(span.allocated_bytes());
         }
-        self.get_tier_mut(tier).push_new(id, lru_generation);
+        self.get_tier_mut(tier).push_live(id, lru_generation);
         self.compact_lru_if_needed(tier);
     }
 

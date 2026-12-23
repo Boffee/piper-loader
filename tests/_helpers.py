@@ -12,7 +12,7 @@ import torch
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from piper_loader import GpuRuntime, HostStore, QuantizedWeightSpec
-from piper_loader.host_store import convert_tensor_to_bytes as tensor_to_bytes
+from piper_loader.host_store import copy_tensor_bytes as tensor_to_bytes
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
 MULTI_GPU = pytest.mark.skipif(

@@ -116,7 +116,7 @@ class FileTensor:
         raise TypeError("Obtain FileTensor from SafetensorsIndex or open_checkpoint()")
 
     @classmethod
-    def _create(cls, raw: _core.FileTensor) -> FileTensor:
+    def _from_raw(cls, raw: _core.FileTensor) -> FileTensor:
         instance = object.__new__(cls)
         instance._raw = raw
         return instance
@@ -174,7 +174,7 @@ class FileTensor:
             tensors, FileTensor, operation="FileTensor.cat", type_label="FileTensor"
         )
         normalized_dim = _require_int(dim, "dim")
-        return cls._create(_core.FileTensor.cat([tensor._raw for tensor in tensors], normalized_dim))
+        return cls._from_raw(_core.FileTensor.cat([tensor._raw for tensor in tensors], normalized_dim))
 
     @classmethod
     def stack(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
@@ -212,14 +212,14 @@ class FileTensor:
             dims = [_require_int(dim, "shape dim") for dim in shape[0]]
         else:
             dims = [_require_int(dim, "shape dim") for dim in shape]
-        return FileTensor._create(self._raw.reshape(dims))
+        return FileTensor._from_raw(self._raw.reshape(dims))
 
     def narrow(self, dim: int, start: int, length: int) -> FileTensor:
         """Zero-read slice along ``dim`` (supports ``dim=0``, ``dim=1``, and negative dims)."""
         normalized_dim = _require_int(dim, "dim")
         normalized_start = _require_nonnegative_int(start, "start")
         normalized_length = _require_nonnegative_int(length, "length")
-        return FileTensor._create(
+        return FileTensor._from_raw(
             self._raw.narrow(normalized_dim, normalized_start, normalized_length)
         )
 
@@ -227,7 +227,7 @@ class FileTensor:
         """Split along ``dim`` into :class:`FileTensor` parts (section sizes or chunk size)."""
         normalized_dim = normalize_dim(dim, self.ndim)
         resolved = resolve_split_sizes(sizes, self.shape[normalized_dim])
-        return tuple(FileTensor._create(part) for part in self._raw.split(resolved, normalized_dim))
+        return tuple(FileTensor._from_raw(part) for part in self._raw.split(resolved, normalized_dim))
 
     def unbind(self, dim: int = 0) -> tuple[FileTensor, ...]:
         """Zero-read unbind along ``dim`` (removes ``dim``, matching ``torch.Tensor.unbind``)."""
@@ -278,10 +278,10 @@ class SafetensorsIndex:
         return isinstance(key, str) and self._raw.get(key) is not None
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._raw.list_keys())
+        return iter(self._raw.collect_keys())
 
     def keys(self) -> list[str]:
-        return self._raw.list_keys()
+        return self._raw.collect_keys()
 
     def values(self) -> list[FileTensor]:
         return [self[key] for key in self]
@@ -302,11 +302,11 @@ class SafetensorsIndex:
         file_tensor = self._raw.get(key)
         if file_tensor is None:
             raise KeyError(key)
-        return FileTensor._create(file_tensor)
+        return FileTensor._from_raw(file_tensor)
 
     def get(self, key: str) -> FileTensor | None:
         file_tensor = self._raw.get(key)
-        return None if file_tensor is None else FileTensor._create(file_tensor)
+        return None if file_tensor is None else FileTensor._from_raw(file_tensor)
 
 
 WeightSource = torch.Tensor | FileTensor

@@ -325,7 +325,7 @@ impl PyHostStateMap {
         self.inner.ram_bytes()
     }
 
-    fn list_live_ids(&self) -> Vec<usize> {
+    fn collect_live_ids(&self) -> Vec<usize> {
         self.inner.live_ids()
     }
 

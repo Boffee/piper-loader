@@ -291,50 +291,50 @@ impl HostStore {
         Ok(created)
     }
 
-    /// Stage one `chunk_bytes`-byte transfer into `destination_gpu_pointer` using `bounce` when
+    /// Stage one `segment_bytes`-byte transfer into `destination_gpu_pointer` using `bounce` when
     /// pinned bounce buffers are available, or `pageable_buffer` + synchronized H2D otherwise.
     ///
     /// # Safety
-    /// `[destination_gpu_pointer .. destination_gpu_pointer + chunk_bytes)` must be a valid
+    /// `[destination_gpu_pointer .. destination_gpu_pointer + segment_bytes)` must be a valid
     /// writable GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn stage_chunk_to_gpu<F>(
+    unsafe fn stage_segment_to_gpu<F>(
         &self,
         bounce: Option<&IoBufferRing>,
         pageable_buffer: &mut Vec<u8>,
-        chunk_bytes: usize,
+        segment_bytes: usize,
         destination_gpu_pointer: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
-        fill_chunk: F,
+        fill_segment: F,
     ) -> Result<u64>
     where
         F: FnOnce(&mut [u8]) -> Result<()>,
     {
         if let Some(ring) = bounce {
-            // SAFETY: `[destination_gpu_pointer .. destination_gpu_pointer + chunk_bytes)` is
+            // SAFETY: `[destination_gpu_pointer .. destination_gpu_pointer + segment_bytes)` is
             // valid per caller contract.
             unsafe {
-                ring.stream_chunk(
-                    chunk_bytes,
+                ring.stream_segment(
+                    segment_bytes,
                     destination_gpu_pointer,
                     stream,
                     ticket_ring,
-                    fill_chunk,
+                    fill_segment,
                 )
             }
         } else {
-            if pageable_buffer.len() < chunk_bytes {
-                pageable_buffer.resize(chunk_bytes, 0);
+            if pageable_buffer.len() < segment_bytes {
+                pageable_buffer.resize(segment_bytes, 0);
             }
-            fill_chunk(&mut pageable_buffer[..chunk_bytes])?;
-            // SAFETY: `[destination_gpu_pointer .. destination_gpu_pointer + chunk_bytes)` is
+            fill_segment(&mut pageable_buffer[..segment_bytes])?;
+            // SAFETY: `[destination_gpu_pointer .. destination_gpu_pointer + segment_bytes)` is
             // valid per caller contract, and `copy_h2d_pageable_and_synchronize` drains GPU
             // completion before returning.
             unsafe {
                 copy_h2d_pageable_and_synchronize(
                     destination_gpu_pointer,
-                    &pageable_buffer[..chunk_bytes],
+                    &pageable_buffer[..segment_bytes],
                     stream,
                     ticket_ring,
                 )
@@ -342,8 +342,8 @@ impl HostStore {
         }
     }
 
-    /// Stream `total_bytes` bytes to `destination_gpu_pointer` in chunks using `bounce` when
-    /// available, or a chunked pageable staging buffer + synchronized H2D otherwise.
+    /// Stream `total_bytes` bytes to `destination_gpu_pointer` in segments using `bounce` when
+    /// available, or a segmented pageable staging buffer + synchronized H2D otherwise.
     ///
     /// # Safety
     /// `[destination_gpu_pointer .. destination_gpu_pointer + total_bytes)` must be a valid
@@ -355,12 +355,12 @@ impl HostStore {
         destination_gpu_pointer: usize,
         stream: StreamHandle,
         ticket_ring: &Arc<TicketRing>,
-        mut fill_chunk: F,
+        mut fill_segment: F,
     ) -> Result<u64>
     where
         F: FnMut(usize, &mut [u8]) -> Result<()>,
     {
-        let chunk_capacity = bounce.map_or_else(
+        let segment_capacity = bounce.map_or_else(
             || {
                 self.io_buffer_bytes_config
                     .max(SPAN_ALIGNMENT)
@@ -373,22 +373,22 @@ impl HostStore {
         let mut position = 0usize;
         let mut last_ticket = 0u64;
         while position < total_bytes {
-            let chunk_bytes = (total_bytes - position).min(chunk_capacity);
-            // SAFETY: `[destination_gpu_pointer + position .. +chunk_bytes)` lies inside caller's
+            let segment_bytes = (total_bytes - position).min(segment_capacity);
+            // SAFETY: `[destination_gpu_pointer + position .. +segment_bytes)` lies inside caller's
             // GPU buffer.
             last_ticket = unsafe {
-                self.stage_chunk_to_gpu(
+                self.stage_segment_to_gpu(
                     bounce,
                     &mut pageable_buffer,
-                    chunk_bytes,
+                    segment_bytes,
                     destination_gpu_pointer + position,
                     stream,
                     ticket_ring,
-                    |buffer| fill_chunk(position, buffer),
+                    |buffer| fill_segment(position, buffer),
                 )?
             };
             synchronize_guard.arm();
-            position += chunk_bytes;
+            position += segment_bytes;
         }
         synchronize_guard.disarm();
         Ok(last_ticket)

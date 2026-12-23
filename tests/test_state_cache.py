@@ -230,7 +230,7 @@ def test_state_cache_close_failure_retains_vram_and_stays_retryable_cpu(
     cache2.put(torch.tensor([0], dtype=torch.int32), {"k": expected})
     cache2.unload(preserve=True)
     assert cache2.ram_bytes == cache2.entry_bytes
-    cache2._state = cache2._build_all_vram()
+    cache2._state = cache2._load_all_vram()
     cache2._save_slots_to_host(cache2._state.device_buffer, [(0, 0)], cooled=False)
     assert cache2.ram_bytes == cache2.entry_bytes
 

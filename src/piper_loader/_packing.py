@@ -143,14 +143,14 @@ class PackedField:
     offset: int
 
 
-def build_strided_view(slab_uint8: torch.Tensor, field: PackedField) -> torch.Tensor:
+def build_strided_view(byte_slab: torch.Tensor, field: PackedField) -> torch.Tensor:
     """Build a zero-copy `[num_slots, *field.shape]` view inside a 2-D uint8 slab (compile-safe)."""
-    num_slots, stride_bytes = int(slab_uint8.shape[0]), int(slab_uint8.shape[1])
+    num_slots, stride_bytes = int(byte_slab.shape[0]), int(byte_slab.shape[1])
     element_bytes = field.dtype.itemsize
     if field.offset % element_bytes != 0 or stride_bytes % element_bytes != 0:
         raise ValueError(
             f"Field {field.name!r} alignment incompatible with dtype {field.dtype} ({element_bytes}B)."
         )
-    return slab_uint8[:, field.offset : field.offset + field.field_bytes].view(field.dtype).view(
+    return byte_slab[:, field.offset : field.offset + field.field_bytes].view(field.dtype).view(
         num_slots, *field.shape
     )

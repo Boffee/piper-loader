@@ -44,7 +44,7 @@ pub use self::wire::{
     MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_PROMOTED_MASK, MAILBOX_OFFSET_REQUEST_SEQUENCE,
     MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, compute_mailbox_slot_layout,
 };
-use self::worker::{DONE_SLEEP, SPIN_DONE_ITERS, SharedState, TargetKind, run_worker_loop};
+use self::worker::{DONE_SLEEP, SPIN_DONE_ITERATIONS, SharedState, TargetKind, run_worker_loop};
 use super::{EntryId, HostStateMap, HostStore};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, MappedHostBuffer};
@@ -304,7 +304,7 @@ impl MailboxStager {
             {
                 break;
             }
-            if spins < SPIN_DONE_ITERS {
+            if spins < SPIN_DONE_ITERATIONS {
                 spins += 1;
                 std::hint::spin_loop();
             } else {

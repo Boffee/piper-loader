@@ -128,7 +128,7 @@ impl RegisteredEntry {
         })
     }
 
-    pub(super) fn create_state(nbytes: usize, frequency: u8, state_owner: u64) -> Self {
+    pub(super) fn build_state(nbytes: usize, frequency: u8, state_owner: u64) -> Self {
         Self {
             backing: EntryBacking::State { nbytes },
             packed_full_tight_cover: false,
