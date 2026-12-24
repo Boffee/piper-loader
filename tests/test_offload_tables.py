@@ -988,9 +988,13 @@ def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_
     assert loader._table_loader._mailbox.max_entries == 2048
 
     entries = loader._table_loader._entries
-    # Decode (n=1): layer 0 solo + layers 1..5 batched in one 5-table batch.
+    # Decode (n=1): 3x geometric ramp (1, 3, 9, 27, ...) keeps layer-0 TTFT minimal while hiding
+    # subsequent batches behind prior layers' compute.
     dec_batches = plan_table_batches(entries, list(range(6)), 1, max_mailbox_entries=2048)
-    assert [b.table_ids for b in dec_batches] == [(0,), (1, 2, 3, 4, 5)]
+    assert [b.table_ids for b in dec_batches] == [(0,), (1, 2, 3), (4, 5)]
+    deep_entries = [entries[0]] * 30
+    deep_batches = plan_table_batches(deep_entries, list(range(30)), 1, max_mailbox_entries=2048)
+    assert [len(b.entries) for b in deep_batches] == [1, 3, 9, 17]
     # Large prefill (n=1024): layer 0 solo + 2-table batches (2048 rows) up to 2048 max_entries.
     mid_batches = plan_table_batches(entries, list(range(6)), 1024, max_mailbox_entries=2048)
     assert [b.table_ids for b in mid_batches] == [(0,), (1, 2), (3, 4), (5,)]
@@ -1010,7 +1014,7 @@ def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_
     for i, out in enumerate(outs_256):
         assert torch.equal(out, ref.layers[i].ple.weight[ids_256])
 
-    # Early break mid-batch (after layer 2 inside [1..5]) leaves loader clean for subsequent calls.
+    # Early break mid-batch (after layer 2 inside [1..3]) leaves loader clean for subsequent calls.
     ids_1 = torch.tensor([11], dtype=torch.int64)
     seen: list[torch.Tensor] = []
     for idx_i, out in enumerate(stream_rows(ples, loader, ids_1)):
@@ -1113,7 +1117,7 @@ def test_gpu_batched_ple_decode_and_256_prefill_graph_accuracy(
         tmp_path,
         ref,
         quantize=quantize,
-        with_shared_scale=False,  # Identical layout_key across all 8 layers -> fused tail batch!
+        with_shared_scale=False,  # Identical layout_key across all 8 layers -> geometric batched decode!
         name=f"gpu_batch_{quantize or 'dense'}.safetensors",
     )
     ref_deq = {i: t.to(device) for i, t in ref_deq.items()}
@@ -1148,7 +1152,7 @@ def test_gpu_batched_ple_decode_and_256_prefill_graph_accuracy(
         for i, out in enumerate(prefill_outs):
             torch.testing.assert_close(out, ref_deq[i][ids_256], rtol=1e-2, atol=1e-2)
 
-        # Warmup + capture 8-layer batched decode graph ([L0] + [L1..L7]) and replay with dynamic IDs.
+        # Warmup + capture 8-layer batched decode graph ([L0] + [L1..L3] + [L4..L7]) with dynamic IDs.
         ids_1 = torch.tensor([5], dtype=torch.int64, device=device)
         out_sum = torch.empty((1, 256), dtype=torch.bfloat16, device=device)
         torch.testing.assert_close(

@@ -568,20 +568,17 @@ def plan_table_batches(
     max_mailbox_entries: int,
     max_batch_bytes: int = _MAX_TABLE_BATCH_BYTES,
 ) -> list[TableBatch]:
-    """Partition offloaded tables into 1-ahead batches: layer 0 solo, then greedily batched tail."""
+    """Partition offloaded tables into 1-ahead batches growing geometrically (1, 3, 9, 27, ...).
+
+    Starting at 1 keeps layer-0 TTFT minimal, while 3x geometric growth ensures each subsequent
+    batch hides behind prior layers' compute (preventing layer-1 stalls on cold NVMe and keeping
+    multi-stream CUDA/HIP Graph overlap active on 16+ layer models).
+    """
     if not offloaded_positions:
         return []
 
-    def _make_batch(start_position: int, entries: Sequence[TableEntry]) -> TableBatch:
-        return TableBatch(
-            start_position, tuple(entries), num_rows, tuple(entry.table_id for entry in entries)
-        )
-
-    first_entry = targets[offloaded_positions[0]]
-    assert isinstance(first_entry, TableEntry)
-    batches: list[TableBatch] = [_make_batch(offloaded_positions[0], (first_entry,))]
-
-    index, num_offloaded = 1, len(offloaded_positions)
+    batches: list[TableBatch] = []
+    index, num_offloaded, batch_table_limit = 0, len(offloaded_positions), 1
     while index < num_offloaded:
         start_position = offloaded_positions[index]
         lead = targets[start_position]
@@ -590,7 +587,7 @@ def plan_table_batches(
         group: list[TableEntry] = [lead]
         previous_position = start_position
         index += 1
-        while index < num_offloaded:
+        while index < num_offloaded and len(group) < batch_table_limit:
             next_position = offloaded_positions[index]
             if next_position != previous_position + 1:
                 break
@@ -612,7 +609,12 @@ def plan_table_batches(
             group.append(candidate)
             previous_position = next_position
             index += 1
-        batches.append(_make_batch(start_position, group))
+        batches.append(
+            TableBatch(
+                start_position, tuple(group), num_rows, tuple(entry.table_id for entry in group)
+            )
+        )
+        batch_table_limit = min(max_mailbox_entries, batch_table_limit * 3)
     return batches
 
 
