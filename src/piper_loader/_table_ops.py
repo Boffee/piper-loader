@@ -16,7 +16,6 @@ from torch import nn
 
 from . import _core
 from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
-from ._quantized import RegisteredQuantized
 from ._staging import MailboxHandle, StreamPair, enter_device_context
 from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_slot
 from .host_store import copy_tensor_bytes
@@ -33,8 +32,6 @@ class TableStats:
     """Observable runtime statistics for `ModelLoader(offload_tables=...)`."""
 
     num_tables: int
-    num_resident_tables: int
-    num_streamed_tables: int
     num_open_files: int
     max_cached_rows: int
     num_cached_rows: int
@@ -60,28 +57,21 @@ class _QuantizedTableLayout:
     metadata: Mapping[str, object]
     fields: tuple[_QuantizedFieldLayout, ...]
     shared_cpu: Mapping[str, torch.Tensor]
-    shared_bytes: int
 
 
 @dataclass
 class TableEntry:
     table_id: int
-    module: nn.Module
     targets: tuple[ParameterTarget, ...]
     placeholder_shape: tuple[int, ...]
     placeholder_dtype: torch.dtype
-    logical_shape: tuple[int, ...]
+    total_rows: int
     row_shape: tuple[int, ...]
     dtype: torch.dtype
     row_bytes: int
-    full_vram_bytes: int
     shared_vram_bytes: int
     layout_key: tuple[object, ...]
-    source: FileTensor | QuantizedWeightSpec
     quantized: _QuantizedTableLayout | None
-    resident_entry_id: int | None = None
-    resident_registered: RegisteredQuantized | None = None
-    resident_tensor: torch.Tensor | None = None
     shared_device: Mapping[str, torch.Tensor] | None = None
 
     @property
@@ -112,13 +102,11 @@ class TableBatch:
 
     @property
     def total_rows(self) -> int:
-        return int(self.entries[0].logical_shape[0])
+        return self.entries[0].total_rows
 
 
 @dataclass
 class TableBuffer:
-    layout_key: tuple[object, ...]
-    num_rows: int
     backing: torch.Tensor
     wrapped: torch.Tensor
     owned_gpu_tensors: tuple[torch.Tensor, ...]
@@ -140,7 +128,7 @@ def validate_table_ids(ids: object) -> torch.Tensor:
     return ids
 
 
-def normalize_cpu_ids_flat(ids: torch.Tensor) -> torch.Tensor:
+def _normalize_cpu_ids_flat(ids: torch.Tensor) -> torch.Tensor:
     flat = ids.detach().reshape(-1)
     if (
         flat.device.type == "cpu"
@@ -273,28 +261,29 @@ def _collect_quantized_buffer_owned_storage(
     return tuple(owned), total
 
 
-def evaluate_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+def _evaluate_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     """Evaluate a resident table weight (plain `Tensor` or `QuantizedWeight`) for any-rank `ids`."""
-    if isinstance(weight, QuantizedWeight):
-        indices = ids if ids.device == weight.device else ids.to(device=weight.device)
-        if indices.dtype not in (torch.int32, torch.int64):
-            indices = indices.to(torch.int64)
-        return F.embedding(indices, weight)
-    output_shape = (*ids.shape, *weight.shape[1:])
-    if ids.numel() == 0 or weight.device.type == "meta":
-        return torch.empty(output_shape, dtype=weight.dtype, device=weight.device)
-    flat = ids.reshape(-1)
-    if flat.device != weight.device:
-        flat = flat.to(device=weight.device)
-    if flat.dtype is not torch.int64:
-        flat = flat.to(torch.int64)
-    return weight.index_select(0, flat).reshape(output_shape)
+    with enter_device_context(weight.device):
+        if isinstance(weight, QuantizedWeight):
+            indices = ids if ids.device == weight.device else ids.to(device=weight.device)
+            if indices.dtype not in (torch.int32, torch.int64):
+                indices = indices.to(torch.int64)
+            return F.embedding(indices, weight)
+        output_shape = (*ids.shape, *weight.shape[1:])
+        if ids.numel() == 0 or weight.device.type == "meta":
+            return torch.empty(output_shape, dtype=weight.dtype, device=weight.device)
+        flat = ids.reshape(-1)
+        if flat.device != weight.device:
+            flat = flat.to(device=weight.device)
+        if flat.dtype is not torch.int64:
+            flat = flat.to(torch.int64)
+        return weight.index_select(0, flat).reshape(output_shape)
 
 
 def evaluate_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> torch.Tensor:
-    """Evaluate an unbound resident table module when `loader is None` or outside `offload_tables`."""
+    """Evaluate a resident table module when `loader is None` or outside `offload_tables`."""
     if isinstance(module, nn.Embedding):
-        return evaluate_resident_weight(module.weight, ids)
+        return _evaluate_resident_weight(module.weight, ids)
     tensors = [
         tensor
         for _, tensor in (
@@ -307,7 +296,7 @@ def evaluate_standalone_table_module(module: nn.Module, ids: torch.Tensor) -> to
             f"Table module {type(module).__name__} must have exactly 1 weight tensor; "
             f"found {len(tensors)}."
         )
-    return evaluate_resident_weight(tensors[0], ids)
+    return _evaluate_resident_weight(tensors[0], ids)
 
 
 def _build_shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tuple[object, ...]:
@@ -319,7 +308,6 @@ def _build_shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tu
 
 def build_table_entry(
     table_id: int,
-    module: nn.Module,
     full_name: str,
     targets: tuple[ParameterTarget, ...],
     placeholder: torch.Tensor,
@@ -334,20 +322,16 @@ def build_table_entry(
                 key: value.detach().to(device="cpu", copy=True)
                 for key, value in shared_cpu.items()
             }
-        shared_bytes = sum(int(value.nbytes) for value in shared_clean.values())
+        shared_vram_bytes = sum(int(value.nbytes) for value in shared_clean.values())
         quantized_layout: _QuantizedTableLayout | None = _QuantizedTableLayout(
             weight_type=source.weight_type,
             metadata=MappingProxyType(row_metadata),
             fields=tuple(quantized_fields),
             shared_cpu=MappingProxyType(shared_clean),
-            shared_bytes=shared_bytes,
         )
         row_bytes = sum(field.row_bytes for field in quantized_fields)
-        logical_shape = tuple(int(dim) for dim in source.shape)
-        full_vram_bytes = sum(
-            slot.dtype.itemsize * math.prod(int(dim) for dim in slot.shape)
-            for slot in source.storage.values()
-        )
+        total_rows = int(source.shape[0])
+        row_shape = tuple(int(dim) for dim in source.shape[1:])
         layout_key: tuple[object, ...] = (
             "quantized",
             source.weight_type,
@@ -361,34 +345,31 @@ def build_table_entry(
         if source.ndim < 1:
             raise ValueError(f"offload_tables tensor {full_name!r} must have ndim >= 1.")
         quantized_layout = None
-        shared_bytes = 0
-        logical_shape = tuple(int(dim) for dim in source.shape)
-        row_bytes = math.prod(logical_shape[1:]) * source.dtype.itemsize
-        full_vram_bytes = int(source.nbytes)
-        layout_key = ("dense", logical_shape[1:], str(source.dtype))
+        shared_vram_bytes = 0
+        total_rows = int(source.shape[0])
+        row_shape = tuple(int(dim) for dim in source.shape[1:])
+        row_bytes = math.prod(row_shape) * source.dtype.itemsize
+        layout_key = ("dense", row_shape, str(source.dtype))
         raw_fields = [source._raw]
         dtype = source.dtype
 
-    if logical_shape[0] > _INT32_MAX:
+    if total_rows > _INT32_MAX:
         raise ValueError(
-            f"offload_tables table {full_name!r} has {logical_shape[0]} rows, "
+            f"offload_tables table {full_name!r} has {total_rows} rows, "
             f"exceeding the supported maximum of {_INT32_MAX} rows."
         )
 
     entry = TableEntry(
         table_id=table_id,
-        module=module,
         targets=targets,
         placeholder_shape=tuple(int(dim) for dim in placeholder.shape),
         placeholder_dtype=placeholder.dtype,
-        logical_shape=logical_shape,
-        row_shape=logical_shape[1:],
+        total_rows=total_rows,
+        row_shape=row_shape,
         dtype=dtype,
         row_bytes=row_bytes,
-        full_vram_bytes=full_vram_bytes,
-        shared_vram_bytes=shared_bytes,
+        shared_vram_bytes=shared_vram_bytes,
         layout_key=layout_key,
-        source=source,
         quantized=quantized_layout,
     )
     return entry, raw_fields
@@ -468,8 +449,6 @@ def allocate_table_buffer(
                 owned_tensors = (*base_owned, *extra_owned)
                 vram_bytes = base_vram_bytes + extra_vram_bytes
             return TableBuffer(
-                layout_key=entry.layout_key,
-                num_rows=num_rows,
                 backing=backing,
                 wrapped=wrapped,
                 owned_gpu_tensors=owned_tensors,
@@ -486,8 +465,6 @@ def allocate_table_buffer(
         vram_bytes = 0 if device.type == "meta" else int(buffer.nbytes) + pad_vram_bytes
         owned = (buffer, slab) if unpad is not None else (buffer,)
         return TableBuffer(
-            layout_key=entry.layout_key,
-            num_rows=num_rows,
             backing=buffer,
             wrapped=buffer,
             owned_gpu_tensors=owned,
@@ -516,30 +493,19 @@ def compute_table_mailbox_entries(max_slab_bytes: Sequence[int]) -> int:
     )
 
 
-def evaluate_non_offloaded(
-    device: torch.device, target: TableEntry | nn.Module, ids: torch.Tensor
-) -> torch.Tensor:
-    with enter_device_context(device):
-        if isinstance(target, TableEntry):
-            assert target.resident_tensor is not None
-            return evaluate_resident_weight(target.resident_tensor, ids)
-        return evaluate_standalone_table_module(target, ids)
-
-
 def stream_rows_cpu_fallback(
     raw: _core.RowStore,
     device: torch.device,
-    num_resident: int,
     targets: Sequence[TableEntry | nn.Module],
     ids: torch.Tensor,
     ids_shape: tuple[int, ...],
 ) -> Iterator[torch.Tensor]:
     """Pure-CPU fallback when `device='cpu'` is paired with a real CUDA/ROCm `HostStore`."""
-    ids_cpu = normalize_cpu_ids_flat(ids)
+    ids_cpu = _normalize_cpu_ids_flat(ids)
     num_rows = int(ids_cpu.numel())
     for target in targets:
-        if not (isinstance(target, TableEntry) and target.table_id >= num_resident):
-            yield evaluate_non_offloaded(device, target, ids)
+        if not isinstance(target, TableEntry):
+            yield evaluate_standalone_table_module(target, ids)
             continue
         buffer = allocate_table_buffer(device, target, num_rows)
         buffer.backing.zero_()
@@ -562,37 +528,31 @@ def stream_rows_cpu_fallback(
 
 def plan_table_batches(
     targets: Sequence[TableEntry | nn.Module],
-    offloaded_positions: Sequence[int],
     num_rows: int,
     *,
     max_mailbox_entries: int,
     max_batch_bytes: int = _MAX_TABLE_BATCH_BYTES,
 ) -> list[TableBatch]:
-    """Partition offloaded tables into 1-ahead batches growing geometrically (1, 3, 9, 27, ...).
+    """Partition offloaded `TableEntry` runs into 1-ahead batches growing geometrically (1, 3, 9, ...).
 
     Starting at 1 keeps layer-0 TTFT minimal, while 3x geometric growth ensures each subsequent
     batch hides behind prior layers' compute (preventing layer-1 stalls on cold NVMe and keeping
     multi-stream CUDA/HIP Graph overlap active on 16+ layer models).
     """
-    if not offloaded_positions:
-        return []
-
     batches: list[TableBatch] = []
-    index, num_offloaded, batch_table_limit = 0, len(offloaded_positions), 1
-    while index < num_offloaded:
-        start_position = offloaded_positions[index]
-        lead = targets[start_position]
-        assert isinstance(lead, TableEntry)
-        lead_total_rows = int(lead.logical_shape[0])
+    position, total_targets, batch_table_limit = 0, len(targets), 1
+    while position < total_targets:
+        lead = targets[position]
+        if not isinstance(lead, TableEntry):
+            position += 1
+            continue
+        start_position = position
         group: list[TableEntry] = [lead]
-        previous_position = start_position
-        index += 1
-        while index < num_offloaded and len(group) < batch_table_limit:
-            next_position = offloaded_positions[index]
-            if next_position != previous_position + 1:
+        position += 1
+        while position < total_targets and len(group) < batch_table_limit:
+            candidate = targets[position]
+            if not isinstance(candidate, TableEntry):
                 break
-            candidate = targets[next_position]
-            assert isinstance(candidate, TableEntry)
             next_rows = (len(group) + 1) * num_rows
             next_bytes = (
                 compute_packed_field_offsets(lead.field_row_bytes, next_rows)[1]
@@ -601,14 +561,13 @@ def plan_table_batches(
             )
             if (
                 candidate.layout_key != lead.layout_key
-                or int(candidate.logical_shape[0]) != lead_total_rows
+                or candidate.total_rows != lead.total_rows
                 or next_rows > max_mailbox_entries
                 or next_bytes > max_batch_bytes
             ):
                 break
             group.append(candidate)
-            previous_position = next_position
-            index += 1
+            position += 1
         batches.append(
             TableBatch(
                 start_position, tuple(group), num_rows, tuple(entry.table_id for entry in group)

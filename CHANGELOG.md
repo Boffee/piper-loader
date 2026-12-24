@@ -4,6 +4,21 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (Always-Offloaded `offload_tables`):**
+  - `ModelLoader(offload_tables=...)` now keeps configured tables permanently
+    offloaded to `RowStore` (`S3FifoRowCache` / Direct NVMe) + `HostMailbox`
+    regardless of `max_vram_bytes` (including `max_vram_bytes=None`), rather
+    than promoting them into VRAM when spare budget is available. Omit tables
+    from `offload_tables` to keep them resident in VRAM (`stream_rows()` and
+    `lookup_rows()` continue to work identically on resident modules).
+  - `ModelLoader.full_vram_bytes` now excludes `offload_tables` row storage
+    (counting only fixed quantized shared metadata), and live
+    `load(max_vram_bytes=...)` resizes leave the table `HostMailbox` untouched.
+  - Removed the redundant `num_resident_tables` and `num_streamed_tables`
+    fields from `TableStats`.
+
 ## [0.2.1] - 2026-12-23
 
 ### Changed

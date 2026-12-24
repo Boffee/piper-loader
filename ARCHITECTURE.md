@@ -70,7 +70,7 @@ flowchart TD
     py_slices --> py_staging
     py_staging --> py_host_store
     py_state_cache --> py_staging
-    py_tables --> py_quantized
+    py_tables --> py_staging
     rust_async_page_io --> rust_direct_io
     rust_direct_io --> rust_io_pool
     rust_direct_io --> rust_safetensors
@@ -99,7 +99,7 @@ flowchart TD
 | `python_engines` | 2 | `py_quantized` | `src/piper_loader/_quantized.py` | Format-agnostic piper-kernels QuantizedWeight storage registration and transcode bridge | `py_checkpoint`, `py_host_store`, `py_staging` |
 | `python_engines` | 2 | `py_slices` | `src/piper_loader/_slices.py`, `src/piper_loader/_slice_layout.py`, `src/piper_loader/_slice_runtime.py` | GPU-indexed EWMA slice loader over SlotDirectory and HostMailbox | `py_checkpoint`, `py_host_store`, `py_packing`, `py_staging` |
 | `python_engines` | 1 | `py_staging` | `src/piper_loader/_staging.py` | Internal host-to-GPU transfer helpers, StreamPair, and MailboxHandle | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing` |
-| `python_engines` | 2 | `py_tables` | `src/piper_loader/_tables.py`, `src/piper_loader/_table_ops.py` | Unified row-table loader over Rust RowStore and HostMailbox | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
+| `python_engines` | 2 | `py_tables` | `src/piper_loader/_tables.py`, `src/piper_loader/_table_ops.py` | Unified row-table loader over Rust RowStore and HostMailbox | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_staging` |
 | `python_primitives` | 2 | `py_adapters` | `src/piper_loader/adapters.py` | Declarative Adapter record and longest-prefix path strength resolution | `py_checkpoint`, `py_packing` |
 | `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py`, `src/piper_loader/_safetensors.py` | FileTensor, SafetensorsIndex, QuantizedWeightSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
 | `python_primitives` | 1 | `py_host_store` | `src/piper_loader/host_store.py` | Public HostStore and GpuRuntime facades with ctypes/pointer validation | `ffi_core`, `py_checkpoint` |

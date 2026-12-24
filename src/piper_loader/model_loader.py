@@ -102,13 +102,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
       :func:`stream_slices`. `resident_slices` specifies slice indices kept
       permanently resident in VRAM.
     - Modules in `offload_tables` bind a unified table loader (auto-excluded
-      from enclosing `offload_blocks`) participating in `max_vram_bytes` (keeping
-      tables resident in VRAM when budget allows, spilling tables first to
-      shared `S3FifoRowCache` / Direct NVMe + `HostMailbox` streaming when
-      tight), accessed via :func:`stream_rows` and :func:`lookup_rows`.
-    - `load(max_vram_bytes=None)` keeps every weight (including `offload_tables`)
-      resident on `device` with zero forward offload overhead (100% CUDA/HIP
-      Graph safe).
+      from enclosing `offload_blocks`) that always streams rows from shared
+      `S3FifoRowCache` / Direct NVMe via `HostMailbox` regardless of
+      `max_vram_bytes`, accessed via :func:`stream_rows` and :func:`lookup_rows`
+      (omit a table from `offload_tables` to keep it resident in VRAM).
+    - `load(max_vram_bytes=None)` keeps all non-table weights (including
+      `offload_blocks` and `offload_slices`) resident on `device` while keeping
+      `offload_tables` offloaded (100% CUDA/HIP Graph safe).
     - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
       and restores `meta` placeholders while keeping registered records warm in
       `HostStore` RAM.
@@ -314,12 +314,8 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self,
         new_num_resident_blocks: int,
         new_slice_plans: Sequence[tuple[int, ...] | None],
-        new_num_resident_tables: int,
     ) -> None:
         old_num_resident_blocks = self._blocks.num_resident_blocks
-        old_num_resident_tables = (
-            0 if self._table_loader is None else self._table_loader.num_resident_tables
-        )
         changed_loaders = [
             index
             for index, (loader, new_plan) in enumerate(
@@ -327,26 +323,18 @@ class ModelLoader[M: nn.Module = nn.Module]:
             )
             if loader.current_tier_num_resident != new_plan
         ]
-        if (
-            new_num_resident_blocks == old_num_resident_blocks
-            and not changed_loaders
-            and new_num_resident_tables == old_num_resident_tables
-        ):
+        if new_num_resident_blocks == old_num_resident_blocks and not changed_loaders:
             return
 
         try:
             self._drain_gpu()
-            # Free shrinking resident tables & changed slices first (avoid 2x peak OOM).
-            if self._table_loader is not None and new_num_resident_tables < old_num_resident_tables:
-                self._table_loader.resize(new_num_resident_tables)
+            # Free changed slices first (avoid 2x peak OOM).
             for index in changed_loaders:
                 self._slice_loaders[index].unload()
             if new_num_resident_blocks != old_num_resident_blocks:
                 self._blocks.resize(new_num_resident_blocks, plan=self._adapter_plan)
             for index in changed_loaders:
                 self._slice_loaders[index].load(new_slice_plans[index])
-            if self._table_loader is not None and new_num_resident_tables > old_num_resident_tables:
-                self._table_loader.resize(new_num_resident_tables)
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._release_gpu_state()
@@ -364,7 +352,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         )
         self._require_idle("load")
 
-        num_resident_blocks, slice_plans, num_resident_tables = plan_vram_budget(
+        num_resident_blocks, slice_plans = plan_vram_budget(
             self._blocks,
             self._slice_loaders,
             self._table_loader,
@@ -372,7 +360,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             num_block_buffers=self._num_block_buffers,
         )
         if self._loaded and not self._blocks.needs_adapter_refresh:
-            self._resize_loaded(num_resident_blocks, slice_plans, num_resident_tables)
+            self._resize_loaded(num_resident_blocks, slice_plans)
             self._max_vram_bytes = budget
             return self
 
@@ -384,7 +372,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
             for loader, plan in zip(self._slice_loaders, slice_plans, strict=True):
                 loader.load(plan)
             if self._table_loader is not None:
-                self._table_loader.load(num_resident_tables)
+                self._table_loader.load()
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._release_gpu_state()
@@ -415,11 +403,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._drain_gpu()
 
         blocks_used = self._blocks.compute_vram_bytes(self._blocks.num_resident_blocks)
-        tables_used = (
-            0
-            if self._table_loader is None
-            else self._table_loader.compute_vram_bytes(self._table_loader.num_resident_tables)
-        )
+        tables_used = 0 if self._table_loader is None else self._table_loader.min_vram_bytes
         total_slice_budget = self._max_vram_bytes - blocks_used - tables_used
         current_used = [
             loader.compute_vram_bytes(loader.current_tier_num_resident)
@@ -710,11 +694,9 @@ def stream_rows(
 
     - `loader is None` or resident tables outside `offload_tables`: evaluates each module's
       weight directly on `ids`.
-    - `offload_tables` kept resident by `max_vram_bytes`: evaluates the GPU-resident table
-      directly with zero disk I/O or host staging.
-    - `offload_tables` spilled to disk/RAM: prefetches the next table asynchronously on a
-      side stream into 2 shared ping-pong GPU buffers (1-DMA H2D per batch size, captured
-      `dequantize()` inside CUDA/HIP Graphs) and yields plain floating-point/dense tensors.
+    - `offload_tables`: always streams from disk/RAM, prefetching the next table batch
+      asynchronously on a side stream into shared ping-pong GPU buffers (captured
+      `dequantize()` inside CUDA/HIP Graphs) and yielding plain floating-point/dense tensors.
     """
     module_list = list(tables)
     validate_table_ids(ids)

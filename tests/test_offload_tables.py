@@ -125,12 +125,14 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     st0 = loader.table_stats
     assert isinstance(st0, TableStats)
     assert st0.num_tables == 4 and st0.num_open_files == 1
-    assert st0.num_resident_tables == 0 and st0.num_streamed_tables == 0
+    assert loader.full_vram_bytes == loader.min_vram_bytes
 
-    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    # Default load(max_vram_bytes=None) keeps offload_tables always offloaded.
+    loader.load()
     assert loader.is_offloaded
+    assert all(layer.ple.weight.device.type == "meta" for layer in shell.layers)
     st1 = loader.table_stats
-    assert st1 is not None and st1.num_resident_tables == 0 and st1.num_streamed_tables == 4
+    assert st1 is not None and st1.num_tables == 4
 
     # 2-D ids with duplicate rows test dedup + any-rank output shaping + 1-ahead prefetch.
     ids = torch.tensor([[0, 5, 5], [17, 63, 0]], dtype=torch.int64)
@@ -161,8 +163,8 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     loader.close()
 
 
-def test_table_pool_vram_budget_priority_and_live_resize(tmp_path: Path) -> None:
-    """Tables spill first before blocks; `load(max_vram_bytes=...)` resizes smoothly both ways."""
+def test_table_pool_always_offloaded_and_block_live_resize(tmp_path: Path) -> None:
+    """Tables stay always-offloaded across `max_vram_bytes` resizes; omitting `offload_tables` keeps them resident."""
     torch.manual_seed(12)
     ref = _PleModel(n_layers=3, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="budget.safetensors")
@@ -180,61 +182,57 @@ def test_table_pool_vram_budget_priority_and_live_resize(tmp_path: Path) -> None
         num_block_buffers=1,
     )
     proj_bytes = ref.layers[0].proj.weight.nbytes
-    ple_bytes = ref.layers[0].ple.weight.nbytes
     stem_bytes = ref.stem.weight.nbytes
     assert loader.min_vram_bytes == stem_bytes + proj_bytes
-    assert loader.full_vram_bytes == stem_bytes + 3 * proj_bytes + 3 * ple_bytes
+    assert loader.full_vram_bytes == stem_bytes + 3 * proj_bytes
 
-    # Budget enough for ALL 3 blocks + ONLY 1 table -> blocks pinned first, tables spill first.
-    budget_one_tbl = stem_bytes + 3 * proj_bytes + ple_bytes
-    loader.load(max_vram_bytes=budget_one_tbl)
+    # Default load(max_vram_bytes=None): all 3 blocks resident, all 3 tables stay offloaded.
+    loader.load(max_vram_bytes=None)
     assert loader.num_resident_blocks == 3 and loader.num_streamed_blocks == 0
-    st = loader.table_stats
-    assert st is not None and st.num_resident_tables == 1 and st.num_streamed_tables == 2
     assert loader.is_offloaded
-    assert shell.layers[0].ple.weight.device.type == "cpu"
-    assert shell.layers[1].ple.weight.device.type == "meta"
-    assert shell.layers[2].ple.weight.device.type == "meta"
+    assert loader.vram_bytes == loader.full_vram_bytes
+    assert all(layer.ple.weight.device.type == "meta" for layer in shell.layers)
+    assert loader._table_loader is not None and loader._table_loader._mailbox is not None
+    tbl_mb_before = loader._table_loader._mailbox
 
     ids = torch.tensor([0, 7, 15, 31], dtype=torch.int64)
-    # Mixed resident (table 0) + offloaded (tables 1, 2) in one stream_rows call.
     outs = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
-    # Grow to full -> all 3 tables resident and vram_bytes matches full_vram_bytes on CPU too.
-    loader.load(max_vram_bytes=None)
-    assert not loader.is_offloaded
-    assert loader.vram_bytes == loader.full_vram_bytes
-    st_full = loader.table_stats
-    assert st_full is not None and st_full.num_resident_tables == 3 and st_full.num_streamed_tables == 0
-    for i, t in enumerate(stream_rows([layer.ple for layer in shell.layers], loader, ids)):
-        assert torch.equal(t, ref.layers[i].ple.weight[ids])
-
-    # Shrink back to min -> all blocks and all tables offloaded.
+    # Shrink blocks to min and grow partially -> table mailbox stays intact across block resizes.
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
-    st_min = loader.table_stats
-    assert st_min is not None and st_min.num_resident_tables == 0 and st_min.num_streamed_tables == 3
-    assert loader._table_loader is not None and loader._table_loader._mailbox is not None
-    tbl_mb_before = loader._table_loader._mailbox
+    assert loader._table_loader._mailbox is tbl_mb_before
     outs_min = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
-    # Block-only resize (0 -> 1 resident block, tables unchanged at 0) keeps table mailbox intact.
     loader.load(max_vram_bytes=loader.min_vram_bytes + proj_bytes)
     assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
     assert loader._table_loader._mailbox is tbl_mb_before
 
-    # Grow partially to 2 tables (blocks stay 3 resident) -> verifies table-only resize keeps mailbox healthy.
-    loader.load(max_vram_bytes=stem_bytes + 3 * proj_bytes + 2 * ple_bytes)
-    st_two = loader.table_stats
-    assert st_two is not None and st_two.num_resident_tables == 2 and st_two.num_streamed_tables == 1
-    outs_two = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
-    for i, t in enumerate(outs_two):
-        assert torch.equal(t, ref.layers[i].ple.weight[ids])
+    loader.load(max_vram_bytes=None)
+    assert loader.num_resident_blocks == 3 and loader.num_streamed_blocks == 0
+    assert loader.is_offloaded and loader._table_loader._mailbox is tbl_mb_before
     loader.close()
+
+    # Omitting offload_tables keeps tables resident in VRAM and works identically with stream_rows/lookup_rows.
+    with torch.device("meta"):
+        res_shell = _PleModel(n_layers=3, dim=64, vocab=32, dtype=torch.bfloat16)
+    with ModelLoader(
+        res_shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_blocks=(res_shell.layers,),
+    ) as res_loader:
+        res_loader.load(max_vram_bytes=None)
+        assert not res_loader.is_offloaded and res_loader.table_stats is None
+        assert all(layer.ple.weight.device.type == "cpu" for layer in res_shell.layers)
+        for i, t in enumerate(stream_rows([layer.ple for layer in res_shell.layers], res_loader, ids)):
+            assert torch.equal(t, ref.layers[i].ple.weight[ids])
+        assert torch.equal(lookup_rows(res_shell.layers[1].ple, res_loader, ids), ref.layers[1].ple.weight[ids])
 
 
 def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) -> None:
@@ -322,6 +320,65 @@ def test_table_pool_sharded_strided_3d_and_quantized_validation(tmp_path: Path) 
         ModelLoader(bad_emb2, {"weight": trans_spec}, store=host, device="cpu", offload_tables=(bad_emb2,))
 
 
+def test_offload_tables_quantized_shared_vram_budget_and_reload(tmp_path: Path) -> None:
+    """Quantized `shared_vram_bytes` enforces exact `max_vram_bytes` boundaries and survives unload/reload."""
+    torch.manual_seed(131)
+    ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    ckpt, ref_deq = _save_ple_model(
+        tmp_path, ref, quantize="int8", with_shared_scale=True, name="int8_budget.safetensors"
+    )
+    _, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+    q_ids = torch.tensor([0, 9, 31], dtype=torch.int64)
+
+    with torch.device("meta"):
+        q_shell = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    with ModelLoader(
+        q_shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_tables=[layer.ple for layer in q_shell.layers],
+    ) as q_loader:
+        expected_vram = ref.stem.weight.nbytes + 2 * ref.layers[0].proj.weight.nbytes + 2 * 4
+        assert (q_loader.min_vram_bytes, q_loader.full_vram_bytes) == (expected_vram, expected_vram)
+        with pytest.raises(ValueError, match="max_vram_bytes"):
+            q_loader.load(max_vram_bytes=expected_vram - 1)
+        q_loader.load(max_vram_bytes=expected_vram)
+        assert q_loader.vram_bytes == expected_vram
+        q_loader.unload()
+        assert q_loader.vram_bytes == 0 and not q_loader.is_offloaded
+        assert q_loader._table_loader is not None
+        assert all(e.shared_device is None for e in q_loader._table_loader._entries)
+        q_loader.load()
+        assert q_loader.is_offloaded and q_loader.vram_bytes == expected_vram
+        for i, t in enumerate(stream_rows([layer.ple for layer in q_shell.layers], q_loader, q_ids)):
+            torch.testing.assert_close(t, ref_deq[i][q_ids])
+
+    with torch.device("meta"):
+        qb_shell = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    with ModelLoader(
+        qb_shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_blocks=(qb_shell.layers,),
+        offload_tables=[layer.ple for layer in qb_shell.layers],
+        num_block_buffers=1,
+    ) as qb_loader:
+        expected_min = ref.stem.weight.nbytes + ref.layers[0].proj.weight.nbytes + 2 * 4
+        expected_full = ref.stem.weight.nbytes + 2 * ref.layers[0].proj.weight.nbytes + 2 * 4
+        assert (qb_loader.min_vram_bytes, qb_loader.full_vram_bytes) == (expected_min, expected_full)
+        with pytest.raises(ValueError, match="max_vram_bytes"):
+            qb_loader.load(max_vram_bytes=expected_min - 1)
+        qb_loader.load(max_vram_bytes=expected_full - 1)
+        assert qb_loader.num_resident_blocks == 0 and qb_loader.num_streamed_blocks == 2
+        qb_loader.load(max_vram_bytes=expected_full)
+        assert qb_loader.num_resident_blocks == 2 and qb_loader.num_streamed_blocks == 0
+        assert qb_loader.is_offloaded and qb_loader.vram_bytes == expected_full
+        for i, t in enumerate(stream_rows([layer.ple for layer in qb_shell.layers], qb_loader, q_ids)):
+            torch.testing.assert_close(t, ref_deq[i][q_ids])
+
+
 def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -> None:
     """1-D dense table indexed by a 0-D scalar `ids` returns a 0-D scalar across all paths."""
     w_1d = torch.arange(16, dtype=torch.float32) * 1.5
@@ -337,12 +394,17 @@ def test_table_pool_1d_scalar_id_across_residency_and_fallback(tmp_path: Path) -
             return mod
 
     _rt, host = make_fake_host(max_pinned_bytes=64 << 10, max_pageable_bytes=0)
+    res_mod = _make_1d()
+    with ModelLoader(res_mod, ckpt, store=host, device="cpu") as res_loader:
+        res_loader.load(max_vram_bytes=None)
+        res = lookup_rows(res_mod, res_loader, scalar_id)
+        assert res.shape == () and torch.equal(res, w_1d[scalar_id])
+        res_loader.close()
+
     mod = _make_1d()
     with ModelLoader(mod, ckpt, store=host, device="cpu", offload_tables=(mod,)) as loader:
         loader.load(max_vram_bytes=None)
-        res = lookup_rows(mod, loader, scalar_id)
-        assert res.shape == () and torch.equal(res, w_1d[scalar_id])
-        loader.load(max_vram_bytes=0)
+        assert loader.is_offloaded
         off = lookup_rows(mod, loader, scalar_id)
         assert off.shape == () and torch.equal(off, w_1d[scalar_id])
         (streamed,) = (t.clone() for t in stream_rows((mod,), loader, scalar_id))
@@ -431,17 +493,18 @@ def test_table_pool_negative_guards_oob_nesting_reentry_and_fake_capture(tmp_pat
     loader.close()
 
 
-def test_table_pool_partial_load_failure_restores_resident_meta(
+def test_table_pool_partial_load_failure_restores_meta_and_clears_shared(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """If `TableLoader.load()` fails after loading resident tables, rollback restores `meta`."""
+    """If `TableLoader.load()` fails during `_open_mailbox`, rollback restores `meta` and clears `shared_device`."""
     torch.manual_seed(141)
     ref = _PleModel(n_layers=2, dim=64, vocab=16, dtype=torch.bfloat16)
-    ckpt, _ = _save_ple_model(tmp_path, ref, name="partial_fail.safetensors")
+    ckpt, ref_deq = _save_ple_model(
+        tmp_path, ref, quantize="int8", with_shared_scale=True, name="partial_fail.safetensors"
+    )
     _, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
 
-    with torch.device("meta"):
-        shell = _PleModel(n_layers=2, dim=64, vocab=16, dtype=torch.bfloat16)
+    shell = _PleModel(n_layers=2, dim=64, vocab=16, dtype=torch.bfloat16)
     loader = ModelLoader(
         shell,
         ckpt,  # type: ignore[arg-type]
@@ -450,19 +513,26 @@ def test_table_pool_partial_load_failure_restores_resident_meta(
         offload_tables=[layer.ple for layer in shell.layers],
     )
     assert loader._table_loader is not None
+    orig_open_mailbox = loader._table_loader._open_mailbox
     monkeypatch.setattr(
         loader._table_loader,
         "_open_mailbox",
-        lambda _off: (_ for _ in ()).throw(RuntimeError("injected mailbox setup failure")),
+        lambda: (_ for _ in ()).throw(RuntimeError("injected mailbox setup failure")),
     )
-    # Budget fits 1 resident table + 1 offloaded table so table 0 is loaded before `_open_mailbox`.
-    ple_bytes = int(ref.layers[0].ple.weight.nbytes)
     with pytest.raises(RuntimeError, match="injected mailbox setup failure"):
-        loader.load(max_vram_bytes=loader.min_vram_bytes + ple_bytes)
-    assert not loader.is_loaded
+        loader.load()
+    assert not loader.is_loaded and not loader.is_offloaded and loader.vram_bytes == 0
     assert shell.layers[0].ple.weight.device.type == "meta"
     assert shell.layers[1].ple.weight.device.type == "meta"
-    assert all(e.resident_tensor is None and e.shared_device is None for e in loader._table_loader._entries)
+    assert all(e.shared_device is None for e in loader._table_loader._entries)
+
+    # Recovery after rollback loads cleanly and returns exact dequantized rows.
+    monkeypatch.setattr(loader._table_loader, "_open_mailbox", orig_open_mailbox)
+    loader.load()
+    assert loader.is_loaded and loader.is_offloaded and loader.vram_bytes == loader.min_vram_bytes
+    ids = torch.tensor([0, 7, 15], dtype=torch.int64)
+    for i, out in enumerate(stream_rows([layer.ple for layer in shell.layers], loader, ids)):
+        torch.testing.assert_close(out, ref_deq[i][ids])
     loader.close()
 
 
@@ -599,8 +669,8 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
         offload_tables=ples,
         max_table_cache_bytes=32 * 1024,
     )
-    loader.load(max_vram_bytes=loader.min_vram_bytes)
-    assert loader.is_offloaded and loader.table_stats is not None and loader.table_stats.num_streamed_tables == 4
+    loader.load()
+    assert loader.is_offloaded and loader.table_stats is not None and loader.table_stats.num_tables == 4
 
     with torch.inference_mode():
         ids4 = torch.tensor([0, 7, 31, 63], dtype=torch.int64, device=device)
@@ -670,7 +740,7 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.num_streamed_blocks == 4
-    assert loader.table_stats is not None and loader.table_stats.num_streamed_tables == 4
+    assert loader.table_stats is not None and loader.table_stats.num_tables == 4
 
     ref_gpu = ref.to(device)
     ples = [layer.ple for layer in shell.layers]
@@ -708,13 +778,13 @@ def test_gpu_dual_offload_stream_and_stream_rows_one_monolithic_graph(tmp_path: 
             expected = forward_model(ref_gpu, None, x_buf, ids_buf)
             torch.testing.assert_close(out_buf, expected, rtol=2e-2, atol=2e-2)
 
-        # Also verify transitioning to all-VRAM resident via load(max_vram_bytes=None).
+        # Also verify transitioning blocks to resident via load(max_vram_bytes=None) while tables stay offloaded.
         loader.load(max_vram_bytes=None)
-        assert not loader.is_offloaded
+        assert loader.num_resident_blocks == 4 and loader.num_streamed_blocks == 0
+        assert loader.is_offloaded
         res_out = forward_model(shell, loader, x_buf, ids_buf)
         torch.testing.assert_close(res_out, forward_model(ref_gpu, None, x_buf, ids_buf), rtol=2e-2, atol=2e-2)
-        assert loader.vram_bytes == loader.full_vram_bytes
-        # Verify identical model code works inside capture when all-resident too!
+        # Verify identical model code works inside capture with resident blocks + offloaded tables!
         g_res = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_res):
             out_buf.copy_(forward_model(shell, loader, x_buf, ids_buf))
@@ -831,7 +901,7 @@ def test_gpu_cat_quantized_checkpoint_tables(tmp_path: Path) -> None:
 
 @MULTI_GPU
 def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
-    """Two ModelLoaders on cuda:0 and cuda:1 stay isolated under opposite global devices."""
+    """Two ModelLoaders on cuda:0 and cuda:1 stay isolated across offloaded and standalone resident tables."""
     torch.manual_seed(105)
     ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt, _ = _save_ple_model(tmp_path, ref, name="mgpu_tbl.safetensors")
@@ -841,19 +911,42 @@ def test_multi_gpu_table_pool_strict_device_scoping(tmp_path: Path) -> None:
     with torch.device("meta"):
         s0 = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
         s1 = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
-    l0 = ModelLoader(s0, ckpt, store=host, device="cuda:0", offload_tables=[layer.ple for layer in s0.layers])  # type: ignore[arg-type]
-    l1 = ModelLoader(s1, ckpt, store=host, device="cuda:1", offload_tables=[layer.ple for layer in s1.layers])  # type: ignore[arg-type]
-    l0.load(max_vram_bytes=l0.min_vram_bytes)
-    l1.load(max_vram_bytes=l1.min_vram_bytes)
+    # Layer 0 offloaded + layer 1 resident on cuda:0; layer 1 offloaded + layer 0 resident on cuda:1.
+    l0 = ModelLoader(s0, ckpt, store=host, device="cuda:0", offload_tables=[s0.layers[0].ple])  # type: ignore[arg-type]
+    l1 = ModelLoader(s1, ckpt, store=host, device="cuda:1", offload_tables=[s1.layers[1].ple])  # type: ignore[arg-type]
+    l0.load()
+    l1.load()
     ids = torch.tensor([0, 15, 31], dtype=torch.int64)
     with torch.cuda.device(1):
-        out0 = lookup_rows(s0.layers[0].ple, l0, ids)
-        assert out0.device == torch.device("cuda:0")
-        assert torch.equal(out0.cpu(), ref.layers[0].ple.weight[ids])
+        out0_off = lookup_rows(s0.layers[0].ple, l0, ids)
+        out0_res = lookup_rows(s0.layers[1].ple, l0, ids)
+        out0_none = lookup_rows(s0.layers[1].ple, None, ids)
+        out0_mix = [t.clone() for t in stream_rows([s0.layers[0].ple, s0.layers[1].ple], l0, ids)]
+        assert out0_off.device == torch.device("cuda:0")
+        assert out0_res.device == torch.device("cuda:0")
+        assert out0_none.device == torch.device("cuda:0")
+        assert [t.device for t in out0_mix] == [torch.device("cuda:0"), torch.device("cuda:0")]
+        assert torch.equal(out0_off.cpu(), ref.layers[0].ple.weight[ids])
+        assert torch.equal(out0_res.cpu(), ref.layers[1].ple.weight[ids])
+        assert torch.equal(out0_none.cpu(), ref.layers[1].ple.weight[ids])
+        assert torch.equal(out0_mix[0].cpu(), ref.layers[0].ple.weight[ids])
+        assert torch.equal(out0_mix[1].cpu(), ref.layers[1].ple.weight[ids])
+        with pytest.raises(ValueError, match="incompatible with ModelLoader device"):
+            lookup_rows(s0.layers[0].ple, l0, ids.to("cuda:1"))
     with torch.cuda.device(0):
-        out1 = lookup_rows(s1.layers[1].ple, l1, ids)
-        assert out1.device == torch.device("cuda:1")
-        assert torch.equal(out1.cpu(), ref.layers[1].ple.weight[ids])
+        out1_res = lookup_rows(s1.layers[0].ple, l1, ids)
+        out1_off = lookup_rows(s1.layers[1].ple, l1, ids)
+        out1_none = lookup_rows(s1.layers[0].ple, None, ids)
+        out1_mix = [t.clone() for t in stream_rows([s1.layers[0].ple, s1.layers[1].ple], l1, ids)]
+        assert out1_res.device == torch.device("cuda:1")
+        assert out1_off.device == torch.device("cuda:1")
+        assert out1_none.device == torch.device("cuda:1")
+        assert [t.device for t in out1_mix] == [torch.device("cuda:1"), torch.device("cuda:1")]
+        assert torch.equal(out1_res.cpu(), ref.layers[0].ple.weight[ids])
+        assert torch.equal(out1_off.cpu(), ref.layers[1].ple.weight[ids])
+        assert torch.equal(out1_none.cpu(), ref.layers[0].ple.weight[ids])
+        assert torch.equal(out1_mix[0].cpu(), ref.layers[0].ple.weight[ids])
+        assert torch.equal(out1_mix[1].cpu(), ref.layers[1].ple.weight[ids])
     l0.close()
     l1.close()
 
@@ -990,16 +1083,25 @@ def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_
     entries = loader._table_loader._entries
     # Decode (n=1): 3x geometric ramp (1, 3, 9, 27, ...) keeps layer-0 TTFT minimal while hiding
     # subsequent batches behind prior layers' compute.
-    dec_batches = plan_table_batches(entries, list(range(6)), 1, max_mailbox_entries=2048)
+    dec_batches = plan_table_batches(entries, 1, max_mailbox_entries=2048)
     assert [b.table_ids for b in dec_batches] == [(0,), (1, 2, 3), (4, 5)]
     deep_entries = [entries[0]] * 30
-    deep_batches = plan_table_batches(deep_entries, list(range(30)), 1, max_mailbox_entries=2048)
+    deep_batches = plan_table_batches(deep_entries, 1, max_mailbox_entries=2048)
     assert [len(b.entries) for b in deep_batches] == [1, 3, 9, 17]
+    # Interleaved non-TableEntry modules split runs cleanly without dropping subsequent entries.
+    inter_batches = plan_table_batches(
+        [entries[0], entries[1], shell.stem, entries[2], entries[3]], 1, max_mailbox_entries=2048
+    )
+    assert [(b.start_position, b.table_ids) for b in inter_batches] == [
+        (0, (0,)),
+        (1, (1,)),
+        (3, (2, 3)),
+    ]
     # Large prefill (n=1024): layer 0 solo + 2-table batches (2048 rows) up to 2048 max_entries.
-    mid_batches = plan_table_batches(entries, list(range(6)), 1024, max_mailbox_entries=2048)
+    mid_batches = plan_table_batches(entries, 1024, max_mailbox_entries=2048)
     assert [b.table_ids for b in mid_batches] == [(0,), (1, 2), (3, 4), (5,)]
     # 2048-row prefill: 1 table per batch (1 doorbell per layer instead of 32).
-    big_batches = plan_table_batches(entries, list(range(6)), 2048, max_mailbox_entries=2048)
+    big_batches = plan_table_batches(entries, 2048, max_mailbox_entries=2048)
     assert [b.table_ids for b in big_batches] == [(0,), (1,), (2,), (3,), (4,), (5,)]
 
     # 256-token prefill with only 16 unique tokens: full prompt-wide dedup (16 disk reads/layer, not 4x64 chunks!).
@@ -1029,14 +1131,35 @@ def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_
     for i, out in enumerate(full_dec):
         assert torch.equal(out, ref.layers[i].ple.weight[ids_1])
 
-    # Interleaved resident + offloaded tables split batches cleanly around resident modules.
-    loader.load(max_vram_bytes=loader.min_vram_bytes + int(ref.layers[0].ple.weight.nbytes))
-    order = (1, 2, 0, 3, 4)
-    interleaved = [shell.layers[i].ple for i in order]
-    inter_outs = [t.clone() for t in stream_rows(interleaved, loader, ids_1)]
-    for layer_idx, out in zip(order, inter_outs, strict=True):
-        assert torch.equal(out, ref.layers[layer_idx].ple.weight[ids_1])
     loader.close()
+
+
+def test_offload_tables_interleaved_resident_and_offloaded_batches(tmp_path: Path) -> None:
+    """Interleaved resident (outside `offload_tables`) + offloaded tables split batches cleanly."""
+    torch.manual_seed(508)
+    ref = _PleModel(n_layers=6, dim=256, vocab=64, dtype=torch.bfloat16)
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="ple_interleaved.safetensors")
+    _, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    ids_1 = torch.tensor([11], dtype=torch.int64)
+
+    with torch.device("meta"):
+        mix_shell = _PleModel(n_layers=6, dim=256, vocab=64, dtype=torch.bfloat16)
+    with ModelLoader(
+        mix_shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_tables=[mix_shell.layers[i].ple for i in range(1, 6)],
+        max_table_cache_bytes=0,
+    ) as mix_loader:
+        mix_loader.load()
+        assert mix_shell.layers[0].ple.weight.device.type == "cpu"
+        assert mix_shell.layers[1].ple.weight.device.type == "meta"
+        order = (1, 2, 0, 3, 4)
+        interleaved = [mix_shell.layers[i].ple for i in order]
+        inter_outs = [t.clone() for t in stream_rows(interleaved, mix_loader, ids_1)]
+        for layer_idx, out in zip(order, inter_outs, strict=True):
+            assert torch.equal(out, ref.layers[layer_idx].ple.weight[ids_1])
 
 
 def test_offload_tables_captured_upgrade_vram_and_group_tag_cap(

@@ -184,7 +184,7 @@ class StateCache:
   property vram_bytes -> int
   staticmethod compute_entry_bytes(entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]]) -> int
 class TableStats:
-  def __init__(self, num_tables: int, num_resident_tables: int, num_streamed_tables: int, num_open_files: int, max_cached_rows: int, num_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_operations: int, deduplicated_rows: int) -> None
+  def __init__(self, num_tables: int, num_open_files: int, max_cached_rows: int, num_cached_rows: int, cache_hits: int, cache_misses: int, cache_evictions: int, disk_reads: int, io_operations: int, deduplicated_rows: int) -> None
   field cache_evictions: int
   field cache_hits: int
   field cache_misses: int
@@ -194,8 +194,6 @@ class TableStats:
   field max_cached_rows: int
   field num_cached_rows: int
   field num_open_files: int
-  field num_resident_tables: int
-  field num_streamed_tables: int
   field num_tables: int
 type WeightMapping = Mapping[str, torch.Tensor | FileTensor | QuantizedWeightSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileTensor

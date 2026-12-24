@@ -120,7 +120,7 @@ paths = ["src/piper_loader/_tables.py", "src/piper_loader/_table_ops.py"]
 layer = "python_engines"
 tier = 2
 owns = "Unified row-table loader over Rust RowStore and HostMailbox"
-deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing", "py_quantized", "py_staging"]
+deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing", "py_staging"]
 
 [components.py_adapters_impl]
 path = "src/piper_loader/_adapters.py"
