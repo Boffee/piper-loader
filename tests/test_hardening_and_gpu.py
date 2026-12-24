@@ -710,17 +710,22 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
         offload_tables=(shell.emb,),
         num_block_buffers=1,
     )
-    # All-resident load must not create unused CUDA copy/host streams.
-    loader.load(max_vram_bytes=None)
-    assert not loader.is_offloaded
+    # Before load(), neither blocks nor offload_tables allocate CUDA copy streams.
     assert loader._blocks._streams.copy is None
     assert loader._table_loader._streams.copy is None
 
-    # Offloaded load creates streams lazily, and reloading back to resident/unloading stays clean.
+    # With max_vram_bytes=None, blocks stay resident (no copy stream) while offload_tables
+    # stays offloaded (creates its copy stream).
+    loader.load(max_vram_bytes=None)
+    assert loader.is_offloaded and loader.num_streamed_blocks == 0
+    assert loader._blocks._streams.copy is None
+    assert loader._table_loader._streams.copy is not None
+
+    # Shrinking to min_vram_bytes lazily creates the blocks copy stream, and reloading back stays clean.
     loader.load(max_vram_bytes=loader.min_vram_bytes)
-    assert loader.is_offloaded
+    assert loader.is_offloaded and loader.num_streamed_blocks == 3
     assert loader._blocks._streams.copy is not None
     assert loader._table_loader._streams.copy is not None
     loader.load(max_vram_bytes=None)
-    assert not loader.is_offloaded
+    assert loader.is_offloaded and loader.num_streamed_blocks == 0
     loader.close()

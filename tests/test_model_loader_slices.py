@@ -180,7 +180,8 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
         loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     loader.load()
-    assert not loader.is_offloaded
+    assert loader.is_offloaded and loader.num_streamed_blocks == 0
+    assert not any(sl.is_offloaded for sl in loader._slice_loaders)
     assert "layers.0.experts.gate_up" in loader.parameter_names
     with pytest.raises(ValueError, match="not registered in offload_slices"):
         list(stream_slices(s.stem, loader, ids))
@@ -239,7 +240,8 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
         offload_tables=[layer.ple for layer in cpu_shell.layers],
         max_active_slices=4, resident_slices=(9,), num_block_buffers=1,
     ).load() as cpu_ldr:
-        assert not cpu_ldr.is_offloaded
+        assert cpu_ldr.is_offloaded and cpu_ldr.num_streamed_blocks == 0
+        assert not any(sl.is_offloaded for sl in cpu_ldr._slice_loaders)
         for i in range(3):
             torch.testing.assert_close(cpu_shell.layers[i].experts.gate_up, ref.layers[i].experts.gate_up)
             torch.testing.assert_close(cpu_shell.layers[i].experts.down, ref.layers[i].experts.down)
@@ -279,7 +281,9 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     loader.load(max_vram_bytes=mid_slice)
     assert loader.vram_bytes <= mid_slice
     loader.load(max_vram_bytes=None)
-    assert not loader.is_offloaded and loader.vram_bytes <= loader.full_vram_bytes
+    assert loader.is_offloaded and loader.num_streamed_blocks == 0
+    assert not any(sl.is_offloaded for sl in loader._slice_loaders)
+    assert loader.vram_bytes <= loader.full_vram_bytes
 
     loader.close()
     assert len(packed_registered) == 30
@@ -860,7 +864,8 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_and_resize(tmp_path: Path) -> N
             _run_hybrid_model(shell, loader, x_pre, ids_pre, w_pre), ref_pre, rtol=2e-2, atol=2e-2
         )
     loader.load(max_vram_bytes=None)
-    assert not loader.is_offloaded
+    assert loader.is_offloaded and loader.num_streamed_blocks == 0
+    assert not any(sl.is_offloaded for sl in loader._slice_loaders)
     with torch.inference_mode():
         torch.testing.assert_close(
             _run_hybrid_model(shell, loader, x_dec, ids_dec, w_dec), ref_dec, rtol=2e-2, atol=2e-2
@@ -1108,7 +1113,7 @@ def _warm_slice_pairs(
 
 def _build_gpu_mixed_bitrate_fixture(
     tmp_path: Path, host: HostStore, device: torch.device, *, num_routed: int = 12, hidden: int = 256, inter: int = 256
-) -> tuple[nn.Module, _MoeExperts, ModelLoader]:
+) -> tuple[nn.Embedding, _MoeExperts, ModelLoader, torch.Tensor]:
     r_gu, r_dn, _ = make_varrow_trellis_experts(
         num_routed,
         hidden_size=hidden,
@@ -1153,7 +1158,7 @@ def _build_gpu_mixed_bitrate_fixture(
         max_active_slices=2,
         resident_slices=(num_routed,),
     )
-    return container, experts, loader
+    return ple, experts, loader, ple_w
 
 
 @GPU
@@ -1313,7 +1318,9 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
     torch.manual_seed(365)
     hidden, num_routed = 256, 12
     host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
-    _, mod, loader = _build_gpu_mixed_bitrate_fixture(tmp_path, host, device, num_routed=num_routed, hidden=hidden)
+    ple, mod, loader, ple_ref = _build_gpu_mixed_bitrate_fixture(
+        tmp_path, host, device, num_routed=num_routed, hidden=hidden
+    )
 
     x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
     w_dec = torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device)
@@ -1336,16 +1343,20 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
 
     sl = loader._slice_loaders[0]
     assert loader._table_loader is not None
-    mid_budget = offload_vram_bytes(sl._budget, (3, 3, 1)) + loader._table_loader.full_vram_bytes
+    mid_budget = offload_vram_bytes(sl._budget, (3, 3, 1)) + loader._table_loader.min_vram_bytes
     loader.load(max_vram_bytes=mid_budget)
-    assert sl.current_tier_num_resident == (3, 3, 1) and loader._table_loader.num_resident_tables == 1
+    assert sl.current_tier_num_resident == (3, 3, 1) and loader._table_loader.is_offloaded
     assert loader.vram_bytes <= mid_budget
+    tbl_mailbox_before = loader._table_loader._mailbox
+    ple_ids = torch.tensor([0, 7, 15], dtype=torch.int64, device=device)
+    ple_ref_gpu = ple_ref.to(device)
 
     with torch.inference_mode():
         _assert_rebalance_balanced_and_capture_guard(mod, loader, x[:1], w_dec, ids_4b, ref_dec_4b)
 
         _warm_slice_pairs(x[:1], mod, loader, w_dec, ((1, 3), (5, 7), (9, 1)), repeats=12)
         assert loader.rebalance() is True
+        assert loader._table_loader._mailbox is tbl_mailbox_before
         after_4b = sl.current_tier_num_resident
         assert after_4b is not None and after_4b[1] > 3 and after_4b[0] < 3 and after_4b[2] == 1
         assert loader.vram_bytes <= mid_budget
@@ -1364,12 +1375,15 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
         # Bidirectional shift: heat up 2-bit experts -> shifts slots back to tier 0.
         _warm_slice_pairs(x[:1], mod, loader, w_dec, ((0, 2), (4, 6), (8, 10)), repeats=40)
         assert loader.rebalance() is True
+        assert loader._table_loader._mailbox is tbl_mailbox_before
         after_2b = sl.current_tier_num_resident
         assert after_2b is not None and after_2b[0] > after_4b[0] and after_2b[1] < after_4b[1] and after_2b[2] == 1
         assert loader.vram_bytes <= mid_budget
         assert torch.equal(_run_slice_moe(x[:1], mod, loader, ids_2b, w_dec), ref_dec_2b)
+        assert torch.equal(lookup_rows(ple, loader, ple_ids), ple_ref_gpu[ple_ids])
 
         _assert_rebalance_oom_cleanup(mod, loader, x[:1], w_dec, ids_4b, ref_dec_4b, mid_budget, monkeypatch)
+        assert torch.equal(lookup_rows(ple, loader, ple_ids), ple_ref_gpu[ple_ids])
     loader.close()
 
 

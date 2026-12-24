@@ -66,7 +66,7 @@ def _assert_offload_table_validation(opened: dict[str, object], host: HostStore)
 
 
 def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp_path: Path) -> None:
-    """`offload_tables` auto-excludes tables from `offload_blocks`, participates in `max_vram_bytes`, and cleans up."""
+    """`offload_tables` auto-excludes tables from `offload_blocks`, stays always-offloaded, and cleans up."""
     from piper_kernels.weights import ConvRotInt8Tensor
     from piper_loader import open_checkpoint, unfold_quantized_checkpoint
 
@@ -95,25 +95,15 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
     )
 
     proj_bytes = ref.layers[0].proj.weight.nbytes
-    q_ple_bytes = sum(t.nbytes for t in q_ple.as_storage()[0].values())
-    tables_full = ref.layers[0].ple.weight.nbytes + q_ple_bytes + ref.layers[2].ple.weight.nbytes
     assert (loader.min_vram_bytes, loader.full_vram_bytes) == (
         ref.stem.weight.nbytes + proj_bytes,
-        ref.stem.weight.nbytes + 3 * proj_bytes + tables_full,
+        ref.stem.weight.nbytes + 3 * proj_bytes,
     )
     assert all(f"layers.{i}.ple.weight" in loader.parameter_names for i in range(3))
 
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     tstats = loader.table_stats
-    assert isinstance(tstats, TableStats) and (
-        tstats.num_tables,
-        tstats.num_resident_tables,
-        tstats.num_streamed_tables,
-    ) == (
-        3,
-        0,
-        3,
-    )
+    assert isinstance(tstats, TableStats) and tstats.num_tables == 3
     ids = torch.tensor([0, 5, 11], dtype=torch.int64)
     ples = [layer.ple for layer in shell.layers]
     refs = [ref.layers[0].ple.weight[ids], q_ple.dequantize()[ids], ref.layers[2].ple.weight[ids]]
@@ -122,10 +112,11 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
         torch.testing.assert_close(ple, expected)
 
     loader.load(max_vram_bytes=None)
-    assert not loader.is_offloaded and loader.table_stats is not None
-    assert (loader.table_stats.num_resident_tables, loader.table_stats.num_streamed_tables) == (3, 0)
-    assert isinstance(shell.layers[1].ple.weight, ConvRotInt8Tensor)
-    for ple, expected in zip(stream_rows(ples, loader, ids), refs, strict=True):
+    assert loader.num_resident_blocks == 3 and loader.num_streamed_blocks == 0
+    assert loader.is_offloaded and loader.table_stats is not None
+    assert loader.table_stats.num_tables == 3
+    for layer, ple, expected in zip(shell.layers, stream_rows(ples, loader, ids), refs, strict=True):
+        assert layer.ple.weight.device.type == "meta"
         torch.testing.assert_close(ple, expected)
 
     x = torch.randn(2, 64)
@@ -143,8 +134,8 @@ def test_model_loader_offload_tables_auto_exclusion_lifecycle_and_validation(tmp
         lookup_rows(nn.Embedding(4, 4), loader, ids[:1])
 
     loader.unload()
-    assert shell.layers[0].ple.weight.device.type == "meta" and loader.table_stats is not None
-    assert loader.table_stats.num_resident_tables == 0
+    assert shell.layers[0].ple.weight.device.type == "meta" and not loader.is_offloaded
+    assert loader.table_stats is not None and loader.table_stats.num_tables == 3
     loader.close()
     with pytest.raises(RuntimeError, match="closed"):
         lookup_rows(shell.layers[0].ple, loader, ids)

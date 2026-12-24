@@ -476,45 +476,33 @@ def plan_vram_budget(
     max_vram_bytes: int | None,
     *,
     num_block_buffers: int,
-) -> tuple[int, list[tuple[int, ...] | None], int]:
-    all_tables = 0 if table_loader is None else table_loader.num_tables
+) -> tuple[int, list[tuple[int, ...] | None]]:
+    tables_vram = 0 if table_loader is None else table_loader.min_vram_bytes
     full_bytes = (
         blocks.full_vram_bytes
         + sum(loader.full_vram_bytes for loader in slice_loaders)
-        + (0 if table_loader is None else table_loader.full_vram_bytes)
+        + tables_vram
     )
     if max_vram_bytes is None or max_vram_bytes >= full_bytes:
-        return blocks.num_offload_blocks, [None] * len(slice_loaders), all_tables
+        return blocks.num_offload_blocks, [None] * len(slice_loaders)
     slices_min = sum(loader.min_vram_bytes for loader in slice_loaders)
-    tables_min = 0 if table_loader is None else table_loader.min_vram_bytes
-    min_bytes = blocks.min_vram_bytes + slices_min + tables_min
+    min_bytes = blocks.min_vram_bytes + slices_min + tables_vram
     if max_vram_bytes < min_bytes:
         raise ValueError(
             f"max_vram_bytes ({max_vram_bytes}) is below minimum required ({min_bytes}) for "
             f"resident weights, offload_slices, offload_tables, and "
             f"num_block_buffers={num_block_buffers}."
         )
-    num_resident_blocks = blocks.plan_num_resident(max_vram_bytes - slices_min - tables_min)
+    num_resident_blocks = blocks.plan_num_resident(max_vram_bytes - slices_min - tables_vram)
     remaining_after_blocks = (
-        max_vram_bytes - blocks.compute_vram_bytes(num_resident_blocks) - tables_min
+        max_vram_bytes - blocks.compute_vram_bytes(num_resident_blocks) - tables_vram
     )
     slice_plans = plan_loader_budgets(slice_loaders, remaining_after_blocks)
     for loader, plan in zip(slice_loaders, slice_plans, strict=True):
         if plan is not None:
             loader.validate_offload_device()
             break
-    slice_used = sum(
-        loader.compute_vram_bytes(plan)
-        for loader, plan in zip(slice_loaders, slice_plans, strict=True)
-    )
-    num_resident_tables = (
-        0
-        if table_loader is None
-        else table_loader.plan_num_resident(
-            max_vram_bytes - blocks.compute_vram_bytes(num_resident_blocks) - slice_used
-        )
-    )
-    return num_resident_blocks, slice_plans, num_resident_tables
+    return num_resident_blocks, slice_plans
 
 
 def normalize_module_targets(

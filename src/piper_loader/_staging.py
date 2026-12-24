@@ -136,36 +136,6 @@ def transfer_tensors(
     return ticket
 
 
-def transfer_tensors_synchronized(
-    store: HostStore,
-    entry_ids: Sequence[int],
-    buffers: Sequence[torch.Tensor],
-    *,
-    device: torch.device,
-    stream: int,
-    guard: EntryGuard | None = None,
-) -> None:
-    """Step-boundary synchronous H2D transfer (completes DMA ticket and synchronizes CUDA stream)."""
-    ticket = transfer_tensors(
-        store,
-        entry_ids,
-        buffers,
-        device=device,
-        stream=stream,
-        on_ticket=(
-            None
-            if guard is None
-            else lambda ticket_id, targets: guard.record_ticket(stream, ticket_id, targets)
-        ),
-    )
-    if ticket != 0:
-        store._synchronize_ticket(ticket, device=device)
-        if guard is not None:
-            guard.clear_ticket(stream, ticket)
-    if device.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.current_stream(device).synchronize()
-
-
 class StreamPair:
     """Lazily initialized dedicated copy CUDA stream + fork event for one offloader."""
 

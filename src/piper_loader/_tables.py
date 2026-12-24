@@ -19,18 +19,12 @@ from ._packing import (
     run_best_effort,
     set_targets,
 )
-from ._quantized import (
-    allocate_quantized_buffers,
-    compute_tensor_storage_bytes,
-    register_quantized,
-)
 from ._staging import (
     EntryGuard,
     MailboxHandle,
     StreamPair,
     can_use_mailbox,
     enter_device_context,
-    transfer_tensors_synchronized,
 )
 from ._table_ops import (
     TableBatch,
@@ -41,7 +35,6 @@ from ._table_ops import (
     build_table_entry,
     clear_pending_staged,
     compute_table_mailbox_entries,
-    evaluate_non_offloaded,
     evaluate_standalone_table_module,
     plan_table_batches,
     prepare_ids_for_mailbox,
@@ -97,7 +90,7 @@ class TableLoader:
         self._parameter_names: set[str] = set()
         raw_tables: list[list[_core.FileTensor]] = []
         for table_index, (module, full_name, targets, placeholder, source) in enumerate(entries_spec):
-            entry, raw_fields = build_table_entry(table_index, module, full_name, targets, placeholder, source)
+            entry, raw_fields = build_table_entry(table_index, full_name, targets, placeholder, source)
             self._entries.append(entry)
             self._by_module_id[id(module)] = entry
             self._parameter_names.add(full_name)
@@ -109,7 +102,6 @@ class TableLoader:
         self._lock = threading.Lock()
         self._loaded = False
         self._closed = False
-        self._num_resident = 0
         self._active_depth = 0
 
         self._streams = StreamPair(device)
@@ -130,20 +122,8 @@ class TableLoader:
         return frozenset(self._parameter_names)
 
     @property
-    def num_tables(self) -> int:
-        return len(self._entries)
-
-    @property
-    def num_resident_tables(self) -> int:
-        return self._num_resident if self._loaded else 0
-
-    @property
-    def num_streamed_tables(self) -> int:
-        return (len(self._entries) - self._num_resident) if self._loaded else 0
-
-    @property
     def is_offloaded(self) -> bool:
-        return self._loaded and self._num_resident < len(self._entries)
+        return self._loaded and bool(self._entries)
 
     @property
     def has_active_stream(self) -> bool:
@@ -155,45 +135,23 @@ class TableLoader:
         return "stream_rows()"
 
     @property
-    def full_vram_bytes(self) -> int:
-        return sum(entry.full_vram_bytes for entry in self._entries)
-
-    @property
     def min_vram_bytes(self) -> int:
         return sum(entry.shared_vram_bytes for entry in self._entries)
 
-    def plan_num_resident(self, available_bytes: int) -> int:
-        if available_bytes >= self.full_vram_bytes:
-            return len(self._entries)
-        base_shared = self.min_vram_bytes
-        if available_bytes < base_shared:
-            return 0
-        used = base_shared
-        num_resident = 0
-        for entry in self._entries:
-            delta = entry.full_vram_bytes - entry.shared_vram_bytes
-            if used + delta > available_bytes:
-                break
-            used += delta
-            num_resident += 1
-        return num_resident
-
-    def compute_vram_bytes(self, num_resident: int) -> int:
-        return sum(
-            entry.full_vram_bytes if index < num_resident else entry.shared_vram_bytes
-            for index, entry in enumerate(self._entries)
-        )
+    @property
+    def full_vram_bytes(self) -> int:
+        return self.min_vram_bytes
 
     @property
     def vram_bytes(self) -> int:
         if not self._loaded or self.device.type == "meta":
             return 0
-        total = 0
-        for index, entry in enumerate(self._entries):
-            if index < self._num_resident and entry.resident_tensor is not None:
-                total += compute_tensor_storage_bytes(entry.resident_tensor)
-            elif entry.shared_device is not None:
-                total += sum(int(value.nbytes) for value in entry.shared_device.values())
+        total = sum(
+            int(value.nbytes)
+            for entry in self._entries
+            if entry.shared_device is not None
+            for value in entry.shared_device.values()
+        )
         with self._lock:
             total += (
                 self._in_flight_vram_bytes
@@ -213,8 +171,6 @@ class TableLoader:
         raw = self._raw.stats
         return TableStats(
             num_tables=raw["num_tables"],
-            num_resident_tables=self.num_resident_tables,
-            num_streamed_tables=self.num_streamed_tables,
             num_open_files=raw["num_open_files"],
             max_cached_rows=raw["max_cached_rows"],
             num_cached_rows=raw["num_cached_rows"],
@@ -229,86 +185,21 @@ class TableLoader:
     def get_entry(self, module: nn.Module) -> TableEntry | None:
         return self._by_module_id.get(id(module))
 
-    # --- Resident / Offload Load, Resize, Unload, Close ---------------------
-
-    def _require_resident_registered(self, entry: TableEntry) -> None:
-        if isinstance(entry.source, QuantizedWeightSpec):
-            if entry.resident_registered is None:
-                registered = register_quantized(self.store, entry.source)
-                entry.resident_registered = registered
-                if registered.owned_memory_entry_ids:
-                    self._guard.track_entries(registered.owned_memory_entry_ids)
-        elif entry.resident_entry_id is None:
-            entry.resident_entry_id = self.store._register_cached_file(entry.source)
+    # --- Lifecycle: Load, Drain, Unload, Close ------------------------------
 
     def _restore_entry_meta(self, entry: TableEntry) -> None:
-        entry.resident_tensor = None
         with torch.inference_mode(False):
             set_targets(
                 entry.targets,
                 torch.empty(entry.placeholder_shape, dtype=entry.placeholder_dtype, device="meta"),
             )
 
-    def _allocate_resident_target(
-        self, entry: TableEntry, entry_ids: list[int], buffers: list[torch.Tensor]
-    ) -> torch.Tensor:
-        self._require_resident_registered(entry)
-        if entry.resident_registered is not None:
-            raw_buffers, active = allocate_quantized_buffers(entry.resident_registered, self.device)
-            for name, entry_id in zip(
-                entry.resident_registered.slot_names, entry.resident_registered.slot_entry_ids, strict=True
-            ):
-                entry_ids.append(entry_id)
-                buffers.append(raw_buffers[name])
-            return active
-        assert entry.resident_entry_id is not None
-        buffer = torch.empty(entry.logical_shape, dtype=entry.dtype, device=self.device)
-        entry_ids.append(entry.resident_entry_id)
-        buffers.append(buffer)
-        return buffer
-
-    def _load_resident_entries(self, entries: Sequence[TableEntry]) -> None:
-        if not entries:
-            return
-        with torch.inference_mode(False), enter_device_context(self.device):
-            if self.device.type == "meta":
-                for entry in entries:
-                    value: torch.Tensor = (
-                        entry.source.to_meta()
-                        if isinstance(entry.source, QuantizedWeightSpec)
-                        else torch.empty(entry.logical_shape, dtype=entry.dtype, device="meta")
-                    )
-                    entry.resident_tensor = value
-                    set_targets(entry.targets, value)
-                return
-
-            entry_ids: list[int] = []
-            buffers: list[torch.Tensor] = []
-            allocated = [(entry, self._allocate_resident_target(entry, entry_ids, buffers)) for entry in entries]
-            transfer_tensors_synchronized(
-                self.store,
-                entry_ids,
-                buffers,
-                device=self.device,
-                stream=self._streams.get_compute_handle(),
-                guard=self._guard,
-            )
-            if entry_ids:
-                self.store._cool_entries(entry_ids)
-            for entry, tensor in allocated:
-                entry.resident_tensor = tensor
-                set_targets(entry.targets, tensor)
-
-    def _initialize_offloaded_shared_device(self, entries: Sequence[TableEntry]) -> None:
+    def _initialize_shared_device(self) -> None:
         need_synchronize = False
         with torch.inference_mode(False), enter_device_context(self.device):
-            for entry in entries:
+            for entry in self._entries:
                 if entry.quantized is None or not entry.quantized.shared_cpu:
                     entry.shared_device = MappingProxyType({})
-                    continue
-                if entry.shared_device is not None and len(entry.shared_device) == len(
-                    entry.quantized.shared_cpu
-                ):
                     continue
                 if self.device.type == "meta":
                     shared_device = {
@@ -320,21 +211,21 @@ class TableLoader:
                         key: value.to(device=self.device, copy=True)
                         for key, value in entry.quantized.shared_cpu.items()
                     }
-                    need_synchronize = need_synchronize or (self.device.type == "cuda" and bool(shared_device))
+                    need_synchronize = self.device.type == "cuda"
                 entry.shared_device = MappingProxyType(shared_device)
             if need_synchronize and torch.cuda.is_available():
                 torch.cuda.current_stream(self.device).synchronize()
 
-    def _open_mailbox(self, offloaded: Sequence[TableEntry]) -> None:
+    def _open_mailbox(self) -> None:
         if (
-            not offloaded
+            not self._entries
             or not can_use_mailbox(self.store, self.device)
             or (self._mailbox is not None and self._mailbox.is_open)
         ):
             return
-        max_slabs = max(len(entry.field_row_bytes) for entry in offloaded)
+        max_slabs = max(len(entry.field_row_bytes) for entry in self._entries)
         max_slab_bytes = [0] * max_slabs
-        for entry in offloaded:
+        for entry in self._entries:
             for slab_index, row_bytes in enumerate(entry.field_row_bytes):
                 max_slab_bytes[slab_index] = max(max_slab_bytes[slab_index], align_up(row_bytes, 16))
         self._streams.prepare_cuda()
@@ -351,7 +242,7 @@ class TableLoader:
         tags: dict[tuple[int, ...], int] = {}
         try:
             if mailbox.stager is not None:
-                for entry in offloaded:
+                for entry in self._entries:
                     tags[(entry.table_id,)] = mailbox.stager.register_row_table(
                         self._raw,
                         (entry.table_id,),
@@ -373,12 +264,8 @@ class TableLoader:
         return (
             self._loaded
             or self._mailbox is not None
-            or self._num_resident != 0
             or has_buffers
-            or any(
-                entry.resident_tensor is not None or entry.shared_device is not None
-                for entry in self._entries
-            )
+            or any(entry.shared_device is not None for entry in self._entries)
         )
 
     def _close_mailbox(self) -> None:
@@ -410,44 +297,12 @@ class TableLoader:
         if steps:
             run_best_effort(steps)
 
-    def load(self, num_resident: int) -> None:
-        resident = self._entries[:num_resident]
-        offloaded = self._entries[num_resident:]
-        for entry in offloaded:
-            self._restore_entry_meta(entry)
-        self._load_resident_entries(resident)
-        self._initialize_offloaded_shared_device(offloaded)
-        self._open_mailbox(offloaded)
-        self._num_resident = num_resident
-        self._loaded = True
-
-    def resize(self, new_num_resident: int) -> None:
-        old_num_resident = self._num_resident
-        if new_num_resident == old_num_resident:
-            return
-        run_best_effort((self._close_mailbox, self._clear_idle_staging))
-        if new_num_resident < old_num_resident:
-            for entry in self._entries[new_num_resident:old_num_resident]:
-                self._restore_entry_meta(entry)
-            self._initialize_offloaded_shared_device(self._entries[new_num_resident:])
-        else:
-            for entry in self._entries[old_num_resident:new_num_resident]:
-                entry.shared_device = None
-            self._load_resident_entries(self._entries[old_num_resident:new_num_resident])
-        offloaded = self._entries[new_num_resident:]
-        if not offloaded and not self._closed:
-            self._raw.clear_idle()
-        self._open_mailbox(offloaded)
-        self._num_resident = new_num_resident
-
-    def _collect_resident_entry_ids(self) -> list[int]:
-        entry_ids: list[int] = []
+    def load(self) -> None:
         for entry in self._entries:
-            if entry.resident_entry_id is not None:
-                entry_ids.append(entry.resident_entry_id)
-            if entry.resident_registered is not None:
-                entry_ids.extend(entry.resident_registered.slot_entry_ids)
-        return entry_ids
+            self._restore_entry_meta(entry)
+        self._initialize_shared_device()
+        self._open_mailbox()
+        self._loaded = True
 
     def unload(self) -> None:
         if not self._has_gpu_state():
@@ -459,10 +314,7 @@ class TableLoader:
             for entry in self._entries:
                 self._restore_entry_meta(entry)
                 entry.shared_device = None
-            self._num_resident = 0
             self._loaded = False
-            if self.device.type != "meta":
-                self.store._cool_entries(self._collect_resident_entry_ids())
 
         steps: list[Callable[[], object]] = [
             self._close_mailbox,
@@ -604,23 +456,22 @@ class TableLoader:
         self,
         targets: Sequence[TableEntry | nn.Module],
         ids: torch.Tensor,
-        offloaded_positions: Sequence[int],
+        ids_shape: tuple[int, ...],
+        num_rows: int,
         *,
         capturing: bool,
         copy_dense_output: bool,
     ) -> Iterator[torch.Tensor]:
         mailbox = self._mailbox
         if mailbox is None or not mailbox.is_open:
-            raise RuntimeError("HostMailbox is not open for offloaded offload_tables.")
+            raise RuntimeError("HostMailbox is not open for offload_tables.")
         mailbox.validate_status()
 
-        ids_shape, num_rows = tuple(int(dim) for dim in ids.shape), int(ids.numel())
         batches, batch_tags = self._resolve_batch_tags(
             mailbox,
-            plan_table_batches(
-                targets, offloaded_positions, num_rows, max_mailbox_entries=mailbox.max_entries
-            ),
+            plan_table_batches(targets, num_rows, max_mailbox_entries=mailbox.max_entries),
         )
+        assert batches
         buffers_by_key, temporary_vram_bytes = self._acquire_batch_buffers(
             batches, capturing=capturing
         )
@@ -636,12 +487,10 @@ class TableLoader:
         try:
             def _stage_batch(batch_index: int) -> None:
                 batch = batches[batch_index]
-                ids_int32 = ids_by_total.get(batch.total_rows)
-                if ids_int32 is None:
-                    ids_int32 = prepare_ids_for_mailbox(
+                if (ids_int32 := ids_by_total.get(batch.total_rows)) is None:
+                    ids_int32 = ids_by_total[batch.total_rows] = prepare_ids_for_mailbox(
                         self.device, self._streams, ids, batch.total_rows, capturing=capturing
                     )
-                    ids_by_total[batch.total_rows] = ids_int32
                 key = (batch.layout_key, batch.batch_rows)
                 pool, cursor = buffers_by_key[key], cursors[key]
                 buffer = pool[cursor % len(pool)]
@@ -681,7 +530,9 @@ class TableLoader:
                     position += len(batch.entries)
                     batch_index += 1
                 else:
-                    yield evaluate_non_offloaded(self.device, targets[position], ids)
+                    target = targets[position]
+                    assert isinstance(target, nn.Module)
+                    yield evaluate_standalone_table_module(target, ids)
                     position += 1
         except BaseException:
             exception_active = True
@@ -732,7 +583,7 @@ class TableLoader:
                             (*ids_shape, *target.row_shape), dtype=target.dtype, device=self.device
                         )
                         if isinstance(target, TableEntry)
-                        else evaluate_non_offloaded(self.device, target, ids)
+                        else evaluate_standalone_table_module(target, ids)
                     )
                 return
 
@@ -741,26 +592,18 @@ class TableLoader:
                     f"CUDA/HIP Graph capture of stream_rows requires ids on {self.device}; "
                     f"got {ids.device}."
                 )
-            offloaded_positions = [
-                index
-                for index, target in enumerate(targets)
-                if isinstance(target, TableEntry) and target.table_id >= self._num_resident
-            ]
-            if not offloaded_positions:
-                for target in targets:
-                    yield evaluate_non_offloaded(self.device, target, ids)
-                return
 
             if not use_mailbox:
                 yield from stream_rows_cpu_fallback(
-                    self._raw, self.device, self._num_resident, targets, ids, ids_shape
+                    self._raw, self.device, targets, ids, ids_shape
                 )
                 return
 
             yield from self._stream_rows_staged(
                 targets,
                 ids,
-                offloaded_positions,
+                ids_shape,
+                num_rows,
                 capturing=capturing,
                 copy_dense_output=copy_dense_output,
             )
