@@ -352,15 +352,20 @@ class MailboxHandle:
         num_entries: int,
         tag: int,
         *,
+        num_operations: torch.Tensor | None = None,
         keep_alive: Sequence[object] = (),
     ) -> None:
         """Fetch `num_entries` rows into `slabs` via live `HostMailbox` or `FakeGpuRuntime` CPU."""
         if self._mailbox is not None:
-            num_operations = torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
-            plan = ExchangePlan(num_ops=num_operations, fetch_items=ids_int32)
+            resolved_num_operations = (
+                torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
+                if num_operations is None
+                else num_operations
+            )
+            plan = ExchangePlan(num_ops=resolved_num_operations, fetch_items=ids_int32)
             cache_exchange_slabs_(slabs, self._mailbox, plan=plan, tag=tag)
             if self._stager is not None and keep_alive:
-                self._stager.retain((*keep_alive, ids_int32, num_operations))
+                self._stager.retain((*keep_alive, ids_int32, resolved_num_operations))
             return
         stager = self._stager
         if stager is None:

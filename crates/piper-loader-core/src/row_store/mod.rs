@@ -285,7 +285,8 @@ impl RowStore {
         let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.get_table(table_id)?.validate_i64_indices(indices)
+        let total_rows = engine.get_table(table_id)?.total_rows;
+        TableSpec::validate_i64_indices(total_rows, indices)
     }
 
     /// Gather pre-validated `u64` `indices` into packed `destination` at
@@ -304,7 +305,14 @@ impl RowStore {
         let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.gather_packed(table_id, indices, destination, field_destination_offsets)
+        let table = engine.get_table(table_id)?;
+        TableSpec::validate_u64_indices(table.total_rows, indices)?;
+        engine.gather_resolved_tables_packed(
+            &[table],
+            indices,
+            destination,
+            field_destination_offsets,
+        )
     }
 
     /// Validate signed `i64` `indices` and gather into packed `destination` under a single read
@@ -319,12 +327,36 @@ impl RowStore {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
+        self.gather_tables_packed_i64(&[table_id], indices, destination, field_destination_offsets)
+    }
+
+    /// Validate signed `i64` `indices` and gather identical row IDs across `table_ids` in a single
+    /// deduplicated `AsyncPageReader` batch, packing `table_ids.len() * indices.len()` rows per
+    /// field in table-major order at `field_destination_offsets`.
+    pub fn gather_tables_packed_i64(
+        &self,
+        table_ids: &[usize],
+        indices: &[i64],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+    ) -> Result<()> {
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let validated = engine.get_table(table_id)?.validate_i64_indices(indices)?;
-        engine.gather_packed(table_id, &validated, destination, field_destination_offsets)
+        let tables = engine.resolve_tables(table_ids)?;
+        let min_total_rows = tables
+            .iter()
+            .map(|table| table.total_rows)
+            .min()
+            .unwrap_or(0);
+        let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
+        engine.gather_resolved_tables_packed(
+            &tables,
+            &validated,
+            destination,
+            field_destination_offsets,
+        )
     }
 
     /// Clear all cached rows while keeping open shard file descriptors ready for subsequent gathers.

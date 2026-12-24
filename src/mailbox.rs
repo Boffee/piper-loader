@@ -197,11 +197,11 @@ impl PyMailboxStager {
         Ok(tag)
     }
 
-    #[pyo3(signature = (row_store, table_id, field_row_bytes, keep_alive = None))]
+    #[pyo3(signature = (row_store, table_ids, field_row_bytes, keep_alive = None))]
     fn register_row_table(
         &self,
         row_store: &PyRowStore,
-        table_id: usize,
+        table_ids: Vec<usize>,
         field_row_bytes: Vec<usize>,
         keep_alive: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<i32> {
@@ -209,7 +209,7 @@ impl PyMailboxStager {
             .inner
             .register_target(MailboxTargetSpec::RowTable {
                 row_store: Arc::clone(&row_store.inner),
-                table_id,
+                table_ids,
                 field_row_bytes,
             })
             .map_err(to_python_error)?;

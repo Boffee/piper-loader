@@ -71,10 +71,12 @@ pub enum MailboxTargetSpec {
         segment_bytes: usize,
         segments: Vec<(EntryId, usize, usize)>,
     },
-    /// `offload_tables`: 1..=16 fields of a `RowStore` table, `fetch_entries[i]` is `dim=0` row ID.
+    /// `offload_tables`: 1..=16 fields of one or more same-layout `RowStore` tables;
+    /// `fetch_entries` holds `num_rows` IDs (or `table_ids.len()` identical repeats of `num_rows`
+    /// IDs for a fused multi-table batch).
     RowTable {
         row_store: Arc<RowStore>,
-        table_id: usize,
+        table_ids: Vec<usize>,
         field_row_bytes: Vec<usize>,
     },
     /// `StateCache` exclusive VRAM <-> `HostStore` table (1 packed slab).
@@ -370,25 +372,34 @@ impl MailboxStager {
             }
             MailboxTargetSpec::RowTable {
                 row_store,
-                table_id,
+                table_ids,
                 field_row_bytes,
             } => {
-                let (total_rows, actual) = row_store.get_table_layout(table_id)?;
-                if total_rows > i32::MAX as u64 {
+                if table_ids.is_empty() || table_ids.len() > self.shared.bounce_fetch.max_entries {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "RowTable total_rows ({total_rows}) exceeds HostMailbox int32 index limit ({})",
-                        i32::MAX
-                    )));
-                }
-                if actual != field_row_bytes {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "RowTable field_row_bytes {field_row_bytes:?} != RowStore {actual:?}"
+                        "RowTable table_ids length ({}) must be in [1, {}]",
+                        table_ids.len(),
+                        self.shared.bounce_fetch.max_entries
                     )));
                 }
                 if field_row_bytes.is_empty() || field_row_bytes.len() > self.shared.max_slabs {
                     return Err(LoaderError::InvalidArgument(
                         "RowTable field count exceeds max_slabs".into(),
                     ));
+                }
+                for &table_id in &table_ids {
+                    let (total_rows, actual) = row_store.get_table_layout(table_id)?;
+                    if total_rows > i32::MAX as u64 {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "RowTable total_rows ({total_rows}) exceeds HostMailbox int32 index limit ({})",
+                            i32::MAX
+                        )));
+                    }
+                    if actual != field_row_bytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "RowTable field_row_bytes {field_row_bytes:?} != RowStore {actual:?}"
+                        )));
+                    }
                 }
                 let mut field_aligned_strides = Vec::with_capacity(field_row_bytes.len());
                 for (slab_index, &row_bytes) in field_row_bytes.iter().enumerate() {
@@ -406,7 +417,7 @@ impl MailboxStager {
                 }
                 TargetKind::RowTable {
                     row_store,
-                    table_id,
+                    table_ids,
                     field_row_bytes,
                     field_aligned_strides,
                 }

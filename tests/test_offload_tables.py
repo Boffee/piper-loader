@@ -895,11 +895,11 @@ def test_offload_tables_rejects_rows_exceeding_int32_max(tmp_path: Path) -> None
     stager = _core.MailboxStager(host._raw, 2, 16, 1, [64], 8, False, 0)
     try:
         with pytest.raises(ValueError, match="int32 index limit"):
-            stager.register_row_table(raw_big, 0, [2], [raw_big])
+            stager.register_row_table(raw_big, [0], [2], [raw_big])
 
         # Exact boundary `2^31 - 1` rows is accepted by both `ModelLoader` and `MailboxStager`.
         raw_ok = _core.RowStore([[cat_exact_max._raw]], direct_io=False, max_cache_bytes=0)
-        tag = stager.register_row_table(raw_ok, 0, [2], [raw_ok])
+        tag = stager.register_row_table(raw_ok, [0], [2], [raw_ok])
         assert tag > 0
         raw_ok.close()
     finally:
@@ -952,4 +952,218 @@ def test_offload_tables_narrow_integer_ids_do_not_wrap_bounds(tmp_path: Path) ->
         assert torch.equal(got, expected[ids.to(torch.int64)])
     with pytest.raises(ValueError, match="out of bounds"):
         lookup_rows(shell.layers[0].ple, loader, torch.tensor([-1, 0], dtype=torch.int8))
+    loader.close()
+
+
+def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_dedup(
+    tmp_path: Path,
+) -> None:
+    """Table mailbox scales up to 2048 entries, preserves prompt-wide dedup, and batches PLE tail layers."""
+    from piper_loader._table_ops import compute_table_mailbox_entries, plan_table_batches
+
+    # Dynamic bounce-budget sizing: small PLE rows reach 2048; wide rows clamp at HostMailbox min 16.
+    assert [
+        compute_table_mailbox_entries(slabs)
+        for slabs in ([512], [256, 64], [4096], [8192], [16384], [262144], [2 << 20])
+    ] == [2048, 2048, 2048, 2048, 1024, 64, 16]
+
+    torch.manual_seed(505)
+    ref = _PleModel(n_layers=6, dim=256, vocab=64, dtype=torch.bfloat16)  # 512 B/row
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="ple_batch_prefill.safetensors")
+    _, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=6, dim=256, vocab=64, dtype=torch.bfloat16)
+    ples = [layer.ple for layer in shell.layers]
+    loader = ModelLoader(
+        shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_tables=ples,
+        max_table_cache_bytes=0,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    assert loader._table_loader is not None and loader._table_loader._mailbox is not None
+    assert loader._table_loader._mailbox.max_entries == 2048
+
+    entries = loader._table_loader._entries
+    # Decode (n=1): layer 0 solo + layers 1..5 batched in one 5-table batch.
+    dec_batches = plan_table_batches(entries, list(range(6)), 1, max_mailbox_entries=2048)
+    assert [b.table_ids for b in dec_batches] == [(0,), (1, 2, 3, 4, 5)]
+    # Large prefill (n=1024): layer 0 solo + 2-table batches (2048 rows) up to 2048 max_entries.
+    mid_batches = plan_table_batches(entries, list(range(6)), 1024, max_mailbox_entries=2048)
+    assert [b.table_ids for b in mid_batches] == [(0,), (1, 2), (3, 4), (5,)]
+    # 2048-row prefill: 1 table per batch (1 doorbell per layer instead of 32).
+    big_batches = plan_table_batches(entries, list(range(6)), 2048, max_mailbox_entries=2048)
+    assert [b.table_ids for b in big_batches] == [(0,), (1,), (2,), (3,), (4,), (5,)]
+
+    # 256-token prefill with only 16 unique tokens: full prompt-wide dedup (16 disk reads/layer, not 4x64 chunks!).
+    ids_256 = torch.arange(256, dtype=torch.int64) % 16
+    st0 = loader.table_stats
+    assert st0 is not None
+    outs_256 = [t.clone() for t in stream_rows(ples, loader, ids_256)]
+    st1 = loader.table_stats
+    assert st1 is not None
+    assert st1.disk_reads - st0.disk_reads == 6 * 16
+    assert st1.deduplicated_rows - st0.deduplicated_rows == 6 * (256 - 16)
+    for i, out in enumerate(outs_256):
+        assert torch.equal(out, ref.layers[i].ple.weight[ids_256])
+
+    # Early break mid-batch (after layer 2 inside [1..5]) leaves loader clean for subsequent calls.
+    ids_1 = torch.tensor([11], dtype=torch.int64)
+    seen: list[torch.Tensor] = []
+    for idx_i, out in enumerate(stream_rows(ples, loader, ids_1)):
+        seen.append(out.clone())
+        if idx_i == 2:
+            break
+    assert len(seen) == 3
+    for i, out in enumerate(seen):
+        assert torch.equal(out, ref.layers[i].ple.weight[ids_1])
+    # Full decode after early break returns exact rows for all 6 layers.
+    full_dec = [t.clone() for t in stream_rows(ples, loader, ids_1)]
+    for i, out in enumerate(full_dec):
+        assert torch.equal(out, ref.layers[i].ple.weight[ids_1])
+
+    # Interleaved resident + offloaded tables split batches cleanly around resident modules.
+    loader.load(max_vram_bytes=loader.min_vram_bytes + int(ref.layers[0].ple.weight.nbytes))
+    order = (1, 2, 0, 3, 4)
+    interleaved = [shell.layers[i].ple for i in order]
+    inter_outs = [t.clone() for t in stream_rows(interleaved, loader, ids_1)]
+    for layer_idx, out in zip(order, inter_outs, strict=True):
+        assert torch.equal(out, ref.layers[layer_idx].ple.weight[ids_1])
+    loader.close()
+
+
+def test_offload_tables_captured_upgrade_vram_and_group_tag_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Upgrading a captured buffer pool preserves prior buffers/VRAM; group-tag cap falls back cleanly."""
+    from piper_loader import _tables
+
+    torch.manual_seed(507)
+    ref = _PleModel(n_layers=4, dim=64, vocab=32, dtype=torch.bfloat16)
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="cap_upgrade.safetensors")
+    rt, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=4, dim=64, vocab=32, dtype=torch.bfloat16)
+    ples = [layer.ple for layer in shell.layers]
+    loader = ModelLoader(
+        shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device="cpu",
+        offload_tables=ples,
+        max_table_cache_bytes=0,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    table_loader = loader._table_loader
+    assert table_loader is not None
+    ids_1 = torch.tensor([3], dtype=torch.int64)
+    row_bytes = int(ref.layers[0].ple.weight[0].nbytes)
+
+    # 1) Warmup & capture 1-buffer key `(layout, 1)` via single-table lookup.
+    _ = lookup_rows(ples[0], loader, ids_1)
+    rt._raw.set_fake_capturing(True)
+    try:
+        assert torch.equal(lookup_rows(ples[0], loader, ids_1), ref.layers[0].ple.weight[ids_1])
+    finally:
+        rt._raw.set_fake_capturing(False)
+    vram_after_first = table_loader.vram_bytes
+    assert vram_after_first == row_bytes
+
+    # 2) Warmup & capture 2-buffer key `(layout, 1)` via interleaved `[L0, non-table, L1]`:
+    #    must upgrade `_captured_buffers` without dropping/undercounting the first captured buffer.
+    two_single_targets = [ples[0], shell.stem, ples[1]]
+    _ = list(stream_rows(two_single_targets, loader, ids_1))
+    rt._raw.set_fake_capturing(True)
+    try:
+        outs = [t.clone() for t in stream_rows(two_single_targets, loader, ids_1)]
+        assert torch.equal(outs[0], ref.layers[0].ple.weight[ids_1])
+        assert torch.equal(outs[2], ref.layers[1].ple.weight[ids_1])
+    finally:
+        rt._raw.set_fake_capturing(False)
+    assert len(table_loader._graph_private_buffers) == 1
+    assert table_loader.vram_bytes == 3 * row_bytes
+
+    # 3) Group tag cap (`_MAX_GROUP_TAGS = 1`): first multi-table group registers, second falls back.
+    monkeypatch.setattr(_tables, "_MAX_GROUP_TAGS", 1)
+    outs_a = [t.clone() for t in stream_rows(ples, loader, ids_1)]
+    outs_b = [t.clone() for t in stream_rows([ples[0], ples[2], ples[3]], loader, ids_1)]
+    assert len(table_loader._batch_tags) == len(ples) + 1
+    assert (1, 2, 3) in table_loader._batch_tags and (2, 3) not in table_loader._batch_tags
+    for i, out in enumerate(outs_a):
+        assert torch.equal(out, ref.layers[i].ple.weight[ids_1])
+    for layer_idx, out in zip((0, 2, 3), outs_b, strict=True):
+        assert torch.equal(out, ref.layers[layer_idx].ple.weight[ids_1])
+    loader.close()
+
+
+@GPU
+@pytest.mark.parametrize("quantize", [None, "int8"])
+def test_gpu_batched_ple_decode_and_256_prefill_graph_accuracy(
+    tmp_path: Path, quantize: str | None
+) -> None:
+    """Multi-layer PLE decode batching (dense & quantized) and >64-row prefill match exact references on GPU."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(506)
+    ref = _PleModel(n_layers=8, dim=256, vocab=64, dtype=torch.bfloat16)
+    ckpt, ref_deq = _save_ple_model(
+        tmp_path,
+        ref,
+        quantize=quantize,
+        with_shared_scale=False,  # Identical layout_key across all 8 layers -> fused tail batch!
+        name=f"gpu_batch_{quantize or 'dense'}.safetensors",
+    )
+    ref_deq = {i: t.to(device) for i, t in ref_deq.items()}
+    rt = GpuRuntime.create_auto()
+    host = HostStore(rt, max_pinned_bytes=16 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=8, dim=256, vocab=64, dtype=torch.bfloat16)
+    ples = [layer.ple for layer in shell.layers]
+    loader = ModelLoader(
+        shell,
+        ckpt,  # type: ignore[arg-type]
+        store=host,
+        device=device,
+        offload_tables=ples,
+        max_table_cache_bytes=0,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    assert loader._table_loader is not None and loader._table_loader._mailbox is not None
+    assert loader._table_loader._mailbox.max_entries == 2048
+
+    with torch.inference_mode():
+        # Eager 256-token prefill with 16 unique tokens -> single-doorbell dedup per layer!
+        ids_256 = (torch.arange(256, dtype=torch.int64, device=device) % 16)
+        st0 = loader.table_stats
+        assert st0 is not None
+        prefill_outs = [t.clone() for t in stream_rows(ples, loader, ids_256)]
+        torch.cuda.synchronize(device)
+        st1 = loader.table_stats
+        assert st1 is not None
+        assert st1.disk_reads - st0.disk_reads == 8 * 16
+        for i, out in enumerate(prefill_outs):
+            torch.testing.assert_close(out, ref_deq[i][ids_256], rtol=1e-2, atol=1e-2)
+
+        # Warmup + capture 8-layer batched decode graph ([L0] + [L1..L7]) and replay with dynamic IDs.
+        ids_1 = torch.tensor([5], dtype=torch.int64, device=device)
+        out_sum = torch.empty((1, 256), dtype=torch.bfloat16, device=device)
+        torch.testing.assert_close(
+            sum(t for t in stream_rows(ples, loader, ids_1)),
+            sum(ref_deq[i][ids_1] for i in range(8)),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        torch.cuda.synchronize(device)
+        g = _capture_sum_graph(ples, loader, ids_1, out_sum)
+        for token_id in (0, 17, 63, 42):
+            ids_1.fill_(token_id)
+            g.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(
+                out_sum, sum(ref_deq[i][ids_1] for i in range(8)), rtol=1e-2, atol=1e-2
+            )
     loader.close()

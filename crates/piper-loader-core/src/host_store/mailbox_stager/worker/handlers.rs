@@ -291,13 +291,21 @@ pub(super) fn stage_segmented_batch<'a>(
     batch.flush(store, &shared.bounce_fetch)
 }
 
+/// Reusable worker-thread scratch buffers for zero-allocation steady-state `RowTable` staging.
+#[derive(Default)]
+pub(super) struct RowTableScratch {
+    row_ids_i64: Vec<i64>,
+    active_positions: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
 pub(super) fn stage_row_table(
     context: &RequestContext<'_, '_>,
     row_store: &RowStore,
-    table_id: usize,
+    table_ids: &[usize],
     field_row_bytes: &[usize],
     field_aligned_strides: &[usize],
-    scratch: &mut Vec<u8>,
+    scratch: &mut RowTableScratch,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_entries) = (
         context.shared,
@@ -316,22 +324,64 @@ pub(super) fn stage_row_table(
             field_row_bytes.len()
         )));
     }
-    let mut row_ids_i64: Vec<i64> = Vec::with_capacity(fetch_entries.len());
-    let mut active_positions: Vec<usize> = Vec::with_capacity(fetch_entries.len());
-    for (position, &raw_id) in fetch_entries.iter().enumerate() {
-        if raw_id < 0 {
-            for slab_index in 0..num_slabs {
-                slot.write_source_pointer(slab_index, position, 0);
+    scratch.row_ids_i64.clear();
+    scratch.active_positions.clear();
+
+    let num_tables = table_ids.len();
+    let num_active = if num_tables == 1 {
+        for (position, &raw_id) in fetch_entries.iter().enumerate() {
+            if raw_id < 0 {
+                for slab_index in 0..num_slabs {
+                    slot.write_source_pointer(slab_index, position, 0);
+                }
+            } else {
+                scratch.row_ids_i64.push(i64::from(raw_id));
+                scratch.active_positions.push(position);
             }
-        } else {
-            row_ids_i64.push(i64::from(raw_id));
-            active_positions.push(position);
         }
-    }
-    if row_ids_i64.is_empty() {
+        scratch.row_ids_i64.len()
+    } else {
+        if !fetch_entries.len().is_multiple_of(num_tables) {
+            return Err(LoaderError::InvalidArgument(format!(
+                "RowTable batch fetch_entries len ({}) is not a multiple of num_tables ({num_tables})",
+                fetch_entries.len()
+            )));
+        }
+        let rows_per_table = fetch_entries.len() / num_tables;
+        if fetch_entries.iter().all(|&raw_id| raw_id < 0) {
+            for position in 0..fetch_entries.len() {
+                for slab_index in 0..num_slabs {
+                    slot.write_source_pointer(slab_index, position, 0);
+                }
+            }
+            return Ok(());
+        }
+        let first_ids = &fetch_entries[..rows_per_table];
+        for &raw_id in first_ids {
+            if raw_id < 0 {
+                return Err(LoaderError::InvalidArgument(
+                    "RowTable multi-table batch does not support mixed negative skip entries"
+                        .into(),
+                ));
+            }
+            scratch.row_ids_i64.push(i64::from(raw_id));
+        }
+        for table_position in 1..num_tables {
+            let slice = &fetch_entries
+                [table_position * rows_per_table..(table_position + 1) * rows_per_table];
+            if slice != first_ids {
+                return Err(LoaderError::InvalidArgument(
+                    "RowTable multi-table batch fetch_entries must repeat identical row IDs".into(),
+                ));
+            }
+        }
+        scratch.active_positions.extend(0..fetch_entries.len());
+        fetch_entries.len()
+    };
+
+    if num_active == 0 {
         return Ok(());
     }
-    let num_active = row_ids_i64.len();
     if num_active > shared.bounce_fetch.max_entries {
         return Err(LoaderError::InvalidArgument(format!(
             "RowTable request ({num_active} rows) exceeds max_bounce_entries ({})",
@@ -345,13 +395,7 @@ pub(super) fn stage_row_table(
         field_row_bytes[slab_index] == shared.bounce_fetch.slab_strides[slab_index]
     });
     if direct_ok {
-        let field_offsets: Vec<usize> = shared
-            .bounce_fetch
-            .slab_offsets
-            .iter()
-            .copied()
-            .take(num_slabs)
-            .collect();
+        let field_offsets = &shared.bounce_fetch.slab_offsets[..num_slabs];
         // SAFETY: `bounce_fetch` is exclusively owned by CPU until `ack_sequence`.
         let full_buffer = unsafe {
             std::slice::from_raw_parts_mut(
@@ -359,9 +403,14 @@ pub(super) fn stage_row_table(
                 shared.bounce_fetch.size_bytes,
             )
         };
-        row_store.gather_packed_i64(table_id, &row_ids_i64, full_buffer, &field_offsets)?;
+        row_store.gather_tables_packed_i64(
+            table_ids,
+            &scratch.row_ids_i64,
+            full_buffer,
+            field_offsets,
+        )?;
         for slab_index in 0..num_slabs {
-            for (position, &entry_position) in active_positions.iter().enumerate() {
+            for (position, &entry_position) in scratch.active_positions.iter().enumerate() {
                 let (_, device_pointer, _) = shared
                     .bounce_fetch
                     .get_slot_pointers(slab_index, position)?;
@@ -371,29 +420,35 @@ pub(super) fn stage_row_table(
         return Ok(());
     }
 
-    // General path: gather tightly packed rows into reusable `scratch`, then scatter into
+    // General path: gather tightly packed rows into reusable `scratch.bytes`, then scatter into
     // 64B-aligned bounce slots (guaranteeing 16B `vec16` alignment for every row).
     let (field_offsets, total_packed) =
         crate::row_store::compute_packed_field_offsets(field_row_bytes, num_active)?;
-    if scratch.len() < total_packed {
-        scratch.resize(total_packed, 0);
+    if scratch.bytes.len() < total_packed {
+        scratch
+            .bytes
+            .try_reserve(total_packed - scratch.bytes.len())
+            .map_err(|_| {
+                LoaderError::InvalidArgument("RowTable scratch allocation failed".into())
+            })?;
+        scratch.bytes.resize(total_packed, 0);
     }
-    row_store.gather_packed_i64(
-        table_id,
-        &row_ids_i64,
-        &mut scratch[..total_packed],
+    row_store.gather_tables_packed_i64(
+        table_ids,
+        &scratch.row_ids_i64,
+        &mut scratch.bytes[..total_packed],
         &field_offsets,
     )?;
     for slab_index in 0..num_slabs {
         let row_bytes = field_row_bytes[slab_index];
         let aligned = field_aligned_strides[slab_index];
         let field_base = field_offsets[slab_index];
-        for (position, &entry_position) in active_positions.iter().enumerate() {
+        for (position, &entry_position) in scratch.active_positions.iter().enumerate() {
             let (destination_pointer, device_pointer, stride) = shared
                 .bounce_fetch
                 .get_slot_pointers(slab_index, position)?;
             debug_assert!(aligned <= stride);
-            let source_slice = &scratch
+            let source_slice = &scratch.bytes
                 [field_base + position * row_bytes..field_base + (position + 1) * row_bytes];
             // SAFETY: `destination_pointer` points to a disjoint `stride`-byte bounce slot.
             unsafe {

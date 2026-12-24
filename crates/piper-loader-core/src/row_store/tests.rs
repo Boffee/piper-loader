@@ -171,3 +171,109 @@ fn distribute_proportional_never_overflows_large_u128_weights() {
     assert_eq!(out.iter().copied().sum::<usize>(), isize::MAX as usize);
     assert!(out[0] > out[2]);
 }
+
+#[cfg_attr(
+    miri,
+    ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+)]
+#[test]
+fn gather_tables_packed_batches_multi_table_dedup_cache_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("batch_tables.safetensors");
+    let rb = 64usize;
+    let t0: Vec<u8> = (0..16 * rb).map(|i| (i & 0xFF) as u8).collect();
+    let t1: Vec<u8> = (0..16 * rb).map(|i| ((i * 5 + 3) & 0xFF) as u8).collect();
+    let t2: Vec<u8> = (0..8 * rb).map(|i| ((i * 11 + 9) & 0xFF) as u8).collect();
+    let t3: Vec<u8> = (0..8 * 32).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+    write_multi_field_st(
+        &p,
+        &[
+            ("t0", &[16, rb], &t0),
+            ("t1", &[16, rb], &t1),
+            ("t2", &[8, rb], &t2),
+            ("t3", &[8, 32], &t3),
+        ],
+    );
+    let idx = SafetensorsIndex::open(&p, false).unwrap();
+    let pool = RowStore::new(
+        vec![
+            vec![idx.get("t0").unwrap().clone()],
+            vec![idx.get("t1").unwrap().clone()],
+            vec![idx.get("t2").unwrap().clone()],
+            vec![idx.get("t3").unwrap().clone()],
+        ],
+        RowStoreConfig {
+            direct_io: true,
+            max_cache_bytes: 16 * 1024,
+        },
+    )
+    .unwrap();
+
+    // Batch 3 tables (including duplicate table 0) with duplicate row IDs in one gather.
+    let ids = [2i64, 7, 2];
+    let mut out = vec![0u8; 3 * ids.len() * rb];
+    pool.gather_tables_packed_i64(&[0, 1, 0], &ids, &mut out, &[0])
+        .unwrap();
+    for (t_pos, src) in [(0usize, &t0), (1, &t1), (2, &t0)] {
+        for (r_pos, &row) in ids.iter().enumerate() {
+            let dst_off = (t_pos * ids.len() + r_pos) * rb;
+            let src_off = (row as usize) * rb;
+            assert_eq!(&out[dst_off..dst_off + rb], &src[src_off..src_off + rb]);
+        }
+    }
+    let st1 = pool.stats();
+    assert_eq!(st1.deduplicated_rows, 3);
+    assert_eq!(st1.disk_reads, 6);
+
+    // Repeat batch hits the unified S3-FIFO cache with zero new disk reads.
+    out.fill(0);
+    pool.gather_tables_packed_i64(&[0, 1, 0], &ids, &mut out, &[0])
+        .unwrap();
+    let st2 = pool.stats();
+    assert_eq!(st2.disk_reads, st1.disk_reads);
+    assert_eq!(st2.cache.hits, 6);
+
+    // Negative validation: empty table_ids, mismatched field_row_bytes, and smaller-table OOB.
+    assert!(
+        pool.gather_tables_packed_i64(&[], &[0], &mut out, &[0])
+            .is_err()
+    );
+    assert!(
+        pool.gather_tables_packed_i64(&[0, 3], &[0], &mut out, &[0])
+            .is_err()
+    );
+    assert!(
+        pool.gather_tables_packed_i64(&[0, 2], &[10], &mut out, &[0])
+            .is_err()
+    );
+    pool.close();
+
+    // Uncached multi-table gather (`max_cache_bytes: 0`) preserves exact bytes and counters.
+    let uncached = RowStore::new(
+        vec![
+            vec![idx.get("t0").unwrap().clone()],
+            vec![idx.get("t1").unwrap().clone()],
+        ],
+        RowStoreConfig {
+            direct_io: true,
+            max_cache_bytes: 0,
+        },
+    )
+    .unwrap();
+    let mut out2 = vec![0u8; 2 * ids.len() * rb];
+    uncached
+        .gather_tables_packed_i64(&[0, 1], &ids, &mut out2, &[0])
+        .unwrap();
+    for (t_pos, src) in [(0usize, &t0), (1, &t1)] {
+        for (r_pos, &row) in ids.iter().enumerate() {
+            let dst_off = (t_pos * ids.len() + r_pos) * rb;
+            let src_off = (row as usize) * rb;
+            assert_eq!(&out2[dst_off..dst_off + rb], &src[src_off..src_off + rb]);
+        }
+    }
+    let st_u = uncached.stats();
+    assert_eq!(st_u.disk_reads, 4);
+    assert_eq!(st_u.deduplicated_rows, 2);
+    assert_eq!(st_u.cache.hits, 0);
+    uncached.close();
+}
