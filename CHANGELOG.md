@@ -4,6 +4,27 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Changed
+
+- **Offloaded Table (`offload_tables` / PLE) `HostMailbox` Scaling & Multi-Table
+  Batching (#118):**
+  - Replaced the fixed 64-entry `TableLoader` `HostMailbox` cap with
+    byte-budgeted sizing up to 2048 entries (~16 MiB bounce RAM budget),
+    restoring prompt-wide token deduplication and high-QD `io_uring`/IOCP
+    batching on large prefills.
+  - Generalized `RowStore` and `MailboxStager` `RowTable` targets to gather
+    multi-table batches in a single deduplicated `AsyncPageReader` burst and
+    single S3-FIFO cache lock per group, with reusable `RowTableScratch`
+    buffers in the mailbox worker.
+  - Replaced per-layer table staging with 3× geometrically ramped 1-ahead
+    batches (`1, 3, 9, 27, ...`, e.g. `[1, 3, 9, 17]` for 30-layer decode),
+    keeping layer-0 TTFT minimal while hiding cold NVMe I/O behind compute
+    and keeping multi-stream CUDA/HIP Graph overlap active.
+  - Reused `num_operations` tensors across table fetches and skipped redundant
+    GPU bounds-check ops when eager CPU IDs are already validated.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
