@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use self::handlers::{stage_indexed_entries, stage_row_table, stage_segmented_batch};
+use self::handlers::{
+    RowTableScratch, stage_indexed_entries, stage_row_table, stage_segmented_batch,
+};
 use self::state_exchange::{
     PendingStateExchange, StateExchangeScratch, abort_exclusive_state, finish_exclusive_state,
     stage_exclusive_state,
@@ -47,7 +49,7 @@ pub(super) enum TargetKind {
     },
     RowTable {
         row_store: Arc<RowStore>,
-        table_id: usize,
+        table_ids: Vec<usize>,
         field_row_bytes: Vec<usize>,
         field_aligned_strides: Vec<usize>,
     },
@@ -169,7 +171,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
     let mut expected_sequence: i64 = 1;
     let mut fetch_entries: Vec<i32> = Vec::with_capacity(shared.max_entries);
     let mut evict_entries: Vec<i32> = Vec::with_capacity(shared.max_entries);
-    let mut row_scratch: Vec<u8> = Vec::new();
+    let mut row_scratch = RowTableScratch::default();
     let mut state_scratch = StateExchangeScratch::new();
     let mut active = ActiveExchange::new();
     let mut last_active: Option<Instant> = None;
@@ -257,13 +259,13 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                 } => stage_segmented_batch(&context, *segment_bytes, segments, &mut active),
                 TargetKind::RowTable {
                     row_store,
-                    table_id,
+                    table_ids,
                     field_row_bytes,
                     field_aligned_strides,
                 } => stage_row_table(
                     &context,
                     row_store,
-                    *table_id,
+                    table_ids,
                     field_row_bytes,
                     field_aligned_strides,
                     &mut row_scratch,

@@ -15,7 +15,6 @@ from . import _core
 from ._packing import (
     ParameterTarget,
     align_up,
-    compute_packed_field_offsets,
     require_nonnegative_int,
     run_best_effort,
     set_targets,
@@ -34,24 +33,27 @@ from ._staging import (
     transfer_tensors_synchronized,
 )
 from ._table_ops import (
+    TableBatch,
     TableBuffer,
     TableEntry,
     TableStats,
     allocate_table_buffer,
     build_table_entry,
     clear_pending_staged,
-    evaluate_resident_weight,
+    compute_table_mailbox_entries,
+    evaluate_non_offloaded,
     evaluate_standalone_table_module,
-    normalize_cpu_ids_flat,
+    plan_table_batches,
     prepare_ids_for_mailbox,
-    stage_table_buffer,
+    stage_table_batch,
+    stream_rows_cpu_fallback,
     validate_table_ids,
-    yield_staged_buffer,
+    yield_staged_batch,
 )
 from .checkpoint import FileTensor, QuantizedWeightSpec
 from .host_store import HostStore
 
-_TABLE_MAILBOX_MAX_ENTRIES = 64
+_MAX_GROUP_TAGS = 64
 _MAX_EAGER_PAIR_BYTES = 4 * 1024 * 1024
 
 __all__ = [
@@ -112,15 +114,13 @@ class TableLoader:
 
         self._streams = StreamPair(device)
         self._mailbox: MailboxHandle | None = None
-        self._table_tags: dict[int, int] = {}
-        # At most 1 cached normal-allocator ping-pong pair per layout (<=4 MiB/pair); reused on
-        # steady-state eager decode and promoted into `_captured_pairs` on warmup -> capture.
-        self._eager_pairs: dict[tuple[object, ...], tuple[int, TableBuffer, TableBuffer]] = {}
+        self._batch_tags: dict[tuple[int, ...], int] = {}
+        # At most 1 cached eager buffer set per layout (<=4 MiB/layout); reused on steady-state
+        # eager decode/prefill and promoted into `_captured_buffers` on warmup -> capture.
+        self._eager_buffers: dict[tuple[object, ...], dict[int, tuple[TableBuffer, ...]]] = {}
         self._in_flight_vram_bytes = 0
-        # Captured ping-pong pairs + un-warmed graph-private buffers (cleared on _close_mailbox).
-        self._captured_pairs: dict[
-            tuple[tuple[object, ...], int], tuple[TableBuffer, TableBuffer]
-        ] = {}
+        # Captured buffers + un-warmed graph-private buffers (cleared on _close_mailbox).
+        self._captured_buffers: dict[tuple[tuple[object, ...], int], tuple[TableBuffer, ...]] = {}
         self._graph_private_buffers: list[TableBuffer] = []
 
     # --- Sizing & status properties -----------------------------------------
@@ -195,12 +195,17 @@ class TableLoader:
             elif entry.shared_device is not None:
                 total += sum(int(value.nbytes) for value in entry.shared_device.values())
         with self._lock:
-            total += self._in_flight_vram_bytes
-            for _, first, second in self._eager_pairs.values():
-                total += first.vram_bytes + second.vram_bytes
-            for first, second in self._captured_pairs.values():
-                total += first.vram_bytes + second.vram_bytes
-            total += sum(buffer.vram_bytes for buffer in self._graph_private_buffers)
+            total += (
+                self._in_flight_vram_bytes
+                + sum(
+                    buffer.vram_bytes
+                    for by_rows in self._eager_buffers.values()
+                    for buffers in by_rows.values()
+                    for buffer in buffers
+                )
+                + sum(buffer.vram_bytes for buffers in self._captured_buffers.values() for buffer in buffers)
+                + sum(buffer.vram_bytes for buffer in self._graph_private_buffers)
+            )
         return total
 
     @property
@@ -337,20 +342,19 @@ class TableLoader:
             self.store,
             self.device,
             num_slots=2,
-            max_entries=_TABLE_MAILBOX_MAX_ENTRIES,
+            max_entries=compute_table_mailbox_entries(max_slab_bytes),
             max_slabs=max_slabs,
             max_slab_bytes=max_slab_bytes,
-            max_bounce_entries=_TABLE_MAILBOX_MAX_ENTRIES,
             enable_evict=False,
             guard=self._guard,
         )
-        tags: dict[int, int] = {}
+        tags: dict[tuple[int, ...], int] = {}
         try:
             if mailbox.stager is not None:
                 for entry in offloaded:
-                    tags[entry.table_id] = mailbox.stager.register_row_table(
+                    tags[(entry.table_id,)] = mailbox.stager.register_row_table(
                         self._raw,
-                        entry.table_id,
+                        (entry.table_id,),
                         entry.field_row_bytes,
                         (self._raw, self._guard),
                     )
@@ -359,12 +363,12 @@ class TableLoader:
                 mailbox.close()
             raise
         self._mailbox = mailbox
-        self._table_tags = tags
+        self._batch_tags = tags
 
     def _has_gpu_state(self) -> bool:
         with self._lock:
             has_buffers = bool(
-                self._eager_pairs or self._captured_pairs or self._graph_private_buffers
+                self._eager_buffers or self._captured_buffers or self._graph_private_buffers
             )
         return (
             self._loaded
@@ -384,16 +388,16 @@ class TableLoader:
             if mailbox is not None:
                 mailbox.close()
         finally:
-            self._table_tags.clear()
+            self._batch_tags.clear()
             with self._lock:
-                self._captured_pairs.clear()
+                self._captured_buffers.clear()
                 self._graph_private_buffers.clear()
 
     def _clear_idle_staging(self) -> None:
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
         with self._lock:
-            self._eager_pairs.clear()
+            self._eager_buffers.clear()
 
     def drain(self) -> None:
         if self._closed or not self._has_gpu_state():
@@ -482,116 +486,114 @@ class TableLoader:
 
     # --- Unified GPU Staging Buffer Management ------------------------------
 
-    def _acquire_layout_pairs(
-        self,
-        targets: Sequence[TableEntry | nn.Module],
-        offloaded_positions: Sequence[int],
-        num_rows: int,
-        *,
-        capturing: bool,
-    ) -> tuple[dict[tuple[object, ...], tuple[TableBuffer, ...]], int]:
-        """Acquire ping-pong GPU buffers per distinct layout for both eager and captured calls."""
-        num_by_layout: dict[tuple[object, ...], int] = {}
-        first_entry: dict[tuple[object, ...], TableEntry] = {}
-        for position in offloaded_positions:
-            entry = targets[position]
-            assert isinstance(entry, TableEntry)
-            num_by_layout[entry.layout_key] = num_by_layout.get(entry.layout_key, 0) + 1
-            first_entry.setdefault(entry.layout_key, entry)
-
-        pairs: dict[tuple[object, ...], tuple[TableBuffer, ...]] = {}
-        temporary_vram_bytes = 0
-        for key, entry in first_entry.items():
-            if capturing:
-                capture_key = (key, num_rows)
-                with self._lock:
-                    captured_pair = self._captured_pairs.get(capture_key)
-                    if captured_pair is not None:
-                        pairs[key] = captured_pair
-                        continue
-                    eager_hit = self._eager_pairs.get(key)
-                    if eager_hit is not None and eager_hit[0] == num_rows:
-                        self._eager_pairs.pop(key)
-                        captured_pair = (eager_hit[1], eager_hit[2])
-                        self._captured_pairs[capture_key] = captured_pair
-                        pairs[key] = captured_pair
-                        continue
-                # Un-warmed shape captured directly: isolate graph-private buffers to this capture.
-                private_pair = (
-                    allocate_table_buffer(self.device, entry, num_rows),
-                    allocate_table_buffer(self.device, entry, num_rows),
-                )
-                with self._lock:
-                    self._graph_private_buffers.extend(private_pair)
-                pairs[key] = private_pair
+    def _resolve_batch_tags(
+        self, mailbox: MailboxHandle, raw_batches: Sequence[TableBatch]
+    ) -> tuple[list[TableBatch], list[int]]:
+        batches: list[TableBatch] = []
+        tags: list[int] = []
+        tag_limit = len(self._entries) + _MAX_GROUP_TAGS
+        for batch in raw_batches:
+            tag = self._batch_tags.get(batch.table_ids)
+            if tag is None:
+                if mailbox.stager is None:
+                    tag = 0
+                elif len(self._batch_tags) < tag_limit:
+                    tag = mailbox.stager.register_row_table(
+                        self._raw,
+                        batch.table_ids,
+                        batch.entries[0].field_row_bytes,
+                        (self._raw, self._guard),
+                    )
+                    self._batch_tags[batch.table_ids] = tag
+            if tag is not None:
+                batches.append(batch)
+                tags.append(tag)
                 continue
+            for offset, entry in enumerate(batch.entries):
+                batches.append(
+                    TableBatch(batch.start_position + offset, (entry,), batch.num_rows, (entry.table_id,))
+                )
+                tags.append(self._batch_tags.get((entry.table_id,), 0))
+        return batches, tags
 
+    def _acquire_captured_key(
+        self, key: tuple[tuple[object, ...], int], entry: TableEntry, needed: int
+    ) -> tuple[TableBuffer, ...]:
+        layout_key, batch_rows = key
+        with self._lock:
+            captured = self._captured_buffers.get(key)
+            if captured is not None and len(captured) >= needed:
+                return captured
+            eager_map = self._eager_buffers.get(layout_key)
+            eager_hit = None if eager_map is None else eager_map.get(batch_rows)
+            if eager_hit is not None and len(eager_hit) >= needed:
+                assert eager_map is not None
+                eager_map.pop(batch_rows)
+                if not eager_map:
+                    self._eager_buffers.pop(layout_key, None)
+                if captured is not None:
+                    self._graph_private_buffers.extend(captured)
+                self._captured_buffers[key] = eager_hit
+                return eager_hit
+        # Un-warmed shape captured directly: isolate graph-private buffers to this capture.
+        private_buffers = tuple(
+            allocate_table_buffer(self.device, entry, batch_rows) for _ in range(needed)
+        )
+        with self._lock:
+            self._graph_private_buffers.extend(private_buffers)
+        return private_buffers
+
+    def _acquire_batch_buffers(
+        self, batches: Sequence[TableBatch], *, capturing: bool
+    ) -> tuple[dict[tuple[tuple[object, ...], int], tuple[TableBuffer, ...]], int]:
+        """Acquire staging buffers (1 per unique batch shape, or 2 ping-pong when repeated)."""
+        by_layout: dict[tuple[object, ...], dict[int, tuple[TableEntry, int]]] = {}
+        for batch in batches:
+            rows_map = by_layout.setdefault(batch.layout_key, {})
+            previous = rows_map.get(batch.batch_rows)
+            rows_map[batch.batch_rows] = (
+                batch.entries[0],
+                1 if previous is None else min(2, previous[1] + 1),
+            )
+
+        acquired: dict[tuple[tuple[object, ...], int], tuple[TableBuffer, ...]] = {}
+        temporary_vram_bytes = 0
+        for layout_key, rows_map in by_layout.items():
+            if capturing:
+                for batch_rows, (lead_entry, needed) in rows_map.items():
+                    key = (layout_key, batch_rows)
+                    acquired[key] = self._acquire_captured_key(key, lead_entry, needed)
+                continue
             with self._lock:
-                eager_hit = self._eager_pairs.get(key)
-                if eager_hit is not None and eager_hit[0] == num_rows:
-                    pairs[key] = (eager_hit[1], eager_hit[2])
+                eager_map = self._eager_buffers.get(layout_key)
+                if eager_map is not None and all(
+                    (hit := eager_map.get(batch_rows)) is not None and len(hit) >= needed
+                    for batch_rows, (_, needed) in rows_map.items()
+                ):
+                    for batch_rows in rows_map:
+                        acquired[(layout_key, batch_rows)] = eager_map[batch_rows]
                     continue
 
-            first = allocate_table_buffer(self.device, entry, num_rows)
-            if num_by_layout[key] > 1 or first.vram_bytes * 2 <= _MAX_EAGER_PAIR_BYTES:
-                second = allocate_table_buffer(self.device, entry, num_rows)
-                pair_bytes = first.vram_bytes + second.vram_bytes
-                if pair_bytes <= _MAX_EAGER_PAIR_BYTES:
-                    with self._lock:
-                        # Replaced pairs already have `record_stream` on copy + compute streams,
-                        # so PyTorch's caching allocator defers freeing them safely across streams.
-                        self._eager_pairs[key] = (num_rows, first, second)
-                else:
-                    temporary_vram_bytes += pair_bytes
-                pairs[key] = (first, second)
+            layout_buffers: dict[int, tuple[TableBuffer, ...]] = {}
+            layout_bytes = 0
+            for batch_rows, (lead_entry, needed) in rows_map.items():
+                allocated = tuple(
+                    allocate_table_buffer(
+                        self.device, lead_entry, batch_rows, record_stream_event=True
+                    )
+                    for _ in range(needed)
+                )
+                layout_buffers[batch_rows] = allocated
+                layout_bytes += sum(buffer.vram_bytes for buffer in allocated)
+                acquired[(layout_key, batch_rows)] = allocated
+            if layout_bytes <= _MAX_EAGER_PAIR_BYTES:
+                with self._lock:
+                    self._eager_buffers[layout_key] = layout_buffers
             else:
-                temporary_vram_bytes += first.vram_bytes
-                pairs[key] = (first,)
-        return pairs, temporary_vram_bytes
+                temporary_vram_bytes += layout_bytes
+        return acquired, temporary_vram_bytes
 
     # --- Unified Execution: Eager 1-Ahead + Monolithic CUDA/HIP Graph -------
-
-    def _evaluate_non_offloaded(
-        self, target: TableEntry | nn.Module, ids: torch.Tensor
-    ) -> torch.Tensor:
-        with enter_device_context(self.device):
-            if isinstance(target, TableEntry):
-                assert target.resident_tensor is not None
-                return evaluate_resident_weight(target.resident_tensor, ids)
-            return evaluate_standalone_table_module(target, ids)
-
-    def _stream_rows_cpu_fallback(
-        self,
-        targets: Sequence[TableEntry | nn.Module],
-        ids: torch.Tensor,
-        ids_shape: tuple[int, ...],
-    ) -> Iterator[torch.Tensor]:
-        """Pure-CPU fallback when `device='cpu'` is paired with a real CUDA/ROCm `HostStore`."""
-        ids_cpu = normalize_cpu_ids_flat(ids)
-        num_rows = int(ids_cpu.numel())
-        for target in targets:
-            if not (isinstance(target, TableEntry) and target.table_id >= self._num_resident):
-                yield self._evaluate_non_offloaded(target, ids)
-                continue
-            buffer = allocate_table_buffer(self.device, target, num_rows)
-            buffer.backing.zero_()
-            offsets = (
-                compute_packed_field_offsets(
-                    [field.row_bytes for field in target.quantized.fields], num_rows
-                )[0]
-                if target.quantized is not None
-                else (0,)
-            )
-            self._raw.gather_packed_i64(
-                target.table_id,
-                int(ids_cpu.data_ptr()),
-                num_rows,
-                int(buffer.backing.data_ptr()),
-                int(buffer.backing.nbytes),
-                list(offsets),
-            )
-            base = buffer.wrapped.dequantize() if target.quantized is not None else buffer.wrapped
-            yield base.reshape((*ids_shape, *target.row_shape))
 
     def _add_in_flight_vram(self, delta: int) -> None:
         if delta:
@@ -613,80 +615,82 @@ class TableLoader:
         mailbox.validate_status()
 
         ids_shape, num_rows = tuple(int(dim) for dim in ids.shape), int(ids.numel())
-        pairs, temporary_vram_bytes = self._acquire_layout_pairs(
-            targets, offloaded_positions, num_rows, capturing=capturing
+        batches, batch_tags = self._resolve_batch_tags(
+            mailbox,
+            plan_table_batches(
+                targets, offloaded_positions, num_rows, max_mailbox_entries=mailbox.max_entries
+            ),
         )
-        compute_stream: torch.cuda.Stream | None = None
+        buffers_by_key, temporary_vram_bytes = self._acquire_batch_buffers(
+            batches, capturing=capturing
+        )
+        compute_stream: torch.cuda.Stream | None = (
+            torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        )
         exception_active = False
-        staged_by_position: dict[int, TableBuffer] = {}
+        staged_by_batch: dict[int, TableBuffer] = {}
         ids_by_total: dict[int, torch.Tensor] = {}
+        num_operations_by_rows: dict[int, torch.Tensor] = {}
+        cursors, used_in_scope = dict.fromkeys(buffers_by_key, 0), set[int]()
         self._add_in_flight_vram(temporary_vram_bytes)
         try:
-            first_entry = targets[offloaded_positions[0]]
-            assert isinstance(first_entry, TableEntry)
-            compute_stream, first_ids_int32 = prepare_ids_for_mailbox(
-                self.device,
-                self._streams,
-                ids,
-                int(first_entry.logical_shape[0]),
-                capturing=capturing,
-            )
-            ids_by_total[int(first_entry.logical_shape[0])] = first_ids_int32
-            cursors, used_in_scope = dict.fromkeys(pairs, 0), set[int]()
-
-            def _stage_position(position: int) -> None:
-                entry = targets[position]
-                assert isinstance(entry, TableEntry)
-                total_rows = int(entry.logical_shape[0])
-                ids_int32 = ids_by_total.get(total_rows)
+            def _stage_batch(batch_index: int) -> None:
+                batch = batches[batch_index]
+                ids_int32 = ids_by_total.get(batch.total_rows)
                 if ids_int32 is None:
-                    _, ids_int32 = prepare_ids_for_mailbox(
-                        self.device, self._streams, ids, total_rows, capturing=capturing
+                    ids_int32 = prepare_ids_for_mailbox(
+                        self.device, self._streams, ids, batch.total_rows, capturing=capturing
                     )
-                    ids_by_total[total_rows] = ids_int32
-                pair, cursor = pairs[entry.layout_key], cursors[entry.layout_key]
-                buffer = pair[cursor % len(pair)]
-                cursors[entry.layout_key] = cursor + 1
-                stage_table_buffer(
-                    self.device,
+                    ids_by_total[batch.total_rows] = ids_int32
+                key = (batch.layout_key, batch.batch_rows)
+                pool, cursor = buffers_by_key[key], cursors[key]
+                buffer = pool[cursor % len(pool)]
+                cursors[key] = cursor + 1
+                staged_by_batch[batch_index] = buffer
+                stage_table_batch(
                     mailbox,
                     self._streams,
+                    batch,
                     buffer,
                     ids_int32,
-                    num_rows,
-                    self._table_tags.get(entry.table_id, 0),
+                    batch_tags[batch_index],
+                    num_operations_by_rows,
                     capturing=capturing,
                     wait_reader=(id(buffer) in used_in_scope) if capturing else buffer.has_reader,
                 )
-                staged_by_position[position] = buffer
 
-            # Pipeline 1-ahead: launch only the first offloaded table up front so at most 2 buffers
-            # (current + next) are ever in flight simultaneously.
-            _stage_position(offloaded_positions[0])
-            offloaded_index = 1
-            for position, target in enumerate(targets):
-                if not (isinstance(target, TableEntry) and target.table_id >= self._num_resident):
-                    yield self._evaluate_non_offloaded(target, ids)
-                    continue
-                if offloaded_index < len(offloaded_positions):
-                    _stage_position(offloaded_positions[offloaded_index])
-                    offloaded_index += 1
-                yield from yield_staged_buffer(
-                    self.device,
-                    target,
-                    staged_by_position.pop(position),
-                    ids_shape,
-                    compute_stream,
-                    used_in_scope,
-                    capturing=capturing,
-                    copy_dense_output=copy_dense_output,
-                )
+            # Pipeline 1-ahead across table batches: stage batch 0 (layer 0 solo) up front,
+            # then prefetch batch k+1 while compute consumes batch k.
+            _stage_batch(0)
+            batch_index = position = 0
+            while position < len(targets):
+                if batch_index < len(batches) and batches[batch_index].start_position == position:
+                    batch = batches[batch_index]
+                    if batch_index + 1 < len(batches):
+                        _stage_batch(batch_index + 1)
+                    yield from yield_staged_batch(
+                        self.device,
+                        batch,
+                        staged_by_batch.pop(batch_index),
+                        ids_shape,
+                        compute_stream,
+                        used_in_scope,
+                        capturing=capturing,
+                        copy_dense_output=copy_dense_output,
+                    )
+                    position += len(batch.entries)
+                    batch_index += 1
+                else:
+                    yield evaluate_non_offloaded(self.device, targets[position], ids)
+                    position += 1
         except BaseException:
             exception_active = True
             raise
         finally:
             try:
-                clear_pending_staged(self.device, staged_by_position, compute_stream, exception_active=exception_active)
+                clear_pending_staged(
+                    self.device, staged_by_batch, compute_stream, exception_active=exception_active
+                )
             finally:
                 self._add_in_flight_vram(-temporary_vram_bytes)
 
@@ -699,13 +703,12 @@ class TableLoader:
     ) -> Generator[torch.Tensor]:
         if not targets:
             return
-        if self.device.type != "meta" and ids.device.type not in ("cpu", self.device.type):
+        if self.device.type != "meta" and (
+            ids.device.type not in ("cpu", self.device.type)
+            or (ids.device.type == "cuda" and ids.device != self.device)
+        ):
             raise ValueError(
                 f"ids device {ids.device} is incompatible with ModelLoader device {self.device}."
-            )
-        if ids.device.type == "cuda" and self.device.type == "cuda" and ids.device != self.device:
-            raise ValueError(
-                f"ids device {ids.device} does not match ModelLoader device {self.device}."
             )
 
         use_mailbox = can_use_mailbox(self.store, self.device)
@@ -729,7 +732,7 @@ class TableLoader:
                             (*ids_shape, *target.row_shape), dtype=target.dtype, device=self.device
                         )
                         if isinstance(target, TableEntry)
-                        else self._evaluate_non_offloaded(target, ids)
+                        else evaluate_non_offloaded(self.device, target, ids)
                     )
                 return
 
@@ -745,11 +748,13 @@ class TableLoader:
             ]
             if not offloaded_positions:
                 for target in targets:
-                    yield self._evaluate_non_offloaded(target, ids)
+                    yield evaluate_non_offloaded(self.device, target, ids)
                 return
 
             if not use_mailbox:
-                yield from self._stream_rows_cpu_fallback(targets, ids, ids_shape)
+                yield from stream_rows_cpu_fallback(
+                    self._raw, self.device, self._num_resident, targets, ids, ids_shape
+                )
                 return
 
             yield from self._stream_rows_staged(

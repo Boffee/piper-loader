@@ -116,15 +116,14 @@ pub(super) struct TableSpec {
 }
 
 impl TableSpec {
-    pub(super) fn validate_i64_indices(&self, indices: &[i64]) -> Result<Vec<u64>> {
+    pub(super) fn validate_i64_indices(total_rows: u64, indices: &[i64]) -> Result<Vec<u64>> {
         let mut out = Vec::new();
         out.try_reserve_exact(indices.len())
             .map_err(|_| LoaderError::InvalidArgument("index copy allocation failed".into()))?;
         for &index in indices {
-            if index < 0 || (index as u64) >= self.total_rows {
+            if index < 0 || (index as u64) >= total_rows {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "row index {index} out of bounds for {} rows",
-                    self.total_rows
+                    "row index {index} out of bounds for {total_rows} rows"
                 )));
             }
             out.push(index as u64);
@@ -132,12 +131,11 @@ impl TableSpec {
         Ok(out)
     }
 
-    fn validate_u64_indices(&self, indices: &[u64]) -> Result<()> {
+    pub(super) fn validate_u64_indices(total_rows: u64, indices: &[u64]) -> Result<()> {
         for &index in indices {
-            if index >= self.total_rows {
+            if index >= total_rows {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "row index {index} out of bounds for {} rows",
-                    self.total_rows
+                    "row index {index} out of bounds for {total_rows} rows"
                 )));
             }
         }
@@ -168,8 +166,15 @@ impl TableSpec {
     }
 }
 
+struct MissedRow {
+    table_position: usize,
+    row_id: u64,
+    destination_position: usize,
+}
+
 struct ProbeMisses {
-    rows: Vec<(u64, usize)>,
+    num_missed_rows: usize,
+    cached_rows: Vec<MissedRow>,
     tasks: Vec<MissTask>,
 }
 
@@ -196,23 +201,84 @@ impl TableGatherEngine {
         })
     }
 
-    fn probe_cache_into(
+    pub(super) fn resolve_tables(&self, table_ids: &[usize]) -> Result<Vec<&TableSpec>> {
+        if table_ids.is_empty() {
+            return Err(LoaderError::InvalidArgument(
+                "table_ids must be non-empty".into(),
+            ));
+        }
+        let mut tables = Vec::with_capacity(table_ids.len());
+        let first = self.get_table(table_ids[0])?;
+        tables.push(first);
+        for &table_id in &table_ids[1..] {
+            let table = self.get_table(table_id)?;
+            if table.field_row_bytes != first.field_row_bytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "table {table_id} field_row_bytes {:?} != table {} field_row_bytes {:?}",
+                    table.field_row_bytes, table_ids[0], first.field_row_bytes
+                )));
+            }
+            tables.push(table);
+        }
+        Ok(tables)
+    }
+
+    fn probe_tables_cache_into(
         &self,
-        table: &TableSpec,
+        tables: &[&TableSpec],
+        num_indices: usize,
         unique_rows: &[(u64, usize)],
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<ProbeMisses> {
-        let mut rows = Vec::new();
+        let num_fields = tables[0].fields.len();
+        let cache_group = tables[0].cache_group;
+        debug_assert!(tables.iter().all(|table| table.cache_group == cache_group));
+        let mut table_offsets = [0usize; MAX_FIELDS];
         let mut tasks = Vec::new();
-        if let Some(group_index) = table.cache_group {
-            let mut cache = self.caches[group_index].lock();
+
+        let Some(group_index) = cache_group else {
+            let num_missed_rows = tables
+                .len()
+                .checked_mul(unique_rows.len())
+                .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
+            let total_misses = num_missed_rows
+                .checked_mul(num_fields)
+                .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
+            tasks
+                .try_reserve(total_misses)
+                .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
+            for (table_position, &table) in tables.iter().enumerate() {
+                for field_index in 0..num_fields {
+                    table_offsets[field_index] = field_destination_offsets[field_index]
+                        + table_position * num_indices * table.fields[field_index].row_bytes;
+                }
+                let offsets = &table_offsets[..num_fields];
+                for &(row_id, destination_position) in unique_rows {
+                    table.push_row_misses(row_id, destination_position, offsets, &mut tasks)?;
+                }
+            }
+            return Ok(ProbeMisses {
+                num_missed_rows,
+                cached_rows: Vec::new(),
+                tasks,
+            });
+        };
+
+        let mut cached_rows = Vec::new();
+        let mut cache = self.caches[group_index].lock();
+        for (table_position, &table) in tables.iter().enumerate() {
+            for field_index in 0..num_fields {
+                table_offsets[field_index] = field_destination_offsets[field_index]
+                    + table_position * num_indices * table.fields[field_index].row_bytes;
+            }
+            let offsets = &table_offsets[..num_fields];
             for &(row_id, destination_position) in unique_rows {
                 let key = table.cache_base_row + row_id;
                 if let Some(cached) = cache.get_slice(key) {
                     for (field_index, field) in table.fields.iter().enumerate() {
-                        let destination_offset = field_destination_offsets[field_index]
-                            + destination_position * field.row_bytes;
+                        let destination_offset =
+                            offsets[field_index] + destination_position * field.row_bytes;
                         let source_offset = field.cache_offset;
                         destination[destination_offset..destination_offset + field.row_bytes]
                             .copy_from_slice(
@@ -220,60 +286,48 @@ impl TableGatherEngine {
                             );
                     }
                 } else {
-                    rows.try_reserve(1).map_err(|_| {
+                    cached_rows.try_reserve(1).map_err(|_| {
                         LoaderError::InvalidArgument("miss list allocation failed".into())
                     })?;
-                    rows.push((row_id, destination_position));
-                    table.push_row_misses(
+                    cached_rows.push(MissedRow {
+                        table_position,
                         row_id,
                         destination_position,
-                        field_destination_offsets,
-                        &mut tasks,
-                    )?;
+                    });
+                    table.push_row_misses(row_id, destination_position, offsets, &mut tasks)?;
                 }
             }
-        } else {
-            rows.try_reserve_exact(unique_rows.len())
-                .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
-            let total_misses = unique_rows
-                .len()
-                .checked_mul(table.fields.len())
-                .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
-            tasks
-                .try_reserve_exact(total_misses)
-                .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
-            for &(row_id, destination_position) in unique_rows {
-                rows.push((row_id, destination_position));
-                table.push_row_misses(
-                    row_id,
-                    destination_position,
-                    field_destination_offsets,
-                    &mut tasks,
-                )?;
-            }
         }
-        Ok(ProbeMisses { rows, tasks })
+        Ok(ProbeMisses {
+            num_missed_rows: cached_rows.len(),
+            cached_rows,
+            tasks,
+        })
     }
 
-    pub(super) fn gather_packed(
+    pub(super) fn gather_resolved_tables_packed(
         &self,
-        table_id: usize,
+        tables: &[&TableSpec],
         indices: &[u64],
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        let table = self.get_table(table_id)?;
-        if field_destination_offsets.len() != table.fields.len() {
+        let first = tables[0];
+        if field_destination_offsets.len() != first.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "field_destination_offsets length {} != expected {}",
                 field_destination_offsets.len(),
-                table.fields.len()
+                first.fields.len()
             )));
         }
-        table.validate_u64_indices(indices)?;
-        let mut ranges = Vec::with_capacity(table.fields.len());
-        for (field_index, field) in table.fields.iter().enumerate() {
-            let need = indices.len().checked_mul(field.row_bytes).ok_or_else(|| {
+
+        let total_rows_out = tables
+            .len()
+            .checked_mul(indices.len())
+            .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
+        let mut ranges = Vec::with_capacity(first.fields.len());
+        for (field_index, field) in first.fields.iter().enumerate() {
+            let need = total_rows_out.checked_mul(field.row_bytes).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather output size overflowed".into())
             })?;
             let end = field_destination_offsets[field_index]
@@ -296,42 +350,52 @@ impl TableGatherEngine {
         }
 
         with_deduplicated(indices, |unique, duplicates| {
-            let probed =
-                self.probe_cache_into(table, unique, destination, field_destination_offsets)?;
-            self.read_misses(
-                table,
-                &probed.rows,
-                probed.tasks,
+            let probed = self.probe_tables_cache_into(
+                tables,
+                indices.len(),
+                unique,
+                destination,
+                field_destination_offsets,
+            )?;
+            self.read_table_misses(
+                tables,
+                indices.len(),
+                probed,
                 destination,
                 field_destination_offsets,
             )?;
             if !duplicates.is_empty() {
-                for (field_index, field) in table.fields.iter().enumerate() {
-                    let base = field_destination_offsets[field_index];
+                for (field_index, field) in first.fields.iter().enumerate() {
                     let row_bytes = field.row_bytes;
-                    for &(source_position, destination_position) in duplicates {
-                        let source_offset = base + source_position * row_bytes;
-                        destination.copy_within(
-                            source_offset..source_offset + row_bytes,
-                            base + destination_position * row_bytes,
-                        );
+                    let table_stride = indices.len() * row_bytes;
+                    for table_position in 0..tables.len() {
+                        let base =
+                            field_destination_offsets[field_index] + table_position * table_stride;
+                        for &(source_position, destination_position) in duplicates {
+                            let source_offset = base + source_position * row_bytes;
+                            destination.copy_within(
+                                source_offset..source_offset + row_bytes,
+                                base + destination_position * row_bytes,
+                            );
+                        }
                     }
                 }
                 self.deduplicated_rows
-                    .fetch_add(duplicates.len() as u64, Ordering::Relaxed);
+                    .fetch_add((duplicates.len() * tables.len()) as u64, Ordering::Relaxed);
             }
             Ok(())
         })
     }
 
-    fn read_misses(
+    fn read_table_misses(
         &self,
-        table: &TableSpec,
-        missed_rows: &[(u64, usize)],
-        mut misses: Vec<MissTask>,
+        tables: &[&TableSpec],
+        num_indices: usize,
+        probed: ProbeMisses,
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
+        let mut misses = probed.tasks;
         if misses.is_empty() {
             return Ok(());
         }
@@ -344,18 +408,25 @@ impl TableGatherEngine {
             .read_operations(&self.files, &operations, &misses, destination)?;
 
         self.disk_reads
-            .fetch_add(missed_rows.len() as u64, Ordering::Relaxed);
+            .fetch_add(probed.num_missed_rows as u64, Ordering::Relaxed);
         self.io_operations
             .fetch_add(operations.len() as u64, Ordering::Relaxed);
 
-        if let Some(group_index) = table.cache_group {
+        if let Some(group_index) = tables[0].cache_group {
+            debug_assert!(
+                tables
+                    .iter()
+                    .all(|table| table.cache_group == Some(group_index))
+            );
             let mut cache = self.caches[group_index].lock();
-            for &(row_id, destination_position) in missed_rows {
-                let key = table.cache_base_row + row_id;
+            for missed in &probed.cached_rows {
+                let table = tables[missed.table_position];
+                let key = table.cache_base_row + missed.row_id;
                 cache.insert_with(key, |slot_buffer| {
                     for (field_index, field) in table.fields.iter().enumerate() {
                         let source_offset = field_destination_offsets[field_index]
-                            + destination_position * field.row_bytes;
+                            + (missed.table_position * num_indices + missed.destination_position)
+                                * field.row_bytes;
                         let destination_offset = field.cache_offset;
                         slot_buffer[destination_offset..destination_offset + field.row_bytes]
                             .copy_from_slice(

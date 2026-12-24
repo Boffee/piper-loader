@@ -163,7 +163,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
     pool = _core.RowStore([[idx["f0"]._raw, idx["f1"]._raw]], direct_io=False, max_cache_bytes=4096)
     stager = _core.MailboxStager(host._raw, 2, 16, 2, [64, 64], 8, True, 0)
-    row_tag = stager.register_row_table(pool, 0, [32, 16], [pool])
+    row_tag = stager.register_row_table(pool, [0], [32, 16], [pool])
 
     ids = [31, 0, 7, 15, 7]
     dst0 = torch.zeros((5, 16), dtype=torch.int16)
@@ -222,6 +222,46 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     del state_map
     gc.collect()
     assert host.stats.num_state_entries == 0
+
+
+def test_mailbox_stager_cpu_row_table_multi_table_batch(tmp_path: Path) -> None:
+    ckpt = tmp_path / "table_batch.safetensors"
+    f0 = torch.arange(32 * 16, dtype=torch.int16).reshape(32, 16)  # 32 B/row (non-64B multi-field)
+    f1 = torch.arange(32 * 4, dtype=torch.float32).reshape(32, 4)  # 16 B/row
+    save_file({"f0": f0, "f1": f1}, ckpt)
+    idx = open_checkpoint(ckpt)
+
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
+    pool = _core.RowStore(
+        [[idx["f0"]._raw, idx["f1"]._raw], [idx["f0"]._raw, idx["f1"]._raw]],
+        direct_io=False,
+        max_cache_bytes=4096,
+    )
+    stager = _core.MailboxStager(host._raw, 2, 16, 2, [64, 64], 8, False, 0)
+    batch_tag = stager.register_row_table(pool, [0, 1], [32, 16], [pool])
+
+    bdst0 = torch.zeros((4, 16), dtype=torch.int16)
+    bdst1 = torch.zeros((4, 4), dtype=torch.float32)
+    ptrs = [[int(bdst0[i].data_ptr()) for i in range(4)], [int(bdst1[i].data_ptr()) for i in range(4)]]
+    stager.simulate_gpu_exchange(batch_tag, [3, 19, 3, 19], [], (), [32, 16], ptrs, [])
+    bq = torch.tensor([3, 19], dtype=torch.int64)
+    assert torch.equal(bdst0[:2], f0[bq]) and torch.equal(bdst0[2:], f0[bq])
+    assert torch.equal(bdst1[:2], f1[bq]) and torch.equal(bdst1[2:], f1[bq])
+
+    # Registration rejects empty table_ids and table_ids exceeding max_bounce_entries.
+    with pytest.raises(ValueError, match="table_ids length"):
+        stager.register_row_table(pool, [], [32, 16], [pool])
+    with pytest.raises(ValueError, match="table_ids length"):
+        stager.register_row_table(pool, [0] * 9, [32, 16], [pool])
+
+    # All-negative batch skips cleanly; mismatched per-table IDs latch error.
+    bdst0.zero_()
+    stager.simulate_gpu_exchange(batch_tag, [-1, -1, -1, -1], [], (), [32, 16], ptrs, [])
+    assert torch.equal(bdst0, torch.zeros_like(bdst0))
+    with pytest.raises(RuntimeError, match="repeat identical row IDs"):
+        stager.simulate_gpu_exchange(batch_tag, [3, 19, 3, 20], [], (), [32, 16], ptrs, [])
+    stager.close()
+    pool.close()
 
 
 # --- Live CUDA / ROCm Hardware Graph Tests ----------------------------------

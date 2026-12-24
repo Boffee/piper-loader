@@ -241,7 +241,7 @@ class MailboxStager:
     def register_row_table(
         self,
         row_store: RowStore,
-        table_id: int,
+        table_ids: Sequence[int],
         field_row_bytes: Sequence[int],
         keep_alive: Sequence[object] | None = None,
     ) -> int: ...
