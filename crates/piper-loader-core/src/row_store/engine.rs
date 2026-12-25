@@ -5,30 +5,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 use crate::async_page_io::{AsyncPageReader, MissTask, OpenedShardFile, plan_read_operations};
-use crate::direct_io::validate_disjoint_ranges as validate_disjoint_span_ranges;
+use crate::direct_io::validate_disjoint_ranges;
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout};
 
-const STACK_DEDUPLICATE_LIMIT: usize = 32;
+const STACK_DEDUPLICATE_LIMIT: usize = 128;
+const STACK_DEDUPLICATE_SLOTS: usize = 256;
+const STACK_DEDUPLICATE_SHIFT: u32 = u64::BITS - STACK_DEDUPLICATE_SLOTS.trailing_zeros();
+const STACK_TABLE_BATCH_LIMIT: usize = 32;
 pub(super) const MAX_FIELDS: usize = 64;
 
-fn validate_disjoint_ranges(ranges: &[(usize, usize)]) -> Result<()> {
-    if ranges.len() <= 1 {
-        return Ok(());
-    }
-    let mut spans = Vec::with_capacity(ranges.len());
-    for &(start, size_bytes) in ranges {
-        if size_bytes == 0 {
-            continue;
-        }
-        let end = start
-            .checked_add(size_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("destination range overflowed".into()))?;
-        spans.push((start, end));
-    }
-    validate_disjoint_span_ranges(&mut spans, "row_store_gather")
-}
+const _: () = assert!(
+    STACK_DEDUPLICATE_LIMIT < u8::MAX as usize
+        && STACK_DEDUPLICATE_SLOTS.is_power_of_two()
+        && STACK_DEDUPLICATE_SLOTS >= STACK_DEDUPLICATE_LIMIT * 2
+);
 
 #[derive(Debug, Clone)]
 pub(super) struct ShardEntry {
@@ -48,18 +40,28 @@ fn with_deduplicated<R>(
         return callback(single.as_ref().map_or(&[], |pair| pair.as_slice()), &[]);
     }
     if indices.len() <= STACK_DEDUPLICATE_LIMIT {
+        let mut slots = [u8::MAX; STACK_DEDUPLICATE_SLOTS];
         let mut unique = [(0u64, 0usize); STACK_DEDUPLICATE_LIMIT];
         let mut duplicates = [(0usize, 0usize); STACK_DEDUPLICATE_LIMIT];
         let (mut num_unique, mut num_duplicates) = (0usize, 0usize);
         for (position, &row_id) in indices.iter().enumerate() {
-            if let Some(&(_, source_position)) =
-                unique[..num_unique].iter().find(|&&(row, _)| row == row_id)
-            {
-                duplicates[num_duplicates] = (source_position, position);
-                num_duplicates += 1;
-            } else {
-                unique[num_unique] = (row_id, position);
-                num_unique += 1;
+            let mut slot =
+                (row_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> STACK_DEDUPLICATE_SHIFT) as usize;
+            loop {
+                let entry = slots[slot];
+                if entry == u8::MAX {
+                    slots[slot] = num_unique as u8;
+                    unique[num_unique] = (row_id, position);
+                    num_unique += 1;
+                    break;
+                }
+                let unique_index = entry as usize;
+                if unique[unique_index].0 == row_id {
+                    duplicates[num_duplicates] = (unique[unique_index].1, position);
+                    num_duplicates += 1;
+                    break;
+                }
+                slot = (slot + 1) & (STACK_DEDUPLICATE_SLOTS - 1);
             }
         }
         return callback(&unique[..num_unique], &duplicates[..num_duplicates]);
@@ -201,26 +203,43 @@ impl TableGatherEngine {
         })
     }
 
-    pub(super) fn resolve_tables(&self, table_ids: &[usize]) -> Result<Vec<&TableSpec>> {
-        if table_ids.is_empty() {
-            return Err(LoaderError::InvalidArgument(
-                "table_ids must be non-empty".into(),
-            ));
-        }
-        let mut tables = Vec::with_capacity(table_ids.len());
-        let first = self.get_table(table_ids[0])?;
-        tables.push(first);
-        for &table_id in &table_ids[1..] {
+    pub(super) fn with_resolved_tables<R>(
+        &self,
+        table_ids: &[usize],
+        callback: impl FnOnce(&[&TableSpec], u64) -> Result<R>,
+    ) -> Result<R> {
+        let (&first_id, rest) = table_ids
+            .split_first()
+            .ok_or_else(|| LoaderError::InvalidArgument("table_ids must be non-empty".into()))?;
+        let first = self.get_table(first_id)?;
+        let mut min_total_rows = first.total_rows;
+        let mut resolve_next = |table_id: usize| -> Result<&TableSpec> {
             let table = self.get_table(table_id)?;
             if table.field_row_bytes != first.field_row_bytes {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "table {table_id} field_row_bytes {:?} != table {} field_row_bytes {:?}",
-                    table.field_row_bytes, table_ids[0], first.field_row_bytes
+                    "table {table_id} field_row_bytes {:?} != table {first_id} field_row_bytes {:?}",
+                    table.field_row_bytes, first.field_row_bytes
                 )));
             }
-            tables.push(table);
+            min_total_rows = min_total_rows.min(table.total_rows);
+            Ok(table)
+        };
+        if table_ids.len() <= STACK_TABLE_BATCH_LIMIT {
+            let mut stack = [first; STACK_TABLE_BATCH_LIMIT];
+            for (slot, &table_id) in stack[1..].iter_mut().zip(rest) {
+                *slot = resolve_next(table_id)?;
+            }
+            return callback(&stack[..table_ids.len()], min_total_rows);
         }
-        Ok(tables)
+        let mut tables = Vec::new();
+        tables
+            .try_reserve_exact(table_ids.len())
+            .map_err(|_| LoaderError::InvalidArgument("table batch allocation failed".into()))?;
+        tables.push(first);
+        for &table_id in rest {
+            tables.push(resolve_next(table_id)?);
+        }
+        callback(&tables, min_total_rows)
     }
 
     fn probe_tables_cache_into(
@@ -325,26 +344,28 @@ impl TableGatherEngine {
             .len()
             .checked_mul(indices.len())
             .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
-        let mut ranges = Vec::with_capacity(first.fields.len());
+        let mut spans = [(0usize, 0usize); MAX_FIELDS];
+        let mut num_spans = 0usize;
         for (field_index, field) in first.fields.iter().enumerate() {
             let need = total_rows_out.checked_mul(field.row_bytes).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather output size overflowed".into())
             })?;
-            let end = field_destination_offsets[field_index]
-                .checked_add(need)
-                .ok_or_else(|| {
-                    LoaderError::InvalidArgument("gather destination offset overflowed".into())
-                })?;
+            let start = field_destination_offsets[field_index];
+            let end = start.checked_add(need).ok_or_else(|| {
+                LoaderError::InvalidArgument("gather destination offset overflowed".into())
+            })?;
             if end > destination.len() {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "field {field_index} destination range [{}..{end}) exceeds buffer length {}",
-                    field_destination_offsets[field_index],
+                    "field {field_index} destination range [{start}..{end}) exceeds buffer length {}",
                     destination.len()
                 )));
             }
-            ranges.push((field_destination_offsets[field_index], need));
+            if need > 0 {
+                spans[num_spans] = (start, end);
+                num_spans += 1;
+            }
         }
-        validate_disjoint_ranges(&ranges)?;
+        validate_disjoint_ranges(&mut spans[..num_spans], "row_store_gather")?;
         if indices.is_empty() {
             return Ok(());
         }

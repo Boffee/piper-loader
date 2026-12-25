@@ -28,9 +28,9 @@ use crate::error::{LoaderError, Result};
 use crate::row_store::RowStore;
 
 /// Active busy-wait window after the last mailbox request before sleeping, avoiding OS sleep
-/// wakeups between layers during live decode while dropping to ~0% CPU when genuinely idle.
+/// wakeups between layers and across decode steps (~4–15 ms) while dropping to ~0% CPU when idle.
 #[cfg(not(miri))]
-const IDLE_SPIN_LIMIT: Duration = Duration::from_millis(2);
+const IDLE_SPIN_LIMIT: Duration = Duration::from_millis(20);
 #[cfg(miri)]
 const IDLE_SPIN_LIMIT: Duration = Duration::ZERO;
 const IDLE_CHECK_INTERVAL: u32 = 1024;

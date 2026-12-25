@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-import sys
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -16,7 +15,7 @@ from torch import nn
 
 from . import _core
 from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
-from ._staging import MailboxHandle, StreamPair, enter_device_context
+from ._staging import MailboxHandle, enter_device_context, get_current_stream_handle
 from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_slot
 from .host_store import copy_tensor_bytes
 
@@ -113,9 +112,7 @@ class TableBuffer:
     slab_tensors: tuple[torch.Tensor, ...]
     unpad_copies: tuple[tuple[torch.Tensor, torch.Tensor, int], ...]
     vram_bytes: int
-    ready_event: torch.cuda.Event | None = None
-    reader_event: torch.cuda.Event | None = None
-    has_reader: bool = False
+    stream_handle: int = 0
 
 
 def validate_table_ids(ids: object) -> torch.Tensor:
@@ -397,16 +394,9 @@ def allocate_table_buffer(
     device: torch.device,
     entry: TableEntry,
     num_rows: int,
-    *,
-    record_stream_event: bool = False,
 ) -> TableBuffer:
     with torch.inference_mode(False), enter_device_context(device):
-        ready_event = torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
-        reader_event = torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
-        has_reader = False
-        if record_stream_event and reader_event is not None:
-            reader_event.record(torch.cuda.current_stream(device))
-            has_reader = True
+        stream_handle = get_current_stream_handle(device)
         quantized = entry.quantized
         if quantized is not None:
             offsets, total_packed = compute_packed_field_offsets(entry.field_row_bytes, num_rows)
@@ -455,9 +445,7 @@ def allocate_table_buffer(
                 slab_tensors=tuple(slabs),
                 unpad_copies=tuple(unpads),
                 vram_bytes=vram_bytes,
-                ready_event=ready_event,
-                reader_event=reader_event,
-                has_reader=has_reader,
+                stream_handle=stream_handle,
             )
 
         buffer = torch.empty((num_rows, *entry.row_shape), dtype=entry.dtype, device=device)
@@ -471,9 +459,7 @@ def allocate_table_buffer(
             slab_tensors=(slab,),
             unpad_copies=() if unpad is None else (unpad,),
             vram_bytes=vram_bytes,
-            ready_event=ready_event,
-            reader_event=reader_event,
-            has_reader=has_reader,
+            stream_handle=stream_handle,
         )
 
 
@@ -537,7 +523,7 @@ def plan_table_batches(
 
     Starting at 1 keeps layer-0 TTFT minimal, while 3x geometric growth ensures each subsequent
     batch hides behind prior layers' compute (preventing layer-1 stalls on cold NVMe and keeping
-    multi-stream CUDA/HIP Graph overlap active on 16+ layer models).
+    single-stream CUDA/HIP Graph overlap active on 16+ layer models).
     """
     batches: list[TableBatch] = []
     position, total_targets, batch_table_limit = 0, len(targets), 1
@@ -579,7 +565,6 @@ def plan_table_batches(
 
 def prepare_ids_for_mailbox(
     device: torch.device,
-    streams: StreamPair,
     ids: torch.Tensor,
     total_rows: int,
     *,
@@ -596,25 +581,21 @@ def prepare_ids_for_mailbox(
             if low < 0 or high >= total_rows:
                 bad = low if low < 0 else high
                 raise ValueError(f"row index {bad} out of bounds for {total_rows} rows")
-            ids_int32 = flat.to(device=device, dtype=torch.int32, non_blocking=non_blocking).contiguous()
-        else:
-            target_dtype = flat.dtype if flat.dtype is torch.int64 else torch.int32
-            if flat.device != device or flat.dtype != target_dtype:
-                flat = flat.to(device=device, dtype=target_dtype, non_blocking=non_blocking)
-            ids_int32 = torch.where(
-                (flat < 0) | (flat >= total_rows), total_rows, flat.to(torch.int32)
-            ).contiguous()
-        streams.fork_copy_from_compute()
-        return ids_int32
+            return flat.to(device=device, dtype=torch.int32, non_blocking=non_blocking).contiguous()
+        target_dtype = flat.dtype if flat.dtype is torch.int64 else torch.int32
+        if flat.device != device or flat.dtype != target_dtype:
+            flat = flat.to(device=device, dtype=target_dtype, non_blocking=non_blocking)
+        return torch.where(
+            (flat < 0) | (flat >= total_rows), total_rows, flat.to(torch.int32)
+        ).contiguous()
 
 
-def _suppress_if(active: bool) -> contextlib.AbstractContextManager[object]:
+def suppress_if(active: bool) -> contextlib.AbstractContextManager[object]:
     return contextlib.suppress(BaseException) if active else contextlib.nullcontext()
 
 
 def stage_table_batch(
     mailbox: MailboxHandle,
-    streams: StreamPair,
     batch: TableBatch,
     buffer: TableBuffer,
     ids_int32: torch.Tensor,
@@ -622,49 +603,56 @@ def stage_table_batch(
     num_operations_by_rows: dict[int, torch.Tensor],
     *,
     capturing: bool,
-    wait_reader: bool,
-) -> None:
-    device, copy_stream = mailbox.device, streams.copy
+    non_blocking: bool = False,
+) -> Callable[[], None] | None:
+    """Stage `batch` on the caller's single compute stream (blocking or non-blocking submit)."""
     num_tables, batch_rows = len(batch.entries), batch.batch_rows
+    if non_blocking and batch_rows > mailbox.max_entries:
+        return None
+    device = mailbox.device
     keep_alive = (*buffer.owned_gpu_tensors, buffer.wrapped, ids_int32) if capturing else ()
 
     with torch.inference_mode(False), enter_device_context(device):
-        if copy_stream is not None:
-            if wait_reader and buffer.reader_event is not None:
-                copy_stream.wait_event(buffer.reader_event)
-            if not capturing:
-                ids_int32.record_stream(copy_stream)
-                for tensor in buffer.owned_gpu_tensors:
-                    tensor.record_stream(copy_stream)
-        stream_context: contextlib.AbstractContextManager[object] = (
-            torch.cuda.stream(copy_stream) if copy_stream is not None else contextlib.nullcontext()
+        batch_ids = ids_int32 if num_tables == 1 else ids_int32.repeat(num_tables)
+        num_operations: torch.Tensor | None = None
+        if mailbox.mailbox is not None:
+            num_operations = num_operations_by_rows.get(batch_rows)
+            if num_operations is None:
+                num_operations = torch.full((1,), batch_rows, dtype=torch.int32, device=device)
+                if not capturing and len(num_operations_by_rows) < 16:
+                    num_operations_by_rows[batch_rows] = num_operations
+        return mailbox.fetch_slabs(
+            buffer.slab_tensors,
+            batch_ids,
+            batch_rows,
+            tag,
+            num_operations=num_operations,
+            keep_alive=keep_alive,
+            non_blocking=non_blocking,
         )
-        try:
-            with stream_context:
-                batch_ids = ids_int32 if num_tables == 1 else ids_int32.repeat(num_tables)
-                num_operations: torch.Tensor | None = None
-                if mailbox.mailbox is not None:
-                    num_operations = num_operations_by_rows.get(batch_rows)
-                    if num_operations is None:
-                        num_operations = torch.full((1,), batch_rows, dtype=torch.int32, device=device)
-                        num_operations_by_rows[batch_rows] = num_operations
-                mailbox.fetch_slabs(
-                    buffer.slab_tensors,
-                    batch_ids,
-                    batch_rows,
-                    tag,
-                    num_operations=num_operations,
-                    keep_alive=keep_alive,
-                )
+
+
+def materialize_staged_batch(
+    device: torch.device,
+    entry: TableEntry,
+    buffer: TableBuffer,
+    *,
+    copy_dense_output: bool,
+) -> torch.Tensor:
+    """Unpad odd-byte rows and materialize the dense or dequantized tensor for a completed batch."""
+    with enter_device_context(device):
+        if buffer.unpad_copies:
+            with torch.inference_mode(False):
                 for destination_raw, padded_raw, raw_row_bytes in buffer.unpad_copies:
                     destination_raw.copy_(padded_raw[:, :raw_row_bytes])
-        finally:
-            if copy_stream is not None and buffer.ready_event is not None:
-                with _suppress_if(sys.exc_info()[0] is not None):
-                    buffer.ready_event.record(copy_stream)
+        if entry.quantized is not None:
+            return buffer.wrapped.dequantize()
+        if copy_dense_output:
+            return buffer.wrapped.clone()
+        return buffer.wrapped
 
 
-def _iter_batch_views(
+def iter_batch_views(
     tensor: torch.Tensor, num_tables: int, num_rows: int, output_shape: tuple[int, ...]
 ) -> Iterator[torch.Tensor]:
     if num_tables == 1:
@@ -674,67 +662,32 @@ def _iter_batch_views(
         yield tensor[start : start + num_rows].reshape(output_shape)
 
 
-def yield_staged_batch(
-    device: torch.device,
-    batch: TableBatch,
-    buffer: TableBuffer,
-    ids_shape: tuple[int, ...],
-    compute_stream: torch.cuda.Stream | None,
-    used_in_scope: set[int],
+@contextlib.contextmanager
+def yield_one_shot_rows(
+    resolve: Callable[[], torch.Tensor],
     *,
-    capturing: bool,
-    copy_dense_output: bool,
-) -> Iterator[torch.Tensor]:
-    entry = batch.entries[0]
-    num_tables, num_rows = len(batch.entries), batch.num_rows
-    output_shape = (*ids_shape, *entry.row_shape)
+    on_exit: Callable[[bool], None] | None = None,
+) -> Generator[Callable[[], torch.Tensor]]:
+    """Yield a one-shot `take_rows()` callable with deterministic exit cleanup."""
+    taken = False
+    exited = False
 
-    def _finish_reader() -> None:
-        recorded = False
-        if compute_stream is not None:
-            with enter_device_context(device), _suppress_if(sys.exc_info()[0] is not None):
-                if not capturing:
-                    for tensor in buffer.owned_gpu_tensors:
-                        tensor.record_stream(compute_stream)
-                if buffer.reader_event is not None:
-                    buffer.reader_event.record(compute_stream)
-                    recorded = True
-        if not capturing and recorded:
-            buffer.has_reader = True
-        used_in_scope.add(id(buffer))
+    def _take() -> torch.Tensor:
+        nonlocal taken
+        if taken:
+            raise RuntimeError("prefetch_rows() result has already been taken.")
+        if exited:
+            raise RuntimeError("Cannot call take_rows() after exiting prefetch_rows().")
+        taken = True
+        return resolve()
 
-    with enter_device_context(device):
-        if compute_stream is not None and buffer.ready_event is not None:
-            compute_stream.wait_event(buffer.ready_event)
-        if entry.quantized is not None or copy_dense_output:
-            try:
-                base = (
-                    buffer.wrapped.dequantize()
-                    if entry.quantized is not None
-                    else buffer.wrapped.clone()
-                )
-            finally:
-                _finish_reader()
-            yield from _iter_batch_views(base, num_tables, num_rows, output_shape)
-            return
-        wrapped = buffer.wrapped
+    exception_active = False
     try:
-        yield from _iter_batch_views(wrapped, num_tables, num_rows, output_shape)
+        yield _take
+    except BaseException:
+        exception_active = True
+        raise
     finally:
-        _finish_reader()
-
-
-def clear_pending_staged(
-    device: torch.device,
-    staged_by_position: Mapping[int, TableBuffer],
-    compute_stream: torch.cuda.Stream | None,
-    *,
-    exception_active: bool,
-) -> None:
-    if compute_stream is None or not staged_by_position:
-        return
-    with enter_device_context(device):
-        for pending_buffer in staged_by_position.values():
-            if pending_buffer.ready_event is not None:
-                with _suppress_if(exception_active):
-                    compute_stream.wait_event(pending_buffer.ready_event)
+        exited = True
+        if on_exit is not None:
+            on_exit(exception_active)

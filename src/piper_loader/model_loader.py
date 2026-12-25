@@ -31,9 +31,11 @@ from ._packing import (
 from ._slices import SliceLoader, validate_resident_slices
 from ._tables import (
     TableEntry,
+    TableLoader,
     TableStats,
     evaluate_standalone_table_module,
     validate_table_ids,
+    yield_one_shot_rows,
 )
 from .adapters import Adapter, AdapterStrength
 from .host_store import HostStore, resolve_device
@@ -46,6 +48,7 @@ __all__ = [
     "TableStats",
     "WeightMapping",
     "lookup_rows",
+    "prefetch_rows",
     "stream_blocks",
     "stream_rows",
     "stream_slices",
@@ -103,9 +106,10 @@ class ModelLoader[M: nn.Module = nn.Module]:
       permanently resident in VRAM.
     - Modules in `offload_tables` bind a unified table loader (auto-excluded
       from enclosing `offload_blocks`) that always streams rows from shared
-      `S3FifoRowCache` / Direct NVMe via `HostMailbox` regardless of
-      `max_vram_bytes`, accessed via :func:`stream_rows` and :func:`lookup_rows`
-      (omit a table from `offload_tables` to keep it resident in VRAM).
+      `S3FifoRowCache` / Direct NVMe via single-stream `HostMailbox` regardless of
+      `max_vram_bytes`, accessed via :func:`stream_rows`, :func:`lookup_rows`, and
+      :func:`prefetch_rows` (omit a table from `offload_tables` to keep it resident
+      in VRAM).
     - `load(max_vram_bytes=None)` keeps all non-table weights (including
       `offload_blocks` and `offload_slices`) resident on `device` while keeping
       `offload_tables` offloaded (100% CUDA/HIP Graph safe).
@@ -694,9 +698,11 @@ def stream_rows(
 
     - `loader is None` or resident tables outside `offload_tables`: evaluates each module's
       weight directly on `ids`.
-    - `offload_tables`: always streams from disk/RAM, prefetching the next table batch
-      asynchronously on a side stream into shared ping-pong GPU buffers (captured
-      `dequantize()` inside CUDA/HIP Graphs) and yielding plain floating-point/dense tensors.
+    - `offload_tables`: always streams from disk/RAM, overlapping the next table batch
+      on the caller's single compute stream via non-blocking `HostMailbox` submit/complete
+      (captured `dequantize()` inside CUDA/HIP Graphs) and yielding plain floating-point/dense
+      tensors (dense yielded tensors view reusable staging buffers valid for the current
+      iteration; clone if retaining across iterations).
     """
     module_list = list(tables)
     validate_table_ids(ids)
@@ -722,20 +728,61 @@ def stream_rows(
         yield evaluate_standalone_table_module(raw, ids)
 
 
+def _resolve_single_table(
+    table: nn.Module,
+    loader: ModelLoader | None,
+    ids: torch.Tensor,
+    operation: str,
+) -> tuple[TableLoader, TableEntry] | nn.Module:
+    validate_table_ids(ids)
+    if loader is None:
+        return unwrap_module(table)
+    loader._require_open(operation)
+    if not loader.is_loaded:
+        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    entry, raw = _resolve_table_target(loader, table)
+    if entry is None:
+        return raw
+    assert loader._table_loader is not None
+    return loader._table_loader, entry
+
+
 def lookup_rows(
     table: nn.Module,
     loader: ModelLoader | None,
     ids: torch.Tensor,
 ) -> torch.Tensor:
     """Materialize a single table's rows (resident or `offload_tables`, eager or CUDA Graph)."""
-    validate_table_ids(ids)
-    if loader is None:
-        return evaluate_standalone_table_module(unwrap_module(table), ids)
-    loader._require_open("lookup_rows")
-    if not loader.is_loaded:
-        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-    entry, raw = _resolve_table_target(loader, table)
-    if entry is None:
-        return evaluate_standalone_table_module(raw, ids)
-    assert loader._table_loader is not None
-    return loader._table_loader.lookup_rows(entry, ids)
+    target = _resolve_single_table(table, loader, ids, "lookup_rows")
+    if isinstance(target, nn.Module):
+        return evaluate_standalone_table_module(target, ids)
+    return target[0].lookup_rows(target[1], ids)
+
+
+@contextlib.contextmanager
+def prefetch_rows(
+    table: nn.Module,
+    loader: ModelLoader | None,
+    ids: torch.Tensor,
+) -> Generator[Callable[[], torch.Tensor]]:
+    """Submit a single-stream non-blocking row lookup and yield a one-shot `take_rows()` callable.
+
+    Overlaps host CPU/NVMe `RowStore` lookup behind intervening GPU compute on the caller's
+    single compute stream (zero side streams, zero cross-stream events — safe inside monolithic
+    CUDA/HIP Graphs on both NVIDIA and AMD RDNA4):
+
+    - `loader is None` or resident tables outside `offload_tables`: evaluates `table` directly
+      and yields a one-shot callable returning the result.
+    - `offload_tables`: rings the `HostMailbox` doorbell on `__enter__` (falling back cleanly to
+      single-stream blocking transfer when `ids.numel()` exceeds the mailbox capacity), completes
+      into an owned tensor and releases the active-stream lock when `take_rows()` is called, and
+      deterministically completes any unconsumed submission on early or exception exit.
+    """
+    target = _resolve_single_table(table, loader, ids, "prefetch_rows")
+    if isinstance(target, nn.Module):
+        ready = evaluate_standalone_table_module(target, ids)
+        with yield_one_shot_rows(lambda: ready) as take:
+            yield take
+        return
+    with target[0].prefetch_rows(target[1], ids) as take_rows:
+        yield take_rows

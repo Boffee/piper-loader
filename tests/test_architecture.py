@@ -227,6 +227,7 @@ def test_public_api_signatures_are_self_contained() -> None:
     allowed_external = {
         "AbstractContextManager",
         "BaseException",
+        "Callable",
         "CollectiveCapabilities",
         "CollectiveMailbox",
         "CollectiveMailboxSpecs",

@@ -24,11 +24,15 @@ fn align_up_64(value: usize) -> Option<usize> {
         .map(|rounded| rounded & !(FIELD_ALIGNMENT - 1))
 }
 
-pub(crate) fn compute_packed_field_offsets(
+pub(crate) fn compute_packed_field_offsets_into(
     field_row_bytes: &[usize],
     num_rows: usize,
-) -> Result<(Vec<usize>, usize)> {
-    let mut offsets = Vec::with_capacity(field_row_bytes.len());
+    offsets: &mut Vec<usize>,
+) -> Result<usize> {
+    offsets.clear();
+    offsets
+        .try_reserve(field_row_bytes.len())
+        .map_err(|_| LoaderError::InvalidArgument("gather offset allocation failed".into()))?;
     let mut cursor = 0usize;
     for (index, &row_bytes) in field_row_bytes.iter().enumerate() {
         let field_bytes = num_rows
@@ -50,7 +54,7 @@ pub(crate) fn compute_packed_field_offsets(
             "gather byte size exceeds isize::MAX".into(),
         ));
     }
-    Ok((offsets, cursor))
+    Ok(cursor)
 }
 
 fn distribute_proportional(weights: &[u128], total: usize) -> Vec<usize> {
@@ -280,15 +284,6 @@ impl RowStore {
         Ok((table.total_rows, table.field_row_bytes.clone()))
     }
 
-    pub fn validate_i64_indices(&self, table_id: usize, indices: &[i64]) -> Result<Vec<u64>> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let total_rows = engine.get_table(table_id)?.total_rows;
-        TableSpec::validate_i64_indices(total_rows, indices)
-    }
-
     /// Gather pre-validated `u64` `indices` into packed `destination` at
     /// `field_destination_offsets`.
     ///
@@ -301,18 +296,7 @@ impl RowStore {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let table = engine.get_table(table_id)?;
-        TableSpec::validate_u64_indices(table.total_rows, indices)?;
-        engine.gather_resolved_tables_packed(
-            &[table],
-            indices,
-            destination,
-            field_destination_offsets,
-        )
+        self.gather_tables_packed(&[table_id], indices, destination, field_destination_offsets)
     }
 
     /// Validate signed `i64` `indices` and gather into packed `destination` under a single read
@@ -330,6 +314,31 @@ impl RowStore {
         self.gather_tables_packed_i64(&[table_id], indices, destination, field_destination_offsets)
     }
 
+    /// Validate unsigned `u64` `indices` and gather identical row IDs across `table_ids` in a
+    /// single deduplicated `AsyncPageReader` batch, packing `table_ids.len() * indices.len()`
+    /// rows per field in table-major order at `field_destination_offsets`.
+    pub(crate) fn gather_tables_packed(
+        &self,
+        table_ids: &[usize],
+        indices: &[u64],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+    ) -> Result<()> {
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
+        engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
+            TableSpec::validate_u64_indices(min_total_rows, indices)?;
+            engine.gather_resolved_tables_packed(
+                tables,
+                indices,
+                destination,
+                field_destination_offsets,
+            )
+        })
+    }
+
     /// Validate signed `i64` `indices` and gather identical row IDs across `table_ids` in a single
     /// deduplicated `AsyncPageReader` batch, packing `table_ids.len() * indices.len()` rows per
     /// field in table-major order at `field_destination_offsets`.
@@ -344,19 +353,15 @@ impl RowStore {
         let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let tables = engine.resolve_tables(table_ids)?;
-        let min_total_rows = tables
-            .iter()
-            .map(|table| table.total_rows)
-            .min()
-            .unwrap_or(0);
-        let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
-        engine.gather_resolved_tables_packed(
-            &tables,
-            &validated,
-            destination,
-            field_destination_offsets,
-        )
+        engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
+            let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
+            engine.gather_resolved_tables_packed(
+                tables,
+                &validated,
+                destination,
+                field_destination_offsets,
+            )
+        })
     }
 
     /// Clear all cached rows while keeping open shard file descriptors ready for subsequent gathers.

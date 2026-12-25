@@ -6,6 +6,7 @@ import contextlib
 import sys
 import threading
 from collections.abc import Callable, Generator, Iterator, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
@@ -22,9 +23,9 @@ from ._packing import (
 from ._staging import (
     EntryGuard,
     MailboxHandle,
-    StreamPair,
     can_use_mailbox,
     enter_device_context,
+    get_current_stream_handle,
 )
 from ._table_ops import (
     TableBatch,
@@ -33,21 +34,23 @@ from ._table_ops import (
     TableStats,
     allocate_table_buffer,
     build_table_entry,
-    clear_pending_staged,
     compute_table_mailbox_entries,
     evaluate_standalone_table_module,
+    iter_batch_views,
+    materialize_staged_batch,
     plan_table_batches,
     prepare_ids_for_mailbox,
     stage_table_batch,
     stream_rows_cpu_fallback,
+    suppress_if,
     validate_table_ids,
-    yield_staged_batch,
+    yield_one_shot_rows,
 )
 from .checkpoint import FileTensor, QuantizedWeightSpec
 from .host_store import HostStore
 
 _MAX_GROUP_TAGS = 64
-_MAX_EAGER_PAIR_BYTES = 4 * 1024 * 1024
+_MAX_EAGER_BUFFER_BYTES = 4 * 1024 * 1024
 
 __all__ = [
     "TableEntry",
@@ -55,15 +58,26 @@ __all__ = [
     "TableStats",
     "evaluate_standalone_table_module",
     "validate_table_ids",
+    "yield_one_shot_rows",
 ]
+
+
+@dataclass(frozen=True)
+class _StagedScope:
+    mailbox: MailboxHandle
+    compute_stream: torch.cuda.Stream | None
+    buffers_by_key: dict[tuple[tuple[object, ...], int], TableBuffer]
+    temporary_vram_bytes: int
+    capturing: bool
 
 
 class TableLoader:
     """Unified multi-table loader for `ModelLoader(offload_tables=...)`.
 
     Combines one pure-CPU/NVMe Rust `RowStore` (deduplicated shard FDs, `AsyncPageReader`,
-    unified per-`row_bytes` `S3FifoRowCache`) with ONE unified `HostMailbox` ping-pong engine
-    serving both eager 1-ahead prefetch and monolithic CUDA/HIP Graph capture.
+    unified per-`row_bytes` `S3FifoRowCache`) with ONE strictly single-stream `HostMailbox`
+    engine serving eager 1-ahead `stream_rows()`, caller-scheduled `prefetch_rows()`, and
+    monolithic CUDA/HIP Graph capture with zero side streams.
     """
 
     def __init__(
@@ -103,16 +117,21 @@ class TableLoader:
         self._loaded = False
         self._closed = False
         self._active_depth = 0
+        self._active_label = "stream_rows()"
 
-        self._streams = StreamPair(device)
         self._mailbox: MailboxHandle | None = None
         self._batch_tags: dict[tuple[int, ...], int] = {}
-        # At most 1 cached eager buffer set per layout (<=4 MiB/layout); reused on steady-state
-        # eager decode/prefill and promoted into `_captured_buffers` on warmup -> capture.
-        self._eager_buffers: dict[tuple[object, ...], dict[int, tuple[TableBuffer, ...]]] = {}
+        self._num_operations_cache: dict[int, torch.Tensor] = {}
+        # Tracks the last eager CUDA stream + completion event so alternating eager streams
+        # serialize cleanly on the single `HostMailbox` with zero events inside captured graphs.
+        self._eager_stream: int | None = None
+        self._eager_done_event: torch.cuda.Event | None = None
+        # At most 1 cached eager buffer per (layout, batch_rows) (<=4 MiB/layout); reused on
+        # steady-state eager decode/prefill and promoted into `_captured_buffers` on capture.
+        self._eager_buffers: dict[tuple[object, ...], dict[int, TableBuffer]] = {}
         self._in_flight_vram_bytes = 0
         # Captured buffers + un-warmed graph-private buffers (cleared on _close_mailbox).
-        self._captured_buffers: dict[tuple[tuple[object, ...], int], tuple[TableBuffer, ...]] = {}
+        self._captured_buffers: dict[tuple[tuple[object, ...], int], TableBuffer] = {}
         self._graph_private_buffers: list[TableBuffer] = []
 
     # --- Sizing & status properties -----------------------------------------
@@ -132,7 +151,8 @@ class TableLoader:
 
     @property
     def active_stream_label(self) -> str:
-        return "stream_rows()"
+        with self._lock:
+            return self._active_label
 
     @property
     def min_vram_bytes(self) -> int:
@@ -158,10 +178,9 @@ class TableLoader:
                 + sum(
                     buffer.vram_bytes
                     for by_rows in self._eager_buffers.values()
-                    for buffers in by_rows.values()
-                    for buffer in buffers
+                    for buffer in by_rows.values()
                 )
-                + sum(buffer.vram_bytes for buffers in self._captured_buffers.values() for buffer in buffers)
+                + sum(buffer.vram_bytes for buffer in self._captured_buffers.values())
                 + sum(buffer.vram_bytes for buffer in self._graph_private_buffers)
             )
         return total
@@ -228,7 +247,6 @@ class TableLoader:
         for entry in self._entries:
             for slab_index, row_bytes in enumerate(entry.field_row_bytes):
                 max_slab_bytes[slab_index] = max(max_slab_bytes[slab_index], align_up(row_bytes, 16))
-        self._streams.prepare_cuda()
         mailbox = MailboxHandle(
             self.store,
             self.device,
@@ -271,18 +289,26 @@ class TableLoader:
     def _close_mailbox(self) -> None:
         mailbox = self._mailbox
         self._mailbox = None
+        close_succeeded = False
         try:
             if mailbox is not None:
                 mailbox.close()
+            close_succeeded = True
         finally:
             self._batch_tags.clear()
-            with self._lock:
-                self._captured_buffers.clear()
-                self._graph_private_buffers.clear()
+            self._eager_stream = None
+            self._eager_done_event = None
+            if close_succeeded:
+                self._num_operations_cache.clear()
+                with self._lock:
+                    self._captured_buffers.clear()
+                    self._graph_private_buffers.clear()
 
     def _clear_idle_staging(self) -> None:
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
+        self._eager_stream = None
+        self._eager_done_event = None
         with self._lock:
             self._eager_buffers.clear()
 
@@ -369,88 +395,219 @@ class TableLoader:
         return batches, tags
 
     def _acquire_captured_key(
-        self, key: tuple[tuple[object, ...], int], entry: TableEntry, needed: int
-    ) -> tuple[TableBuffer, ...]:
+        self, key: tuple[tuple[object, ...], int], entry: TableEntry
+    ) -> TableBuffer:
         layout_key, batch_rows = key
         with self._lock:
             captured = self._captured_buffers.get(key)
-            if captured is not None and len(captured) >= needed:
+            if captured is not None:
                 return captured
             eager_map = self._eager_buffers.get(layout_key)
-            eager_hit = None if eager_map is None else eager_map.get(batch_rows)
-            if eager_hit is not None and len(eager_hit) >= needed:
+            eager_hit = None if eager_map is None else eager_map.pop(batch_rows, None)
+            if eager_hit is not None:
                 assert eager_map is not None
-                eager_map.pop(batch_rows)
                 if not eager_map:
                     self._eager_buffers.pop(layout_key, None)
-                if captured is not None:
-                    self._graph_private_buffers.extend(captured)
                 self._captured_buffers[key] = eager_hit
                 return eager_hit
-        # Un-warmed shape captured directly: isolate graph-private buffers to this capture.
-        private_buffers = tuple(
-            allocate_table_buffer(self.device, entry, batch_rows) for _ in range(needed)
-        )
+        # Un-warmed shape captured directly: isolate graph-private buffer to this capture.
+        private_buffer = allocate_table_buffer(self.device, entry, batch_rows)
         with self._lock:
-            self._graph_private_buffers.extend(private_buffers)
-        return private_buffers
+            self._graph_private_buffers.append(private_buffer)
+        return private_buffer
 
     def _acquire_batch_buffers(
         self, batches: Sequence[TableBatch], *, capturing: bool
-    ) -> tuple[dict[tuple[tuple[object, ...], int], tuple[TableBuffer, ...]], int]:
-        """Acquire staging buffers (1 per unique batch shape, or 2 ping-pong when repeated)."""
-        by_layout: dict[tuple[object, ...], dict[int, tuple[TableEntry, int]]] = {}
+    ) -> tuple[dict[tuple[tuple[object, ...], int], TableBuffer], int]:
+        """Acquire 1 staging buffer per unique `(layout_key, batch_rows)` shape."""
+        by_layout: dict[tuple[object, ...], dict[int, TableEntry]] = {}
         for batch in batches:
-            rows_map = by_layout.setdefault(batch.layout_key, {})
-            previous = rows_map.get(batch.batch_rows)
-            rows_map[batch.batch_rows] = (
-                batch.entries[0],
-                1 if previous is None else min(2, previous[1] + 1),
+            by_layout.setdefault(batch.layout_key, {}).setdefault(
+                batch.batch_rows, batch.entries[0]
             )
 
-        acquired: dict[tuple[tuple[object, ...], int], tuple[TableBuffer, ...]] = {}
+        acquired: dict[tuple[tuple[object, ...], int], TableBuffer] = {}
         temporary_vram_bytes = 0
         for layout_key, rows_map in by_layout.items():
             if capturing:
-                for batch_rows, (lead_entry, needed) in rows_map.items():
+                for batch_rows, lead_entry in rows_map.items():
                     key = (layout_key, batch_rows)
-                    acquired[key] = self._acquire_captured_key(key, lead_entry, needed)
+                    acquired[key] = self._acquire_captured_key(key, lead_entry)
                 continue
             with self._lock:
                 eager_map = self._eager_buffers.get(layout_key)
-                if eager_map is not None and all(
-                    (hit := eager_map.get(batch_rows)) is not None and len(hit) >= needed
-                    for batch_rows, (_, needed) in rows_map.items()
-                ):
+                if eager_map is not None and all(batch_rows in eager_map for batch_rows in rows_map):
                     for batch_rows in rows_map:
                         acquired[(layout_key, batch_rows)] = eager_map[batch_rows]
                     continue
 
-            layout_buffers: dict[int, tuple[TableBuffer, ...]] = {}
+            layout_buffers: dict[int, TableBuffer] = {}
             layout_bytes = 0
-            for batch_rows, (lead_entry, needed) in rows_map.items():
-                allocated = tuple(
-                    allocate_table_buffer(
-                        self.device, lead_entry, batch_rows, record_stream_event=True
-                    )
-                    for _ in range(needed)
-                )
+            for batch_rows, lead_entry in rows_map.items():
+                allocated = allocate_table_buffer(self.device, lead_entry, batch_rows)
                 layout_buffers[batch_rows] = allocated
-                layout_bytes += sum(buffer.vram_bytes for buffer in allocated)
+                layout_bytes += allocated.vram_bytes
                 acquired[(layout_key, batch_rows)] = allocated
-            if layout_bytes <= _MAX_EAGER_PAIR_BYTES:
+            if layout_bytes <= _MAX_EAGER_BUFFER_BYTES:
                 with self._lock:
                     self._eager_buffers[layout_key] = layout_buffers
             else:
                 temporary_vram_bytes += layout_bytes
         return acquired, temporary_vram_bytes
 
-    # --- Unified Execution: Eager 1-Ahead + Monolithic CUDA/HIP Graph -------
+    # --- Unified Single-Stream Execution (Eager + Monolithic CUDA/HIP Graph) ---
 
     def _add_in_flight_vram(self, delta: int) -> None:
         if delta:
             with self._lock:
                 self._in_flight_vram_bytes += delta
+
+    def _prepare_row_call(
+        self, ids: torch.Tensor, label: str
+    ) -> tuple[bool, bool, tuple[int, ...], int]:
+        if self.device.type != "meta" and (
+            ids.device.type not in ("cpu", self.device.type)
+            or (ids.device.type == "cuda" and ids.device != self.device)
+        ):
+            raise ValueError(
+                f"ids device {ids.device} is incompatible with ModelLoader device {self.device}."
+            )
+        use_mailbox = can_use_mailbox(self.store, self.device)
+        capturing = False
+        if use_mailbox:
+            with enter_device_context(self.device):
+                handle = get_current_stream_handle(self.device) if self.device.type == "cuda" else 1
+                capturing = self.store.runtime.is_stream_capturing(handle)
+        ids_shape = tuple(int(dim) for dim in ids.shape)
+        num_rows = int(ids.numel())
+        if capturing and num_rows > 0 and self.device.type != "meta" and ids.device != self.device:
+            raise ValueError(
+                f"CUDA/HIP Graph capture of {label.removesuffix('()')} requires ids on "
+                f"{self.device}; got {ids.device}."
+            )
+        with self._lock:
+            if self._active_depth > 0:
+                raise RuntimeError(
+                    "Nested stream_rows()/lookup_rows()/prefetch_rows() calls on the same "
+                    "ModelLoader are not supported."
+                )
+            self._active_depth += 1
+            self._active_label = label
+        return use_mailbox, capturing, ids_shape, num_rows
+
+    def _release_active(self) -> None:
+        with self._lock:
+            self._active_depth -= 1
+
+    def _require_open_mailbox(self) -> MailboxHandle:
+        mailbox = self._mailbox
+        if mailbox is None or not mailbox.is_open:
+            raise RuntimeError("HostMailbox is not open for offload_tables.")
+        mailbox.validate_status()
+        return mailbox
+
+    def _require_scope_stream(self, scope: _StagedScope, operation: str) -> None:
+        if (
+            scope.compute_stream is not None
+            and get_current_stream_handle(self.device) != int(scope.compute_stream.cuda_stream)
+        ):
+            raise RuntimeError(
+                f"{operation} must stay on the same CUDA/HIP stream that entered it."
+            )
+
+    def _open_staged_scope(
+        self, mailbox: MailboxHandle, batches: Sequence[TableBatch], *, capturing: bool
+    ) -> _StagedScope:
+        compute_stream: torch.cuda.Stream | None = (
+            torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        )
+        current_handle = 0 if compute_stream is None else int(compute_stream.cuda_stream)
+        if (
+            not capturing
+            and compute_stream is not None
+            and self._eager_stream is not None
+            and self._eager_stream != current_handle
+            and self._eager_done_event is not None
+        ):
+            with enter_device_context(self.device):
+                compute_stream.wait_event(self._eager_done_event)
+        buffers_by_key, temporary_vram_bytes = self._acquire_batch_buffers(
+            batches, capturing=capturing
+        )
+        if not capturing and compute_stream is not None:
+            for buffer in buffers_by_key.values():
+                if buffer.stream_handle != current_handle:
+                    for tensor in buffer.owned_gpu_tensors:
+                        tensor.record_stream(compute_stream)
+        self._add_in_flight_vram(temporary_vram_bytes)
+        return _StagedScope(mailbox, compute_stream, buffers_by_key, temporary_vram_bytes, capturing)
+
+    def _close_staged_scope(
+        self,
+        scope: _StagedScope,
+        pending_complete: Callable[[], None] | None,
+        *,
+        exception_active: bool,
+    ) -> None:
+        try:
+            if pending_complete is not None:
+                stream_context = (
+                    torch.cuda.stream(scope.compute_stream)
+                    if scope.compute_stream is not None
+                    else contextlib.nullcontext()
+                )
+                with (
+                    torch.inference_mode(False),
+                    enter_device_context(self.device),
+                    suppress_if(exception_active),
+                    stream_context,
+                ):
+                    pending_complete()
+        finally:
+            try:
+                if not scope.capturing and scope.compute_stream is not None:
+                    with enter_device_context(self.device), suppress_if(exception_active):
+                        if self._eager_done_event is None:
+                            self._eager_done_event = torch.cuda.Event(enable_timing=False)
+                        self._eager_done_event.record(scope.compute_stream)
+                        self._eager_stream = int(scope.compute_stream.cuda_stream)
+            finally:
+                self._add_in_flight_vram(-scope.temporary_vram_bytes)
+
+    def _stage_batch(
+        self,
+        scope: _StagedScope,
+        batch: TableBatch,
+        ids_int32: torch.Tensor,
+        tag: int,
+        *,
+        non_blocking: bool = False,
+    ) -> Callable[[], None] | None:
+        buffer = scope.buffers_by_key[(batch.layout_key, batch.batch_rows)]
+        return stage_table_batch(
+            scope.mailbox, batch, buffer, ids_int32, tag,
+            self._num_operations_cache, capturing=scope.capturing, non_blocking=non_blocking,
+        )
+
+    def _finish_batch(
+        self,
+        scope: _StagedScope,
+        batch: TableBatch,
+        ids_int32: torch.Tensor,
+        tag: int,
+        pending_complete: Callable[[], None] | None,
+        *,
+        copy_dense_output: bool,
+    ) -> torch.Tensor:
+        if pending_complete is not None:
+            with torch.inference_mode(False), enter_device_context(self.device):
+                pending_complete()
+        else:
+            self._stage_batch(scope, batch, ids_int32, tag)
+        buffer = scope.buffers_by_key[(batch.layout_key, batch.batch_rows)]
+        return materialize_staged_batch(
+            self.device, batch.entries[0], buffer, copy_dense_output=copy_dense_output
+        )
 
     def _stream_rows_staged(
         self,
@@ -462,70 +619,44 @@ class TableLoader:
         capturing: bool,
         copy_dense_output: bool,
     ) -> Iterator[torch.Tensor]:
-        mailbox = self._mailbox
-        if mailbox is None or not mailbox.is_open:
-            raise RuntimeError("HostMailbox is not open for offload_tables.")
-        mailbox.validate_status()
-
+        mailbox = self._require_open_mailbox()
         batches, batch_tags = self._resolve_batch_tags(
-            mailbox,
-            plan_table_batches(targets, num_rows, max_mailbox_entries=mailbox.max_entries),
+            mailbox, plan_table_batches(targets, num_rows, max_mailbox_entries=mailbox.max_entries)
         )
         assert batches
-        buffers_by_key, temporary_vram_bytes = self._acquire_batch_buffers(
-            batches, capturing=capturing
-        )
-        compute_stream: torch.cuda.Stream | None = (
-            torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
-        )
+        scope = self._open_staged_scope(mailbox, batches, capturing=capturing)
         exception_active = False
-        staged_by_batch: dict[int, TableBuffer] = {}
+        pending: Callable[[], None] | None = None
         ids_by_total: dict[int, torch.Tensor] = {}
-        num_operations_by_rows: dict[int, torch.Tensor] = {}
-        cursors, used_in_scope = dict.fromkeys(buffers_by_key, 0), set[int]()
-        self._add_in_flight_vram(temporary_vram_bytes)
-        try:
-            def _stage_batch(batch_index: int) -> None:
-                batch = batches[batch_index]
-                if (ids_int32 := ids_by_total.get(batch.total_rows)) is None:
-                    ids_int32 = ids_by_total[batch.total_rows] = prepare_ids_for_mailbox(
-                        self.device, self._streams, ids, batch.total_rows, capturing=capturing
-                    )
-                key = (batch.layout_key, batch.batch_rows)
-                pool, cursor = buffers_by_key[key], cursors[key]
-                buffer = pool[cursor % len(pool)]
-                cursors[key] = cursor + 1
-                staged_by_batch[batch_index] = buffer
-                stage_table_batch(
-                    mailbox,
-                    self._streams,
-                    batch,
-                    buffer,
-                    ids_int32,
-                    batch_tags[batch_index],
-                    num_operations_by_rows,
-                    capturing=capturing,
-                    wait_reader=(id(buffer) in used_in_scope) if capturing else buffer.has_reader,
-                )
 
-            # Pipeline 1-ahead across table batches: stage batch 0 (layer 0 solo) up front,
-            # then prefetch batch k+1 while compute consumes batch k.
-            _stage_batch(0)
+        def _get_ids(batch: TableBatch) -> torch.Tensor:
+            if (ids_int32 := ids_by_total.get(batch.total_rows)) is None:
+                ids_int32 = ids_by_total[batch.total_rows] = prepare_ids_for_mailbox(
+                    self.device, ids, batch.total_rows, capturing=capturing
+                )
+            return ids_int32
+
+        try:
+            if batches[0].start_position > 0:
+                pending = self._stage_batch(
+                    scope, batches[0], _get_ids(batches[0]), batch_tags[0], non_blocking=True
+                )
             batch_index = position = 0
             while position < len(targets):
                 if batch_index < len(batches) and batches[batch_index].start_position == position:
+                    self._require_scope_stream(scope, "stream_rows()")
                     batch = batches[batch_index]
-                    if batch_index + 1 < len(batches):
-                        _stage_batch(batch_index + 1)
-                    yield from yield_staged_batch(
-                        self.device,
-                        batch,
-                        staged_by_batch.pop(batch_index),
-                        ids_shape,
-                        compute_stream,
-                        used_in_scope,
-                        capturing=capturing,
+                    complete, pending = pending, None
+                    materialized = self._finish_batch(
+                        scope, batch, _get_ids(batch), batch_tags[batch_index], complete,
                         copy_dense_output=copy_dense_output,
+                    )
+                    if batch_index + 1 < len(batches):
+                        nb, nt = batches[batch_index + 1], batch_tags[batch_index + 1]
+                        pending = self._stage_batch(scope, nb, _get_ids(nb), nt, non_blocking=True)
+                    yield from iter_batch_views(
+                        materialized, len(batch.entries), batch.num_rows,
+                        (*ids_shape, *batch.entries[0].row_shape),
                     )
                     position += len(batch.entries)
                     batch_index += 1
@@ -538,12 +669,7 @@ class TableLoader:
             exception_active = True
             raise
         finally:
-            try:
-                clear_pending_staged(
-                    self.device, staged_by_batch, compute_stream, exception_active=exception_active
-                )
-            finally:
-                self._add_in_flight_vram(-temporary_vram_bytes)
+            self._close_staged_scope(scope, pending, exception_active=exception_active)
 
     def stream_rows(
         self,
@@ -554,28 +680,8 @@ class TableLoader:
     ) -> Generator[torch.Tensor]:
         if not targets:
             return
-        if self.device.type != "meta" and (
-            ids.device.type not in ("cpu", self.device.type)
-            or (ids.device.type == "cuda" and ids.device != self.device)
-        ):
-            raise ValueError(
-                f"ids device {ids.device} is incompatible with ModelLoader device {self.device}."
-            )
-
-        use_mailbox = can_use_mailbox(self.store, self.device)
-        with enter_device_context(self.device):
-            capturing = use_mailbox and self.store.runtime.is_stream_capturing(
-                self._streams.get_compute_handle()
-            )
-        with self._lock:
-            if self._active_depth > 0:
-                raise RuntimeError(
-                    "Nested stream_rows()/lookup_rows() calls on the same ModelLoader are not supported."
-                )
-            self._active_depth += 1
+        use_mailbox, capturing, ids_shape, num_rows = self._prepare_row_call(ids, "stream_rows()")
         try:
-            ids_shape = tuple(int(dim) for dim in ids.shape)
-            num_rows = int(ids.numel())
             if num_rows == 0 or self.device.type == "meta":
                 for target in targets:
                     yield (
@@ -586,30 +692,15 @@ class TableLoader:
                         else evaluate_standalone_table_module(target, ids)
                     )
                 return
-
-            if capturing and ids.device != self.device:
-                raise ValueError(
-                    f"CUDA/HIP Graph capture of stream_rows requires ids on {self.device}; "
-                    f"got {ids.device}."
-                )
-
             if not use_mailbox:
-                yield from stream_rows_cpu_fallback(
-                    self._raw, self.device, targets, ids, ids_shape
-                )
+                yield from stream_rows_cpu_fallback(self._raw, self.device, targets, ids, ids_shape)
                 return
-
             yield from self._stream_rows_staged(
-                targets,
-                ids,
-                ids_shape,
-                num_rows,
-                capturing=capturing,
-                copy_dense_output=copy_dense_output,
+                targets, ids, ids_shape, num_rows,
+                capturing=capturing, copy_dense_output=copy_dense_output,
             )
         finally:
-            with self._lock:
-                self._active_depth -= 1
+            self._release_active()
 
     def lookup_rows(self, entry: TableEntry, ids: torch.Tensor) -> torch.Tensor:
         generator = self.stream_rows((entry,), ids, copy_dense_output=True)
@@ -617,3 +708,69 @@ class TableLoader:
             return next(generator)
         finally:
             generator.close()
+
+    @contextlib.contextmanager
+    def prefetch_rows(
+        self, entry: TableEntry, ids: torch.Tensor
+    ) -> Generator[Callable[[], torch.Tensor]]:
+        """Submit a non-blocking single-table lookup and yield a one-shot `take_rows()` callable."""
+        use_mailbox, capturing, ids_shape, num_rows = self._prepare_row_call(ids, "prefetch_rows()")
+        output_shape = (*ids_shape, *entry.row_shape)
+        if num_rows == 0 or self.device.type == "meta" or not use_mailbox:
+            try:
+                ready = (
+                    torch.empty(output_shape, dtype=entry.dtype, device=self.device)
+                    if (num_rows == 0 or self.device.type == "meta")
+                    else next(
+                        stream_rows_cpu_fallback(self._raw, self.device, (entry,), ids, ids_shape)
+                    )
+                )
+            finally:
+                self._release_active()
+            with yield_one_shot_rows(lambda: ready) as take:
+                yield take
+            return
+
+        scope: _StagedScope | None = None
+        pending: Callable[[], None] | None = None
+        finalized = False
+
+        def _finalize(exception_active: bool) -> None:
+            nonlocal pending, finalized
+            if finalized:
+                return
+            finalized = True
+            complete, pending = pending, None
+            try:
+                if scope is not None:
+                    self._close_staged_scope(scope, complete, exception_active=exception_active)
+            finally:
+                self._release_active()
+
+        try:
+            batch = TableBatch(0, (entry,), num_rows, (entry.table_id,))
+            tag = self._batch_tags.get((entry.table_id,), 0)
+            active_scope = scope = self._open_staged_scope(
+                self._require_open_mailbox(), (batch,), capturing=capturing
+            )
+            ids_int32 = prepare_ids_for_mailbox(
+                self.device, ids, entry.total_rows, capturing=capturing
+            )
+            pending = self._stage_batch(active_scope, batch, ids_int32, tag, non_blocking=True)
+        except BaseException:
+            _finalize(True)
+            raise
+
+        def _resolve() -> torch.Tensor:
+            nonlocal pending
+            try:
+                self._require_scope_stream(active_scope, "prefetch_rows() take_rows()")
+                complete, pending = pending, None
+                return self._finish_batch(
+                    active_scope, batch, ids_int32, tag, complete, copy_dense_output=True
+                ).reshape(output_shape)
+            finally:
+                _finalize(sys.exc_info()[0] is not None)
+
+        with yield_one_shot_rows(_resolve, on_exit=_finalize) as take:
+            yield take
