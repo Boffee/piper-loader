@@ -53,10 +53,11 @@ All notable changes to Piper Loader are documented here.
     tensor. Pure `meta` dry-runs (`meta` weight + `meta` `ids`) continue to
     work.
   - `BlockStreamer._release_buffer()` now restores `meta` placeholders on
-    streamed blocks when exiting `use_block()` / `stream_blocks()` (including
-    exception and prefetch-error paths) while keeping ping-pong buffers warm,
-    preventing a subsequent call that forgets `loader=` from silently running
-    stale weights from another block.
+    streamed blocks when the outermost `use_block()` / `stream_blocks()` scope
+    exits (including exception and prefetch-error paths) while keeping
+    ping-pong buffers warm and reusing active buffers on nested `use_block()`
+    calls, preventing a subsequent call that forgets `loader=` from silently
+    running stale weights from another block.
 
 ## [0.2.1] - 2026-12-23
 

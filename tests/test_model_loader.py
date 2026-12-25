@@ -24,6 +24,7 @@ from tests._helpers import make_fake_host as _fake_host, save_file
 from tests._model_loader_fixtures import (
     FeedForwardBlock as _FeedForwardBlock,
     HybridDit as _HybridDit,
+    ThreeBlockLinear as _ThreeBlockLinear,
     save_model_weights as _save_model_weights,
 )
 
@@ -1200,3 +1201,72 @@ def test_streamed_blocks_restore_meta_on_exit_preventing_stale_buffer_fallback(
             assert shell.blocks[0].lin.weight.device.type == "cpu"
         w0 = shell.blocks[0].lin.weight
         assert w0.device.type == "meta" and w0.dtype == torch.float32 and not w0.requires_grad
+
+
+def test_nested_use_block_on_active_block_reuses_buffer_and_preserves_outer_binding(
+    tmp_path: Path,
+) -> None:
+    """Nested `use_block()` reuses an active block's buffer and restores `meta` only on outer exit."""
+    torch.manual_seed(710)
+    ref = _ThreeBlockLinear(in_f=16, rows=16)
+    idx = _save_model_weights(ref, tmp_path / "nested_block.safetensors")
+    _, host = _fake_host()
+
+    # 1) num_block_buffers=2: nesting use_block(blk) inside stream_blocks() preserves outer binding,
+    #    does zero redundant staging, and does not evict the lookahead prefetch in buffer 1.
+    with torch.device("meta"):
+        shell2 = _ThreeBlockLinear(in_f=16, rows=16)
+    ldr2 = ModelLoader(
+        shell2, idx, store=host, device="cpu", offload_blocks=(shell2.blocks,), num_block_buffers=2
+    )
+    with ldr2.load(max_vram_bytes=ldr2.min_vram_bytes):
+        x = torch.randn((2, 16))
+        for i, blk in enumerate(stream_blocks(shell2.blocks, ldr2)):
+            outer_ptr = blk.weight.data_ptr()
+            misses_before = ldr2.block_stats.misses
+            evictions_before = ldr2.block_stats.evictions
+            with use_block(blk, ldr2):
+                assert blk.weight.data_ptr() == outer_ptr
+                torch.testing.assert_close(blk(x), ref.blocks[i](x), rtol=1e-5, atol=1e-5)
+            # Inner exit must keep outer binding intact (not meta) and avoid redundant copy/eviction!
+            assert blk.weight.device.type == "cpu" and blk.weight.data_ptr() == outer_ptr
+            assert ldr2.block_stats.misses == misses_before
+            assert ldr2.block_stats.evictions == evictions_before
+            torch.testing.assert_close(blk(x), ref.blocks[i](x), rtol=1e-5, atol=1e-5)
+        for blk in shell2.blocks:
+            assert blk.weight.device.type == "meta"
+
+    # 2) num_block_buffers=1: nested use_block() succeeds without exhausting the single buffer,
+    #    and inner exceptions / prefetch failures leave outer binding intact until outer exit.
+    with torch.device("meta"):
+        shell1 = _ThreeBlockLinear(in_f=16, rows=16)
+    ldr1 = ModelLoader(
+        shell1, idx, store=host, device="cpu", offload_blocks=(shell1.blocks,), num_block_buffers=1
+    )
+    with ldr1.load(max_vram_bytes=ldr1.min_vram_bytes):
+        x = torch.randn((2, 16))
+        with use_block(shell1.blocks[0], ldr1):
+            outer_ptr = shell1.blocks[0].weight.data_ptr()
+            with pytest.raises(ValueError, match="nested boom"):
+                with use_block(shell1.blocks[0], ldr1):
+                    assert shell1.blocks[0].weight.data_ptr() == outer_ptr
+                    raise ValueError("nested boom")
+            assert shell1.blocks[0].weight.device.type == "cpu"
+            assert shell1.blocks[0].weight.data_ptr() == outer_ptr
+            # Inner prefetch error also preserves outer binding.
+            orig_prefetch = ldr1._blocks.streamer._prefetch_blocks
+
+            def _boom_prefetch(*_args: object, **_kwargs: object) -> None:
+                raise RuntimeError("nested prefetch boom")
+
+            ldr1._blocks.streamer._prefetch_blocks = _boom_prefetch  # type: ignore[method-assign]
+            try:
+                with pytest.raises(RuntimeError, match="nested prefetch boom"):
+                    with use_block(shell1.blocks[0], ldr1, prefetch=shell1.blocks[1]):
+                        pass
+            finally:
+                ldr1._blocks.streamer._prefetch_blocks = orig_prefetch  # type: ignore[method-assign]
+            assert shell1.blocks[0].weight.device.type == "cpu"
+            assert shell1.blocks[0].weight.data_ptr() == outer_ptr
+            torch.testing.assert_close(shell1.blocks[0](x), ref.blocks[0](x), rtol=1e-5, atol=1e-5)
+        assert shell1.blocks[0].weight.device.type == "meta"

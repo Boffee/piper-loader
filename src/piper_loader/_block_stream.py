@@ -65,7 +65,7 @@ class BlockBuffer:
     base_active_tensors: list[torch.Tensor | None]
     active_tensors: list[torch.Tensor]
     resident: tuple[int, int] | None = None
-    in_use: bool = False
+    active_depth: int = 0
     last_use: int = 0
     has_reader: bool = False
     ready_event: torch.cuda.Event | None = None
@@ -135,7 +135,7 @@ def _pick_idle_buffer(
 ) -> BlockBuffer | None:
     best_lru: BlockBuffer | None = None
     for buffer in buffers:
-        if buffer.in_use or id(buffer) in exclude:
+        if buffer.active_depth > 0 or id(buffer) in exclude:
             continue
         if buffer.resident is None:
             return buffer
@@ -219,7 +219,9 @@ class BlockStreamer:
     def has_active_stream(self) -> bool:
         with self._buffer_lock:
             return any(
-                buffer.in_use for buffers in self._buffers_by_layout.values() for buffer in buffers
+                buffer.active_depth > 0
+                for buffers in self._buffers_by_layout.values()
+                for buffer in buffers
             )
 
     def snapshot_stats(self) -> dict[str, int]:
@@ -264,7 +266,7 @@ class BlockStreamer:
         with self._buffer_lock:
             for buffers in self._buffers_by_layout.values():
                 for buffer in buffers:
-                    if not buffer.in_use:
+                    if buffer.active_depth == 0:
                         buffer.resident = None
                         if clear_readers:
                             buffer.has_reader = False
@@ -464,7 +466,7 @@ class BlockStreamer:
                             buffer
                             for buffers in self._buffers_by_layout.values()
                             for buffer in buffers
-                            if not buffer.in_use
+                            if buffer.active_depth == 0
                             and buffer.resident is not None
                             and buffer.ready_event is not None
                         ]
@@ -482,31 +484,29 @@ class BlockStreamer:
 
     def _claim_buffer_for_enter(
         self, block: BlockSpec, key: tuple[int, int]
-    ) -> tuple[BlockBuffer, bool]:
-        """Atomically claim a cache hit or reserve an idle buffer for staging."""
+    ) -> tuple[BlockBuffer, bool, bool]:
+        """Atomically claim a re-entrant/cache hit or reserve an idle buffer for staging."""
         with self._buffer_lock:
             buffers = self._buffers_by_layout[block.layout_key]
-            hit = next(
-                (buffer for buffer in buffers if not buffer.in_use and buffer.resident == key),
-                None,
-            )
+            hit = next((buffer for buffer in buffers if buffer.resident == key), None)
             if hit is not None:
-                hit.in_use = True
+                is_active = hit.active_depth > 0
+                hit.active_depth += 1
                 self._stream_sequence += 1
                 hit.last_use = self._stream_sequence
                 self._stats["hits"] += 1
-                return hit, True
+                return hit, True, is_active
             chosen = _pick_idle_buffer(buffers)
             if chosen is None:
                 raise RuntimeError(
                     f"No idle GPU streaming buffer available for block {block.block_id}."
                 )
-            chosen.in_use = True
+            chosen.active_depth = 1
             self._stats["misses"] += 1
             if chosen.resident is not None:
                 self._stats["evictions"] += 1
             chosen.resident = None
-            return chosen, False
+            return chosen, False, False
 
     def _claim_buffer_for_prefetch(
         self, block: BlockSpec, key: tuple[int, int], *, protected: set[int]
@@ -521,7 +521,7 @@ class BlockStreamer:
             buffer = _pick_idle_buffer(buffers, exclude=protected)
             if buffer is None:
                 return None
-            buffer.in_use = True
+            buffer.active_depth = 1
             if buffer.resident is not None:
                 self._stats["evictions"] += 1
             self._stats["prefetches"] += 1
@@ -567,10 +567,10 @@ class BlockStreamer:
         *,
         plan: AdapterPlan,
         wait_compute: bool,
-        mark_in_use: bool,
+        keep_active: bool,
         capturing: bool,
     ) -> None:
-        # `buffer` is exclusively reserved (`in_use=True`, `resident=None`) by `_claim_buffer_*`.
+        # `buffer` is exclusively reserved (`active_depth=1`, `resident=None`) by `_claim_buffer_*`.
         try:
             copy_stream = self._streams.copy
             if copy_stream is not None:
@@ -607,17 +607,31 @@ class BlockStreamer:
         except BaseException:
             with self._buffer_lock:
                 buffer.resident = None
-                buffer.in_use = False
+                buffer.active_depth = 0
             raise
         with self._buffer_lock:
             self._stream_sequence += 1
             buffer.last_use = self._stream_sequence
             buffer.resident = key
-            buffer.in_use = mark_in_use
+            buffer.active_depth = 1 if keep_active else 0
+
+    def _wait_buffer_ready(self, buffer: BlockBuffer) -> None:
+        if self._streams.copy is None or buffer.ready_event is None:
+            return
+        try:
+            torch.cuda.current_stream(self.device).wait_event(buffer.ready_event)
+        except BaseException:
+            with self._buffer_lock:
+                buffer.active_depth = max(0, buffer.active_depth - 1)
+            raise
 
     def _release_buffer(
         self, block: BlockSpec, buffer: BlockBuffer, *, suppress_errors: bool = False
     ) -> None:
+        with self._buffer_lock:
+            if buffer.active_depth > 1:
+                buffer.active_depth -= 1
+                return
         recorded = False
         try:
             try:
@@ -634,7 +648,7 @@ class BlockStreamer:
             with self._buffer_lock:
                 if recorded:
                     buffer.has_reader = True
-                buffer.in_use = False
+                buffer.active_depth = max(0, buffer.active_depth - 1)
 
     def _prefetch_blocks(
         self,
@@ -660,7 +674,7 @@ class BlockStreamer:
                     copy_stream,
                     plan=plan,
                     wait_compute=False,
-                    mark_in_use=False,
+                    keep_active=False,
                     capturing=capturing,
                 )
 
@@ -743,28 +757,24 @@ class BlockStreamer:
                 self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
             else:
                 key = (block.block_id, plan.version)
-                buffer, is_hit = self._claim_buffer_for_enter(block, key)
-                if is_hit:
-                    try:
-                        if self._streams.copy is not None and buffer.ready_event is not None:
-                            torch.cuda.current_stream(self.device).wait_event(buffer.ready_event)
-                    except BaseException:
-                        with self._buffer_lock:
-                            buffer.in_use = False
-                        raise
-                else:
-                    self._stage_buffer(
-                        buffer,
-                        block,
-                        key,
-                        copy_stream,
-                        plan=plan,
-                        wait_compute=True,
-                        mark_in_use=True,
-                        capturing=capturing,
-                    )
+                buffer, is_hit, is_active = self._claim_buffer_for_enter(block, key)
+                if not is_active:
+                    if is_hit:
+                        self._wait_buffer_ready(buffer)
+                    else:
+                        self._stage_buffer(
+                            buffer,
+                            block,
+                            key,
+                            copy_stream,
+                            plan=plan,
+                            wait_compute=True,
+                            keep_active=True,
+                            capturing=capturing,
+                        )
                 try:
-                    install_buffer(block, buffer)
+                    if not is_active:
+                        install_buffer(block, buffer)
                     self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
                 except BaseException:
                     self._release_buffer(block, buffer, suppress_errors=True)
