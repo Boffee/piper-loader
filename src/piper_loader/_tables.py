@@ -465,7 +465,13 @@ class TableLoader:
     def _prepare_row_call(
         self, ids: torch.Tensor, label: str
     ) -> tuple[bool, bool, tuple[int, ...], int]:
-        if self.device.type != "meta" and (
+        if self.device.type == "meta":
+            if ids.device.type != "meta":
+                raise RuntimeError(
+                    f"Cannot evaluate meta table weight with {ids.device} ids; "
+                    "load ModelLoader onto a concrete device or pass meta ids."
+                )
+        elif (
             ids.device.type not in ("cpu", self.device.type)
             or (ids.device.type == "cuda" and ids.device != self.device)
         ):

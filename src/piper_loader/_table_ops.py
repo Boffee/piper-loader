@@ -260,6 +260,11 @@ def _collect_quantized_buffer_owned_storage(
 
 def _evaluate_resident_weight(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     """Evaluate a resident table weight (plain `Tensor` or `QuantizedWeight`) for any-rank `ids`."""
+    if weight.device.type == "meta" and ids.device.type != "meta":
+        raise RuntimeError(
+            f"Cannot evaluate meta table weight with {ids.device} ids; "
+            "pass the loaded ModelLoader or load table weights onto a concrete device."
+        )
     with enter_device_context(weight.device):
         if isinstance(weight, QuantizedWeight):
             indices = ids if ids.device == weight.device else ids.to(device=weight.device)

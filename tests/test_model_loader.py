@@ -1102,3 +1102,101 @@ def test_model_loader_context_exit_closes_on_exception_and_guards_active_stream(
     it.close()
     ldr3.close()
     assert ldr3.is_closed and not ldr3.is_loaded and host.stats.num_pinned_entries == 0
+
+
+def test_streamed_blocks_restore_meta_on_exit_preventing_stale_buffer_fallback(
+    tmp_path: Path,
+) -> None:
+    """Streamed blocks restore `meta` on exit so forgetting `loader=` fails instead of reusing stale buffers."""
+    torch.manual_seed(709)
+
+    class _Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(16, 16, bias=False)
+            self.alias = self.lin.weight
+            self.register_buffer("scale", torch.ones(16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lin(x) * self.scale
+
+    class _FourBlocks(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([_Block() for _ in range(4)])
+            self.requires_grad_(False)
+
+        def forward(self, x: torch.Tensor, loader: ModelLoader | None = None) -> torch.Tensor:
+            h = x
+            for blk in stream_blocks(self.blocks, loader):
+                h = blk(h)
+            return h
+
+    ref = _FourBlocks()
+    for i, blk in enumerate(ref.blocks):
+        blk.scale.fill_(float(i + 1))
+    sd = {k: v.detach().cpu() for k, v in ref.state_dict().items() if not k.endswith(".alias")}
+    save_file(sd, tmp_path / "restore_meta.safetensors")
+    idx = SafetensorsIndex.open(tmp_path / "restore_meta.safetensors")
+    _, host = _fake_host()
+
+    with torch.device("meta"):
+        shell = _FourBlocks()
+    with ModelLoader(
+        shell, idx, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=2
+    ) as loader:
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        x = torch.randn((3, 16))
+        with torch.inference_mode():
+            torch.testing.assert_close(shell(x, loader=loader), ref(x), rtol=1e-5, atol=1e-5)
+
+        # Every streamed block is restored to non-inference meta on exit, preserving tied parameter identity.
+        assert all(
+            blk.lin.weight.device.type == "meta"
+            and not blk.lin.weight.is_inference()
+            and blk.scale.device.type == "meta"
+            and not blk.scale.is_inference()
+            and blk.alias is blk.lin.weight
+            for blk in shell.blocks
+        )
+
+        # Forgetting `loader=` after a prior forward must fail on meta rather than silently running stale buffers.
+        with pytest.raises(RuntimeError):
+            shell(x)
+
+        # Buffer cache remains warm despite restoring meta placeholders (blocks[3] is still cached).
+        hits_before = loader.block_stats.hits
+        with use_block(shell.blocks[3], loader):
+            assert shell.blocks[3].lin.weight.device.type == "cpu"
+            torch.testing.assert_close(shell.blocks[3].lin.weight.data, ref.blocks[3].lin.weight.data)
+        assert loader.block_stats.hits == hits_before + 1
+        assert shell.blocks[3].lin.weight.device.type == "meta"
+
+        # Exception inside `use_block` restores meta cleanly.
+        with pytest.raises(ValueError, match="inner boom"):
+            with use_block(shell.blocks[2], loader):
+                assert shell.blocks[2].lin.weight.device.type == "cpu"
+                raise ValueError("inner boom")
+        assert shell.blocks[2].lin.weight.device.type == "meta"
+
+        # Error during lookahead prefetch after installing current block still restores meta on current block.
+        orig_prefetch = loader._blocks.streamer._prefetch_blocks
+
+        def _boom_prefetch(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("prefetch boom")
+
+        loader._blocks.streamer._prefetch_blocks = _boom_prefetch  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="prefetch boom"):
+                with use_block(shell.blocks[3], loader, prefetch=shell.blocks[0]):
+                    pass
+        finally:
+            loader._blocks.streamer._prefetch_blocks = orig_prefetch  # type: ignore[method-assign]
+        assert shell.blocks[3].lin.weight.device.type == "meta"
+
+        # Mutating an exited meta placeholder in place cannot corrupt future restores.
+        shell.blocks[0].to(dtype=torch.float16).requires_grad_(True)
+        with use_block(shell.blocks[0], loader):
+            assert shell.blocks[0].lin.weight.device.type == "cpu"
+        w0 = shell.blocks[0].lin.weight
+        assert w0.device.type == "meta" and w0.dtype == torch.float32 and not w0.requires_grad

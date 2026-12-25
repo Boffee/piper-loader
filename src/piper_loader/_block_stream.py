@@ -615,13 +615,18 @@ class BlockStreamer:
             buffer.resident = key
             buffer.in_use = mark_in_use
 
-    def _release_buffer(self, buffer: BlockBuffer, *, suppress_errors: bool = False) -> None:
+    def _release_buffer(
+        self, block: BlockSpec, buffer: BlockBuffer, *, suppress_errors: bool = False
+    ) -> None:
         recorded = False
         try:
-            with enter_device_context(self.device):
-                if self._streams.copy is not None and buffer.reader_event is not None:
-                    buffer.reader_event.record(torch.cuda.current_stream(self.device))
-                    recorded = True
+            try:
+                restore_block_meta(block)
+            finally:
+                with enter_device_context(self.device):
+                    if self._streams.copy is not None and buffer.reader_event is not None:
+                        buffer.reader_event.record(torch.cuda.current_stream(self.device))
+                        recorded = True
         except BaseException:
             if not suppress_errors:
                 raise
@@ -762,12 +767,13 @@ class BlockStreamer:
                     install_buffer(block, buffer)
                     self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
                 except BaseException:
-                    self._release_buffer(buffer, suppress_errors=True)
+                    self._release_buffer(block, buffer, suppress_errors=True)
                     raise
 
         if buffer is None:
             yield
             return
+        assert block is not None
         exception_active = False
         try:
             yield
@@ -775,4 +781,4 @@ class BlockStreamer:
             exception_active = True
             raise
         finally:
-            self._release_buffer(buffer, suppress_errors=exception_active)
+            self._release_buffer(block, buffer, suppress_errors=exception_active)
