@@ -1649,3 +1649,78 @@ def test_gpu_batched_ple_decode_and_256_prefill_graph_accuracy(
                 out_sum, sum(ref_deq[i][ids_1] for i in range(8)), rtol=1e-2, atol=1e-2
             )
     loader.close()
+
+
+def test_table_helpers_reject_meta_weight_with_concrete_ids(tmp_path: Path) -> None:
+    """Forgetting `loader=` on `offload_tables` or `meta` tables rejects concrete `ids`."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    torch.manual_seed(607)
+    ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    ckpt, _ = _save_ple_model(tmp_path, ref, name="meta_guard.safetensors")
+    _, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    with ModelLoader(
+        shell, ckpt, store=host, device="cpu", offload_tables=[layer.ple for layer in shell.layers]  # type: ignore[arg-type]
+    ).load() as loader:
+        assert loader.is_loaded
+        ids = torch.tensor([0, 3, 7], dtype=torch.int64)
+        empty_ids = torch.empty((2, 0), dtype=torch.int64)
+        for bad_ids in (ids, empty_ids):
+            with pytest.raises(RuntimeError, match="meta table weight"):
+                lookup_rows(shell.layers[0].ple, None, bad_ids)
+            with pytest.raises(RuntimeError, match="meta table weight"):
+                list(stream_rows([shell.layers[0].ple], None, bad_ids))
+            with pytest.raises(RuntimeError, match="meta table weight"):
+                with prefetch_rows(shell.layers[0].ple, None, bad_ids) as take_rows:
+                    take_rows()
+
+        # Pure meta dry-run (`meta` weight + `meta` ids) still works.
+        meta_ids = torch.empty((2, 3), dtype=torch.int64, device="meta")
+        meta_out = lookup_rows(shell.layers[0].ple, None, meta_ids)
+        assert meta_out.device.type == "meta" and meta_out.shape == (2, 3, 64)
+
+    # QuantizedWeight on `meta` must also reject concrete `ids` (and accept `meta` `ids`).
+    q_meta = QuantizedWeightSpec.from_weight(
+        ConvRotInt8Tensor.from_hp(torch.randn((32, 64), dtype=torch.bfloat16), group_size=64)
+    ).to_meta()
+
+    class _QuantTable(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(q_meta, requires_grad=False)
+
+    q_mod = _QuantTable()
+    with pytest.raises(RuntimeError, match="meta table weight"):
+        lookup_rows(q_mod, None, torch.tensor([0, 1], dtype=torch.int64))
+    q_meta_out = lookup_rows(q_mod, None, torch.empty((2,), dtype=torch.int64, device="meta"))
+    assert q_meta_out.device.type == "meta" and q_meta_out.shape == (2, 64)
+
+    # `ModelLoader(..., device="meta", offload_tables=...)` must also reject concrete `ids`.
+    with torch.device("meta"):
+        meta_shell = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    with ModelLoader(
+        meta_shell, ckpt, store=host, device="meta", offload_tables=[meta_shell.layers[0].ple]  # type: ignore[arg-type]
+    ).load() as meta_loader:
+        for bad_ids in (
+            torch.tensor([0, 3], dtype=torch.int64),
+            torch.empty((2, 0), dtype=torch.int64),
+        ):
+            with pytest.raises(RuntimeError, match="meta table weight"):
+                lookup_rows(meta_shell.layers[0].ple, meta_loader, bad_ids)
+            with pytest.raises(RuntimeError, match="meta table weight"):
+                list(
+                    stream_rows(
+                        [meta_shell.layers[0].ple, meta_shell.layers[1].ple], meta_loader, bad_ids
+                    )
+                )
+            with pytest.raises(RuntimeError, match="meta table weight"):
+                with prefetch_rows(meta_shell.layers[0].ple, meta_loader, bad_ids) as take_rows:
+                    take_rows()
+        meta_ids = torch.empty((2, 3), dtype=torch.int64, device="meta")
+        outs = list(
+            stream_rows([meta_shell.layers[0].ple, meta_shell.layers[1].ple], meta_loader, meta_ids)
+        )
+        assert all(out.device.type == "meta" and out.shape == (2, 3, 64) for out in outs)

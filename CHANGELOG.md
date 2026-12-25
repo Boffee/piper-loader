@@ -43,6 +43,16 @@ All notable changes to Piper Loader are documented here.
   - Removed the redundant `num_resident_tables` and `num_streamed_tables`
     fields from `TableStats`.
 
+### Fixed
+
+- **Fail-Fast `meta` Table Guard:**
+  - `lookup_rows()`, `stream_rows()`, and `prefetch_rows()` now raise
+    `RuntimeError` when evaluating a `meta` table weight (including forgotten
+    `loader=None` on `offload_tables` or `ModelLoader(..., device="meta")`)
+    with concrete CPU/GPU `ids`, instead of silently returning a `meta`
+    tensor. Pure `meta` dry-runs (`meta` weight + `meta` `ids`) continue to
+    work.
+
 ## [0.2.1] - 2026-12-23
 
 ### Changed
