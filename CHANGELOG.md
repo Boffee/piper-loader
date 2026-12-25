@@ -45,19 +45,13 @@ All notable changes to Piper Loader are documented here.
 
 ### Fixed
 
-- **Fail-Fast `meta` Table Guard & Streamed Block Exit Restore:**
+- **Fail-Fast `meta` Table Guard:**
   - `lookup_rows()`, `stream_rows()`, and `prefetch_rows()` now raise
     `RuntimeError` when evaluating a `meta` table weight (including forgotten
     `loader=None` on `offload_tables` or `ModelLoader(..., device="meta")`)
     with concrete CPU/GPU `ids`, instead of silently returning a `meta`
     tensor. Pure `meta` dry-runs (`meta` weight + `meta` `ids`) continue to
     work.
-  - `BlockStreamer._release_buffer()` now restores `meta` placeholders on
-    streamed blocks when the outermost `use_block()` / `stream_blocks()` scope
-    exits (including exception and prefetch-error paths) while keeping
-    ping-pong buffers warm and reusing active buffers on nested `use_block()`
-    calls, preventing a subsequent call that forgets `loader=` from silently
-    running stale weights from another block.
 
 ## [0.2.1] - 2026-12-23
 
