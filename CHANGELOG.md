@@ -4,6 +4,8 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
 ### Added
 
 - **Single-Stream Non-Blocking `prefetch_rows()` for `offload_tables` (#120):**
@@ -45,7 +47,7 @@ All notable changes to Piper Loader are documented here.
 
 ### Fixed
 
-- **Fail-Fast `meta` Table Guard:**
+- **Fail-Fast `meta` Table Guard (#122):**
   - `lookup_rows()`, `stream_rows()`, and `prefetch_rows()` now raise
     `RuntimeError` when evaluating a `meta` table weight (including forgotten
     `loader=None` on `offload_tables` or `ModelLoader(..., device="meta")`)
