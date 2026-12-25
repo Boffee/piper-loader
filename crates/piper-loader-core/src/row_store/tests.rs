@@ -147,7 +147,8 @@ fn multi_field_packed_and_sharded_cat_gather() {
         RowStoreConfig::default(),
     )
     .unwrap();
-    let (offs, total) = compute_packed_field_offsets(&[80, 4], 3).unwrap();
+    let mut offs = Vec::new();
+    let total = compute_packed_field_offsets_into(&[80, 4], 3, &mut offs).unwrap();
     let mut packed = vec![0u8; total];
     pool.gather_packed_i64(0, &[0, 5, 9], &mut packed, &offs)
         .unwrap();
@@ -276,4 +277,57 @@ fn gather_tables_packed_batches_multi_table_dedup_cache_and_validation() {
     assert_eq!(st_u.deduplicated_rows, 2);
     assert_eq!(st_u.cache.hits, 0);
     uncached.close();
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+)]
+#[test]
+fn stack_and_heap_dedup_and_table_batch_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("boundary.safetensors");
+    let rb = 16usize;
+    let total_rows = 160usize;
+    let t0: Vec<u8> = (0..total_rows * rb)
+        .map(|i| ((i * 7 + 3) & 0xFF) as u8)
+        .collect();
+    write_multi_field_st(&p, &[("t0", &[total_rows, rb], &t0)]);
+    let idx = SafetensorsIndex::open(&p, false).unwrap();
+    let pool = RowStore::new(
+        vec![vec![idx.get("t0").unwrap().clone()]],
+        RowStoreConfig {
+            direct_io: false,
+            max_cache_bytes: 0,
+        },
+    )
+    .unwrap();
+
+    // Exercise stack-hash (64, 128) and heap-HashMap (129) deduplication boundaries.
+    for count in [64usize, 128, 129] {
+        let ids: Vec<i64> = (0..count).map(|i| ((i * 3) % 97) as i64).collect();
+        let mut out = vec![0u8; count * rb];
+        pool.gather_packed_i64(0, &ids, &mut out, &[0]).unwrap();
+        for (pos, &row) in ids.iter().enumerate() {
+            let r = row as usize;
+            assert_eq!(&out[pos * rb..(pos + 1) * rb], &t0[r * rb..(r + 1) * rb]);
+        }
+    }
+
+    // Exercise stack (32) and heap (33) multi-table batch resolution boundaries.
+    for num_tables in [32usize, 33] {
+        let table_ids = vec![0usize; num_tables];
+        let ids = [1u64, 5, 1];
+        let mut out = vec![0u8; num_tables * ids.len() * rb];
+        pool.gather_tables_packed(&table_ids, &ids, &mut out, &[0])
+            .unwrap();
+        for t in 0..num_tables {
+            for (pos, &row) in ids.iter().enumerate() {
+                let dst = (t * ids.len() + pos) * rb;
+                let src = (row as usize) * rb;
+                assert_eq!(&out[dst..dst + rb], &t0[src..src + rb]);
+            }
+        }
+    }
+    pool.close();
 }

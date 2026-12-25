@@ -203,6 +203,7 @@ def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | Weigh
 def fold_quantized_checkpoint(state: Mapping[str, CheckpointValue], quantized: Mapping[str, WeightMetadataSpec]) -> dict[str, CheckpointValue]
 def lookup_rows(table: nn.Module, loader: ModelLoader | None, ids: torch.Tensor) -> torch.Tensor
 def open_checkpoint(source: str | Path | SafetensorsIndex, *, allow_external_symlinks: bool = True) -> dict[str, CheckpointValue]
+def prefetch_rows(table: nn.Module, loader: ModelLoader | None, ids: torch.Tensor) -> Generator[Callable[[], torch.Tensor]]
 def resolve_default_ram_budgets() -> tuple[int, int]
 def resolve_device(device: torch.device | str) -> torch.device
 def resolve_path_strength(parameter_name: str, strength: AdapterStrength) -> float

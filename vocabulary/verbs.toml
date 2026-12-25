@@ -79,6 +79,7 @@ insert = "Add a new entry or open file handle into a cache or state map (`insert
 install = "Point live module parameters or views at a loaded GPU buffer or arena chunk (`install_buffer`)."
 load = "Materialize resident/offloaded weights or state onto the target GPU (`ModelLoader.load`, `StateCache.load`, `_load_all_vram`)."
 open = "Acquire a handle to checkpoints, shards, runtimes, or mailboxes (`open_checkpoint`, `open_offload_runtime`; paired with `close`)."
+prefetch = "Initiate non-blocking lookahead staging for an upcoming block or table lookup (`prefetch_rows`, `_prefetch_blocks`)."
 promote = "Move a hot entry upward into a faster cache tier (`lookup_or_promote_cached`)."
 push = "Append a segment, span, or zero-fill op to an I/O or transfer queue (`push_chunked_span`)."
 put = "Write state entries into GPU slots and/or host state storage (`StateCache.put`)."

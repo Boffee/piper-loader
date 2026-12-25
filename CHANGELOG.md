@@ -4,8 +4,32 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **Single-Stream Non-Blocking `prefetch_rows()` for `offload_tables` (#120):**
+  - Added `prefetch_rows(table, loader, ids)` context manager yielding a
+    one-shot `take_rows()` callable that submits a non-blocking single-stream
+    `HostMailbox` doorbell on `__enter__` (via `piper-kernels>=0.11.1`'s
+    `cache_exchange_slabs_(..., non_blocking=True)`) and completes into an
+    owned tensor on `take_rows()`, enabling caller-scheduled CPU/NVMe overlap
+    (e.g., Qwen4 Layer-1 PLE behind Layer 0) inside strictly single-stream
+    CUDA/HIP Graphs with zero side streams and deterministic cleanup on
+    unconsumed or exception exit.
+
 ### Changed
 
+- **Single-Stream `TableLoader` & Zero-Alloc `RowStore` Decode Path (#120):**
+  - Replaced `TableLoader`'s 2-stream `StreamPair` (`copy_stream`), cross-stream
+    events, and 2-buffer ping-pong staging with strictly single-stream
+    non-blocking submit/complete pipelining over 1 staging buffer per
+    `(layout_key, batch_rows)` shape, eliminating AMD RDNA4 multi-stream
+    HIP-Graph MEC contention and halving repeated-shape staging VRAM.
+  - Eliminated steady-state decode heap allocations in `RowStore` and the
+    `MailboxStager` `RowTable` worker (stack open-addressed deduplication up to
+    128 rows, stack table-batch/field-span validation, reusable field-offset
+    scratch) and raised `MailboxStager`'s active idle-spin window to 20 ms to
+    avoid per-step OS wakeup latency across decode steps.
+  - Bumped `piper-kernels` dependency floor to `>=0.11.1,<0.12`.
 - **Breaking (Always-Offloaded `offload_tables`):**
   - `ModelLoader(offload_tables=...)` now keeps configured tables permanently
     offloaded to `RowStore` (`S3FifoRowCache` / Direct NVMe) + `HostMailbox`

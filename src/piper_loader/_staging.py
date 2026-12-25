@@ -215,6 +215,7 @@ class MailboxHandle:
         self._stager: _core.MailboxStager | None = None
         self._mailbox: HostMailbox | None = None
         self._vram_bytes = 0
+        self._pending_fake = False
 
         if device.type == "cuda":
             with torch.inference_mode(False), enter_device_context(device):
@@ -315,31 +316,14 @@ class MailboxHandle:
             if status != 0:
                 raise RuntimeError(f"HostMailbox is poisoned on GPU (status={status}).")
 
-    def fetch_slabs(
+    def _simulate_fetch_slabs(
         self,
+        stager: _core.MailboxStager,
         slabs: Sequence[torch.Tensor],
         ids_int32: torch.Tensor,
         num_entries: int,
         tag: int,
-        *,
-        num_operations: torch.Tensor | None = None,
-        keep_alive: Sequence[object] = (),
     ) -> None:
-        """Fetch `num_entries` rows into `slabs` via live `HostMailbox` or `FakeGpuRuntime` CPU."""
-        if self._mailbox is not None:
-            resolved_num_operations = (
-                torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
-                if num_operations is None
-                else num_operations
-            )
-            plan = ExchangePlan(num_ops=resolved_num_operations, fetch_items=ids_int32)
-            cache_exchange_slabs_(slabs, self._mailbox, plan=plan, tag=tag)
-            if self._stager is not None and keep_alive:
-                self._stager.retain((*keep_alive, ids_int32, resolved_num_operations))
-            return
-        stager = self._stager
-        if stager is None:
-            return
         ids_list = [int(value) for value in ids_int32.tolist()]
         slab_bytes = [int(slab.shape[1]) for slab in slabs]
         slab_bases = [int(slab.data_ptr()) for slab in slabs]
@@ -358,6 +342,64 @@ class MailboxHandle:
                 destination_pointers,
                 [],
             )
+
+    def fetch_slabs(
+        self,
+        slabs: Sequence[torch.Tensor],
+        ids_int32: torch.Tensor,
+        num_entries: int,
+        tag: int,
+        *,
+        num_operations: torch.Tensor | None = None,
+        keep_alive: Sequence[object] = (),
+        non_blocking: bool = False,
+    ) -> Callable[[], None] | None:
+        """Fetch `num_entries` rows into `slabs` via live `HostMailbox` or `FakeGpuRuntime` CPU.
+
+        When `non_blocking=True` (`num_entries <= max_entries`), rings the host doorbell on the
+        current stream and returns a single-use completion callable that waits for host `ack_seq`
+        and copies bounce data into `slabs` on the same stream.
+        """
+        if self._mailbox is not None:
+            resolved_num_operations = (
+                torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
+                if num_operations is None
+                else num_operations
+            )
+            plan = ExchangePlan(num_ops=resolved_num_operations, fetch_items=ids_int32)
+            pending = cache_exchange_slabs_(
+                slabs, self._mailbox, plan=plan, tag=tag, non_blocking=non_blocking
+            )
+            if self._stager is not None and keep_alive:
+                self._stager.retain((*keep_alive, ids_int32, resolved_num_operations))
+            return None if pending is None else pending.complete_
+        stager = self._stager
+        if stager is None:
+            return (lambda: None) if non_blocking else None
+        if self._pending_fake:
+            raise RuntimeError(
+                "HostMailbox already has a pending non-blocking exchange in flight."
+            )
+        if not non_blocking:
+            self._simulate_fetch_slabs(stager, slabs, ids_int32, num_entries, tag)
+            return None
+        if num_entries > self.max_entries:
+            raise ValueError(
+                f"non_blocking fetch_slabs requires num_entries ({num_entries}) <= "
+                f"max_entries ({self.max_entries})."
+            )
+        self._pending_fake = True
+        completed = False
+
+        def _complete_fake() -> None:
+            nonlocal completed
+            if completed:
+                raise RuntimeError("Pending fake HostMailbox exchange has already completed.")
+            completed = True
+            self._pending_fake = False
+            self._simulate_fetch_slabs(stager, slabs, ids_int32, num_entries, tag)
+
+        return _complete_fake
 
     def fetch_segmented_tensor(
         self,
@@ -426,3 +468,4 @@ class MailboxHandle:
             self._stager = None
             self._mailbox = None
             self._vram_bytes = 0
+            self._pending_fake = False

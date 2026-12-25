@@ -242,11 +242,11 @@ def test_model_loader_table_cache_bytes_unified_and_proportional_split(tmp_path:
         assert st_two is not None and st_two.num_open_files == 1
         assert 0 < st_two.max_cached_rows * 128 < total_budget
         q = torch.tensor([0, 5, 11], dtype=torch.int64)
-        outs = list(stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q))
+        outs = [t.clone() for t in stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q)]
         assert torch.equal(outs[0], ref.big_tbl.weight[q])
         assert torch.equal(outs[1], ref.small_tbl.weight[q])
         # Repeat hits the shared unified cache for both tables.
-        outs2 = list(stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q))
+        outs2 = [t.clone() for t in stream_rows((s_two.big_tbl, s_two.small_tbl), ldr_two, q)]
         assert torch.equal(outs2[0], ref.big_tbl.weight[q])
         assert torch.equal(outs2[1], ref.small_tbl.weight[q])
         assert ldr_two.table_stats is not None and ldr_two.table_stats.cache_hits == 6
