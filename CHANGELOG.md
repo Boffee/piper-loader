@@ -4,6 +4,16 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Resident Fallback for Unregistered Submodules in `stream_slices()`:**
+  - `stream_slices(module, loader, ids)` now yields live parameters/buffers for
+    submodules belonging to `loader.model` that are not registered in
+    `offload_slices` (e.g., resident modules or experts staged inside an active
+    `offload_blocks` block during calibration), matching `use_block()` and
+    `stream_rows()` while still rejecting foreign modules and failing fast when
+    concrete `ids` target `meta` weights.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added

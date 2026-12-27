@@ -545,7 +545,9 @@ def normalize_module_targets(
     )
 
 
-def collect_module_slice_views(module: nn.Module) -> Mapping[str, torch.Tensor]:
+def collect_module_slice_views(
+    module: nn.Module, *, ids_device: torch.device
+) -> Mapping[str, torch.Tensor]:
     raw = unwrap_module(module)
     views: dict[str, torch.Tensor] = {}
     for module_path, submodule in _iter_unwrapped_modules(raw):
@@ -555,5 +557,10 @@ def collect_module_slice_views(module: nn.Module) -> Mapping[str, torch.Tensor]:
         ):
             for leaf, tensor in pairs:
                 relative = f"{module_path}.{leaf}" if module_path else leaf
+                if ids_device.type != "meta" and tensor.device.type == "meta":
+                    raise RuntimeError(
+                        f"Cannot stream slices from meta weight {relative!r} with {ids_device} "
+                        "ids; stage the owning block or load weights onto a concrete device."
+                    )
                 views[relative] = tensor
     return MappingProxyType(views)

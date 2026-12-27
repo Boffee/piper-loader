@@ -642,11 +642,15 @@ def stream_slices(
     *,
     promote: bool = True,
 ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-    """Yield `(views, ids, slot_map, accumulate)` passes for an `offload_slices` module.
+    """Yield `(views, ids, slot_map, accumulate)` passes for a slice module.
 
-    - `loader is None`: yields 1 pass over `module`'s live parameters/buffers with `slot_map=None`.
-    - All-VRAM resident: yields 1 pass with `(views, ids, None, False)` containing the module's
-      bound slice weights (including tied aliases; unbound buffers stay directly on `module`).
+    - `loader is None`, or a submodule of `loader.model` outside `offload_slices` (e.g.,
+      resident or staged inside an active `offload_blocks` block): yields 1 pass over
+      `module`'s live parameters/buffers with `slot_map=None` (rejecting `meta` weights
+      when `ids` is on a concrete device).
+    - All-VRAM `offload_slices`: yields 1 pass with `(views, ids, None, False)` containing the
+      module's bound slice weights (including tied aliases; unbound buffers stay directly on
+      `module`).
     - Offloaded & `ids.numel() <= max_active_slices` (decode): 1 pass via `cache_plan_fetch_` +
       `HostMailbox` + `cache_exchange_slabs_`, yielding `(views, slot_ids, None, False)`.
     - Offloaded & `ids.numel() > max_active_slices` (prefill / large batch): `cache_plan_waves_` +
@@ -656,7 +660,7 @@ def stream_slices(
     require_bool(promote, "promote")
     if loader is None:
         validate_id_tensor(ids, None, "ids")
-        yield collect_module_slice_views(module), ids, None, False
+        yield collect_module_slice_views(module, ids_device=ids.device), ids, None, False
         return
     loader._require_open("stream_slices")
     if not loader.is_loaded:
@@ -665,7 +669,12 @@ def stream_slices(
     raw = unwrap_module(module)
     binding = loader._slices_by_module_id.get(id(raw))
     if binding is None:
-        raise ValueError(f"Module {type(raw).__name__} is not registered in offload_slices.")
+        if id(raw) not in loader._known_model_modules:
+            raise ValueError(
+                f"Module {type(raw).__name__} does not belong to this ModelLoader's model."
+            )
+        yield collect_module_slice_views(raw, ids_device=ids.device), ids, None, False
+        return
     yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
 
 

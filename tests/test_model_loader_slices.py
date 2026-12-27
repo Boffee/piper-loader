@@ -23,6 +23,7 @@ from piper_loader import (
     stack_checkpoint_values,
     stream_blocks,
     stream_slices,
+    use_block,
 )
 from piper_loader._slice_layout import (
     compute_offload_vram_bytes as offload_vram_bytes,
@@ -183,8 +184,12 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
     assert not any(sl.is_offloaded for sl in loader._slice_loaders)
     assert "layers.0.experts.gate_up" in loader.parameter_names
-    with pytest.raises(ValueError, match="not registered in offload_slices"):
-        list(stream_slices(s.stem, loader, ids))
+    stem_passes = list(stream_slices(s.stem, loader, ids))
+    assert len(stem_passes) == 1 and stem_passes[0][0]["weight"] is s.stem.weight
+    assert stem_passes[0][1] is ids and stem_passes[0][2] is None and stem_passes[0][3] is False
+    foreign = nn.Linear(64, 64, bias=False)
+    with pytest.raises(ValueError, match="does not belong to this ModelLoader's model"):
+        list(stream_slices(foreign, loader, ids))
 
     # Active adapter targeting offload_slices raises; zero-strength and allow_partial_targets pass.
     ad = Adapter(
@@ -208,6 +213,96 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
     loader.close()
     with pytest.raises(RuntimeError, match="closed"):
         list(stream_slices(s.layers[0].experts, loader, ids))
+
+
+def test_stream_slices_resident_fallback_and_meta_guard(tmp_path: Path) -> None:
+    """`stream_slices` serves resident/block-staged submodules when omitted from `offload_slices`."""
+    torch.manual_seed(3011)
+    ref = _HybridMoeModel(n_layers=2, num_experts=6, hidden=32, inter=32, vocab=8, dtype=torch.float32)
+    ckpt = tmp_path / "slice_resident_fallback.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    _, host = make_fake_host()
+
+    ids = torch.tensor([0, 3], dtype=torch.int32)
+    empty_ids = torch.empty((0,), dtype=torch.int32)
+    meta_ids = torch.empty((2,), dtype=torch.int32, device="meta")
+
+    def _new_meta_shell() -> _HybridMoeModel:
+        with torch.device("meta"):
+            return _HybridMoeModel(n_layers=2, num_experts=6, hidden=32, inter=32, vocab=8, dtype=torch.float32)
+
+    # 1. Calibration pattern: offload_blocks active, offload_slices=() so each staged block's
+    #    experts stay resident on device and allow in-place updates.
+    cal_shell = _new_meta_shell()
+    with ModelLoader(
+        cal_shell,
+        idx,
+        store=host,
+        device="cpu",
+        offload_blocks=(cal_shell.layers,),
+        offload_slices=(),
+        offload_tables=[layer.ple for layer in cal_shell.layers],
+        num_block_buffers=1,
+    ) as cal_loader:
+        cal_loader.load(max_vram_bytes=cal_loader.min_vram_bytes)
+        assert cal_loader.num_streamed_blocks == 2
+        # Unstaged block experts and always-offloaded table placeholders remain on `meta`:
+        # concrete ids (including empty) must fail fast instead of yielding meta views.
+        for bad_ids in (ids, empty_ids):
+            for mod, ldr in (
+                (cal_shell.layers[0].experts, cal_loader),
+                (cal_shell.layers[0].ple, cal_loader),
+                (cal_shell.layers[0].experts, None),
+            ):
+                with pytest.raises(RuntimeError, match="meta weight"):
+                    list(stream_slices(mod, ldr, bad_ids))
+
+        meta_pass = list(stream_slices(cal_shell.layers[0].experts, None, meta_ids))
+        assert len(meta_pass) == 1 and meta_pass[0][0]["gate_up"].device.type == "meta"
+
+        for layer_index, block in enumerate(stream_blocks(cal_shell.layers, cal_loader)):
+            passes = list(stream_slices(block.experts, cal_loader, ids, promote=False))
+            assert len(passes) == 1
+            views, out_ids, slot_map, accumulate = passes[0]
+            assert out_ids is ids and slot_map is None and accumulate is False
+            assert views["gate_up"] is block.experts.gate_up and views["down"] is block.experts.down
+            assert torch.equal(views["gate_up"], ref.layers[layer_index].experts.gate_up)
+            assert torch.equal(views["down"], ref.layers[layer_index].experts.down)
+
+        with use_block(cal_shell.layers[1], cal_loader):
+            replacement = torch.full_like(cal_shell.layers[1].experts.down, 2.5)
+            cal_shell.layers[1].experts.down = nn.Parameter(replacement, requires_grad=False)
+            views, out_ids, slot_map, accumulate = next(
+                iter(stream_slices(cal_shell.layers[1].experts, cal_loader, ids))
+            )
+            assert out_ids is ids and slot_map is None and accumulate is False
+            assert views["down"] is cal_shell.layers[1].experts.down and torch.equal(views["down"], replacement)
+
+        with pytest.raises(ValueError, match="does not belong to this ModelLoader's model"):
+            list(stream_slices(_MoeExperts(6, 32, 32, dtype=torch.float32), cal_loader, ids))
+
+    # 2. Partial offload_slices: layer 0 managed by SliceLoader, layer 1 resident fallback.
+    mix_shell = _new_meta_shell()
+    with ModelLoader(
+        mix_shell, idx, store=host, device="cpu", offload_slices=(mix_shell.layers[0].experts,)
+    ).load() as mix_loader:
+        v0 = next(iter(stream_slices(mix_shell.layers[0].experts, mix_loader, ids)))[0]
+        v1 = next(iter(stream_slices(mix_shell.layers[1].experts, mix_loader, ids)))[0]
+        assert torch.equal(v0["gate_up"], ref.layers[0].experts.gate_up)
+        assert v1["gate_up"] is mix_shell.layers[1].experts.gate_up
+        assert torch.equal(v1["gate_up"], ref.layers[1].experts.gate_up)
+
+    # 3. ModelLoader(..., device="meta", offload_slices=()) accepts meta ids and rejects concrete ids.
+    meta_shell = _new_meta_shell()
+    with ModelLoader(meta_shell, idx, store=host, device="meta", offload_slices=()).load() as meta_loader:
+        views, out_ids, slot_map, accumulate = next(
+            iter(stream_slices(meta_shell.layers[0].experts, meta_loader, meta_ids))
+        )
+        assert out_ids is meta_ids and slot_map is None and accumulate is False
+        assert views["gate_up"].device.type == "meta"
+        with pytest.raises(ValueError, match="ids must be on meta"):
+            list(stream_slices(meta_shell.layers[0].experts, meta_loader, ids))
 
 
 def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
