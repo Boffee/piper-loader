@@ -290,8 +290,12 @@ def test_stream_slices_resident_fallback_and_meta_guard(tmp_path: Path) -> None:
         v0 = next(iter(stream_slices(mix_shell.layers[0].experts, mix_loader, ids)))[0]
         v1 = next(iter(stream_slices(mix_shell.layers[1].experts, mix_loader, ids)))[0]
         assert torch.equal(v0["gate_up"], ref.layers[0].experts.gate_up)
-        assert v1["gate_up"] is mix_shell.layers[1].experts.gate_up
-        assert torch.equal(v1["gate_up"], ref.layers[1].experts.gate_up)
+        assert v1["gate_up"] is mix_shell.layers[1].experts.gate_up and torch.equal(
+            v1["gate_up"], ref.layers[1].experts.gate_up
+        )
+        for bad_mod in (mix_shell, mix_shell.layers[0]):
+            with pytest.raises(ValueError, match="overlaps with an offload_slices entry"):
+                list(stream_slices(bad_mod, mix_loader, ids))
 
     # 3. ModelLoader(..., device="meta", offload_slices=()) accepts meta ids and rejects concrete ids.
     meta_shell = _new_meta_shell()
@@ -299,8 +303,12 @@ def test_stream_slices_resident_fallback_and_meta_guard(tmp_path: Path) -> None:
         views, out_ids, slot_map, accumulate = next(
             iter(stream_slices(meta_shell.layers[0].experts, meta_loader, meta_ids))
         )
-        assert out_ids is meta_ids and slot_map is None and accumulate is False
-        assert views["gate_up"].device.type == "meta"
+        assert (
+            out_ids is meta_ids
+            and slot_map is None
+            and accumulate is False
+            and views["gate_up"].device.type == "meta"
+        )
         with pytest.raises(ValueError, match="ids must be on meta"):
             list(stream_slices(meta_shell.layers[0].experts, meta_loader, ids))
 
@@ -588,6 +596,9 @@ def test_offload_slices_tied_aliases_scalar_fields_and_id_validation() -> None:
             assert set(v_tied) == {"w", "scale", "alias_w", "sub.nested_w"}
             assert v_tied["alias_w"] is v_tied["w"] and v_tied["sub.nested_w"] is v_tied["w"]
             assert set(v_plain) == {"w", "scale"} and v_tied["scale"].ndim == 1
+            for overlapping in (shell, shell["tied"].sub):
+                with pytest.raises(ValueError, match="overlaps with an offload_slices entry"):
+                    list(stream_slices(overlapping, ldr, ids_t))
             if dev == "cpu":
                 torch.testing.assert_close(v_tied["scale"], m_ref["tied"].scale)
                 assert len(list(stream_slices(shell["tied"], ldr, torch.empty((0,), dtype=torch.int32)))) == 1

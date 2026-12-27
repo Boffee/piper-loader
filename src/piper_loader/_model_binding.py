@@ -45,6 +45,7 @@ class BoundModel:
 
     slice_loaders: list[SliceLoader]
     slices_by_module_id: dict[int, SliceBinding]
+    slice_modules: frozenset[int]
     slice_parameter_names: set[str]
     table_loader: TableLoader | None
     table_parameter_names: set[str]
@@ -452,6 +453,7 @@ def bind_model(
         return BoundModel(
             slice_loaders=slice_loaders,
             slices_by_module_id=slices_by_module_id,
+            slice_modules=frozenset(slice_owner_map),
             slice_parameter_names=slice_parameter_names,
             table_loader=table_loader,
             table_parameter_names=table_parameter_names,
@@ -546,11 +548,20 @@ def normalize_module_targets(
 
 
 def collect_module_slice_views(
-    module: nn.Module, *, ids_device: torch.device
+    module: nn.Module,
+    *,
+    ids_device: torch.device,
+    slice_modules: frozenset[int] = frozenset(),
 ) -> Mapping[str, torch.Tensor]:
     raw = unwrap_module(module)
+    submodules = list(_iter_unwrapped_modules(raw))
+    if slice_modules and any(id(submodule) in slice_modules for _, submodule in submodules):
+        raise ValueError(
+            f"Module {type(raw).__name__} overlaps with an offload_slices entry; "
+            "pass the registered offload_slices module directly to stream_slices()."
+        )
     views: dict[str, torch.Tensor] = {}
-    for module_path, submodule in _iter_unwrapped_modules(raw):
+    for module_path, submodule in submodules:
         for pairs in (
             submodule.named_parameters(recurse=False, remove_duplicate=False),
             submodule.named_buffers(recurse=False, remove_duplicate=False),
