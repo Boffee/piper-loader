@@ -177,6 +177,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
         self._slice_loaders = bound.slice_loaders
         self._slices_by_module_id = bound.slices_by_module_id
+        self._slice_modules = bound.slice_modules
         self._slice_parameter_names = bound.slice_parameter_names
         self._table_loader = bound.table_loader
         self._table_parameter_names = bound.table_parameter_names
@@ -253,6 +254,17 @@ class ModelLoader[M: nn.Module = nn.Module]:
     def _require_open(self, operation: str) -> None:
         if self._closed:
             raise RuntimeError(f"ModelLoader is closed; cannot call {operation}().")
+
+    def _require_loaded(self, operation: str) -> None:
+        self._require_open(operation)
+        if not self._loaded:
+            raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+
+    def _require_known_module(self, module: nn.Module) -> None:
+        if id(module) not in self._known_model_modules:
+            raise ValueError(
+                f"Module {type(module).__name__} does not belong to this ModelLoader's model."
+            )
 
     def _require_idle(self, operation: str) -> None:
         for sub in self._sub_loaders:
@@ -555,9 +567,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         prefetch_modules: tuple[nn.Module, ...] = (),
         allow_capture_prefetch: bool = False,
     ) -> Generator[None]:
-        self._require_open("use_block")
-        if not self._loaded:
-            raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+        self._require_loaded("use_block")
         with self._blocks.streamer.enter_module(
             module,
             plan=self._adapter_plan,
@@ -604,9 +614,7 @@ def stream_blocks[T: nn.Module](
     if loader is None:
         yield from blocks
         return
-    loader._require_open("stream_blocks")
-    if not loader.is_loaded:
-        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    loader._require_loaded("stream_blocks")
     if not loader._blocks.is_offloaded:
         yield from blocks
         return
@@ -642,11 +650,15 @@ def stream_slices(
     *,
     promote: bool = True,
 ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-    """Yield `(views, ids, slot_map, accumulate)` passes for an `offload_slices` module.
+    """Yield `(views, ids, slot_map, accumulate)` passes for a slice module.
 
-    - `loader is None`: yields 1 pass over `module`'s live parameters/buffers with `slot_map=None`.
-    - All-VRAM resident: yields 1 pass with `(views, ids, None, False)` containing the module's
-      bound slice weights (including tied aliases; unbound buffers stay directly on `module`).
+    - `loader is None`, or a submodule of `loader.model` disjoint from `offload_slices` (e.g.,
+      resident or staged inside an active `offload_blocks` block): yields 1 pass over
+      `module`'s live parameters/buffers with `slot_map=None` (rejecting `meta` weights
+      when `ids` is on a concrete device).
+    - All-VRAM `offload_slices`: yields 1 pass with `(views, ids, None, False)` containing the
+      module's bound slice weights (including tied aliases; unbound buffers stay directly on
+      `module`).
     - Offloaded & `ids.numel() <= max_active_slices` (decode): 1 pass via `cache_plan_fetch_` +
       `HostMailbox` + `cache_exchange_slabs_`, yielding `(views, slot_ids, None, False)`.
     - Offloaded & `ids.numel() > max_active_slices` (prefill / large batch): `cache_plan_waves_` +
@@ -656,17 +668,18 @@ def stream_slices(
     require_bool(promote, "promote")
     if loader is None:
         validate_id_tensor(ids, None, "ids")
-        yield collect_module_slice_views(module), ids, None, False
-        return
-    loader._require_open("stream_slices")
-    if not loader.is_loaded:
-        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
-    validate_id_tensor(ids, loader.device, "ids")
-    raw = unwrap_module(module)
-    binding = loader._slices_by_module_id.get(id(raw))
-    if binding is None:
-        raise ValueError(f"Module {type(raw).__name__} is not registered in offload_slices.")
-    yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
+        slice_modules: frozenset[int] = frozenset()
+    else:
+        loader._require_loaded("stream_slices")
+        validate_id_tensor(ids, loader.device, "ids")
+        raw = unwrap_module(module)
+        if (binding := loader._slices_by_module_id.get(id(raw))) is not None:
+            yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
+            return
+        loader._require_known_module(raw)
+        slice_modules = loader._slice_modules
+    views = collect_module_slice_views(module, ids_device=ids.device, slice_modules=slice_modules)
+    yield views, ids, None, False
 
 
 def _resolve_table_target(
@@ -678,10 +691,7 @@ def _resolve_table_target(
         and (entry := loader._table_loader.get_entry(raw)) is not None
     ):
         return entry, raw
-    if id(raw) not in loader._known_model_modules:
-        raise ValueError(
-            f"Module {type(raw).__name__} does not belong to this ModelLoader's model."
-        )
+    loader._require_known_module(raw)
     return None, raw
 
 
@@ -710,9 +720,7 @@ def stream_rows(
         for module in module_list:
             yield evaluate_standalone_table_module(unwrap_module(module), ids)
         return
-    loader._require_open("stream_rows")
-    if not loader.is_loaded:
-        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    loader._require_loaded("stream_rows")
     if not module_list:
         return
 
@@ -737,9 +745,7 @@ def _resolve_single_table(
     validate_table_ids(ids)
     if loader is None:
         return unwrap_module(table)
-    loader._require_open(operation)
-    if not loader.is_loaded:
-        raise RuntimeError("ModelLoader is not loaded; call load() before running forward.")
+    loader._require_loaded(operation)
     entry, raw = _resolve_table_target(loader, table)
     if entry is None:
         return raw
