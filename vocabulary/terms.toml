@@ -97,7 +97,7 @@ state = "Mutable runtime state or exclusive KV/recurrent cache state (`StateCach
 stats = "Snapshot telemetry counters and gauges (`HostStoreStats`, `TableStats`, `snapshot_stats`)."
 status = "Capture, mailbox, or worker health state (`validate_status`, `STREAM_CAPTURE_STATUS_NONE`, `MAILBOX_OFFSET_STATUS`)."
 step = "Discrete cache/unregister plan step or lifecycle boundary (`CacheStep`, `UnregisterStep`)."
-tag = "Numeric identifier tagging a mailbox slot or stream role (`compute_tag`, `copy_tag`, `MAILBOX_OFFSET_TAG`)."
+tag = "Numeric identifier tagging a mailbox target (`tag`, `MAILBOX_OFFSET_TAG`)."
 task = "Unit of work queued on a worker pool (`MissTask`, `ErasedTaskCallback`)."
 ticket = "Monotonic GPU completion token tracking an async H2D DMA lifetime (`record_ticket`, `synchronize_ticket`)."
 

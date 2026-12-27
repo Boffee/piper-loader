@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -87,6 +88,44 @@ def require_finite_float(
     if min_value is not None and not (parsed >= min_value):
         raise ValueError(f"{name} must be >= {min_value}; got {value!r}.")
     return parsed
+
+
+def with_error_suppressed(active: bool) -> contextlib.AbstractContextManager[object]:
+    """Suppress exceptions during rollback/cleanup when an outer exception is already active."""
+    return contextlib.suppress(BaseException) if active else contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def enter_prefetch_scope[T](
+    resolve: Callable[[], T],
+    *,
+    label: str,
+    take_label: str,
+    on_finish: Callable[[bool], None] | None = None,
+) -> Generator[Callable[[], T]]:
+    """Yield a one-shot `take_*()` callable with deterministic exit cleanup."""
+    taken = False
+    finished = False
+
+    def _take() -> T:
+        nonlocal taken
+        if taken:
+            raise RuntimeError(f"{label} result has already been taken.")
+        if finished:
+            raise RuntimeError(f"Cannot call {take_label} after exiting {label}.")
+        taken = True
+        return resolve()
+
+    exception_active = False
+    try:
+        yield _take
+    except BaseException:
+        exception_active = True
+        raise
+    finally:
+        finished = True
+        if on_finish is not None:
+            on_finish(exception_active)
 
 
 def run_best_effort(steps: Iterable[Callable[[], object]]) -> None:

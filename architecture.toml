@@ -108,6 +108,7 @@ deps = [
 paths = [
     "src/piper_loader/_slices.py",
     "src/piper_loader/_slice_layout.py",
+    "src/piper_loader/_slice_rebalance.py",
     "src/piper_loader/_slice_runtime.py",
 ]
 layer = "python_engines"

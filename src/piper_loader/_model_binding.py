@@ -507,6 +507,42 @@ def plan_vram_budget(
     return num_resident_blocks, slice_plans
 
 
+def plan_rebalance_loaders(
+    blocks: BlockLoader,
+    slice_loaders: Sequence[SliceLoader],
+    table_loader: TableLoader | None,
+    max_vram_bytes: int,
+) -> list[tuple[SliceLoader, tuple[int, ...], list[int]]]:
+    """Compute per-pool mixed-bitrate rebalance plans sharing available VRAM slack."""
+    blocks_used = blocks.compute_vram_bytes(blocks.num_resident_blocks)
+    tables_used = 0 if table_loader is None else table_loader.min_vram_bytes
+    total_slice_budget = max_vram_bytes - blocks_used - tables_used
+    current_used = [
+        loader.compute_vram_bytes(loader.current_tier_num_resident) for loader in slice_loaders
+    ]
+    reserved = [
+        max(used, loader.min_vram_bytes)
+        for used, loader in zip(current_used, slice_loaders, strict=True)
+    ]
+    if sum(reserved) > total_slice_budget:
+        reserved = list(current_used)
+    slack = max(0, total_slice_budget - sum(reserved))
+
+    plans: list[tuple[SliceLoader, tuple[int, ...], list[int]]] = []
+    for loader, reservation in zip(slice_loaders, reserved, strict=True):
+        if not loader.can_rebalance:
+            continue
+        loader_budget = min(reservation + slack, loader.full_vram_bytes - 1)
+        planned = loader.plan_rebalance(loader_budget)
+        if planned is None:
+            continue
+        new_resident, resident_slices = planned
+        new_reservation = max(loader.compute_vram_bytes(new_resident), loader.min_vram_bytes)
+        slack = max(0, slack - (new_reservation - reservation))
+        plans.append((loader, new_resident, resident_slices))
+    return plans
+
+
 def normalize_module_targets(
     raw: nn.Module | nn.ModuleList | Sequence[nn.Module] | None,
     *,

@@ -16,9 +16,11 @@ from . import _core
 from ._packing import (
     ParameterTarget,
     align_up,
+    enter_prefetch_scope,
     require_nonnegative_int,
     run_best_effort,
     set_targets,
+    with_error_suppressed,
 )
 from ._staging import (
     EntryGuard,
@@ -42,9 +44,7 @@ from ._table_ops import (
     prepare_ids_for_mailbox,
     stage_table_batch,
     stream_rows_cpu_fallback,
-    suppress_if,
     validate_table_ids,
-    yield_one_shot_rows,
 )
 from .checkpoint import FileTensor, QuantizedWeightSpec
 from .host_store import HostStore
@@ -58,7 +58,6 @@ __all__ = [
     "TableStats",
     "evaluate_standalone_table_module",
     "validate_table_ids",
-    "yield_one_shot_rows",
 ]
 
 
@@ -565,14 +564,14 @@ class TableLoader:
                 with (
                     torch.inference_mode(False),
                     enter_device_context(self.device),
-                    suppress_if(exception_active),
+                    with_error_suppressed(exception_active),
                     stream_context,
                 ):
                     pending_complete()
         finally:
             try:
                 if not scope.capturing and scope.compute_stream is not None:
-                    with enter_device_context(self.device), suppress_if(exception_active):
+                    with enter_device_context(self.device), with_error_suppressed(exception_active):
                         if self._eager_done_event is None:
                             self._eager_done_event = torch.cuda.Event(enable_timing=False)
                         self._eager_done_event.record(scope.compute_stream)
@@ -733,7 +732,9 @@ class TableLoader:
                 )
             finally:
                 self._release_active()
-            with yield_one_shot_rows(lambda: ready) as take:
+            with enter_prefetch_scope(
+                lambda: ready, label="prefetch_rows()", take_label="take_rows()"
+            ) as take:
                 yield take
             return
 
@@ -778,5 +779,7 @@ class TableLoader:
             finally:
                 _finalize(sys.exc_info()[0] is not None)
 
-        with yield_one_shot_rows(_resolve, on_exit=_finalize) as take:
+        with enter_prefetch_scope(
+            _resolve, label="prefetch_rows()", take_label="take_rows()", on_finish=_finalize
+        ) as take:
             yield take

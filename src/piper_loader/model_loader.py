@@ -19,23 +19,24 @@ from ._model_binding import (
     bind_model,
     collect_module_slice_views,
     normalize_module_targets,
+    plan_rebalance_loaders,
     plan_vram_budget,
 )
 from ._packing import (
+    enter_prefetch_scope,
     require_bool,
     require_nonnegative_int,
     require_positive_int,
     run_best_effort,
     validate_id_tensor,
 )
-from ._slices import SliceLoader, validate_resident_slices
+from ._slices import SliceBinding, validate_resident_slices
 from ._tables import (
     TableEntry,
     TableLoader,
     TableStats,
     evaluate_standalone_table_module,
     validate_table_ids,
-    yield_one_shot_rows,
 )
 from .adapters import Adapter, AdapterStrength
 from .host_store import HostStore, resolve_device
@@ -49,6 +50,7 @@ __all__ = [
     "WeightMapping",
     "lookup_rows",
     "prefetch_rows",
+    "prefetch_slices",
     "stream_blocks",
     "stream_rows",
     "stream_slices",
@@ -89,38 +91,22 @@ class _SubLoader(Protocol):
 class ModelLoader[M: nn.Module = nn.Module]:
     """Module-first weight loader with hybrid VRAM residency, `max_vram_bytes`, and `unload()`.
 
-    Walks `model.named_modules()` once at construction to bind only keys present
-    in `weights` (plus `{key: None}` for adapter-materialized `meta` placeholders) with
-    zero hidden `nn.Module` hooks or `ContextVar` state:
+    Walks `model.named_modules()` once at construction to bind keys in `weights` (plus `{key: None}`
+    adapter placeholders) with zero hidden `nn.Module` hooks or `ContextVar` state:
 
-    - Parameters/buffers outside `offload_blocks`, `offload_slices`, and
-      `offload_tables` stay resident while loaded.
-    - Offloaded blocks stay resident in order up to `max_vram_bytes` and stream only
-      the overflow through reusable per-layout ping-pong GPU buffers via
-      :func:`stream_blocks` and :func:`use_block` (including CUDA/HIP Graph
-      capture via `HostMailbox`).
-    - Modules in `offload_slices` auto-group by layout into GPU-indexed EWMA
-      slice loaders (auto-excluded from enclosing `offload_blocks`) backed by
-      `HostStore` + `HostMailbox` + `SlotDirectory`, accessed via
-      :func:`stream_slices`. `resident_slices` specifies slice indices kept
-      permanently resident in VRAM.
-    - Modules in `offload_tables` bind a unified table loader (auto-excluded
-      from enclosing `offload_blocks`) that always streams rows from shared
-      `S3FifoRowCache` / Direct NVMe via single-stream `HostMailbox` regardless of
-      `max_vram_bytes`, accessed via :func:`stream_rows`, :func:`lookup_rows`, and
-      :func:`prefetch_rows` (omit a table from `offload_tables` to keep it resident
-      in VRAM).
-    - `load(max_vram_bytes=None)` keeps all non-table weights (including
-      `offload_blocks` and `offload_slices`) resident on `device` while keeping
-      `offload_tables` offloaded (100% CUDA/HIP Graph safe).
-    - `unload()` frees all GPU weight buffers, releases idle table staging/VRAM,
-      and restores `meta` placeholders while keeping registered records warm in
-      `HostStore` RAM.
-    - `close()` (also invoked on `with` exit) unloads GPU buffers, closes
-      `offload_tables`, and unregisters private CPU entry IDs.
-    - Each `ModelLoader` owns one `nn.Module` instance; for single-process
-      multi-GPU execution, create one `ModelLoader` per GPU replica sharing one
-      :class:`HostStore`.
+    - Unpartitioned parameters/buffers stay resident while loaded.
+    - `offload_blocks`: stays resident in order up to `max_vram_bytes`, streaming overflow via
+      :func:`stream_blocks` and :func:`use_block` (CUDA/HIP Graph safe via `HostMailbox`).
+    - `offload_slices`: auto-grouped GPU-indexed EWMA slice loaders (`HostStore` + `HostMailbox` +
+      `SlotDirectory`, auto-excluded from enclosing `offload_blocks`), accessed via
+      :func:`stream_slices` and :func:`prefetch_slices` (`resident_slices` stays VRAM-resident).
+    - `offload_tables`: unified always-offloaded row-table loader (`S3FifoRowCache` / Direct NVMe
+      + single-stream `HostMailbox`, auto-excluded from `offload_blocks`), accessed via
+      :func:`stream_rows`, :func:`lookup_rows`, and :func:`prefetch_rows`.
+    - `load(max_vram_bytes=None)` keeps non-table weights resident while keeping `offload_tables`
+      offloaded; `unload()` frees GPU state and restores `meta`; `close()` / `with` exit also
+      closes `offload_tables` and unregisters private CPU entries. Create one `ModelLoader` per
+      GPU replica sharing one :class:`HostStore`.
     """
 
     def __init__(  # noqa: PLR0913 - unified ModelLoader front-door configuration
@@ -417,34 +403,9 @@ class ModelLoader[M: nn.Module = nn.Module]:
             return False
 
         self._drain_gpu()
-
-        blocks_used = self._blocks.compute_vram_bytes(self._blocks.num_resident_blocks)
-        tables_used = 0 if self._table_loader is None else self._table_loader.min_vram_bytes
-        total_slice_budget = self._max_vram_bytes - blocks_used - tables_used
-        current_used = [
-            loader.compute_vram_bytes(loader.current_tier_num_resident)
-            for loader in self._slice_loaders
-        ]
-        reserved = [
-            max(used, loader.min_vram_bytes)
-            for used, loader in zip(current_used, self._slice_loaders, strict=True)
-        ]
-        if sum(reserved) > total_slice_budget:
-            reserved = list(current_used)
-        slack = max(0, total_slice_budget - sum(reserved))
-
-        plans: list[tuple[SliceLoader, tuple[int, ...], list[int]]] = []
-        for loader, reservation in zip(self._slice_loaders, reserved, strict=True):
-            if not loader.can_rebalance:
-                continue
-            loader_budget = min(reservation + slack, loader.full_vram_bytes - 1)
-            planned = loader.plan_rebalance(loader_budget)
-            if planned is None:
-                continue
-            new_resident, resident_slices = planned
-            new_reservation = max(loader.compute_vram_bytes(new_resident), loader.min_vram_bytes)
-            slack = max(0, slack - (new_reservation - reservation))
-            plans.append((loader, new_resident, resident_slices))
+        plans = plan_rebalance_loaders(
+            self._blocks, self._slice_loaders, self._table_loader, self._max_vram_bytes
+        )
         if not plans:
             return False
 
@@ -643,6 +604,29 @@ def stream_blocks[T: nn.Module](
         loader._blocks.streamer.exit_stream_scope(exception_active=exception_active)
 
 
+def _resolve_slice_target(
+    module: nn.Module,
+    loader: ModelLoader | None,
+    ids: torch.Tensor,
+    *,
+    promote: bool,
+    operation: str,
+) -> tuple[SliceBinding, None] | tuple[None, Mapping[str, torch.Tensor]]:
+    require_bool(promote, "promote")
+    if loader is None:
+        validate_id_tensor(ids, None, "ids")
+        slice_modules: frozenset[int] = frozenset()
+    else:
+        loader._require_loaded(operation)
+        validate_id_tensor(ids, loader.device, "ids")
+        raw = unwrap_module(module)
+        if (binding := loader._slices_by_module_id.get(id(raw))) is not None:
+            return binding, None
+        loader._require_known_module(raw)
+        slice_modules = loader._slice_modules
+    return None, collect_module_slice_views(module, ids_device=ids.device, slice_modules=slice_modules)
+
+
 def stream_slices(
     module: nn.Module,
     loader: ModelLoader | None,
@@ -652,34 +636,56 @@ def stream_slices(
 ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
     """Yield `(views, ids, slot_map, accumulate)` passes for a slice module.
 
-    - `loader is None`, or a submodule of `loader.model` disjoint from `offload_slices` (e.g.,
-      resident or staged inside an active `offload_blocks` block): yields 1 pass over
-      `module`'s live parameters/buffers with `slot_map=None` (rejecting `meta` weights
-      when `ids` is on a concrete device).
-    - All-VRAM `offload_slices`: yields 1 pass with `(views, ids, None, False)` containing the
-      module's bound slice weights (including tied aliases; unbound buffers stay directly on
-      `module`).
+    - `loader is None`, resident/block-staged own submodules disjoint from `offload_slices`, or
+      all-VRAM `offload_slices`: yields 1 pass `(views, ids, None, False)` (rejecting `meta`
+      weights with concrete `ids`).
     - Offloaded & `ids.numel() <= max_active_slices` (decode): 1 pass via `cache_plan_fetch_` +
       `HostMailbox` + `cache_exchange_slabs_`, yielding `(views, slot_ids, None, False)`.
-    - Offloaded & `ids.numel() > max_active_slices` (prefill / large batch): `cache_plan_waves_` +
-      Pass 0 resident followed by transient waves (automatically double-buffered when even
-      `max_active_slices >= 2`), CUDA/HIP Graph safe.
+    - Offloaded & `ids.numel() > max_active_slices` (prefill): `cache_plan_waves_` + resident
+      Pass 0 followed by transient waves (double-buffered when even `max_active_slices >= 2`).
     """
-    require_bool(promote, "promote")
-    if loader is None:
-        validate_id_tensor(ids, None, "ids")
-        slice_modules: frozenset[int] = frozenset()
-    else:
-        loader._require_loaded("stream_slices")
-        validate_id_tensor(ids, loader.device, "ids")
-        raw = unwrap_module(module)
-        if (binding := loader._slices_by_module_id.get(id(raw))) is not None:
-            yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
-            return
-        loader._require_known_module(raw)
-        slice_modules = loader._slice_modules
-    views = collect_module_slice_views(module, ids_device=ids.device, slice_modules=slice_modules)
-    yield views, ids, None, False
+    binding, views = _resolve_slice_target(
+        module, loader, ids, promote=promote, operation="stream_slices"
+    )
+    if binding is None:
+        assert views is not None
+        yield views, ids, None, False
+        return
+    yield from binding.loader.stream_slices(binding.span, ids, promote=promote)
+
+
+@contextlib.contextmanager
+def prefetch_slices(
+    module: nn.Module,
+    loader: ModelLoader | None,
+    ids: torch.Tensor,
+    *,
+    promote: bool = True,
+) -> Generator[
+    Callable[[], Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]]
+]:
+    """Start an offloaded slice fetch early and yield a one-shot `take_slices()` callable.
+
+    Overlaps offloaded decode (`ids.numel() <= max_active_slices`) behind intervening GPU compute
+    (CUDA: background copy stream overlapping both host prep and PCIe H2D copy; ROCm/HIP & `meta`:
+    single-stream non-blocking `HostMailbox` submit/complete), stays CUDA/HIP Graph safe with zero
+    extra VRAM, defers wave/prefill (`ids.numel() > max_active_slices`) to `take_slices()`, and
+    deterministically completes any unconsumed submission on early or exception exit.
+    """
+    binding, views = _resolve_slice_target(
+        module, loader, ids, promote=promote, operation="prefetch_slices"
+    )
+    if binding is None:
+        assert views is not None
+        with enter_prefetch_scope(
+            lambda: iter(((views, ids, None, False),)),
+            label="prefetch_slices()",
+            take_label="take_slices()",
+        ) as take:
+            yield take
+        return
+    with binding.loader.prefetch_slices(binding.span, ids, promote=promote) as take:
+        yield take
 
 
 def _resolve_table_target(
@@ -702,17 +708,10 @@ def stream_rows(
 ) -> Iterator[torch.Tensor]:
     """Yield materialized row lookups for `tables` in order, pipelining offloaded tables.
 
-    Works identically across GPU-resident and disk/RAM-offloaded tables, dense and quantized
-    (`ConvRotInt8Tensor` / `ConvRotTrellisTensor`) tables, eager prefill, and monolithic
-    CUDA/HIP Graph capture (`HostMailbox`):
-
-    - `loader is None` or resident tables outside `offload_tables`: evaluates each module's
-      weight directly on `ids`.
-    - `offload_tables`: always streams from disk/RAM, overlapping the next table batch
-      on the caller's single compute stream via non-blocking `HostMailbox` submit/complete
-      (captured `dequantize()` inside CUDA/HIP Graphs) and yielding plain floating-point/dense
-      tensors (dense yielded tensors view reusable staging buffers valid for the current
-      iteration; clone if retaining across iterations).
+    - `loader is None` or resident tables outside `offload_tables`: evaluates each module directly.
+    - `offload_tables`: streams from disk/RAM on the caller's single compute stream via
+      non-blocking `HostMailbox` submit/complete (CUDA/HIP Graph safe, dense or quantized). Dense
+      yielded tensors view reusable staging buffers valid for the current iteration.
     """
     module_list = list(tables)
     validate_table_ids(ids)
@@ -773,21 +772,17 @@ def prefetch_rows(
 ) -> Generator[Callable[[], torch.Tensor]]:
     """Submit a single-stream non-blocking row lookup and yield a one-shot `take_rows()` callable.
 
-    Overlaps host CPU/NVMe `RowStore` lookup behind intervening GPU compute on the caller's
-    single compute stream (zero side streams, zero cross-stream events — safe inside monolithic
-    CUDA/HIP Graphs on both NVIDIA and AMD RDNA4):
-
-    - `loader is None` or resident tables outside `offload_tables`: evaluates `table` directly
-      and yields a one-shot callable returning the result.
-    - `offload_tables`: rings the `HostMailbox` doorbell on `__enter__` (falling back cleanly to
-      single-stream blocking transfer when `ids.numel()` exceeds the mailbox capacity), completes
-      into an owned tensor and releases the active-stream lock when `take_rows()` is called, and
-      deterministically completes any unconsumed submission on early or exception exit.
+    Overlaps host CPU/NVMe `RowStore` lookup behind intervening GPU compute on the caller's single
+    compute stream (CUDA/HIP Graph safe on NVIDIA and AMD RDNA4; falls back cleanly to blocking
+    transfer above mailbox capacity or direct evaluation when resident), returning an owned tensor
+    on `take_rows()` and deterministically completing any unconsumed submission on exit.
     """
     target = _resolve_single_table(table, loader, ids, "prefetch_rows")
     if isinstance(target, nn.Module):
         ready = evaluate_standalone_table_module(target, ids)
-        with yield_one_shot_rows(lambda: ready) as take:
+        with enter_prefetch_scope(
+            lambda: ready, label="prefetch_rows()", take_label="take_rows()"
+        ) as take:
             yield take
         return
     with target[0].prefetch_rows(target[1], ids) as take_rows:

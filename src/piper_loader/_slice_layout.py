@@ -123,10 +123,6 @@ class SliceBudgetConfig:
         return len(self.tiers) > 1 or any(tier.always_resident for tier in self.tiers)
 
     @property
-    def has_copy_mailbox(self) -> bool:
-        return self.max_active >= 2 and self.max_active % 2 == 0
-
-    @property
     def rebalanceable_tier_indices(self) -> tuple[int, ...]:
         return tuple(
             index
