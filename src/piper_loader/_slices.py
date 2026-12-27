@@ -5,20 +5,22 @@ from __future__ import annotations
 import contextlib
 import itertools
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
-from piper_kernels.cache import SlotDirectory, cache_plan_fetch_
+from piper_kernels.cache import SlotDirectory
 from torch import nn
 
 from ._packing import (
     compute_allocated_device_bytes,
+    enter_prefetch_scope,
     require_positive_int,
     run_best_effort,
     set_targets,
     synchronize_if_live_cuda,
+    with_error_suppressed,
 )
 from ._slice_layout import (
     DEFAULT_TIER_TOLERANCE,
@@ -38,12 +40,14 @@ from ._slice_layout import (
     validate_resident_slices,
     validate_slice_module,
 )
+from ._slice_rebalance import plan_tier_rebalance
 from ._slice_runtime import (
     LoadedSliceState,
+    OffloadRuntime,
+    SlicePass,
     SliceStorageIds,
     WaveStreams,
     open_offload_runtime,
-    plan_tier_rebalance,
 )
 from ._staging import (
     EntryGuard,
@@ -54,14 +58,13 @@ from ._staging import (
 )
 from .host_store import HostStore
 
-_DEFAULT_MAX_PROMOTE = 2
 _DEFAULT_DECAY = 0.99
-_DEFAULT_HYSTERESIS = 1.05
 
 __all__ = [
     "SliceBinding",
     "SliceEntry",
     "SliceLoader",
+    "SlicePass",
     "build_slice_loaders",
     "plan_loader_budgets",
     "validate_resident_slices",
@@ -75,13 +78,7 @@ class SliceBinding:
 
 
 def _compute_mailbox_control_vram_bytes(num_offset_tables: int, max_active: int) -> int:
-    num_slabs = 1 + num_offset_tables
-    total = compute_mailbox_vram_bytes(compute_mailbox_max_entries(max_active), num_slabs)
-    if max_active >= 2 and max_active % 2 == 0:
-        total += compute_mailbox_vram_bytes(
-            compute_mailbox_max_entries(max_active // 2), num_slabs
-        )
-    return total
+    return compute_mailbox_vram_bytes(compute_mailbox_max_entries(max_active), 1 + num_offset_tables)
 
 
 class SliceLoader:
@@ -119,6 +116,8 @@ class SliceLoader:
         self._state: LoadedSliceState | None = None
         self._stream_lock = threading.Lock()
         self._closed = self._in_stream = False
+        self._active_label = "stream_slices()"
+        self._eager_stream: int | None = None
         try:
             for entry in validated:
                 fixed_entry_id = store._register_packed_record(
@@ -184,7 +183,8 @@ class SliceLoader:
 
     @property
     def active_stream_label(self) -> str:
-        return "stream_slices()"
+        with self._stream_lock:
+            return self._active_label
 
     def validate_offload_device(self) -> None:
         if self.device.type not in ("cuda", "meta"):
@@ -427,8 +427,7 @@ class SliceLoader:
                         directory.item_tier,
                     )
                 )
-                + runtime.compute_mailbox.vram_bytes
-                + (0 if runtime.copy_mailbox is None else runtime.copy_mailbox.vram_bytes)
+                + runtime.mailbox.vram_bytes
             )
         except BaseException:
             with contextlib.suppress(BaseException):
@@ -506,6 +505,7 @@ class SliceLoader:
 
         def _reset_state() -> None:
             self._state = None
+            self._eager_stream = None
             self._restore_meta()
             if cool and not self._closed and self.device.type != "meta":
                 self.store._cool_entries(self.collect_all_entry_ids())
@@ -549,49 +549,128 @@ class SliceLoader:
             {**base, **{alias: base[canonical] for alias, canonical in span.aliases}}
         )
 
-    def stream_slices(
-        self, span: SliceModuleSpan, ids: torch.Tensor, *, promote: bool = True
-    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-        state = self._state
-        assert state is not None
+    def _acquire_stream(self, label: str) -> None:
         with self._stream_lock:
             if self._in_stream:
-                raise RuntimeError("Cannot nest stream_slices() on the same offload_slices loader.")
+                raise RuntimeError(f"Cannot nest {label} while {self._active_label} is active.")
             self._in_stream = True
+            self._active_label = label
+
+    def _release_stream(self) -> None:
+        with self._stream_lock:
+            self._in_stream = False
+
+    def _detect_capturing(self) -> bool:
+        if self.device.type != "cuda":
+            return False
+        with enter_device_context(self.device):
+            return self.store.runtime.is_stream_capturing(get_current_stream_handle(self.device))
+
+    def _enter_eager_stream(self, *, capturing: bool) -> torch.cuda.Stream | None:
+        if self.device.type != "cuda":
+            return None
+        stream = torch.cuda.current_stream(self.device)
+        if (
+            not capturing
+            and self._streams is not None
+            and self._eager_stream is not None
+            and self._eager_stream != int(stream.cuda_stream)
+        ):
+            with enter_device_context(self.device):
+                stream.wait_event(self._streams.eager_done)
+        return stream
+
+    def _finish_eager_stream(
+        self,
+        entering_stream: torch.cuda.Stream | None,
+        *,
+        capturing: bool,
+        exception_active: bool,
+    ) -> None:
+        if not capturing and entering_stream is not None and self._streams is not None:
+            with enter_device_context(self.device), with_error_suppressed(exception_active):
+                self._streams.eager_done.record(entering_stream)
+                self._eager_stream = int(entering_stream.cuda_stream)
+
+    @contextlib.contextmanager
+    def _open_stream_scope(
+        self, label: str, span: SliceModuleSpan
+    ) -> Generator[
+        tuple[Mapping[str, torch.Tensor], OffloadRuntime | None, bool, torch.cuda.Stream | None]
+    ]:
+        state = self._state
+        assert state is not None
+        self._acquire_stream(label)
+        capturing = False
+        entering_stream: torch.cuda.Stream | None = None
+        exception_active = False
         try:
             views = self.get_views(span)
-            if state.offload is None:
+            runtime = state.offload
+            if runtime is not None:
+                capturing = self._detect_capturing()
+                entering_stream = self._enter_eager_stream(capturing=capturing)
+            yield views, runtime, capturing, entering_stream
+        except BaseException:
+            exception_active = True
+            raise
+        finally:
+            try:
+                self._finish_eager_stream(
+                    entering_stream, capturing=capturing, exception_active=exception_active
+                )
+            finally:
+                self._release_stream()
+
+    def stream_slices(
+        self, span: SliceModuleSpan, ids: torch.Tensor, *, promote: bool = True
+    ) -> Iterator[SlicePass]:
+        with self._open_stream_scope("stream_slices()", span) as (views, runtime, capturing, _):
+            if runtime is None:
                 yield views, ids, None, False
                 return
-            runtime = state.offload
             if ids.numel() <= self._budget.max_active:
-                plan = cache_plan_fetch_(
-                    ids,
-                    runtime.directory,
-                    item_offset=span.slice_offset,
-                    item_count=span.num_slices,
-                    promote=promote,
-                    max_promote=_DEFAULT_MAX_PROMOTE,
-                    decay=self._decay,
-                    hysteresis=_DEFAULT_HYSTERESIS,
-                    out_fetch_items=runtime.fetch_slices_gpu,
-                    out_dst_slots=runtime.destination_slots_gpu,
-                    out_num_ops=runtime.num_operations_gpu,
-                )
-                assert plan.slot_ids is not None
-                max_misses = min(int(ids.numel()), span.num_offloadable)
+                plan, max_misses = runtime.plan_decode(span, ids, promote=promote, decay=self._decay)
                 if max_misses > 0:
-                    runtime.stage_slices(
-                        runtime.compute_mailbox, runtime.compute_tag, plan, 0, max_misses, 0
-                    )
+                    runtime.stage_slices(plan, 0, max_misses, 0)
+                assert plan.slot_ids is not None
                 yield views, plan.slot_ids, None, False
                 return
             yield from runtime.stream_waves(
-                self.store, self._streams, span, views, ids, decay=self._decay
+                self._streams, span, views, ids, decay=self._decay, capturing=capturing
             )
-        finally:
-            with self._stream_lock:
-                self._in_stream = False
+
+    @contextlib.contextmanager
+    def prefetch_slices(
+        self, span: SliceModuleSpan, ids: torch.Tensor, *, promote: bool = True
+    ) -> Generator[Callable[[], Iterator[SlicePass]]]:
+        with self._open_stream_scope("prefetch_slices()", span) as (
+            views,
+            runtime,
+            capturing,
+            entering_stream,
+        ):
+            if runtime is None:
+                with enter_prefetch_scope(
+                    lambda: iter(((views, ids, None, False),)),
+                    label="prefetch_slices()",
+                    take_label="take_slices()",
+                ) as take:
+                    yield take
+                return
+            with runtime.run_offloaded_prefetch(
+                self.store,
+                self._streams,
+                span,
+                views,
+                ids,
+                max_active=self._budget.max_active,
+                promote=promote,
+                decay=self._decay,
+                capturing=capturing,
+                entering_stream=entering_stream,
+            ) as take:
+                yield take
 
 
 def build_slice_loaders(

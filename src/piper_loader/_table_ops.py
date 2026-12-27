@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -595,10 +594,6 @@ def prepare_ids_for_mailbox(
         ).contiguous()
 
 
-def suppress_if(active: bool) -> contextlib.AbstractContextManager[object]:
-    return contextlib.suppress(BaseException) if active else contextlib.nullcontext()
-
-
 def stage_table_batch(
     mailbox: MailboxHandle,
     batch: TableBatch,
@@ -665,34 +660,3 @@ def iter_batch_views(
         return
     for start in range(0, num_tables * num_rows, num_rows):
         yield tensor[start : start + num_rows].reshape(output_shape)
-
-
-@contextlib.contextmanager
-def yield_one_shot_rows(
-    resolve: Callable[[], torch.Tensor],
-    *,
-    on_exit: Callable[[bool], None] | None = None,
-) -> Generator[Callable[[], torch.Tensor]]:
-    """Yield a one-shot `take_rows()` callable with deterministic exit cleanup."""
-    taken = False
-    exited = False
-
-    def _take() -> torch.Tensor:
-        nonlocal taken
-        if taken:
-            raise RuntimeError("prefetch_rows() result has already been taken.")
-        if exited:
-            raise RuntimeError("Cannot call take_rows() after exiting prefetch_rows().")
-        taken = True
-        return resolve()
-
-    exception_active = False
-    try:
-        yield _take
-    except BaseException:
-        exception_active = True
-        raise
-    finally:
-        exited = True
-        if on_exit is not None:
-            on_exit(exception_active)

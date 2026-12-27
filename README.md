@@ -22,7 +22,7 @@ online LoRA hot-swapping for **Piper Engine**.
     `FILE_FLAG_NO_BUFFERING` reads streamed through sticky pre-pinned buffers.
 - **Two unified GPU memory primitives:**
   - `ModelLoader` + `stream_blocks()`, `use_block()`, `stream_slices()`,
-    `stream_rows()`, `lookup_rows()`, and `prefetch_rows()` — read-only
+    `prefetch_slices()`, `stream_rows()`, `lookup_rows()`, and `prefetch_rows()` — read-only
     `nn.Module` weight loader supporting resident weights, whole-block
     offloading (`offload_blocks`), GPU-indexed slice offloading
     (`offload_slices`) under `max_vram_bytes`, and always-offloaded row-table

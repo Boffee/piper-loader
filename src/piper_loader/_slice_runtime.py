@@ -1,30 +1,24 @@
-"""Internal offload runtime construction and wave-streaming execution for `SliceLoader`."""
+"""Internal offload runtime construction, decode prefetch, and wave streaming for `SliceLoader`."""
 
 from __future__ import annotations
 
 import contextlib
-import itertools
-import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 from piper_kernels.cache import (
     ExchangePlan,
+    PendingExchange,
     SlotDirectory,
     cache_build_wave_map_,
     cache_exchange_slabs_,
+    cache_plan_fetch_,
     cache_plan_waves_,
 )
 
-from ._packing import run_best_effort
-from ._slice_layout import (
-    SliceBudgetConfig,
-    SliceModuleSpan,
-    compute_offload_vram_bytes,
-    compute_tier_slot_vram_bytes,
-    fit_tier_surplus,
-)
+from ._packing import enter_prefetch_scope, with_error_suppressed
+from ._slice_layout import SliceBudgetConfig, SliceModuleSpan
 from ._staging import (
     EntryGuard,
     MailboxHandle,
@@ -34,8 +28,10 @@ from ._staging import (
 )
 from .host_store import HostStore
 
-_REBALANCE_MIN_MISS_REDUCTION = 0.05
-_REBALANCE_MIN_TRAFFIC_GAIN = 0.01
+_DEFAULT_MAX_PROMOTE = 2
+_DEFAULT_HYSTERESIS = 1.05
+
+SlicePass = tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]
 
 
 @dataclass(frozen=True)
@@ -44,6 +40,7 @@ class WaveStreams:
     plan_ready: torch.cuda.Event
     control_d2h: torch.cuda.Event
     copy_join: torch.cuda.Event
+    eager_done: torch.cuda.Event
     wave_ready: tuple[torch.cuda.Event, torch.cuda.Event]
     wave_done: tuple[torch.cuda.Event, torch.cuda.Event]
 
@@ -55,6 +52,7 @@ class WaveStreams:
         with torch.cuda.device(device):
             return cls(
                 torch.cuda.Stream(device=device),
+                _create_event(),
                 _create_event(),
                 _create_event(),
                 _create_event(),
@@ -84,42 +82,32 @@ class OffloadRuntime:
     num_operations_gpu: torch.Tensor
     num_operations_host: torch.Tensor
     wave_maps: tuple[torch.Tensor, torch.Tensor]
-    compute_mailbox: MailboxHandle
-    compute_tag: int
-    copy_mailbox: MailboxHandle | None
-    copy_tag: int
+    mailbox: MailboxHandle
+    tag: int
 
     def drain(self) -> None:
-        steps: list[Callable[[], None]] = []
-        if self.copy_mailbox is not None:
-            steps.append(self.copy_mailbox.drain)
-        steps.append(self.compute_mailbox.drain)
-        run_best_effort(steps)
+        self.mailbox.drain()
 
     def close(self) -> None:
-        close_steps: list[Callable[[], None]] = []
-        if self.copy_mailbox is not None:
-            close_steps.append(self.copy_mailbox.close)
-        close_steps.append(self.compute_mailbox.close)
-        run_best_effort(close_steps)
+        self.mailbox.close()
 
     def stage_slices(
         self,
-        mailbox: MailboxHandle,
-        tag: int,
         plan: ExchangePlan,
         range_start: int,
         range_end: int,
         destination_slot_base: int,
-    ) -> None:
+        *,
+        is_async: bool = False,
+    ) -> PendingExchange | None:
         if range_start >= range_end:
-            return
-        mailbox.validate_status()
-        if mailbox.mailbox is None:
-            return
-        cache_exchange_slabs_(
+            return None
+        self.mailbox.validate_status()
+        if self.mailbox.mailbox is None:
+            return None
+        return cache_exchange_slabs_(
             self.device_slabs,
-            mailbox.mailbox,
+            self.mailbox.mailbox,
             plan=plan,
             slot_offsets=self.slot_offsets,
             slot_bytes=self.slab_transfer_bytes,
@@ -127,13 +115,155 @@ class OffloadRuntime:
             slot_start=0 if plan.dst_slots is not None else destination_slot_base,
             slice_start=range_start,
             slice_len=range_end - range_start,
-            tag=tag,
+            tag=self.tag,
+            non_blocking=is_async,
         )
+
+    def plan_decode(
+        self,
+        span: SliceModuleSpan,
+        ids: torch.Tensor,
+        *,
+        promote: bool,
+        decay: float,
+    ) -> tuple[ExchangePlan, int]:
+        self.mailbox.validate_status()
+        plan = cache_plan_fetch_(
+            ids,
+            self.directory,
+            item_offset=span.slice_offset,
+            item_count=span.num_slices,
+            promote=promote,
+            max_promote=_DEFAULT_MAX_PROMOTE,
+            decay=decay,
+            hysteresis=_DEFAULT_HYSTERESIS,
+            out_fetch_items=self.fetch_slices_gpu,
+            out_dst_slots=self.destination_slots_gpu,
+            out_num_ops=self.num_operations_gpu,
+        )
+        assert plan.slot_ids is not None
+        return plan, min(int(ids.numel()), span.num_offloadable)
+
+    def _start_decode_prefetch(
+        self,
+        plan: ExchangePlan,
+        max_misses: int,
+        *,
+        entering_stream: torch.cuda.Stream | None,
+        streams: WaveStreams | None,
+        use_copy_stream: bool,
+    ) -> Callable[[], object] | None:
+        if max_misses <= 0:
+            return None
+        if use_copy_stream and streams is not None and entering_stream is not None:
+            copy_stream = streams.copy_stream
+            with enter_device_context(self.device):
+                streams.plan_ready.record(entering_stream)
+                copy_stream.wait_event(streams.plan_ready)
+                try:
+                    with torch.cuda.stream(copy_stream):
+                        self.stage_slices(plan, 0, max_misses, 0)
+                        streams.wave_ready[0].record(copy_stream)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        streams.copy_join.record(copy_stream)
+                        entering_stream.wait_event(streams.copy_join)
+                    raise
+            return lambda: entering_stream.wait_event(streams.wave_ready[0])
+        if max_misses <= self.mailbox.max_entries:
+            pending = self.stage_slices(plan, 0, max_misses, 0, is_async=True)
+            return None if pending is None else pending.complete_
+        return lambda: self.stage_slices(plan, 0, max_misses, 0)
+
+    @contextlib.contextmanager
+    def run_offloaded_prefetch(
+        self,
+        store: HostStore,
+        streams: WaveStreams | None,
+        span: SliceModuleSpan,
+        views: Mapping[str, torch.Tensor],
+        ids: torch.Tensor,
+        *,
+        max_active: int,
+        promote: bool,
+        decay: float,
+        capturing: bool,
+        entering_stream: torch.cuda.Stream | None,
+    ) -> Generator[Callable[[], Iterator[SlicePass]]]:
+        decode_slot_ids: torch.Tensor | None = None
+        pending_complete: Callable[[], object] | None = None
+        active_wave_generator: Generator[SlicePass] | None = None
+        if ids.numel() <= max_active:
+            plan, max_misses = self.plan_decode(span, ids, promote=promote, decay=decay)
+            assert plan.slot_ids is not None
+            decode_slot_ids = plan.slot_ids
+            use_copy_stream = store.runtime.backend == "cuda" and streams is not None
+            pending_complete = self._start_decode_prefetch(
+                plan,
+                max_misses,
+                entering_stream=entering_stream,
+                streams=streams,
+                use_copy_stream=use_copy_stream,
+            )
+
+        def _complete_pending(*, switch_stream: bool, exception_active: bool) -> None:
+            nonlocal pending_complete
+            complete, pending_complete = pending_complete, None
+            if complete is None:
+                return
+            stream_context = (
+                torch.cuda.stream(entering_stream)
+                if switch_stream and entering_stream is not None
+                else contextlib.nullcontext()
+            )
+            with (
+                torch.inference_mode(False),
+                enter_device_context(self.device),
+                with_error_suppressed(exception_active),
+                stream_context,
+            ):
+                complete()
+
+        def _resolve() -> Iterator[SlicePass]:
+            nonlocal active_wave_generator
+            if (
+                entering_stream is not None
+                and get_current_stream_handle(self.device) != int(entering_stream.cuda_stream)
+            ):
+                raise RuntimeError(
+                    "prefetch_slices() take_slices() must stay on the same CUDA/HIP stream that entered it."
+                )
+            if decode_slot_ids is not None:
+                _complete_pending(switch_stream=False, exception_active=False)
+                return iter(((views, decode_slot_ids, None, False),))
+            active_wave_generator = self.stream_waves(
+                streams, span, views, ids, decay=decay, capturing=capturing
+            )
+            return active_wave_generator
+
+        def _finalize(exception_active: bool) -> None:
+            if pending_complete is not None:
+                _complete_pending(switch_stream=True, exception_active=exception_active)
+            elif active_wave_generator is not None:
+                stream_context = (
+                    torch.cuda.stream(entering_stream)
+                    if entering_stream is not None
+                    else contextlib.nullcontext()
+                )
+                with (
+                    enter_device_context(self.device),
+                    with_error_suppressed(exception_active),
+                    stream_context,
+                ):
+                    active_wave_generator.close()
+
+        with enter_prefetch_scope(
+            _resolve, label="prefetch_slices()", take_label="take_slices()", on_finish=_finalize
+        ) as take:
+            yield take
 
     def _stage_wave(
         self,
-        mailbox: MailboxHandle,
-        tag: int,
         plan: ExchangePlan,
         wave: int,
         wave_buffer_index: int,
@@ -151,8 +281,6 @@ class OffloadRuntime:
         )
         wave_start = wave * wave_slots
         self.stage_slices(
-            mailbox,
-            tag,
             plan,
             wave_start,
             min(wave_start + wave_slots, max_misses),
@@ -185,7 +313,7 @@ class OffloadRuntime:
         capturing: bool,
         wave_slots: int,
         max_misses: int,
-    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+    ) -> Generator[SlicePass]:
         start, end = span.slice_offset, span.slice_offset + span.num_slices
         max_waves = (max_misses + wave_slots - 1) // wave_slots
         if not capturing and self.device.type == "cuda":
@@ -199,14 +327,7 @@ class OffloadRuntime:
         )
         for wave in range(num_waves):
             self._stage_wave(
-                self.compute_mailbox,
-                self.compute_tag,
-                plan,
-                wave,
-                0,
-                wave_slots=wave_slots,
-                max_misses=max_misses,
-                double_buffer=False,
+                plan, wave, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=False
             )
             yield views, ids, self.wave_maps[0][start:end], True
 
@@ -221,8 +342,7 @@ class OffloadRuntime:
         capturing: bool,
         wave_slots: int,
         max_misses: int,
-    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
-        assert self.copy_mailbox is not None
+    ) -> Generator[SlicePass]:
         start, end = span.slice_offset, span.slice_offset + span.num_slices
         max_waves = (max_misses + wave_slots - 1) // wave_slots
         compute_stream, copy_stream = torch.cuda.current_stream(self.device), streams.copy_stream
@@ -236,14 +356,7 @@ class OffloadRuntime:
                         self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
                     streams.control_d2h.record(copy_stream)
                 self._stage_wave(
-                    self.copy_mailbox,
-                    self.copy_tag,
-                    plan,
-                    0,
-                    0,
-                    wave_slots=wave_slots,
-                    max_misses=max_misses,
-                    double_buffer=True,
+                    plan, 0, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=True
                 )
                 streams.wave_ready[0].record(copy_stream)
 
@@ -260,8 +373,6 @@ class OffloadRuntime:
                         copy_stream.wait_event(streams.wave_done[next_index])
                     with torch.cuda.stream(copy_stream):
                         self._stage_wave(
-                            self.copy_mailbox,
-                            self.copy_tag,
                             plan,
                             wave + 1,
                             next_index,
@@ -276,23 +387,21 @@ class OffloadRuntime:
             exception_active = True
             raise
         finally:
-            try:
+            with enter_device_context(self.device), with_error_suppressed(exception_active):
                 streams.copy_join.record(copy_stream)
                 compute_stream.wait_event(streams.copy_join)
-            except BaseException:
-                if not exception_active:
-                    raise
 
     def stream_waves(
         self,
-        store: HostStore,
         streams: WaveStreams | None,
         span: SliceModuleSpan,
         views: Mapping[str, torch.Tensor],
         ids: torch.Tensor,
         *,
         decay: float,
-    ) -> Iterator[tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]]:
+        capturing: bool,
+    ) -> Generator[SlicePass]:
+        self.mailbox.validate_status()
         start, end = span.slice_offset, span.slice_offset + span.num_slices
         plan = cache_plan_waves_(
             ids,
@@ -310,16 +419,9 @@ class OffloadRuntime:
             return
 
         num_scratch = self.directory.num_scratch
-        use_double_buffer = (
-            streams is not None
-            and self.copy_mailbox is not None
-            and num_scratch >= 2
-            and num_scratch % 2 == 0
-        )
+        use_double_buffer = streams is not None and num_scratch >= 2 and num_scratch % 2 == 0
         wave_slots = num_scratch // 2 if use_double_buffer else num_scratch
-        with enter_device_context(self.device):
-            capturing = store.runtime.is_stream_capturing(get_current_stream_handle(self.device))
-        if not use_double_buffer or streams is None or self.copy_mailbox is None:
+        if not use_double_buffer or streams is None:
             yield from self._stream_waves_single(
                 streams,
                 plan,
@@ -405,7 +507,7 @@ def open_offload_runtime(
         )
 
     num_slabs = len(slab_transfer_bytes)
-    compute_mailbox = MailboxHandle(
+    mailbox = MailboxHandle(
         store,
         device,
         num_slots=2,
@@ -416,25 +518,8 @@ def open_offload_runtime(
         enable_evict=False,
         guard=guard,
     )
-    copy_mailbox: MailboxHandle | None = None
     try:
-        if config.has_copy_mailbox:
-            wave_slots = config.max_active // 2
-            copy_max_entries = compute_mailbox_max_entries(wave_slots)
-            copy_mailbox = MailboxHandle(
-                store,
-                device,
-                num_slots=2,
-                max_entries=copy_max_entries,
-                max_slabs=num_slabs,
-                max_slab_bytes=slab_transfer_bytes,
-                max_bounce_entries=min(wave_slots, copy_max_entries),
-                enable_evict=False,
-                guard=guard,
-            )
-
-        compute_tag = 0
-        copy_tag = 0
+        tag = 0
         first_offloaded = next(tier.slice_ids[0] for tier in offloaded_tiers if tier.slice_ids)
         all_entry_ids = [
             list(storage_ids.fixed_entry_ids),
@@ -462,20 +547,13 @@ def open_offload_runtime(
         ]
         if directory.item_tier is not None:
             keep_alive.append(directory.item_tier)
-        if compute_mailbox.stager is not None:
-            compute_tag = compute_mailbox.stager.register_indexed_entries(
-                all_entry_ids, list(slab_transfer_bytes), keep_alive
-            )
-        if copy_mailbox is not None and copy_mailbox.stager is not None:
-            copy_tag = copy_mailbox.stager.register_indexed_entries(
+        if mailbox.stager is not None:
+            tag = mailbox.stager.register_indexed_entries(
                 all_entry_ids, list(slab_transfer_bytes), keep_alive
             )
     except BaseException:
-        if copy_mailbox is not None:
-            with contextlib.suppress(BaseException):
-                copy_mailbox.close()
         with contextlib.suppress(BaseException):
-            compute_mailbox.close()
+            mailbox.close()
         raise
 
     return OffloadRuntime(
@@ -491,270 +569,6 @@ def open_offload_runtime(
         num_operations_gpu=num_operations_gpu,
         num_operations_host=num_operations_host,
         wave_maps=wave_maps,
-        compute_mailbox=compute_mailbox,
-        compute_tag=compute_tag,
-        copy_mailbox=copy_mailbox,
-        copy_tag=copy_tag,
+        mailbox=mailbox,
+        tag=tag,
     )
-
-
-def _build_candidate_full_subsets(rebalance_indices: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
-    """Proper subsets of rebalanceable tiers to saturate (unlocking variable scratch savings)."""
-    num_tiers = len(rebalance_indices)
-    if num_tiers <= 4:
-        return tuple(
-            combination
-            for subset_size in range(num_tiers)
-            for combination in itertools.combinations(rebalance_indices, subset_size)
-        )
-    return tuple(
-        dict.fromkeys(
-            (
-                (),
-                *(rebalance_indices[start:] for start in range(1, num_tiers)),
-                *((index,) for index in rebalance_indices),
-            )
-        )
-    )
-
-
-def _solve_greedy_linear(
-    allocated: dict[int, int],
-    remaining: int,
-    free_indices: Sequence[int],
-    limits: Mapping[int, int],
-    values: Mapping[int, list[float]],
-    slot_vram: Mapping[int, int],
-) -> int:
-    while True:
-        best_index, best_key = -1, (-1.0, -1.0, 0)
-        for index in free_indices:
-            resident = allocated[index]
-            if resident < limits[index] and (slot_cost := slot_vram[index]) <= remaining:
-                value = values[index][resident]
-                if (key := (value / slot_cost, value, -slot_cost)) > best_key:
-                    best_index, best_key = index, key
-        if best_index < 0:
-            return remaining
-        allocated[best_index] += 1
-        remaining -= slot_vram[best_index]
-
-
-def _solve_two_linear(
-    first_tier: int,
-    second_tier: int,
-    remaining: int,
-    limits: Mapping[int, int],
-    prefix_values: Mapping[int, list[float]],
-    slot_vram: Mapping[int, int],
-) -> tuple[dict[int, int], float, int]:
-    """Exact O(min(high0, high1)) optimum for two strictly-linear non-full tiers."""
-    first_cost, second_cost = slot_vram[first_tier], slot_vram[second_tier]
-    first_high = min(limits[first_tier], remaining // first_cost)
-    second_high = min(limits[second_tier], remaining // second_cost)
-    if first_high > second_high:
-        first_tier, second_tier = second_tier, first_tier
-        first_cost, second_cost = second_cost, first_cost
-        first_high, second_high = second_high, first_high
-    best_first, best_second, best_key = 0, 0, (-1.0, 0)
-    for first_resident in range(first_high + 1):
-        used_first = first_resident * first_cost
-        second_resident = min(second_high, (remaining - used_first) // second_cost)
-        key = (
-            prefix_values[first_tier][first_resident]
-            + prefix_values[second_tier][second_resident],
-            -(used_first + second_resident * second_cost),
-        )
-        if key > best_key:
-            best_first, best_second, best_key = first_resident, second_resident, key
-    return {first_tier: best_first, second_tier: best_second}, best_key[0], -best_key[1]
-
-
-def _solve_multi_linear(
-    free_indices: Sequence[int],
-    remaining: int,
-    limits: Mapping[int, int],
-    values: Mapping[int, list[float]],
-    prefix_values: Mapping[int, list[float]],
-    slot_vram: Mapping[int, int],
-) -> tuple[dict[int, int], float, int]:
-    """Pure-linear greedy plus single-tier Dantzig seeds for 3+ non-full tiers."""
-    best_allocated = dict.fromkeys(free_indices, 0)
-    best_key = (-1.0, 0)
-    seeds: list[tuple[int, int] | None] = [
-        None,
-        *(
-            (tier_index, min(limits[tier_index], remaining // slot_vram[tier_index]))
-            for tier_index in free_indices
-        ),
-    ]
-    for seed in seeds:
-        allocated = dict.fromkeys(free_indices, 0)
-        candidate_remaining = remaining
-        if seed is not None:
-            tier_index, seed_slots = seed
-            if seed_slots == 0:
-                continue
-            allocated[tier_index] = seed_slots
-            candidate_remaining -= seed_slots * slot_vram[tier_index]
-        candidate_remaining = _solve_greedy_linear(
-            allocated, candidate_remaining, free_indices, limits, values, slot_vram
-        )
-        key = (
-            sum(prefix_values[index][allocated[index]] for index in free_indices),
-            -(remaining - candidate_remaining),
-        )
-        if key > best_key:
-            best_allocated, best_key = allocated, key
-    return best_allocated, best_key[0], -best_key[1]
-
-
-def _solve_rebalance_regimes(
-    config: SliceBudgetConfig,
-    rebalance_indices: tuple[int, ...],
-    values: Mapping[int, list[float]],
-    prefix_values: Mapping[int, list[float]],
-    slot_vram: Mapping[int, int],
-    budget: int,
-) -> list[int]:
-    """Enumerate full-tier scratch-shrink regimes and solve each linear remainder."""
-    base = config.base_tier_num_resident
-    assert all(base[index] == 0 for index in rebalance_indices)
-    limits = {
-        index: min(config.tiers[index].num_slices - 1, sum(1 for value in values[index] if value > 0.0))
-        for index in rebalance_indices
-    }
-    best_resident = list(base)
-    best_key = (-1.0, 0)  # (saved_bytes, -total_cost)
-    for full_subset in _build_candidate_full_subsets(rebalance_indices):
-        candidate = list(base)
-        for index in full_subset:
-            candidate[index] = config.tiers[index].num_slices
-        base_cost = compute_offload_vram_bytes(config, candidate)
-        if base_cost > budget:
-            continue
-        remaining = budget - base_cost
-        free_indices = tuple(index for index in rebalance_indices if index not in full_subset)
-        if len(free_indices) == 1:
-            only = free_indices[0]
-            resident_slots = min(limits[only], remaining // slot_vram[only])
-            allocated = {only: resident_slots}
-            free_saved = prefix_values[only][resident_slots]
-            extra = resident_slots * slot_vram[only]
-        elif len(free_indices) == 2:
-            allocated, free_saved, extra = _solve_two_linear(
-                free_indices[0], free_indices[1], remaining, limits, prefix_values, slot_vram
-            )
-        else:
-            allocated, free_saved, extra = _solve_multi_linear(
-                free_indices, remaining, limits, values, prefix_values, slot_vram
-            )
-        full_saved = sum(
-            prefix_values[index][config.tiers[index].num_slices] for index in full_subset
-        )
-        if (key := (full_saved + free_saved, -(base_cost + extra))) > best_key:
-            for index, resident_slots in allocated.items():
-                candidate[index] = resident_slots
-            best_resident, best_key = candidate, key
-    return best_resident
-
-
-def plan_tier_rebalance(
-    config: SliceBudgetConfig,
-    current_tier_num_resident: tuple[int, ...],
-    ewma_scores: Sequence[float],
-    slice_payload_bytes: Sequence[tuple[int, ...]],
-    *,
-    budget: int,
-    min_miss_reduction: float = _REBALANCE_MIN_MISS_REDUCTION,
-    min_traffic_gain: float = _REBALANCE_MIN_TRAFFIC_GAIN,
-) -> tuple[tuple[int, ...], list[int]] | None:
-    """Plan cross-tier VRAM slot reallocation maximizing saved PCIe miss bytes per VRAM byte.
-
-    Returns `(new_tier_num_resident, new_resident_slices)` when shifting tier slot counts
-    reduces expected cross-tier miss bytes above hysteresis thresholds within `budget`, or
-    `None` when the current allocation should stay untouched (zero reallocation).
-    """
-    rebalance_indices = config.rebalanceable_tier_indices
-    if len(rebalance_indices) < 2 or budget < config.min_vram_bytes:
-        return None
-    if len(ewma_scores) != config.num_slices:
-        raise ValueError(
-            f"ewma_scores length ({len(ewma_scores)}) must match num_slices ({config.num_slices})."
-        )
-
-    raw_scores = [
-        score if math.isfinite(score := float(raw)) and score > 0.0 else 0.0
-        for raw in ewma_scores
-    ]
-    max_score = max(
-        (raw_scores[slice_id] for index in rebalance_indices for slice_id in config.tiers[index].slice_ids),
-        default=0.0,
-    )
-    if max_score <= 0.0:
-        return None
-    scores = [score / max_score for score in raw_scores]
-
-    record_bytes = config.layout.record_stride_bytes
-    transfer_bytes = [record_bytes + sum(payload) for payload in slice_payload_bytes]
-    slot_vram = {
-        index: compute_tier_slot_vram_bytes(config, config.tiers[index])
-        for index in rebalance_indices
-    }
-
-    sorted_slices: dict[int, list[int]] = {}
-    values: dict[int, list[float]] = {}
-    prefix_values: dict[int, list[float]] = {}
-    for index in rebalance_indices:
-        ordered = sorted(
-            config.tiers[index].slice_ids,
-            key=lambda slice_id: (-scores[slice_id], -transfer_bytes[slice_id], slice_id),
-        )
-        sorted_slices[index] = ordered
-        tier_values = [scores[slice_id] * transfer_bytes[slice_id] for slice_id in ordered]
-        values[index] = tier_values
-        prefix_values[index] = list(itertools.accumulate(tier_values, initial=0.0))
-
-    total_traffic = sum(prefix_values[index][-1] for index in rebalance_indices)
-    current_saved = sum(
-        prefix_values[index][current_tier_num_resident[index]] for index in rebalance_indices
-    )
-    current_miss = total_traffic - current_saved
-    if total_traffic <= 0.0 or current_miss <= 0.0:
-        return None
-
-    resident = _solve_rebalance_regimes(
-        config, rebalance_indices, values, prefix_values, slot_vram, budget
-    )
-    fit_tier_surplus(config, resident, rebalance_indices, budget, floor=tuple(resident))
-
-    new_resident = tuple(resident)
-    if (
-        new_resident == current_tier_num_resident
-        or all(
-            num_resident >= tier.num_slices
-            for num_resident, tier in zip(new_resident, config.tiers, strict=True)
-        )
-        or compute_offload_vram_bytes(config, new_resident) > budget
-    ):
-        return None
-
-    gain = (
-        sum(prefix_values[index][new_resident[index]] for index in rebalance_indices)
-        - current_saved
-    )
-    if (
-        gain <= 0.0
-        or gain < min_miss_reduction * current_miss
-        or gain < min_traffic_gain * total_traffic
-    ):
-        return None
-
-    resident_slices: list[int] = []
-    for index, (tier, num_resident) in enumerate(zip(config.tiers, new_resident, strict=True)):
-        resident_slices.extend(
-            sorted_slices[index][:num_resident]
-            if index in sorted_slices
-            else tier.slice_ids[:num_resident]
-        )
-    return new_resident, resident_slices

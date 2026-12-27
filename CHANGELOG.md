@@ -4,6 +4,26 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **`prefetch_slices()` for Overlapped Offloaded MoE Expert Fetches (#126):**
+  - Added `prefetch_slices(module, loader, ids, *, promote=True)` context
+    manager yielding a one-shot `take_slices()` callable that overlaps
+    offloaded decode expert fetches behind intervening GPU compute (CUDA:
+    background copy stream overlapping both host prep and PCIe H2D copy;
+    ROCm/HIP & `meta`: single-stream non-blocking `HostMailbox` submit/complete
+    to avoid RDNA4 HIP Graph MEC stalls), with CUDA/HIP Graph capture support,
+    zero extra VRAM, clean wave/resident fallbacks, and deterministic cleanup on
+    unconsumed or exception exit.
+
+### Changed
+
+- **Unified Single `HostMailbox` per `SliceLoader`:**
+  - Removed `SliceLoader`'s redundant second `copy_mailbox`, sharing one
+    `HostMailbox` across decode, prefetch, and wave streaming (cutting 1
+    background mailbox worker thread per slice pool, reducing bounce RAM and
+    `min_vram_bytes`, and serializing alternating eager CUDA streams cleanly).
+
 ### Fixed
 
 - **Resident Fallback for Unregistered Submodules in `stream_slices()`:**
