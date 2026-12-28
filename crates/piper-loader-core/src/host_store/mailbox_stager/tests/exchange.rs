@@ -621,7 +621,7 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
 
 #[test]
 fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion() {
-    // Non-mapped pinned driver (ROCm / WDDM fallback): bounce-evicted entries in pinned slabs
+    // Non-mapped pinned driver (e.g. Portable-only / WDDM fallback): bounce-evicted entries in pinned slabs
     // must credit `pinned_hits` (not `pageable_hits`), and cooled slabs demoted to pageable RAM
     // must promote back to pinned on their first reload fetch.
     const ENTRY_BYTES: usize = 2048;
@@ -823,4 +823,151 @@ fn mailbox_exclusive_state_2048_entries_single_doorbell_and_promoted_flags() {
 
     stager.close().unwrap();
     state_map.clear();
+}
+
+#[test]
+fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
+    use crate::gpu_ffi::{FakeGpuRuntime, MappedHostFault};
+
+    let hip = Arc::new(FakeGpuRuntime::new());
+    hip.set_can_register_mapped_host(false);
+    let make_hip_store = |pinned_bytes: usize| {
+        let cfg = HostStoreConfig {
+            max_pinned_bytes: pinned_bytes,
+            max_pageable_bytes: 0,
+            chunk_bytes: 64 * 1024,
+            num_io_buffers: 2,
+            io_buffer_bytes: 16 * 1024,
+            direct_io: false,
+        };
+        Arc::new(HostStore::new(hip.clone(), cfg).unwrap())
+    };
+    let mailbox_cfg = |enable_evict| MailboxConfig {
+        num_slots: 2,
+        max_entries: 16,
+        max_slabs: 1,
+        max_slab_bytes: vec![4096],
+        max_bounce_entries: 4,
+        enable_evict,
+    };
+    let fetch_one = |stager: &MailboxStager, tag: i32, dst: &mut [u8]| {
+        dst.fill(0);
+        // SAFETY: `dst` is a live writable 4096-byte CPU buffer on `FakeGpuRuntime`.
+        unsafe {
+            stager
+                .simulate_gpu_exchange(
+                    tag,
+                    &[0],
+                    &[],
+                    &[],
+                    &[4096],
+                    &[vec![dst.as_mut_ptr() as usize]],
+                    &[],
+                )
+                .unwrap();
+        }
+    };
+
+    let store = make_hip_store(128 * 1024);
+    let weight = vec![0x5Au8; 4096];
+    let weight_id = store
+        .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
+        .unwrap();
+    store.reserve_pinned_for(&[weight_id]);
+    assert!(store.cache().lock().has_mapped_pinned_chunk());
+    assert_eq!(hip.stats().registered_regions, 0);
+
+    let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 4, 4096).unwrap());
+    state_map.set_pinned_reservation(4);
+    let stager = MailboxStager::new(Arc::clone(&store), Some(0), mailbox_cfg(true)).unwrap();
+    let weight_tag = stager
+        .register_target(MailboxTargetSpec::IndexedEntries {
+            slab_entry_ids: vec![vec![weight_id]],
+            slab_slot_bytes: vec![4096],
+        })
+        .unwrap();
+    let state_tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    // Cold weight fetch admits into the coherent mapped chunk; second fetch hits zero-copy.
+    let mut dst = vec![0u8; 4096];
+    for _ in 0..2 {
+        fetch_one(&stager, weight_tag, &mut dst);
+        assert_eq!(dst, weight);
+    }
+    assert_eq!(store.stats().pinned_hits, 1);
+
+    // ExclusiveState evict + fetch exercises direct mapped D2H/H2D slabs and promotion cleanup.
+    let (s0, s1) = (vec![0x31u8; 4096], vec![0x72u8; 4096]);
+    let (mut out0, mut out1) = (vec![0u8; 4096], vec![0u8; 4096]);
+    // SAFETY: All four buffers are live 4096-byte CPU buffers on `FakeGpuRuntime`.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                state_tag,
+                &[],
+                &[0, 1],
+                &[],
+                &[4096],
+                &[],
+                &[vec![s0.as_ptr() as usize, s1.as_ptr() as usize]],
+            )
+            .unwrap();
+        stager
+            .simulate_gpu_exchange(
+                state_tag,
+                &[0, 1],
+                &[],
+                &[1, 0],
+                &[4096],
+                &[vec![out0.as_mut_ptr() as usize, out1.as_mut_ptr() as usize]],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!((out0, out1, state_map.live_ids()), (s0, s1, vec![1]));
+    assert_eq!(hip.stats().registered_regions, 0);
+
+    stager.close().unwrap();
+    state_map.clear();
+    store.set_budgets(0, 0).unwrap();
+    drop(store);
+    assert_eq!(hip.stats().live_mapped_allocations, 0);
+    assert_eq!(hip.stats().registered_regions, 0);
+
+    // Fallback when `allocate_mapped_host` fails for a chunk: OS + Portable-only registration
+    // lets `MailboxStager` cleanly fall back to coherent bounce staging.
+    hip.set_mapped_host_fault(MappedHostFault::FailAllocate);
+    let fallback_store = make_hip_store(64 * 1024);
+    let fallback_id = fallback_store
+        .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
+        .unwrap();
+    fallback_store.reserve_pinned_for(&[fallback_id]);
+    assert!(!fallback_store.cache().lock().has_mapped_pinned_chunk());
+    assert_eq!(hip.stats().live_mapped_allocations, 0);
+    assert_eq!(hip.stats().registered_regions, 1);
+
+    hip.set_mapped_host_fault(MappedHostFault::None);
+    let fallback_stager =
+        MailboxStager::new(Arc::clone(&fallback_store), Some(0), mailbox_cfg(false)).unwrap();
+    let fallback_tag = fallback_stager
+        .register_target(MailboxTargetSpec::IndexedEntries {
+            slab_entry_ids: vec![vec![fallback_id]],
+            slab_slot_bytes: vec![4096],
+        })
+        .unwrap();
+    for _ in 0..2 {
+        fetch_one(&fallback_stager, fallback_tag, &mut dst);
+        assert_eq!(dst, weight);
+    }
+    assert_eq!(fallback_store.stats().pinned_hits, 1);
+
+    fallback_stager.close().unwrap();
+    fallback_store.set_budgets(0, 0).unwrap();
+    drop(fallback_store);
+    assert_eq!(hip.stats().live_mapped_allocations, 0);
+    assert_eq!(hip.stats().registered_regions, 0);
 }

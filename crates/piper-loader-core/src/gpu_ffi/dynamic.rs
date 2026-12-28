@@ -301,6 +301,10 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.kind
     }
 
+    fn can_register_mapped_host(&self) -> bool {
+        self.kind == GpuBackendKind::Cuda
+    }
+
     unsafe fn register_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
         let code = unsafe {
@@ -314,7 +318,7 @@ impl GpuRuntime for DynamicGpuRuntime {
     }
 
     unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
-        if self.kind == GpuBackendKind::Cuda {
+        if self.can_register_mapped_host() {
             // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
             let code = unsafe {
                 (self.symbols.host_register)(
@@ -330,9 +334,10 @@ impl GpuRuntime for DynamicGpuRuntime {
             // SAFETY: `get_last_error` takes no pointers and clears thread-local error state.
             let _ = unsafe { (self.symbols.get_last_error)() };
         }
-        // On HIP (where fine-grained system coherence requires `hipHostMallocCoherent`) or when
-        // mapped registration is unavailable, register Portable-only and let MailboxStager use
-        // coherent MappedHostBuffer bounce buffers.
+        // On HIP (where fine-grained system coherence requires `hipHostMallocCoherent`, handled by
+        // `AlignedRegion::allocate_pinned` via `allocate_mapped_host`) or when mapped registration
+        // is unavailable, register Portable-only and let MailboxStager fall back to coherent
+        // `MappedHostBuffer` bounce buffers.
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
         unsafe { self.register_host(pointer, size_bytes)? };
         Ok(false)
