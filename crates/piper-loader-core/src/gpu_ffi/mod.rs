@@ -12,6 +12,8 @@ use parking_lot::Mutex;
 use crate::error::{LoaderError, Result};
 
 pub use dynamic::DynamicGpuRuntime;
+#[cfg(test)]
+pub(crate) use fake::MappedHostFault;
 pub use fake::{FakeGpuRuntime, FakeGpuStats};
 
 /// Validate that a destination GPU pointer range `[pointer, pointer + size_bytes)` is non-null and
@@ -48,6 +50,15 @@ pub enum GpuBackendKind {
 /// owns GPU buffer allocations and provides raw `data_ptr()` + stream handles).
 pub trait GpuRuntime: Send + Sync {
     fn backend(&self) -> GpuBackendKind;
+
+    /// Whether [`GpuRuntime::register_mapped_host`] yields coherent GPU-mapped pinned memory.
+    ///
+    /// `true` on CUDA (`cudaHostRegister(..., Portable | Mapped)` is coherent and preserves OS
+    /// huge pages) and `false` on ROCm/HIP (where coherent mapped host memory requires
+    /// [`GpuRuntime::allocate_mapped_host`] / `hipHostMalloc(..., Portable | Mapped | Coherent)`).
+    fn can_register_mapped_host(&self) -> bool {
+        true
+    }
 
     /// Pin host memory with `Portable` visibility across all local GPUs (2–4 GPU SP/TP/EP).
     ///

@@ -37,6 +37,40 @@ struct FakeEventState {
     record_sequence: u64,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MappedHostFault {
+    None,
+    FailAllocate,
+    ReturnNull,
+    Misaligned,
+    PrefillGarbage,
+    NonUva,
+    FailFree,
+}
+
+#[cfg(test)]
+struct MappedTestHooks {
+    register_mapped_supported: bool,
+    fault: MappedHostFault,
+    misaligned_pointers: HashSet<usize>,
+    last_free_device: i32,
+    free_attempts: u64,
+}
+
+#[cfg(test)]
+impl Default for MappedTestHooks {
+    fn default() -> Self {
+        Self {
+            register_mapped_supported: true,
+            fault: MappedHostFault::None,
+            misaligned_pointers: HashSet::new(),
+            last_free_device: -1,
+            free_attempts: 0,
+        }
+    }
+}
+
 /// CPU-backed deterministic GPU runtime for testing without a physical GPU.
 ///
 /// Treats GPU destination/source addresses as ordinary CPU memory pointers (matching
@@ -50,6 +84,8 @@ pub struct FakeGpuRuntime {
     fail_enable_peer: AtomicBool,
     fail_device_synchronize: AtomicBool,
     fail_h2d_countdown: AtomicU64,
+    #[cfg(test)]
+    mapped_hooks: Mutex<MappedTestHooks>,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
     last_h2d_device: AtomicI32,
     last_event_device: AtomicI32,
@@ -96,6 +132,8 @@ impl FakeGpuRuntime {
             fail_enable_peer: AtomicBool::new(false),
             fail_device_synchronize: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
+            #[cfg(test)]
+            mapped_hooks: Mutex::new(MappedTestHooks::default()),
             current_devices: Mutex::new(HashMap::new()),
             last_h2d_device: AtomicI32::new(-1),
             last_event_device: AtomicI32::new(-1),
@@ -194,6 +232,26 @@ impl FakeGpuRuntime {
         self.fail_h2d_countdown.store(call_index, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_can_register_mapped_host(&self, supported: bool) {
+        self.mapped_hooks.lock().register_mapped_supported = supported;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mapped_host_fault(&self, fault: MappedHostFault) {
+        self.mapped_hooks.lock().fault = fault;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_free_mapped_device(&self) -> i32 {
+        self.mapped_hooks.lock().last_free_device
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_mapped_attempts(&self) -> u64 {
+        self.mapped_hooks.lock().free_attempts
+    }
+
     #[must_use]
     pub fn stats(&self) -> FakeGpuStats {
         let registered_regions = self.registered.lock().len();
@@ -222,9 +280,26 @@ impl FakeGpuRuntime {
     }
 }
 
+fn fake_mapped_host_alignment() -> usize {
+    #[cfg(all(unix, not(miri)))]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query taking no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page > 0 && (page as usize).is_power_of_two() {
+            return (page as usize).max(4096).max(MAPPED_HOST_ALIGNMENT);
+        }
+    }
+    4096usize.max(MAPPED_HOST_ALIGNMENT)
+}
+
 impl GpuRuntime for FakeGpuRuntime {
     fn backend(&self) -> GpuBackendKind {
         GpuBackendKind::Fake
+    }
+
+    #[cfg(test)]
+    fn can_register_mapped_host(&self) -> bool {
+        self.mapped_hooks.lock().register_mapped_supported
     }
 
     unsafe fn register_host(&self, pointer: *mut u8, _size_bytes: usize) -> Result<()> {
@@ -239,7 +314,9 @@ impl GpuRuntime for FakeGpuRuntime {
     unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned allocation.
         unsafe { self.register_host(pointer, size_bytes)? };
-        if self.fail_register_mapped_host.load(Ordering::Acquire) {
+        if !self.can_register_mapped_host()
+            || self.fail_register_mapped_host.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         self.registered_mapped.lock().insert(pointer as usize);
@@ -473,24 +550,85 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     unsafe fn allocate_mapped_host(&self, size_bytes: usize) -> Result<*mut u8> {
-        let layout =
-            Layout::from_size_align(size_bytes, MAPPED_HOST_ALIGNMENT).map_err(|error| {
-                LoaderError::InvalidArgument(format!("invalid mapped host layout: {error}"))
-            })?;
-        // SAFETY: `layout` has non-zero size (validated by caller / Layout) and valid power-of-two
-        // alignment `MAPPED_HOST_ALIGNMENT`; returned pointer is checked for null before tracking.
+        if size_bytes == 0 {
+            return Err(LoaderError::InvalidArgument(
+                "mapped host allocation size must be > 0".into(),
+            ));
+        }
+        #[cfg(test)]
+        let (fault, alloc_size) = {
+            let fault = self.mapped_hooks.lock().fault;
+            match fault {
+                MappedHostFault::FailAllocate => {
+                    return Err(LoaderError::Gpu(
+                        "injected allocate_mapped_host failure".into(),
+                    ));
+                }
+                MappedHostFault::ReturnNull => return Ok(std::ptr::null_mut()),
+                MappedHostFault::Misaligned => (
+                    fault,
+                    size_bytes.checked_add(128).ok_or_else(|| {
+                        LoaderError::InvalidArgument("misaligned size overflow".into())
+                    })?,
+                ),
+                _ => (fault, size_bytes),
+            }
+        };
+        #[cfg(not(test))]
+        let alloc_size = size_bytes;
+
+        let align = fake_mapped_host_alignment();
+        let layout = Layout::from_size_align(alloc_size, align).map_err(|error| {
+            LoaderError::InvalidArgument(format!("invalid mapped host layout: {error}"))
+        })?;
+        // SAFETY: `alloc_size > 0` was checked above and `layout` has valid power-of-two alignment
+        // `align` (>= `MAPPED_HOST_ALIGNMENT` and OS page size); returned pointer is checked for
+        // null before tracking.
         let pointer = unsafe { alloc_zeroed(layout) };
         if pointer.is_null() {
             return Err(LoaderError::Capacity(format!(
-                "failed to allocate {size_bytes} bytes of mapped host memory"
+                "failed to allocate {alloc_size} bytes of mapped host memory"
             )));
         }
-        self.mapped_live.lock().insert(pointer as usize, size_bytes);
+        self.mapped_live.lock().insert(pointer as usize, alloc_size);
         self.mapped_allocations.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        match fault {
+            MappedHostFault::PrefillGarbage => {
+                // SAFETY: `pointer` is exclusively owned here and valid for `alloc_size` bytes.
+                unsafe { std::ptr::write_bytes(pointer, 0xCC, alloc_size) };
+            }
+            MappedHostFault::Misaligned => {
+                // SAFETY: `alloc_size == size_bytes + 128`, so `pointer.add(128)` is in-bounds and
+                // non-page-aligned; tracked in `misaligned_pointers` so `free_mapped_host` restores `pointer`.
+                let offset_pointer = unsafe { pointer.add(128) };
+                self.mapped_hooks
+                    .lock()
+                    .misaligned_pointers
+                    .insert(offset_pointer as usize);
+                return Ok(offset_pointer);
+            }
+            _ => {}
+        }
         Ok(pointer)
     }
 
     unsafe fn free_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
+        #[cfg(test)]
+        let (pointer, size_bytes) = {
+            let mut hooks = self.mapped_hooks.lock();
+            hooks.free_attempts += 1;
+            hooks.last_free_device = self.thread_device();
+            if hooks.fault == MappedHostFault::FailFree {
+                return Err(LoaderError::Gpu("injected free_mapped_host failure".into()));
+            }
+            if hooks.misaligned_pointers.remove(&(pointer as usize)) {
+                // SAFETY: `pointer` was recorded as `base.add(128)` in `allocate_mapped_host` above.
+                (unsafe { pointer.sub(128) }, size_bytes + 128)
+            } else {
+                (pointer, size_bytes)
+            }
+        };
         let recorded = self.mapped_live.lock().remove(&(pointer as usize));
         let Some(recorded_size_bytes) = recorded else {
             return Err(LoaderError::State(
@@ -498,9 +636,10 @@ impl GpuRuntime for FakeGpuRuntime {
             ));
         };
         debug_assert_eq!(recorded_size_bytes, size_bytes);
-        let layout = Layout::from_size_align(recorded_size_bytes, MAPPED_HOST_ALIGNMENT).map_err(
-            |error| LoaderError::InvalidArgument(format!("invalid mapped host layout: {error}")),
-        )?;
+        let align = fake_mapped_host_alignment();
+        let layout = Layout::from_size_align(recorded_size_bytes, align).map_err(|error| {
+            LoaderError::InvalidArgument(format!("invalid mapped host layout: {error}"))
+        })?;
         // SAFETY: `pointer` was removed from `self.mapped_live`, proving it was allocated by
         // `alloc_zeroed(layout)` above and is deallocated exactly once with the identical layout.
         unsafe { dealloc(pointer, layout) };
@@ -520,6 +659,10 @@ impl GpuRuntime for FakeGpuRuntime {
             return Err(LoaderError::State(
                 "get_mapped_device_pointer called for unknown host pointer".into(),
             ));
+        }
+        #[cfg(test)]
+        if self.mapped_hooks.lock().fault == MappedHostFault::NonUva {
+            return Ok(address.wrapping_add(0x1000));
         }
         Ok(address)
     }

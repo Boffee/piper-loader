@@ -18,6 +18,16 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
+- **Zero-Copy Coherent Mapped Pinned Chunks on AMD ROCm/HIP:**
+  - `AlignedRegion::allocate_pinned` now allocates fine-grained coherent mapped
+    pinned host chunks on HIP (`hipHostMalloc(..., Portable | Mapped | Coherent)`,
+    page-aligned and zero-initialized, with automatic fallback to OS allocation
+    + `hipHostRegister(Portable)` on driver failure or misalignment) instead of
+    non-mapped `hipHostRegister(Portable)`.
+  - Eliminates `HostMailbox`'s per-miss CPU bounce copy on AMD ROCm for
+    `SliceLoader`, `StateCache` (zero-copy H2D + direct D2H), and `BlockLoader`
+    (`28`-layer `3×4 MB` RX 9070 XT `stage_only` drops from `21.98 ms` to
+    `12.83 ms`, **1.71× faster**).
 - **Unified Single `HostMailbox` per `SliceLoader`:**
   - Removed `SliceLoader`'s redundant second `copy_mailbox`, sharing one
     `HostMailbox` across decode, prefetch, and wave streaming (cutting 1

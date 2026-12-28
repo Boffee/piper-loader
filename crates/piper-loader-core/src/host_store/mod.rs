@@ -53,7 +53,7 @@ use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 /// Unified 3-tier Host Store shared across models, `StateCache`s, and 1–4 local GPUs.
 ///
 /// - **Pinned RAM:** Portable pre-pinned chunks (mapped for zero-copy GPU reads/writes
-///   on CUDA) gated by decaying 3-bit frequency + LRU.
+///   on CUDA & ROCm/HIP) gated by decaying 3-bit frequency + LRU.
 /// - **Pageable RAM:** OS-managed pageable overflow chunks for both discardable weights
 ///   and non-discardable runtime state.
 /// - **Bounce Ring:** Sticky pre-pinned ring for streaming uncached or pageable sweeps.

@@ -8,10 +8,10 @@
 //!   never receives `&dyn GpuRuntime`, only `Arc<HostStore>`'s `RamCache` + `DirectFileReader`,
 //!   `RowStore`, and raw `MappedHostBuffer` host/device pointers.
 //! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks expose verified UVA
-//!   mapped pointers (CUDA), `source_pointers` and `destination_pointers` point directly into
+//!   mapped pointers (CUDA & ROCm/HIP), `source_pointers` and `destination_pointers` point directly into
 //!   `HostStore` pinned chunks with per-slab `EntryReadLease`s held until `done_sequence`.
 //! - **Coherent bounce fallback:** Pageable RAM hits, NVMe misses, `RowStore` gathers, and
-//!   non-mapped drivers (HIP / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
+//!   non-mapped drivers (e.g. Portable-only / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
 //!   bounce slots (128B base / 64B stride alignment satisfying 128-bit `vec16` kernels).
 //! - **Exclusive `StateCache` 1× RAM ordering:** On `done_sequence`, releases `EntryReadLease`s
 //!   and deletes `promoted_flags[i] != 0` entries from `HostStore` BEFORE inserting evicted victims.
