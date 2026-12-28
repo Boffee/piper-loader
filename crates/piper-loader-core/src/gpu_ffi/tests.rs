@@ -77,21 +77,203 @@ fn fake_register_mapped_host_and_fallback() {
     let pointer = buffer.as_mut_ptr();
     // SAFETY: `buffer` is a live allocation on this stack frame; unregistered before return.
     unsafe {
-        assert!(fake.register_mapped_host(pointer, 4096).expect("mapped"));
+        assert!(
+            fake.register_mapped_host_raw(pointer, 4096)
+                .expect("mapped")
+        );
         assert_eq!(
             fake.get_mapped_device_pointer(pointer, 0)
                 .expect("device_pointer"),
             pointer as usize
         );
-        fake.unregister_host(pointer).expect("unregister");
+        fake.unregister_host_raw(pointer).expect("unregister");
         assert!(fake.get_mapped_device_pointer(pointer, 0).is_err());
 
         fake.set_fail_register_mapped_host(true);
-        assert!(!fake.register_mapped_host(pointer, 4096).expect("fallback"));
+        assert!(
+            !fake
+                .register_mapped_host_raw(pointer, 4096)
+                .expect("fallback")
+        );
         assert!(fake.get_mapped_device_pointer(pointer, 0).is_err());
-        fake.unregister_host(pointer).expect("unregister2");
+        fake.unregister_host_raw(pointer).expect("unregister2");
     }
     assert_eq!(fake.stats().registered_regions, 0);
+}
+
+fn make_hip_like_runtime() -> Arc<FakeGpuRuntime> {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    gpu.set_can_register_mapped_host(false);
+    gpu
+}
+
+#[test]
+fn pinned_host_region_hip_allocates_zeroed_coherent_mapped_and_frees_on_device() {
+    let hip = make_hip_like_runtime();
+    hip.set_mapped_host_fault(MappedHostFault::PrefillGarbage);
+    hip.set_device(1).expect("set device 1");
+    let mut region = hip
+        .clone()
+        .allocate_pinned_host(8192)
+        .expect("allocate hip");
+    let page = crate::host_memory::get_os_page_bytes().max(4096);
+    assert_eq!(region.get_pointer() as usize % page, 0);
+    assert_eq!(
+        region.mapped_device_pointer(),
+        Some(region.get_pointer() as u64)
+    );
+    assert_eq!(hip.stats().live_mapped_allocations, 1);
+    assert_eq!(hip.stats().registered_regions, 0);
+    // SAFETY: `region` owns a live `size_bytes()` allocation that must be zero-initialized.
+    let bytes = unsafe { std::slice::from_raw_parts(region.get_pointer(), region.size_bytes()) };
+    assert!(bytes.iter().all(|&b| b == 0));
+
+    hip.set_device(0).expect("set device 0");
+    region.close().expect("close hip region");
+    region.close().expect("idempotent close");
+    assert_eq!(region.size_bytes(), 0);
+    assert_eq!(hip.last_free_mapped_device(), 1);
+    assert_eq!(hip.get_device().expect("restored device"), 0);
+    assert_eq!(hip.stats().live_mapped_allocations, 0);
+    assert_eq!(hip.stats().host_unregister_calls, 0);
+}
+
+#[test]
+fn pinned_host_region_hip_fallbacks_and_non_uva_handling() {
+    let hip = make_hip_like_runtime();
+    let page = crate::host_memory::get_os_page_bytes().max(4096);
+
+    // 1. allocate_mapped_host failure -> fallback to OS + Portable-only registration.
+    hip.set_mapped_host_fault(MappedHostFault::FailAllocate);
+    {
+        let region = hip
+            .clone()
+            .allocate_pinned_host(4096)
+            .expect("fallback err");
+        assert_eq!(region.mapped_device_pointer(), None);
+        assert_eq!(hip.stats().live_mapped_allocations, 0);
+        assert_eq!(hip.stats().registered_regions, 1);
+    }
+    assert_eq!(hip.stats().registered_regions, 0);
+
+    // 2. Null pointer -> fallback cleanly without freeing null.
+    hip.set_mapped_host_fault(MappedHostFault::ReturnNull);
+    {
+        let region = hip
+            .clone()
+            .allocate_pinned_host(4096)
+            .expect("fallback null");
+        assert_eq!(region.mapped_device_pointer(), None);
+        assert_eq!(hip.free_mapped_attempts(), 0);
+        assert_eq!(hip.stats().registered_regions, 1);
+    }
+
+    // 3. Misaligned pointer -> freed immediately (no leak), fallback to OS + Portable-only.
+    hip.set_mapped_host_fault(MappedHostFault::Misaligned);
+    {
+        let region = hip
+            .clone()
+            .allocate_pinned_host(4096)
+            .expect("fallback align");
+        assert_eq!(region.get_pointer() as usize % page, 0);
+        assert_eq!(region.mapped_device_pointer(), None);
+        assert_eq!(hip.stats().live_mapped_allocations, 0);
+        assert_eq!(hip.stats().mapped_frees, 1);
+        assert_eq!(hip.stats().registered_regions, 1);
+    }
+
+    // 4. Non-UVA mapped pointer -> retains AllocatedMapped with mapped_device_pointer() == None.
+    hip.set_mapped_host_fault(MappedHostFault::NonUva);
+    {
+        let region = hip.clone().allocate_pinned_host(4096).expect("non-uva");
+        assert_eq!(region.mapped_device_pointer(), None);
+        assert_eq!(hip.stats().live_mapped_allocations, 1);
+        assert_eq!(hip.stats().registered_regions, 0);
+    }
+    assert_eq!(hip.stats().live_mapped_allocations, 0);
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "intentionally leaks allocation on free_mapped_host failure"
+)]
+#[test]
+fn pinned_host_region_hip_no_double_free_on_free_mapped_failure() {
+    let hip = make_hip_like_runtime();
+    hip.set_device(1).expect("set device 1");
+    let mut region = hip.clone().allocate_pinned_host(4096).expect("allocate");
+    hip.set_device(0).expect("set device 0");
+    hip.set_mapped_host_fault(MappedHostFault::FailFree);
+    assert!(matches!(region.close(), Err(LoaderError::Gpu(_))));
+    assert!(region.get_pointer().is_null());
+    assert_eq!(region.size_bytes(), 0);
+    assert_eq!(hip.last_free_mapped_device(), 1);
+    assert_eq!(hip.get_device().expect("restored device"), 0);
+    assert_eq!(hip.free_mapped_attempts(), 1);
+    drop(region);
+    assert_eq!(hip.free_mapped_attempts(), 1);
+}
+
+#[test]
+fn pinned_host_region_os_registration_errors_and_device_restore() {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    assert!(matches!(
+        gpu.clone().allocate_pinned_host(0),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        gpu.clone().allocate_pinned_host(usize::MAX),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    gpu.set_fail_host_register(true);
+    assert!(matches!(
+        gpu.clone().allocate_pinned_host(4096),
+        Err(LoaderError::Gpu(_))
+    ));
+    assert_eq!(gpu.stats().registered_regions, 0);
+    gpu.set_fail_host_register(false);
+
+    gpu.set_device(1).expect("set device 1");
+    let mut region = gpu
+        .clone()
+        .allocate_pinned_host(8192)
+        .expect("allocate on device 1");
+    assert_eq!(region.get_pointer() as usize % 4096, 0);
+    assert_eq!(
+        region.mapped_device_pointer(),
+        Some(region.get_pointer() as u64)
+    );
+    assert_eq!(gpu.stats().registered_regions, 1);
+    // SAFETY: `region` owns a live `size_bytes()` allocation uniquely borrowed here.
+    unsafe {
+        std::ptr::write_bytes(region.get_mut_pointer(), 0xAB, region.size_bytes());
+        assert_eq!(*region.get_pointer(), 0xAB);
+    }
+
+    gpu.set_device(0).expect("set device 0");
+    region.close().expect("close");
+    region.close().expect("idempotent close");
+    assert_eq!(region.size_bytes(), 0);
+    assert_eq!(gpu.last_unregister_device(), 1);
+    assert_eq!(gpu.get_device().expect("get device"), 0);
+    assert_eq!(gpu.stats().registered_regions, 0);
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "intentionally retains mapping on unregister_host failure"
+)]
+#[test]
+fn pinned_host_region_retains_mapping_on_unregister_failure() {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let mut region_fail = gpu.clone().allocate_pinned_host(4096).expect("allocate");
+    gpu.set_fail_host_unregister(true);
+    assert!(matches!(region_fail.close(), Err(LoaderError::Gpu(_))));
+    assert!(region_fail.get_pointer().is_null());
+    assert_eq!(region_fail.size_bytes(), 0);
+    gpu.set_fail_host_unregister(false);
+    drop(region_fail);
+    assert_eq!(gpu.stats().registered_regions, 1);
 }
 
 #[test]

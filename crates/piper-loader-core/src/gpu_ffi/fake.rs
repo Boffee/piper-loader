@@ -1,12 +1,17 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 use parking_lot::Mutex;
 
-use super::{EventHandle, GpuBackendKind, GpuRuntime, MAPPED_HOST_ALIGNMENT, StreamHandle};
+use super::pinned::PinnedHostRuntime;
+use super::{
+    EventHandle, GpuBackendKind, GpuRuntime, MAPPED_HOST_ALIGNMENT, PinnedHostRegion, StreamHandle,
+};
 use crate::error::{LoaderError, Result};
+use crate::host_memory::get_os_page_bytes;
 
 #[derive(Debug, Default, Clone)]
 pub struct FakeGpuStats {
@@ -278,31 +283,7 @@ impl FakeGpuRuntime {
             enabled_peer_pairs,
         }
     }
-}
-
-fn fake_mapped_host_alignment() -> usize {
-    #[cfg(all(unix, not(miri)))]
-    {
-        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query taking no pointers.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page > 0 && (page as usize).is_power_of_two() {
-            return (page as usize).max(4096).max(MAPPED_HOST_ALIGNMENT);
-        }
-    }
-    4096usize.max(MAPPED_HOST_ALIGNMENT)
-}
-
-impl GpuRuntime for FakeGpuRuntime {
-    fn backend(&self) -> GpuBackendKind {
-        GpuBackendKind::Fake
-    }
-
-    #[cfg(test)]
-    fn can_register_mapped_host(&self) -> bool {
-        self.mapped_hooks.lock().register_mapped_supported
-    }
-
-    unsafe fn register_host(&self, pointer: *mut u8, _size_bytes: usize) -> Result<()> {
+    unsafe fn register_host_raw(&self, pointer: *mut u8, _size_bytes: usize) -> Result<()> {
         self.host_register_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_host_register.load(Ordering::Acquire) {
             return Err(LoaderError::Gpu("injected register_host failure".into()));
@@ -311,19 +292,25 @@ impl GpuRuntime for FakeGpuRuntime {
         Ok(())
     }
 
-    unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
+    pub(super) unsafe fn register_mapped_host_raw(
+        &self,
+        pointer: *mut u8,
+        size_bytes: usize,
+    ) -> Result<bool> {
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned allocation.
-        unsafe { self.register_host(pointer, size_bytes)? };
-        if !self.can_register_mapped_host()
-            || self.fail_register_mapped_host.load(Ordering::Acquire)
-        {
+        unsafe { self.register_host_raw(pointer, size_bytes)? };
+        #[cfg(test)]
+        if !self.mapped_hooks.lock().register_mapped_supported {
+            return Ok(false);
+        }
+        if self.fail_register_mapped_host.load(Ordering::Acquire) {
             return Ok(false);
         }
         self.registered_mapped.lock().insert(pointer as usize);
         Ok(true)
     }
 
-    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()> {
+    pub(super) unsafe fn unregister_host_raw(&self, pointer: *mut u8) -> Result<()> {
         self.host_unregister_calls.fetch_add(1, Ordering::Relaxed);
         self.last_unregister_device
             .store(self.thread_device(), Ordering::Release);
@@ -334,6 +321,28 @@ impl GpuRuntime for FakeGpuRuntime {
         self.registered.lock().remove(&address);
         self.registered_mapped.lock().remove(&address);
         Ok(())
+    }
+}
+
+fn fake_mapped_host_alignment() -> usize {
+    get_os_page_bytes().max(4096).max(MAPPED_HOST_ALIGNMENT)
+}
+
+impl GpuRuntime for FakeGpuRuntime {
+    fn backend(&self) -> GpuBackendKind {
+        GpuBackendKind::Fake
+    }
+
+    fn allocate_pinned_host(self: Arc<Self>, size_bytes: usize) -> Result<PinnedHostRegion> {
+        #[cfg(test)]
+        let use_allocated_mapped = !self.mapped_hooks.lock().register_mapped_supported;
+        #[cfg(not(test))]
+        let use_allocated_mapped = false;
+        PinnedHostRegion::allocate(
+            PinnedHostRuntime::Fake(self),
+            size_bytes,
+            use_allocated_mapped,
+        )
     }
 
     unsafe fn copy_h2d_async(

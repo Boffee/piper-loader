@@ -278,8 +278,8 @@ deps = ["rust_error", "rust_gpu_ffi"]
 path = "crates/piper-loader-core/src/host_memory.rs"
 layer = "rust_primitives"
 tier = 1
-owns = "Aligned pinned/pageable host memory allocations, alignment helpers, and OS/cgroup/WDDM budget probing"
-deps = ["rust_error", "rust_gpu_ffi"]
+owns = "Pure OS page-aligned host memory allocations, alignment helpers, and OS/cgroup/WDDM budget probing"
+deps = ["rust_error"]
 
 [components.rust_row_cache]
 path = "crates/piper-loader-core/src/row_cache.rs"
@@ -292,8 +292,8 @@ deps = ["rust_error"]
 path = "crates/piper-loader-core/src/gpu_ffi"
 layer = "rust_primitives"
 tier = 1
-owns = "Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer, P2P enablement, and FakeGpuRuntime"
-deps = ["rust_error"]
+owns = "Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer and PinnedHostRegion, P2P enablement, and FakeGpuRuntime"
+deps = ["rust_error", "rust_host_memory"]
 
 [components.rust_error]
 path = "crates/piper-loader-core/src/error.rs"

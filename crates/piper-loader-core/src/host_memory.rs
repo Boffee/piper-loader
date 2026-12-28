@@ -1,7 +1,4 @@
-use std::sync::Arc;
-
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, GpuRuntime};
 
 /// OS page size (at least 4096 bytes).
 #[must_use]
@@ -166,50 +163,7 @@ fn available_host_ram_bytes() -> Option<usize> {
 #[cfg(all(target_os = "linux", not(miri)))]
 const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
-enum PinMode {
-    /// OS-allocated mapping registered via `register_mapped_host`; `close()` calls
-    /// `unregister_host` then `free_os_aligned` (leaking OS mapping on unregistration error).
-    RegisteredOs,
-    /// Driver-allocated coherent mapped host memory (`allocate_mapped_host`, e.g., HIP
-    /// `hipHostMalloc(..., Coherent)`); `close()` releases directly via `free_mapped_host`.
-    AllocatedMapped,
-}
-
-struct PinnedRegion {
-    runtime: Arc<dyn GpuRuntime>,
-    device_id: Option<i32>,
-    /// Verified UVA device base address (`device_pointer == host_pointer`) for zero-copy GPU kernel
-    /// access without runtime FFI calls; `None` if mapped UVA access is unavailable.
-    uva_device_base: Option<u64>,
-    mode: PinMode,
-}
-
-impl PinnedRegion {
-    /// Record the active device and (when `is_mapped`) probe UVA identity mapping
-    /// (`device_pointer == host_pointer`) after ownership is already installed in `AlignedRegion`.
-    ///
-    /// # Safety
-    /// `pointer` must be a live non-null allocation owned by the enclosing `AlignedRegion`, and
-    /// when `is_mapped` is `true`, mapped on `self.runtime`.
-    unsafe fn resolve_metadata(&mut self, pointer: *mut u8, is_mapped: bool) {
-        self.device_id = self.runtime.get_device().ok();
-        if is_mapped {
-            let probe_device = self.device_id.unwrap_or(0);
-            // SAFETY: Caller guarantees `pointer` is a live non-null mapped allocation on `self.runtime`.
-            self.uva_device_base = match unsafe {
-                self.runtime
-                    .get_mapped_device_pointer(pointer, probe_device)
-            } {
-                Ok(device_pointer) if device_pointer != 0 && device_pointer == pointer as usize => {
-                    Some(device_pointer as u64)
-                }
-                _ => None,
-            };
-        }
-    }
-}
-
-fn resolve_aligned_size(size_bytes: usize) -> Result<(usize, usize)> {
+pub(crate) fn resolve_aligned_size(size_bytes: usize) -> Result<(usize, usize)> {
     let page = get_os_page_bytes().max(4096);
     let max_size_bytes = (isize::MAX as usize) - (page - 1);
     if size_bytes == 0 || size_bytes > max_size_bytes {
@@ -220,16 +174,14 @@ fn resolve_aligned_size(size_bytes: usize) -> Result<(usize, usize)> {
     Ok((align_up(size_bytes, page), page))
 }
 
-/// Page-aligned host memory region (`mmap` on Unix, `VirtualAlloc` on Windows, or
-/// driver-allocated coherent mapped memory on HIP) with portable CUDA/HIP GPU visibility.
+/// Page-aligned OS host memory region (`mmap` on Unix, `VirtualAlloc` on Windows).
 ///
-/// On Linux OS-backed allocations of at least 2 MiB are aligned to 2 MiB and hinted with
-/// `MADV_HUGEPAGE` so kernel page faulting and `HostRegister` operate on 2 MiB
+/// On Linux, allocations of at least 2 MiB are aligned to 2 MiB and hinted with
+/// `MADV_HUGEPAGE` so kernel page faulting and GPU host registration operate on 2 MiB
 /// transparent huge pages when available.
 pub struct AlignedRegion {
     pointer: *mut u8,
     size_bytes: usize,
-    pinned: Option<PinnedRegion>,
 }
 
 // SAFETY: `AlignedRegion` owns a unique virtual memory allocation.
@@ -245,85 +197,7 @@ impl AlignedRegion {
         Ok(Self {
             pointer,
             size_bytes: allocated_bytes,
-            pinned: None,
         })
-    }
-
-    /// Allocate and immediately pin for portable multi-GPU access.
-    ///
-    /// On backends where [`GpuRuntime::can_register_mapped_host`] is `false` (ROCm/HIP), allocates
-    /// fine-grained coherent mapped host memory via `allocate_mapped_host` so `HostMailbox` streams
-    /// zero-copy without CPU bounce copies, falling back to OS allocation + `register_mapped_host`
-    /// if driver allocation fails or is not page-aligned.
-    pub fn allocate_pinned(size_bytes: usize, runtime: Arc<dyn GpuRuntime>) -> Result<Self> {
-        let (allocated_bytes, page) = resolve_aligned_size(size_bytes)?;
-        if !runtime.can_register_mapped_host()
-            && let Some(region) =
-                Self::try_allocate_mapped_pinned(allocated_bytes, page, Arc::clone(&runtime))
-        {
-            return Ok(region);
-        }
-        let mut region = Self {
-            pointer: allocate_os_aligned(allocated_bytes, page)?,
-            size_bytes: allocated_bytes,
-            pinned: None,
-        };
-        // SAFETY: `region.pointer` is a live page-aligned allocation of `allocated_bytes` bytes
-        // owned by `region`, and `close()`/`Drop` unregisters it before unmapping.
-        let is_mapped = unsafe { runtime.register_mapped_host(region.pointer, allocated_bytes)? };
-        let pin = region.pinned.insert(PinnedRegion {
-            runtime,
-            device_id: None,
-            uva_device_base: None,
-            mode: PinMode::RegisteredOs,
-        });
-        // SAFETY: `region.pointer` is live and non-null, and mapped on `pin.runtime` iff `is_mapped`.
-        unsafe { pin.resolve_metadata(region.pointer, is_mapped) };
-        Ok(region)
-    }
-
-    fn try_allocate_mapped_pinned(
-        allocated_bytes: usize,
-        page: usize,
-        runtime: Arc<dyn GpuRuntime>,
-    ) -> Option<Self> {
-        // SAFETY: `allocated_bytes` is validated in `1..=isize::MAX` and page-aligned.
-        let raw = unsafe { runtime.allocate_mapped_host(allocated_bytes) }.ok()?;
-        if raw.is_null() {
-            return None;
-        }
-        if !(raw as usize).is_multiple_of(page) {
-            // SAFETY: `raw` was just returned by `runtime.allocate_mapped_host(allocated_bytes)`
-            // and has never been exposed; release immediately before falling back.
-            let _ = unsafe { runtime.free_mapped_host(raw, allocated_bytes) };
-            return None;
-        }
-        let mut region = Self {
-            pointer: raw,
-            size_bytes: allocated_bytes,
-            pinned: Some(PinnedRegion {
-                runtime,
-                device_id: None,
-                uva_device_base: None,
-                mode: PinMode::AllocatedMapped,
-            }),
-        };
-        // SAFETY: `region.pointer` is exclusively owned, page-aligned, and valid for
-        // `allocated_bytes` bytes; zero-initializing up front ensures Rust slice views never
-        // observe uninit bytes.
-        unsafe { std::ptr::write_bytes(region.pointer, 0, allocated_bytes) };
-        if let Some(pin) = region.pinned.as_mut() {
-            // SAFETY: `region.pointer` is a live non-null `allocate_mapped_host` allocation.
-            unsafe { pin.resolve_metadata(region.pointer, true) };
-        }
-        Some(region)
-    }
-
-    /// Return the verified portable UVA GPU device base address if this region is mapped
-    /// for zero-copy GPU kernel reads/writes (`None` for pageable or DMA-only regions).
-    #[must_use]
-    pub fn mapped_device_pointer(&self) -> Option<u64> {
-        self.pinned.as_ref().and_then(|p| p.uva_device_base)
     }
 
     #[must_use]
@@ -341,55 +215,22 @@ impl AlignedRegion {
         self.size_bytes
     }
 
-    #[cfg(test)]
-    #[must_use]
-    fn is_empty(&self) -> bool {
-        self.size_bytes == 0
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    fn is_pinned(&self) -> bool {
-        self.pinned.is_some()
-    }
-
-    /// Unregister/free GPU-pinned backing and release underlying memory (idempotent).
-    ///
-    /// If GPU unregistration or mapped-host deallocation fails, clears the handle without
-    /// unmapping or double-freeing memory the GPU driver may still hold, and returns the error.
-    pub fn close(&mut self) -> Result<()> {
+    /// Release the underlying OS mapping (idempotent).
+    pub fn close(&mut self) {
         if self.pointer.is_null() {
-            return Ok(());
+            return;
         }
         let pointer = self.pointer;
         let size_bytes = self.size_bytes;
         self.pointer = std::ptr::null_mut();
         self.size_bytes = 0;
-        if let Some(pin) = self.pinned.take() {
-            let _device = DeviceGuard::enter_optional(pin.runtime.as_ref(), pin.device_id).ok();
-            match pin.mode {
-                PinMode::RegisteredOs => {
-                    // SAFETY: `pointer` was registered on `pin.runtime`; caller ensures no
-                    // in-flight DMA/GPU access. Retain OS mapping if unregistration fails.
-                    unsafe { pin.runtime.unregister_host(pointer)? };
-                    free_os_aligned(pointer, size_bytes);
-                }
-                PinMode::AllocatedMapped => {
-                    // SAFETY: `pointer` was returned by `allocate_mapped_host(size_bytes)` on
-                    // `pin.runtime`; caller ensures no in-flight DMA/GPU access.
-                    unsafe { pin.runtime.free_mapped_host(pointer, size_bytes)? };
-                }
-            }
-            return Ok(());
-        }
         free_os_aligned(pointer, size_bytes);
-        Ok(())
     }
 }
 
 impl Drop for AlignedRegion {
     fn drop(&mut self) {
-        let _ = self.close();
+        self.close();
     }
 }
 
@@ -518,131 +359,6 @@ fn free_os_aligned(pointer: *mut u8, _size_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_ffi::{FakeGpuRuntime, MappedHostFault};
-
-    fn make_hip_like_runtime() -> Arc<FakeGpuRuntime> {
-        let gpu = Arc::new(FakeGpuRuntime::new());
-        gpu.set_can_register_mapped_host(false);
-        gpu
-    }
-
-    #[test]
-    fn aligned_region_hip_allocates_zeroed_coherent_mapped_and_frees_on_device() {
-        let hip = make_hip_like_runtime();
-        hip.set_mapped_host_fault(MappedHostFault::PrefillGarbage);
-        hip.set_device(1).expect("set device 1");
-        let mut region = AlignedRegion::allocate_pinned(8192, hip.clone()).expect("allocate hip");
-        assert!(region.is_pinned());
-        assert_eq!(
-            region.as_pointer() as usize % get_os_page_bytes().max(4096),
-            0
-        );
-        assert_eq!(
-            region.mapped_device_pointer(),
-            Some(region.as_pointer() as u64)
-        );
-        assert_eq!(hip.stats().live_mapped_allocations, 1);
-        assert_eq!(hip.stats().registered_regions, 0);
-        // SAFETY: `region` owns a live `size_bytes()` allocation that must be zero-initialized.
-        let bytes = unsafe { std::slice::from_raw_parts(region.as_pointer(), region.size_bytes()) };
-        assert!(bytes.iter().all(|&b| b == 0));
-
-        hip.set_device(0).expect("set device 0");
-        region.close().expect("close hip region");
-        region.close().expect("idempotent close");
-        assert!(region.is_empty());
-        assert_eq!(hip.last_free_mapped_device(), 1);
-        assert_eq!(hip.get_device().expect("restored device"), 0);
-        assert_eq!(hip.stats().live_mapped_allocations, 0);
-        assert_eq!(hip.stats().host_unregister_calls, 0);
-    }
-
-    #[test]
-    fn aligned_region_hip_fallbacks_and_non_uva_handling() {
-        let hip = make_hip_like_runtime();
-        // 1. allocate_mapped_host failure -> fallback to OS + register_mapped_host (Portable-only).
-        hip.set_mapped_host_fault(MappedHostFault::FailAllocate);
-        {
-            let region = AlignedRegion::allocate_pinned(4096, hip.clone()).expect("fallback err");
-            assert!(region.is_pinned());
-            assert_eq!(region.mapped_device_pointer(), None);
-            assert_eq!(hip.stats().live_mapped_allocations, 0);
-            assert_eq!(hip.stats().registered_regions, 1);
-        }
-        assert_eq!(hip.stats().registered_regions, 0);
-
-        // 2. Null pointer -> fallback cleanly without freeing null.
-        hip.set_mapped_host_fault(MappedHostFault::ReturnNull);
-        {
-            let region = AlignedRegion::allocate_pinned(4096, hip.clone()).expect("fallback null");
-            assert_eq!(region.mapped_device_pointer(), None);
-            assert_eq!(hip.free_mapped_attempts(), 0);
-            assert_eq!(hip.stats().registered_regions, 1);
-        }
-
-        // 3. Misaligned pointer -> freed immediately (no leak), fallback to OS + Portable-only.
-        hip.set_mapped_host_fault(MappedHostFault::Misaligned);
-        {
-            let region = AlignedRegion::allocate_pinned(4096, hip.clone()).expect("fallback align");
-            assert_eq!(
-                region.as_pointer() as usize % get_os_page_bytes().max(4096),
-                0
-            );
-            assert_eq!(region.mapped_device_pointer(), None);
-            assert_eq!(hip.stats().live_mapped_allocations, 0);
-            assert_eq!(hip.stats().mapped_frees, 1);
-            assert_eq!(hip.stats().registered_regions, 1);
-        }
-
-        // 4. Non-UVA mapped pointer -> retains AllocatedMapped with mapped_device_pointer() == None.
-        hip.set_mapped_host_fault(MappedHostFault::NonUva);
-        {
-            let region = AlignedRegion::allocate_pinned(4096, hip.clone()).expect("non-uva");
-            assert!(region.is_pinned());
-            assert_eq!(region.mapped_device_pointer(), None);
-            assert_eq!(hip.stats().live_mapped_allocations, 1);
-            assert_eq!(hip.stats().registered_regions, 0);
-        }
-        assert_eq!(hip.stats().live_mapped_allocations, 0);
-    }
-
-    #[cfg_attr(
-        miri,
-        ignore = "intentionally leaks allocation on free_mapped_host failure"
-    )]
-    #[test]
-    fn aligned_region_hip_no_double_free_on_free_mapped_failure() {
-        let hip = make_hip_like_runtime();
-        hip.set_device(1).expect("set device 1");
-        let mut region = AlignedRegion::allocate_pinned(4096, hip.clone()).expect("allocate");
-        hip.set_device(0).expect("set device 0");
-        hip.set_mapped_host_fault(MappedHostFault::FailFree);
-        assert!(matches!(region.close(), Err(LoaderError::Gpu(_))));
-        assert!(region.as_pointer().is_null());
-        assert!(region.is_empty());
-        assert_eq!(hip.last_free_mapped_device(), 1);
-        assert_eq!(hip.get_device().expect("restored device"), 0);
-        assert_eq!(hip.free_mapped_attempts(), 1);
-        drop(region);
-        assert_eq!(hip.free_mapped_attempts(), 1);
-    }
-
-    #[test]
-    fn aligned_region_allocates_pins_and_unpins_cleanly() {
-        let gpu = Arc::new(FakeGpuRuntime::new());
-        {
-            let mut region = AlignedRegion::allocate_pinned(8192, gpu.clone()).unwrap();
-            assert!(region.is_pinned());
-            assert_eq!(region.as_pointer() as usize % 4096, 0);
-            assert_eq!(gpu.stats().registered_regions, 1);
-            // SAFETY: `region` owns a live `region.size_bytes()`-byte page-aligned allocation uniquely borrowed here.
-            unsafe {
-                std::ptr::write_bytes(region.as_mut_pointer(), 0xAB, region.size_bytes());
-                assert_eq!(*region.as_pointer(), 0xAB);
-            }
-        }
-        assert_eq!(gpu.stats().registered_regions, 0);
-    }
 
     #[cfg_attr(miri, ignore = "reads /proc and cgroup memory limits")]
     #[test]
@@ -654,8 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn aligned_region_thp_alignment_registration_and_errors() {
-        let gpu = Arc::new(FakeGpuRuntime::new());
+    fn aligned_region_thp_alignment_bounds_and_idempotent_close() {
         assert!(matches!(
             AlignedRegion::allocate(0),
             Err(LoaderError::InvalidArgument(_))
@@ -667,60 +382,24 @@ mod tests {
 
         // 2 MiB + 4 KiB allocation exercises the Linux 2 MiB THP alignment path.
         let big_bytes = (2 * 1024 * 1024) + 4096;
-        let region = AlignedRegion::allocate(big_bytes).expect("allocate >= 2 MiB");
+        let mut region = AlignedRegion::allocate(big_bytes).expect("allocate >= 2 MiB");
         assert!(region.size_bytes() >= big_bytes);
-        assert!(!region.is_pinned());
+        assert_eq!(
+            region.as_pointer() as usize % get_os_page_bytes().max(4096),
+            0
+        );
         #[cfg(all(target_os = "linux", not(miri)))]
         assert_eq!(region.as_pointer() as usize % HUGE_PAGE_BYTES, 0);
 
-        // Failed registration unmaps OS backing cleanly with zero leaked registrations.
-        gpu.set_fail_host_register(true);
-        assert!(matches!(
-            AlignedRegion::allocate_pinned(4096, gpu.clone()),
-            Err(LoaderError::Gpu(_))
-        ));
-        assert_eq!(gpu.stats().registered_regions, 0);
-        gpu.set_fail_host_register(false);
+        // SAFETY: `region` owns a live `size_bytes()` allocation uniquely borrowed here.
+        unsafe {
+            std::ptr::write_bytes(region.as_mut_pointer(), 0xAB, 64);
+            assert_eq!(*region.as_pointer(), 0xAB);
+        }
 
-        let mut pinned =
-            AlignedRegion::allocate_pinned(4096, gpu.clone()).expect("allocate_pinned");
-        assert!(pinned.is_pinned());
-        assert_eq!(gpu.stats().registered_regions, 1);
-
-        pinned.close().expect("close");
-        pinned.close().expect("idempotent close");
-        assert!(pinned.is_empty());
-        assert_eq!(gpu.stats().registered_regions, 0);
-    }
-
-    #[cfg_attr(
-        miri,
-        ignore = "intentionally retains mapping on unregister_host failure"
-    )]
-    #[test]
-    fn aligned_region_retains_mapping_on_unregister_failure() {
-        let gpu = Arc::new(FakeGpuRuntime::new());
-        // Unregister failure returns Err and retains mapping safely (no double-unregister on Drop).
-        let mut region_fail = AlignedRegion::allocate_pinned(4096, gpu.clone()).expect("allocate");
-        gpu.set_fail_host_unregister(true);
-        assert!(matches!(region_fail.close(), Err(LoaderError::Gpu(_))));
-        assert!(region_fail.as_pointer().is_null());
-        assert!(region_fail.is_empty());
-        gpu.set_fail_host_unregister(false);
-        drop(region_fail);
-        assert_eq!(gpu.stats().registered_regions, 1);
-    }
-
-    #[test]
-    fn aligned_region_unregisters_on_registration_device_and_restores_caller_device() {
-        let gpu = Arc::new(FakeGpuRuntime::new());
-        gpu.set_device(1).expect("set device 1");
-        let mut region =
-            AlignedRegion::allocate_pinned(4096, gpu.clone()).expect("allocate on device 1");
-
-        gpu.set_device(0).expect("set device 0");
-        region.close().expect("close");
-        assert_eq!(gpu.last_unregister_device(), 1);
-        assert_eq!(gpu.get_device().expect("get device"), 0);
+        region.close();
+        region.close();
+        assert!(region.as_pointer().is_null());
+        assert_eq!(region.size_bytes(), 0);
     }
 }

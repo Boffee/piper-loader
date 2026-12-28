@@ -74,8 +74,8 @@ flowchart TD
     rust_async_page_io --> rust_direct_io
     rust_direct_io --> rust_io_pool
     rust_direct_io --> rust_safetensors
-    rust_gpu_ffi --> rust_error
-    rust_host_memory --> rust_gpu_ffi
+    rust_gpu_ffi --> rust_host_memory
+    rust_host_memory --> rust_error
     rust_host_store --> rust_row_store
     rust_host_store --> rust_ticket_ring
     rust_io_pool --> rust_host_memory
@@ -111,8 +111,8 @@ flowchart TD
 | `rust_io` | 1 | `rust_direct_io` | `crates/piper-loader-core/src/direct_io` | O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and FileTensor byte reads | `rust_error`, `rust_host_memory`, `rust_io_pool`, `rust_safetensors` |
 | `rust_io` | 1 | `rust_io_pool` | `crates/piper-loader-core/src/io_pool.rs` | Bounded parallel file I/O worker pool with reusable aligned scratch buffers | `rust_error`, `rust_host_memory` |
 | `rust_primitives` | 1 | `rust_error` | `crates/piper-loader-core/src/error.rs` | Core LoaderError enum and Result alias | — |
-| `rust_primitives` | 1 | `rust_gpu_ffi` | `crates/piper-loader-core/src/gpu_ffi` | Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer, P2P enablement, and FakeGpuRuntime | `rust_error` |
-| `rust_primitives` | 1 | `rust_host_memory` | `crates/piper-loader-core/src/host_memory.rs` | Aligned pinned/pageable host memory allocations, alignment helpers, and OS/cgroup/WDDM budget probing | `rust_error`, `rust_gpu_ffi` |
+| `rust_primitives` | 1 | `rust_gpu_ffi` | `crates/piper-loader-core/src/gpu_ffi` | Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer and PinnedHostRegion, P2P enablement, and FakeGpuRuntime | `rust_error`, `rust_host_memory` |
+| `rust_primitives` | 1 | `rust_host_memory` | `crates/piper-loader-core/src/host_memory.rs` | Pure OS page-aligned host memory allocations, alignment helpers, and OS/cgroup/WDDM budget probing | `rust_error` |
 | `rust_primitives` | 1 | `rust_row_cache` | `crates/piper-loader-core/src/row_cache.rs` | Scan-resistant S3-FIFO row cache with flat open-addressed lookup table | `rust_error` |
 | `rust_primitives` | 1 | `rust_safetensors` | `crates/piper-loader-core/src/safetensors` | Handle-free .safetensors parsing, bounds/depth/symlink checks, FileFingerprint, and FileTensor algebra | `rust_error` |
 | `rust_primitives` | 1 | `rust_ticket_ring` | `crates/piper-loader-core/src/ticket_ring.rs` | Monotonic lock-free GPU completion TicketRing tracking in-flight async DMA lifetimes | `rust_error`, `rust_gpu_ffi` |

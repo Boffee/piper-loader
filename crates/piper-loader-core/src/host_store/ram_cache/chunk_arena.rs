@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use super::ChunkRegion;
 use crate::error::Result;
 use crate::host_memory::{
     AlignedRegion, SPAN_ALIGNMENT, align_down, align_up, checked_align_span, get_os_page_bytes,
@@ -37,13 +38,13 @@ impl ChunkSpan {
 }
 
 struct Chunk {
-    region: AlignedRegion,
+    region: ChunkRegion,
     free_list: Vec<(usize, usize)>, // sorted (offset, size_bytes)
     used_bytes: usize,
 }
 
 impl Chunk {
-    fn new(region: AlignedRegion) -> Self {
+    fn new(region: ChunkRegion) -> Self {
         let capacity = region.size_bytes();
         Self {
             region,
@@ -176,13 +177,13 @@ impl Chunk {
     fn get_pointer_at(&self, offset: usize) -> *const u8 {
         debug_assert!(offset <= self.region.size_bytes());
         // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.size_bytes())`.
-        unsafe { self.region.as_pointer().add(offset) }
+        unsafe { self.region.get_pointer().add(offset) }
     }
 
     fn get_mut_pointer_at(&mut self, offset: usize) -> *mut u8 {
         debug_assert!(offset <= self.region.size_bytes());
         // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.size_bytes())`.
-        unsafe { self.region.as_mut_pointer().add(offset) }
+        unsafe { self.region.get_mut_pointer().add(offset) }
     }
 
     fn get_mapped_device_pointer_at(&self, offset: usize) -> Option<u64> {
@@ -196,7 +197,7 @@ impl Chunk {
 pub(super) struct ChunkArena {
     pinned: bool,
     max_bytes: usize,
-    /// Latched driver pinned-memory ceiling after a `register_host` failure (e.g., Linux
+    /// Latched driver pinned-memory ceiling after an `allocate_pinned_host` failure (e.g., Linux
     /// AMD ROCm 50% TTM/GTT limit), cleared on `set_max_bytes` / `reset_growth_ceiling`.
     growth_ceiling: Option<usize>,
     /// Monotonic epoch bumped on budget/reset/trim/install mutations so a stale
@@ -255,7 +256,7 @@ impl ChunkArena {
     /// `(epoch, reserved_at_attempt)`.
     ///
     /// Ignores stale failures whose `epoch` no longer matches (e.g., a concurrent `clear_idle()`
-    /// or `set_budgets()` ran while `register_host` was failing). For normal `<= chunk_bytes`
+    /// or `set_budgets()` ran while `allocate_pinned_host` was failing). For normal `<= chunk_bytes`
     /// chunks, latches at `reserved_at_attempt` to stop doomed retries immediately; for oversized
     /// `> chunk_bytes` chunks, latches strictly below `reserved_at_attempt + failed_capacity` so
     /// smaller chunks continue to work.
@@ -569,8 +570,9 @@ impl ChunkArena {
     /// Install an externally allocated (and possibly pinned) chunk into this arena.
     ///
     /// Returns `Some(region)` if `max_bytes` shrank concurrently so the caller drops
-    /// `region` (`unregister_host`) strictly outside `HostStore.cache`.
-    pub(super) fn install_chunk(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
+    /// `region` strictly outside `HostStore.cache`.
+    pub(super) fn install_chunk(&mut self, region: ChunkRegion) -> Option<ChunkRegion> {
+        debug_assert_eq!(self.pinned, matches!(region, ChunkRegion::Pinned(_)));
         let actual_capacity = region.size_bytes();
         if self
             .reserved_bytes
@@ -601,7 +603,7 @@ impl ChunkArena {
             return Ok(None);
         };
         let region = AlignedRegion::allocate(new_capacity)?;
-        let _ = self.install_chunk(region);
+        let _ = self.install_chunk(ChunkRegion::Pageable(region));
         Ok(self.try_allocate_existing(nbytes))
     }
 
@@ -621,7 +623,7 @@ impl ChunkArena {
         &mut self,
         min_chunk: usize,
         target_headroom: usize,
-        retired: &mut Vec<AlignedRegion>,
+        retired: &mut Vec<ChunkRegion>,
     ) {
         let mut empties: Vec<(usize, usize)> = self
             .chunks
@@ -657,7 +659,7 @@ impl ChunkArena {
     pub(super) fn trim_excess_empty_chunks(
         &mut self,
         demand: &[(usize, usize)],
-        retired: &mut Vec<AlignedRegion>,
+        retired: &mut Vec<ChunkRegion>,
     ) {
         let effective_max = self.effective_max_bytes();
         if demand.is_empty() || effective_max == 0 {
@@ -727,9 +729,9 @@ impl ChunkArena {
         }
     }
 
-    /// Detach all empty chunks into `retired` so callers drop them (`unregister_host`)
-    /// strictly outside `HostStore.cache`.
-    pub(super) fn trim_empty_chunks(&mut self, retired: &mut Vec<AlignedRegion>) {
+    /// Detach all empty chunks into `retired` so callers drop them strictly outside
+    /// `HostStore.cache`.
+    pub(super) fn trim_empty_chunks(&mut self, retired: &mut Vec<ChunkRegion>) {
         let mut trimmed_any = false;
         for entry in &mut self.chunks {
             if let Some(chunk) = entry
