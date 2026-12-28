@@ -47,7 +47,7 @@ use self::ram_cache::{EntryReadLease, ReadOrBacking};
 use crate::direct_io::DirectFileReader;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::GpuRuntime;
-use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT, checked_align_span};
+use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
 use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 
 /// Unified 3-tier Host Store shared across models, `StateCache`s, and 1–4 local GPUs.
@@ -268,7 +268,7 @@ impl HostStore {
         };
         drop(retired);
         for capacity in capacities {
-            match AlignedRegion::allocate_pinned(capacity, Arc::clone(&self.runtime)) {
+            match Arc::clone(&self.runtime).allocate_pinned_host(capacity) {
                 Ok(region) => {
                     let (excess, next_epoch, next_reserved) = {
                         let mut guard = self.cache.lock();
@@ -297,7 +297,7 @@ impl HostStore {
     /// Best-effort pre-reservation of pinned RAM chunks sized to pack unique registered `ids`
     /// plus active `HostStateMap` reservations (clamped to `max_pinned_bytes` and growing on
     /// top of active entries held by other models) so `MailboxStager` workers can cache misses
-    /// without invoking `register_host`.
+    /// without invoking GPU pinning APIs.
     pub fn reserve_pinned_for(&self, ids: &[EntryId]) {
         if !ids.is_empty() {
             self.reserve_pinned_chunks(ids);
@@ -346,7 +346,7 @@ impl HostStore {
             let retired = guard.take_retired_chunks();
             (result, retired)
         };
-        // Drop emptied chunks (`unregister_host`) strictly outside `self.cache.lock()`.
+        // Drop emptied chunks (pinned teardown) strictly outside `self.cache.lock()`.
         drop(retired);
         result?;
         if max_pinned_bytes == 0 {
@@ -366,7 +366,7 @@ impl HostStore {
             let retired = guard.take_retired_chunks();
             (result, retired)
         };
-        // Drop emptied chunks (`unregister_host`) strictly outside `self.cache.lock()`.
+        // Drop emptied chunks (pinned teardown) strictly outside `self.cache.lock()`.
         drop(retired);
         result?;
         self.try_release_idle_bounce()?;
@@ -385,9 +385,9 @@ impl HostStore {
         self.cache.lock().stats(io_buffer_reserved_bytes)
     }
 
-    /// Execute a `RamCache` mutation loop that performs all `cudaHostRegister` /
-    /// `cudaHostUnregister` (`AlignedRegion::allocate_pinned` / `drop`) calls strictly
-    /// OUTSIDE `self.cache.lock()`, eliminating AB-BA lock inversion with worker threads.
+    /// Execute a `RamCache` mutation loop that performs all pinned host allocations and drops
+    /// (`GpuRuntime::allocate_pinned_host` / `PinnedHostRegion::drop`) strictly OUTSIDE
+    /// `self.cache.lock()`, eliminating AB-BA lock inversion with worker threads.
     fn with_cache_pinned_allocation<R, F>(&self, mut operation: F) -> Result<R>
     where
         F: FnMut(&mut RamCache, bool) -> Result<CacheStep<R>>,
@@ -405,7 +405,7 @@ impl HostStore {
             match step? {
                 CacheStep::Done(value) => return Ok(value),
                 CacheStep::NeedPinnedChunk(capacity) => {
-                    match AlignedRegion::allocate_pinned(capacity, Arc::clone(&self.runtime)) {
+                    match Arc::clone(&self.runtime).allocate_pinned_host(capacity) {
                         Ok(region) => {
                             let excess = self.cache.lock().install_pinned_chunk(region);
                             if excess.is_some() {

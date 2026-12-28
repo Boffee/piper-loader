@@ -422,17 +422,11 @@ impl GpuRuntime for GatedSyncRuntime {
     fn backend(&self) -> crate::gpu_ffi::GpuBackendKind {
         self.inner.backend()
     }
-    unsafe fn register_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
-        // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.register_host(pointer, size_bytes) }
-    }
-    unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
-        // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.register_mapped_host(pointer, size_bytes) }
-    }
-    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()> {
-        // SAFETY: Delegates directly to `FakeGpuRuntime`.
-        unsafe { self.inner.unregister_host(pointer) }
+    fn allocate_pinned_host(
+        self: Arc<Self>,
+        size_bytes: usize,
+    ) -> Result<crate::gpu_ffi::PinnedHostRegion> {
+        self.inner.clone().allocate_pinned_host(size_bytes)
     }
     unsafe fn copy_h2d_async(
         &self,

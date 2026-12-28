@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::{DeviceGuard, GpuRuntime, StreamHandle};
-use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT};
+use crate::gpu_ffi::{DeviceGuard, GpuRuntime, PinnedHostRegion, StreamHandle};
+use crate::host_memory::SPAN_ALIGNMENT;
 use crate::ticket_ring::TicketRing;
 
 /// Enqueue an async H2D copy and stamp a completion ticket under the ring's
@@ -155,7 +155,7 @@ impl Drop for StreamSynchronizeGuard<'_> {
 
 /// Sticky pre-pinned circular I/O staging buffer ring for pipelined disk/pageable -> GPU H2D.
 pub(super) struct IoBufferRing {
-    region: AlignedRegion,
+    region: PinnedHostRegion,
     buffer_bytes: usize,
     buffers: Vec<Mutex<Option<TicketLease>>>,
     cursor: AtomicUsize,
@@ -182,7 +182,7 @@ impl IoBufferRing {
                     "num_io_buffers * io_buffer_bytes exceeds isize::MAX".into(),
                 )
             })?;
-        let region = match AlignedRegion::allocate_pinned(total_bytes, runtime) {
+        let region = match runtime.allocate_pinned_host(total_bytes) {
             Ok(region) => region,
             Err(_) => return Ok(None),
         };
@@ -264,7 +264,7 @@ impl IoBufferRing {
         // I/O buffer, `offset + segment_bytes <= self.region.size_bytes()`, and any
         // previous DMA lease on it has completed above.
         let (pointer, buffer) = unsafe {
-            let pointer = self.region.as_pointer().add(offset).cast_mut();
+            let pointer = self.region.get_pointer().add(offset).cast_mut();
             let buffer = std::slice::from_raw_parts_mut(pointer, segment_bytes);
             (pointer, buffer)
         };

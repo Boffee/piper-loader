@@ -13,7 +13,7 @@ mod ticket_ring;
 pub use error::{LoaderError, Result};
 pub use gpu_ffi::{
     DynamicGpuRuntime, EventHandle, FakeGpuRuntime, FakeGpuStats, GpuBackendKind, GpuRuntime,
-    MappedHostBuffer, StreamHandle,
+    MappedHostBuffer, PinnedHostRegion, StreamHandle,
 };
 pub use host_memory::resolve_default_ram_budgets;
 pub use host_store::{

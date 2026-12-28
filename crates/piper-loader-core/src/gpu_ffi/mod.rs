@@ -1,5 +1,6 @@
 mod dynamic;
 mod fake;
+mod pinned;
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ pub use dynamic::DynamicGpuRuntime;
 #[cfg(test)]
 pub(crate) use fake::MappedHostFault;
 pub use fake::{FakeGpuRuntime, FakeGpuStats};
+pub use pinned::PinnedHostRegion;
 
 /// Validate that a destination GPU pointer range `[pointer, pointer + size_bytes)` is non-null and
 /// non-wrapping whenever `size_bytes > 0`.
@@ -51,42 +53,13 @@ pub enum GpuBackendKind {
 pub trait GpuRuntime: Send + Sync {
     fn backend(&self) -> GpuBackendKind;
 
-    /// Whether [`GpuRuntime::register_mapped_host`] yields coherent GPU-mapped pinned memory.
+    /// Allocate `size_bytes` (rounded up to OS page size) of page-aligned, portable multi-GPU
+    /// pinned host memory, mapped for zero-copy GPU kernel access when supported by the backend.
     ///
-    /// `true` on CUDA (`cudaHostRegister(..., Portable | Mapped)` is coherent and preserves OS
-    /// huge pages) and `false` on ROCm/HIP (where coherent mapped host memory requires
-    /// [`GpuRuntime::allocate_mapped_host`] / `hipHostMalloc(..., Portable | Mapped | Coherent)`).
-    fn can_register_mapped_host(&self) -> bool {
-        true
-    }
-
-    /// Pin host memory with `Portable` visibility across all local GPUs (2–4 GPU SP/TP/EP).
-    ///
-    /// # Safety
-    /// `pointer` must point to a valid, page-aligned host allocation of at least `size_bytes` bytes
-    /// that outlives the registration until `unregister_host`.
-    unsafe fn register_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()>;
-
-    /// Pin host memory with `Portable | Mapped` GPU visibility when supported by the backend,
-    /// falling back to `Portable`-only DMA registration.
-    ///
-    /// Returns `Ok(true)` if the registered region is directly GPU-accessible via
-    /// [`GpuRuntime::get_mapped_device_pointer`], or `Ok(false)` if it is DMA-only (`Portable`).
-    ///
-    /// # Safety
-    /// `pointer` must point to a valid, page-aligned host allocation of at least `size_bytes` bytes
-    /// that outlives the registration until `unregister_host`.
-    unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
-        // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a valid page-aligned host allocation.
-        unsafe { self.register_host(pointer, size_bytes)? };
-        Ok(false)
-    }
-
-    /// Unregister host memory previously pinned with `register_host`.
-    ///
-    /// # Safety
-    /// `pointer` must have been registered on this runtime and have no in-flight DMA or GPU access.
-    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()>;
+    /// Each backend selects its coherent pinning strategy internally (CUDA: 2 MiB THP OS
+    /// allocation + `cudaHostRegister`; ROCm/HIP: `hipHostMalloc(..., Portable | Mapped | Coherent)`
+    /// with Portable-only fallback).
+    fn allocate_pinned_host(self: Arc<Self>, size_bytes: usize) -> Result<PinnedHostRegion>;
 
     /// Asynchronous host-to-device copy on `stream`.
     ///
@@ -139,12 +112,11 @@ pub trait GpuRuntime: Send + Sync {
     /// in-flight GPU reads or writes.
     unsafe fn free_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()>;
 
-    /// Resolve the device virtual address for an `allocate_mapped_host` or `register_mapped_host`
-    /// buffer on `device_id`. Restores the calling thread's active device on exit.
+    /// Resolve the device virtual address for a mapped pinned host buffer on `device_id`.
+    /// Restores the calling thread's active device on exit.
     ///
     /// # Safety
-    /// `host_pointer` must be a live allocation returned by `allocate_mapped_host` or registered
-    /// with `register_mapped_host` returning `Ok(true)`.
+    /// `host_pointer` must be a live mapped host allocation owned by this runtime.
     unsafe fn get_mapped_device_pointer(
         &self,
         host_pointer: *mut u8,

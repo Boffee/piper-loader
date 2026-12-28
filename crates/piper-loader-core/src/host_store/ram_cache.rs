@@ -3,7 +3,7 @@
 //!
 //! Enforces strict layer purity via Rust visibility: `chunk_arena` is a private
 //! submodule owned exclusively here, and `RamCache` never performs file I/O,
-//! H2D DMA submission, `TicketRing::stamp`, or `register_host`/`unregister_host`.
+//! H2D DMA submission, `TicketRing::stamp`, or `allocate_pinned_host` / pinned teardown.
 //!
 //! Policy:
 //! - Exact 3-bit decaying frequency counter (`frequency: 0..=7`) stored directly on
@@ -37,9 +37,45 @@ use self::chunk_arena::{ChunkArena, ChunkSpan};
 use super::io_ring::TicketLease;
 use super::{EntryId, HostStoreConfig, HostStoreStats, RegisteredEntry};
 use crate::error::{LoaderError, Result};
-use crate::gpu_ffi::StreamHandle;
+use crate::gpu_ffi::{PinnedHostRegion, StreamHandle};
 use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT, checked_align_span};
 use crate::ticket_ring::TicketRing;
+
+/// Backing allocation for one arena chunk: OS pageable memory or GPU-pinned host memory.
+pub(super) enum ChunkRegion {
+    Pageable(AlignedRegion),
+    Pinned(PinnedHostRegion),
+}
+
+impl ChunkRegion {
+    fn get_pointer(&self) -> *const u8 {
+        match self {
+            Self::Pageable(region) => region.as_pointer(),
+            Self::Pinned(region) => region.get_pointer(),
+        }
+    }
+
+    fn get_mut_pointer(&mut self) -> *mut u8 {
+        match self {
+            Self::Pageable(region) => region.as_mut_pointer(),
+            Self::Pinned(region) => region.get_mut_pointer(),
+        }
+    }
+
+    fn size_bytes(&self) -> usize {
+        match self {
+            Self::Pageable(region) => region.size_bytes(),
+            Self::Pinned(region) => region.size_bytes(),
+        }
+    }
+
+    fn mapped_device_pointer(&self) -> Option<u64> {
+        match self {
+            Self::Pageable(_) => None,
+            Self::Pinned(region) => region.mapped_device_pointer(),
+        }
+    }
+}
 
 /// Step outcome for `RamCache` mutations that may require pinning a new chunk outside `cache.lock()`.
 pub(super) enum CacheStep<T> {
@@ -173,7 +209,7 @@ struct TierCache {
     arena: ChunkArena,
     lru: VecDeque<(EntryId, u64)>,
     num_live: usize,
-    retired: Vec<AlignedRegion>,
+    retired: Vec<ChunkRegion>,
 }
 
 impl TierCache {
@@ -381,20 +417,20 @@ impl RamCache {
     }
 
     /// Install an externally pinned chunk, returning `Some(region)` if budget shrank concurrently.
-    pub(super) fn install_pinned_chunk(&mut self, region: AlignedRegion) -> Option<AlignedRegion> {
-        self.pinned.arena.install_chunk(region)
+    pub(super) fn install_pinned_chunk(&mut self, region: PinnedHostRegion) -> Option<ChunkRegion> {
+        self.pinned.arena.install_chunk(ChunkRegion::Pinned(region))
     }
 
     /// Take all detached empty chunks (pinned + pageable) to drop strictly outside `cache.lock()`.
-    pub(super) fn take_retired_chunks(&mut self) -> Vec<AlignedRegion> {
+    pub(super) fn take_retired_chunks(&mut self) -> Vec<ChunkRegion> {
         let mut out = std::mem::take(&mut self.pinned.retired);
         out.append(&mut self.pageable.retired);
         out
     }
 
     /// Take only detached pageable empty chunks (structurally guaranteed never to hold pinned
-    /// chunks, so mailbox workers can never trigger `unregister_host`).
-    pub(super) fn take_retired_pageable(&mut self) -> Vec<AlignedRegion> {
+    /// chunks, so mailbox workers can never invoke GPU teardown APIs).
+    pub(super) fn take_retired_pageable(&mut self) -> Vec<ChunkRegion> {
         std::mem::take(&mut self.pageable.retired)
     }
 

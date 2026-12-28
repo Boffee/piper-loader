@@ -1,8 +1,10 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::sync::Arc;
 
 use libloading::Library;
 
-use super::{DeviceGuard, EventHandle, GpuBackendKind, GpuRuntime, StreamHandle};
+use super::pinned::PinnedHostRuntime;
+use super::{DeviceGuard, EventHandle, GpuBackendKind, GpuRuntime, PinnedHostRegion, StreamHandle};
 use crate::error::{LoaderError, Result};
 
 // Identical numeric constants in both CUDA Runtime API and HIP Runtime API:
@@ -296,16 +298,8 @@ unsafe fn resolve_symbols(
     }
 }
 
-impl GpuRuntime for DynamicGpuRuntime {
-    fn backend(&self) -> GpuBackendKind {
-        self.kind
-    }
-
-    fn can_register_mapped_host(&self) -> bool {
-        self.kind == GpuBackendKind::Cuda
-    }
-
-    unsafe fn register_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
+impl DynamicGpuRuntime {
+    unsafe fn register_host_raw(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
         let code = unsafe {
             (self.symbols.host_register)(
@@ -317,8 +311,12 @@ impl GpuRuntime for DynamicGpuRuntime {
         self.validate_and_clear_code(code, "HostRegister")
     }
 
-    unsafe fn register_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
-        if self.can_register_mapped_host() {
+    pub(super) unsafe fn register_mapped_host_raw(
+        &self,
+        pointer: *mut u8,
+        size_bytes: usize,
+    ) -> Result<bool> {
+        if self.kind == GpuBackendKind::Cuda {
             // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
             let code = unsafe {
                 (self.symbols.host_register)(
@@ -334,19 +332,32 @@ impl GpuRuntime for DynamicGpuRuntime {
             // SAFETY: `get_last_error` takes no pointers and clears thread-local error state.
             let _ = unsafe { (self.symbols.get_last_error)() };
         }
-        // On HIP (where fine-grained system coherence requires `hipHostMallocCoherent`, handled by
-        // `AlignedRegion::allocate_pinned` via `allocate_mapped_host`) or when mapped registration
-        // is unavailable, register Portable-only and let MailboxStager fall back to coherent
-        // `MappedHostBuffer` bounce buffers.
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
-        unsafe { self.register_host(pointer, size_bytes)? };
+        unsafe { self.register_host_raw(pointer, size_bytes)? };
         Ok(false)
     }
 
-    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()> {
-        // SAFETY: Caller guarantees `pointer` was registered by `register_host` and no DMA is in flight.
+    pub(super) unsafe fn unregister_host_raw(&self, pointer: *mut u8) -> Result<()> {
+        // SAFETY: Caller guarantees `pointer` was registered via `host_register` and no DMA is in flight.
         let code = unsafe { (self.symbols.host_unregister)(pointer.cast::<c_void>()) };
         self.validate_and_clear_code(code, "HostUnregister")
+    }
+}
+
+impl GpuRuntime for DynamicGpuRuntime {
+    fn backend(&self) -> GpuBackendKind {
+        self.kind
+    }
+
+    fn allocate_pinned_host(self: Arc<Self>, size_bytes: usize) -> Result<PinnedHostRegion> {
+        // On HIP, fine-grained coherent zero-copy requires `hipHostMalloc(..., Coherent)`;
+        // CUDA keeps 2 MiB THP OS allocation + `cudaHostRegister(Portable | Mapped)`.
+        let use_allocated_mapped = self.kind == GpuBackendKind::Hip;
+        PinnedHostRegion::allocate(
+            PinnedHostRuntime::Dynamic(self),
+            size_bytes,
+            use_allocated_mapped,
+        )
     }
 
     unsafe fn copy_h2d_async(
@@ -531,8 +542,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         let _guard = DeviceGuard::enter(self, device_id)?;
         let mut device_pointer: *mut c_void = std::ptr::null_mut();
         // SAFETY: `DeviceGuard` activated `device_id`, `&mut device_pointer` is a valid stack out-pointer,
-        // and caller guarantees `host_pointer` is a live `allocate_mapped_host` or `register_mapped_host`
-        // (returning `Ok(true)`) allocation.
+        // and caller guarantees `host_pointer` is a live mapped host allocation owned by this runtime.
         let code = unsafe {
             (self.symbols.host_get_device_pointer)(
                 &mut device_pointer,
