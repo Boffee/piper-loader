@@ -9,10 +9,9 @@ from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from ._adapters import AdapterPlan
-from ._block_stream import (
+from ._block_layout import (
     BlockBuffer,
     BlockSpec,
-    BlockStreamer,
     BoundWeight,
     allocate_base_weight,
     build_placeholder_meta,
@@ -21,6 +20,7 @@ from ._block_stream import (
     restore_block_meta,
     unwrap_module,
 )
+from ._block_stream import BlockStreamer
 from ._packing import ParameterTarget, run_best_effort, set_targets
 from ._quantized import (
     build_meta_active_for_spec,
@@ -509,6 +509,7 @@ class BlockLoader:
             return
         # Free old streaming buffers before allocating newly resident blocks to lower peak VRAM.
         self.streamer.close_mailbox()
+        self._drain_pending_tickets()
         self.streamer.clear_streaming_buffers()
         overflow = self._offload_blocks[new_num_resident:]
         if new_num_resident < old_num_resident:
@@ -525,6 +526,7 @@ class BlockLoader:
         self.streamer.commit_streamed(overflow)
 
     def _drain_streams(self, *, invalidate_buffers: bool = False) -> None:
+        self.streamer.close_pending_prefetches()
         self._streams.synchronize_all()
         self._drain_pending_tickets()
         if invalidate_buffers:
@@ -568,6 +570,7 @@ class BlockLoader:
         try:
             self.unload()
         finally:
+            self.streamer.close_prefetch_runner()
             self._closed = True
 
     def _prepare_dirty_resident_blocks(

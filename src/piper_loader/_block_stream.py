@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Generator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Sequence
 
 import torch
 from torch import nn
 
 from ._adapters import AdapterPlan, apply_parameter_plan
-from ._packing import ParameterTarget, align_up, set_targets
-from ._quantized import (
-    RegisteredQuantized,
-    allocate_quantized_buffers,
-    transcode_staged_on_stream,
+from ._block_layout import (
+    BlockBuffer,
+    BlockSpec,
+    BoundWeight,
+    PendingStage,
+    PrefetchRunner,
+    allocate_stream_buffer,
+    build_stage_batch,
+    install_buffer,
+    pick_idle_buffer,
+    record_ticket,
+    restore_block_meta,
+    unwrap_module,
 )
+from ._packing import align_up, run_best_effort
+from ._quantized import transcode_staged_on_stream
 from ._staging import (
     EntryGuard,
     MailboxHandle,
@@ -30,133 +39,6 @@ from .host_store import HostStore
 
 _BLOCK_MAILBOX_SEGMENT_BYTES = 1024 * 1024
 _BLOCK_MAILBOX_MAX_ENTRIES = 16
-
-
-@dataclass
-class BoundWeight:
-    full_name: str
-    relative_name: str
-    targets: tuple[ParameterTarget, ...]
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-    placeholder_shape: tuple[int, ...]
-    placeholder_dtype: torch.dtype
-    vram_bytes: int
-    entry_ids: tuple[int, ...]
-    owned_memory_entry_ids: tuple[int, ...] = ()
-    quantized: RegisteredQuantized | None = None
-    is_meta: bool = False
-
-
-@dataclass
-class BlockSpec:
-    block_id: int
-    module: nn.Module
-    layout_key: tuple[object, ...]
-    weights: tuple[BoundWeight, ...]
-    flat_entry_ids: tuple[int, ...]
-    vram_bytes: int
-
-
-@dataclass
-class BlockBuffer:
-    raw_by_weight: list[tuple[torch.Tensor, ...]]
-    raw_pointers: tuple[int, ...]
-    base_active_tensors: list[torch.Tensor | None]
-    active_tensors: list[torch.Tensor]
-    resident: tuple[int, int] | None = None
-    in_use: bool = False
-    last_use: int = 0
-    has_reader: bool = False
-    ready_event: torch.cuda.Event | None = None
-    reader_event: torch.cuda.Event | None = None
-
-
-def unwrap_module(module: nn.Module) -> nn.Module:
-    current = module
-    while isinstance(original := getattr(current, "_orig_mod", None), nn.Module):
-        current = original
-    return current
-
-
-def build_placeholder_meta(weight: BoundWeight) -> torch.Tensor:
-    return torch.empty(weight.placeholder_shape, dtype=weight.placeholder_dtype, device="meta")
-
-
-def restore_block_meta(block: BlockSpec) -> None:
-    with torch.inference_mode(False):
-        for weight in block.weights:
-            set_targets(weight.targets, build_placeholder_meta(weight))
-
-
-def allocate_base_weight(
-    weight: BoundWeight, device: torch.device
-) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-    if weight.quantized is not None:
-        raw_map, active = allocate_quantized_buffers(weight.quantized, device)
-        raws = tuple(raw_map[name] for name in weight.quantized.slot_names)
-        return raws, active
-    if weight.is_meta:
-        return (), torch.empty(weight.shape, dtype=weight.dtype, device="meta")
-    buffer = torch.empty(weight.shape, dtype=weight.dtype, device=device)
-    return (buffer,), buffer
-
-
-def _allocate_stream_buffer(block: BlockSpec, device: torch.device) -> BlockBuffer:
-    raw_by_weight: list[tuple[torch.Tensor, ...]] = []
-    raw_pointers: list[int] = []
-    base_active_tensors: list[torch.Tensor | None] = []
-    active_tensors: list[torch.Tensor] = []
-    with torch.inference_mode(False):
-        for weight in block.weights:
-            raws, active = allocate_base_weight(weight, device)
-            raw_by_weight.append(raws)
-            raw_pointers.extend(int(tensor.data_ptr()) for tensor in raws)
-            base_active_tensors.append(active)
-            active_tensors.append(active)
-    ready_event: torch.cuda.Event | None = None
-    reader_event: torch.cuda.Event | None = None
-    if device.type == "cuda":
-        with torch.cuda.device(device):
-            ready_event = torch.cuda.Event(enable_timing=False)
-            reader_event = torch.cuda.Event(enable_timing=False)
-    return BlockBuffer(
-        raw_by_weight=raw_by_weight,
-        raw_pointers=tuple(raw_pointers),
-        base_active_tensors=base_active_tensors,
-        active_tensors=active_tensors,
-        ready_event=ready_event,
-        reader_event=reader_event,
-    )
-
-
-def _pick_idle_buffer(
-    buffers: Sequence[BlockBuffer], *, exclude: frozenset[int] | set[int] = frozenset()
-) -> BlockBuffer | None:
-    best_lru: BlockBuffer | None = None
-    for buffer in buffers:
-        if buffer.in_use or id(buffer) in exclude:
-            continue
-        if buffer.resident is None:
-            return buffer
-        if best_lru is None or buffer.last_use < best_lru.last_use:
-            best_lru = buffer
-    return best_lru
-
-
-def install_buffer(block: BlockSpec, buffer: BlockBuffer) -> None:
-    for weight, tensor in zip(block.weights, buffer.active_tensors, strict=True):
-        set_targets(weight.targets, tensor)
-
-
-def record_ticket(
-    guard: EntryGuard,
-    stream: int,
-    ticket: int,
-    keep_alive: Sequence[object] | None = None,
-) -> None:
-    if ticket != 0:
-        guard.record_ticket(stream, ticket, keep_alive)
 
 
 class BlockStreamer:
@@ -185,6 +67,7 @@ class BlockStreamer:
 
         self._graph_captured = self._was_capturing = False
         self._buffer_lock = threading.Lock()
+        self._prefetch_runner = PrefetchRunner()
         self._stream_scope_depth = self._stream_sequence = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
@@ -260,26 +143,63 @@ class BlockStreamer:
         if self.is_offloaded:
             self._open_mailbox(list(self._streamed_by_module_id.values()))
 
-    def invalidate_idle_buffers(self, *, clear_readers: bool = False) -> None:
+    def _drain_idle_buffers(
+        self,
+        *,
+        clear_resident: bool,
+        clear_readers: bool = False,
+    ) -> None:
+        claimed: list[tuple[BlockBuffer, PendingStage]] = []
         with self._buffer_lock:
             for buffers in self._buffers_by_layout.values():
                 for buffer in buffers:
-                    if not buffer.in_use:
+                    if buffer.in_use:
+                        continue
+                    if clear_resident:
                         buffer.resident = None
                         if clear_readers:
                             buffer.has_reader = False
+                    if buffer.pending is not None:
+                        buffer.in_use = True
+                        claimed.append((buffer, buffer.pending))
+                        buffer.pending = None
+        if not claimed:
+            return
+        try:
+            run_best_effort(stage.transfer.cancel_and_wait for _, stage in claimed)
+        finally:
+            with self._buffer_lock:
+                for buffer, stage in claimed:
+                    if stage.transfer.is_done:
+                        buffer.in_use = False
+
+    def close_pending_prefetches(self) -> None:
+        self._drain_idle_buffers(clear_resident=False)
+
+    def invalidate_idle_buffers(self, *, clear_readers: bool = False) -> None:
+        self._drain_idle_buffers(clear_resident=True, clear_readers=clear_readers)
+
+    def close_prefetch_runner(self) -> None:
+        self.close_pending_prefetches()
+        self._prefetch_runner.close()
 
     def close_mailbox(self) -> None:
-        mailbox = self._mailbox
-        self._mailbox = None
+        mailbox, self._mailbox = self._mailbox, None
+        steps: list[Callable[[], None]] = [
+            lambda: self.invalidate_idle_buffers(clear_readers=True),
+            *((mailbox.close,) if mailbox is not None else ()),
+        ]
         try:
-            if mailbox is not None:
-                mailbox.close()
+            run_best_effort(steps)
         finally:
-            self.invalidate_idle_buffers(clear_readers=True)
             with self._buffer_lock:
-                self._graph_captured = False
-                self._was_capturing = False
+                self._graph_captured = self._was_capturing = False
+
+    def _copy_stream_context(self, stream: int) -> contextlib.AbstractContextManager[object]:
+        copy_stream = self._streams.copy
+        if copy_stream is not None and stream == int(copy_stream.cuda_stream):
+            return torch.cuda.stream(copy_stream)
+        return contextlib.nullcontext()
 
     def _stage_graph_batch(
         self,
@@ -293,14 +213,12 @@ class BlockStreamer:
         if mailbox is None or not mailbox.is_open:
             raise RuntimeError("HostMailbox is not open for offloaded ModelLoader capture.")
         mailbox.validate_status()
-        copy_stream = self._streams.copy
-        stream_context: contextlib.AbstractContextManager[object] = (
-            torch.cuda.stream(copy_stream)
-            if copy_stream is not None and stream == int(copy_stream.cuda_stream)
-            else contextlib.nullcontext()
-        )
         segment_bytes = self._mailbox_segment_bytes
-        with torch.inference_mode(False), enter_device_context(self.device), stream_context:
+        with (
+            torch.inference_mode(False),
+            enter_device_context(self.device),
+            self._copy_stream_context(stream),
+        ):
             for entry_id, buffer in zip(entry_ids, buffers, strict=True):
                 mailbox.fetch_segmented_tensor(
                     entry_id, buffer, segment_bytes, keep_alive=(self._guard,)
@@ -357,13 +275,11 @@ class BlockStreamer:
         stage_callback: StageBatchCallback | None = None,
         prestaged_value_indices: frozenset[int] | set[int] = frozenset(),
     ) -> None:
-        copy_stream = self._streams.copy
-        stream_context: contextlib.AbstractContextManager[object] = (
-            torch.cuda.stream(copy_stream)
-            if copy_stream is not None and stream == int(copy_stream.cuda_stream)
-            else contextlib.nullcontext()
-        )
-        with torch.inference_mode(False), enter_device_context(self.device), stream_context:
+        with (
+            torch.inference_mode(False),
+            enter_device_context(self.device),
+            self._copy_stream_context(stream),
+        ):
             for index, weight in enumerate(block.weights):
                 self.apply_weight_post_copy(
                     weight,
@@ -389,7 +305,7 @@ class BlockStreamer:
             for key, group in by_layout.items():
                 num_buffers = min(self._num_block_buffers, len(group))
                 self._buffers_by_layout[key] = [
-                    _allocate_stream_buffer(group[0], self.device) for _ in range(num_buffers)
+                    allocate_stream_buffer(group[0], self.device) for _ in range(num_buffers)
                 ]
         self._open_mailbox(overflow)
 
@@ -397,6 +313,7 @@ class BlockStreamer:
         self._streamed_by_module_id = {id(block.module): block for block in overflow}
 
     def clear_streaming_buffers(self) -> None:
+        self.close_pending_prefetches()
         self._buffers_by_layout.clear()
 
     def clear_streamed(self) -> None:
@@ -414,9 +331,9 @@ class BlockStreamer:
             )
         return None
 
-    def _start_capture_if_needed(self, copy_stream: int) -> None:
+    def _start_capture_if_needed(self) -> None:
         new_capture = (
-            not self.store.runtime.is_stream_capturing(copy_stream)
+            not self.store.runtime.is_stream_capturing(self._streams.get_copy_handle())
             if self._streams.copy is not None
             else not self._was_capturing
         )
@@ -424,8 +341,7 @@ class BlockStreamer:
             return
         self.invalidate_idle_buffers(clear_readers=True)
         with self._buffer_lock:
-            self._graph_captured = True
-            self._was_capturing = True
+            self._graph_captured = self._was_capturing = True
         self._streams.fork_copy_from_compute()
 
     def enter_stream_scope(self) -> None:
@@ -437,6 +353,7 @@ class BlockStreamer:
         with enter_device_context(self.device):
             capturing = self.store.runtime.is_stream_capturing(self._streams.get_compute_handle())
         if capturing:
+            self.close_pending_prefetches()
             if self._streams.copy is None:
                 with self._buffer_lock:
                     self._was_capturing = False
@@ -470,43 +387,63 @@ class BlockStreamer:
                         ]
                     for buffer in pending:
                         assert buffer.ready_event is not None
-                        if exception_active:
-                            with contextlib.suppress(BaseException):
-                                compute_stream.wait_event(buffer.ready_event)
-                        else:
+                        with (
+                            contextlib.suppress(BaseException)
+                            if exception_active
+                            else contextlib.nullcontext()
+                        ):
                             compute_stream.wait_event(buffer.ready_event)
+        if exception_active:
+            with contextlib.suppress(BaseException):
+                self.close_pending_prefetches()
         if self._graph_captured:
             # Keep `has_reader` intact while still inside an active capture so sequential
             # `stream()` loops sharing a layout still wait for prior readers on compute stream.
             self.invalidate_idle_buffers(clear_readers=not copy_capturing)
 
+    def _reserve_idle_locked(self, buffer: BlockBuffer) -> PendingStage | None:
+        buffer.in_use = True
+        if buffer.resident is not None or buffer.pending is not None:
+            self._stats["evictions"] += 1
+        buffer.resident = None
+        evicted = buffer.pending
+        buffer.pending = None
+        return evicted
+
+    def _close_evicted_pending(self, buffer: BlockBuffer, evicted: PendingStage | None) -> None:
+        if evicted is None:
+            return
+        try:
+            evicted.transfer.cancel_and_wait()
+        except BaseException:
+            if evicted.transfer.is_done:
+                with self._buffer_lock:
+                    buffer.in_use = False
+            raise
+
     def _claim_buffer_for_enter(
         self, block: BlockSpec, key: tuple[int, int]
-    ) -> tuple[BlockBuffer, bool]:
-        """Atomically claim a cache hit or reserve an idle buffer for staging."""
+    ) -> tuple[BlockBuffer, bool, PendingStage | None]:
+        """Atomically claim a resident/pending hit or reserve an idle buffer for staging."""
         with self._buffer_lock:
             buffers = self._buffers_by_layout[block.layout_key]
-            hit = next(
-                (buffer for buffer in buffers if not buffer.in_use and buffer.resident == key),
-                None,
-            )
+            hit = next((b for b in buffers if not b.in_use and b.has_key(key)), None)
             if hit is not None:
                 hit.in_use = True
                 self._stream_sequence += 1
                 hit.last_use = self._stream_sequence
                 self._stats["hits"] += 1
-                return hit, True
-            chosen = _pick_idle_buffer(buffers)
+                pending, hit.pending = hit.pending, None
+                return hit, True, pending
+            chosen = pick_idle_buffer(buffers)
             if chosen is None:
                 raise RuntimeError(
                     f"No idle GPU streaming buffer available for block {block.block_id}."
                 )
-            chosen.in_use = True
             self._stats["misses"] += 1
-            if chosen.resident is not None:
-                self._stats["evictions"] += 1
-            chosen.resident = None
-            return chosen, False
+            evicted_pending = self._reserve_idle_locked(chosen)
+        self._close_evicted_pending(chosen, evicted_pending)
+        return chosen, False, None
 
     def _claim_buffer_for_prefetch(
         self, block: BlockSpec, key: tuple[int, int], *, protected: set[int]
@@ -515,62 +452,30 @@ class BlockStreamer:
         with self._buffer_lock:
             buffers = self._buffers_by_layout[block.layout_key]
             for buffer in buffers:
-                if buffer.resident == key:
+                if buffer.has_key(key):
                     protected.add(id(buffer))
                     return None
-            buffer = _pick_idle_buffer(buffers, exclude=protected)
+            buffer = pick_idle_buffer(buffers, exclude=protected)
             if buffer is None:
                 return None
-            buffer.in_use = True
-            if buffer.resident is not None:
-                self._stats["evictions"] += 1
             self._stats["prefetches"] += 1
-            buffer.resident = None
+            evicted_pending = self._reserve_idle_locked(buffer)
             protected.add(id(buffer))
-            return buffer
+        self._close_evicted_pending(buffer, evicted_pending)
+        return buffer
 
-    def _build_stage_batch(
-        self, block: BlockSpec, buffer: BlockBuffer, plan: AdapterPlan
-    ) -> tuple[Sequence[int], Sequence[int], set[int]]:
-        if not plan.per_parameter:
-            return block.flat_entry_ids, buffer.raw_pointers, set()
-        entry_ids: list[int] = []
-        pointers: list[int] = []
-        prestaged: set[int] = set()
-        changed = False
-        for index, weight in enumerate(block.weights):
-            raws = buffer.raw_by_weight[index]
-            if not raws:
-                continue
-            parameter_plan = plan.per_parameter.get(weight.full_name)
-            if parameter_plan is not None and parameter_plan.value is not None:
-                assert parameter_plan.value.entry_id is not None
-                assert len(raws) == 1
-                entry_ids.append(parameter_plan.value.entry_id)
-                pointers.append(int(raws[0].data_ptr()))
-                prestaged.add(index)
-                changed = True
-            else:
-                for entry_id, raw_buffer in zip(weight.entry_ids, raws, strict=True):
-                    entry_ids.append(entry_id)
-                    pointers.append(int(raw_buffer.data_ptr()))
-        if not changed:
-            return block.flat_entry_ids, buffer.raw_pointers, set()
-        return entry_ids, pointers, prestaged
-
-    def _stage_buffer(
+    def _start_stage(
         self,
         buffer: BlockBuffer,
         block: BlockSpec,
         key: tuple[int, int],
-        copy_stream_handle: int,
         *,
         plan: AdapterPlan,
-        wait_compute: bool,
-        mark_in_use: bool,
         capturing: bool,
-    ) -> None:
-        # `buffer` is exclusively reserved (`in_use=True`, `resident=None`) by `_claim_buffer_*`.
+        allow_async: bool,
+    ) -> tuple[set[int], PendingStage | None]:
+        # `buffer` is exclusively reserved (`in_use=True`, `resident=None`, `pending=None`).
+        copy_stream_handle = self._streams.get_copy_handle()
         try:
             copy_stream = self._streams.copy
             if copy_stream is not None:
@@ -578,12 +483,35 @@ class BlockStreamer:
                     copy_stream.wait_event(buffer.reader_event)
                 if not capturing and self._graph_captured:
                     self._streams.fork_copy_from_compute()
-            stage_entry_ids, stage_pointers, prestaged = self._build_stage_batch(block, buffer, plan)
-            raw_buffers = [raw for raws in buffer.raw_by_weight for raw in raws]
+            stage_entry_ids, stage_pointers, prestaged = build_stage_batch(block, buffer, plan)
+            can_async = (
+                allow_async
+                and not capturing
+                and bool(stage_entry_ids)
+                and self.can_use_mailbox
+                and all(type(raw_buffer) is torch.Tensor for raw_buffer in buffer.flat_raw_buffers)
+            )
+            if can_async:
+                ticket = self.store._try_transfer_pinned_batch_to_gpu(
+                    stage_entry_ids, stage_pointers, stream=copy_stream_handle, device=self.device
+                )
+                if ticket is not None:
+                    record_ticket(self._guard, copy_stream_handle, ticket, buffer.flat_raw_buffers)
+                    return prestaged, None
+                pending = self._prefetch_runner.start(
+                    self.store,
+                    self._guard,
+                    stage_entry_ids,
+                    stage_pointers,
+                    buffer.flat_raw_buffers,
+                    stream=copy_stream_handle,
+                    device=self.device,
+                )
+                return prestaged, PendingStage(key=key, prestaged=prestaged, transfer=pending)
             transfer_tensors(
                 self.store,
                 stage_entry_ids,
-                raw_buffers,
+                buffer.flat_raw_buffers,
                 device=self.device,
                 stream=copy_stream_handle,
                 pointers=stage_pointers,
@@ -592,14 +520,37 @@ class BlockStreamer:
                     self._guard, copy_stream_handle, ticket, targets
                 ),
             )
+            return prestaged, None
+        except BaseException:
+            with self._buffer_lock:
+                buffer.resident = None
+                buffer.in_use = False
+            raise
+
+    def _finish_stage(
+        self,
+        buffer: BlockBuffer,
+        block: BlockSpec,
+        key: tuple[int, int],
+        *,
+        plan: AdapterPlan,
+        prestaged: set[int],
+        pending: PendingStage | None,
+        wait_compute: bool,
+        capturing: bool,
+    ) -> None:
+        try:
+            if pending is not None:
+                pending.transfer.wait()
             self.run_post_copy_operations(
                 block,
                 buffer,
-                copy_stream_handle,
+                self._streams.get_copy_handle(),
                 plan=plan,
                 stage_callback=self._stage_graph_batch if capturing else None,
                 prestaged_value_indices=prestaged,
             )
+            copy_stream = self._streams.copy
             if copy_stream is not None and buffer.ready_event is not None:
                 buffer.ready_event.record(copy_stream)
                 if wait_compute:
@@ -613,7 +564,7 @@ class BlockStreamer:
             self._stream_sequence += 1
             buffer.last_use = self._stream_sequence
             buffer.resident = key
-            buffer.in_use = mark_in_use
+            buffer.in_use = wait_compute
 
     def _release_buffer(self, buffer: BlockBuffer, *, suppress_errors: bool = False) -> None:
         recorded = False
@@ -642,20 +593,29 @@ class BlockStreamer:
             return
         protected: set[int] = set()
         with enter_device_context(self.device):
-            copy_stream = self._streams.get_copy_handle()
             for next_block in next_blocks:
                 key = (next_block.block_id, plan.version)
                 buffer = self._claim_buffer_for_prefetch(next_block, key, protected=protected)
                 if buffer is None:
                     continue
-                self._stage_buffer(
+                prestaged, pending = self._start_stage(
+                    buffer, next_block, key, plan=plan, capturing=capturing, allow_async=True
+                )
+                if pending is not None:
+                    with self._buffer_lock:
+                        self._stream_sequence += 1
+                        buffer.last_use = self._stream_sequence
+                        buffer.pending = pending
+                        buffer.in_use = False
+                    continue
+                self._finish_stage(
                     buffer,
                     next_block,
                     key,
-                    copy_stream,
                     plan=plan,
+                    prestaged=prestaged,
+                    pending=None,
                     wait_compute=False,
-                    mark_in_use=False,
                     capturing=capturing,
                 )
 
@@ -668,9 +628,7 @@ class BlockStreamer:
         if not prefetch_modules:
             return ()
         blocks: list[BlockSpec] = []
-        seen: set[int] = set()
-        if skip_block_id is not None:
-            seen.add(skip_block_id)
+        seen = set() if skip_block_id is None else {skip_block_id}
         for module in prefetch_modules:
             prefetch_block = self._resolve_streamed_block(module)
             if prefetch_block is not None and prefetch_block.block_id not in seen:
@@ -683,7 +641,6 @@ class BlockStreamer:
         block: BlockSpec | None,
         prefetch_blocks: tuple[BlockSpec, ...],
         *,
-        copy_stream: int,
         capturing: bool,
         allow_capture_prefetch: bool,
     ) -> tuple[BlockSpec, ...]:
@@ -697,13 +654,51 @@ class BlockStreamer:
                 self.invalidate_idle_buffers(clear_readers=True)
                 return ()
             return prefetch_blocks
+        self.close_pending_prefetches()
         effective_prefetch = prefetch_blocks if allow_capture_prefetch else ()
         if block is None and not effective_prefetch:
             return ()
         if self._mailbox is None or not self._mailbox.is_open:
             raise RuntimeError("HostMailbox is not open for offloaded ModelLoader capture.")
-        self._start_capture_if_needed(copy_stream)
+        self._start_capture_if_needed()
         return effective_prefetch
+
+    def _prepare_active_buffer(
+        self,
+        block: BlockSpec,
+        *,
+        plan: AdapterPlan,
+        capturing: bool,
+    ) -> BlockBuffer:
+        key = (block.block_id, plan.version)
+        buffer, is_hit, pending = self._claim_buffer_for_enter(block, key)
+        if is_hit and pending is None:
+            try:
+                if self._streams.copy is not None and buffer.ready_event is not None:
+                    torch.cuda.current_stream(self.device).wait_event(buffer.ready_event)
+            except BaseException:
+                with self._buffer_lock:
+                    buffer.in_use = False
+                raise
+            return buffer
+        prestaged = (
+            pending.prestaged
+            if pending is not None
+            else self._start_stage(
+                buffer, block, key, plan=plan, capturing=capturing, allow_async=False
+            )[0]
+        )
+        self._finish_stage(
+            buffer,
+            block,
+            key,
+            plan=plan,
+            prestaged=prestaged,
+            pending=pending,
+            wait_compute=True,
+            capturing=capturing,
+        )
+        return buffer
 
     @contextlib.contextmanager
     def enter_module(
@@ -724,40 +719,14 @@ class BlockStreamer:
         )
         buffer: BlockBuffer | None = None
         with enter_device_context(self.device):
-            compute_stream = self._streams.get_compute_handle()
-            copy_stream = self._streams.get_copy_handle()
-            capturing = self.store.runtime.is_stream_capturing(compute_stream)
+            capturing = self.store.runtime.is_stream_capturing(self._streams.get_compute_handle())
             prefetch_blocks = self._prepare_enter(
-                block,
-                raw_prefetch,
-                copy_stream=copy_stream,
-                capturing=capturing,
-                allow_capture_prefetch=allow_capture_prefetch,
+                block, raw_prefetch, capturing=capturing, allow_capture_prefetch=allow_capture_prefetch
             )
             if block is None:
                 self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
             else:
-                key = (block.block_id, plan.version)
-                buffer, is_hit = self._claim_buffer_for_enter(block, key)
-                if is_hit:
-                    try:
-                        if self._streams.copy is not None and buffer.ready_event is not None:
-                            torch.cuda.current_stream(self.device).wait_event(buffer.ready_event)
-                    except BaseException:
-                        with self._buffer_lock:
-                            buffer.in_use = False
-                        raise
-                else:
-                    self._stage_buffer(
-                        buffer,
-                        block,
-                        key,
-                        copy_stream,
-                        plan=plan,
-                        wait_compute=True,
-                        mark_in_use=True,
-                        capturing=capturing,
-                    )
+                buffer = self._prepare_active_buffer(block, plan=plan, capturing=capturing)
                 try:
                     install_buffer(block, buffer)
                     self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)

@@ -1,3 +1,4 @@
+mod async_transfer;
 mod bulk_region;
 mod cache_policy;
 mod cpu_read;

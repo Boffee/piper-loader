@@ -769,10 +769,19 @@ impl RamCache {
 
 impl Drop for RamCache {
     fn drop(&mut self) {
+        let mut all_quiescent = true;
         for entry in self.cached.values_mut() {
+            all_quiescent &= entry.active_readers == 0;
             for lease in entry.in_flight.drain(..) {
-                let _ = lease.synchronize_host();
+                all_quiescent &= lease.synchronize_host().is_ok();
             }
+        }
+        if !all_quiescent {
+            // Tier-1 leak-over-UAF: keep chunk arenas alive if GPU DMA quiescence failed.
+            let chunk_bytes = self.pinned.arena.chunk_bytes();
+            let empty = |pinned| TierCache::new(pinned, 0, chunk_bytes);
+            std::mem::forget(std::mem::replace(&mut self.pinned, empty(true)));
+            std::mem::forget(std::mem::replace(&mut self.pageable, empty(false)));
         }
     }
 }

@@ -275,7 +275,8 @@ impl PyEntryGuard {
         self.unregister_selected(py, None)
     }
 
-    fn leak(&self) {
+    #[pyo3(signature = (keep_alive = None))]
+    fn leak(&self, keep_alive: Option<Vec<Py<PyAny>>>) {
         let (had_entries_or_tickets, retained) = {
             let mut state = self
                 .state
@@ -291,12 +292,14 @@ impl PyEntryGuard {
                 .collect();
             (had, retained)
         };
-        if had_entries_or_tickets || !retained.is_empty() {
-            // Tier-1 leak-over-UAF: GPU quiescence failed during explicit teardown, so disarm
-            // `Drop` and retain `HostStore` + destination buffers rather than deadlocking on
-            // leaked `EntryReadLease`s or freeing memory under active GPU work.
+        let extra = keep_alive.unwrap_or_default();
+        if had_entries_or_tickets || !retained.is_empty() || !extra.is_empty() {
+            // Tier-1 leak-over-UAF: GPU quiescence failed during explicit teardown or fallback
+            // stream sync, so disarm `Drop` and retain `HostStore` + destination buffers rather
+            // than deadlocking on leaked `EntryReadLease`s or freeing memory under active DMA.
             std::mem::forget(Arc::clone(&self.store));
             std::mem::forget(retained);
+            std::mem::forget(extra);
         }
     }
 

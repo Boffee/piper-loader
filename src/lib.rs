@@ -17,7 +17,7 @@ use pyo3::prelude::*;
 
 use crate::gpu::{PyGpuRuntime, PyMappedHostBuffer};
 use crate::guards::{PyDeviceSynchronizeGuard, PyEntryGuard};
-use crate::host_store::{PyHostStateMap, PyHostStore};
+use crate::host_store::{PyCancelFlag, PyHostStateMap, PyHostStore};
 use crate::mailbox::PyMailboxStager;
 use crate::row_store::PyRowStore;
 use crate::safetensors::{PyFileTensor, PyFileTensorIdentity, PySafetensorsIndex};
@@ -102,6 +102,7 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMappedHostBuffer>()?;
     module.add_class::<PyDeviceSynchronizeGuard>()?;
     module.add_class::<PyHostStore>()?;
+    module.add_class::<PyCancelFlag>()?;
     module.add_class::<PyHostStateMap>()?;
     module.add_class::<PyEntryGuard>()?;
     module.add_class::<PyMailboxStager>()?;

@@ -76,6 +76,9 @@ impl Default for MappedTestHooks {
     }
 }
 
+#[cfg(test)]
+type H2dHook = Arc<dyn Fn(i32, StreamHandle) + Send + Sync>;
+
 /// CPU-backed deterministic GPU runtime for testing without a physical GPU.
 ///
 /// Treats GPU destination/source addresses as ordinary CPU memory pointers (matching
@@ -88,7 +91,11 @@ pub struct FakeGpuRuntime {
     fail_host_unregister: AtomicBool,
     fail_enable_peer: AtomicBool,
     fail_device_synchronize: AtomicBool,
+    #[cfg(test)]
+    fail_stream_synchronize: AtomicBool,
     fail_h2d_countdown: AtomicU64,
+    #[cfg(test)]
+    h2d_hook: Mutex<Option<H2dHook>>,
     #[cfg(test)]
     mapped_hooks: Mutex<MappedTestHooks>,
     current_devices: Mutex<HashMap<ThreadId, i32>>,
@@ -136,7 +143,11 @@ impl FakeGpuRuntime {
             fail_host_unregister: AtomicBool::new(false),
             fail_enable_peer: AtomicBool::new(false),
             fail_device_synchronize: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_stream_synchronize: AtomicBool::new(false),
             fail_h2d_countdown: AtomicU64::new(0),
+            #[cfg(test)]
+            h2d_hook: Mutex::new(None),
             #[cfg(test)]
             mapped_hooks: Mutex::new(MappedTestHooks::default()),
             current_devices: Mutex::new(HashMap::new()),
@@ -235,6 +246,16 @@ impl FakeGpuRuntime {
     /// (`0` disables injection, `1` fails the very next H2D, `2` succeeds once then fails).
     pub fn set_fail_h2d_on_call(&self, call_index: u64) {
         self.fail_h2d_countdown.store(call_index, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_stream_synchronize(&self, fail: bool) {
+        self.fail_stream_synchronize.store(fail, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_h2d_hook(&self, hook: Option<H2dHook>) {
+        *self.h2d_hook.lock() = hook;
     }
 
     #[cfg(test)]
@@ -350,8 +371,16 @@ impl GpuRuntime for FakeGpuRuntime {
         destination_gpu_pointer: usize,
         source_host: *const u8,
         size_bytes: usize,
-        _stream: StreamHandle,
+        stream: StreamHandle,
     ) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self.h2d_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(self.thread_device(), stream);
+            }
+        }
+        let _ = stream;
         let mut current = self.fail_h2d_countdown.load(Ordering::Acquire);
         while current > 0 {
             match self.fail_h2d_countdown.compare_exchange_weak(
@@ -471,13 +500,19 @@ impl GpuRuntime for FakeGpuRuntime {
     }
 
     fn synchronize_stream(&self, stream: StreamHandle) -> Result<()> {
+        self.stream_synchronizations.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if self.fail_stream_synchronize.load(Ordering::Acquire) {
+            return Err(LoaderError::Gpu(
+                "injected synchronize_stream failure".into(),
+            ));
+        }
         let mut events = self.events.lock();
         for state in events.values_mut() {
             if state.stream == Some(stream) {
                 state.ready = true;
             }
         }
-        self.stream_synchronizations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

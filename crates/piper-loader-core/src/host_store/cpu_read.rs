@@ -5,6 +5,7 @@
 //! zero CUDA/HIP runtime calls when invoked inside `MailboxStager` worker threads.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
@@ -106,7 +107,7 @@ pub(super) enum CpuReadMode {
     /// Pure CPU read (`HostStore::read_cpu_region`): reads cached hits without modifying
     /// stats, frequency, LRU, or admitting misses.
     ReadOnly,
-    /// Coalesced GPU region staging (`transfer_region_to_gpu`): counts stats on hits/misses;
+    /// GPU target staging (`run_gpu_targets`): counts stats on hits/misses;
     /// caller runs `admit_or_promote_batch` right after with pinned chunk allocation allowed.
     CountStatsOnly,
     /// `MailboxStager` worker thread (`read_cpu_ranges`): counts stats, updates frequency
@@ -120,7 +121,11 @@ pub(super) fn read_backing_range_with(
     registered: &RegisteredEntry,
     source_offset: usize,
     destination: &mut [u8],
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(LoaderError::State("transfer cancelled".into()));
+    }
     let (mut host_copies, mut file_reads) = (Vec::new(), Vec::new());
     lower_backing_range(
         registered,
@@ -135,7 +140,7 @@ pub(super) fn read_backing_range_with(
     // registration.
     unsafe { copy_spans_parallel(destination, &host_copies)? };
     if !file_reads.is_empty() {
-        reader.read_scatter_ranges(destination, &file_reads)?;
+        reader.read_scatter_ranges(destination, &file_reads, cancel)?;
     }
     Ok(())
 }
@@ -180,7 +185,7 @@ fn read_partial_admits(
         let mut full = Vec::new();
         if full.try_reserve_exact(partial.registered.nbytes()).is_ok() {
             full.resize(partial.registered.nbytes(), 0);
-            read_backing_range_with(reader, &partial.registered, 0, &mut full)?;
+            read_backing_range_with(reader, &partial.registered, 0, &mut full, None)?;
             for &(source_offset, destination_offset, size_bytes) in &partial.slices {
                 destination[destination_offset..destination_offset + size_bytes]
                     .copy_from_slice(&full[source_offset..source_offset + size_bytes]);
@@ -193,6 +198,7 @@ fn read_partial_admits(
                     &partial.registered,
                     source_offset,
                     &mut destination[destination_offset..destination_offset + size_bytes],
+                    None,
                 )?;
             }
         }
@@ -210,9 +216,13 @@ pub(super) fn read_ranges_gpu_api_free(
     destination: &mut [u8],
     targets: &[CpuReadRange],
     mode: CpuReadMode,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     if targets.is_empty() {
         return Ok(());
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(LoaderError::State("transfer cancelled".into()));
     }
 
     let count_stats = mode != CpuReadMode::ReadOnly;
@@ -356,9 +366,12 @@ pub(super) fn read_ranges_gpu_api_free(
     if no_misses {
         return Ok(());
     }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(LoaderError::State("transfer cancelled".into()));
+    }
     let num_misses = (misses.len() + partial_admits.len()) as u64;
     if !file_reads.is_empty() {
-        reader.read_scatter_ranges(destination, &file_reads)?;
+        reader.read_scatter_ranges(destination, &file_reads, cancel)?;
     }
     let admitted_partials = read_partial_admits(reader, destination, partial_admits)?;
     let retired = {

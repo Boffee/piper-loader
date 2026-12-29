@@ -16,6 +16,7 @@ from .host_store import HostStore
 
 StageBatchCallback = Callable[[Sequence[int], Sequence[torch.Tensor], int], None]
 OnTicketCallback = Callable[[int, Sequence[torch.Tensor]], None]
+CancelFlag = _core.CancelFlag
 EntryGuard = _core.EntryGuard
 
 

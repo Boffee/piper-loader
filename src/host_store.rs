@@ -1,6 +1,7 @@
 //! PyO3 bindings for `HostStore` and `HostStateMap`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use piper_loader_core::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
@@ -19,6 +20,33 @@ use crate::{slice_host, slice_host_mut, to_python_error, validate_host_pointer_r
 #[derive(Clone)]
 pub(crate) struct PyHostStore {
     pub(crate) inner: Arc<HostStore>,
+}
+
+impl PyHostStore {
+    fn run_gpu_transfer<R: Send>(
+        &self,
+        py: Python<'_>,
+        cancel: Option<&PyCancelFlag>,
+        operation: impl FnOnce(&HostStore, Option<&AtomicBool>, &AtomicBool) -> Result<R, LoaderError>
+        + Send,
+    ) -> PyResult<R> {
+        let host = Arc::clone(&self.inner);
+        let cancel_flag = cancel.map(|flag| Arc::clone(&flag.cancelled));
+        let (result, sync_failed) = py.detach(move || {
+            let sync_failed = AtomicBool::new(false);
+            let res = operation(&host, cancel_flag.as_deref(), &sync_failed);
+            (res, sync_failed.load(Ordering::Acquire))
+        });
+        if sync_failed {
+            if let Some(flag) = cancel {
+                flag.synchronize_failed.store(true, Ordering::Release);
+            }
+            // Tier-1 leak-over-UAF: fallback stream synchronization failed so the GPU may still
+            // reference `HostStore` pinned or bounce memory.
+            std::mem::forget(Arc::clone(&self.inner));
+        }
+        result.map_err(to_python_error)
+    }
 }
 
 #[pymethods]
@@ -142,7 +170,7 @@ impl PyHostStore {
             .map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None, cancel = None))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
@@ -150,20 +178,48 @@ impl PyHostStore {
         destination_gpu_pointers: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
+        cancel: Option<&PyCancelFlag>,
     ) -> PyResult<u64> {
-        let host = self.inner.clone();
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        // SAFETY: Python caller passes live destination GPU allocations of sufficient size
-        // for each entry in `ids` and a valid stream handle belonging to `device_id`.
-        py.detach(move || unsafe {
-            host.transfer_batch_to_gpu(
-                &ids,
-                &destination_gpu_pointers,
-                StreamHandle(stream),
-                device_id,
-            )
+        self.run_gpu_transfer(py, cancel, move |host, cancel_flag, sync_failed| {
+            // SAFETY: Python caller passes live destination GPU allocations of sufficient size
+            // for each entry in `ids` and a valid stream handle belonging to `device_id`.
+            unsafe {
+                host.transfer_batch_to_gpu_with_cancel(
+                    &ids,
+                    &destination_gpu_pointers,
+                    StreamHandle(stream),
+                    device_id,
+                    cancel_flag,
+                    Some(sync_failed),
+                )
+            }
         })
-        .map_err(to_python_error)
+    }
+
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
+    fn try_transfer_pinned_batch_to_gpu(
+        &self,
+        py: Python<'_>,
+        entry_ids: Vec<u64>,
+        destination_gpu_pointers: Vec<usize>,
+        stream: usize,
+        device_id: Option<i32>,
+    ) -> PyResult<Option<u64>> {
+        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
+        self.run_gpu_transfer(py, None, move |host, _, sync_failed| {
+            // SAFETY: Python caller passes live destination GPU allocations of sufficient size
+            // for each entry in `ids` and a valid stream handle belonging to `device_id`.
+            unsafe {
+                host.try_transfer_pinned_batch_to_gpu(
+                    &ids,
+                    &destination_gpu_pointers,
+                    StreamHandle(stream),
+                    device_id,
+                    Some(sync_failed),
+                )
+            }
+        })
     }
 
     fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
@@ -284,6 +340,40 @@ impl PyHostStore {
         dict.set_item("promotions", stats.promotions)?;
         dict.set_item("demotions", stats.demotions)?;
         Ok(dict)
+    }
+}
+
+// --- CancelFlag (cooperative cancellation & sync-failure signal) ------------
+
+/// Cooperative cancellation signal passed to `HostStore.transfer_batch_to_gpu()`.
+#[pyclass(name = "CancelFlag")]
+pub(crate) struct PyCancelFlag {
+    cancelled: Arc<AtomicBool>,
+    synchronize_failed: AtomicBool,
+}
+
+#[pymethods]
+impl PyCancelFlag {
+    #[new]
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            synchronize_failed: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    #[getter]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    #[getter]
+    fn synchronize_failed(&self) -> bool {
+        self.synchronize_failed.load(Ordering::Acquire)
     }
 }
 

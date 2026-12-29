@@ -297,9 +297,27 @@ class HostStore:
         *,
         stream: int,
         device: torch.device | str | int | None = None,
+        cancel: _core.CancelFlag | None = None,
     ) -> int:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
+            entry_ids,
+            destination_gpu_pointers,
+            stream,
+            device_id,
+            cancel,
+        )
+
+    def _try_transfer_pinned_batch_to_gpu(
+        self,
+        entry_ids: Sequence[int],
+        destination_gpu_pointers: Sequence[int],
+        *,
+        stream: int,
+        device: torch.device | str | int | None = None,
+    ) -> int | None:
+        device_id = self._resolve_gpu_device_id(device, "try_transfer_pinned_batch_to_gpu")
+        return self._raw.try_transfer_pinned_batch_to_gpu(
             entry_ids,
             destination_gpu_pointers,
             stream,

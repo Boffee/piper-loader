@@ -33,6 +33,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use parking_lot::Mutex;
 
@@ -245,7 +246,7 @@ impl HostStore {
             ReadOrBacking::Backing(registered) => registered,
         };
         let mut out = vec![0u8; registered.nbytes()];
-        self.read_backing_range_into(&registered, 0, &mut out)?;
+        self.read_backing_range_into(&registered, 0, &mut out, None)?;
         Ok(out)
     }
 
@@ -311,7 +312,31 @@ impl HostStore {
         destination: &mut [u8],
         targets: &[(EntryId, usize)],
     ) -> Result<()> {
-        self.read_cpu_region_inner(destination, targets, CpuReadMode::ReadOnly)
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let ranged = {
+            let guard = self.cache.lock();
+            let mut out = Vec::with_capacity(targets.len());
+            for &(id, destination_offset) in targets {
+                let size_bytes = guard.get_entry_bytes(id)?;
+                out.push(CpuReadRange {
+                    id,
+                    source_offset: 0,
+                    destination_offset,
+                    size_bytes,
+                });
+            }
+            out
+        };
+        read_ranges_gpu_api_free(
+            &self.cache,
+            &self.reader,
+            destination,
+            &ranged,
+            CpuReadMode::ReadOnly,
+            None,
+        )
     }
 
     /// Read ranged entry slices into `destination` from Pinned RAM, Pageable RAM, or Direct
@@ -333,6 +358,7 @@ impl HostStore {
             destination,
             targets,
             CpuReadMode::WorkerCache,
+            None,
         )
     }
 
@@ -425,38 +451,13 @@ impl HostStore {
         }
     }
 
-    fn read_cpu_region_inner(
-        &self,
-        destination: &mut [u8],
-        targets: &[(EntryId, usize)],
-        mode: CpuReadMode,
-    ) -> Result<()> {
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let ranged = {
-            let guard = self.cache.lock();
-            let mut out = Vec::with_capacity(targets.len());
-            for &(id, destination_offset) in targets {
-                let size_bytes = guard.get_entry_bytes(id)?;
-                out.push(CpuReadRange {
-                    id,
-                    source_offset: 0,
-                    destination_offset,
-                    size_bytes,
-                });
-            }
-            out
-        };
-        read_ranges_gpu_api_free(&self.cache, &self.reader, destination, &ranged, mode)
-    }
-
     fn read_backing_range_into(
         &self,
         registered: &RegisteredEntry,
         source_offset: usize,
         destination: &mut [u8],
+        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
-        read_backing_range_with(&self.reader, registered, source_offset, destination)
+        read_backing_range_with(&self.reader, registered, source_offset, destination, cancel)
     }
 }
