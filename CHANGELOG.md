@@ -4,9 +4,11 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-28
+
 ### Added
 
-- **`prefetch_slices()` for Overlapped Offloaded MoE Expert Fetches (#126):**
+- **`prefetch_slices()` for Overlapped Offloaded MoE Expert Fetches (#126, #128):**
   - Added `prefetch_slices(module, loader, ids, *, promote=True)` context
     manager yielding a one-shot `take_slices()` callable that overlaps
     offloaded decode expert fetches behind intervening GPU compute (CUDA:
@@ -18,7 +20,19 @@ All notable changes to Piper Loader are documented here.
 
 ### Changed
 
-- **Zero-Copy Coherent Mapped Pinned Chunks on AMD ROCm/HIP:**
+- **Overlapped Cold Block Prefetch & Unified GPU Batch Transfer (#131, #132):**
+  - Added a compile-time GPU-API-free `HostPrefetch` host read-ahead producer
+    (`HostStore::start_host_prefetch` / `transfer_batch_to_gpu_with_prefetch`)
+    that streams cold disk and non-pinned entries in bounded
+    `<= io_buffer_bytes` chunks behind active-block GPU compute while keeping
+    all GPU APIs, `copy_stream`, 2-state `BlockBuffer`, `EntryGuard`, and
+    CUDA/HIP Graph capture strictly on the main thread (warm all-pinned
+    prefetches stay inline with zero threads spawned).
+  - Unified `transfer_batch_to_gpu` and `transfer_region_to_gpu` onto one
+    shared `run_gpu_targets` executor that packs consecutive small non-pinned
+    entries into coalesced `IoBufferRing` scatter reads and shared `TicketRing`
+    stamps, with Tier-1 leak-over-UAF hardening on fallback stream-sync failure.
+- **Zero-Copy Coherent Mapped Pinned Chunks on AMD ROCm/HIP (#129, #130):**
   - Moved GPU-pinned chunk allocation behind `GpuRuntime::allocate_pinned_host()`
     (`PinnedHostRegion`), keeping `host_memory::AlignedRegion` pure OS memory
     and encapsulating CUDA (`mmap` + 2 MiB THP + `cudaHostRegister`) vs. HIP
@@ -29,7 +43,7 @@ All notable changes to Piper Loader are documented here.
     `SliceLoader`, `StateCache` (zero-copy H2D + direct D2H), and `BlockLoader`
     (`28`-layer `3×4 MB` RX 9070 XT `stage_only` drops from `21.98 ms` to
     `12.83 ms`, **1.71× faster**).
-- **Unified Single `HostMailbox` per `SliceLoader`:**
+- **Unified Single `HostMailbox` per `SliceLoader` (#128):**
   - Removed `SliceLoader`'s redundant second `copy_mailbox`, sharing one
     `HostMailbox` across decode, prefetch, and wave streaming (cutting 1
     background mailbox worker thread per slice pool, reducing bounce RAM and
@@ -37,7 +51,7 @@ All notable changes to Piper Loader are documented here.
 
 ### Fixed
 
-- **Resident Fallback for Unregistered Submodules in `stream_slices()`:**
+- **Resident Fallback for Unregistered Submodules in `stream_slices()` (#127):**
   - `stream_slices(module, loader, ids)` now yields live parameters/buffers for
     submodules belonging to `loader.model` that are disjoint from
     `offload_slices` (e.g., resident modules or experts staged inside an active
