@@ -1563,9 +1563,15 @@ def test_gpu_multi_layout_cross_stream_eager_buffer_lifetimes(tmp_path: Path) ->
         offload_tables=(ml_shell.a, ml_shell.b),
     ) as ml_loader:
         ml_loader.load()
+        default_stream = torch.cuda.current_stream(device)
         sa, sb = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
         id8 = torch.arange(8, dtype=torch.int64, device=device)
         id12 = torch.arange(12, dtype=torch.int64, device=device)
+        sa.wait_stream(default_stream)
+        sb.wait_stream(default_stream)
+        id8.record_stream(sa)
+        id8.record_stream(sb)
+        id12.record_stream(sb)
         with torch.inference_mode():
             with torch.cuda.stream(sa):
                 out_a1 = lookup_rows(ml_shell.a, ml_loader, id8)
