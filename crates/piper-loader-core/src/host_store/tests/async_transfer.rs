@@ -1,55 +1,12 @@
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 
 use super::*;
-
-struct TestGate {
-    entered: Mutex<bool>,
-    entered_cv: Condvar,
-    released: Mutex<bool>,
-    released_cv: Condvar,
-}
-
-impl TestGate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: Mutex::new(false),
-            entered_cv: Condvar::new(),
-            released: Mutex::new(false),
-            released_cv: Condvar::new(),
-        })
-    }
-
-    fn arrive_and_wait(&self) {
-        {
-            let mut flag = self.entered.lock();
-            *flag = true;
-            self.entered_cv.notify_all();
-        }
-        let mut open = self.released.lock();
-        while !*open {
-            self.released_cv.wait(&mut open);
-        }
-    }
-
-    fn wait_entered(&self) {
-        let mut flag = self.entered.lock();
-        while !*flag {
-            self.entered_cv.wait(&mut flag);
-        }
-    }
-
-    fn release(&self) {
-        let mut open = self.released.lock();
-        *open = true;
-        self.released_cv.notify_all();
-    }
-}
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
@@ -119,7 +76,7 @@ fn transfer_batch_packs_small_cold_entries_and_preserves_inter_tensor_sentinels(
 }
 
 #[test]
-fn try_transfer_pinned_batch_returns_none_on_cold_and_ticket_on_warm_pinned() {
+fn host_prefetch_is_gpu_api_free_and_skips_warm_pinned_entries() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     let store = HostStore::new(
         gpu.clone(),
@@ -143,137 +100,190 @@ fn try_transfer_pinned_batch_returns_none_on_cold_and_ticket_on_warm_pinned() {
         .register_entry(EntryBacking::Memory(Arc::new(payload_b.clone())))
         .unwrap();
 
+    // Cold pass: starts background host read-ahead with ZERO GPU API calls.
+    let stats_before = gpu.stats();
+    let prefetch = store
+        .start_host_prefetch(&[id_a, id_b])
+        .unwrap()
+        .expect("expected HostPrefetch on cold miss");
+    assert!(!prefetch.is_closed());
+    let stats_during = gpu.stats();
+    assert_eq!(stats_during.h2d_calls, stats_before.h2d_calls);
+    assert_eq!(stats_during.events_recorded, stats_before.events_recorded);
+    assert_eq!(
+        stats_during.stream_synchronizations,
+        stats_before.stream_synchronizations
+    );
+    assert_eq!(
+        stats_during.host_register_calls,
+        stats_before.host_register_calls
+    );
+
     let mut dst_a = vec![0u8; 2048];
     let mut dst_b = vec![0u8; 2048];
     let pointers = [dst_a.as_mut_ptr() as usize, dst_b.as_mut_ptr() as usize];
-
-    // Cold pass: returns Ok(None) with zero H2D copies.
-    let h2d_before = gpu.stats().h2d_calls;
-    // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
-    let cold = unsafe {
-        store
-            .try_transfer_pinned_batch_to_gpu(
-                &[id_a, id_b],
-                &pointers,
-                StreamHandle(2),
-                Some(0),
-                None,
-            )
-            .unwrap()
-    };
-    assert_eq!(cold, None);
-    assert_eq!(gpu.stats().h2d_calls, h2d_before);
-
-    // Populate pinned RAM via normal batch transfer.
     // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
     let cold_ticket = unsafe {
         store
-            .transfer_batch_to_gpu(&[id_a, id_b], &pointers, StreamHandle(2), Some(0))
-            .unwrap()
-    };
-    assert!(cold_ticket > 0);
-    assert_eq!(dst_a, payload_a);
-    assert_eq!(dst_b, payload_b);
-
-    // Warm pinned pass: returns Ok(Some(ticket)) inline with zero disk reads.
-    dst_a.fill(0);
-    dst_b.fill(0);
-    let reads_before = store.stats().disk_reads;
-    // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
-    let warm = unsafe {
-        store
-            .try_transfer_pinned_batch_to_gpu(
+            .transfer_batch_to_gpu_with_prefetch(
                 &[id_a, id_b],
                 &pointers,
                 StreamHandle(2),
                 Some(0),
+                Some(&prefetch),
                 None,
             )
             .unwrap()
     };
-    let warm_ticket = warm.expect("expected inline ticket on all-pinned warm pass");
-    assert!(warm_ticket > cold_ticket);
-    assert_eq!(store.stats().disk_reads, reads_before);
+    assert!(prefetch.is_closed());
+    assert!(cold_ticket > 0);
     assert_eq!(dst_a, payload_a);
     assert_eq!(dst_b, payload_b);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    // Warm pinned pass: returns None immediately without spawning any worker thread.
+    assert!(store.start_host_prefetch(&[id_a, id_b]).unwrap().is_none());
 }
 
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
-fn transfer_batch_with_cancel_aborts_remaining_segments_and_syncs_stream() {
+fn host_prefetch_streams_oversized_uncached_entry_and_closes_without_gpu_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized.bin");
+    let payload: Vec<u8> = (0..16 * 1024usize)
+        .map(|i| ((i * 17 + 5) & 0xFF) as u8)
+        .collect();
+    File::create(&path).unwrap().write_all(&payload).unwrap();
+    let fp = Arc::new(FileFingerprint::from_path(&path).unwrap());
+
     let gpu = Arc::new(FakeGpuRuntime::new());
     gpu.set_auto_ready(false);
-    // Pinned budget smaller than the 16 KiB entry enables the 4 KiB IoBufferRing while rejecting
-    // RAM admission, forcing 4 uncached 4 KiB bounce segments.
-    let store = Arc::new(
-        HostStore::new(
-            gpu.clone(),
-            HostStoreConfig {
-                max_pinned_bytes: 4096,
-                max_pageable_bytes: 0,
-                chunk_bytes: 4096,
-                num_io_buffers: 2,
-                io_buffer_bytes: 4096,
-                direct_io: false,
-            },
-        )
-        .unwrap(),
-    );
-    let payload: Vec<u8> = (0..16 * 1024usize).map(|i| (i & 0xFF) as u8).collect();
+    // Pinned budget smaller than the 16 KiB entry forces 4 x 4 KiB uncached slices across a
+    // channel of depth 2 (exercising backpressure and intra-entry streaming).
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 4096,
+            max_pageable_bytes: 0,
+            chunk_bytes: 4096,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
+            direct_io: true,
+        },
+    )
+    .unwrap();
     let id = store
-        .register_entry(EntryBacking::Memory(Arc::new(payload)))
+        .register_entry(EntryBacking::File {
+            fingerprint: fp,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: payload.len(),
+        })
         .unwrap();
 
-    let mut dst = vec![0u8; 16 * 1024];
-    let dst_ptr = dst.as_mut_ptr() as usize;
-    let gate = TestGate::new();
-    let hook_gate = Arc::clone(&gate);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let hook_calls = Arc::clone(&calls);
-    gpu.set_h2d_hook(Some(Arc::new(move |_, _| {
-        if hook_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            hook_gate.arrive_and_wait();
-        }
-    })));
+    // Closing an unconsumed HostPrefetch while parked on channel backpressure makes ZERO GPU calls.
+    let unconsumed = store
+        .start_host_prefetch(&[id])
+        .unwrap()
+        .expect("expected HostPrefetch");
+    let stats_before = gpu.stats();
+    unconsumed.close();
+    assert!(unconsumed.is_closed());
+    let stats_after = gpu.stats();
+    assert_eq!(stats_after.h2d_calls, stats_before.h2d_calls);
+    assert_eq!(
+        stats_after.stream_synchronizations,
+        stats_before.stream_synchronizations
+    );
+    assert_eq!(
+        stats_after.event_synchronizations,
+        stats_before.event_synchronizations
+    );
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let sync_failed = Arc::new(AtomicBool::new(false));
-    let worker_store = Arc::clone(&store);
-    let worker_cancel = Arc::clone(&cancel);
-    let worker_sync_failed = Arc::clone(&sync_failed);
-    let handle = thread::spawn(move || {
-        // SAFETY: `dst` outlives `handle.join()`.
-        unsafe {
-            worker_store.transfer_batch_to_gpu_with_cancel(
+    // Consuming a streamed oversized HostPrefetch transfers exact bytes across 4 slices.
+    let prefetch = store
+        .start_host_prefetch(&[id])
+        .unwrap()
+        .expect("expected HostPrefetch");
+    let mut dst = vec![0u8; payload.len()];
+    // SAFETY: `dst` is a live writable 16 KiB buffer.
+    let ticket = unsafe {
+        store
+            .transfer_batch_to_gpu_with_prefetch(
                 &[id],
-                &[dst_ptr],
+                &[dst.as_mut_ptr() as usize],
                 StreamHandle(3),
+                Some(0),
+                Some(&prefetch),
                 None,
-                Some(worker_cancel.as_ref()),
-                Some(worker_sync_failed.as_ref()),
             )
-        }
-    });
-
-    gate.wait_entered();
-    let syncs_before = gpu.stats().stream_synchronizations;
-    cancel.store(true, Ordering::Release);
-    gate.release();
-
-    let err = handle.join().unwrap().unwrap_err();
-    assert!(matches!(err, LoaderError::State(_)));
-    assert!(!sync_failed.load(Ordering::Acquire));
-    assert_eq!(calls.load(Ordering::Acquire), 1);
-    assert!(gpu.stats().stream_synchronizations > syncs_before);
+            .unwrap()
+    };
+    store.synchronize_ticket(ticket, Some(0)).unwrap();
+    assert_eq!(dst, payload);
 }
 
-#[cfg_attr(
-    miri,
-    ignore = "intentionally leaks bounce/pinned spans on synchronize_stream failure (leak-over-UAF)"
-)]
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
-fn transfer_batch_with_cancel_reports_sync_failure_and_leaks_active_buffers() {
-    // 1. Cold bounce-ring batch: mid-batch H2D + stream sync failure poisons the bounce slot so
-    //    `clear_idle()` never drops the bounce ring and subsequent writes never overwrite it.
+fn host_prefetch_admits_oversized_entry_with_exact_disk_read_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized_admit.bin");
+    let payload: Vec<u8> = (0..16 * 1024usize)
+        .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+        .collect();
+    File::create(&path).unwrap().write_all(&payload).unwrap();
+    let fp = Arc::new(FileFingerprint::from_path(&path).unwrap());
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // `io_buffer_bytes = 4096` forces 4 streamed slices while `max_pinned_bytes = 64 KiB`
+    // admits the assembled 16 KiB entry into pinned RAM.
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 64 * 1024,
+            max_pageable_bytes: 0,
+            chunk_bytes: 32 * 1024,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
+            direct_io: true,
+        },
+    )
+    .unwrap();
+    let id = store
+        .register_entry(EntryBacking::File {
+            fingerprint: fp,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: payload.len(),
+        })
+        .unwrap();
+
+    let prefetch = store
+        .start_host_prefetch(&[id])
+        .unwrap()
+        .expect("expected HostPrefetch");
+    let mut dst = vec![0u8; payload.len()];
+    // SAFETY: `dst` is a live writable 16 KiB buffer.
+    let ticket = unsafe {
+        store
+            .transfer_batch_to_gpu_with_prefetch(
+                &[id],
+                &[dst.as_mut_ptr() as usize],
+                StreamHandle(4),
+                Some(0),
+                Some(&prefetch),
+                None,
+            )
+            .unwrap()
+    };
+    store.synchronize_ticket(ticket, Some(0)).unwrap();
+    assert_eq!(dst, payload);
+    let stats = store.stats();
+    assert_eq!(stats.num_pinned_entries, 1);
+    assert_eq!(stats.disk_reads, 1);
+    assert_eq!(stats.pinned_hits, 0);
+}
+
+#[test]
+fn host_prefetch_close_releases_cache_and_fallback_handles_closed_or_mismatched() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     let store = HostStore::new(
         gpu.clone(),
@@ -281,7 +291,80 @@ fn transfer_batch_with_cancel_reports_sync_failure_and_leaks_active_buffers() {
             max_pinned_bytes: 16 * 1024,
             max_pageable_bytes: 0,
             chunk_bytes: 16 * 1024,
-            num_io_buffers: 1,
+            num_io_buffers: 2,
+            io_buffer_bytes: 4096,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let id_a = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 2048])))
+        .unwrap();
+    let id_b = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; 2048])))
+        .unwrap();
+    let id_c = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x33u8; 2048])))
+        .unwrap();
+
+    // Passing a closed HostPrefetch or a mismatched HostPrefetch falls back cleanly.
+    let closed_prefetch = store.start_host_prefetch(&[id_a]).unwrap().unwrap();
+    closed_prefetch.close();
+    let mismatched_prefetch = store.start_host_prefetch(&[id_c]).unwrap().unwrap();
+    let mut dst_a = vec![0u8; 2048];
+    let mut dst_b = vec![0u8; 2048];
+    // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
+    unsafe {
+        store
+            .transfer_batch_to_gpu_with_prefetch(
+                &[id_a],
+                &[dst_a.as_mut_ptr() as usize],
+                StreamHandle(1),
+                Some(0),
+                Some(&closed_prefetch),
+                None,
+            )
+            .unwrap();
+        store
+            .transfer_batch_to_gpu_with_prefetch(
+                &[id_b],
+                &[dst_b.as_mut_ptr() as usize],
+                StreamHandle(1),
+                Some(0),
+                Some(&mismatched_prefetch),
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(dst_a, vec![0x11u8; 2048]);
+    assert_eq!(dst_b, vec![0x22u8; 2048]);
+    assert!(mismatched_prefetch.is_closed());
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    // A closed HostPrefetch must not pin RamCache chunks alive after HostStore drops.
+    let kept_closed = store.start_host_prefetch(&[id_c]).unwrap().unwrap();
+    kept_closed.close();
+    drop(store);
+    let stats_after_store_drop = gpu.stats();
+    assert!(stats_after_store_drop.host_register_calls >= 2);
+    assert_eq!(
+        stats_after_store_drop.host_unregister_calls, stats_after_store_drop.host_register_calls,
+        "closed HostPrefetch retained RamCache pinned chunks after HostStore dropped"
+    );
+    drop((closed_prefetch, mismatched_prefetch, kept_closed));
+}
+
+#[cfg_attr(miri, ignore = "intentionally leaks active buffers on sync failure")]
+#[test]
+fn transfer_batch_reports_sync_failure_and_leaks_active_buffers() {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 16 * 1024,
+            max_pageable_bytes: 0,
+            chunk_bytes: 16 * 1024,
+            num_io_buffers: 2,
             io_buffer_bytes: 4096,
             direct_io: false,
         },
@@ -295,15 +378,14 @@ fn transfer_batch_with_cancel_reports_sync_failure_and_leaks_active_buffers() {
         .unwrap();
     let mut da = vec![0u8; 64];
     let mut db = vec![0u8; 64];
-    let ptrs = [da.as_mut_ptr() as usize, db.as_mut_ptr() as usize];
     gpu.set_fail_h2d_on_call(2);
     gpu.set_fail_stream_synchronize(true);
     let sync_failed = AtomicBool::new(false);
     // SAFETY: `da` and `db` are live writable 64B buffers.
     let res = unsafe {
-        store.transfer_batch_to_gpu_with_cancel(
+        store.transfer_batch_to_gpu_with_prefetch(
             &[a, b],
-            &ptrs,
+            &[da.as_mut_ptr() as usize, db.as_mut_ptr() as usize],
             StreamHandle(5),
             Some(0),
             None,
@@ -312,67 +394,52 @@ fn transfer_batch_with_cancel_reports_sync_failure_and_leaks_active_buffers() {
     };
     assert!(matches!(res, Err(LoaderError::Gpu(_))));
     assert!(sync_failed.load(Ordering::Acquire));
-    store.clear_idle().unwrap();
-    assert!(store.stats().io_buffer_reserved_bytes > 0);
+
+    // After stream sync failure on a bounce slot, the poisoned bounce ring must stay non-idle.
     gpu.set_fail_stream_synchronize(false);
+    let bounce_before = store.stats().io_buffer_reserved_bytes;
+    store.clear_idle().unwrap();
+    assert_eq!(store.stats().io_buffer_reserved_bytes, bounce_before);
+
+    // Pinned batch H2D failure + stream sync failure must keep `active_readers > 0` so
+    // `clear_idle()` cannot evict pinned spans while GPU DMA may still read them.
     let c = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![3u8; 64])))
         .unwrap();
-    // SAFETY: `da` is a live writable 64B buffer.
-    let poisoned = unsafe {
-        store.transfer_batch_to_gpu(&[c], &[da.as_mut_ptr() as usize], StreamHandle(5), Some(0))
-    };
-    assert!(matches!(poisoned, Err(LoaderError::State(_))));
-
-    // 2. Warm pinned batch: mid-batch H2D + stream sync failure leaks remaining `EntryReadLease`s
-    //    so `clear_idle()` never evicts or frees pinned spans under live DMA.
-    let gpu2 = Arc::new(FakeGpuRuntime::new());
-    let store2 = HostStore::new(
-        gpu2.clone(),
-        HostStoreConfig {
-            max_pinned_bytes: 16 * 1024,
-            max_pageable_bytes: 0,
-            chunk_bytes: 16 * 1024,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
-            direct_io: false,
-        },
-    )
-    .unwrap();
-    let p1 = store2
+    let d = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![4u8; 64])))
         .unwrap();
-    let p2 = store2
-        .register_entry(EntryBacking::Memory(Arc::new(vec![5u8; 64])))
-        .unwrap();
-    // SAFETY: `da` and `db` are live writable 64B buffers.
-    unsafe {
-        store2
-            .transfer_batch_to_gpu(&[p1, p2], &ptrs, StreamHandle(6), Some(0))
-            .unwrap();
-    }
-    assert_eq!(store2.stats().num_pinned_entries, 2);
-    gpu2.set_fail_h2d_on_call(2);
-    gpu2.set_fail_stream_synchronize(true);
-    let sync_failed2 = AtomicBool::new(false);
-    // SAFETY: `da` and `db` are live writable 64B buffers.
-    let res2 = unsafe {
-        store2.try_transfer_pinned_batch_to_gpu(
-            &[p1, p2],
-            &ptrs,
+    let mut dc = vec![0u8; 64];
+    let mut dd = vec![0u8; 64];
+    let t_c = transfer_into(&store, c, &mut dc, StreamHandle(6), Some(0)).unwrap();
+    let t_d = transfer_into(&store, d, &mut dd, StreamHandle(6), Some(0)).unwrap();
+    store.synchronize_ticket(t_c.max(t_d), Some(0)).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    gpu.set_fail_h2d_on_call(2);
+    gpu.set_fail_stream_synchronize(true);
+    let pinned_sync_failed = AtomicBool::new(false);
+    // SAFETY: `dc` and `dd` are live writable 64B buffers.
+    let pinned_res = unsafe {
+        store.transfer_batch_to_gpu_with_prefetch(
+            &[c, d],
+            &[dc.as_mut_ptr() as usize, dd.as_mut_ptr() as usize],
             StreamHandle(6),
             Some(0),
-            Some(&sync_failed2),
+            None,
+            Some(&pinned_sync_failed),
         )
     };
-    assert!(matches!(res2, Err(LoaderError::Gpu(_))));
-    assert!(sync_failed2.load(Ordering::Acquire));
-    store2.clear_idle().unwrap();
-    assert_eq!(store2.stats().num_pinned_entries, 2);
+    assert!(matches!(pinned_res, Err(LoaderError::Gpu(_))));
+    assert!(pinned_sync_failed.load(Ordering::Acquire));
+
+    gpu.set_fail_stream_synchronize(false);
+    store.clear_idle().unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 2);
 }
 
 #[test]
-fn transfer_batch_runs_distinct_devices_in_parallel() {
+fn transfer_batch_with_prefetch_runs_distinct_devices_in_parallel() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     let store = Arc::new(
         HostStore::new(
@@ -405,6 +472,8 @@ fn transfer_batch_runs_distinct_devices_in_parallel() {
         hook_barrier.wait();
     })));
 
+    let p0 = store.start_host_prefetch(&[id0]).unwrap();
+    let p1 = store.start_host_prefetch(&[id1]).unwrap();
     let mut dst0 = vec![0u8; 256];
     let mut dst1 = vec![0u8; 256];
     let ptr0 = dst0.as_mut_ptr() as usize;
@@ -414,11 +483,29 @@ fn transfer_batch_runs_distinct_devices_in_parallel() {
 
     let t0 = thread::spawn(move || {
         // SAFETY: `dst0` outlives `t0.join()`.
-        unsafe { store0.transfer_batch_to_gpu(&[id0], &[ptr0], StreamHandle(1), Some(0)) }
+        unsafe {
+            store0.transfer_batch_to_gpu_with_prefetch(
+                &[id0],
+                &[ptr0],
+                StreamHandle(1),
+                Some(0),
+                p0.as_ref(),
+                None,
+            )
+        }
     });
     let t1 = thread::spawn(move || {
         // SAFETY: `dst1` outlives `t1.join()`.
-        unsafe { store1.transfer_batch_to_gpu(&[id1], &[ptr1], StreamHandle(2), Some(1)) }
+        unsafe {
+            store1.transfer_batch_to_gpu_with_prefetch(
+                &[id1],
+                &[ptr1],
+                StreamHandle(2),
+                Some(1),
+                p1.as_ref(),
+                None,
+            )
+        }
     });
     t0.join().unwrap().unwrap();
     t1.join().unwrap().unwrap();

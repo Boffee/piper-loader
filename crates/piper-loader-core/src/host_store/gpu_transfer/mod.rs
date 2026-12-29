@@ -1,12 +1,16 @@
-//! Layer 3: Unified GPU DMA batch/region executor for [`HostStore`].
+//! Layer 3: Unified main-thread GPU DMA batch/region executor and GPU-API-free host read-ahead
+//! for [`HostStore`].
 //!
-//! Performs all H2D DMA submission, `TicketRing::stamp`, and bounce-ring staging
-//! strictly outside `HostStore.cache.lock()`.
+//! Performs all H2D DMA submission, `TicketRing::stamp`, and bounce-ring staging strictly on the
+//! caller thread and outside `HostStore.cache.lock()`.
 
+mod prefetch;
 mod staging;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
+pub use self::prefetch::HostPrefetch;
+use self::prefetch::{PrefetchChunk, PrefetchReader};
 use super::HostStore;
 use super::cpu_read::{CpuReadMode, read_ranges_gpu_api_free};
 use super::entry::{CpuReadRange, EntryId};
@@ -25,11 +29,11 @@ pub(super) const MAX_PINNED_DMA_BATCH: usize = 64;
 
 /// One validated GPU destination target shared across batch and region transfers.
 #[derive(Clone, Copy)]
-struct GpuTarget {
-    id: EntryId,
-    destination_gpu_pointer: usize,
-    size_bytes: usize,
-    is_pinned: bool,
+pub(super) struct GpuTarget {
+    pub(super) id: EntryId,
+    pub(super) destination_gpu_pointer: usize,
+    pub(super) size_bytes: usize,
+    pub(super) is_pinned: bool,
 }
 
 /// One pinned host -> GPU copy descriptor guarded by a live `EntryReadLease`.
@@ -44,7 +48,6 @@ struct PinnedCopy {
 enum ResolvedBatch<'a> {
     Empty,
     AllPinned(Vec<PinnedCopy>, Vec<EntryReadLease<'a>>),
-    Miss,
     Targets(Vec<GpuTarget>),
 }
 
@@ -88,36 +91,6 @@ impl HostStore {
         unsafe { self.transfer_to_gpu_with_ring(id, destination_gpu_pointer, context) }
     }
 
-    /// Fast-path single-lock pinned batch transfer: if every non-empty target is already in
-    /// pinned RAM, enqueues all zero-copy H2D copies inline and returns `Ok(Some(ticket))`.
-    /// Returns `Ok(None)` without issuing DMA when any target requires disk or pageable staging.
-    ///
-    /// # Safety
-    /// Each `destination_gpu_pointers[i]` must be a valid writable GPU buffer for
-    /// `get_entry_bytes(id)` bytes on `device_id` (or the active device when `device_id` is
-    /// `None`) until the returned ticket completes, and `stream` must belong to that device.
-    pub unsafe fn try_transfer_pinned_batch_to_gpu(
-        &self,
-        entry_ids: &[EntryId],
-        destination_gpu_pointers: &[usize],
-        stream: StreamHandle,
-        device_id: Option<i32>,
-        synchronize_failed: Option<&AtomicBool>,
-    ) -> Result<Option<u64>> {
-        // SAFETY: Preconditions forwarded directly from caller.
-        unsafe {
-            self.transfer_batch_inner(
-                entry_ids,
-                destination_gpu_pointers,
-                stream,
-                device_id,
-                true,
-                None,
-                synchronize_failed,
-            )
-        }
-    }
-
     /// Enqueue GPU transfers for every `(entry_id, destination_gpu_pointer)` pair in one call,
     /// batching consecutive pinned hits under shared `TicketRing` stamps and packing consecutive
     /// small non-pinned entries into coalesced `IoBufferRing` scatter reads.
@@ -135,7 +108,7 @@ impl HostStore {
     ) -> Result<u64> {
         // SAFETY: Preconditions forwarded directly from caller.
         unsafe {
-            self.transfer_batch_to_gpu_with_cancel(
+            self.transfer_batch_to_gpu_with_prefetch(
                 entry_ids,
                 destination_gpu_pointers,
                 stream,
@@ -146,32 +119,55 @@ impl HostStore {
         }
     }
 
-    /// Cooperative-cancellation variant of [`Self::transfer_batch_to_gpu`].
+    /// Variant of [`Self::transfer_batch_to_gpu`] that consumes pre-read host chunks from an
+    /// optional GPU-API-free [`HostPrefetch`] producer and reports fallback stream-sync failures
+    /// through `synchronize_failed`.
     ///
     /// # Safety
     /// Same preconditions as [`Self::transfer_batch_to_gpu`].
-    pub unsafe fn transfer_batch_to_gpu_with_cancel(
+    pub unsafe fn transfer_batch_to_gpu_with_prefetch(
         &self,
         entry_ids: &[EntryId],
         destination_gpu_pointers: &[usize],
         stream: StreamHandle,
         device_id: Option<i32>,
-        cancel: Option<&AtomicBool>,
+        prefetch: Option<&HostPrefetch>,
         synchronize_failed: Option<&AtomicBool>,
     ) -> Result<u64> {
-        // SAFETY: Preconditions forwarded directly from caller.
-        let ticket = unsafe {
-            self.transfer_batch_inner(
-                entry_ids,
-                destination_gpu_pointers,
-                stream,
-                device_id,
-                false,
-                cancel,
-                synchronize_failed,
-            )?
-        };
-        Ok(ticket.unwrap_or(0))
+        // Take the prefetch reader up front so any early validation error or `AllPinned` fast
+        // path deterministically cancels and joins the producer on drop.
+        let mut prefetch_reader = prefetch.and_then(HostPrefetch::take_reader);
+        if entry_ids.len() != destination_gpu_pointers.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "transfer_batch_to_gpu length mismatch: {} entries vs {} destination_gpu_pointers",
+                entry_ids.len(),
+                destination_gpu_pointers.len()
+            )));
+        }
+        let device = self.resolve_device_id(device_id)?;
+        if entry_ids.is_empty() {
+            return Ok(0);
+        }
+        let (copies_and_leases, targets) =
+            match self.resolve_batch_targets(entry_ids, destination_gpu_pointers)? {
+                ResolvedBatch::Empty => return Ok(0),
+                ResolvedBatch::AllPinned(copies, leases) => (Some((copies, leases)), None),
+                ResolvedBatch::Targets(targets) => (None, Some(targets)),
+            };
+        let ticket_ring = self.get_ticket_ring(Some(device))?;
+        let context =
+            TransferContext::with_synchronize_failed(stream, &ticket_ring, synchronize_failed);
+        if let Some((copies, leases)) = copies_and_leases {
+            // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
+            // live `EntryReadLease` in `leases`. `prefetch_reader` cancels/joins on drop right
+            // after async pinned DMA is enqueued.
+            return unsafe { self.submit_pinned_h2d_batch(&copies, leases, context) };
+        }
+        let targets = targets.expect("either AllPinned or Targets");
+        let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
+        // SAFETY: Every `GpuTarget` in `targets` passed `validate_gpu_range` and targets
+        // caller's live writable GPU allocation on `device`.
+        unsafe { self.run_gpu_targets(&targets, context, false, prefetch_reader.as_mut()) }
     }
 
     /// Transfer `(entry_id, byte_offset)` targets into a caller-owned contiguous GPU
@@ -203,65 +199,7 @@ impl HostStore {
         let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
         // SAFETY: Every `GpuTarget` in `resolved` lies disjointly within caller's verified
         // contiguous GPU region on `device`.
-        unsafe { self.run_gpu_targets(&resolved, context, true) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn transfer_batch_inner(
-        &self,
-        entry_ids: &[EntryId],
-        destination_gpu_pointers: &[usize],
-        stream: StreamHandle,
-        device_id: Option<i32>,
-        only_if_pinned: bool,
-        cancel: Option<&AtomicBool>,
-        synchronize_failed: Option<&AtomicBool>,
-    ) -> Result<Option<u64>> {
-        if entry_ids.len() != destination_gpu_pointers.len() {
-            return Err(LoaderError::InvalidArgument(format!(
-                "transfer_batch_to_gpu length mismatch: {} entries vs {} destination_gpu_pointers",
-                entry_ids.len(),
-                destination_gpu_pointers.len()
-            )));
-        }
-        let device = self.resolve_device_id(device_id)?;
-        if entry_ids.is_empty() {
-            return Ok(Some(0));
-        }
-        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(LoaderError::State("transfer cancelled".into()));
-        }
-        let (copies_and_leases, targets) = match self.resolve_batch_targets(
-            entry_ids,
-            destination_gpu_pointers,
-            only_if_pinned,
-        )? {
-            ResolvedBatch::Empty => return Ok(Some(0)),
-            ResolvedBatch::Miss => return Ok(None),
-            ResolvedBatch::AllPinned(copies, leases) => (Some((copies, leases)), None),
-            ResolvedBatch::Targets(targets) => (None, Some(targets)),
-        };
-        let ticket_ring = self.get_ticket_ring(Some(device))?;
-        let context = TransferContext {
-            stream,
-            ticket_ring: &ticket_ring,
-            cancel,
-            synchronize_failed,
-        };
-        if let Some((copies, leases)) = copies_and_leases {
-            // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
-            // live `EntryReadLease` in `leases`.
-            return Ok(Some(unsafe {
-                self.submit_pinned_h2d_batch(&copies, leases, context)?
-            }));
-        }
-        let targets = targets.expect("either AllPinned or Targets");
-        let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
-        // SAFETY: Every `GpuTarget` in `targets` passed `validate_gpu_range` and targets
-        // caller's live writable GPU allocation on `device`.
-        Ok(Some(unsafe {
-            self.run_gpu_targets(&targets, context, false)?
-        }))
+        unsafe { self.run_gpu_targets(&resolved, context, true, None) }
     }
 
     /// Validate all `(entry_id, destination_gpu_pointer)` pairs under one `cache.lock()`.
@@ -273,7 +211,6 @@ impl HostStore {
         &self,
         entry_ids: &[EntryId],
         destination_gpu_pointers: &[usize],
-        only_if_pinned: bool,
     ) -> Result<ResolvedBatch<'_>> {
         let mut resolved = Vec::with_capacity(entry_ids.len());
         let mut all_pinned = true;
@@ -312,9 +249,6 @@ impl HostStore {
                 });
             }
             return Ok(ResolvedBatch::AllPinned(copies, leases));
-        }
-        if only_if_pinned {
-            return Ok(ResolvedBatch::Miss);
         }
         Ok(ResolvedBatch::Targets(resolved))
     }
@@ -374,7 +308,7 @@ impl HostStore {
     }
 
     /// Unified GPU target executor serving both `transfer_batch_to_gpu` and
-    /// `transfer_region_to_gpu`.
+    /// `transfer_region_to_gpu`, optionally consuming streamed chunks from a `PrefetchReader`.
     ///
     /// # Safety
     /// Every `GpuTarget` in `targets` must point to a valid writable GPU range of `size_bytes`
@@ -387,6 +321,7 @@ impl HostStore {
         targets: &[GpuTarget],
         context: TransferContext<'_>,
         coalesce_gaps: bool,
+        mut prefetch_reader: Option<&mut PrefetchReader>,
     ) -> Result<u64> {
         let mut synchronize_guard = context.synchronize_guard();
         let mut last_ticket = 0u64;
@@ -406,7 +341,6 @@ impl HostStore {
 
         let mut index = 0usize;
         while index < targets.len() {
-            context.require_active()?;
             let first = targets[index];
             if first.is_pinned {
                 let mut end_index = index + 1;
@@ -426,6 +360,29 @@ impl HostStore {
                 };
                 last_ticket = last_ticket.max(ticket);
                 index = end_index;
+                continue;
+            }
+
+            // Drain streamed chunks from `HostPrefetch` whenever the next chunk aligns with
+            // `targets[index..]` (skipping any stale chunk whose target was already pinned).
+            if let Some(prefetch) = prefetch_reader.as_deref_mut()
+                && let Some((count, ticket)) = unsafe {
+                    // SAFETY: `targets[index..]` are validated writable GPU ranges on `device`.
+                    self.try_transfer_prefetched_targets(
+                        &targets[index..],
+                        bounce.as_deref(),
+                        &mut pageable_buffer,
+                        segment_capacity,
+                        context,
+                        prefetch,
+                    )?
+                }
+            {
+                if ticket != 0 {
+                    synchronize_guard.arm();
+                    last_ticket = last_ticket.max(ticket);
+                }
+                index += count;
                 continue;
             }
 
@@ -485,9 +442,8 @@ impl HostStore {
                             buffer,
                             &read_ranges,
                             CpuReadMode::CountStatsOnly,
-                            context.cancel,
+                            None,
                         )?;
-                        context.require_active()?;
                         let entries: Vec<(EntryId, &[u8])> = read_ranges
                             .iter()
                             .map(|range| {
@@ -515,6 +471,95 @@ impl HostStore {
 
         synchronize_guard.disarm();
         Ok(last_ticket)
+    }
+
+    unsafe fn try_transfer_prefetched_targets(
+        &self,
+        targets: &[GpuTarget],
+        bounce: Option<&super::io_ring::IoBufferRing>,
+        pageable_buffer: &mut Vec<u8>,
+        segment_capacity: usize,
+        context: TransferContext<'_>,
+        reader: &mut PrefetchReader,
+    ) -> Result<Option<(usize, u64)>> {
+        let first = targets[0];
+        loop {
+            let Some(chunk) = reader.peek()? else {
+                return Ok(None);
+            };
+            match chunk {
+                PrefetchChunk::Slice {
+                    entry_id,
+                    source_offset,
+                    ..
+                } => {
+                    if *entry_id == first.id && *source_offset == 0 {
+                        // SAFETY: `first` targets caller's validated writable GPU range.
+                        let ticket = unsafe {
+                            self.transfer_prefetched_oversized(
+                                first,
+                                bounce,
+                                pageable_buffer,
+                                context,
+                                reader,
+                            )?
+                        };
+                        return Ok(Some((1, ticket)));
+                    }
+                    // If this slice belongs to a later non-pinned target in `targets`, keep it
+                    // peeked and let `first` fall back (e.g., `first` was already in pageable RAM).
+                    if targets[1..]
+                        .iter()
+                        .any(|t| !t.is_pinned && t.id == *entry_id)
+                    {
+                        return Ok(None);
+                    }
+                    let _ = reader.take_peeked();
+                }
+                PrefetchChunk::Batch { entries, .. } => {
+                    let count = entries.len();
+                    let matches = count > 0
+                        && count <= targets.len()
+                        && entries
+                            .iter()
+                            .zip(targets.iter())
+                            .all(|(&(id, _, size), target)| {
+                                id == target.id && size == target.size_bytes && !target.is_pinned
+                            });
+                    if matches {
+                        let Some(PrefetchChunk::Batch {
+                            entries,
+                            bytes,
+                            stats,
+                        }) = reader.take_peeked()
+                        else {
+                            unreachable!("just peeked Batch");
+                        };
+                        if bytes.len() > segment_capacity {
+                            return Ok(None);
+                        }
+                        // SAFETY: Every matched target in `targets[..count]` is validated.
+                        let ticket = unsafe {
+                            self.transfer_prefetched_batch(
+                                &targets[..count],
+                                &entries,
+                                bytes,
+                                stats,
+                                bounce,
+                                context,
+                            )?
+                        };
+                        return Ok(Some((count, ticket)));
+                    }
+                    if entries.first().is_some_and(|&(id, _, _)| {
+                        targets[1..].iter().any(|t| !t.is_pinned && t.id == id)
+                    }) {
+                        return Ok(None);
+                    }
+                    let _ = reader.take_peeked();
+                }
+            }
+        }
     }
 
     fn pack_staging_batch(
@@ -611,7 +656,6 @@ impl HostStore {
             }
         }
         for target in fallbacks {
-            context.require_active()?;
             // SAFETY: `target.destination_gpu_pointer` is valid for `target.size_bytes` bytes.
             let ticket = unsafe {
                 self.transfer_to_gpu_with_ring(target.id, target.destination_gpu_pointer, context)?
@@ -653,7 +697,6 @@ impl HostStore {
         };
         let mut last_ticket = 0u64;
         for chunk in copies.chunks(MAX_PINNED_DMA_BATCH) {
-            context.require_active()?;
             for copy in chunk {
                 // SAFETY: Caller guarantees `copy.destination_gpu_pointer` is a valid writable
                 // GPU buffer disjoint from `HostStore` chunks, `copy.source_host` is protected

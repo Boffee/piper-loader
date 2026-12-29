@@ -25,6 +25,7 @@ pub use self::entry::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
     HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource,
 };
+pub use self::gpu_transfer::HostPrefetch;
 pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec};
 pub use self::state_map::HostStateMap;
 
@@ -33,7 +34,6 @@ mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use parking_lot::Mutex;
 
@@ -60,11 +60,11 @@ use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 /// - **Bounce Ring:** Sticky pre-pinned ring for streaming uncached or pageable sweeps.
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
-    reader: DirectFileReader,
+    reader: Arc<DirectFileReader>,
     num_io_buffers_config: usize,
     io_buffer_bytes_config: usize,
     bounce: Mutex<Option<Arc<IoBufferRing>>>,
-    cache: Mutex<RamCache>,
+    cache: Arc<Mutex<RamCache>>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
 
@@ -77,11 +77,11 @@ impl HostStore {
         let cache = RamCache::new(&config, aligned_chunk_bytes);
         Ok(Self {
             runtime,
-            reader: DirectFileReader::new(config.direct_io),
+            reader: Arc::new(DirectFileReader::new(config.direct_io)),
             num_io_buffers_config: config.num_io_buffers,
             io_buffer_bytes_config: config.io_buffer_bytes,
             bounce: Mutex::new(None),
-            cache: Mutex::new(cache),
+            cache: Arc::new(Mutex::new(cache)),
             ticket_rings: Mutex::new(HashMap::new()),
         })
     }
@@ -246,7 +246,7 @@ impl HostStore {
             ReadOrBacking::Backing(registered) => registered,
         };
         let mut out = vec![0u8; registered.nbytes()];
-        self.read_backing_range_into(&registered, 0, &mut out, None)?;
+        self.read_backing_range_into(&registered, 0, &mut out)?;
         Ok(out)
     }
 
@@ -336,7 +336,8 @@ impl HostStore {
             &ranged,
             CpuReadMode::ReadOnly,
             None,
-        )
+        )?;
+        Ok(())
     }
 
     /// Read ranged entry slices into `destination` from Pinned RAM, Pageable RAM, or Direct
@@ -359,7 +360,8 @@ impl HostStore {
             targets,
             CpuReadMode::WorkerCache,
             None,
-        )
+        )?;
+        Ok(())
     }
 
     /// Adjust pinned and pageable RAM ceilings, evicting idle discardable entries and
@@ -456,8 +458,7 @@ impl HostStore {
         registered: &RegisteredEntry,
         source_offset: usize,
         destination: &mut [u8],
-        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
-        read_backing_range_with(&self.reader, registered, source_offset, destination, cancel)
+        read_backing_range_with(&self.reader, registered, source_offset, destination, None)
     }
 }

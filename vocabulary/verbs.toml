@@ -64,7 +64,6 @@ with = "Execute a scoped helper with a temporary resource or construct an update
 
 [lifecycle_dma_and_state]
 acquire = "Claim an active lease, reader guard, or layout pair (`acquire`, `acquire_reader`)."
-cancel = "Cooperatively abort an in-flight I/O or host-to-GPU transfer before completion."
 clear = "Empty transient buffers, idle cache entries, or ticket state without closing the resource."
 close = "Synchronize in-flight GPU work and permanently release backing resources (paired with `open`)."
 commit = "Finalize a staged streamed block or pinned state write into live state (`commit_streamed`)."

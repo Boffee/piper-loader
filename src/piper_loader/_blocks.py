@@ -509,7 +509,6 @@ class BlockLoader:
             return
         # Free old streaming buffers before allocating newly resident blocks to lower peak VRAM.
         self.streamer.close_mailbox()
-        self._drain_pending_tickets()
         self.streamer.clear_streaming_buffers()
         overflow = self._offload_blocks[new_num_resident:]
         if new_num_resident < old_num_resident:
@@ -526,7 +525,6 @@ class BlockLoader:
         self.streamer.commit_streamed(overflow)
 
     def _drain_streams(self, *, invalidate_buffers: bool = False) -> None:
-        self.streamer.close_pending_prefetches()
         self._streams.synchronize_all()
         self._drain_pending_tickets()
         if invalidate_buffers:
@@ -535,7 +533,9 @@ class BlockLoader:
     def drain(self) -> None:
         if self._closed or not self._has_gpu_state():
             return
-        run_best_effort((self.streamer.drain_mailbox, self._drain_streams))
+        run_best_effort(
+            (self.streamer.clear_host_prefetches, self.streamer.drain_mailbox, self._drain_streams)
+        )
 
     def collect_all_entry_ids(self) -> list[int]:
         entry_ids: list[int] = []
@@ -570,7 +570,6 @@ class BlockLoader:
         try:
             self.unload()
         finally:
-            self.streamer.close_prefetch_runner()
             self._closed = True
 
     def _prepare_dirty_resident_blocks(

@@ -16,8 +16,8 @@ from .host_store import HostStore
 
 StageBatchCallback = Callable[[Sequence[int], Sequence[torch.Tensor], int], None]
 OnTicketCallback = Callable[[int, Sequence[torch.Tensor]], None]
-CancelFlag = _core.CancelFlag
 EntryGuard = _core.EntryGuard
+HostPrefetch = _core.HostPrefetch
 
 
 def enter_device_context(
@@ -106,6 +106,7 @@ def transfer_tensors(
     pointers: Sequence[int] | None = None,
     stage_callback: StageBatchCallback | None = None,
     on_ticket: OnTicketCallback | None = None,
+    prefetch: HostPrefetch | None = None,
 ) -> int:
     """Transfer `entry_ids` into `buffers` via MailboxStager, CPU host read, or batched GPU DMA."""
     if not entry_ids:
@@ -131,6 +132,7 @@ def transfer_tensors(
         resolved_pointers,
         stream=stream,
         device=device,
+        prefetch=prefetch,
     )
     if on_ticket is not None and ticket != 0:
         on_ticket(ticket, buffers)

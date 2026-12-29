@@ -206,10 +206,18 @@ fn read_partial_admits(
     Ok(admitted_partials)
 }
 
+/// Hit/miss breakdown observed during one [`read_ranges_gpu_api_free`] call.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CpuReadStats {
+    pub(super) pinned_hits: u64,
+    pub(super) pageable_hits: u64,
+    pub(super) disk_reads: u64,
+}
+
 /// Compile-time GPU-API-free ranged reader over `RamCache` (Pinned/Pageable) + `DirectFileReader`.
 ///
 /// Never takes `&dyn GpuRuntime`, structurally guaranteeing zero CUDA/HIP runtime calls when
-/// invoked inside `MailboxStager` worker threads.
+/// invoked inside `MailboxStager` or `HostPrefetch` worker threads.
 pub(super) fn read_ranges_gpu_api_free(
     cache: &Mutex<RamCache>,
     reader: &DirectFileReader,
@@ -217,9 +225,9 @@ pub(super) fn read_ranges_gpu_api_free(
     targets: &[CpuReadRange],
     mode: CpuReadMode,
     cancel: Option<&AtomicBool>,
-) -> Result<()> {
+) -> Result<CpuReadStats> {
     if targets.is_empty() {
-        return Ok(());
+        return Ok(CpuReadStats::default());
     }
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(LoaderError::State("transfer cancelled".into()));
@@ -271,12 +279,12 @@ pub(super) fn read_ranges_gpu_api_free(
             destination_ranges.push((target.destination_offset, destination_end));
             // Count frequency and cache hits once per logical entry (`source_offset == 0`),
             // matching `RamCache::lookup_mailbox_read` on CUDA zero-copy paths.
-            let count_logical = count_stats && target.source_offset == 0;
-            if count_logical {
+            let is_logical_head = target.source_offset == 0;
+            if count_stats && is_logical_head {
                 guard.record_access(target.id, entry_bytes);
             }
             if let Some((tier, pointer)) = guard.lookup_any_cached(target.id, update_cache) {
-                if count_logical {
+                if is_logical_head {
                     match tier {
                         RamTier::Pinned => add_pinned_hits += 1,
                         RamTier::Pageable => add_pageable_hits += 1,
@@ -358,13 +366,17 @@ pub(super) fn read_ranges_gpu_api_free(
         for lease in leases {
             lease.release_locked(&mut guard);
         }
-        if no_misses && (add_pinned_hits > 0 || add_pageable_hits > 0) {
+        if count_stats && no_misses && (add_pinned_hits > 0 || add_pageable_hits > 0) {
             guard.record_stats(add_pinned_hits, add_pageable_hits, 0);
         }
     }
 
     if no_misses {
-        return Ok(());
+        return Ok(CpuReadStats {
+            pinned_hits: add_pinned_hits,
+            pageable_hits: add_pageable_hits,
+            disk_reads: 0,
+        });
     }
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(LoaderError::State("transfer cancelled".into()));
@@ -400,7 +412,11 @@ pub(super) fn read_ranges_gpu_api_free(
         }
     };
     drop(retired);
-    Ok(())
+    Ok(CpuReadStats {
+        pinned_hits: add_pinned_hits,
+        pageable_hits: add_pageable_hits,
+        disk_reads: num_misses,
+    })
 }
 
 type FileReadRange<'a> = (

@@ -11,13 +11,12 @@ use crate::gpu_ffi::{DeviceGuard, GpuRuntime, PinnedHostRegion, StreamHandle};
 use crate::host_memory::SPAN_ALIGNMENT;
 use crate::ticket_ring::TicketRing;
 
-/// Shared GPU stream, ticket ring, and optional cancellation/sync-failure signals threaded
-/// through all transfer helpers.
+/// Shared GPU stream, ticket ring, and optional sync-failure signal threaded through all
+/// main-thread transfer helpers.
 #[derive(Clone, Copy)]
 pub(super) struct TransferContext<'a> {
     pub(super) stream: StreamHandle,
     pub(super) ticket_ring: &'a Arc<TicketRing>,
-    pub(super) cancel: Option<&'a AtomicBool>,
     pub(super) synchronize_failed: Option<&'a AtomicBool>,
 }
 
@@ -26,17 +25,20 @@ impl<'a> TransferContext<'a> {
         Self {
             stream,
             ticket_ring,
-            cancel: None,
             synchronize_failed: None,
         }
     }
 
-    #[inline]
-    pub(super) fn require_active(self) -> Result<()> {
-        if self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(LoaderError::State("transfer cancelled".into()));
+    pub(super) const fn with_synchronize_failed(
+        stream: StreamHandle,
+        ticket_ring: &'a Arc<TicketRing>,
+        synchronize_failed: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            ticket_ring,
+            synchronize_failed,
         }
-        Ok(())
     }
 
     pub(super) fn synchronize_guard(self) -> StreamSynchronizeGuard<'a> {
@@ -348,7 +350,6 @@ impl IoBufferRing {
                 self.buffer_bytes
             )));
         }
-        context.require_active()?;
         let region = self
             .region
             .as_ref()
@@ -367,7 +368,6 @@ impl IoBufferRing {
                 ));
             }
         }
-        context.require_active()?;
         let offset = buffer_index * self.buffer_bytes;
         if offset
             .checked_add(segment_bytes)
@@ -387,7 +387,6 @@ impl IoBufferRing {
             (pointer, buffer)
         };
         fill_segment(buffer)?;
-        context.require_active()?;
 
         // Pre-mark `SyncFailed` across `copy_h2d_batch_and_stamp` so even a panic unwind after a
         // failed stream sync cannot expose an active DMA bounce slot for reuse.

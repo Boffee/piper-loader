@@ -831,42 +831,35 @@ def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
     loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     kinds: list[str] = []
-    orig_try_pinned = host._try_transfer_pinned_batch_to_gpu
+    orig_start = host._start_host_prefetch
 
-    def observing_try_pinned(*args, **kwargs):
-        ticket = orig_try_pinned(*args, **kwargs)
-        kinds.append("pending" if ticket is None else "inline")
-        return ticket
+    def observing_start(*args, **kwargs):
+        started = orig_start(*args, **kwargs)
+        kinds.append("prefetch" if started is not None else "inline")
+        return started
 
-    host._try_transfer_pinned_batch_to_gpu = observing_try_pinned  # type: ignore[method-assign]
+    host._start_host_prefetch = observing_start  # type: ignore[method-assign]
     x_gpu = x_cpu.to(device)
     try:
         with torch.inference_mode():
             out_cold = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_cold.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert kinds and all(kind == "pending" for kind in kinds)
+            assert kinds and all(kind == "prefetch" for kind in kinds)
 
             kinds.clear()
             out_warm = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_warm.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert kinds and all(kind == ("inline" if max_pinned_bytes > 0 else "pending") for kind in kinds)
+            assert kinds and all(kind == ("inline" if max_pinned_bytes > 0 else "prefetch") for kind in kinds)
 
-            # Leave a COLD unconsumed eager PendingStage on a streaming buffer, let its
-            # background enqueue finish before global capture begins, then immediately capture
-            # a CUDA Graph without invalidating stream capture.
+            # Leave a LIVE cold GPU-API-free HostPrefetch open (no drain/wait!) and immediately
+            # enter global CUDA Graph capture: impossible to invalidate capture.
             host.clear_idle()
             kinds.clear()
             with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
                 pass
-            assert kinds == ["pending"]
-            assert [
-                buf.pending.transfer._done.wait(timeout=5.0)
-                for bufs in loader._blocks.streamer._buffers_by_layout.values()
-                for buf in bufs
-                if buf.pending is not None
-            ] == [True]
+            assert kinds == ["prefetch"]
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
@@ -877,5 +870,5 @@ def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
             torch.testing.assert_close(out_graph.cpu(), expected, rtol=1e-4, atol=1e-4)
             del graph
     finally:
-        host._try_transfer_pinned_batch_to_gpu = orig_try_pinned  # type: ignore[method-assign]
+        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
         loader.close()
