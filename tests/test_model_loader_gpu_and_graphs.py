@@ -806,3 +806,69 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
     del gb
     lb.close()
     la.close()
+
+
+@GPU
+@pytest.mark.parametrize("max_pinned_bytes", [0, 64 * 1024 * 1024])
+def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
+    tmp_path: Path, max_pinned_bytes: int
+) -> None:
+    """#131 live GPU: cold block prefetch overlaps asynchronously; warm pinned hits run inline."""
+    torch.manual_seed(1314 + int(max_pinned_bytes > 0))
+    device = torch.device("cuda:0")
+    ref = _HybridDit(dim=32, n_double=3, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / f"gpu_async_{max_pinned_bytes}.safetensors")
+    x_cpu = torch.randn(4, 32)
+    expected = ref(x_cpu)
+
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=max_pinned_bytes, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = _HybridDit(dim=32, n_double=3, n_single=2)
+    shell.rope_scale = ref.rope_scale.to(device)
+    loader = ModelLoader(
+        shell, idx, store=host, device=device, offload_blocks=(shell.double_blocks, shell.single_blocks)
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+
+    kinds: list[str] = []
+    orig_start = host._start_host_prefetch
+
+    def observing_start(*args, **kwargs):
+        started = orig_start(*args, **kwargs)
+        kinds.append("prefetch" if started is not None else "inline")
+        return started
+
+    host._start_host_prefetch = observing_start  # type: ignore[method-assign]
+    x_gpu = x_cpu.to(device)
+    try:
+        with torch.inference_mode():
+            out_cold = shell(x_gpu, loader=loader)
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(out_cold.cpu(), expected, rtol=1e-4, atol=1e-4)
+            assert kinds and all(kind == "prefetch" for kind in kinds)
+
+            kinds.clear()
+            out_warm = shell(x_gpu, loader=loader)
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(out_warm.cpu(), expected, rtol=1e-4, atol=1e-4)
+            assert kinds and all(kind == ("inline" if max_pinned_bytes > 0 else "prefetch") for kind in kinds)
+
+            # Leave a LIVE cold GPU-API-free HostPrefetch open (no drain/wait!) and immediately
+            # enter global CUDA Graph capture: impossible to invalidate capture.
+            host.clear_idle()
+            kinds.clear()
+            with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
+                pass
+            assert kinds == ["prefetch"]
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
+                out_graph = shell(x_gpu, loader=loader)
+            torch.cuda.synchronize(device)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(out_graph.cpu(), expected, rtol=1e-4, atol=1e-4)
+            del graph
+    finally:
+        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
+        loader.close()

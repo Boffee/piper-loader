@@ -205,6 +205,7 @@ impl DirectFileReader {
                 size_bytes,
                 false,
             )],
+            None,
         )
     }
 
@@ -217,7 +218,11 @@ impl DirectFileReader {
         destination: &mut [u8],
     ) -> Result<()> {
         let size_bytes = destination.len();
-        self.read_scatter_inner(destination, [(fingerprint, layout, 0, 0, size_bytes, true)])
+        self.read_scatter_inner(
+            destination,
+            [(fingerprint, layout, 0, 0, size_bytes, true)],
+            None,
+        )
     }
 
     /// Execute a batch of file-backed reads into disjoint ranges of `destination` in parallel
@@ -241,10 +246,12 @@ impl DirectFileReader {
                     true,
                 )
             }),
+            None,
         )
     }
 
-    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination` in parallel.
+    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination` in
+    /// parallel, aborting cooperatively before the next window when `cancel` is set.
     pub(crate) fn read_scatter_ranges<'a>(
         &self,
         destination: &mut [u8],
@@ -256,11 +263,17 @@ impl DirectFileReader {
             usize,
             bool,
         )],
+        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
-        self.read_scatter_inner(destination, reads.iter().copied())
+        self.read_scatter_inner(destination, reads.iter().copied(), cancel)
     }
 
-    fn read_scatter_inner<'a, I>(&self, destination: &mut [u8], reads: I) -> Result<()>
+    fn read_scatter_inner<'a, I>(
+        &self,
+        destination: &mut [u8],
+        reads: I,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()>
     where
         I: IntoIterator<
             Item = (
@@ -362,6 +375,9 @@ impl DirectFileReader {
         // Open/verify shards in bounded <= MAX_CACHED_HANDLES waves so 40+ shard
         // checkpoints neither thrash the handle LRU nor exceed OS FD limits.
         for batch_start in (0..unique_files.len()).step_by(MAX_CACHED_HANDLES) {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LoaderError::State("transfer cancelled".into()));
+            }
             let batch_end = (batch_start + MAX_CACHED_HANDLES).min(unique_files.len());
             let mut window_end = window_start;
             while window_end < windows.len()
@@ -378,6 +394,9 @@ impl DirectFileReader {
                 .map(|_| ShardFallback::new())
                 .collect();
             for window in chunk_windows {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(LoaderError::State("transfer cancelled".into()));
+                }
                 let local = window.file_index as usize - batch_start;
                 if handles[local].is_none() {
                     handles[local] =
@@ -386,6 +405,9 @@ impl DirectFileReader {
             }
 
             pool.run_parallel(chunk_windows.len(), 1, |index, scratch| {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(LoaderError::State("transfer cancelled".into()));
+                }
                 let window = &chunk_windows[index];
                 let file_index = window.file_index as usize;
                 let local = file_index - batch_start;
@@ -562,7 +584,7 @@ impl FileTensor {
         }
         let mut buffer = vec![0u8; nbytes];
         if !reads.is_empty() {
-            DirectFileReader::new(false).read_scatter_ranges(&mut buffer, &reads)?;
+            DirectFileReader::new(false).read_scatter_ranges(&mut buffer, &reads, None)?;
         }
         Ok(buffer)
     }

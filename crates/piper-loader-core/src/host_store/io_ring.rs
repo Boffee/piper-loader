@@ -2,7 +2,7 @@
 //! safe H2D helpers, and the sticky pre-pinned circular `IoBufferRing`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -11,69 +11,144 @@ use crate::gpu_ffi::{DeviceGuard, GpuRuntime, PinnedHostRegion, StreamHandle};
 use crate::host_memory::SPAN_ALIGNMENT;
 use crate::ticket_ring::TicketRing;
 
-/// Enqueue an async H2D copy and stamp a completion ticket under the ring's
-/// `DeviceGuard`. If stamping fails or unwinds after the copy was already enqueued,
-/// `StreamSynchronizeGuard` synchronizes `stream` before returning so `source_host` is never UAF'd.
-///
-/// # Safety
-/// - `destination_gpu_pointer` must be a valid writable device buffer of at least `size_bytes`
-///   bytes on `ticket_ring`'s bound GPU.
-/// - `source_host` must be readable for `size_bytes` bytes and remain live and
-///   immutable until the returned ticket completes on `ticket_ring` (or until
-///   this function returns `Err` / unwinds, in which case `stream` has been synchronized).
-/// - `stream` must belong to `ticket_ring`'s GPU device.
-unsafe fn copy_h2d_and_stamp(
-    destination_gpu_pointer: usize,
-    source_host: *const u8,
-    size_bytes: usize,
-    stream: StreamHandle,
-    ticket_ring: &Arc<TicketRing>,
-) -> Result<u64> {
-    let runtime = ticket_ring.runtime();
-    let _device_guard = DeviceGuard::enter(runtime.as_ref(), ticket_ring.device_id())?;
-    let mut synchronize_guard = StreamSynchronizeGuard::new(ticket_ring, stream);
-    // SAFETY: Caller guarantees `destination_gpu_pointer` and `source_host` are valid for
-    // `size_bytes` bytes on `ticket_ring`'s device, `DeviceGuard` activated that device, and
-    // either the returned ticket or `synchronize_guard`'s `synchronize_stream` bounds
-    // the asynchronous read lifetime of `source_host`.
-    unsafe {
-        runtime.copy_h2d_async(destination_gpu_pointer, source_host, size_bytes, stream)?;
-    }
-    synchronize_guard.arm();
-    let ticket = ticket_ring.stamp(stream)?;
-    synchronize_guard.disarm();
-    Ok(ticket)
+/// Shared GPU stream, ticket ring, and optional sync-failure signal threaded through all
+/// main-thread transfer helpers.
+#[derive(Clone, Copy)]
+pub(super) struct TransferContext<'a> {
+    pub(super) stream: StreamHandle,
+    pub(super) ticket_ring: &'a Arc<TicketRing>,
+    pub(super) synchronize_failed: Option<&'a AtomicBool>,
 }
 
-/// Synchronously copy a pageable host slice to `destination_gpu_pointer` on `stream`, ensuring
-/// the GPU has finished reading `source` before returning or unwinding even if event
-/// sync fails.
-///
-/// # Safety
-/// - `destination_gpu_pointer` must be a valid writable device buffer of at least `source.len()`
-///   bytes on `ticket_ring`'s bound GPU.
-/// - `stream` must belong to `ticket_ring`'s GPU device.
-pub(super) unsafe fn copy_h2d_pageable_and_synchronize(
-    destination_gpu_pointer: usize,
-    source: &[u8],
-    stream: StreamHandle,
-    ticket_ring: &Arc<TicketRing>,
-) -> Result<u64> {
-    let mut synchronize_guard = StreamSynchronizeGuard::new(ticket_ring, stream);
-    // SAFETY: `source` is a live readable slice for `source.len()` bytes, `destination_gpu_pointer`
-    // is valid per caller precondition, and `synchronize_host` / `synchronize_guard` below
-    // guarantees the GPU finishes reading `source` before this function returns or unwinds.
-    let ticket = unsafe {
-        copy_h2d_and_stamp(
-            destination_gpu_pointer,
-            source.as_ptr(),
-            source.len(),
+impl<'a> TransferContext<'a> {
+    pub(super) const fn new(stream: StreamHandle, ticket_ring: &'a Arc<TicketRing>) -> Self {
+        Self {
             stream,
             ticket_ring,
-        )?
-    };
+            synchronize_failed: None,
+        }
+    }
+
+    pub(super) const fn with_synchronize_failed(
+        stream: StreamHandle,
+        ticket_ring: &'a Arc<TicketRing>,
+        synchronize_failed: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            ticket_ring,
+            synchronize_failed,
+        }
+    }
+
+    pub(super) fn synchronize_guard(self) -> StreamSynchronizeGuard<'a> {
+        StreamSynchronizeGuard::new(self.ticket_ring, self.stream, self.synchronize_failed)
+    }
+}
+
+/// One sub-range copy from a staged bounce or pageable host buffer to a GPU destination.
+#[derive(Clone, Copy)]
+pub(super) struct BounceCopy {
+    pub(super) bounce_offset: usize,
+    pub(super) destination_gpu_pointer: usize,
+    pub(super) size_bytes: usize,
+}
+
+/// Enqueue one or more async H2D copies from `source_base` and stamp one completion ticket
+/// under the ring's `DeviceGuard`. If any copy or stamp fails or unwinds after a copy was
+/// enqueued, `StreamSynchronizeGuard` synchronizes `stream` before returning so `source_base`
+/// is never UAF'd; sets `*sync_failed = true` if that fallback stream synchronization fails.
+///
+/// # Safety
+/// - Every `BounceCopy` in `copies` must have `bounce_offset + size_bytes` within `source_base`
+///   and `destination_gpu_pointer` valid and writable for `size_bytes` bytes on
+///   `context.ticket_ring`'s bound GPU until the returned ticket completes (or until `Err` /
+///   unwind synchronizes `context.stream`).
+/// - `source_base` must remain live and immutable for the same lifetime.
+/// - `context.stream` must belong to `context.ticket_ring`'s GPU device.
+unsafe fn copy_h2d_batch_and_stamp(
+    source_base: *const u8,
+    copies: &[BounceCopy],
+    context: TransferContext<'_>,
+    sync_failed: &mut bool,
+) -> Result<u64> {
+    if copies.is_empty() {
+        return Ok(0);
+    }
+    let runtime = context.ticket_ring.runtime();
+    let _device_guard = DeviceGuard::enter(runtime.as_ref(), context.ticket_ring.device_id())?;
+    let mut synchronize_guard = context.synchronize_guard();
+    let result = (|| -> Result<u64> {
+        let mut copied = false;
+        for copy in copies {
+            if copy.size_bytes == 0 {
+                continue;
+            }
+            // SAFETY: Caller guarantees `source_base.add(copy.bounce_offset)` and
+            // `copy.destination_gpu_pointer` are valid for `copy.size_bytes` bytes on
+            // `context.ticket_ring`'s active device, and either the returned ticket or
+            // `synchronize_guard` bounds the asynchronous read lifetime of `source_base`.
+            unsafe {
+                runtime.copy_h2d_async(
+                    copy.destination_gpu_pointer,
+                    source_base.add(copy.bounce_offset),
+                    copy.size_bytes,
+                    context.stream,
+                )?;
+            }
+            synchronize_guard.arm();
+            copied = true;
+        }
+        if !copied {
+            return Ok(0);
+        }
+        context.ticket_ring.stamp(context.stream)
+    })();
+    match result {
+        Ok(ticket) => {
+            synchronize_guard.disarm();
+            Ok(ticket)
+        }
+        Err(error) => {
+            if !synchronize_guard.synchronize_if_armed() {
+                *sync_failed = true;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Synchronously copy one or more slices of a pageable host buffer to GPU destinations on
+/// `context.stream`, ensuring the GPU finishes reading `source` before returning or unwinding
+/// even if event sync fails. Sets `*sync_failed = true` if fallback stream synchronization fails
+/// so callers can leak `source` rather than UAFing active DMA.
+///
+/// # Safety
+/// - Every `BounceCopy` in `copies` must have `bounce_offset + size_bytes <= source.len()` and
+///   a valid writable `destination_gpu_pointer` of at least `size_bytes` bytes on
+///   `context.ticket_ring`'s bound GPU.
+/// - `context.stream` must belong to `context.ticket_ring`'s GPU device.
+pub(super) unsafe fn copy_h2d_pageable_batch_and_synchronize(
+    source: &[u8],
+    copies: &[BounceCopy],
+    context: TransferContext<'_>,
+    sync_failed: &mut bool,
+) -> Result<u64> {
+    let mut synchronize_guard = context.synchronize_guard();
+    // SAFETY: `source` is a live readable slice, each `copy` is validated in-bounds by caller,
+    // and `synchronize_host` / `synchronize_guard` guarantees GPU completion before returning.
+    let ticket =
+        unsafe { copy_h2d_batch_and_stamp(source.as_ptr(), copies, context, sync_failed)? };
+    if ticket == 0 {
+        return Ok(0);
+    }
     synchronize_guard.arm();
-    ticket_ring.synchronize_host(ticket)?;
+    if let Err(error) = context.ticket_ring.synchronize_host(ticket) {
+        if !synchronize_guard.synchronize_if_armed() {
+            *sync_failed = true;
+        }
+        return Err(error);
+    }
     synchronize_guard.disarm();
     Ok(ticket)
 }
@@ -123,14 +198,20 @@ pub(super) struct StreamSynchronizeGuard<'a> {
     tickets: &'a TicketRing,
     stream: StreamHandle,
     armed: bool,
+    synchronize_failed: Option<&'a AtomicBool>,
 }
 
 impl<'a> StreamSynchronizeGuard<'a> {
-    pub(super) fn new(tickets: &'a TicketRing, stream: StreamHandle) -> Self {
+    pub(super) fn new(
+        tickets: &'a TicketRing,
+        stream: StreamHandle,
+        synchronize_failed: Option<&'a AtomicBool>,
+    ) -> Self {
         Self {
             tickets,
             stream,
             armed: false,
+            synchronize_failed,
         }
     }
 
@@ -141,23 +222,42 @@ impl<'a> StreamSynchronizeGuard<'a> {
     pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Synchronize `stream` if armed, disarming afterwards. Returns `false` only when `armed`
+    /// was true and fallback stream synchronization failed.
+    pub(super) fn synchronize_if_armed(&mut self) -> bool {
+        if !self.armed {
+            return true;
+        }
+        self.armed = false;
+        let runtime = self.tickets.runtime();
+        let ok = DeviceGuard::enter(runtime.as_ref(), self.tickets.device_id())
+            .and_then(|_device_guard| runtime.synchronize_stream(self.stream))
+            .is_ok();
+        if !ok && let Some(flag) = self.synchronize_failed {
+            flag.store(true, Ordering::Release);
+        }
+        ok
+    }
 }
 
 impl Drop for StreamSynchronizeGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let runtime = self.tickets.runtime();
-            let _device_guard = DeviceGuard::enter(runtime.as_ref(), self.tickets.device_id()).ok();
-            let _ = runtime.synchronize_stream(self.stream);
-        }
+        let _ = self.synchronize_if_armed();
     }
+}
+
+enum BounceSlot {
+    Idle,
+    InFlight(TicketLease),
+    SyncFailed,
 }
 
 /// Sticky pre-pinned circular I/O staging buffer ring for pipelined disk/pageable -> GPU H2D.
 pub(super) struct IoBufferRing {
-    region: PinnedHostRegion,
+    region: Option<PinnedHostRegion>,
     buffer_bytes: usize,
-    buffers: Vec<Mutex<Option<TicketLease>>>,
+    buffers: Vec<Mutex<BounceSlot>>,
     cursor: AtomicUsize,
 }
 
@@ -186,9 +286,11 @@ impl IoBufferRing {
             Ok(region) => region,
             Err(_) => return Ok(None),
         };
-        let buffers = (0..num_buffers).map(|_| Mutex::new(None)).collect();
+        let buffers = (0..num_buffers)
+            .map(|_| Mutex::new(BounceSlot::Idle))
+            .collect();
         Ok(Some(Self {
-            region,
+            region: Some(region),
             buffer_bytes: aligned_buffer,
             buffers,
             cursor: AtomicUsize::new(0),
@@ -200,39 +302,43 @@ impl IoBufferRing {
     }
 
     pub(super) fn total_bytes(&self) -> usize {
-        self.region.size_bytes()
+        self.region.as_ref().map_or(0, PinnedHostRegion::size_bytes)
     }
 
     pub(super) fn is_idle(&self) -> Result<bool> {
         let mut all_idle = true;
         for buffer_mutex in &self.buffers {
-            let Some(mut buffer_lease) = buffer_mutex.try_lock() else {
+            let Some(mut slot) = buffer_mutex.try_lock() else {
                 return Ok(false);
             };
-            if let Some(lease) = buffer_lease.as_ref() {
-                if lease.is_complete()? {
-                    *buffer_lease = None;
-                } else {
-                    all_idle = false;
+            match &*slot {
+                BounceSlot::Idle => {}
+                BounceSlot::InFlight(lease) => {
+                    if lease.is_complete()? {
+                        *slot = BounceSlot::Idle;
+                    } else {
+                        all_idle = false;
+                    }
                 }
+                BounceSlot::SyncFailed => all_idle = false,
             }
         }
         Ok(all_idle)
     }
 
     /// Acquire the next I/O buffer, fill `segment_bytes <= buffer_bytes` bytes via `fill_segment`,
-    /// launch one async H2D to `destination_gpu_pointer`, and attach its `TicketLease` to the
-    /// buffer.
+    /// launch all async H2D `copies` from that buffer under one `TicketRing::stamp`, and attach
+    /// the resulting `TicketLease` to the buffer slot.
     ///
     /// # Safety
-    /// `[destination_gpu_pointer .. destination_gpu_pointer + segment_bytes)` must be a valid
-    /// writable GPU allocation on `ticket_ring`'s bound device until the returned ticket completes.
-    pub(super) unsafe fn stream_segment<F>(
+    /// Every `BounceCopy` in `copies` must have `bounce_offset + size_bytes <= segment_bytes` and
+    /// target a valid writable GPU allocation on `context.ticket_ring`'s bound device until the
+    /// returned ticket completes.
+    pub(super) unsafe fn stream_segment_copies<F>(
         &self,
         segment_bytes: usize,
-        destination_gpu_pointer: usize,
-        stream: StreamHandle,
-        ticket_ring: &Arc<TicketRing>,
+        copies: &[BounceCopy],
+        context: TransferContext<'_>,
         fill_segment: F,
     ) -> Result<u64>
     where
@@ -244,56 +350,93 @@ impl IoBufferRing {
                 self.buffer_bytes
             )));
         }
+        let region = self
+            .region
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("I/O bounce ring is closed".into()))?;
         let buffer_index = self.cursor.fetch_add(1, Ordering::Relaxed) % self.buffers.len();
-        let mut buffer_lease = self.buffers[buffer_index].lock();
-        if let Some(previous_lease) = buffer_lease.as_ref() {
-            previous_lease.synchronize_host()?;
-            *buffer_lease = None;
+        let mut slot = self.buffers[buffer_index].lock();
+        match &*slot {
+            BounceSlot::Idle => {}
+            BounceSlot::InFlight(previous_lease) => {
+                previous_lease.synchronize_host()?;
+                *slot = BounceSlot::Idle;
+            }
+            BounceSlot::SyncFailed => {
+                return Err(LoaderError::State(
+                    "I/O bounce buffer unavailable after stream synchronize failure".into(),
+                ));
+            }
         }
         let offset = buffer_index * self.buffer_bytes;
         if offset
             .checked_add(segment_bytes)
-            .is_none_or(|end| end > self.region.size_bytes())
+            .is_none_or(|end| end > region.size_bytes())
         {
             return Err(LoaderError::State(format!(
                 "I/O buffer range [{offset}..+{segment_bytes}) exceeds region {}B",
-                self.region.size_bytes()
+                region.size_bytes()
             )));
         }
         // SAFETY: `self.buffers[buffer_index]` exclusively guards this disjoint
-        // I/O buffer, `offset + segment_bytes <= self.region.size_bytes()`, and any
+        // I/O buffer, `offset + segment_bytes <= region.size_bytes()`, and any
         // previous DMA lease on it has completed above.
         let (pointer, buffer) = unsafe {
-            let pointer = self.region.get_pointer().add(offset).cast_mut();
+            let pointer = region.get_pointer().add(offset).cast_mut();
             let buffer = std::slice::from_raw_parts_mut(pointer, segment_bytes);
             (pointer, buffer)
         };
         fill_segment(buffer)?;
 
-        // SAFETY: `pointer` points into this pinned I/O buffer for `segment_bytes`
-        // bytes; `*buffer_lease` records the returned `TicketLease` so the buffer is
-        // neither reused nor dropped until the DMA completes, and `destination_gpu_pointer`
-        // is valid for `segment_bytes` bytes per caller contract.
-        let ticket = unsafe {
-            copy_h2d_and_stamp(
-                destination_gpu_pointer,
-                pointer,
-                segment_bytes,
-                stream,
-                ticket_ring,
-            )?
-        };
-        *buffer_lease = Some(TicketLease::new(ticket_ring, stream, ticket));
-        Ok(ticket)
+        // Pre-mark `SyncFailed` across `copy_h2d_batch_and_stamp` so even a panic unwind after a
+        // failed stream sync cannot expose an active DMA bounce slot for reuse.
+        let mut sync_failed = false;
+        *slot = BounceSlot::SyncFailed;
+        // SAFETY: `pointer` points into this pinned I/O buffer for `segment_bytes` bytes;
+        // `*slot` retains the returned `TicketLease` (or stays `SyncFailed` on failed stream sync)
+        // so the buffer is never reused or freed while DMA may be in flight.
+        let result =
+            unsafe { copy_h2d_batch_and_stamp(pointer, copies, context, &mut sync_failed) };
+        match result {
+            Ok(ticket) => {
+                *slot = if ticket != 0 {
+                    BounceSlot::InFlight(TicketLease::new(
+                        context.ticket_ring,
+                        context.stream,
+                        ticket,
+                    ))
+                } else {
+                    BounceSlot::Idle
+                };
+                Ok(ticket)
+            }
+            Err(error) => {
+                if !sync_failed {
+                    *slot = BounceSlot::Idle;
+                }
+                Err(error)
+            }
+        }
     }
 }
 
 impl Drop for IoBufferRing {
     fn drop(&mut self) {
+        let mut all_quiescent = true;
         for buffer_mutex in &mut self.buffers {
-            if let Some(lease) = buffer_mutex.get_mut().take() {
-                let _ = lease.synchronize_host();
+            match std::mem::replace(buffer_mutex.get_mut(), BounceSlot::Idle) {
+                BounceSlot::Idle => {}
+                BounceSlot::InFlight(lease) => {
+                    if lease.synchronize_host().is_err() {
+                        all_quiescent = false;
+                    }
+                }
+                BounceSlot::SyncFailed => all_quiescent = false,
             }
+        }
+        if !all_quiescent {
+            // Tier-1 leak-over-UAF: keep pinned bounce region alive if DMA quiescence failed.
+            std::mem::forget(self.region.take());
         }
     }
 }

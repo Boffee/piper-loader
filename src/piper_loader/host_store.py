@@ -297,6 +297,7 @@ class HostStore:
         *,
         stream: int,
         device: torch.device | str | int | None = None,
+        prefetch: _core.HostPrefetch | None = None,
     ) -> int:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
@@ -304,7 +305,11 @@ class HostStore:
             destination_gpu_pointers,
             stream,
             device_id,
+            prefetch,
         )
+
+    def _start_host_prefetch(self, entry_ids: Sequence[int]) -> _core.HostPrefetch | None:
+        return self._raw.start_host_prefetch(entry_ids)
 
     def _transfer_region_to_gpu(
         self,

@@ -157,7 +157,8 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
     assert_eq!(d1, vec![0x11; 64]);
     assert_eq!(d2, vec![0x22; 64]);
 
-    // Failure on item 2 must synchronize `copy` so item 1's DMA finishes before returning Err.
+    // Unknown EntryId fails fast before issuing any H2D DMA.
+    let h2d_before = gpu.stats().h2d_calls;
     let syncs_before = gpu.stats().stream_synchronizations;
     // SAFETY: `d1` and `d2` are live writable 64-byte CPU buffers passed to `FakeGpuRuntime`.
     let res = unsafe {
@@ -168,7 +169,22 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
             None,
         )
     };
-    assert!(res.is_err());
+    assert!(matches!(res, Err(LoaderError::InvalidArgument(_))));
+    assert_eq!(gpu.stats().h2d_calls, h2d_before);
+    assert_eq!(gpu.stats().stream_synchronizations, syncs_before);
+
+    // Mid-batch H2D failure after item 1 succeeds must synchronize `copy` before returning Err.
+    gpu.set_fail_h2d_on_call(2);
+    // SAFETY: `d1` and `d2` are live writable 64-byte CPU buffers passed to `FakeGpuRuntime`.
+    let res = unsafe {
+        store.transfer_batch_to_gpu(
+            &[w1, w2],
+            &[d1.as_mut_ptr() as usize, d2.as_mut_ptr() as usize],
+            copy,
+            None,
+        )
+    };
+    assert!(matches!(res, Err(LoaderError::Gpu(_))));
     assert_eq!(gpu.stats().stream_synchronizations, syncs_before + 1);
 }
 

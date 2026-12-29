@@ -1,10 +1,11 @@
 //! PyO3 bindings for `HostStore` and `HostStateMap`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use piper_loader_core::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
-    FileTensor, HostStateMap, HostStore, HostStoreConfig, LoaderError, PackedField,
+    FileTensor, HostPrefetch, HostStateMap, HostStore, HostStoreConfig, LoaderError, PackedField,
     PackedFieldSource, StreamHandle, resolve_default_ram_budgets,
 };
 use pyo3::exceptions::PyValueError;
@@ -13,7 +14,10 @@ use pyo3::types::PyDict;
 
 use crate::gpu::PyGpuRuntime;
 use crate::safetensors::PyFileTensor;
-use crate::{slice_host, slice_host_mut, to_python_error, validate_host_pointer_range};
+use crate::{
+    run_detached_if_attached, slice_host, slice_host_mut, to_python_error,
+    validate_host_pointer_range,
+};
 
 #[pyclass(name = "HostStore")]
 #[derive(Clone)]
@@ -142,7 +146,7 @@ impl PyHostStore {
             .map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None, prefetch = None))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
@@ -150,20 +154,48 @@ impl PyHostStore {
         destination_gpu_pointers: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
+        prefetch: Option<&PyHostPrefetch>,
     ) -> PyResult<u64> {
-        let host = self.inner.clone();
+        let host = Arc::clone(&self.inner);
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        // SAFETY: Python caller passes live destination GPU allocations of sufficient size
-        // for each entry in `ids` and a valid stream handle belonging to `device_id`.
-        py.detach(move || unsafe {
-            host.transfer_batch_to_gpu(
-                &ids,
-                &destination_gpu_pointers,
-                StreamHandle(stream),
-                device_id,
-            )
-        })
-        .map_err(to_python_error)
+        let prefetch_handle = prefetch.map(|handle| Arc::clone(&handle.inner));
+        let (result, sync_failed) = py.detach(move || {
+            let sync_failed = AtomicBool::new(false);
+            // SAFETY: Python caller passes live destination GPU allocations of sufficient size
+            // for each entry in `ids` and a valid stream handle belonging to `device_id`.
+            let res = unsafe {
+                host.transfer_batch_to_gpu_with_prefetch(
+                    &ids,
+                    &destination_gpu_pointers,
+                    StreamHandle(stream),
+                    device_id,
+                    prefetch_handle.as_deref(),
+                    Some(&sync_failed),
+                )
+            };
+            (res, sync_failed.load(Ordering::Acquire))
+        });
+        if sync_failed {
+            // Tier-1 leak-over-UAF: fallback stream synchronization failed so the GPU may still
+            // reference `HostStore` pinned or bounce memory.
+            std::mem::forget(Arc::clone(&self.inner));
+        }
+        result.map_err(to_python_error)
+    }
+
+    fn start_host_prefetch(
+        &self,
+        py: Python<'_>,
+        entry_ids: Vec<u64>,
+    ) -> PyResult<Option<PyHostPrefetch>> {
+        let host = Arc::clone(&self.inner);
+        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
+        let started = py
+            .detach(move || host.start_host_prefetch(&ids))
+            .map_err(to_python_error)?;
+        Ok(started.map(|inner| PyHostPrefetch {
+            inner: Arc::new(inner),
+        }))
     }
 
     fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
@@ -284,6 +316,34 @@ impl PyHostStore {
         dict.set_item("promotions", stats.promotions)?;
         dict.set_item("demotions", stats.demotions)?;
         Ok(dict)
+    }
+}
+
+// --- HostPrefetch (RAII GPU-API-free host read-ahead handle) ----------------
+
+/// RAII handle for an in-flight GPU-API-free `HostStore.start_host_prefetch()` producer.
+#[pyclass(name = "HostPrefetch")]
+pub(crate) struct PyHostPrefetch {
+    inner: Arc<HostPrefetch>,
+}
+
+impl Drop for PyHostPrefetch {
+    fn drop(&mut self) {
+        let inner = Arc::clone(&self.inner);
+        run_detached_if_attached(move || inner.close());
+    }
+}
+
+#[pymethods]
+impl PyHostPrefetch {
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    fn close(&self, py: Python<'_>) {
+        let inner = Arc::clone(&self.inner);
+        py.detach(move || inner.close());
     }
 }
 

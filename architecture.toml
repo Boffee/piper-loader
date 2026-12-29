@@ -91,7 +91,11 @@ deps = ["ffi_core", "py_host_store", "py_staging"]
 # --- Layer: python_engines ----------------------------------------------------
 
 [components.py_blocks]
-paths = ["src/piper_loader/_blocks.py", "src/piper_loader/_block_stream.py"]
+paths = [
+    "src/piper_loader/_block_layout.py",
+    "src/piper_loader/_block_stream.py",
+    "src/piper_loader/_blocks.py",
+]
 layer = "python_engines"
 tier = 2
 owns = "Resident and whole-block GPU streaming engine with prefetch and graph capture"

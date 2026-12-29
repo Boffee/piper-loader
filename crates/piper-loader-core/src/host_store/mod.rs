@@ -25,6 +25,7 @@ pub use self::entry::{
     DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
     HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource,
 };
+pub use self::gpu_transfer::HostPrefetch;
 pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec};
 pub use self::state_map::HostStateMap;
 
@@ -59,11 +60,11 @@ use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 /// - **Bounce Ring:** Sticky pre-pinned ring for streaming uncached or pageable sweeps.
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
-    reader: DirectFileReader,
+    reader: Arc<DirectFileReader>,
     num_io_buffers_config: usize,
     io_buffer_bytes_config: usize,
     bounce: Mutex<Option<Arc<IoBufferRing>>>,
-    cache: Mutex<RamCache>,
+    cache: Arc<Mutex<RamCache>>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
 
@@ -76,11 +77,11 @@ impl HostStore {
         let cache = RamCache::new(&config, aligned_chunk_bytes);
         Ok(Self {
             runtime,
-            reader: DirectFileReader::new(config.direct_io),
+            reader: Arc::new(DirectFileReader::new(config.direct_io)),
             num_io_buffers_config: config.num_io_buffers,
             io_buffer_bytes_config: config.io_buffer_bytes,
             bounce: Mutex::new(None),
-            cache: Mutex::new(cache),
+            cache: Arc::new(Mutex::new(cache)),
             ticket_rings: Mutex::new(HashMap::new()),
         })
     }
@@ -311,7 +312,32 @@ impl HostStore {
         destination: &mut [u8],
         targets: &[(EntryId, usize)],
     ) -> Result<()> {
-        self.read_cpu_region_inner(destination, targets, CpuReadMode::ReadOnly)
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let ranged = {
+            let guard = self.cache.lock();
+            let mut out = Vec::with_capacity(targets.len());
+            for &(id, destination_offset) in targets {
+                let size_bytes = guard.get_entry_bytes(id)?;
+                out.push(CpuReadRange {
+                    id,
+                    source_offset: 0,
+                    destination_offset,
+                    size_bytes,
+                });
+            }
+            out
+        };
+        read_ranges_gpu_api_free(
+            &self.cache,
+            &self.reader,
+            destination,
+            &ranged,
+            CpuReadMode::ReadOnly,
+            None,
+        )?;
+        Ok(())
     }
 
     /// Read ranged entry slices into `destination` from Pinned RAM, Pageable RAM, or Direct
@@ -333,7 +359,9 @@ impl HostStore {
             destination,
             targets,
             CpuReadMode::WorkerCache,
-        )
+            None,
+        )?;
+        Ok(())
     }
 
     /// Adjust pinned and pageable RAM ceilings, evicting idle discardable entries and
@@ -425,38 +453,12 @@ impl HostStore {
         }
     }
 
-    fn read_cpu_region_inner(
-        &self,
-        destination: &mut [u8],
-        targets: &[(EntryId, usize)],
-        mode: CpuReadMode,
-    ) -> Result<()> {
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let ranged = {
-            let guard = self.cache.lock();
-            let mut out = Vec::with_capacity(targets.len());
-            for &(id, destination_offset) in targets {
-                let size_bytes = guard.get_entry_bytes(id)?;
-                out.push(CpuReadRange {
-                    id,
-                    source_offset: 0,
-                    destination_offset,
-                    size_bytes,
-                });
-            }
-            out
-        };
-        read_ranges_gpu_api_free(&self.cache, &self.reader, destination, &ranged, mode)
-    }
-
     fn read_backing_range_into(
         &self,
         registered: &RegisteredEntry,
         source_offset: usize,
         destination: &mut [u8],
     ) -> Result<()> {
-        read_backing_range_with(&self.reader, registered, source_offset, destination)
+        read_backing_range_with(&self.reader, registered, source_offset, destination, None)
     }
 }

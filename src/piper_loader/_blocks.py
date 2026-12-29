@@ -9,10 +9,9 @@ from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from ._adapters import AdapterPlan
-from ._block_stream import (
+from ._block_layout import (
     BlockBuffer,
     BlockSpec,
-    BlockStreamer,
     BoundWeight,
     allocate_base_weight,
     build_placeholder_meta,
@@ -21,6 +20,7 @@ from ._block_stream import (
     restore_block_meta,
     unwrap_module,
 )
+from ._block_stream import BlockStreamer
 from ._packing import ParameterTarget, run_best_effort, set_targets
 from ._quantized import (
     build_meta_active_for_spec,
@@ -533,7 +533,9 @@ class BlockLoader:
     def drain(self) -> None:
         if self._closed or not self._has_gpu_state():
             return
-        run_best_effort((self.streamer.drain_mailbox, self._drain_streams))
+        run_best_effort(
+            (self.streamer.clear_host_prefetches, self.streamer.drain_mailbox, self._drain_streams)
+        )
 
     def collect_all_entry_ids(self) -> list[int]:
         entry_ids: list[int] = []
