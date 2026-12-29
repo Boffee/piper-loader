@@ -345,7 +345,6 @@ impl HostStore {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use super::*;
     use crate::gpu_ffi::FakeGpuRuntime;
@@ -355,20 +354,18 @@ mod tests {
     #[test]
     fn producer_error_send_under_full_channel_never_holds_cache_lock() {
         let gpu = Arc::new(FakeGpuRuntime::new());
-        let store = Arc::new(
-            HostStore::new(
-                gpu,
-                HostStoreConfig {
-                    max_pinned_bytes: 16 * 1024,
-                    max_pageable_bytes: 0,
-                    chunk_bytes: 16 * 1024,
-                    num_io_buffers: 1,
-                    io_buffer_bytes: 4096,
-                    direct_io: false,
-                },
-            )
-            .unwrap(),
-        );
+        let store = HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 16 * 1024,
+                max_pageable_bytes: 0,
+                chunk_bytes: 16 * 1024,
+                num_io_buffers: 1,
+                io_buffer_bytes: 4096,
+                direct_io: false,
+            },
+        )
+        .unwrap();
         let id_a = store
             .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 4096])))
             .unwrap();
@@ -383,8 +380,8 @@ mod tests {
         let worker_reader = Arc::clone(&store.reader);
         let worker_cancel = Arc::clone(&cancel);
         // Send two 4 KiB batches first so receiving the first guarantees the producer is running,
-        // has refilled the 1-slot channel with the second, and immediately hits `get_backing`
-        // failure on the oversized `id_missing` while the channel is full.
+        // refills the 1-slot channel with the second, and immediately hits `get_backing` failure
+        // on the oversized `id_missing` while the channel is full.
         let items = vec![(id_a, 4096), (id_a, 4096), (id_missing, 8192)];
         let worker = thread::spawn(move || {
             run_prefetch_producer(
@@ -397,34 +394,17 @@ mod tests {
             );
         });
 
-        // Receive chunk 0 so producer sends chunk 1 (refilling the 1-slot channel) and blocks in
-        // `sender.send(Err(_))` on `id_missing`.
         assert!(matches!(
             receiver.recv().unwrap(),
             Ok(PrefetchChunk::Batch { .. })
         ));
-
-        // Repeatedly acquire `store.cache` on a watchdog thread while chunk 1 remains unread in
-        // the channel; if the producer holds `cache.lock()` across `sender.send(Err)`, this
-        // deadlocks and trips the timeout instead of completing immediately.
-        let probe_store = Arc::clone(&store);
-        let (done_tx, done_rx) = mpsc::channel();
-        let probe = thread::spawn(move || {
-            for _ in 0..1024 {
-                let _ = probe_store.stats();
-                thread::yield_now();
-            }
-            let _ = done_tx.send(());
-        });
-        let probe_result = done_rx.recv_timeout(Duration::from_secs(2));
-        if probe_result.is_err() {
-            // Unblock the deadlocked producer so the test fails cleanly instead of hanging.
-            drop(receiver);
-            let _ = probe.join();
-            let _ = worker.join();
-            panic!("producer held RamCache mutex while blocked sending error on full channel");
+        // Acquire `store.cache` while chunk 1 remains unread in the 1-slot channel; if the
+        // producer held `cache.lock()` across `sender.send(Err(_))`, this deadlocks (immediately
+        // diagnosed by Miri and caught by test timeouts natively).
+        for _ in 0..16 {
+            drop(store.cache.lock());
+            thread::yield_now();
         }
-        probe.join().unwrap();
         assert!(matches!(
             receiver.recv().unwrap(),
             Ok(PrefetchChunk::Batch { .. })
