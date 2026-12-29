@@ -515,3 +515,69 @@ fn transfer_batch_with_prefetch_runs_distinct_devices_in_parallel() {
     seen.sort_unstable();
     assert_eq!(seen, vec![0, 1]);
 }
+
+#[test]
+fn host_prefetch_rejects_foreign_store_handle_without_corrupting_destination() {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let config = HostStoreConfig {
+        max_pinned_bytes: 16 * 1024,
+        max_pageable_bytes: 0,
+        chunk_bytes: 16 * 1024,
+        num_io_buffers: 2,
+        io_buffer_bytes: 4096,
+        direct_io: false,
+    };
+    let store_a = HostStore::new(gpu.clone(), config.clone()).unwrap();
+    let store_b = HostStore::new(gpu, config).unwrap();
+
+    // Both stores assign EntryId(1) to same-sized entries with distinct payloads.
+    let id_a = store_a
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xAAu8; 2048])))
+        .unwrap();
+    let id_b = store_b
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xBBu8; 2048])))
+        .unwrap();
+    assert_eq!(id_a, id_b);
+
+    let prefetch_a = store_a.start_host_prefetch(&[id_a]).unwrap().unwrap();
+    let mut dst_b = vec![0u8; 2048];
+    // SAFETY: `dst_b` is a live writable 2048B buffer.
+    let res = unsafe {
+        store_b.transfer_batch_to_gpu_with_prefetch(
+            &[id_b],
+            &[dst_b.as_mut_ptr() as usize],
+            StreamHandle(1),
+            Some(0),
+            Some(&prefetch_a),
+            None,
+        )
+    };
+    assert!(matches!(res, Err(LoaderError::InvalidArgument(_))));
+    assert!(
+        dst_b.iter().all(|&b| b == 0),
+        "foreign HostPrefetch corrupted destination buffer"
+    );
+    assert_eq!(store_b.stats().num_pinned_entries, 0);
+    assert!(
+        !prefetch_a.is_closed(),
+        "foreign transfer must not consume or close another store's HostPrefetch"
+    );
+
+    // Originating store can still consume its own handle cleanly.
+    let mut dst_a = vec![0u8; 2048];
+    // SAFETY: `dst_a` is a live writable 2048B buffer.
+    unsafe {
+        store_a
+            .transfer_batch_to_gpu_with_prefetch(
+                &[id_a],
+                &[dst_a.as_mut_ptr() as usize],
+                StreamHandle(1),
+                Some(0),
+                Some(&prefetch_a),
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(dst_a, vec![0xAAu8; 2048]);
+    assert!(prefetch_a.is_closed());
+}

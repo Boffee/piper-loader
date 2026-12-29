@@ -134,9 +134,13 @@ impl HostStore {
         prefetch: Option<&HostPrefetch>,
         synchronize_failed: Option<&AtomicBool>,
     ) -> Result<u64> {
-        // Take the prefetch reader up front so any early validation error or `AllPinned` fast
-        // path deterministically cancels and joins the producer on drop.
-        let mut prefetch_reader = prefetch.and_then(HostPrefetch::take_reader);
+        // Validate originating store and take the prefetch reader up front so foreign handles are
+        // rejected without being consumed and any early validation error or `AllPinned` fast path
+        // deterministically cancels and joins this store's producer on drop.
+        let mut prefetch_reader = match prefetch {
+            Some(handle) => handle.take_reader(&self.cache)?,
+            None => None,
+        };
         if entry_ids.len() != destination_gpu_pointers.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "transfer_batch_to_gpu length mismatch: {} entries vs {} destination_gpu_pointers",
