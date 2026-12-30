@@ -4,6 +4,15 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-30
+
+### Changed
+
+- **Require `piper-kernels>=0.12.0,<0.13` (#133):**
+  - Updated the `piper-kernels` dependency pin from `>=0.11.1,<0.12` to
+    `>=0.12.0,<0.13` and refreshed `uv.lock` for compatibility with
+    `piper-kernels` v0.12.0.
+
 ## [0.2.3] - 2026-12-28
 
 ### Added
