@@ -1,31 +1,32 @@
+mod async_exec;
+#[cfg(target_os = "linux")]
+mod linux_uring;
 mod os;
 mod plan;
+#[cfg(windows)]
+mod windows_iocp;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
-pub(crate) use os::{
-    DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, advise_random, open_file_maybe_direct,
-    read_direct_some, read_positional_exact,
-};
-pub(crate) use plan::validate_disjoint_ranges;
+pub(crate) use async_exec::AsyncPageReader;
+pub(crate) use os::OpenedShardFile;
+pub(crate) use plan::{PlanConfig, ReadSpan, plan_read_operations, validate_disjoint_ranges};
 
+use self::async_exec::{get_shared_direct_ring, run_operations};
 use self::plan::{
-    ScatterSpan, ScatterWindow, align_down_u64, can_coalesce_span, expand_layout_range,
-    scatter_copy_from_window,
+    DIRECT_ASYNC_OPERATION_BYTES, POOL_BUFFERED_OPERATION_BYTES, POOL_SCATTER_OPERATION_BYTES,
+    expand_layout_range,
 };
 use crate::error::{LoaderError, Result};
-use crate::host_memory::align_up;
-use crate::io_pool::{IoPool, SendMutPointer, WorkerScratch};
-use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout, open_regular_file};
+use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout};
 
 const MAX_CACHED_HANDLES: usize = 32;
 
@@ -40,55 +41,13 @@ pub(crate) struct ScatterRead {
     pub(crate) size_bytes: usize,
 }
 
-struct ShardFallback {
-    active: AtomicBool,
-    handle: Mutex<Option<Arc<CachedHandle>>>,
-}
-
-impl ShardFallback {
-    fn new() -> Self {
-        Self {
-            active: AtomicBool::new(false),
-            handle: Mutex::new(None),
-        }
-    }
-
-    fn current(&self) -> Option<Arc<CachedHandle>> {
-        if !self.active.load(Ordering::Acquire) {
-            return None;
-        }
-        self.handle.lock().clone()
-    }
-
-    fn get_or_open(
-        &self,
-        reader: &DirectFileReader,
-        fingerprint: &FileFingerprint,
-    ) -> Result<Arc<CachedHandle>> {
-        let mut guard = self.handle.lock();
-        if let Some(ref existing) = *guard {
-            return Ok(Arc::clone(existing));
-        }
-        let fallback = reader.open_buffered_fallback(fingerprint)?;
-        *guard = Some(Arc::clone(&fallback));
-        self.active.store(true, Ordering::Release);
-        Ok(fallback)
-    }
-}
-
-struct CachedHandle {
-    fingerprint: FileFingerprint,
-    file: File,
-    direct: bool,
-}
-
 struct HandlePool {
-    by_path: HashMap<PathBuf, Arc<CachedHandle>>,
+    by_path: HashMap<PathBuf, Arc<OpenedShardFile>>,
     lru: VecDeque<PathBuf>,
 }
 
 impl HandlePool {
-    fn insert(&mut self, path: PathBuf, handle: Arc<CachedHandle>) {
+    fn insert(&mut self, path: PathBuf, handle: Arc<OpenedShardFile>) {
         if let Some(position) = self.lru.iter().position(|candidate| candidate == &path) {
             self.lru.remove(position);
         }
@@ -102,8 +61,8 @@ impl HandlePool {
     }
 }
 
-/// High-throughput positional file reader supporting Linux `O_DIRECT` and
-/// Windows `FILE_FLAG_NO_BUFFERING` with automatic buffered fallback.
+/// High-throughput positional file reader supporting Linux `O_DIRECT` + `io_uring` and
+/// Windows `FILE_FLAG_NO_BUFFERING` with automatic `IoPool` / buffered fallback.
 ///
 /// Retains at most 32 open handles in an LRU pool and verifies file identity
 /// on open so mutated/truncated checkpoints never feed corrupt bytes to DMA.
@@ -131,7 +90,7 @@ impl DirectFileReader {
         pool.lru.clear();
     }
 
-    fn get_or_open(&self, fingerprint: &FileFingerprint) -> Result<Arc<CachedHandle>> {
+    fn get_or_open(&self, fingerprint: &FileFingerprint) -> Result<Arc<OpenedShardFile>> {
         let cached = {
             let mut pool = self.handles.lock();
             if let Some(existing) = pool.by_path.get(&fingerprint.path)
@@ -152,7 +111,7 @@ impl DirectFileReader {
             }
         };
         if let Some(handle) = cached {
-            if let Err(error) = fingerprint.validate_open_file(&handle.file) {
+            if let Err(error) = fingerprint.validate_open_file(&handle.primary) {
                 let mut pool = self.handles.lock();
                 if pool
                     .by_path
@@ -173,14 +132,11 @@ impl DirectFileReader {
             return Ok(handle);
         }
 
-        let (file, direct) = open_file_maybe_direct(&fingerprint.path, self.enable_direct)?;
-        fingerprint.validate_open_file(&file)?;
-        let handle = Arc::new(CachedHandle {
-            fingerprint: fingerprint.clone(),
-            file,
-            direct,
-        });
-
+        let handle = Arc::new(OpenedShardFile::open(
+            fingerprint.clone(),
+            self.enable_direct,
+            false,
+        )?);
         let mut pool = self.handles.lock();
         pool.insert(fingerprint.path.clone(), handle.clone());
         Ok(handle)
@@ -225,9 +181,9 @@ impl DirectFileReader {
         )
     }
 
-    /// Execute a batch of file-backed reads into disjoint ranges of `destination` in parallel
-    /// via [`IoPool::get_global()`], sorting and coalescing nearby spans per shard while
-    /// opening and verifying each unique shard at most once per batch.
+    /// Execute a batch of file-backed reads into disjoint ranges of `destination`, coalescing
+    /// nearby spans per shard into strictly disjoint 4 KiB-aligned disk reads while opening
+    /// and verifying each unique shard at most once per batch.
     #[cfg(test)]
     pub(crate) fn read_scatter_into(
         &self,
@@ -250,8 +206,8 @@ impl DirectFileReader {
         )
     }
 
-    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination` in
-    /// parallel, aborting cooperatively before the next window when `cancel` is set.
+    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination`,
+    /// aborting cooperatively when `cancel` is set.
     pub(crate) fn read_scatter_ranges<'a>(
         &self,
         destination: &mut [u8],
@@ -290,7 +246,7 @@ impl DirectFileReader {
         let mut file_map: HashMap<&'a FileFingerprint, u32> = HashMap::new();
         let mut last_fingerprint: Option<(*const FileFingerprint, u32)> = None;
         let mut destination_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut spans: Vec<ScatterSpan> = Vec::new();
+        let mut spans: Vec<ReadSpan> = Vec::new();
 
         for (fingerprint, layout, start_byte, destination_offset, size_bytes, require_full) in reads
         {
@@ -336,42 +292,36 @@ impl DirectFileReader {
             )?;
         }
 
-        // Verify strict disjointness of all destination ranges before launching workers.
+        // Verify strict disjointness of all destination ranges before issuing parallel/async I/O.
         validate_disjoint_ranges(&mut destination_ranges, "read_scatter_into")?;
 
         if spans.is_empty() {
             return Ok(());
         }
 
-        if spans.len() > 1 {
-            spans.sort_unstable_by_key(|span| (span.file_index, span.file_offset));
+        // Only probe the lazy global `io_uring` ring when `enable_direct` is active and the
+        // batch is large enough to produce multiple windows (skipping tiny single-span reads).
+        let direct_ring = if self.enable_direct
+            && (spans.len() > 1 || spans[0].size_bytes > DIRECT_ASYNC_OPERATION_BYTES)
+        {
+            get_shared_direct_ring()
+        } else {
+            None
+        };
+        let max_operation_bytes = if direct_ring.is_some() {
+            DIRECT_ASYNC_OPERATION_BYTES
+        } else if self.enable_direct {
+            POOL_SCATTER_OPERATION_BYTES
+        } else {
+            POOL_BUFFERED_OPERATION_BYTES
+        };
+        let operations =
+            plan_read_operations(&mut spans, PlanConfig::scatter(max_operation_bytes))?;
+        if operations.is_empty() {
+            return Ok(());
         }
 
-        // Coalesce sorted spans per shard into <= WINDOW_BYTES windows.
-        let mut windows: Vec<ScatterWindow> = Vec::new();
-        for (index, span) in spans.iter().enumerate() {
-            let span_end = span.file_offset + span.size_bytes as u64;
-            if let Some(current) = windows.last_mut()
-                && current.file_index == span.file_index
-                && can_coalesce_span(current.start, current.end, span.file_offset, span_end)
-            {
-                current.end = current.end.max(span_end);
-                current.span_end = index + 1;
-            } else {
-                windows.push(ScatterWindow {
-                    file_index: span.file_index,
-                    start: span.file_offset,
-                    end: span_end,
-                    span_start: index,
-                    span_end: index + 1,
-                });
-            }
-        }
-
-        let base_pointer = SendMutPointer(destination.as_mut_ptr());
-        let pool = IoPool::get_global();
-        let mut window_start = 0usize;
-
+        let mut operation_start = 0usize;
         // Open/verify shards in bounded <= MAX_CACHED_HANDLES waves so 40+ shard
         // checkpoints neither thrash the handle LRU nor exceed OS FD limits.
         for batch_start in (0..unique_files.len()).step_by(MAX_CACHED_HANDLES) {
@@ -379,141 +329,43 @@ impl DirectFileReader {
                 return Err(LoaderError::State("transfer cancelled".into()));
             }
             let batch_end = (batch_start + MAX_CACHED_HANDLES).min(unique_files.len());
-            let mut window_end = window_start;
-            while window_end < windows.len()
-                && (windows[window_end].file_index as usize) < batch_end
+            let mut operation_end = operation_start;
+            while operation_end < operations.len()
+                && (operations[operation_end].file_index as usize) < batch_end
             {
-                window_end += 1;
+                operation_end += 1;
             }
-            if window_start == window_end {
+            if operation_start == operation_end {
                 continue;
             }
-            let chunk_windows = &windows[window_start..window_end];
-            let mut handles: Vec<Option<Arc<CachedHandle>>> = vec![None; batch_end - batch_start];
-            let fallbacks: Vec<ShardFallback> = (0..batch_end - batch_start)
-                .map(|_| ShardFallback::new())
-                .collect();
-            for window in chunk_windows {
+            let chunk_operations = &operations[operation_start..operation_end];
+            let mut handles: Vec<Arc<OpenedShardFile>> =
+                Vec::with_capacity(batch_end - batch_start);
+            for fingerprint in &unique_files[batch_start..batch_end] {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Err(LoaderError::State("transfer cancelled".into()));
                 }
-                let local = window.file_index as usize - batch_start;
-                if handles[local].is_none() {
-                    handles[local] =
-                        Some(self.get_or_open(unique_files[window.file_index as usize])?);
-                }
+                handles.push(self.get_or_open(fingerprint)?);
             }
 
-            pool.run_parallel(chunk_windows.len(), 1, |index, scratch| {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return Err(LoaderError::State("transfer cancelled".into()));
-                }
-                let window = &chunk_windows[index];
-                let file_index = window.file_index as usize;
-                let local = file_index - batch_start;
-                let handle = handles[local].as_ref().expect("handle opened above");
-                self.read_scatter_window(
-                    unique_files[file_index],
-                    handle,
-                    &fallbacks[local],
-                    window,
-                    &spans[window.span_start..window.span_end],
-                    base_pointer,
-                    scratch,
-                )
-            })?;
-            window_start = window_end;
+            // SAFETY: Every destination range in `spans` was validated in bounds and pairwise
+            // disjoint above, and `plan_read_operations` partitions spans without overlap.
+            unsafe {
+                run_operations(
+                    direct_ring,
+                    false,
+                    &handles,
+                    batch_start,
+                    chunk_operations,
+                    &spans,
+                    destination,
+                    cancel,
+                    true,
+                )?;
+            }
+            operation_start = operation_end;
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn read_scatter_window(
-        &self,
-        fingerprint: &FileFingerprint,
-        handle: &Arc<CachedHandle>,
-        fallback: &ShardFallback,
-        window: &ScatterWindow,
-        window_spans: &[ScatterSpan],
-        base_pointer: SendMutPointer,
-        scratch: &mut WorkerScratch,
-    ) -> Result<()> {
-        let window_bytes = (window.end - window.start) as usize;
-        let downgraded = handle.direct.then(|| fallback.current()).flatten();
-        let active = downgraded.as_ref().unwrap_or(handle);
-
-        // Single-span fast paths avoid bounce copies when buffered or 4 KiB-aligned direct.
-        if window_spans.len() == 1 {
-            let span = window_spans[0];
-            // SAFETY: `span` lies in bounds of `destination`, is uniquely owned by this window,
-            // and `destination` stays live until `IoPool::run_parallel` drains.
-            let destination_slice = unsafe {
-                std::slice::from_raw_parts_mut(
-                    base_pointer.0.add(span.destination_offset),
-                    span.size_bytes,
-                )
-            };
-            if !active.direct {
-                return read_positional_exact(&active.file, span.file_offset, destination_slice);
-            }
-            let mask = DIRECT_ALIGNMENT - 1;
-            if ((destination_slice.as_ptr() as usize) & mask) == 0
-                && (span.file_offset & (DIRECT_ALIGNMENT_U64 - 1)) == 0
-                && (span.size_bytes & mask) == 0
-                && read_positional_exact(&active.file, span.file_offset, destination_slice).is_ok()
-            {
-                return Ok(());
-            }
-            // If direct `pread` into `destination_slice` failed (e.g. GPU-mapped host VM_IO/VM_PFNMAP
-            // pages), fall through to `WorkerScratch` `O_DIRECT` before downgrading to buffered.
-        }
-
-        let fallback_handle = if active.direct {
-            let aligned_start = align_down_u64(window.start, DIRECT_ALIGNMENT_U64);
-            let skip = (window.start - aligned_start) as usize;
-            let aligned_bytes = align_up(skip + window_bytes, DIRECT_ALIGNMENT);
-            let bounce = scratch.prepare_bounce_mut(aligned_bytes)?;
-            if let Ok(bytes_read) =
-                read_direct_some(&active.file, fingerprint.size_bytes, aligned_start, bounce)
-            {
-                let valid_limit =
-                    usize::try_from(fingerprint.size_bytes.saturating_sub(aligned_start))
-                        .unwrap_or(usize::MAX);
-                if bytes_read.min(valid_limit) >= skip + window_bytes {
-                    scatter_copy_from_window(
-                        bounce,
-                        skip,
-                        window.start,
-                        window_spans,
-                        base_pointer,
-                    );
-                    return Ok(());
-                }
-            }
-            Some(fallback.get_or_open(self, fingerprint)?)
-        } else {
-            None
-        };
-
-        let file = &fallback_handle.as_ref().unwrap_or(active).file;
-        let buffer = scratch.prepare_bounce_mut(window_bytes)?;
-        read_positional_exact(file, window.start, buffer)?;
-        scatter_copy_from_window(buffer, 0, window.start, window_spans, base_pointer);
-        Ok(())
-    }
-
-    fn open_buffered_fallback(&self, fingerprint: &FileFingerprint) -> Result<Arc<CachedHandle>> {
-        let file = open_regular_file(&fingerprint.path)?;
-        fingerprint.validate_open_file(&file)?;
-        let handle = Arc::new(CachedHandle {
-            fingerprint: fingerprint.clone(),
-            file,
-            direct: false,
-        });
-        self.handles
-            .lock()
-            .insert(fingerprint.path.clone(), handle.clone());
-        Ok(handle)
     }
 }
 

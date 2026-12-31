@@ -24,8 +24,8 @@ order = [
 ]
 
 [metrics]
-max_components = 26
-max_diagram_edges = 33
+max_components = 25
+max_diagram_edges = 32
 max_import_chain_depth = 16
 max_behavioral_inheritance_depth = 1
 # Every production file stays <= 800 LOC (single read_file call) for agent context isolation.
@@ -226,7 +226,6 @@ layer = "rust_runtime"
 tier = 1
 owns = "Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row caching"
 deps = [
-    "rust_async_page_io",
     "rust_direct_io",
     "rust_error",
     "rust_row_cache",
@@ -235,24 +234,11 @@ deps = [
 
 # --- Layer: rust_io -----------------------------------------------------------
 
-[components.rust_async_page_io]
-path = "crates/piper-loader-core/src/async_page_io"
-layer = "rust_io"
-tier = 1
-owns = "Platform async page I/O (io_uring on Linux, IOCP on Windows, threadpool fallback)"
-deps = [
-    "rust_direct_io",
-    "rust_error",
-    "rust_host_memory",
-    "rust_io_pool",
-    "rust_safetensors",
-]
-
 [components.rust_direct_io]
 path = "crates/piper-loader-core/src/direct_io"
 layer = "rust_io"
 tier = 1
-owns = "O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and FileTensor byte reads"
+owns = "Unified O_DIRECT/FILE_FLAG_NO_BUFFERING async (io_uring/IOCP) and IoPool file reader"
 deps = ["rust_error", "rust_host_memory", "rust_io_pool", "rust_safetensors"]
 
 [components.rust_io_pool]

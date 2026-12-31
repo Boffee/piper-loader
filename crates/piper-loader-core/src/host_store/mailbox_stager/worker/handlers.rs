@@ -2,59 +2,84 @@
 //! `RowTable`) and [`BounceBatch`] staging helper for the mailbox worker thread
 //! (zero GPU API calls).
 
-use super::super::wire::BounceRegion;
+use super::super::wire::{BounceRegion, MAILBOX_MAX_SLABS};
 use super::{ActiveExchange, RequestContext};
 use crate::error::{LoaderError, Result};
 use crate::host_store::ram_cache::MailboxReadHit;
 use crate::host_store::{CpuReadRange, EntryId, HostStore};
 use crate::row_store::RowStore;
 
-/// Accumulates host-to-bounce read ranges and zero-filled padding tails for one slab,
-/// then populates `bounce_fetch` outside `RamCache::lock()`.
+/// Accumulates host-to-bounce read ranges and zero-filled padding tails across one or more
+/// slabs of `BounceRegion`, then populates `bounce_fetch` in a single coalesced batch outside
+/// `RamCache::lock()`.
 struct BounceBatch {
-    slab: usize,
-    stride: usize,
-    cursor: usize,
+    cursors: [usize; MAILBOX_MAX_SLABS],
     ranges: Vec<CpuReadRange>,
     zero_tails: Vec<(usize, usize)>,
 }
 
 impl BounceBatch {
-    fn new(bounce: &BounceRegion, slab: usize, slot_bytes: usize, label: &str) -> Result<Self> {
-        let stride = bounce.slab_strides.get(slab).copied().unwrap_or(0);
-        if slot_bytes > stride {
-            return Err(LoaderError::InvalidArgument(format!(
-                "{label} ({slot_bytes}) exceeds bounce stride ({stride})"
-            )));
-        }
-        Ok(Self {
-            slab,
-            stride,
-            cursor: 0,
+    fn new() -> Self {
+        Self {
+            cursors: [0; MAILBOX_MAX_SLABS],
             ranges: Vec::new(),
             zero_tails: Vec::new(),
-        })
+        }
     }
 
-    fn push_zero(&mut self, bounce: &BounceRegion, size_bytes: usize) -> Result<u64> {
-        let (_, device_pointer, _) = bounce.get_slot_pointers(self.slab, self.cursor)?;
-        let destination_offset = self.cursor * self.stride;
-        self.cursor += 1;
-        self.zero_tails.push((destination_offset, size_bytes));
+    fn validate_slab_slot_bytes(
+        bounce: &BounceRegion,
+        slab: usize,
+        slot_bytes: usize,
+        label: &str,
+    ) -> Result<()> {
+        let Some(&stride) = bounce.slab_strides.get(slab) else {
+            return Err(LoaderError::InvalidArgument(format!(
+                "{label} slab {slab} out of bounds ({})",
+                bounce.slab_strides.len()
+            )));
+        };
+        if slab >= MAILBOX_MAX_SLABS || slot_bytes > stride {
+            return Err(LoaderError::InvalidArgument(format!(
+                "{label} ({slot_bytes}) exceeds bounce stride ({stride}) for slab {slab}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn allocate_slot(&mut self, bounce: &BounceRegion, slab: usize) -> Result<(usize, u64, usize)> {
+        if slab >= MAILBOX_MAX_SLABS {
+            return Err(LoaderError::InvalidArgument(format!(
+                "bounce slab {slab} exceeds MAILBOX_MAX_SLABS ({MAILBOX_MAX_SLABS})"
+            )));
+        }
+        let cursor = self.cursors[slab];
+        let (_, device_pointer, stride) = bounce.get_slot_pointers(slab, cursor)?;
+        let destination_offset = bounce.slab_offsets[slab] + cursor * stride;
+        self.cursors[slab] = cursor + 1;
+        Ok((destination_offset, device_pointer, stride))
+    }
+
+    fn push_zero(&mut self, bounce: &BounceRegion, slab: usize, size_bytes: usize) -> Result<u64> {
+        let (destination_offset, device_pointer, stride) = self.allocate_slot(bounce, slab)?;
+        debug_assert!(size_bytes <= stride);
+        if size_bytes > 0 {
+            self.zero_tails.push((destination_offset, size_bytes));
+        }
         Ok(device_pointer)
     }
 
     fn push_range(
         &mut self,
         bounce: &BounceRegion,
+        slab: usize,
         id: EntryId,
         source_offset: usize,
         size_bytes: usize,
         slot_bytes: usize,
     ) -> Result<u64> {
-        let (_, device_pointer, _) = bounce.get_slot_pointers(self.slab, self.cursor)?;
-        let destination_offset = self.cursor * self.stride;
-        self.cursor += 1;
+        let (destination_offset, device_pointer, stride) = self.allocate_slot(bounce, slab)?;
+        debug_assert!(size_bytes <= slot_bytes && slot_bytes <= stride);
         if size_bytes > 0 {
             self.ranges.push(CpuReadRange {
                 id,
@@ -74,16 +99,16 @@ impl BounceBatch {
         if self.ranges.is_empty() && self.zero_tails.is_empty() {
             return Ok(());
         }
-        let (slab_host_base, _, slab_total_bytes) = bounce.get_slab_base_pointers(self.slab)?;
-        // SAFETY: Caller guarantees `bounce_fetch` slab is exclusively owned by CPU until
+        // SAFETY: Caller guarantees `bounce_fetch` is exclusively owned by CPU until
         // `ack_sequence`.
-        let slab_buffer =
-            unsafe { std::slice::from_raw_parts_mut(slab_host_base, slab_total_bytes) };
+        let full_buffer = unsafe {
+            std::slice::from_raw_parts_mut(bounce.host_pointer as *mut u8, bounce.size_bytes)
+        };
         for &(offset, size_bytes) in &self.zero_tails {
-            slab_buffer[offset..offset + size_bytes].fill(0);
+            full_buffer[offset..offset + size_bytes].fill(0);
         }
         if !self.ranges.is_empty() {
-            store.read_cpu_ranges(slab_buffer, &self.ranges)?;
+            store.read_cpu_ranges(full_buffer, &self.ranges)?;
         }
         Ok(())
     }
@@ -113,9 +138,16 @@ pub(super) fn stage_indexed_entries<'a>(
         )));
     }
     let store = &shared.store;
-    // Collect active EntryIds to protect siblings from self-eviction during pageable->pinned promotion.
+    // Validate bounce strides and collect active EntryIds to protect siblings from self-eviction
+    // during pageable->pinned promotion.
     let mut batch_ids: Vec<EntryId> = Vec::new();
     for (slab_index, table) in slab_entry_ids.iter().enumerate().take(num_slabs) {
+        BounceBatch::validate_slab_slot_bytes(
+            &shared.bounce_fetch,
+            slab_index,
+            slab_slot_bytes[slab_index],
+            "IndexedEntries slot_bytes",
+        )?;
         for &raw_id in fetch_entries {
             if raw_id < 0 {
                 continue;
@@ -131,17 +163,11 @@ pub(super) fn stage_indexed_entries<'a>(
         }
     }
 
-    for (slab_index, table) in slab_entry_ids.iter().enumerate().take(num_slabs) {
-        let slot_bytes = slab_slot_bytes[slab_index];
-        let mut batch = BounceBatch::new(
-            &shared.bounce_fetch,
-            slab_index,
-            slot_bytes,
-            "IndexedEntries slot_bytes",
-        )?;
-
-        {
-            let mut guard = store.cache().lock();
+    let mut batch = BounceBatch::new();
+    {
+        let mut guard = store.cache().lock();
+        for (slab_index, table) in slab_entry_ids.iter().enumerate().take(num_slabs) {
+            let slot_bytes = slab_slot_bytes[slab_index];
             for (position, &raw_id) in fetch_entries.iter().enumerate() {
                 if raw_id < 0 {
                     slot.write_source_pointer(slab_index, position, 0);
@@ -156,7 +182,8 @@ pub(super) fn stage_indexed_entries<'a>(
                     )));
                 }
                 if entry_bytes == 0 {
-                    let device_pointer = batch.push_zero(&shared.bounce_fetch, slot_bytes)?;
+                    let device_pointer =
+                        batch.push_zero(&shared.bounce_fetch, slab_index, slot_bytes)?;
                     slot.write_source_pointer(slab_index, position, device_pointer);
                     continue;
                 }
@@ -174,6 +201,7 @@ pub(super) fn stage_indexed_entries<'a>(
                 } else {
                     let device_pointer = batch.push_range(
                         &shared.bounce_fetch,
+                        slab_index,
                         entry_id,
                         0,
                         entry_bytes,
@@ -182,14 +210,13 @@ pub(super) fn stage_indexed_entries<'a>(
                     slot.write_source_pointer(slab_index, position, device_pointer);
                 }
             }
-            let retired = guard.take_retired_pageable();
-            drop(guard);
-            drop(retired);
         }
-
-        batch.flush(store, &shared.bounce_fetch)?;
+        let retired = guard.take_retired_pageable();
+        drop(guard);
+        drop(retired);
     }
-    Ok(())
+
+    batch.flush(store, &shared.bounce_fetch)
 }
 
 pub(super) fn stage_segmented_batch<'a>(
@@ -215,12 +242,13 @@ pub(super) fn stage_segmented_batch<'a>(
         )));
     }
     let store = &shared.store;
-    let mut batch = BounceBatch::new(
+    BounceBatch::validate_slab_slot_bytes(
         &shared.bounce_fetch,
         0,
         segment_bytes,
         "SegmentedBatch segment_bytes",
     )?;
+    let mut batch = BounceBatch::new();
 
     let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_entries.len());
     for &raw_id in fetch_entries {
@@ -276,6 +304,7 @@ pub(super) fn stage_segmented_batch<'a>(
             }
             let device_pointer = batch.push_range(
                 &shared.bounce_fetch,
+                0,
                 entry_id,
                 source_offset,
                 size_bytes,

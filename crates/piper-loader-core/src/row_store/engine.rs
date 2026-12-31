@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::async_page_io::{AsyncPageReader, MissTask, OpenedShardFile, plan_read_operations};
-use crate::direct_io::validate_disjoint_ranges;
+use crate::direct_io::{
+    AsyncPageReader, OpenedShardFile, PlanConfig, ReadSpan, plan_read_operations,
+    validate_disjoint_ranges,
+};
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout};
@@ -149,14 +151,14 @@ impl TableSpec {
         row_id: u64,
         destination_position: usize,
         field_destination_offsets: &[usize],
-        misses: &mut Vec<MissTask>,
+        misses: &mut Vec<ReadSpan>,
     ) -> Result<()> {
         misses
             .try_reserve(self.fields.len())
             .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
         for (field_index, field) in self.fields.iter().enumerate() {
             let (file_index, offset) = field.resolve_row(row_id);
-            misses.push(MissTask {
+            misses.push(ReadSpan {
                 file_index,
                 offset,
                 size_bytes: field.row_bytes,
@@ -177,7 +179,7 @@ struct MissedRow {
 struct ProbeMisses {
     num_missed_rows: usize,
     cached_rows: Vec<MissedRow>,
-    tasks: Vec<MissTask>,
+    spans: Vec<ReadSpan>,
 }
 
 pub(super) struct TableGatherEngine {
@@ -254,7 +256,7 @@ impl TableGatherEngine {
         let cache_group = tables[0].cache_group;
         debug_assert!(tables.iter().all(|table| table.cache_group == cache_group));
         let mut table_offsets = [0usize; MAX_FIELDS];
-        let mut tasks = Vec::new();
+        let mut spans = Vec::new();
 
         let Some(group_index) = cache_group else {
             let num_missed_rows = tables
@@ -264,7 +266,7 @@ impl TableGatherEngine {
             let total_misses = num_missed_rows
                 .checked_mul(num_fields)
                 .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
-            tasks
+            spans
                 .try_reserve(total_misses)
                 .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
             for (table_position, &table) in tables.iter().enumerate() {
@@ -274,13 +276,13 @@ impl TableGatherEngine {
                 }
                 let offsets = &table_offsets[..num_fields];
                 for &(row_id, destination_position) in unique_rows {
-                    table.push_row_misses(row_id, destination_position, offsets, &mut tasks)?;
+                    table.push_row_misses(row_id, destination_position, offsets, &mut spans)?;
                 }
             }
             return Ok(ProbeMisses {
                 num_missed_rows,
                 cached_rows: Vec::new(),
-                tasks,
+                spans,
             });
         };
 
@@ -313,14 +315,14 @@ impl TableGatherEngine {
                         row_id,
                         destination_position,
                     });
-                    table.push_row_misses(row_id, destination_position, offsets, &mut tasks)?;
+                    table.push_row_misses(row_id, destination_position, offsets, &mut spans)?;
                 }
             }
         }
         Ok(ProbeMisses {
             num_missed_rows: cached_rows.len(),
             cached_rows,
-            tasks,
+            spans,
         })
     }
 
@@ -416,15 +418,12 @@ impl TableGatherEngine {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        let mut misses = probed.tasks;
+        let mut misses = probed.spans;
         if misses.is_empty() {
             return Ok(());
         }
-        if misses.len() > 1 {
-            misses.sort_unstable_by_key(|miss| (miss.file_index, miss.offset));
-        }
 
-        let operations = plan_read_operations(&misses)?;
+        let operations = plan_read_operations(&mut misses, PlanConfig::ROW_STORE)?;
         self.async_reader
             .read_operations(&self.files, &operations, &misses, destination)?;
 
@@ -551,6 +550,7 @@ pub(super) fn parse_field_slice(
                 opened_files.push(OpenedShardFile::open(
                     segment.fingerprint.as_ref().clone(),
                     direct_io,
+                    true,
                 )?);
                 file_map.insert(segment.fingerprint.as_ref().clone(), index);
                 index
