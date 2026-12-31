@@ -28,17 +28,18 @@ mod eviction;
 mod planner;
 mod state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use self::chunk_arena::{ChunkArena, ChunkSpan};
+use super::entry::InitialTier;
 use super::io_ring::TicketLease;
 use super::{EntryId, HostStoreConfig, HostStoreStats, RegisteredEntry};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{PinnedHostRegion, StreamHandle};
-use crate::host_memory::{AlignedRegion, SPAN_ALIGNMENT, checked_align_span};
+use crate::host_memory::AlignedRegion;
 use crate::ticket_ring::TicketRing;
 
 /// Backing allocation for one arena chunk: OS pageable memory or GPU-pinned host memory.
@@ -282,10 +283,10 @@ impl Drop for EntryReadLease<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct StateReservation {
-    min_unit_bytes: usize,
-    unit_bytes: usize,
-    total_bytes: usize,
+pub(super) struct StateReservation {
+    pub(super) min_unit_bytes: usize,
+    pub(super) unit_bytes: usize,
+    pub(super) total_bytes: usize,
 }
 
 /// Pure host RAM cache state machine: `pinned` + `pageable` `TierCache`s,
@@ -295,6 +296,7 @@ struct StateReservation {
 pub(super) struct RamCache {
     next_id: u64,
     next_state_reservation_id: u64,
+    next_tier_group_id: u64,
     lru_sequence: u64,
     bytes_since_decay: u64,
     registry: HashMap<EntryId, RegisteredEntry>,
@@ -302,6 +304,7 @@ pub(super) struct RamCache {
     pinned: TierCache,
     pageable: TierCache,
     state_reservations: HashMap<u64, StateReservation>,
+    tier_groups: BTreeMap<u64, Vec<Vec<EntryId>>>,
     state_used_bytes: usize,
     num_state_entries: usize,
     pinned_hits: u64,
@@ -316,6 +319,7 @@ impl RamCache {
         Self {
             next_id: 1,
             next_state_reservation_id: 1,
+            next_tier_group_id: 1,
             lru_sequence: 1,
             bytes_since_decay: 0,
             registry: HashMap::new(),
@@ -323,6 +327,7 @@ impl RamCache {
             pinned: TierCache::new(true, config.max_pinned_bytes, aligned_chunk_bytes),
             pageable: TierCache::new(false, config.max_pageable_bytes, aligned_chunk_bytes),
             state_reservations: HashMap::new(),
+            tier_groups: BTreeMap::new(),
             state_used_bytes: 0,
             num_state_entries: 0,
             pinned_hits: 0,
@@ -335,41 +340,6 @@ impl RamCache {
 
     pub(super) const fn chunk_bytes(&self) -> usize {
         self.pinned.arena.chunk_bytes()
-    }
-
-    pub(super) fn allocate_state_reservation_id(&mut self) -> u64 {
-        let id = self.next_state_reservation_id;
-        self.next_state_reservation_id += 1;
-        id
-    }
-
-    pub(super) fn set_state_reservation(
-        &mut self,
-        reservation_id: u64,
-        min_unit_bytes: usize,
-        unit_bytes: usize,
-        total_bytes: usize,
-    ) {
-        if min_unit_bytes == 0 || unit_bytes == 0 || total_bytes == 0 {
-            self.state_reservations.remove(&reservation_id);
-            return;
-        }
-        let Some(aligned_min) = checked_align_span(min_unit_bytes) else {
-            return;
-        };
-        let Some(aligned_unit) = checked_align_span(unit_bytes) else {
-            return;
-        };
-        let max_aligned = (isize::MAX as usize) & !(SPAN_ALIGNMENT - 1);
-        let aligned_total = checked_align_span(total_bytes).unwrap_or(max_aligned);
-        self.state_reservations.insert(
-            reservation_id,
-            StateReservation {
-                min_unit_bytes: aligned_min,
-                unit_bytes: aligned_unit.max(aligned_min),
-                total_bytes: aligned_total,
-            },
-        );
     }
 
     pub(in crate::host_store) fn record_state_stats(
@@ -410,6 +380,7 @@ impl RamCache {
         self.pinned
             .arena
             .record_allocation_failed(epoch, reserved_at_attempt, failed_capacity);
+        self.recompute_initial_tiers();
     }
 
     pub(super) fn reset_pinned_growth_ceiling(&mut self) {
@@ -497,6 +468,15 @@ impl RamCache {
         self.disk_reads += disk_reads;
     }
 
+    /// Execute an idle cleanup pass, trimming empty chunks and compacting LRU queues.
+    fn finish_tier_maintenance(&mut self) {
+        self.trim_excess_empty_pinned();
+        self.pageable.trim_empty();
+        self.compact_lru_if_needed(RamTier::Pinned);
+        self.compact_lru_if_needed(RamTier::Pageable);
+        self.recompute_initial_tiers();
+    }
+
     pub(super) fn set_budgets(
         &mut self,
         max_pinned_bytes: usize,
@@ -535,10 +515,7 @@ impl RamCache {
                 }
             }
         }
-        self.trim_excess_empty_pinned();
-        self.pageable.trim_empty();
-        self.compact_lru_if_needed(RamTier::Pinned);
-        self.compact_lru_if_needed(RamTier::Pageable);
+        self.finish_tier_maintenance();
         Ok(())
     }
 
@@ -567,10 +544,7 @@ impl RamCache {
             }
         }
         self.pinned.arena.reset_growth_ceiling();
-        self.trim_excess_empty_pinned();
-        self.pageable.trim_empty();
-        self.compact_lru_if_needed(RamTier::Pinned);
-        self.compact_lru_if_needed(RamTier::Pageable);
+        self.finish_tier_maintenance();
         Ok(())
     }
 
@@ -598,16 +572,20 @@ impl RamCache {
     // --- Shared private cache mechanics (visible to child submodules) -------
 
     #[inline]
-    fn get_frequency(&self, id: EntryId) -> u8 {
-        self.registry
-            .get(&id)
-            .map_or(0, |registered| registered.frequency)
+    pub(super) fn get_frequency(&self, id: EntryId) -> u8 {
+        self.registry.get(&id).map_or(0, |r| r.frequency)
     }
 
-    /// True for read-only weights (reconstructable from disk/memory) and unregistered entries;
-    /// false for live `EntryBacking::State` entries that must never be silently dropped.
     #[inline]
-    fn is_discardable(&self, id: EntryId) -> bool {
+    pub(super) fn get_initial_tier(&self, id: EntryId) -> InitialTier {
+        self.registry
+            .get(&id)
+            .map_or(InitialTier::Pinned, |r| r.initial_tier)
+    }
+
+    /// True for read-only weights and unregistered entries; false for live `State` entries.
+    #[inline]
+    pub(super) fn is_discardable(&self, id: EntryId) -> bool {
         self.registry
             .get(&id)
             .is_none_or(RegisteredEntry::is_discardable)

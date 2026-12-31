@@ -10,6 +10,7 @@ use crate::error::LoaderError;
 use crate::error::Result;
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
 use crate::host_store::EntryId;
+use crate::host_store::entry::InitialTier;
 
 /// Maximum per-entry decaying frequency counter (`0..=7`).
 const MAX_FREQUENCY: u8 = 7;
@@ -264,6 +265,15 @@ impl RamCache {
         ))))
     }
 
+    #[inline]
+    fn get_admission_tier(&self, id: EntryId, incoming_frequency: u8) -> InitialTier {
+        if incoming_frequency <= 1 {
+            self.get_initial_tier(id)
+        } else {
+            InitialTier::Pinned
+        }
+    }
+
     /// Check whether a recorded miss `id` can currently pass Door 1 (`pinned`) or Door 2
     /// (`pageable`) without mutating cache state.
     pub(in crate::host_store) fn should_admit_miss(
@@ -277,7 +287,14 @@ impl RamCache {
             return Ok(false);
         };
         let incoming_frequency = self.get_frequency(id);
+        let step1_tier = self.get_admission_tier(id, incoming_frequency);
+        if step1_tier == InitialTier::Disk {
+            return Ok(false);
+        }
         for tier in [RamTier::Pinned, RamTier::Pageable] {
+            if tier == RamTier::Pinned && step1_tier == InitialTier::Pageable {
+                continue;
+            }
             let allow_new_chunk = match tier {
                 RamTier::Pinned => allow_new_pinned && gpu_api_allowed,
                 RamTier::Pageable => true,
@@ -412,6 +429,9 @@ impl RamCache {
             exclude.contains(&id),
             "promote_pageable_to_pinned requires target EntryId in exclude"
         );
+        if self.get_admission_tier(id, incoming_frequency) != InitialTier::Pinned {
+            return Ok(CacheStep::Done(None));
+        }
         let Some((source_span, nbytes, is_state)) = self
             .cached
             .get_mut(&id)
@@ -531,6 +551,10 @@ impl RamCache {
             !self.cached.contains_key(&id),
             "insert_cached called for already-cached EntryId"
         );
+        let step1_tier = self.get_admission_tier(id, incoming_frequency);
+        if step1_tier == InitialTier::Disk {
+            return Ok(CacheStep::Done(None));
+        }
         let nbytes = source.len();
         let pin_policy = EvictionPolicy {
             incoming_frequency,
@@ -541,7 +565,12 @@ impl RamCache {
             discardable_only: false,
             exclude,
         };
-        let allocated = match self.allocate_in_tier(RamTier::Pinned, nbytes, pin_policy, None)? {
+        let pinned_step = if step1_tier == InitialTier::Pageable {
+            CacheStep::Done(None)
+        } else {
+            self.allocate_in_tier(RamTier::Pinned, nbytes, pin_policy, None)?
+        };
+        let allocated = match pinned_step {
             CacheStep::NeedPinnedChunk(capacity) => {
                 return Ok(CacheStep::NeedPinnedChunk(capacity));
             }

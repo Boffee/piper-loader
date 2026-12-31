@@ -36,6 +36,7 @@ from ._slice_layout import (
     compute_scratch_stride_bytes,
     group_tiers,
     pack_device_offsets,
+    plan_strided_resident_slices,
     plan_tier_num_resident,
     validate_resident_slices,
     validate_slice_module,
@@ -351,11 +352,11 @@ class SliceLoader:
         resident_list = (
             list(resident_slices)
             if resident_slices is not None
-            else [
-                slice_id
-                for tier, num_resident in zip(config.tiers, tier_num_resident, strict=True)
-                for slice_id in tier.slice_ids[:num_resident]
-            ]
+            else plan_strided_resident_slices(
+                config.tiers,
+                tier_num_resident,
+                tuple(span for span, _ in self._module_targets),
+            )
         )
         scratch_strides = compute_scratch_stride_bytes(config.tiers, tier_num_resident, num_tables)
         payload_plans = [
@@ -434,7 +435,8 @@ class SliceLoader:
                 runtime.close()
             raise
         return LoadedSliceState(
-            device_slabs, device_offsets, device_offsets_host, views, runtime, vram
+            device_slabs, device_offsets, device_offsets_host,
+            views, runtime, vram, frozenset(resident_list),
         )
 
     def _install_views(self) -> None:
@@ -477,6 +479,20 @@ class SliceLoader:
     def collect_all_entry_ids(self) -> list[int]:
         return list(self._fixed_entry_ids) + [
             entry_id for row in self._payload_entry_ids for entry_id in row
+        ]
+
+    def collect_offloaded_entry_groups(self) -> list[list[int]]:
+        """Return per-offloaded-slice entry groups (excluding VRAM-resident slices) in layer order."""
+        if self._state is None or self._state.offload is None:
+            return []
+        resident = self._state.initial_resident_slices
+        has_payload = bool(self._payload_entry_ids)
+        return [
+            [self._fixed_entry_ids[i], *self._payload_entry_ids[i]]
+            if has_payload
+            else [self._fixed_entry_ids[i]]
+            for i in range(self.num_slices)
+            if i not in resident
         ]
 
     def _synchronize_cuda_streams(self) -> None:

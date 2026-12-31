@@ -87,12 +87,26 @@ impl EntryBacking {
     }
 }
 
-/// Validated registry entry storing precomputed packed-record tightness and
-/// decaying 3-bit access frequency (`0..=7`, agnostic to `pinned`, `pageable`, or Disk).
+/// Step-1 (`frequency <= 1`) host RAM admission gate for a registered entry.
+///
+/// Consulted only on an entry's first logical access (`frequency <= 1`); ignored for
+/// `frequency >= 2` so adaptive frequency caching takes over cleanly on skewed workloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum InitialTier {
+    #[default]
+    Pinned,
+    Pageable,
+    Disk,
+}
+
+/// Validated registry entry storing precomputed packed-record tightness,
+/// Step-1 initial tier hint, and decaying 3-bit access frequency (`0..=7`,
+/// agnostic to `pinned`, `pageable`, or Disk).
 #[derive(Clone)]
 pub(super) struct RegisteredEntry {
     pub(super) backing: EntryBacking,
     pub(super) packed_full_tight_cover: bool,
+    pub(super) initial_tier: InitialTier,
     pub(super) frequency: u8,
     /// Owning `HostStateMap` reservation ID (`0` for weights and standalone state entries).
     pub(super) state_owner: u64,
@@ -123,6 +137,7 @@ impl RegisteredEntry {
         Ok(Self {
             backing,
             packed_full_tight_cover,
+            initial_tier: InitialTier::Pinned,
             frequency: 0,
             state_owner: 0,
         })
@@ -132,6 +147,7 @@ impl RegisteredEntry {
         Self {
             backing: EntryBacking::State { nbytes },
             packed_full_tight_cover: false,
+            initial_tier: InitialTier::Pinned,
             frequency,
             state_owner,
         }

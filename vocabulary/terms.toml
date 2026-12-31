@@ -51,6 +51,7 @@ stager = "Background Rust worker servicing `HostMailbox` exchanges (`MailboxStag
 storage = "Underlying backing byte storage of a tensor or quantized weight (`compute_tensor_storage_bytes`, `storage_ids`)."
 store = "Backing weight or row storage engine (`HostStore`, `RowStore`)."
 table = "Row-indexed embedding or lookup table (`offload_tables`, `TableStats`, `register_row_table`)."
+tier = "Storage or residency level in `HostStore` or mixed-bitrate `SliceLoader` (`RamTier`, `tier_num_resident`, `set_tier_groups`)."
 view = "Zero-copy strided tensor slice over a backing buffer (`StateBuffer.views`, `build_strided_view`)."
 vram = "GPU device memory measured in bytes (`vram_bytes`, `max_vram_bytes`, `compute_vram_bytes`)."
 

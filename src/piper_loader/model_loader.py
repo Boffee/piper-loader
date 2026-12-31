@@ -270,10 +270,15 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 )
 
     def _reserve_pinned_for_offloaded(self) -> None:
-        """Pre-grow pinned RAM chunks for offloaded blocks/slices so `MailboxStager` workers
-        can utilize the full pinned budget without invoking `register_host` during capture/replay."""
+        """Update Step-1 strided host tier groups and pre-grow pinned chunks for offloaded weights."""
         if self.device.type == "meta":
             return
+        tier_groups = [
+            group
+            for loader in self._slice_loaders
+            for group in loader.collect_offloaded_entry_groups()
+        ]
+        self._guard.set_tier_groups(tier_groups)
         if not (self._blocks.is_offloaded or any(loader.is_offloaded for loader in self._slice_loaders)):
             return
         entry_ids = self._blocks.collect_all_entry_ids() + self._adapter_plan.collect_entry_ids()
@@ -298,7 +303,10 @@ class ModelLoader[M: nn.Module = nn.Module]:
             self.store._cool_entries(entry_ids)
 
     def _release_gpu_state(self) -> None:
-        steps: list[Callable[[], object]] = [*(sub.unload for sub in self._sub_loaders)]
+        steps: list[Callable[[], object]] = [
+            self._guard.clear_tier_groups,
+            *(sub.unload for sub in self._sub_loaders),
+        ]
         if self._loaded:
             steps.insert(0, lambda: self._cool_plan_entries(self._adapter_plan))
         try:
@@ -666,10 +674,10 @@ def prefetch_slices(
 ]:
     """Start an offloaded slice fetch early and yield a one-shot `take_slices()` callable.
 
-    Overlaps offloaded decode (`ids.numel() <= max_active_slices`) behind intervening GPU compute
-    (CUDA: background copy stream overlapping both host prep and PCIe H2D copy; ROCm/HIP & `meta`:
-    single-stream non-blocking `HostMailbox` submit/complete), stays CUDA/HIP Graph safe with zero
-    extra VRAM, defers wave/prefill (`ids.numel() > max_active_slices`) to `take_slices()`, and
+    Overlaps offloaded decode (`ids.numel() <= max_active_slices`) and Wave 0 of offloaded wave
+    passes (`ids.numel() > max_active_slices`) behind intervening GPU compute (CUDA: background
+    copy stream overlapping host prep and PCIe H2D; ROCm/HIP & `meta`: single-stream non-blocking
+    `HostMailbox` submit/complete), stays CUDA/HIP Graph safe with zero extra VRAM, and
     deterministically completes any unconsumed submission on early or exception exit.
     """
     binding, views = _resolve_slice_target(

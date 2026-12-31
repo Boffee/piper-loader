@@ -68,6 +68,22 @@ class SliceStorageIds:
     slice_payload_bytes: Sequence[tuple[int, ...]]
 
 
+@dataclass
+class _WavePlan:
+    plan: ExchangePlan
+    max_misses: int
+    wave_slots: int
+    use_double_buffer: bool
+    gpu: tuple[WaveStreams, torch.cuda.Stream] | None = None
+    wave0_staged: bool = False
+    on_copy_stream: bool = False
+    pending_complete: Callable[[], object] | None = None
+
+    @property
+    def max_waves(self) -> int:
+        return (self.max_misses + self.wave_slots - 1) // self.wave_slots
+
+
 @dataclass(frozen=True)
 class OffloadRuntime:
     device: torch.device
@@ -144,6 +160,36 @@ class OffloadRuntime:
         assert plan.slot_ids is not None
         return plan, min(int(ids.numel()), span.num_offloadable)
 
+    @contextlib.contextmanager
+    def _stream_cleanup(
+        self, stream: torch.cuda.Stream | None, *, exception_active: bool
+    ) -> Generator[None]:
+        stream_ctx = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
+        with (
+            torch.inference_mode(False),
+            enter_device_context(self.device),
+            with_error_suppressed(exception_active),
+            stream_ctx,
+        ):
+            yield
+
+    def _run_on_copy_stream(
+        self, streams: WaveStreams, compute_stream: torch.cuda.Stream, work: Callable[[], object]
+    ) -> None:
+        copy_stream = streams.copy_stream
+        with enter_device_context(self.device):
+            streams.plan_ready.record(compute_stream)
+            copy_stream.wait_event(streams.plan_ready)
+            try:
+                with torch.cuda.stream(copy_stream):
+                    work()
+                    streams.wave_ready[0].record(copy_stream)
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    streams.copy_join.record(copy_stream)
+                    compute_stream.wait_event(streams.copy_join)
+                raise
+
     def _start_decode_prefetch(
         self,
         plan: ExchangePlan,
@@ -156,24 +202,156 @@ class OffloadRuntime:
         if max_misses <= 0:
             return None
         if use_copy_stream and streams is not None and entering_stream is not None:
-            copy_stream = streams.copy_stream
-            with enter_device_context(self.device):
-                streams.plan_ready.record(entering_stream)
-                copy_stream.wait_event(streams.plan_ready)
-                try:
-                    with torch.cuda.stream(copy_stream):
-                        self.stage_slices(plan, 0, max_misses, 0)
-                        streams.wave_ready[0].record(copy_stream)
-                except BaseException:
-                    with contextlib.suppress(BaseException):
-                        streams.copy_join.record(copy_stream)
-                        entering_stream.wait_event(streams.copy_join)
-                    raise
+            self._run_on_copy_stream(
+                streams, entering_stream, lambda: self.stage_slices(plan, 0, max_misses, 0)
+            )
             return lambda: entering_stream.wait_event(streams.wave_ready[0])
         if max_misses <= self.mailbox.max_entries:
-            pending = self.stage_slices(plan, 0, max_misses, 0, is_async=True)
+            with enter_device_context(self.device):
+                pending = self.stage_slices(plan, 0, max_misses, 0, is_async=True)
             return None if pending is None else pending.complete_
         return lambda: self.stage_slices(plan, 0, max_misses, 0)
+
+    def _plan_waves(
+        self,
+        streams: WaveStreams | None,
+        compute_stream: torch.cuda.Stream | None,
+        span: SliceModuleSpan,
+        ids: torch.Tensor,
+        *,
+        decay: float,
+    ) -> _WavePlan:
+        self.mailbox.validate_status()
+        plan = cache_plan_waves_(
+            ids, self.directory,
+            item_offset=span.slice_offset, item_count=span.num_slices,
+            update_stats=True, decay=decay,
+            out_fetch_items=self.fetch_slices_gpu, out_num_ops=self.num_operations_gpu,
+        )
+        gpu = (streams, compute_stream) if streams is not None and compute_stream is not None else None
+        num_scratch = self.directory.num_scratch
+        use_double_buffer = gpu is not None and num_scratch >= 2 and num_scratch % 2 == 0
+        wave_slots = num_scratch // 2 if use_double_buffer else num_scratch
+        return _WavePlan(
+            plan, min(int(ids.numel()), span.num_offloadable), wave_slots, use_double_buffer, gpu=gpu
+        )
+
+    def _record_control_d2h(
+        self, streams: WaveStreams, plan: ExchangePlan, stream: torch.cuda.Stream
+    ) -> None:
+        with enter_device_context(self.device), torch.inference_mode(False):
+            self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
+        streams.control_d2h.record(stream)
+
+    def _finish_wave(self, wave: _WavePlan, *, exception_active: bool) -> None:
+        complete, wave.pending_complete = wave.pending_complete, None
+        on_copy_stream, wave.on_copy_stream = wave.on_copy_stream, False
+        if complete is None and not on_copy_stream:
+            return
+        compute_stream = wave.gpu[1] if wave.gpu is not None else None
+        with self._stream_cleanup(compute_stream, exception_active=exception_active):
+            if complete is not None:
+                complete()
+            if on_copy_stream and wave.gpu is not None:
+                streams, stream = wave.gpu
+                streams.copy_join.record(streams.copy_stream)
+                stream.wait_event(streams.copy_join)
+
+    def _stage_wave0_on_copy_stream(self, wave: _WavePlan, *, capturing: bool) -> None:
+        assert wave.gpu is not None
+        streams, compute_stream = wave.gpu
+
+        def _stage() -> None:
+            if not capturing:
+                self._record_control_d2h(streams, wave.plan, streams.copy_stream)
+            self._stage_wave(wave, 0, 0)
+
+        self._run_on_copy_stream(streams, compute_stream, _stage)
+        wave.on_copy_stream = wave.wave0_staged = True
+
+    def _start_wave_prefetch(
+        self, wave: _WavePlan, *, use_copy_stream: bool, capturing: bool
+    ) -> None:
+        if wave.max_misses <= 0:
+            return
+        if use_copy_stream and wave.gpu is not None:
+            self._stage_wave0_on_copy_stream(wave, capturing=capturing)
+            return
+        if min(wave.wave_slots, wave.max_misses) <= self.mailbox.max_entries:
+            with enter_device_context(self.device):
+                if not capturing and wave.gpu is not None:
+                    self._record_control_d2h(wave.gpu[0], wave.plan, wave.gpu[1])
+                pending = self._stage_wave(wave, 0, 0, is_async=True)
+            wave.pending_complete = None if pending is None else pending.complete_
+            wave.wave0_staged = True
+
+    def _prepare_wave_step(self, wave: _WavePlan, index: int, num_waves: int) -> int:
+        buffer_index = index & 1 if wave.use_double_buffer else 0
+        if wave.on_copy_stream and wave.gpu is not None:
+            streams, compute_stream = wave.gpu
+            compute_stream.wait_event(streams.wave_ready[buffer_index])
+            if not wave.use_double_buffer:
+                # Odd-scratch Wave 0 finished on copy_stream; waiting on wave_ready[0] joins it.
+                wave.on_copy_stream = False
+        elif not (index == 0 and wave.wave0_staged):
+            with enter_device_context(self.device):
+                self._stage_wave(wave, index, 0)
+
+        if wave.use_double_buffer and index + 1 < num_waves and wave.gpu is not None:
+            streams, compute_stream = wave.gpu
+            next_index = (index + 1) & 1
+            with enter_device_context(self.device):
+                if not wave.on_copy_stream:
+                    streams.plan_ready.record(compute_stream)
+                    streams.copy_stream.wait_event(streams.plan_ready)
+                    wave.on_copy_stream = True
+                elif index >= 1:
+                    streams.copy_stream.wait_event(streams.wave_done[next_index])
+                with torch.cuda.stream(streams.copy_stream):
+                    self._stage_wave(wave, index + 1, next_index)
+                    streams.wave_ready[next_index].record(streams.copy_stream)
+        return buffer_index
+
+    def _stream_wave_plan(
+        self,
+        wave: _WavePlan,
+        span: SliceModuleSpan,
+        views: Mapping[str, torch.Tensor],
+        ids: torch.Tensor,
+        *,
+        capturing: bool,
+    ) -> Generator[SlicePass]:
+        start, end = span.slice_offset, span.slice_offset + span.num_slices
+        if wave.max_misses == 0:
+            yield views, ids, self.directory.item_to_slot[start:end], False
+            return
+
+        exception_active = False
+        try:
+            if not wave.wave0_staged:
+                if wave.use_double_buffer:
+                    self._stage_wave0_on_copy_stream(wave, capturing=capturing)
+                elif not capturing and wave.gpu is not None:
+                    self._record_control_d2h(wave.gpu[0], wave.plan, wave.gpu[1])
+
+            yield views, ids, self.directory.item_to_slot[start:end], False
+
+            if wave.pending_complete is not None:
+                complete, wave.pending_complete = wave.pending_complete, None
+                with torch.inference_mode(False), enter_device_context(self.device):
+                    complete()
+
+            num_waves = self._resolve_num_waves(wave, capturing=capturing)
+            for index in range(num_waves):
+                buffer_index = self._prepare_wave_step(wave, index, num_waves)
+                yield views, ids, self.wave_maps[buffer_index][start:end], True
+                if wave.use_double_buffer and wave.gpu is not None:
+                    wave.gpu[0].wave_done[buffer_index].record(wave.gpu[1])
+        except BaseException as exc:
+            exception_active = not isinstance(exc, GeneratorExit)
+            raise
+        finally:
+            self._finish_wave(wave, exception_active=exception_active)
 
     @contextlib.contextmanager
     def run_offloaded_prefetch(
@@ -192,40 +370,25 @@ class OffloadRuntime:
     ) -> Generator[Callable[[], Iterator[SlicePass]]]:
         decode_slot_ids: torch.Tensor | None = None
         pending_complete: Callable[[], object] | None = None
+        prefetched_wave: _WavePlan | None = None
         active_wave_generator: Generator[SlicePass] | None = None
+        use_copy_stream = store.runtime.backend == "cuda" and streams is not None
         if ids.numel() <= max_active:
             plan, max_misses = self.plan_decode(span, ids, promote=promote, decay=decay)
             assert plan.slot_ids is not None
             decode_slot_ids = plan.slot_ids
-            use_copy_stream = store.runtime.backend == "cuda" and streams is not None
             pending_complete = self._start_decode_prefetch(
-                plan,
-                max_misses,
-                entering_stream=entering_stream,
-                streams=streams,
-                use_copy_stream=use_copy_stream,
+                plan, max_misses,
+                entering_stream=entering_stream, streams=streams, use_copy_stream=use_copy_stream,
             )
-
-        def _complete_pending(*, switch_stream: bool, exception_active: bool) -> None:
-            nonlocal pending_complete
-            complete, pending_complete = pending_complete, None
-            if complete is None:
-                return
-            stream_context = (
-                torch.cuda.stream(entering_stream)
-                if switch_stream and entering_stream is not None
-                else contextlib.nullcontext()
+        else:
+            prefetched_wave = self._plan_waves(streams, entering_stream, span, ids, decay=decay)
+            self._start_wave_prefetch(
+                prefetched_wave, use_copy_stream=use_copy_stream, capturing=capturing
             )
-            with (
-                torch.inference_mode(False),
-                enter_device_context(self.device),
-                with_error_suppressed(exception_active),
-                stream_context,
-            ):
-                complete()
 
         def _resolve() -> Iterator[SlicePass]:
-            nonlocal active_wave_generator
+            nonlocal active_wave_generator, pending_complete
             if (
                 entering_stream is not None
                 and get_current_stream_handle(self.device) != int(entering_stream.cuda_stream)
@@ -234,28 +397,31 @@ class OffloadRuntime:
                     "prefetch_slices() take_slices() must stay on the same CUDA/HIP stream that entered it."
                 )
             if decode_slot_ids is not None:
-                _complete_pending(switch_stream=False, exception_active=False)
+                complete, pending_complete = pending_complete, None
+                if complete is not None:
+                    with torch.inference_mode(False), enter_device_context(self.device):
+                        complete()
                 return iter(((views, decode_slot_ids, None, False),))
-            active_wave_generator = self.stream_waves(
-                streams, span, views, ids, decay=decay, capturing=capturing
+            assert prefetched_wave is not None
+            active_wave_generator = self._stream_wave_plan(
+                prefetched_wave, span, views, ids, capturing=capturing
             )
             return active_wave_generator
 
         def _finalize(exception_active: bool) -> None:
-            if pending_complete is not None:
-                _complete_pending(switch_stream=True, exception_active=exception_active)
-            elif active_wave_generator is not None:
-                stream_context = (
-                    torch.cuda.stream(entering_stream)
-                    if entering_stream is not None
-                    else contextlib.nullcontext()
-                )
-                with (
-                    enter_device_context(self.device),
-                    with_error_suppressed(exception_active),
-                    stream_context,
-                ):
-                    active_wave_generator.close()
+            nonlocal pending_complete
+            complete, pending_complete = pending_complete, None
+            if complete is not None:
+                with self._stream_cleanup(entering_stream, exception_active=exception_active):
+                    complete()
+                return
+            try:
+                if active_wave_generator is not None:
+                    with self._stream_cleanup(entering_stream, exception_active=exception_active):
+                        active_wave_generator.close()
+            finally:
+                if prefetched_wave is not None:
+                    self._finish_wave(prefetched_wave, exception_active=exception_active)
 
         with enter_prefetch_scope(
             _resolve, label="prefetch_slices()", take_label="take_slices()", on_finish=_finalize
@@ -263,133 +429,28 @@ class OffloadRuntime:
             yield take
 
     def _stage_wave(
-        self,
-        plan: ExchangePlan,
-        wave: int,
-        wave_buffer_index: int,
-        *,
-        wave_slots: int,
-        max_misses: int,
-        double_buffer: bool,
-    ) -> None:
+        self, wave: _WavePlan, index: int, buffer_index: int, *, is_async: bool = False
+    ) -> PendingExchange | None:
         cache_build_wave_map_(
-            plan,
-            self.directory,
-            wave,
-            out=self.wave_maps[wave_buffer_index],
-            double_buffer=double_buffer,
+            wave.plan, self.directory, index,
+            out=self.wave_maps[buffer_index], double_buffer=wave.use_double_buffer,
         )
-        wave_start = wave * wave_slots
-        self.stage_slices(
-            plan,
+        wave_start = index * wave.wave_slots
+        return self.stage_slices(
+            wave.plan,
             wave_start,
-            min(wave_start + wave_slots, max_misses),
-            self.directory.num_resident + (wave_buffer_index * wave_slots if double_buffer else 0),
+            min(wave_start + wave.wave_slots, wave.max_misses),
+            self.directory.num_resident + (buffer_index * wave.wave_slots if wave.use_double_buffer else 0),
+            is_async=is_async,
         )
 
-    def _resolve_num_waves(
-        self,
-        streams: WaveStreams | None,
-        *,
-        capturing: bool,
-        max_waves: int,
-        wave_slots: int,
-    ) -> int:
+    def _resolve_num_waves(self, wave: _WavePlan, *, capturing: bool) -> int:
         if capturing or self.device.type == "meta":
-            return max_waves
-        if streams is not None:
-            streams.control_d2h.synchronize()
+            return wave.max_waves
+        if wave.gpu is not None:
+            wave.gpu[0].control_d2h.synchronize()
         actual = int(self.num_operations_host[0].item())
-        return 0 if actual <= 0 else min(max_waves, (actual + wave_slots - 1) // wave_slots)
-
-    def _stream_waves_single(
-        self,
-        streams: WaveStreams | None,
-        plan: ExchangePlan,
-        span: SliceModuleSpan,
-        views: Mapping[str, torch.Tensor],
-        ids: torch.Tensor,
-        *,
-        capturing: bool,
-        wave_slots: int,
-        max_misses: int,
-    ) -> Generator[SlicePass]:
-        start, end = span.slice_offset, span.slice_offset + span.num_slices
-        max_waves = (max_misses + wave_slots - 1) // wave_slots
-        if not capturing and self.device.type == "cuda":
-            with torch.inference_mode(False):
-                self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
-            if streams is not None:
-                streams.control_d2h.record(torch.cuda.current_stream(self.device))
-        yield views, ids, self.directory.item_to_slot[start:end], False
-        num_waves = self._resolve_num_waves(
-            streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
-        )
-        for wave in range(num_waves):
-            self._stage_wave(
-                plan, wave, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=False
-            )
-            yield views, ids, self.wave_maps[0][start:end], True
-
-    def _stream_waves_double(
-        self,
-        streams: WaveStreams,
-        plan: ExchangePlan,
-        span: SliceModuleSpan,
-        views: Mapping[str, torch.Tensor],
-        ids: torch.Tensor,
-        *,
-        capturing: bool,
-        wave_slots: int,
-        max_misses: int,
-    ) -> Generator[SlicePass]:
-        start, end = span.slice_offset, span.slice_offset + span.num_slices
-        max_waves = (max_misses + wave_slots - 1) // wave_slots
-        compute_stream, copy_stream = torch.cuda.current_stream(self.device), streams.copy_stream
-        streams.plan_ready.record(compute_stream)
-        copy_stream.wait_event(streams.plan_ready)
-        exception_active = False
-        try:
-            with torch.cuda.stream(copy_stream):
-                if not capturing:
-                    with torch.inference_mode(False):
-                        self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
-                    streams.control_d2h.record(copy_stream)
-                self._stage_wave(
-                    plan, 0, 0, wave_slots=wave_slots, max_misses=max_misses, double_buffer=True
-                )
-                streams.wave_ready[0].record(copy_stream)
-
-            yield views, ids, self.directory.item_to_slot[start:end], False
-            num_waves = self._resolve_num_waves(
-                streams, capturing=capturing, max_waves=max_waves, wave_slots=wave_slots
-            )
-            for wave in range(num_waves):
-                wave_buffer_index = wave & 1
-                compute_stream.wait_event(streams.wave_ready[wave_buffer_index])
-                if wave + 1 < num_waves:
-                    next_index = (wave + 1) & 1
-                    if wave >= 1:
-                        copy_stream.wait_event(streams.wave_done[next_index])
-                    with torch.cuda.stream(copy_stream):
-                        self._stage_wave(
-                            plan,
-                            wave + 1,
-                            next_index,
-                            wave_slots=wave_slots,
-                            max_misses=max_misses,
-                            double_buffer=True,
-                        )
-                        streams.wave_ready[next_index].record(copy_stream)
-                yield views, ids, self.wave_maps[wave_buffer_index][start:end], True
-                streams.wave_done[wave_buffer_index].record(compute_stream)
-        except BaseException:
-            exception_active = True
-            raise
-        finally:
-            with enter_device_context(self.device), with_error_suppressed(exception_active):
-                streams.copy_join.record(copy_stream)
-                compute_stream.wait_event(streams.copy_join)
+        return 0 if actual <= 0 else min(wave.max_waves, (actual + wave.wave_slots - 1) // wave.wave_slots)
 
     def stream_waves(
         self,
@@ -401,48 +462,9 @@ class OffloadRuntime:
         decay: float,
         capturing: bool,
     ) -> Generator[SlicePass]:
-        self.mailbox.validate_status()
-        start, end = span.slice_offset, span.slice_offset + span.num_slices
-        plan = cache_plan_waves_(
-            ids,
-            self.directory,
-            item_offset=start,
-            item_count=span.num_slices,
-            update_stats=True,
-            decay=decay,
-            out_fetch_items=self.fetch_slices_gpu,
-            out_num_ops=self.num_operations_gpu,
-        )
-        max_misses = min(int(ids.numel()), span.num_offloadable)
-        if max_misses == 0:
-            yield views, ids, self.directory.item_to_slot[start:end], False
-            return
-
-        num_scratch = self.directory.num_scratch
-        use_double_buffer = streams is not None and num_scratch >= 2 and num_scratch % 2 == 0
-        wave_slots = num_scratch // 2 if use_double_buffer else num_scratch
-        if not use_double_buffer or streams is None:
-            yield from self._stream_waves_single(
-                streams,
-                plan,
-                span,
-                views,
-                ids,
-                capturing=capturing,
-                wave_slots=wave_slots,
-                max_misses=max_misses,
-            )
-            return
-        yield from self._stream_waves_double(
-            streams,
-            plan,
-            span,
-            views,
-            ids,
-            capturing=capturing,
-            wave_slots=wave_slots,
-            max_misses=max_misses,
-        )
+        compute_stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        wave = self._plan_waves(streams, compute_stream, span, ids, decay=decay)
+        yield from self._stream_wave_plan(wave, span, views, ids, capturing=capturing)
 
 
 @dataclass(frozen=True)
@@ -453,6 +475,7 @@ class LoadedSliceState:
     views: Mapping[str, torch.Tensor]
     offload: OffloadRuntime | None
     vram_bytes: int
+    initial_resident_slices: frozenset[int] = frozenset()
 
 
 def open_offload_runtime(
