@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1902,3 +1903,349 @@ def test_gpu_prefetch_slices_error_recovery_streams_and_oversized(
                         rtol=2e-2,
                         atol=2e-2,
                     )
+
+
+def test_strided_initial_vram_slots_meta(tmp_path: Path) -> None:
+    """Multi-layer SliceLoader strides initial VRAM slots evenly across layers."""
+    torch.manual_seed(383)
+    ref = _HybridMoeModel(n_layers=4, num_experts=8, hidden=32, inter=32, vocab=8, dtype=torch.float32)
+    ckpt = tmp_path / "strided_vram_meta.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    _, host = make_fake_host()
+
+    with torch.device("meta"):
+        shell = _HybridMoeModel(n_layers=4, num_experts=8, hidden=32, inter=32, vocab=8, dtype=torch.float32)
+    with ModelLoader(
+        shell, idx, store=host, device="meta",
+        offload_slices=[layer.experts for layer in shell.layers], max_active_slices=4,
+    ) as loader:
+        sl = loader._slice_loaders[0]
+        for expected_total, expected_per_layer in (
+            (8, [2, 2, 2, 2]),
+            (2, [0, 1, 0, 1]),
+            (6, [1, 2, 1, 2]),
+        ):
+            budget = loader.min_vram_bytes + sl.compute_vram_bytes((expected_total,)) - sl.min_vram_bytes
+            loader.load(max_vram_bytes=budget)
+            assert sl._state is not None
+            resident = sl._state.initial_resident_slices
+            assert len(resident) == expected_total
+            per_layer = [
+                sum(1 for s in resident if layer_idx * 8 <= s < (layer_idx + 1) * 8)
+                for layer_idx in range(4)
+            ]
+            assert per_layer == expected_per_layer
+            assert len(sl.collect_offloaded_entry_groups()) == 32 - expected_total
+
+
+def _assert_wave0_meta_abort_paths(
+    experts: nn.Module, loader: ModelLoader, wave_ids: torch.Tensor, events: list[str]
+) -> None:
+    events.clear()
+    with prefetch_slices(experts, loader, wave_ids):
+        assert events == ["stage:async=True"]
+    assert events == ["stage:async=True", "complete"]
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="attn_boom"), prefetch_slices(experts, loader, wave_ids):
+        raise RuntimeError("attn_boom")
+    assert events == ["stage:async=True", "complete"]
+
+    events.clear()
+    with prefetch_slices(experts, loader, wave_ids) as take_early:
+        assert next(iter(take_early()))[3] is False
+    assert events == ["stage:async=True", "complete"]
+
+    # Calling `take_slices()` and exiting/raising BEFORE iterating `next(it)` must still
+    # complete the non-blocking HostMailbox doorbell deterministically (never leak!).
+    events.clear()
+    with prefetch_slices(experts, loader, wave_ids) as take_uniterated:
+        _ = take_uniterated()
+    assert events == ["stage:async=True", "complete"]
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="pre_iter_boom"), prefetch_slices(
+        experts, loader, wave_ids
+    ) as take_uniterated_err:
+        _ = take_uniterated_err()
+        raise RuntimeError("pre_iter_boom")
+    assert events == ["stage:async=True", "complete"]
+
+
+def test_prefetch_slices_wave0_meta_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-0 prefetch on `device='meta'` submits early and completes on all exit paths."""
+    torch.manual_seed(3831)
+    ref = _HybridMoeModel(n_layers=2, num_experts=8, hidden=32, inter=32, vocab=8, dtype=torch.float32)
+    ckpt = tmp_path / "wave0_meta.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    _, host = make_fake_host()
+
+    with torch.device("meta"):
+        shell = _HybridMoeModel(n_layers=2, num_experts=8, hidden=32, inter=32, vocab=8, dtype=torch.float32)
+    with ModelLoader(
+        shell, idx, store=host, device="meta",
+        offload_slices=[layer.experts for layer in shell.layers], max_active_slices=4,
+    ) as loader:
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        sl = loader._slice_loaders[0]
+        assert sl._state is not None and sl._state.offload is not None
+        runtime = sl._state.offload
+        events: list[str] = []
+        runtime_cls = type(runtime)
+        orig_stage = runtime_cls.stage_slices
+
+        def _spy_stage(self_rt: object, *args: object, **kwargs: object) -> object:
+            is_async = bool(kwargs.get("is_async", False))
+            events.append(f"stage:async={is_async}")
+            pending = orig_stage(self_rt, *args, **kwargs)  # type: ignore[arg-type]
+            if pending is None:
+                return None
+
+            class _SpyPending:
+                def complete_(self) -> None:
+                    events.append("complete")
+                    pending.complete_()
+
+            return _SpyPending()
+
+        wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
+        with monkeypatch.context() as mp:
+            mp.setattr(runtime_cls, "stage_slices", _spy_stage)
+            events.clear()
+            with prefetch_slices(shell.layers[0].experts, loader, wave_ids) as take_waves:
+                assert events == ["stage:async=True"]
+                events.append("attn")
+                assert len(list(take_waves())) == 3
+            assert events == ["stage:async=True", "attn", "complete", "stage:async=False"]
+
+            _assert_wave0_meta_abort_paths(shell.layers[0].experts, loader, wave_ids, events)
+
+            events.clear()
+            mp.setattr(runtime.mailbox, "max_entries", 2)
+            with prefetch_slices(shell.layers[0].experts, loader, wave_ids) as take_big:
+                assert events == []
+                assert len(list(take_big())) == 3
+            assert events == ["stage:async=False", "stage:async=False"]
+
+
+def test_prefetch_slices_wave_max_misses_zero_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`max_misses == 0` on an offloaded SliceLoader skips Wave-0 staging and yields Pass 0 only."""
+    _, host = make_fake_host()
+
+    class _AsymMoe(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e0 = _MoeExperts(4, 32, 32, dtype=torch.float32)
+            self.e1 = _MoeExperts(12, 32, 32, dtype=torch.float32)
+
+    asym_ref = _AsymMoe()
+    asym_ckpt = tmp_path / "asym_max_misses_zero.safetensors"
+    save_file({k: v.detach().clone() for k, v in asym_ref.state_dict().items()}, asym_ckpt)
+    asym_idx = SafetensorsIndex.open(asym_ckpt)
+    with torch.device("meta"):
+        asym_shell = _AsymMoe()
+    with ModelLoader(
+        asym_shell, asym_idx, store=host, device="meta",
+        offload_slices=(asym_shell.e0, asym_shell.e1),
+        max_active_slices=4, resident_slices=(0, 1, 2, 3),
+    ) as loader_res:
+        loader_res.load(max_vram_bytes=loader_res.min_vram_bytes)
+        sl_res = loader_res._slice_loaders[0]
+        assert sl_res._state is not None and sl_res._state.offload is not None
+        staged: list[object] = []
+        wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
+        with monkeypatch.context() as mp:
+            mp.setattr(type(sl_res._state.offload), "stage_slices", lambda *a, **k: staged.append((a, k)))
+            with prefetch_slices(asym_shell.e0, loader_res, wave_ids) as take_res:
+                passes = list(take_res())
+                assert len(passes) == 1 and passes[0][3] is False
+        assert staged == []
+
+
+def _verify_gpu_wave_graph_and_edge_cases(
+    ref_gpu: _HybridMoeModel,
+    shell: _HybridMoeModel,
+    loader: ModelLoader,
+    x: torch.Tensor,
+    all_ids: torch.Tensor,
+    expected: torch.Tensor,
+    forward_fn: Callable[[_HybridMoeModel, ModelLoader | None], torch.Tensor],
+    *,
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = x.device
+    torch.cuda.synchronize(device)
+    out_graph, graph = torch.empty_like(x), torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph.copy_(forward_fn(shell, loader))
+    for _ in range(2):
+        graph.replay()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out_graph, expected, rtol=2e-2, atol=2e-2)
+    del graph
+
+    with prefetch_slices(shell.layers[0].experts, loader, all_ids):
+        pass
+    with pytest.raises(RuntimeError, match="wave_boom"), prefetch_slices(
+        shell.layers[0].experts, loader, all_ids
+    ):
+        raise RuntimeError("wave_boom")
+    with prefetch_slices(shell.layers[0].experts, loader, all_ids) as take_early:
+        assert next(iter(take_early()))[3] is False
+    # Calling `take_slices()` and exiting/raising BEFORE iterating must join `copy_stream` /
+    # complete `HostMailbox` cleanly so subsequent eager + CUDA Graph passes stay healthy.
+    with prefetch_slices(shell.layers[0].experts, loader, all_ids) as take_uniterated:
+        _ = take_uniterated()
+    with pytest.raises(RuntimeError, match="uniterated_boom"), prefetch_slices(
+        shell.layers[0].experts, loader, all_ids
+    ) as take_uniterated_err:
+        _ = take_uniterated_err()
+        raise RuntimeError("uniterated_boom")
+    other_stream = torch.cuda.Stream(device=device)
+    with pytest.raises(RuntimeError, match="same CUDA/HIP stream"), prefetch_slices(
+        shell.layers[0].experts, loader, all_ids
+    ) as take_wrong_stream:
+        with torch.cuda.stream(other_stream):
+            take_wrong_stream()
+    # All-resident wave (ids.numel()=6 > max_active=4, all pointing at resident slices 0 & 1):
+    all_res_ids = torch.tensor([[0, 1], [0, 1], [0, 1]], dtype=torch.int32, device=device)
+    w_res = torch.full((3, 2), 0.5, dtype=torch.bfloat16, device=device)
+    ref_res = _run_prefetched_moe(x[:3], ref_gpu.layers[0].experts, None, all_res_ids, w_res)
+    torch.testing.assert_close(
+        _run_prefetched_moe(x[:3], shell.layers[0].experts, loader, all_res_ids, w_res),
+        ref_res, rtol=2e-2, atol=2e-2,
+    )
+    if mode == "single_stream":
+        sl = loader._slice_loaders[0]
+        assert sl._state is not None and sl._state.offload is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(sl._state.offload.mailbox, "max_entries", 1)
+            torch.testing.assert_close(forward_fn(shell, loader), expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(forward_fn(shell, loader), expected, rtol=2e-2, atol=2e-2)
+
+
+@GPU
+@pytest.mark.parametrize("mode", ["copy_stream", "single_stream"])
+def test_gpu_strided_all_expert_waves_and_wave0_prefetch_both_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """All-experts-every-step (Magi-2 regime): strided VRAM + RAM/Disk tiers and Wave-0 prefetch."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(384)
+    n_layers, num_experts, hidden, inter = 4, 8, 64, 64
+    ref = _HybridMoeModel(
+        n_layers=n_layers, num_experts=num_experts, hidden=hidden, inter=inter, vocab=8, dtype=torch.bfloat16
+    )
+    ckpt = tmp_path / f"strided_gpu_{mode}.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    if mode == "single_stream":
+        monkeypatch.setattr(GpuRuntime, "backend", property(lambda _self: "hip"))
+
+    with torch.device("meta"):
+        probe_shell = _HybridMoeModel(
+            n_layers=n_layers, num_experts=num_experts, hidden=hidden, inter=inter, vocab=8, dtype=torch.bfloat16
+        )
+    slice_bytes = 24 * 1024
+    # 32 slices = 8 VRAM (2/layer) + 8 Pinned (2/layer) + 8 Pageable (2/layer) + 8 Disk (2/layer).
+    host = HostStore(
+        GpuRuntime.create_auto(),
+        max_pinned_bytes=8 * slice_bytes,
+        max_pageable_bytes=8 * slice_bytes,
+        chunk_bytes=8 * slice_bytes,
+    )
+    ref_gpu = ref.to(device)
+    with ModelLoader(
+        probe_shell, idx, store=host, device=device,
+        offload_slices=[layer.experts for layer in probe_shell.layers], max_active_slices=4,
+    ) as loader:
+        sl = loader._slice_loaders[0]
+        assert sl.layout.record_stride_bytes == slice_bytes
+        loader.load(max_vram_bytes=loader.min_vram_bytes + sl.compute_vram_bytes((8,)) - sl.min_vram_bytes)
+
+        assert sl._state is not None and sl._state.offload is not None
+        resident = sl._state.initial_resident_slices
+        per_layer_vram = [
+            sum(1 for s in resident if layer_idx * num_experts <= s < (layer_idx + 1) * num_experts)
+            for layer_idx in range(n_layers)
+        ]
+        assert per_layer_vram == [2, 2, 2, 2]
+
+        x = torch.randn((4, hidden), dtype=torch.bfloat16, device=device) * 0.1
+        w_attn = torch.randn((hidden, hidden), dtype=torch.bfloat16, device=device) * 0.05
+        all_ids = torch.arange(num_experts, dtype=torch.int32, device=device).reshape(4, 2)
+        weights = torch.full((4, 2), 0.5, dtype=torch.bfloat16, device=device)
+
+        def _forward(model: _HybridMoeModel, active_loader: ModelLoader | None) -> torch.Tensor:
+            h = x
+            for layer in model.layers:
+                h = _run_prefetched_moe(h, layer.experts, active_loader, all_ids, weights, intervening_w=w_attn)
+            return h
+
+        with torch.inference_mode():
+            expected = _forward(ref_gpu, None)
+            torch.testing.assert_close(_forward(probe_shell, loader), expected, rtol=2e-2, atol=2e-2)
+            assert host.stats.num_pinned_entries == 8 and host.stats.num_pageable_entries == 8
+
+            for _ in range(3):
+                before, per_layer_deltas, h = host.stats, [], x
+                for layer in probe_shell.layers:
+                    lb = host.stats
+                    h = _run_prefetched_moe(h, layer.experts, loader, all_ids, weights, intervening_w=w_attn)
+                    torch.cuda.synchronize(device)
+                    la = host.stats
+                    per_layer_deltas.append((
+                        la.pinned_hits - lb.pinned_hits,
+                        la.pageable_hits - lb.pageable_hits,
+                        la.disk_reads - lb.disk_reads,
+                    ))
+                torch.testing.assert_close(h, expected, rtol=2e-2, atol=2e-2)
+                after = host.stats
+                assert after.promotions == before.promotions and after.demotions == before.demotions
+                assert per_layer_deltas == [(2, 2, 2)] * n_layers
+
+            _verify_gpu_wave_graph_and_edge_cases(
+                ref_gpu, probe_shell, loader, x, all_ids, expected, _forward, mode=mode, monkeypatch=monkeypatch
+            )
+
+
+@GPU
+def test_gpu_prefetch_slices_odd_scratch_wave0_copy_stream(tmp_path: Path) -> None:
+    """Odd `max_active_slices=3` exercises single-buffered Wave-0 copy_stream prefetch & cleanup."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(385)
+    ref = _HybridMoeModel(n_layers=1, num_experts=8, hidden=64, inter=64, vocab=8, dtype=torch.bfloat16)
+    ckpt = tmp_path / "odd_wave0.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=32 << 20, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = _HybridMoeModel(n_layers=1, num_experts=8, hidden=64, inter=64, vocab=8, dtype=torch.bfloat16)
+    ref_gpu = ref.to(device)
+    with ModelLoader(
+        shell, idx, store=host, device=device, offload_slices=(shell.layers[0].experts,), max_active_slices=3
+    ) as loader:
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        x = torch.randn((4, 64), dtype=torch.bfloat16, device=device) * 0.1
+        w_attn = torch.randn((64, 64), dtype=torch.bfloat16, device=device) * 0.05
+        ids = torch.arange(8, dtype=torch.int32, device=device).reshape(4, 2)
+        weights = torch.full((4, 2), 0.5, dtype=torch.bfloat16, device=device)
+        with torch.inference_mode():
+            expected = _run_prefetched_moe(x, ref_gpu.layers[0].experts, None, ids, weights, intervening_w=w_attn)
+            torch.testing.assert_close(
+                _run_prefetched_moe(x, shell.layers[0].experts, loader, ids, weights, intervening_w=w_attn),
+                expected, rtol=2e-2, atol=2e-2,
+            )
+            with prefetch_slices(shell.layers[0].experts, loader, ids):
+                pass
+            with prefetch_slices(shell.layers[0].experts, loader, ids) as take_early:
+                assert next(iter(take_early()))[3] is False
+            torch.testing.assert_close(
+                _run_prefetched_moe(x, shell.layers[0].experts, loader, ids, weights, intervening_w=w_attn),
+                expected, rtol=2e-2, atol=2e-2,
+            )

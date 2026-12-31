@@ -4,9 +4,26 @@
 use std::collections::{HashMap, HashSet};
 
 use super::chunk_arena::{ChunkArena, ChunkSpan};
-use super::{RamCache, RamTier};
+use super::{RamCache, RamTier, StateReservation};
 use crate::host_memory::{SPAN_ALIGNMENT, align_down, checked_align_span, get_os_page_bytes};
-use crate::host_store::{EntryId, RegisteredEntry};
+use crate::host_store::EntryId;
+use crate::host_store::entry::InitialTier;
+
+/// Exact integer midpoint predicate (`2 * seen * target > (2 * assigned + weight) * total`)
+/// operating on `SPAN_ALIGNMENT` (4 KiB) page counts so `seen * target` never overflows `u128`.
+#[inline]
+fn is_midpoint_selected(
+    seen: u128,
+    assigned: u128,
+    weight: u128,
+    target: u128,
+    total: u128,
+) -> bool {
+    target > 0
+        && (seen * target)
+            .checked_sub(assigned * total)
+            .is_some_and(|diff| diff * 2 > weight * total)
+}
 
 struct ReclaimablePinned {
     entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64, bool)>>,
@@ -23,9 +40,13 @@ impl RamCache {
             if !seen.insert(id) {
                 continue;
             }
-            let Some(nbytes) = self.registry.get(&id).map(RegisteredEntry::nbytes) else {
+            let Some(registered) = self.registry.get(&id) else {
                 continue;
             };
+            if registered.initial_tier != InitialTier::Pinned {
+                continue;
+            }
+            let nbytes = registered.nbytes();
             if nbytes == 0 {
                 continue;
             }
@@ -377,5 +398,195 @@ impl RamCache {
         }
 
         self.pinned.arena.pack_all_chunk_capacities(&overflow)
+    }
+
+    pub(in crate::host_store) fn allocate_state_reservation_id(&mut self) -> u64 {
+        let id = self.next_state_reservation_id;
+        self.next_state_reservation_id += 1;
+        id
+    }
+
+    pub(in crate::host_store) fn set_state_reservation(
+        &mut self,
+        reservation_id: u64,
+        min_unit_bytes: usize,
+        unit_bytes: usize,
+        total_bytes: usize,
+    ) {
+        if min_unit_bytes == 0 || unit_bytes == 0 || total_bytes == 0 {
+            self.state_reservations.remove(&reservation_id);
+            self.recompute_initial_tiers();
+            return;
+        }
+        let Some(aligned_min) = checked_align_span(min_unit_bytes) else {
+            return;
+        };
+        let Some(aligned_unit) = checked_align_span(unit_bytes) else {
+            return;
+        };
+        let max_aligned = (isize::MAX as usize) & !(SPAN_ALIGNMENT - 1);
+        let aligned_total = checked_align_span(total_bytes).unwrap_or(max_aligned);
+        self.state_reservations.insert(
+            reservation_id,
+            StateReservation {
+                min_unit_bytes: aligned_min,
+                unit_bytes: aligned_unit.max(aligned_min),
+                total_bytes: aligned_total,
+            },
+        );
+        self.recompute_initial_tiers();
+    }
+
+    pub(in crate::host_store) fn allocate_tier_group_id(&mut self) -> u64 {
+        let id = self.next_tier_group_id;
+        self.next_tier_group_id += 1;
+        id
+    }
+
+    pub(in crate::host_store) fn set_tier_groups(
+        &mut self,
+        owner_id: u64,
+        groups: Vec<Vec<EntryId>>,
+    ) {
+        if groups.is_empty() {
+            self.clear_tier_groups(owner_id);
+            return;
+        }
+        self.tier_groups.insert(owner_id, groups);
+        let (spills_pinned, spills_ram) = self.recompute_initial_tiers();
+        if !spills_pinned {
+            return;
+        }
+        // Reclaim idle cooled (`frequency == 0`) discardable entries from oversubscribed tier(s)
+        // so tiny resident weights loaded during `ModelLoader.load()` never fragment chunks or
+        // trigger redundant Step-1 `Pinned -> Pageable` demotions.
+        let cooled_idle: Vec<EntryId> = self
+            .cached
+            .iter_mut()
+            .filter_map(|(&id, entry)| {
+                let discardable_cooled = self
+                    .registry
+                    .get(&id)
+                    .is_none_or(|r| r.is_discardable() && r.frequency == 0);
+                (discardable_cooled
+                    && (entry.tier == RamTier::Pinned || spills_ram)
+                    && entry.is_idle().unwrap_or(false))
+                .then_some(id)
+            })
+            .collect();
+        for id in cooled_idle {
+            self.evict_cached(id);
+        }
+        if spills_ram {
+            self.pageable.trim_empty();
+            self.compact_lru_if_needed(RamTier::Pageable);
+        }
+        self.compact_lru_if_needed(RamTier::Pinned);
+    }
+
+    pub(in crate::host_store) fn clear_tier_groups(&mut self, owner_id: u64) {
+        if self.tier_groups.remove(&owner_id).is_some() {
+            let _ = self.recompute_initial_tiers();
+        }
+    }
+
+    /// Recompute Step-1 (`frequency <= 1`) strided `Pinned / Pageable / Disk` placement across
+    /// all active offload group plans using remaining non-state host RAM budgets.
+    ///
+    /// Returns `(spills_pinned, spills_ram)`.
+    pub(in crate::host_store) fn recompute_initial_tiers(&mut self) -> (bool, bool) {
+        for registered in self.registry.values_mut() {
+            registered.initial_tier = InitialTier::Pinned;
+        }
+        if self.tier_groups.is_empty() {
+            return (false, false);
+        }
+
+        let pinned_max = self.pinned.arena.effective_max_bytes();
+        let state_claim = self
+            .state_reservations
+            .values()
+            .fold(0usize, |acc, r| acc.saturating_add(r.total_bytes))
+            .max(self.state_used_bytes);
+        let pinned_pages = (pinned_max.saturating_sub(state_claim) / SPAN_ALIGNMENT) as u128;
+        let pageable_pages = (self
+            .pageable
+            .arena
+            .max_bytes()
+            .saturating_sub(state_claim.saturating_sub(pinned_max))
+            / SPAN_ALIGNMENT) as u128;
+
+        let mut claimed: HashSet<EntryId> = HashSet::new();
+        let mut weighted_groups: Vec<(Vec<EntryId>, u128)> = Vec::new();
+        let mut total_pages: u128 = 0;
+        for groups in self.tier_groups.values() {
+            for group in groups {
+                let mut weight = 0u128;
+                let mut live_ids = Vec::with_capacity(group.len());
+                for &id in group {
+                    let Some(registered) = self.registry.get(&id) else {
+                        continue;
+                    };
+                    if !registered.is_discardable() || !claimed.insert(id) {
+                        continue;
+                    }
+                    live_ids.push(id);
+                    if let Some(aligned) = checked_align_span(registered.nbytes()) {
+                        weight += (aligned / SPAN_ALIGNMENT) as u128;
+                    }
+                }
+                if weight > 0 {
+                    total_pages += weight;
+                    weighted_groups.push((live_ids, weight));
+                }
+            }
+        }
+        if total_pages == 0 || total_pages <= pinned_pages {
+            return (false, false);
+        }
+
+        let ram_target = total_pages.min(pinned_pages + pageable_pages);
+        let (mut pinned_rem, mut pageable_rem) = (pinned_pages, pageable_pages);
+        let (mut seen_pages, mut assigned_ram_pages) = (0u128, 0u128);
+        let (mut seen_ram_pages, mut assigned_pinned_pages) = (0u128, 0u128);
+
+        for (ids, weight) in weighted_groups {
+            seen_pages += weight;
+            let (fits_pinned, fits_pageable) = (pinned_rem >= weight, pageable_rem >= weight);
+            let assigned = if (fits_pinned || fits_pageable)
+                && is_midpoint_selected(
+                    seen_pages,
+                    assigned_ram_pages,
+                    weight,
+                    ram_target,
+                    total_pages,
+                ) {
+                seen_ram_pages += weight;
+                assigned_ram_pages += weight;
+                let prefer_pinned = is_midpoint_selected(
+                    seen_ram_pages,
+                    assigned_pinned_pages,
+                    weight,
+                    pinned_pages,
+                    ram_target,
+                );
+                if (prefer_pinned && fits_pinned) || !fits_pageable {
+                    pinned_rem -= weight;
+                    assigned_pinned_pages += weight;
+                    InitialTier::Pinned
+                } else {
+                    pageable_rem -= weight;
+                    InitialTier::Pageable
+                }
+            } else {
+                InitialTier::Disk
+            };
+            for id in ids {
+                if let Some(registered) = self.registry.get_mut(&id) {
+                    registered.initial_tier = assigned;
+                }
+            }
+        }
+        (true, ram_target < total_pages)
     }
 }

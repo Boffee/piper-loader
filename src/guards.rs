@@ -112,6 +112,7 @@ struct EntryGuardState {
 pub(crate) struct PyEntryGuard {
     store: Arc<HostStore>,
     device_id: Option<i32>,
+    tier_group_id: u64,
     state: Mutex<EntryGuardState>,
 }
 
@@ -184,6 +185,9 @@ impl PyEntryGuard {
 
 impl Drop for PyEntryGuard {
     fn drop(&mut self) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        run_detached_if_attached(move || store.clear_tier_groups(owner_id));
         let (tickets, ids, retained) = {
             let mut state = self
                 .state
@@ -244,16 +248,35 @@ impl Drop for PyEntryGuard {
 impl PyEntryGuard {
     #[new]
     #[pyo3(signature = (store, device_id = None))]
-    fn new(store: &PyHostStore, device_id: Option<i32>) -> Self {
+    fn new(py: Python<'_>, store: &PyHostStore, device_id: Option<i32>) -> Self {
+        let inner = Arc::clone(&store.inner);
+        let tier_group_id = py.detach(move || inner.allocate_tier_group_id());
         Self {
             store: Arc::clone(&store.inner),
             device_id,
+            tier_group_id,
             state: Mutex::new(EntryGuardState {
                 owned_ids: HashSet::new(),
                 pending_tickets: HashMap::new(),
                 retained_targets: HashMap::new(),
             }),
         }
+    }
+
+    fn set_tier_groups(&self, py: Python<'_>, groups: Vec<Vec<u64>>) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        let mapped: Vec<Vec<EntryId>> = groups
+            .into_iter()
+            .map(|group| group.into_iter().map(EntryId).collect())
+            .collect();
+        py.detach(move || store.set_tier_groups(owner_id, mapped));
+    }
+
+    fn clear_tier_groups(&self, py: Python<'_>) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        py.detach(move || store.clear_tier_groups(owner_id));
     }
 
     fn track_entries(&self, entry_ids: Vec<u64>) {
@@ -272,10 +295,12 @@ impl PyEntryGuard {
     }
 
     fn unregister_all(&self, py: Python<'_>) -> PyResult<()> {
+        self.clear_tier_groups(py);
         self.unregister_selected(py, None)
     }
 
-    fn leak(&self) {
+    fn leak(&self, py: Python<'_>) {
+        self.clear_tier_groups(py);
         let (had_entries_or_tickets, retained) = {
             let mut state = self
                 .state

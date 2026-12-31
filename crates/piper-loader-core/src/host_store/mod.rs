@@ -250,6 +250,26 @@ impl HostStore {
         Ok(out)
     }
 
+    pub fn allocate_tier_group_id(&self) -> u64 {
+        self.cache.lock().allocate_tier_group_id()
+    }
+
+    /// Register an ordered sequence of atomic entry groups (e.g. offloaded MoE slices in forward
+    /// order) for Step-1 strided `Pinned / Pageable / Disk` placement across active loaders.
+    pub fn set_tier_groups(&self, owner_id: u64, groups: Vec<Vec<EntryId>>) {
+        let retired = {
+            let mut guard = self.cache.lock();
+            guard.set_tier_groups(owner_id, groups);
+            guard.take_retired_pageable()
+        };
+        drop(retired);
+    }
+
+    /// Remove an owner's active Step-1 tier-group plan and recompute remaining owners' placement.
+    pub fn clear_tier_groups(&self, owner_id: u64) {
+        self.cache.lock().clear_tier_groups(owner_id);
+    }
+
     /// Cool `ids` in the frequency scoreboard (`frequency = 0`) without evicting cached bytes.
     pub fn cool_entries(&self, ids: &[EntryId]) {
         if ids.is_empty() {
@@ -262,6 +282,7 @@ impl HostStore {
         let (capacities, retired, mut epoch, mut reserved) = {
             let mut guard = self.cache.lock();
             guard.reset_pinned_growth_ceiling();
+            guard.recompute_initial_tiers();
             let capacities = guard.plan_reserve_pinned_capacities(ids);
             let retired = guard.take_retired_chunks();
             let (_, epoch, reserved) = guard.pinned_growth_state();

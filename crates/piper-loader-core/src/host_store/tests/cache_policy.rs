@@ -578,3 +578,335 @@ fn fragmented_slab_eviction_does_not_destroy_cold_entries_when_contiguous_fit_im
     assert_eq!(store.stats().num_pinned_entries, 3); // w_big + c2 + h3
     assert_eq!(store.stats().pinned_used_bytes, 4 * SZ);
 }
+
+#[test]
+fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew() {
+    const SZ: usize = 4096;
+    const LAYERS: usize = 4;
+    const PER_LAYER: usize = 3;
+    const TOTAL: usize = LAYERS * PER_LAYER;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // 4 pinned + 4 pageable + 4 disk across 4 layers x 3 experts = 1 of each tier per layer!
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 4 * SZ,
+            chunk_bytes: 4 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let entries: Vec<EntryId> = (0..TOTAL)
+        .map(|i| {
+            store
+                .register_entry(EntryBacking::Memory(Arc::new(vec![(0x20 + i) as u8; SZ])))
+                .unwrap()
+        })
+        .collect();
+    let owner = store.allocate_tier_group_id();
+    store.set_tier_groups(owner, entries.iter().map(|&id| vec![id]).collect());
+    // Pre-reserve pinned chunks so `read_cpu_ranges` (MailboxStager path) admits into pinned too.
+    store.reserve_pinned_for(&entries);
+
+    let mut dst = vec![0u8; SZ];
+    // Step 1 via `read_cpu_ranges` (MailboxStager worker path) fills tiers in strided order.
+    for (i, &id) in entries.iter().enumerate() {
+        store
+            .read_cpu_ranges(
+                &mut dst,
+                &[CpuReadRange {
+                    id,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SZ,
+                }],
+            )
+            .unwrap();
+        assert_eq!(dst[0], (0x20 + i) as u8);
+    }
+
+    let stats_step1 = store.stats();
+    assert_eq!(stats_step1.num_pinned_entries, 4);
+    assert_eq!(stats_step1.num_pageable_entries, 4);
+    assert_eq!(stats_step1.disk_reads, TOTAL as u64);
+
+    // Every single layer of 3 entries must have exactly 1 Pinned, 1 Pageable, and 1 Disk entry!
+    let mut disk_ids = Vec::new();
+    {
+        let mut guard = store.cache.lock();
+        for layer in 0..LAYERS {
+            let (mut pinned, mut pageable, mut disk) = (0usize, 0usize, 0usize);
+            for offset in 0..PER_LAYER {
+                let id = entries[layer * PER_LAYER + offset];
+                match guard.lookup_any_cached(id, false).map(|(tier, _)| tier) {
+                    Some(ram_cache::RamTier::Pinned) => pinned += 1,
+                    Some(ram_cache::RamTier::Pageable) => pageable += 1,
+                    None => {
+                        disk += 1;
+                        disk_ids.push(id);
+                    }
+                }
+            }
+            assert_eq!(
+                (pinned, pageable, disk),
+                (1, 1, 1),
+                "layer {layer} should be strided 1 Pinned / 1 Pageable / 1 Disk"
+            );
+        }
+    }
+
+    // Cyclic Steps 2..=12 (crossing 8x global decay) lock the strided tiers with 0 thrashing!
+    let s = StreamHandle(1);
+    let cycles = if cfg!(miri) { 3u64 } else { 10u64 };
+    for cycle in 1..=cycles {
+        for (i, &id) in entries.iter().enumerate() {
+            transfer_into(&store, id, &mut dst, s, None).unwrap();
+            assert_eq!(dst[0], (0x20 + i) as u8);
+        }
+        let st = store.stats();
+        assert_eq!(st.pinned_hits, cycle * 4);
+        assert_eq!(st.pageable_hits, cycle * 4);
+        assert_eq!(st.disk_reads, TOTAL as u64 + cycle * 4);
+        assert_eq!(st.promotions, 0);
+        assert_eq!(st.demotions, 0);
+    }
+
+    // Adaptive sparse-skew override: repeatedly hitting a Disk-assigned entry climbs past
+    // `frequency >= 2` (ignoring Step-1 hint) and promotes into Pinned RAM!
+    let hot_disk = disk_ids[0];
+    let mut promoted = false;
+    for _ in 0..64 {
+        transfer_into(&store, hot_disk, &mut dst, s, None).unwrap();
+        if store.cache.lock().is_pinned_cached(hot_disk) {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(
+        promoted,
+        "hot sparse disk entry must override Step-1 strided hint and promote into Pinned RAM"
+    );
+    store.clear_tier_groups(owner);
+}
+
+#[test]
+fn strided_tier_groups_handle_multi_owner_atomic_groups_state_and_mixed_sizes() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // 6 * SZ pinned total, 0 pageable: 2 * SZ claimed by StateCache -> 4 * SZ left for 2 owners.
+    let store = Arc::new(
+        HostStore::new(
+            gpu,
+            HostStoreConfig {
+                max_pinned_bytes: 6 * SZ,
+                max_pageable_bytes: 0,
+                chunk_bytes: 6 * SZ,
+                num_io_buffers: 2,
+                io_buffer_bytes: 2 * SZ,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
+
+    let state = HostStateMap::new(Arc::clone(&store), 2, SZ).unwrap();
+    state.set_pinned_reservation(2); // claims 2 * SZ of the 6 * SZ pinned budget
+
+    // Owner 0: 4 atomic 2-entry groups (fixed 4 KiB + payload 4 KiB = 8 KiB each -> 32 KiB total).
+    // Mixed with Owner 1: 4 single 4 KiB entries (16 KiB total) -> combined 48 KiB vs 16 KiB left.
+    let mk = |byte: u8, len: usize| {
+        store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![byte; len])))
+            .unwrap()
+    };
+    let owner0_groups: Vec<Vec<EntryId>> = (0..4u8)
+        .map(|i| vec![mk(0x10 + i, SZ), mk(0x20 + i, SZ)])
+        .collect();
+    let owner1_groups: Vec<Vec<EntryId>> = (0..4u8).map(|i| vec![mk(0x30 + i, SZ)]).collect();
+
+    let owner0 = store.allocate_tier_group_id();
+    let owner1 = store.allocate_tier_group_id();
+    store.set_tier_groups(owner0, owner0_groups.clone());
+    store.set_tier_groups(owner1, owner1_groups.clone());
+
+    // Step 1: access every entry of both owners; verify multi-entry groups stay atomic (never split!).
+    let s = StreamHandle(1);
+    let mut buf = vec![0u8; SZ];
+    for group in owner0_groups.iter().chain(owner1_groups.iter()) {
+        for &id in group {
+            transfer_into(&store, id, &mut buf, s, None).unwrap();
+        }
+    }
+    let st = store.stats();
+    assert_eq!(st.pinned_used_bytes, 4 * SZ);
+    {
+        let guard = store.cache.lock();
+        for group in &owner0_groups {
+            assert_eq!(
+                guard.is_pinned_cached(group[0]),
+                guard.is_pinned_cached(group[1]),
+                "multi-entry slice group must never split across Pinned and Disk"
+            );
+        }
+    }
+
+    // Clearing owner 1 and releasing state reservation + cooling lets owner 0 re-stride cleanly
+    // into the larger 6 * SZ pinned budget (3 of 4 8 KiB groups fit!).
+    store.clear_tier_groups(owner1);
+    state.set_pinned_reservation(0);
+    store.clear_idle().unwrap();
+    for group in &owner0_groups {
+        for &id in group {
+            transfer_into(&store, id, &mut buf, s, None).unwrap();
+        }
+    }
+    assert_eq!(store.stats().pinned_used_bytes, 6 * SZ);
+    {
+        let guard = store.cache.lock();
+        let pinned_groups = owner0_groups
+            .iter()
+            .filter(|g| guard.is_pinned_cached(g[0]) && guard.is_pinned_cached(g[1]))
+            .count();
+        assert_eq!(pinned_groups, 3);
+    }
+
+    // Mixed group sizes [8K, 4K, 8K, 4K] (24K total) in 12K pinned budget must utilize 100% (12K).
+    store.clear_tier_groups(owner0);
+    store.clear_idle().unwrap();
+    store.set_budgets(3 * SZ, 0).unwrap();
+    let mixed = vec![
+        vec![mk(0xA0, 2 * SZ)],
+        vec![mk(0xA1, SZ)],
+        vec![mk(0xA2, 2 * SZ)],
+        vec![mk(0xA3, SZ)],
+    ];
+    let owner2 = store.allocate_tier_group_id();
+    store.set_tier_groups(owner2, mixed.clone());
+    let mut big_buf = vec![0u8; 2 * SZ];
+    for group in &mixed {
+        let id = group[0];
+        let len = store.get_entry_bytes(id).unwrap();
+        transfer_into(&store, id, &mut big_buf[..len], s, None).unwrap();
+    }
+    assert_eq!(store.stats().pinned_used_bytes, 3 * SZ);
+    store.clear_tier_groups(owner2);
+}
+
+#[test]
+fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_failure() {
+    const SZ: usize = 4096;
+    let s = StreamHandle(1);
+
+    // 1. Overlapping/duplicate EntryIds across groups never clobber the earlier group's atomicity.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        Arc::clone(&gpu) as Arc<dyn crate::gpu_ffi::GpuRuntime>,
+        HostStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: 2 * SZ,
+            num_io_buffers: 2,
+            io_buffer_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let mk = |b: u8| {
+        store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![b; SZ])))
+            .unwrap()
+    };
+    let (e0, e1, e2, e3) = (mk(1), mk(2), mk(3), mk(4));
+    let owner = store.allocate_tier_group_id();
+    // Group 0 claims [e0, e1] (2*SZ); Group 1 repeats e1 alongside e2; Group 2 has [e3].
+    store.set_tier_groups(owner, vec![vec![e0, e1], vec![e1, e2], vec![e3]]);
+    let mut buf = vec![0u8; SZ];
+    for id in [e0, e1, e2, e3] {
+        transfer_into(&store, id, &mut buf, s, None).unwrap();
+    }
+    {
+        let guard = store.cache.lock();
+        assert_eq!(
+            guard.is_pinned_cached(e0),
+            guard.is_pinned_cached(e1),
+            "duplicate EntryId in a later group must not split an earlier atomic group"
+        );
+    }
+    assert_eq!(store.stats().pinned_used_bytes, 2 * SZ);
+
+    // 2. Zero pinned + non-zero pageable strides cleanly into Pageable/Disk; zero/zero -> all Disk.
+    store.clear_idle().unwrap();
+    store.set_budgets(0, 2 * SZ).unwrap();
+    for id in [e0, e1, e2, e3] {
+        transfer_into(&store, id, &mut buf, s, None).unwrap();
+    }
+    assert_eq!(store.stats().pinned_used_bytes, 0);
+    assert_eq!(store.stats().pageable_used_bytes, 2 * SZ);
+
+    store.clear_idle().unwrap();
+    store.set_budgets(0, 0).unwrap();
+    for id in [e0, e1, e2, e3] {
+        transfer_into(&store, id, &mut buf, s, None).unwrap();
+    }
+    assert_eq!(store.stats().pinned_used_bytes, 0);
+    assert_eq!(store.stats().pageable_used_bytes, 0);
+
+    // 3. Spilling Pinned into Pageable (without spilling to Disk) reclaims cooled Pinned entries
+    //    (zero Step-1 demotion churn) while preserving cooled entries already in Pageable!
+    store.clear_tier_groups(owner);
+    store.set_budgets(2 * SZ, 4 * SZ).unwrap();
+    let cooled_pin = mk(0xC0);
+    let cooled_page = mk(0xC1);
+    transfer_into(&store, cooled_pin, &mut buf, s, None).unwrap();
+    store.cool_entries(&[cooled_pin]);
+    // Place `cooled_page` directly into Pageable by temporarily zeroing pinned budget, then restore.
+    store.set_budgets(0, 4 * SZ).unwrap();
+    transfer_into(&store, cooled_page, &mut buf, s, None).unwrap();
+    store.cool_entries(&[cooled_page]);
+    store.set_budgets(2 * SZ, 4 * SZ).unwrap();
+    transfer_into(&store, cooled_pin, &mut buf, s, None).unwrap();
+    store.cool_entries(&[cooled_pin]);
+    assert!(store.cache.lock().is_pinned_cached(cooled_pin));
+
+    // 4*SZ total > 2*SZ pinned, <= 6*SZ total RAM (spills Pinned, does NOT spill Disk).
+    store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]]);
+    {
+        let mut guard = store.cache.lock();
+        assert!(
+            guard.lookup_any_cached(cooled_pin, false).is_none(),
+            "cooled Pinned entry must be reclaimed when active groups spill Pinned"
+        );
+        assert_eq!(
+            guard.lookup_any_cached(cooled_page, false).map(|(t, _)| t),
+            Some(ram_cache::RamTier::Pageable),
+            "cooled Pageable entry must stay warm when total RAM is not oversubscribed"
+        );
+    }
+    let demotions_before = store.stats().demotions;
+    for id in [e0, e1, e2, e3] {
+        transfer_into(&store, id, &mut buf, s, None).unwrap();
+    }
+    assert_eq!(store.stats().demotions, demotions_before);
+    assert_eq!(store.stats().num_pinned_entries, 2);
+
+    // 4. Pinned host registration failure (ROCm 50% TTM/GTT ceiling) mid-reserve latches
+    //    `growth_ceiling` and automatically re-strides remaining entries into Pageable/Disk.
+    store.clear_tier_groups(owner);
+    store.clear_idle().unwrap();
+    store.set_budgets(4 * SZ, 2 * SZ).unwrap();
+    store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]]);
+    gpu.set_fail_host_register(true);
+    store.reserve_pinned_for(&[e0, e1, e2, e3]);
+    gpu.set_fail_host_register(false);
+    // Effective pinned ceiling is now 0 -> 2 entries stride into Pageable, 2 stay on Disk.
+    for id in [e0, e1, e2, e3] {
+        transfer_into(&store, id, &mut buf, s, None).unwrap();
+    }
+    assert_eq!(store.stats().num_pinned_entries, 0);
+    assert_eq!(store.stats().num_pageable_entries, 2);
+    store.clear_tier_groups(owner);
+}

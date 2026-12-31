@@ -755,9 +755,30 @@ def fit_tier_surplus(
             break
 
 
-def plan_tier_num_resident(
-    config: SliceBudgetConfig, budget: int | None
-) -> tuple[int, ...] | None:
+def plan_strided_resident_slices(
+    tiers: Sequence[_TierSpec],
+    tier_num_resident: Sequence[int],
+    spans: Sequence[SliceModuleSpan],
+) -> list[int]:
+    """Distribute each evictable tier's initial VRAM resident slots evenly across layers."""
+    result: list[int] = []
+    for tier, num_resident in zip(tiers, tier_num_resident, strict=True):
+        if num_resident <= 0:
+            continue
+        if tier.always_resident or num_resident >= tier.num_slices or len(spans) <= 1:
+            result.extend(tier.slice_ids[:num_resident])
+            continue
+        prefix = prev = 0
+        for span in spans:
+            bucket = [s for s in tier.slice_ids if span.slice_offset <= s < span.slice_offset + span.num_slices]
+            prefix += len(bucket)
+            curr = (prefix * num_resident) // tier.num_slices
+            result.extend(bucket[: curr - prev])
+            prev = curr
+    return result
+
+
+def plan_tier_num_resident(config: SliceBudgetConfig, budget: int | None) -> tuple[int, ...] | None:
     """Return per-tier resident counts for `budget`, or `None` when all-VRAM fits."""
     if budget is None or budget >= config.full_vram_bytes:
         return None
