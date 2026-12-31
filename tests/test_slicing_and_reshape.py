@@ -476,7 +476,7 @@ def test_gpu_quantized_tp_sharding_parity(tmp_path: Path) -> None:
                 if active_type is ConvRotInt8Tensor and not isinstance(ref_shard, ConvRotInt8Tensor):
                     # Transcoded Trellis->INT8: compare against transcoded reference shard!
                     ref_act = ref_shard.empty_active(ConvRotInt8Tensor, device=device)
-                    ref_shard.transcode_into(ref_act)
+                    ref_shard.transcode(out=ref_act)
                     y_ref = F.linear(x, ref_act)
                 else:
                     y_ref = F.linear(x, ref_shard)

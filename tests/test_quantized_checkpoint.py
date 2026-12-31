@@ -11,6 +11,9 @@ from piper_kernels.ops import moe_ffn
 from piper_kernels.weights import (
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
+    Fp8Tensor,
+    Mxfp4Tensor,
+    Mxfp8Tensor,
     WeightMetadataSpec,
 )
 from torch import nn
@@ -32,6 +35,7 @@ from piper_loader import (
     open_checkpoint,
     unfold_quantized_checkpoint,
     stack_checkpoint_values,
+    stream_blocks,
     stream_slices,
 )
 from piper_loader.checkpoint import _MAX_QUANTIZATION_METADATA_BYTES as MAX_QUANT_METADATA_BYTES
@@ -759,4 +763,201 @@ def test_sharded_uniform_trellis_indexed_gather_roundtrip(tmp_path: Path) -> Non
             if ref_deq is not None:
                 assert torch.equal(gathered.to("cuda").dequantize(), ref_deq)
             loader.close()
+
+
+def _make_fp8_tiled_tensors(shape: tuple[int, ...], block_shape: tuple[int, int], seed: int) -> Fp8Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    rows, cols = shape[-2], shape[-1]
+    bm, bk = block_shape
+    sm, sk = (rows + bm - 1) // bm, (cols + bk - 1) // bk
+    q = (torch.randn(shape, generator=gen) * 2.0).to(torch.float8_e4m3fn)
+    s = (torch.rand((*shape[:-2], sm, sk), generator=gen, dtype=torch.float32) * 0.5 + 0.1).contiguous()
+    return Fp8Tensor(q, s, torch.bfloat16, block_shape=block_shape)
+
+
+def _spec_from_saved(
+    idx: SafetensorsIndex,
+    prefix: str,
+    weight: Fp8Tensor | Mxfp4Tensor | Mxfp8Tensor | ConvRotInt8Tensor | ConvRotTrellisTensor,
+    *,
+    active_type: type[torch.Tensor] | None = None,
+) -> QuantizedWeightSpec:
+    storage, meta = weight.as_storage()
+    return QuantizedWeightSpec(
+        weight_type=type(weight),
+        storage={slot: idx[f"{prefix}.{slot}"] for slot in storage},
+        metadata=dict(meta),
+        active_type=active_type,
+    )
+
+
+def test_zero_io_mxfp_and_fp8_quantized_weight_spec_plans(tmp_path: Path) -> None:
+    """Verify zero-I/O narrow/split/unbind/cat/stack/align on FileTensor-backed MXFP4, MXFP8, and FP8."""
+    gen = torch.Generator().manual_seed(901)
+    mx4_a = Mxfp4Tensor(
+        torch.randint(0, 256, (16, 32), generator=gen, dtype=torch.uint8),
+        torch.randint(120, 135, (16, 2), generator=gen, dtype=torch.uint8),
+        torch.bfloat16,
+    )
+    mx4_b = Mxfp4Tensor(
+        torch.randint(0, 256, (16, 32), generator=gen, dtype=torch.uint8),
+        torch.randint(120, 135, (16, 2), generator=gen, dtype=torch.uint8),
+        torch.bfloat16,
+    )
+    mx8 = Mxfp8Tensor(
+        (torch.randn((2, 16, 64), generator=gen) * 2.0).to(torch.float8_e4m3fn),
+        torch.randint(120, 135, (2, 16, 2), generator=gen, dtype=torch.uint8),
+        torch.bfloat16,
+    )
+    fp8_tiled = _make_fp8_tiled_tensors((200, 192), (128, 128), seed=902)
+    fp8_routed = _make_fp8_tiled_tensors((2, 256, 192), (128, 128), seed=903)
+    fp8_sh_g = _make_fp8_tiled_tensors((128, 192), (128, 128), seed=904)
+    fp8_sh_u = _make_fp8_tiled_tensors((128, 192), (128, 128), seed=905)
+    fp8_sc0 = Fp8Tensor(
+        (torch.randn((32, 64), generator=gen) * 1.5).to(torch.float8_e4m3fn),
+        torch.tensor(0.25, dtype=torch.float32),
+        torch.bfloat16,
+    )
+    fp8_sc1 = Fp8Tensor(
+        (torch.randn((32, 64), generator=gen) * 1.5).to(torch.float8_e4m3fn),
+        torch.tensor([[0.75]], dtype=torch.float32),
+        torch.bfloat16,
+    )
+
+    raw_tensors = {
+        f"{prefix}.{slot}": tensor
+        for prefix, weight in (
+            ("mx4a", mx4_a),
+            ("mx4b", mx4_b),
+            ("mx8", mx8),
+            ("fp8t", fp8_tiled),
+            ("fp8r", fp8_routed),
+            ("fp8g", fp8_sh_g),
+            ("fp8u", fp8_sh_u),
+            ("fp8s0", fp8_sc0),
+            ("fp8s1", fp8_sc1),
+        )
+        for slot, tensor in weight.as_storage()[0].items()
+    }
+    ckpt = tmp_path / "mxfp_fp8_hf.safetensors"
+    save_file(raw_tensors, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    # 1. MXFP4 narrow/cat/stack + MXFP8 unbind/col-narrow stay 100% FileTensor-backed (zero I/O).
+    sp_mx4_a = _spec_from_saved(idx, "mx4a", mx4_a, active_type=torch.Tensor)
+    sp_mx4_b = _spec_from_saved(idx, "mx4b", mx4_b, active_type=torch.Tensor)
+    assert sp_mx4_a.needs_transcode is True
+    mx4_cat = QuantizedWeightSpec.cat([sp_mx4_a, sp_mx4_b], dim=0)
+    mx4_stk = QuantizedWeightSpec.stack([sp_mx4_a, sp_mx4_b], dim=0)
+    assert all(isinstance(v, FileTensor) for v in (*mx4_cat.storage.values(), *mx4_stk.storage.values()))
+    assert torch.equal(mx4_cat.read_cpu().dequantize(), torch.cat([mx4_a.dequantize(), mx4_b.dequantize()], dim=0))
+    assert torch.equal(mx4_stk.read_cpu().dequantize(), torch.stack([mx4_a.dequantize(), mx4_b.dequantize()], dim=0))
+
+    mx8_col = _spec_from_saved(idx, "mx8", mx8, active_type=torch.Tensor).unbind(0)[1].narrow(1, 32, 32)
+    assert all(isinstance(v, FileTensor) for v in mx8_col.storage.values())
+    assert torch.equal(mx8_col.read_cpu().dequantize(), mx8.dequantize()[1, :, 32:64])
+
+    # 2. FP8 misaligned tiled row slice (GatherSlotSpan -> nested contiguous narrow) stays zero I/O.
+    sp_fp8t = _spec_from_saved(idx, "fp8t", fp8_tiled, active_type=torch.Tensor)
+    mis = sp_fp8t.narrow(0, 64, 120)
+    nested = mis.narrow(0, 10, 50)
+    assert all(isinstance(v, FileTensor) for v in (*mis.storage.values(), *nested.storage.values()))
+    ref_fp8t = fp8_tiled.dequantize()
+    assert torch.equal(mis.read_cpu().dequantize(), ref_fp8t[64:184])
+    assert torch.equal(nested.read_cpu().dequantize(), ref_fp8t[74:124])
+
+    # 3. Qwen 4 fusion (cat -> stack -> cat) + Mistral mixed-scalar stack + align_storage_layout.
+    sp_r = _spec_from_saved(idx, "fp8r", fp8_routed, active_type=torch.Tensor)
+    sp_g = _spec_from_saved(idx, "fp8g", fp8_sh_g, active_type=torch.Tensor)
+    sp_u = _spec_from_saved(idx, "fp8u", fp8_sh_u, active_type=torch.Tensor)
+    fused = QuantizedWeightSpec.cat([sp_r, QuantizedWeightSpec.stack([QuantizedWeightSpec.cat([sp_g, sp_u])])])
+    assert all(isinstance(v, FileTensor) for v in fused.storage.values())
+    ref_fused = torch.cat(
+        [fp8_routed.dequantize(), torch.cat([fp8_sh_g.dequantize(), fp8_sh_u.dequantize()], dim=0).unsqueeze(0)],
+        dim=0,
+    )
+    assert torch.equal(fused.read_cpu().dequantize(), ref_fused)
+
+    sp_s0 = _spec_from_saved(idx, "fp8s0", fp8_sc0, active_type=torch.Tensor)
+    sp_s1 = _spec_from_saved(idx, "fp8s1", fp8_sc1, active_type=torch.Tensor)
+    stacked_sc = QuantizedWeightSpec.stack([sp_s0, sp_s1], dim=0)
+    assert all(isinstance(v, FileTensor) for v in stacked_sc.storage.values())
+    assert torch.equal(
+        stacked_sc.read_cpu().dequantize(), torch.stack([fp8_sc0.dequantize(), fp8_sc1.dequantize()], dim=0)
+    )
+    aligned_sc = sp_s0.align_storage_layout(sp_fp8t)
+    assert aligned_sc.storage["scale"].shape == (1, 1)
+    assert torch.equal(aligned_sc.read_cpu().dequantize(), fp8_sc0.dequantize())
+
+
+@GPU
+def test_gpu_dense_transcode_mxfp_fp8_and_convrot_model_loader(tmp_path: Path) -> None:
+    """End-to-end GPU ModelLoader dense `active_type=torch.Tensor` transcode across all formats."""
+    device = torch.device("cuda:0")
+    gen = torch.Generator().manual_seed(911)
+    mx4 = Mxfp4Tensor(
+        torch.randint(0, 256, (64, 64), generator=gen, dtype=torch.uint8),
+        torch.randint(120, 135, (64, 4), generator=gen, dtype=torch.uint8),
+        torch.bfloat16,
+    )
+    mx8 = Mxfp8Tensor(
+        (torch.randn((64, 128), generator=gen) * 2.0).to(torch.float8_e5m2),
+        torch.randint(120, 135, (64, 4), generator=gen, dtype=torch.uint8),
+        torch.bfloat16,
+    )
+    fp8_full = _make_fp8_tiled_tensors((200, 128), (128, 128), seed=912)
+    i8 = ConvRotInt8Tensor.from_hp(torch.randn((64, 128), generator=gen, dtype=torch.bfloat16), group_size=64)
+    tr = _make_uniform_trellis(rows=64, cols=128, block_size=128, group_size=64, bytes_per_block=80, seed=913)
+
+    raw_tensors = {
+        f"{prefix}.{slot}": tensor
+        for prefix, weight in (("mx4", mx4), ("mx8", mx8), ("fp8", fp8_full), ("i8", i8), ("tr", tr))
+        for slot, tensor in weight.as_storage()[0].items()
+    }
+    ckpt = tmp_path / "gpu_dense_transcode.safetensors"
+    save_file(raw_tensors, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    base_specs = (
+        _spec_from_saved(idx, "mx4", mx4, active_type=torch.Tensor),
+        _spec_from_saved(idx, "mx8", mx8, active_type=torch.Tensor),
+        _spec_from_saved(idx, "fp8", fp8_full, active_type=torch.Tensor).narrow(0, 64, 64),
+        _spec_from_saved(idx, "i8", i8, active_type=torch.Tensor),
+        _spec_from_saved(idx, "tr", tr, active_type=torch.Tensor),
+    )
+    base_expected = (
+        mx4.dequantize(),
+        mx8.dequantize(),
+        fp8_full.dequantize()[64:128],
+        i8.to(device).dequantize().cpu(),
+        tr.to(device).dequantize().cpu(),
+    )
+    # 2 blocks per format so `num_block_buffers=1` exercises true offloaded streaming on every format.
+    specs: dict[str, CheckpointValue] = {
+        f"blocks.{i}.weight": base_specs[i % 5] for i in range(10)
+    }
+    expected = base_expected * 2
+
+    with torch.device("meta"):
+        model = nn.Module()
+        model.blocks = nn.ModuleList([nn.Linear(128, 64, bias=False, dtype=torch.bfloat16) for _ in range(10)])
+
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=64 << 20, max_pageable_bytes=0)
+    # 1. Resident load: all 10 weights transcode directly into plain dense BF16 tensors on GPU.
+    with ModelLoader(
+        model, specs, store=host, device=device, offload_blocks=(model.blocks,), num_block_buffers=1
+    ) as loader:
+        loader.load()
+        assert not loader.is_offloaded
+        for block, ref in zip(model.blocks, expected, strict=True):
+            assert type(block.weight.data) is torch.Tensor
+            assert torch.equal(block.weight.detach().cpu(), ref)
+
+        # 2. Offloaded streaming (`stream_blocks`): same bit-exact dense tensors via zero-scratch GPU transcode.
+        loader.unload()
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        assert loader.is_offloaded
+        for block, ref in zip(stream_blocks(model.blocks, loader), expected, strict=True):
+            assert type(block.weight.data) is torch.Tensor
+            assert torch.equal(block.weight.detach().cpu(), ref)
 

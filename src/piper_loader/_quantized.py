@@ -171,4 +171,4 @@ def transcode_staged_on_stream(
     staged_wrapper = registered.spec.weight_type.from_storage(
         raw_buffers, dict(registered.spec.metadata)
     )
-    staged_wrapper.transcode_into(active_target)
+    staged_wrapper.transcode(out=active_target)

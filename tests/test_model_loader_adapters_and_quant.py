@@ -311,9 +311,18 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
             assert target_type is _FakeActiveTensor
             return _FakeActiveTensor(torch.empty((8, 8), dtype=torch.float32, device=device))
 
-        def transcode_into(self, target: torch.Tensor) -> None:
-            assert isinstance(target, _FakeActiveTensor)
-            target.dense.fill_(self.fill)
+        def transcode(
+            self,
+            target_type: type[torch.Tensor] | None = None,
+            *,
+            out: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if out is None:
+                assert target_type is _FakeActiveTensor
+                out = self.empty_active(target_type, device=self.device)
+            assert isinstance(out, _FakeActiveTensor)
+            out.dense.fill_(self.fill)
+            return out
 
     # 1) Explicit `active_type` transcoding counted in full_vram_bytes,
     #    AND offloaded blocks with different compressed payload sizes get distinct layout_sigs!
