@@ -4,6 +4,24 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-31
+
+### Changed
+
+- **Require `piper-kernels>=0.14.0,<0.15`:**
+  - Updated the `piper-kernels` dependency pin from `>=0.13.0,<0.14` to
+    `>=0.14.0,<0.15` and refreshed `uv.lock` for compatibility with
+    `piper-kernels` v0.14.0.
+- **Stride offloaded slices across VRAM, host RAM, and disk (#135):**
+  - Added Step-1 (`frequency <= 1`) strided `Pinned` / `Pageable` / `Disk` tier
+    planning in `HostStore` across active owners and `StateCache` claims while
+    preserving adaptive frequency caching for `frequency >= 2`.
+  - Distributed initial `SliceLoader` VRAM resident slots evenly across layers
+    via exact integer telescoping when `resident_slices` is unset, and extended
+    `prefetch_slices()` to overlap Wave 0 transfers behind intervening compute
+    on CUDA `copy_stream` and single-stream async `HostMailbox` (ROCm/HIP and
+    `meta`).
+
 ## [0.2.5] - 2026-12-30
 
 ### Changed
