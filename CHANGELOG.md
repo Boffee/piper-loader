@@ -4,6 +4,16 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Adopt `piper-kernels>=0.13.0,<0.14` polymorphic `QuantizedWeight.transcode(out=...)`:**
+  - Updated `transcode_staged_on_stream` from the removed `transcode_into(target)` method to
+    `transcode(out=target)`, bumped the `piper-kernels` dependency pin to `>=0.13.0,<0.14`,
+    and added end-to-end `QuantizedWeightSpec` / `ModelLoader` coverage for `Mxfp4Tensor`,
+    `Mxfp8Tensor`, `Fp8Tensor` (including misaligned tiled `GatherSlotSpan`, Qwen 4 / Mistral
+    merges, and dense `active_type=torch.Tensor` GPU transcoding), and dense ConvRot
+    transcoding.
+
 ## [0.2.4] - 2026-12-30
 
 ### Changed
