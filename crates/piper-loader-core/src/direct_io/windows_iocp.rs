@@ -1,9 +1,10 @@
+use std::borrow::Borrow;
 use std::cell::UnsafeCell;
 use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -15,9 +16,10 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
 };
 
-use super::{
-    ASYNC_QUEUE_DEPTH, AsyncBatchOutcome, AsyncSlots, MAX_ASYNC_OPERATION_BYTES, MissTask,
-    OpenedShardFile, ReadOperation, partition_operations,
+use super::os::OpenedShardFile;
+use super::plan::{
+    AsyncBatchOutcome, AsyncSlots, MAX_ASYNC_QUEUE_DEPTH, ReadOperation, ReadSpan,
+    partition_operations,
 };
 use crate::error::{LoaderError, Result};
 use crate::host_memory::AlignedRegion;
@@ -46,8 +48,10 @@ pub(super) struct PlatformAsyncReader {
     iocp: OwnedWindowsHandle,
     /// Wrapped in `UnsafeCell` so raw `*mut OVERLAPPED` pointers handed to Win32 `ReadFile`
     /// never alias an `&mut [OVERLAPPED]` while other slots are in flight.
-    overlapped: Option<Box<[UnsafeCell<OVERLAPPED>; ASYNC_QUEUE_DEPTH]>>,
+    overlapped: Option<Box<[UnsafeCell<OVERLAPPED>; MAX_ASYNC_QUEUE_DEPTH]>>,
     buffer: Option<AlignedRegion>,
+    slot_bytes: usize,
+    queue_depth: usize,
     poisoned: bool,
 }
 
@@ -111,10 +115,20 @@ impl Drop for PlatformAsyncReader {
 }
 
 impl PlatformAsyncReader {
-    pub(super) fn try_new(files: &[OpenedShardFile]) -> Option<Self> {
-        if !files
-            .iter()
-            .any(|file| file.primary_is_direct.load(Ordering::Relaxed))
+    pub(super) fn try_new(
+        files: &[OpenedShardFile],
+        slot_bytes: usize,
+        queue_depth: usize,
+        _min_complete: usize,
+    ) -> Option<Self> {
+        if cfg!(miri)
+            || slot_bytes == 0
+            || slot_bytes > u32::MAX as usize
+            || queue_depth == 0
+            || queue_depth > MAX_ASYNC_QUEUE_DEPTH
+            || !files
+                .iter()
+                .any(|file| file.primary_is_direct.load(Ordering::Relaxed))
         {
             return None;
         }
@@ -155,7 +169,8 @@ impl PlatformAsyncReader {
         if !opened_any {
             return None;
         }
-        let buffer = AlignedRegion::allocate(ASYNC_QUEUE_DEPTH * MAX_ASYNC_OPERATION_BYTES).ok()?;
+        let total_bytes = queue_depth.checked_mul(slot_bytes)?;
+        let buffer = AlignedRegion::allocate(total_bytes).ok()?;
         let overlapped = Box::new(std::array::from_fn(|_| {
             UnsafeCell::new(OVERLAPPED::default())
         }));
@@ -164,24 +179,44 @@ impl PlatformAsyncReader {
             iocp,
             overlapped: Some(overlapped),
             buffer: Some(buffer),
+            slot_bytes,
+            queue_depth,
             poisoned: false,
         })
     }
 
-    pub(super) fn read_operations(
+    pub(super) fn try_new_dynamic(
+        _slot_bytes: usize,
+        _queue_depth: usize,
+        _min_complete: usize,
+    ) -> Option<Self> {
+        // Dynamic-FD handles on Windows use the shared `IoPool` fallback with aligned 1 MiB spans.
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_operations<F: Borrow<OpenedShardFile>>(
         &mut self,
-        files: &[OpenedShardFile],
+        files: &[F],
+        file_index_base: usize,
         operations: &[ReadOperation],
-        misses: &[MissTask],
+        spans: &[ReadSpan],
         destination: &mut [u8],
+        cancel: Option<&AtomicBool>,
     ) -> Result<AsyncBatchOutcome> {
         if self.poisoned || self.buffer.is_none() || self.overlapped.is_none() {
             return Ok(AsyncBatchOutcome::FallbackAll);
         }
+        debug_assert_eq!(file_index_base, 0);
+        let slot_bytes = self.slot_bytes;
+        let queue_depth = self.queue_depth;
         let overlapped_files = &self.overlapped_files;
-        let (eligible, mut fallback) = partition_operations(operations, files, |operation, _| {
-            overlapped_files[operation.file_index as usize].is_some()
-        });
+        let (eligible, mut fallback) =
+            partition_operations(operations, files, file_index_base, slot_bytes, |op, _| {
+                overlapped_files
+                    .get(op.file_index as usize - file_index_base)
+                    .is_some_and(Option::is_some)
+            });
         if eligible.is_empty() {
             return Ok(AsyncBatchOutcome::FallbackOperations(fallback));
         }
@@ -195,7 +230,7 @@ impl PlatformAsyncReader {
         let overlapped_slice = self.overlapped.as_ref().expect("overlapped checked");
         let overlapped_base = overlapped_slice[0].get() as usize;
         let overlapped_stride = std::mem::size_of::<UnsafeCell<OVERLAPPED>>();
-        let mut slots = AsyncSlots::new();
+        let mut slots = AsyncSlots::new(queue_depth, slot_bytes);
         let (mut next_submit, mut in_flight) = (0usize, 0usize);
 
         let guard = IocpDrainGuard {
@@ -207,9 +242,13 @@ impl PlatformAsyncReader {
 
         let mut entries = [OVERLAPPED_ENTRY::default(); 32];
         while next_submit < eligible.len() || *guard.in_flight > 0 {
-            while next_submit < eligible.len() && *guard.in_flight < ASYNC_QUEUE_DEPTH {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LoaderError::State("transfer cancelled".into()));
+            }
+            while next_submit < eligible.len() && *guard.in_flight < queue_depth {
                 let operation_index = eligible[next_submit];
                 let operation = operations[operation_index];
+                let local_file_index = operation.file_index as usize - file_index_base;
                 let slot = slots.take(operation_index);
                 next_submit += 1;
 
@@ -217,7 +256,7 @@ impl PlatformAsyncReader {
                 overlapped.Anonymous.Anonymous.Offset = operation.aligned_start as u32;
                 overlapped.Anonymous.Anonymous.OffsetHigh = (operation.aligned_start >> 32) as u32;
                 let overlapped_pointer = overlapped_slice[slot].get();
-                let handle = guard.files[operation.file_index as usize]
+                let handle = guard.files[local_file_index]
                     .as_ref()
                     .expect("overlapped handle checked")
                     .as_raw_handle() as HANDLE;
@@ -227,7 +266,7 @@ impl PlatformAsyncReader {
                     ptr::write(overlapped_pointer, overlapped);
                     ReadFile(
                         handle,
-                        buffer_base.add(slot * MAX_ASYNC_OPERATION_BYTES),
+                        buffer_base.add(slot * slot_bytes),
                         operation.aligned_bytes as u32,
                         ptr::null_mut(),
                         overlapped_pointer,
@@ -270,18 +309,19 @@ impl PlatformAsyncReader {
 
             for entry in &entries[..removed as usize] {
                 let overlapped_address = entry.lpOverlapped as usize;
-                if overlapped_address < overlapped_base
-                    || !(overlapped_address - overlapped_base).is_multiple_of(overlapped_stride)
-                    || (overlapped_address - overlapped_base) / overlapped_stride
-                        >= ASYNC_QUEUE_DEPTH
-                    || slots.num_free >= ASYNC_QUEUE_DEPTH
+                let slot = if overlapped_address >= overlapped_base
+                    && (overlapped_address - overlapped_base).is_multiple_of(overlapped_stride)
                 {
+                    (overlapped_address - overlapped_base) / overlapped_stride
+                } else {
+                    usize::MAX
+                };
+                if !slots.is_in_flight(slot) {
                     *guard.poisoned = true;
                     return Err(LoaderError::State(
                         "IOCP returned unexpected OVERLAPPED pointer".into(),
                     ));
                 }
-                let slot = (overlapped_address - overlapped_base) / overlapped_stride;
                 // `IO_STATUS_BLOCK.Status` is a 32-bit NTSTATUS in low 32 bits (`0` = SUCCESS).
                 let got = ((entry.Internal as u32) == 0)
                     .then_some(entry.dwNumberOfBytesTransferred as usize);
@@ -292,8 +332,9 @@ impl PlatformAsyncReader {
                         got,
                         buffer_base,
                         files,
+                        file_index_base,
                         operations,
-                        misses,
+                        spans,
                         destination,
                         &mut fallback,
                     );

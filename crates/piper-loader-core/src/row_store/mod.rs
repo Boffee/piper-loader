@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::{Mutex, RwLock};
 
 use self::engine::{FieldSpec, MAX_FIELDS, TableGatherEngine, TableSpec, parse_field_slice};
-use crate::async_page_io::{AsyncPageReader, OpenedShardFile};
+use crate::direct_io::{AsyncPageReader, OpenedShardFile};
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{FileFingerprint, FileTensor};

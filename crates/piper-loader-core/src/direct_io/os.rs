@@ -1,10 +1,65 @@
 use std::fs::File;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
 
 use crate::error::{LoaderError, Result};
-use crate::safetensors::open_regular_file;
+use crate::safetensors::{FileFingerprint, open_regular_file};
 
 pub(crate) const DIRECT_ALIGNMENT: usize = 4096;
 pub(crate) const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
+
+/// One opened shard file with lazy buffered fallback if `O_DIRECT` /
+/// `FILE_FLAG_NO_BUFFERING` fails at runtime.
+pub(crate) struct OpenedShardFile {
+    pub(crate) fingerprint: FileFingerprint,
+    pub(crate) primary: File,
+    pub(crate) primary_is_direct: AtomicBool,
+    pub(crate) fallback: OnceLock<File>,
+    fallback_lock: Mutex<()>,
+    random_access: bool,
+}
+
+impl OpenedShardFile {
+    pub(crate) fn open(
+        fingerprint: FileFingerprint,
+        direct_io: bool,
+        random_access: bool,
+    ) -> Result<Self> {
+        let (file, is_direct) = open_file_maybe_direct(&fingerprint.path, direct_io)?;
+        fingerprint.validate_open_file(&file)?;
+        if !is_direct && random_access {
+            advise_random(&file);
+        }
+        Ok(Self {
+            fingerprint,
+            primary: file,
+            primary_is_direct: AtomicBool::new(is_direct),
+            fallback: OnceLock::new(),
+            fallback_lock: Mutex::new(()),
+            random_access,
+        })
+    }
+
+    pub(crate) fn get_or_open_buffered_fallback(&self) -> Result<&File> {
+        if let Some(file) = self.fallback.get() {
+            return Ok(file);
+        }
+        let _guard = self.fallback_lock.lock();
+        if let Some(file) = self.fallback.get() {
+            return Ok(file);
+        }
+        let (file, _) = open_file_maybe_direct(&self.fingerprint.path, false)?;
+        self.fingerprint.validate_open_file(&file)?;
+        if self.random_access {
+            advise_random(&file);
+        }
+        let _ = self.fallback.set(file);
+        self.primary_is_direct.store(false, Ordering::Release);
+        Ok(self.fallback.get().expect("fallback populated above"))
+    }
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn open_file_maybe_direct(

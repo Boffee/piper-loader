@@ -39,7 +39,6 @@ flowchart TD
         rust_row_store["rust_row_store"]
     end
     subgraph layer_rust_io["rust_io"]
-        rust_async_page_io["rust_async_page_io"]
         rust_direct_io["rust_direct_io"]
         rust_io_pool["rust_io_pool"]
     end
@@ -71,7 +70,6 @@ flowchart TD
     py_staging --> py_host_store
     py_state_cache --> py_staging
     py_tables --> py_staging
-    rust_async_page_io --> rust_direct_io
     rust_direct_io --> rust_io_pool
     rust_direct_io --> rust_safetensors
     rust_gpu_ffi --> rust_host_memory
@@ -80,7 +78,7 @@ flowchart TD
     rust_host_store --> rust_ticket_ring
     rust_io_pool --> rust_host_memory
     rust_row_cache --> rust_error
-    rust_row_store --> rust_async_page_io
+    rust_row_store --> rust_direct_io
     rust_row_store --> rust_row_cache
     rust_safetensors --> rust_error
     rust_ticket_ring --> rust_gpu_ffi
@@ -106,9 +104,8 @@ flowchart TD
 | `python_primitives` | 2 | `py_packing` | `src/piper_loader/_packing.py` | Shared 64B-aligned record packing, target installation, and boundary validators | — |
 | `ffi_boundary` | 1 | `ffi_core` | `src/gpu.rs`, `src/guards.rs`, `src/host_store.rs`, `src/lib.rs`, `src/mailbox.rs`, `src/piper_loader/_core.pyi`, `src/row_store.rs`, `src/safetensors.rs` | GIL-released PyO3 Rust <-> Python extension (_core) and type stubs | `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_host_store`, `rust_row_store`, `rust_safetensors` |
 | `rust_runtime` | 1 | `rust_host_store` | `crates/piper-loader-core/src/host_store` | 3-tier pinned/pageable/NVMe HostStore, chunk arena, I/O ring, MailboxStager, and HostStateMap | `rust_direct_io`, `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_io_pool`, `rust_row_store`, `rust_safetensors`, `rust_ticket_ring` |
-| `rust_runtime` | 1 | `rust_row_store` | `crates/piper-loader-core/src/row_store` | Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row caching | `rust_async_page_io`, `rust_direct_io`, `rust_error`, `rust_row_cache`, `rust_safetensors` |
-| `rust_io` | 1 | `rust_async_page_io` | `crates/piper-loader-core/src/async_page_io` | Platform async page I/O (io_uring on Linux, IOCP on Windows, threadpool fallback) | `rust_direct_io`, `rust_error`, `rust_host_memory`, `rust_io_pool`, `rust_safetensors` |
-| `rust_io` | 1 | `rust_direct_io` | `crates/piper-loader-core/src/direct_io` | O_DIRECT/FILE_FLAG_NO_BUFFERING contiguous, windowed strided/gather, and FileTensor byte reads | `rust_error`, `rust_host_memory`, `rust_io_pool`, `rust_safetensors` |
+| `rust_runtime` | 1 | `rust_row_store` | `crates/piper-loader-core/src/row_store` | Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row caching | `rust_direct_io`, `rust_error`, `rust_row_cache`, `rust_safetensors` |
+| `rust_io` | 1 | `rust_direct_io` | `crates/piper-loader-core/src/direct_io` | Unified O_DIRECT/FILE_FLAG_NO_BUFFERING async (io_uring/IOCP) and IoPool file reader | `rust_error`, `rust_host_memory`, `rust_io_pool`, `rust_safetensors` |
 | `rust_io` | 1 | `rust_io_pool` | `crates/piper-loader-core/src/io_pool.rs` | Bounded parallel file I/O worker pool with reusable aligned scratch buffers | `rust_error`, `rust_host_memory` |
 | `rust_primitives` | 1 | `rust_error` | `crates/piper-loader-core/src/error.rs` | Core LoaderError enum and Result alias | — |
 | `rust_primitives` | 1 | `rust_gpu_ffi` | `crates/piper-loader-core/src/gpu_ffi` | Dynamic cudart/amdhip64 FFI loader, RAII MappedHostBuffer and PinnedHostRegion, P2P enablement, and FakeGpuRuntime | `rust_error`, `rust_host_memory` |
@@ -124,8 +121,8 @@ Ratcheted bounds in `architecture.toml` `[metrics]` (run `uv run --no-sync pytho
 | Guardrail | CI Ceiling |
 |---|---:|
 | Component / Python-module / Rust-submodule import cycles | 0 |
-| Components (`max_components`) | 26 |
-| Reduced diagram arrows (`max_diagram_edges`) | 33 |
+| Components (`max_components`) | 25 |
+| Reduced diagram arrows (`max_diagram_edges`) | 32 |
 | Max unified import chain depth | 16 |
 | Max Python behavioral inheritance depth | 1 |
 | Max production file LOC (new files) | 800 |

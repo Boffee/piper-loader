@@ -142,23 +142,6 @@ impl BounceRegion {
             stride,
         ))
     }
-
-    #[inline]
-    pub(super) fn get_slab_base_pointers(&self, slab: usize) -> Result<(*mut u8, u64, usize)> {
-        if slab >= self.slab_offsets.len() {
-            return Err(LoaderError::InvalidArgument(format!(
-                "bounce slab {slab} out of bounds ({})",
-                self.slab_offsets.len()
-            )));
-        }
-        let offset = self.slab_offsets[slab];
-        let total = self.slab_strides[slab] * self.max_entries;
-        Ok((
-            (self.host_pointer + offset) as *mut u8,
-            self.device_pointer + offset as u64,
-            total,
-        ))
-    }
 }
 
 /// Per-slot raw pointer view over one 64B-aligned ring slot in `MappedHostBuffer`.

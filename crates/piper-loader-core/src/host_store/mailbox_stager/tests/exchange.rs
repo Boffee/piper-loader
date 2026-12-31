@@ -971,3 +971,155 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     assert_eq!(hip.stats().live_mapped_allocations, 0);
     assert_eq!(hip.stats().registered_regions, 0);
 }
+
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+#[test]
+fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
+    use std::io::Write;
+
+    use crate::safetensors::{FileFingerprint, SliceLayout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let shard_path = dir.path().join("moe_3slab.safetensors");
+    let total_len = 2 * 1024 * 1024;
+    let file_data: Vec<u8> = (0..total_len)
+        .map(|i: usize| (((i.wrapping_mul(41)) ^ (i >> 8)) & 0xFF) as u8)
+        .collect();
+    std::fs::File::create(&shard_path)
+        .unwrap()
+        .write_all(&file_data)
+        .unwrap();
+    let fp = Arc::new(FileFingerprint::from_path(&shard_path).unwrap());
+
+    let rt = Arc::new(FakeGpuRuntime::new());
+    let store = Arc::new(
+        HostStore::new(
+            rt,
+            HostStoreConfig {
+                max_pinned_bytes: 256 * 1024,
+                max_pageable_bytes: 0,
+                chunk_bytes: 256 * 1024,
+                num_io_buffers: 2,
+                io_buffer_bytes: 64 * 1024,
+                direct_io: true,
+            },
+        )
+        .unwrap(),
+    );
+
+    // Three slabs per expert (e.g., gate_up, down, scales) at unaligned file offsets, plus a
+    // shorter entry (padded with trailing zeros) and a zero-byte entry.
+    let base = 4872usize;
+    let slab_sizes = [300 * 1024usize, 150 * 1024, 1536];
+    let slab_slot_bytes = [300 * 1024usize, 150 * 1024, 2048];
+    let num_experts = 4usize;
+
+    let mut slab_entry_ids: Vec<Vec<EntryId>> =
+        (0..3).map(|_| Vec::with_capacity(num_experts)).collect();
+    let mut expected_bytes: Vec<Vec<Vec<u8>>> =
+        (0..3).map(|_| Vec::with_capacity(num_experts)).collect();
+    let mut cursor = base;
+    for slab in 0..3 {
+        for expert in 0..num_experts {
+            let len = if slab == 2 && expert == 3 {
+                0
+            } else {
+                slab_sizes[slab]
+            };
+            let id = store
+                .register_entry(EntryBacking::File {
+                    fingerprint: Arc::clone(&fp),
+                    layout: SliceLayout::Contiguous {
+                        offset: cursor as u64,
+                    },
+                    nbytes: len,
+                })
+                .unwrap();
+            let mut padded = vec![0u8; slab_slot_bytes[slab]];
+            padded[..len].copy_from_slice(&file_data[cursor..cursor + len]);
+            slab_entry_ids[slab].push(id);
+            expected_bytes[slab].push(padded);
+            cursor += slab_sizes[slab];
+        }
+    }
+
+    // Warm one small entry in pinned RAM so the single multi-slab exchange mixes zero-copy
+    // MappedPinned hits, cold unaligned file reads, zero-byte entries, padded tails, and skips.
+    let warm_scale = slab_entry_ids[2][0];
+    store.reserve_pinned_for(&[warm_scale]);
+    let mut warm_buf = vec![0u8; slab_sizes[2]];
+    store
+        .read_cpu_ranges(
+            &mut warm_buf,
+            &[crate::host_store::CpuReadRange {
+                id: warm_scale,
+                source_offset: 0,
+                destination_offset: 0,
+                size_bytes: slab_sizes[2],
+            }],
+        )
+        .unwrap();
+
+    let stager = MailboxStager::new(
+        Arc::clone(&store),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 3,
+            max_slab_bytes: slab_slot_bytes.to_vec(),
+            max_bounce_entries: 8,
+            enable_evict: false,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::IndexedEntries {
+            slab_entry_ids,
+            slab_slot_bytes: slab_slot_bytes.to_vec(),
+        })
+        .unwrap();
+
+    let fetch = [0i32, -1, 2, 3];
+    let mut dsts: Vec<Vec<Vec<u8>>> = slab_slot_bytes
+        .iter()
+        .map(|&bytes| (0..fetch.len()).map(|_| vec![0xCCu8; bytes]).collect())
+        .collect();
+    let dst_ptrs: Vec<Vec<usize>> = dsts
+        .iter_mut()
+        .map(|slab_dsts| {
+            slab_dsts
+                .iter_mut()
+                .enumerate()
+                .map(|(i, buf)| {
+                    if fetch[i] < 0 {
+                        0
+                    } else {
+                        buf.as_mut_ptr() as usize
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    // SAFETY: All non-zero destination pointers refer to live uniquely owned CPU buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &fetch, &[], &[], &slab_slot_bytes, &dst_ptrs, &[])
+            .unwrap();
+    }
+
+    for slab in 0..3 {
+        for (pos, &expert) in fetch.iter().enumerate() {
+            if expert < 0 {
+                assert!(dsts[slab][pos].iter().all(|&b| b == 0xCC));
+            } else {
+                assert_eq!(
+                    dsts[slab][pos], expected_bytes[slab][expert as usize],
+                    "mismatch at slab {slab} pos {pos} expert {expert}"
+                );
+            }
+        }
+    }
+    stager.close().unwrap();
+}
