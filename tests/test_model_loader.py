@@ -1370,3 +1370,235 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         assert loader_s.vram_bytes == 32
     finally:
         loader_s.close()
+
+
+def test_dual_ring_block_streamer_error_recovery(tmp_path: Path) -> None:
+    """CPU CI: verify evicted pending error recovery and ring-full detach on next-segment failure."""
+    from collections import deque
+
+    from piper_loader._block_layout import PendingBlockStage
+
+    _, shell, _, _, _, loader = _build_offloaded_hybrid(
+        tmp_path, "dual_ring_recovery", seed=9110, pinned=0, n_double=3, n_single=1
+    )
+    try:
+        streamer = loader._blocks.streamer
+        block0 = streamer._resolve_streamed_block(shell.double_blocks[0])
+        assert block0 is not None and streamer._mailbox is not None
+        buffers = streamer._buffers_by_layout[block0.layout_key]
+        buf0 = buffers[0]
+        mb = streamer._mailbox
+
+        def _boom() -> None:
+            raise RuntimeError("evicted ring fault")
+
+        pipe0 = mb.open_pipeline()
+        pipe0.push(_boom)
+        buf0.in_use = True
+        buf0.pending_stage = PendingBlockStage(pipe0, deque(), 2, lambda: None)
+        with pytest.raises(RuntimeError, match="evicted ring fault"):
+            streamer._stage_buffer(
+                buf0, block0, (block0.block_id, 0), plan=loader._adapter_plan,
+                wait_compute=True, capturing=False, allow_async=False,
+            )
+        assert not buf0.in_use and buf0.pending_stage is None and not loader._blocks.has_active_stream
+
+        completed_calls = 0
+
+        def _ok_complete() -> None:
+            nonlocal completed_calls
+            completed_calls += 1
+
+        def _fail_next_stage():
+            raise RuntimeError("next segment failed")
+
+        for ring in mb._rings:
+            ring.in_flight = True
+        pipe1 = mb.open_pipeline()
+        pipe1.push(_ok_complete)
+        buf0.pending_stage = PendingBlockStage(pipe1, deque([_fail_next_stage]), 2, lambda: None)
+        try:
+            with pytest.raises(RuntimeError, match="next segment failed"):
+                streamer._run_pending_segments(buf0)
+            assert completed_calls == 1 and buf0.pending_stage is None
+        finally:
+            for ring in mb._rings:
+                ring.in_flight = False
+    finally:
+        loader.close()
+
+
+def test_dual_ring_block_streamer_wait_reader_fault_no_ring_leak(tmp_path: Path) -> None:
+    """CPU CI: `_wait_reader_event` fault in `_run_pending_segments` or `_complete_pending` never leaks rings."""
+    from collections import deque
+
+    from piper_loader._block_layout import PendingBlockStage
+
+    _, shell, _, _, _, loader = _build_offloaded_hybrid(
+        tmp_path, "dual_ring_wait_fault", seed=9112, pinned=0, n_double=3, n_single=1
+    )
+    try:
+        streamer = loader._blocks.streamer
+        block0 = streamer._resolve_streamed_block(shell.double_blocks[0])
+        assert block0 is not None and streamer._mailbox is not None
+        buf0 = streamer._buffers_by_layout[block0.layout_key][0]
+        mb = streamer._mailbox
+        assert mb.num_rings == 2 and mb.num_free_rings == 2
+        orig_wait = streamer._wait_reader_event
+
+        def _fail_wait(_b) -> None:
+            raise RuntimeError("wait_reader boom")
+
+        streamer._wait_reader_event = _fail_wait  # type: ignore[method-assign]
+        try:
+            pipe0 = mb.open_pipeline()
+            pipe0.push(mb._bind_pending(mb._rings[0], lambda: None))
+            buf0.pending_stage = PendingBlockStage(
+                pipe0, deque([lambda: mb._bind_pending(mb._rings[1], lambda: None)]), 2, lambda: None
+            )
+            with pytest.raises(RuntimeError, match="wait_reader boom"):
+                streamer._run_pending_segments(buf0)
+            assert mb.num_free_rings == 0 and buf0.pending_stage is not None
+            streamer._complete_pending(buf0, finish=False, suppress_errors=True)
+            assert mb.num_free_rings == 2 and buf0.pending_stage is None
+
+            pipe1 = mb.open_pipeline()
+            pipe1.push(mb._bind_pending(mb._rings[0], lambda: None))
+            buf0.pending_stage = PendingBlockStage(pipe1, deque(), 2, lambda: None)
+            with pytest.raises(RuntimeError, match="wait_reader boom"):
+                streamer._complete_pending(buf0, finish=False)
+            assert mb.num_free_rings == 2 and buf0.pending_stage is None
+        finally:
+            streamer._wait_reader_event = orig_wait  # type: ignore[method-assign]
+    finally:
+        loader.close()
+
+
+def test_dual_ring_block_streamer_drain_and_live_pinned_wait(tmp_path: Path) -> None:
+    """CPU CI: _drain_pending_rings drains all rings on fault; mid-stream set_budgets waits reader first."""
+    from collections import deque
+
+    from piper_loader._block_layout import PendingBlockStage
+
+    _, shell, _, _, _, loader = _build_offloaded_hybrid(
+        tmp_path, "dual_ring_drain_pinned", seed=9111, pinned=0, n_double=3, n_single=1
+    )
+    try:
+        streamer = loader._blocks.streamer
+        block0 = streamer._resolve_streamed_block(shell.double_blocks[0])
+        assert block0 is not None and streamer._mailbox is not None
+        buffers = streamer._buffers_by_layout[block0.layout_key]
+        buf0 = buffers[0]
+        mb = streamer._mailbox
+        ring1_drained = False
+
+        def _boom() -> None:
+            raise RuntimeError("ring0 drain fault")
+
+        def _drain_ring1() -> None:
+            nonlocal ring1_drained
+            ring1_drained = True
+
+        pipe0, pipe1 = mb.open_pipeline(), mb.open_pipeline()
+        pipe0.push(_boom)
+        pipe1.push(_drain_ring1)
+        buf0.pending_stage = PendingBlockStage(pipe0, deque(), 2, lambda: None)
+        buffers[1].pending_stage = PendingBlockStage(pipe1, deque(), 2, lambda: None)
+        with pytest.raises(RuntimeError, match="ring0 drain fault"):
+            streamer._drain_pending_rings()
+        assert ring1_drained and not streamer.has_pending_stage
+
+        # Mid-stream set_budgets enabling pinned RAM must wait reader_event BEFORE pinned DMA.
+        events: list[str] = []
+        orig_wait = streamer._wait_reader_event
+        orig_try = loader.store._try_transfer_pinned_batch_to_gpu
+        streamer.enter_stream_scope()
+        try:
+            assert not streamer._has_pinned_budget
+            loader.store.set_budgets(max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+            streamer._wait_reader_event = lambda _b: events.append("wait_reader")  # type: ignore[method-assign]
+            loader.store._try_transfer_pinned_batch_to_gpu = (  # type: ignore[method-assign]
+                lambda *a, **kw: (events.append("try_pinned"), orig_try(*a, **kw))[1]
+            )
+            streamer._try_stage_pinned(buf0, block0, block0.flat_entry_ids, buf0.raw_pointers, (), 2)
+            assert events == ["wait_reader", "try_pinned"]
+        finally:
+            streamer._wait_reader_event = orig_wait  # type: ignore[method-assign]
+            loader.store._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
+            streamer.exit_stream_scope(exception_active=False)
+    finally:
+        loader.close()
+
+
+def test_dual_ring_slice_split_exception_order() -> None:
+    """CPU CI: split-wave ring-0 fault drains ring 1 without masking, even inside an active `except`."""
+    from types import SimpleNamespace
+
+    from piper_loader._slice_runtime import OffloadRuntime
+    from piper_loader._staging import MailboxPipeline
+
+    calls: list[str] = []
+
+    def _make_failing_complete(name: str):
+        def _complete() -> None:
+            calls.append(name)
+            raise RuntimeError(f"{name} boom")
+
+        return _complete
+
+    fake_mailbox = SimpleNamespace(
+        validate_status=lambda: None, mailbox=object(), num_rings=2, num_free_rings=2, max_entries=16
+    )
+    fake_mailbox.open_pipeline = lambda: MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
+    fake_runtime = object.__new__(OffloadRuntime)
+    object.__setattr__(fake_runtime, "mailbox", fake_mailbox)
+    object.__setattr__(fake_runtime, "slab_transfer_bytes", (4 * 1024 * 1024,))
+
+    orig_stage = OffloadRuntime.stage_slices
+    submits = 0
+
+    def _fake_stage(plan: object, s: int, e: int, d: int, *, is_async: bool = False):
+        nonlocal submits
+        if is_async:
+            name = f"ring{submits}"
+            submits += 1
+            return _make_failing_complete(name)
+        return orig_stage(fake_runtime, plan, s, e, d, is_async=False)  # type: ignore[arg-type]
+
+    object.__setattr__(fake_runtime, "stage_slices", _fake_stage)
+    with pytest.raises(RuntimeError, match="ring0 boom"):
+        orig_stage(fake_runtime, SimpleNamespace(dst_slots=None), 0, 4, 0)  # type: ignore[arg-type]
+    assert calls == ["ring0", "ring1"]
+
+    calls.clear()
+    submits = 0
+    try:
+        raise ValueError("outer handled exception")
+    except ValueError:
+        with pytest.raises(RuntimeError, match="ring0 boom"):
+            orig_stage(fake_runtime, SimpleNamespace(dst_slots=None), 0, 4, 0)  # type: ignore[arg-type]
+    assert calls == ["ring0", "ring1"]
+
+    # _finish_wave must still drain pending pipeline rings even if plan_ready.record raises.
+    import contextlib
+
+    from piper_loader._slice_runtime import _WavePlan
+
+    drained_wave: list[str] = []
+    pipe = MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
+    pipe.push(lambda: drained_wave.append("wave1"))
+    fake_event_fail = SimpleNamespace(record=lambda _s: (_ for _ in ()).throw(RuntimeError("event boom")))
+    fake_event_ok = SimpleNamespace(record=lambda _s: None)
+    fake_stream = SimpleNamespace(wait_event=lambda _e: None)
+    fake_streams = SimpleNamespace(
+        plan_ready=fake_event_fail, copy_stream=fake_stream, copy_join=fake_event_ok
+    )
+    wave_obj = _WavePlan(
+        plan=SimpleNamespace(), max_misses=4, wave_slots=2, use_double_buffer=True,  # type: ignore[arg-type]
+        can_pipeline=True, gpu=(fake_streams, fake_stream), on_copy_stream=True, pipeline=pipe,  # type: ignore[arg-type]
+    )
+    object.__setattr__(fake_runtime, "device", torch.device("cpu"))
+    object.__setattr__(fake_runtime, "_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext())
+    with pytest.raises(RuntimeError, match="event boom"):
+        OffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
+    assert drained_wave == ["wave1"] and pipe.is_empty

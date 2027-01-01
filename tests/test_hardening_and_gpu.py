@@ -656,7 +656,6 @@ def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
         host.runtime,
         torch.device("cpu"),
         store=host,
-        num_slots=2,
         max_entries=4,
         max_slabs=1,
         max_slab_bytes=(256,),

@@ -25,6 +25,7 @@ from ._packing import (
 from ._staging import (
     EntryGuard,
     MailboxHandle,
+    MailboxPipeline,
     can_use_mailbox,
     enter_device_context,
     get_current_stream_handle,
@@ -250,18 +251,18 @@ class TableLoader:
         mailbox = MailboxHandle(
             self.store.runtime,
             self.device,
-            num_slots=2,
             max_entries=compute_table_mailbox_entries(max_slab_bytes),
             max_slabs=max_slabs,
             max_slab_bytes=max_slab_bytes,
             enable_evict=False,
             guard=self._guard,
+            num_rings=2,
         )
         tags: dict[tuple[int, ...], int] = {}
         try:
             if mailbox.stager is not None:
                 for entry in self._entries:
-                    tags[(entry.table_id,)] = mailbox.stager.register_row_table(
+                    tags[(entry.table_id,)] = mailbox.register_row_table(
                         self._raw,
                         (entry.table_id,),
                         entry.field_row_bytes,
@@ -376,7 +377,7 @@ class TableLoader:
                 if mailbox.stager is None:
                     tag = 0
                 elif len(self._batch_tags) < tag_limit:
-                    tag = mailbox.stager.register_row_table(
+                    tag = mailbox.register_row_table(
                         self._raw,
                         batch.table_ids,
                         batch.entries[0].field_row_bytes,
@@ -544,28 +545,29 @@ class TableLoader:
     def _close_staged_scope(
         self,
         scope: _StagedScope,
-        pending_complete: Callable[[], None] | None,
+        pipeline: MailboxPipeline,
         *,
         exception_active: bool,
     ) -> None:
+        drain_failed = False
         try:
-            if pending_complete is not None:
+            if not pipeline.is_empty:
                 stream_context = (
                     torch.cuda.stream(scope.compute_stream)
                     if scope.compute_stream is not None
                     else contextlib.nullcontext()
                 )
-                with (
-                    torch.inference_mode(False),
-                    enter_device_context(self.device),
-                    with_error_suppressed(exception_active),
-                    stream_context,
-                ):
-                    pending_complete()
+                with torch.inference_mode(False), enter_device_context(self.device), stream_context:
+                    pipeline.drain(exception_active=exception_active)
+        except BaseException:
+            drain_failed = True
+            raise
         finally:
             try:
                 if not scope.capturing and scope.compute_stream is not None:
-                    with enter_device_context(self.device), with_error_suppressed(exception_active):
+                    with enter_device_context(self.device), with_error_suppressed(
+                        exception_active or drain_failed
+                    ):
                         if self._eager_done_event is None:
                             self._eager_done_event = torch.cuda.Event(enable_timing=False)
                         self._eager_done_event.record(scope.compute_stream)
@@ -580,12 +582,18 @@ class TableLoader:
         ids_int32: torch.Tensor,
         tag: int,
         *,
-        non_blocking: bool = False,
+        is_async: bool = False,
     ) -> Callable[[], None] | None:
         buffer = scope.buffers_by_key[(batch.layout_key, batch.batch_rows)]
         return stage_table_batch(
-            scope.mailbox, batch, buffer, ids_int32, tag,
-            self._num_operations_cache, capturing=scope.capturing, non_blocking=non_blocking,
+            scope.mailbox,
+            batch,
+            buffer,
+            ids_int32,
+            tag,
+            self._num_operations_cache,
+            capturing=scope.capturing,
+            is_async=is_async,
         )
 
     def _finish_batch(
@@ -594,13 +602,13 @@ class TableLoader:
         batch: TableBatch,
         ids_int32: torch.Tensor,
         tag: int,
-        pending_complete: Callable[[], None] | None,
+        pipeline: MailboxPipeline,
         *,
         copy_dense_output: bool,
     ) -> torch.Tensor:
-        if pending_complete is not None:
+        if not pipeline.is_empty:
             with torch.inference_mode(False), enter_device_context(self.device):
-                pending_complete()
+                pipeline.finish_next()
         else:
             self._stage_batch(scope, batch, ids_int32, tag)
         buffer = scope.buffers_by_key[(batch.layout_key, batch.batch_rows)]
@@ -624,8 +632,8 @@ class TableLoader:
         )
         assert batches
         scope = self._open_staged_scope(mailbox, batches, capturing=capturing)
+        pipeline = mailbox.open_pipeline()
         exception_active = False
-        pending: Callable[[], None] | None = None
         ids_by_total: dict[int, torch.Tensor] = {}
 
         def _get_ids(batch: TableBatch) -> torch.Tensor:
@@ -635,24 +643,32 @@ class TableLoader:
                 )
             return ids_int32
 
+        def _enqueue(index: int) -> None:
+            batch = batches[index]
+            pipeline.push(
+                self._stage_batch(scope, batch, _get_ids(batch), batch_tags[index], is_async=True)
+            )
+
         try:
             if batches[0].start_position > 0:
-                pending = self._stage_batch(
-                    scope, batches[0], _get_ids(batches[0]), batch_tags[0], non_blocking=True
-                )
+                _enqueue(0)
             batch_index = position = 0
             while position < len(targets):
                 if batch_index < len(batches) and batches[batch_index].start_position == position:
                     self._require_scope_stream(scope, "stream_rows()")
                     batch = batches[batch_index]
-                    complete, pending = pending, None
+                    has_next = batch_index + 1 < len(batches)
+                    if has_next and pipeline.can_pipeline:
+                        if pipeline.is_empty:
+                            _enqueue(batch_index)
+                        if not pipeline.is_empty:
+                            _enqueue(batch_index + 1)
                     materialized = self._finish_batch(
-                        scope, batch, _get_ids(batch), batch_tags[batch_index], complete,
+                        scope, batch, _get_ids(batch), batch_tags[batch_index], pipeline,
                         copy_dense_output=copy_dense_output,
                     )
-                    if batch_index + 1 < len(batches):
-                        nb, nt = batches[batch_index + 1], batch_tags[batch_index + 1]
-                        pending = self._stage_batch(scope, nb, _get_ids(nb), nt, non_blocking=True)
+                    if pipeline.is_empty and has_next:
+                        _enqueue(batch_index + 1)
                     yield from iter_batch_views(
                         materialized, len(batch.entries), batch.num_rows,
                         (*ids_shape, *batch.entries[0].row_shape),
@@ -668,7 +684,7 @@ class TableLoader:
             exception_active = True
             raise
         finally:
-            self._close_staged_scope(scope, pending, exception_active=exception_active)
+            self._close_staged_scope(scope, pipeline, exception_active=exception_active)
 
     def stream_rows(
         self,
@@ -733,45 +749,46 @@ class TableLoader:
             return
 
         scope: _StagedScope | None = None
-        pending: Callable[[], None] | None = None
+        pipeline: MailboxPipeline | None = None
         finalized = False
 
         def _finalize(exception_active: bool) -> None:
-            nonlocal pending, finalized
+            nonlocal finalized
             if finalized:
                 return
             finalized = True
-            complete, pending = pending, None
             try:
-                if scope is not None:
-                    self._close_staged_scope(scope, complete, exception_active=exception_active)
+                if scope is not None and pipeline is not None:
+                    self._close_staged_scope(scope, pipeline, exception_active=exception_active)
             finally:
                 self._release_active()
 
         try:
             batch = TableBatch(0, (entry,), num_rows, (entry.table_id,))
             tag = self._batch_tags.get((entry.table_id,), 0)
-            active_scope = scope = self._open_staged_scope(
-                require_open_mailbox(self._mailbox, "offload_tables"), (batch,), capturing=capturing
-            )
+            mailbox = require_open_mailbox(self._mailbox, "offload_tables")
+            active_pipeline = pipeline = mailbox.open_pipeline()
+            active_scope = scope = self._open_staged_scope(mailbox, (batch,), capturing=capturing)
             ids_int32 = prepare_ids_for_mailbox(
                 self.device, ids, entry.total_rows, capturing=capturing
             )
-            pending = self._stage_batch(active_scope, batch, ids_int32, tag, non_blocking=True)
+            active_pipeline.push(self._stage_batch(active_scope, batch, ids_int32, tag, is_async=True))
         except BaseException:
             _finalize(True)
             raise
 
         def _resolve() -> torch.Tensor:
-            nonlocal pending
+            exception_active = False
             try:
                 self._require_scope_stream(active_scope, "prefetch_rows() take_rows()")
-                complete, pending = pending, None
                 return self._finish_batch(
-                    active_scope, batch, ids_int32, tag, complete, copy_dense_output=True
+                    active_scope, batch, ids_int32, tag, active_pipeline, copy_dense_output=True
                 ).reshape(output_shape)
+            except BaseException:
+                exception_active = True
+                raise
             finally:
-                _finalize(sys.exc_info()[0] is not None)
+                _finalize(exception_active)
 
         with enter_prefetch_scope(
             _resolve, label="prefetch_rows()", take_label="take_rows()", on_finish=_finalize

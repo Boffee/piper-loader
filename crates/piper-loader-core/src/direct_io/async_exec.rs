@@ -26,21 +26,73 @@ const DIRECT_ASYNC_QUEUE_DEPTH: usize = 32;
 const DIRECT_ASYNC_MIN_COMPLETE: usize = 1;
 const BUFFERED_DIRECT_MAX_SPANS: usize = 8;
 
-/// Process-wide lazy `io_uring` ring for `DirectFileReader` (16 MiB registered buffer,
-/// `512 KiB × QD=32`, zero registered FDs).
-static SHARED_DIRECT_RING: OnceLock<Option<Mutex<PlatformAsyncReader>>> = OnceLock::new();
+/// Lazy 2-ring `PlatformAsyncReader` pool: slot 0 is primary, slot 1 opens only on concurrent
+/// contention so single-stream callers pay for at most one ring.
+struct LazyRingPair {
+    slots: [OnceLock<Option<Mutex<PlatformAsyncReader>>>; 2],
+}
 
-pub(super) fn get_shared_direct_ring() -> Option<&'static Mutex<PlatformAsyncReader>> {
-    SHARED_DIRECT_RING
-        .get_or_init(|| {
-            PlatformAsyncReader::try_new_dynamic(
-                DIRECT_ASYNC_OPERATION_BYTES,
-                DIRECT_ASYNC_QUEUE_DEPTH,
-                DIRECT_ASYNC_MIN_COMPLETE,
-            )
-            .map(Mutex::new)
-        })
-        .as_ref()
+impl LazyRingPair {
+    const fn new() -> Self {
+        Self {
+            slots: [OnceLock::new(), OnceLock::new()],
+        }
+    }
+
+    fn with_primary(primary: Option<PlatformAsyncReader>) -> Self {
+        let primary_slot = OnceLock::new();
+        let _ = primary_slot.set(primary.map(Mutex::new));
+        Self {
+            slots: [primary_slot, OnceLock::new()],
+        }
+    }
+
+    fn get_ring(
+        &self,
+        index: usize,
+        init: &impl Fn() -> Option<PlatformAsyncReader>,
+    ) -> Option<&Mutex<PlatformAsyncReader>> {
+        self.slots[index]
+            .get_or_init(|| init().map(Mutex::new))
+            .as_ref()
+    }
+
+    fn acquire(
+        &self,
+        serialize_primary: bool,
+        block_on_contention: bool,
+        init: impl Fn() -> Option<PlatformAsyncReader>,
+    ) -> Option<parking_lot::MutexGuard<'_, PlatformAsyncReader>> {
+        let primary = self.get_ring(0, &init)?;
+        if serialize_primary {
+            return Some(primary.lock());
+        }
+        if let Some(guard) = primary.try_lock() {
+            return Some(guard);
+        }
+        if let Some(guard) = self.get_ring(1, &init).and_then(Mutex::try_lock) {
+            return Some(guard);
+        }
+        block_on_contention.then(|| primary.lock())
+    }
+}
+
+/// Process-wide lazy 2-ring `io_uring` pool for `DirectFileReader` (16 MiB registered buffer
+/// per active ring, `512 KiB × QD=32`, zero registered FDs).
+static SHARED_DIRECT_RINGS: LazyRingPair = LazyRingPair::new();
+
+fn init_shared_direct_ring() -> Option<PlatformAsyncReader> {
+    PlatformAsyncReader::try_new_dynamic(
+        DIRECT_ASYNC_OPERATION_BYTES,
+        DIRECT_ASYNC_QUEUE_DEPTH,
+        DIRECT_ASYNC_MIN_COMPLETE,
+    )
+}
+
+pub(super) fn has_shared_direct_ring() -> bool {
+    SHARED_DIRECT_RINGS
+        .get_ring(0, &init_shared_direct_ring)
+        .is_some()
 }
 
 /// Execute one `ReadOperation` synchronously into `base_pointer` using `O_DIRECT` when active,
@@ -230,16 +282,48 @@ unsafe fn read_operations_via_pool<F: Borrow<OpenedShardFile> + Sync>(
     pool.run_parallel(num_operations, 1, run_one)
 }
 
-/// Run `operations` through `ring` when `operations.len() > 1` (blocking or best-effort
-/// `try_lock`), releasing the ring mutex before executing any `IoPool` fallback.
+/// Returns `true` when `operations` already saturates one `io_uring` ring (`>= QD`) and either
+/// spans multiple disjoint LBA extents (where concurrent rings thrash random NVMe streams, e.g.
+/// `4 x 4 MiB` MoE experts) or exceeds two rings' combined depth (`>= 2 * QD`). Contiguous
+/// `<= 16 MiB` blocks (even with 33 ops from non-4K-aligned safetensors offsets) and low-QD
+/// scattered batches (`< QD`, e.g. Small MoE) fan out across both lazy rings concurrently.
+pub(super) fn is_primary_ring_serialized(operations: &[ReadOperation]) -> bool {
+    if operations.len() < DIRECT_ASYNC_QUEUE_DEPTH {
+        return false;
+    }
+    if operations.len() >= DIRECT_ASYNC_QUEUE_DEPTH * 2 {
+        return true;
+    }
+    operations.windows(2).any(|pair| {
+        pair[0].file_index != pair[1].file_index
+            || pair[1].aligned_start
+                > pair[0]
+                    .aligned_start
+                    .saturating_add(pair[0].aligned_bytes as u64)
+                    .saturating_add(DIRECT_ASYNC_OPERATION_BYTES as u64)
+    })
+}
+
+/// Acquire a direct `io_uring` ring guard for `DirectFileReader`.
+pub(super) fn try_acquire_direct_ring(
+    operations: &[ReadOperation],
+) -> Option<parking_lot::MutexGuard<'static, PlatformAsyncReader>> {
+    SHARED_DIRECT_RINGS.acquire(
+        is_primary_ring_serialized(operations),
+        false,
+        init_shared_direct_ring,
+    )
+}
+
+/// Run `operations` through an already-acquired `ring_guard` (when `Some`), releasing the guard
+/// before executing any `IoPool` fallback.
 ///
 /// # Safety
 /// Every span in `spans` referenced by `operations` must lie within `destination`, and when
 /// `assume_disjoint` is `true` those destination ranges must also be pairwise disjoint.
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
-    ring: Option<&Mutex<PlatformAsyncReader>>,
-    blocking_lock: bool,
+pub(super) unsafe fn run_operations_with_guard<F: Borrow<OpenedShardFile> + Sync>(
+    ring_guard: Option<parking_lot::MutexGuard<'_, PlatformAsyncReader>>,
     files: &[F],
     file_index_base: usize,
     operations: &[ReadOperation],
@@ -250,21 +334,17 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
     if operations.is_empty() {
         return Ok(());
     }
-    if operations.len() > 1
-        && let Some(ring_mutex) = ring
-        && let Some(mut ring_guard) = if blocking_lock {
-            Some(ring_mutex.lock())
-        } else {
-            ring_mutex.try_lock()
+    if let Some(mut guard) = ring_guard {
+        if !assume_disjoint {
+            validate_disjoint_span_destinations(spans)?;
         }
-    {
         let outcome =
-            ring_guard.read_operations(files, file_index_base, operations, spans, destination)?;
-        drop(ring_guard);
+            guard.read_operations(files, file_index_base, operations, spans, destination)?;
+        drop(guard);
         return match outcome {
             AsyncBatchOutcome::Done => Ok(()),
             AsyncBatchOutcome::FallbackAll => {
-                // SAFETY: Caller upheld destination bounds (and disjointness if `assume_disjoint`).
+                // SAFETY: Caller upheld destination bounds (and disjointness validated above).
                 unsafe {
                     read_operations_via_pool(
                         files,
@@ -273,12 +353,12 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
                         None,
                         spans,
                         destination,
-                        assume_disjoint,
+                        true,
                     )
                 }
             }
             AsyncBatchOutcome::FallbackOperations(fallback) => {
-                // SAFETY: Caller upheld destination bounds (and disjointness if `assume_disjoint`).
+                // SAFETY: Caller upheld destination bounds (and disjointness validated above).
                 unsafe {
                     read_operations_via_pool(
                         files,
@@ -287,7 +367,7 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
                         Some(&fallback),
                         spans,
                         destination,
-                        assume_disjoint,
+                        true,
                     )
                 }
             }
@@ -344,23 +424,27 @@ impl PlatformAsyncReader {
 }
 
 /// High-QD async random-page reader for `RowStore`:
-/// - Linux: `io_uring` (QD 128, 2 MiB registered aligned buffer + registered FDs)
+/// - Linux: 1–2 lazy `io_uring` rings (QD 128, 2 MiB registered aligned buffer + registered FDs;
+///   ring 2 opens only on concurrent contention from pipelined 2-ring `TableLoader` workers)
 /// - Windows: `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` + IOCP (QD 128)
 /// - Fallback (1-op, buffered, restricted containers, other OS): shared `IoPool`
 pub(crate) struct AsyncPageReader {
-    inner: Option<Mutex<PlatformAsyncReader>>,
+    rings: LazyRingPair,
 }
 
 impl AsyncPageReader {
+    fn init_row_ring(files: &[OpenedShardFile]) -> Option<PlatformAsyncReader> {
+        PlatformAsyncReader::try_new(
+            files,
+            ROW_ASYNC_OPERATION_BYTES,
+            ROW_ASYNC_QUEUE_DEPTH,
+            ROW_ASYNC_MIN_COMPLETE,
+        )
+    }
+
     pub(crate) fn new(files: &[OpenedShardFile]) -> Self {
         Self {
-            inner: PlatformAsyncReader::try_new(
-                files,
-                ROW_ASYNC_OPERATION_BYTES,
-                ROW_ASYNC_QUEUE_DEPTH,
-                ROW_ASYNC_MIN_COMPLETE,
-            )
-            .map(Mutex::new),
+            rings: LazyRingPair::with_primary(Self::init_row_ring(files)),
         }
     }
 
@@ -375,19 +459,14 @@ impl AsyncPageReader {
             return Ok(());
         }
         validate_span_ranges(spans, destination.len())?;
+        let guard = (operations.len() > 1)
+            .then(|| {
+                self.rings
+                    .acquire(false, true, || Self::init_row_ring(files))
+            })
+            .flatten();
         // SAFETY: `validate_span_ranges` verified every span is in bounds of `destination`;
-        // `assume_disjoint = false` checks disjointness before any `IoPool` fallback runs.
-        unsafe {
-            run_operations(
-                self.inner.as_ref(),
-                true,
-                files,
-                0,
-                operations,
-                spans,
-                destination,
-                false,
-            )
-        }
+        // `assume_disjoint = false` checks disjointness before concurrent direct/pool writes.
+        unsafe { run_operations_with_guard(guard, files, 0, operations, spans, destination, false) }
     }
 }

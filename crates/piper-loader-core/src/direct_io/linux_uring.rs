@@ -126,7 +126,11 @@ impl PlatformAsyncReader {
         let total_bytes = queue_depth.checked_mul(slot_bytes)?;
         // Allocate `buffer` BEFORE `ring` so any unexpected unwind drops `ring` before `buffer`.
         let mut buffer = AlignedRegion::allocate(total_bytes).ok()?;
-        let ring = IoUring::new((queue_depth * 2) as u32).ok()?;
+        let ring = IoUring::builder()
+            .setup_coop_taskrun()
+            .build((queue_depth * 2) as u32)
+            .or_else(|_| IoUring::new((queue_depth * 2) as u32))
+            .ok()?;
         let iov = libc::iovec {
             iov_base: buffer.as_mut_pointer().cast(),
             iov_len: buffer.size_bytes(),

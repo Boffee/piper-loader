@@ -1320,6 +1320,25 @@ def test_prefetch_rows_fake_capture_and_oob_latch(tmp_path: Path) -> None:
             rt._raw.set_fake_capturing(False)
 
 
+def _assert_dual_ring_table_mailbox_guards(mb: object, tag: int, max_ent: int) -> None:
+    slab = torch.zeros((4, 16), dtype=torch.uint8)
+    ids4 = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    done_fn0 = mb.fetch_slabs((slab,), ids4, 4, tag, is_async=True)  # type: ignore[attr-defined]
+    done_fn1 = mb.fetch_slabs((slab,), ids4, 4, tag, is_async=True)  # type: ignore[attr-defined]
+    assert done_fn0 is not None and done_fn1 is not None and not mb.has_free_ring  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="already has a pending"):
+        mb.fetch_slabs((slab,), ids4, 4, tag)  # type: ignore[attr-defined]
+    done_fn0()
+    done_fn1()
+    assert mb.num_free_rings == mb.num_rings  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="already completed"):
+        done_fn0()
+    with pytest.raises(ValueError, match="max_entries"):
+        mb.fetch_slabs(  # type: ignore[attr-defined]
+            (slab,), torch.zeros((max_ent + 1,), dtype=torch.int32), max_ent + 1, tag, is_async=True
+        )
+
+
 def test_prefetch_rows_quantized_meta_odd_byte_oversized_and_mailbox_guards(tmp_path: Path) -> None:
     """`prefetch_rows` handles quantized int8, meta, odd-byte unpad, oversized >max_entries, and mailbox guards."""
     torch.manual_seed(603)
@@ -1382,17 +1401,7 @@ def test_prefetch_rows_quantized_meta_odd_byte_oversized_and_mailbox_guards(tmp_
         with prefetch_rows(ow_shell.odd, ow_loader, over_ids) as take_over:
             assert torch.equal(take_over(), odd_w[over_ids])
 
-        slab = torch.zeros((4, 16), dtype=torch.uint8)
-        tag = ow_loader._table_loader._batch_tags[(0,)]
-        done_fn = mb.fetch_slabs((slab,), torch.tensor([0, 1, 2, 3], dtype=torch.int32), 4, tag, non_blocking=True)
-        assert done_fn is not None
-        with pytest.raises(RuntimeError, match="already has a pending"):
-            mb.fetch_slabs((slab,), torch.tensor([0, 1, 2, 3], dtype=torch.int32), 4, tag)
-        done_fn()
-        with pytest.raises(RuntimeError, match="already completed"):
-            done_fn()
-        with pytest.raises(ValueError, match="max_entries"):
-            mb.fetch_slabs((slab,), torch.zeros((max_ent + 1,), dtype=torch.int32), max_ent + 1, tag, non_blocking=True)
+        _assert_dual_ring_table_mailbox_guards(mb, ow_loader._table_loader._batch_tags[(0,)], max_ent)
 
 
 @GPU

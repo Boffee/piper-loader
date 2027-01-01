@@ -764,3 +764,127 @@ fn row_store_plan_splits_oversized_and_avoids_4k_overlap_without_bridging_gaps()
     assert_eq!(ops[2].aligned_start, 28 * 1024);
     assert_eq!(spans.iter().map(|s| s.size_bytes).sum::<usize>(), 24 * 1024);
 }
+
+#[test]
+fn dual_ring_selection_serializes_high_qd_scattered_and_parallels_contiguous_or_low_qd() {
+    use super::async_exec::is_primary_ring_serialized;
+    use super::plan::ReadOperation;
+
+    let make_op = |file_index: u32, start: u64, len: usize| ReadOperation {
+        file_index,
+        aligned_start: start,
+        aligned_bytes: len,
+        needed_end: len,
+        span_start: 0,
+        span_end: 0,
+    };
+
+    // 1) Low-QD scattered (< 32 ops, e.g. Small MoE 8x512 KiB): fans out across both rings.
+    let small_moe: Vec<ReadOperation> = (0..16)
+        .map(|i| make_op(0, (i as u64) * 4 * 1024 * 1024, 512 * 1024))
+        .collect();
+    assert!(!is_primary_ring_serialized(&small_moe));
+
+    // 2) Contiguous 16 MiB unaligned block (33 ops, single extent): fans out across both rings.
+    let contiguous_16m: Vec<ReadOperation> = (0..33)
+        .map(|i| make_op(0, (i as u64) * 512 * 1024, 512 * 1024))
+        .collect();
+    assert!(!is_primary_ring_serialized(&contiguous_16m));
+
+    // 3) High-QD scattered (36 ops across 4 disjoint 4 MiB experts): serializes on primary ring.
+    let mut med_moe = Vec::new();
+    for expert in 0..4u64 {
+        let base = expert * 32 * 1024 * 1024;
+        for chunk in 0..9u64 {
+            med_moe.push(make_op(0, base + chunk * 512 * 1024, 512 * 1024));
+        }
+    }
+    assert!(is_primary_ring_serialized(&med_moe));
+
+    // 4) Giant contiguous batch (>= 64 ops): serializes on primary ring.
+    let giant: Vec<ReadOperation> = (0..64)
+        .map(|i| make_op(0, (i as u64) * 512 * 1024, 512 * 1024))
+        .collect();
+    assert!(is_primary_ring_serialized(&giant));
+}
+
+#[cfg_attr(miri, ignore = "requires OS O_DIRECT/io_uring file syscalls")]
+#[test]
+fn concurrent_direct_reader_and_async_page_reader_dual_ring_stress() {
+    use super::async_exec::AsyncPageReader;
+
+    let total_bytes = 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0usize..total_bytes)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8)
+        .collect();
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(temp.path(), &payload).unwrap();
+    let fp = Arc::new(FileFingerprint::from_path(temp.path()).unwrap());
+
+    // 1) Concurrent DirectFileReader scatter reads exercising both shared direct ring slots.
+    let reader = Arc::new(DirectFileReader::new(true));
+    std::thread::scope(|scope| {
+        for tid in 0..4usize {
+            let reader = Arc::clone(&reader);
+            let fp = Arc::clone(&fp);
+            let payload = &payload;
+            scope.spawn(move || {
+                let mut dst = vec![0u8; 1024 * 1024];
+                let base = (tid * 512 * 1024) + 128; // unaligned multi-op scatter
+                let read = ScatterRead {
+                    fingerprint: fp,
+                    layout: SliceLayout::Contiguous {
+                        offset: base as u64,
+                    },
+                    destination_offset: 0,
+                    size_bytes: dst.len(),
+                };
+                for _ in 0..4 {
+                    reader
+                        .read_scatter_into(&mut dst, std::slice::from_ref(&read))
+                        .unwrap();
+                    assert_eq!(dst.as_slice(), &payload[base..base + dst.len()]);
+                }
+            });
+        }
+    });
+
+    // 2) Concurrent AsyncPageReader reads exercising primary + lazy secondary RowStore rings.
+    let opened = OpenedShardFile::open((*fp).clone(), true, true).unwrap();
+    let files = [opened];
+    let page_reader = AsyncPageReader::new(&files);
+    std::thread::scope(|scope| {
+        for tid in 0..4usize {
+            let files = &files;
+            let page_reader = &page_reader;
+            let payload = &payload;
+            scope.spawn(move || {
+                let row_bytes = 4096usize;
+                let num_rows = 32usize;
+                let mut dst = vec![0u8; num_rows * row_bytes];
+                let mut spans: Vec<ReadSpan> = (0..num_rows)
+                    .map(|r| ReadSpan {
+                        file_index: 0,
+                        offset: ((tid * 64 + r * 3) * row_bytes + 512) as u64,
+                        destination_offset: r * row_bytes,
+                        size_bytes: row_bytes,
+                    })
+                    .collect();
+                let ops = plan_read_operations(&mut spans, PlanConfig::ROW_STORE).unwrap();
+                for _ in 0..4 {
+                    page_reader
+                        .read_operations(files, &ops, &spans, &mut dst)
+                        .unwrap();
+                    for span in &spans {
+                        let start = span.offset as usize;
+                        assert_eq!(
+                            &dst[span.destination_offset
+                                ..span.destination_offset + span.size_bytes],
+                            &payload[start..start + span.size_bytes]
+                        );
+                    }
+                }
+            });
+        }
+    });
+}

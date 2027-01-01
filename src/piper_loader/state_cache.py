@@ -362,7 +362,6 @@ class StateCache:
         mailbox = MailboxHandle(
             self.runtime,
             self.device,
-            num_slots=2,
             max_entries=self._max_active,
             max_slabs=1,
             max_slab_bytes=(stride_bytes,),
