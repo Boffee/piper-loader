@@ -280,12 +280,10 @@ impl PyHostStore {
         dict.set_item("pinned_reserved_bytes", stats.pinned_reserved_bytes)?;
         dict.set_item("pageable_used_bytes", stats.pageable_used_bytes)?;
         dict.set_item("pageable_reserved_bytes", stats.pageable_reserved_bytes)?;
-        dict.set_item("state_used_bytes", stats.state_used_bytes)?;
         dict.set_item("max_pinned_bytes", stats.max_pinned_bytes)?;
         dict.set_item("max_pageable_bytes", stats.max_pageable_bytes)?;
         dict.set_item("num_pinned_entries", stats.num_pinned_entries)?;
         dict.set_item("num_pageable_entries", stats.num_pageable_entries)?;
-        dict.set_item("num_state_entries", stats.num_state_entries)?;
         dict.set_item("pinned_hits", stats.pinned_hits)?;
         dict.set_item("pageable_hits", stats.pageable_hits)?;
         dict.set_item("disk_reads", stats.disk_reads)?;
@@ -305,9 +303,29 @@ pub(crate) struct PyHostStateMap {
 #[pymethods]
 impl PyHostStateMap {
     #[new]
-    fn new(store: &PyHostStore, max_entries: usize, entry_bytes: usize) -> PyResult<Self> {
-        let inner = HostStateMap::new(Arc::clone(&store.inner), max_entries, entry_bytes)
-            .map_err(to_python_error)?;
+    #[pyo3(signature = (
+        runtime,
+        max_entries,
+        entry_bytes,
+        max_pinned_bytes = None,
+        max_pageable_bytes = None
+    ))]
+    fn new(
+        runtime: Option<&PyGpuRuntime>,
+        max_entries: usize,
+        entry_bytes: usize,
+        max_pinned_bytes: Option<usize>,
+        max_pageable_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        let resolved_runtime = runtime.map(|rt| Arc::clone(&rt.inner));
+        let inner = HostStateMap::new(
+            resolved_runtime,
+            max_entries,
+            entry_bytes,
+            max_pinned_bytes,
+            max_pageable_bytes,
+        )
+        .map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -333,23 +351,38 @@ impl PyHostStateMap {
         self.inner.ram_bytes()
     }
 
+    #[getter]
+    fn pinned_ram_bytes(&self) -> usize {
+        self.inner.pinned_ram_bytes()
+    }
+
+    #[getter]
+    fn pageable_ram_bytes(&self) -> usize {
+        self.inner.pageable_ram_bytes()
+    }
+
     fn collect_live_ids(&self) -> Vec<usize> {
         self.inner.live_ids()
     }
 
-    fn set_pinned_reservation(&self, py: Python<'_>, num_entries: usize) {
+    fn reserve_pinned(&self, py: Python<'_>, num_entries: usize) {
         let map = Arc::clone(&self.inner);
-        py.detach(move || map.set_pinned_reservation(num_entries));
+        py.detach(move || map.reserve_pinned(num_entries));
     }
 
-    #[pyo3(signature = (ids, pointer, source_bytes, cooled = false))]
+    fn release_pinned(&self, py: Python<'_>) {
+        let map = Arc::clone(&self.inner);
+        py.detach(move || map.release_pinned());
+    }
+
+    #[pyo3(signature = (ids, pointer, source_bytes, pageable = false))]
     fn put_batch_pointer(
         &self,
         py: Python<'_>,
         ids: Vec<usize>,
         pointer: usize,
         source_bytes: usize,
-        cooled: bool,
+        pageable: bool,
     ) -> PyResult<Vec<usize>> {
         let entry_bytes = self.inner.entry_bytes();
         validate_state_batch(
@@ -363,7 +396,7 @@ impl PyHostStateMap {
         py.detach(move || -> Result<Vec<usize>, LoaderError> {
             // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
             let buffer = unsafe { slice_host(pointer, source_bytes) };
-            map.put_batch(&ids, buffer, cooled)
+            map.put_batch(&ids, buffer, pageable)
         })
         .map_err(to_python_error)
     }
@@ -395,11 +428,6 @@ impl PyHostStateMap {
     fn delete(&self, py: Python<'_>, ids: Vec<usize>) {
         let map = Arc::clone(&self.inner);
         py.detach(move || map.delete(&ids));
-    }
-
-    fn cool_all(&self, py: Python<'_>) {
-        let map = Arc::clone(&self.inner);
-        py.detach(move || map.cool_all());
     }
 
     fn clear(&self, py: Python<'_>) {

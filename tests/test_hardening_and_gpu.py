@@ -652,7 +652,15 @@ def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
     # MailboxHandle.close() enforces leak-over-UAF on synchronize_device failure and marks closed.
-    mb = MailboxHandle(host, torch.device("cpu"), num_slots=2, max_entries=4, max_slabs=1, max_slab_bytes=(256,))
+    mb = MailboxHandle(
+        host.runtime,
+        torch.device("cpu"),
+        store=host,
+        num_slots=2,
+        max_entries=4,
+        max_slabs=1,
+        max_slab_bytes=(256,),
+    )
     assert mb.is_open
     rt._raw.set_fake_fail_device_synchronize(True)
     try:

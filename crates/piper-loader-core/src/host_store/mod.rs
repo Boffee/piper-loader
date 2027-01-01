@@ -1,16 +1,17 @@
-//! Unified 3-tier Host Store (`HostStore`) for read-only weights and mutable runtime state:
+//! Unified 3-tier Host Store (`HostStore`) for read-only weights, plus standalone
+//! `MailboxStager` and `HostStateMap`:
 //!
 //! - **Layer 1 (`entry`, `ram_cache::chunk_arena`, `transfer_guard`, `DirectFileReader`):** Entry
 //!   descriptors & validators, page-aligned pinned/pageable chunk allocator (private to
 //!   `ram_cache`), H2D lease/sync guards, and direct scatter file reader.
-//! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine (3-bit decaying
-//!   frequency scoreboard on `RegisteredEntry` + O(1) LRU tiers + `EntryReadLease` refcounting
-//!   + non-discardable `EntryBacking::State`) with zero H2D DMA or file I/O under its mutex.
+//! - **Layer 2 (`ram_cache`):** Pure discardable read-only pinned/pageable RAM cache state machine
+//!   (3-bit decaying frequency scoreboard on `RegisteredEntry` + O(1) LRU tiers + `EntryReadLease`
+//!   refcounting) with zero H2D DMA or file I/O under its mutex.
 //! - **Layer 3 (`cpu_read`, `gpu_transfer`, `mailbox_stager`, `state_map`):** Compile-time
 //!   GPU-API-free CPU ranged reader (`read_ranges_gpu_api_free`), main-thread pinned batch
 //!   H2D and cold staging (`gpu_transfer`), bidirectional `HostMailbox` background worker
-//!   (`MailboxStager`), and mutable state-entry map (`HostStateMap`).
-//! - **Layer 4 (Public API below):** Entry/state lifecycle, budget/chunk control, ticket rings,
+//!   (`MailboxStager`), and standalone slab-pooled state store (`HostStateMap`).
+//! - **Layer 4 (Public API below):** Entry lifecycle, budget/chunk control, ticket rings,
 //!   and CPU/GPU transfer orchestration composing Layers 1–3.
 
 mod cpu_read;
@@ -49,12 +50,11 @@ use crate::gpu_ffi::GpuRuntime;
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
 use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 
-/// Unified 3-tier Host Store shared across models, `StateCache`s, and 1–4 local GPUs.
+/// Unified 3-tier Host Store for read-only weights shared across models and 1–4 local GPUs.
 ///
-/// - **Pinned RAM:** Portable pre-pinned chunks (mapped for zero-copy GPU reads/writes
+/// - **Pinned RAM:** Portable pre-pinned chunks (mapped for zero-copy GPU reads
 ///   on CUDA & ROCm/HIP) gated by decaying 3-bit frequency + LRU.
-/// - **Pageable RAM:** OS-managed pageable overflow chunks for both discardable weights
-///   and non-discardable runtime state.
+/// - **Pageable RAM:** OS-managed pageable overflow chunks for discardable weights.
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
     reader: Arc<DirectFileReader>,
@@ -182,49 +182,6 @@ impl HostStore {
         }
     }
 
-    pub(in crate::host_store) fn chunk_bytes(&self) -> usize {
-        self.cache.lock().chunk_bytes()
-    }
-
-    pub(in crate::host_store) fn allocate_state_slab_blocking(
-        &self,
-        slab_bytes: usize,
-        cooled: bool,
-        state_owner: u64,
-    ) -> Result<EntryId> {
-        self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
-            guard.allocate_state_slab(slab_bytes, cooled, state_owner, allow_new_pinned, true, &[])
-        })
-    }
-
-    pub(in crate::host_store) fn allocate_state_reservation_id(&self) -> u64 {
-        self.cache.lock().allocate_state_reservation_id()
-    }
-
-    pub(in crate::host_store) fn set_state_reservation(
-        &self,
-        reservation_id: u64,
-        min_unit_bytes: usize,
-        unit_bytes: usize,
-        total_bytes: usize,
-    ) {
-        self.cache.lock().set_state_reservation(
-            reservation_id,
-            min_unit_bytes,
-            unit_bytes,
-            total_bytes,
-        );
-        if min_unit_bytes > 0 && unit_bytes > 0 && total_bytes > 0 {
-            self.reserve_pinned_chunks(&[], true);
-        }
-    }
-
-    pub(in crate::host_store) fn clear_state_reservation(&self, reservation_id: u64) {
-        self.cache
-            .lock()
-            .set_state_reservation(reservation_id, 0, 0, 0);
-    }
-
     pub fn get_entry_bytes(&self, id: EntryId) -> Result<usize> {
         self.cache.lock().get_entry_bytes(id)
     }
@@ -313,9 +270,8 @@ impl HostStore {
     }
 
     /// Best-effort pre-reservation of pinned RAM chunks sized to pack unique registered `ids`
-    /// plus active `HostStateMap` reservations (clamped to `max_pinned_bytes` and growing on
-    /// top of active entries held by other models) so `MailboxStager` workers can cache misses
-    /// without invoking GPU pinning APIs.
+    /// (clamped to `max_pinned_bytes` and growing on top of active entries held by other models)
+    /// so `MailboxStager` workers can cache misses without invoking GPU pinning APIs.
     ///
     /// Pass `reset_limit = true` at step/load boundaries to retry after external memory pressure
     /// clears, or `false` on repeated eager misses to preserve any latched OS/driver pin limit.
@@ -382,9 +338,7 @@ impl HostStore {
         Ok(())
     }
 
-    /// Adjust pinned and pageable RAM ceilings, evicting idle discardable entries and
-    /// demoting state entries `pinned -> pageable` down to the new budgets (never dropping
-    /// live state entries).
+    /// Adjust pinned and pageable RAM ceilings, evicting idle entries down to the new budgets.
     pub fn set_budgets(&self, max_pinned_bytes: usize, max_pageable_bytes: usize) -> Result<()> {
         let (result, retired) = {
             let mut guard = self.cache.lock();
@@ -394,15 +348,10 @@ impl HostStore {
         };
         // Drop emptied chunks (pinned teardown) strictly outside `self.cache.lock()`.
         drop(retired);
-        result?;
-        if max_pinned_bytes > 0 && self.cache.lock().has_state_reservations() {
-            self.reserve_pinned_chunks(&[], true);
-        }
-        Ok(())
+        result
     }
 
-    /// Clear all idle discardable cached entries and trim empty chunks (live `State` entries
-    /// remain intact).
+    /// Clear all idle cached entries and trim empty chunks.
     pub fn clear_idle(&self) -> Result<()> {
         let (result, retired) = {
             let mut guard = self.cache.lock();

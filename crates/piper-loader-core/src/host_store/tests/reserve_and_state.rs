@@ -477,70 +477,24 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
 }
 
 #[test]
-fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
+fn host_state_map_pinned_release_promote_and_cpu_only_pageable() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = Arc::new(
-        HostStore::new(
-            gpu,
-            HostStoreConfig {
-                max_pinned_bytes: 8192,
-                max_pageable_bytes: 8192,
-                chunk_bytes: 4096,
-                direct_io: false,
-            },
-        )
-        .unwrap(),
-    );
-
-    // Direct registration of EntryBacking::State is rejected; state entries are owned by HostStateMap.
-    assert!(
-        store
-            .register_entry(EntryBacking::State { nbytes: 4096 })
-            .is_err()
-    );
-
-    let state_map = HostStateMap::new(Arc::clone(&store), 2, 4096).unwrap();
+    let rt: Arc<dyn GpuRuntime> = gpu.clone();
+    let state_map = HostStateMap::new(Some(rt), 2, 4096, Some(8192), Some(8192)).unwrap();
     let s1_data = vec![0xA1u8; 4096];
     let s2_data = vec![0xB2u8; 4096];
     state_map.put_bytes(0, &s1_data, false).unwrap();
     state_map.put_bytes(1, &s2_data, false).unwrap();
-    assert_eq!(store.stats().num_state_entries, 2);
-    assert_eq!(store.stats().state_used_bytes, 8192);
-    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(state_map.num_entries(), 2);
+    assert_eq!(state_map.ram_bytes(), 8192);
+    assert_eq!(state_map.pinned_ram_bytes(), 8192);
+    assert_eq!(state_map.pageable_ram_bytes(), 0);
 
-    // Cool state entries (simulating `StateCache.unload(preserve=True)`) and stream active
-    // diffusion weights -> state demotes pinned -> pageable with zero data loss!
-    state_map.cool_all();
-    let w1 = store
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 4096])))
-        .unwrap();
-    let w2 = store
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; 4096])))
-        .unwrap();
-    let w3 = store
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0x33u8; 4096])))
-        .unwrap();
-    let mut dst = vec![0u8; 4096];
-    transfer_into(&store, w1, &mut dst, StreamHandle(1), None).unwrap();
-    transfer_into(&store, w2, &mut dst, StreamHandle(1), None).unwrap();
-    assert_eq!(store.stats().num_pinned_entries, 2);
-    assert_eq!(store.stats().num_pageable_entries, 2);
-    assert_eq!(store.stats().num_state_entries, 2);
-    assert_eq!(store.stats().demotions, 2);
-
-    // Streaming a 3rd hot weight MUST NOT drop state from pageable!
-    for _ in 0..4 {
-        transfer_into(&store, w3, &mut dst, StreamHandle(1), None).unwrap();
-    }
-    assert_eq!(store.stats().num_state_entries, 2);
-
-    // `clear_idle()` and `set_budgets(0, 0)` MUST NEVER drop live state!
-    store.clear_idle().unwrap();
-    assert_eq!(store.stats().num_state_entries, 2);
-    assert_eq!(store.stats().state_used_bytes, 8192);
-
-    store.set_budgets(0, 0).unwrap();
-    assert_eq!(store.stats().num_state_entries, 2);
+    // `release_pinned()` spills preserved state to pageable RAM and unpins all pinned slabs!
+    state_map.release_pinned();
+    assert_eq!(state_map.pinned_ram_bytes(), 0);
+    assert_eq!(state_map.pageable_ram_bytes(), 8192);
+    assert_eq!(gpu.stats().registered_regions, 0);
 
     let mut out1 = vec![0u8; 4096];
     let mut out2 = vec![0u8; 4096];
@@ -549,118 +503,68 @@ fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
     assert_eq!(out1, s1_data);
     assert_eq!(out2, s2_data);
 
-    // Overwrite in place and delete cleanly.
+    // `reserve_pinned(2)` promotes preserved pageable entries back into pinned slabs!
+    state_map.reserve_pinned(2);
+    assert_eq!(state_map.pinned_ram_bytes(), 8192);
+    assert_eq!(state_map.pageable_ram_bytes(), 0);
+    assert!(state_map.read_bytes_into(0, &mut out1).unwrap());
+    assert!(state_map.read_bytes_into(1, &mut out2).unwrap());
+    assert_eq!(out1, s1_data);
+    assert_eq!(out2, s2_data);
+
+    // Overwrite in place and delete cleanly (while reserved, pinned slab stays warm; release frees it).
     let s1_new = vec![0xF9u8; 4096];
     state_map.put_bytes(0, &s1_new, false).unwrap();
     assert!(state_map.read_bytes_into(0, &mut out1).unwrap());
     assert_eq!(out1, s1_new);
     state_map.delete(&[0, 1]);
-    assert_eq!(store.stats().num_state_entries, 0);
-    assert_eq!(store.stats().state_used_bytes, 0);
+    assert_eq!(state_map.num_entries(), 0);
+    assert_eq!(state_map.ram_bytes(), 0);
+    assert_eq!(state_map.pinned_ram_bytes(), 8192);
+    state_map.release_pinned();
+    assert_eq!(state_map.pinned_ram_bytes(), 0);
+    assert_eq!(gpu.stats().registered_regions, 0);
+
+    // CPU-only (`runtime = None`) works cleanly using pageable slabs without any GPU driver!
+    let cpu_map = HostStateMap::new(None, 2, 4096, None, None).unwrap();
+    cpu_map.put_bytes(0, &s1_data, false).unwrap();
+    assert_eq!(cpu_map.pinned_ram_bytes(), 0);
+    assert_eq!(cpu_map.pageable_ram_bytes(), 4096);
+    assert!(cpu_map.read_bytes_into(0, &mut out1).unwrap());
+    assert_eq!(out1, s1_data);
+    cpu_map.clear();
+    assert_eq!(cpu_map.pageable_ram_bytes(), 0);
 }
 
 #[test]
-fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity() {
+fn host_state_map_zero_pageable_keeps_pinned_on_release_and_errors_at_capacity() {
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = Arc::new(
-        HostStore::new(
-            gpu,
-            HostStoreConfig {
-                max_pinned_bytes: 8192,
-                max_pageable_bytes: 0, // Linux default!
-                chunk_bytes: 4096,
-                direct_io: false,
-            },
-        )
-        .unwrap(),
-    );
+    let rt: Arc<dyn GpuRuntime> = gpu.clone();
+    let state_map = HostStateMap::new(Some(rt), 3, 4096, Some(8192), Some(0)).unwrap();
 
-    // Fill pinned RAM with hot weights (freq = 7).
-    let w1 = store
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 4096])))
-        .unwrap();
-    let w2 = store
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; 4096])))
-        .unwrap();
-    let mut dst = vec![0u8; 4096];
-    for _ in 0..8 {
-        transfer_into(&store, w1, &mut dst, StreamHandle(1), None).unwrap();
-        transfer_into(&store, w2, &mut dst, StreamHandle(1), None).unwrap();
-    }
-    assert_eq!(store.stats().num_pinned_entries, 2);
-
-    // Mandatory state insertion (Pass 2) displaces even hot discardable weights!
-    let state_map = HostStateMap::new(Arc::clone(&store), 3, 4096).unwrap();
     state_map.put_bytes(0, &vec![0xA0u8; 4096], false).unwrap();
     state_map.put_bytes(1, &vec![0xB0u8; 4096], true).unwrap();
-    assert_eq!(store.stats().num_state_entries, 2);
-    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(state_map.num_entries(), 2);
+    assert_eq!(state_map.pinned_ram_bytes(), 8192);
+    assert_eq!(state_map.pageable_ram_bytes(), 0);
 
-    // Now total RAM is 100% live state: a 3rd state entry returns LoaderError::Capacity
-    // while leaving entries 0 and 1 intact!
+    // 3rd entry exceeds strict (8 KiB pinned, 0 pageable) budget -> Capacity error, data intact!
     let err = state_map
         .put_bytes(2, &vec![0xC0u8; 4096], false)
         .unwrap_err();
     assert!(matches!(err, LoaderError::Capacity(_)));
 
-    // Weights and `reserve_pinned_for` MUST NOT drop cooled state when max_pageable_bytes == 0!
-    state_map.cool_all();
-    let big = store
-        .register_entry(EntryBacking::Memory(Arc::new(vec![0x99u8; 8192])))
-        .unwrap();
-    store.reserve_pinned_for(&[big], true);
-    transfer_into(&store, w1, &mut dst, StreamHandle(1), None).unwrap();
-    assert_eq!(store.stats().num_state_entries, 2);
+    // `release_pinned()` with `max_pageable_bytes == 0` MUST NEVER drop live pinned entries!
+    state_map.release_pinned();
+    assert_eq!(state_map.num_entries(), 2);
+    assert_eq!(state_map.pinned_ram_bytes(), 8192);
     let mut check = vec![0u8; 4096];
     assert!(state_map.read_bytes_into(0, &mut check).unwrap());
     assert_eq!(check, vec![0xA0u8; 4096]);
     assert!(state_map.read_bytes_into(1, &mut check).unwrap());
     assert_eq!(check, vec![0xB0u8; 4096]);
-}
-
-#[test]
-fn reserve_pinned_with_cooled_live_state_and_mixed_weights_does_not_livelock() {
-    const SZ: usize = 4096;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let gpu = Arc::new(FakeGpuRuntime::new());
-        let store = Arc::new(
-            HostStore::new(
-                gpu,
-                HostStoreConfig {
-                    max_pinned_bytes: 4 * SZ,
-                    max_pageable_bytes: SZ,
-                    chunk_bytes: SZ,
-                    direct_io: false,
-                },
-            )
-            .unwrap(),
-        );
-        let state_map = HostStateMap::new(Arc::clone(&store), 3, SZ).unwrap();
-        state_map.put_bytes(0, &vec![0x11; SZ], true).unwrap();
-        state_map.put_bytes(1, &vec![0x22; SZ], true).unwrap();
-        state_map.put_bytes(2, &vec![0x33; SZ], true).unwrap();
-        let w_big = store
-            .register_entry(EntryBacking::Memory(Arc::new(vec![0xAA; 3 * SZ])))
-            .unwrap();
-        let w_small = store
-            .register_entry(EntryBacking::Memory(Arc::new(vec![0xBB; SZ])))
-            .unwrap();
-
-        store.reserve_pinned_for(&[w_big, w_small], true);
-
-        let mut buf = vec![0u8; SZ];
-        for (idx, byte) in [(0, 0x11), (1, 0x22), (2, 0x33)] {
-            assert!(state_map.read_bytes_into(idx, &mut buf).unwrap());
-            assert_eq!(buf, vec![byte; SZ]);
-        }
-        let _ = tx.send(());
-    });
-    assert!(
-        rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
-        "reserve_pinned_for livelocked with cooled live state and mixed weight sizes"
-    );
-    handle.join().unwrap();
+    drop(state_map);
+    assert_eq!(gpu.stats().registered_regions, 0);
 }
 
 #[test]
@@ -716,12 +620,8 @@ fn reserve_pinned_does_not_thrash_smaller_slab_when_target_still_cannot_fit() {
 fn host_state_map_rejects_out_of_range_max_entries() {
     use crate::host_store::HostStateMap;
 
-    let store = Arc::new(
-        HostStore::new(Arc::new(FakeGpuRuntime::new()), HostStoreConfig::default())
-            .expect("HostStore"),
-    );
     for bad in [0usize, (i32::MAX as usize) + 1] {
-        let err = match HostStateMap::new(Arc::clone(&store), bad, 64) {
+        let err = match HostStateMap::new(None, bad, 64, None, None) {
             Ok(_) => panic!("max_entries={bad} should be rejected"),
             Err(err) => err,
         };
@@ -730,7 +630,7 @@ fn host_state_map_rejects_out_of_range_max_entries() {
             "expected InvalidArgument for max_entries={bad}, got {err:?}"
         );
     }
-    let bad_bytes = HostStateMap::new(Arc::clone(&store), 4, (isize::MAX as usize) + 1);
+    let bad_bytes = HostStateMap::new(None, 4, (isize::MAX as usize) + 1, None, None);
     assert!(matches!(bad_bytes, Err(LoaderError::InvalidArgument(_))));
 }
 
@@ -740,19 +640,8 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
 
     // 1. Duplicate new IDs & duplicate overwrites in one `put_batch`, plus partial OOM rollback.
     let gpu = Arc::new(FakeGpuRuntime::new());
-    let store = Arc::new(
-        HostStore::new(
-            gpu,
-            HostStoreConfig {
-                max_pinned_bytes: 8192,
-                max_pageable_bytes: 0,
-                chunk_bytes: 4096,
-                direct_io: false,
-            },
-        )
-        .unwrap(),
-    );
-    let map = HostStateMap::new(Arc::clone(&store), 4, 4096).unwrap();
+    let rt: Arc<dyn GpuRuntime> = gpu.clone();
+    let map = HostStateMap::new(Some(rt), 4, 4096, Some(8192), Some(0)).unwrap();
 
     // Duplicate new ID `1` in one batch: last write wins, counts as 1 entry.
     let mut dup_data = vec![0xAAu8; 4096];
@@ -760,8 +649,8 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
     let inserted = map.put_batch(&[1, 1], &dup_data, false).unwrap();
     assert_eq!(inserted, vec![1]);
     assert_eq!(map.num_entries(), 1);
-    assert_eq!(store.stats().num_state_entries, 1);
-    assert_eq!(store.stats().state_used_bytes, 4096);
+    assert_eq!(map.ram_bytes(), 4096);
+    assert_eq!(map.pinned_ram_bytes(), 4096);
     let mut check = vec![0u8; 4096];
     assert!(map.read_bytes_into(1, &mut check).unwrap());
     assert_eq!(check, vec![0xBBu8; 4096]);
@@ -772,35 +661,98 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
     let err = map.put_batch(&[2, 3], &two_new, false).unwrap_err();
     assert!(matches!(err, LoaderError::Capacity(_)));
     assert_eq!(map.num_entries(), 1);
-    assert_eq!(store.stats().num_state_entries, 1);
-    assert_eq!(store.stats().state_used_bytes, 4096);
-    assert_eq!(store.stats().pinned_used_bytes, 4096);
+    assert_eq!(map.ram_bytes(), 4096);
+    assert_eq!(map.pinned_ram_bytes(), 4096);
     assert!(map.read_bytes_into(1, &mut check).unwrap());
     assert_eq!(check, vec![0xBBu8; 4096]);
     assert!(!map.read_bytes_into(2, &mut check).unwrap());
     assert!(!map.read_bytes_into(3, &mut check).unwrap());
 
-    // 2. Small `max_pinned_bytes` (< 1 MiB TARGET_STATE_SLAB_BYTES) with default 256 MiB
-    //    `chunk_bytes` must still pre-reserve up to `max_pinned_bytes` (including after shrink).
-    let store_small = Arc::new(
-        HostStore::new(
-            Arc::new(FakeGpuRuntime::new()),
-            HostStoreConfig {
-                max_pinned_bytes: 512 * 1024,
-                max_pageable_bytes: 0,
-                chunk_bytes: 256 * 1024 * 1024,
-                direct_io: false,
-            },
-        )
-        .unwrap(),
-    );
-    let map_small = HostStateMap::new(Arc::clone(&store_small), 16, 64 * 1024).unwrap();
-    map_small.set_pinned_reservation(16);
+    // 2. Small `max_pinned_bytes` (< 2 MiB TARGET_STATE_SLAB_BYTES) clamps cleanly.
+    let rt2: Arc<dyn GpuRuntime> = Arc::new(FakeGpuRuntime::new());
+    let map_small = HostStateMap::new(Some(rt2), 16, 64 * 1024, Some(512 * 1024), Some(0)).unwrap();
+    map_small.reserve_pinned(16);
     assert_eq!(
-        store_small.stats().pinned_reserved_bytes,
+        map_small.pinned_ram_bytes(),
         512 * 1024,
-        "reservation must clamp slab unit to max_pinned_bytes when chunk_bytes > max_pinned_bytes"
+        "reservation must clamp pinned slabs cleanly to max_pinned_bytes"
     );
-    store_small.set_budgets(256 * 1024, 0).unwrap();
-    assert_eq!(store_small.stats().pinned_reserved_bytes, 256 * 1024);
+    map_small.reserve_pinned(0);
+    assert_eq!(map_small.pinned_ram_bytes(), 0);
+
+    // 3. Same-tier compaction with an empty slab preceding multiple sparse live slabs must
+    //    terminate in O(slabs) steps and pack live entries without ping-ponging into empty slabs.
+    let map_compact = HostStateMap::new(None, 8, 2048, Some(0), Some(16 * 1024)).unwrap();
+    // 3 separate 2-slot slabs: [0, 1], [2, 3], [4, 5].
+    for pair in [[0, 1], [2, 3], [4, 5]] {
+        let mut payload = vec![0u8; 4096];
+        payload[..2048].fill(pair[0] as u8 + 1);
+        payload[2048..].fill(pair[1] as u8 + 1);
+        map_compact.put_batch(&pair, &payload, true).unwrap();
+    }
+    // Empty slab 0 completely and leave 1 entry each in slabs 1 and 2, then delete in one call.
+    map_compact.delete(&[0, 1, 2, 4]);
+    assert_eq!(map_compact.num_entries(), 2);
+    assert_eq!(map_compact.num_live_slabs(), 1);
+    assert_eq!(map_compact.pageable_ram_bytes(), 4096);
+    let mut out = vec![0u8; 4096];
+    assert_eq!(
+        map_compact.read_batch_into(&[3, 5], &mut out).unwrap(),
+        vec![true, true]
+    );
+    assert_eq!(&out[..2048], &[4u8; 2048]);
+    assert_eq!(&out[2048..], &[6u8; 2048]);
+}
+
+#[test]
+fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete() {
+    use crate::host_store::HostStateMap;
+
+    // 1. Sub-page entries inserted one at a time must utilize the full OS-page-rounded slab
+    //    capacity (64 slots of 64B inside one 4 KiB pinned slab) instead of wasting 63 slots.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu.clone();
+    let map = HostStateMap::new(Some(rt), 64, 64, Some(4096), Some(0)).unwrap();
+    for i in 0..64usize {
+        map.put_bytes(i, &[(i as u8).wrapping_add(1); 64], false)
+            .unwrap();
+    }
+    assert_eq!(map.num_entries(), 64);
+    assert_eq!(map.num_live_slabs(), 1);
+    assert_eq!(map.pinned_ram_bytes(), 4096);
+    let mut check = vec![0u8; 64];
+    for i in 0..64usize {
+        assert!(map.read_bytes_into(i, &mut check).unwrap());
+        assert_eq!(check, vec![(i as u8).wrapping_add(1); 64]);
+    }
+    map.clear();
+    assert_eq!(gpu.stats().registered_regions, 0);
+
+    // 2. Deleting an entry on a leased slab must NOT return its slot to `freed` until all leases
+    //    on that slab drop to zero (preventing overlapping D2H reuse during an active read lease).
+    let map_leased = HostStateMap::new(None, 4, 4096, Some(0), Some(8192)).unwrap();
+    map_leased.put_bytes(0, &[0x11u8; 4096], true).unwrap();
+    let slab_idx = map_leased.acquire_first_slab_lease_for_test().unwrap() as usize;
+    map_leased.delete(&[0]);
+    assert_eq!(map_leased.num_entries(), 0);
+    {
+        let inner = map_leased.lock_inner();
+        let slab = inner.slabs[slab_idx].as_ref().expect("leased slab kept");
+        assert_eq!(
+            slab.free_count(),
+            0,
+            "deleted slot must stay unavailable while slab has active_leases > 0"
+        );
+    }
+    {
+        let mut inner = map_leased.lock_inner();
+        let slab = inner.slabs[slab_idx].as_mut().expect("leased slab kept");
+        slab.release_lease();
+        assert_eq!(
+            slab.free_count(),
+            1,
+            "deferred free slot must recycle once active_leases drops to 0"
+        );
+    }
+    map_leased.clear();
 }

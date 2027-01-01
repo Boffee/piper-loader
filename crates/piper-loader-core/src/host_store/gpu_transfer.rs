@@ -504,12 +504,6 @@ impl HostStore {
                 };
             }
         }
-        if registered.is_state() {
-            return Err(LoaderError::State(format!(
-                "state EntryId {} is missing from RAM cache",
-                target.id.0
-            )));
-        }
         if !self
             .cache
             .lock()

@@ -1,23 +1,23 @@
 //! Zero-GPU-API `ExclusiveState` exchange staging, abort, and post-done commit for
 //! [`super::run_worker_loop`].
+//!
+//! Operates directly on [`HostStateMap`]'s owned pinned/pageable slabs under a single lock
+//! (`HostStateMap::inner`) with zero dependency on `HostStore::RamCache`.
 
 use std::sync::Arc;
 
 use super::super::wire::BounceRegion;
 use super::{ActiveExchange, RequestContext, SharedState};
 use crate::error::{LoaderError, Result};
-use crate::host_store::ram_cache::{EntryReadLease, MailboxReadHit, RamCache, RamTier};
-use crate::host_store::state_map::{
-    HostStateMap, SlabWriter, SlotLocation, StateMapInner, StateSlab, allocate_halving_slots,
-};
-use crate::host_store::{EntryId, HostStore};
+use crate::host_store::state_map::{HostStateMap, SlotLocation, StateMapInner, StateSlab};
 
 /// Per-exchange state carried between stage and commit/abort (reused across loop iterations).
 #[derive(Default)]
 pub(super) struct PendingStateExchange {
     state_map: Option<Arc<HostStateMap>>,
-    promoted_ids: Vec<usize>,
-    direct_evicts: Vec<(usize, SlotLocation)>,
+    leased_slabs: Vec<(u32, u64)>,
+    promoted_entries: Vec<(usize, SlotLocation, u64)>,
+    direct_evicts: Vec<(usize, SlotLocation, u64)>,
     bounce_evicts: Vec<(usize, usize)>,
 }
 
@@ -32,29 +32,21 @@ impl PendingStateExchange {
 
     fn clear(&mut self) {
         self.state_map = None;
-        self.promoted_ids.clear();
+        self.leased_slabs.clear();
+        self.promoted_entries.clear();
         self.direct_evicts.clear();
         self.bounce_evicts.clear();
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct SlabScratch {
-    hit: Option<MailboxReadHit>,
-    fetch_count: u32,
-    leased: bool,
 }
 
 /// Reusable worker-thread scratch buffers so steady-state `ExclusiveState` exchanges perform
 /// zero heap allocations.
 #[derive(Default)]
 pub(super) struct StateExchangeScratch {
-    slabs: Vec<SlabScratch>,
-    dirty: Vec<usize>,
-    protect_ids: Vec<EntryId>,
+    leased: Vec<bool>,
     promoted_flags: Vec<u8>,
     host_copies: Vec<(*const u8, *mut u8)>,
-    zero_fills: Vec<*mut u8>,
+    zero_fill: Option<*mut u8>,
 }
 
 impl StateExchangeScratch {
@@ -63,37 +55,27 @@ impl StateExchangeScratch {
     }
 
     fn reset(&mut self, num_slabs: usize) {
-        for idx in self.dirty.drain(..) {
-            if let Some(slot) = self.slabs.get_mut(idx) {
-                *slot = SlabScratch::default();
-            }
-        }
-        if self.slabs.len() < num_slabs {
-            self.slabs.resize(num_slabs, SlabScratch::default());
-        }
-        self.protect_ids.clear();
+        self.leased.clear();
+        self.leased.resize(num_slabs, false);
         self.host_copies.clear();
-        self.zero_fills.clear();
+        self.zero_fill = None;
     }
 
-    fn lease_slab<'a>(
+    fn lease_slab(
         &mut self,
-        store: &'a HostStore,
-        guard: &mut RamCache,
-        leases: &mut Vec<EntryReadLease<'a>>,
+        inner: &mut StateMapInner,
+        leased_slabs: &mut Vec<(u32, u64)>,
         slab_idx: usize,
-        entry_id: EntryId,
-    ) {
-        if slab_idx >= self.slabs.len() {
-            self.slabs.resize(slab_idx + 1, SlabScratch::default());
+    ) -> u64 {
+        let slab = inner.slabs[slab_idx].as_mut().expect("live slab");
+        let slab_id = slab.id;
+        if !self.leased[slab_idx] {
+            self.leased[slab_idx] = true;
+            leased_slabs.reserve(1);
+            slab.acquire_lease();
+            leased_slabs.push((slab_idx as u32, slab_id));
         }
-        if !self.slabs[slab_idx].leased {
-            self.slabs[slab_idx].leased = true;
-            self.dirty.push(slab_idx);
-            self.protect_ids.push(entry_id);
-            leases.reserve(1);
-            leases.push(EntryReadLease::acquire(store.cache(), guard, entry_id));
-        }
+        slab_id
     }
 }
 
@@ -114,41 +96,15 @@ fn next_bounce_slot(
     Ok((idx, host_ptr, dev_ptr))
 }
 
-fn stage_fetches_locked<'a>(
-    context: &RequestContext<'a, '_>,
-    state_map: &HostStateMap,
-    inner: &StateMapInner,
-    guard: &mut RamCache,
-    active: &mut ActiveExchange<'a>,
+fn stage_fetches_locked(
+    context: &RequestContext<'_, '_>,
+    entry_bytes: usize,
+    inner: &mut StateMapInner,
+    active: &mut ActiveExchange<'_>,
     scratch: &mut StateExchangeScratch,
 ) -> Result<()> {
-    let entry_bytes = state_map.entry_bytes;
-    // Resolve each fetched slab once and acquire ONE `EntryReadLease` per slab. Record actual
-    // fetched bytes BEFORE `lookup_mailbox_read` so cooled pageable slabs promote on reload.
-    for &slab_idx in &scratch.dirty {
-        let slab = inner.slabs[slab_idx].as_ref().expect("live slab");
-        let fetched_bytes = (scratch.slabs[slab_idx].fetch_count as usize)
-            .saturating_mul(entry_bytes)
-            .min(slab.slab_bytes);
-        guard.record_access(slab.entry_id, fetched_bytes);
-        let Some(hit) = guard.lookup_mailbox_read(
-            slab.entry_id,
-            slab.slab_bytes,
-            &scratch.protect_ids,
-            false,
-            false,
-        )?
-        else {
-            return Err(LoaderError::State(format!(
-                "ExclusiveState slab EntryId {} missing from HostStore RAM",
-                slab.entry_id.0
-            )));
-        };
-        active.acquire_entry_lease(&context.shared.store, guard, slab.entry_id);
-        scratch.slabs[slab_idx].hit = Some(hit);
-    }
-
-    let (mut bounce_cursor, mut pinned_hits, mut pageable_hits) = (0usize, 0u64, 0u64);
+    let mut bounce_cursor = 0usize;
+    let mut zero_slot_dev_ptr: Option<u64> = None;
     for (position, &raw_id) in context.fetch_entries.iter().enumerate() {
         if raw_id < 0 {
             context.slot.write_source_pointer(0, position, 0);
@@ -157,156 +113,112 @@ fn stage_fetches_locked<'a>(
         let entry_index = raw_id as usize;
         let loc = inner.locations[entry_index];
         if loc.is_empty() {
+            // Share one read-only zero-filled bounce slot across all empty fetches in this exchange.
+            let dev_ptr = match zero_slot_dev_ptr {
+                Some(ptr) => ptr,
+                None => {
+                    let (_, dst_ptr, ptr) = next_bounce_slot(
+                        &context.shared.bounce_fetch,
+                        &mut bounce_cursor,
+                        entry_bytes,
+                        "bounce stride",
+                    )?;
+                    scratch.zero_fill = Some(dst_ptr);
+                    zero_slot_dev_ptr = Some(ptr);
+                    ptr
+                }
+            };
+            context.slot.write_source_pointer(0, position, dev_ptr);
+            continue;
+        }
+        let slab_idx = loc.slab_index as usize;
+        let slab_id = scratch.lease_slab(inner, &mut active.state.leased_slabs, slab_idx);
+        if scratch.promoted_flags[position] != 0 {
+            active
+                .state
+                .promoted_entries
+                .push((entry_index, loc, slab_id));
+        }
+        let slab = inner.slabs[slab_idx].as_ref().expect("live slab");
+        let offset = (loc.slot_index as usize) * entry_bytes;
+        if let Some(device_pointer) = slab.mapped_device_pointer() {
+            context
+                .slot
+                .write_source_pointer(0, position, device_pointer + offset as u64);
+        } else {
             let (_, dst_ptr, dev_ptr) = next_bounce_slot(
                 &context.shared.bounce_fetch,
                 &mut bounce_cursor,
                 entry_bytes,
                 "bounce stride",
             )?;
-            scratch.zero_fills.push(dst_ptr);
+            // SAFETY: `slab` is protected by `active_leases > 0` until `done_sequence`
+            // and `offset + entry_bytes <= slab.allocated_bytes()`.
+            scratch
+                .host_copies
+                .push((unsafe { slab.get_pointer().add(offset) }, dst_ptr));
             context.slot.write_source_pointer(0, position, dev_ptr);
-            continue;
         }
-        if scratch.promoted_flags[position] != 0 {
-            active.state.promoted_ids.push(entry_index);
-        }
-        let offset = (loc.slot_index as usize) * entry_bytes;
-        match scratch.slabs[loc.slab_index as usize]
-            .hit
-            .expect("resolved slab")
-        {
-            MailboxReadHit::MappedPinned { device_pointer } => {
-                context
-                    .slot
-                    .write_source_pointer(0, position, device_pointer + offset as u64);
-                pinned_hits += 1;
-            }
-            MailboxReadHit::HostCopy { host_pointer, tier } => {
-                let (_, dst_ptr, dev_ptr) = next_bounce_slot(
-                    &context.shared.bounce_fetch,
-                    &mut bounce_cursor,
-                    entry_bytes,
-                    "bounce stride",
-                )?;
-                // SAFETY: `host_pointer` is protected by `active.read_leases` for `slab_bytes`.
-                scratch
-                    .host_copies
-                    .push((unsafe { host_pointer.add(offset) }, dst_ptr));
-                context.slot.write_source_pointer(0, position, dev_ptr);
-                match tier {
-                    RamTier::Pinned => pinned_hits += 1,
-                    RamTier::Pageable => pageable_hits += 1,
-                }
-            }
-        }
-    }
-    if pinned_hits > 0 || pageable_hits > 0 {
-        guard.record_stats(pinned_hits, pageable_hits, 0);
     }
     Ok(())
 }
 
-struct MappedEvictCursor<'a, 'b> {
-    store: &'a HostStore,
-    state_map: &'b HostStateMap,
-    scan_index: usize,
-    current_slab: Option<(usize, u64)>,
-}
-
-impl<'a> MappedEvictCursor<'a, '_> {
-    fn acquire_slot(
-        &mut self,
-        inner: &mut StateMapInner,
-        guard: &mut RamCache,
-        pending_evicts: usize,
-        leases: &mut Vec<EntryReadLease<'a>>,
-        scratch: &mut StateExchangeScratch,
-    ) -> Result<Option<(SlotLocation, u64)>> {
-        let entry_bytes = self.state_map.entry_bytes;
-
-        // 1. Active mapped slab -> 2. scan existing mapped slabs -> 3. allocate fresh mapped slab.
-        let claimed = if let Some((slab_idx, base_dev)) = self.current_slab
-            && let Some(slot_index) = inner.slabs[slab_idx].as_mut().and_then(StateSlab::pop_free)
-        {
-            Some((slab_idx, slot_index, base_dev))
-        } else {
-            self.current_slab = None;
-            let mut found = None;
-            while self.scan_index < inner.slabs.len() {
-                let slab_idx = self.scan_index;
-                self.scan_index += 1;
-                if let Some(slab) = inner.slabs[slab_idx]
-                    .as_mut()
-                    .filter(|s| s.free_count() > 0)
-                    && let Some(base_dev) = guard.lookup_mapped_pinned_device_pointer(slab.entry_id)
-                {
-                    let (entry_id, slot_index) = (slab.entry_id, slab.pop_free().expect("free"));
-                    scratch.lease_slab(self.store, guard, leases, slab_idx, entry_id);
-                    found = Some((slab_idx, slot_index, base_dev));
-                    break;
-                }
-            }
-            if found.is_none() {
-                let desired = self.state_map.desired_slab_slots(inner, pending_evicts);
-                let alloc = allocate_halving_slots(desired, entry_bytes, |slab_bytes| {
-                    guard
-                        .allocate_mapped_pinned_state_slab(
-                            slab_bytes,
-                            self.state_map.reservation_id,
-                            &scratch.protect_ids,
-                        )?
-                        .ok_or_else(|| LoaderError::Capacity(String::new()))
-                });
-                match alloc {
-                    Ok((slots, slab_bytes, (entry_id, base_dev))) => {
-                        let mut slab = StateSlab::new(entry_id, slots, slab_bytes);
-                        let slot_index = slab.pop_free().expect("slots >= 1");
-                        let slab_idx = inner.insert_slab(slab) as usize;
-                        scratch.lease_slab(self.store, guard, leases, slab_idx, entry_id);
-                        self.scan_index = self.scan_index.max(slab_idx + 1);
-                        found = Some((slab_idx, slot_index, base_dev));
-                    }
-                    Err(LoaderError::Capacity(_)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if let Some((slab_idx, _, base_dev)) = found {
-                self.current_slab = Some((slab_idx, base_dev));
-            }
-            found
-        };
-
-        Ok(claimed.map(|(slab_idx, slot_index, base_dev)| {
-            (
-                SlotLocation {
-                    slab_index: slab_idx as u32,
-                    slot_index,
-                },
-                base_dev + ((slot_index as usize) * entry_bytes) as u64,
-            )
-        }))
-    }
-}
-
-fn stage_evicts_locked<'a>(
-    context: &RequestContext<'a, '_>,
-    state_map: &HostStateMap,
+fn acquire_mapped_evict_slot(
     inner: &mut StateMapInner,
-    guard: &mut RamCache,
-    valid_evicts: usize,
-    active: &mut ActiveExchange<'a>,
+    entry_bytes: usize,
+    scan_index: &mut usize,
+    current_slab: &mut Option<(usize, u64, u64)>,
+    leased_slabs: &mut Vec<(u32, u64)>,
+    scratch: &mut StateExchangeScratch,
+) -> Option<(SlotLocation, u64, u64)> {
+    let claimed = if let Some((slab_idx, slab_id, base_dev)) = *current_slab
+        && let Some(slot_index) = inner.slabs[slab_idx].as_mut().and_then(StateSlab::pop_free)
+    {
+        Some((slab_idx, slab_id, slot_index, base_dev))
+    } else {
+        *current_slab = None;
+        let mut found = None;
+        while *scan_index < inner.slabs.len() {
+            let slab_idx = *scan_index;
+            *scan_index += 1;
+            if let Some(slab) = inner.slabs[slab_idx]
+                .as_mut()
+                .filter(|s| s.free_count() > 0)
+                && let Some(base_dev) = slab.mapped_device_pointer()
+            {
+                let slot_index = slab.pop_free().expect("checked free slot");
+                let slab_id = scratch.lease_slab(inner, leased_slabs, slab_idx);
+                found = Some((slab_idx, slab_id, slot_index, base_dev));
+                *current_slab = Some((slab_idx, slab_id, base_dev));
+                break;
+            }
+        }
+        found
+    };
+    claimed.map(|(slab_idx, slab_id, slot_index, base_dev)| {
+        (
+            SlotLocation {
+                slab_index: slab_idx as u32,
+                slot_index,
+            },
+            slab_id,
+            base_dev + ((slot_index as usize) * entry_bytes) as u64,
+        )
+    })
+}
+
+fn stage_evicts_locked(
+    context: &RequestContext<'_, '_>,
+    entry_bytes: usize,
+    inner: &mut StateMapInner,
+    active: &mut ActiveExchange<'_>,
     scratch: &mut StateExchangeScratch,
 ) -> Result<()> {
-    let entry_bytes = state_map.entry_bytes;
     let bounce_evict = context.shared.bounce_evict.as_ref();
-    let (mut bounce_cursor, mut done_evicts) = (0usize, 0usize);
-    let mut direct_cursor = MappedEvictCursor {
-        store: &context.shared.store,
-        state_map,
-        scan_index: 0,
-        current_slab: None,
-    };
-    let mut direct_exhausted = !guard.has_mapped_pinned_chunk();
+    let mut bounce_cursor = 0usize;
+    let mut scan_index = 0usize;
+    let mut current_slab: Option<(usize, u64, u64)> = None;
+    let mut direct_exhausted = false;
 
     for (position, &raw_id) in context.evict_entries.iter().enumerate() {
         if raw_id < 0 {
@@ -314,27 +226,25 @@ fn stage_evicts_locked<'a>(
             continue;
         }
         let entry_index = raw_id as usize;
-        let pending_evicts = valid_evicts - done_evicts;
-        done_evicts += 1;
-
         let direct = if direct_exhausted {
             None
         } else {
-            let claimed = direct_cursor.acquire_slot(
+            let claimed = acquire_mapped_evict_slot(
                 inner,
-                guard,
-                pending_evicts,
-                &mut active.read_leases,
+                entry_bytes,
+                &mut scan_index,
+                &mut current_slab,
+                &mut active.state.leased_slabs,
                 scratch,
-            )?;
+            );
             if claimed.is_none() {
                 direct_exhausted = true;
             }
             claimed
         };
 
-        if let Some((loc, dev_ptr)) = direct {
-            active.state.direct_evicts.push((entry_index, loc));
+        if let Some((loc, slab_id, dev_ptr)) = direct {
+            active.state.direct_evicts.push((entry_index, loc, slab_id));
             context.slot.write_destination_pointer(0, position, dev_ptr);
         } else {
             let region = bounce_evict.expect("validated bounce_evict");
@@ -351,11 +261,11 @@ fn stage_evicts_locked<'a>(
     Ok(())
 }
 
-/// Stage one `HostMailbox` `ExclusiveState` exchange in a single `inner` + `cache` lock pair.
-pub(super) fn stage_exclusive_state<'a>(
-    context: &RequestContext<'a, '_>,
+/// Stage one `HostMailbox` `ExclusiveState` exchange under a single `HostStateMap` lock.
+pub(super) fn stage_exclusive_state(
+    context: &RequestContext<'_, '_>,
     state_map: &Arc<HostStateMap>,
-    active: &mut ActiveExchange<'a>,
+    active: &mut ActiveExchange<'_>,
     scratch: &mut StateExchangeScratch,
 ) -> Result<()> {
     if context.num_slabs != 1 {
@@ -393,56 +303,25 @@ pub(super) fn stage_exclusive_state<'a>(
         .slot
         .read_promoted_flags(context.fetch_entries.len(), &mut scratch.promoted_flags);
 
-    let retired = {
+    let entry_bytes = state_map.entry_bytes;
+    {
         let mut inner = state_map.lock_inner();
         scratch.reset(inner.slabs.len());
-
-        for &raw_id in context.fetch_entries {
-            if raw_id < 0 {
-                continue;
-            }
-            let loc = inner.locations[raw_id as usize];
-            if !loc.is_empty() {
-                let slab_idx = loc.slab_index as usize;
-                let entry = &mut scratch.slabs[slab_idx];
-                if !entry.leased {
-                    entry.leased = true;
-                    scratch.dirty.push(slab_idx);
-                    scratch
-                        .protect_ids
-                        .push(inner.slabs[slab_idx].as_ref().expect("live slab").entry_id);
-                }
-                entry.fetch_count += 1;
-            }
-        }
-
-        let mut guard = context.shared.store.cache().lock();
         if !context.fetch_entries.is_empty() {
-            stage_fetches_locked(context, state_map, &inner, &mut guard, active, scratch)?;
+            stage_fetches_locked(context, entry_bytes, &mut inner, active, scratch)?;
         }
         if !context.evict_entries.is_empty() {
-            stage_evicts_locked(
-                context,
-                state_map,
-                &mut inner,
-                &mut guard,
-                valid_evicts,
-                active,
-                scratch,
-            )?;
+            stage_evicts_locked(context, entry_bytes, &mut inner, active, scratch)?;
         }
-        guard.take_retired_pageable()
-    };
-    drop(retired);
+    }
 
-    let entry_bytes = state_map.entry_bytes;
-    for &dst_ptr in &scratch.zero_fills {
+    if let Some(dst_ptr) = scratch.zero_fill {
         // SAFETY: Exclusive CPU ownership of `bounce_fetch` slot until `ack_sequence`.
         unsafe { std::ptr::write_bytes(dst_ptr, 0, entry_bytes) };
     }
     for &(src_ptr, dst_ptr) in &scratch.host_copies {
-        // SAFETY: `src_ptr` is protected by `active.read_leases`; `dst_ptr` is a disjoint
-        // `bounce_fetch` slot exclusively owned by CPU until `ack_sequence`.
+        // SAFETY: `src_ptr` is protected by `active.state.leased_slabs` (`active_leases > 0`);
+        // `dst_ptr` is a disjoint `bounce_fetch` slot exclusively owned by CPU until `ack_sequence`.
         unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, entry_bytes) };
     }
     Ok(())
@@ -455,28 +334,24 @@ pub(super) fn abort_exclusive_state(active: &mut ActiveExchange<'_>) {
     };
     let retired = {
         let mut inner = state_map.lock_inner();
-        let mut guard = state_map.store.cache().lock();
-        for lease in active.read_leases.drain(..) {
-            lease.release_locked(&mut guard);
+        for (slab_idx, slab_id) in active.state.leased_slabs.drain(..) {
+            if let Some(slab) = inner.get_slab_mut_matching(slab_idx, slab_id) {
+                slab.release_lease();
+            }
         }
-        for (_, loc) in active.state.direct_evicts.drain(..) {
-            if let Some(slab) = inner
-                .slabs
-                .get_mut(loc.slab_index as usize)
-                .and_then(Option::as_mut)
-            {
+        for (_, loc, slab_id) in active.state.direct_evicts.drain(..) {
+            if let Some(slab) = inner.get_slab_mut_matching(loc.slab_index, slab_id) {
                 slab.push_free(loc.slot_index);
             }
         }
-        inner.release_empty_slabs(&mut guard);
-        guard.take_retired_pageable()
+        inner.take_empty_slabs(false)
     };
     drop(retired);
     active.state.clear();
 }
 
-/// Finalize an `ExclusiveState` exchange after GPU `done_sequence` in one lock acquisition pair
-/// (releasing leases and freeing promoted entries BEFORE draining evicted entries for ~1x RAM).
+/// Finalize an `ExclusiveState` exchange after GPU `done_sequence` under one lock
+/// (releasing slab leases and deleting promoted entries BEFORE draining evicted entries for ~1× RAM).
 pub(super) fn finish_exclusive_state(
     shared: &SharedState,
     active: &mut ActiveExchange<'_>,
@@ -484,50 +359,46 @@ pub(super) fn finish_exclusive_state(
     let Some(state_map) = active.state.state_map.take() else {
         return Ok(());
     };
-    let entry_bytes = state_map.entry_bytes;
-    let (mut inserted, mut deleted, mut first_error) = (0usize, 0usize, None);
+    let mut first_error = None;
 
     let retired = {
         let mut inner = state_map.lock_inner();
-        let mut guard = state_map.store.cache().lock();
-
-        for lease in active.read_leases.drain(..) {
-            lease.release_locked(&mut guard);
+        for (slab_idx, slab_id) in active.state.leased_slabs.drain(..) {
+            if let Some(slab) = inner.get_slab_mut_matching(slab_idx, slab_id) {
+                slab.release_lease();
+            }
         }
-        for &entry_index in &active.state.promoted_ids {
-            deleted += usize::from(inner.remove_entry(entry_index));
+        for (entry_index, loc, slab_id) in active.state.promoted_entries.drain(..) {
+            inner.remove_entry_if_matching(entry_index, loc, slab_id);
         }
-        for (entry_index, loc) in active.state.direct_evicts.drain(..) {
-            deleted += usize::from(inner.commit_slot(entry_index, loc));
-            inserted += 1;
+        for (entry_index, loc, slab_id) in active.state.direct_evicts.drain(..) {
+            inner.commit_slot_if_live(entry_index, loc, slab_id);
         }
 
         if !active.state.bounce_evicts.is_empty() {
             if let Some(region) = shared.bounce_evict.as_ref() {
                 let total = active.state.bounce_evicts.len();
-                let mut writer = SlabWriter::new(entry_bytes, Some(false), false);
                 for (pos, (entry_index, bounce_idx)) in
                     active.state.bounce_evicts.drain(..).enumerate()
                 {
                     let res = region
                         .get_slot_pointers(0, bounce_idx)
-                        .and_then(|(p, _, _)| {
-                            // SAFETY: GPU signaled `done_sequence` (Acquire), so `p` is exclusively
-                            // CPU-owned and disjoint from `RamCache`.
+                        .and_then(|(ptr, _, _)| {
+                            // SAFETY: GPU signaled `done_sequence` (Acquire), so `ptr` is
+                            // exclusively CPU-owned and disjoint from `state_map`'s slabs.
                             unsafe {
-                                writer.write_entry(
+                                state_map.write_entry_from_worker(
                                     &mut inner,
-                                    &mut guard,
                                     entry_index,
-                                    p as *const u8,
-                                    |i, g| state_map.allocate_slab_nonblocking(i, g, total - pos),
+                                    ptr as *const u8,
+                                    total - pos,
                                 )
                             }
                         });
-                    match res {
-                        Ok(is_new) => inserted += usize::from(is_new),
-                        Err(err) if first_error.is_none() => first_error = Some(err),
-                        Err(_) => {}
+                    if let Err(err) = res
+                        && first_error.is_none()
+                    {
+                        first_error = Some(err);
                     }
                 }
             } else {
@@ -536,11 +407,8 @@ pub(super) fn finish_exclusive_state(
             }
         }
 
-        if inserted != deleted {
-            guard.record_state_stats(inserted, deleted, entry_bytes);
-        }
-        inner.release_empty_slabs(&mut guard);
-        guard.take_retired_pageable()
+        // Release only empty pageable slabs on the worker thread (zero GPU API calls).
+        inner.take_empty_slabs(false)
     };
     drop(retired);
     active.state.clear();

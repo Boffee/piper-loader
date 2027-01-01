@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use piper_loader_core::{EntryId, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec};
 use pyo3::prelude::*;
 
+use crate::gpu::PyGpuRuntime;
 use crate::host_store::{PyHostStateMap, PyHostStore};
 use crate::row_store::PyRowStore;
 use crate::{run_detached_if_attached, to_python_error, validate_host_pointer_range};
@@ -89,18 +90,19 @@ impl PyMailboxStager {
     #[new]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        store,
+        runtime,
         num_slots,
         max_entries,
         max_slabs,
         max_slab_bytes,
         max_bounce_entries,
         enable_evict = false,
-        device_id = None
+        device_id = None,
+        store = None
     ))]
     fn new(
         py: Python<'_>,
-        store: &PyHostStore,
+        runtime: &PyGpuRuntime,
         num_slots: usize,
         max_entries: usize,
         max_slabs: usize,
@@ -108,8 +110,10 @@ impl PyMailboxStager {
         max_bounce_entries: usize,
         enable_evict: bool,
         device_id: Option<i32>,
+        store: Option<&PyHostStore>,
     ) -> PyResult<Self> {
-        let host = Arc::clone(&store.inner);
+        let resolved_runtime = Arc::clone(&runtime.inner);
+        let host = store.map(|host_store| Arc::clone(&host_store.inner));
         let config = MailboxConfig {
             num_slots,
             max_entries,
@@ -119,7 +123,7 @@ impl PyMailboxStager {
             enable_evict,
         };
         let inner = py
-            .detach(move || MailboxStager::new(host, device_id, config))
+            .detach(move || MailboxStager::new(resolved_runtime, host, device_id, config))
             .map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),

@@ -145,12 +145,10 @@ class HostStoreStats:
     pinned_reserved_bytes: int
     pageable_used_bytes: int
     pageable_reserved_bytes: int
-    state_used_bytes: int
     max_pinned_bytes: int
     max_pageable_bytes: int
     num_pinned_entries: int
     num_pageable_entries: int
-    num_state_entries: int
     pinned_hits: int
     pageable_hits: int
     disk_reads: int
@@ -159,10 +157,10 @@ class HostStoreStats:
 
 
 class HostStore:
-    """Unified pinned RAM + pageable RAM + NVMe host store for weights and runtime state.
+    """Unified pinned RAM + pageable RAM + NVMe host store for read-only model weights.
 
-    One `HostStore` instance can be shared across multiple models, `StateCache`s,
-    and 1-4 local GPUs on a single node.
+    One `HostStore` instance can be shared across multiple models and 1-4 local GPUs
+    on a single node.
     """
 
     def __init__(

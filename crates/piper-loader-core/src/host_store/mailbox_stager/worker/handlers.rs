@@ -5,7 +5,6 @@
 use super::super::wire::{BounceRegion, MAILBOX_MAX_SLABS};
 use super::{ActiveExchange, RequestContext};
 use crate::error::{LoaderError, Result};
-use crate::host_store::ram_cache::MailboxReadHit;
 use crate::host_store::{CpuReadRange, EntryId, HostStore};
 use crate::row_store::RowStore;
 
@@ -137,7 +136,10 @@ pub(super) fn stage_indexed_entries<'a>(
             slab_entry_ids.len()
         )));
     }
-    let store = &shared.store;
+    let store = shared
+        .store
+        .as_deref()
+        .ok_or_else(|| LoaderError::State("IndexedEntries target requires a HostStore".into()))?;
     // Validate bounce strides and collect active EntryIds to protect siblings from self-eviction
     // during pageable->pinned promotion.
     let mut batch_ids: Vec<EntryId> = Vec::new();
@@ -193,8 +195,8 @@ pub(super) fn stage_indexed_entries<'a>(
                     .checked_next_multiple_of(4096)
                     .is_some_and(|aligned| aligned >= slot_bytes);
                 if span_covers_slot
-                    && let Some(MailboxReadHit::MappedPinned { device_pointer }) =
-                        guard.lookup_mailbox_read(entry_id, entry_bytes, &batch_ids, true, true)?
+                    && let Some(device_pointer) =
+                        guard.lookup_mapped_mailbox_read(entry_id, entry_bytes, &batch_ids, true)?
                 {
                     active.acquire_entry_lease(store, &mut guard, entry_id);
                     slot.write_source_pointer(slab_index, position, device_pointer);
@@ -241,7 +243,10 @@ pub(super) fn stage_segmented_batch<'a>(
             "SegmentedBatch requires num_slabs == 1, got {num_slabs}"
         )));
     }
-    let store = &shared.store;
+    let store = shared
+        .store
+        .as_deref()
+        .ok_or_else(|| LoaderError::State("SegmentedBatch target requires a HostStore".into()))?;
     BounceBatch::validate_slab_slot_bytes(
         &shared.bounce_fetch,
         0,
@@ -289,14 +294,12 @@ pub(super) fn stage_segmented_batch<'a>(
                     if source_offset
                         .checked_add(size_bytes)
                         .is_some_and(|end| end <= entry_bytes)
-                        && let Some(MailboxReadHit::MappedPinned { device_pointer }) = guard
-                            .lookup_mailbox_read(
-                                entry_id,
-                                entry_bytes,
-                                &batch_ids,
-                                true,
-                                source_offset == 0,
-                            )?
+                        && let Some(device_pointer) = guard.lookup_mapped_mailbox_read(
+                            entry_id,
+                            entry_bytes,
+                            &batch_ids,
+                            source_offset == 0,
+                        )?
                     {
                         active.acquire_entry_lease(store, &mut guard, entry_id);
                         slot.write_source_pointer(

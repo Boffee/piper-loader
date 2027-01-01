@@ -247,7 +247,7 @@ class TableLoader:
             for slab_index, row_bytes in enumerate(entry.field_row_bytes):
                 max_slab_bytes[slab_index] = max(max_slab_bytes[slab_index], align_up(row_bytes, 16))
         mailbox = MailboxHandle(
-            self.store,
+            self.store.runtime,
             self.device,
             num_slots=2,
             max_entries=compute_table_mailbox_entries(max_slab_bytes),

@@ -5,16 +5,16 @@
 //! `piper_kernels.cache.HostMailbox` binary wire protocol over [`MappedHostBuffer`]:
 //!
 //! - **Zero GPU API calls in the worker thread:** Structurally enforced — the worker thread
-//!   never receives `&dyn GpuRuntime`, only `Arc<HostStore>`'s `RamCache` + `DirectFileReader`,
-//!   `RowStore`, and raw `MappedHostBuffer` host/device pointers.
-//! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks expose verified UVA
-//!   mapped pointers (CUDA & ROCm/HIP), `source_pointers` and `destination_pointers` point directly into
-//!   `HostStore` pinned chunks with per-slab `EntryReadLease`s held until `done_sequence`.
+//!   never receives `&dyn GpuRuntime`, only optional `Arc<HostStore>` (`RamCache` +
+//!   `DirectFileReader`), `RowStore`, `HostStateMap`, and raw `MappedHostBuffer` pointers.
+//! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks or `HostStateMap`
+//!   pinned slabs expose verified UVA mapped pointers (CUDA & ROCm/HIP), `source_pointers` and
+//!   `destination_pointers` point directly into them with leases held until `done_sequence`.
 //! - **Coherent bounce fallback:** Pageable RAM hits, NVMe misses, `RowStore` gathers, and
 //!   non-mapped drivers (e.g. Portable-only / WDDM fallback) stage through pre-allocated `MappedHostBuffer`
 //!   bounce slots (128B base / 64B stride alignment satisfying 128-bit `vec16` kernels).
-//! - **Exclusive `StateCache` 1× RAM ordering:** On `done_sequence`, releases `EntryReadLease`s
-//!   and deletes `promoted_flags[i] != 0` entries from `HostStore` BEFORE inserting evicted victims.
+//! - **Exclusive `StateCache` 1× RAM ordering:** On `done_sequence`, releases slab leases and
+//!   deletes `promoted_flags[i] != 0` entries from `HostStateMap` BEFORE draining bounce evicts.
 //! - **Deadlock-free abort & leak-over-UAF teardown:** `close()` sets `abort = true` (worker
 //!   immediately NACKs any in-flight `request_sequence` with `status = -1` without waiting for
 //!   `done_sequence`), calls `runtime.synchronize_device(device_id)` so all GPU traffic finishes,
@@ -80,7 +80,7 @@ pub enum MailboxTargetSpec {
         table_ids: Vec<usize>,
         field_row_bytes: Vec<usize>,
     },
-    /// `StateCache` exclusive VRAM <-> `HostStore` table (1 packed slab).
+    /// `StateCache` exclusive VRAM <-> `HostStateMap` table (1 packed slab).
     ExclusiveState { state_map: Arc<HostStateMap> },
 }
 
@@ -120,10 +120,18 @@ pub struct MailboxStager {
 
 impl MailboxStager {
     pub fn new(
-        store: Arc<HostStore>,
+        runtime: Arc<dyn GpuRuntime>,
+        store: Option<Arc<HostStore>>,
         device_id: Option<i32>,
         config: MailboxConfig,
     ) -> Result<Self> {
+        if let Some(ref host_store) = store
+            && !std::ptr::addr_eq(Arc::as_ptr(host_store.runtime()), Arc::as_ptr(&runtime))
+        {
+            return Err(LoaderError::InvalidArgument(
+                "MailboxStager HostStore uses a different GpuRuntime".into(),
+            ));
+        }
         if !(MAILBOX_MIN_SLOTS..=MAILBOX_MAX_SLOTS).contains(&config.num_slots) {
             return Err(LoaderError::InvalidArgument(format!(
                 "num_slots ({}) must be in [{MAILBOX_MIN_SLOTS}, {MAILBOX_MAX_SLOTS}]",
@@ -158,7 +166,6 @@ impl MailboxStager {
             )));
         }
 
-        let runtime = Arc::clone(store.runtime());
         let device = match device_id {
             Some(device) if device < 0 => {
                 return Err(LoaderError::InvalidArgument(format!(
@@ -324,6 +331,11 @@ impl MailboxStager {
                 slab_entry_ids,
                 slab_slot_bytes,
             } => {
+                if self.shared.store.is_none() {
+                    return Err(LoaderError::InvalidArgument(
+                        "IndexedEntries target requires a HostStore".into(),
+                    ));
+                }
                 if slab_entry_ids.is_empty()
                     || slab_entry_ids.len() != slab_slot_bytes.len()
                     || slab_entry_ids.len() > self.shared.max_slabs
@@ -355,6 +367,11 @@ impl MailboxStager {
                 segment_bytes,
                 mut segments,
             } => {
+                if self.shared.store.is_none() {
+                    return Err(LoaderError::InvalidArgument(
+                        "SegmentedBatch target requires a HostStore".into(),
+                    ));
+                }
                 if segment_bytes == 0 || !segment_bytes.is_multiple_of(4) {
                     return Err(LoaderError::InvalidArgument(format!(
                         "SegmentedBatch segment_bytes ({segment_bytes}) must be a positive multiple of 4"
@@ -453,9 +470,11 @@ impl MailboxStager {
                 }
             }
             MailboxTargetSpec::ExclusiveState { state_map } => {
-                if !Arc::ptr_eq(&state_map.store, &self.shared.store) {
+                if let Some(map_runtime) = state_map.runtime()
+                    && !std::ptr::addr_eq(Arc::as_ptr(map_runtime), Arc::as_ptr(&self.runtime))
+                {
                     return Err(LoaderError::InvalidArgument(
-                        "HostStateMap belongs to a different HostStore".into(),
+                        "ExclusiveState HostStateMap uses a different GpuRuntime".into(),
                     ));
                 }
                 if state_map.entry_bytes > self.shared.bounce_fetch.slab_strides[0] {

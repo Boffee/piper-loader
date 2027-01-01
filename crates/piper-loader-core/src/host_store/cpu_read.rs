@@ -533,11 +533,6 @@ fn lower_backing_range<'a>(
                 }
             }
         }
-        EntryBacking::State { .. } => {
-            return Err(LoaderError::State(
-                "state entry missing from HostStore RAM cache".into(),
-            ));
-        }
     }
     Ok(())
 }

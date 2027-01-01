@@ -997,7 +997,7 @@ def test_offload_tables_rejects_rows_exceeding_int32_max(tmp_path: Path) -> None
 
     # Direct Rust `MailboxStager::register_row_table` also rejects `> i32::MAX` rows.
     raw_big = _core.RowStore([[cat_too_big._raw]], direct_io=False, max_cache_bytes=0)
-    stager = _core.MailboxStager(host._raw, 2, 16, 1, [64], 8, False, 0)
+    stager = _core.MailboxStager(host.runtime._raw, 2, 16, 1, [64], 8, False, 0)
     try:
         with pytest.raises(ValueError, match="int32 index limit"):
             stager.register_row_table(raw_big, [0], [2], [raw_big])

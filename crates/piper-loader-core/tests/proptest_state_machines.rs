@@ -1,7 +1,9 @@
 //! Stateful property tests for Tier-1 `piper-loader-core` public state machines:
 //! - `FileTensor` / `SliceLayout` chained `narrow`, `split`, `reshape`, and `gather`
-//! - `HostStore` pinned/pageable eviction, promotion, mutable non-discardable state, budget resizing, `clear_idle`, and `unregister`
+//! - `HostStore` read-only pinned/pageable eviction, promotion, budget resizing, `clear_idle`, and `unregister`
+//! - `HostStateMap` standalone pinned/pageable slabs, compaction, promotion/release, and rollback
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use piper_loader_core::{
@@ -393,20 +395,6 @@ enum HostOp {
         idx: usize,
         salt: u8,
     },
-    InsertState {
-        len: usize,
-        salt: u8,
-        cooled: bool,
-    },
-    OverwriteState {
-        slot: usize,
-        salt: u8,
-        cooled: bool,
-    },
-    DeleteState {
-        slot: usize,
-    },
-    CoolState,
 }
 
 fn arb_host_device() -> impl Strategy<Value = Option<i32>> {
@@ -468,16 +456,6 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
         2 => Just(HostOp::SyncPending),
         2 => (0usize..12, any::<u8>())
             .prop_map(|(idx, salt)| HostOp::UnregisterAndReregister { idx, salt }),
-        2 => (
-            prop_oneof![Just(64usize), Just(4096usize)],
-            any::<u8>(),
-            any::<bool>(),
-        )
-            .prop_map(|(len, salt, cooled)| HostOp::InsertState { len, salt, cooled }),
-        2 => (0usize..8, any::<u8>(), any::<bool>())
-            .prop_map(|(slot, salt, cooled)| HostOp::OverwriteState { slot, salt, cooled }),
-        2 => (0usize..8).prop_map(|slot| HostOp::DeleteState { slot }),
-        1 => Just(HostOp::CoolState),
     ]
 }
 
@@ -514,34 +492,15 @@ fn read_weight_cpu(store: &HostStore, id: EntryId, len: usize) -> Vec<u8> {
     out
 }
 
-fn assert_host_stats_invariants(
-    store: &HostStore,
-    live_state: &[(HostStateMap, Vec<u8>)],
-) -> Result<(), TestCaseError> {
+fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> {
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
     prop_assert!(st.pageable_used_bytes <= st.pageable_reserved_bytes);
-    prop_assert!(st.state_used_bytes <= st.pinned_used_bytes + st.pageable_used_bytes);
-    prop_assert_eq!(st.num_state_entries, live_state.len());
     if st.num_pinned_entries == 0 {
         prop_assert_eq!(st.pinned_used_bytes, 0);
     }
     if st.num_pageable_entries == 0 {
         prop_assert_eq!(st.pageable_used_bytes, 0);
-    }
-    if st.num_state_entries == 0 {
-        prop_assert_eq!(st.state_used_bytes, 0);
-    }
-    // Every live state entry must ALWAYS remain intact and bit-exact!
-    for (state_map, expected) in live_state {
-        prop_assert_eq!(state_map.ram_bytes(), expected.len());
-        let mut buf = vec![0u8; expected.len()];
-        prop_assert!(
-            state_map
-                .read_bytes_into(0, &mut buf)
-                .expect("live state must never be dropped")
-        );
-        prop_assert_eq!(buf.as_slice(), expected.as_slice());
     }
     Ok(())
 }
@@ -569,7 +528,6 @@ fn run_host_op(
     store: &Arc<HostStore>,
     ids: &mut [EntryId],
     payloads: &mut [Vec<u8>],
-    live_state: &mut Vec<(HostStateMap, Vec<u8>)>,
     pending_tickets: &mut Vec<(Option<i32>, u64)>,
     op: &HostOp,
 ) -> Result<(), TestCaseError> {
@@ -726,33 +684,37 @@ fn run_host_op(
                 .expect("register_entry");
             payloads[i] = fresh;
         }
-        HostOp::InsertState { len, salt, cooled } if live_state.len() < 4 => {
-            let data = weight_bytes(live_state.len() + 100, *len, *salt);
-            let map = HostStateMap::new(Arc::clone(store), 1, *len).expect("HostStateMap");
-            match map.put_bytes(0, &data, *cooled) {
-                Ok(true) => live_state.push((map, data)),
-                Ok(false) => prop_assert!(false, "fresh HostStateMap must insert new entry"),
-                Err(LoaderError::Capacity(_)) => {}
-                Err(other) => prop_assert!(false, "unexpected put_bytes error: {other}"),
-            }
-        }
-        HostOp::InsertState { .. } => {}
-        HostOp::OverwriteState { slot, salt, cooled } if !live_state.is_empty() => {
-            let idx = slot % live_state.len();
-            let (ref map, ref mut prev) = live_state[idx];
-            let fresh = weight_bytes(idx + 200, prev.len(), *salt);
-            prop_assert!(!map.put_bytes(0, &fresh, *cooled).expect("overwrite"));
-            *prev = fresh;
-        }
-        HostOp::OverwriteState { .. } => {}
-        HostOp::DeleteState { slot } if !live_state.is_empty() => {
-            let (map, _) = live_state.swap_remove(slot % live_state.len());
-            map.delete(&[0]);
-        }
-        HostOp::DeleteState { .. } => {}
-        HostOp::CoolState => live_state.iter().for_each(|(m, _)| m.cool_all()),
     }
-    assert_host_stats_invariants(store, live_state)
+    assert_host_stats_invariants(store)
+}
+
+#[derive(Debug, Clone)]
+enum StateMapOp {
+    PutBatch {
+        ids: Vec<usize>,
+        salt: u8,
+        pageable: bool,
+    },
+    Delete {
+        ids: Vec<usize>,
+    },
+    ReservePinned {
+        count: usize,
+    },
+    ReleasePinned,
+    Clear,
+}
+
+fn arb_state_map_op() -> impl Strategy<Value = StateMapOp> {
+    prop_oneof![
+        5 => (prop::collection::vec(0usize..8, 0..=4), any::<u8>(), any::<bool>()).prop_map(
+            |(ids, salt, pageable)| StateMapOp::PutBatch { ids, salt, pageable },
+        ),
+        3 => prop::collection::vec(0usize..8, 0..=4).prop_map(|ids| StateMapOp::Delete { ids }),
+        2 => (0usize..=8).prop_map(|count| StateMapOp::ReservePinned { count }),
+        2 => Just(StateMapOp::ReleasePinned),
+        1 => Just(StateMapOp::Clear),
+    ]
 }
 
 const HOST_PROP_MAX_ENTRIES: usize = if cfg!(miri) { 5 } else { 8 };
@@ -910,36 +872,25 @@ proptest! {
                     .expect("register_entry")
             })
             .collect();
-        let mut live_state: Vec<(HostStateMap, Vec<u8>)> = Vec::new();
         let mut pending_tickets: Vec<(Option<i32>, u64)> = Vec::new();
 
         for op in &ops {
-            run_host_op(
-                &store,
-                &mut ids,
-                &mut payloads,
-                &mut live_state,
-                &mut pending_tickets,
-                op,
-            )?;
+            run_host_op(&store, &mut ids, &mut payloads, &mut pending_tickets, op)?;
         }
 
-        // Quiesce every stamped ticket, drop live state maps, and clear_idle: every cached entry
-        // and slab must reclaim cleanly, and subsequent reads must match backing storage.
+        // Quiesce every stamped ticket and clear_idle: every cached entry and slab must reclaim
+        // cleanly, and subsequent reads must match backing storage.
         for (dev, ticket) in pending_tickets.drain(..) {
             store.synchronize_ticket(ticket, dev).expect("synchronize_ticket");
         }
-        live_state.clear();
         store.clear_idle().expect("clear_idle");
         let st = store.stats();
         prop_assert_eq!(st.num_pinned_entries, 0);
         prop_assert_eq!(st.num_pageable_entries, 0);
-        prop_assert_eq!(st.num_state_entries, 0);
         prop_assert_eq!(st.pinned_used_bytes, 0);
         prop_assert_eq!(st.pinned_reserved_bytes, 0);
         prop_assert_eq!(st.pageable_used_bytes, 0);
         prop_assert_eq!(st.pageable_reserved_bytes, 0);
-        prop_assert_eq!(st.state_used_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {
             let got = read_weight_cpu(&store, *id, expected.len());
@@ -949,5 +900,87 @@ proptest! {
         let rt_stats = fake.stats();
         prop_assert_eq!(rt_stats.registered_regions, 0);
         prop_assert_eq!(rt_stats.events_created, rt_stats.events_destroyed);
+    }
+
+    #[test]
+    fn prop_host_state_map_slabs_budgets_and_compaction(
+        max_pinned in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
+        max_pageable in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
+        entry_bytes in prop_oneof![Just(64usize), Just(2176usize), Just(4096usize)],
+        use_runtime in any::<bool>(),
+        ops in prop::collection::vec(arb_state_map_op(), 1..=HOST_PROP_MAX_OPS),
+    ) {
+        let fake = Arc::new(FakeGpuRuntime::new());
+        let runtime: Option<Arc<dyn GpuRuntime>> = use_runtime.then(|| fake.clone() as Arc<dyn GpuRuntime>);
+        let map = HostStateMap::new(
+            runtime,
+            8,
+            entry_bytes,
+            Some(max_pinned),
+            Some(max_pageable),
+        )
+        .expect("HostStateMap");
+        let mut oracle: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+
+        for op in &ops {
+            match op {
+                StateMapOp::PutBatch { ids, salt, pageable } => {
+                    let mut payload = Vec::with_capacity(ids.len() * entry_bytes);
+                    for (pos, &id) in ids.iter().enumerate() {
+                        payload.extend_from_slice(&weight_bytes(id + pos * 7, entry_bytes, *salt));
+                    }
+                    match map.put_batch(ids, &payload, *pageable) {
+                        Ok(inserted) => {
+                            let mut expected_new = Vec::new();
+                            for (pos, &id) in ids.iter().enumerate() {
+                                let slice = payload[pos * entry_bytes..(pos + 1) * entry_bytes].to_vec();
+                                if oracle.insert(id, slice).is_none() {
+                                    expected_new.push(id);
+                                }
+                            }
+                            prop_assert_eq!(inserted, expected_new);
+                        }
+                        Err(LoaderError::Capacity(_)) => {}
+                        Err(other) => prop_assert!(false, "unexpected put_batch error: {other}"),
+                    }
+                }
+                StateMapOp::Delete { ids } => {
+                    map.delete(ids);
+                    for id in ids {
+                        oracle.remove(id);
+                    }
+                }
+                StateMapOp::ReservePinned { count } => map.reserve_pinned(*count),
+                StateMapOp::ReleasePinned => map.release_pinned(),
+                StateMapOp::Clear => {
+                    map.clear();
+                    oracle.clear();
+                }
+            }
+            prop_assert!(map.pinned_ram_bytes() <= max_pinned);
+            prop_assert!(map.pageable_ram_bytes() <= max_pageable);
+            prop_assert_eq!(map.num_entries(), oracle.len());
+            prop_assert_eq!(map.ram_bytes(), oracle.len() * entry_bytes);
+            let live: Vec<usize> = oracle.keys().copied().collect();
+            prop_assert_eq!(map.live_ids(), live);
+            let all_ids: Vec<usize> = (0..8).collect();
+            let mut buf = vec![0u8; 8 * entry_bytes];
+            let present = map.read_batch_into(&all_ids, &mut buf).expect("read_batch_into");
+            for (id, &is_present) in present.iter().enumerate() {
+                match oracle.get(&id) {
+                    Some(expected) => {
+                        prop_assert!(is_present);
+                        prop_assert_eq!(
+                            &buf[id * entry_bytes..(id + 1) * entry_bytes],
+                            expected.as_slice()
+                        );
+                    }
+                    None => prop_assert!(!is_present),
+                }
+            }
+        }
+        drop(map);
+        prop_assert_eq!(fake.stats().registered_regions, 0);
+        prop_assert_eq!(fake.stats().live_mapped_allocations, 0);
     }
 }

@@ -71,14 +71,13 @@ class HostStore:
   def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
   property stats -> HostStoreStats
 class HostStoreStats:
-  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, state_used_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, num_state_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
+  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
   field demotions: int
   field disk_reads: int
   field max_pageable_bytes: int
   field max_pinned_bytes: int
   field num_pageable_entries: int
   field num_pinned_entries: int
-  field num_state_entries: int
   field pageable_hits: int
   field pageable_reserved_bytes: int
   field pageable_used_bytes: int
@@ -86,7 +85,6 @@ class HostStoreStats:
   field pinned_reserved_bytes: int
   field pinned_used_bytes: int
   field promotions: int
-  field state_used_bytes: int
 class MappedHostBuffer:
   attr host_pointer: getset_descriptor
   attr is_closed: getset_descriptor
@@ -159,7 +157,7 @@ class StateBuffer:
 class StateCache:
   def __enter__(self) -> Self
   def __exit__(self, exception_type: type[BaseException] | None, exception: BaseException | None, traceback: TracebackType | None) -> None
-  def __init__(self, entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_entries: int, store: HostStore, max_active: int = 64, device: torch.device | str = 'cuda') -> None
+  def __init__(self, entry_fields: Mapping[str, tuple[tuple[int, ...], torch.dtype]], *, max_entries: int, max_active: int = 64, device: torch.device | str = 'cuda', runtime: GpuRuntime | None = None, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None) -> None
   def allocate_buffer(self, num_entries: int = 1) -> StateBuffer
   def close(self) -> None
   def delete(self, ids: Sequence[int] | torch.Tensor) -> None
@@ -177,6 +175,8 @@ class StateCache:
   property max_entries -> int
   property min_vram_bytes -> int
   property num_vram_slots -> int
+  property pageable_ram_bytes -> int
+  property pinned_ram_bytes -> int
   property ram_bytes -> int
   property slot_map -> torch.Tensor
   property views -> Mapping[str, torch.Tensor]

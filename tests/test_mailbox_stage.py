@@ -37,7 +37,7 @@ def test_mailbox_stager_cpu_indexed_mapped_vs_bounce_and_error_latching(
         for wid in wids[:6]:
             transfer_one(host, wid, tmp_dst, stream=0)
 
-        stager = _core.MailboxStager(host._raw, 2, 16, 1, [1024], 4, False, 0)
+        stager = _core.MailboxStager(rt._raw, 2, 16, 1, [1024], 4, False, 0, host._raw)
         keep_obj = torch.zeros((4,), dtype=torch.uint8)
         weak_keep = weakref.ref(keep_obj)
         tag = stager.register_indexed_entries([wids], [1024], [keep_obj])
@@ -102,7 +102,9 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     transfer_one(host, w_a1, dst1, stream=0)
 
     chunk_bytes = 128 * 1024
-    stager: _core.MailboxStager | None = _core.MailboxStager(host._raw, 2, 16, 1, [chunk_bytes], 8, False, 0)
+    stager: _core.MailboxStager | None = _core.MailboxStager(
+        rt._raw, 2, 16, 1, [chunk_bytes], 8, False, 0, host._raw
+    )
     assert stager.device_id == 0
     keep_obj = torch.zeros((16,), dtype=torch.uint8)
     weak_keep = weakref.ref(keep_obj)
@@ -163,7 +165,9 @@ def test_mailbox_handle_segmented_slab_validation_and_inference_mode() -> None:
     _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
     raw_small = torch.arange(10, dtype=torch.uint8)
     wid_small = host._register(raw_small)
-    handle = MailboxHandle(host, torch.device("cpu"), max_slab_bytes=(64,), max_entries=16)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_slab_bytes=(64,), max_entries=16
+    )
     try:
         dst_small = torch.zeros((10,), dtype=torch.uint8)
         with pytest.raises(ValueError, match="out of bounds"):
@@ -188,9 +192,9 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     save_file({"f0": f0, "f1": f1}, ckpt)
     idx = open_checkpoint(ckpt)
 
-    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
+    rt, _ = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
     pool = _core.RowStore([[idx["f0"]._raw, idx["f1"]._raw]], direct_io=False, max_cache_bytes=4096)
-    stager = _core.MailboxStager(host._raw, 2, 16, 2, [64, 64], 8, True, 0)
+    stager = _core.MailboxStager(rt._raw, 2, 16, 2, [64, 64], 8, True, 0)
     row_tag = stager.register_row_table(pool, [0], [32, 16], [pool])
 
     ids = [31, 0, 7, 15, 7]
@@ -209,7 +213,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
     assert torch.equal(dst0, f0[q]) and torch.equal(dst1, f1[q])
 
     # ExclusiveState: evict 2 entries, fetch with promoted_flags[0]==1 (deletes item 1, retains item 2).
-    state_map = _core.HostStateMap(host._raw, 8, 64)
+    state_map = _core.HostStateMap(rt._raw, 8, 64)
     st_tag = stager.register_exclusive_state(state_map, [state_map])
     e1 = torch.full((64,), 11, dtype=torch.uint8)
     e2 = torch.full((64,), 22, dtype=torch.uint8)
@@ -222,11 +226,11 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
         [],
         [[int(e1.data_ptr()), int(e2.data_ptr())]],
     )
-    assert state_map.ram_bytes == 128 and host.stats.num_state_entries == 2
+    assert state_map.ram_bytes == 128 and state_map.num_entries == 2
 
     out1 = torch.zeros((64,), dtype=torch.uint8)
     out2 = torch.zeros((64,), dtype=torch.uint8)
-    # flag 0 set -> item 1 promoted (deleted from HostStore); flag 1 clear -> item 2 scratch (retained!).
+    # flag 0 set -> item 1 promoted (deleted from HostStateMap); flag 1 clear -> item 2 scratch (retained!).
     stager.simulate_gpu_exchange(
         st_tag,
         [1, 2],
@@ -237,7 +241,7 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
         [],
     )
     assert torch.equal(out1, e1) and torch.equal(out2, e2)
-    assert state_map.ram_bytes == 64 and host.stats.num_state_entries == 1
+    assert state_map.ram_bytes == 64 and state_map.num_entries == 1
     assert state_map.collect_live_ids() == [2]
 
     # OOB row id latches cleanly on RowTable.
@@ -247,9 +251,8 @@ def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> Non
         )
     stager.close()
     pool.close()
-    del state_map
-    gc.collect()
-    assert host.stats.num_state_entries == 0
+    state_map.clear()
+    assert state_map.num_entries == 0 and state_map.ram_bytes == 0
 
 
 def test_mailbox_stager_cpu_row_table_multi_table_batch(tmp_path: Path) -> None:
@@ -259,13 +262,13 @@ def test_mailbox_stager_cpu_row_table_multi_table_batch(tmp_path: Path) -> None:
     save_file({"f0": f0, "f1": f1}, ckpt)
     idx = open_checkpoint(ckpt)
 
-    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
+    rt, _ = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
     pool = _core.RowStore(
         [[idx["f0"]._raw, idx["f1"]._raw], [idx["f0"]._raw, idx["f1"]._raw]],
         direct_io=False,
         max_cache_bytes=4096,
     )
-    stager = _core.MailboxStager(host._raw, 2, 16, 2, [64, 64], 8, False, 0)
+    stager = _core.MailboxStager(rt._raw, 2, 16, 2, [64, 64], 8, False, 0)
     batch_tag = stager.register_row_table(pool, [0, 1], [32, 16], [pool])
 
     bdst0 = torch.zeros((4, 16), dtype=torch.int16)
@@ -380,7 +383,7 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
 
     chunk_bytes = 256 * 1024  # 4 chunks per 1 MiB layer
     specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
-    stager = _core.MailboxStager(host._raw, 2, 16, 1, [chunk_bytes], 4, False, 0)
+    stager = _core.MailboxStager(rt._raw, 2, 16, 1, [chunk_bytes], 4, False, 0, host._raw)
     ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_pointer)], dtype=torch.int64, device=device)
     mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
     fetch_ids = torch.arange(4, dtype=torch.int32, device=device)
@@ -437,7 +440,7 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
     host = HostStore(rt, max_pinned_bytes=0, max_pageable_bytes=0, direct_io=True)
     wids = [host._register(sl) for sl in open_checkpoint(ckpt)["experts"].unbind(dim=0)]
     specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
-    stager = _core.MailboxStager(host._raw, 2, 16, 1, [expert_bytes], 8, False, 0)
+    stager = _core.MailboxStager(rt._raw, 2, 16, 1, [expert_bytes], 8, False, 0, host._raw)
     ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_pointer)], dtype=torch.int64, device=device)
     mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
     tag = stager.register_indexed_entries([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
