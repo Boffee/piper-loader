@@ -871,3 +871,103 @@ def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
     finally:
         host._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
         loader.close()
+
+
+class _WideBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(128, 192, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)[:, :128]
+
+
+def _capture_and_assert_dual_ring_graph(
+    device: torch.device, fn, ref_out: torch.Tensor, streamer
+) -> None:
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
+        captured = fn()
+    _replay_stream_graph(graph, captured, ref_out)
+    assert not streamer.has_pending_stage
+
+
+@GPU
+def test_live_gpu_dual_ring_multi_segment_blocks_early_break_and_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live GPU: multi-batch non-aligned blocks ping-pong across 2 rings and drain cleanly on break/error."""
+    import piper_loader._block_stream as block_stream_mod
+
+    # 4096 B segments * 16 entries = 64 KiB/batch; (192, 128) f32 weight + bias = 97 KiB (25 segs -> 2 batches).
+    monkeypatch.setattr(block_stream_mod, "_BLOCK_MAILBOX_SEGMENT_BYTES", 4096)
+    torch.manual_seed(9102)
+    device = torch.device("cuda:0")
+
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([_WideBlock() for _ in range(4)])
+    ckpt = tmp_path / "dual_ring_blocks.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    x_cpu = torch.randn((2, 128), dtype=torch.float32)
+    expected = x_cpu
+    for blk in ref.blocks:
+        expected = blk(expected)
+
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=0, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([_WideBlock() for _ in range(4)])
+    loader = ModelLoader(
+        shell, SafetensorsIndex.open(ckpt), store=host, device=device,
+        offload_blocks=(shell.blocks,), num_block_buffers=2,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    x_gpu = x_cpu.to(device)
+
+    def _run_all() -> torch.Tensor:
+        h = x_gpu
+        for blk in stream_blocks(shell.blocks, loader):
+            h = blk(h)
+        return h
+
+    def _run_first_break() -> torch.Tensor:
+        for blk in stream_blocks(shell.blocks, loader):
+            out_first = blk(x_gpu)
+            break
+        return out_first
+
+    try:
+        streamer = loader._blocks.streamer
+        assert streamer._mailbox is not None and streamer._mailbox.num_rings == 2
+
+        out = _run_all()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out.cpu(), expected, atol=1e-4, rtol=1e-4)
+        assert not streamer.has_pending_stage
+
+        _run_first_break()
+        assert not streamer.has_pending_stage
+
+        for stop_idx, msg in ((1, "boom"),):
+            with pytest.raises(RuntimeError, match=msg):
+                for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
+                    _ = blk(x_gpu)
+                    if i == stop_idx:
+                        raise RuntimeError(msg)
+            assert not streamer.has_pending_stage
+
+        _capture_and_assert_dual_ring_graph(device, _run_all, expected.to(device), streamer)
+        # Early break inside a CUDA Graph + post-graph eager exception with pending lookahead
+        # must join copy_stream cleanly without BlockBuffer tensor-equality or unjoined-capture errors.
+        _capture_and_assert_dual_ring_graph(
+            device, _run_first_break, ref.blocks[0](x_cpu).to(device), streamer
+        )
+        with pytest.raises(RuntimeError, match="post-graph boom"):
+            for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
+                _ = blk(x_gpu)
+                if i == 0:
+                    raise RuntimeError("post-graph boom")
+        assert not streamer.has_pending_stage
+    finally:
+        loader.close()

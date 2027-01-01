@@ -467,7 +467,7 @@ def allocate_table_buffer(
         )
 
 
-_MAX_TABLE_BATCH_BYTES = 2 * 1024 * 1024
+_MAX_TABLE_BATCH_BYTES = 8 * 1024 * 1024
 _TABLE_MAILBOX_BOUNCE_BYTES = 16 * 1024 * 1024
 _TABLE_MAILBOX_MIN_ENTRIES = 16
 _TABLE_MAILBOX_MAX_ENTRIES = 2048
@@ -603,11 +603,11 @@ def stage_table_batch(
     num_operations_by_rows: dict[int, torch.Tensor],
     *,
     capturing: bool,
-    non_blocking: bool = False,
+    is_async: bool = False,
 ) -> Callable[[], None] | None:
-    """Stage `batch` on the caller's single compute stream (blocking or non-blocking submit)."""
+    """Stage `batch` on the caller's single compute stream (blocking or async submit)."""
     num_tables, batch_rows = len(batch.entries), batch.batch_rows
-    if non_blocking and batch_rows > mailbox.max_entries:
+    if is_async and batch_rows > mailbox.max_entries:
         return None
     device = mailbox.device
     keep_alive = (*buffer.owned_gpu_tensors, buffer.wrapped, ids_int32) if capturing else ()
@@ -628,7 +628,7 @@ def stage_table_batch(
             tag,
             num_operations=num_operations,
             keep_alive=keep_alive,
-            non_blocking=non_blocking,
+            is_async=is_async,
         )
 
 

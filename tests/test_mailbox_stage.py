@@ -174,6 +174,8 @@ def test_mailbox_handle_segmented_slab_validation_and_inference_mode() -> None:
             handle.fetch_segmented_slab(dst_small, ((wid_small, 4, 8),), 64)
         with pytest.raises(ValueError, match="segment_bytes"):
             handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 0)
+        with pytest.raises(ValueError, match="segment_bytes"):
+            handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 6)
         with torch.inference_mode():
             handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 64)
         assert torch.equal(dst_small, raw_small)
@@ -517,3 +519,100 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
 
     del graph
     stager.close()
+
+
+def test_mailbox_handle_dual_ring_segmented_ping_pong_and_close_leak_guard() -> None:
+    rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    guard = host._create_guard(torch.device("cpu"))
+    raw = torch.arange(1617, dtype=torch.uint8) % 251  # 25 * 64 + 17 -> 26 segments -> 2 balanced batches
+    wid = host._register(raw)
+    guard.track_entries([wid])
+    handle = MailboxHandle(
+        host.runtime,
+        torch.device("cpu"),
+        store=host,
+        max_entries=16,
+        max_slabs=1,
+        max_slab_bytes=(64,),
+        guard=guard,
+        num_rings=2,
+    )
+    try:
+        assert handle.num_rings == 2 and handle.num_free_rings == 2 and handle.has_free_ring
+        dst = torch.zeros_like(raw)
+        batches = handle.plan_segmented_slab(dst, ((wid, 0, int(raw.numel())),), 64, keep_alive=(guard,))
+        assert len(batches) == 2
+
+        # Ring-opaque submit: MailboxHandle auto-assigns both rings, rejects a 3rd concurrent submit,
+        # and MailboxPipeline drains in FIFO order while freeing rings cleanly.
+        pipe = handle.open_pipeline()
+        assert pipe.can_pipeline and pipe.is_empty
+        assert pipe.push(batches[0]()) and handle.num_free_rings == 1
+        assert pipe.push(batches[1]()) and handle.num_free_rings == 0 and not handle.has_free_ring
+        with pytest.raises(RuntimeError, match="already has a pending"):
+            batches[0]()
+        assert torch.equal(dst, torch.zeros_like(raw))
+        assert pipe.finish_next() and handle.num_free_rings == 1
+        pipe.drain()
+        assert pipe.is_empty and handle.num_free_rings == 2
+        assert torch.equal(dst, raw)
+
+        # MailboxPipeline.drain() executes every remaining completion and preserves first_error.
+        drain_events: list[str] = []
+
+        def _fail(name: str) -> None:
+            drain_events.append(name)
+            raise RuntimeError(f"{name} boom")
+
+        pipe.push(lambda: _fail("first"))
+        pipe.push(lambda: _fail("second"))
+        with pytest.raises(RuntimeError, match="first boom"):
+            pipe.drain()
+        assert drain_events == ["first", "second"] and pipe.is_empty
+        drain_events.clear()
+        pipe.push(lambda: _fail("suppressed"))
+        pipe.drain(exception_active=True)
+        assert drain_events == ["suppressed"] and pipe.is_empty
+
+        # Tier-1 leak-over-UAF: device sync failure during close() poisons EntryGuard across rings
+        # so guard.unregister_all() becomes a no-op instead of deadlocking/failing on leased wid.
+        rt._raw.set_fake_fail_device_synchronize(True)
+        with pytest.raises(RuntimeError, match="synchronize_device"):
+            handle.close()
+        assert not handle.is_open
+        guard.unregister_all()
+    finally:
+        rt._raw.set_fake_fail_device_synchronize(False)
+        if handle.is_open:
+            handle.close()
+
+
+def test_mailbox_handle_drain_drains_all_rings_on_error() -> None:
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host,
+        max_entries=16, max_slabs=1, max_slab_bytes=(64,), num_rings=2,
+    )
+    drain_calls: list[int] = []
+    orig_stagers = [ring.stager for ring in handle._rings]
+
+    class _DrainProbe:
+        def __init__(self, idx: int, fail: bool) -> None:
+            self._idx = idx
+            self._fail = fail
+
+        def drain(self) -> None:
+            drain_calls.append(self._idx)
+            if self._fail:
+                raise RuntimeError(f"ring{self._idx} drain boom")
+
+    try:
+        for idx, ring in enumerate(handle._rings):
+            ring.stager = _DrainProbe(idx, fail=(idx == 0))  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="ring0 drain boom"):
+            handle.drain()
+        assert drain_calls == [0, 1]
+    finally:
+        for ring, orig in zip(handle._rings, orig_stagers, strict=True):
+            ring.stager = orig
+        handle.close()

@@ -19,7 +19,9 @@ pub(crate) use async_exec::AsyncPageReader;
 pub(crate) use os::OpenedShardFile;
 pub(crate) use plan::{PlanConfig, ReadSpan, plan_read_operations, validate_disjoint_ranges};
 
-use self::async_exec::{get_shared_direct_ring, run_operations};
+use self::async_exec::{
+    has_shared_direct_ring, run_operations_with_guard, try_acquire_direct_ring,
+};
 use self::plan::{
     DIRECT_ASYNC_OPERATION_BYTES, POOL_BUFFERED_OPERATION_BYTES, POOL_SCATTER_OPERATION_BYTES,
     expand_layout_range,
@@ -285,16 +287,12 @@ impl DirectFileReader {
             return Ok(());
         }
 
-        // Only probe the lazy global `io_uring` ring when `enable_direct` is active and the
+        // Only probe the lazy global `io_uring` pool when `enable_direct` is active and the
         // batch is large enough to produce multiple windows (skipping tiny single-span reads).
-        let direct_ring = if self.enable_direct
+        let use_direct_ring = self.enable_direct
             && (spans.len() > 1 || spans[0].size_bytes > DIRECT_ASYNC_OPERATION_BYTES)
-        {
-            get_shared_direct_ring()
-        } else {
-            None
-        };
-        let max_operation_bytes = if direct_ring.is_some() {
+            && has_shared_direct_ring();
+        let max_operation_bytes = if use_direct_ring {
             DIRECT_ASYNC_OPERATION_BYTES
         } else if self.enable_direct {
             POOL_SCATTER_OPERATION_BYTES
@@ -328,12 +326,16 @@ impl DirectFileReader {
                 handles.push(self.get_or_open(fingerprint)?);
             }
 
+            let ring_guard = if use_direct_ring && chunk_operations.len() > 1 {
+                try_acquire_direct_ring(chunk_operations)
+            } else {
+                None
+            };
             // SAFETY: Every destination range in `spans` was validated in bounds and pairwise
             // disjoint above, and `plan_read_operations` partitions spans without overlap.
             unsafe {
-                run_operations(
-                    direct_ring,
-                    false,
+                run_operations_with_guard(
+                    ring_guard,
                     &handles,
                     batch_start,
                     chunk_operations,

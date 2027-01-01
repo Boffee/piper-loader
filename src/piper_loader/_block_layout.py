@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 
+from ._adapters import AdapterPlan
 from ._packing import FIELD_ALIGNMENT, ParameterTarget, align_up, set_targets
 from ._quantized import RegisteredQuantized, allocate_quantized_buffers, build_quantized_active
-from ._staging import EntryGuard
+from ._staging import EntryGuard, MailboxPipeline
 
 
 @dataclass
@@ -41,7 +43,16 @@ class BlockSpec:
     streaming_vram_bytes: int
 
 
-@dataclass
+@dataclass(eq=False)
+class PendingBlockStage:
+    pipeline: MailboxPipeline
+    pending_segments: deque[Callable[[], Callable[[], None] | None]]
+    copy_stream_handle: int
+    finish_post_copy: Callable[[], None]
+    waited_reader: bool = False
+
+
+@dataclass(eq=False)
 class BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]]
     raw_pointers: tuple[int, ...]
@@ -55,6 +66,7 @@ class BlockBuffer:
     has_reader: bool = False
     ready_event: torch.cuda.Event | None = None
     reader_event: torch.cuda.Event | None = None
+    pending_stage: PendingBlockStage | None = None
 
 
 def unwrap_module(module: nn.Module) -> nn.Module:
@@ -206,6 +218,36 @@ def pick_idle_buffer(
 def install_buffer(block: BlockSpec, buffer: BlockBuffer) -> None:
     for weight, tensor in zip(block.weights, buffer.active_tensors, strict=True):
         set_targets(weight.targets, tensor)
+
+
+def build_stage_batch(
+    block: BlockSpec, buffer: BlockBuffer, plan: AdapterPlan
+) -> tuple[Sequence[int], Sequence[int], set[int]]:
+    if not plan.per_parameter:
+        return block.flat_entry_ids, buffer.raw_pointers, set()
+    entry_ids: list[int] = []
+    pointers: list[int] = []
+    prestaged: set[int] = set()
+    changed = False
+    for index, weight in enumerate(block.weights):
+        raws = buffer.raw_by_weight[index]
+        if not raws:
+            continue
+        parameter_plan = plan.per_parameter.get(weight.full_name)
+        if parameter_plan is not None and parameter_plan.value is not None:
+            assert parameter_plan.value.entry_id is not None
+            assert len(raws) == 1
+            entry_ids.append(parameter_plan.value.entry_id)
+            pointers.append(int(raws[0].data_ptr()))
+            prestaged.add(index)
+            changed = True
+        else:
+            for entry_id, raw_buffer in zip(weight.entry_ids, raws, strict=True):
+                entry_ids.append(entry_id)
+                pointers.append(int(raw_buffer.data_ptr()))
+    if not changed:
+        return block.flat_entry_ids, buffer.raw_pointers, set()
+    return entry_ids, pointers, prestaged
 
 
 def record_ticket(

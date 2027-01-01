@@ -9,10 +9,8 @@ from dataclasses import dataclass
 import torch
 from piper_kernels.cache import (
     ExchangePlan,
-    PendingExchange,
     SlotDirectory,
     cache_build_wave_map_,
-    cache_exchange_slabs_,
     cache_plan_fetch_,
     cache_plan_waves_,
 )
@@ -22,6 +20,8 @@ from ._slice_layout import SliceBudgetConfig, SliceModuleSpan
 from ._staging import (
     EntryGuard,
     MailboxHandle,
+    MailboxPipeline,
+    SlabLayout,
     compute_mailbox_max_entries,
     enter_device_context,
     get_current_stream_handle,
@@ -30,6 +30,7 @@ from .host_store import HostStore
 
 _DEFAULT_MAX_PROMOTE = 2
 _DEFAULT_HYSTERESIS = 1.05
+_SLICE_SPLIT_MIN_BYTES = 8 * 1024 * 1024
 
 SlicePass = tuple[Mapping[str, torch.Tensor], torch.Tensor, torch.Tensor | None, bool]
 
@@ -74,10 +75,12 @@ class _WavePlan:
     max_misses: int
     wave_slots: int
     use_double_buffer: bool
+    can_pipeline: bool = False
     gpu: tuple[WaveStreams, torch.cuda.Stream] | None = None
     wave0_staged: bool = False
     on_copy_stream: bool = False
-    pending_complete: Callable[[], object] | None = None
+    pending_complete: Callable[[], None] | None = None
+    pipeline: MailboxPipeline | None = None
 
     @property
     def max_waves(self) -> int:
@@ -88,7 +91,7 @@ class _WavePlan:
 class OffloadRuntime:
     device: torch.device
     device_slabs: tuple[torch.Tensor, ...]
-    slot_offsets: tuple[torch.Tensor | None, ...]
+    slab_layout: SlabLayout
     directory: SlotDirectory
     tier_num_resident: tuple[int, ...]
     slice_bytes_gpu: tuple[torch.Tensor | None, ...]
@@ -115,24 +118,45 @@ class OffloadRuntime:
         destination_slot_base: int,
         *,
         is_async: bool = False,
-    ) -> PendingExchange | None:
-        if range_start >= range_end:
+    ) -> Callable[[], None] | None:
+        count = range_end - range_start
+        if count <= 0:
             return None
         self.mailbox.validate_status()
         if self.mailbox.mailbox is None:
             return None
-        return cache_exchange_slabs_(
+        if (
+            not is_async
+            and self.mailbox.num_free_rings >= 2
+            and count >= 4
+            and count <= self.mailbox.max_entries
+            and count * sum(self.slab_transfer_bytes) >= _SLICE_SPLIT_MIN_BYTES
+        ):
+            # Split large waves across both rings so half-0 PCIe overlaps half-1 NVMe!
+            mid = range_start + (count // 2)
+            pipeline = self.mailbox.open_pipeline()
+            exception_active = False
+            try:
+                for start, end in ((range_start, mid), (mid, range_end)):
+                    pipeline.push(
+                        self.stage_slices(
+                            plan, start, end, destination_slot_base + (start - range_start), is_async=True
+                        )
+                    )
+            except BaseException:
+                exception_active = True
+                raise
+            finally:
+                pipeline.drain(exception_active=exception_active)
+            return None
+        return self.mailbox.stage_slabs(
             self.device_slabs,
-            self.mailbox.mailbox,
-            plan=plan,
-            slot_offsets=self.slot_offsets,
-            slot_bytes=self.slab_transfer_bytes,
-            item_bytes=self.slice_bytes_gpu,
+            plan,
+            layout=self.slab_layout,
             slot_start=0 if plan.dst_slots is not None else destination_slot_base,
-            slice_start=range_start,
-            slice_len=range_end - range_start,
+            slice_range=(range_start, count),
             tag=self.tag,
-            non_blocking=is_async,
+            is_async=is_async,
         )
 
     def plan_decode(
@@ -208,8 +232,7 @@ class OffloadRuntime:
             return lambda: entering_stream.wait_event(streams.wave_ready[0])
         if max_misses <= self.mailbox.max_entries:
             with enter_device_context(self.device):
-                pending = self.stage_slices(plan, 0, max_misses, 0, is_async=True)
-            return None if pending is None else pending.complete_
+                return self.stage_slices(plan, 0, max_misses, 0, is_async=True)
         return lambda: self.stage_slices(plan, 0, max_misses, 0)
 
     def _plan_waves(
@@ -232,8 +255,16 @@ class OffloadRuntime:
         num_scratch = self.directory.num_scratch
         use_double_buffer = gpu is not None and num_scratch >= 2 and num_scratch % 2 == 0
         wave_slots = num_scratch // 2 if use_double_buffer else num_scratch
+        max_misses = min(int(ids.numel()), span.num_offloadable)
+        max_waves = (max_misses + wave_slots - 1) // wave_slots
+        can_pipeline = (
+            use_double_buffer
+            and self.mailbox.num_rings >= 2
+            and wave_slots <= self.mailbox.max_entries
+            and max_waves >= 2
+        )
         return _WavePlan(
-            plan, min(int(ids.numel()), span.num_offloadable), wave_slots, use_double_buffer, gpu=gpu
+            plan, max_misses, wave_slots, use_double_buffer, can_pipeline=can_pipeline, gpu=gpu
         )
 
     def _record_control_d2h(
@@ -243,19 +274,67 @@ class OffloadRuntime:
             self.num_operations_host.copy_(plan.num_ops, non_blocking=True)
         streams.control_d2h.record(stream)
 
+    def _stage_wave_slices(
+        self, wave: _WavePlan, index: int, buffer_index: int, *, is_async: bool = False
+    ) -> Callable[[], None] | None:
+        wave_start = index * wave.wave_slots
+        destination_base = self.directory.num_resident + (
+            buffer_index * wave.wave_slots if wave.use_double_buffer else 0
+        )
+        return self.stage_slices(
+            wave.plan, wave_start, min(wave_start + wave.wave_slots, wave.max_misses),
+            destination_base, is_async=is_async,
+        )
+
+    def _push_wave(self, wave: _WavePlan, index: int) -> None:
+        assert wave.pipeline is not None
+        wave.pipeline.push(self._stage_wave_slices(wave, index, index & 1, is_async=True))
+
+    def _finish_wave_into(self, wave: _WavePlan, index: int, buffer_index: int) -> None:
+        assert wave.pipeline is not None
+        wave.pipeline.finish_next()
+        cache_build_wave_map_(
+            wave.plan, self.directory, index, out=self.wave_maps[buffer_index], double_buffer=True
+        )
+
     def _finish_wave(self, wave: _WavePlan, *, exception_active: bool) -> None:
         complete, wave.pending_complete = wave.pending_complete, None
+        pipeline, wave.pipeline = wave.pipeline, None
         on_copy_stream, wave.on_copy_stream = wave.on_copy_stream, False
-        if complete is None and not on_copy_stream:
+        has_pipeline = pipeline is not None and not pipeline.is_empty
+        if complete is None and not has_pipeline and not on_copy_stream:
             return
         compute_stream = wave.gpu[1] if wave.gpu is not None else None
         with self._stream_cleanup(compute_stream, exception_active=exception_active):
             if complete is not None:
                 complete()
-            if on_copy_stream and wave.gpu is not None:
+            if (has_pipeline or on_copy_stream) and wave.gpu is not None:
                 streams, stream = wave.gpu
-                streams.copy_join.record(streams.copy_stream)
-                stream.wait_event(streams.copy_join)
+                drain_failed = False
+                try:
+                    if has_pipeline:
+                        # Order copy_stream after in-flight compute kernels (e.g. early break
+                        # mid-wave) before draining a pending wave targeting the active scratch half.
+                        streams.plan_ready.record(stream)
+                        streams.copy_stream.wait_event(streams.plan_ready)
+                        with torch.cuda.stream(streams.copy_stream):
+                            assert pipeline is not None
+                            pipeline.drain(exception_active=exception_active)
+                except BaseException:
+                    drain_failed = True
+                    if pipeline is not None and not pipeline.is_empty:
+                        copy_ctx = (
+                            torch.cuda.stream(streams.copy_stream)
+                            if self.device.type == "cuda"
+                            else contextlib.nullcontext()
+                        )
+                        with contextlib.suppress(BaseException), copy_ctx:
+                            pipeline.drain(exception_active=True)
+                    raise
+                finally:
+                    with with_error_suppressed(exception_active or drain_failed):
+                        streams.copy_join.record(streams.copy_stream)
+                        stream.wait_event(streams.copy_join)
 
     def _stage_wave0_on_copy_stream(self, wave: _WavePlan, *, capturing: bool) -> None:
         assert wave.gpu is not None
@@ -264,7 +343,13 @@ class OffloadRuntime:
         def _stage() -> None:
             if not capturing:
                 self._record_control_d2h(streams, wave.plan, streams.copy_stream)
-            self._stage_wave(wave, 0, 0)
+            if wave.can_pipeline:
+                wave.pipeline = self.mailbox.open_pipeline()
+                self._push_wave(wave, 0)
+                self._push_wave(wave, 1)
+                self._finish_wave_into(wave, 0, 0)
+            else:
+                self._stage_wave(wave, 0, 0)
 
         self._run_on_copy_stream(streams, compute_stream, _stage)
         wave.on_copy_stream = wave.wave0_staged = True
@@ -281,8 +366,7 @@ class OffloadRuntime:
             with enter_device_context(self.device):
                 if not capturing and wave.gpu is not None:
                     self._record_control_d2h(wave.gpu[0], wave.plan, wave.gpu[1])
-                pending = self._stage_wave(wave, 0, 0, is_async=True)
-            wave.pending_complete = None if pending is None else pending.complete_
+                wave.pending_complete = self._stage_wave(wave, 0, 0, is_async=True)
             wave.wave0_staged = True
 
     def _prepare_wave_step(self, wave: _WavePlan, index: int, num_waves: int) -> int:
@@ -305,10 +389,20 @@ class OffloadRuntime:
                     streams.plan_ready.record(compute_stream)
                     streams.copy_stream.wait_event(streams.plan_ready)
                     wave.on_copy_stream = True
-                elif index >= 1:
-                    streams.copy_stream.wait_event(streams.wave_done[next_index])
                 with torch.cuda.stream(streams.copy_stream):
-                    self._stage_wave(wave, index + 1, next_index)
+                    if wave.can_pipeline:
+                        if wave.pipeline is None:
+                            wave.pipeline = self.mailbox.open_pipeline()
+                            self._push_wave(wave, index + 1)
+                        if index + 2 < num_waves:
+                            self._push_wave(wave, index + 2)
+                        if index >= 1:
+                            streams.copy_stream.wait_event(streams.wave_done[next_index])
+                        self._finish_wave_into(wave, index + 1, next_index)
+                    else:
+                        if index >= 1:
+                            streams.copy_stream.wait_event(streams.wave_done[next_index])
+                        self._stage_wave(wave, index + 1, next_index)
                     streams.wave_ready[next_index].record(streams.copy_stream)
         return buffer_index
 
@@ -383,9 +477,13 @@ class OffloadRuntime:
             )
         else:
             prefetched_wave = self._plan_waves(streams, entering_stream, span, ids, decay=decay)
-            self._start_wave_prefetch(
-                prefetched_wave, use_copy_stream=use_copy_stream, capturing=capturing
-            )
+            try:
+                self._start_wave_prefetch(
+                    prefetched_wave, use_copy_stream=use_copy_stream, capturing=capturing
+                )
+            except BaseException:
+                self._finish_wave(prefetched_wave, exception_active=True)
+                raise
 
         def _resolve() -> Iterator[SlicePass]:
             nonlocal active_wave_generator, pending_complete
@@ -430,19 +528,12 @@ class OffloadRuntime:
 
     def _stage_wave(
         self, wave: _WavePlan, index: int, buffer_index: int, *, is_async: bool = False
-    ) -> PendingExchange | None:
+    ) -> Callable[[], None] | None:
         cache_build_wave_map_(
             wave.plan, self.directory, index,
             out=self.wave_maps[buffer_index], double_buffer=wave.use_double_buffer,
         )
-        wave_start = index * wave.wave_slots
-        return self.stage_slices(
-            wave.plan,
-            wave_start,
-            min(wave_start + wave.wave_slots, wave.max_misses),
-            self.directory.num_resident + (buffer_index * wave.wave_slots if wave.use_double_buffer else 0),
-            is_async=is_async,
-        )
+        return self._stage_wave_slices(wave, index, buffer_index, is_async=is_async)
 
     def _resolve_num_waves(self, wave: _WavePlan, *, capturing: bool) -> int:
         if capturing or self.device.type == "meta":
@@ -534,13 +625,13 @@ def open_offload_runtime(
         store.runtime,
         device,
         store=store,
-        num_slots=2,
         max_entries=compute_mailbox_max_entries(config.max_active),
         max_slabs=num_slabs,
         max_slab_bytes=slab_transfer_bytes,
         max_bounce_entries=min(config.max_active, compute_mailbox_max_entries(config.max_active)),
         enable_evict=False,
         guard=guard,
+        num_rings=2,
     )
     try:
         tag = 0
@@ -572,9 +663,7 @@ def open_offload_runtime(
         if directory.item_tier is not None:
             keep_alive.append(directory.item_tier)
         if mailbox.stager is not None:
-            tag = mailbox.stager.register_weight_slabs(
-                all_entry_ids, list(slab_transfer_bytes), keep_alive
-            )
+            tag = mailbox.register_weight_slabs(all_entry_ids, list(slab_transfer_bytes), keep_alive)
     except BaseException:
         with contextlib.suppress(BaseException):
             mailbox.close()
@@ -583,7 +672,7 @@ def open_offload_runtime(
     return OffloadRuntime(
         device=device,
         device_slabs=device_slabs,
-        slot_offsets=(None, *device_offsets),
+        slab_layout=SlabLayout((None, *device_offsets), slab_transfer_bytes, slice_bytes_gpu),
         directory=directory,
         tier_num_resident=tier_num_resident,
         slice_bytes_gpu=slice_bytes_gpu,

@@ -2003,12 +2003,11 @@ def test_prefetch_slices_wave0_meta_lifecycle(tmp_path: Path, monkeypatch: pytes
             if pending is None:
                 return None
 
-            class _SpyPending:
-                def complete_(self) -> None:
-                    events.append("complete")
-                    pending.complete_()
+            def _complete() -> None:
+                events.append("complete")
+                pending()
 
-            return _SpyPending()
+            return _complete
 
         wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
         with monkeypatch.context() as mp:
@@ -2066,6 +2065,40 @@ def test_prefetch_slices_wave_max_misses_zero_meta(
         assert staged == []
 
 
+def _verify_gpu_wave_pipeline_interrupts(
+    ref_gpu: _HybridMoeModel,
+    shell: _HybridMoeModel,
+    loader: ModelLoader,
+    x: torch.Tensor,
+    all_ids: torch.Tensor,
+) -> None:
+    """Verify mid-wave early break, mid-wave exception, and partial-miss 0-op Wave-1 drain."""
+    sl = loader._slice_loaders[0]
+    assert sl._state is not None and sl._state.offload is not None
+    mb = sl._state.offload.mailbox
+    for pass_index, (views, _, slot_map, is_wave) in enumerate(
+        stream_slices(shell.layers[0].experts, loader, all_ids)
+    ):
+        if is_wave:
+            assert pass_index == 1 and slot_map is not None
+            _ = next(iter(views.values())).index_select(0, slot_map.clamp(min=0))
+            break
+    assert mb.num_free_rings == mb.num_rings
+    with pytest.raises(RuntimeError, match="mid_wave_boom"):
+        for _, _, _, is_wave in stream_slices(shell.layers[0].experts, loader, all_ids):
+            if is_wave:
+                raise RuntimeError("mid_wave_boom")
+    assert mb.num_free_rings == mb.num_rings
+    partial_ids = torch.tensor([[0, 1], [0, 2], [1, 2]], dtype=torch.int32, device=x.device)
+    w_partial = torch.full((3, 2), 0.5, dtype=torch.bfloat16, device=x.device)
+    ref_partial = _run_slice_moe(x[:3], ref_gpu.layers[0].experts, None, partial_ids, w_partial)
+    torch.testing.assert_close(
+        _run_slice_moe(x[:3], shell.layers[0].experts, loader, partial_ids, w_partial),
+        ref_partial, rtol=2e-2, atol=2e-2,
+    )
+    assert mb.num_free_rings == mb.num_rings
+
+
 def _verify_gpu_wave_graph_and_edge_cases(
     ref_gpu: _HybridMoeModel,
     shell: _HybridMoeModel,
@@ -2097,6 +2130,7 @@ def _verify_gpu_wave_graph_and_edge_cases(
         raise RuntimeError("wave_boom")
     with prefetch_slices(shell.layers[0].experts, loader, all_ids) as take_early:
         assert next(iter(take_early()))[3] is False
+    _verify_gpu_wave_pipeline_interrupts(ref_gpu, shell, loader, x, all_ids)
     # Calling `take_slices()` and exiting/raising BEFORE iterating must join `copy_stream` /
     # complete `HostMailbox` cleanly so subsequent eager + CUDA Graph passes stay healthy.
     with prefetch_slices(shell.layers[0].experts, loader, all_ids) as take_uniterated:

@@ -79,7 +79,7 @@ class SliceBinding:
 
 
 def _compute_mailbox_control_vram_bytes(num_offset_tables: int, max_active: int) -> int:
-    return compute_mailbox_vram_bytes(compute_mailbox_max_entries(max_active), 1 + num_offset_tables)
+    return 2 * compute_mailbox_vram_bytes(compute_mailbox_max_entries(max_active), 1 + num_offset_tables)
 
 
 class SliceLoader:
