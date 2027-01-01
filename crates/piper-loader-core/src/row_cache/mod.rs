@@ -48,10 +48,10 @@ const fn probe_distance(home: usize, position: usize, length: usize) -> usize {
     }
 }
 
-/// 10% Small / 90% Main S3-FIFO split (paired with Ghost FIFO so recurring working sets above
-/// Small promote into Main while one-hit cold scans stay bounded to 10% of cache).
-const fn split_capacities(capacity: usize) -> (usize, usize) {
-    if capacity < 2 {
+/// Split `capacity` into `(small_capacity, main_capacity)`: full-table (`capacity >= max_rows`)
+/// and single-slot caches bypass Small + Ghost completely; partial caches use 10% Small / 90% Main.
+const fn split_capacities(capacity: usize, max_rows: usize) -> (usize, usize) {
+    if capacity < 2 || capacity >= max_rows {
         (0, capacity)
     } else {
         let small = if capacity / 10 > 0 { capacity / 10 } else { 1 };
@@ -84,13 +84,13 @@ const fn compute_num_ghost_slots(small_capacity: usize, main_capacity: usize) ->
 }
 
 /// Strict total host RAM footprint (payload slab + keys + frequencies + queues + flat bucket table
-/// + 4-way ghost FIFO) for a cache holding `capacity` rows of `row_bytes` bytes each.
-fn estimated_total_bytes(capacity: usize, row_bytes: usize) -> Option<usize> {
+/// + optional 4-way ghost FIFO) for a cache holding `capacity` rows of `row_bytes` bytes each.
+fn estimated_total_bytes(capacity: usize, row_bytes: usize, max_rows: usize) -> Option<usize> {
     if capacity == 0 {
         return Some(0);
     }
     let buckets = compute_num_buckets(capacity)?;
-    let (small_capacity, main_capacity) = split_capacities(capacity);
+    let (small_capacity, main_capacity) = split_capacities(capacity, max_rows);
     let ghost_slots = compute_num_ghost_slots(small_capacity, main_capacity)?;
     let slab = capacity.checked_mul(row_bytes)?;
     let keys = capacity.checked_mul(std::mem::size_of::<u64>())?;
@@ -396,18 +396,29 @@ impl S3FifoRowCache {
             });
         }
 
-        // `10 * estimated_total_bytes(c, r) > c * (10 * r + MIN_METADATA_BYTES_X10)` for all
-        // `c >= 1`, so this upper bound reaches the exact maximum capacity in <= 2 steps.
-        let mut capacity = usize::try_from(
-            (max_bytes as u128 * 10) / (row_bytes as u128 * 10 + MIN_METADATA_BYTES_X10),
-        )
-        .unwrap_or(usize::MAX)
-        .min(capacity_limit);
-        while capacity > 0
-            && estimated_total_bytes(capacity, row_bytes).is_none_or(|b| b > max_bytes)
+        // If all `max_rows` fit without Small/Ghost (full-table cache), skip eviction overhead.
+        let capacity = if max_rows <= MAX_CAPACITY
+            && estimated_total_bytes(max_rows, row_bytes, max_rows)
+                .is_some_and(|bytes| bytes <= max_bytes)
         {
-            capacity -= 1;
-        }
+            max_rows
+        } else {
+            // For partial caches (`c < max_rows`), `10 * estimated_total_bytes(c, r, max_rows) >
+            // c * (10 * r + MIN_METADATA_BYTES_X10)` for all `c >= 1`, so this upper bound
+            // reaches the exact maximum capacity in <= 2 steps.
+            let mut candidate = usize::try_from(
+                (max_bytes as u128 * 10) / (row_bytes as u128 * 10 + MIN_METADATA_BYTES_X10),
+            )
+            .unwrap_or(usize::MAX)
+            .min(capacity_limit);
+            while candidate > 0
+                && estimated_total_bytes(candidate, row_bytes, max_rows)
+                    .is_none_or(|b| b > max_bytes)
+            {
+                candidate -= 1;
+            }
+            candidate
+        };
         if capacity == 0 {
             return Ok(Self {
                 row_bytes,
@@ -415,11 +426,7 @@ impl S3FifoRowCache {
             });
         }
 
-        let (small_capacity, main_capacity) = if capacity == max_rows {
-            (0, capacity)
-        } else {
-            split_capacities(capacity)
-        };
+        let (small_capacity, main_capacity) = split_capacities(capacity, max_rows);
         let storage = RowCacheStorage::try_new(row_bytes, capacity, small_capacity, main_capacity)?;
         Ok(Self {
             row_bytes,
