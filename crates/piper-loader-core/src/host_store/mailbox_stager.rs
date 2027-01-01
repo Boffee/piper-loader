@@ -4,9 +4,10 @@
 //! `offload_blocks`, `offload_tables`, and `StateCache`) using the 64-byte cacheline-aligned
 //! `piper_kernels.cache.HostMailbox` binary wire protocol over [`MappedHostBuffer`]:
 //!
-//! - **Zero GPU API calls in the worker thread:** Structurally enforced — the worker thread
-//!   never receives `&dyn GpuRuntime`, only optional `Arc<HostStore>` (`RamCache` +
-//!   `DirectFileReader`), `RowStore`, `HostStateMap`, and raw `MappedHostBuffer` pointers.
+//! - **Zero GPU API calls in the worker thread:** The worker thread never receives
+//!   `&dyn GpuRuntime` and only reads registered targets plus raw `MappedHostBuffer` pointers
+//!   (`close()` joins the worker while `MailboxStager` still owns `Arc<SharedState>`, so
+//!   `MappedHostBuffer`s never drop on the worker thread).
 //! - **Zero-copy mapped pinned fast path:** When `HostStore` pinned chunks or `HostStateMap`
 //!   pinned slabs expose verified UVA mapped pointers (CUDA & ROCm/HIP), `source_pointers` and
 //!   `destination_pointers` point directly into them with leases held until `done_sequence`.
@@ -27,10 +28,10 @@ mod tests;
 mod wire;
 mod worker;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
 use parking_lot::Mutex;
 
@@ -39,7 +40,8 @@ use self::wire::{
     MAILBOX_MIN_SLOTS, align_up, compute_mailbox_ring_bytes, compute_mailbox_slot_layout,
 };
 use self::worker::{
-    DONE_SLEEP, SPIN_DONE_ITERATIONS, SharedState, TargetKind, WeightSlab, run_worker_loop,
+    ActiveResources, DONE_SLEEP, MappedBuffers, SPIN_DONE_ITERATIONS, SharedState, TargetKind,
+    WeightSlab, run_worker_loop,
 };
 use super::ram_cache::RamCache;
 use super::{EntryId, HostStateMap, HostStore};
@@ -207,28 +209,6 @@ fn build_weight_slab(
     })
 }
 
-enum CloseState {
-    Open,
-    ClosedOk,
-    ClosedError(String),
-}
-
-struct StagerInner {
-    close_state: CloseState,
-    worker: Option<JoinHandle<()>>,
-    ring_buffer: Option<Arc<MappedHostBuffer>>,
-    bounce_fetch_buffer: Option<Arc<MappedHostBuffer>>,
-    bounce_evict_buffer: Option<Arc<MappedHostBuffer>>,
-    next_tag: i32,
-    simulation_sequence: i64,
-}
-
-impl StagerInner {
-    fn is_open(&self) -> bool {
-        matches!(self.close_state, CloseState::Open)
-    }
-}
-
 /// Rust background worker over a `HostMailbox` `MappedHostBuffer` ring.
 ///
 /// One `MailboxStager` pairs 1-to-1 with a single-stream `piper_kernels.cache.HostMailbox`.
@@ -237,8 +217,9 @@ pub struct MailboxStager {
     device_id: i32,
     ring_device_pointer: u64,
     closed: AtomicBool,
+    simulation_sequence: AtomicI64,
+    close_result: OnceLock<std::result::Result<(), String>>,
     shared: Arc<SharedState>,
-    inner: Mutex<StagerInner>,
 }
 
 impl MailboxStager {
@@ -331,6 +312,12 @@ impl MailboxStager {
         } else {
             (None, None)
         };
+        drop(_device_guard);
+        let buffers = Arc::new(MappedBuffers::new(
+            ring_buffer,
+            bounce_fetch_buffer,
+            bounce_evict_buffer,
+        ));
         let shared = Arc::new(SharedState {
             store,
             ring_host_pointer,
@@ -345,12 +332,16 @@ impl MailboxStager {
             offset_fault,
             bounce_fetch,
             bounce_evict,
-            targets: Mutex::new(HashMap::new()),
+            active: Mutex::new(Some(ActiveResources {
+                worker: None,
+                buffers,
+                targets: Vec::new(),
+            })),
             abort: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             synchronize_failed: AtomicBool::new(false),
             completed_sequence: AtomicI64::new(0),
-            latched_error: Mutex::new(None),
+            latched_error: OnceLock::new(),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -358,23 +349,18 @@ impl MailboxStager {
             .name("piper-mailbox".into())
             .spawn(move || run_worker_loop(worker_shared))
             .map_err(LoaderError::Io)?;
-        drop(_device_guard);
+        if let Some(active) = shared.active.lock().as_mut() {
+            active.worker = Some(worker);
+        }
 
         Ok(Self {
             runtime,
             device_id: device,
             ring_device_pointer,
             closed: AtomicBool::new(false),
+            simulation_sequence: AtomicI64::new(1),
+            close_result: OnceLock::new(),
             shared,
-            inner: Mutex::new(StagerInner {
-                close_state: CloseState::Open,
-                worker: Some(worker),
-                ring_buffer: Some(Arc::new(ring_buffer)),
-                bounce_fetch_buffer: Some(Arc::new(bounce_fetch_buffer)),
-                bounce_evict_buffer: bounce_evict_buffer.map(Arc::new),
-                next_tag: 1,
-                simulation_sequence: 1,
-            }),
         })
     }
 
@@ -395,17 +381,13 @@ impl MailboxStager {
 
     /// Return the first latched worker or GPU mailbox fault error, if any (zero GPU syncs).
     pub fn validate_status(&self) -> Result<()> {
-        {
-            let inner = self.inner.lock();
-            if inner.ring_buffer.is_some() {
-                // SAFETY: Holding `self.inner` while `inner.ring_buffer.is_some()` prevents
-                // `close()` from taking or dropping `ring_buffer` during this load.
-                unsafe {
-                    self.shared.record_gpu_fault_if_set();
-                }
-            }
-        }
-        if let Some(message) = self.shared.latched_error.lock().as_ref() {
+        let fault_word = self.shared.active.lock().as_ref().map_or(0, |_active| {
+            // SAFETY: Holding `self.shared.active` while `Some` keeps the ring buffer live for
+            // this load.
+            unsafe { self.shared.get_fault_atomic() }.load(Ordering::Acquire)
+        });
+        self.shared.record_gpu_fault_word(fault_word);
+        if let Some(message) = self.shared.latched_error.get() {
             return Err(LoaderError::State(format!(
                 "MailboxStager error: {message}"
             )));
@@ -419,14 +401,13 @@ impl MailboxStager {
     /// Step-boundary operation required before inspecting or mutating `HostStateMap` on the main
     /// thread (`StateCache.delete()`, `reset()`, `unload(preserve=True)`, and live `load()` resize).
     pub fn drain(&self) -> Result<()> {
-        let ring_keep = {
-            let inner = self.inner.lock();
-            if !inner.is_open() {
-                return self.validate_status();
-            }
-            inner.ring_buffer.as_ref().map(Arc::clone)
-        };
-        let Some(_ring_keep) = ring_keep else {
+        let buffers_keep = self
+            .shared
+            .active
+            .lock()
+            .as_ref()
+            .map(|active| Arc::clone(&active.buffers));
+        let Some(_buffers_keep) = buffers_keep else {
             return self.validate_status();
         };
         self.runtime.synchronize_device(self.device_id)?;
@@ -440,7 +421,7 @@ impl MailboxStager {
         }
         let mut spins: u32 = 0;
         while self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
-            // SAFETY: `_ring_keep` keeps `ring_buffer` live for the full duration of `drain()`.
+            // SAFETY: `_buffers_keep` keeps the ring buffer live for the full duration of `drain()`.
             if unsafe { self.shared.record_gpu_fault_if_set() }
                 || self.shared.abort.load(Ordering::Acquire)
                 || self.shared.stop.load(Ordering::Acquire)
@@ -459,8 +440,7 @@ impl MailboxStager {
 
     /// Register a target under a fresh monotonic positive `tag` (`1, 2, ...`).
     pub fn register_target(&self, spec: MailboxTargetSpec) -> Result<i32> {
-        let mut inner = self.inner.lock();
-        if !inner.is_open() {
+        if self.is_closed() {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         }
         let kind = match spec {
@@ -562,42 +542,55 @@ impl MailboxStager {
                 TargetKind::ExclusiveState { state_map }
             }
         };
-        let tag = inner.next_tag;
-        inner.next_tag = inner
-            .next_tag
-            .checked_add(1)
-            .ok_or_else(|| LoaderError::State("MailboxStager tag counter overflow".into()))?;
-        self.shared.targets.lock().insert(tag, Arc::new(kind));
+        let mut guard = self.shared.active.lock();
+        let Some(active) = guard.as_mut().filter(|_| !self.is_closed()) else {
+            return Err(LoaderError::State("MailboxStager is closed".into()));
+        };
+        let tag = i32::try_from(active.targets.len() + 1)
+            .map_err(|_| LoaderError::State("MailboxStager tag counter overflow".into()))?;
+        active.targets.push(Arc::new(kind));
         Ok(tag)
     }
 
     /// Synchronize GPU device, stop the worker thread, and release all mapped host buffers
-    /// (serialized across concurrent callers; idempotent once completed).
+    /// (serialized across concurrent callers via `OnceLock`; idempotent once completed).
     ///
-    /// Ordering invariant (held under `self.inner`; worker thread only accesses `self.shared`):
+    /// Ordering invariant (run exactly once inside `close_result.get_or_init`):
     /// 1. `closed = true`, `abort = true` (unblocks any in-flight GPU doorbell with NACK).
-    /// 2. `synchronize_device(device_id)` (ensures ZERO GPU kernels still touch buffers).
+    /// 2. `synchronize_device(device_id)` (ensures ZERO GPU kernels still touch buffers; panics
+    ///    are caught and treated as synchronization failure so `OnceLock` never retries on a
+    ///    partially torn-down stager and `Drop` never double-panics).
     /// 3. If synchronize failed, set `synchronize_failed = true` before `stop = true` so the
     ///    worker leaks any active `EntryReadLease`s and uncommitted direct-D2H slots instead of
     ///    releasing chunks under live GPU DMA.
-    /// 4. `stop = true` + `worker.join()`.
-    /// 5. Drop mapped buffers (or intentionally leak mapped buffers and `Arc<SharedState>` and
-    ///    latch `ClosedError` if `synchronize_device` failed: leak-over-UAF).
+    /// 4. `stop = true`, then take and join `worker`.
+    /// 5. Latch any final GPU fault BEFORE taking `shared.active`, then drop mapped buffers and
+    ///    targets (or intentionally leak them and `Arc<SharedState>` if `synchronize_device`
+    ///    failed: leak-over-UAF).
     pub fn close(&self) -> Result<()> {
-        let mut inner = self.inner.lock();
-        match &inner.close_state {
-            CloseState::ClosedOk => return Ok(()),
-            CloseState::ClosedError(message) => return Err(LoaderError::Gpu(message.clone())),
-            CloseState::Open => {}
+        match self.close_result.get_or_init(|| self.close_once()) {
+            Ok(()) => Ok(()),
+            Err(message) => Err(LoaderError::Gpu(message.clone())),
         }
+    }
+
+    fn close_once(&self) -> std::result::Result<(), String> {
         self.closed.store(true, Ordering::Release);
         self.shared.abort.store(true, Ordering::Release);
-        let worker = inner.worker.take();
-        let ring_buffer = inner.ring_buffer.take();
-        let bounce_fetch_buffer = inner.bounce_fetch_buffer.take();
-        let bounce_evict_buffer = inner.bounce_evict_buffer.take();
 
-        let synchronize_result = self.runtime.synchronize_device(self.device_id);
+        let synchronize_result = catch_unwind(AssertUnwindSafe(|| {
+            self.runtime.synchronize_device(self.device_id)
+        }))
+        .unwrap_or_else(|payload| {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            Err(LoaderError::Gpu(format!(
+                "synchronize_device panicked during close: {detail}"
+            )))
+        });
         if synchronize_result.is_err() {
             self.shared
                 .synchronize_failed
@@ -605,30 +598,39 @@ impl MailboxStager {
         }
 
         self.shared.stop.store(true, Ordering::Release);
+        let worker = self
+            .shared
+            .active
+            .lock()
+            .as_mut()
+            .and_then(|active| active.worker.take());
         if let Some(handle) = worker {
             let _ = handle.join();
         }
 
+        // Latch any final GPU fault before clearing `active` so concurrent `validate_status()`
+        // has zero window between `active == None` and `latched_error` visibility.
+        let taken = {
+            let mut guard = self.shared.active.lock();
+            if guard.is_some() {
+                // SAFETY: Holding `guard` while `Some` keeps the ring buffer live for this load.
+                unsafe {
+                    self.shared.record_gpu_fault_if_set();
+                }
+            }
+            guard.take()
+        };
+
         if let Err(error) = synchronize_result {
-            inner.close_state = CloseState::ClosedError(error.to_string());
             // Leak-over-UAF: GPU may still hold pointers to mapped host buffers, registered
             // targets, or `HostStore` mapped pinned chunks if `synchronize_device` failed.
-            std::mem::forget((
-                Arc::clone(&self.shared),
-                ring_buffer,
-                bounce_fetch_buffer,
-                bounce_evict_buffer,
-            ));
-            return Err(error);
+            std::mem::forget((Arc::clone(&self.shared), taken));
+            let message = match error {
+                LoaderError::Gpu(message) => message,
+                other => other.to_string(),
+            };
+            return Err(message);
         }
-        if ring_buffer.is_some() {
-            // SAFETY: `ring_buffer` is still held live in this local variable after GPU sync.
-            unsafe {
-                self.shared.record_gpu_fault_if_set();
-            }
-        }
-        self.shared.targets.lock().clear();
-        inner.close_state = CloseState::ClosedOk;
         Ok(())
     }
 }
