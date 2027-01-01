@@ -590,7 +590,7 @@ fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew
     let owner = store.allocate_tier_group_id();
     store.set_tier_groups(owner, entries.iter().map(|&id| vec![id]).collect());
     // Pre-reserve pinned chunks so `read_cpu_ranges` (MailboxStager path) admits into pinned too.
-    store.reserve_pinned_for(&entries, true);
+    store.reserve_pinned_for(&entries);
 
     let mut dst = vec![0u8; SZ];
     // Step 1 via `read_cpu_ranges` (MailboxStager worker path) fills tiers in strided order.
@@ -873,7 +873,7 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
     store.set_budgets(4 * SZ, 2 * SZ).unwrap();
     store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]]);
     gpu.set_fail_host_register(true);
-    store.reserve_pinned_for(&[e0, e1, e2, e3], true);
+    store.reserve_pinned_for(&[e0, e1, e2, e3]);
     gpu.set_fail_host_register(false);
     // Effective pinned ceiling is now 0 -> 2 entries stride into Pageable, 2 stay on Disk.
     for id in [e0, e1, e2, e3] {
@@ -999,7 +999,7 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
                 .unwrap()
         })
         .collect();
-    store.reserve_pinned_for(&small_ids, true);
+    store.reserve_pinned_for(&small_ids);
     let mut scratch_4k = vec![0u8; PAGE];
     for &id in &small_ids {
         store
@@ -1081,7 +1081,7 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
                 .unwrap()
         })
         .collect();
-    store2.reserve_pinned_for(&active_ids, true);
+    store2.reserve_pinned_for(&active_ids);
     for &id in &active_ids {
         store2
             .read_cpu_ranges(

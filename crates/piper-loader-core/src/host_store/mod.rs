@@ -228,13 +228,17 @@ impl HostStore {
         self.cache.lock().cool_entries(ids);
     }
 
-    fn reserve_pinned_chunks(&self, ids: &[EntryId], reset_ceiling: bool) {
+    /// Best-effort pre-reservation of pinned RAM chunks sized to pack unique registered `ids`
+    /// (clamped to `max_pinned_bytes` and growing on top of active entries held by other models)
+    /// so `MailboxStager` workers can cache misses without invoking GPU pinning APIs.
+    pub fn reserve_pinned_for(&self, ids: &[EntryId]) {
+        if ids.is_empty() {
+            return;
+        }
         let (capacities, retired, mut epoch, mut reserved) = {
             let mut guard = self.cache.lock();
-            if reset_ceiling {
-                guard.reset_pinned_growth_ceiling();
-                guard.recompute_initial_tiers();
-            }
+            guard.reset_pinned_growth_ceiling();
+            guard.recompute_initial_tiers();
             if guard.pinned_effective_max_bytes() == 0 {
                 return;
             }
@@ -268,18 +272,6 @@ impl HostStore {
                     break;
                 }
             }
-        }
-    }
-
-    /// Best-effort pre-reservation of pinned RAM chunks sized to pack unique registered `ids`
-    /// (clamped to `max_pinned_bytes` and growing on top of active entries held by other models)
-    /// so `MailboxStager` workers can cache misses without invoking GPU pinning APIs.
-    ///
-    /// Pass `reset_limit = true` at step/load boundaries to retry after external memory pressure
-    /// clears, or `false` on repeated eager misses to preserve any latched OS/driver pin limit.
-    pub fn reserve_pinned_for(&self, ids: &[EntryId], reset_limit: bool) {
-        if !ids.is_empty() {
-            self.reserve_pinned_chunks(ids, reset_limit);
         }
     }
 

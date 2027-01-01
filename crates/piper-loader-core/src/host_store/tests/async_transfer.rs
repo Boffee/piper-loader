@@ -74,7 +74,7 @@ fn transfer_batch_admits_small_cold_entries_and_preserves_inter_tensor_sentinels
 }
 
 #[test]
-fn try_transfer_pinned_batch_returns_none_on_miss_and_transfers_when_all_pinned() {
+fn transfer_batch_all_pinned_fast_path_uses_single_ticket_and_zero_disk_reads() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     let store = HostStore::new(
         gpu.clone(),
@@ -100,91 +100,56 @@ fn try_transfer_pinned_batch_returns_none_on_miss_and_transfers_when_all_pinned(
     let mut dst_b = vec![0xBBu8; 2048];
     let pointers = [dst_a.as_mut_ptr() as usize, dst_b.as_mut_ptr() as usize];
 
-    // Cold pass: returns Ok(None) with ZERO GPU calls, ZERO stat mutation, and untouched dst.
-    let gpu_before = gpu.stats();
+    // Cold pass admits both entries into pinned RAM; warm pass hits AllPinned fast path
+    // under 1 TicketRing stamp with 0 additional disk reads.
     // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
-    let cold = unsafe {
+    let cold_ticket = unsafe {
         store
-            .try_transfer_pinned_batch_to_gpu(
-                &[id_a, id_b],
-                &pointers,
-                StreamHandle(2),
-                Some(0),
-                None,
-            )
+            .transfer_batch_to_gpu(&[id_a, id_b], &pointers, StreamHandle(2), Some(0))
             .unwrap()
     };
-    assert!(cold.is_none());
-    assert_eq!(gpu.stats().h2d_calls, gpu_before.h2d_calls);
-    assert_eq!(gpu.stats().events_recorded, gpu_before.events_recorded);
-    assert_eq!(store.stats().pinned_hits, 0);
-    assert_eq!(store.stats().disk_reads, 0);
-    assert_eq!(dst_a, vec![0xAAu8; 2048]);
-    assert_eq!(dst_b, vec![0xBBu8; 2048]);
-
-    // Warm only `id_a` into pinned RAM: partial hit still returns Ok(None) with zero side effects.
-    let mut warm_a = vec![0u8; 2048];
-    transfer_into(&store, id_a, &mut warm_a, StreamHandle(2), Some(0)).unwrap();
-    let hits_before = store.stats().pinned_hits;
-    // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
-    let partial = unsafe {
-        store
-            .try_transfer_pinned_batch_to_gpu(
-                &[id_a, id_b],
-                &pointers,
-                StreamHandle(2),
-                Some(0),
-                None,
-            )
-            .unwrap()
-    };
-    assert!(partial.is_none());
-    assert_eq!(store.stats().pinned_hits, hits_before);
-
-    // Warm `id_b` as well: now both are pinned and try_transfer_pinned_batch_to_gpu succeeds!
-    let mut warm_b = vec![0u8; 2048];
-    transfer_into(&store, id_b, &mut warm_b, StreamHandle(2), Some(0)).unwrap();
-    let events_before = gpu.stats().events_recorded;
-    // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
-    let ticket = unsafe {
-        store
-            .try_transfer_pinned_batch_to_gpu(
-                &[id_a, id_b],
-                &pointers,
-                StreamHandle(2),
-                Some(0),
-                None,
-            )
-            .unwrap()
-            .expect("expected Some(ticket) when all entries are pinned")
-    };
-    assert!(ticket > 0);
-    assert_eq!(gpu.stats().events_recorded - events_before, 1);
+    assert!(cold_ticket > 0);
     assert_eq!(dst_a, payload_a);
     assert_eq!(dst_b, payload_b);
-    assert_eq!(store.stats().pinned_hits, hits_before + 2);
 
-    // Empty batch returns Ok(Some(0)); unknown id or null pointer rejects with InvalidArgument.
+    dst_a.fill(0);
+    dst_b.fill(0);
+    let reads_before = store.stats().disk_reads;
+    let hits_before = store.stats().pinned_hits;
+    let events_before = gpu.stats().events_recorded;
+    // SAFETY: `dst_a` and `dst_b` are live writable 2048B buffers.
+    let warm_ticket = unsafe {
+        store
+            .transfer_batch_to_gpu(&[id_a, id_b], &pointers, StreamHandle(2), Some(0))
+            .unwrap()
+    };
+    assert!(warm_ticket > cold_ticket);
+    assert_eq!(gpu.stats().events_recorded - events_before, 1);
+    assert_eq!(store.stats().disk_reads, reads_before);
+    assert_eq!(store.stats().pinned_hits, hits_before + 2);
+    assert_eq!(dst_a, payload_a);
+    assert_eq!(dst_b, payload_b);
+
+    // Empty batch returns Ok(0); unknown id or null pointer rejects with InvalidArgument.
     // SAFETY: Empty batch and error validation paths never dereference null pointers.
     unsafe {
         assert_eq!(
             store
-                .try_transfer_pinned_batch_to_gpu(&[], &[], StreamHandle(2), Some(0), None)
+                .transfer_batch_to_gpu(&[], &[], StreamHandle(2), Some(0))
                 .unwrap(),
-            Some(0)
+            0
         );
         assert!(matches!(
-            store.try_transfer_pinned_batch_to_gpu(
+            store.transfer_batch_to_gpu(
                 &[EntryId(999_999)],
                 &[dst_a.as_mut_ptr() as usize],
                 StreamHandle(2),
                 Some(0),
-                None,
             ),
             Err(LoaderError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.try_transfer_pinned_batch_to_gpu(&[id_a], &[0], StreamHandle(2), Some(0), None,),
+            store.transfer_batch_to_gpu(&[id_a], &[0], StreamHandle(2), Some(0)),
             Err(LoaderError::InvalidArgument(_))
         ));
     }
@@ -372,7 +337,7 @@ fn pageable_batch_never_merges_adjacent_destination_slices() {
 }
 
 #[test]
-fn reserve_pinned_with_limit_is_noop_at_zero_budget_and_preserves_latched_ceiling() {
+fn reserve_pinned_is_noop_at_zero_budget_and_recovers_after_pin_failure() {
     const SZ: usize = 4096;
     let gpu = Arc::new(FakeGpuRuntime::new());
     let zero_store = HostStore::new(
@@ -389,7 +354,7 @@ fn reserve_pinned_with_limit_is_noop_at_zero_budget_and_preserves_latched_ceilin
         .register_entry(EntryBacking::Memory(Arc::new(vec![0xAB; SZ])))
         .unwrap();
     let stats_before = gpu.stats();
-    zero_store.reserve_pinned_for(&[z], false);
+    zero_store.reserve_pinned_for(&[z]);
     assert_eq!(
         gpu.stats().host_register_calls,
         stats_before.host_register_calls
@@ -410,14 +375,11 @@ fn reserve_pinned_with_limit_is_noop_at_zero_budget_and_preserves_latched_ceilin
         .register_entry(EntryBacking::Memory(Arc::new(vec![0xCD; SZ])))
         .unwrap();
     gpu.set_fail_host_register(true);
-    capped_store.reserve_pinned_for(&[w], true);
-    let regs_after_fail = gpu.stats().host_register_calls;
-    // Preserving the latched ceiling must skip doomed `register_host` retries.
-    capped_store.reserve_pinned_for(&[w], false);
-    assert_eq!(gpu.stats().host_register_calls, regs_after_fail);
-    // Explicit reset (`reset_limit = true`) clears the ceiling and allows growth once unblocked.
+    capped_store.reserve_pinned_for(&[w]);
+    assert_eq!(capped_store.stats().pinned_reserved_bytes, 0);
+    // Step-boundary `reserve_pinned_for` resets any latched ceiling and grows once unblocked.
     gpu.set_fail_host_register(false);
-    capped_store.reserve_pinned_for(&[w], true);
+    capped_store.reserve_pinned_for(&[w]);
     assert_eq!(capped_store.stats().pinned_reserved_bytes, SZ);
 }
 

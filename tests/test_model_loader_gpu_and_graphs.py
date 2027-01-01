@@ -808,10 +808,10 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
 
 @GPU
 @pytest.mark.parametrize("max_pinned_bytes", [0, 64 * 1024 * 1024])
-def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
-    tmp_path: Path, max_pinned_bytes: int
+def test_gpu_eager_block_staging_and_immediate_graph_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_pinned_bytes: int
 ) -> None:
-    """Live GPU: cold eager blocks use MailboxStager; warm pinned hits switch to pinned DMA."""
+    """Live GPU: eager blocks route through HostStore DMA (0 mailbox use); capture uses 1-ring mailbox."""
     torch.manual_seed(1314 + int(max_pinned_bytes > 0))
     device = torch.device("cuda:0")
     ref = _HybridDit(dim=32, n_double=3, n_single=2)
@@ -828,48 +828,50 @@ def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
 
-    kinds: list[str] = []
-    orig_try = host._try_transfer_pinned_batch_to_gpu
+    transfer_calls = 0
+    orig_transfer = host._transfer_batch_to_gpu
 
-    def observing_try(*args, **kwargs):
-        ticket = orig_try(*args, **kwargs)
-        kinds.append("pinned_dma" if ticket is not None else "mailbox")
-        return ticket
+    def observing_transfer(*args, **kwargs):
+        nonlocal transfer_calls
+        transfer_calls += 1
+        return orig_transfer(*args, **kwargs)
 
-    host._try_transfer_pinned_batch_to_gpu = observing_try  # type: ignore[method-assign]
+    monkeypatch.setattr(host, "_transfer_batch_to_gpu", observing_transfer)
     x_gpu = x_cpu.to(device)
     try:
         with torch.inference_mode():
+            mailbox = loader._blocks.streamer._mailbox
+            assert mailbox is not None and mailbox.num_rings == 1
+
             out_cold = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_cold.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert kinds and all(kind == "mailbox" for kind in kinds)
-            mailbox = loader._blocks.streamer._mailbox
-            assert mailbox is not None
-            cached_counts = (len(mailbox._segmented_tags), len(mailbox._keep_alive_ids))
+            assert transfer_calls == 5 and len(mailbox._tag_map) == 0
 
-            kinds.clear()
+            reads_after_cold, hits_before, transfer_calls = host.stats.disk_reads, host.stats.pinned_hits, 0
             out_warm = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_warm.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert kinds and all(
-                kind == ("pinned_dma" if max_pinned_bytes > 0 else "mailbox") for kind in kinds
+            # 2 single_blocks stay resident in their 2 GPU slots; only the 3 double_blocks restage.
+            assert transfer_calls == 3 and len(mailbox._tag_map) == 0
+            assert max_pinned_bytes == 0 or (
+                host.stats.disk_reads == reads_after_cold and host.stats.pinned_hits > hits_before
             )
-            assert (len(mailbox._segmented_tags), len(mailbox._keep_alive_ids)) == cached_counts
 
             # Immediate CUDA Graph capture after eager cold prefetch works cleanly.
             host.clear_idle()
-            kinds.clear()
+            transfer_calls = 0
             with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
                 pass
-            assert kinds == ["mailbox"]
+            assert transfer_calls == 1 and len(mailbox._tag_map) == 0
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
                 out_graph = shell(x_gpu, loader=loader)
+            assert len(mailbox._tag_map) > 0
             _replay_stream_graph(graph, out_graph, expected.to(device))
+            del graph
     finally:
-        host._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
         loader.close()
 
 
@@ -882,22 +884,19 @@ class _WideBlock(nn.Module):
         return self.fc(x)[:, :128]
 
 
-def _capture_and_assert_dual_ring_graph(
-    device: torch.device, fn, ref_out: torch.Tensor, streamer
-) -> None:
+def _capture_and_assert_graph(device: torch.device, fn, ref_out: torch.Tensor) -> None:
     torch.cuda.synchronize(device)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
         captured = fn()
     _replay_stream_graph(graph, captured, ref_out)
-    assert not streamer.has_pending_stage
 
 
 @GPU
-def test_live_gpu_dual_ring_multi_segment_blocks_early_break_and_exception(
+def test_live_gpu_multi_segment_blocks_early_break_and_exception(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Live GPU: multi-batch non-aligned blocks ping-pong across 2 rings and drain cleanly on break/error."""
+    """Live GPU: multi-batch non-aligned blocks stream cleanly in eager and capture across break/error."""
     import piper_loader._block_stream as block_stream_mod
 
     # 4096 B segments * 16 entries = 64 KiB/batch; (192, 128) f32 weight + bias = 97 KiB (25 segs -> 2 batches).
@@ -907,7 +906,7 @@ def test_live_gpu_dual_ring_multi_segment_blocks_early_break_and_exception(
 
     ref = nn.Module()
     ref.blocks = nn.ModuleList([_WideBlock() for _ in range(4)])
-    ckpt = tmp_path / "dual_ring_blocks.safetensors"
+    ckpt = tmp_path / "multi_segment_blocks.safetensors"
     save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     x_cpu = torch.randn((2, 128), dtype=torch.float32)
     expected = x_cpu
@@ -939,35 +938,28 @@ def test_live_gpu_dual_ring_multi_segment_blocks_early_break_and_exception(
 
     try:
         streamer = loader._blocks.streamer
-        assert streamer._mailbox is not None and streamer._mailbox.num_rings == 2
+        assert streamer._mailbox is not None and streamer._mailbox.num_rings == 1
 
         out = _run_all()
         torch.cuda.synchronize(device)
         torch.testing.assert_close(out.cpu(), expected, atol=1e-4, rtol=1e-4)
-        assert not streamer.has_pending_stage
 
         _run_first_break()
-        assert not streamer.has_pending_stage
 
-        for stop_idx, msg in ((1, "boom"),):
-            with pytest.raises(RuntimeError, match=msg):
-                for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
-                    _ = blk(x_gpu)
-                    if i == stop_idx:
-                        raise RuntimeError(msg)
-            assert not streamer.has_pending_stage
+        with pytest.raises(RuntimeError, match="boom"):
+            for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
+                _ = blk(x_gpu)
+                if i == 1:
+                    raise RuntimeError("boom")
 
-        _capture_and_assert_dual_ring_graph(device, _run_all, expected.to(device), streamer)
-        # Early break inside a CUDA Graph + post-graph eager exception with pending lookahead
-        # must join copy_stream cleanly without BlockBuffer tensor-equality or unjoined-capture errors.
-        _capture_and_assert_dual_ring_graph(
-            device, _run_first_break, ref.blocks[0](x_cpu).to(device), streamer
-        )
+        _capture_and_assert_graph(device, _run_all, expected.to(device))
+        # Early break inside a CUDA Graph + post-graph eager exception with lookahead
+        # must join copy_stream cleanly without unjoined-capture errors.
+        _capture_and_assert_graph(device, _run_first_break, ref.blocks[0](x_cpu).to(device))
         with pytest.raises(RuntimeError, match="post-graph boom"):
             for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
                 _ = blk(x_gpu)
                 if i == 0:
                     raise RuntimeError("post-graph boom")
-        assert not streamer.has_pending_stage
     finally:
         loader.close()

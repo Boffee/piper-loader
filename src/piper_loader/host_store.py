@@ -299,31 +299,13 @@ class HostStore:
             device_id,
         )
 
-    def _try_transfer_pinned_batch_to_gpu(
-        self,
-        entry_ids: Sequence[int],
-        destination_gpu_pointers: Sequence[int],
-        *,
-        stream: int,
-        device: torch.device | str | int | None = None,
-    ) -> int | None:
-        device_id = self._resolve_gpu_device_id(device, "try_transfer_pinned_batch_to_gpu")
-        return self._raw.try_transfer_pinned_batch_to_gpu(
-            entry_ids,
-            destination_gpu_pointers,
-            stream,
-            device_id,
-        )
-
     def _cool_entries(self, entry_ids: Sequence[int]) -> None:
         if entry_ids:
             self._raw.cool_entries(entry_ids)
 
-    def _reserve_pinned_for(
-        self, entry_ids: Sequence[int], *, reset_limit: bool = True
-    ) -> None:
+    def _reserve_pinned_for(self, entry_ids: Sequence[int]) -> None:
         if entry_ids:
-            self._raw.reserve_pinned_for(entry_ids, reset_limit)
+            self._raw.reserve_pinned_for(entry_ids)
 
     def _synchronize_ticket(
         self,
