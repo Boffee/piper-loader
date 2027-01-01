@@ -4,13 +4,22 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use piper_loader_core::{EntryId, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec};
+use piper_loader_core::{
+    EntryId, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec,
+    WeightSpan,
+};
 use pyo3::prelude::*;
 
 use crate::gpu::PyGpuRuntime;
 use crate::host_store::{PyHostStateMap, PyHostStore};
 use crate::row_store::PyRowStore;
 use crate::{run_detached_if_attached, to_python_error, validate_host_pointer_range};
+
+#[derive(FromPyObject)]
+enum PyWeightSlab {
+    Entries(Vec<u64>),
+    Spans(Vec<Vec<(u64, usize, usize, usize)>>),
+}
 
 #[pyclass(name = "MailboxStager")]
 pub(crate) struct PyMailboxStager {
@@ -151,61 +160,54 @@ impl PyMailboxStager {
         self.retain_objects(objects);
     }
 
-    #[pyo3(signature = (slab_entry_ids, slab_slot_bytes, keep_alive = None))]
-    fn register_indexed_entries(
+    #[pyo3(signature = (slabs, slab_slot_bytes, keep_alive = None))]
+    fn register_weight_slabs(
         &self,
-        slab_entry_ids: Vec<Vec<u64>>,
+        slabs: Vec<PyWeightSlab>,
         slab_slot_bytes: Vec<usize>,
         keep_alive: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<i32> {
-        let converted: Vec<Vec<EntryId>> = slab_entry_ids
-            .into_iter()
-            .map(|slab_ids| slab_ids.into_iter().map(EntryId).collect())
-            .collect();
-        let tag = self
-            .inner
-            .register_target(MailboxTargetSpec::IndexedEntries {
-                slab_entry_ids: converted,
-                slab_slot_bytes,
-            })
-            .map_err(to_python_error)?;
-        if let Some(objects) = keep_alive {
-            self.retain_objects(objects);
+        if slabs.len() != slab_slot_bytes.len() {
+            return Err(to_python_error(LoaderError::InvalidArgument(format!(
+                "WeightSlabs slabs len ({}) != slab_slot_bytes len ({})",
+                slabs.len(),
+                slab_slot_bytes.len()
+            ))));
         }
-        Ok(tag)
-    }
-
-    #[pyo3(signature = (segment_bytes, segments, keep_alive = None))]
-    fn register_segmented_batch(
-        &self,
-        segment_bytes: usize,
-        segments: Vec<Vec<(u64, usize, usize, usize)>>,
-        keep_alive: Option<Vec<Py<PyAny>>>,
-    ) -> PyResult<i32> {
-        let specs: Vec<Vec<(EntryId, usize, usize, usize)>> = segments
+        let specs: Vec<WeightSlabSpec> = slabs
             .into_iter()
-            .map(|spans| {
-                spans
-                    .into_iter()
-                    .map(
-                        |(entry_id, source_offset, destination_offset, size_bytes)| {
-                            (
-                                EntryId(entry_id),
-                                source_offset,
-                                destination_offset,
-                                size_bytes,
-                            )
-                        },
-                    )
-                    .collect()
+            .zip(slab_slot_bytes)
+            .map(|(slab, slot_bytes)| match slab {
+                PyWeightSlab::Entries(entry_ids) => WeightSlabSpec::Entries {
+                    slot_bytes,
+                    entry_ids: entry_ids.into_iter().map(EntryId).collect(),
+                },
+                PyWeightSlab::Spans(entry_spans) => WeightSlabSpec::Spans {
+                    slot_bytes,
+                    entry_spans: entry_spans
+                        .into_iter()
+                        .map(|spans| {
+                            spans
+                                .into_iter()
+                                .map(
+                                    |(entry_id, source_offset, destination_offset, size_bytes)| {
+                                        WeightSpan {
+                                            entry_id: EntryId(entry_id),
+                                            source_offset,
+                                            destination_offset,
+                                            size_bytes,
+                                        }
+                                    },
+                                )
+                                .collect()
+                        })
+                        .collect(),
+                },
             })
             .collect();
         let tag = self
             .inner
-            .register_target(MailboxTargetSpec::SegmentedBatch {
-                segment_bytes,
-                segments: specs,
-            })
+            .register_target(MailboxTargetSpec::WeightSlabs { slabs: specs })
             .map_err(to_python_error)?;
         if let Some(objects) = keep_alive {
             self.retain_objects(objects);

@@ -31,6 +31,7 @@ from ._staging import (
     StreamPair,
     can_use_mailbox,
     enter_device_context,
+    require_open_mailbox,
     transfer_tensors,
 )
 from .host_store import HostStore
@@ -94,7 +95,7 @@ class BlockStreamer:
             return (
                 bool(self._buffers_by_layout)
                 or bool(self._streamed_by_module_id)
-                or (self._mailbox is not None and self._mailbox.is_open)
+                or self.has_open_mailbox
             )
 
     def has_active_stream(self) -> bool:
@@ -169,10 +170,7 @@ class BlockStreamer:
     ) -> None:
         if not entry_ids or buffer.raw_slab is None:
             return
-        mailbox = self._mailbox
-        if mailbox is None or not mailbox.is_open:
-            raise RuntimeError("HostMailbox is not open for offloaded ModelLoader staging.")
-        mailbox.validate_status()
+        mailbox = require_open_mailbox(self._mailbox, "offloaded ModelLoader staging")
         spans = [
             (entry_id, offset, size_bytes)
             for entry_id, (offset, size_bytes) in zip(entry_ids, buffer.raw_spans, strict=True)
@@ -196,10 +194,7 @@ class BlockStreamer:
     ) -> None:
         if not entry_ids:
             return
-        mailbox = self._mailbox
-        if mailbox is None or not mailbox.is_open:
-            raise RuntimeError("HostMailbox is not open for offloaded ModelLoader staging.")
-        mailbox.validate_status()
+        mailbox = require_open_mailbox(self._mailbox, "offloaded ModelLoader staging")
         segment_bytes = self._mailbox_segment_bytes
         with torch.inference_mode(False), enter_device_context(self.device), self._copy_stream_context(stream):
             for entry_id, buffer in zip(entry_ids, buffers, strict=True):
@@ -613,8 +608,7 @@ class BlockStreamer:
         effective_prefetch = prefetch_blocks if allow_capture_prefetch else ()
         if block is None and not effective_prefetch:
             return ()
-        if self._mailbox is None or not self._mailbox.is_open:
-            raise RuntimeError("HostMailbox is not open for offloaded ModelLoader capture.")
+        require_open_mailbox(self._mailbox, "offloaded ModelLoader capture")
         self._start_capture_if_needed()
         return effective_prefetch
 

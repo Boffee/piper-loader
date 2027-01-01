@@ -236,16 +236,10 @@ class MailboxStager:
     @property
     def is_closed(self) -> bool: ...
     def retain(self, objects: Sequence[object]) -> None: ...
-    def register_indexed_entries(
+    def register_weight_slabs(
         self,
-        slab_entry_ids: Sequence[Sequence[int]],
+        slabs: Sequence[Sequence[int] | Sequence[Sequence[tuple[int, int, int, int]]]],
         slab_slot_bytes: Sequence[int],
-        keep_alive: Sequence[object] | None = None,
-    ) -> int: ...
-    def register_segmented_batch(
-        self,
-        segment_bytes: int,
-        segments: Sequence[Sequence[tuple[int, int, int, int]]],
         keep_alive: Sequence[object] | None = None,
     ) -> int: ...
     def register_row_table(

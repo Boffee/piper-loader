@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use self::handlers::{
-    RowTableScratch, stage_indexed_entries, stage_row_table, stage_segmented_batch,
-};
+use self::handlers::{RowTableScratch, stage_row_table, stage_weight_slabs};
 use self::state_exchange::{
     PendingStateExchange, StateExchangeScratch, abort_exclusive_state, finish_exclusive_state,
     stage_exclusive_state,
@@ -23,6 +21,7 @@ use self::state_exchange::{
 use super::super::ram_cache::{EntryReadLease, RamCache};
 use super::super::state_map::HostStateMap;
 use super::super::{EntryId, HostStore};
+use super::WeightSpan;
 use super::wire::{BounceRegion, SlotView};
 use crate::error::{LoaderError, Result};
 use crate::row_store::RowStore;
@@ -38,14 +37,30 @@ const IDLE_SLEEP: Duration = Duration::from_micros(50);
 pub(super) const SPIN_DONE_ITERATIONS: u32 = 65536;
 pub(super) const DONE_SLEEP: Duration = Duration::from_micros(10);
 
+/// Compact CSR slab table storing validated [`WeightSpan`] lists for every entry index.
+pub(super) struct WeightSlab {
+    pub(super) slot_bytes: usize,
+    pub(super) spans: Vec<WeightSpan>,
+    pub(super) entry_offsets: Vec<usize>,
+}
+
+impl WeightSlab {
+    #[inline]
+    pub(super) fn num_entries(&self) -> usize {
+        self.entry_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(super) fn entry_spans(&self, entry_index: usize) -> Option<&[WeightSpan]> {
+        let start = *self.entry_offsets.get(entry_index)?;
+        let end = *self.entry_offsets.get(entry_index + 1)?;
+        Some(&self.spans[start..end])
+    }
+}
+
 pub(super) enum TargetKind {
-    IndexedEntries {
-        slab_entry_ids: Vec<Vec<EntryId>>,
-        slab_slot_bytes: Vec<usize>,
-    },
-    SegmentedBatch {
-        segment_bytes: usize,
-        segments: Vec<Vec<(EntryId, usize, usize, usize)>>,
+    WeightSlabs {
+        slabs: Vec<WeightSlab>,
     },
     RowTable {
         row_store: Arc<RowStore>,
@@ -253,14 +268,9 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             };
 
             match target.as_ref() {
-                TargetKind::IndexedEntries {
-                    slab_entry_ids,
-                    slab_slot_bytes,
-                } => stage_indexed_entries(&context, slab_entry_ids, slab_slot_bytes, &mut active),
-                TargetKind::SegmentedBatch {
-                    segment_bytes,
-                    segments,
-                } => stage_segmented_batch(&context, *segment_bytes, segments, &mut active),
+                TargetKind::WeightSlabs { slabs } => {
+                    stage_weight_slabs(&context, slabs, &mut active)
+                }
                 TargetKind::RowTable {
                     row_store,
                     table_ids,

@@ -74,15 +74,8 @@ impl MailboxStager {
         };
         for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
             let target_max = match target.as_ref() {
-                TargetKind::IndexedEntries {
-                    slab_slot_bytes, ..
-                } => slab_slot_bytes.get(slab_index).copied().unwrap_or(0),
-                TargetKind::SegmentedBatch { segment_bytes, .. } => {
-                    if slab_index == 0 {
-                        *segment_bytes
-                    } else {
-                        0
-                    }
+                TargetKind::WeightSlabs { slabs } => {
+                    slabs.get(slab_index).map_or(0, |slab| slab.slot_bytes)
                 }
                 TargetKind::RowTable {
                     field_aligned_strides,
