@@ -144,12 +144,18 @@ def test_table_pool_shared_fds_unified_cache_dedup_and_lazy_runner(tmp_path: Pat
     st2 = loader.table_stats
     assert st2 is not None and st2.deduplicated_rows == 4 * 2 and st2.disk_reads == 4 * 4
 
-    # Second pass hits the shared unified S3-FIFO cache across all 4 tables with 0 new disk reads.
+    # Second pass hits the 10% Small queue and promotes Ghost-evicted rows into Main; third pass
+    # hits all 16 rows across all 4 tables with 0 new disk reads.
     got2 = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(got2):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
     st3 = loader.table_stats
-    assert st3 is not None and st3.disk_reads == st2.disk_reads and st3.cache_hits >= 16
+    assert st3 is not None and st3.num_cached_rows == 16 and st3.cache_hits >= 8
+    got3 = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
+    for i, t in enumerate(got3):
+        assert torch.equal(t, ref.layers[i].ple.weight[ids])
+    st4 = loader.table_stats
+    assert st4 is not None and st4.disk_reads == st3.disk_reads and st4.cache_hits >= st3.cache_hits + 16
 
     # Empty ids & int32 ids & loader=None fallback.
     empty_ids = torch.empty((2, 0), dtype=torch.int64)
