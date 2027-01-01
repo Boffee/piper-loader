@@ -21,14 +21,19 @@ EntryGuard = _core.EntryGuard
 
 
 @dataclass(frozen=True)
-class _SegmentedTag:
-    full_tag: int
-    full_ids: torch.Tensor | None
-    full_num_operations: torch.Tensor | None
-    partial_tag: int
-    partial_id: torch.Tensor | None
-    partial_num_operations: torch.Tensor | None
-    partial_bytes: int
+class _SpanStage:
+    tag: int
+    ids: torch.Tensor
+    num_operations: torch.Tensor
+    slot_bytes: int
+
+
+def require_open_mailbox(mailbox: MailboxHandle | None, label: str) -> MailboxHandle:
+    """Validate that `mailbox` is open and healthy, raising `RuntimeError` otherwise."""
+    if mailbox is None or not mailbox.is_open:
+        raise RuntimeError(f"HostMailbox is not open for {label}.")
+    mailbox.validate_status()
+    return mailbox
 
 
 def enter_device_context(device: torch.device, *, enabled: bool = True) -> contextlib.AbstractContextManager[object]:
@@ -239,15 +244,19 @@ class MailboxHandle:
         self._vram_bytes = 0
         self._pending_fake = False
         self._keep_alive_ids: set[int] = set()
-        self._segmented_tags: dict[tuple[tuple[tuple[int, int, int], ...], int, int], _SegmentedTag] = {}
+        self._segmented_tags: dict[
+            tuple[tuple[tuple[int, int, int], ...], int, int],
+            tuple[_SpanStage | None, _SpanStage | None],
+        ] = {}
         self._partial_slab: torch.Tensor | None = None
+        slab_bytes_list = list(max_slab_bytes)
 
         if device.type == "cuda":
             self._init_cuda_mailbox(
                 runtime=runtime,
                 device=device,
                 num_slots=num_slots,
-                max_slab_bytes=max_slab_bytes,
+                max_slab_bytes=slab_bytes_list,
                 resolved_bounce=resolved_bounce,
                 enable_evict=enable_evict,
                 raw_store=raw_store,
@@ -258,20 +267,34 @@ class MailboxHandle:
                 ring_pointer = torch.zeros((1,), dtype=torch.int64, device="meta")
                 self._mailbox = HostMailbox(device=device, ring_ptr=ring_pointer, specs=self.specs)
         elif device.type == "cpu" and runtime is not None and runtime.backend == "fake":
-            stager = _core.MailboxStager(
-                runtime._raw,
-                num_slots,
-                self.max_entries,
-                self.max_slabs,
-                list(max_slab_bytes),
-                resolved_bounce,
-                enable_evict,
-                0,
-                raw_store,
+            stager = self._create_stager(
+                runtime, num_slots, slab_bytes_list, resolved_bounce, enable_evict, 0, raw_store
             )
             if guard is not None:
                 stager.retain((guard,))
             self._stager = stager
+
+    def _create_stager(
+        self,
+        runtime: GpuRuntime,
+        num_slots: int,
+        max_slab_bytes: list[int],
+        resolved_bounce: int,
+        enable_evict: bool,
+        device_id: int,
+        raw_store: _core.HostStore | None,
+    ) -> _core.MailboxStager:
+        return _core.MailboxStager(
+            runtime._raw,
+            num_slots,
+            self.max_entries,
+            self.max_slabs,
+            max_slab_bytes,
+            resolved_bounce,
+            enable_evict,
+            device_id,
+            raw_store,
+        )
 
     def _init_cuda_mailbox(
         self,
@@ -279,7 +302,7 @@ class MailboxHandle:
         runtime: GpuRuntime | None,
         device: torch.device,
         num_slots: int,
-        max_slab_bytes: Sequence[int],
+        max_slab_bytes: list[int],
         resolved_bounce: int,
         enable_evict: bool,
         raw_store: _core.HostStore | None,
@@ -295,16 +318,8 @@ class MailboxHandle:
             if runtime is None:
                 raise ValueError("Live CUDA/HIP MailboxHandle requires a GpuRuntime.")
             device_id = 0 if device.index is None else int(device.index)
-            stager = _core.MailboxStager(
-                runtime._raw,
-                num_slots,
-                self.max_entries,
-                self.max_slabs,
-                list(max_slab_bytes),
-                resolved_bounce,
-                enable_evict,
-                device_id,
-                raw_store,
+            stager = self._create_stager(
+                runtime, num_slots, max_slab_bytes, resolved_bounce, enable_evict, device_id, raw_store
             )
             try:
                 pointer_u64 = stager.ring_device_pointer
@@ -444,17 +459,30 @@ class MailboxHandle:
 
         return _complete_fake
 
-    def _get_or_register_segmented_tag(
+    def _register_span_stage(
+        self, slot_bytes: int, entry_spans: list[list[tuple[int, int, int, int]]]
+    ) -> _SpanStage:
+        count = len(entry_spans)
+        with torch.inference_mode(False):
+            ids = torch.arange(count, dtype=torch.int32, device=self.device)
+            num_operations = torch.full((1,), count, dtype=torch.int32, device=self.device)
+            tag = (
+                0
+                if self._stager is None
+                else self._stager.register_weight_slabs([entry_spans], [slot_bytes], (ids, num_operations))
+            )
+        return _SpanStage(tag, ids, num_operations, slot_bytes)
+
+    def _get_or_register_segmented_stages(
         self,
         spans: tuple[tuple[int, int, int], ...],
         total_bytes: int,
         segment_bytes: int,
         *,
         capturing: bool,
-    ) -> _SegmentedTag:
+    ) -> tuple[_SpanStage | None, _SpanStage | None]:
         key = (spans, total_bytes, segment_bytes)
-        cached = self._segmented_tags.get(key)
-        if cached is not None:
+        if (cached := self._segmented_tags.get(key)) is not None:
             return cached
         full_segments, remaining = divmod(total_bytes, segment_bytes)
         full_plan: list[list[tuple[int, int, int, int]]] = [[] for _ in range(full_segments)]
@@ -467,50 +495,23 @@ class MailboxHandle:
                 segment_limit = segment_bytes if segment_index < full_segments else remaining
                 take = min(size_bytes - source_offset, segment_limit - segment_offset)
                 span = (entry_id, source_offset, segment_offset, take)
-                if segment_index < full_segments:
-                    full_plan[segment_index].append(span)
-                else:
-                    partial_plan.append(span)
+                (full_plan[segment_index] if segment_index < full_segments else partial_plan).append(span)
                 source_offset += take
 
-        stager = self._stager
-        full_tag = 0
-        full_ids: torch.Tensor | None = None
-        full_num_operations: torch.Tensor | None = None
-        partial_tag = 0
-        partial_id: torch.Tensor | None = None
-        partial_num_operations: torch.Tensor | None = None
-        partial_bytes = 0
-        with torch.inference_mode(False):
-            if full_segments > 0:
-                full_ids = torch.arange(full_segments, dtype=torch.int32, device=self.device)
-                full_num_operations = torch.full((1,), full_segments, dtype=torch.int32, device=self.device)
-                if stager is not None:
-                    full_tag = stager.register_segmented_batch(
-                        segment_bytes, full_plan, (full_ids, full_num_operations)
-                    )
-            if remaining > 0:
-                partial_id = torch.zeros((1,), dtype=torch.int32, device=self.device)
-                partial_num_operations = torch.ones((1,), dtype=torch.int32, device=self.device)
-                partial_bytes = remaining if remaining % 4 == 0 else align_up(remaining, 16)
-                if stager is not None:
-                    partial_tag = stager.register_segmented_batch(
-                        partial_bytes, [partial_plan], (partial_id, partial_num_operations)
-                    )
-        entry = _SegmentedTag(
-            full_tag=full_tag,
-            full_ids=full_ids,
-            full_num_operations=full_num_operations,
-            partial_tag=partial_tag,
-            partial_id=partial_id,
-            partial_num_operations=partial_num_operations,
-            partial_bytes=partial_bytes,
+        full_stage = self._register_span_stage(segment_bytes, full_plan) if full_segments > 0 else None
+        partial_stage = (
+            self._register_span_stage(
+                remaining if remaining % 4 == 0 else align_up(remaining, 16), [partial_plan]
+            )
+            if remaining > 0
+            else None
         )
+        stages = (full_stage, partial_stage)
         # Never cache capture-pool tensors across graphs/eager runs (their initializers only
         # execute when that specific CUDA Graph replays).
         if not capturing:
-            self._segmented_tags[key] = entry
-        return entry
+            self._segmented_tags[key] = stages
+        return stages
 
     def fetch_segmented_slab(
         self,
@@ -527,46 +528,46 @@ class MailboxHandle:
         if total_bytes == 0 or not active_spans:
             return
         full_segments, remaining = divmod(total_bytes, segment_bytes)
-        entry = self._get_or_register_segmented_tag(active_spans, total_bytes, segment_bytes, capturing=capturing)
+        full_stage, partial_stage = self._get_or_register_segmented_stages(
+            active_spans, total_bytes, segment_bytes, capturing=capturing
+        )
         anchored = (slab_bytes, *keep_alive)
-        if full_segments > 0:
-            assert entry.full_ids is not None
-            assert entry.full_num_operations is not None
+        if full_stage is not None:
             slab = slab_bytes[: full_segments * segment_bytes].reshape(full_segments, segment_bytes)
             self.fetch_slabs(
                 (slab,),
-                entry.full_ids,
+                full_stage.ids,
                 full_segments,
-                entry.full_tag,
-                num_operations=entry.full_num_operations,
+                full_stage.tag,
+                num_operations=full_stage.num_operations,
                 keep_alive=anchored,
             )
-        if remaining > 0:
-            assert entry.partial_id is not None
-            assert entry.partial_num_operations is not None
+        if partial_stage is not None:
             partial_start = full_segments * segment_bytes
-            if entry.partial_bytes == remaining:
+            if partial_stage.slot_bytes == remaining:
                 partial_slab = slab_bytes[partial_start:].reshape(1, remaining)
                 partial_keep: Sequence[object] = anchored
             else:
-                if self._partial_slab is not None and int(self._partial_slab.numel()) >= entry.partial_bytes:
+                if self._partial_slab is not None and int(self._partial_slab.numel()) >= partial_stage.slot_bytes:
                     backing_partial = self._partial_slab
                 else:
                     with torch.inference_mode(False):
-                        backing_partial = torch.empty((entry.partial_bytes,), dtype=torch.uint8, device=self.device)
+                        backing_partial = torch.empty(
+                            (partial_stage.slot_bytes,), dtype=torch.uint8, device=self.device
+                        )
                     if not capturing:
                         self._partial_slab = backing_partial
-                partial_slab = backing_partial[: entry.partial_bytes].reshape(1, entry.partial_bytes)
+                partial_slab = backing_partial[: partial_stage.slot_bytes].reshape(1, partial_stage.slot_bytes)
                 partial_keep = (*anchored, backing_partial)
             self.fetch_slabs(
                 (partial_slab,),
-                entry.partial_id,
+                partial_stage.ids,
                 1,
-                entry.partial_tag,
-                num_operations=entry.partial_num_operations,
+                partial_stage.tag,
+                num_operations=partial_stage.num_operations,
                 keep_alive=partial_keep,
             )
-            if entry.partial_bytes != remaining:
+            if partial_stage.slot_bytes != remaining:
                 slab_bytes[partial_start:].copy_(partial_slab[0, :remaining])
 
     def fetch_segmented_tensor(

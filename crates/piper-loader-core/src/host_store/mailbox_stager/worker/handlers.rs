@@ -1,10 +1,11 @@
-//! Per-target request staging handlers (`IndexedEntries`, `SegmentedBatch`,
-//! `RowTable`) and [`BounceBatch`] staging helper for the mailbox worker thread
-//! (zero GPU API calls).
+//! Per-target request staging handlers (`WeightSlabs`, `RowTable`) and [`BounceBatch`]
+//! staging helper for the mailbox worker thread (zero GPU API calls).
 
+use super::super::WeightSpan;
 use super::super::wire::{BounceRegion, MAILBOX_MAX_SLABS};
-use super::{ActiveExchange, RequestContext};
+use super::{ActiveExchange, RequestContext, WeightSlab};
 use crate::error::{LoaderError, Result};
+use crate::host_memory::checked_align_span;
 use crate::host_store::{CpuReadRange, EntryId, HostStore};
 use crate::row_store::RowStore;
 
@@ -13,6 +14,7 @@ use crate::row_store::RowStore;
 /// `RamCache::lock()`.
 struct BounceBatch {
     cursors: [usize; MAILBOX_MAX_SLABS],
+    zero_slots: [Option<u64>; MAILBOX_MAX_SLABS],
     ranges: Vec<CpuReadRange>,
     zero_tails: Vec<(usize, usize)>,
 }
@@ -21,32 +23,13 @@ impl BounceBatch {
     fn new() -> Self {
         Self {
             cursors: [0; MAILBOX_MAX_SLABS],
+            zero_slots: [None; MAILBOX_MAX_SLABS],
             ranges: Vec::new(),
             zero_tails: Vec::new(),
         }
     }
 
-    fn validate_slab_slot_bytes(
-        bounce: &BounceRegion,
-        slab: usize,
-        slot_bytes: usize,
-        label: &str,
-    ) -> Result<()> {
-        let Some(&stride) = bounce.slab_strides.get(slab) else {
-            return Err(LoaderError::InvalidArgument(format!(
-                "{label} slab {slab} out of bounds ({})",
-                bounce.slab_strides.len()
-            )));
-        };
-        if slab >= MAILBOX_MAX_SLABS || slot_bytes > stride {
-            return Err(LoaderError::InvalidArgument(format!(
-                "{label} ({slot_bytes}) exceeds bounce stride ({stride}) for slab {slab}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn allocate_slot(&mut self, bounce: &BounceRegion, slab: usize) -> Result<(usize, u64, usize)> {
+    fn allocate_slot(&mut self, bounce: &BounceRegion, slab: usize) -> Result<(usize, u64)> {
         if slab >= MAILBOX_MAX_SLABS {
             return Err(LoaderError::InvalidArgument(format!(
                 "bounce slab {slab} exceeds MAILBOX_MAX_SLABS ({MAILBOX_MAX_SLABS})"
@@ -56,41 +39,22 @@ impl BounceBatch {
         let (_, device_pointer, stride) = bounce.get_slot_pointers(slab, cursor)?;
         let destination_offset = bounce.slab_offsets[slab] + cursor * stride;
         self.cursors[slab] = cursor + 1;
-        Ok((destination_offset, device_pointer, stride))
+        Ok((destination_offset, device_pointer))
     }
 
+    /// Share one read-only zero-filled bounce slot per slab across all empty fetches in a doorbell.
     fn push_zero(&mut self, bounce: &BounceRegion, slab: usize, size_bytes: usize) -> Result<u64> {
-        let (destination_offset, device_pointer, stride) = self.allocate_slot(bounce, slab)?;
-        debug_assert!(size_bytes <= stride);
+        if slab < MAILBOX_MAX_SLABS
+            && let Some(device_pointer) = self.zero_slots[slab]
+        {
+            return Ok(device_pointer);
+        }
+        let (destination_offset, device_pointer) = self.allocate_slot(bounce, slab)?;
+        debug_assert!(size_bytes <= bounce.slab_strides[slab]);
         if size_bytes > 0 {
             self.zero_tails.push((destination_offset, size_bytes));
         }
-        Ok(device_pointer)
-    }
-
-    fn push_range(
-        &mut self,
-        bounce: &BounceRegion,
-        slab: usize,
-        id: EntryId,
-        source_offset: usize,
-        size_bytes: usize,
-        slot_bytes: usize,
-    ) -> Result<u64> {
-        let (destination_offset, device_pointer, stride) = self.allocate_slot(bounce, slab)?;
-        debug_assert!(size_bytes <= slot_bytes && slot_bytes <= stride);
-        if size_bytes > 0 {
-            self.ranges.push(CpuReadRange {
-                id,
-                source_offset,
-                destination_offset,
-                size_bytes,
-            });
-        }
-        if size_bytes < slot_bytes {
-            self.zero_tails
-                .push((destination_offset + size_bytes, slot_bytes - size_bytes));
-        }
+        self.zero_slots[slab] = Some(device_pointer);
         Ok(device_pointer)
     }
 
@@ -113,10 +77,32 @@ impl BounceBatch {
     }
 }
 
-pub(super) fn stage_indexed_entries<'a>(
+/// Return `true` when `span` can stream 100% zero-copy from a mapped pinned `ChunkArena` span:
+/// starts at destination offset 0 with a 16B-aligned source offset, and either fills `slot_bytes`
+/// exactly or ends at `entry_bytes` with `[entry_bytes..allocated_bytes)` zero-padded inside the
+/// same `ChunkArena` span (`checked_align_span`).
+#[inline]
+fn can_zero_copy_span(span: WeightSpan, entry_bytes: usize, slot_bytes: usize) -> bool {
+    let Some(span_end) = span.source_offset.checked_add(span.size_bytes) else {
+        return false;
+    };
+    if span_end > entry_bytes {
+        return false;
+    }
+    if span.size_bytes == slot_bytes {
+        return true;
+    }
+    span_end == entry_bytes
+        && checked_align_span(entry_bytes).is_some_and(|allocated| {
+            span.source_offset
+                .checked_add(slot_bytes)
+                .is_some_and(|read_end| read_end <= allocated)
+        })
+}
+
+pub(super) fn stage_weight_slabs<'a>(
     context: &RequestContext<'a, '_>,
-    slab_entry_ids: &[Vec<EntryId>],
-    slab_slot_bytes: &[usize],
+    slabs: &[WeightSlab],
     active: &mut ActiveExchange<'a>,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_entries) = (
@@ -127,215 +113,116 @@ pub(super) fn stage_indexed_entries<'a>(
     );
     if !context.evict_entries.is_empty() {
         return Err(LoaderError::InvalidArgument(
-            "IndexedEntries target does not support evict_entries".into(),
+            "WeightSlabs target does not support evict_entries".into(),
         ));
     }
-    if num_slabs != slab_entry_ids.len() {
+    if num_slabs != slabs.len() {
         return Err(LoaderError::InvalidArgument(format!(
-            "IndexedEntries num_slabs ({num_slabs}) != registered slabs ({})",
-            slab_entry_ids.len()
+            "WeightSlabs num_slabs ({num_slabs}) != registered slabs ({})",
+            slabs.len()
         )));
     }
     let store = shared
         .store
         .as_deref()
-        .ok_or_else(|| LoaderError::State("IndexedEntries target requires a HostStore".into()))?;
-    // Validate bounce strides and collect active EntryIds to protect siblings from self-eviction
-    // during pageable->pinned promotion.
-    let mut batch_ids: Vec<EntryId> = Vec::new();
-    for (slab_index, table) in slab_entry_ids.iter().enumerate().take(num_slabs) {
-        BounceBatch::validate_slab_slot_bytes(
-            &shared.bounce_fetch,
-            slab_index,
-            slab_slot_bytes[slab_index],
-            "IndexedEntries slot_bytes",
-        )?;
+        .ok_or_else(|| LoaderError::State("WeightSlabs target requires a HostStore".into()))?;
+
+    // Validate entry indices and collect active EntryIds to protect siblings from self-eviction
+    // during pageable -> pinned promotion.
+    let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_entries.len() * num_slabs);
+    for (slab_index, slab) in slabs.iter().enumerate() {
+        debug_assert!(
+            slab_index < shared.bounce_fetch.slab_strides.len()
+                && slab.slot_bytes <= shared.bounce_fetch.slab_strides[slab_index]
+        );
         for &raw_id in fetch_entries {
             if raw_id < 0 {
                 continue;
             }
             let entry_index = raw_id as usize;
-            if entry_index >= table.len() {
+            let Some(spans) = slab.entry_spans(entry_index) else {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "IndexedEntries entry_index {entry_index} out of bounds ({}) for slab {slab_index}",
-                    table.len()
+                    "WeightSlabs entry_index {entry_index} out of bounds ({}) for slab {slab_index}",
+                    slab.num_entries()
                 )));
+            };
+            for span in spans {
+                batch_ids.push(span.entry_id);
             }
-            batch_ids.push(table[entry_index]);
         }
     }
+    batch_ids.sort_unstable_by_key(|id| id.0);
+    batch_ids.dedup();
 
     let mut batch = BounceBatch::new();
     {
         let mut guard = store.cache().lock();
-        for (slab_index, table) in slab_entry_ids.iter().enumerate().take(num_slabs) {
-            let slot_bytes = slab_slot_bytes[slab_index];
+        for (slab_index, slab) in slabs.iter().enumerate() {
+            let slot_bytes = slab.slot_bytes;
             for (position, &raw_id) in fetch_entries.iter().enumerate() {
                 if raw_id < 0 {
                     slot.write_source_pointer(slab_index, position, 0);
                     continue;
                 }
-                let entry_id = table[raw_id as usize];
-                let entry_bytes = guard.get_entry_bytes(entry_id)?;
-                if entry_bytes > slot_bytes {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "IndexedEntries EntryId {} bytes ({entry_bytes}) > slot_bytes ({slot_bytes})",
-                        entry_id.0
-                    )));
-                }
-                if entry_bytes == 0 {
+                let spans = slab
+                    .entry_spans(raw_id as usize)
+                    .expect("validated entry_index");
+                if spans.is_empty() {
                     let device_pointer =
                         batch.push_zero(&shared.bounce_fetch, slab_index, slot_bytes)?;
                     slot.write_source_pointer(slab_index, position, device_pointer);
                     continue;
                 }
-                // `ChunkArena` spans are 4 KiB-aligned and zero-filled through `allocated_bytes`;
-                // allow direct zero-copy `MappedPinned` reads whenever the span covers `slot_bytes`.
-                let span_covers_slot = entry_bytes
-                    .checked_next_multiple_of(4096)
-                    .is_some_and(|aligned| aligned >= slot_bytes);
-                if span_covers_slot
-                    && let Some(device_pointer) =
-                        guard.lookup_mapped_mailbox_read(entry_id, entry_bytes, &batch_ids, true)?
+                // Fast path: single 16B-aligned span at offset 0 streams zero-copy from mapped
+                // pinned RAM; record logical access only at `source_offset == 0`.
+                if let [span] = *spans
+                    && span.destination_offset == 0
+                    && span.source_offset.is_multiple_of(16)
                 {
-                    active.acquire_entry_lease(store, &mut guard, entry_id);
-                    slot.write_source_pointer(slab_index, position, device_pointer);
-                } else {
-                    let device_pointer = batch.push_range(
-                        &shared.bounce_fetch,
-                        slab_index,
-                        entry_id,
-                        0,
-                        entry_bytes,
-                        slot_bytes,
-                    )?;
-                    slot.write_source_pointer(slab_index, position, device_pointer);
-                }
-            }
-        }
-        let retired = guard.take_retired_pageable();
-        drop(guard);
-        drop(retired);
-    }
-
-    batch.flush(store, &shared.bounce_fetch)
-}
-
-pub(super) fn stage_segmented_batch<'a>(
-    context: &RequestContext<'a, '_>,
-    segment_bytes: usize,
-    segments: &[Vec<(EntryId, usize, usize, usize)>],
-    active: &mut ActiveExchange<'a>,
-) -> Result<()> {
-    let (shared, slot, num_slabs, fetch_entries) = (
-        context.shared,
-        context.slot,
-        context.num_slabs,
-        context.fetch_entries,
-    );
-    if !context.evict_entries.is_empty() {
-        return Err(LoaderError::InvalidArgument(
-            "SegmentedBatch target does not support evict_entries".into(),
-        ));
-    }
-    if num_slabs != 1 {
-        return Err(LoaderError::InvalidArgument(format!(
-            "SegmentedBatch requires num_slabs == 1, got {num_slabs}"
-        )));
-    }
-    let store = shared
-        .store
-        .as_deref()
-        .ok_or_else(|| LoaderError::State("SegmentedBatch target requires a HostStore".into()))?;
-    BounceBatch::validate_slab_slot_bytes(
-        &shared.bounce_fetch,
-        0,
-        segment_bytes,
-        "SegmentedBatch segment_bytes",
-    )?;
-    let mut batch = BounceBatch::new();
-
-    let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_entries.len());
-    for &raw_id in fetch_entries {
-        if raw_id >= 0
-            && let Some(spans) = segments.get(raw_id as usize)
-        {
-            for &(entry_id, _, _, _) in spans {
-                if !batch_ids.contains(&entry_id) {
-                    batch_ids.push(entry_id);
-                }
-            }
-        }
-    }
-
-    {
-        let mut guard = store.cache().lock();
-        for (position, &raw_id) in fetch_entries.iter().enumerate() {
-            if raw_id < 0 {
-                slot.write_source_pointer(0, position, 0);
-                continue;
-            }
-            let segment_index = raw_id as usize;
-            let spans = segments.get(segment_index).ok_or_else(|| {
-                LoaderError::InvalidArgument(format!(
-                    "SegmentedBatch segment_id {segment_index} out of bounds ({})",
-                    segments.len()
-                ))
-            })?;
-            // Fast path: single full-segment span inside a mapped pinned entry at a 16B-aligned
-            // offset streams 100% zero-copy; record logical access only at `source_offset == 0`.
-            if spans.len() == 1 {
-                let (entry_id, source_offset, destination_offset, size_bytes) = spans[0];
-                if destination_offset == 0
-                    && size_bytes == segment_bytes
-                    && source_offset.is_multiple_of(16)
-                {
-                    let entry_bytes = guard.get_entry_bytes(entry_id)?;
-                    if source_offset
-                        .checked_add(size_bytes)
-                        .is_some_and(|end| end <= entry_bytes)
+                    let entry_bytes = guard.get_entry_bytes(span.entry_id)?;
+                    if can_zero_copy_span(span, entry_bytes, slot_bytes)
                         && let Some(device_pointer) = guard.lookup_mapped_mailbox_read(
-                            entry_id,
+                            span.entry_id,
                             entry_bytes,
                             &batch_ids,
-                            source_offset == 0,
+                            span.source_offset == 0,
                         )?
                     {
-                        active.acquire_entry_lease(store, &mut guard, entry_id);
+                        active.acquire_entry_lease(store, &mut guard, span.entry_id);
                         slot.write_source_pointer(
-                            0,
+                            slab_index,
                             position,
-                            device_pointer + source_offset as u64,
+                            device_pointer + span.source_offset as u64,
                         );
                         continue;
                     }
                 }
-            }
-            // Multi-span or unmapped/cold segment: stage all sorted disjoint spans into one
-            // bounce slot and zero-fill every uncovered gap/tail inside `[0..segment_bytes)`.
-            let (slot_base, device_pointer, _stride) =
-                batch.allocate_slot(&shared.bounce_fetch, 0)?;
-            let mut cursor = 0usize;
-            for &(entry_id, source_offset, destination_offset, size_bytes) in spans {
-                if destination_offset > cursor {
+                // Multi-span or unmapped/pageable/cold entry: stage all sorted disjoint spans into
+                // one bounce slot and zero-fill every uncovered gap/tail inside `[0..slot_bytes)`.
+                let (slot_base, device_pointer) =
+                    batch.allocate_slot(&shared.bounce_fetch, slab_index)?;
+                let mut cursor = 0usize;
+                for &span in spans {
+                    if span.destination_offset > cursor {
+                        batch
+                            .zero_tails
+                            .push((slot_base + cursor, span.destination_offset - cursor));
+                    }
+                    batch.ranges.push(CpuReadRange {
+                        id: span.entry_id,
+                        source_offset: span.source_offset,
+                        destination_offset: slot_base + span.destination_offset,
+                        size_bytes: span.size_bytes,
+                    });
+                    cursor = span.destination_offset + span.size_bytes;
+                }
+                if cursor < slot_bytes {
                     batch
                         .zero_tails
-                        .push((slot_base + cursor, destination_offset - cursor));
+                        .push((slot_base + cursor, slot_bytes - cursor));
                 }
-                batch.ranges.push(CpuReadRange {
-                    id: entry_id,
-                    source_offset,
-                    destination_offset: slot_base + destination_offset,
-                    size_bytes,
-                });
-                cursor = destination_offset + size_bytes;
+                slot.write_source_pointer(slab_index, position, device_pointer);
             }
-            if cursor < segment_bytes {
-                batch
-                    .zero_tails
-                    .push((slot_base + cursor, segment_bytes - cursor));
-            }
-            slot.write_source_pointer(0, position, device_pointer);
         }
         let retired = guard.take_retired_pageable();
         drop(guard);

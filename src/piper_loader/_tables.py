@@ -28,6 +28,7 @@ from ._staging import (
     can_use_mailbox,
     enter_device_context,
     get_current_stream_handle,
+    require_open_mailbox,
 )
 from ._table_ops import (
     TableBatch,
@@ -504,13 +505,6 @@ class TableLoader:
         with self._lock:
             self._active_depth -= 1
 
-    def _require_open_mailbox(self) -> MailboxHandle:
-        mailbox = self._mailbox
-        if mailbox is None or not mailbox.is_open:
-            raise RuntimeError("HostMailbox is not open for offload_tables.")
-        mailbox.validate_status()
-        return mailbox
-
     def _require_scope_stream(self, scope: _StagedScope, operation: str) -> None:
         if (
             scope.compute_stream is not None
@@ -624,7 +618,7 @@ class TableLoader:
         capturing: bool,
         copy_dense_output: bool,
     ) -> Iterator[torch.Tensor]:
-        mailbox = self._require_open_mailbox()
+        mailbox = require_open_mailbox(self._mailbox, "offload_tables")
         batches, batch_tags = self._resolve_batch_tags(
             mailbox, plan_table_batches(targets, num_rows, max_mailbox_entries=mailbox.max_entries)
         )
@@ -758,7 +752,7 @@ class TableLoader:
             batch = TableBatch(0, (entry,), num_rows, (entry.table_id,))
             tag = self._batch_tags.get((entry.table_id,), 0)
             active_scope = scope = self._open_staged_scope(
-                self._require_open_mailbox(), (batch,), capturing=capturing
+                require_open_mailbox(self._mailbox, "offload_tables"), (batch,), capturing=capturing
             )
             ids_int32 = prepare_ids_for_mailbox(
                 self.device, ids, entry.total_rows, capturing=capturing

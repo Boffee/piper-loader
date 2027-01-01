@@ -26,7 +26,9 @@ pub use self::entry::{
     DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, HostStoreConfig, HostStoreStats, PackedField,
     PackedFieldSource,
 };
-pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec};
+pub use self::mailbox_stager::{
+    MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec, WeightSpan,
+};
 pub use self::state_map::HostStateMap;
 
 #[cfg(test)]

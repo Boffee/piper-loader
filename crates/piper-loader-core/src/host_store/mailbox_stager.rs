@@ -38,7 +38,10 @@ use self::wire::{
     BounceRegion, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ENTRIES,
     MAILBOX_MIN_SLOTS, align_up, compute_mailbox_slot_layout,
 };
-use self::worker::{DONE_SLEEP, SPIN_DONE_ITERATIONS, SharedState, TargetKind, run_worker_loop};
+use self::worker::{
+    DONE_SLEEP, SPIN_DONE_ITERATIONS, SharedState, TargetKind, WeightSlab, run_worker_loop,
+};
+use super::ram_cache::RamCache;
 use super::{EntryId, HostStateMap, HostStore};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, GpuRuntime, MappedHostBuffer};
@@ -58,20 +61,34 @@ pub struct MailboxConfig {
     pub enable_evict: bool,
 }
 
+/// One contiguous byte span within a registered `HostStore` weight entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeightSpan {
+    pub entry_id: EntryId,
+    pub source_offset: usize,
+    pub destination_offset: usize,
+    pub size_bytes: usize,
+}
+
+/// Per-slab item specification for [`MailboxTargetSpec::WeightSlabs`].
+pub enum WeightSlabSpec {
+    /// Whole registered `HostStore` entries (`offload_slices`), each copied at offset 0.
+    Entries {
+        slot_bytes: usize,
+        entry_ids: Vec<EntryId>,
+    },
+    /// Explicit disjoint `(entry_id, source_offset, destination_offset, size_bytes)` span lists
+    /// per item (`offload_blocks` / adapters); uncovered bytes inside `[0..slot_bytes)` are zero-filled.
+    Spans {
+        slot_bytes: usize,
+        entry_spans: Vec<Vec<WeightSpan>>,
+    },
+}
+
 /// Target descriptor registered under an integer `tag` on a [`MailboxStager`].
 pub enum MailboxTargetSpec {
-    /// `offload_slices`: 1..=16 slabs, per-slab `Vec<EntryId>` indexed by `entry_index`.
-    IndexedEntries {
-        slab_entry_ids: Vec<Vec<EntryId>>,
-        slab_slot_bytes: Vec<usize>,
-    },
-    /// `offload_blocks` / adapters: 1 slab of `segment_bytes`, `fetch_entries[i]` indexes
-    /// `segments[i]`, a list of disjoint `(entry_id, source_offset, destination_offset, size_bytes)`
-    /// spans packed inside the segment (uncovered bytes zero-filled).
-    SegmentedBatch {
-        segment_bytes: usize,
-        segments: Vec<Vec<(EntryId, usize, usize, usize)>>,
-    },
+    /// `offload_slices`, `offload_blocks`, and adapters: 1..=16 read-only `HostStore` weight slabs.
+    WeightSlabs { slabs: Vec<WeightSlabSpec> },
     /// `offload_tables`: 1..=16 fields of one or more same-layout `RowStore` tables;
     /// `fetch_entries` holds `num_rows` IDs (or `table_ids.len()` identical repeats of `num_rows`
     /// IDs for a fused multi-table batch).
@@ -82,6 +99,112 @@ pub enum MailboxTargetSpec {
     },
     /// `StateCache` exclusive VRAM <-> `HostStateMap` table (1 packed slab).
     ExclusiveState { state_map: Arc<HostStateMap> },
+}
+
+fn build_weight_slab(
+    cache: &RamCache,
+    slab_index: usize,
+    spec: WeightSlabSpec,
+    max_bounce_stride: usize,
+) -> Result<WeightSlab> {
+    let slot_bytes = match &spec {
+        WeightSlabSpec::Entries { slot_bytes, .. } | WeightSlabSpec::Spans { slot_bytes, .. } => {
+            *slot_bytes
+        }
+    };
+    if slot_bytes == 0 || !slot_bytes.is_multiple_of(4) {
+        return Err(LoaderError::InvalidArgument(format!(
+            "WeightSlabs slab {slab_index} slot_bytes ({slot_bytes}) must be a positive multiple of 4"
+        )));
+    }
+    if slot_bytes > max_bounce_stride {
+        return Err(LoaderError::InvalidArgument(format!(
+            "WeightSlabs slab {slab_index} slot_bytes ({slot_bytes}) exceeds bounce buffer ({max_bounce_stride})"
+        )));
+    }
+    let mut spans = Vec::new();
+    let mut entry_offsets = Vec::new();
+    match spec {
+        WeightSlabSpec::Entries { entry_ids, .. } => {
+            spans.reserve(entry_ids.len());
+            entry_offsets.reserve(entry_ids.len() + 1);
+            entry_offsets.push(0);
+            for entry_id in entry_ids {
+                let entry_bytes = cache.get_entry_bytes(entry_id)?;
+                if entry_bytes > slot_bytes {
+                    return Err(LoaderError::InvalidArgument(format!(
+                        "WeightSlabs slab {slab_index} EntryId {} bytes ({entry_bytes}) > slot_bytes ({slot_bytes})",
+                        entry_id.0
+                    )));
+                }
+                if entry_bytes > 0 {
+                    spans.push(WeightSpan {
+                        entry_id,
+                        source_offset: 0,
+                        destination_offset: 0,
+                        size_bytes: entry_bytes,
+                    });
+                }
+                entry_offsets.push(spans.len());
+            }
+        }
+        WeightSlabSpec::Spans { entry_spans, .. } => {
+            entry_offsets.reserve(entry_spans.len() + 1);
+            entry_offsets.push(0);
+            for (entry_index, mut item_spans) in entry_spans.into_iter().enumerate() {
+                item_spans.sort_unstable_by_key(|span| span.destination_offset);
+                let mut previous_end = 0usize;
+                for span in item_spans {
+                    let entry_bytes = cache.get_entry_bytes(span.entry_id)?;
+                    let source_end =
+                        span.source_offset
+                            .checked_add(span.size_bytes)
+                            .ok_or_else(|| {
+                                LoaderError::InvalidArgument(format!(
+                                    "WeightSlabs slab {slab_index} entry {entry_index} source span overflow"
+                                ))
+                            })?;
+                    if source_end > entry_bytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "WeightSlabs slab {slab_index} entry {entry_index} source span [{}..{source_end}) exceeds EntryId {} bytes ({entry_bytes})",
+                            span.source_offset, span.entry_id.0
+                        )));
+                    }
+                    let destination_end = span
+                        .destination_offset
+                        .checked_add(span.size_bytes)
+                        .ok_or_else(|| {
+                            LoaderError::InvalidArgument(format!(
+                                "WeightSlabs slab {slab_index} entry {entry_index} destination span overflow"
+                            ))
+                        })?;
+                    if destination_end > slot_bytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "WeightSlabs slab {slab_index} entry {entry_index} span [{}..{destination_end}) exceeds slot_bytes ({slot_bytes})",
+                            span.destination_offset
+                        )));
+                    }
+                    if span.size_bytes == 0 {
+                        continue;
+                    }
+                    if span.destination_offset < previous_end {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "WeightSlabs slab {slab_index} entry {entry_index} spans overlap at offset {} < {previous_end}",
+                            span.destination_offset
+                        )));
+                    }
+                    previous_end = destination_end;
+                    spans.push(span);
+                }
+                entry_offsets.push(spans.len());
+            }
+        }
+    }
+    Ok(WeightSlab {
+        slot_bytes,
+        spans,
+        entry_offsets,
+    })
 }
 
 enum CloseState {
@@ -327,95 +450,34 @@ impl MailboxStager {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         }
         let kind = match spec {
-            MailboxTargetSpec::IndexedEntries {
-                slab_entry_ids,
-                slab_slot_bytes,
-            } => {
-                if self.shared.store.is_none() {
-                    return Err(LoaderError::InvalidArgument(
-                        "IndexedEntries target requires a HostStore".into(),
-                    ));
-                }
-                if slab_entry_ids.is_empty()
-                    || slab_entry_ids.len() != slab_slot_bytes.len()
-                    || slab_entry_ids.len() > self.shared.max_slabs
+            MailboxTargetSpec::WeightSlabs { slabs } => {
+                let store = self.shared.store.as_deref().ok_or_else(|| {
+                    LoaderError::InvalidArgument("WeightSlabs target requires a HostStore".into())
+                })?;
+                if slabs.is_empty()
+                    || slabs.len() > self.shared.max_slabs
+                    || slabs.len() > self.shared.bounce_fetch.slab_strides.len()
                 {
                     return Err(LoaderError::InvalidArgument(
-                        "IndexedEntries slabs mismatch or exceed max_slabs".into(),
+                        "WeightSlabs slab count must be in [1, max_slabs] and match bounce buffers"
+                            .into(),
                     ));
                 }
-                for (slab_index, &slot_bytes) in slab_slot_bytes.iter().enumerate() {
-                    if slot_bytes == 0 || !slot_bytes.is_multiple_of(4) {
-                        return Err(LoaderError::InvalidArgument(format!(
-                            "IndexedEntries slab {slab_index} slot_bytes ({slot_bytes}) must be a positive multiple of 4"
-                        )));
-                    }
-                    if slab_index >= self.shared.bounce_fetch.slab_strides.len()
-                        || slot_bytes > self.shared.bounce_fetch.slab_strides[slab_index]
-                    {
-                        return Err(LoaderError::InvalidArgument(format!(
-                            "IndexedEntries slab {slab_index} slot_bytes ({slot_bytes}) exceeds bounce buffer"
-                        )));
-                    }
-                }
-                TargetKind::IndexedEntries {
-                    slab_entry_ids,
-                    slab_slot_bytes,
-                }
-            }
-            MailboxTargetSpec::SegmentedBatch {
-                segment_bytes,
-                mut segments,
-            } => {
-                if self.shared.store.is_none() {
-                    return Err(LoaderError::InvalidArgument(
-                        "SegmentedBatch target requires a HostStore".into(),
-                    ));
-                }
-                if segment_bytes == 0 || !segment_bytes.is_multiple_of(4) {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "SegmentedBatch segment_bytes ({segment_bytes}) must be a positive multiple of 4"
-                    )));
-                }
-                if segment_bytes > self.shared.bounce_fetch.slab_strides[0] {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "SegmentedBatch segment_bytes ({segment_bytes}) exceeds bounce buffer ({})",
-                        self.shared.bounce_fetch.slab_strides[0]
-                    )));
-                }
-                for (segment_index, spans) in segments.iter_mut().enumerate() {
-                    spans.retain(|&(_, _, _, size_bytes)| size_bytes > 0);
-                    spans.sort_unstable_by_key(|&(_, _, destination_offset, _)| destination_offset);
-                    let mut previous_end = 0usize;
-                    for &(_, source_offset, destination_offset, size_bytes) in spans.iter() {
-                        source_offset.checked_add(size_bytes).ok_or_else(|| {
-                            LoaderError::InvalidArgument(format!(
-                                "SegmentedBatch segment {segment_index} source span overflow"
-                            ))
-                        })?;
-                        let destination_end =
-                            destination_offset.checked_add(size_bytes).ok_or_else(|| {
-                                LoaderError::InvalidArgument(format!(
-                                    "SegmentedBatch segment {segment_index} span overflow"
-                                ))
-                            })?;
-                        if destination_end > segment_bytes {
-                            return Err(LoaderError::InvalidArgument(format!(
-                                "SegmentedBatch segment {segment_index} span [{destination_offset}..{destination_end}) exceeds segment_bytes ({segment_bytes})"
-                            )));
-                        }
-                        if destination_offset < previous_end {
-                            return Err(LoaderError::InvalidArgument(format!(
-                                "SegmentedBatch segment {segment_index} spans overlap at offset {destination_offset} < {previous_end}"
-                            )));
-                        }
-                        previous_end = destination_end;
-                    }
-                }
-                TargetKind::SegmentedBatch {
-                    segment_bytes,
-                    segments,
-                }
+                let cache = store.cache().lock();
+                let built = slabs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(slab_index, slab_spec)| {
+                        build_weight_slab(
+                            &cache,
+                            slab_index,
+                            slab_spec,
+                            self.shared.bounce_fetch.slab_strides[slab_index],
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                drop(cache);
+                TargetKind::WeightSlabs { slabs: built }
             }
             MailboxTargetSpec::RowTable {
                 row_store,

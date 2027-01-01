@@ -40,7 +40,7 @@ def test_mailbox_stager_cpu_indexed_mapped_vs_bounce_and_error_latching(
         stager = _core.MailboxStager(rt._raw, 2, 16, 1, [1024], 4, False, 0, host._raw)
         keep_obj = torch.zeros((4,), dtype=torch.uint8)
         weak_keep = weakref.ref(keep_obj)
-        tag = stager.register_indexed_entries([wids], [1024], [keep_obj])
+        tag = stager.register_weight_slabs([wids], [1024], [keep_obj])
 
         # Stage 3 misses spanning Pageable (0), Pinned (5), and Cold Disk (7).
         dst = torch.zeros((3, 256), dtype=torch.float32)
@@ -111,7 +111,7 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     chunks = [[(w_a0, c * chunk_bytes, 0, chunk_bytes)] for c in range(2)] + [
         [(w_a1, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)
     ]
-    tag = stager.register_segmented_batch(chunk_bytes, chunks, [keep_obj])
+    tag = stager.register_weight_slabs([chunks], [chunk_bytes], [keep_obj])
     ptrs = [int(dst0.data_ptr()) + c * chunk_bytes for c in range(2)] + [
         int(dst1.data_ptr()) + c * chunk_bytes for c in range(4)
     ]
@@ -183,6 +183,35 @@ def test_mailbox_handle_segmented_slab_validation_and_inference_mode() -> None:
     finally:
         handle.close()
         host._unregister(wid_small)
+
+
+def test_register_weight_slabs_python_input_edge_cases() -> None:
+    rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    wid = host._register(torch.full((16,), 0x5A, dtype=torch.uint8))
+    stager = _core.MailboxStager(rt._raw, 2, 16, 1, [64], 4, False, 0, host._raw)
+    try:
+        # Empty slab (`[[]]`) registers cleanly (0 entries); all-empty span segment (`[[[]]]`)
+        # stages a zero-filled slot.
+        empty_tag = stager.register_weight_slabs([[]], [64])
+        assert empty_tag > 0
+        zero_span_tag = stager.register_weight_slabs([[[]]], [64])
+        dst = torch.full((64,), 0xCC, dtype=torch.uint8)
+        stager.simulate_gpu_exchange(zero_span_tag, [0], [], (), [64], [[int(dst.data_ptr())]], [])
+        assert torch.equal(dst, torch.zeros((64,), dtype=torch.uint8))
+
+        # Length mismatch raises ValueError; malformed PyWeightSlab shapes raise TypeError.
+        with pytest.raises(ValueError, match="slab_slot_bytes"):
+            stager.register_weight_slabs([[wid]], [64, 64])
+        for bad_slabs in (
+            [[(wid, 0, 0, 16)]],  # missing outer item list for Spans
+            [[-1]],  # negative entry_id
+            [[wid, [(wid, 0, 0, 16)]]],  # mixed Entries + Spans
+        ):
+            with pytest.raises(TypeError):
+                stager.register_weight_slabs(bad_slabs, [64])  # type: ignore[arg-type]
+    finally:
+        stager.close()
+        host._unregister(wid)
 
 
 def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> None:
@@ -389,9 +418,9 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
     fetch_ids = torch.arange(4, dtype=torch.int32, device=device)
     num_ops = torch.tensor([4], dtype=torch.int32, device=device)
     tags = [
-        stager.register_segmented_batch(
-            chunk_bytes,
-            [[(wid, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)],
+        stager.register_weight_slabs(
+            [[[(wid, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)]],
+            [chunk_bytes],
             [ring_ptr, mb.state, mb.scratch_ptrs, fetch_ids, num_ops, *slots],
         )
         for wid in wids
@@ -427,7 +456,7 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
 
 @GPU
 def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> None:
-    """Verify IndexedEntries over HostMailbox inside CUDA Graph + torch.compile(fullgraph=True)."""
+    """Verify WeightSlabs over HostMailbox inside CUDA Graph + torch.compile(fullgraph=True)."""
     rt = GpuRuntime.create_auto()
     device = torch.device("cuda:0")
     ckpt = tmp_path / "moe_experts.safetensors"
@@ -443,7 +472,7 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
     stager = _core.MailboxStager(rt._raw, 2, 16, 1, [expert_bytes], 8, False, 0, host._raw)
     ring_ptr = torch.tensor([_ptr_i64(stager.ring_device_pointer)], dtype=torch.int64, device=device)
     mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
-    tag = stager.register_indexed_entries([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
+    tag = stager.register_weight_slabs([wids], [expert_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
 
     def compiled_fn(
         x: torch.Tensor, ids_gpu: torch.Tensor, cnt_gpu: torch.Tensor, scratch: torch.Tensor

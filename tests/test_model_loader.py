@@ -1200,7 +1200,7 @@ def test_uncached_stream_blocks_reuses_mailbox_tags_without_leak(tmp_path: Path)
         assert mailbox is not None
         tags_after_first = len(mailbox._segmented_tags)
         keep_alive_after_first = len(mailbox._keep_alive_ids)
-        # Whole-block contiguous slab coalesces all weights of a block into 1 SegmentedBatch tag!
+        # Whole-block contiguous slab coalesces all weights of a block into 1 WeightSlabs tag!
         assert tags_after_first == len(shell.double_blocks) + len(shell.single_blocks)
 
         for _ in range(4):

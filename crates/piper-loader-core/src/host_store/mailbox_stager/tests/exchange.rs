@@ -1,6 +1,6 @@
 use super::*;
 use crate::gpu_ffi::StreamHandle;
-use crate::host_store::EntryBacking;
+use crate::host_store::{EntryBacking, WeightSlabSpec, WeightSpan};
 
 #[test]
 fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
@@ -30,9 +30,11 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     )
     .unwrap();
     let tag = stager
-        .register_target(MailboxTargetSpec::IndexedEntries {
-            slab_entry_ids: vec![vec![id0, id1]],
-            slab_slot_bytes: vec![4096],
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 4096,
+                entry_ids: vec![id0, id1],
+            }],
         })
         .unwrap();
 
@@ -112,9 +114,11 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     )
     .unwrap();
     let tag2 = stager2
-        .register_target(MailboxTargetSpec::IndexedEntries {
-            slab_entry_ids: vec![vec![id2]],
-            slab_slot_bytes: vec![4096],
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 4096,
+                entry_ids: vec![id2],
+            }],
         })
         .unwrap();
     dst0.fill(0);
@@ -171,9 +175,11 @@ fn mailbox_exclusive_state_promoted_flags_and_1x_swap_ordering() {
     // Standalone stager (store = None) rejects weight targets cleanly.
     assert!(
         stager
-            .register_target(MailboxTargetSpec::IndexedEntries {
-                slab_entry_ids: vec![vec![EntryId(1)]],
-                slab_slot_bytes: vec![4096],
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Entries {
+                    slot_bytes: 4096,
+                    entry_ids: vec![EntryId(1)],
+                }],
             })
             .is_err()
     );
@@ -301,39 +307,79 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
     let tail_extra_id = store
         .register_entry(EntryBacking::Memory(Arc::new(tail_extra.clone())))
         .unwrap();
-    // Overlapping, out-of-bounds, or overflowing spans inside a segment fail fast at registration.
+    // Overlapping, out-of-bounds, oversized, or overflowing spans fail fast at registration.
+    let span = |entry_id, source_offset, destination_offset, size_bytes| WeightSpan {
+        entry_id,
+        source_offset,
+        destination_offset,
+        size_bytes,
+    };
     assert!(
         stager
-            .register_target(MailboxTargetSpec::SegmentedBatch {
-                segment_bytes: 4096,
-                segments: vec![vec![(big_id, 0, 0, 2048), (tail_extra_id, 0, 1024, 512)]],
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Spans {
+                    slot_bytes: 4096,
+                    entry_spans: vec![vec![
+                        span(big_id, 0, 0, 2048),
+                        span(tail_extra_id, 0, 1024, 512),
+                    ]],
+                }],
             })
             .is_err()
     );
     assert!(
         stager
-            .register_target(MailboxTargetSpec::SegmentedBatch {
-                segment_bytes: 4096,
-                segments: vec![vec![(big_id, 0, 3800, 512)]],
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Spans {
+                    slot_bytes: 4096,
+                    entry_spans: vec![vec![span(big_id, 0, 3800, 512)]],
+                }],
             })
             .is_err()
     );
     assert!(
         stager
-            .register_target(MailboxTargetSpec::SegmentedBatch {
-                segment_bytes: 4096,
-                segments: vec![vec![(big_id, usize::MAX - 8, 0, 16)]],
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Spans {
+                    slot_bytes: 4096,
+                    entry_spans: vec![vec![span(big_id, usize::MAX - 8, 0, 16)]],
+                }],
+            })
+            .is_err()
+    );
+    assert!(
+        stager
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Spans {
+                    slot_bytes: 4096,
+                    entry_spans: vec![vec![span(tail_extra_id, 256, 0, 512)]],
+                }],
+            })
+            .is_err()
+    );
+    assert!(
+        stager
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Entries {
+                    slot_bytes: 4096,
+                    entry_ids: vec![big_id],
+                }],
             })
             .is_err()
     );
     let batch_tag = stager
-        .register_target(MailboxTargetSpec::SegmentedBatch {
-            segment_bytes: 4096,
-            segments: vec![
-                vec![(big_id, 0, 0, 4096)],
-                // Multi-span segment with 64B inter-span gap and trailing zero-filled tail.
-                vec![(big_id, 4096, 0, 1904), (tail_extra_id, 0, 1968, 512)],
-            ],
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Spans {
+                slot_bytes: 4096,
+                entry_spans: vec![
+                    vec![span(big_id, 0, 0, 4096)],
+                    // Multi-span segment with 64B inter-span gap and trailing zero-filled tail.
+                    vec![
+                        span(big_id, 4096, 0, 1904),
+                        span(tail_extra_id, 0, 1968, 512),
+                    ],
+                ],
+            }],
         })
         .unwrap();
     let mut c0 = vec![0xFFu8; 4096];
@@ -450,9 +496,20 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     )
     .unwrap();
     let tag = stager
-        .register_target(MailboxTargetSpec::SegmentedBatch {
-            segment_bytes: 4096,
-            segments: (0..4).map(|c| vec![(big_id, c * 4096, 0, 4096)]).collect(),
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Spans {
+                slot_bytes: 4096,
+                entry_spans: (0..4)
+                    .map(|c| {
+                        vec![WeightSpan {
+                            entry_id: big_id,
+                            source_offset: c * 4096,
+                            destination_offset: 0,
+                            size_bytes: 4096,
+                        }]
+                    })
+                    .collect(),
+            }],
         })
         .unwrap();
     let mut out = vec![0u8; 4 * 4096];
@@ -518,9 +575,11 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     )
     .unwrap();
     let idx_tag = stager2
-        .register_target(MailboxTargetSpec::IndexedEntries {
-            slab_entry_ids: vec![vec![small]],
-            slab_slot_bytes: vec![4096],
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 4096,
+                entry_ids: vec![small],
+            }],
         })
         .unwrap();
     let mut dst4k = vec![0xAAu8; 4096];
@@ -947,9 +1006,11 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     )
     .unwrap();
     let weight_tag = stager
-        .register_target(MailboxTargetSpec::IndexedEntries {
-            slab_entry_ids: vec![vec![weight_id]],
-            slab_slot_bytes: vec![4096],
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 4096,
+                entry_ids: vec![weight_id],
+            }],
         })
         .unwrap();
     let state_tag = stager
@@ -1025,9 +1086,11 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     )
     .unwrap();
     let fallback_tag = fallback_stager
-        .register_target(MailboxTargetSpec::IndexedEntries {
-            slab_entry_ids: vec![vec![fallback_id]],
-            slab_slot_bytes: vec![4096],
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 4096,
+                entry_ids: vec![fallback_id],
+            }],
         })
         .unwrap();
     for _ in 0..2 {
@@ -1144,9 +1207,15 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
     )
     .unwrap();
     let tag = stager
-        .register_target(MailboxTargetSpec::IndexedEntries {
-            slab_entry_ids,
-            slab_slot_bytes: slab_slot_bytes.to_vec(),
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: slab_entry_ids
+                .into_iter()
+                .zip(slab_slot_bytes)
+                .map(|(entry_ids, slot_bytes)| WeightSlabSpec::Entries {
+                    slot_bytes,
+                    entry_ids,
+                })
+                .collect(),
         })
         .unwrap();
 
@@ -1192,4 +1261,332 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
         }
     }
     stager.close().unwrap();
+}
+
+#[test]
+fn mailbox_weight_slabs_shares_zero_slot_and_zero_copies_padded_tail_segment() {
+    // 1. Multiple zero-byte entries in one doorbell share a single zero-fill bounce slot
+    //    (succeeds even when `max_bounce_entries == 1` and 4 zero-byte entries are fetched!).
+    let (rt, store) = make_store(16 * 1024, 0);
+    let empty_id = store
+        .register_entry(EntryBacking::Memory(Arc::new(Vec::new())))
+        .unwrap();
+    // 5 KiB entry -> chunk 0 = [0..4096), tail chunk 1 = [4096..5120) zero-padded through 8192!
+    let mut payload = vec![0x3Cu8; 5120];
+    payload[4096..].fill(0x7Du8);
+    let tail_id = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
+        .unwrap();
+    let mut warm = vec![0u8; 5120];
+    // SAFETY: `warm` is a live writable buffer matching `tail_id`.
+    unsafe {
+        let tk = store
+            .transfer_batch_to_gpu(
+                &[tail_id],
+                &[warm.as_mut_ptr() as usize],
+                StreamHandle(1),
+                Some(0),
+            )
+            .unwrap();
+        store.synchronize_ticket(tk, Some(0)).unwrap();
+    }
+
+    let stager = MailboxStager::new(
+        rt,
+        Some(Arc::clone(&store)),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![4096],
+            max_bounce_entries: 1,
+            enable_evict: false,
+        },
+    )
+    .unwrap();
+    let zero_tag = stager
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 4096,
+                entry_ids: vec![empty_id, empty_id, empty_id, empty_id],
+            }],
+        })
+        .unwrap();
+    let mut zeros = vec![vec![0xFFu8; 4096]; 4];
+    let zero_ptrs: Vec<usize> = zeros.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+    // SAFETY: `zero_ptrs` point to 4 disjoint live 4096-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                zero_tag,
+                &[0, 1, 2, 3],
+                &[],
+                &[],
+                &[4096],
+                &[zero_ptrs],
+                &[],
+            )
+            .unwrap();
+    }
+    assert!(zeros.iter().all(|b| b.iter().all(|&x| x == 0)));
+
+    // 2. Partial tail segment [4096..5120) inside a mapped 8 KiB ChunkArena span streams
+    //    zero-copy UVA (needs 0 bounce slots -> succeeds with `max_bounce_entries == 1` even when
+    //    fetching 2 segments in one doorbell!), with trailing [1024..4096) guaranteed zero.
+    let seg_tag = stager
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Spans {
+                slot_bytes: 4096,
+                entry_spans: vec![
+                    vec![WeightSpan {
+                        entry_id: tail_id,
+                        source_offset: 0,
+                        destination_offset: 0,
+                        size_bytes: 4096,
+                    }],
+                    vec![WeightSpan {
+                        entry_id: tail_id,
+                        source_offset: 4096,
+                        destination_offset: 0,
+                        size_bytes: 1024,
+                    }],
+                ],
+            }],
+        })
+        .unwrap();
+    let hits_before = store.stats().pinned_hits;
+    let mut seg0 = vec![0xAAu8; 4096];
+    let mut seg1 = vec![0xAAu8; 4096];
+    // SAFETY: `seg0` and `seg1` are disjoint live 4096-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                seg_tag,
+                &[0, 1],
+                &[],
+                &[],
+                &[4096],
+                &[vec![seg0.as_mut_ptr() as usize, seg1.as_mut_ptr() as usize]],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!(seg0, payload[..4096]);
+    assert_eq!(&seg1[..1024], &payload[4096..]);
+    assert!(seg1[1024..].iter().all(|&x| x == 0));
+    assert_eq!(store.stats().pinned_hits, hits_before + 1);
+    stager.close().unwrap();
+}
+
+#[test]
+fn mailbox_weight_slabs_validates_zero_length_spans_and_uva_boundaries() {
+    let (rt, store) = make_store(16 * 1024, 0);
+    // Warm and free a dirty 8 KiB span so `tail_id` (5120 B) recycles it with stale 0xFF bytes.
+    let dirty8k = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xFFu8; 8192])))
+        .unwrap();
+    let mut tmp8k = vec![0u8; 8192];
+    // SAFETY: `tmp8k` is a live writable 8192-byte buffer.
+    unsafe {
+        let tk = store
+            .transfer_batch_to_gpu(
+                &[dirty8k],
+                &[tmp8k.as_mut_ptr() as usize],
+                StreamHandle(1),
+                Some(0),
+            )
+            .unwrap();
+        store.synchronize_ticket(tk, Some(0)).unwrap();
+    }
+    store.unregister_entry(dirty8k).unwrap();
+
+    let mut payload = vec![0x3Cu8; 5120];
+    payload[4096..].fill(0x7Du8);
+    let tail_id = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
+        .unwrap();
+    let neighbor_id = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xEEu8; 4096])))
+        .unwrap();
+    let mut warm_tail = vec![0u8; 5120];
+    let mut warm_neighbor = vec![0u8; 4096];
+    // SAFETY: `warm_tail` and `warm_neighbor` are live writable buffers matching their entries.
+    unsafe {
+        let tk = store
+            .transfer_batch_to_gpu(
+                &[tail_id, neighbor_id],
+                &[
+                    warm_tail.as_mut_ptr() as usize,
+                    warm_neighbor.as_mut_ptr() as usize,
+                ],
+                StreamHandle(1),
+                Some(0),
+            )
+            .unwrap();
+        store.synchronize_ticket(tk, Some(0)).unwrap();
+    }
+
+    let stager = MailboxStager::new(
+        rt,
+        Some(Arc::clone(&store)),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![4096],
+            max_bounce_entries: 2,
+            enable_evict: false,
+        },
+    )
+    .unwrap();
+    let span = |entry_id, source_offset, destination_offset, size_bytes| WeightSpan {
+        entry_id,
+        source_offset,
+        destination_offset,
+        size_bytes,
+    };
+
+    // 1. Zero-length spans must still validate entry_id, source_offset, and destination_offset.
+    for invalid in [
+        span(EntryId(999_999), 0, 0, 0),
+        span(tail_id, 5121, 0, 0),
+        span(tail_id, 0, 4097, 0),
+    ] {
+        assert!(
+            stager
+                .register_target(MailboxTargetSpec::WeightSlabs {
+                    slabs: vec![WeightSlabSpec::Spans {
+                        slot_bytes: 4096,
+                        entry_spans: vec![vec![invalid]],
+                    }],
+                })
+                .is_err(),
+            "invalid zero-length span {invalid:?} must fail registration"
+        );
+    }
+
+    // 2. Valid zero-length spans + UVA over-read / stale-byte boundaries:
+    //    - item 0: valid zero-length span alongside a recycled 8 KiB tail [4096..5120) -> zero-copy
+    //    - item 1: non-tail prefix [0..1024) of 5120 B entry -> must NOT zero-copy or leak [1024..4096)
+    //    - item 2: offset-shifted tail [4112..5120) where 4112 + 4096 = 8208 > 8192 -> must NOT
+    //      over-read into adjacent `neighbor_id` (0xEE)
+    let tag = stager
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Spans {
+                slot_bytes: 4096,
+                entry_spans: vec![
+                    vec![span(tail_id, 0, 0, 0), span(tail_id, 4096, 0, 1024)],
+                    vec![span(tail_id, 0, 0, 1024)],
+                    vec![span(tail_id, 4112, 0, 1008)],
+                ],
+            }],
+        })
+        .unwrap();
+    let mut dsts = vec![vec![0xAAu8; 4096]; 3];
+    let ptrs: Vec<usize> = dsts.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+    // SAFETY: `ptrs` point to 3 disjoint live writable 4096-byte buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(tag, &[0, 1, 2], &[], &[], &[4096], &[ptrs], &[])
+            .unwrap();
+    }
+    assert_eq!(&dsts[0][..1024], &payload[4096..]);
+    assert!(dsts[0][1024..].iter().all(|&b| b == 0));
+    assert_eq!(&dsts[1][..1024], &payload[..1024]);
+    assert!(dsts[1][1024..].iter().all(|&b| b == 0));
+    assert_eq!(&dsts[2][..1008], &payload[4112..]);
+    assert!(dsts[2][1008..].iter().all(|&b| b == 0));
+    stager.close().unwrap();
+}
+
+#[test]
+fn mailbox_weight_slabs_unregister_after_register_releases_sibling_leases() {
+    let (rt, store) = make_store(16 * 1024, 0);
+    let span = |entry_id, source_offset, destination_offset, size_bytes| WeightSpan {
+        entry_id,
+        source_offset,
+        destination_offset,
+        size_bytes,
+    };
+
+    // Unregister-after-register on both fast-path single-span and multi-span bounce paths
+    // must NACK cleanly and release any sibling `EntryReadLease`s acquired earlier in the batch.
+    for multi_span in [false, true] {
+        let keep_id = store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 4096])))
+            .unwrap();
+        let drop_id = store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; 4096])))
+            .unwrap();
+        let mut w0 = vec![0u8; 4096];
+        let mut w1 = vec![0u8; 4096];
+        // SAFETY: `w0` and `w1` are live writable 4096-byte buffers.
+        unsafe {
+            let tk = store
+                .transfer_batch_to_gpu(
+                    &[keep_id, drop_id],
+                    &[w0.as_mut_ptr() as usize, w1.as_mut_ptr() as usize],
+                    StreamHandle(1),
+                    Some(0),
+                )
+                .unwrap();
+            store.synchronize_ticket(tk, Some(0)).unwrap();
+        }
+        let s = MailboxStager::new(
+            rt.clone(),
+            Some(Arc::clone(&store)),
+            Some(0),
+            MailboxConfig {
+                num_slots: 2,
+                max_entries: 16,
+                max_slabs: 1,
+                max_slab_bytes: vec![4096],
+                max_bounce_entries: 2,
+                enable_evict: false,
+            },
+        )
+        .unwrap();
+        let entry_spans = if multi_span {
+            vec![
+                vec![span(keep_id, 0, 0, 4096)],
+                vec![span(keep_id, 0, 0, 2048), span(drop_id, 0, 2048, 2048)],
+            ]
+        } else {
+            vec![
+                vec![span(keep_id, 0, 0, 4096)],
+                vec![span(drop_id, 0, 0, 4096)],
+            ]
+        };
+        let t = s
+            .register_target(MailboxTargetSpec::WeightSlabs {
+                slabs: vec![WeightSlabSpec::Spans {
+                    slot_bytes: 4096,
+                    entry_spans,
+                }],
+            })
+            .unwrap();
+        store.unregister_entry(drop_id).unwrap();
+        let mut out0 = vec![0u8; 4096];
+        let mut out1 = vec![0u8; 4096];
+        // SAFETY: `out0` and `out1` are disjoint live writable 4096-byte buffers.
+        let res = unsafe {
+            s.simulate_gpu_exchange(
+                t,
+                &[0, 1],
+                &[],
+                &[],
+                &[4096],
+                &[vec![out0.as_mut_ptr() as usize, out1.as_mut_ptr() as usize]],
+                &[],
+            )
+        };
+        assert!(res.is_err());
+        assert!(s.validate_status().is_err());
+        // Sibling `keep_id` read lease must already be released before `s.close()` so
+        // `unregister_entry(keep_id)` completes immediately without blocking.
+        store.unregister_entry(keep_id).unwrap();
+        s.close().unwrap();
+    }
 }

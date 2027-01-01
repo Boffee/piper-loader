@@ -572,7 +572,7 @@ def open_offload_runtime(
         if directory.item_tier is not None:
             keep_alive.append(directory.item_tier)
         if mailbox.stager is not None:
-            tag = mailbox.stager.register_indexed_entries(
+            tag = mailbox.stager.register_weight_slabs(
                 all_entry_ids, list(slab_transfer_bytes), keep_alive
             )
     except BaseException:
