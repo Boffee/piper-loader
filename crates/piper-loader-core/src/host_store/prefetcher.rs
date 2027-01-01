@@ -89,7 +89,20 @@ struct PrefetchShared {
     state: Mutex<PrefetchState>,
     task_ready: Condvar,
     idle: Condvar,
-    in_flight_count: AtomicUsize,
+    /// Fast-path count of entries currently queued in `owners[*].pending` or active in `in_flight`.
+    pending_or_active: AtomicUsize,
+}
+
+impl PrefetchShared {
+    fn sync_pending_or_active(&self, state: &PrefetchState) {
+        let count = state.in_flight.len()
+            + state
+                .owners
+                .iter()
+                .map(|owner| owner.pending.len())
+                .sum::<usize>();
+        self.pending_or_active.store(count, Ordering::Release);
+    }
 }
 
 struct PrefetchTask {
@@ -158,7 +171,6 @@ impl Drop for InFlightGuard<'_> {
         {
             let mut state = self.shared.state.lock();
             state.in_flight.remove(&self.entry_id);
-            self.shared.in_flight_count.fetch_sub(1, Ordering::Release);
             if let Some(pos) = state
                 .owners
                 .iter()
@@ -177,6 +189,7 @@ impl Drop for InFlightGuard<'_> {
                 }
             }
             state.active_tasks = state.active_tasks.saturating_sub(1);
+            self.shared.sync_pending_or_active(&state);
             if state.active_tasks == 0 {
                 self.shared.idle.notify_all();
             }
@@ -220,7 +233,7 @@ impl Prefetcher {
                 }),
                 task_ready: Condvar::new(),
                 idle: Condvar::new(),
-                in_flight_count: AtomicUsize::new(0),
+                pending_or_active: AtomicUsize::new(0),
             }),
             worker: Mutex::new(None),
         }
@@ -287,6 +300,7 @@ impl Prefetcher {
                     owner.pending.push_back(id);
                 }
             }
+            self.shared.sync_pending_or_active(&state);
             self.shared.task_ready.notify_one();
         }
         self.ensure_worker_started();
@@ -300,30 +314,59 @@ impl Prefetcher {
                 sig.cancel();
             }
             state.owners.remove(pos);
+            self.shared.sync_pending_or_active(&state);
+            if state.active_tasks == 0 {
+                self.shared.idle.notify_all();
+            }
         }
     }
 
-    /// Cancel any in-flight prefetch of `id` and wait for it to finish aborting before
-    /// unregistering `id`.
+    /// Remove `id` from all pending prefetch queues, cancel any in-flight prefetch of `id`,
+    /// and wait for it to finish aborting before unregistering `id`.
     pub(super) fn clear_and_wait_entry(&self, id: EntryId) {
-        if self.shared.in_flight_count.load(Ordering::Acquire) == 0 {
+        if self.shared.pending_or_active.load(Ordering::Acquire) == 0 {
             return;
         }
-        let signal = self.shared.state.lock().in_flight.get(&id).map(Arc::clone);
+        let signal = {
+            let mut state = self.shared.state.lock();
+            for owner in &mut state.owners {
+                owner.pending.retain(|&queued| queued != id);
+            }
+            state
+                .owners
+                .retain(|owner| owner.active.is_some() || !owner.pending.is_empty());
+            self.shared.sync_pending_or_active(&state);
+            if state.active_tasks == 0 {
+                self.shared.idle.notify_all();
+            }
+            state.in_flight.get(&id).map(Arc::clone)
+        };
         if let Some(signal) = signal {
             signal.cancel();
             signal.wait();
         }
     }
 
-    /// Wait for any entries in `ids` currently mid-read on the prefetch worker so foreground
-    /// GPU transfers hit `RamCache` directly without issuing duplicate disk reads.
+    /// Strip `ids` from pending prefetch queues (preventing a background worker from starting
+    /// a duplicate read or stealing a chunk while foreground stages `ids`) and wait for any
+    /// entry in `ids` already mid-read on the prefetch worker so foreground GPU transfers hit
+    /// `RamCache` directly without issuing duplicate disk reads.
     pub(super) fn wait_for_in_flight(&self, ids: &[EntryId]) {
-        if ids.is_empty() || self.shared.in_flight_count.load(Ordering::Acquire) == 0 {
+        if ids.is_empty() || self.shared.pending_or_active.load(Ordering::Acquire) == 0 {
             return;
         }
         let signals: Vec<Arc<InFlightEntry>> = {
-            let state = self.shared.state.lock();
+            let mut state = self.shared.state.lock();
+            for owner in &mut state.owners {
+                owner.pending.retain(|queued| !ids.contains(queued));
+            }
+            state
+                .owners
+                .retain(|owner| owner.active.is_some() || !owner.pending.is_empty());
+            self.shared.sync_pending_or_active(&state);
+            if state.active_tasks == 0 {
+                self.shared.idle.notify_all();
+            }
             ids.iter()
                 .filter_map(|id| state.in_flight.get(id).map(Arc::clone))
                 .collect()
@@ -342,6 +385,7 @@ impl Prefetcher {
             sig.cancel();
         }
         state.owners.clear();
+        self.shared.sync_pending_or_active(&state);
         while state.active_tasks > 0 {
             self.shared.idle.wait(&mut state);
         }
@@ -359,6 +403,7 @@ impl Prefetcher {
                 sig.cancel();
             }
             state.owners.clear();
+            self.shared.sync_pending_or_active(&state);
             self.shared.task_ready.notify_all();
         }
         if let Some(handle) = self.worker.lock().take() {
@@ -404,8 +449,8 @@ fn pop_next_task(shared: &PrefetchShared) -> Option<PrefetchTask> {
                     let window_ids = Arc::clone(&owner.window_ids);
                     state.owners.push_back(owner);
                     state.in_flight.insert(entry_id, Arc::clone(&signal));
-                    shared.in_flight_count.fetch_add(1, Ordering::Release);
                     state.active_tasks += 1;
+                    shared.sync_pending_or_active(&state);
                     return Some(PrefetchTask {
                         owner_id,
                         entry_id,
@@ -417,6 +462,7 @@ fn pop_next_task(shared: &PrefetchShared) -> Option<PrefetchTask> {
                     state.owners.push_back(owner);
                 }
             }
+            shared.sync_pending_or_active(&state);
         }
         if state.active_tasks == 0 {
             shared.idle.notify_all();

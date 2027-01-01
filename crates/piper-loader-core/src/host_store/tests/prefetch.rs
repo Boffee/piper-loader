@@ -677,3 +677,55 @@ fn hybrid_block_and_slice_tier_groups_keep_adaptive_slice_promotion() {
     }
     assert!(store.is_all_persistently_cached(&[disk_slice]));
 }
+
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+#[test]
+fn foreground_transfer_strips_pending_prefetch_and_never_double_reads() {
+    // Regression test for Windows CI race: queuing `[b0, b1, b2]` into a tight 3-chunk pinned
+    // budget and immediately transferring `b2` on the foreground thread must strip `b2` from
+    // `owner.pending` so the worker never steals chunk #2 or double-reads `b2`.
+    const SZ: usize = 64 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(
+        Arc::new(FakeGpuRuntime::new()),
+        HostStoreConfig {
+            max_pinned_bytes: 3 * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let (b0, d0) = register_file_entry(&store, &dir, "p0.bin", 11, SZ);
+    let (b1, d1) = register_file_entry(&store, &dir, "p1.bin", 22, SZ);
+    let (b2, d2) = register_file_entry(&store, &dir, "p2.bin", 33, SZ);
+    store.reserve_pinned_for(&[b0, b1, b2]);
+    let owner = store.allocate_tier_group_id();
+
+    let mut dst = vec![0u8; SZ];
+    let stream = StreamHandle(1);
+    for _ in 0..8 {
+        store.clear_idle().unwrap();
+        store.reserve_pinned_for(&[b0, b1, b2]);
+        let reads_start = store.stats().disk_reads;
+        store.prefetch_entries(owner, vec![b0, b1, b2]);
+        // Immediately transfer `b2` (last in pending queue) while `b0` is being read!
+        let t2 = transfer_into(&store, b2, &mut dst, stream, Some(0)).unwrap();
+        assert_eq!(dst, d2);
+        let t1 = transfer_into(&store, b1, &mut dst, stream, Some(0)).unwrap();
+        assert_eq!(dst, d1);
+        let t0 = transfer_into(&store, b0, &mut dst, stream, Some(0)).unwrap();
+        assert_eq!(dst, d0);
+        store
+            .synchronize_ticket(t0.max(t1).max(t2), Some(0))
+            .unwrap();
+        store.wait_prefetch_idle();
+        assert!(store.is_all_cached(&[b0, b1, b2]));
+        assert_eq!(
+            store.stats().disk_reads - reads_start,
+            3,
+            "every entry must be read from disk at most once (zero duplicate worker reads)"
+        );
+    }
+}
