@@ -674,28 +674,25 @@ fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew
 }
 
 #[test]
-fn strided_tier_groups_handle_multi_owner_atomic_groups_state_and_mixed_sizes() {
+fn strided_tier_groups_handle_multi_owner_atomic_groups_and_mixed_sizes() {
     const SZ: usize = 4096;
     let gpu = Arc::new(FakeGpuRuntime::new());
-    // 6 * SZ pinned total, 0 pageable: 2 * SZ claimed by StateCache -> 4 * SZ left for 2 owners.
+    // 4 * SZ pinned total, 0 pageable shared across 2 owners.
     let store = Arc::new(
         HostStore::new(
             gpu,
             HostStoreConfig {
-                max_pinned_bytes: 6 * SZ,
+                max_pinned_bytes: 4 * SZ,
                 max_pageable_bytes: 0,
-                chunk_bytes: 6 * SZ,
+                chunk_bytes: 4 * SZ,
                 direct_io: false,
             },
         )
         .unwrap(),
     );
 
-    let state = HostStateMap::new(Arc::clone(&store), 2, SZ).unwrap();
-    state.set_pinned_reservation(2); // claims 2 * SZ of the 6 * SZ pinned budget
-
     // Owner 0: 4 atomic 2-entry groups (fixed 4 KiB + payload 4 KiB = 8 KiB each -> 32 KiB total).
-    // Mixed with Owner 1: 4 single 4 KiB entries (16 KiB total) -> combined 48 KiB vs 16 KiB left.
+    // Mixed with Owner 1: 4 single 4 KiB entries (16 KiB total) -> combined 48 KiB vs 16 KiB pinned.
     let mk = |byte: u8, len: usize| {
         store
             .register_entry(EntryBacking::Memory(Arc::new(vec![byte; len])))
@@ -732,10 +729,10 @@ fn strided_tier_groups_handle_multi_owner_atomic_groups_state_and_mixed_sizes() 
         }
     }
 
-    // Clearing owner 1 and releasing state reservation + cooling lets owner 0 re-stride cleanly
+    // Clearing owner 1 and raising the pinned budget to 6 * SZ lets owner 0 re-stride cleanly
     // into the larger 6 * SZ pinned budget (3 of 4 8 KiB groups fit!).
     store.clear_tier_groups(owner1);
-    state.set_pinned_reservation(0);
+    store.set_budgets(6 * SZ, 0).unwrap();
     store.clear_idle().unwrap();
     for group in &owner0_groups {
         for &id in group {

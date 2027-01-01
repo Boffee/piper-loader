@@ -12,14 +12,14 @@ online LoRA hot-swapping for **Piper Engine**.
   format-agnostic `piper_quantization` v3 folding/export (`open_checkpoint()`,
   `unfold_quantized_checkpoint()`, `QuantizedWeightSpec`), and optional in-memory CPU
   tensor registration.
-- **Unified 3-tier `HostStore`** shared across models, `StateCache`s, and 2–4
-  local GPUs:
+- **Unified 3-tier `HostStore`** for read-only weights shared across models
+  and 2–4 local GPUs:
   - **Pinned RAM:** portable pre-pinned chunk arena with frequency-gated
     eviction and GPU UVA mapping when supported for zero-copy GPU transfers.
-  - **Pageable RAM:** OS-managed chunk arena for fast model switching, Windows
-    WDDM headroom, and lossless spilling of live runtime state.
-  - **Direct NVMe + I/O buffer ring:** multi-threaded `O_DIRECT` /
-    `FILE_FLAG_NO_BUFFERING` reads streamed through sticky pre-pinned buffers.
+  - **Pageable RAM:** OS-managed chunk arena for fast model switching and
+    Windows WDDM headroom.
+  - **Direct NVMe:** multi-threaded `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`
+    async (`io_uring`/IOCP) and pool reader.
 - **Two unified GPU memory primitives:**
   - `ModelLoader` + `stream_blocks()`, `use_block()`, `stream_slices()`,
     `prefetch_slices()`, `stream_rows()`, `lookup_rows()`, and `prefetch_rows()` — read-only
@@ -31,10 +31,11 @@ online LoRA hot-swapping for **Piper Engine**.
     rebalancing via `rebalance()`, `unload()`, `close()`, `set_adapters()`, compiled
     inner/block modules (`torch.compile(fullgraph=True)`), and CUDA/HIP Graph
     capture with zero hidden `nn.Module` hooks.
-  - `StateCache` — read/write exclusive fixed-size GPU + `HostStore` cache for
-    runtime inference state (e.g. KV cache entries, latent pages, recurrent
-    states) supporting full-VRAM and GPU-driven offloaded execution,
-    `load(max_vram_bytes=...)`, `unload(preserve=...)`, `close()`, `compute_entry_bytes()`,
+  - `StateCache` — standalone read/write exclusive fixed-size GPU + owned
+    pinned/pageable host RAM cache for runtime inference state (e.g. KV cache
+    entries, latent pages, recurrent states) supporting full-VRAM and
+    GPU-driven offloaded execution, `load(max_vram_bytes=...)`,
+    `unload(preserve=...)`, `close()`, `compute_entry_bytes()`,
     `allocate_buffer()`, `put()`, `fetch()`, `delete()`, and `reset()`.
 - **Format-agnostic quantized & online adapter bridge:** integrates with
   `piper-kernels` `QuantizedWeight` transcoding and online multi-LoRA, delta,

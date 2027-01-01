@@ -31,8 +31,6 @@ pub(super) struct EvictionPolicy<'a> {
     pub(super) allow_zero_tie: bool,
     pub(super) allow_new_chunk: bool,
     pub(super) gpu_api_allowed: bool,
-    pub(super) ignore_frequency: bool,
-    pub(super) discardable_only: bool,
     pub(super) exclude: &'a [EntryId],
 }
 
@@ -45,10 +43,6 @@ impl RamCache {
             if entry.tier != tier || !entry.is_idle()? {
                 continue;
             }
-            let is_live_state = entry.is_state && self.registry.contains_key(&id);
-            if tier == RamTier::Pageable && is_live_state {
-                continue;
-            }
             let frequency = self
                 .registry
                 .get(&id)
@@ -58,30 +52,6 @@ impl RamCache {
         candidates
             .sort_unstable_by_key(|&(frequency, lru_generation, _)| (frequency, lru_generation));
         Ok(candidates.into_iter().map(|(_, _, id)| id).collect())
-    }
-
-    /// Compute total bytes currently available in `pageable` (free budget + idle discardable
-    /// weights) to absorb `pinned -> pageable` state demotions.
-    pub(super) fn compute_pageable_capacity_for_state_demotes(
-        &mut self,
-        gpu_api_allowed: bool,
-        exclude: &[EntryId],
-    ) -> Result<usize> {
-        let max_pageable = self.pageable.arena.max_bytes();
-        if max_pageable == 0 {
-            return Ok(0);
-        }
-        let mut locked_bytes = 0usize;
-        for (&id, entry) in &mut self.cached {
-            if entry.tier != RamTier::Pageable {
-                continue;
-            }
-            let is_live_state = entry.is_state && self.registry.contains_key(&id);
-            if is_live_state || exclude.contains(&id) || !entry.is_idle_mode(gpu_api_allowed)? {
-                locked_bytes = locked_bytes.saturating_add(entry.span.allocated_bytes());
-            }
-        }
-        Ok(max_pageable.saturating_sub(locked_bytes))
     }
 
     /// Plan an ordered list of qualifying idle LRU victims in `tier` proven to yield either a
@@ -101,17 +71,6 @@ impl RamCache {
         let used_bytes = self.get_tier(tier).arena.used_bytes();
         let lru_length = self.get_tier(tier).lru.len();
 
-        let pageable_max = self.pageable.arena.max_bytes();
-        let pageable_state_capacity = if tier == RamTier::Pinned && !policy.discardable_only {
-            self.compute_pageable_capacity_for_state_demotes(
-                policy.gpu_api_allowed,
-                policy.exclude,
-            )?
-        } else {
-            0
-        };
-        let mut planned_state_demotes = 0usize;
-
         let mut victims = Vec::new();
         let mut freed_total = 0usize;
         let mut contiguous_ready = self.get_tier(tier).arena.has_free_run(aligned_need);
@@ -129,47 +88,23 @@ impl RamCache {
             if policy.exclude.contains(&id) {
                 continue;
             }
-            let (span, is_idle, entry_is_state) = {
+            let (span, is_idle) = {
                 let Some(entry) = self.cached.get_mut(&id) else {
                     continue;
                 };
                 if entry.tier != tier || entry.lru_generation != lru_generation {
                     continue;
                 }
-                (
-                    entry.span,
-                    entry.is_idle_mode(policy.gpu_api_allowed)?,
-                    entry.is_state,
-                )
+                (entry.span, entry.is_idle_mode(policy.gpu_api_allowed)?)
             };
-            if !is_idle {
-                continue;
-            }
-            let is_live_state = entry_is_state && self.registry.contains_key(&id);
-            if is_live_state {
-                // Live state can NEVER be dropped from pageable, and can only demote from
-                // pinned when `pageable` can absorb it and policy permits state demotion.
-                if tier == RamTier::Pageable
-                    || policy.discardable_only
-                    || span.allocated_bytes() > pageable_max
-                    || planned_state_demotes.saturating_add(span.allocated_bytes())
-                        > pageable_state_capacity
-                {
-                    continue;
-                }
-            }
-            if !policy.ignore_frequency
-                && !beats_victim(
+            if !is_idle
+                || !beats_victim(
                     policy.incoming_frequency,
                     self.get_frequency(id),
                     policy.allow_zero_tie,
                 )
             {
                 continue;
-            }
-            if is_live_state {
-                planned_state_demotes =
-                    planned_state_demotes.saturating_add(span.allocated_bytes());
             }
             freed_total = freed_total.saturating_add(span.allocated_bytes());
             victims.push(id);
@@ -235,73 +170,29 @@ impl RamCache {
         Ok(None)
     }
 
-    /// Evict `victim_id` from `pinned` into `pageable` (or drop to disk if discardable).
-    ///
-    /// For live non-discardable `State` entries: uses mandatory `pageable` allocation
-    /// (evicting discardable weights from `pageable` first); if `pageable` still cannot
-    /// absorb it, leaves `victim_id` intact in `pinned` and returns `Ok(false)`.
+    /// Evict `victim_id` from `pinned` into `pageable` (or drop to disk if `pageable` rejects it).
     pub(super) fn evict_pinned_to_pageable(
         &mut self,
         victim_id: EntryId,
         gpu_api_allowed: bool,
         exclude: &[EntryId],
         deferred_demotes: Option<&mut Vec<(EntryId, Vec<u8>)>>,
-    ) -> Result<bool> {
-        let Some((entry_span, entry_bytes, entry_is_state)) = self
+    ) -> Result<()> {
+        let Some((entry_span, entry_bytes)) = self
             .cached
             .get(&victim_id)
             .filter(|entry| entry.tier == RamTier::Pinned)
-            .map(|entry| (entry.span, entry.nbytes, entry.is_state))
+            .map(|entry| (entry.span, entry.nbytes))
         else {
-            return Ok(true);
+            return Ok(());
         };
-        let is_live_state = entry_is_state && self.registry.contains_key(&victim_id);
         let victim_frequency = self.get_frequency(victim_id);
         let pageable_fits = self.pageable.arena.max_bytes() >= entry_span.allocated_bytes();
 
-        if is_live_state {
-            if !pageable_fits {
-                return Ok(false);
-            }
-            // Non-discardable state ALWAYS stays intact in `pinned` unless a `pageable`
-            // destination span is allocated first; discardable weights in `pageable` yield
-            // space unconditionally so live state is never lost.
-            let policy = EvictionPolicy {
-                incoming_frequency: victim_frequency,
-                allow_zero_tie: true,
-                allow_new_chunk: true,
-                gpu_api_allowed,
-                ignore_frequency: true,
-                discardable_only: true,
-                exclude,
-            };
-            let pageable_span =
-                match self.allocate_in_tier(RamTier::Pageable, entry_bytes, policy, None)? {
-                    CacheStep::Done(Some(span)) => span,
-                    CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => return Ok(false),
-                };
-            let Some(entry) = self.remove_cached_entry(victim_id) else {
-                self.pageable.arena.free(pageable_span);
-                return Ok(true);
-            };
-            self.copy_cached_between_tiers(
-                victim_id,
-                RamTier::Pinned,
-                entry.span,
-                RamTier::Pageable,
-                pageable_span,
-                entry.nbytes,
-                true,
-            );
-            self.pinned.arena.free(entry.span);
-            self.demotions += 1;
-            return Ok(true);
-        }
-
-        // Discardable weight: when promoting a `pageable` entry into `pinned`, try free
-        // `pageable` space first (zero extra copy); if `pageable` is full, stash the victim
-        // in `deferred_demotes` so it lands in the promoted entry's vacated `pageable` slot
-        // instead of evicting innocent siblings or dropping to disk.
+        // When promoting a `pageable` entry into `pinned`, try free `pageable` space first
+        // (zero extra copy); if `pageable` is full, stash the victim in `deferred_demotes` so
+        // it lands in the promoted entry's vacated `pageable` slot instead of evicting innocent
+        // siblings or dropping to disk.
         let demote_span = if let Some(deferred) = deferred_demotes {
             if !pageable_fits {
                 None
@@ -318,7 +209,7 @@ impl RamCache {
                     staged.extend_from_slice(source_slice);
                     self.evict_cached(victim_id);
                     deferred.push((victim_id, staged));
-                    return Ok(true);
+                    return Ok(());
                 }
                 None
             }
@@ -331,8 +222,6 @@ impl RamCache {
                 allow_zero_tie: victim_frequency == 0,
                 allow_new_chunk: true,
                 gpu_api_allowed,
-                ignore_frequency: false,
-                discardable_only: true,
                 exclude,
             };
             match self.allocate_in_tier(RamTier::Pageable, entry_bytes, policy, None)? {
@@ -346,7 +235,7 @@ impl RamCache {
             if let Some(span) = demote_span {
                 self.pageable.arena.free(span);
             }
-            return Ok(true);
+            return Ok(());
         };
         if let Some(pageable_span) = demote_span {
             self.copy_cached_between_tiers(
@@ -356,14 +245,13 @@ impl RamCache {
                 RamTier::Pageable,
                 pageable_span,
                 entry.nbytes,
-                false,
             );
             self.pinned.arena.free(entry.span);
             self.demotions += 1;
         } else {
             self.pinned.arena.free(entry.span);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Attempt to allocate `nbytes` in `tier` without evicting live entries (trimming empty
@@ -439,7 +327,7 @@ impl RamCache {
         for victim in victims {
             match tier {
                 RamTier::Pinned => {
-                    let _ = self.evict_pinned_to_pageable(
+                    self.evict_pinned_to_pageable(
                         victim,
                         policy.gpu_api_allowed,
                         policy.exclude,
@@ -447,9 +335,7 @@ impl RamCache {
                     )?;
                 }
                 RamTier::Pageable => {
-                    if self.is_discardable(victim) {
-                        self.evict_cached(victim);
-                    }
+                    self.evict_cached(victim);
                 }
             }
         }

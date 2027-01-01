@@ -531,8 +531,9 @@ def open_offload_runtime(
 
     num_slabs = len(slab_transfer_bytes)
     mailbox = MailboxHandle(
-        store,
+        store.runtime,
         device,
+        store=store,
         num_slots=2,
         max_entries=compute_mailbox_max_entries(config.max_active),
         max_slabs=num_slabs,

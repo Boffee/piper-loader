@@ -299,34 +299,12 @@ impl ChunkArena {
 
     /// Allocate from already-reserved chunks without invoking any OS or GPU APIs.
     pub(super) fn try_allocate_existing(&mut self, nbytes: usize) -> Option<ChunkSpan> {
-        self.try_allocate_existing_filtered(nbytes, false)
-    }
-
-    /// Allocate from already-reserved chunks that expose a verified mapped GPU device pointer.
-    pub(super) fn try_allocate_existing_mapped(&mut self, nbytes: usize) -> Option<ChunkSpan> {
-        self.try_allocate_existing_filtered(nbytes, true)
-    }
-
-    /// Whether at least one live chunk exposes a verified mapped GPU device pointer.
-    pub(super) fn has_mapped_chunk(&self) -> bool {
-        self.chunks
-            .iter()
-            .flatten()
-            .any(|chunk| chunk.region.mapped_device_pointer().is_some())
-    }
-
-    fn try_allocate_existing_filtered(
-        &mut self,
-        nbytes: usize,
-        require_mapped: bool,
-    ) -> Option<ChunkSpan> {
         let aligned_bytes = checked_align_span(nbytes)?;
         if self.used_bytes.saturating_add(aligned_bytes) > self.max_bytes {
             return None;
         }
         for (index, maybe_chunk) in self.chunks.iter_mut().enumerate() {
             if let Some(chunk) = maybe_chunk
-                && (!require_mapped || chunk.region.mapped_device_pointer().is_some())
                 && let Some(offset) = chunk.allocate(aligned_bytes)
             {
                 self.used_bytes += aligned_bytes;
@@ -338,6 +316,14 @@ impl ChunkArena {
             }
         }
         None
+    }
+
+    /// Whether at least one live chunk exposes a verified mapped GPU device pointer.
+    pub(super) fn has_mapped_chunk(&self) -> bool {
+        self.chunks
+            .iter()
+            .flatten()
+            .any(|chunk| chunk.region.mapped_device_pointer().is_some())
     }
 
     /// Whether any existing chunk already has a contiguous free run of at least `aligned_bytes`.
@@ -635,81 +621,6 @@ impl ChunkArena {
                 break;
             }
             if let Some(removed) = self.chunks[index].take() {
-                self.reserved_bytes = self
-                    .reserved_bytes
-                    .saturating_sub(removed.region.size_bytes());
-                retired.push(removed.region);
-                trimmed_any = true;
-            }
-        }
-        if trimmed_any {
-            self.growth_epoch = self.growth_epoch.wrapping_add(1);
-        }
-    }
-
-    /// Detach empty chunks not needed to cover `demand` (or exceeding `effective_max_bytes()`)
-    /// into `retired`, keeping the smallest sufficient subset of empty chunks.
-    pub(super) fn trim_excess_empty_chunks(
-        &mut self,
-        demand: &[(usize, usize)],
-        retired: &mut Vec<ChunkRegion>,
-    ) {
-        let effective_max = self.effective_max_bytes();
-        if demand.is_empty() || effective_max == 0 {
-            self.trim_empty_chunks(retired);
-            return;
-        }
-        // First subtract whatever `demand` already fits inside non-empty chunks' free runs.
-        let mut non_empty_runs: Vec<usize> = Vec::new();
-        let mut kept_reserved = 0usize;
-        let mut empties: Vec<(usize, usize)> = Vec::new();
-        for (index, maybe_chunk) in self.chunks.iter().enumerate() {
-            let Some(chunk) = maybe_chunk else { continue };
-            if chunk.used_bytes == 0 {
-                empties.push((chunk.region.size_bytes(), index));
-            } else {
-                kept_reserved = kept_reserved.saturating_add(chunk.region.size_bytes());
-                non_empty_runs.extend(chunk.free_list.iter().map(|&(_, size_bytes)| size_bytes));
-            }
-        }
-        let mut remaining_demand: Vec<(usize, usize)> = demand.to_vec();
-        for (aligned, num_entries) in &mut remaining_demand {
-            if *aligned == 0 || *num_entries == 0 {
-                continue;
-            }
-            for available in &mut non_empty_runs {
-                if *available >= *aligned && *num_entries > 0 {
-                    let take = (*available / *aligned).min(*num_entries);
-                    *available -= take * *aligned;
-                    *num_entries -= take;
-                    if *num_entries == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        // Keep smallest empty chunks that fit remaining demand without exceeding `effective_max`.
-        empties.sort_unstable();
-        let mut trimmed_any = false;
-        for (size_bytes, index) in empties {
-            let fits_budget = kept_reserved
-                .checked_add(size_bytes)
-                .is_some_and(|total| total <= effective_max);
-            let mut took_any = false;
-            if fits_budget {
-                let mut available = size_bytes;
-                for (size, num_entries) in &mut remaining_demand {
-                    if *size > 0 && *num_entries > 0 && available >= *size {
-                        let take = (available / *size).min(*num_entries);
-                        available -= take * *size;
-                        *num_entries -= take;
-                        took_any = true;
-                    }
-                }
-            }
-            if took_any {
-                kept_reserved += size_bytes;
-            } else if let Some(removed) = self.chunks[index].take() {
                 self.reserved_bytes = self
                     .reserved_bytes
                     .saturating_sub(removed.region.size_bytes());

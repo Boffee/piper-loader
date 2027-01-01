@@ -4,7 +4,7 @@
 #[cfg(test)]
 use super::ReadOrBacking;
 use super::eviction::EvictionPolicy;
-use super::{CacheStep, MailboxReadHit, RamCache, RamTier};
+use super::{CacheStep, RamCache, RamTier};
 #[cfg(test)]
 use crate::error::LoaderError;
 use crate::error::Result;
@@ -95,21 +95,21 @@ impl RamCache {
         Some((tier, pointer))
     }
 
-    /// GPU-API-free cached lookup for `MailboxStager` worker reads, with optional
+    /// GPU-API-free mapped pinned lookup for `MailboxStager` worker reads, with optional
     /// pageable -> existing-pinned promotion on hot reads.
     ///
-    /// Records the access in the frequency scoreboard and increments hit stats when
-    /// `record_stats` is `true` (pass `source_offset == 0` for multi-segment reads so one entry
-    /// counts as one logical access rather than `N_segments` accesses).
+    /// Returns the verified UVA GPU `device_pointer` when the entry resides in (or promotes
+    /// into) a mapped pinned chunk. Records the access in the frequency scoreboard and
+    /// increments hit stats when `record_stats` is `true` (pass `source_offset == 0` for
+    /// multi-segment reads so one entry counts as one logical access rather than `N_segments`).
     /// Caller must acquire an `EntryReadLease` on `Some(_)` before unlocking.
-    pub(in crate::host_store) fn lookup_mailbox_read(
+    pub(in crate::host_store) fn lookup_mapped_mailbox_read(
         &mut self,
         id: EntryId,
         expected_nbytes: usize,
         exclude: &[EntryId],
-        only_mapped: bool,
         record_stats: bool,
-    ) -> Result<Option<MailboxReadHit>> {
+    ) -> Result<Option<u64>> {
         if !self.registry.contains_key(&id) {
             return Ok(None);
         }
@@ -121,21 +121,14 @@ impl RamCache {
         else {
             return Ok(None);
         };
-        let hit = if tier == RamTier::Pinned {
-            let mapped_device = self.pinned.arena.get_mapped_device_pointer(span);
-            if only_mapped && mapped_device.is_none() {
+        let device_pointer = if tier == RamTier::Pinned {
+            let Some(device_pointer) = self.pinned.arena.get_mapped_device_pointer(span) else {
                 return Ok(None);
-            }
+            };
             self.touch_lru(id);
-            match mapped_device {
-                Some(device_pointer) => MailboxReadHit::MappedPinned { device_pointer },
-                None => MailboxReadHit::HostCopy {
-                    host_pointer: self.pinned.arena.get_pointer(span),
-                    tier: RamTier::Pinned,
-                },
-            }
+            device_pointer
         } else {
-            if only_mapped && !self.pinned.arena.has_mapped_chunk() {
+            if !self.pinned.arena.has_mapped_chunk() {
                 return Ok(None);
             }
             let next_frequency = self
@@ -155,27 +148,16 @@ impl RamCache {
                 false,
                 &promote_exclude,
             )? {
-                CacheStep::Done(Some(host_pointer)) => {
+                CacheStep::Done(Some(_)) => {
                     let new_span = self.cached.get(&id).expect("just promoted").span;
-                    let mapped_device = self.pinned.arena.get_mapped_device_pointer(new_span);
-                    if only_mapped && mapped_device.is_none() {
+                    let Some(device_pointer) =
+                        self.pinned.arena.get_mapped_device_pointer(new_span)
+                    else {
                         return Ok(None);
-                    }
-                    match mapped_device {
-                        Some(device_pointer) => MailboxReadHit::MappedPinned { device_pointer },
-                        None => MailboxReadHit::HostCopy { host_pointer, tier },
-                    }
+                    };
+                    device_pointer
                 }
-                CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => {
-                    if only_mapped {
-                        return Ok(None);
-                    }
-                    self.touch_lru(id);
-                    MailboxReadHit::HostCopy {
-                        host_pointer: self.pageable.arena.get_pointer(span),
-                        tier,
-                    }
-                }
+                CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => return Ok(None),
             }
         };
         if record_stats {
@@ -185,7 +167,7 @@ impl RamCache {
                 RamTier::Pageable => self.pageable_hits += 1,
             }
         }
-        Ok(Some(hit))
+        Ok(Some(device_pointer))
     }
 
     /// Look up an existing pinned-tier hit for zero-copy H2D DMA outside the lock.
@@ -262,8 +244,6 @@ impl RamCache {
                 allow_zero_tie: false,
                 allow_new_chunk,
                 gpu_api_allowed,
-                ignore_frequency: false,
-                discardable_only: false,
                 exclude: &[],
             };
             if self.plan_evictions(tier, aligned, policy)?.is_some() {
@@ -390,7 +370,7 @@ impl RamCache {
         if self.get_admission_tier(id, incoming_frequency) != InitialTier::Pinned {
             return Ok(CacheStep::Done(None));
         }
-        let Some((source_span, nbytes, is_state)) = self
+        let Some((source_span, nbytes)) = self
             .cached
             .get_mut(&id)
             .filter(|entry| entry.tier == RamTier::Pageable)
@@ -399,7 +379,7 @@ impl RamCache {
                     .is_idle_mode(gpu_api_allowed)
                     .ok()
                     .filter(|&idle| idle)
-                    .map(|_| (entry.span, entry.nbytes, entry.is_state))
+                    .map(|_| (entry.span, entry.nbytes))
             })
         else {
             return Ok(CacheStep::Done(None));
@@ -416,8 +396,6 @@ impl RamCache {
             allow_zero_tie: false,
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
-            ignore_frequency: false,
-            discardable_only: false,
             exclude,
         };
         let mut deferred_demotes: Vec<(EntryId, Vec<u8>)> = Vec::new();
@@ -447,7 +425,6 @@ impl RamCache {
                 RamTier::Pinned,
                 destination_span,
                 nbytes,
-                is_state,
             ),
         };
         self.pageable.arena.free(source_span);
@@ -480,12 +457,9 @@ impl RamCache {
                 allow_zero_tie: victim_frequency == 0,
                 allow_new_chunk: true,
                 gpu_api_allowed,
-                ignore_frequency: false,
-                discardable_only: true,
                 exclude,
             };
-            // `deferred_demotes` only holds discardable weights (live state demotes inline
-            // during eviction), so a pageable OS allocation OOM safely skips re-caching the victim.
+            // Best-effort: an OS pageable allocation OOM safely skips re-caching the victim.
             if let Ok(CacheStep::Done(Some(pageable_span))) =
                 self.allocate_in_tier(RamTier::Pageable, buffer.len(), policy, None)
             {
@@ -520,8 +494,6 @@ impl RamCache {
             allow_zero_tie: false,
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
-            ignore_frequency: false,
-            discardable_only: false,
             exclude,
         };
         let pinned_step = if step1_tier == InitialTier::Pageable {
@@ -537,7 +509,6 @@ impl RamCache {
             CacheStep::Done(None) => {
                 let page_policy = EvictionPolicy {
                     allow_new_chunk: true,
-                    discardable_only: true,
                     ..pin_policy
                 };
                 match self.allocate_in_tier(RamTier::Pageable, nbytes, page_policy, None)? {

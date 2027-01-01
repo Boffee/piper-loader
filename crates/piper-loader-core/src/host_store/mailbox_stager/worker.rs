@@ -59,7 +59,7 @@ pub(super) enum TargetKind {
 }
 
 pub(super) struct SharedState {
-    pub(super) store: Arc<HostStore>,
+    pub(super) store: Option<Arc<HostStore>>,
     pub(super) ring_host_pointer: usize,
     pub(super) num_slots: usize,
     pub(super) max_entries: usize,
@@ -129,13 +129,15 @@ impl<'a> ActiveExchange<'a> {
             .push(EntryReadLease::acquire(store.cache(), guard, entry_id));
     }
 
-    fn abort_before_ack(&mut self, store: &HostStore) {
+    fn abort_before_ack(&mut self, store: Option<&HostStore>) {
         if self.state.is_active() {
             abort_exclusive_state(self);
             return;
         }
-        if !self.read_leases.is_empty() {
-            let mut guard = store.cache().lock();
+        if !self.read_leases.is_empty()
+            && let Some(host_store) = store
+        {
+            let mut guard = host_store.cache().lock();
             for lease in self.read_leases.drain(..) {
                 lease.release_locked(&mut guard);
             }
@@ -149,8 +151,10 @@ impl<'a> ActiveExchange<'a> {
         if self.state.is_active() {
             return finish_exclusive_state(shared, self);
         }
-        if !self.read_leases.is_empty() {
-            let mut guard = shared.store.cache().lock();
+        if !self.read_leases.is_empty()
+            && let Some(host_store) = shared.store.as_deref()
+        {
+            let mut guard = host_store.cache().lock();
             for lease in self.read_leases.drain(..) {
                 lease.release_locked(&mut guard);
             }
@@ -282,14 +286,14 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                 slot.write_ack(expected_sequence, 0);
             }
             Ok(Err(error)) => {
-                active.abort_before_ack(&shared.store);
+                active.abort_before_ack(shared.store.as_deref());
                 shared.latch_error(error.to_string());
                 slot.write_ack(expected_sequence, -1);
                 wait_until_stop(&shared);
                 break;
             }
             Err(_) => {
-                active.abort_before_ack(&shared.store);
+                active.abort_before_ack(shared.store.as_deref());
                 shared
                     .latch_error("MailboxStager worker panicked during request preparation".into());
                 slot.write_ack(expected_sequence, -1);
@@ -321,13 +325,13 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         if !saw_done {
             if shared.synchronize_failed.load(Ordering::Acquire) {
                 // Leak-over-UAF: `synchronize_device()` failed in `close()`, so GPU may still
-                // hold zero-copy pointers into `HostStore` chunks. Keep read leases alive forever
-                // rather than letting chunks be reused or unmapped.
+                // hold zero-copy pointers into `HostStore` chunks or `HostStateMap` slabs. Keep
+                // active leases alive forever rather than letting memory be reused or unmapped.
                 std::mem::forget(active);
             } else {
                 // `close()` finished `synchronize_device()`, so GPU is idle; release read leases
                 // and return any uncommitted direct D2H slots cleanly before exiting.
-                active.abort_before_ack(&shared.store);
+                active.abort_before_ack(shared.store.as_deref());
             }
             break;
         }

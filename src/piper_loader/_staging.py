@@ -13,7 +13,7 @@ from piper_kernels.cache import ExchangePlan, HostMailbox, cache_exchange_slabs_
 from . import _core
 from ._packing import align_up, compute_allocated_device_bytes
 from .checkpoint import FileTensor, WeightSource
-from .host_store import HostStore
+from .host_store import GpuRuntime, HostStore
 
 StageBatchCallback = Callable[[Sequence[int], Sequence[torch.Tensor], int], None]
 OnTicketCallback = Callable[[int, Sequence[torch.Tensor]], None]
@@ -31,15 +31,9 @@ class _SegmentedTag:
     partial_bytes: int
 
 
-def enter_device_context(
-    device: torch.device, *, enabled: bool = True
-) -> contextlib.AbstractContextManager[object]:
+def enter_device_context(device: torch.device, *, enabled: bool = True) -> contextlib.AbstractContextManager[object]:
     """Activate `device` when it is a live CUDA/HIP device and `enabled` is true."""
-    return (
-        torch.cuda.device(device)
-        if enabled and device.type == "cuda"
-        else contextlib.nullcontext()
-    )
+    return torch.cuda.device(device) if enabled and device.type == "cuda" else contextlib.nullcontext()
 
 
 def get_current_stream_handle(device: torch.device) -> int:
@@ -129,8 +123,7 @@ def transfer_tensors(
             actual = store._raw.get_entry_bytes(entry_id)
             if actual != int(buffer.nbytes):
                 raise ValueError(
-                    f"Registered entry size ({actual}B) does not match destination buffer "
-                    f"size ({int(buffer.nbytes)}B)."
+                    f"Registered entry size ({actual}B) does not match destination buffer size ({int(buffer.nbytes)}B)."
                 )
             if actual > 0:
                 buffer.zero_()
@@ -198,11 +191,7 @@ def _validate_segmented_spans(
         raise ValueError(f"segment_bytes must be positive; got {segment_bytes}.")
     active: list[tuple[int, int, int]] = []
     for entry_id, destination_offset, size_bytes in spans:
-        if (
-            destination_offset < 0
-            or size_bytes < 0
-            or destination_offset + size_bytes > total_bytes
-        ):
+        if destination_offset < 0 or size_bytes < 0 or destination_offset + size_bytes > total_bytes:
             raise ValueError(
                 f"Segmented slab span [{destination_offset}..{destination_offset + size_bytes}) "
                 f"is out of bounds for slab size {total_bytes}B."
@@ -217,9 +206,10 @@ class MailboxHandle:
 
     def __init__(
         self,
-        store: HostStore,
+        runtime: GpuRuntime | None,
         device: torch.device,
         *,
+        store: HostStore | None = None,
         num_slots: int = 2,
         max_entries: int = 64,
         max_slabs: int = 1,
@@ -228,7 +218,7 @@ class MailboxHandle:
         enable_evict: bool = False,
         guard: EntryGuard | None = None,
     ) -> None:
-        self.store = store
+        self.runtime = runtime
         self.device = device
         self._guard = guard
         bounce_entry_bytes = sum(align_up(max(int(slab_bytes), 64), 64) for slab_bytes in max_slab_bytes)
@@ -240,72 +230,36 @@ class MailboxHandle:
             max_slabs=self.max_slabs,
         )
         resolved_bounce = (
-            self.max_entries
-            if max_bounce_entries is None
-            else max(1, min(self.max_entries, int(max_bounce_entries)))
+            self.max_entries if max_bounce_entries is None else max(1, min(self.max_entries, int(max_bounce_entries)))
         )
+        raw_store = None if store is None else store._raw
 
         self._stager: _core.MailboxStager | None = None
         self._mailbox: HostMailbox | None = None
         self._vram_bytes = 0
         self._pending_fake = False
         self._keep_alive_ids: set[int] = set()
-        self._segmented_tags: dict[
-            tuple[tuple[tuple[int, int, int], ...], int, int], _SegmentedTag
-        ] = {}
+        self._segmented_tags: dict[tuple[tuple[tuple[int, int, int], ...], int, int], _SegmentedTag] = {}
         self._partial_slab: torch.Tensor | None = None
 
         if device.type == "cuda":
-            with torch.inference_mode(False), enter_device_context(device):
-                ring_pointer = torch.zeros((1,), dtype=torch.int64, device=device)
-                is_live = type(ring_pointer) is torch.Tensor
-                if is_live:
-                    device_id = 0 if device.index is None else int(device.index)
-                    stager = _core.MailboxStager(
-                        store._raw,
-                        num_slots,
-                        self.max_entries,
-                        self.max_slabs,
-                        list(max_slab_bytes),
-                        resolved_bounce,
-                        enable_evict,
-                        device_id,
-                    )
-                    try:
-                        pointer_u64 = stager.ring_device_pointer
-                        pointer_i64 = (
-                            pointer_u64 - (1 << 64) if pointer_u64 >= (1 << 63) else pointer_u64
-                        )
-                        ring_pointer.fill_(pointer_i64)
-                        mailbox = HostMailbox(
-                            device=device, ring_ptr=ring_pointer, specs=self.specs
-                        )
-                        keep: list[object] = [ring_pointer, mailbox.state, mailbox.scratch_ptrs]
-                        if guard is not None:
-                            keep.append(guard)
-                        stager.retain(keep)
-                        torch.cuda.current_stream(device).synchronize()
-                    except BaseException:
-                        stager.close()
-                        raise
-                    self._stager = stager
-                    self._mailbox = mailbox
-                    self._vram_bytes = compute_allocated_device_bytes(
-                        (ring_pointer, mailbox.state, mailbox.scratch_ptrs)
-                    )
-                else:
-                    # FakeTensorMode / torch.compile tracing: GPU handle without live worker thread.
-                    self._mailbox = HostMailbox(
-                        device=device, ring_ptr=ring_pointer, specs=self.specs
-                    )
-                    self._vram_bytes = compute_mailbox_vram_bytes(self.max_entries, self.max_slabs)
+            self._init_cuda_mailbox(
+                runtime=runtime,
+                device=device,
+                num_slots=num_slots,
+                max_slab_bytes=max_slab_bytes,
+                resolved_bounce=resolved_bounce,
+                enable_evict=enable_evict,
+                raw_store=raw_store,
+                guard=guard,
+            )
         elif device.type == "meta":
             with torch.inference_mode(False):
                 ring_pointer = torch.zeros((1,), dtype=torch.int64, device="meta")
                 self._mailbox = HostMailbox(device=device, ring_ptr=ring_pointer, specs=self.specs)
-        elif device.type == "cpu" and store.runtime.backend == "fake":
+        elif device.type == "cpu" and runtime is not None and runtime.backend == "fake":
             stager = _core.MailboxStager(
-                store._raw,
+                runtime._raw,
                 num_slots,
                 self.max_entries,
                 self.max_slabs,
@@ -313,10 +267,61 @@ class MailboxHandle:
                 resolved_bounce,
                 enable_evict,
                 0,
+                raw_store,
             )
             if guard is not None:
                 stager.retain((guard,))
             self._stager = stager
+
+    def _init_cuda_mailbox(
+        self,
+        *,
+        runtime: GpuRuntime | None,
+        device: torch.device,
+        num_slots: int,
+        max_slab_bytes: Sequence[int],
+        resolved_bounce: int,
+        enable_evict: bool,
+        raw_store: _core.HostStore | None,
+        guard: EntryGuard | None,
+    ) -> None:
+        with torch.inference_mode(False), enter_device_context(device):
+            ring_pointer = torch.zeros((1,), dtype=torch.int64, device=device)
+            if type(ring_pointer) is not torch.Tensor:
+                # FakeTensorMode / torch.compile tracing: GPU handle without live worker thread.
+                self._mailbox = HostMailbox(device=device, ring_ptr=ring_pointer, specs=self.specs)
+                self._vram_bytes = compute_mailbox_vram_bytes(self.max_entries, self.max_slabs)
+                return
+            if runtime is None:
+                raise ValueError("Live CUDA/HIP MailboxHandle requires a GpuRuntime.")
+            device_id = 0 if device.index is None else int(device.index)
+            stager = _core.MailboxStager(
+                runtime._raw,
+                num_slots,
+                self.max_entries,
+                self.max_slabs,
+                list(max_slab_bytes),
+                resolved_bounce,
+                enable_evict,
+                device_id,
+                raw_store,
+            )
+            try:
+                pointer_u64 = stager.ring_device_pointer
+                pointer_i64 = pointer_u64 - (1 << 64) if pointer_u64 >= (1 << 63) else pointer_u64
+                ring_pointer.fill_(pointer_i64)
+                mailbox = HostMailbox(device=device, ring_ptr=ring_pointer, specs=self.specs)
+                keep: list[object] = [ring_pointer, mailbox.state, mailbox.scratch_ptrs]
+                if guard is not None:
+                    keep.append(guard)
+                stager.retain(keep)
+                torch.cuda.current_stream(device).synchronize()
+            except BaseException:
+                stager.close()
+                raise
+            self._stager = stager
+            self._mailbox = mailbox
+            self._vram_bytes = compute_allocated_device_bytes((ring_pointer, mailbox.state, mailbox.scratch_ptrs))
 
     @property
     def is_open(self) -> bool:
@@ -345,11 +350,7 @@ class MailboxHandle:
         if self._stager is not None:
             self._stager.drain()
         mailbox = self._mailbox
-        if (
-            mailbox is not None
-            and type(mailbox.status) is torch.Tensor
-            and mailbox.status.device.type == "cuda"
-        ):
+        if mailbox is not None and type(mailbox.status) is torch.Tensor and mailbox.status.device.type == "cuda":
             status = int(mailbox.status.item())
             if status != 0:
                 raise RuntimeError(f"HostMailbox is poisoned on GPU (status={status}).")
@@ -410,15 +411,11 @@ class MailboxHandle:
         if self._mailbox is not None:
             if num_operations is None:
                 with torch.inference_mode(False):
-                    resolved_num_operations = torch.full(
-                        (1,), num_entries, dtype=torch.int32, device=self.device
-                    )
+                    resolved_num_operations = torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
             else:
                 resolved_num_operations = num_operations
             plan = ExchangePlan(num_ops=resolved_num_operations, fetch_items=ids_int32)
-            pending = cache_exchange_slabs_(
-                slabs, self._mailbox, plan=plan, tag=tag, non_blocking=non_blocking
-            )
+            pending = cache_exchange_slabs_(slabs, self._mailbox, plan=plan, tag=tag, non_blocking=non_blocking)
             if keep_alive:
                 self._record_keep_alive((*keep_alive, ids_int32, resolved_num_operations))
             return None if pending is None else pending.complete_
@@ -426,16 +423,13 @@ class MailboxHandle:
         if stager is None:
             return (lambda: None) if non_blocking else None
         if self._pending_fake:
-            raise RuntimeError(
-                "HostMailbox already has a pending non-blocking exchange in flight."
-            )
+            raise RuntimeError("HostMailbox already has a pending non-blocking exchange in flight.")
         if not non_blocking:
             self._simulate_fetch_slabs(stager, slabs, ids_int32, num_entries, tag)
             return None
         if num_entries > self.max_entries:
             raise ValueError(
-                f"non_blocking fetch_slabs requires num_entries ({num_entries}) <= "
-                f"max_entries ({self.max_entries})."
+                f"non_blocking fetch_slabs requires num_entries ({num_entries}) <= max_entries ({self.max_entries})."
             )
         self._pending_fake = True
         completed = False
@@ -490,9 +484,7 @@ class MailboxHandle:
         with torch.inference_mode(False):
             if full_segments > 0:
                 full_ids = torch.arange(full_segments, dtype=torch.int32, device=self.device)
-                full_num_operations = torch.full(
-                    (1,), full_segments, dtype=torch.int32, device=self.device
-                )
+                full_num_operations = torch.full((1,), full_segments, dtype=torch.int32, device=self.device)
                 if stager is not None:
                     full_tag = stager.register_segmented_batch(
                         segment_bytes, full_plan, (full_ids, full_num_operations)
@@ -535,9 +527,7 @@ class MailboxHandle:
         if total_bytes == 0 or not active_spans:
             return
         full_segments, remaining = divmod(total_bytes, segment_bytes)
-        entry = self._get_or_register_segmented_tag(
-            active_spans, total_bytes, segment_bytes, capturing=capturing
-        )
+        entry = self._get_or_register_segmented_tag(active_spans, total_bytes, segment_bytes, capturing=capturing)
         anchored = (slab_bytes, *keep_alive)
         if full_segments > 0:
             assert entry.full_ids is not None
@@ -559,21 +549,14 @@ class MailboxHandle:
                 partial_slab = slab_bytes[partial_start:].reshape(1, remaining)
                 partial_keep: Sequence[object] = anchored
             else:
-                if (
-                    self._partial_slab is not None
-                    and int(self._partial_slab.numel()) >= entry.partial_bytes
-                ):
+                if self._partial_slab is not None and int(self._partial_slab.numel()) >= entry.partial_bytes:
                     backing_partial = self._partial_slab
                 else:
                     with torch.inference_mode(False):
-                        backing_partial = torch.empty(
-                            (entry.partial_bytes,), dtype=torch.uint8, device=self.device
-                        )
+                        backing_partial = torch.empty((entry.partial_bytes,), dtype=torch.uint8, device=self.device)
                     if not capturing:
                         self._partial_slab = backing_partial
-                partial_slab = backing_partial[: entry.partial_bytes].reshape(
-                    1, entry.partial_bytes
-                )
+                partial_slab = backing_partial[: entry.partial_bytes].reshape(1, entry.partial_bytes)
                 partial_keep = (*anchored, backing_partial)
             self.fetch_slabs(
                 (partial_slab,),

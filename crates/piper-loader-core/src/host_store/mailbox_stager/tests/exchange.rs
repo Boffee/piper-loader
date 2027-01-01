@@ -16,7 +16,8 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     store.reserve_pinned_for(&[id0, id1], true);
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt.clone(),
+        Some(Arc::clone(&store)),
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -97,7 +98,8 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
         .unwrap();
     store2.reserve_pinned_for(&[id2], true);
     let stager2 = MailboxStager::new(
-        Arc::clone(&store2),
+        rt.clone(),
+        Some(Arc::clone(&store2)),
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -137,21 +139,24 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
 
 #[test]
 fn mailbox_exclusive_state_promoted_flags_and_1x_swap_ordering() {
-    let (rt, store) = make_store(8192, 0);
+    let rt = Arc::new(FakeGpuRuntime::new());
     rt.set_fail_register_mapped_host(true);
 
-    let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 8, 4096).unwrap());
-    state_map.set_pinned_reservation(2);
+    // Standalone HostStateMap + standalone MailboxStager (store = None!).
+    let state_map =
+        Arc::new(HostStateMap::new(Some(rt.clone()), 8, 4096, Some(8192), Some(0)).unwrap());
+    state_map.reserve_pinned(2);
     let v0 = vec![0x10u8; 4096];
     let v1 = vec![0x20u8; 4096];
     let v2 = vec![0x30u8; 4096];
     state_map.put_bytes(0, &v0, false).unwrap();
     state_map.put_bytes(1, &v1, false).unwrap();
     assert_eq!(state_map.ram_bytes(), 8192);
-    assert_eq!(store.stats().num_state_entries, 2);
+    assert_eq!(state_map.pinned_ram_bytes(), 8192);
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt.clone(),
+        None,
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -163,6 +168,15 @@ fn mailbox_exclusive_state_promoted_flags_and_1x_swap_ordering() {
         },
     )
     .unwrap();
+    // Standalone stager (store = None) rejects weight targets cleanly.
+    assert!(
+        stager
+            .register_target(MailboxTargetSpec::IndexedEntries {
+                slab_entry_ids: vec![vec![EntryId(1)]],
+                slab_slot_bytes: vec![4096],
+            })
+            .is_err()
+    );
     let tag = stager
         .register_target(MailboxTargetSpec::ExclusiveState {
             state_map: Arc::clone(&state_map),
@@ -213,17 +227,18 @@ fn mailbox_exclusive_state_promoted_flags_and_1x_swap_ordering() {
 
     stager.close().unwrap();
     drop(state_map);
-    assert_eq!(store.stats().num_state_entries, 0);
-    assert_eq!(store.stats().state_used_bytes, 0);
+    assert_eq!(rt.stats().registered_regions, 0);
 }
 
 #[test]
 fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
-    let (_rt, store) = make_store(64 * 1024, 0);
-    let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 8, 4096).unwrap());
-    state_map.set_pinned_reservation(4);
+    let (rt, store) = make_store(64 * 1024, 0);
+    let state_map =
+        Arc::new(HostStateMap::new(Some(rt.clone()), 8, 4096, Some(64 * 1024), Some(0)).unwrap());
+    state_map.reserve_pinned(4);
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt.clone(),
+        Some(Arc::clone(&store)),
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -257,7 +272,8 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
             .unwrap();
     }
     assert_eq!(state_map.num_entries(), 1);
-    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(state_map.pinned_ram_bytes(), 16 * 1024);
+    assert_eq!(store.stats().num_pinned_entries, 0);
 
     let mut dst = vec![0u8; 4096];
     // SAFETY: `dst` is a live writable 4096-byte CPU buffer on `FakeGpuRuntime`.
@@ -276,7 +292,6 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
     }
     assert_eq!(dst, v3);
     assert_eq!(state_map.num_entries(), 0);
-    assert_eq!(store.stats().pinned_hits, 1);
 
     let big = vec![0x5Au8; 6000];
     let big_id = store
@@ -348,9 +363,10 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
 
 #[test]
 fn mailbox_nack_error_does_not_hang_and_latches() {
-    let (_rt, store) = make_store(64 * 1024, 0);
+    let (rt, store) = make_store(64 * 1024, 0);
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt,
+        Some(Arc::clone(&store)),
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -397,7 +413,7 @@ fn mailbox_nack_error_does_not_hang_and_latches() {
 
 #[test]
 fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero() {
-    let (_rt, store) = make_store(32 * 1024, 0);
+    let (rt, store) = make_store(32 * 1024, 0);
     // 1. Multi-chunk mapped pinned weight must only record ONE access (at src_off == 0),
     //    not N_chunks * entry_len decay bytes.
     let big = vec![0x42u8; 4 * 4096];
@@ -420,7 +436,8 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     let hits_before = store.stats().pinned_hits;
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt,
+        Some(Arc::clone(&store)),
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -452,7 +469,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     assert_eq!(store.stats().pinned_hits, hits_before + 1);
 
     // 2. Recycled 4 KiB mapped span reused for a 1024-byte weight must zero-fill [1024..4096).
-    let (_rt2, store2) = make_store(4096, 0);
+    let (rt2, store2) = make_store(4096, 0);
     let dirty = store2
         .register_entry(EntryBacking::Memory(Arc::new(vec![0xFFu8; 4096])))
         .unwrap();
@@ -487,7 +504,8 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
         store2.synchronize_ticket(tk, Some(0)).unwrap();
     }
     let stager2 = MailboxStager::new(
-        Arc::clone(&store2),
+        rt2,
+        Some(Arc::clone(&store2)),
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -532,21 +550,30 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
 #[test]
 fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste() {
     // 24 * 2,176 B = 52,224 B (< 64 KiB). Without slab pooling, 4 KiB per-entry alignment
-    // would need 96 KiB (> 64 KiB budget) and fail / register 24 separate RamCache entries.
+    // would need 96 KiB (> 64 KiB budget).
     const ENTRY_BYTES: usize = 2176;
     const NUM_ENTRIES: usize = 24;
-    let (_rt, store) = make_store(64 * 1024, 0);
-    let state_map =
-        Arc::new(HostStateMap::new(Arc::clone(&store), NUM_ENTRIES, ENTRY_BYTES).unwrap());
-    state_map.set_pinned_reservation(NUM_ENTRIES);
+    let rt = Arc::new(FakeGpuRuntime::new());
+    let state_map = Arc::new(
+        HostStateMap::new(
+            Some(rt.clone()),
+            NUM_ENTRIES,
+            ENTRY_BYTES,
+            Some(64 * 1024),
+            Some(0),
+        )
+        .unwrap(),
+    );
+    state_map.reserve_pinned(NUM_ENTRIES);
     assert!(
-        store.stats().pinned_reserved_bytes <= 56 * 1024,
+        state_map.pinned_ram_bytes() <= 56 * 1024,
         "expected coarse slab reservation <= 56 KiB, got {}",
-        store.stats().pinned_reserved_bytes
+        state_map.pinned_ram_bytes()
     );
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt.clone(),
+        None,
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -577,16 +604,14 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
             .simulate_gpu_exchange(tag, &[], &all_ids, &[], &[ENTRY_BYTES], &[], &[all_ptrs])
             .unwrap();
     }
-    let st = store.stats();
     assert_eq!(state_map.num_entries(), NUM_ENTRIES);
     assert_eq!(state_map.ram_bytes(), NUM_ENTRIES * ENTRY_BYTES);
-    assert_eq!(st.num_state_entries, NUM_ENTRIES);
-    assert_eq!(st.state_used_bytes, NUM_ENTRIES * ENTRY_BYTES);
     assert_eq!(
-        st.num_pinned_entries, 1,
+        state_map.num_live_slabs(),
+        1,
         "24 small entries must pack into 1 coarse state slab"
     );
-    assert!(st.pinned_used_bytes <= 56 * 1024);
+    assert!(state_map.pinned_ram_bytes() <= 56 * 1024);
 
     // Promote first 12 entries while simultaneously evicting replacement bytes into their map.
     let mut fetched: Vec<Vec<u8>> = (0..12).map(|_| vec![0u8; ENTRY_BYTES]).collect();
@@ -618,8 +643,6 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
         assert_eq!(fetched[i], payloads[i]);
     }
     assert_eq!(state_map.num_entries(), 12);
-    assert_eq!(store.stats().num_state_entries, 12);
-    assert_eq!(store.stats().state_used_bytes, 12 * ENTRY_BYTES);
 
     let reevict_ptrs: Vec<usize> = updated_first_half
         .iter()
@@ -646,28 +669,38 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
     }
 
     stager.close().unwrap();
+    state_map.reserve_pinned(0);
     state_map.clear();
-    assert_eq!(store.stats().num_state_entries, 0);
-    assert_eq!(store.stats().state_used_bytes, 0);
-    assert_eq!(store.stats().pinned_used_bytes, 0);
+    assert_eq!(state_map.num_entries(), 0);
+    assert_eq!(state_map.pinned_ram_bytes(), 0);
+    assert_eq!(rt.stats().registered_regions, 0);
 }
 
 #[test]
-fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion() {
-    // Non-mapped pinned driver (e.g. Portable-only / WDDM fallback): bounce-evicted entries in pinned slabs
-    // must credit `pinned_hits` (not `pageable_hits`), and cooled slabs demoted to pageable RAM
-    // must promote back to pinned on their first reload fetch.
+fn mailbox_exclusive_state_non_mapped_pinned_release_and_reload_promotion() {
+    // Non-mapped pinned driver (e.g. Portable-only / WDDM fallback): bounce-evicted entries
+    // land in pre-reserved pinned slabs, `release_pinned()` moves them cleanly to pageable RAM,
+    // and `reserve_pinned()` promotes them back into pinned RAM on reload!
     const ENTRY_BYTES: usize = 2048;
     const NUM_ENTRIES: usize = 8;
-    let (rt, store) = make_store(16 * 1024, 32 * 1024);
+    let rt = Arc::new(FakeGpuRuntime::new());
     rt.set_fail_register_mapped_host(true);
 
-    let state_map =
-        Arc::new(HostStateMap::new(Arc::clone(&store), NUM_ENTRIES, ENTRY_BYTES).unwrap());
-    state_map.set_pinned_reservation(NUM_ENTRIES);
+    let state_map = Arc::new(
+        HostStateMap::new(
+            Some(rt.clone()),
+            NUM_ENTRIES,
+            ENTRY_BYTES,
+            Some(16 * 1024),
+            Some(32 * 1024),
+        )
+        .unwrap(),
+    );
+    state_map.reserve_pinned(NUM_ENTRIES);
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt.clone(),
+        None,
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -691,15 +724,15 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
     let ids: Vec<i32> = (0..NUM_ENTRIES as i32).collect();
     let evict_ptrs: Vec<usize> = payloads.iter().map(|p| p.as_ptr() as usize).collect();
 
-    // 1. Bounce-evict all 8 entries into a non-mapped pinned slab, then scratch-fetch them.
+    // 1. Bounce-evict all 8 entries into the non-mapped pinned slab, then scratch-fetch them.
     // SAFETY: All pointers point to live `ENTRY_BYTES`-byte buffers.
     unsafe {
         stager
             .simulate_gpu_exchange(tag, &[], &ids, &[], &[ENTRY_BYTES], &[], &[evict_ptrs])
             .unwrap();
     }
-    assert_eq!(store.stats().num_pinned_entries, 1);
-    assert_eq!(store.stats().num_pageable_entries, 0);
+    assert_eq!(state_map.pinned_ram_bytes(), 16 * 1024);
+    assert_eq!(state_map.pageable_ram_bytes(), 0);
 
     let mut fetched: Vec<Vec<u8>> = (0..NUM_ENTRIES).map(|_| vec![0u8; ENTRY_BYTES]).collect();
     let fetch_ptrs: Vec<usize> = fetched
@@ -715,23 +748,16 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
     for i in 0..NUM_ENTRIES {
         assert_eq!(fetched[i], payloads[i]);
     }
-    let st_pinned = store.stats();
-    assert_eq!(
-        st_pinned.pinned_hits, NUM_ENTRIES as u64,
-        "non-mapped pinned slab fetch must credit pinned_hits"
-    );
-    assert_eq!(st_pinned.pageable_hits, 0);
 
-    // 2. Cool state slab and push it into pageable via `set_budgets(0, 32 KiB)`, then restore
-    //    pinned budget and re-reserve; first fetch must promote the cooled slab back to pinned.
-    state_map.cool_all();
-    state_map.set_pinned_reservation(0);
-    store.set_budgets(0, 32 * 1024).unwrap();
-    assert_eq!(store.stats().num_pageable_entries, 1);
-    assert_eq!(store.stats().num_pinned_entries, 0);
+    // 2. Release pinned RAM (as in `unload(preserve=True)`) -> moves to pageable RAM, unpins all!
+    state_map.release_pinned();
+    assert_eq!(state_map.pinned_ram_bytes(), 0);
+    assert_eq!(state_map.pageable_ram_bytes(), 16 * 1024);
 
-    store.set_budgets(16 * 1024, 32 * 1024).unwrap();
-    state_map.set_pinned_reservation(NUM_ENTRIES);
+    // 3. Reload offloaded (`reserve_pinned`) -> promotes back to pinned slab and drops pageable!
+    state_map.reserve_pinned(NUM_ENTRIES);
+    assert_eq!(state_map.pinned_ram_bytes(), 16 * 1024);
+    assert_eq!(state_map.pageable_ram_bytes(), 0);
     let mut fetched2 = vec![0u8; ENTRY_BYTES];
     // SAFETY: `fetched2` is a live writable `ENTRY_BYTES`-byte buffer.
     unsafe {
@@ -748,15 +774,9 @@ fn mailbox_exclusive_state_non_mapped_pinned_stats_and_cooled_pageable_promotion
             .unwrap();
     }
     assert_eq!(fetched2, payloads[0]);
-    let st_promoted = store.stats();
-    assert_eq!(
-        st_promoted.promotions, 1,
-        "cooled pageable state slab must promote back to pinned on first reload fetch"
-    );
-    assert_eq!(st_promoted.num_pinned_entries, 1);
-    assert_eq!(st_promoted.pageable_hits, 1);
 
     stager.close().unwrap();
+    state_map.reserve_pinned(0);
     state_map.clear();
 }
 
@@ -775,13 +795,22 @@ fn mailbox_exclusive_state_2048_entries_single_doorbell_and_promoted_flags() {
 
     const ENTRY_BYTES: usize = 64;
     const NUM_ITEMS: usize = if cfg!(miri) { 300 } else { 2048 };
-    let (_rt, store) = make_store(512 * 1024, 0);
-    let state_map =
-        Arc::new(HostStateMap::new(Arc::clone(&store), NUM_ITEMS, ENTRY_BYTES).unwrap());
-    state_map.set_pinned_reservation(NUM_ITEMS);
+    let rt = Arc::new(FakeGpuRuntime::new());
+    let state_map = Arc::new(
+        HostStateMap::new(
+            Some(rt.clone()),
+            NUM_ITEMS,
+            ENTRY_BYTES,
+            Some(512 * 1024),
+            Some(0),
+        )
+        .unwrap(),
+    );
+    state_map.reserve_pinned(NUM_ITEMS);
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt,
+        None,
         Some(0),
         MailboxConfig {
             num_slots: 2,
@@ -905,12 +934,18 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
         .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
         .unwrap();
     store.reserve_pinned_for(&[weight_id], true);
-    assert!(store.cache().lock().has_mapped_pinned_chunk());
     assert_eq!(hip.stats().registered_regions, 0);
 
-    let state_map = Arc::new(HostStateMap::new(Arc::clone(&store), 4, 4096).unwrap());
-    state_map.set_pinned_reservation(4);
-    let stager = MailboxStager::new(Arc::clone(&store), Some(0), mailbox_cfg(true)).unwrap();
+    let state_map =
+        Arc::new(HostStateMap::new(Some(hip.clone()), 4, 4096, Some(64 * 1024), Some(0)).unwrap());
+    state_map.reserve_pinned(4);
+    let stager = MailboxStager::new(
+        hip.clone(),
+        Some(Arc::clone(&store)),
+        Some(0),
+        mailbox_cfg(true),
+    )
+    .unwrap();
     let weight_tag = stager
         .register_target(MailboxTargetSpec::IndexedEntries {
             slab_entry_ids: vec![vec![weight_id]],
@@ -963,6 +998,7 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     assert_eq!(hip.stats().registered_regions, 0);
 
     stager.close().unwrap();
+    state_map.reserve_pinned(0);
     state_map.clear();
     store.set_budgets(0, 0).unwrap();
     drop(store);
@@ -977,13 +1013,17 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
         .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
         .unwrap();
     fallback_store.reserve_pinned_for(&[fallback_id], true);
-    assert!(!fallback_store.cache().lock().has_mapped_pinned_chunk());
     assert_eq!(hip.stats().live_mapped_allocations, 0);
     assert_eq!(hip.stats().registered_regions, 1);
 
     hip.set_mapped_host_fault(MappedHostFault::None);
-    let fallback_stager =
-        MailboxStager::new(Arc::clone(&fallback_store), Some(0), mailbox_cfg(false)).unwrap();
+    let fallback_stager = MailboxStager::new(
+        hip.clone(),
+        Some(Arc::clone(&fallback_store)),
+        Some(0),
+        mailbox_cfg(false),
+    )
+    .unwrap();
     let fallback_tag = fallback_stager
         .register_target(MailboxTargetSpec::IndexedEntries {
             slab_entry_ids: vec![vec![fallback_id]],
@@ -1025,7 +1065,7 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
     let rt = Arc::new(FakeGpuRuntime::new());
     let store = Arc::new(
         HostStore::new(
-            rt,
+            rt.clone(),
             HostStoreConfig {
                 max_pinned_bytes: 256 * 1024,
                 max_pageable_bytes: 0,
@@ -1090,7 +1130,8 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
         .unwrap();
 
     let stager = MailboxStager::new(
-        Arc::clone(&store),
+        rt,
+        Some(Arc::clone(&store)),
         Some(0),
         MailboxConfig {
             num_slots: 2,

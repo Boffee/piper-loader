@@ -78,7 +78,7 @@ deps = [
 path = "src/piper_loader/state_cache.py"
 layer = "python_api"
 tier = 2
-owns = "Exclusive read/write StateCache over GPU VRAM and HostStore"
+owns = "Exclusive read/write StateCache over GPU VRAM and owned pinned/pageable host slabs"
 deps = ["ffi_core", "py_host_store", "py_packing", "py_staging"]
 
 [components.py_collectives]
@@ -208,7 +208,7 @@ deps = [
 path = "crates/piper-loader-core/src/host_store"
 layer = "rust_runtime"
 tier = 1
-owns = "3-tier pinned/pageable/NVMe HostStore, chunk arena, pinned DMA batching, MailboxStager, and HostStateMap"
+owns = "3-tier read-only HostStore, chunk arena, pinned DMA batching, MailboxStager, and standalone HostStateMap"
 deps = [
     "rust_direct_io",
     "rust_error",

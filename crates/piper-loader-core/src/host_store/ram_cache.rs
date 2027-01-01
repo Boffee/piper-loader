@@ -13,20 +13,16 @@
 //!   strict frequency gating (`incoming >= victim + 2` for active victims, or
 //!   `incoming > 0` against cooled `frequency == 0` victims) so cyclic dense loops
 //!   never thrash `pinned <-> pageable` or `RAM <-> Disk`.
-//! - Supports both discardable read-only weights (`File`, `Memory`, `PackedRecord`)
-//!   and mutable, non-discardable runtime state (`EntryBacking::State`). Live
-//!   state entries may demote `pinned -> pageable` under pressure (displacing
-//!   discardable weights from `pageable` first), but are NEVER silently dropped
-//!   by eviction, `set_budgets()`, `reserve_pinned_for()`, or `clear_idle()`.
+//! - Pure discardable read-only weight cache (`File`, `Memory`, `PackedRecord`): any idle
+//!   cached entry may demote `pinned -> pageable` or evict to disk under budget pressure.
 //! - `cool_entries()` zeroes `frequency` without evicting bytes, allowing VRAM-resident
-//!   copies or preserved state to stay warm when RAM has headroom while demoting
+//!   copies or unloaded weights to stay warm when RAM has headroom while demoting
 //!   or evicting immediately on Step 1 under pressure.
 
 mod access;
 mod chunk_arena;
 mod eviction;
 mod planner;
-mod state;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -90,19 +86,6 @@ pub(super) enum RamTier {
     Pageable,
 }
 
-/// Lookup result for GPU-API-free `MailboxStager` worker reads.
-#[derive(Clone, Copy)]
-pub(super) enum MailboxReadHit {
-    /// Mapped pinned span with verified UVA GPU device pointer (4096B-aligned).
-    MappedPinned { device_pointer: u64 },
-    /// Non-mapped pinned or pageable span (worker copies into a mapped bounce slot),
-    /// carrying the pre-lookup tier for accurate `pinned_hits` vs `pageable_hits` accounting.
-    HostCopy {
-        host_pointer: *const u8,
-        tier: RamTier,
-    },
-}
-
 #[cfg(test)]
 pub(super) enum ReadOrBacking {
     Cached(Vec<u8>),
@@ -121,25 +104,17 @@ struct CachedEntry {
     tier: RamTier,
     span: ChunkSpan,
     nbytes: usize,
-    is_state: bool,
     in_flight: Vec<TicketLease>,
     active_readers: u32,
     lru_generation: u64,
 }
 
 impl CachedEntry {
-    fn new(
-        tier: RamTier,
-        span: ChunkSpan,
-        nbytes: usize,
-        is_state: bool,
-        lru_generation: u64,
-    ) -> Self {
+    fn new(tier: RamTier, span: ChunkSpan, nbytes: usize, lru_generation: u64) -> Self {
         Self {
             tier,
             span,
             nbytes,
-            is_state,
             in_flight: Vec::new(),
             active_readers: 0,
             lru_generation,
@@ -274,20 +249,11 @@ impl Drop for EntryReadLease<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct StateReservation {
-    pub(super) min_unit_bytes: usize,
-    pub(super) unit_bytes: usize,
-    pub(super) total_bytes: usize,
-}
-
-/// Pure host RAM cache state machine: `pinned` + `pageable` `TierCache`s,
-/// unified entry registry (read-only weights + mutable non-discardable state)
-/// with exact 3-bit decaying frequency counters, and frequency-gated LRU
-/// admission/demotion.
+/// Pure discardable host RAM cache state machine: `pinned` + `pageable` `TierCache`s,
+/// read-only entry registry with exact 3-bit decaying frequency counters, and
+/// frequency-gated LRU admission/demotion.
 pub(super) struct RamCache {
     next_id: u64,
-    next_state_reservation_id: u64,
     next_tier_group_id: u64,
     lru_sequence: u64,
     bytes_since_decay: u64,
@@ -295,10 +261,7 @@ pub(super) struct RamCache {
     cached: HashMap<EntryId, CachedEntry>,
     pinned: TierCache,
     pageable: TierCache,
-    state_reservations: HashMap<u64, StateReservation>,
     tier_groups: BTreeMap<u64, Vec<Vec<EntryId>>>,
-    state_used_bytes: usize,
-    num_state_entries: usize,
     pinned_hits: u64,
     pageable_hits: u64,
     disk_reads: u64,
@@ -310,7 +273,6 @@ impl RamCache {
     pub(super) fn new(config: &HostStoreConfig, aligned_chunk_bytes: usize) -> Self {
         Self {
             next_id: 1,
-            next_state_reservation_id: 1,
             next_tier_group_id: 1,
             lru_sequence: 1,
             bytes_since_decay: 0,
@@ -318,40 +280,12 @@ impl RamCache {
             cached: HashMap::new(),
             pinned: TierCache::new(true, config.max_pinned_bytes, aligned_chunk_bytes),
             pageable: TierCache::new(false, config.max_pageable_bytes, aligned_chunk_bytes),
-            state_reservations: HashMap::new(),
             tier_groups: BTreeMap::new(),
-            state_used_bytes: 0,
-            num_state_entries: 0,
             pinned_hits: 0,
             pageable_hits: 0,
             disk_reads: 0,
             promotions: 0,
             demotions: 0,
-        }
-    }
-
-    pub(super) const fn chunk_bytes(&self) -> usize {
-        self.pinned.arena.chunk_bytes()
-    }
-
-    pub(in crate::host_store) fn record_state_stats(
-        &mut self,
-        inserted: usize,
-        deleted: usize,
-        entry_bytes: usize,
-    ) {
-        if inserted >= deleted {
-            let delta = inserted - deleted;
-            self.num_state_entries = self.num_state_entries.saturating_add(delta);
-            self.state_used_bytes = self
-                .state_used_bytes
-                .saturating_add(delta.saturating_mul(entry_bytes));
-        } else {
-            let delta = deleted - inserted;
-            self.num_state_entries = self.num_state_entries.saturating_sub(delta);
-            self.state_used_bytes = self
-                .state_used_bytes
-                .saturating_sub(delta.saturating_mul(entry_bytes));
         }
     }
 
@@ -465,7 +399,7 @@ impl RamCache {
 
     /// Execute an idle cleanup pass, trimming empty chunks and compacting LRU queues.
     fn finish_tier_maintenance(&mut self) {
-        self.trim_excess_empty_pinned();
+        self.pinned.trim_empty();
         self.pageable.trim_empty();
         self.compact_lru_if_needed(RamTier::Pinned);
         self.compact_lru_if_needed(RamTier::Pageable);
@@ -480,16 +414,14 @@ impl RamCache {
         self.pinned.arena.set_max_bytes(max_pinned_bytes);
         self.pageable.arena.set_max_bytes(max_pageable_bytes);
 
-        // First drop idle discardable weights from pageable if over new pageable budget,
-        // freeing room for any state entries about to demote from pinned.
+        // First drop idle weights from pageable if over new pageable budget so hotter pinned
+        // weights demoting next can land in pageable without extra thrash.
         if self.pageable.arena.used_bytes() > max_pageable_bytes {
             for victim in self.collect_shrink_victims(RamTier::Pageable)? {
                 if self.pageable.arena.used_bytes() <= max_pageable_bytes {
                     break;
                 }
-                if self.is_discardable(victim) {
-                    self.evict_cached(victim);
-                }
+                self.evict_cached(victim);
             }
         }
         if self.pinned.arena.used_bytes() > max_pinned_bytes {
@@ -497,30 +429,17 @@ impl RamCache {
                 if self.pinned.arena.used_bytes() <= max_pinned_bytes {
                     break;
                 }
-                let _ = self.evict_pinned_to_pageable(victim, true, &[], None)?;
-            }
-        }
-        if self.pageable.arena.used_bytes() > max_pageable_bytes {
-            for victim in self.collect_shrink_victims(RamTier::Pageable)? {
-                if self.pageable.arena.used_bytes() <= max_pageable_bytes {
-                    break;
-                }
-                if self.is_discardable(victim) {
-                    self.evict_cached(victim);
-                }
+                self.evict_pinned_to_pageable(victim, true, &[], None)?;
             }
         }
         self.finish_tier_maintenance();
         Ok(())
     }
 
-    /// Drop all idle discardable cached weights while leaving live `State` entries intact.
+    /// Drop all idle cached weights and trim empty chunks.
     pub(super) fn clear_idle(&mut self) -> Result<()> {
         let ids: Vec<EntryId> = self.cached.keys().copied().collect();
         for id in ids {
-            if !self.is_discardable(id) {
-                continue;
-            }
             let idle = self
                 .cached
                 .get_mut(&id)
@@ -549,12 +468,10 @@ impl RamCache {
             pinned_reserved_bytes: self.pinned.arena.reserved_bytes(),
             pageable_used_bytes: self.pageable.arena.used_bytes(),
             pageable_reserved_bytes: self.pageable.arena.reserved_bytes(),
-            state_used_bytes: self.state_used_bytes,
             max_pinned_bytes: self.pinned.arena.max_bytes(),
             max_pageable_bytes: self.pageable.arena.max_bytes(),
             num_pinned_entries: self.pinned.num_live,
             num_pageable_entries: self.pageable.num_live,
-            num_state_entries: self.num_state_entries,
             pinned_hits: self.pinned_hits,
             pageable_hits: self.pageable_hits,
             disk_reads: self.disk_reads,
@@ -575,14 +492,6 @@ impl RamCache {
         self.registry
             .get(&id)
             .map_or(InitialTier::Pinned, |r| r.initial_tier)
-    }
-
-    /// True for read-only weights and unregistered entries; false for live `State` entries.
-    #[inline]
-    pub(super) fn is_discardable(&self, id: EntryId) -> bool {
-        self.registry
-            .get(&id)
-            .is_none_or(RegisteredEntry::is_discardable)
     }
 
     fn acquire_reader(&mut self, id: EntryId) {
@@ -661,19 +570,10 @@ impl RamCache {
         }
     }
 
-    fn register_cached_span(
-        &mut self,
-        id: EntryId,
-        tier: RamTier,
-        span: ChunkSpan,
-        nbytes: usize,
-        is_state: bool,
-    ) {
+    fn register_cached_span(&mut self, id: EntryId, tier: RamTier, span: ChunkSpan, nbytes: usize) {
         let lru_generation = self.allocate_lru_generation();
-        self.cached.insert(
-            id,
-            CachedEntry::new(tier, span, nbytes, is_state, lru_generation),
-        );
+        self.cached
+            .insert(id, CachedEntry::new(tier, span, nbytes, lru_generation));
         self.get_tier_mut(tier).push_live(id, lru_generation);
         self.compact_lru_if_needed(tier);
     }
@@ -687,7 +587,6 @@ impl RamCache {
         span: ChunkSpan,
         source: &[u8],
     ) -> *const u8 {
-        let is_state = !self.is_discardable(id);
         let destination_pointer = self.get_tier_mut(tier).arena.get_mut_pointer(span);
         // SAFETY: `&mut self` and `source: &[u8]` are provably disjoint by Rust's borrow checker,
         // and `span` was freshly allocated for `span.allocated_bytes() >= source.len()` bytes.
@@ -698,13 +597,12 @@ impl RamCache {
                 std::ptr::write_bytes(destination_pointer.add(source.len()), 0, tail);
             }
         }
-        self.register_cached_span(id, tier, span, source.len(), is_state);
+        self.register_cached_span(id, tier, span, source.len());
         destination_pointer as *const u8
     }
 
     /// Copy `nbytes` across disjoint tiers (`source_tier != destination_tier`), zero-fill any
     /// sub-page tail, and register `id` in `destination_tier`.
-    #[allow(clippy::too_many_arguments)]
     fn copy_cached_between_tiers(
         &mut self,
         id: EntryId,
@@ -713,7 +611,6 @@ impl RamCache {
         destination_tier: RamTier,
         destination_span: ChunkSpan,
         nbytes: usize,
-        is_state: bool,
     ) -> *const u8 {
         assert_ne!(
             source_tier, destination_tier,
@@ -734,7 +631,7 @@ impl RamCache {
                 std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail);
             }
         }
-        self.register_cached_span(id, destination_tier, destination_span, nbytes, is_state);
+        self.register_cached_span(id, destination_tier, destination_span, nbytes);
         destination_pointer as *const u8
     }
 }

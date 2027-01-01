@@ -10,7 +10,7 @@ use crate::safetensors::{FileFingerprint, SliceLayout};
 
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 
-/// Opaque ID for a weight, packed record, or mutable state entry in `HostStore`.
+/// Opaque ID for a read-only weight or packed record entry in `HostStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntryId(pub u64);
 
@@ -55,33 +55,19 @@ pub enum EntryBacking {
         record_stride_bytes: usize,
         fields: Vec<PackedField>,
     },
-    /// Mutable, non-discardable runtime state stored exclusively in host RAM.
-    State {
-        nbytes: usize,
-    },
 }
 
 impl EntryBacking {
     #[must_use]
     pub fn nbytes(&self) -> usize {
         match self {
-            Self::File { nbytes, .. } | Self::State { nbytes } => *nbytes,
+            Self::File { nbytes, .. } => *nbytes,
             Self::Memory(bytes) => bytes.len(),
             Self::PackedRecord {
                 record_stride_bytes,
                 ..
             } => *record_stride_bytes,
         }
-    }
-
-    #[must_use]
-    pub const fn is_state(&self) -> bool {
-        matches!(self, Self::State { .. })
-    }
-
-    #[must_use]
-    pub const fn is_discardable(&self) -> bool {
-        !self.is_state()
     }
 }
 
@@ -106,17 +92,10 @@ pub(super) struct RegisteredEntry {
     pub(super) packed_full_tight_cover: bool,
     pub(super) initial_tier: InitialTier,
     pub(super) frequency: u8,
-    /// Owning `HostStateMap` reservation ID (`0` for weights and standalone state entries).
-    pub(super) state_owner: u64,
 }
 
 impl RegisteredEntry {
     pub(super) fn validate(backing: EntryBacking) -> Result<Self> {
-        if backing.is_state() {
-            return Err(LoaderError::InvalidArgument(
-                "State entries must be created via HostStateMap".into(),
-            ));
-        }
         let nbytes = backing.nbytes();
         if nbytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(format!(
@@ -128,42 +107,19 @@ impl RegisteredEntry {
                 record_stride_bytes,
                 fields,
             } => validate_packed_fields(*record_stride_bytes, fields)?,
-            EntryBacking::File { .. } | EntryBacking::Memory(_) | EntryBacking::State { .. } => {
-                false
-            }
+            EntryBacking::File { .. } | EntryBacking::Memory(_) => false,
         };
         Ok(Self {
             backing,
             packed_full_tight_cover,
             initial_tier: InitialTier::Pinned,
             frequency: 0,
-            state_owner: 0,
         })
-    }
-
-    pub(super) fn build_state(nbytes: usize, frequency: u8, state_owner: u64) -> Self {
-        Self {
-            backing: EntryBacking::State { nbytes },
-            packed_full_tight_cover: false,
-            initial_tier: InitialTier::Pinned,
-            frequency,
-            state_owner,
-        }
     }
 
     #[must_use]
     pub(super) fn nbytes(&self) -> usize {
         self.backing.nbytes()
-    }
-
-    #[must_use]
-    pub(super) const fn is_state(&self) -> bool {
-        self.backing.is_state()
-    }
-
-    #[must_use]
-    pub(super) const fn is_discardable(&self) -> bool {
-        self.backing.is_discardable()
     }
 }
 
@@ -195,12 +151,10 @@ pub struct HostStoreStats {
     pub pinned_reserved_bytes: usize,
     pub pageable_used_bytes: usize,
     pub pageable_reserved_bytes: usize,
-    pub state_used_bytes: usize,
     pub max_pinned_bytes: usize,
     pub max_pageable_bytes: usize,
     pub num_pinned_entries: usize,
     pub num_pageable_entries: usize,
-    pub num_state_entries: usize,
     pub pinned_hits: u64,
     pub pageable_hits: u64,
     pub disk_reads: u64,

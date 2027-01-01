@@ -120,8 +120,8 @@ class BlockStreamer:
         segment_bytes = align_up(min(_BLOCK_MAILBOX_SEGMENT_BYTES, max(64, max_slab_bytes)), 64)
         self._mailbox_segment_bytes = segment_bytes
         self._mailbox = MailboxHandle(
-            self.store, self.device, num_slots=2, max_entries=_BLOCK_MAILBOX_MAX_ENTRIES,
-            max_slabs=1, max_slab_bytes=(segment_bytes,),
+            self.store.runtime, self.device, store=self.store, num_slots=2,
+            max_entries=_BLOCK_MAILBOX_MAX_ENTRIES, max_slabs=1, max_slab_bytes=(segment_bytes,),
             max_bounce_entries=_BLOCK_MAILBOX_MAX_ENTRIES, enable_evict=False, guard=self._guard,
         )
 
