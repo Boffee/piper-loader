@@ -370,12 +370,6 @@ enum HostOp {
         stream: usize,
         sync_now: bool,
     },
-    TryTransferPinnedBatch {
-        indices: Vec<usize>,
-        device_id: Option<i32>,
-        stream: usize,
-        sync_now: bool,
-    },
     ReadCpu {
         idx: usize,
     },
@@ -419,20 +413,6 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
         )
             .prop_map(|(indices, device_id, stream, sync_now)| {
                 HostOp::TransferBatch {
-                    indices,
-                    device_id,
-                    stream,
-                    sync_now,
-                }
-            }),
-        3 => (
-            prop::collection::vec(0usize..12, 0..=5),
-            arb_host_device(),
-            1usize..=3,
-            any::<bool>(),
-        )
-            .prop_map(|(indices, device_id, stream, sync_now)| {
-                HostOp::TryTransferPinnedBatch {
                     indices,
                     device_id,
                     stream,
@@ -599,48 +579,6 @@ fn run_host_op(
                 prop_assert_eq!(dst.as_slice(), payloads[i].as_slice());
             }
         }
-        HostOp::TryTransferPinnedBatch {
-            indices,
-            device_id,
-            stream,
-            sync_now,
-        } => {
-            let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
-            let batch_ids: Vec<EntryId> = chosen.iter().map(|&i| ids[i]).collect();
-            let mut dsts: Vec<Vec<u8>> = chosen
-                .iter()
-                .map(|&i| vec![0xCCu8; payloads[i].len()])
-                .collect();
-            let ptrs: Vec<usize> = dsts
-                .iter_mut()
-                .map(|b| {
-                    if b.is_empty() {
-                        0
-                    } else {
-                        b.as_mut_ptr() as usize
-                    }
-                })
-                .collect();
-            // SAFETY: Each `ptrs[k]` points to its own live writable `dsts[k]` sized to
-            // `batch_ids[k]` (`0` only for 0-byte entries); `FakeGpuRuntime` completes every
-            // memcpy synchronously before returning.
-            if let Some(ticket) = unsafe {
-                store.try_transfer_pinned_batch_to_gpu(
-                    &batch_ids,
-                    &ptrs,
-                    StreamHandle(*stream),
-                    *device_id,
-                    None,
-                )
-            }
-            .expect("try_transfer_pinned_batch_to_gpu")
-            {
-                record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
-                for (dst, &i) in dsts.iter().zip(&chosen) {
-                    prop_assert_eq!(dst.as_slice(), payloads[i].as_slice());
-                }
-            }
-        }
         HostOp::ReadCpu { idx } => {
             let i = idx % n;
             let got = read_weight_cpu(store, ids[i], payloads[i].len());
@@ -652,7 +590,7 @@ fn run_host_op(
         }
         HostOp::ReservePinned { indices } => {
             let reserve_ids: Vec<EntryId> = indices.iter().map(|&idx| ids[idx % n]).collect();
-            store.reserve_pinned_for(&reserve_ids, true);
+            store.reserve_pinned_for(&reserve_ids);
         }
         HostOp::SetBudgets {
             max_pinned,

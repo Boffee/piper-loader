@@ -305,7 +305,9 @@ def test_tied_state_dict_coalescing_and_alias_adapters() -> None:
         )
 
 
-def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_path: Path) -> None:
+def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     torch.manual_seed(409)
     ref = _HybridDit(dim=16, n_double=2, n_single=2)
     idx = _save_model_weights(ref, tmp_path / "next_and_prefetch.safetensors")
@@ -338,14 +340,14 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     # While a prefetch transfer is in flight (GIL released), another thread MUST NOT treat
     # the staging slot as a cache hit or evict it, and unload() must reject as active.
     started, release = threading.Event(), threading.Event()
-    orig_try_pinned = host._try_transfer_pinned_batch_to_gpu
+    orig_transfer = host._transfer_batch_to_gpu
 
-    def blocking_try_pinned(*args, **kwargs):
+    def blocking_transfer(*args, **kwargs):
         started.set()
         assert release.wait(timeout=5.0)
-        return orig_try_pinned(*args, **kwargs)
+        return orig_transfer(*args, **kwargs)
 
-    host._try_transfer_pinned_batch_to_gpu = blocking_try_pinned  # type: ignore[method-assign]
+    monkeypatch.setattr(host, "_transfer_batch_to_gpu", blocking_transfer)
     prefetch_err: list[BaseException] = []
 
     def run_prefetch() -> None:
@@ -368,7 +370,7 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     finally:
         release.set()
         t.join(timeout=5.0)
-        host._try_transfer_pinned_batch_to_gpu = orig_try_pinned  # type: ignore[method-assign]
+        monkeypatch.undo()
 
     assert not prefetch_err
     with use_block(ref.double_blocks[0], loader):
@@ -1136,79 +1138,85 @@ def _build_offloaded_hybrid(
     return ref, shell, ckpt_path, rt, host, loader
 
 
-def test_cold_stream_blocks_uses_mailbox_and_warm_switches_to_pinned_dma(
-    tmp_path: Path,
+def test_cold_stream_blocks_warms_pinned_ram_and_warm_reuses_pinned_dma(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cold eager blocks stage via MailboxStager (warming pinned RAM); warm hits use pinned DMA."""
+    """Cold eager blocks stage via HostStore (warming pinned RAM); warm hits reuse pinned DMA."""
     ref, shell, _, _, host, loader = _build_offloaded_hybrid(
         tmp_path, "overlap_warm", seed=1310, pinned=64 * 1024 * 1024
     )
     x = torch.randn(2, 16)
     expected = ref(x)
-    returned_kinds: list[str] = []
-    orig_try = host._try_transfer_pinned_batch_to_gpu
+    transfer_calls = 0
+    orig_transfer = host._transfer_batch_to_gpu
 
-    def observing_try(*args, **kwargs):
-        ticket = orig_try(*args, **kwargs)
-        returned_kinds.append("pinned_dma" if ticket is not None else "mailbox")
-        return ticket
+    def observing_transfer(*args, **kwargs):
+        nonlocal transfer_calls
+        transfer_calls += 1
+        return orig_transfer(*args, **kwargs)
 
-    host._try_transfer_pinned_batch_to_gpu = observing_try  # type: ignore[method-assign]
+    monkeypatch.setattr(host, "_transfer_batch_to_gpu", observing_transfer)
     try:
         torch.testing.assert_close(shell(x, loader=loader), expected)
-        assert returned_kinds and all(kind == "mailbox" for kind in returned_kinds)
+        assert transfer_calls == 5
         st1 = loader.block_stats
         assert st1.hits == 4 and st1.misses == 1 and st1.prefetches == 4
+        reads_after_cold = host.stats.disk_reads
+        assert reads_after_cold > 0 and host.stats.num_pinned_entries > 0
 
-        returned_kinds.clear()
+        transfer_calls = 0
+        hits_before = host.stats.pinned_hits
         torch.testing.assert_close(shell(x, loader=loader), expected)
-        assert returned_kinds and all(kind == "pinned_dma" for kind in returned_kinds)
+        # 2 single_blocks stay resident in their 2 GPU slots; only the 3 double_blocks restage.
+        assert transfer_calls == 3
+        assert host.stats.disk_reads == reads_after_cold
+        assert host.stats.pinned_hits > hits_before
 
-        # Clearing idle RAM re-warms pinned chunks for all offloaded blocks on the first cold
-        # miss (avoiding single-block chunk fragmentation / async prefetch races).
+        # Clearing idle RAM lets subsequent eager staging regrow pinned chunks automatically.
         host.clear_idle()
         assert host.stats.pinned_reserved_bytes == 0
-        returned_kinds.clear()
         with use_block(shell.double_blocks[0], loader):
             pass
-        assert returned_kinds == ["mailbox"]
         reserved_after_first = host.stats.pinned_reserved_bytes
         used_after_first = host.stats.pinned_used_bytes
-        assert reserved_after_first > used_after_first
-        returned_kinds.clear()
+        assert reserved_after_first > used_after_first > 0
         torch.testing.assert_close(shell(x, loader=loader), expected)
         assert host.stats.pinned_reserved_bytes == reserved_after_first
         assert host.stats.pinned_used_bytes > used_after_first
-        returned_kinds.clear()
+        reads_after_rewarm = host.stats.disk_reads
         torch.testing.assert_close(shell(x, loader=loader), expected)
-        assert returned_kinds and all(kind == "pinned_dma" for kind in returned_kinds)
-    finally:
-        host._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
-        loader.close()
-
-
-def test_uncached_stream_blocks_reuses_mailbox_tags_without_leak(tmp_path: Path) -> None:
-    """With max_pinned_bytes=0, repeated eager MailboxStager passes keep tag/retain counts bounded."""
-    ref, shell, _, _, _, loader = _build_offloaded_hybrid(
-        tmp_path, "overlap_uncached", seed=1312, pinned=0, n_single=1
-    )
-    x = torch.randn(2, 16)
-    expected = ref(x)
-    try:
-        torch.testing.assert_close(shell(x, loader=loader), expected)
-        mailbox = loader._blocks.streamer._mailbox
-        assert mailbox is not None
-        tags_after_first = len(mailbox._segmented_tags)
-        keep_alive_after_first = len(mailbox._keep_alive_ids)
-        # Whole-block contiguous slab coalesces all weights of a block into 1 WeightSlabs tag!
-        assert tags_after_first == len(shell.double_blocks) + len(shell.single_blocks)
-
-        for _ in range(4):
-            torch.testing.assert_close(shell(x, loader=loader), expected)
-        assert len(mailbox._segmented_tags) == tags_after_first
-        assert len(mailbox._keep_alive_ids) == keep_alive_after_first
+        assert host.stats.disk_reads == reads_after_rewarm
     finally:
         loader.close()
+
+
+def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
+    tmp_path: Path,
+) -> None:
+    """Eager blocks (cold, warm, and uncached) route via HostStore DMA; mailbox stays 1-ring for capture."""
+    for pinned in (64 * 1024 * 1024, 0):
+        ref, shell, _, rt, host, loader = _build_offloaded_hybrid(
+            tmp_path, f"eager_no_mailbox_{pinned}", seed=1399 + int(pinned > 0), pinned=pinned
+        )
+        x = torch.randn(2, 16)
+        expected = ref(x)
+        try:
+            mailbox = loader._blocks.streamer._mailbox
+            assert mailbox is not None and mailbox.num_rings == 1
+            for _ in range(2):
+                torch.testing.assert_close(shell(x, loader=loader), expected)
+            # Eager passes must never touch HostMailbox (zero tags registered).
+            assert len(mailbox._tag_map) == 0
+
+            # Capture mode still stages cleanly through the 1-ring HostMailbox.
+            rt._raw.set_fake_capturing(True)
+            try:
+                torch.testing.assert_close(shell(x, loader=loader), expected)
+            finally:
+                rt._raw.set_fake_capturing(False)
+            assert len(mailbox._tag_map) > 0
+        finally:
+            loader.close()
 
 
 def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
@@ -1261,7 +1269,7 @@ def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
 
 
 def test_abandoned_loader_with_open_mailbox_gc_is_safe(tmp_path: Path) -> None:
-    """Abandoning ModelLoader after eager MailboxStager prefetch GCs without cycle or leak."""
+    """Abandoning ModelLoader with an open capture mailbox after eager prefetch GCs without cycle or leak."""
     import gc
     import weakref
 
@@ -1277,21 +1285,30 @@ def test_abandoned_loader_with_open_mailbox_gc_is_safe(tmp_path: Path) -> None:
     assert host.stats.num_pinned_entries == 0
 
 
-def test_cold_mailbox_staging_surfaces_checkpoint_error_and_recovers_on_unload(
+def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
     tmp_path: Path,
 ) -> None:
-    """Truncated checkpoint surfaces CheckpointError on MailboxStager staging and unloads cleanly."""
+    """Truncated checkpoint surfaces errors on both eager DMA and capture mailbox staging and unloads cleanly."""
     from piper_loader import CheckpointError
 
-    _, shell, ckpt_path, _, _, loader = _build_offloaded_hybrid(
+    _, shell, ckpt_path, rt, _, loader = _build_offloaded_hybrid(
         tmp_path, "prefetch_err", seed=1313, pinned=0
     )
     try:
         with ckpt_path.open("r+b") as handle:
             handle.truncate(16)
-        with pytest.raises((CheckpointError, RuntimeError), match="checkpoint"):
+        with pytest.raises(CheckpointError, match="checkpoint"):
             with use_block(shell.double_blocks[0], loader):
                 pass
+        assert not loader._blocks.has_active_stream
+
+        rt._raw.set_fake_capturing(True)
+        try:
+            with pytest.raises(RuntimeError, match="checkpoint"):
+                with use_block(shell.double_blocks[0], loader):
+                    pass
+        finally:
+            rt._raw.set_fake_capturing(False)
         assert not loader._blocks.has_active_stream
         loader.unload()
     finally:
@@ -1370,164 +1387,6 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         assert loader_s.vram_bytes == 32
     finally:
         loader_s.close()
-
-
-def test_dual_ring_block_streamer_error_recovery(tmp_path: Path) -> None:
-    """CPU CI: verify evicted pending error recovery and ring-full detach on next-segment failure."""
-    from collections import deque
-
-    from piper_loader._block_layout import PendingBlockStage
-
-    _, shell, _, _, _, loader = _build_offloaded_hybrid(
-        tmp_path, "dual_ring_recovery", seed=9110, pinned=0, n_double=3, n_single=1
-    )
-    try:
-        streamer = loader._blocks.streamer
-        block0 = streamer._resolve_streamed_block(shell.double_blocks[0])
-        assert block0 is not None and streamer._mailbox is not None
-        buffers = streamer._buffers_by_layout[block0.layout_key]
-        buf0 = buffers[0]
-        mb = streamer._mailbox
-
-        def _boom() -> None:
-            raise RuntimeError("evicted ring fault")
-
-        pipe0 = mb.open_pipeline()
-        pipe0.push(_boom)
-        buf0.in_use = True
-        buf0.pending_stage = PendingBlockStage(pipe0, deque(), 2, lambda: None)
-        with pytest.raises(RuntimeError, match="evicted ring fault"):
-            streamer._stage_buffer(
-                buf0, block0, (block0.block_id, 0), plan=loader._adapter_plan,
-                wait_compute=True, capturing=False, allow_async=False,
-            )
-        assert not buf0.in_use and buf0.pending_stage is None and not loader._blocks.has_active_stream
-
-        completed_calls = 0
-
-        def _ok_complete() -> None:
-            nonlocal completed_calls
-            completed_calls += 1
-
-        def _fail_next_stage():
-            raise RuntimeError("next segment failed")
-
-        for ring in mb._rings:
-            ring.in_flight = True
-        pipe1 = mb.open_pipeline()
-        pipe1.push(_ok_complete)
-        buf0.pending_stage = PendingBlockStage(pipe1, deque([_fail_next_stage]), 2, lambda: None)
-        try:
-            with pytest.raises(RuntimeError, match="next segment failed"):
-                streamer._run_pending_segments(buf0)
-            assert completed_calls == 1 and buf0.pending_stage is None
-        finally:
-            for ring in mb._rings:
-                ring.in_flight = False
-    finally:
-        loader.close()
-
-
-def test_dual_ring_block_streamer_wait_reader_fault_no_ring_leak(tmp_path: Path) -> None:
-    """CPU CI: `_wait_reader_event` fault in `_run_pending_segments` or `_complete_pending` never leaks rings."""
-    from collections import deque
-
-    from piper_loader._block_layout import PendingBlockStage
-
-    _, shell, _, _, _, loader = _build_offloaded_hybrid(
-        tmp_path, "dual_ring_wait_fault", seed=9112, pinned=0, n_double=3, n_single=1
-    )
-    try:
-        streamer = loader._blocks.streamer
-        block0 = streamer._resolve_streamed_block(shell.double_blocks[0])
-        assert block0 is not None and streamer._mailbox is not None
-        buf0 = streamer._buffers_by_layout[block0.layout_key][0]
-        mb = streamer._mailbox
-        assert mb.num_rings == 2 and mb.num_free_rings == 2
-        orig_wait = streamer._wait_reader_event
-
-        def _fail_wait(_b) -> None:
-            raise RuntimeError("wait_reader boom")
-
-        streamer._wait_reader_event = _fail_wait  # type: ignore[method-assign]
-        try:
-            pipe0 = mb.open_pipeline()
-            pipe0.push(mb._bind_pending(mb._rings[0], lambda: None))
-            buf0.pending_stage = PendingBlockStage(
-                pipe0, deque([lambda: mb._bind_pending(mb._rings[1], lambda: None)]), 2, lambda: None
-            )
-            with pytest.raises(RuntimeError, match="wait_reader boom"):
-                streamer._run_pending_segments(buf0)
-            assert mb.num_free_rings == 0 and buf0.pending_stage is not None
-            streamer._complete_pending(buf0, finish=False, suppress_errors=True)
-            assert mb.num_free_rings == 2 and buf0.pending_stage is None
-
-            pipe1 = mb.open_pipeline()
-            pipe1.push(mb._bind_pending(mb._rings[0], lambda: None))
-            buf0.pending_stage = PendingBlockStage(pipe1, deque(), 2, lambda: None)
-            with pytest.raises(RuntimeError, match="wait_reader boom"):
-                streamer._complete_pending(buf0, finish=False)
-            assert mb.num_free_rings == 2 and buf0.pending_stage is None
-        finally:
-            streamer._wait_reader_event = orig_wait  # type: ignore[method-assign]
-    finally:
-        loader.close()
-
-
-def test_dual_ring_block_streamer_drain_and_live_pinned_wait(tmp_path: Path) -> None:
-    """CPU CI: _drain_pending_rings drains all rings on fault; mid-stream set_budgets waits reader first."""
-    from collections import deque
-
-    from piper_loader._block_layout import PendingBlockStage
-
-    _, shell, _, _, _, loader = _build_offloaded_hybrid(
-        tmp_path, "dual_ring_drain_pinned", seed=9111, pinned=0, n_double=3, n_single=1
-    )
-    try:
-        streamer = loader._blocks.streamer
-        block0 = streamer._resolve_streamed_block(shell.double_blocks[0])
-        assert block0 is not None and streamer._mailbox is not None
-        buffers = streamer._buffers_by_layout[block0.layout_key]
-        buf0 = buffers[0]
-        mb = streamer._mailbox
-        ring1_drained = False
-
-        def _boom() -> None:
-            raise RuntimeError("ring0 drain fault")
-
-        def _drain_ring1() -> None:
-            nonlocal ring1_drained
-            ring1_drained = True
-
-        pipe0, pipe1 = mb.open_pipeline(), mb.open_pipeline()
-        pipe0.push(_boom)
-        pipe1.push(_drain_ring1)
-        buf0.pending_stage = PendingBlockStage(pipe0, deque(), 2, lambda: None)
-        buffers[1].pending_stage = PendingBlockStage(pipe1, deque(), 2, lambda: None)
-        with pytest.raises(RuntimeError, match="ring0 drain fault"):
-            streamer._drain_pending_rings()
-        assert ring1_drained and not streamer.has_pending_stage
-
-        # Mid-stream set_budgets enabling pinned RAM must wait reader_event BEFORE pinned DMA.
-        events: list[str] = []
-        orig_wait = streamer._wait_reader_event
-        orig_try = loader.store._try_transfer_pinned_batch_to_gpu
-        streamer.enter_stream_scope()
-        try:
-            assert not streamer._has_pinned_budget
-            loader.store.set_budgets(max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
-            streamer._wait_reader_event = lambda _b: events.append("wait_reader")  # type: ignore[method-assign]
-            loader.store._try_transfer_pinned_batch_to_gpu = (  # type: ignore[method-assign]
-                lambda *a, **kw: (events.append("try_pinned"), orig_try(*a, **kw))[1]
-            )
-            streamer._try_stage_pinned(buf0, block0, block0.flat_entry_ids, buf0.raw_pointers, (), 2)
-            assert events == ["wait_reader", "try_pinned"]
-        finally:
-            streamer._wait_reader_event = orig_wait  # type: ignore[method-assign]
-            loader.store._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
-            streamer.exit_stream_scope(exception_active=False)
-    finally:
-        loader.close()
 
 
 def test_dual_ring_slice_split_exception_order() -> None:

@@ -186,7 +186,6 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
         "read_cpu_region",
         "transfer_to_gpu",
         "transfer_batch_to_gpu",
-        "try_transfer_pinned_batch_to_gpu",
         "synchronize_ticket",
     ):
         assert not hasattr(HostStore, private_name), f"HostStore should not expose {private_name}"
@@ -515,9 +514,6 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     undersized_dst = torch.empty((2, 4), dtype=torch.float32)
     with pytest.raises(ValueError, match="exceeds buffer length"):
         host._read_cpu_region([wid], undersized_dst, [0])
-
-    with pytest.raises(ValueError, match="device index must be >= 0"):
-        host._try_transfer_pinned_batch_to_gpu([], [], stream=1, device=-1)
 
     with pytest.raises(TypeError, match="ticket must be an int"):
         host._synchronize_ticket(True)  # type: ignore[arg-type]

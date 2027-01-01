@@ -521,12 +521,13 @@ def test_live_gpu_indexed_mailbox_graph_and_torch_compile(tmp_path: Path) -> Non
     stager.close()
 
 
-def test_mailbox_handle_dual_ring_segmented_ping_pong_and_close_leak_guard() -> None:
+def test_mailbox_handle_dual_ring_async_ping_pong_and_close_leak_guard() -> None:
     rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
     guard = host._create_guard(torch.device("cpu"))
-    raw = torch.arange(1617, dtype=torch.uint8) % 251  # 25 * 64 + 17 -> 26 segments -> 2 balanced batches
-    wid = host._register(raw)
-    guard.track_entries([wid])
+    raw0 = torch.arange(64, dtype=torch.uint8)
+    raw1 = (torch.arange(64, dtype=torch.uint8) + 77) % 251
+    wid0, wid1 = host._register(raw0), host._register(raw1)
+    guard.track_entries([wid0, wid1])
     handle = MailboxHandle(
         host.runtime,
         torch.device("cpu"),
@@ -539,23 +540,27 @@ def test_mailbox_handle_dual_ring_segmented_ping_pong_and_close_leak_guard() -> 
     )
     try:
         assert handle.num_rings == 2 and handle.num_free_rings == 2 and handle.has_free_ring
-        dst = torch.zeros_like(raw)
-        batches = handle.plan_segmented_slab(dst, ((wid, 0, int(raw.numel())),), 64, keep_alive=(guard,))
-        assert len(batches) == 2
+        tag = handle.register_weight_slabs([[wid0, wid1]], [64], (guard,))
+        dst0 = torch.zeros((1, 64), dtype=torch.uint8)
+        dst1 = torch.zeros((1, 64), dtype=torch.uint8)
+        ids0 = torch.tensor([0], dtype=torch.int32)
+        ids1 = torch.tensor([1], dtype=torch.int32)
 
         # Ring-opaque submit: MailboxHandle auto-assigns both rings, rejects a 3rd concurrent submit,
         # and MailboxPipeline drains in FIFO order while freeing rings cleanly.
         pipe = handle.open_pipeline()
         assert pipe.can_pipeline and pipe.is_empty
-        assert pipe.push(batches[0]()) and handle.num_free_rings == 1
-        assert pipe.push(batches[1]()) and handle.num_free_rings == 0 and not handle.has_free_ring
+        assert pipe.push(handle.fetch_slabs((dst0,), ids0, 1, tag, is_async=True))
+        assert handle.num_free_rings == 1
+        assert pipe.push(handle.fetch_slabs((dst1,), ids1, 1, tag, is_async=True))
+        assert handle.num_free_rings == 0 and not handle.has_free_ring
         with pytest.raises(RuntimeError, match="already has a pending"):
-            batches[0]()
-        assert torch.equal(dst, torch.zeros_like(raw))
+            handle.fetch_slabs((dst0,), ids0, 1, tag, is_async=True)
+        assert torch.equal(dst0[0], torch.zeros_like(raw0))
         assert pipe.finish_next() and handle.num_free_rings == 1
         pipe.drain()
         assert pipe.is_empty and handle.num_free_rings == 2
-        assert torch.equal(dst, raw)
+        assert torch.equal(dst0[0], raw0) and torch.equal(dst1[0], raw1)
 
         # MailboxPipeline.drain() executes every remaining completion and preserves first_error.
         drain_events: list[str] = []

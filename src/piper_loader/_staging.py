@@ -311,7 +311,6 @@ class MailboxHandle:
         self._next_ring = 0
         self._vram_bytes = 0
         self._tag_map: dict[int, tuple[int, ...]] = {}
-        self._segmented_tags: dict[tuple[tuple[tuple[int, int, int], ...], int, int], _SpanStage] = {}
 
         def _make_stager(device_id: int) -> _core.MailboxStager:
             assert runtime is not None
@@ -399,10 +398,6 @@ class MailboxHandle:
 
     def open_pipeline(self) -> MailboxPipeline:
         return MailboxPipeline(self)
-
-    @property
-    def _keep_alive_ids(self) -> set[int]:
-        return set().union(*(ring.keep_alive_ids for ring in self._rings))
 
     @property
     def is_open(self) -> bool:
@@ -626,17 +621,12 @@ class MailboxHandle:
             ),
         )
 
-    def _get_or_register_segmented_stage(
+    def _register_segmented_stage(
         self,
         spans: tuple[tuple[int, int, int], ...],
         total_bytes: int,
         segment_bytes: int,
-        *,
-        capturing: bool,
     ) -> _SpanStage:
-        key = (spans, total_bytes, segment_bytes)
-        if (cached := self._segmented_tags.get(key)) is not None:
-            return cached
         num_segments = (total_bytes + segment_bytes - 1) // segment_bytes
         slot_bytes = align_up(min(total_bytes, segment_bytes), 4)
         plan: list[list[tuple[int, int, int, int]]] = [[] for _ in range(num_segments)]
@@ -660,14 +650,9 @@ class MailboxHandle:
             tag = self.register_weight_slabs(
                 [plan], [slot_bytes], (ids, num_operations, slot_offsets, item_bytes)
             )
-        stage = _SpanStage(
+        return _SpanStage(
             tag, ids, num_operations, slot_offsets, item_bytes, slot_bytes, segment_bytes, total_bytes
         )
-        # Never cache capture-pool tensors across graphs/eager runs (their initializers only
-        # execute when that specific CUDA Graph replays).
-        if not capturing:
-            self._segmented_tags[key] = stage
-        return stage
 
     def _simulate_segment_batch(
         self,
@@ -688,62 +673,36 @@ class MailboxHandle:
             partial_ptr = base + full_end * stage.segment_bytes
             stager.simulate_gpu_exchange(tag, [full_end], [], (), [last_len], [[partial_ptr]], [])
 
-    def plan_segmented_slab(
-        self,
-        slab_bytes: torch.Tensor,
-        spans: Sequence[tuple[int, int, int]],
-        segment_bytes: int,
-        *,
-        keep_alive: Sequence[object] = (),
-        capturing: bool = False,
-    ) -> list[Callable[[], Callable[[], None] | None]]:
-        """Build balanced per-doorbell async segment-batch submitters for `(entry_id, offset, size_bytes)` spans."""
+    def fetch_segmented_slab(
+        self, slab_bytes: torch.Tensor, spans: Sequence[tuple[int, int, int]], segment_bytes: int,
+        *, keep_alive: Sequence[object] = (),
+    ) -> None:
+        """Stage one or more `(entry_id, destination_offset, size_bytes)` spans into `slab_bytes`."""
         total_bytes = int(slab_bytes.numel())
         active_spans = _validate_segmented_spans(spans, total_bytes, segment_bytes)
         if total_bytes == 0 or not active_spans or not self._rings:
-            return []
-        stage = self._get_or_register_segmented_stage(
-            active_spans, total_bytes, segment_bytes, capturing=capturing
-        )
+            return
+        # Always allocate fresh control tensors/tags: capture-pool initializers only replay
+        # within the specific CUDA/HIP Graph that created them.
+        stage = self._register_segmented_stage(active_spans, total_bytes, segment_bytes)
         anchored = (slab_bytes, *keep_alive)
         plan = ExchangePlan(num_ops=stage.num_operations, fetch_items=stage.ids)
         layout = SlabLayout((stage.slot_offsets,), (stage.slot_bytes,), (stage.item_bytes,))
         num_segments = int(stage.ids.numel())
-        num_batches = (num_segments + self.max_entries - 1) // self.max_entries
-        batches: list[Callable[[], Callable[[], None] | None]] = []
-        for batch_index in range(num_batches):
-            start = (batch_index * num_segments) // num_batches
-            batch_segments = ((batch_index + 1) * num_segments) // num_batches - start
-
-            def _stage_batch(
-                *, _start: int = start, _num_segments: int = batch_segments
-            ) -> Callable[[], None] | None:
-                return self._dispatch_stage(
-                    (slab_bytes,), plan, layout=layout, slot_start=_start,
-                    slice_range=(_start, _num_segments), tag=stage.tag, keep_alive=anchored,
-                    is_async=True,
-                    on_fake=lambda stager, ring_tag: self._simulate_segment_batch(
-                        stager, slab_bytes, stage, _start, _num_segments, ring_tag
-                    ),
-                )
-
-            batches.append(_stage_batch)
-        return batches
-
-    def fetch_segmented_slab(
-        self, slab_bytes: torch.Tensor, spans: Sequence[tuple[int, int, int]], segment_bytes: int,
-        *, keep_alive: Sequence[object] = (), capturing: bool = False,
-    ) -> None:
-        """Stage one or more `(entry_id, destination_offset, size_bytes)` spans into `slab_bytes`."""
-        for stage_batch in self.plan_segmented_slab(
-            slab_bytes, spans, segment_bytes, keep_alive=keep_alive, capturing=capturing
-        ):
-            if (pending := stage_batch()) is not None:
-                pending()
+        for start in range(0, num_segments, self.max_entries):
+            batch_segments = min(self.max_entries, num_segments - start)
+            self._dispatch_stage(
+                (slab_bytes,), plan, layout=layout, slot_start=start,
+                slice_range=(start, batch_segments), tag=stage.tag, keep_alive=anchored,
+                is_async=False,
+                on_fake=lambda stager, ring_tag, _s=start, _n=batch_segments: self._simulate_segment_batch(
+                    stager, slab_bytes, stage, _s, _n, ring_tag
+                ),
+            )
 
     def fetch_segmented_tensor(
         self, entry_id: int, buffer: torch.Tensor, segment_bytes: int,
-        *, keep_alive: Sequence[object] = (), capturing: bool = False,
+        *, keep_alive: Sequence[object] = (),
     ) -> None:
         """Stage a full tensor `buffer` from `entry_id` in `segment_bytes` segments."""
         total_bytes = int(buffer.nbytes)
@@ -751,7 +710,7 @@ class MailboxHandle:
             return
         self.fetch_segmented_slab(
             buffer.reshape(-1).view(torch.uint8), ((entry_id, 0, total_bytes),), segment_bytes,
-            keep_alive=(buffer, *keep_alive), capturing=capturing,
+            keep_alive=(buffer, *keep_alive),
         )
 
     def close(self) -> None:
@@ -775,6 +734,5 @@ class MailboxHandle:
             self._next_ring = 0
             self._vram_bytes = 0
             self._tag_map.clear()
-            self._segmented_tags.clear()
         if first_error is not None:
             raise first_error

@@ -21,6 +21,10 @@ use crate::safetensors::{FileFingerprint, SliceLayout};
 const PARALLEL_COPY_THRESHOLD: usize = 512 * 1024;
 /// Per-task span size when parallelizing large RAM copies across `IoPool` workers.
 const PARALLEL_COPY_SPAN_BYTES: usize = 256 * 1024;
+/// Maximum total full-entry bytes admitted via `read_partial_admits` in a single `MailboxStager`
+/// doorbell so oversized tensors (>64 MiB) or multi-entry doorbells stream chunk-by-chunk instead
+/// of stalling past the GPU 5 s `ack_timeout` on slow storage or allocating multi-GB scratch Vecs.
+const MAX_PARTIAL_ADMIT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct SendConstPointer(*const u8);
@@ -252,6 +256,7 @@ pub(super) fn read_ranges_gpu_api_free(
     let mut host_copies: Vec<HostCopySpan> = Vec::with_capacity(targets.len());
     let mut misses: Vec<(EntryId, RegisteredEntry, usize, usize, usize, bool)> = Vec::new();
     let mut partial_admits: Vec<PartialAdmit> = Vec::new();
+    let mut partial_admit_bytes: usize = 0;
     let mut destination_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
     let batch_ids: Vec<EntryId> = if update_cache {
@@ -316,8 +321,10 @@ pub(super) fn read_ranges_gpu_api_free(
                 if update_cache
                     && !is_full
                     && target.source_offset == 0
+                    && partial_admit_bytes.saturating_add(entry_bytes) <= MAX_PARTIAL_ADMIT_BYTES
                     && guard.should_admit_miss(target.id, entry_bytes, false, false)?
                 {
+                    partial_admit_bytes += entry_bytes;
                     partial_admits.push(PartialAdmit {
                         id: target.id,
                         registered,

@@ -13,7 +13,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     let id1 = store
         .register_entry(EntryBacking::Memory(Arc::new(p1.clone())))
         .unwrap();
-    store.reserve_pinned_for(&[id0, id1], true);
+    store.reserve_pinned_for(&[id0, id1]);
 
     let stager = MailboxStager::new(
         rt.clone(),
@@ -98,7 +98,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     let id2 = store2
         .register_entry(EntryBacking::Memory(Arc::new(p0.clone())))
         .unwrap();
-    store2.reserve_pinned_for(&[id2], true);
+    store2.reserve_pinned_for(&[id2]);
     let stager2 = MailboxStager::new(
         rt.clone(),
         Some(Arc::clone(&store2)),
@@ -992,7 +992,7 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     let weight_id = store
         .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
         .unwrap();
-    store.reserve_pinned_for(&[weight_id], true);
+    store.reserve_pinned_for(&[weight_id]);
     assert_eq!(hip.stats().registered_regions, 0);
 
     let state_map =
@@ -1073,7 +1073,7 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     let fallback_id = fallback_store
         .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
         .unwrap();
-    fallback_store.reserve_pinned_for(&[fallback_id], true);
+    fallback_store.reserve_pinned_for(&[fallback_id]);
     assert_eq!(hip.stats().live_mapped_allocations, 0);
     assert_eq!(hip.stats().registered_regions, 1);
 
@@ -1178,7 +1178,7 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
     // Warm one small entry in pinned RAM so the single multi-slab exchange mixes zero-copy
     // MappedPinned hits, cold unaligned file reads, zero-byte entries, padded tails, and skips.
     let warm_scale = slab_entry_ids[2][0];
-    store.reserve_pinned_for(&[warm_scale], true);
+    store.reserve_pinned_for(&[warm_scale]);
     let mut warm_buf = vec![0u8; slab_sizes[2]];
     store
         .read_cpu_ranges(

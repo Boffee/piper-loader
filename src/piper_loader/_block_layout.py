@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -13,7 +12,7 @@ from torch import nn
 from ._adapters import AdapterPlan
 from ._packing import FIELD_ALIGNMENT, ParameterTarget, align_up, set_targets
 from ._quantized import RegisteredQuantized, allocate_quantized_buffers, build_quantized_active
-from ._staging import EntryGuard, MailboxPipeline
+from ._staging import EntryGuard
 
 
 @dataclass
@@ -44,15 +43,6 @@ class BlockSpec:
 
 
 @dataclass(eq=False)
-class PendingBlockStage:
-    pipeline: MailboxPipeline
-    pending_segments: deque[Callable[[], Callable[[], None] | None]]
-    copy_stream_handle: int
-    finish_post_copy: Callable[[], None]
-    waited_reader: bool = False
-
-
-@dataclass(eq=False)
 class BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]]
     raw_pointers: tuple[int, ...]
@@ -66,7 +56,6 @@ class BlockBuffer:
     has_reader: bool = False
     ready_event: torch.cuda.Event | None = None
     reader_event: torch.cuda.Event | None = None
-    pending_stage: PendingBlockStage | None = None
 
 
 def unwrap_module(module: nn.Module) -> nn.Module:

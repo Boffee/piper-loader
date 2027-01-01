@@ -1,6 +1,6 @@
 //! Layer 3: Main-thread GPU DMA batch executor for [`HostStore`].
 //!
-//! - **Pinned fast path (`AllPinned` / `try_transfer_pinned_batch_to_gpu`):** Submits zero-copy
+//! - **Pinned fast path (`AllPinned`):** Submits zero-copy
 //!   `copy_h2d_async` transfers on the hardware DMA engine (zero SM contention) guarded by
 //!   `TicketRing` completion leases.
 //! - **Cold / pageable staging:** Partitions already-pinned targets up front, then stages
@@ -125,74 +125,6 @@ impl HostStore {
         device_id: Option<i32>,
         synchronize_failed: Option<&AtomicBool>,
     ) -> Result<u64> {
-        Self::validate_batch_lengths(entry_ids, destination_gpu_pointers)?;
-        let device = self.resolve_device_id(device_id)?;
-        if entry_ids.is_empty() {
-            return Ok(0);
-        }
-        let (copies_and_leases, targets) =
-            match self.resolve_batch_targets(entry_ids, destination_gpu_pointers)? {
-                ResolvedBatch::Empty => return Ok(0),
-                ResolvedBatch::AllPinned(copies, leases) => (Some((copies, leases)), None),
-                ResolvedBatch::Targets(targets) => (None, Some(targets)),
-            };
-        let ticket_ring = self.get_ticket_ring(Some(device))?;
-        let context =
-            TransferContext::with_synchronize_failed(stream, &ticket_ring, synchronize_failed);
-        if let Some((copies, leases)) = copies_and_leases {
-            // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
-            // live `EntryReadLease` in `leases`.
-            return unsafe { self.submit_pinned_h2d_batch(&copies, leases, context) };
-        }
-        let targets = targets.expect("either AllPinned or Targets");
-        let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
-        // SAFETY: Every `GpuTarget` in `targets` passed `validate_gpu_range` and targets
-        // caller's live writable GPU allocation on `device`.
-        unsafe { self.run_gpu_targets(&targets, context) }
-    }
-
-    /// Submit zero-copy pinned H2D DMA for `entry_ids` iff every non-empty entry is already
-    /// cached in pinned RAM; returns `Ok(None)` without mutating stats or issuing I/O if any
-    /// entry is cold or pageable (so callers like `BlockStreamer` can immediately route cold
-    /// transfers through `MailboxStager`).
-    ///
-    /// # Safety
-    /// Same preconditions as [`Self::transfer_batch_to_gpu`].
-    pub unsafe fn try_transfer_pinned_batch_to_gpu(
-        &self,
-        entry_ids: &[EntryId],
-        destination_gpu_pointers: &[usize],
-        stream: StreamHandle,
-        device_id: Option<i32>,
-        synchronize_failed: Option<&AtomicBool>,
-    ) -> Result<Option<u64>> {
-        Self::validate_batch_lengths(entry_ids, destination_gpu_pointers)?;
-        let device = self.resolve_device_id(device_id)?;
-        if entry_ids.is_empty() {
-            return Ok(Some(0));
-        }
-        match self.resolve_batch_targets(entry_ids, destination_gpu_pointers)? {
-            ResolvedBatch::Empty => Ok(Some(0)),
-            ResolvedBatch::Targets(_) => Ok(None),
-            ResolvedBatch::AllPinned(copies, leases) => {
-                let ticket_ring = self.get_ticket_ring(Some(device))?;
-                let context = TransferContext::with_synchronize_failed(
-                    stream,
-                    &ticket_ring,
-                    synchronize_failed,
-                );
-                // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
-                // live `EntryReadLease` in `leases`.
-                let ticket = unsafe { self.submit_pinned_h2d_batch(&copies, leases, context)? };
-                Ok(Some(ticket))
-            }
-        }
-    }
-
-    fn validate_batch_lengths(
-        entry_ids: &[EntryId],
-        destination_gpu_pointers: &[usize],
-    ) -> Result<()> {
         if entry_ids.len() != destination_gpu_pointers.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "transfer_batch_to_gpu length mismatch: {} entries vs {} destination_gpu_pointers",
@@ -200,7 +132,31 @@ impl HostStore {
                 destination_gpu_pointers.len()
             )));
         }
-        Ok(())
+        let device = self.resolve_device_id(device_id)?;
+        if entry_ids.is_empty() {
+            return Ok(0);
+        }
+        let resolved = self.resolve_batch_targets(entry_ids, destination_gpu_pointers)?;
+        if matches!(resolved, ResolvedBatch::Empty) {
+            return Ok(0);
+        }
+        let ticket_ring = self.get_ticket_ring(Some(device))?;
+        let context =
+            TransferContext::with_synchronize_failed(stream, &ticket_ring, synchronize_failed);
+        match resolved {
+            ResolvedBatch::Empty => unreachable!(),
+            ResolvedBatch::AllPinned(copies, leases) => {
+                // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
+                // live `EntryReadLease` in `leases`.
+                unsafe { self.submit_pinned_h2d_batch(&copies, leases, context) }
+            }
+            ResolvedBatch::Targets(targets) => {
+                let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
+                // SAFETY: Every `GpuTarget` in `targets` passed `validate_gpu_range` and targets
+                // caller's live writable GPU allocation on `device`.
+                unsafe { self.run_gpu_targets(&targets, context) }
+            }
+        }
     }
 
     /// Validate all `(entry_id, destination_gpu_pointer)` pairs under one `cache.lock()`.

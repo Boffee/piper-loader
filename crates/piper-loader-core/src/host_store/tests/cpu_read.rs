@@ -24,7 +24,7 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     // Pre-reserve the full 2-slot pinned slab before entering capture/Host-Node mode.
     let w_done = mk(0x01);
     let w_inflight = mk(0x02);
-    store.reserve_pinned_for(&[w_done, w_inflight], true);
+    store.reserve_pinned_for(&[w_done, w_inflight]);
     assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
     assert_eq!(gpu.stats().registered_regions, 1);
 
@@ -300,7 +300,7 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     let w_big = store
         .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
         .unwrap();
-    store.reserve_pinned_for(&[w_big], true);
+    store.reserve_pinned_for(&[w_big]);
     assert!(store.stats().pinned_reserved_bytes >= 3 * SZ);
 
     let before = gpu.stats();
@@ -424,7 +424,7 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
             nbytes: 3 * SZ,
         })
         .unwrap();
-    store.reserve_pinned_for(&[wa], true);
+    store.reserve_pinned_for(&[wa]);
 
     let before = gpu.stats();
     let read_all_chunks = |eid: EntryId, expected: &[u8]| {
@@ -526,4 +526,122 @@ fn worker_pageable_promotion_with_deferred_demotes_returns_live_promoted_bytes()
 
     // Verify `w_pin` is intact in Pageable after deferred demote.
     assert_eq!(store.read_cpu_bytes(w_pin).unwrap(), vec![0xAAu8; SZ]);
+}
+
+#[cfg_attr(miri, ignore = "allocates >64 MiB test payloads")]
+#[test]
+fn worker_partial_admit_caps_oversized_and_cumulative_doorbell_bytes() {
+    const SLICE: usize = 4096;
+    const OVERSIZED: usize = 64 * 1024 * 1024 + SLICE;
+    const HALF_PLUS: usize = 40 * 1024 * 1024;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+
+    // 1. Single entry > 64 MiB must stream slice-by-slice without full-entry partial admission
+    //    (prevents >5s GPU HostMailbox ack_timeout on slow NFS and multi-GB scratch Vecs).
+    {
+        let store_big = HostStore::new(
+            gpu.clone(),
+            HostStoreConfig {
+                max_pinned_bytes: OVERSIZED * 2,
+                max_pageable_bytes: 0,
+                chunk_bytes: OVERSIZED,
+                direct_io: false,
+            },
+        )
+        .unwrap();
+        let mut big_payload = vec![0u8; OVERSIZED];
+        big_payload[..SLICE].fill(0x31);
+        big_payload[SLICE..2 * SLICE].fill(0x62);
+        let w_big = store_big
+            .register_entry(EntryBacking::Memory(Arc::new(big_payload)))
+            .unwrap();
+        store_big.reserve_pinned_for(&[w_big]);
+
+        let mut out = vec![0u8; SLICE];
+        store_big
+            .read_cpu_ranges(
+                &mut out,
+                &[CpuReadRange {
+                    id: w_big,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SLICE,
+                }],
+            )
+            .unwrap();
+        assert_eq!(out, vec![0x31u8; SLICE]);
+        store_big
+            .read_cpu_ranges(
+                &mut out,
+                &[CpuReadRange {
+                    id: w_big,
+                    source_offset: SLICE,
+                    destination_offset: 0,
+                    size_bytes: SLICE,
+                }],
+            )
+            .unwrap();
+        assert_eq!(out, vec![0x62u8; SLICE]);
+        assert_eq!(store_big.stats().num_pinned_entries, 0);
+        assert_eq!(store_big.stats().disk_reads, 1);
+    }
+
+    // 2. Cumulative cap: two 40 MiB entries starting at offset 0 in one doorbell total 80 MiB >
+    //    64 MiB, so only the first admits in that doorbell while the second streams its slice;
+    //    a subsequent doorbell hits pinned RAM for w0 and admits w1 cleanly.
+    let store_cum = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: 128 * 1024 * 1024,
+            max_pageable_bytes: 0,
+            chunk_bytes: 64 * 1024 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let mut p0 = vec![0u8; HALF_PLUS];
+    p0[..SLICE].fill(0xA1);
+    let mut p1 = vec![0u8; HALF_PLUS];
+    p1[..SLICE].fill(0xB2);
+    let w0 = store_cum
+        .register_entry(EntryBacking::Memory(Arc::new(p0)))
+        .unwrap();
+    let w1 = store_cum
+        .register_entry(EntryBacking::Memory(Arc::new(p1)))
+        .unwrap();
+    store_cum.reserve_pinned_for(&[w0, w1]);
+
+    let ranges = [
+        CpuReadRange {
+            id: w0,
+            source_offset: 0,
+            destination_offset: 0,
+            size_bytes: SLICE,
+        },
+        CpuReadRange {
+            id: w1,
+            source_offset: 0,
+            destination_offset: SLICE,
+            size_bytes: SLICE,
+        },
+    ];
+    let mut batch_out = vec![0u8; 2 * SLICE];
+    store_cum.read_cpu_ranges(&mut batch_out, &ranges).unwrap();
+    assert_eq!(&batch_out[..SLICE], &[0xA1u8; SLICE]);
+    assert_eq!(&batch_out[SLICE..], &[0xB2u8; SLICE]);
+    assert_eq!(store_cum.stats().num_pinned_entries, 1);
+    assert_eq!(store_cum.stats().disk_reads, 2);
+
+    batch_out.fill(0);
+    store_cum.read_cpu_ranges(&mut batch_out, &ranges).unwrap();
+    assert_eq!(&batch_out[..SLICE], &[0xA1u8; SLICE]);
+    assert_eq!(&batch_out[SLICE..], &[0xB2u8; SLICE]);
+    assert_eq!(store_cum.stats().num_pinned_entries, 2);
+    assert_eq!(store_cum.stats().pinned_hits, 1);
+    assert_eq!(store_cum.stats().disk_reads, 3);
+
+    batch_out.fill(0);
+    store_cum.read_cpu_ranges(&mut batch_out, &ranges).unwrap();
+    assert_eq!(store_cum.stats().pinned_hits, 3);
+    assert_eq!(store_cum.stats().disk_reads, 3);
 }

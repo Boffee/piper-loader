@@ -26,7 +26,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
         .unwrap();
 
     // Small target grows only up to unique weights' bytes (deduping repeated IDs).
-    store.reserve_pinned_for(&[w1, w1, w2], true);
+    store.reserve_pinned_for(&[w1, w1, w2]);
     assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
     assert_eq!(gpu.stats().registered_regions, 2);
 
@@ -36,7 +36,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
     assert_eq!(gpu.stats().registered_regions, 0);
 
     // Oversized weight allocates a single contiguous slab large enough to hold it.
-    store.reserve_pinned_for(&[w_big], true);
+    store.reserve_pinned_for(&[w_big]);
     assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
     assert_eq!(gpu.stats().registered_regions, 1);
     store.clear_idle().unwrap();
@@ -44,7 +44,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
 
     // Best-effort under register_host failure: stops cleanly with 0 leaked regions.
     gpu.set_fail_host_register(true);
-    store.reserve_pinned_for(&[w1, w2, w_big], true);
+    store.reserve_pinned_for(&[w1, w2, w_big]);
     assert_eq!(store.stats().pinned_reserved_bytes, 0);
     assert_eq!(gpu.stats().registered_regions, 0);
     gpu.set_fail_host_register(false);
@@ -57,7 +57,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
                 .unwrap()
         })
         .collect();
-    store.reserve_pinned_for(&extra, true);
+    store.reserve_pinned_for(&extra);
     assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 }
 
@@ -98,7 +98,7 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
         assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
 
         // Model A is active (freq=1); Model B reserving 2*SZ must grow to 4*SZ!
-        store.reserve_pinned_for(&[b0, b1], true);
+        store.reserve_pinned_for(&[b0, b1]);
         assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 
         // Both B weights now admit via Host-Node callback without touching active A.
@@ -145,7 +145,7 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
         let w1 = store
             .register_entry(EntryBacking::Memory(Arc::new(vec![0xA2; 2 * SZ])))
             .unwrap();
-        store.reserve_pinned_for(&[w0, w1], true);
+        store.reserve_pinned_for(&[w0, w1]);
         let mut buf = vec![0u8; 4 * SZ];
         store
             .read_cpu_ranges(
@@ -190,13 +190,13 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                     .unwrap()
             })
             .collect();
-        store.reserve_pinned_for(&smalls, true);
+        store.reserve_pinned_for(&smalls);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
 
         let w_big = store
             .register_entry(EntryBacking::Memory(Arc::new(vec![0xEE; 3 * SZ])))
             .unwrap();
-        store.reserve_pinned_for(&[w_big], true);
+        store.reserve_pinned_for(&[w_big]);
         let mut buf = vec![0u8; 3 * SZ];
         store
             .read_cpu_ranges(
@@ -246,7 +246,7 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
         assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 
         let w8 = mk(0x77, 2 * SZ);
-        store.reserve_pinned_for(&[w8], true);
+        store.reserve_pinned_for(&[w8]);
         assert_eq!(store.stats().pinned_reserved_bytes, 6 * SZ);
 
         let mut buf = vec![0u8; 2 * SZ];
@@ -318,12 +318,12 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
         let smalls = [mk(&store, 1, SZ), mk(&store, 2, SZ), mk(&store, 3, SZ)];
         let big = mk(&store, 0xAB, 3 * SZ);
 
-        store.reserve_pinned_for(&smalls, true);
+        store.reserve_pinned_for(&smalls);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(gpu.stats().host_register_calls, 3);
         assert_eq!(gpu.stats().host_unregister_calls, 0);
 
-        store.reserve_pinned_for(&[big], true);
+        store.reserve_pinned_for(&[big]);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(gpu.stats().host_unregister_calls, 3);
         assert_eq!(gpu.stats().host_register_calls, 4);
@@ -355,10 +355,10 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
         let big = mk(&store, 0xCD, 3 * SZ);
         let extra = mk(&store, 0x88, SZ);
 
-        store.reserve_pinned_for(&smalls, true);
+        store.reserve_pinned_for(&smalls);
         assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
 
-        store.reserve_pinned_for(&[big, extra], true);
+        store.reserve_pinned_for(&[big, extra]);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(gpu.stats().host_unregister_calls, 2);
         assert_eq!(gpu.stats().host_register_calls, 3);
@@ -409,7 +409,7 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
 
         // Unload Model A (cool without explicit synchronize_ticket) and reserve Model B.
         store.cool_entries(&model_a);
-        store.reserve_pinned_for(&[model_b], true);
+        store.reserve_pinned_for(&[model_b]);
         let st = store.stats();
         assert_eq!(st.pinned_reserved_bytes, 3 * SZ);
         assert_eq!(st.num_pinned_entries, 0);
@@ -442,10 +442,10 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         let big = mk(&store, 0x99, 3 * SZ);
         let mut one = vec![0u8; SZ];
         transfer_into(&store, active, &mut one, s, None).unwrap();
-        store.reserve_pinned_for(&unused, true);
+        store.reserve_pinned_for(&unused);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
 
-        store.reserve_pinned_for(&[big], true);
+        store.reserve_pinned_for(&[big]);
         assert_eq!(gpu.stats().host_unregister_calls, 0);
         assert_eq!(store.stats().num_pinned_entries, 1);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
@@ -461,15 +461,15 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         let mut one = vec![0u8; SZ];
         gpu.set_auto_ready(false);
         let t = transfer_into(&store, a, &mut one, s, None).unwrap();
-        store.reserve_pinned_for(&unused, true);
+        store.reserve_pinned_for(&unused);
         store.cool_entries(&[a]);
 
-        store.reserve_pinned_for(&[big], true);
+        store.reserve_pinned_for(&[big]);
         assert_eq!(gpu.stats().host_unregister_calls, 0);
         assert_eq!(store.stats().num_pinned_entries, 1);
 
         store.synchronize_ticket(t, None).unwrap();
-        store.reserve_pinned_for(&[big], true);
+        store.reserve_pinned_for(&[big]);
         assert_eq!(gpu.stats().host_unregister_calls, 3);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(store.stats().num_pinned_entries, 0);
@@ -606,7 +606,7 @@ fn reserve_pinned_does_not_thrash_smaller_slab_when_target_still_cannot_fit() {
     let w8 = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![0xCC; 2 * K])))
         .unwrap();
-    store.reserve_pinned_for(&[w16, w12, w8], true);
+    store.reserve_pinned_for(&[w16, w12, w8]);
 
     assert_eq!(
         store.stats().num_pinned_entries,

@@ -344,10 +344,6 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
             store.transfer_batch_to_gpu(&[], &[], StreamHandle(1), Some(-1)),
             Err(LoaderError::InvalidArgument(_))
         ));
-        assert!(matches!(
-            store.try_transfer_pinned_batch_to_gpu(&[], &[], StreamHandle(1), Some(-1), None),
-            Err(LoaderError::InvalidArgument(_))
-        ));
     }
 
     // Per-device ring cache reuses the exact same ring per device, resolves `None` to active device,

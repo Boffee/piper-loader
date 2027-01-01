@@ -171,49 +171,16 @@ impl PyHostStore {
         result.map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
-    fn try_transfer_pinned_batch_to_gpu(
-        &self,
-        py: Python<'_>,
-        entry_ids: Vec<u64>,
-        destination_gpu_pointers: Vec<usize>,
-        stream: usize,
-        device_id: Option<i32>,
-    ) -> PyResult<Option<u64>> {
-        let host = Arc::clone(&self.inner);
-        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        let (result, sync_failed) = py.detach(move || {
-            let sync_failed = AtomicBool::new(false);
-            // SAFETY: Python caller passes live destination GPU allocations of sufficient size
-            // for each entry in `ids` and a valid stream handle belonging to `device_id`.
-            let res = unsafe {
-                host.try_transfer_pinned_batch_to_gpu(
-                    &ids,
-                    &destination_gpu_pointers,
-                    StreamHandle(stream),
-                    device_id,
-                    Some(&sync_failed),
-                )
-            };
-            (res, sync_failed.load(Ordering::Acquire))
-        });
-        if sync_failed {
-            std::mem::forget(Arc::clone(&self.inner));
-        }
-        result.map_err(to_python_error)
-    }
-
     fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
         let host = self.inner.clone();
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
         py.detach(move || host.cool_entries(&ids));
     }
 
-    #[pyo3(signature = (entry_ids, reset_limit=true))]
-    fn reserve_pinned_for(&self, py: Python<'_>, entry_ids: Vec<u64>, reset_limit: bool) {
+    fn reserve_pinned_for(&self, py: Python<'_>, entry_ids: Vec<u64>) {
         let host = self.inner.clone();
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        py.detach(move || host.reserve_pinned_for(&ids, reset_limit));
+        py.detach(move || host.reserve_pinned_for(&ids));
     }
 
     fn get_entry_bytes(&self, entry_id: u64) -> PyResult<usize> {
