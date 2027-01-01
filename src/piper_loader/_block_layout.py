@@ -50,7 +50,7 @@ class BlockBuffer:
     active_tensors: list[torch.Tensor]
     raw_slab: torch.Tensor | None = None
     raw_spans: tuple[tuple[int, int], ...] = ()
-    resident: tuple[int, int] | None = None
+    current_key: tuple[int, int] | None = None
     in_use: bool = False
     last_use: int = 0
     has_reader: bool = False
@@ -197,7 +197,7 @@ def pick_idle_buffer(
     for buffer in buffers:
         if buffer.in_use or id(buffer) in exclude:
             continue
-        if buffer.resident is None:
+        if buffer.current_key is None:
             return buffer
         if best_lru is None or buffer.last_use < best_lru.last_use:
             best_lru = buffer
@@ -240,12 +240,16 @@ def build_stage_batch(
 
 
 def collect_block_entry_ids(block: BlockSpec, plan: AdapterPlan) -> list[int]:
-    """Return deduplicated base + adapter `HostStore` entry IDs for `block` under `plan`."""
-    entry_ids = list(block.flat_entry_ids)
-    if plan.per_parameter:
-        adapter_ids = plan.collect_entry_ids([weight.full_name for weight in block.weights])
-        if adapter_ids:
-            entry_ids.extend(adapter_ids)
+    """Return deduplicated active base + adapter `HostStore` entry IDs for `block` under `plan`."""
+    if not plan.per_parameter:
+        return list(dict.fromkeys(block.flat_entry_ids))
+    entry_ids: list[int] = []
+    for weight in block.weights:
+        parameter_plan = plan.per_parameter.get(weight.full_name)
+        if parameter_plan is None or parameter_plan.value is None:
+            entry_ids.extend(weight.entry_ids)
+        if parameter_plan is not None:
+            entry_ids.extend(plan.collect_entry_ids((weight.full_name,)))
     return list(dict.fromkeys(entry_ids))
 
 

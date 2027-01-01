@@ -273,14 +273,12 @@ class ModelLoader[M: nn.Module = nn.Module]:
         """Update Step-1 strided host tier groups and pre-grow pinned chunks for offloaded weights."""
         if self.device.type == "meta":
             return
-        block_groups, prefetch_bytes = self._blocks.collect_offloaded_entry_groups(
-            self._adapter_plan
-        )
+        block_groups = self._blocks.collect_offloaded_entry_groups(self._adapter_plan)
         slice_groups = [
             g for loader in self._slice_loaders for g in loader.collect_offloaded_entry_groups()
         ]
         tier_groups = [*block_groups, *slice_groups]
-        self._guard.set_tier_groups(tier_groups, prefetch_bytes, len(block_groups))
+        self._guard.set_tier_groups(tier_groups, len(block_groups))
         entry_ids = [entry_id for group in tier_groups for entry_id in group]
         if entry_ids:
             self.store._reserve_pinned_for(entry_ids)

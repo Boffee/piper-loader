@@ -137,7 +137,7 @@ impl PyHostStore {
             .map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None, pinned_only = false))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
@@ -145,7 +145,8 @@ impl PyHostStore {
         destination_gpu_pointers: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
-    ) -> PyResult<u64> {
+        pinned_only: bool,
+    ) -> PyResult<Option<u64>> {
         let host = Arc::clone(&self.inner);
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
         let (result, sync_failed) = py.detach(move || {
@@ -159,6 +160,7 @@ impl PyHostStore {
                     StreamHandle(stream),
                     device_id,
                     Some(&sync_failed),
+                    pinned_only,
                 )
             };
             (res, sync_failed.load(Ordering::Acquire))
@@ -169,6 +171,12 @@ impl PyHostStore {
             std::mem::forget(Arc::clone(&self.inner));
         }
         result.map_err(to_python_error)
+    }
+
+    fn is_all_pinned(&self, py: Python<'_>, entry_ids: Vec<u64>) -> bool {
+        let host = Arc::clone(&self.inner);
+        let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
+        py.detach(move || host.is_all_pinned(&ids))
     }
 
     fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {

@@ -91,7 +91,7 @@ pub(super) struct RegisteredEntry {
     pub(super) backing: EntryBacking,
     pub(super) packed_full_tight_cover: bool,
     pub(super) initial_tier: InitialTier,
-    pub(super) ephemeral_disk: bool,
+    pub(super) is_prefetch_disk: bool,
     pub(super) frequency: u8,
 }
 
@@ -114,7 +114,7 @@ impl RegisteredEntry {
             backing,
             packed_full_tight_cover,
             initial_tier: InitialTier::Pinned,
-            ephemeral_disk: false,
+            is_prefetch_disk: false,
             frequency: 0,
         })
     }

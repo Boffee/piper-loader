@@ -191,6 +191,7 @@ fn transfer_batch_reports_sync_failure_and_leaks_active_buffers() {
             StreamHandle(5),
             Some(0),
             Some(&sync_failed),
+            false,
         )
     };
     assert!(matches!(res, Err(LoaderError::Gpu(_))));
@@ -235,6 +236,7 @@ fn transfer_batch_reports_sync_failure_and_leaks_active_buffers() {
             StreamHandle(6),
             Some(0),
             Some(&pinned_sync_failed),
+            false,
         )
     };
     assert!(matches!(pinned_res, Err(LoaderError::Gpu(_))));
@@ -282,6 +284,7 @@ fn transfer_batch_reports_sync_failure_and_leaks_active_buffers() {
                 StreamHandle(7),
                 Some(0),
                 Some(&unwind_sync_failed),
+                false,
             )
         }
     }));

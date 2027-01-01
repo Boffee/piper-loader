@@ -23,7 +23,7 @@ from ._block_layout import (
     unwrap_module,
 )
 from ._block_stream import BlockStreamer
-from ._packing import ParameterTarget, align_up, run_best_effort, set_targets
+from ._packing import ParameterTarget, run_best_effort, set_targets
 from ._quantized import (
     build_meta_active_for_spec,
     compute_tensor_storage_bytes,
@@ -550,26 +550,14 @@ class BlockLoader:
             entry_ids.extend(block.flat_entry_ids)
         return entry_ids
 
-    def collect_offloaded_entry_groups(self, plan: AdapterPlan) -> tuple[list[list[int]], int]:
-        """Return per-block entry ID groups for streamed overflow blocks and max aligned bytes."""
+    def collect_offloaded_entry_groups(self, plan: AdapterPlan) -> list[list[int]]:
+        """Return per-block active entry ID groups for streamed overflow blocks."""
         overflow = self._offload_blocks[self._num_resident :]
-        if not overflow:
-            self.streamer.set_host_prefetch_max_bytes(0)
-            return [], 0
-        groups: list[list[int]] = []
-        max_block_bytes = 0
-        for block in overflow:
-            unique_ids = collect_block_entry_ids(block, plan)
-            if unique_ids:
-                groups.append(unique_ids)
-                block_host_bytes = sum(
-                    align_up(entry_bytes, 4096)
-                    for entry_id in unique_ids
-                    if (entry_bytes := self.store._get_entry_bytes(entry_id)) > 0
-                )
-                max_block_bytes = max(max_block_bytes, block_host_bytes)
-        self.streamer.set_host_prefetch_max_bytes(max_block_bytes)
-        return groups, max_block_bytes
+        return [
+            entry_ids
+            for block in overflow
+            if (entry_ids := collect_block_entry_ids(block, plan))
+        ]
 
     def unload(self) -> None:
         if not self._has_gpu_state():

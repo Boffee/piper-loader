@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict, overload
 
 class CheckpointError(RuntimeError): ...
 
@@ -87,13 +87,10 @@ class EntryGuard:
     def set_tier_groups(
         self,
         groups: Sequence[Sequence[int]],
-        prefetch_bytes: int = 0,
         num_prefetch_groups: int = 0,
     ) -> None: ...
     def clear_tier_groups(self) -> None: ...
-    def prefetch_entry_groups(
-        self, groups: Sequence[Sequence[int]], max_bytes: int
-    ) -> None: ...
+    def prefetch_entries(self, entry_ids: Sequence[int]) -> None: ...
     def clear_prefetch(self) -> None: ...
     def track_entries(self, entry_ids: Sequence[int]) -> None: ...
     def unregister_entries(self, entry_ids: Sequence[int]) -> None: ...
@@ -159,13 +156,25 @@ class HostStore:
         destination_pointer: int,
         destination_bytes: int,
     ) -> None: ...
+    @overload
     def transfer_batch_to_gpu(
         self,
         entry_ids: Sequence[int],
         destination_gpu_pointers: Sequence[int],
         stream: int,
         device_id: int | None = None,
+        pinned_only: Literal[False] = False,
     ) -> int: ...
+    @overload
+    def transfer_batch_to_gpu(
+        self,
+        entry_ids: Sequence[int],
+        destination_gpu_pointers: Sequence[int],
+        stream: int,
+        device_id: int | None = None,
+        pinned_only: bool = ...,
+    ) -> int | None: ...
+    def is_all_pinned(self, entry_ids: Sequence[int]) -> bool: ...
     def cool_entries(self, entry_ids: Sequence[int]) -> None: ...
     def reserve_pinned_for(self, entry_ids: Sequence[int]) -> None: ...
     def synchronize_ticket(self, ticket: int, device_id: int | None = None) -> None: ...

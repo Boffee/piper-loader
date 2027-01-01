@@ -164,10 +164,10 @@ def test_model_loader_dit_streaming_resident_and_lora_hotswap(tmp_path: Path) ->
     assert loader.num_resident_blocks == 0
     assert loader.num_streamed_blocks == 4
 
-    torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
+    for _ in range(2):
+        torch.testing.assert_close(_run_model(shell, x, loader), base_out, rtol=1e-5, atol=1e-5)
     assert isinstance(loader.block_stats, BlockStats)
-    assert loader.block_stats.prefetches >= 3
-    assert loader.block_stats.hits >= 3
+    assert loader.block_stats.prefetches >= 3 and loader.block_stats.hits >= 3
 
     # Hot-swap LoRA in streaming mode -> updates resident head + invalidates streamed blocks!
     loader.set_adapters([adapter], [strengths])

@@ -13,31 +13,39 @@ use crate::host_store::EntryId;
 use crate::host_store::entry::InitialTier;
 
 impl RamCache {
-    pub(in crate::host_store) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
+    #[cfg(test)]
+    pub(in crate::host_store) fn is_all_in_ram(&self, ids: &[EntryId]) -> bool {
         ids.iter().all(|id| {
             self.cached.contains_key(id) || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
         })
     }
 
-    pub(in crate::host_store) fn is_all_persistently_cached(&self, ids: &[EntryId]) -> bool {
+    #[cfg(test)]
+    pub(in crate::host_store) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
         ids.iter().all(|id| {
-            self.cached.get(id).is_some_and(|entry| !entry.ephemeral)
+            self.cached.get(id).is_some_and(|entry| !entry.is_prefetch)
                 || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
         })
     }
 
-    pub(in crate::host_store) fn collect_ephemeral_leases_outside(
+    pub(in crate::host_store) fn is_all_pinned(&self, ids: &[EntryId]) -> bool {
+        ids.iter().all(|id| {
+            self.is_pinned_cached(*id) || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
+        })
+    }
+
+    pub(super) fn collect_prefetch_leases_outside(
         &mut self,
         window_ids: &[EntryId],
         device_id: Option<i32>,
     ) -> Vec<super::super::transfer_guard::TicketLease> {
         debug_assert!(
             window_ids.is_sorted(),
-            "collect_ephemeral_leases_outside requires sorted window_ids"
+            "collect_prefetch_leases_outside requires sorted window_ids"
         );
         let mut leases = Vec::new();
         for (&id, entry) in &mut self.cached {
-            if !entry.ephemeral || contains_sorted(window_ids, id) {
+            if !entry.is_prefetch || contains_sorted(window_ids, id) {
                 continue;
             }
             entry.in_flight.retain(|lease| !lease.is_known_complete());
@@ -242,7 +250,7 @@ impl RamCache {
 
     #[inline]
     fn get_admission_tier(&self, id: EntryId, incoming_frequency: u8) -> InitialTier {
-        if self.registry.get(&id).is_some_and(|r| r.ephemeral_disk) {
+        if self.registry.get(&id).is_some_and(|r| r.is_prefetch_disk) {
             return InitialTier::Disk;
         }
         if incoming_frequency <= 1 {
@@ -291,7 +299,7 @@ impl RamCache {
             let policy = EvictionPolicy {
                 incoming_frequency,
                 allow_zero_tie: false,
-                ephemeral_only: false,
+                prefetch_only: false,
                 allow_new_chunk,
                 gpu_api_allowed,
                 exclude: &[],
@@ -448,7 +456,7 @@ impl RamCache {
         let policy = EvictionPolicy {
             incoming_frequency,
             allow_zero_tie: false,
-            ephemeral_only: false,
+            prefetch_only: false,
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
             exclude,
@@ -512,7 +520,7 @@ impl RamCache {
             let policy = EvictionPolicy {
                 incoming_frequency: victim_frequency,
                 allow_zero_tie: victim_frequency == 0,
-                ephemeral_only: false,
+                prefetch_only: false,
                 allow_new_chunk: true,
                 gpu_api_allowed,
                 exclude,
@@ -550,7 +558,7 @@ impl RamCache {
         let pin_policy = EvictionPolicy {
             incoming_frequency,
             allow_zero_tie: false,
-            ephemeral_only: false,
+            prefetch_only: false,
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
             exclude,
@@ -660,10 +668,10 @@ impl RamCache {
     /// Reserve an unpublished, 4 KiB-aligned span in existing pinned chunks or pageable RAM
     /// for a GPU-API-free background prefetch worker (`Prefetcher`).
     ///
-    /// First attempts persistent admission (honoring `InitialTier` and active frequency gating);
-    /// when `id` is `Disk`-tier or persistent tiers are full, falls back to an `ephemeral`
-    /// (`cached_frequency == 0`) span that can only recycle idle `ephemeral` entries outside
-    /// `exclude`, never evicting active or unconsumed persistent RAM blocks.
+    /// First attempts normal cache admission (honoring `InitialTier` and active frequency gating);
+    /// when `id` is `Disk`-tier or cache tiers are full, falls back to a disposable prefetch
+    /// (`is_prefetch = true`, `cached_frequency == 0`) span that can only recycle idle prefetch
+    /// entries outside `exclude`, never evicting cached RAM entries.
     pub(in crate::host_store) fn reserve_prefetch_span(
         &mut self,
         id: EntryId,
@@ -688,13 +696,13 @@ impl RamCache {
 
         let incoming_frequency = self.get_frequency(id).max(1);
         let step1_tier = self.get_admission_tier(id, incoming_frequency);
-        let persistent = if step1_tier == InitialTier::Disk {
+        let cached_alloc = if step1_tier == InitialTier::Disk {
             None
         } else {
             let policy = EvictionPolicy {
                 incoming_frequency,
                 allow_zero_tie: false,
-                ephemeral_only: false,
+                prefetch_only: false,
                 allow_new_chunk: false,
                 gpu_api_allowed: false,
                 exclude,
@@ -702,13 +710,13 @@ impl RamCache {
             self.allocate_worker_span(nbytes, step1_tier != InitialTier::Pageable, policy)?
                 .map(|(tier, span)| (tier, span, false))
         };
-        let allocated = match persistent {
+        let allocated = match cached_alloc {
             Some(found) => Some(found),
             None => {
                 let policy = EvictionPolicy {
                     incoming_frequency: 0,
                     allow_zero_tie: true,
-                    ephemeral_only: true,
+                    prefetch_only: true,
                     allow_new_chunk: false,
                     gpu_api_allowed: false,
                     exclude,
@@ -718,7 +726,7 @@ impl RamCache {
             }
         };
 
-        let Some((tier, span, ephemeral)) = allocated else {
+        let Some((tier, span, is_prefetch)) = allocated else {
             return Ok(None);
         };
         let destination = self.get_tier_mut(tier).arena.get_mut_pointer(span);
@@ -728,7 +736,7 @@ impl RamCache {
             tier,
             span,
             nbytes,
-            ephemeral,
+            is_prefetch,
             destination,
             registered,
         }))
@@ -763,7 +771,7 @@ impl RamCache {
             reservation.tier,
             reservation.span,
             reservation.nbytes,
-            reservation.ephemeral,
+            reservation.is_prefetch,
         );
         if count_disk_read {
             self.disk_reads += 1;

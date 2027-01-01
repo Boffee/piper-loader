@@ -101,19 +101,25 @@ impl HostStore {
         device_id: Option<i32>,
     ) -> Result<u64> {
         // SAFETY: Preconditions forwarded directly from caller.
-        unsafe {
+        let ticket = unsafe {
             self.transfer_batch_to_gpu_checked(
                 entry_ids,
                 destination_gpu_pointers,
                 stream,
                 device_id,
                 None,
-            )
-        }
+                false,
+            )?
+        };
+        Ok(ticket.unwrap_or(0))
     }
 
     /// Same as [`Self::transfer_batch_to_gpu`], additionally reporting fallback stream-sync
     /// failures through `synchronize_failed` so callers can retain `HostStore` alive.
+    ///
+    /// When `pinned_only` is `true`, skips `Prefetcher::wait_for_in_flight` and returns `Ok(None)`
+    /// without touching stats, issuing I/O, or syncing streams if any non-empty entry is cold,
+    /// in-flight, or pageable.
     ///
     /// # Safety
     /// Same preconditions as [`Self::transfer_batch_to_gpu`].
@@ -124,7 +130,8 @@ impl HostStore {
         stream: StreamHandle,
         device_id: Option<i32>,
         synchronize_failed: Option<&AtomicBool>,
-    ) -> Result<u64> {
+        pinned_only: bool,
+    ) -> Result<Option<u64>> {
         if entry_ids.len() != destination_gpu_pointers.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "transfer_batch_to_gpu length mismatch: {} entries vs {} destination_gpu_pointers",
@@ -134,28 +141,37 @@ impl HostStore {
         }
         let device = self.resolve_device_id(device_id)?;
         if entry_ids.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        self.prefetcher.wait_for_in_flight(entry_ids);
+        if !pinned_only {
+            self.prefetcher.wait_for_in_flight(entry_ids);
+        }
         let resolved = self.resolve_batch_targets(entry_ids, destination_gpu_pointers)?;
-        if matches!(resolved, ResolvedBatch::Empty) {
-            return Ok(0);
-        }
-        let ticket_ring = self.get_ticket_ring(Some(device))?;
-        let context =
-            TransferContext::with_synchronize_failed(stream, &ticket_ring, synchronize_failed);
         match resolved {
-            ResolvedBatch::Empty => unreachable!(),
+            ResolvedBatch::Empty => Ok(Some(0)),
+            ResolvedBatch::Targets(_) if pinned_only => Ok(None),
             ResolvedBatch::AllPinned(copies, leases) => {
+                let ticket_ring = self.get_ticket_ring(Some(device))?;
+                let context = TransferContext::with_synchronize_failed(
+                    stream,
+                    &ticket_ring,
+                    synchronize_failed,
+                );
                 // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
                 // live `EntryReadLease` in `leases`.
-                unsafe { self.submit_pinned_h2d_batch(&copies, leases, context) }
+                unsafe { self.submit_pinned_h2d_batch(&copies, leases, context) }.map(Some)
             }
             ResolvedBatch::Targets(targets) => {
+                let ticket_ring = self.get_ticket_ring(Some(device))?;
+                let context = TransferContext::with_synchronize_failed(
+                    stream,
+                    &ticket_ring,
+                    synchronize_failed,
+                );
                 let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
                 // SAFETY: Every `GpuTarget` in `targets` passed `validate_gpu_range` and targets
                 // caller's live writable GPU allocation on `device`.
-                unsafe { self.run_gpu_targets(&targets, context) }
+                unsafe { self.run_gpu_targets(&targets, context) }.map(Some)
             }
         }
     }

@@ -7,6 +7,7 @@ import math
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal, overload
 
 import torch
 
@@ -283,6 +284,7 @@ class HostStore:
             )
         return device_id
 
+    @overload
     def _transfer_batch_to_gpu(
         self,
         entry_ids: Sequence[int],
@@ -290,21 +292,44 @@ class HostStore:
         *,
         stream: int,
         device: torch.device | str | int | None = None,
-    ) -> int:
+        pinned_only: Literal[False] = False,
+    ) -> int: ...
+
+    @overload
+    def _transfer_batch_to_gpu(
+        self,
+        entry_ids: Sequence[int],
+        destination_gpu_pointers: Sequence[int],
+        *,
+        stream: int,
+        device: torch.device | str | int | None = None,
+        pinned_only: bool = ...,
+    ) -> int | None: ...
+
+    def _transfer_batch_to_gpu(
+        self,
+        entry_ids: Sequence[int],
+        destination_gpu_pointers: Sequence[int],
+        *,
+        stream: int,
+        device: torch.device | str | int | None = None,
+        pinned_only: bool = False,
+    ) -> int | None:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
             entry_ids,
             destination_gpu_pointers,
             stream,
             device_id,
+            pinned_only,
         )
+
+    def _is_all_pinned(self, entry_ids: Sequence[int]) -> bool:
+        return self._raw.is_all_pinned(entry_ids)
 
     def _cool_entries(self, entry_ids: Sequence[int]) -> None:
         if entry_ids:
             self._raw.cool_entries(entry_ids)
-
-    def _get_entry_bytes(self, entry_id: int) -> int:
-        return self._raw.get_entry_bytes(entry_id)
 
     def _reserve_pinned_for(self, entry_ids: Sequence[int]) -> None:
         if entry_ids:
