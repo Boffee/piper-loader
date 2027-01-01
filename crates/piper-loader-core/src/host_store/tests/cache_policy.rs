@@ -883,3 +883,245 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
     assert_eq!(store.stats().num_pageable_entries, 2);
     store.clear_tier_groups(owner);
 }
+
+#[test]
+fn set_tier_groups_reclaims_cooled_resident_entries_when_pinned_oversubscribed() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    // Reproduce #142: pinned budget fits all offloaded entries (`spills_pinned == false`),
+    // yet cooled VRAM-resident entries already occupy > 90% of pinned RAM so
+    // `pinned_used + uncached_offloaded > max_pinned_bytes`.
+    let num_resident = if cfg!(miri) { 6 } else { 64 };
+    let num_offloaded = if cfg!(miri) { 4 } else { 40 };
+    let max_pinned = (num_resident + 2) * SZ;
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: max_pinned,
+            max_pageable_bytes: max_pinned,
+            chunk_bytes: max_pinned,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let mk = |byte: u8| {
+        store
+            .register_entry(EntryBacking::Memory(Arc::new(vec![byte; SZ])))
+            .unwrap()
+    };
+    let resident_ids: Vec<EntryId> = (0..num_resident).map(|i| mk(i as u8)).collect();
+    let offloaded_ids: Vec<EntryId> = (0..num_offloaded)
+        .map(|i| mk(0x80u8.wrapping_add(i as u8)))
+        .collect();
+
+    let s = StreamHandle(1);
+    let mut dst = vec![0u8; SZ];
+    for &id in &resident_ids {
+        transfer_into(&store, id, &mut dst, s, None).unwrap();
+    }
+    store.cool_entries(&resident_ids);
+    assert_eq!(store.stats().num_pinned_entries, num_resident);
+    let reserved_before = store.stats().pinned_reserved_bytes;
+
+    // `offloaded` fits in `max_pinned` (`spills_pinned == false`), yet `resident + offloaded`
+    // exceeds `max_pinned`: `set_tier_groups` must reclaim cooled non-target pinned entries
+    // immediately while keeping pre-allocated pinned chunks warm.
+    let owner = store.allocate_tier_group_id();
+    store.set_tier_groups(owner, offloaded_ids.iter().map(|&id| vec![id]).collect());
+    assert_eq!(
+        store.stats().num_pinned_entries,
+        0,
+        "cooled VRAM-resident entries must be reclaimed when resident + offloaded exceeds pinned budget"
+    );
+    assert_eq!(
+        store.stats().pinned_reserved_bytes,
+        reserved_before,
+        "empty pinned chunks should stay reserved for offloaded admission"
+    );
+
+    // Step 1 worker reads admit all offloaded entries directly into Pinned with 0 demotions!
+    for &id in &offloaded_ids {
+        store
+            .read_cpu_ranges(
+                &mut dst,
+                &[CpuReadRange {
+                    id,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: SZ,
+                }],
+            )
+            .unwrap();
+    }
+    let st = store.stats();
+    assert_eq!(st.num_pinned_entries, num_offloaded);
+    assert_eq!(st.demotions, 0);
+
+    // Reloading the same model cools offloaded entries, then re-applies the same tier groups:
+    // cooled entries ALREADY in `claimed_pinned` must stay warm in Pinned (0 re-eviction!).
+    store.cool_entries(&offloaded_ids);
+    store.set_tier_groups(owner, offloaded_ids.iter().map(|&id| vec![id]).collect());
+    assert_eq!(
+        store.stats().num_pinned_entries,
+        num_offloaded,
+        "reloading the same offloaded tier groups must keep already-cached pinned entries warm"
+    );
+    store.clear_tier_groups(owner);
+}
+
+#[cfg_attr(miri, ignore = "wall-clock latency stress benchmark for Issue #142")]
+#[test]
+fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second() {
+    use std::time::Instant;
+
+    const PAGE: usize = 4096;
+    // 1. Fragmented single chunk: 1,536 cooled 4 KiB entries (6 MiB) in one chunk;
+    //    admit a batch of 32 x 128 KiB entries with 256 excluded siblings so `plan_evictions`
+    //    must coalesce 32 adjacent 4 KiB victims per admission across a heavily fragmented chunk.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let num_small = 1536usize;
+    let max_pinned = num_small * PAGE;
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: max_pinned,
+            max_pageable_bytes: max_pinned,
+            chunk_bytes: max_pinned,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let payload_4k = Arc::new(vec![0x11u8; PAGE]);
+    let small_ids: Vec<EntryId> = (0..num_small)
+        .map(|_| {
+            store
+                .register_entry(EntryBacking::Memory(Arc::clone(&payload_4k)))
+                .unwrap()
+        })
+        .collect();
+    store.reserve_pinned_for(&small_ids, true);
+    let mut scratch_4k = vec![0u8; PAGE];
+    for &id in &small_ids {
+        store
+            .read_cpu_ranges(
+                &mut scratch_4k,
+                &[CpuReadRange {
+                    id,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: PAGE,
+                }],
+            )
+            .unwrap();
+    }
+    store.cool_entries(&small_ids);
+    assert_eq!(store.stats().num_pinned_entries, num_small);
+
+    let payload_128k = Arc::new(vec![0x22u8; 32 * PAGE]);
+    let big_ids: Vec<EntryId> = (0..32)
+        .map(|_| {
+            store
+                .register_entry(EntryBacking::Memory(Arc::clone(&payload_128k)))
+                .unwrap()
+        })
+        .collect();
+    // Mix 32 big entries + 224 extra excluded entries into one worker batch (256-entry exclude).
+    let mut ranges = Vec::with_capacity(256);
+    let mut batch_buf = vec![0u8; 32 * 32 * PAGE + 224 * PAGE];
+    let mut offset = 0usize;
+    for &id in &big_ids {
+        ranges.push(CpuReadRange {
+            id,
+            source_offset: 0,
+            destination_offset: offset,
+            size_bytes: 32 * PAGE,
+        });
+        offset += 32 * PAGE;
+    }
+    // Keep 224 non-adjacent small entries in the batch exclude set so eviction must skip them!
+    for idx in 0..224 {
+        let id = small_ids[idx * 6];
+        ranges.push(CpuReadRange {
+            id,
+            source_offset: 0,
+            destination_offset: offset,
+            size_bytes: PAGE,
+        });
+        offset += PAGE;
+    }
+
+    let t0 = Instant::now();
+    store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
+    let fragmented_elapsed = t0.elapsed();
+
+    // 2. Steady-state full active tier: 8,000 active `freq=1` entries filling Pinned,
+    //    followed by 10 batches of 128 new `freq=1` entries (all must reject Pinned in O(1)!).
+    let gpu2 = Arc::new(FakeGpuRuntime::new());
+    let num_active = 8000usize;
+    let store2 = HostStore::new(
+        gpu2,
+        HostStoreConfig {
+            max_pinned_bytes: num_active * PAGE,
+            max_pageable_bytes: 0,
+            chunk_bytes: num_active * PAGE,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let active_ids: Vec<EntryId> = (0..num_active)
+        .map(|_| {
+            store2
+                .register_entry(EntryBacking::Memory(Arc::clone(&payload_4k)))
+                .unwrap()
+        })
+        .collect();
+    store2.reserve_pinned_for(&active_ids, true);
+    for &id in &active_ids {
+        store2
+            .read_cpu_ranges(
+                &mut scratch_4k,
+                &[CpuReadRange {
+                    id,
+                    source_offset: 0,
+                    destination_offset: 0,
+                    size_bytes: PAGE,
+                }],
+            )
+            .unwrap();
+    }
+    let cold_ids: Vec<EntryId> = (0..1280)
+        .map(|_| {
+            store2
+                .register_entry(EntryBacking::Memory(Arc::clone(&payload_4k)))
+                .unwrap()
+        })
+        .collect();
+    let mut cold_buf = vec![0u8; 128 * PAGE];
+    let t1 = Instant::now();
+    for chunk in cold_ids.chunks(128) {
+        let cold_ranges: Vec<CpuReadRange> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| CpuReadRange {
+                id,
+                source_offset: 0,
+                destination_offset: i * PAGE,
+                size_bytes: PAGE,
+            })
+            .collect();
+        store2.read_cpu_ranges(&mut cold_buf, &cold_ranges).unwrap();
+    }
+    let active_reject_elapsed = t1.elapsed();
+
+    eprintln!(
+        "Issue #142 bench: fragmented_evict={fragmented_elapsed:?}, active_reject={active_reject_elapsed:?}"
+    );
+    assert!(
+        fragmented_elapsed.as_millis() < 200,
+        "fragmented variable-size eviction took {fragmented_elapsed:?} (expected < 200ms)"
+    );
+    assert!(
+        active_reject_elapsed.as_millis() < 200,
+        "active-tier rejection took {active_reject_elapsed:?} (expected < 200ms)"
+    );
+}

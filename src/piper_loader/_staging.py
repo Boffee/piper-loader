@@ -469,15 +469,6 @@ class MailboxHandle:
             try:
                 if ring.stager is not None:
                     ring.stager.drain()
-                mailbox = ring.mailbox
-                if (
-                    mailbox is not None
-                    and type(mailbox.status) is torch.Tensor
-                    and mailbox.status.device.type == "cuda"
-                ):
-                    status = int(mailbox.status.item())
-                    if status != 0:
-                        raise RuntimeError(f"HostMailbox is poisoned on GPU (status={status}).")
             except BaseException as error:
                 if first_error is None:
                     first_error = error

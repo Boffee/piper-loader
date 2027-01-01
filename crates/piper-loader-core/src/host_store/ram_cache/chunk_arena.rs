@@ -1,8 +1,6 @@
 //! Layer 1: Page-aligned chunked allocator backing `HostStore`'s pinned
 //! and pageable host RAM arenas.
 
-use std::collections::HashMap;
-
 use super::ChunkRegion;
 use crate::error::Result;
 use crate::host_memory::{
@@ -24,6 +22,14 @@ pub(super) struct ChunkSpan {
 }
 
 impl ChunkSpan {
+    pub(super) const fn offset(self) -> usize {
+        self.offset
+    }
+
+    pub(super) const fn end(self) -> usize {
+        self.offset + self.allocated_bytes
+    }
+
     pub(super) const fn allocated_bytes(self) -> usize {
         self.allocated_bytes
     }
@@ -40,6 +46,7 @@ impl ChunkSpan {
 struct Chunk {
     region: ChunkRegion,
     free_list: Vec<(usize, usize)>, // sorted (offset, size_bytes)
+    max_free_run: usize,
     used_bytes: usize,
 }
 
@@ -49,11 +56,15 @@ impl Chunk {
         Self {
             region,
             free_list: vec![(0, capacity)],
+            max_free_run: capacity,
             used_bytes: 0,
         }
     }
 
     fn allocate(&mut self, aligned_bytes: usize) -> Option<usize> {
+        if self.max_free_run < aligned_bytes {
+            return None;
+        }
         for index in 0..self.free_list.len() {
             let (offset, available) = self.free_list[index];
             if available >= aligned_bytes {
@@ -61,6 +72,14 @@ impl Chunk {
                     self.free_list.remove(index);
                 } else {
                     self.free_list[index] = (offset + aligned_bytes, available - aligned_bytes);
+                }
+                if available == self.max_free_run {
+                    self.max_free_run = self
+                        .free_list
+                        .iter()
+                        .map(|&(_, size)| size)
+                        .max()
+                        .unwrap_or(0);
                 }
                 self.used_bytes += aligned_bytes;
                 return Some(offset);
@@ -71,7 +90,7 @@ impl Chunk {
 
     fn free(&mut self, offset: usize, aligned_bytes: usize) {
         self.used_bytes = self.used_bytes.saturating_sub(aligned_bytes);
-        let position = self
+        let mut position = self
             .free_list
             .partition_point(|&(free_offset, _)| free_offset < offset);
         self.free_list.insert(position, (offset, aligned_bytes));
@@ -89,48 +108,53 @@ impl Chunk {
             if offset0 + size0 == offset1 {
                 self.free_list[position - 1] = (offset0, size0 + size1);
                 self.free_list.remove(position);
+                position -= 1;
             }
         }
+        self.max_free_run = self.max_free_run.max(self.free_list[position].1);
     }
 
     fn has_free_run(&self, aligned_bytes: usize) -> bool {
-        self.free_list
-            .iter()
-            .any(|&(_, available)| available >= aligned_bytes)
+        self.max_free_run >= aligned_bytes
+    }
+
+    /// Return `(left_hole_start, right_hole_end)` for any existing `free_list` holes immediately
+    /// touching `[start, end)` in `O(log F)` without copying or sorting `free_list`.
+    fn find_adjacent_free_holes(&self, start: usize, end: usize) -> (Option<usize>, Option<usize>) {
+        let position = self
+            .free_list
+            .partition_point(|&(free_offset, _)| free_offset < start);
+        let left = position.checked_sub(1).and_then(|idx| {
+            let (hole_start, hole_size) = self.free_list[idx];
+            (hole_start + hole_size == start).then_some(hole_start)
+        });
+        let right = self
+            .free_list
+            .get(position)
+            .and_then(|&(hole_start, hole_size)| {
+                (hole_start == end).then_some(hole_start + hole_size)
+            });
+        (left, right)
     }
 
     /// Return coalesced contiguous free runs `[start, end)` after hypothetically releasing
-    /// `extra_spans` (all disjoint live spans in this chunk).
-    ///
-    /// When `stop_at_bytes` is `Some(need)`, stops merging as soon as a run reaches `>= need`
-    /// so eviction only claims the minimal complete spans forming the winning run.
+    /// disjoint live spans appended by `append_extra`.
     fn collect_coalesced_runs_after_freeing(
         &self,
-        extra_spans: &[ChunkSpan],
-        stop_at_bytes: Option<usize>,
+        append_extra: impl FnOnce(&mut Vec<(usize, usize)>),
     ) -> Vec<(usize, usize)> {
-        if extra_spans.is_empty() {
-            return self
-                .free_list
-                .iter()
-                .map(|&(offset, size_bytes)| (offset, offset + size_bytes))
-                .collect();
+        let mut runs: Vec<(usize, usize)> = self.free_list.clone();
+        let initial_len = runs.len();
+        append_extra(&mut runs);
+        if runs.len() == initial_len {
+            for (offset, size_bytes) in &mut runs {
+                *size_bytes += *offset;
+            }
+            return runs;
         }
-        let mut runs: Vec<(usize, usize)> =
-            Vec::with_capacity(self.free_list.len() + extra_spans.len());
-        runs.extend_from_slice(&self.free_list);
-        runs.extend(
-            extra_spans
-                .iter()
-                .map(|span| (span.offset, span.allocated_bytes)),
-        );
         runs.sort_unstable_by_key(|&(offset, _)| offset);
         let mut merged = Vec::with_capacity(runs.len());
         let (mut current_start, mut current_end) = (runs[0].0, runs[0].0 + runs[0].1);
-        if stop_at_bytes.is_some_and(|need| current_end - current_start >= need) {
-            merged.push((current_start, current_end));
-            return merged;
-        }
         for &(offset, size_bytes) in &runs[1..] {
             if offset <= current_end {
                 current_end = current_end.max(offset + size_bytes);
@@ -139,39 +163,9 @@ impl Chunk {
                 current_start = offset;
                 current_end = offset + size_bytes;
             }
-            if stop_at_bytes.is_some_and(|need| current_end - current_start >= need) {
-                merged.push((current_start, current_end));
-                return merged;
-            }
         }
         merged.push((current_start, current_end));
         merged
-    }
-
-    /// Exact check whether freeing `extra_spans` (all disjoint live spans in this chunk)
-    /// produces a contiguous coalesced free run `>= aligned_bytes`, returning the winning
-    /// `[start, end)` byte range so callers only evict spans contributing to that run.
-    fn fit_run_after_freeing(
-        &self,
-        aligned_bytes: usize,
-        extra_spans: &[ChunkSpan],
-    ) -> Option<(usize, usize)> {
-        if self.region.size_bytes() < aligned_bytes {
-            return None;
-        }
-        if let Some(&(offset, size_bytes)) = self
-            .free_list
-            .iter()
-            .find(|&&(_, size_bytes)| size_bytes >= aligned_bytes)
-        {
-            return Some((offset, offset + size_bytes));
-        }
-        if extra_spans.is_empty() {
-            return None;
-        }
-        self.collect_coalesced_runs_after_freeing(extra_spans, Some(aligned_bytes))
-            .into_iter()
-            .find(|&(start, end)| end - start >= aligned_bytes)
     }
 
     fn get_pointer_at(&self, offset: usize) -> *const u8 {
@@ -340,18 +334,28 @@ impl ChunkArena {
             && self.has_free_run(aligned_bytes)
     }
 
-    /// Exact check whether freeing `extra_spans` inside `chunk_index` yields a contiguous run
-    /// of at least `aligned_bytes` bytes, returning the winning `[start, end)` range.
-    pub(super) fn probe_chunk_fit_run_after_freeing(
-        &self,
-        chunk_index: usize,
-        aligned_bytes: usize,
-        extra_spans: &[ChunkSpan],
-    ) -> Option<(usize, usize)> {
+    /// Total capacity of `chunk_index` in bytes (`0` if detached).
+    pub(super) fn get_chunk_capacity(&self, chunk_index: usize) -> usize {
         self.chunks
             .get(chunk_index)
             .and_then(Option::as_ref)
-            .and_then(|chunk| chunk.fit_run_after_freeing(aligned_bytes, extra_spans))
+            .map_or(0, |chunk| chunk.region.size_bytes())
+    }
+
+    /// Return `(left_hole_start, right_hole_end)` for any existing `free_list` holes immediately
+    /// touching `[start, end)` inside `chunk_index` in `O(log F)`.
+    pub(super) fn find_adjacent_free_holes(
+        &self,
+        chunk_index: usize,
+        start: usize,
+        end: usize,
+    ) -> (Option<usize>, Option<usize>) {
+        self.chunks
+            .get(chunk_index)
+            .and_then(Option::as_ref)
+            .map_or((None, None), |chunk| {
+                chunk.find_adjacent_free_holes(start, end)
+            })
     }
 
     /// Page-aligned minimum chunk size for `aligned_bytes`, or `None` if it exceeds `isize::MAX`.
@@ -362,12 +366,7 @@ impl ChunkArena {
 
     /// Total reserved bytes currently held by already-empty (trimmable) chunks.
     pub(super) fn empty_chunks_bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .flatten()
-            .filter(|chunk| chunk.used_bytes == 0)
-            .map(|chunk| chunk.region.size_bytes())
-            .sum()
+        self.compute_empty_chunks_bytes_below(usize::MAX)
     }
 
     /// Total reserved bytes held by already-empty chunks strictly smaller than `max_capacity`.
@@ -400,17 +399,12 @@ impl ChunkArena {
         aligned_bytes: usize,
         reclaimed_reserved: usize,
     ) -> bool {
+        let Some(min_chunk) = Self::compute_min_chunk_bytes(aligned_bytes) else {
+            return false;
+        };
         let effective_max = self.effective_max_bytes();
-        let (page, max_bytes) = get_page_limits();
-        if aligned_bytes > max_bytes {
-            return false;
-        }
-        let min_chunk = align_up(aligned_bytes, page);
-        if min_chunk > effective_max {
-            return false;
-        }
         let new_reserved = self.reserved_bytes.saturating_sub(reclaimed_reserved);
-        effective_max.saturating_sub(new_reserved) >= min_chunk
+        min_chunk <= effective_max && effective_max.saturating_sub(new_reserved) >= min_chunk
     }
 
     /// Simulate largest-first packing of `(aligned_size, num_entries)` demand runs into existing
@@ -420,21 +414,17 @@ impl ChunkArena {
     pub(super) fn plan_reserve_overflow(
         &self,
         demand: &[(usize, usize)],
-        reclaimable_per_chunk: &HashMap<usize, Vec<ChunkSpan>>,
+        append_reclaimable: impl Fn(usize, &mut Vec<(usize, usize)>),
     ) -> Vec<(usize, usize)> {
         let effective_max = self.effective_max_bytes();
-        let (page, max_bytes) = get_page_limits();
         let mut bins: Vec<usize> = self
             .chunks
             .iter()
             .enumerate()
             .filter_map(|(index, maybe_chunk)| Some((index, maybe_chunk.as_ref()?)))
             .flat_map(|(index, chunk)| {
-                let extra = reclaimable_per_chunk
-                    .get(&index)
-                    .map_or(&[][..], Vec::as_slice);
                 chunk
-                    .collect_coalesced_runs_after_freeing(extra, None)
+                    .collect_coalesced_runs_after_freeing(|runs| append_reclaimable(index, runs))
                     .into_iter()
                     .map(|(start, end)| end - start)
             })
@@ -456,8 +446,8 @@ impl ChunkArena {
                 }
             }
             if remaining_entries > 0
-                && aligned <= max_bytes
-                && align_up(aligned, page) <= effective_max
+                && Self::compute_min_chunk_bytes(aligned)
+                    .is_some_and(|min_chunk| min_chunk <= effective_max)
             {
                 overflow.push((aligned, remaining_entries));
             }
@@ -517,29 +507,16 @@ impl ChunkArena {
         (capacities, remaining)
     }
 
-    /// Greedily pack descending `(aligned_size, num_entries)` overflow runs into a finite list of
-    /// fresh chunk capacities bounded by current unreserved headroom.
-    pub(super) fn pack_all_chunk_capacities(&self, overflow: &[(usize, usize)]) -> Vec<usize> {
-        self.pack_chunk_capacities_into_budget(overflow, self.current_headroom())
-            .0
-    }
-
     /// Compute the capacity of a fresh chunk if `effective_max_bytes - reserved_bytes` fits `nbytes`.
     pub(super) fn plan_new_chunk_capacity(&self, nbytes: usize) -> Option<usize> {
         let aligned_bytes = checked_align_span(nbytes)?;
+        let min_chunk = Self::compute_min_chunk_bytes(aligned_bytes)?;
         let effective_max = self.effective_max_bytes();
-        let (page, max_bytes) = get_page_limits();
-        if aligned_bytes > max_bytes {
-            return None;
-        }
-        let min_chunk = align_up(aligned_bytes, page);
-        if min_chunk > effective_max {
-            return None;
-        }
         let remaining = effective_max.saturating_sub(self.reserved_bytes);
-        if remaining < min_chunk {
+        if min_chunk > effective_max || remaining < min_chunk {
             return None;
         }
+        let (page, _) = get_page_limits();
         Some(align_down(
             self.chunk_bytes.max(min_chunk).min(remaining),
             page,

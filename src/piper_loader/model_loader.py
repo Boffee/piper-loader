@@ -279,12 +279,11 @@ class ModelLoader[M: nn.Module = nn.Module]:
             for group in loader.collect_offloaded_entry_groups()
         ]
         self._guard.set_tier_groups(tier_groups)
-        if not (self._blocks.is_offloaded or any(loader.is_offloaded for loader in self._slice_loaders)):
-            return
-        entry_ids = self._blocks.collect_all_entry_ids() + self._adapter_plan.collect_entry_ids()
-        for loader in self._slice_loaders:
-            entry_ids.extend(loader.collect_all_entry_ids())
-        self.store._reserve_pinned_for(entry_ids)
+        entry_ids = self._blocks.collect_offloaded_entry_ids(self._adapter_plan)
+        for group in tier_groups:
+            entry_ids.extend(group)
+        if entry_ids:
+            self.store._reserve_pinned_for(entry_ids)
 
     def _drain_gpu(self) -> None:
         # Drain every sub-loader independently so one sync failure never skips pending cleanup.

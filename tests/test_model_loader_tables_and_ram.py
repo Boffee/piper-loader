@@ -467,3 +467,42 @@ def test_default_ram_budgets_linux_zero_pageable() -> None:
     assert pinned > 0
     if sys.platform == "linux":
         assert pageable == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_model_loader_resident_blocks_not_re_reserved_after_tier_group_reclaim(
+    tmp_path: Path,
+) -> None:
+    """Resident dense blocks reclaimed by set_tier_groups() must not inflate pinned reservation."""
+    torch.manual_seed(8407)
+    weights = {f"dense.{i}.weight": torch.randn(32, 32) for i in range(4)}  # 4 x 4 KiB
+    weights["experts.w"] = torch.randn(3, 32, 32)  # 3 x 4 KiB
+    ckpt = tmp_path / "moe.safetensors"
+    save_file(weights, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    # 6 x 4 KiB pinned budget: 4 resident dense blocks + 3 offloaded slices (7 > 6) triggers
+    # set_tier_groups() reclaim of the 4 cooled dense blocks, leaving 4 warm empty chunks that
+    # already cover all 3 offloaded slices without growing pinned_reserved_bytes to 6 chunks.
+    rt = GpuRuntime.create_auto()
+    store = HostStore(rt, max_pinned_bytes=6 * 4096, max_pageable_bytes=0, chunk_bytes=4096)
+    with torch.device("meta"):
+        model = nn.Module()
+        model.dense = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(4)])
+        model.experts = nn.Module()
+        model.experts.register_buffer("w", torch.empty(3, 32, 32))
+
+    loader = ModelLoader(
+        model,
+        idx,
+        store=store,
+        device="cuda:0",
+        offload_slices=(model.experts,),
+        max_active_slices=1,
+    )
+    try:
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        assert store.stats.num_pinned_entries == 0
+        assert store.stats.pinned_reserved_bytes == 4 * 4096
+    finally:
+        loader.close()

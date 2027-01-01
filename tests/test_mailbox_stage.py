@@ -616,3 +616,56 @@ def test_mailbox_handle_drain_drains_all_rings_on_error() -> None:
         for ring, orig in zip(handle._rings, orig_stagers, strict=True):
             ring.stager = orig
         handle.close()
+
+
+@GPU
+def test_live_gpu_mailbox_fault_trailer_surfaces_ack_timeout_and_protocol_fault() -> None:
+    """Verify real GPU HostMailbox faults in ring[off_fault] surface via validate_status() and drain()."""
+    rt = GpuRuntime.create_auto()
+    device = torch.device("cuda:0")
+    entry_bytes = 4096
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
+    assert specs.off_fault == 1408 and specs.ring_bytes == 1472 and specs.state_shape == (3,)
+
+    host = HostStore(rt, max_pinned_bytes=64 * 1024, max_pageable_bytes=0, direct_io=False)
+    wid = host._register(torch.full((entry_bytes,), 0x5A, dtype=torch.uint8))
+
+    # 1. Real GPU `ack_timeout` (code=1) via 1 ns timeout: surfaces immediately on drain() and validate_status().
+    stager_timeout = _core.MailboxStager(rt._raw, 2, 16, 1, [entry_bytes], 4, False, 0, host._raw)
+    try:
+        ring_ptr = torch.tensor([_ptr_i64(stager_timeout.ring_device_pointer)], dtype=torch.int64, device=device)
+        mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs, timeout_ns=1)
+        assert mb.state.shape == (3,)
+        tag = stager_timeout.register_weight_slabs([[wid]], [entry_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
+        dst = torch.empty((1, entry_bytes), dtype=torch.uint8, device=device)
+        ids = torch.zeros((1,), dtype=torch.int32, device=device)
+        num_ops = torch.ones((1,), dtype=torch.int32, device=device)
+        cache_exchange_slabs_((dst,), mb, plan=ExchangePlan(num_ops=num_ops, fetch_items=ids), tag=tag)
+        with pytest.raises(RuntimeError, match="ack_timeout"):
+            stager_timeout.drain()
+        with pytest.raises(RuntimeError, match="ack_timeout"):
+            stager_timeout.validate_status()
+    finally:
+        stager_timeout.close()
+
+    # 2. Real GPU `active_in_flight` (code=4): submitting a 2nd non-blocking exchange before completing the 1st.
+    stager_proto = _core.MailboxStager(rt._raw, 2, 16, 1, [entry_bytes], 4, False, 0, host._raw)
+    try:
+        ring_ptr = torch.tensor([_ptr_i64(stager_proto.ring_device_pointer)], dtype=torch.int64, device=device)
+        mb = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
+        tag = stager_proto.register_weight_slabs([[wid]], [entry_bytes], [ring_ptr, mb.state, mb.scratch_ptrs])
+        dst = torch.empty((1, entry_bytes), dtype=torch.uint8, device=device)
+        ids = torch.zeros((1,), dtype=torch.int32, device=device)
+        num_ops = torch.ones((1,), dtype=torch.int32, device=device)
+        plan = ExchangePlan(num_ops=num_ops, fetch_items=ids)
+        pending1 = cache_exchange_slabs_((dst,), mb, plan=plan, tag=tag, non_blocking=True)
+        pending2 = cache_exchange_slabs_((dst,), mb, plan=plan, tag=tag, non_blocking=True)
+        assert pending1 is not None and pending2 is not None
+        pending1.complete_()
+        pending2.complete_()
+        with pytest.raises(RuntimeError, match="active_in_flight"):
+            stager_proto.drain()
+        with pytest.raises(RuntimeError, match="active_in_flight"):
+            stager_proto.validate_status()
+    finally:
+        stager_proto.close()

@@ -704,3 +704,239 @@ fn mailbox_exclusive_state_clear_and_slab_reuse_during_inflight_exchange_avoids_
     assert_eq!(state_map.total_in_flight_writes(), 0);
     stager.close().unwrap();
 }
+
+#[test]
+fn mailbox_fault_trailer_layout_and_idle_fault() {
+    use super::super::wire::{
+        MAILBOX_FAULT_ACK_TIMEOUT, MAILBOX_FAULT_ACTIVE_IN_FLIGHT, MAILBOX_FAULT_FREE_GEN_TIMEOUT,
+        MAILBOX_FAULT_HOST_STATUS, MAILBOX_FAULT_INVALID_PENDING, MAILBOX_FAULT_SEQ_SHIFT,
+        compute_mailbox_ring_bytes, compute_mailbox_slot_layout, parse_mailbox_fault,
+    };
+
+    // 1. Exact 64B fault trailer offsets matching `piper_kernels.cache.host_mailbox_specs`.
+    let (_, _, _, _, stride_16) = compute_mailbox_slot_layout(16, 1);
+    assert_eq!(compute_mailbox_ring_bytes(2, stride_16), Some((1408, 1472)));
+    let (_, _, _, _, stride_2048) = compute_mailbox_slot_layout(2048, 1);
+    assert_eq!(
+        compute_mailbox_ring_bytes(2, stride_2048),
+        Some((102_912, 102_976))
+    );
+    assert_eq!(parse_mailbox_fault(0), None);
+    for (code, expected) in [
+        (MAILBOX_FAULT_ACK_TIMEOUT, "ack_timeout"),
+        (MAILBOX_FAULT_FREE_GEN_TIMEOUT, "free_gen_timeout"),
+        (MAILBOX_FAULT_HOST_STATUS, "host_status"),
+        (MAILBOX_FAULT_ACTIVE_IN_FLIGHT, "active_in_flight"),
+        (MAILBOX_FAULT_INVALID_PENDING, "invalid_pending"),
+        (99, "unknown"),
+    ] {
+        let msg = parse_mailbox_fault((7i64 << MAILBOX_FAULT_SEQ_SHIFT) | i64::from(code))
+            .expect("nonzero fault");
+        assert!(
+            msg.contains(expected) && msg.contains("sequence=7"),
+            "{msg}"
+        );
+    }
+
+    // 2. Idle GPU fault (e.g. `invalid_pending` with zero requests issued) surfaces immediately
+    //    via `validate_status()` and `drain()`, and persists after `close()`.
+    let rt = Arc::new(FakeGpuRuntime::new());
+    let stager_idle = MailboxStager::new(
+        rt,
+        None,
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![64],
+            max_bounce_entries: 4,
+            enable_evict: false,
+        },
+    )
+    .unwrap();
+    // SAFETY: `stager_idle` is open so its `ring_buffer` is live.
+    unsafe {
+        stager_idle.shared.get_fault_atomic().store(
+            (1i64 << MAILBOX_FAULT_SEQ_SHIFT) | i64::from(MAILBOX_FAULT_INVALID_PENDING),
+            Ordering::Release,
+        );
+    }
+    let err_status = stager_idle.validate_status().unwrap_err().to_string();
+    assert!(
+        err_status.contains("invalid_pending") && err_status.contains("sequence=1"),
+        "{err_status}"
+    );
+    let err_drain = stager_idle.drain().unwrap_err().to_string();
+    assert!(err_drain.contains("invalid_pending"), "{err_drain}");
+    stager_idle.close().unwrap();
+    assert!(
+        stager_idle
+            .validate_status()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid_pending")
+    );
+}
+
+#[test]
+fn mailbox_fault_trailer_post_done_commit_and_ack_timeout_abort() {
+    use super::super::wire::{
+        MAILBOX_FAULT_ACK_TIMEOUT, MAILBOX_FAULT_FREE_GEN_TIMEOUT, MAILBOX_FAULT_SEQ_SHIFT,
+        MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FREE_GENERATION,
+        MAILBOX_OFFSET_NUM_EVICT, MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS,
+        MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG,
+    };
+
+    const ENTRY_BYTES: usize = 64;
+    let rt = Arc::new(FakeGpuRuntime::new());
+    // 1. Request N completes (`done_sequence == 1`) before request N + 1 faults:
+    //    worker must commit N's `ExclusiveState` swap cleanly, latch N + 1's fault, and exit.
+    let state_map =
+        Arc::new(HostStateMap::new(Some(rt.clone()), 4, ENTRY_BYTES, Some(4096), Some(0)).unwrap());
+    state_map.reserve_pinned(4);
+    state_map
+        .put_bytes(1, &[0xB1u8; ENTRY_BYTES], false)
+        .unwrap();
+
+    let stager_commit = MailboxStager::new(
+        rt.clone(),
+        None,
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 4,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag_commit = stager_commit
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+    let slot0 = stager_commit.shared.get_slot_view(0);
+    // SAFETY: Exclusive GPU-side ownership of slot 0 until `request_sequence` Release.
+    unsafe {
+        *((slot0.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = 1;
+        *((slot0.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = 1;
+        *((slot0.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
+        *((slot0.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag_commit;
+        *((slot0.base + super::super::wire::MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32) = 1;
+        *((slot0.base + slot0.offset_promoted_flags) as *mut u8) = 1;
+        *((slot0.base + slot0.offset_evict_entries) as *mut i32) = 0;
+    }
+    slot0
+        .get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
+        .store(1, Ordering::Release);
+    while slot0
+        .get_atomic_i64(MAILBOX_OFFSET_ACK_SEQUENCE)
+        .load(Ordering::Acquire)
+        != 1
+    {
+        thread::yield_now();
+    }
+    assert_eq!(
+        slot0
+            .get_atomic_i32(MAILBOX_OFFSET_STATUS)
+            .load(Ordering::Relaxed),
+        0
+    );
+    // Write D2H payload for entry 0, publish `done_sequence = 1`, then immediately fault seq 2.
+    // SAFETY: `destination_pointers[0]` is a live direct-mapped pinned slot on `FakeGpuRuntime`.
+    unsafe {
+        let dst_ptr = *((slot0.base + slot0.offset_destination_pointers) as *const u64) as *mut u8;
+        std::ptr::write_bytes(dst_ptr, 0xC2, ENTRY_BYTES);
+    }
+    slot0
+        .get_atomic_i64(MAILBOX_OFFSET_DONE_SEQUENCE)
+        .store(1, Ordering::Release);
+    // SAFETY: `stager_commit` is open so its `ring_buffer` is live.
+    unsafe {
+        stager_commit.shared.get_fault_atomic().store(
+            (2i64 << MAILBOX_FAULT_SEQ_SHIFT) | i64::from(MAILBOX_FAULT_FREE_GEN_TIMEOUT),
+            Ordering::Release,
+        );
+    }
+    while slot0
+        .get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION)
+        .load(Ordering::Acquire)
+        < 1
+    {
+        thread::yield_now();
+    }
+    let commit_err = stager_commit.drain().unwrap_err().to_string();
+    assert!(
+        commit_err.contains("free_gen_timeout") && commit_err.contains("sequence=2"),
+        "{commit_err}"
+    );
+    stager_commit.close().unwrap();
+    assert_eq!(state_map.live_ids(), vec![0]);
+    let mut verify = vec![0u8; ENTRY_BYTES];
+    assert!(state_map.read_bytes_into(0, &mut verify).unwrap());
+    assert_eq!(verify, vec![0xC2u8; ENTRY_BYTES]);
+    assert_eq!(state_map.total_in_flight_writes(), 0);
+
+    // 4. Request N itself faults before `done_sequence` (`ack_timeout` race):
+    //    `drain()` must NOT deadlock, and `close()` must release uncommitted direct D2H leases.
+    let state_map2 =
+        Arc::new(HostStateMap::new(Some(rt.clone()), 4, ENTRY_BYTES, Some(4096), Some(0)).unwrap());
+    state_map2.reserve_pinned(2);
+    let stager_timeout = MailboxStager::new(
+        rt,
+        None,
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 4,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag_timeout = stager_timeout
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map2),
+        })
+        .unwrap();
+    let slot_t = stager_timeout.shared.get_slot_view(0);
+    // SAFETY: Exclusive GPU-side ownership of slot 0 until `request_sequence` Release.
+    unsafe {
+        *((slot_t.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = 0;
+        *((slot_t.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = 1;
+        *((slot_t.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
+        *((slot_t.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag_timeout;
+        *((slot_t.base + slot_t.offset_evict_entries) as *mut i32) = 0;
+    }
+    slot_t
+        .get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
+        .store(1, Ordering::Release);
+    while slot_t
+        .get_atomic_i64(MAILBOX_OFFSET_ACK_SEQUENCE)
+        .load(Ordering::Acquire)
+        != 1
+    {
+        thread::yield_now();
+    }
+    // Simulate GPU `ack_timeout` right as CPU published `ack_sequence` (`done_sequence` never set).
+    // SAFETY: `stager_timeout` is open so its `ring_buffer` is live.
+    unsafe {
+        stager_timeout.shared.get_fault_atomic().store(
+            (1i64 << MAILBOX_FAULT_SEQ_SHIFT) | i64::from(MAILBOX_FAULT_ACK_TIMEOUT),
+            Ordering::Release,
+        );
+    }
+    let timeout_err = stager_timeout.drain().unwrap_err().to_string();
+    assert!(
+        timeout_err.contains("ack_timeout") && timeout_err.contains("sequence=1"),
+        "{timeout_err}"
+    );
+    stager_timeout.close().unwrap();
+    assert_eq!(state_map2.num_entries(), 0);
+    assert_eq!(state_map2.total_in_flight_writes(), 0);
+}

@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 
 use self::wire::{
     BounceRegion, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ENTRIES,
-    MAILBOX_MIN_SLOTS, align_up, compute_mailbox_slot_layout,
+    MAILBOX_MIN_SLOTS, align_up, compute_mailbox_ring_bytes, compute_mailbox_slot_layout,
 };
 use self::worker::{
     DONE_SLEEP, SPIN_DONE_ITERATIONS, SharedState, TargetKind, WeightSlab, run_worker_loop,
@@ -307,9 +307,9 @@ impl MailboxStager {
             offset_destination_pointers,
             slot_stride_bytes,
         ) = compute_mailbox_slot_layout(config.max_entries, config.max_slabs);
-        let ring_bytes = slot_stride_bytes
-            .checked_mul(config.num_slots)
-            .ok_or_else(|| LoaderError::InvalidArgument("ring size overflow".into()))?;
+        let (offset_fault, ring_bytes) =
+            compute_mailbox_ring_bytes(config.num_slots, slot_stride_bytes)
+                .ok_or_else(|| LoaderError::InvalidArgument("ring size overflow".into()))?;
         let ring_buffer = MappedHostBuffer::allocate(Arc::clone(&runtime), ring_bytes)?;
         let ring_device_pointer = ring_buffer.get_device_pointer(device)? as u64;
         let ring_host_pointer = ring_buffer.host_pointer();
@@ -342,6 +342,7 @@ impl MailboxStager {
             offset_source_pointers,
             offset_destination_pointers,
             slot_stride_bytes,
+            offset_fault,
             bounce_fetch,
             bounce_evict,
             targets: Mutex::new(HashMap::new()),
@@ -392,8 +393,18 @@ impl MailboxStager {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Return the first latched worker error, if any.
+    /// Return the first latched worker or GPU mailbox fault error, if any (zero GPU syncs).
     pub fn validate_status(&self) -> Result<()> {
+        {
+            let inner = self.inner.lock();
+            if inner.ring_buffer.is_some() {
+                // SAFETY: Holding `self.inner` while `inner.ring_buffer.is_some()` prevents
+                // `close()` from taking or dropping `ring_buffer` during this load.
+                unsafe {
+                    self.shared.record_gpu_fault_if_set();
+                }
+            }
+        }
         if let Some(message) = self.shared.latched_error.lock().as_ref() {
             return Err(LoaderError::State(format!(
                 "MailboxStager error: {message}"
@@ -429,7 +440,10 @@ impl MailboxStager {
         }
         let mut spins: u32 = 0;
         while self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
-            if self.shared.abort.load(Ordering::Acquire) || self.shared.stop.load(Ordering::Acquire)
+            // SAFETY: `_ring_keep` keeps `ring_buffer` live for the full duration of `drain()`.
+            if unsafe { self.shared.record_gpu_fault_if_set() }
+                || self.shared.abort.load(Ordering::Acquire)
+                || self.shared.stop.load(Ordering::Acquire)
             {
                 break;
             }
@@ -606,6 +620,12 @@ impl MailboxStager {
                 bounce_evict_buffer,
             ));
             return Err(error);
+        }
+        if ring_buffer.is_some() {
+            // SAFETY: `ring_buffer` is still held live in this local variable after GPU sync.
+            unsafe {
+                self.shared.record_gpu_fault_if_set();
+            }
         }
         self.shared.targets.lock().clear();
         inner.close_state = CloseState::ClosedOk;

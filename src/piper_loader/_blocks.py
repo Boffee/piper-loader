@@ -549,6 +549,19 @@ class BlockLoader:
             entry_ids.extend(block.flat_entry_ids)
         return entry_ids
 
+    def collect_offloaded_entry_ids(self, plan: AdapterPlan) -> list[int]:
+        """Return entry IDs for streamed overflow blocks and any adapters targeting them."""
+        overflow = self._offload_blocks[self._num_resident :]
+        if not overflow:
+            return []
+        entry_ids: list[int] = []
+        streamed_names: list[str] = []
+        for block in overflow:
+            entry_ids.extend(block.flat_entry_ids)
+            streamed_names.extend(weight.full_name for weight in block.weights)
+        entry_ids.extend(plan.collect_entry_ids(streamed_names))
+        return entry_ids
+
     def unload(self) -> None:
         if not self._has_gpu_state():
             return

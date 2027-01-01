@@ -1,10 +1,14 @@
+use std::alloc::{Layout, alloc_zeroed};
 use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 use crate::error::{LoaderError, Result};
 
-const EMPTY_SLOT: u32 = u32::MAX;
+/// Bucket sentinel (`0` = empty; occupied buckets store `slot + 1` in `1..=u32::MAX - 1`),
+/// allowing all backing arrays (`slab`, `keys`, `frequencies`, `buckets`) to be demand-zero
+/// allocated via `alloc_zeroed` with zero upfront page-fault stall.
+const EMPTY_SLOT: u32 = 0;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 /// Lower bound on fixed per-row metadata bytes: `keys(8) + frequencies(1) + queue(4) + buckets(>=6)`.
 const MIN_METADATA_BYTES_PER_ROW: usize = 19;
@@ -81,13 +85,36 @@ fn estimated_total_bytes(capacity: usize, row_bytes: usize) -> Option<usize> {
         .checked_add(index)
 }
 
-fn try_vec<T: Clone>(length: usize, fill: T, label: &str) -> Result<Vec<T>> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(length).map_err(|_| {
-        LoaderError::InvalidArgument(format!("row cache {label} allocation failed"))
-    })?;
-    values.resize(length, fill);
-    Ok(values)
+/// Marker for primitive integer types whose all-zero bit pattern is valid.
+///
+/// # Safety
+/// Every all-zero byte sequence of length `size_of::<Self>()` must be a valid value of `Self`.
+unsafe trait Zeroable: Copy {}
+// SAFETY: All-zero bit patterns are valid values for `u8`, `u32`, and `u64`.
+unsafe impl Zeroable for u8 {}
+// SAFETY: All-zero bit patterns are valid values for `u8`, `u32`, and `u64`.
+unsafe impl Zeroable for u32 {}
+// SAFETY: All-zero bit patterns are valid values for `u8`, `u32`, and `u64`.
+unsafe impl Zeroable for u64 {}
+
+/// Fallibly allocate a zero-initialized `Vec<T>` via `std::alloc::alloc_zeroed` so large buffers
+/// receive OS demand-zero anonymous pages without an upfront single-threaded `memset` stall.
+fn try_zeroed_vec<T: Zeroable>(length: usize, label: &str) -> Result<Vec<T>> {
+    const { assert!(std::mem::size_of::<T>() > 0) };
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let fail = || LoaderError::InvalidArgument(format!("row cache {label} allocation failed"));
+    let layout = Layout::array::<T>(length).map_err(|_| fail())?;
+    // SAFETY: `layout.size() > 0` because `length > 0` and `size_of::<T>() > 0`.
+    let raw = unsafe { alloc_zeroed(layout) }.cast::<T>();
+    if raw.is_null() {
+        return Err(fail());
+    }
+    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(length)`
+    // (`size <= isize::MAX`, exact alignment `align_of::<T>()`), and all `length` elements are
+    // zero-initialized which is valid for `T: Zeroable`.
+    Ok(unsafe { Vec::from_raw_parts(raw, length, length) })
 }
 
 fn try_deque(capacity: usize, label: &str) -> Result<VecDeque<u32>> {
@@ -121,10 +148,10 @@ impl RowCacheStorage {
             .checked_mul(row_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("row cache slab size overflowed".into()))?;
         Ok(Self {
-            slab: try_vec(slab_bytes, 0u8, "slab")?,
-            keys: try_vec(capacity, 0u64, "keys")?,
-            frequencies: try_vec(capacity, 0u8, "frequencies")?,
-            buckets: try_vec(num_buckets, EMPTY_SLOT, "index")?,
+            slab: try_zeroed_vec(slab_bytes, "slab")?,
+            keys: try_zeroed_vec(capacity, "keys")?,
+            frequencies: try_zeroed_vec(capacity, "frequencies")?,
+            buckets: try_zeroed_vec(num_buckets, "index")?,
             small: if small_capacity == 0 {
                 VecDeque::new()
             } else {
@@ -145,10 +172,11 @@ impl RowCacheStorage {
         let length = self.buckets.len();
         let mut position = self.bucket_index(key, hash_seed);
         loop {
-            let slot = self.buckets[position];
-            if slot == EMPTY_SLOT {
+            let encoded = self.buckets[position];
+            if encoded == EMPTY_SLOT {
                 return None;
             }
+            let slot = encoded - 1;
             if self.keys[slot as usize] == key {
                 return Some(slot);
             }
@@ -169,18 +197,18 @@ impl RowCacheStorage {
                 position = 0;
             }
         }
-        self.buckets[position] = slot;
+        self.buckets[position] = slot + 1;
     }
 
     fn remove_bucket(&mut self, key: u64, hash_seed: u64) {
         let length = self.buckets.len();
         let mut position = self.bucket_index(key, hash_seed);
         loop {
-            let slot = self.buckets[position];
-            if slot == EMPTY_SLOT {
+            let encoded = self.buckets[position];
+            if encoded == EMPTY_SLOT {
                 return;
             }
-            if self.keys[slot as usize] == key {
+            if self.keys[(encoded - 1) as usize] == key {
                 break;
             }
             position += 1;
@@ -194,14 +222,14 @@ impl RowCacheStorage {
         let mut hole = position;
         let mut current = if hole + 1 == length { 0 } else { hole + 1 };
         loop {
-            let slot = self.buckets[current];
-            if slot == EMPTY_SLOT {
+            let encoded = self.buckets[current];
+            if encoded == EMPTY_SLOT {
                 self.buckets[hole] = EMPTY_SLOT;
                 return;
             }
-            let home = self.bucket_index(self.keys[slot as usize], hash_seed);
+            let home = self.bucket_index(self.keys[(encoded - 1) as usize], hash_seed);
             if probe_distance(home, hole, length) < probe_distance(home, current, length) {
-                self.buckets[hole] = slot;
+                self.buckets[hole] = encoded;
                 hole = current;
             }
             current += 1;
@@ -255,7 +283,7 @@ impl RowCacheStorage {
     }
 }
 
-/// Strictly RAM-bounded, zero-`unsafe` `O(1)` 2-queue S3-FIFO fixed-stride row cache.
+/// Strictly RAM-bounded, demand-zero `O(1)` 2-queue S3-FIFO fixed-stride row cache.
 ///
 /// - **Small FIFO (25% of slots):** absorbs one-hit cold scans without touching Main while
 ///   providing a wide in-RAM hit/promotion window for small quantized rows.
@@ -633,6 +661,38 @@ mod tests {
         assert!(cache.storage.is_none());
         cache.insert(42, &row_data(42, 32));
         assert!(cache.get_copy(42, &mut buf) && buf == row_data(42, 32).as_slice());
+    }
+
+    #[cfg_attr(miri, ignore = "large demand-zero virtual allocation benchmark")]
+    #[test]
+    fn large_row_cache_allocation_and_reload_stay_demand_zero_fast() {
+        use std::time::Instant;
+
+        const BUDGET: usize = 512 * 1024 * 1024;
+        const ROW_BYTES: usize = 1024;
+
+        let t0 = Instant::now();
+        let mut cache = S3FifoRowCache::try_new(ROW_BYTES, BUDGET, usize::MAX).unwrap();
+        let init_elapsed = t0.elapsed();
+        assert!(cache.stats().max_cached_rows > 450_000);
+
+        let mut buf = [0u8; ROW_BYTES];
+        for key in 0..8u64 {
+            let expected = row_data(key, ROW_BYTES);
+            cache.insert(key, &expected);
+            assert!(cache.get_copy(key, &mut buf) && buf == expected.as_slice());
+        }
+
+        cache.clear();
+        let t1 = Instant::now();
+        let expected0 = row_data(100, ROW_BYTES);
+        cache.insert(100, &expected0);
+        let reload_elapsed = t1.elapsed();
+        assert!(cache.get_copy(100, &mut buf) && buf == expected0.as_slice());
+        assert!(
+            init_elapsed.as_millis() < 50 && reload_elapsed.as_millis() < 50,
+            "expected demand-zero < 50ms, got init={init_elapsed:?}, reload={reload_elapsed:?}"
+        );
     }
 
     #[derive(Debug, Clone)]

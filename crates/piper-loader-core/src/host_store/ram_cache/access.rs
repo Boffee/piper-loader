@@ -3,17 +3,14 @@
 
 #[cfg(test)]
 use super::ReadOrBacking;
-use super::eviction::EvictionPolicy;
-use super::{CacheStep, RamCache, RamTier};
+use super::eviction::{EvictionPolicy, contains_sorted};
+use super::{CacheStep, MAX_FREQUENCY, RamCache, RamTier};
 #[cfg(test)]
 use crate::error::LoaderError;
 use crate::error::Result;
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
 use crate::host_store::EntryId;
 use crate::host_store::entry::InitialTier;
-
-/// Maximum per-entry decaying frequency counter (`0..=7`).
-const MAX_FREQUENCY: u8 = 7;
 
 impl RamCache {
     /// Cool `ids` in the frequency scoreboard (`frequency = 0`) without evicting or moving
@@ -26,6 +23,13 @@ impl RamCache {
             }
             if let Some(entry) = self.cached.get_mut(&id) {
                 let _ = entry.is_idle_no_gpu_api();
+                let old_freq = entry.cached_frequency;
+                if old_freq != 0 {
+                    let (tier, allocated_bytes) = (entry.tier, entry.span.allocated_bytes());
+                    entry.cached_frequency = 0;
+                    self.get_tier_mut(tier)
+                        .move_frequency_bytes(allocated_bytes, old_freq, 0);
+                }
             }
         }
     }
@@ -48,7 +52,8 @@ impl RamCache {
         let threshold = total_budget.saturating_mul(8).max(SPAN_ALIGNMENT as u64);
         let step = nbytes.max(SPAN_ALIGNMENT) as u64;
         self.bytes_since_decay = self.bytes_since_decay.saturating_add(step);
-        if self.bytes_since_decay >= threshold {
+        let decayed = self.bytes_since_decay >= threshold;
+        if decayed {
             self.bytes_since_decay %= threshold;
             for registered in self.registry.values_mut() {
                 if registered.frequency > 1 {
@@ -56,9 +61,17 @@ impl RamCache {
                 }
             }
         }
-        let registered = self.registry.get_mut(&id).expect("checked registered");
-        registered.frequency = registered.frequency.saturating_add(1).min(MAX_FREQUENCY);
-        registered.frequency
+        let new_freq = {
+            let registered = self.registry.get_mut(&id).expect("checked registered");
+            registered.frequency = registered.frequency.saturating_add(1).min(MAX_FREQUENCY);
+            registered.frequency
+        };
+        if decayed {
+            self.rebuild_frequency_bytes();
+        } else {
+            self.set_cached_frequency(id, new_freq);
+        }
+        new_freq
     }
 
     /// Single-lock lookup for `read_cpu_bytes`: rejects unregistered IDs, returns
@@ -102,7 +115,8 @@ impl RamCache {
     /// into) a mapped pinned chunk. Records the access in the frequency scoreboard and
     /// increments hit stats when `record_stats` is `true` (pass `source_offset == 0` for
     /// multi-segment reads so one entry counts as one logical access rather than `N_segments`).
-    /// Caller must acquire an `EntryReadLease` on `Some(_)` before unlocking.
+    /// Caller must acquire an `EntryReadLease` on `Some(_)` before unlocking; `exclude` must be
+    /// sorted ascending.
     pub(in crate::host_store) fn lookup_mapped_mailbox_read(
         &mut self,
         id: EntryId,
@@ -135,18 +149,13 @@ impl RamCache {
                 .get_frequency(id)
                 .saturating_add(u8::from(record_stats))
                 .min(MAX_FREQUENCY);
-            let mut promote_exclude = Vec::with_capacity(exclude.len() + 1);
-            promote_exclude.extend_from_slice(exclude);
-            if !promote_exclude.contains(&id) {
-                promote_exclude.push(id);
-            }
             match self.promote_pageable_to_pinned(
                 id,
                 None,
                 next_frequency,
                 false,
                 false,
-                &promote_exclude,
+                exclude,
             )? {
                 CacheStep::Done(Some(_)) => {
                     let new_span = self.cached.get(&id).expect("just promoted").span;
@@ -263,7 +272,9 @@ impl RamCache {
         cursor: &mut usize,
         allow_new_pinned: bool,
     ) -> Result<CacheStep<()>> {
-        let batch_ids: Vec<EntryId> = entries.iter().map(|&(id, _)| id).collect();
+        let mut batch_ids: Vec<EntryId> = entries.iter().map(|&(id, _)| id).collect();
+        batch_ids.sort_unstable();
+        batch_ids.dedup();
         while *cursor < entries.len() {
             let (id, source) = entries[*cursor];
             match self.admit_or_promote_one(id, source, allow_new_pinned, &batch_ids)? {
@@ -287,7 +298,9 @@ impl RamCache {
         {
             return;
         }
-        let batch_ids: Vec<EntryId> = entries.iter().map(|&(id, _)| id).collect();
+        let mut batch_ids: Vec<EntryId> = entries.iter().map(|&(id, _)| id).collect();
+        batch_ids.sort_unstable();
+        batch_ids.dedup();
         for &(id, source) in entries {
             if source.is_empty()
                 || !self.registry.contains_key(&id)
@@ -307,7 +320,8 @@ impl RamCache {
     /// `MailboxStager` worker threads (`read_cpu_ranges`).
     ///
     /// Always returns `(pre_lookup_tier, live_current_pointer)` resolved AFTER any promotion
-    /// mutation so callers never hold a raw pointer across a span move/free.
+    /// mutation so callers never hold a raw pointer across a span move/free. `exclude` must be
+    /// sorted ascending and include `id` when `try_promote` is true.
     pub(in crate::host_store) fn lookup_worker_cached(
         &mut self,
         id: EntryId,
@@ -325,18 +339,13 @@ impl RamCache {
         }
         if try_promote {
             let incoming_frequency = self.get_frequency(id);
-            let mut promote_exclude = Vec::with_capacity(exclude.len() + 1);
-            promote_exclude.extend_from_slice(exclude);
-            if !promote_exclude.contains(&id) {
-                promote_exclude.push(id);
-            }
             let _ = self.promote_pageable_to_pinned(
                 id,
                 None,
                 incoming_frequency,
                 false,
                 false,
-                &promote_exclude,
+                exclude,
             );
         }
         // Re-resolve the live span after any promotion attempt so the returned pointer always
@@ -353,7 +362,7 @@ impl RamCache {
     /// Promote an idle `pageable` entry into `pinned` when Door 1 allows it.
     ///
     /// Copies from `source_override` when bytes are already staged in a hot buffer, or from
-    /// the existing pageable span otherwise. Caller must include `id` in `exclude`.
+    /// the existing pageable span otherwise. Caller must pass sorted `exclude` containing `id`.
     fn promote_pageable_to_pinned(
         &mut self,
         id: EntryId,
@@ -364,13 +373,13 @@ impl RamCache {
         exclude: &[EntryId],
     ) -> Result<CacheStep<Option<*const u8>>> {
         assert!(
-            exclude.contains(&id),
+            contains_sorted(exclude, id),
             "promote_pageable_to_pinned requires target EntryId in exclude"
         );
         if self.get_admission_tier(id, incoming_frequency) != InitialTier::Pinned {
             return Ok(CacheStep::Done(None));
         }
-        let Some((source_span, nbytes)) = self
+        let Some(nbytes) = self
             .cached
             .get_mut(&id)
             .filter(|entry| entry.tier == RamTier::Pageable)
@@ -379,7 +388,7 @@ impl RamCache {
                     .is_idle_mode(gpu_api_allowed)
                     .ok()
                     .filter(|&idle| idle)
-                    .map(|_| (entry.span, entry.nbytes))
+                    .map(|_| entry.nbytes)
             })
         else {
             return Ok(CacheStep::Done(None));
@@ -399,38 +408,40 @@ impl RamCache {
             exclude,
         };
         let mut deferred_demotes: Vec<(EntryId, Vec<u8>)> = Vec::new();
-        let allocation_result =
-            self.allocate_in_tier(RamTier::Pinned, nbytes, policy, Some(&mut deferred_demotes));
-        let destination_span = match allocation_result {
-            Ok(CacheStep::NeedPinnedChunk(capacity)) => {
-                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
-                return Ok(CacheStep::NeedPinnedChunk(capacity));
-            }
+        let destination_span = match self.allocate_in_tier(
+            RamTier::Pinned,
+            nbytes,
+            policy,
+            Some(&mut deferred_demotes),
+        ) {
             Ok(CacheStep::Done(Some(span))) => span,
-            Ok(CacheStep::Done(None)) => {
+            other => {
                 self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
-                return Ok(CacheStep::Done(None));
+                return other.map(|step| match step {
+                    CacheStep::NeedPinnedChunk(capacity) => CacheStep::NeedPinnedChunk(capacity),
+                    CacheStep::Done(_) => CacheStep::Done(None),
+                });
             }
-            Err(error) => {
-                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
-                return Err(error);
-            }
+        };
+        let Some(source_entry) = self.remove_cached_entry(id) else {
+            self.pinned.arena.free(destination_span);
+            self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
+            return Ok(CacheStep::Done(None));
         };
         let destination_pointer = match source_override {
             Some(buffer) => self.write_cached_slice(id, RamTier::Pinned, destination_span, buffer),
             None => self.copy_cached_between_tiers(
                 id,
                 RamTier::Pageable,
-                source_span,
+                source_entry.span,
                 RamTier::Pinned,
                 destination_span,
-                nbytes,
+                source_entry.nbytes,
             ),
         };
-        self.pageable.arena.free(source_span);
-        self.pageable.remove_live();
-        // Flush deferred discardable pinned -> pageable demotions AFTER freeing `source_span` so
-        // victims take `id`'s vacated pageable space instead of evicting innocent pageable
+        self.pageable.arena.free(source_entry.span);
+        // Flush deferred discardable pinned -> pageable demotions AFTER freeing `source_entry.span`
+        // so victims take `id`'s vacated pageable space instead of evicting innocent pageable
         // siblings or dropping to disk. Best-effort/infallible: `id`'s promotion is committed.
         self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
         self.compact_lru_if_needed(RamTier::Pageable);

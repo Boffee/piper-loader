@@ -255,12 +255,9 @@ pub(super) fn read_ranges_gpu_api_free(
     let mut destination_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
     let batch_ids: Vec<EntryId> = if update_cache {
-        let mut ids = Vec::with_capacity(targets.len());
-        for &target in targets {
-            if !ids.contains(&target.id) {
-                ids.push(target.id);
-            }
-        }
+        let mut ids: Vec<EntryId> = targets.iter().map(|target| target.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
         ids
     } else {
         Vec::new()

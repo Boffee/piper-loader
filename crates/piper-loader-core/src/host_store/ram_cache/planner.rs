@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::chunk_arena::{ChunkArena, ChunkSpan};
+use super::eviction::contains_sorted;
 use super::{RamCache, RamTier};
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
 use crate::host_store::EntryId;
@@ -25,21 +26,23 @@ fn is_midpoint_selected(
             .is_some_and(|diff| diff * 2 > weight * total)
 }
 
-struct ReclaimablePinned {
-    entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64)>>,
-    spans: HashMap<usize, Vec<ChunkSpan>>,
+type ReclaimableChunkEntries = HashMap<usize, Vec<(EntryId, ChunkSpan, u64)>>;
+
+struct TierReclaimPlan {
+    oversubscribes_pinned: bool,
+    oversubscribes_pageable: bool,
+    claimed: HashSet<EntryId>,
 }
 
 impl RamCache {
     /// Build sorted descending `(aligned_size, num_entries)` pinned demand covering unique
-    /// uncached `ids`.
-    fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<(usize, usize)>, HashSet<EntryId>) {
-        let mut seen = HashSet::with_capacity(ids.len());
+    /// uncached `ids`, along with sorted deduplicated `ids` for eviction exclusion.
+    fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<(usize, usize)>, Vec<EntryId>) {
+        let mut unique_ids: Vec<EntryId> = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
         let mut demand_map: HashMap<usize, usize> = HashMap::new();
-        for &id in ids {
-            if !seen.insert(id) {
-                continue;
-            }
+        for &id in &unique_ids {
             let Some(registered) = self.registry.get(&id) else {
                 continue;
             };
@@ -64,30 +67,28 @@ impl RamCache {
         }
         let mut demand: Vec<(usize, usize)> = demand_map.into_iter().collect();
         demand.sort_unstable_by_key(|pair| std::cmp::Reverse(pair.0));
-        (demand, seen)
+        (demand, unique_ids)
     }
 
-    fn collect_reclaimable_pinned(&mut self, exclude_set: &HashSet<EntryId>) -> ReclaimablePinned {
-        let mut entries: HashMap<usize, Vec<(EntryId, ChunkSpan, u64)>> = HashMap::new();
-        let mut spans: HashMap<usize, Vec<ChunkSpan>> = HashMap::new();
+    fn collect_reclaimable_pinned(&mut self, exclude_ids: &[EntryId]) -> ReclaimableChunkEntries {
+        let mut entries: ReclaimableChunkEntries = HashMap::new();
         for (&id, entry) in &mut self.cached {
-            if entry.tier != RamTier::Pinned || exclude_set.contains(&id) {
+            if entry.tier != RamTier::Pinned || contains_sorted(exclude_ids, id) {
                 continue;
             }
-            if self.registry.get(&id).map_or(0, |item| item.frequency) != 0
+            if entry.cached_frequency != 0
                 || entry.active_readers != 0
                 || !entry.is_idle().unwrap_or(false)
             {
                 continue;
             }
-            let chunk_index = entry.span.chunk_index();
-            entries
-                .entry(chunk_index)
-                .or_default()
-                .push((id, entry.span, entry.lru_generation));
-            spans.entry(chunk_index).or_default().push(entry.span);
+            entries.entry(entry.span.chunk_index()).or_default().push((
+                id,
+                entry.span,
+                entry.lru_generation,
+            ));
         }
-        ReclaimablePinned { entries, spans }
+        entries
     }
 
     fn collect_cooled_reclaimable_chunks(
@@ -125,19 +126,24 @@ impl RamCache {
         &mut self,
         ids: &[EntryId],
     ) -> Vec<usize> {
-        let (demand, exclude_set) = self.collect_pinned_demand(ids);
+        let (demand, exclude_ids) = self.collect_pinned_demand(ids);
         if demand.is_empty() {
             return Vec::new();
         }
-        let ReclaimablePinned {
-            entries: mut reclaimable_entries,
-            spans: mut reclaimable_spans,
-        } = self.collect_reclaimable_pinned(&exclude_set);
+        let mut reclaimable_entries = self.collect_reclaimable_pinned(&exclude_ids);
+        let plan_overflow = |arena: &ChunkArena, entries: &ReclaimableChunkEntries| {
+            arena.plan_reserve_overflow(&demand, |chunk_index, runs| {
+                if let Some(chunk_entries) = entries.get(&chunk_index) {
+                    runs.extend(
+                        chunk_entries
+                            .iter()
+                            .map(|&(_, span, _)| (span.offset(), span.allocated_bytes())),
+                    );
+                }
+            })
+        };
 
-        let mut overflow = self
-            .pinned
-            .arena
-            .plan_reserve_overflow(&demand, &reclaimable_spans);
+        let mut overflow = plan_overflow(&self.pinned.arena, &reclaimable_entries);
         if overflow.is_empty() {
             return Vec::new();
         }
@@ -185,11 +191,10 @@ impl RamCache {
             .iter()
             .find_map(|&(size, remaining_entries)| {
                 let min_chunk = ChunkArena::compute_min_chunk_bytes(size)?;
-                let empty_below = self
+                let mut total_below = self
                     .pinned
                     .arena
                     .compute_empty_chunks_bytes_below(min_chunk);
-                let mut total_below = empty_below;
                 let mut chosen: Vec<(usize, usize)> = Vec::new();
                 if current_headroom.saturating_add(total_below) < desired_headroom {
                     for &(_, chunk_index, reclaimed) in &cooled_chunks {
@@ -217,32 +222,30 @@ impl RamCache {
                     achievable_headroom,
                 )?;
                 // Drop any trailing cooled chunks not needed to reach `useful_headroom`.
-                let mut trimmed_total_below = total_below;
                 while let Some(&(_, reclaimed)) = chosen.last() {
-                    if current_headroom.saturating_add(trimmed_total_below - reclaimed)
-                        >= useful_headroom
-                    {
-                        trimmed_total_below -= reclaimed;
+                    if current_headroom.saturating_add(total_below - reclaimed) >= useful_headroom {
+                        total_below -= reclaimed;
                         chosen.pop();
                     } else {
                         break;
                     }
                 }
-                let chosen_chunk_indices: Vec<usize> = chosen
-                    .into_iter()
-                    .map(|(chunk_index, _)| chunk_index)
-                    .collect();
-                Some((size, remaining_entries, min_chunk, chosen_chunk_indices))
+                Some((
+                    min_chunk,
+                    useful_headroom,
+                    chosen
+                        .into_iter()
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>(),
+                ))
             });
 
-        if let Some((size, remaining_entries, min_chunk, chosen_chunks)) = chosen_plan {
-            let mut did_reclaim = !chosen_chunks.is_empty();
+        if let Some((min_chunk, useful_headroom, chosen_chunks)) = chosen_plan {
             for chunk_index in chosen_chunks {
-                reclaimable_spans.remove(&chunk_index);
                 if let Some(entries) = reclaimable_entries.remove(&chunk_index) {
                     for (victim_id, _, _) in entries {
                         if self
-                            .evict_pinned_to_pageable(victim_id, true, ids, None)
+                            .evict_pinned_to_pageable(victim_id, true, &exclude_ids, None)
                             .is_err()
                         {
                             self.evict_cached(victim_id);
@@ -251,39 +254,18 @@ impl RamCache {
                 }
             }
             self.compact_lru_if_needed(RamTier::Pinned);
-            let empty_below = self
-                .pinned
-                .arena
-                .compute_empty_chunks_bytes_below(min_chunk);
-            let max_headroom = self
-                .pinned
-                .arena
-                .current_headroom()
-                .saturating_add(empty_below)
-                .min(effective_max);
-            if let Some(useful_headroom) = compute_useful_headroom(
-                &self.pinned.arena,
-                &overflow,
-                size,
-                remaining_entries,
-                max_headroom,
-            ) {
-                self.pinned.arena.trim_empty_chunks_below_to_headroom(
-                    min_chunk,
-                    useful_headroom,
-                    &mut self.pinned.retired,
-                );
-                did_reclaim = true;
-            }
-            if did_reclaim {
-                overflow = self
-                    .pinned
-                    .arena
-                    .plan_reserve_overflow(&demand, &reclaimable_spans);
-            }
+            self.pinned.arena.trim_empty_chunks_below_to_headroom(
+                min_chunk,
+                useful_headroom,
+                &mut self.pinned.retired,
+            );
+            overflow = plan_overflow(&self.pinned.arena, &reclaimable_entries);
         }
 
-        self.pinned.arena.pack_all_chunk_capacities(&overflow)
+        self.pinned
+            .arena
+            .pack_chunk_capacities_into_budget(&overflow, self.pinned.arena.current_headroom())
+            .0
     }
 
     pub(in crate::host_store) fn allocate_tier_group_id(&mut self) -> u64 {
@@ -302,54 +284,78 @@ impl RamCache {
             return;
         }
         self.tier_groups.insert(owner_id, groups);
-        let (spills_pinned, spills_ram) = self.recompute_initial_tiers();
-        if !spills_pinned {
+        let Some(plan) = self.recompute_initial_tiers_inner(!self.cached.is_empty()) else {
+            return;
+        };
+        if !plan.oversubscribes_pinned && !plan.oversubscribes_pageable {
             return;
         }
-        // Reclaim idle cooled (`frequency == 0`) entries from oversubscribed tier(s) so tiny
-        // resident weights loaded during `ModelLoader.load()` never fragment chunks or trigger
-        // redundant Step-1 `Pinned -> Pageable` demotions.
+        // Reclaim idle cooled (`frequency == 0`) entries outside the active tier targets from
+        // oversubscribed tier(s) so cooled VRAM-resident weights loaded during `ModelLoader.load()`
+        // never crowd out or fragment chunks or trigger Step-1 `Pinned -> Pageable` demotions,
+        // while preserving any cooled offloaded entries already cached in their assigned tier.
         let cooled_idle: Vec<EntryId> = self
             .cached
             .iter_mut()
             .filter_map(|(&id, entry)| {
-                let cooled = self.registry.get(&id).is_none_or(|r| r.frequency == 0);
-                (cooled
-                    && (entry.tier == RamTier::Pinned || spills_ram)
-                    && entry.is_idle().unwrap_or(false))
-                .then_some(id)
+                if entry.cached_frequency != 0 {
+                    return None;
+                }
+                let target_tier = plan
+                    .claimed
+                    .contains(&id)
+                    .then(|| self.registry.get(&id).map(|r| r.initial_tier))
+                    .flatten();
+                let reclaim_tier = match entry.tier {
+                    RamTier::Pinned => {
+                        plan.oversubscribes_pinned && target_tier != Some(InitialTier::Pinned)
+                    }
+                    RamTier::Pageable => {
+                        plan.oversubscribes_pageable && target_tier != Some(InitialTier::Pageable)
+                    }
+                };
+                (reclaim_tier && entry.is_idle().unwrap_or(false)).then_some(id)
             })
             .collect();
         for id in cooled_idle {
             self.evict_cached(id);
         }
-        if spills_ram {
+        if plan.oversubscribes_pageable {
             self.pageable.trim_empty();
             self.compact_lru_if_needed(RamTier::Pageable);
         }
-        self.compact_lru_if_needed(RamTier::Pinned);
+        if plan.oversubscribes_pinned {
+            self.compact_lru_if_needed(RamTier::Pinned);
+        }
     }
 
     pub(in crate::host_store) fn clear_tier_groups(&mut self, owner_id: u64) {
         if self.tier_groups.remove(&owner_id).is_some() {
-            let _ = self.recompute_initial_tiers();
+            self.recompute_initial_tiers();
         }
     }
 
     /// Recompute Step-1 (`frequency <= 1`) strided `Pinned / Pageable / Disk` placement across
     /// all active offload group plans.
-    ///
-    /// Returns `(spills_pinned, spills_ram)`.
-    pub(in crate::host_store) fn recompute_initial_tiers(&mut self) -> (bool, bool) {
+    pub(in crate::host_store) fn recompute_initial_tiers(&mut self) {
+        let _ = self.recompute_initial_tiers_inner(false);
+    }
+
+    fn recompute_initial_tiers_inner(
+        &mut self,
+        build_reclaim_plan: bool,
+    ) -> Option<TierReclaimPlan> {
         for registered in self.registry.values_mut() {
             registered.initial_tier = InitialTier::Pinned;
         }
         if self.tier_groups.is_empty() {
-            return (false, false);
+            return None;
         }
 
-        let pinned_pages = (self.pinned.arena.effective_max_bytes() / SPAN_ALIGNMENT) as u128;
-        let pageable_pages = (self.pageable.arena.max_bytes() / SPAN_ALIGNMENT) as u128;
+        let pinned_effective_max = self.pinned.arena.effective_max_bytes();
+        let pageable_max = self.pageable.arena.max_bytes();
+        let pinned_pages = (pinned_effective_max / SPAN_ALIGNMENT) as u128;
+        let pageable_pages = (pageable_max / SPAN_ALIGNMENT) as u128;
 
         let mut claimed: HashSet<EntryId> = HashSet::new();
         let mut weighted_groups: Vec<(Vec<EntryId>, u128)> = Vec::new();
@@ -376,52 +382,99 @@ impl RamCache {
                 }
             }
         }
-        if total_pages == 0 || total_pages <= pinned_pages {
-            return (false, false);
+        if total_pages == 0 {
+            return None;
         }
 
+        let spills_pinned = total_pages > pinned_pages;
         let ram_target = total_pages.min(pinned_pages + pageable_pages);
-        let (mut pinned_rem, mut pageable_rem) = (pinned_pages, pageable_pages);
-        let (mut seen_pages, mut assigned_ram_pages) = (0u128, 0u128);
-        let (mut seen_ram_pages, mut assigned_pinned_pages) = (0u128, 0u128);
+        let spills_ram = ram_target < total_pages;
 
-        for (ids, weight) in weighted_groups {
-            seen_pages += weight;
-            let (fits_pinned, fits_pageable) = (pinned_rem >= weight, pageable_rem >= weight);
-            let assigned = if (fits_pinned || fits_pageable)
-                && is_midpoint_selected(
-                    seen_pages,
-                    assigned_ram_pages,
-                    weight,
-                    ram_target,
-                    total_pages,
-                ) {
-                seen_ram_pages += weight;
-                assigned_ram_pages += weight;
-                let prefer_pinned = is_midpoint_selected(
-                    seen_ram_pages,
-                    assigned_pinned_pages,
-                    weight,
-                    pinned_pages,
-                    ram_target,
-                );
-                if (prefer_pinned && fits_pinned) || !fits_pageable {
-                    pinned_rem -= weight;
-                    assigned_pinned_pages += weight;
-                    InitialTier::Pinned
+        if spills_pinned {
+            let (mut pinned_rem, mut pageable_rem) = (pinned_pages, pageable_pages);
+            let (mut seen_pages, mut assigned_ram_pages) = (0u128, 0u128);
+            let (mut seen_ram_pages, mut assigned_pinned_pages) = (0u128, 0u128);
+
+            for (ids, weight) in weighted_groups {
+                seen_pages += weight;
+                let (fits_pinned, fits_pageable) = (pinned_rem >= weight, pageable_rem >= weight);
+                let assigned = if (fits_pinned || fits_pageable)
+                    && is_midpoint_selected(
+                        seen_pages,
+                        assigned_ram_pages,
+                        weight,
+                        ram_target,
+                        total_pages,
+                    ) {
+                    seen_ram_pages += weight;
+                    assigned_ram_pages += weight;
+                    let prefer_pinned = is_midpoint_selected(
+                        seen_ram_pages,
+                        assigned_pinned_pages,
+                        weight,
+                        pinned_pages,
+                        ram_target,
+                    );
+                    if (prefer_pinned && fits_pinned) || !fits_pageable {
+                        pinned_rem -= weight;
+                        assigned_pinned_pages += weight;
+                        InitialTier::Pinned
+                    } else {
+                        pageable_rem -= weight;
+                        InitialTier::Pageable
+                    }
                 } else {
-                    pageable_rem -= weight;
-                    InitialTier::Pageable
-                }
-            } else {
-                InitialTier::Disk
-            };
-            for id in ids {
-                if let Some(registered) = self.registry.get_mut(&id) {
-                    registered.initial_tier = assigned;
+                    InitialTier::Disk
+                };
+                for id in ids {
+                    if let Some(registered) = self.registry.get_mut(&id) {
+                        registered.initial_tier = assigned;
+                    }
                 }
             }
         }
-        (true, ram_target < total_pages)
+
+        if !build_reclaim_plan {
+            return None;
+        }
+        let (mut oversubscribes_pinned, mut oversubscribes_pageable) = (spills_pinned, spills_ram);
+        if !oversubscribes_pinned || !oversubscribes_pageable {
+            let (mut uncached_pinned_bytes, mut uncached_pageable_bytes) = (0usize, 0usize);
+            for &id in &claimed {
+                let Some(registered) = self.registry.get(&id) else {
+                    continue;
+                };
+                let aligned = checked_align_span(registered.nbytes()).unwrap_or(0);
+                let cached_tier = self.cached.get(&id).map(|entry| entry.tier);
+                match registered.initial_tier {
+                    InitialTier::Pinned if cached_tier != Some(RamTier::Pinned) => {
+                        uncached_pinned_bytes = uncached_pinned_bytes.saturating_add(aligned);
+                    }
+                    InitialTier::Pageable if cached_tier != Some(RamTier::Pageable) => {
+                        uncached_pageable_bytes = uncached_pageable_bytes.saturating_add(aligned);
+                    }
+                    _ => {}
+                }
+            }
+            oversubscribes_pinned |= uncached_pinned_bytes > 0
+                && self
+                    .pinned
+                    .arena
+                    .used_bytes()
+                    .saturating_add(uncached_pinned_bytes)
+                    > pinned_effective_max;
+            oversubscribes_pageable |= uncached_pageable_bytes > 0
+                && self
+                    .pageable
+                    .arena
+                    .used_bytes()
+                    .saturating_add(uncached_pageable_bytes)
+                    > pageable_max;
+        }
+        Some(TierReclaimPlan {
+            oversubscribes_pinned,
+            oversubscribes_pageable,
+            claimed,
+        })
     }
 }
