@@ -175,13 +175,25 @@ impl PyMailboxStager {
     fn register_segmented_batch(
         &self,
         segment_bytes: usize,
-        segments: Vec<(u64, usize, usize)>,
+        segments: Vec<Vec<(u64, usize, usize, usize)>>,
         keep_alive: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<i32> {
-        let specs: Vec<(EntryId, usize, usize)> = segments
+        let specs: Vec<Vec<(EntryId, usize, usize, usize)>> = segments
             .into_iter()
-            .map(|(entry_id, source_offset, size_bytes)| {
-                (EntryId(entry_id), source_offset, size_bytes)
+            .map(|spans| {
+                spans
+                    .into_iter()
+                    .map(
+                        |(entry_id, source_offset, destination_offset, size_bytes)| {
+                            (
+                                EntryId(entry_id),
+                                source_offset,
+                                destination_offset,
+                                size_bytes,
+                            )
+                        },
+                    )
+                    .collect()
             })
             .collect();
         let tag = self

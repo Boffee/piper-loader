@@ -4,7 +4,7 @@
 #[cfg(test)]
 use super::ReadOrBacking;
 use super::eviction::EvictionPolicy;
-use super::{CacheStep, CachedHitPointer, MailboxReadHit, RamCache, RamTier};
+use super::{CacheStep, MailboxReadHit, RamCache, RamTier};
 #[cfg(test)]
 use crate::error::LoaderError;
 use crate::error::Result;
@@ -212,59 +212,6 @@ impl RamCache {
         Some(source_host)
     }
 
-    /// Look up a cached hit in `pinned` or `pageable`, promoting idle `pageable`
-    /// hits to `pinned` when Door 1 (`pinned` free space or strictly hotter) allows it.
-    ///
-    /// Caller must have called `record_access(id, expected_nbytes)` once before invoking
-    /// and must acquire an `EntryReadLease` on `Done(Some(_))` before unlocking.
-    pub(in crate::host_store) fn lookup_or_promote_cached(
-        &mut self,
-        id: EntryId,
-        expected_nbytes: usize,
-        allow_new_pinned: bool,
-    ) -> Result<CacheStep<Option<CachedHitPointer>>> {
-        if !self.registry.contains_key(&id) {
-            return Ok(CacheStep::Done(None));
-        }
-        let Some((tier, source_span)) = self
-            .cached
-            .get(&id)
-            .filter(|entry| entry.nbytes == expected_nbytes)
-            .map(|entry| (entry.tier, entry.span))
-        else {
-            return Ok(CacheStep::Done(None));
-        };
-        if tier == RamTier::Pinned {
-            self.touch_lru(id);
-            self.pinned_hits += 1;
-            return Ok(CacheStep::Done(Some(CachedHitPointer::Pinned(
-                self.pinned.arena.get_pointer(source_span),
-            ))));
-        }
-        let incoming_frequency = self.get_frequency(id);
-        match self.promote_pageable_to_pinned(
-            id,
-            None,
-            incoming_frequency,
-            allow_new_pinned,
-            true,
-            &[id],
-        )? {
-            CacheStep::NeedPinnedChunk(capacity) => {
-                return Ok(CacheStep::NeedPinnedChunk(capacity));
-            }
-            CacheStep::Done(Some(source_host)) => {
-                self.pageable_hits += 1;
-                return Ok(CacheStep::Done(Some(CachedHitPointer::Pinned(source_host))));
-            }
-            CacheStep::Done(None) => self.touch_lru(id),
-        }
-        self.pageable_hits += 1;
-        Ok(CacheStep::Done(Some(CachedHitPointer::Pageable(
-            self.pageable.arena.get_pointer(source_span),
-        ))))
-    }
-
     #[inline]
     fn get_admission_tier(&self, id: EntryId, incoming_frequency: u8) -> InitialTier {
         if incoming_frequency <= 1 {
@@ -326,49 +273,13 @@ impl RamCache {
         Ok(false)
     }
 
-    /// Record a disk read and admit `source` into `pinned` (falling back to `pageable`) unless
-    /// `id` was concurrently unregistered or cached.
-    ///
-    /// Returns `CacheStep::Done(Some(pinned_pointer))` if `id` is now resident in `pinned`;
-    /// caller must immediately acquire an `EntryReadLease` before unlocking.
-    pub(in crate::host_store) fn insert_after_disk_read(
-        &mut self,
-        id: EntryId,
-        source: &[u8],
-        allow_new_pinned: bool,
-    ) -> Result<CacheStep<Option<*const u8>>> {
-        if !self.registry.contains_key(&id) {
-            self.disk_reads += 1;
-            return Ok(CacheStep::Done(None));
-        }
-        if let Some(existing) = self.cached.get(&id) {
-            self.disk_reads += 1;
-            return Ok(CacheStep::Done(
-                (existing.tier == RamTier::Pinned)
-                    .then(|| self.pinned.arena.get_pointer(existing.span)),
-            ));
-        }
-        let incoming_frequency = self.get_frequency(id);
-        match self.insert_cached(id, source, incoming_frequency, allow_new_pinned, true, &[])? {
-            CacheStep::NeedPinnedChunk(capacity) => Ok(CacheStep::NeedPinnedChunk(capacity)),
-            CacheStep::Done(result) => {
-                self.disk_reads += 1;
-                Ok(CacheStep::Done(
-                    result
-                        .filter(|(tier, _)| *tier == RamTier::Pinned)
-                        .map(|(_, pointer)| pointer),
-                ))
-            }
-        }
-    }
-
-    /// Admit freshly staged region misses or promote idle `pageable` hits to `pinned`
-    /// while protecting batch siblings from self-eviction.
+    /// Admit freshly staged misses (`Some(bytes)`) or promote idle `pageable` hits (`Some` or
+    /// `None` in-place) to `pinned` while protecting batch siblings from self-eviction.
     ///
     /// Caller must already have called `record_access` once per entry.
     pub(in crate::host_store) fn admit_or_promote_batch(
         &mut self,
-        entries: &[(EntryId, &[u8])],
+        entries: &[(EntryId, Option<&[u8]>)],
         cursor: &mut usize,
         allow_new_pinned: bool,
     ) -> Result<CacheStep<()>> {
@@ -409,6 +320,34 @@ impl RamCache {
             // rather than aborting the step. `allow_new_pinned = false` guarantees
             // `NeedPinnedChunk` is never returned and zero GPU APIs are ever invoked.
             let _ = self.insert_cached(id, source, incoming_frequency, false, false, &batch_ids);
+        }
+    }
+
+    /// GPU-API-free promotion of an idle `pageable` hit into an existing `pinned` chunk for
+    /// `MailboxStager` worker threads (`read_cpu_ranges`).
+    ///
+    /// Returns the new pinned pointer on promotion, or `None` if the entry stays in `pageable`.
+    pub(in crate::host_store) fn promote_pageable_from_worker(
+        &mut self,
+        id: EntryId,
+        exclude: &[EntryId],
+    ) -> Option<*const u8> {
+        let incoming_frequency = self.get_frequency(id);
+        let mut promote_exclude = Vec::with_capacity(exclude.len() + 1);
+        promote_exclude.extend_from_slice(exclude);
+        if !promote_exclude.contains(&id) {
+            promote_exclude.push(id);
+        }
+        match self.promote_pageable_to_pinned(
+            id,
+            None,
+            incoming_frequency,
+            false,
+            false,
+            &promote_exclude,
+        ) {
+            Ok(CacheStep::Done(pointer)) => pointer,
+            Ok(CacheStep::NeedPinnedChunk(_)) | Err(_) => None,
         }
     }
 
@@ -597,12 +536,11 @@ impl RamCache {
     fn admit_or_promote_one(
         &mut self,
         id: EntryId,
-        source: &[u8],
+        source: Option<&[u8]>,
         allow_new_pinned: bool,
         exclude: &[EntryId],
     ) -> Result<CacheStep<()>> {
-        let nbytes = source.len();
-        if nbytes == 0 || !self.registry.contains_key(&id) {
+        if !self.registry.contains_key(&id) {
             return Ok(CacheStep::Done(()));
         }
         let incoming_frequency = self.get_frequency(id);
@@ -610,7 +548,7 @@ impl RamCache {
             if tier == RamTier::Pageable {
                 match self.promote_pageable_to_pinned(
                     id,
-                    Some(source),
+                    source,
                     incoming_frequency,
                     allow_new_pinned,
                     true,
@@ -626,12 +564,15 @@ impl RamCache {
             self.touch_lru(id);
             return Ok(CacheStep::Done(()));
         }
+        let Some(bytes) = source.filter(|slice| !slice.is_empty()) else {
+            return Ok(CacheStep::Done(()));
+        };
         if self.pinned.arena.max_bytes() == 0 && self.pageable.arena.max_bytes() == 0 {
             return Ok(CacheStep::Done(()));
         }
         match self.insert_cached(
             id,
-            source,
+            bytes,
             incoming_frequency,
             allow_new_pinned,
             true,

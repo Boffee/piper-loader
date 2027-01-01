@@ -5,7 +5,6 @@
 //! zero CUDA/HIP runtime calls when invoked inside `MailboxStager` worker threads.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
@@ -121,11 +120,7 @@ pub(super) fn read_backing_range_with(
     registered: &RegisteredEntry,
     source_offset: usize,
     destination: &mut [u8],
-    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(LoaderError::State("transfer cancelled".into()));
-    }
     let (mut host_copies, mut file_reads) = (Vec::new(), Vec::new());
     lower_backing_range(
         registered,
@@ -140,7 +135,7 @@ pub(super) fn read_backing_range_with(
     // registration.
     unsafe { copy_spans_parallel(destination, &host_copies)? };
     if !file_reads.is_empty() {
-        reader.read_scatter_ranges(destination, &file_reads, cancel)?;
+        reader.read_scatter_ranges(destination, &file_reads)?;
     }
     Ok(())
 }
@@ -185,7 +180,7 @@ fn read_partial_admits(
         let mut full = Vec::new();
         if full.try_reserve_exact(partial.registered.nbytes()).is_ok() {
             full.resize(partial.registered.nbytes(), 0);
-            read_backing_range_with(reader, &partial.registered, 0, &mut full, None)?;
+            read_backing_range_with(reader, &partial.registered, 0, &mut full)?;
             for &(source_offset, destination_offset, size_bytes) in &partial.slices {
                 destination[destination_offset..destination_offset + size_bytes]
                     .copy_from_slice(&full[source_offset..source_offset + size_bytes]);
@@ -198,7 +193,6 @@ fn read_partial_admits(
                     &partial.registered,
                     source_offset,
                     &mut destination[destination_offset..destination_offset + size_bytes],
-                    None,
                 )?;
             }
         }
@@ -206,73 +200,78 @@ fn read_partial_admits(
     Ok(admitted_partials)
 }
 
-/// Hit/miss breakdown observed during one [`read_ranges_gpu_api_free`] call.
-#[derive(Clone, Copy, Default)]
-pub(super) struct CpuReadStats {
-    pub(super) pinned_hits: u64,
-    pub(super) pageable_hits: u64,
-    pub(super) disk_reads: u64,
+fn validate_cpu_range(
+    target: CpuReadRange,
+    entry_bytes: usize,
+    destination_len: usize,
+) -> Result<usize> {
+    let source_end = target
+        .source_offset
+        .checked_add(target.size_bytes)
+        .ok_or_else(|| LoaderError::InvalidArgument("source offset + length overflowed".into()))?;
+    if source_end > entry_bytes {
+        return Err(LoaderError::InvalidArgument(format!(
+            "source slice [{}..{source_end}) exceeds entry length {entry_bytes}B",
+            target.source_offset
+        )));
+    }
+    let destination_end = target
+        .destination_offset
+        .checked_add(target.size_bytes)
+        .ok_or_else(|| {
+            LoaderError::InvalidArgument("destination offset + length overflowed".into())
+        })?;
+    if destination_end > destination_len {
+        return Err(LoaderError::InvalidArgument(format!(
+            "destination slice [{}..{destination_end}) exceeds buffer length {destination_len} (read {}B)",
+            target.destination_offset, target.size_bytes,
+        )));
+    }
+    Ok(destination_end)
 }
 
 /// Compile-time GPU-API-free ranged reader over `RamCache` (Pinned/Pageable) + `DirectFileReader`.
 ///
 /// Never takes `&dyn GpuRuntime`, structurally guaranteeing zero CUDA/HIP runtime calls when
-/// invoked inside `MailboxStager` or `HostPrefetch` worker threads.
+/// invoked inside `MailboxStager` worker threads.
 pub(super) fn read_ranges_gpu_api_free(
     cache: &Mutex<RamCache>,
     reader: &DirectFileReader,
     destination: &mut [u8],
     targets: &[CpuReadRange],
     mode: CpuReadMode,
-    cancel: Option<&AtomicBool>,
-) -> Result<CpuReadStats> {
+) -> Result<()> {
     if targets.is_empty() {
-        return Ok(CpuReadStats::default());
-    }
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(LoaderError::State("transfer cancelled".into()));
+        return Ok(());
     }
 
     let count_stats = mode != CpuReadMode::ReadOnly;
     let update_cache = mode == CpuReadMode::WorkerCache;
 
-    let mut leases: Vec<EntryReadLease<'_>> = Vec::new();
-    let mut host_copies: Vec<HostCopySpan> = Vec::new();
+    let mut leases: Vec<EntryReadLease<'_>> = Vec::with_capacity(targets.len());
+    let mut host_copies: Vec<HostCopySpan> = Vec::with_capacity(targets.len());
     let mut misses: Vec<(EntryId, RegisteredEntry, usize, usize, usize, bool)> = Vec::new();
     let mut partial_admits: Vec<PartialAdmit> = Vec::new();
     let mut destination_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
+    let batch_ids: Vec<EntryId> = if update_cache {
+        let mut ids = Vec::with_capacity(targets.len());
+        for &target in targets {
+            if !ids.contains(&target.id) {
+                ids.push(target.id);
+            }
+        }
+        ids
+    } else {
+        Vec::new()
+    };
+    let mut retired_pageable = Vec::new();
 
     {
         let mut guard = cache.lock();
         for &target in targets {
             let entry_bytes = guard.get_entry_bytes(target.id)?;
-            let source_end = target
-                .source_offset
-                .checked_add(target.size_bytes)
-                .ok_or_else(|| {
-                    LoaderError::InvalidArgument("source offset + length overflowed".into())
-                })?;
-            if source_end > entry_bytes {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "source slice [{}..{source_end}) exceeds entry length {entry_bytes}B",
-                    target.source_offset
-                )));
-            }
-            let destination_end = target
-                .destination_offset
-                .checked_add(target.size_bytes)
-                .ok_or_else(|| {
-                    LoaderError::InvalidArgument("destination offset + length overflowed".into())
-                })?;
-            if destination_end > destination.len() {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "destination slice [{}..{destination_end}) exceeds buffer length {} (read {}B)",
-                    target.destination_offset,
-                    destination.len(),
-                    target.size_bytes,
-                )));
-            }
+            let destination_end = validate_cpu_range(target, entry_bytes, destination.len())?;
             if target.size_bytes == 0 {
                 continue;
             }
@@ -283,15 +282,21 @@ pub(super) fn read_ranges_gpu_api_free(
             if count_stats && is_logical_head {
                 guard.record_access(target.id, entry_bytes);
             }
-            if let Some((tier, pointer)) = guard.lookup_any_cached(target.id, update_cache) {
+            if let Some((tier, mut pointer)) = guard.lookup_any_cached(target.id, update_cache) {
                 if is_logical_head {
                     match tier {
                         RamTier::Pinned => add_pinned_hits += 1,
-                        RamTier::Pageable => add_pageable_hits += 1,
+                        RamTier::Pageable => {
+                            add_pageable_hits += 1;
+                            if update_cache
+                                && let Some(promoted_pointer) =
+                                    guard.promote_pageable_from_worker(target.id, &batch_ids)
+                            {
+                                pointer = promoted_pointer;
+                            }
+                        }
                     }
                 }
-                leases.reserve(1);
-                host_copies.reserve(1);
                 leases.push(EntryReadLease::acquire(cache, &mut guard, target.id));
                 // SAFETY: `target.source_offset + target.size_bytes <= entry_bytes` was checked
                 // above and `pointer` points to a live cached span of `entry_bytes` bytes leased by
@@ -336,7 +341,11 @@ pub(super) fn read_ranges_gpu_api_free(
                 }
             }
         }
+        if update_cache {
+            retired_pageable = guard.take_retired_pageable();
+        }
     }
+    drop(retired_pageable);
 
     validate_disjoint_ranges(&mut destination_ranges, "read_cpu_ranges")?;
 
@@ -372,18 +381,15 @@ pub(super) fn read_ranges_gpu_api_free(
     }
 
     if no_misses {
-        return Ok(CpuReadStats {
-            pinned_hits: add_pinned_hits,
-            pageable_hits: add_pageable_hits,
-            disk_reads: 0,
-        });
+        return Ok(());
     }
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(LoaderError::State("transfer cancelled".into()));
-    }
-    let num_misses = (misses.len() + partial_admits.len()) as u64;
+    let logical_misses = misses
+        .iter()
+        .filter(|(_, _, source_offset, _, _, _)| *source_offset == 0)
+        .count();
+    let num_misses = (logical_misses + partial_admits.len()) as u64;
     if !file_reads.is_empty() {
-        reader.read_scatter_ranges(destination, &file_reads, cancel)?;
+        reader.read_scatter_ranges(destination, &file_reads)?;
     }
     let admitted_partials = read_partial_admits(reader, destination, partial_admits)?;
     let retired = {
@@ -412,11 +418,7 @@ pub(super) fn read_ranges_gpu_api_free(
         }
     };
     drop(retired);
-    Ok(CpuReadStats {
-        pinned_hits: add_pinned_hits,
-        pageable_hits: add_pageable_hits,
-        disk_reads: num_misses,
-    })
+    Ok(())
 }
 
 type FileReadRange<'a> = (

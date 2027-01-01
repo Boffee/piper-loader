@@ -1014,9 +1014,7 @@ def test_resident_value_adapter_cooled_for_step1_eviction(tmp_path: Path) -> Non
     idx_rival = SafetensorsIndex.open(tmp_path / "rival.safetensors")
 
     # Pinned holds 1 weight (4096 B), pageable holds 1 weight (4096 B).
-    _, host = _fake_host(
-        max_pinned_bytes=4096, max_pageable_bytes=4096, chunk_bytes=4096, io_buffer_bytes=4096
-    )
+    _, host = _fake_host(max_pinned_bytes=4096, max_pageable_bytes=4096, chunk_bytes=4096)
     wid_rival = host._register(idx_rival["rival"])
     with torch.device("meta"):
         shell = nn.Linear(32, 32, bias=False)
@@ -1057,7 +1055,6 @@ def test_set_adapters_refreshes_pinned_reservation_for_loaded_offloaded_model(tm
         max_pinned_bytes=16 * 4096,
         max_pageable_bytes=0,
         chunk_bytes=4096,
-        io_buffer_bytes=4096,
     )
     with torch.device("meta"):
         shell = nn.Module()

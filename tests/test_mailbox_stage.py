@@ -11,6 +11,7 @@ import torch
 from piper_kernels.cache import ExchangePlan, HostMailbox, cache_exchange_slabs_, host_mailbox_specs
 
 from piper_loader import GpuRuntime, HostStore, _core, open_checkpoint
+from piper_loader._staging import MailboxHandle
 
 from ._helpers import GPU, make_fake_host, save_file, transfer_one
 
@@ -105,8 +106,8 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
     assert stager.device_id == 0
     keep_obj = torch.zeros((16,), dtype=torch.uint8)
     weak_keep = weakref.ref(keep_obj)
-    chunks = [(w_a0, c * chunk_bytes, chunk_bytes) for c in range(2)] + [
-        (w_a1, c * chunk_bytes, chunk_bytes) for c in range(4)
+    chunks = [[(w_a0, c * chunk_bytes, 0, chunk_bytes)] for c in range(2)] + [
+        [(w_a1, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)
     ]
     tag = stager.register_segmented_batch(chunk_bytes, chunks, [keep_obj])
     ptrs = [int(dst0.data_ptr()) + c * chunk_bytes for c in range(2)] + [
@@ -121,21 +122,26 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
         assert torch.equal(dst0, a0) and torch.equal(dst1, a1)
 
     # Pinned -> Pageable (after rival eviction) -> Disk (after set_budgets(0, 0)).
+    # Each multi-segment weight counts as 1 logical access across all tiers (2 weights total).
     p0 = host.stats.pinned_hits
     run_batch(stager)
-    assert host.stats.pinned_hits > p0
+    assert host.stats.pinned_hits == p0 + 2
 
     host._cool_entries([w_a0, w_a1])
     transfer_one(host, w_b0, torch.empty_like(rival), stream=0)
-    pg0, d0 = host.stats.pageable_hits, host.stats.disk_reads
+    p1, pg0, d0 = host.stats.pinned_hits, host.stats.pageable_hits, host.stats.disk_reads
     run_batch(stager)
-    assert host.stats.pageable_hits > pg0 and host.stats.disk_reads == d0
+    assert (
+        host.stats.pinned_hits == p1 + 1
+        and host.stats.pageable_hits == pg0 + 1
+        and host.stats.disk_reads == d0
+    )
 
     host.set_budgets(0, 0)
     host.clear_idle()
     d0 = host.stats.disk_reads
     run_batch(stager)
-    assert host.stats.disk_reads > d0
+    assert host.stats.disk_reads == d0 + 2
 
     # Leak-over-UAF: failed synchronize_device intentionally leaks keep_alive EVEN AFTER
     # repeat close() calls and `PyMailboxStager` garbage collection!
@@ -151,6 +157,28 @@ def test_mailbox_stager_cpu_chunked_batch_eviction_and_leak_over_uaf(tmp_path: P
         assert weak_keep() is not None
     finally:
         rt._raw.set_fake_fail_device_synchronize(False)
+
+
+def test_mailbox_handle_segmented_slab_validation_and_inference_mode() -> None:
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    raw_small = torch.arange(10, dtype=torch.uint8)
+    wid_small = host._register(raw_small)
+    handle = MailboxHandle(host, torch.device("cpu"), max_slab_bytes=(64,), max_entries=16)
+    try:
+        dst_small = torch.zeros((10,), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="out of bounds"):
+            handle.fetch_segmented_slab(dst_small, ((wid_small, 4, 8),), 64)
+        with pytest.raises(ValueError, match="segment_bytes"):
+            handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 0)
+        with torch.inference_mode():
+            handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 64)
+        assert torch.equal(dst_small, raw_small)
+        dst_small2 = torch.zeros((10,), dtype=torch.uint8)
+        handle.fetch_segmented_slab(dst_small2, ((wid_small, 0, 10),), 64)
+        assert torch.equal(dst_small2, raw_small)
+    finally:
+        handle.close()
+        host._unregister(wid_small)
 
 
 def test_mailbox_stager_cpu_row_table_and_exclusive_state(tmp_path: Path) -> None:
@@ -360,7 +388,7 @@ def test_live_gpu_chunked_batch_cuda_graph_survives_pinned_pageable_nvme_evictio
     tags = [
         stager.register_segmented_batch(
             chunk_bytes,
-            [(wid, c * chunk_bytes, chunk_bytes) for c in range(4)],
+            [[(wid, c * chunk_bytes, 0, chunk_bytes)] for c in range(4)],
             [ring_ptr, mb.state, mb.scratch_ptrs, fetch_ids, num_ops, *slots],
         )
         for wid in wids

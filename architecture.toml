@@ -208,7 +208,7 @@ deps = [
 path = "crates/piper-loader-core/src/host_store"
 layer = "rust_runtime"
 tier = 1
-owns = "3-tier pinned/pageable/NVMe HostStore, chunk arena, I/O ring, MailboxStager, and HostStateMap"
+owns = "3-tier pinned/pageable/NVMe HostStore, chunk arena, pinned DMA batching, MailboxStager, and HostStateMap"
 deps = [
     "rust_direct_io",
     "rust_error",

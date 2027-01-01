@@ -10,8 +10,6 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
             max_pinned_bytes: 4 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: SZ,
-            num_io_buffers: 1,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -28,7 +26,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
         .unwrap();
 
     // Small target grows only up to unique weights' bytes (deduping repeated IDs).
-    store.reserve_pinned_for(&[w1, w1, w2]);
+    store.reserve_pinned_for(&[w1, w1, w2], true);
     assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
     assert_eq!(gpu.stats().registered_regions, 2);
 
@@ -38,7 +36,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
     assert_eq!(gpu.stats().registered_regions, 0);
 
     // Oversized weight allocates a single contiguous slab large enough to hold it.
-    store.reserve_pinned_for(&[w_big]);
+    store.reserve_pinned_for(&[w_big], true);
     assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
     assert_eq!(gpu.stats().registered_regions, 1);
     store.clear_idle().unwrap();
@@ -46,7 +44,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
 
     // Best-effort under register_host failure: stops cleanly with 0 leaked regions.
     gpu.set_fail_host_register(true);
-    store.reserve_pinned_for(&[w1, w2, w_big]);
+    store.reserve_pinned_for(&[w1, w2, w_big], true);
     assert_eq!(store.stats().pinned_reserved_bytes, 0);
     assert_eq!(gpu.stats().registered_regions, 0);
     gpu.set_fail_host_register(false);
@@ -59,7 +57,7 @@ fn reserve_pinned_grows_bounded_slabs_respects_min_chunk_and_handles_failure_and
                 .unwrap()
         })
         .collect();
-    store.reserve_pinned_for(&extra);
+    store.reserve_pinned_for(&extra, true);
     assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 }
 
@@ -77,8 +75,6 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                 max_pinned_bytes: 4 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: 2 * SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -102,7 +98,7 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
         assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
 
         // Model A is active (freq=1); Model B reserving 2*SZ must grow to 4*SZ!
-        store.reserve_pinned_for(&[b0, b1]);
+        store.reserve_pinned_for(&[b0, b1], true);
         assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 
         // Both B weights now admit via Host-Node callback without touching active A.
@@ -139,8 +135,6 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                 max_pinned_bytes: 8 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: 3 * SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -151,7 +145,7 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
         let w1 = store
             .register_entry(EntryBacking::Memory(Arc::new(vec![0xA2; 2 * SZ])))
             .unwrap();
-        store.reserve_pinned_for(&[w0, w1]);
+        store.reserve_pinned_for(&[w0, w1], true);
         let mut buf = vec![0u8; 4 * SZ];
         store
             .read_cpu_ranges(
@@ -185,8 +179,6 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                 max_pinned_bytes: 8 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -198,13 +190,13 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
                     .unwrap()
             })
             .collect();
-        store.reserve_pinned_for(&smalls);
+        store.reserve_pinned_for(&smalls, true);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
 
         let w_big = store
             .register_entry(EntryBacking::Memory(Arc::new(vec![0xEE; 3 * SZ])))
             .unwrap();
-        store.reserve_pinned_for(&[w_big]);
+        store.reserve_pinned_for(&[w_big], true);
         let mut buf = vec![0u8; 3 * SZ];
         store
             .read_cpu_ranges(
@@ -236,8 +228,6 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
                 max_pinned_bytes: 8 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: 4 * SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -256,7 +246,7 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
         assert_eq!(store.stats().pinned_reserved_bytes, 4 * SZ);
 
         let w8 = mk(0x77, 2 * SZ);
-        store.reserve_pinned_for(&[w8]);
+        store.reserve_pinned_for(&[w8], true);
         assert_eq!(store.stats().pinned_reserved_bytes, 6 * SZ);
 
         let mut buf = vec![0u8; 2 * SZ];
@@ -283,8 +273,6 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
                 max_pinned_bytes: 0,
                 max_pageable_bytes: 0,
                 chunk_bytes: SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -310,8 +298,6 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
                 max_pinned_bytes: 3 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -332,12 +318,12 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
         let smalls = [mk(&store, 1, SZ), mk(&store, 2, SZ), mk(&store, 3, SZ)];
         let big = mk(&store, 0xAB, 3 * SZ);
 
-        store.reserve_pinned_for(&smalls);
+        store.reserve_pinned_for(&smalls, true);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(gpu.stats().host_register_calls, 3);
         assert_eq!(gpu.stats().host_unregister_calls, 0);
 
-        store.reserve_pinned_for(&[big]);
+        store.reserve_pinned_for(&[big], true);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(gpu.stats().host_unregister_calls, 3);
         assert_eq!(gpu.stats().host_register_calls, 4);
@@ -369,10 +355,10 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
         let big = mk(&store, 0xCD, 3 * SZ);
         let extra = mk(&store, 0x88, SZ);
 
-        store.reserve_pinned_for(&smalls);
+        store.reserve_pinned_for(&smalls, true);
         assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
 
-        store.reserve_pinned_for(&[big, extra]);
+        store.reserve_pinned_for(&[big, extra], true);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(gpu.stats().host_unregister_calls, 2);
         assert_eq!(gpu.stats().host_register_calls, 3);
@@ -391,8 +377,6 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
                 max_pinned_bytes: 3 * SZ,
                 max_pageable_bytes,
                 chunk_bytes: SZ,
-                num_io_buffers: 1,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -425,7 +409,7 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
 
         // Unload Model A (cool without explicit synchronize_ticket) and reserve Model B.
         store.cool_entries(&model_a);
-        store.reserve_pinned_for(&[model_b]);
+        store.reserve_pinned_for(&[model_b], true);
         let st = store.stats();
         assert_eq!(st.pinned_reserved_bytes, 3 * SZ);
         assert_eq!(st.num_pinned_entries, 0);
@@ -458,10 +442,10 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         let big = mk(&store, 0x99, 3 * SZ);
         let mut one = vec![0u8; SZ];
         transfer_into(&store, active, &mut one, s, None).unwrap();
-        store.reserve_pinned_for(&unused);
+        store.reserve_pinned_for(&unused, true);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
 
-        store.reserve_pinned_for(&[big]);
+        store.reserve_pinned_for(&[big], true);
         assert_eq!(gpu.stats().host_unregister_calls, 0);
         assert_eq!(store.stats().num_pinned_entries, 1);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
@@ -477,15 +461,15 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         let mut one = vec![0u8; SZ];
         gpu.set_auto_ready(false);
         let t = transfer_into(&store, a, &mut one, s, None).unwrap();
-        store.reserve_pinned_for(&unused);
+        store.reserve_pinned_for(&unused, true);
         store.cool_entries(&[a]);
 
-        store.reserve_pinned_for(&[big]);
+        store.reserve_pinned_for(&[big], true);
         assert_eq!(gpu.stats().host_unregister_calls, 0);
         assert_eq!(store.stats().num_pinned_entries, 1);
 
         store.synchronize_ticket(t, None).unwrap();
-        store.reserve_pinned_for(&[big]);
+        store.reserve_pinned_for(&[big], true);
         assert_eq!(gpu.stats().host_unregister_calls, 3);
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         assert_eq!(store.stats().num_pinned_entries, 0);
@@ -502,8 +486,6 @@ fn mutable_state_never_dropped_and_demotes_when_cooled_under_weight_pressure() {
                 max_pinned_bytes: 8192,
                 max_pageable_bytes: 8192,
                 chunk_bytes: 4096,
-                num_io_buffers: 2,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )
@@ -587,8 +569,6 @@ fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity()
                 max_pinned_bytes: 8192,
                 max_pageable_bytes: 0, // Linux default!
                 chunk_bytes: 4096,
-                num_io_buffers: 2,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )
@@ -628,7 +608,7 @@ fn mutable_state_linux_zero_pageable_evicts_hot_weights_and_errors_at_capacity()
     let big = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![0x99u8; 8192])))
         .unwrap();
-    store.reserve_pinned_for(&[big]);
+    store.reserve_pinned_for(&[big], true);
     transfer_into(&store, w1, &mut dst, StreamHandle(1), None).unwrap();
     assert_eq!(store.stats().num_state_entries, 2);
     let mut check = vec![0u8; 4096];
@@ -651,8 +631,6 @@ fn reserve_pinned_with_cooled_live_state_and_mixed_weights_does_not_livelock() {
                     max_pinned_bytes: 4 * SZ,
                     max_pageable_bytes: SZ,
                     chunk_bytes: SZ,
-                    num_io_buffers: 1,
-                    io_buffer_bytes: SZ,
                     direct_io: false,
                 },
             )
@@ -669,7 +647,7 @@ fn reserve_pinned_with_cooled_live_state_and_mixed_weights_does_not_livelock() {
             .register_entry(EntryBacking::Memory(Arc::new(vec![0xBB; SZ])))
             .unwrap();
 
-        store.reserve_pinned_for(&[w_big, w_small]);
+        store.reserve_pinned_for(&[w_big, w_small], true);
 
         let mut buf = vec![0u8; SZ];
         for (idx, byte) in [(0, 0x11), (1, 0x22), (2, 0x33)] {
@@ -695,8 +673,6 @@ fn reserve_pinned_does_not_thrash_smaller_slab_when_target_still_cannot_fit() {
             max_pinned_bytes: 6 * K, // 24 KiB
             max_pageable_bytes: 0,
             chunk_bytes: 3 * K, // 12 KiB
-            num_io_buffers: 1,
-            io_buffer_bytes: K,
             direct_io: false,
         },
     )
@@ -726,7 +702,7 @@ fn reserve_pinned_does_not_thrash_smaller_slab_when_target_still_cannot_fit() {
     let w8 = store
         .register_entry(EntryBacking::Memory(Arc::new(vec![0xCC; 2 * K])))
         .unwrap();
-    store.reserve_pinned_for(&[w16, w12, w8]);
+    store.reserve_pinned_for(&[w16, w12, w8], true);
 
     assert_eq!(
         store.stats().num_pinned_entries,
@@ -771,8 +747,6 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
                 max_pinned_bytes: 8192,
                 max_pageable_bytes: 0,
                 chunk_bytes: 4096,
-                num_io_buffers: 1,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )
@@ -815,8 +789,6 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
                 max_pinned_bytes: 512 * 1024,
                 max_pageable_bytes: 0,
                 chunk_bytes: 256 * 1024 * 1024,
-                num_io_buffers: 1,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )

@@ -533,9 +533,7 @@ class BlockLoader:
     def drain(self) -> None:
         if self._closed or not self._has_gpu_state():
             return
-        run_best_effort(
-            (self.streamer.clear_host_prefetches, self.streamer.drain_mailbox, self._drain_streams)
-        )
+        run_best_effort((self.streamer.drain_mailbox, self._drain_streams))
 
     def collect_all_entry_ids(self) -> list[int]:
         entry_ids: list[int] = []

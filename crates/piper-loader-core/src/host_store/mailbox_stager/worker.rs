@@ -45,7 +45,7 @@ pub(super) enum TargetKind {
     },
     SegmentedBatch {
         segment_bytes: usize,
-        segments: Vec<(EntryId, usize, usize)>,
+        segments: Vec<Vec<(EntryId, usize, usize, usize)>>,
     },
     RowTable {
         row_store: Arc<RowStore>,

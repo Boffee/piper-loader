@@ -173,8 +173,6 @@ fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
                 max_pinned_bytes: 128 * 1024,
                 max_pageable_bytes: 0,
                 chunk_bytes: 32 * 1024,
-                num_io_buffers: 2,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )
@@ -255,8 +253,6 @@ fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
                 max_pinned_bytes: 16 * 1024,
                 max_pageable_bytes: 0,
                 chunk_bytes: 8 * 1024,
-                num_io_buffers: 2,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )
@@ -269,7 +265,7 @@ fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
         .register_entry(EntryBacking::Memory(Arc::new(vec![2u8; 4096])))
         .unwrap();
     // Reserve two separate 4 KiB slabs, then unregister so both sit empty.
-    store2.reserve_pinned_for(&[s1]);
+    store2.reserve_pinned_for(&[s1], true);
     let mut b4 = vec![0u8; 4096];
     // SAFETY: `b4` is live writable 4 KiB.
     unsafe {
@@ -278,7 +274,7 @@ fn state_reservation_edge_cases_budgets_and_multislab_reclaim() {
             .unwrap();
         store2.synchronize_ticket(tk, Some(0)).unwrap();
     }
-    store2.reserve_pinned_for(&[s2]);
+    store2.reserve_pinned_for(&[s2], true);
     store2.unregister_entry(s1).unwrap();
     store2.unregister_entry(s2).unwrap();
     assert_eq!(store2.stats().pinned_reserved_bytes, 8 * 1024);
@@ -537,8 +533,6 @@ fn assert_concurrent_close(fail_sync: bool) {
                 max_pinned_bytes: 16 * 1024,
                 max_pageable_bytes: 0,
                 chunk_bytes: 16 * 1024,
-                num_io_buffers: 1,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         )

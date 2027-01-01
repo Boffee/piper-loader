@@ -338,14 +338,14 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     # While a prefetch transfer is in flight (GIL released), another thread MUST NOT treat
     # the staging slot as a cache hit or evict it, and unload() must reject as active.
     started, release = threading.Event(), threading.Event()
-    orig_transfer_batch = host._transfer_batch_to_gpu
+    orig_try_pinned = host._try_transfer_pinned_batch_to_gpu
 
-    def blocking_transfer_batch(*args, **kwargs):
+    def blocking_try_pinned(*args, **kwargs):
         started.set()
         assert release.wait(timeout=5.0)
-        return orig_transfer_batch(*args, **kwargs)
+        return orig_try_pinned(*args, **kwargs)
 
-    host._transfer_batch_to_gpu = blocking_transfer_batch  # type: ignore[method-assign]
+    host._try_transfer_pinned_batch_to_gpu = blocking_try_pinned  # type: ignore[method-assign]
     prefetch_err: list[BaseException] = []
 
     def run_prefetch() -> None:
@@ -368,7 +368,7 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(tmp_pa
     finally:
         release.set()
         t.join(timeout=5.0)
-        host._transfer_batch_to_gpu = orig_transfer_batch  # type: ignore[method-assign]
+        host._try_transfer_pinned_batch_to_gpu = orig_try_pinned  # type: ignore[method-assign]
 
     assert not prefetch_err
     with use_block(ref.double_blocks[0], loader):
@@ -1136,136 +1136,114 @@ def _build_offloaded_hybrid(
     return ref, shell, ckpt_path, rt, host, loader
 
 
-def test_cold_stream_blocks_uses_host_prefetch_and_warm_uses_inline_fast_path(
+def test_cold_stream_blocks_uses_mailbox_and_warm_switches_to_pinned_dma(
     tmp_path: Path,
 ) -> None:
-    """#131: cold prefetches use GPU-API-free HostPrefetch; warm pinned hits stay inline."""
-    from piper_loader import _core
-
+    """Cold eager blocks stage via MailboxStager (warming pinned RAM); warm hits use pinned DMA."""
     ref, shell, _, _, host, loader = _build_offloaded_hybrid(
         tmp_path, "overlap_warm", seed=1310, pinned=64 * 1024 * 1024
     )
     x = torch.randn(2, 16)
     expected = ref(x)
     returned_kinds: list[str] = []
-    consumed_prefetches: list[bool] = []
-    orig_start = host._start_host_prefetch
-    orig_batch = host._transfer_batch_to_gpu
+    orig_try = host._try_transfer_pinned_batch_to_gpu
 
-    def observing_start(*args, **kwargs):
-        started = orig_start(*args, **kwargs)
-        returned_kinds.append("prefetch" if isinstance(started, _core.HostPrefetch) else "inline")
-        return started
+    def observing_try(*args, **kwargs):
+        ticket = orig_try(*args, **kwargs)
+        returned_kinds.append("pinned_dma" if ticket is not None else "mailbox")
+        return ticket
 
-    def observing_batch(*args, **kwargs):
-        consumed_prefetches.append(kwargs.get("prefetch") is not None)
-        return orig_batch(*args, **kwargs)
-
-    host._start_host_prefetch = observing_start  # type: ignore[method-assign]
-    host._transfer_batch_to_gpu = observing_batch  # type: ignore[method-assign]
+    host._try_transfer_pinned_batch_to_gpu = observing_try  # type: ignore[method-assign]
     try:
         torch.testing.assert_close(shell(x, loader=loader), expected)
-        assert returned_kinds and all(kind == "prefetch" for kind in returned_kinds)
-        assert sum(consumed_prefetches) == len(returned_kinds)
+        assert returned_kinds and all(kind == "mailbox" for kind in returned_kinds)
         st1 = loader.block_stats
         assert st1.hits == 4 and st1.misses == 1 and st1.prefetches == 4
 
         returned_kinds.clear()
-        consumed_prefetches.clear()
         torch.testing.assert_close(shell(x, loader=loader), expected)
-        assert returned_kinds and all(kind == "inline" for kind in returned_kinds)
-        assert not any(consumed_prefetches)
+        assert returned_kinds and all(kind == "pinned_dma" for kind in returned_kinds)
+
+        # Clearing idle RAM re-warms pinned chunks for all offloaded blocks on the first cold
+        # miss (avoiding single-block chunk fragmentation / async prefetch races).
+        host.clear_idle()
+        assert host.stats.pinned_reserved_bytes == 0
+        returned_kinds.clear()
+        with use_block(shell.double_blocks[0], loader):
+            pass
+        assert returned_kinds == ["mailbox"]
+        reserved_after_first = host.stats.pinned_reserved_bytes
+        used_after_first = host.stats.pinned_used_bytes
+        assert reserved_after_first > used_after_first
+        returned_kinds.clear()
+        torch.testing.assert_close(shell(x, loader=loader), expected)
+        assert host.stats.pinned_reserved_bytes == reserved_after_first
+        assert host.stats.pinned_used_bytes > used_after_first
+        returned_kinds.clear()
+        torch.testing.assert_close(shell(x, loader=loader), expected)
+        assert returned_kinds and all(kind == "pinned_dma" for kind in returned_kinds)
     finally:
-        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
-        host._transfer_batch_to_gpu = orig_batch  # type: ignore[method-assign]
+        host._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
         loader.close()
 
 
-def test_uncached_stream_blocks_yields_with_open_host_prefetch(tmp_path: Path) -> None:
-    """#131: with max_pinned_bytes=0, block 0 yields while block 1's HostPrefetch is active."""
-    from piper_loader import _core
-
-    ref, shell, _, _, host, loader = _build_offloaded_hybrid(
+def test_uncached_stream_blocks_reuses_mailbox_tags_without_leak(tmp_path: Path) -> None:
+    """With max_pinned_bytes=0, repeated eager MailboxStager passes keep tag/retain counts bounded."""
+    ref, shell, _, _, _, loader = _build_offloaded_hybrid(
         tmp_path, "overlap_uncached", seed=1312, pinned=0, n_single=1
     )
     x = torch.randn(2, 16)
-    observed: list[_core.HostPrefetch] = []
-    orig_start = host._start_host_prefetch
-
-    def track_start(*args, **kwargs):
-        started = orig_start(*args, **kwargs)
-        if isinstance(started, _core.HostPrefetch):
-            observed.append(started)
-        return started
-
-    host._start_host_prefetch = track_start  # type: ignore[method-assign]
+    expected = ref(x)
     try:
-        h = shell.embed(x)
-        for index, blk in enumerate(stream_blocks(shell.double_blocks, loader)):
-            if index == 0:
-                assert len(observed) == 1 and not observed[0].is_closed
-            h = blk(h)
-        assert all(handle.is_closed for handle in observed)
-        assert loader.block_stats.hits == 2 and loader.block_stats.misses == 1
-        torch.testing.assert_close(
-            h, ref.double_blocks[2](ref.double_blocks[1](ref.double_blocks[0](ref.embed(x))))
-        )
+        torch.testing.assert_close(shell(x, loader=loader), expected)
+        mailbox = loader._blocks.streamer._mailbox
+        assert mailbox is not None
+        tags_after_first = len(mailbox._segmented_tags)
+        keep_alive_after_first = len(mailbox._keep_alive_ids)
+        # Whole-block contiguous slab coalesces all weights of a block into 1 SegmentedBatch tag!
+        assert tags_after_first == len(shell.double_blocks) + len(shell.single_blocks)
+
+        for _ in range(4):
+            torch.testing.assert_close(shell(x, loader=loader), expected)
+        assert len(mailbox._segmented_tags) == tags_after_first
+        assert len(mailbox._keep_alive_ids) == keep_alive_after_first
     finally:
-        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
         loader.close()
 
 
-def test_host_prefetch_cancel_tail_and_capture_drain_zero_gpu_syncs(tmp_path: Path) -> None:
-    """#131: exceptions cancel prefetch, tail prefetch survives normal exit, capture does zero GPU syncs."""
-    from piper_loader import _core
-
+def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
+    tmp_path: Path,
+) -> None:
+    """Mid-stream exceptions release buffers, tail prefetch hits, and capture does zero GPU syncs."""
     _, shell, _, rt, host, loader = _build_offloaded_hybrid(
         tmp_path, "cancel_tail_capture", seed=1311, pinned=64 * 1024 * 1024
     )
     x = torch.randn(2, 16)
-    tracked: list[_core.HostPrefetch] = []
-    orig_start = host._start_host_prefetch
-
-    def track_start(*args, **kwargs):
-        started = orig_start(*args, **kwargs)
-        if isinstance(started, _core.HostPrefetch):
-            tracked.append(started)
-        return started
-
-    host._start_host_prefetch = track_start  # type: ignore[method-assign]
     try:
-        # Exception mid-stream cancels active HostPrefetch cleanly.
         with pytest.raises(RuntimeError, match="abort_mid_stream"):
             for _ in stream_blocks(shell.double_blocks, loader):
-                assert len(tracked) == 1 and not tracked[0].is_closed
                 raise RuntimeError("abort_mid_stream")
-        assert tracked[0].is_closed
+        assert not loader._blocks.has_active_stream
 
-        # Normal exit keeps tail HostPrefetch alive until consumed by the next block.
+        # Normal exit keeps tail-prefetched block resident in its GPU slot for the next block.
         host.clear_idle()
-        tracked.clear()
         h = shell.embed(x)
         for blk in stream_blocks(shell.double_blocks, loader, prefetch=shell.single_blocks[0]):
             h = blk(h)
-        assert tracked and not tracked[-1].is_closed
         hits_before = loader.block_stats.hits
         with use_block(shell.single_blocks[0], loader):
             _ = shell.single_blocks[0](h)
-        assert loader.block_stats.hits == hits_before + 1 and tracked[-1].is_closed
+        assert loader.block_stats.hits == hits_before + 1
 
-        # Leaving an unconsumed cold HostPrefetch open when entering capture (resident or
-        # offloaded) closes it with ZERO GPU API calls.
+        # Entering capture after an eager cold prefetch performs ZERO GPU synchronizations.
         host.clear_idle()
-        tracked.clear()
         with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
             pass
-        assert len(tracked) == 1 and not tracked[0].is_closed
         st_before = rt._get_fake_stats()
         rt._raw.set_fake_capturing(True)
         try:
             with use_block(shell.embed, loader):
                 pass
-            assert tracked[0].is_closed
             with use_block(shell.double_blocks[0], loader):
                 pass
             st_after = rt._get_fake_stats()
@@ -1279,12 +1257,11 @@ def test_host_prefetch_cancel_tail_and_capture_drain_zero_gpu_syncs(tmp_path: Pa
         finally:
             rt._raw.set_fake_capturing(False)
     finally:
-        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
         loader.close()
 
 
-def test_host_prefetch_abandoned_loader_gc_is_safe(tmp_path: Path) -> None:
-    """#131: abandoning ModelLoader with an open HostPrefetch GCs without cycle or leak."""
+def test_abandoned_loader_with_open_mailbox_gc_is_safe(tmp_path: Path) -> None:
+    """Abandoning ModelLoader after eager MailboxStager prefetch GCs without cycle or leak."""
     import gc
     import weakref
 
@@ -1293,7 +1270,6 @@ def test_host_prefetch_abandoned_loader_gc_is_safe(tmp_path: Path) -> None:
     )
     with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
         pass
-    assert len(loader._blocks.streamer._host_prefetches) == 1
     loader_ref = weakref.ref(loader)
     del loader
     gc.collect()
@@ -1301,8 +1277,10 @@ def test_host_prefetch_abandoned_loader_gc_is_safe(tmp_path: Path) -> None:
     assert host.stats.num_pinned_entries == 0
 
 
-def test_host_prefetch_surfaces_checkpoint_error_and_discards_on_unload(tmp_path: Path) -> None:
-    """#131: background CheckpointError surfaces on entering the block and is discarded on unload."""
+def test_cold_mailbox_staging_surfaces_checkpoint_error_and_recovers_on_unload(
+    tmp_path: Path,
+) -> None:
+    """Truncated checkpoint surfaces CheckpointError on MailboxStager staging and unloads cleanly."""
     from piper_loader import CheckpointError
 
     _, shell, ckpt_path, _, _, loader = _build_offloaded_hybrid(
@@ -1311,88 +1289,10 @@ def test_host_prefetch_surfaces_checkpoint_error_and_discards_on_unload(tmp_path
     try:
         with ckpt_path.open("r+b") as handle:
             handle.truncate(16)
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
-            pass
-        with pytest.raises(CheckpointError):
+        with pytest.raises((CheckpointError, RuntimeError), match="checkpoint"):
             with use_block(shell.double_blocks[0], loader):
                 pass
         assert not loader._blocks.has_active_stream
-
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
-            pass
         loader.unload()
     finally:
-        loader.close()
-
-
-def test_host_prefetch_warm_eviction_and_drain_cleanup(tmp_path: Path) -> None:
-    """#131: warm slot prefetch evicts excess cold HostPrefetch; drain() cancels pending prefetch."""
-    from piper_loader import _core
-
-    torch.manual_seed(1317)
-    ref = _HybridDit(dim=16, n_double=3, n_single=1)
-    ckpt_path = tmp_path / "warm_evict_drain.safetensors"
-    idx = _save_model_weights(ref, ckpt_path)
-    _, host = _fake_host(max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
-    with torch.device("meta"):
-        shell = _HybridDit(dim=16, n_double=3, n_single=1)
-    shell.rope_scale = ref.rope_scale.clone()
-    loader = ModelLoader(
-        shell,
-        idx,
-        store=host,
-        device="cpu",
-        offload_blocks=(shell.double_blocks, shell.single_blocks),
-        num_block_buffers=1,
-    )
-    loader.load(max_vram_bytes=loader.min_vram_bytes)
-    tracked: list[_core.HostPrefetch] = []
-    orig_start = host._start_host_prefetch
-
-    def track_start(*args, **kwargs):
-        started = orig_start(*args, **kwargs)
-        if isinstance(started, _core.HostPrefetch):
-            tracked.append(started)
-        return started
-
-    host._start_host_prefetch = track_start  # type: ignore[method-assign]
-    try:
-        # Warm double_blocks[1] into pinned RAM, then replace GPU slot with double_blocks[2]
-        # while double_blocks[0] stays cold on disk.
-        with use_block(shell.double_blocks[1], loader):
-            pass
-        with use_block(shell.double_blocks[2], loader):
-            pass
-
-        # Case 1: Cold prefetch double_blocks[0], then warm-pinned (non-resident) prefetch
-        # double_blocks[1] on 1-slot pool -> claiming the sole slot closes double_blocks[0].
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
-            pass
-        assert len(tracked) == 1 and not tracked[0].is_closed
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[1]):
-            pass
-        assert tracked[0].is_closed
-        assert not loader._blocks.streamer._host_prefetches
-
-        # Case 2: Cold prefetch double_blocks[0], then prefetch already-resident double_blocks[1]
-        # on 1-slot pool -> protecting the sole resident slot also closes double_blocks[0].
-        tracked.clear()
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
-            pass
-        assert len(tracked) == 1 and not tracked[0].is_closed
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[1]):
-            pass
-        assert tracked[0].is_closed
-        assert not loader._blocks.streamer._host_prefetches
-
-        # Case 3: Step-boundary drain() cancels any pending cold HostPrefetch.
-        tracked.clear()
-        with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
-            pass
-        assert len(tracked) == 1 and not tracked[0].is_closed
-        loader._blocks.drain()
-        assert tracked[0].is_closed
-        assert not loader._blocks.streamer._host_prefetches
-    finally:
-        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
         loader.close()

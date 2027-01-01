@@ -21,21 +21,20 @@ fn transfer_into(
     unsafe { store.transfer_to_gpu(id, dst.as_mut_ptr() as usize, stream, device_id) }
 }
 
-fn transfer_region_into(
+fn transfer_offsets_into(
     store: &HostStore,
     dst: &mut [u8],
     targets: &[(EntryId, usize)],
     stream: StreamHandle,
     device_id: Option<i32>,
 ) -> Result<u64> {
-    // SAFETY: `dst` is a live writable CPU slice of `dst.len()` bytes passed to `FakeGpuRuntime`.
-    unsafe {
-        store.transfer_region_to_gpu(
-            dst.as_mut_ptr() as usize,
-            dst.len(),
-            targets,
-            stream,
-            device_id,
-        )
+    let mut ids = Vec::with_capacity(targets.len());
+    let mut pointers = Vec::with_capacity(targets.len());
+    let base = dst.as_mut_ptr() as usize;
+    for &(id, offset) in targets {
+        ids.push(id);
+        pointers.push(base + offset);
     }
+    // SAFETY: Caller passes disjoint offsets within live writable CPU slice `dst`.
+    unsafe { store.transfer_batch_to_gpu(&ids, &pointers, stream, device_id) }
 }

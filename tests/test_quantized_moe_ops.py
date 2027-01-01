@@ -260,9 +260,7 @@ def test_file_tensor_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> No
     assert rejoined_b == idx2["b"] and rejoined_b.is_contiguous and torch.equal(rejoined_b.read_cpu(), t_b)
 
     # ModelLoader(offload_tables=...) accepts concatenated multi-file FileTensor directly.
-    rt, host = make_fake_host(
-        max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024, io_buffer_bytes=512
-    )
+    rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=64 * 1024)
     with torch.device("meta"):
         tbl_mod = torch.nn.Embedding(40, 32, dtype=torch.bfloat16)
     with ModelLoader(
@@ -273,7 +271,7 @@ def test_file_tensor_cat_zero_io_transforms_and_host_store(tmp_path: Path) -> No
         assert torch.equal(lookup_rows(tbl_mod, tbl_loader, q_idx), expected[q_idx])
         tbl_loader.close()
 
-    # HostStore cached + uncached bounce-ring streaming + clean clear_idle() eviction.
+    # HostStore cached + uncached staging + clean clear_idle() eviction.
     wid = host._register_cached_file(cat_sl)
     assert host._register_cached_file(FileTensor.cat((idx1["a"], idx2["b"], idx2["c"]), dim=0)) == wid
     assert host._register_cached_file(rejoined_b) == host._register_cached_file(idx2["b"])

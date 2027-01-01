@@ -146,7 +146,6 @@ class HostStoreStats:
     pageable_used_bytes: int
     pageable_reserved_bytes: int
     state_used_bytes: int
-    io_buffer_reserved_bytes: int
     max_pinned_bytes: int
     max_pageable_bytes: int
     num_pinned_entries: int
@@ -173,8 +172,6 @@ class HostStore:
         max_pinned_bytes: int | None = None,
         max_pageable_bytes: int | None = None,
         chunk_bytes: int = 256 * 1024 * 1024,
-        num_io_buffers: int = 4,
-        io_buffer_bytes: int = 4 * 1024 * 1024,
         direct_io: bool = True,
     ) -> None:
         resolved_runtime = GpuRuntime.create_auto() if runtime is None else runtime
@@ -185,8 +182,6 @@ class HostStore:
             max_pinned_bytes,
             max_pageable_bytes,
             chunk_bytes,
-            num_io_buffers,
-            io_buffer_bytes,
             direct_io,
         )
         self._file_cache_lock = threading.RLock()
@@ -297,7 +292,6 @@ class HostStore:
         *,
         stream: int,
         device: torch.device | str | int | None = None,
-        prefetch: _core.HostPrefetch | None = None,
     ) -> int:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
@@ -305,28 +299,20 @@ class HostStore:
             destination_gpu_pointers,
             stream,
             device_id,
-            prefetch,
         )
 
-    def _start_host_prefetch(self, entry_ids: Sequence[int]) -> _core.HostPrefetch | None:
-        return self._raw.start_host_prefetch(entry_ids)
-
-    def _transfer_region_to_gpu(
+    def _try_transfer_pinned_batch_to_gpu(
         self,
         entry_ids: Sequence[int],
-        destination: torch.Tensor,
-        destination_offsets: Sequence[int],
+        destination_gpu_pointers: Sequence[int],
         *,
         stream: int,
-    ) -> int:
-        expected_device = "cpu" if self.runtime.backend == "fake" else "cuda"
-        _validate_destination_tensor(destination, expected_device, "transfer_region_to_gpu")
-        device_id = _resolve_cuda_device_index(destination.device)
-        return self._raw.transfer_region_to_gpu(
+        device: torch.device | str | int | None = None,
+    ) -> int | None:
+        device_id = self._resolve_gpu_device_id(device, "try_transfer_pinned_batch_to_gpu")
+        return self._raw.try_transfer_pinned_batch_to_gpu(
             entry_ids,
-            destination_offsets,
-            int(destination.data_ptr()),
-            int(destination.nbytes),
+            destination_gpu_pointers,
             stream,
             device_id,
         )
@@ -335,9 +321,11 @@ class HostStore:
         if entry_ids:
             self._raw.cool_entries(entry_ids)
 
-    def _reserve_pinned_for(self, entry_ids: Sequence[int]) -> None:
+    def _reserve_pinned_for(
+        self, entry_ids: Sequence[int], *, reset_limit: bool = True
+    ) -> None:
         if entry_ids:
-            self._raw.reserve_pinned_for(entry_ids)
+            self._raw.reserve_pinned_for(entry_ids, reset_limit)
 
     def _synchronize_ticket(
         self,

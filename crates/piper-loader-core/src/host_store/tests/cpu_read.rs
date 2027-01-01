@@ -11,8 +11,6 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
             max_pinned_bytes: 2 * SZ,
             max_pageable_bytes: 2 * SZ,
             chunk_bytes: 2 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -26,7 +24,7 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     // Pre-reserve the full 2-slot pinned slab before entering capture/Host-Node mode.
     let w_done = mk(0x01);
     let w_inflight = mk(0x02);
-    store.reserve_pinned_for(&[w_done, w_inflight]);
+    store.reserve_pinned_for(&[w_done, w_inflight], true);
     assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
     assert_eq!(gpu.stats().registered_regions, 1);
 
@@ -165,8 +163,6 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
             max_pinned_bytes: 2 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: 2 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -180,22 +176,14 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
     let (w0, w1, w2, w3) = (mk(0x11), mk(0x22), mk(0x33), mk(0x44));
     let s = StreamHandle(1);
 
-    // 1. Multi-ticket cold batch stamps tickets 1 and 2 on stream `s` and returns only `last_ticket` (2).
-    //    Syncing only `last_ticket` must complete BOTH tickets via stream FIFO so `cool_entries` +
-    //    Host-Node `read_cpu_ranges` can evict both `w0` and `w1` with ZERO GPU API calls!
+    // 1. Two sequential transfers on stream `s` stamp tickets 1 and 2; syncing only `last_tk` (2)
+    //    must complete BOTH tickets via stream FIFO so `cool_entries` + Host-Node
+    //    `read_cpu_ranges` can evict both `w0` and `w1` with ZERO GPU API calls!
     let mut d0 = vec![0u8; SZ];
     let mut d1 = vec![0u8; SZ];
-    // SAFETY: `d0` and `d1` are live writable CPU buffers passed to `FakeGpuRuntime`.
-    let last_tk = unsafe {
-        store
-            .transfer_batch_to_gpu(
-                &[w0, w1],
-                &[d0.as_mut_ptr() as usize, d1.as_mut_ptr() as usize],
-                s,
-                None,
-            )
-            .unwrap()
-    };
+    let tk0 = transfer_into(&store, w0, &mut d0, s, None).unwrap();
+    let last_tk = transfer_into(&store, w1, &mut d1, s, None).unwrap();
+    assert_eq!(tk0, 1);
     assert_eq!(last_tk, 2);
     store.synchronize_ticket(last_tk, None).unwrap();
     store.cool_entries(&[w0, w1]);
@@ -297,8 +285,6 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
             max_pinned_bytes: 4 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: 4 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -314,7 +300,7 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
     let w_big = store
         .register_entry(EntryBacking::Memory(Arc::new(payload.clone())))
         .unwrap();
-    store.reserve_pinned_for(&[w_big]);
+    store.reserve_pinned_for(&[w_big], true);
     assert!(store.stats().pinned_reserved_bytes >= 3 * SZ);
 
     let before = gpu.stats();
@@ -420,8 +406,6 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
             max_pinned_bytes: 3 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: 3 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: true,
         },
     )
@@ -440,7 +424,7 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
             nbytes: 3 * SZ,
         })
         .unwrap();
-    store.reserve_pinned_for(&[wa]);
+    store.reserve_pinned_for(&[wa], true);
 
     let before = gpu.stats();
     let read_all_chunks = |eid: EntryId, expected: &[u8]| {

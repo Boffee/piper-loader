@@ -13,7 +13,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     let id1 = store
         .register_entry(EntryBacking::Memory(Arc::new(p1.clone())))
         .unwrap();
-    store.reserve_pinned_for(&[id0, id1]);
+    store.reserve_pinned_for(&[id0, id1], true);
 
     let stager = MailboxStager::new(
         Arc::clone(&store),
@@ -87,8 +87,6 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
                 max_pinned_bytes: 64 * 1024,
                 max_pageable_bytes: 64 * 1024,
                 chunk_bytes: 64 * 1024,
-                num_io_buffers: 2,
-                io_buffer_bytes: 16 * 1024,
                 direct_io: false,
             },
         )
@@ -97,7 +95,7 @@ fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
     let id2 = store2
         .register_entry(EntryBacking::Memory(Arc::new(p0.clone())))
         .unwrap();
-    store2.reserve_pinned_for(&[id2]);
+    store2.reserve_pinned_for(&[id2], true);
     let stager2 = MailboxStager::new(
         Arc::clone(&store2),
         Some(0),
@@ -284,10 +282,43 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
     let big_id = store
         .register_entry(EntryBacking::Memory(Arc::new(big.clone())))
         .unwrap();
+    let tail_extra = vec![0xA5u8; 512];
+    let tail_extra_id = store
+        .register_entry(EntryBacking::Memory(Arc::new(tail_extra.clone())))
+        .unwrap();
+    // Overlapping, out-of-bounds, or overflowing spans inside a segment fail fast at registration.
+    assert!(
+        stager
+            .register_target(MailboxTargetSpec::SegmentedBatch {
+                segment_bytes: 4096,
+                segments: vec![vec![(big_id, 0, 0, 2048), (tail_extra_id, 0, 1024, 512)]],
+            })
+            .is_err()
+    );
+    assert!(
+        stager
+            .register_target(MailboxTargetSpec::SegmentedBatch {
+                segment_bytes: 4096,
+                segments: vec![vec![(big_id, 0, 3800, 512)]],
+            })
+            .is_err()
+    );
+    assert!(
+        stager
+            .register_target(MailboxTargetSpec::SegmentedBatch {
+                segment_bytes: 4096,
+                segments: vec![vec![(big_id, usize::MAX - 8, 0, 16)]],
+            })
+            .is_err()
+    );
     let batch_tag = stager
         .register_target(MailboxTargetSpec::SegmentedBatch {
             segment_bytes: 4096,
-            segments: vec![(big_id, 0, 4096), (big_id, 4096, 1904)],
+            segments: vec![
+                vec![(big_id, 0, 0, 4096)],
+                // Multi-span segment with 64B inter-span gap and trailing zero-filled tail.
+                vec![(big_id, 4096, 0, 1904), (tail_extra_id, 0, 1968, 512)],
+            ],
         })
         .unwrap();
     let mut c0 = vec![0xFFu8; 4096];
@@ -308,7 +339,9 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
     }
     assert_eq!(c0, big[..4096]);
     assert_eq!(&c1[..1904], &big[4096..]);
-    assert!(c1[1904..].iter().all(|&b| b == 0));
+    assert!(c1[1904..1968].iter().all(|&b| b == 0));
+    assert_eq!(&c1[1968..2480], &tail_extra[..]);
+    assert!(c1[2480..].iter().all(|&b| b == 0));
 
     stager.close().unwrap();
 }
@@ -402,7 +435,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
     let tag = stager
         .register_target(MailboxTargetSpec::SegmentedBatch {
             segment_bytes: 4096,
-            segments: (0..4).map(|c| (big_id, c * 4096, 4096)).collect(),
+            segments: (0..4).map(|c| vec![(big_id, c * 4096, 0, 4096)]).collect(),
         })
         .unwrap();
     let mut out = vec![0u8; 4 * 4096];
@@ -836,8 +869,6 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
             max_pinned_bytes: pinned_bytes,
             max_pageable_bytes: 0,
             chunk_bytes: 64 * 1024,
-            num_io_buffers: 2,
-            io_buffer_bytes: 16 * 1024,
             direct_io: false,
         };
         Arc::new(HostStore::new(hip.clone(), cfg).unwrap())
@@ -873,7 +904,7 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     let weight_id = store
         .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
         .unwrap();
-    store.reserve_pinned_for(&[weight_id]);
+    store.reserve_pinned_for(&[weight_id], true);
     assert!(store.cache().lock().has_mapped_pinned_chunk());
     assert_eq!(hip.stats().registered_regions, 0);
 
@@ -945,7 +976,7 @@ fn mailbox_hip_backend_uses_zero_copy_mapped_pinned_for_weights_and_state() {
     let fallback_id = fallback_store
         .register_entry(EntryBacking::Memory(Arc::new(weight.clone())))
         .unwrap();
-    fallback_store.reserve_pinned_for(&[fallback_id]);
+    fallback_store.reserve_pinned_for(&[fallback_id], true);
     assert!(!fallback_store.cache().lock().has_mapped_pinned_chunk());
     assert_eq!(hip.stats().live_mapped_allocations, 0);
     assert_eq!(hip.stats().registered_regions, 1);
@@ -999,8 +1030,6 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
                 max_pinned_bytes: 256 * 1024,
                 max_pageable_bytes: 0,
                 chunk_bytes: 256 * 1024,
-                num_io_buffers: 2,
-                io_buffer_bytes: 64 * 1024,
                 direct_io: true,
             },
         )
@@ -1046,7 +1075,7 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
     // Warm one small entry in pinned RAM so the single multi-slab exchange mixes zero-copy
     // MappedPinned hits, cold unaligned file reads, zero-byte entries, padded tails, and skips.
     let warm_scale = slab_entry_ids[2][0];
-    store.reserve_pinned_for(&[warm_scale]);
+    store.reserve_pinned_for(&[warm_scale], true);
     let mut warm_buf = vec![0u8; slab_sizes[2]];
     store
         .read_cpu_ranges(

@@ -644,9 +644,7 @@ def test_live_gpu_offload_slices_auto_pinned_reserve_and_host_node_caching(tmp_p
 
     torch.manual_seed(8403)
     rt = GpuRuntime.create_auto()
-    store = HostStore(
-        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
-    )
+    store = HostStore(rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096)
     w_cpu = torch.randn(4, 32, 32, dtype=torch.float32)  # 4 slices × 4096 B
     save_file({"w": w_cpu}, tmp_path / "experts.safetensors")
     exp_idx = SafetensorsIndex.open(tmp_path / "experts.safetensors")
@@ -813,7 +811,7 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
 def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
     tmp_path: Path, max_pinned_bytes: int
 ) -> None:
-    """#131 live GPU: cold block prefetch overlaps asynchronously; warm pinned hits run inline."""
+    """Live GPU: cold eager blocks use MailboxStager; warm pinned hits switch to pinned DMA."""
     torch.manual_seed(1314 + int(max_pinned_bytes > 0))
     device = torch.device("cuda:0")
     ref = _HybridDit(dim=32, n_double=3, n_single=2)
@@ -831,44 +829,45 @@ def test_gpu_cold_async_block_prefetch_warm_inline_and_graph_capture(
     loader.load(max_vram_bytes=loader.min_vram_bytes)
 
     kinds: list[str] = []
-    orig_start = host._start_host_prefetch
+    orig_try = host._try_transfer_pinned_batch_to_gpu
 
-    def observing_start(*args, **kwargs):
-        started = orig_start(*args, **kwargs)
-        kinds.append("prefetch" if started is not None else "inline")
-        return started
+    def observing_try(*args, **kwargs):
+        ticket = orig_try(*args, **kwargs)
+        kinds.append("pinned_dma" if ticket is not None else "mailbox")
+        return ticket
 
-    host._start_host_prefetch = observing_start  # type: ignore[method-assign]
+    host._try_transfer_pinned_batch_to_gpu = observing_try  # type: ignore[method-assign]
     x_gpu = x_cpu.to(device)
     try:
         with torch.inference_mode():
             out_cold = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_cold.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert kinds and all(kind == "prefetch" for kind in kinds)
+            assert kinds and all(kind == "mailbox" for kind in kinds)
+            mailbox = loader._blocks.streamer._mailbox
+            assert mailbox is not None
+            cached_counts = (len(mailbox._segmented_tags), len(mailbox._keep_alive_ids))
 
             kinds.clear()
             out_warm = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_warm.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert kinds and all(kind == ("inline" if max_pinned_bytes > 0 else "prefetch") for kind in kinds)
+            assert kinds and all(
+                kind == ("pinned_dma" if max_pinned_bytes > 0 else "mailbox") for kind in kinds
+            )
+            assert (len(mailbox._segmented_tags), len(mailbox._keep_alive_ids)) == cached_counts
 
-            # Leave a LIVE cold GPU-API-free HostPrefetch open (no drain/wait!) and immediately
-            # enter global CUDA Graph capture: impossible to invalidate capture.
+            # Immediate CUDA Graph capture after eager cold prefetch works cleanly.
             host.clear_idle()
             kinds.clear()
             with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
                 pass
-            assert kinds == ["prefetch"]
+            assert kinds == ["mailbox"]
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
                 out_graph = shell(x_gpu, loader=loader)
-            torch.cuda.synchronize(device)
-            graph.replay()
-            torch.cuda.synchronize(device)
-            torch.testing.assert_close(out_graph.cpu(), expected, rtol=1e-4, atol=1e-4)
-            del graph
+            _replay_stream_graph(graph, out_graph, expected.to(device))
     finally:
-        host._start_host_prefetch = orig_start  # type: ignore[method-assign]
+        host._try_transfer_pinned_batch_to_gpu = orig_try  # type: ignore[method-assign]
         loader.close()

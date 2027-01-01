@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use super::os::{DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64};
 use super::plan::{
@@ -588,31 +588,6 @@ fn balanced_partition_trims_interior_gaps_and_clips_straddling_duplicate_spans()
         &actual[120 * 1024..180 * 1024],
         &source[80 * 1024..140 * 1024]
     );
-}
-
-#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
-#[test]
-fn read_scatter_ranges_honors_cooperative_cancel() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("cancel.bin");
-    File::create(&p)
-        .unwrap()
-        .write_all(&vec![0x3Cu8; 512 * 1024])
-        .unwrap();
-    let fp = FileFingerprint::from_path(&p).unwrap();
-    let reader = DirectFileReader::new(true);
-    let cancel = AtomicBool::new(true);
-    let layout = SliceLayout::Contiguous { offset: 0 };
-    let mut dst = vec![0u8; 512 * 1024];
-    let dst_len = dst.len();
-    let err = reader
-        .read_scatter_ranges(
-            &mut dst,
-            &[(&fp, &layout, 0, 0, dst_len, true)],
-            Some(&cancel),
-        )
-        .unwrap_err();
-    assert!(matches!(err, LoaderError::State(_)));
 }
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]

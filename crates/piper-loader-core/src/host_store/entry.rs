@@ -9,8 +9,6 @@ use crate::host_memory::resolve_default_ram_budgets;
 use crate::safetensors::{FileFingerprint, SliceLayout};
 
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
-pub const DEFAULT_NUM_IO_BUFFERS: usize = 4;
-pub const DEFAULT_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Opaque ID for a weight, packed record, or mutable state entry in `HostStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,8 +173,6 @@ pub struct HostStoreConfig {
     pub max_pinned_bytes: usize,
     pub max_pageable_bytes: usize,
     pub chunk_bytes: usize,
-    pub num_io_buffers: usize,
-    pub io_buffer_bytes: usize,
     pub direct_io: bool,
 }
 
@@ -187,8 +183,6 @@ impl Default for HostStoreConfig {
             max_pinned_bytes: pinned,
             max_pageable_bytes: pageable,
             chunk_bytes: DEFAULT_CHUNK_BYTES,
-            num_io_buffers: DEFAULT_NUM_IO_BUFFERS,
-            io_buffer_bytes: DEFAULT_IO_BUFFER_BYTES,
             direct_io: true,
         }
     }
@@ -202,7 +196,6 @@ pub struct HostStoreStats {
     pub pageable_used_bytes: usize,
     pub pageable_reserved_bytes: usize,
     pub state_used_bytes: usize,
-    pub io_buffer_reserved_bytes: usize,
     pub max_pinned_bytes: usize,
     pub max_pageable_bytes: usize,
     pub num_pinned_entries: usize,

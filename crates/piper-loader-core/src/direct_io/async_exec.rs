@@ -1,6 +1,6 @@
 use std::borrow::Borrow;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
@@ -198,7 +198,6 @@ unsafe fn read_operations_via_pool<F: Borrow<OpenedShardFile> + Sync>(
     operation_indices: Option<&[usize]>,
     spans: &[ReadSpan],
     destination: &mut [u8],
-    cancel: Option<&AtomicBool>,
     assume_disjoint: bool,
 ) -> Result<()> {
     let num_operations = operation_indices.map_or(operations.len(), |indices| indices.len());
@@ -211,9 +210,6 @@ unsafe fn read_operations_via_pool<F: Borrow<OpenedShardFile> + Sync>(
     let base_pointer = SendMutPointer(destination.as_mut_ptr());
     let pool = IoPool::get_global();
     let run_one = |index: usize, scratch: &mut WorkerScratch| {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(LoaderError::State("transfer cancelled".into()));
-        }
         let operation = operations[operation_indices.map_or(index, |indices| indices[index])];
         let file = files[operation.file_index as usize - file_index_base].borrow();
         // SAFETY: Disjoint in-bounds destination slices verified above (or by caller), and
@@ -249,7 +245,6 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
     operations: &[ReadOperation],
     spans: &[ReadSpan],
     destination: &mut [u8],
-    cancel: Option<&AtomicBool>,
     assume_disjoint: bool,
 ) -> Result<()> {
     if operations.is_empty() {
@@ -263,14 +258,8 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
             ring_mutex.try_lock()
         }
     {
-        let outcome = ring_guard.read_operations(
-            files,
-            file_index_base,
-            operations,
-            spans,
-            destination,
-            cancel,
-        )?;
+        let outcome =
+            ring_guard.read_operations(files, file_index_base, operations, spans, destination)?;
         drop(ring_guard);
         return match outcome {
             AsyncBatchOutcome::Done => Ok(()),
@@ -284,7 +273,6 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
                         None,
                         spans,
                         destination,
-                        cancel,
                         assume_disjoint,
                     )
                 }
@@ -299,7 +287,6 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
                         Some(&fallback),
                         spans,
                         destination,
-                        cancel,
                         assume_disjoint,
                     )
                 }
@@ -315,7 +302,6 @@ pub(super) unsafe fn run_operations<F: Borrow<OpenedShardFile> + Sync>(
             None,
             spans,
             destination,
-            cancel,
             assume_disjoint,
         )
     }
@@ -345,7 +331,6 @@ impl PlatformAsyncReader {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_operations<F: Borrow<OpenedShardFile>>(
         &mut self,
         _files: &[F],
@@ -353,7 +338,6 @@ impl PlatformAsyncReader {
         _operations: &[ReadOperation],
         _spans: &[ReadSpan],
         _destination: &mut [u8],
-        _cancel: Option<&AtomicBool>,
     ) -> Result<AsyncBatchOutcome> {
         Ok(AsyncBatchOutcome::FallbackAll)
     }
@@ -402,7 +386,6 @@ impl AsyncPageReader {
                 operations,
                 spans,
                 destination,
-                None,
                 false,
             )
         }

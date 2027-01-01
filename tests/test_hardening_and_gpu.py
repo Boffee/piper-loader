@@ -186,7 +186,7 @@ def test_host_store_register_cached_thread_safety_and_exported_helpers(tmp_path:
         "read_cpu_region",
         "transfer_to_gpu",
         "transfer_batch_to_gpu",
-        "transfer_region_to_gpu",
+        "try_transfer_pinned_batch_to_gpu",
         "synchronize_ticket",
     ):
         assert not hasattr(HostStore, private_name), f"HostStore should not expose {private_name}"
@@ -490,7 +490,7 @@ def test_register_cpu_ptr_rejects_null_and_overflow_bounds() -> None:
     from piper_loader import _core
 
     rt = _core.GpuRuntime.create_fake()
-    store = _core.HostStore(rt, 0, 0, 4096, 1, 4096, False)
+    store = _core.HostStore(rt, 0, 0, 4096, False)
     with pytest.raises(ValueError, match="non-null"):
         store.register_cpu_pointer(0, 16)
     with pytest.raises(ValueError, match="isize::MAX"):
@@ -506,15 +506,18 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
 
     non_contig = torch.empty((4, 4), dtype=torch.float32).t()
     with pytest.raises(ValueError, match="contiguous"):
-        host._transfer_region_to_gpu([wid], non_contig, [0], stream=1)
+        host._read_cpu_region([wid], non_contig, [0])
 
     grad_dst = torch.empty((4, 4), dtype=torch.float32, requires_grad=True)
     with pytest.raises(ValueError, match="gradients"):
-        host._transfer_region_to_gpu([wid], grad_dst, [0], stream=1)
+        host._read_cpu_region([wid], grad_dst, [0])
 
     undersized_dst = torch.empty((2, 4), dtype=torch.float32)
-    with pytest.raises(ValueError, match="exceeds region length"):
-        host._transfer_region_to_gpu([wid], undersized_dst, [0], stream=1)
+    with pytest.raises(ValueError, match="exceeds buffer length"):
+        host._read_cpu_region([wid], undersized_dst, [0])
+
+    with pytest.raises(ValueError, match="device index must be >= 0"):
+        host._try_transfer_pinned_batch_to_gpu([], [], stream=1, device=-1)
 
     with pytest.raises(TypeError, match="ticket must be an int"):
         host._synchronize_ticket(True)  # type: ignore[arg-type]

@@ -263,13 +263,16 @@ class SliceLoader:
                     self.store._read_cpu_region(entry_ids, destination, offsets)
                 else:
                     stream = get_current_stream_handle(self.device)
-                    ticket = self.store._transfer_region_to_gpu(
-                        entry_ids, destination, offsets, stream=stream
+                    base_pointer = int(destination.data_ptr())
+                    ticket = self.store._transfer_batch_to_gpu(
+                        entry_ids,
+                        [base_pointer + offset for offset in offsets],
+                        stream=stream,
+                        device=destination.device,
                     )
                     if ticket != 0:
                         self._guard.record_ticket(stream, ticket, (destination,))
-                    self.store._synchronize_ticket(ticket, device=self.device)
-                    if ticket != 0:
+                        self.store._synchronize_ticket(ticket, device=self.device)
                         self._guard.clear_ticket(stream, ticket)
                     cooled.extend(entry_ids)
         finally:
@@ -293,18 +296,13 @@ class SliceLoader:
                 (num_slots, self.layout.record_stride_bytes), dtype=torch.uint8, device=self.device
             )
             device_payloads = tuple(
-                allocate((total_payload,), dtype=torch.uint8, device=self.device)
-                for _, total_payload in payload_plans
+                allocate((total,), dtype=torch.uint8, device=self.device) for _, total in payload_plans
             )
             device_offsets = tuple(
-                torch.tensor(offsets, dtype=torch.int64, device=self.device)
-                for offsets in device_offsets_host
+                torch.tensor(offs, dtype=torch.int64, device=self.device) for offs in device_offsets_host
             )
             views = build_weight_views(
-                device_fixed,
-                self.layout,
-                payload_arenas=device_payloads,
-                slot_offsets=device_offsets,
+                device_fixed, self.layout, payload_arenas=device_payloads, slot_offsets=device_offsets,
             )
         return (device_fixed, *device_payloads), device_offsets, device_offsets_host, views
 

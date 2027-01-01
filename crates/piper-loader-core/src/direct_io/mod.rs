@@ -12,7 +12,6 @@ mod tests;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
@@ -161,7 +160,6 @@ impl DirectFileReader {
                 size_bytes,
                 false,
             )],
-            None,
         )
     }
 
@@ -174,11 +172,7 @@ impl DirectFileReader {
         destination: &mut [u8],
     ) -> Result<()> {
         let size_bytes = destination.len();
-        self.read_scatter_inner(
-            destination,
-            [(fingerprint, layout, 0, 0, size_bytes, true)],
-            None,
-        )
+        self.read_scatter_inner(destination, [(fingerprint, layout, 0, 0, size_bytes, true)])
     }
 
     /// Execute a batch of file-backed reads into disjoint ranges of `destination`, coalescing
@@ -202,12 +196,10 @@ impl DirectFileReader {
                     true,
                 )
             }),
-            None,
         )
     }
 
-    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination`,
-    /// aborting cooperatively when `cancel` is set.
+    /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination`.
     pub(crate) fn read_scatter_ranges<'a>(
         &self,
         destination: &mut [u8],
@@ -219,17 +211,11 @@ impl DirectFileReader {
             usize,
             bool,
         )],
-        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
-        self.read_scatter_inner(destination, reads.iter().copied(), cancel)
+        self.read_scatter_inner(destination, reads.iter().copied())
     }
 
-    fn read_scatter_inner<'a, I>(
-        &self,
-        destination: &mut [u8],
-        reads: I,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<()>
+    fn read_scatter_inner<'a, I>(&self, destination: &mut [u8], reads: I) -> Result<()>
     where
         I: IntoIterator<
             Item = (
@@ -325,9 +311,6 @@ impl DirectFileReader {
         // Open/verify shards in bounded <= MAX_CACHED_HANDLES waves so 40+ shard
         // checkpoints neither thrash the handle LRU nor exceed OS FD limits.
         for batch_start in (0..unique_files.len()).step_by(MAX_CACHED_HANDLES) {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return Err(LoaderError::State("transfer cancelled".into()));
-            }
             let batch_end = (batch_start + MAX_CACHED_HANDLES).min(unique_files.len());
             let mut operation_end = operation_start;
             while operation_end < operations.len()
@@ -342,9 +325,6 @@ impl DirectFileReader {
             let mut handles: Vec<Arc<OpenedShardFile>> =
                 Vec::with_capacity(batch_end - batch_start);
             for fingerprint in &unique_files[batch_start..batch_end] {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return Err(LoaderError::State("transfer cancelled".into()));
-                }
                 handles.push(self.get_or_open(fingerprint)?);
             }
 
@@ -359,7 +339,6 @@ impl DirectFileReader {
                     chunk_operations,
                     &spans,
                     destination,
-                    cancel,
                     true,
                 )?;
             }
@@ -436,7 +415,7 @@ impl FileTensor {
         }
         let mut buffer = vec![0u8; nbytes];
         if !reads.is_empty() {
-            DirectFileReader::new(false).read_scatter_ranges(&mut buffer, &reads, None)?;
+            DirectFileReader::new(false).read_scatter_ranges(&mut buffer, &reads)?;
         }
         Ok(buffer)
     }

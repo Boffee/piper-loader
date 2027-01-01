@@ -11,8 +11,6 @@ fn packed_record_assembles_fields_into_single_dma() {
             max_pinned_bytes: 16384,
             max_pageable_bytes: 0,
             chunk_bytes: 16384,
-            num_io_buffers: 2,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -61,8 +59,6 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
             max_pinned_bytes: 32768,
             max_pageable_bytes: 0,
             chunk_bytes: 32768,
-            num_io_buffers: 2,
-            io_buffer_bytes: 4096,
             direct_io: true,
         },
     )
@@ -148,11 +144,11 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
-fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
+fn uncached_strided_and_gather_stream_incrementally_across_chunks() {
     let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("multi_bounce.bin");
-    // 40 rows × 512B = 20,480B; strided slice of 250B/row = 10,000B (> 2 × 4096B bounce slots,
-    // cutting across row boundaries at byte 4096 and byte 8192!).
+    let p = dir.path().join("multi_chunk.bin");
+    // 40 rows × 512B = 20,480B; strided slice of 250B/row = 10,000B (cutting across row
+    // boundaries at byte 4096 and byte 8192 when streamed in 4096B chunks).
     let data: Vec<u8> = (0..20_480usize)
         .map(|i| (((i * 29) ^ (i >> 5)) & 0xFF) as u8)
         .collect();
@@ -165,7 +161,7 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
         exp_strided.extend_from_slice(&data[100 + r * 512..350 + r * 512]);
     }
 
-    // Gather of 3 variable-length spans totaling 9,500B (> 2 × 4096B bounce slots).
+    // Gather of 3 variable-length spans totaling 9,500B.
     let g_spans = [(50u64, 3000usize), (6000, 3500), (14_000, 3000)];
     let gather = SliceLayout::gather(0, g_spans);
     let mut exp_gather = Vec::with_capacity(9500);
@@ -181,8 +177,6 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
                 max_pinned_bytes: max_pinned,
                 max_pageable_bytes: 0,
                 chunk_bytes: 4096,
-                num_io_buffers: 2,
-                io_buffer_bytes: 4096,
                 direct_io: true,
             },
         )
@@ -204,24 +198,65 @@ fn uncached_strided_and_gather_stream_incrementally_across_bounce_slots() {
             .unwrap();
         let s = StreamHandle(1);
 
+        // End-to-end uncached transfer fits within 16 MiB staging chunk -> 1 H2D call.
         let mut dst_s = vec![0u8; 10_000];
         let before = gpu.stats().h2d_calls;
         transfer_into(&store, ws, &mut dst_s, s, None).unwrap();
         assert_eq!(dst_s, exp_strided);
-        assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(10000 / 4096) incremental chunks
+        assert_eq!(gpu.stats().h2d_calls - before, 1);
 
         let mut dst_g = vec![0u8; 9500];
         let before = gpu.stats().h2d_calls;
         transfer_into(&store, wg, &mut dst_g, s, None).unwrap();
         assert_eq!(dst_g, exp_gather);
-        assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096) incremental chunks
+        assert_eq!(gpu.stats().h2d_calls - before, 1);
         assert_eq!(store.stats().num_pinned_entries, 0);
+
+        // Also exercise multi-chunk incremental streaming across 4096B boundaries directly.
+        let ring = store.get_ticket_ring(None).unwrap();
+        let ctx = transfer_guard::TransferContext::with_synchronize_failed(s, &ring, None);
+        let reg_s = store.cache.lock().get_backing(ws).unwrap();
+        let reg_g = store.cache.lock().get_backing(wg).unwrap();
+        let mut staging = Vec::new();
+        dst_s.fill(0);
+        let before = gpu.stats().h2d_calls;
+        // SAFETY: `dst_s` is a live writable 10_000B buffer passed to `FakeGpuRuntime`.
+        unsafe {
+            store
+                .stream_uncached_to_gpu(
+                    &reg_s,
+                    dst_s.as_mut_ptr() as usize,
+                    &mut staging,
+                    4096,
+                    ctx,
+                )
+                .unwrap();
+        }
+        assert_eq!(dst_s, exp_strided);
+        assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(10000 / 4096)
+
+        dst_g.fill(0);
+        let before = gpu.stats().h2d_calls;
+        // SAFETY: `dst_g` is a live writable 9500B buffer passed to `FakeGpuRuntime`.
+        unsafe {
+            store
+                .stream_uncached_to_gpu(
+                    &reg_g,
+                    dst_g.as_mut_ptr() as usize,
+                    &mut staging,
+                    4096,
+                    ctx,
+                )
+                .unwrap();
+        }
+        assert_eq!(dst_g, exp_gather);
+        assert_eq!(gpu.stats().h2d_calls - before, 3); // ceil(9500 / 4096)
     }
 }
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
-fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
+fn uncached_packed_record_streams_incrementally_across_chunks() {
     let dir = tempfile::tempdir().unwrap();
     let f1_bytes: Vec<u8> = (0..5000usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
     let f2_bytes: Vec<u8> = (0..4500usize)
@@ -241,8 +276,6 @@ fn uncached_packed_record_streams_incrementally_across_bounce_slots() {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 0,
             chunk_bytes: 4096,
-            num_io_buffers: 2,
-            io_buffer_bytes: 2048,
             direct_io: false,
         },
     )

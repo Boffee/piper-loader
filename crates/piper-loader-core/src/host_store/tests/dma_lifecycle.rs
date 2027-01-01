@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
+fn shared_host_store_protects_inflight_pinned_across_gpu_rings() {
     let gpu = Arc::new(FakeGpuRuntime::new());
     gpu.set_auto_ready(false);
     gpu.set_device(0).unwrap();
@@ -12,8 +12,6 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 0,
             chunk_bytes: 4096,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -45,12 +43,14 @@ fn shared_host_store_protects_inflight_pinned_and_bounce_across_gpu_rings() {
     assert_eq!(store.stats().num_pinned_entries, 1);
     store.clear_idle().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
-    assert!(store.stats().io_buffer_reserved_bytes > 0);
 
     let syncs_before = gpu.stats().event_synchronizations;
-    transfer_into(&store, wc, &mut dst0, StreamHandle(10), Some(0)).unwrap();
+    // Use a distinct stream on device 0 so `wc`'s pageable sync does not implicitly complete
+    // `wa`'s in-flight ticket `t0` on `StreamHandle(10)`.
+    transfer_into(&store, wc, &mut dst0, StreamHandle(11), Some(0)).unwrap();
     assert!(gpu.stats().event_synchronizations > syncs_before);
     assert_eq!(dst0, vec![0x33; 4096]);
+    assert!(!store.is_ticket_complete(t0, Some(0)).unwrap());
 
     let syncs_before_unreg = gpu.stats().event_synchronizations;
     store.unregister_entry(wa).unwrap();
@@ -69,8 +69,6 @@ fn cached_weight_tracks_distinct_streams_on_same_ring() {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 0,
             chunk_bytes: 4096,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -105,8 +103,6 @@ fn transfer_batch_to_gpu_copies_all_and_syncs_stream_on_partial_failure() {
             max_pinned_bytes: 16384,
             max_pageable_bytes: 0,
             chunk_bytes: 16384,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -197,8 +193,6 @@ fn transfer_rejects_null_and_wrapping_gpu_pointers() {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
             chunk_bytes: 8192,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -213,20 +207,16 @@ fn transfer_rejects_null_and_wrapping_gpu_pointers() {
 
     // SAFETY: `transfer_to_gpu` rejects null/wrapping `dst_gpu` before any DMA, and
     // zero-byte transfers never dereference `dst_gpu`.
-    let (r_null, r_wrap, r_empty, r_reg_empty, r_reg_null) = unsafe {
+    let (r_null, r_wrap, r_empty) = unsafe {
         (
             store.transfer_to_gpu(w, 0, s, None),
             store.transfer_to_gpu(w, usize::MAX - 8, s, None),
             store.transfer_to_gpu(w_empty, 0, s, None),
-            store.transfer_region_to_gpu(0, 0, &[(w_empty, 0)], s, None),
-            store.transfer_region_to_gpu(0, 64, &[(w, 0)], s, None),
         )
     };
     assert!(matches!(r_null, Err(LoaderError::InvalidArgument(_))));
     assert!(matches!(r_wrap, Err(LoaderError::InvalidArgument(_))));
     assert_eq!(r_empty.unwrap(), 0);
-    assert_eq!(r_reg_empty.unwrap(), 0);
-    assert!(matches!(r_reg_null, Err(LoaderError::InvalidArgument(_))));
     assert_eq!(gpu.stats().h2d_calls, 0);
 }
 
@@ -241,8 +231,6 @@ fn pinned_h2d_failure_after_cold_insert_promotion_and_batch_leaves_cache_reclaim
             max_pinned_bytes: SZ,
             max_pageable_bytes: 2 * SZ,
             chunk_bytes: SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: 2 * SZ,
             direct_io: false,
         },
     )
@@ -319,8 +307,6 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
             max_pinned_bytes: 16_384,
             max_pageable_bytes: 0,
             chunk_bytes: 16_384,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -359,7 +345,7 @@ fn host_store_owns_per_device_ticket_rings_monotonically_and_validates_device_id
             Err(LoaderError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.transfer_region_to_gpu(0, 0, &[], StreamHandle(1), Some(-1)),
+            store.try_transfer_pinned_batch_to_gpu(&[], &[], StreamHandle(1), Some(-1), None),
             Err(LoaderError::InvalidArgument(_))
         ));
     }
@@ -415,8 +401,6 @@ fn unaligned_budget_never_overruns_and_overflow_slab_bytes_rejected() {
                 max_pinned_bytes: 8192,
                 max_pageable_bytes: 0,
                 chunk_bytes: usize::MAX,
-                num_io_buffers: 1,
-                io_buffer_bytes: 4096,
                 direct_io: false,
             },
         ),
@@ -429,8 +413,6 @@ fn unaligned_budget_never_overruns_and_overflow_slab_bytes_rejected() {
             max_pinned_bytes: 6000, // unaligned: must reserve at most 4096B, never 8192B
             max_pageable_bytes: 6000,
             chunk_bytes: 16_384,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -462,8 +444,6 @@ fn read_cpu_bytes_rejects_unregistering_weight_while_pinned_reader_active() {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
             chunk_bytes: 8192,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -502,8 +482,6 @@ fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
             max_pinned_bytes: 4 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -576,7 +554,7 @@ fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
     assert_eq!(store.stats().pinned_reserved_bytes, SZ);
 
     // Stale `record_pinned_allocation_failed` from before a concurrent `clear_idle()` is ignored.
-    let (_, stale_epoch, stale_res) = store.cache.lock().pinned_growth_state();
+    let (stale_epoch, stale_res) = store.cache.lock().pinned_growth_state();
     store.clear_idle().unwrap();
     store
         .cache

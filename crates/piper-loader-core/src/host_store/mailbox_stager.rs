@@ -66,10 +66,11 @@ pub enum MailboxTargetSpec {
         slab_slot_bytes: Vec<usize>,
     },
     /// `offload_blocks` / adapters: 1 slab of `segment_bytes`, `fetch_entries[i]` indexes
-    /// `(entry_id, source_offset, size_bytes)` placed at byte 0 of the segment (tail zero-filled).
+    /// `segments[i]`, a list of disjoint `(entry_id, source_offset, destination_offset, size_bytes)`
+    /// spans packed inside the segment (uncovered bytes zero-filled).
     SegmentedBatch {
         segment_bytes: usize,
-        segments: Vec<(EntryId, usize, usize)>,
+        segments: Vec<Vec<(EntryId, usize, usize, usize)>>,
     },
     /// `offload_tables`: 1..=16 fields of one or more same-layout `RowStore` tables;
     /// `fetch_entries` holds `num_rows` IDs (or `table_ids.len()` identical repeats of `num_rows`
@@ -352,7 +353,7 @@ impl MailboxStager {
             }
             MailboxTargetSpec::SegmentedBatch {
                 segment_bytes,
-                segments,
+                mut segments,
             } => {
                 if segment_bytes == 0 || !segment_bytes.is_multiple_of(4) {
                     return Err(LoaderError::InvalidArgument(format!(
@@ -364,6 +365,35 @@ impl MailboxStager {
                         "SegmentedBatch segment_bytes ({segment_bytes}) exceeds bounce buffer ({})",
                         self.shared.bounce_fetch.slab_strides[0]
                     )));
+                }
+                for (segment_index, spans) in segments.iter_mut().enumerate() {
+                    spans.retain(|&(_, _, _, size_bytes)| size_bytes > 0);
+                    spans.sort_unstable_by_key(|&(_, _, destination_offset, _)| destination_offset);
+                    let mut previous_end = 0usize;
+                    for &(_, source_offset, destination_offset, size_bytes) in spans.iter() {
+                        source_offset.checked_add(size_bytes).ok_or_else(|| {
+                            LoaderError::InvalidArgument(format!(
+                                "SegmentedBatch segment {segment_index} source span overflow"
+                            ))
+                        })?;
+                        let destination_end =
+                            destination_offset.checked_add(size_bytes).ok_or_else(|| {
+                                LoaderError::InvalidArgument(format!(
+                                    "SegmentedBatch segment {segment_index} span overflow"
+                                ))
+                            })?;
+                        if destination_end > segment_bytes {
+                            return Err(LoaderError::InvalidArgument(format!(
+                                "SegmentedBatch segment {segment_index} span [{destination_offset}..{destination_end}) exceeds segment_bytes ({segment_bytes})"
+                            )));
+                        }
+                        if destination_offset < previous_end {
+                            return Err(LoaderError::InvalidArgument(format!(
+                                "SegmentedBatch segment {segment_index} spans overlap at offset {destination_offset} < {previous_end}"
+                            )));
+                        }
+                        previous_end = destination_end;
+                    }
                 }
                 TargetKind::SegmentedBatch {
                     segment_bytes,
