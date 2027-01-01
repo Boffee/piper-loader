@@ -689,9 +689,10 @@ mod tests {
         cache.insert(100, &expected0);
         let reload_elapsed = t1.elapsed();
         assert!(cache.get_copy(100, &mut buf) && buf == expected0.as_slice());
+        let max_ms = if cfg!(debug_assertions) { 200 } else { 50 };
         assert!(
-            init_elapsed.as_millis() < 50 && reload_elapsed.as_millis() < 50,
-            "expected demand-zero < 50ms, got init={init_elapsed:?}, reload={reload_elapsed:?}"
+            init_elapsed.as_millis() < max_ms && reload_elapsed.as_millis() < max_ms,
+            "expected demand-zero < {max_ms}ms, got init={init_elapsed:?}, reload={reload_elapsed:?}"
         );
     }
 

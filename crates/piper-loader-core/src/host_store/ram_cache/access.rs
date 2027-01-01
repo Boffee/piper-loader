@@ -372,6 +372,10 @@ impl RamCache {
         gpu_api_allowed: bool,
         exclude: &[EntryId],
     ) -> Result<CacheStep<Option<*const u8>>> {
+        debug_assert!(
+            exclude.is_sorted(),
+            "promote_pageable_to_pinned requires sorted exclude"
+        );
         assert!(
             contains_sorted(exclude, id),
             "promote_pageable_to_pinned requires target EntryId in exclude"

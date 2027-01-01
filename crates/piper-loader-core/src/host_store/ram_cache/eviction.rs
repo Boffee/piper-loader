@@ -28,10 +28,10 @@ const fn max_beatable_frequency(incoming: u8, allow_zero_tie: bool) -> Option<u8
 }
 
 /// Fast membership check against a sorted ascending `EntryId` slice (`O(log N)` for large batches,
-/// linear scan for tiny slices, zero allocation).
+/// linear scan for tiny slices, zero allocation). Callers must check `ids.is_sorted()` once before
+/// looping rather than per lookup.
 #[inline]
 pub(super) fn contains_sorted(ids: &[EntryId], target: EntryId) -> bool {
-    debug_assert!(ids.is_sorted(), "contains_sorted requires sorted IDs");
     if ids.len() <= 8 {
         ids.contains(&target)
     } else {
@@ -167,6 +167,10 @@ impl RamCache {
         aligned_need: usize,
         policy: EvictionPolicy<'_>,
     ) -> Result<Option<Vec<EntryId>>> {
+        debug_assert!(
+            policy.exclude.is_sorted(),
+            "EvictionPolicy::exclude must be sorted ascending"
+        );
         let Some(max_freq) =
             max_beatable_frequency(policy.incoming_frequency, policy.allow_zero_tie)
         else {

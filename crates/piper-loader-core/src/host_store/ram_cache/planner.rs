@@ -71,6 +71,10 @@ impl RamCache {
     }
 
     fn collect_reclaimable_pinned(&mut self, exclude_ids: &[EntryId]) -> ReclaimableChunkEntries {
+        debug_assert!(
+            exclude_ids.is_sorted(),
+            "collect_reclaimable_pinned requires sorted exclude_ids"
+        );
         let mut entries: ReclaimableChunkEntries = HashMap::new();
         for (&id, entry) in &mut self.cached {
             if entry.tier != RamTier::Pinned || contains_sorted(exclude_ids, id) {

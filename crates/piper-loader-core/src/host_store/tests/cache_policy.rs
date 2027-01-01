@@ -1053,6 +1053,12 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
     let t0 = Instant::now();
     store.read_cpu_ranges(&mut batch_buf, &ranges).unwrap();
     let fragmented_elapsed = t0.elapsed();
+    // Verify excluded batch siblings stayed pinned and all returned payloads match.
+    for idx in 0..224 {
+        assert!(store.cache.lock().is_pinned_cached(small_ids[idx * 6]));
+    }
+    assert!(batch_buf[..32 * 32 * PAGE].iter().all(|&b| b == 0x22));
+    assert!(batch_buf[32 * 32 * PAGE..].iter().all(|&b| b == 0x11));
 
     // 2. Steady-state full active tier: 8,000 active `freq=1` entries filling Pinned,
     //    followed by 10 batches of 128 new `freq=1` entries (all must reject Pinned in O(1)!).
@@ -1112,16 +1118,18 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
         store2.read_cpu_ranges(&mut cold_buf, &cold_ranges).unwrap();
     }
     let active_reject_elapsed = t1.elapsed();
+    assert_eq!(store2.stats().num_pinned_entries, num_active);
 
     eprintln!(
         "Issue #142 bench: fragmented_evict={fragmented_elapsed:?}, active_reject={active_reject_elapsed:?}"
     );
+    let max_ms = if cfg!(debug_assertions) { 1000 } else { 200 };
     assert!(
-        fragmented_elapsed.as_millis() < 200,
-        "fragmented variable-size eviction took {fragmented_elapsed:?} (expected < 200ms)"
+        fragmented_elapsed.as_millis() < max_ms,
+        "fragmented variable-size eviction took {fragmented_elapsed:?} (expected < {max_ms}ms)"
     );
     assert!(
-        active_reject_elapsed.as_millis() < 200,
-        "active-tier rejection took {active_reject_elapsed:?} (expected < 200ms)"
+        active_reject_elapsed.as_millis() < max_ms,
+        "active-tier rejection took {active_reject_elapsed:?} (expected < {max_ms}ms)"
     );
 }
