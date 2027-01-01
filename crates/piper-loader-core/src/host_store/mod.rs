@@ -215,19 +215,19 @@ impl HostStore {
 
     /// Register an ordered sequence of atomic entry groups (e.g. offloaded blocks or MoE
     /// slices in forward order) for Step-1 strided `Pinned / Pageable / Disk` placement across
-    /// active loaders. When `prefetch_bytes > 0`, the first `num_prefetch_groups` groups receive
-    /// rolling Disk-prefetch headroom (pinned first) without restricting adaptive promotion for
-    /// trailing non-prefetch groups (such as MoE slices).
+    /// active loaders. When `num_prefetch_groups > 0`, the first `num_prefetch_groups` groups
+    /// receive rolling Disk-prefetch capacity (pinned first, sized from the largest fitting
+    /// prefetch group) without restricting adaptive promotion for trailing non-prefetch groups
+    /// (such as MoE slices).
     pub fn set_tier_groups(
         &self,
         owner_id: u64,
         groups: Vec<Vec<EntryId>>,
-        prefetch_bytes: usize,
         num_prefetch_groups: usize,
     ) {
         let retired = {
             let mut guard = self.cache.lock();
-            guard.set_tier_groups(owner_id, groups, prefetch_bytes, num_prefetch_groups);
+            guard.set_tier_groups(owner_id, groups, num_prefetch_groups);
             guard.take_retired_pageable()
         };
         drop(retired);
@@ -240,76 +240,26 @@ impl HostStore {
         self.cache.lock().clear_tier_groups(owner_id);
     }
 
-    /// Submit a non-blocking background disk-to-RAM prefetch hint scoped to `owner_id`.
-    pub fn prefetch_entries(&self, owner_id: u64, entry_ids: Vec<EntryId>) {
-        self.prefetcher.prefetch_entries(owner_id, entry_ids);
-    }
-
-    /// Scan ordered upcoming entry groups, skipping persistently cached groups (`!ephemeral`),
-    /// synchronize any in-flight H2D leases on already-consumed ephemeral headroom entries for
-    /// `device_id` so the GPU-API-free worker can recycle their chunks immediately, and submit a
-    /// background prefetch for the upcoming non-persistent group(s) up to `max_bytes`.
-    pub fn prefetch_entry_groups(
-        &self,
-        owner_id: u64,
-        groups: &[Vec<EntryId>],
-        max_bytes: usize,
-        device_id: Option<i32>,
-    ) {
-        if groups.is_empty() {
+    /// Scan ordered upcoming `entry_ids`, pack missing cached entries plus Disk-tier prefetch
+    /// entries up to `RamCache`'s available prefetch capacity, synchronize any in-flight H2D
+    /// leases on consumed prefetch spans for `device_id`, and submit the window to `Prefetcher`.
+    pub fn prefetch_entries(&self, owner_id: u64, entry_ids: &[EntryId], device_id: Option<i32>) {
+        if entry_ids.is_empty() {
             self.prefetcher.clear_owner(owner_id);
             return;
         }
-        let (target_ids, ephemeral_leases) = {
+        let planned = {
             let mut guard = self.cache.lock();
-            if guard.pinned_effective_max_bytes() == 0 && guard.pageable_max_bytes() == 0 {
-                (None, Vec::new())
-            } else {
-                let mut window_ids: Vec<EntryId> = Vec::new();
-                let mut window_bytes: usize = 0;
-                for group in groups {
-                    if group.is_empty() || guard.is_all_persistently_cached(group) {
-                        continue;
-                    }
-                    let group_bytes: usize = group
-                        .iter()
-                        .filter_map(|&id| guard.get_entry_bytes(id).ok())
-                        .filter(|&nbytes| nbytes > 0)
-                        .filter_map(checked_align_span)
-                        .fold(0usize, usize::saturating_add);
-                    if group_bytes == 0 {
-                        continue;
-                    }
-                    if !window_ids.is_empty()
-                        && window_bytes.saturating_add(group_bytes) > max_bytes
-                    {
-                        break;
-                    }
-                    window_ids.extend_from_slice(group);
-                    window_bytes = window_bytes.saturating_add(group_bytes);
-                    if window_bytes >= max_bytes {
-                        break;
-                    }
-                }
-                if window_ids.is_empty() || guard.is_all_cached(&window_ids) {
-                    (None, Vec::new())
-                } else {
-                    let mut sorted_window = window_ids.clone();
-                    sorted_window.sort_unstable();
-                    sorted_window.dedup();
-                    let leases = guard.collect_ephemeral_leases_outside(&sorted_window, device_id);
-                    (Some(window_ids), leases)
-                }
-            }
+            guard.plan_prefetch_window(entry_ids, device_id)
         };
-        let Some(ids) = target_ids else {
+        let Some((window_ids, consumed_leases)) = planned else {
             self.prefetcher.clear_owner(owner_id);
             return;
         };
-        for lease in ephemeral_leases {
+        for lease in consumed_leases {
             let _ = lease.synchronize_host();
         }
-        self.prefetcher.prefetch_entries(owner_id, ids);
+        self.prefetcher.prefetch_entries(owner_id, window_ids);
     }
 
     /// Cancel any queued or in-progress background prefetch belonging strictly to `owner_id`.
@@ -317,18 +267,25 @@ impl HostStore {
         self.prefetcher.clear_owner(owner_id);
     }
 
-    /// Return `true` when every non-empty `id` in `ids` is currently cached in host RAM.
+    /// Return `true` when every non-empty `id` in `ids` is currently cached in `RamTier::Pinned`.
+    #[must_use]
+    pub fn is_all_pinned(&self, ids: &[EntryId]) -> bool {
+        ids.is_empty() || self.cache.lock().is_all_pinned(ids)
+    }
+
+    /// Return `true` when every non-empty `id` in `ids` is currently in host RAM (cached or
+    /// prefetched).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn is_all_in_ram(&self, ids: &[EntryId]) -> bool {
+        self.cache.lock().is_all_in_ram(ids)
+    }
+
+    /// Return `true` when every non-empty `id` in `ids` is cached (not disposable prefetch).
     #[cfg(test)]
     #[must_use]
     pub(super) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
         self.cache.lock().is_all_cached(ids)
-    }
-
-    /// Return `true` when every non-empty `id` in `ids` is persistently cached (not ephemeral).
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn is_all_persistently_cached(&self, ids: &[EntryId]) -> bool {
-        self.cache.lock().is_all_persistently_cached(ids)
     }
 
     #[cfg(test)]

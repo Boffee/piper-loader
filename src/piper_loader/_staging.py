@@ -181,7 +181,8 @@ def transfer_tensors(
     pointers: Sequence[int] | None = None,
     stage_callback: StageBatchCallback | None = None,
     on_ticket: OnTicketCallback | None = None,
-) -> int:
+    pinned_only: bool = False,
+) -> int | None:
     """Transfer `entry_ids` into `buffers` via MailboxStager, CPU host read, or batched GPU DMA."""
     if not entry_ids:
         return 0
@@ -189,6 +190,8 @@ def transfer_tensors(
         stage_callback(entry_ids, buffers, stream)
         return 0
     if device.type == "cpu" and store.runtime.backend != "fake":
+        if pinned_only:
+            return None
         for entry_id, buffer in zip(entry_ids, buffers, strict=True):
             actual = store._raw.get_entry_bytes(entry_id)
             if actual != int(buffer.nbytes):
@@ -205,7 +208,10 @@ def transfer_tensors(
         resolved_pointers,
         stream=stream,
         device=device,
+        pinned_only=pinned_only,
     )
+    if ticket is None:
+        return None
     if on_ticket is not None and ticket != 0:
         on_ticket(ticket, buffers)
     return ticket

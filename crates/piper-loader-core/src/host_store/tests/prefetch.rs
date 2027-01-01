@@ -26,14 +26,14 @@ fn register_file_entry(
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
 #[test]
-fn prefetch_strided_headroom_preserves_persistent_ram_across_many_passes() {
+fn prefetch_strided_capacity_preserves_cached_ram_across_many_passes() {
     const SZ: usize = 16 * 1024;
     let dir = tempfile::tempdir().unwrap();
     let runtime = Arc::new(FakeGpuRuntime::new());
     let store = HostStore::new(
         runtime,
         HostStoreConfig {
-            max_pinned_bytes: 3 * SZ, // 2 strided persistent seats + 1 rolling Disk headroom
+            max_pinned_bytes: 3 * SZ, // 2 strided cached blocks + 1 rolling Disk prefetch block
             max_pageable_bytes: 0,
             chunk_bytes: SZ,
             direct_io: false,
@@ -51,36 +51,36 @@ fn prefetch_strided_headroom_preserves_persistent_ram_across_many_passes() {
 
     let owner = store.allocate_tier_group_id();
     let groups: Vec<Vec<EntryId>> = entries.iter().map(|&id| vec![id]).collect();
-    store.set_tier_groups(owner, groups.clone(), SZ, groups.len());
+    store.set_tier_groups(owner, groups, entries.len());
     store.reserve_pinned_for(&entries);
 
-    // All 3 pinned chunks must be pre-allocated (2 persistent + 1 rolling Disk headroom).
+    // All 3 pinned chunks must be pre-allocated (2 cached + 1 rolling Disk prefetch).
     assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
 
-    let (persistent_ids, disk_ids): (Vec<EntryId>, Vec<EntryId>) = {
+    let (cached_ids, disk_ids): (Vec<EntryId>, Vec<EntryId>) = {
         let guard = store.cache().lock();
-        let mut persistent = Vec::new();
+        let mut cached = Vec::new();
         let mut disk = Vec::new();
         for &id in &entries {
             match guard.get_initial_tier(id) {
-                InitialTier::Pinned => persistent.push(id),
+                InitialTier::Pinned => cached.push(id),
                 InitialTier::Disk => disk.push(id),
                 InitialTier::Pageable => panic!("unexpected pageable tier"),
             }
         }
-        (persistent, disk)
+        (cached, disk)
     };
-    assert_eq!(persistent_ids.len(), 2);
+    assert_eq!(cached_ids.len(), 2);
     assert_eq!(disk_ids.len(), 4);
-    // Strided: persistent seats are NOT front-loaded [0, 1].
-    assert_ne!(persistent_ids, vec![entries[0], entries[1]]);
+    // Strided: cached blocks are NOT front-loaded [0, 1].
+    assert_ne!(cached_ids, vec![entries[0], entries[1]]);
 
     let stream = StreamHandle(1);
     let mut gpu_dst = vec![0u8; SZ];
 
-    // Run 4 full passes: verifies Pass 1 warmup, automatic ephemeral H2D lease recycling
-    // inside `prefetch_entry_groups` (no caller ticket sync!), and steady-state Passes 2-4
-    // never clogging headroom or evicting persistent strided seats.
+    // Run 4 full passes: verifies Pass 1 warmup, automatic prefetch H2D lease recycling
+    // inside `prefetch_entries` (no caller ticket sync!), and steady-state Passes 2-4
+    // never clogging prefetch capacity or evicting cached strided blocks.
     for pass in 0..4usize {
         let reads_before_pass = store.stats().disk_reads;
         let mut last_ticket = 0u64;
@@ -89,20 +89,20 @@ fn prefetch_strided_headroom_preserves_persistent_ram_across_many_passes() {
             last_ticket = last_ticket.max(ticket);
             assert_eq!(gpu_dst, payloads[i], "pass {pass} block {i} mismatch");
 
-            // `prefetch_entry_groups` scans past persistent RAM seats, automatically syncs
-            // consumed ephemeral H2D leases for device 0, and prefetches the next Disk block.
+            // `prefetch_entries` scans past cached RAM blocks, automatically syncs
+            // consumed prefetch H2D leases for device 0, and prefetches the next Disk block.
             if i + 1 < entries.len() {
                 let expected_next = entries[i + 1..]
                     .iter()
                     .copied()
-                    .find(|&cand| !store.is_all_persistently_cached(&[cand]));
+                    .find(|&cand| !store.is_all_cached(&[cand]));
                 let hits_before_prefetch = store.stats().pinned_hits;
-                store.prefetch_entry_groups(owner, &groups[i + 1..], SZ, Some(0));
+                store.prefetch_entries(owner, &entries[i + 1..], Some(0));
                 store.wait_prefetch_idle();
                 if let Some(next_id) = expected_next {
                     assert!(
-                        store.is_all_cached(&[next_id]),
-                        "pass {pass}: next non-persistent block {next_id:?} must land in pinned RAM"
+                        store.is_all_in_ram(&[next_id]),
+                        "pass {pass}: next non-cached block {next_id:?} must land in pinned RAM"
                     );
                 }
                 assert_eq!(store.stats().pinned_hits, hits_before_prefetch);
@@ -113,18 +113,18 @@ fn prefetch_strided_headroom_preserves_persistent_ram_across_many_passes() {
             store.synchronize_ticket(last_ticket, Some(0)).unwrap();
         }
 
-        // Both persistent strided blocks must remain cached in pinned RAM after every pass.
-        for &pid in &persistent_ids {
+        // Both cached strided blocks must remain cached in pinned RAM after every pass.
+        for &cid in &cached_ids {
             assert!(
-                store.cache().lock().is_pinned_cached(pid),
-                "pass {pass}: persistent seat {pid:?} was evicted"
+                store.cache().lock().is_pinned_cached(cid),
+                "pass {pass}: cached block {cid:?} was evicted"
             );
-            assert!(store.is_all_persistently_cached(&[pid]));
+            assert!(store.is_all_cached(&[cid]));
         }
         assert_eq!(store.stats().pinned_reserved_bytes, 3 * SZ);
         if pass >= 1 {
-            // Only the 4 Disk blocks (or 3 if the last ephemeral block carried over) should
-            // trigger disk reads; persistent blocks incur 0 disk reads.
+            // Only the 4 Disk blocks (or 3 if the last prefetched block carried over) should
+            // trigger disk reads; cached blocks incur 0 disk reads.
             let pass_reads = store.stats().disk_reads - reads_before_pass;
             assert!(
                 pass_reads <= disk_ids.len() as u64,
@@ -145,7 +145,7 @@ fn prefetch_single_block_pinned_budget_pageable_only_and_zero_budget() {
     let stream = StreamHandle(1);
     let mut gpu_dst = vec![0u8; SZ];
 
-    // 1. Tight 1-block pinned budget (0 persistent seats, 1 rolling headroom chunk).
+    // 1. Tight 1-block pinned budget (0 cached blocks, 1 rolling prefetch chunk).
     let store_1 = HostStore::new(
         Arc::new(FakeGpuRuntime::new()),
         HostStoreConfig {
@@ -165,7 +165,7 @@ fn prefetch_single_block_pinned_budget_pageable_only_and_zero_budget() {
     }
     let owner1 = store_1.allocate_tier_group_id();
     let groups1: Vec<Vec<EntryId>> = ids1.iter().map(|&id| vec![id]).collect();
-    store_1.set_tier_groups(owner1, groups1.clone(), SZ, groups1.len());
+    store_1.set_tier_groups(owner1, groups1, ids1.len());
     store_1.reserve_pinned_for(&ids1);
     assert_eq!(store_1.stats().pinned_reserved_bytes, SZ);
 
@@ -173,15 +173,15 @@ fn prefetch_single_block_pinned_budget_pageable_only_and_zero_budget() {
         let _ = transfer_into(&store_1, ids1[i], &mut gpu_dst, stream, Some(0)).unwrap();
         assert_eq!(gpu_dst, data1[i]);
         if i + 1 < ids1.len() {
-            store_1.prefetch_entry_groups(owner1, &groups1[i + 1..], SZ, Some(0));
+            store_1.prefetch_entries(owner1, &ids1[i + 1..], Some(0));
             store_1.wait_prefetch_idle();
-            assert!(store_1.is_all_cached(&[ids1[i + 1]]));
+            assert!(store_1.is_all_in_ram(&[ids1[i + 1]]));
         }
     }
     assert_eq!(store_1.stats().pinned_hits, 3);
     assert_eq!(store_1.stats().pinned_reserved_bytes, SZ);
 
-    // 2. Pageable-only budget (`max_pinned = 0`, `max_pageable = 2 * SZ`): 1 persistent + 1 rolling.
+    // 2. Pageable-only budget (`max_pinned = 0`, `max_pageable = 2 * SZ`): 1 cached + 1 rolling.
     let store_page = HostStore::new(
         Arc::new(FakeGpuRuntime::new()),
         HostStoreConfig {
@@ -202,14 +202,14 @@ fn prefetch_single_block_pinned_budget_pageable_only_and_zero_budget() {
     }
     let owner_p = store_page.allocate_tier_group_id();
     let groups_p: Vec<Vec<EntryId>> = ids_p.iter().map(|&id| vec![id]).collect();
-    store_page.set_tier_groups(owner_p, groups_p, SZ, ids_p.len());
+    store_page.set_tier_groups(owner_p, groups_p, ids_p.len());
     for i in 0..ids_p.len() {
         let _ = transfer_into(&store_page, ids_p[i], &mut gpu_dst, stream, Some(0)).unwrap();
         assert_eq!(gpu_dst, data_p[i]);
         if i + 1 < ids_p.len() {
-            store_page.prefetch_entries(owner_p, vec![ids_p[i + 1]]);
+            store_page.prefetch_entries(owner_p, &ids_p[i + 1..], Some(0));
             store_page.wait_prefetch_idle();
-            assert!(store_page.is_all_cached(&[ids_p[i + 1]]));
+            assert!(store_page.is_all_in_ram(&[ids_p[i + 1]]));
         }
     }
     assert_eq!(store_page.stats().pinned_reserved_bytes, 0);
@@ -228,9 +228,9 @@ fn prefetch_single_block_pinned_budget_pageable_only_and_zero_budget() {
     .unwrap();
     let (id0, data0) = register_file_entry(&store_0, &dir, "zero.bin", 99, SZ);
     let owner0 = store_0.allocate_tier_group_id();
-    store_0.prefetch_entries(owner0, vec![id0]);
+    store_0.prefetch_entries(owner0, &[id0], Some(0));
     store_0.wait_prefetch_idle();
-    assert!(!store_0.is_all_cached(&[id0]));
+    assert!(!store_0.is_all_in_ram(&[id0]));
     assert_eq!(store_0.stats().disk_reads, 0);
     let _ = transfer_into(&store_0, id0, &mut gpu_dst, stream, Some(0)).unwrap();
     assert_eq!(gpu_dst, data0);
@@ -262,10 +262,10 @@ fn prefetch_multi_owner_isolation_in_flight_join_and_lifecycle_cleanup() {
     // Multi-owner isolation: owner_b submitting a hint must NOT cancel owner_a's pending hints.
     let owner_a = store.allocate_tier_group_id();
     let owner_b = store.allocate_tier_group_id();
-    store.prefetch_entries(owner_a, vec![a0, a1]);
-    store.prefetch_entries(owner_b, vec![b0, b1]);
+    store.prefetch_entries(owner_a, &[a0, a1], Some(0));
+    store.prefetch_entries(owner_b, &[b0, b1], Some(0));
     store.wait_prefetch_idle();
-    assert!(store.is_all_cached(&[a0, a1, b0, b1]));
+    assert!(store.is_all_in_ram(&[a0, a1, b0, b1]));
 
     // Verify exact payload transferred from prefetched pinned RAM.
     let mut dst = vec![0u8; SZ];
@@ -289,16 +289,16 @@ fn prefetch_multi_owner_isolation_in_flight_join_and_lifecycle_cleanup() {
         })
         .unwrap();
     std::fs::write(&bad_path, vec![7u8; SZ / 2]).unwrap();
-    store.prefetch_entries(owner_a, vec![bad_id]);
+    store.prefetch_entries(owner_a, &[bad_id], Some(0));
     store.wait_prefetch_idle();
-    assert!(!store.is_all_cached(&[bad_id]));
+    assert!(!store.is_all_in_ram(&[bad_id]));
     assert!(transfer_into(&store, bad_id, &mut dst, StreamHandle(1), Some(0)).is_err());
 
     // Lifecycle barriers (`clear_prefetch`, `clear_idle`, `set_budgets`, `unregister_entry`, `Drop`).
     store.clear_prefetch(owner_a);
     store.clear_idle().unwrap();
-    assert!(!store.is_all_cached(&[a0]));
-    store.prefetch_entries(owner_a, vec![a0, a1]);
+    assert!(!store.is_all_in_ram(&[a0]));
+    store.prefetch_entries(owner_a, &[a0, a1], Some(0));
     store.set_budgets(0, 0).unwrap();
     assert_eq!(store.stats().pinned_reserved_bytes, 0);
     store.unregister_entry(a0).unwrap();
@@ -325,7 +325,7 @@ fn prefetch_concurrent_foreground_transfer_joins_in_flight_large_entry() {
     store.reserve_pinned_for(&[big_id]);
 
     let owner = store.allocate_tier_group_id();
-    store.prefetch_entries(owner, vec![big_id]);
+    store.prefetch_entries(owner, &[big_id], Some(0));
     let mut dst = vec![0u8; BIG];
     let ticket = transfer_into(&store, big_id, &mut dst, StreamHandle(1), Some(0)).unwrap();
     assert_eq!(dst, expected);
@@ -333,7 +333,7 @@ fn prefetch_concurrent_foreground_transfer_joins_in_flight_large_entry() {
     store.wait_prefetch_idle();
     // Regardless of whether worker won the race or foreground won, entry is cached cleanly
     // and never read twice if worker entered in_flight first.
-    assert!(store.is_all_cached(&[big_id]));
+    assert!(store.is_all_in_ram(&[big_id]));
     assert!(store.stats().disk_reads >= 1);
 }
 
@@ -381,14 +381,14 @@ fn prefetch_memory_sibling_span_disjointness_subpage_tail_and_drain_barriers() {
         (lease, ptr)
     };
     let owner = store.allocate_tier_group_id();
-    store.prefetch_entries(owner, vec![id_b]);
+    store.prefetch_entries(owner, &[id_b], Some(0));
     // SAFETY: `lease_a` keeps `id_a`'s span live and immutable for `UNALIGNED` bytes.
     let read_a = unsafe { std::slice::from_raw_parts(ptr_a, UNALIGNED) };
     assert_eq!(read_a, payload_a.as_slice());
     store.wait_prefetch_idle();
     drop(lease_a);
 
-    assert!(store.is_all_cached(&[id_a, id_b]));
+    assert!(store.is_all_in_ram(&[id_a, id_b]));
     // Verify `id_b`'s payload AND zero-filled sub-page alignment tail [UNALIGNED..ALIGNED).
     {
         let mut guard = store.cache().lock();
@@ -407,7 +407,7 @@ fn prefetch_memory_sibling_span_disjointness_subpage_tail_and_drain_barriers() {
     let spammer = std::thread::spawn(move || {
         let other_owner = bg_store.allocate_tier_group_id();
         while !bg_stop.load(std::sync::atomic::Ordering::Acquire) {
-            bg_store.prefetch_entries(other_owner, vec![id_a, id_b]);
+            bg_store.prefetch_entries(other_owner, &[id_a, id_b], Some(0));
             std::thread::yield_now();
         }
         bg_store.clear_prefetch(other_owner);
@@ -425,14 +425,17 @@ fn prefetch_memory_sibling_span_disjointness_subpage_tail_and_drain_barriers() {
 }
 
 #[test]
-fn prefetch_entry_groups_respects_nonuniform_byte_window_and_clears_stale() {
+fn prefetch_entries_packs_heterogeneous_blocks_and_protects_prefetched_prefix() {
     const SZ: usize = 4096;
+    // Budget = 6 * SZ: fits 1 cached 3*SZ MoE block + 3*SZ rolling prefetch capacity.
+    // Models heterogeneous `Attn (1*SZ)` + `MoE (3 x 1*SZ)` transitions where whole-block
+    // cutoff previously stopped at Attn (1*SZ) and left MoE completely unread.
     let store = HostStore::new(
         Arc::new(FakeGpuRuntime::new()),
         HostStoreConfig {
-            max_pinned_bytes: 16 * SZ,
+            max_pinned_bytes: 6 * SZ,
             max_pageable_bytes: 0,
-            chunk_bytes: 16 * SZ,
+            chunk_bytes: SZ,
             direct_io: false,
         },
     )
@@ -442,48 +445,149 @@ fn prefetch_entry_groups_respects_nonuniform_byte_window_and_clears_stale() {
             .register_entry(EntryBacking::Memory(Arc::new(vec![b; n])))
             .unwrap()
     };
-    let small0 = mk(1, SZ);
-    let small1 = mk(2, SZ);
-    let small2 = mk(3, SZ);
-    let big = mk(4, 4 * SZ);
-    store.reserve_pinned_for(&[small0, small1, small2, big]);
+    let blocks: Vec<Vec<EntryId>> = vec![
+        vec![mk(1, SZ), mk(2, SZ), mk(3, SZ)],   // MoE 0 (3*SZ)
+        vec![mk(4, SZ)],                         // Attn 1 (1*SZ)
+        vec![mk(5, SZ), mk(6, SZ), mk(7, SZ)],   // MoE 2 (3*SZ)
+        vec![mk(8, SZ)],                         // Attn 3 (1*SZ)
+        vec![mk(9, SZ), mk(10, SZ), mk(11, SZ)], // MoE 4 (3*SZ)
+    ];
+    let all_ids: Vec<EntryId> = blocks.iter().flatten().copied().collect();
     let owner = store.allocate_tier_group_id();
+    store.set_tier_groups(owner, blocks.clone(), blocks.len());
+    store.reserve_pinned_for(&all_ids);
 
-    // Non-uniform [1*SZ, 4*SZ] with max_bytes = 4*SZ: adding `big` would total 5*SZ > 4*SZ,
-    // so only `small0` is prefetched (never overflowing the rolling headroom).
-    store.prefetch_entry_groups(owner, &[vec![small0], vec![big]], 4 * SZ, Some(0));
-    store.wait_prefetch_idle();
-    assert!(store.is_all_cached(&[small0]));
-    assert!(!store.is_all_cached(&[big]));
+    // Find a Disk-tier Attn (1*SZ) and a Disk-tier MoE (3 x 1*SZ), plus a Cached-tier block.
+    let (disk_attn, disk_moe, cached_block) = {
+        let guard = store.cache().lock();
+        let disk_attn = blocks
+            .iter()
+            .find(|g| g.len() == 1 && guard.get_initial_tier(g[0]) == InitialTier::Disk)
+            .cloned();
+        let disk_moe = blocks
+            .iter()
+            .find(|g| g.len() == 3 && guard.get_initial_tier(g[0]) == InitialTier::Disk)
+            .cloned()
+            .expect("at least one Disk-tier MoE block");
+        let cached_block = blocks
+            .iter()
+            .find(|g| guard.get_initial_tier(g[0]) == InitialTier::Pinned)
+            .cloned()
+            .expect("at least one Cached-tier block");
+        (disk_attn, disk_moe, cached_block)
+    };
 
-    // Uniform small groups [1*SZ, 1*SZ, 1*SZ] with max_bytes = 2*SZ: packs first 2 groups only.
-    store.clear_idle().unwrap();
-    store.reserve_pinned_for(&[small0, small1, small2, big]);
-    store.prefetch_entry_groups(
-        owner,
-        &[vec![small0], vec![small1], vec![small2]],
-        2 * SZ,
-        Some(0),
-    );
+    // 1. Uncached cached-tier block followed by Disk MoE: cached-tier entries don't consume
+    //    prefetch capacity, so BOTH the cached block and the full Disk MoE prefetch together!
+    let mut seq = cached_block.clone();
+    seq.extend_from_slice(&disk_moe);
+    store.prefetch_entries(owner, &seq, Some(0));
     store.wait_prefetch_idle();
-    assert!(store.is_all_cached(&[small0, small1]));
-    assert!(!store.is_all_cached(&[small2]));
+    assert!(store.is_all_cached(&cached_block));
+    assert!(store.is_all_in_ram(&disk_moe));
 
-    // Single group exceeding max_bytes still prefetches (always >= 1 group).
-    store.clear_idle().unwrap();
-    store.reserve_pinned_for(&[small0, small1, small2, big]);
-    store.prefetch_entry_groups(owner, &[vec![big]], 2 * SZ, Some(0));
-    store.wait_prefetch_idle();
-    assert!(store.is_all_cached(&[big]));
+    // 2. Disk Attn (1*SZ) + Disk MoE (3 x 1*SZ) in 3*SZ prefetch capacity: packs Attn + 2 of 3
+    //    MoE tensors (full 3*SZ), rather than breaking after Attn!
+    if let Some(attn) = disk_attn {
+        // Clear only by cycling Disk entries: prefetch `[attn]` first to test already-prefetched
+        // prefix case too!
+        store.prefetch_entries(owner, &attn, Some(0));
+        store.wait_prefetch_idle();
+        assert!(store.is_all_in_ram(&attn));
+        assert!(!store.is_all_cached(&attn));
+
+        // Now prefetch `[attn, disk_moe...]`: `attn` is already in RAM as prefetch, yet
+        // `prefetch_entries` must NOT cancel — it keeps `attn` protected and fills the remaining
+        // 2*SZ of prefetch capacity with `disk_moe[0..2]`!
+        let mut mixed = attn.clone();
+        mixed.extend_from_slice(&disk_moe);
+        store.prefetch_entries(owner, &mixed, Some(0));
+        store.wait_prefetch_idle();
+        assert!(store.is_all_in_ram(&attn));
+        assert!(store.is_all_in_ram(&disk_moe[..2]));
+        assert!(store.is_all_cached(&cached_block));
+    }
 }
 
 #[test]
-fn ephemeral_prefetch_never_evicts_unconsumed_or_reload_warmed_persistent_entries() {
+fn pinned_only_transfer_skips_cold_and_pageable_without_blocking_or_mutating_stats() {
     const SZ: usize = 4096;
     let store = HostStore::new(
         Arc::new(FakeGpuRuntime::new()),
         HostStoreConfig {
-            max_pinned_bytes: 2 * SZ, // 1 persistent seat + 1 rolling headroom
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 2 * SZ,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let payload_a = vec![0x11u8; SZ];
+    let payload_b = vec![0x22u8; SZ];
+    let id_a = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload_a.clone())))
+        .unwrap();
+    let id_b = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload_b.clone())))
+        .unwrap();
+
+    let mut dst_a = vec![0u8; SZ];
+    let mut dst_b = vec![0u8; SZ];
+    let stream = StreamHandle(1);
+    let try_pinned = |ids: &[EntryId], dsts: &mut [&mut [u8]]| -> Option<u64> {
+        let pointers: Vec<usize> = dsts.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+        // SAFETY: Every buffer in `dsts` is a live writable `SZ`-byte allocation matching `ids`
+        // on fake device 0.
+        unsafe { store.transfer_batch_to_gpu_checked(ids, &pointers, stream, Some(0), None, true) }
+            .unwrap()
+    };
+
+    // 1. Cold entries: `is_all_pinned` is false and `pinned_only` returns Ok(None) with
+    //    zero hits/reads and untouched destination buffers.
+    assert!(!store.is_all_pinned(&[id_a]));
+    let st0 = store.stats();
+    assert_eq!(try_pinned(&[id_a], &mut [&mut dst_a]), None);
+    assert_eq!(store.stats().pinned_hits, st0.pinned_hits);
+    assert_eq!(store.stats().disk_reads, st0.disk_reads);
+    assert_eq!(dst_a[0], 0);
+
+    // 2. Warm `id_a` into Pinned, keep `id_b` cold: mixed batch returns Ok(None) atomically;
+    //    single pinned `id_a` succeeds via async pinned DMA.
+    let t = transfer_into(&store, id_a, &mut dst_a, stream, Some(0)).unwrap();
+    store.synchronize_ticket(t, Some(0)).unwrap();
+    assert!(store.is_all_pinned(&[id_a]));
+    assert!(!store.is_all_pinned(&[id_a, id_b]));
+    dst_a.fill(0);
+    let hits_before = store.stats().pinned_hits;
+    assert_eq!(
+        try_pinned(&[id_a, id_b], &mut [&mut dst_a, &mut dst_b]),
+        None
+    );
+    assert_eq!(store.stats().pinned_hits, hits_before);
+    assert_eq!(dst_a[0], 0);
+
+    let ok_ticket = try_pinned(&[id_a], &mut [&mut dst_a]).expect("pinned entry must transfer");
+    store.synchronize_ticket(ok_ticket, Some(0)).unwrap();
+    assert_eq!(dst_a, payload_a);
+    assert_eq!(store.stats().pinned_hits, hits_before + 1);
+
+    // 3. Demote `id_a` into Pageable (`set_budgets(0, 2*SZ)`): `is_all_pinned` is false and
+    //    `pinned_only` returns Ok(None) without syncing or bumping pageable_hits.
+    store.set_budgets(0, 2 * SZ).unwrap();
+    assert!(store.is_all_in_ram(&[id_a]));
+    assert!(!store.is_all_pinned(&[id_a]));
+    let pg_before = store.stats().pageable_hits;
+    assert_eq!(try_pinned(&[id_a], &mut [&mut dst_a]), None);
+    assert_eq!(store.stats().pageable_hits, pg_before);
+}
+
+#[test]
+fn prefetch_never_evicts_unconsumed_or_reload_warmed_cached_entries() {
+    const SZ: usize = 4096;
+    let store = HostStore::new(
+        Arc::new(FakeGpuRuntime::new()),
+        HostStoreConfig {
+            max_pinned_bytes: 2 * SZ, // 1 cached block + 1 rolling prefetch block
             max_pageable_bytes: 0,
             chunk_bytes: SZ,
             direct_io: false,
@@ -498,62 +602,62 @@ fn ephemeral_prefetch_never_evicts_unconsumed_or_reload_warmed_persistent_entrie
     let entries = [mk(1), mk(2), mk(3)];
     let owner = store.allocate_tier_group_id();
     let groups: Vec<Vec<EntryId>> = entries.iter().map(|&id| vec![id]).collect();
-    store.set_tier_groups(owner, groups.clone(), SZ, groups.len());
+    store.set_tier_groups(owner, groups.clone(), groups.len());
     store.reserve_pinned_for(&entries);
 
-    let (persistent, disk): (Vec<_>, Vec<_>) = {
+    let (cached_ids, disk): (Vec<_>, Vec<_>) = {
         let guard = store.cache().lock();
         entries
             .into_iter()
             .partition(|&id| guard.get_initial_tier(id) == InitialTier::Pinned)
     };
-    assert_eq!(persistent.len(), 1);
+    assert_eq!(cached_ids.len(), 1);
     assert_eq!(disk.len(), 2);
-    let p0 = persistent[0];
+    let c0 = cached_ids[0];
     let (d0, d1) = (disk[0], disk[1]);
 
-    // 1. Prefetch persistent `p0` before foreground ever accesses it (`cached_frequency == 0`,
-    //    `ephemeral == false`), then cycle both Disk entries `d0` and `d1` through headroom:
-    //    `d1` MUST recycle `d0` (ephemeral) and NEVER evict unconsumed persistent `p0`!
-    store.prefetch_entries(owner, vec![p0]);
+    // 1. Prefetch cached-tier `c0` before foreground ever accesses it (`cached_frequency == 0`,
+    //    `is_prefetch == false`), then cycle both Disk entries `d0` and `d1` through prefetch
+    //    capacity: `d1` MUST recycle `d0` (`is_prefetch`) and NEVER evict unconsumed `c0`!
+    store.prefetch_entries(owner, &[c0], Some(0));
     store.wait_prefetch_idle();
-    assert!(store.is_all_persistently_cached(&[p0]));
+    assert!(store.is_all_cached(&[c0]));
 
-    store.prefetch_entries(owner, vec![d0]);
+    store.prefetch_entries(owner, &[d0], Some(0));
     store.wait_prefetch_idle();
-    assert!(store.is_all_cached(&[p0, d0]));
+    assert!(store.is_all_in_ram(&[c0, d0]));
 
-    store.prefetch_entries(owner, vec![d1]);
+    store.prefetch_entries(owner, &[d1], Some(0));
     store.wait_prefetch_idle();
     assert!(
-        store.is_all_persistently_cached(&[p0]),
-        "ephemeral prefetch must never evict unconsumed persistent entry with freq=0"
+        store.is_all_cached(&[c0]),
+        "prefetch must never evict unconsumed cached entry with freq=0"
     );
-    assert!(store.is_all_cached(&[d1]));
+    assert!(store.is_all_in_ram(&[d1]));
 
-    // 2. Access `p0`, then cool + re-apply `set_tier_groups` (simulating `unload()` -> `load()`
-    //    keeping `p0` warm with `cached_frequency == 0`). Ephemeral prefetch of `d0` must still
-    //    preserve reload-warmed `p0`.
+    // 2. Access `c0`, then cool + re-apply `set_tier_groups` (simulating `unload()` -> `load()`
+    //    keeping `c0` warm with `cached_frequency == 0`). Prefetch of `d0` must still preserve
+    //    reload-warmed `c0`.
     let mut dst = vec![0u8; SZ];
-    let t = transfer_into(&store, p0, &mut dst, StreamHandle(1), Some(0)).unwrap();
+    let t = transfer_into(&store, c0, &mut dst, StreamHandle(1), Some(0)).unwrap();
     store.synchronize_ticket(t, Some(0)).unwrap();
     store.cool_entries(&entries);
-    store.set_tier_groups(owner, groups, SZ, entries.len());
-    assert!(store.is_all_persistently_cached(&[p0]));
+    store.set_tier_groups(owner, groups, entries.len());
+    assert!(store.is_all_cached(&[c0]));
 
-    store.prefetch_entries(owner, vec![d0]);
+    store.prefetch_entries(owner, &[d0], Some(0));
     store.wait_prefetch_idle();
     assert!(
-        store.is_all_persistently_cached(&[p0]),
-        "ephemeral prefetch must never evict reload-warmed persistent entry"
+        store.is_all_cached(&[c0]),
+        "prefetch must never evict reload-warmed cached entry"
     );
-    assert!(store.is_all_cached(&[d0]));
+    assert!(store.is_all_in_ram(&[d0]));
 }
 
 #[test]
 fn reserve_pinned_skips_oversized_unpinnable_disk_group() {
     const SZ: usize = 4096;
-    // Budget fits 1 persistent 4 KiB group + 1 rolling 8 KiB Disk group = 12 KiB,
+    // Budget fits 1 cached 4 KiB group + 1 rolling 8 KiB Disk group = 12 KiB,
     // while a giant 16 KiB single-tensor Disk group exceeds `max_pinned_bytes`.
     let store = HostStore::new(
         Arc::new(FakeGpuRuntime::new()),
@@ -576,14 +680,14 @@ fn reserve_pinned_skips_oversized_unpinnable_disk_group() {
     let giant = mk(4, 4 * SZ);
 
     // 1. All-Disk case (`giant` 16 KiB > 12 KiB budget alongside pinnable `medium` 8 KiB):
-    //    skipping un-pinnable `giant` must still pre-allocate 8 KiB pinned headroom for `medium`.
+    //    skipping un-pinnable `giant` must still pre-allocate 8 KiB pinned capacity for `medium`.
     let owner = store.allocate_tier_group_id();
-    store.set_tier_groups(owner, vec![vec![giant], vec![medium]], 2 * SZ, 2);
+    store.set_tier_groups(owner, vec![vec![giant], vec![medium]], 2);
     store.reserve_pinned_for(&[giant, medium]);
     assert_eq!(store.stats().pinned_reserved_bytes, 2 * SZ);
 
-    // 2. Mixed persistent + Disk case: 1 persistent `small` seat (4 KiB) + `medium` Disk
-    //    headroom (8 KiB) = 12 KiB total, even with `giant` present in the plan.
+    // 2. Mixed cached + Disk case: 1 cached `small` block (4 KiB) + `medium` Disk prefetch
+    //    (8 KiB) = 12 KiB total, even with `giant` present in the plan.
     store.clear_idle().unwrap();
     store.set_tier_groups(
         owner,
@@ -594,20 +698,16 @@ fn reserve_pinned_skips_oversized_unpinnable_disk_group() {
             vec![giant],
             vec![medium],
         ],
-        2 * SZ,
         5,
     );
     store.reserve_pinned_for(&[small0, small1, giant, medium]);
-    // At least `medium` (2*SZ) is reserved; if a `small` seat is persistent, all 3*SZ is reserved.
-    let persistent_small = {
+    // At least `medium` (2*SZ) is reserved; if a `small` block is cached, all 3*SZ is reserved.
+    let cached_small = {
         let guard = store.cache().lock();
         usize::from(guard.get_initial_tier(small0) == InitialTier::Pinned)
             + usize::from(guard.get_initial_tier(small1) == InitialTier::Pinned)
     };
-    assert_eq!(
-        store.stats().pinned_reserved_bytes,
-        (2 + persistent_small) * SZ
-    );
+    assert_eq!(store.stats().pinned_reserved_bytes, (2 + cached_small) * SZ);
 }
 
 #[test]
@@ -616,7 +716,7 @@ fn hybrid_block_and_slice_tier_groups_keep_adaptive_slice_promotion() {
     let store = HostStore::new(
         Arc::new(FakeGpuRuntime::new()),
         HostStoreConfig {
-            max_pinned_bytes: 2 * SZ, // 1 persistent seat + 1 rolling block headroom
+            max_pinned_bytes: 2 * SZ, // 1 cached block + 1 rolling block prefetch
             max_pageable_bytes: 0,
             chunk_bytes: SZ,
             direct_io: false,
@@ -641,7 +741,6 @@ fn hybrid_block_and_slice_tier_groups_keep_adaptive_slice_promotion() {
             vec![slices[0]],
             vec![slices[1]],
         ],
-        SZ,
         2,
     );
     store.reserve_pinned_for(&all);
@@ -651,31 +750,31 @@ fn hybrid_block_and_slice_tier_groups_keep_adaptive_slice_promotion() {
         slices
             .into_iter()
             .find(|&id| guard.get_initial_tier(id) == InitialTier::Disk)
-            .expect("at least one slice assigned Disk under 2*SZ budget")
+            .expect("at least one slice planned Disk under 2*SZ budget")
     };
     let disk_block = {
         let guard = store.cache().lock();
         blocks
             .into_iter()
             .find(|&id| guard.get_initial_tier(id) == InitialTier::Disk)
-            .expect("at least one block assigned Disk under 2*SZ budget")
+            .expect("at least one block planned Disk under 2*SZ budget")
     };
 
-    // Disk block stays non-sticky (`ephemeral_disk`) even after 3 accesses, whereas a hot Disk
-    // slice (`freq >= 3`) organically promotes into persistent pinned RAM!
+    // Disk block stays non-sticky (`is_prefetch_disk`) even after 3 accesses, whereas a hot Disk
+    // slice (`freq >= 3`) organically promotes into cached pinned RAM!
     let mut dst = vec![0u8; SZ];
     let stream = StreamHandle(1);
     for _ in 0..3 {
         let t = transfer_into(&store, disk_block, &mut dst, stream, Some(0)).unwrap();
         store.synchronize_ticket(t, Some(0)).unwrap();
     }
-    assert!(!store.is_all_persistently_cached(&[disk_block]));
+    assert!(!store.is_all_cached(&[disk_block]));
 
     for _ in 0..3 {
         let t = transfer_into(&store, disk_slice, &mut dst, stream, Some(0)).unwrap();
         store.synchronize_ticket(t, Some(0)).unwrap();
     }
-    assert!(store.is_all_persistently_cached(&[disk_slice]));
+    assert!(store.is_all_cached(&[disk_slice]));
 }
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
@@ -709,7 +808,7 @@ fn foreground_transfer_strips_pending_prefetch_and_never_double_reads() {
         store.clear_idle().unwrap();
         store.reserve_pinned_for(&[b0, b1, b2]);
         let reads_start = store.stats().disk_reads;
-        store.prefetch_entries(owner, vec![b0, b1, b2]);
+        store.prefetch_entries(owner, &[b0, b1, b2], Some(0));
         // Immediately transfer `b2` (last in pending queue) while `b0` is being read!
         let t2 = transfer_into(&store, b2, &mut dst, stream, Some(0)).unwrap();
         assert_eq!(dst, d2);
@@ -721,11 +820,124 @@ fn foreground_transfer_strips_pending_prefetch_and_never_double_reads() {
             .synchronize_ticket(t0.max(t1).max(t2), Some(0))
             .unwrap();
         store.wait_prefetch_idle();
-        assert!(store.is_all_cached(&[b0, b1, b2]));
+        assert!(store.is_all_in_ram(&[b0, b1, b2]));
         assert_eq!(
             store.stats().disk_reads - reads_start,
             3,
             "every entry must be read from disk at most once (zero duplicate worker reads)"
         );
     }
+}
+
+#[test]
+fn prefetch_capacity_avoids_pageable_spill_skips_oversized_and_handles_zero_byte_entries() {
+    const SZ: usize = 4096;
+
+    // 1. Pinned holds prefetch capacity (`max_pinned = 6*SZ`, `max_pageable = 4*SZ`): when the
+    //    only 3*SZ block is planned Pinned (`planned_pinned = 3*SZ`) and only 1*SZ blocks are
+    //    Disk, `reserve_pinned_for` reserves 4*SZ (`pinned_available = 1*SZ < planned_prefetch`).
+    //    Prefetching multiple Disk 1*SZ blocks must pack 1*SZ into Pinned with ZERO pageable spill!
+    let store = HostStore::new(
+        Arc::new(FakeGpuRuntime::new()),
+        HostStoreConfig {
+            max_pinned_bytes: 6 * SZ,
+            max_pageable_bytes: 4 * SZ,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let mk = |s: &HostStore, b: u8, n: usize| {
+        s.register_entry(EntryBacking::Memory(Arc::new(vec![b; n])))
+            .unwrap()
+    };
+    let big = mk(&store, 1, 3 * SZ);
+    let zero = mk(&store, 0, 0);
+    let smalls: Vec<EntryId> = (0..8u8).map(|i| mk(&store, 10 + i, SZ)).collect();
+    let mut groups = vec![vec![big, zero]];
+    groups.extend(smalls.iter().map(|&id| vec![id]));
+    let all_ids: Vec<EntryId> = groups.iter().flatten().copied().collect();
+    let owner = store.allocate_tier_group_id();
+    store.set_tier_groups(owner, groups, all_ids.len());
+    store.reserve_pinned_for(&all_ids);
+
+    // Zero-byte entries pass `is_all_pinned` and `transfer_batch_to_gpu_checked(..., true)`.
+    assert!(store.is_all_pinned(&[zero]));
+    assert_eq!(
+        // SAFETY: zero-byte entry requires no GPU write target.
+        unsafe {
+            store.transfer_batch_to_gpu_checked(&[zero], &[0], StreamHandle(1), Some(0), None, true)
+        }
+        .unwrap(),
+        Some(0)
+    );
+
+    let disk_smalls: Vec<EntryId> = {
+        let guard = store.cache().lock();
+        smalls
+            .iter()
+            .copied()
+            .filter(|&id| guard.get_initial_tier(id) == InitialTier::Disk)
+            .collect()
+    };
+    assert!(disk_smalls.len() >= 3);
+    store.prefetch_entries(owner, &disk_smalls, Some(0));
+    store.wait_prefetch_idle();
+    assert_eq!(
+        store.stats().pageable_reserved_bytes,
+        0,
+        "Disk prefetch must not spill into OS pageable RSS when pinned holds prefetch capacity"
+    );
+    assert!(store.is_all_pinned(&[disk_smalls[0]]));
+
+    // 2. Single-entry tier fit & oversized Disk tensor skip (`pinned = 4*SZ`, `pageable = 4*SZ`):
+    //    `unfit` (6*SZ > max(4*SZ, 4*SZ)) cannot fit in either tier and must not claim prefetch
+    //    capacity; `oversized_disk` (3*SZ > prefetch_capacity 2*SZ) is skipped without stalling or
+    //    spilling into pageable, allowing the following fitting 2*SZ Disk entry to prefetch!
+    let store2 = HostStore::new(
+        Arc::new(FakeGpuRuntime::new()),
+        HostStoreConfig {
+            max_pinned_bytes: 4 * SZ,
+            max_pageable_bytes: 4 * SZ,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let unfit = mk(&store2, 1, 6 * SZ);
+    let fit_a = mk(&store2, 2, 2 * SZ);
+    let fit_b = mk(&store2, 3, 2 * SZ);
+    let fit_c = mk(&store2, 4, 2 * SZ);
+    let fit_d = mk(&store2, 5, 2 * SZ);
+    let fit_e = mk(&store2, 6, 2 * SZ);
+    let oversized_t = mk(&store2, 7, 3 * SZ);
+    let pad_t = mk(&store2, 8, 4 * SZ);
+    let tiny_t = mk(&store2, 9, 2 * SZ);
+    let groups2 = vec![
+        vec![unfit],
+        vec![fit_a],
+        vec![fit_b],
+        vec![fit_c],
+        vec![fit_d],
+        vec![fit_e],
+        vec![oversized_t, pad_t, tiny_t], // 9*SZ > 8*SZ total RAM; 3*SZ > 2*SZ prefetch_capacity
+    ];
+    let all2: Vec<EntryId> = groups2.iter().flatten().copied().collect();
+    let owner2 = store2.allocate_tier_group_id();
+    store2.set_tier_groups(owner2, groups2.clone(), groups2.len());
+    store2.reserve_pinned_for(&all2);
+
+    // `oversized_t` (3*SZ) + `tiny_t` (2*SZ) are Disk; `prefetch_capacity` is 2*SZ (pinned).
+    // Queueing `[unfit, oversized_t, tiny_t]` must skip `unfit` and `oversized_t` and prefetch `tiny_t`!
+    {
+        let guard = store2.cache().lock();
+        assert_eq!(guard.get_initial_tier(oversized_t), InitialTier::Disk);
+        assert_eq!(guard.get_initial_tier(tiny_t), InitialTier::Disk);
+    }
+    store2.prefetch_entries(owner2, &[unfit, oversized_t, tiny_t], Some(0));
+    store2.wait_prefetch_idle();
+    assert!(!store2.is_all_in_ram(&[unfit]));
+    assert!(!store2.is_all_in_ram(&[oversized_t]));
+    assert!(store2.is_all_pinned(&[tiny_t]));
+    assert_eq!(store2.stats().pageable_reserved_bytes, 0);
 }

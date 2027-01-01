@@ -12,23 +12,22 @@ use crate::host_store::entry::InitialTier;
 
 pub(super) struct TierGroupPlan {
     pub(super) groups: Vec<Vec<EntryId>>,
-    pub(super) prefetch_bytes: usize,
     pub(super) num_prefetch_groups: usize,
 }
 
-/// Exact integer midpoint predicate (`2 * seen * target > (2 * assigned + weight) * total`)
+/// Exact integer midpoint predicate (`2 * seen * target > (2 * selected + weight) * total`)
 /// operating on `SPAN_ALIGNMENT` (4 KiB) page counts so `seen * target` never overflows `u128`.
 #[inline]
 fn is_midpoint_selected(
     seen: u128,
-    assigned: u128,
+    selected: u128,
     weight: u128,
     target: u128,
     total: u128,
 ) -> bool {
     target > 0
         && (seen * target)
-            .checked_sub(assigned * total)
+            .checked_sub(selected * total)
             .is_some_and(|diff| diff * 2 > weight * total)
 }
 
@@ -40,9 +39,22 @@ struct TierReclaimPlan {
     claimed: HashSet<EntryId>,
 }
 
+struct WeightedTierGroup {
+    ids: Vec<EntryId>,
+    weight: u128,
+    is_prefetch_group: bool,
+}
+
+struct WeightedTierGroups {
+    groups: Vec<WeightedTierGroup>,
+    claimed: HashSet<EntryId>,
+    total_pages: u128,
+    planned_prefetch_pages: u128,
+}
+
 impl RamCache {
     /// Build sorted descending `(aligned_size, num_entries)` pinned demand covering unique
-    /// uncached `ids`, plus one rolling Disk-tier prefetch group when prefetch headroom is
+    /// uncached `ids`, plus one rolling Disk-tier prefetch group when prefetch capacity is
     /// configured, along with sorted deduplicated `ids` for eviction exclusion.
     fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<(usize, usize)>, Vec<EntryId>) {
         let mut unique_ids: Vec<EntryId> = ids.to_vec();
@@ -86,12 +98,12 @@ impl RamCache {
 
     fn collect_largest_disk_prefetch_group(&self, target_ids: &[EntryId]) -> Option<Vec<usize>> {
         let effective_max = self.pinned.arena.effective_max_bytes();
-        if effective_max == 0 {
+        if effective_max == 0 || self.planned_prefetch_bytes == 0 {
             return None;
         }
         let mut best: Option<(usize, Vec<usize>)> = None;
         for plan in self.tier_groups.values() {
-            if plan.prefetch_bytes == 0 || plan.num_prefetch_groups == 0 {
+            if plan.num_prefetch_groups == 0 {
                 continue;
             }
             for group in plan.groups.iter().take(plan.num_prefetch_groups) {
@@ -350,7 +362,6 @@ impl RamCache {
         &mut self,
         owner_id: u64,
         groups: Vec<Vec<EntryId>>,
-        prefetch_bytes: usize,
         num_prefetch_groups: usize,
     ) {
         if groups.is_empty() {
@@ -362,7 +373,6 @@ impl RamCache {
             owner_id,
             TierGroupPlan {
                 groups,
-                prefetch_bytes,
                 num_prefetch_groups,
             },
         );
@@ -423,13 +433,88 @@ impl RamCache {
         let _ = self.recompute_initial_tiers_inner(false);
     }
 
+    fn collect_tier_group_weights(
+        &self,
+        max_tier_bytes: usize,
+        total_ram_pages: u128,
+    ) -> WeightedTierGroups {
+        let mut claimed = HashSet::new();
+        let mut groups = Vec::new();
+        let mut total_pages = 0u128;
+        let (mut max_fitting_prefetch, mut max_any_prefetch) = (0u128, 0u128);
+
+        for plan in self.tier_groups.values() {
+            for (group_index, group) in plan.groups.iter().enumerate() {
+                let is_prefetch_group = group_index < plan.num_prefetch_groups;
+                let mut weight = 0u128;
+                let mut ids = Vec::with_capacity(group.len());
+                let mut all_fit_ram = true;
+                for &id in group {
+                    let Some(registered) = self.registry.get(&id) else {
+                        continue;
+                    };
+                    if !claimed.insert(id) {
+                        continue;
+                    }
+                    ids.push(id);
+                    let nbytes = registered.nbytes();
+                    if nbytes == 0 {
+                        continue;
+                    }
+                    if let Some(aligned) = checked_align_span(nbytes) {
+                        weight += (aligned / SPAN_ALIGNMENT) as u128;
+                        if ChunkArena::compute_min_chunk_bytes(aligned)
+                            .is_none_or(|min_chunk| min_chunk > max_tier_bytes)
+                        {
+                            all_fit_ram = false;
+                        }
+                    } else {
+                        all_fit_ram = false;
+                    }
+                }
+                if weight > 0 {
+                    total_pages += weight;
+                    if is_prefetch_group {
+                        max_any_prefetch = max_any_prefetch.max(weight);
+                        if all_fit_ram && weight <= total_ram_pages {
+                            max_fitting_prefetch = max_fitting_prefetch.max(weight);
+                        }
+                    }
+                    groups.push(WeightedTierGroup {
+                        ids,
+                        weight,
+                        is_prefetch_group,
+                    });
+                }
+            }
+        }
+        let planned_prefetch_pages = if max_any_prefetch > 0 && total_pages > total_ram_pages {
+            if max_fitting_prefetch > 0 {
+                max_fitting_prefetch
+            } else {
+                max_any_prefetch.min(total_ram_pages)
+            }
+        } else {
+            0
+        };
+        WeightedTierGroups {
+            groups,
+            claimed,
+            total_pages,
+            planned_prefetch_pages,
+        }
+    }
+
     fn recompute_initial_tiers_inner(
         &mut self,
         build_reclaim_plan: bool,
     ) -> Option<TierReclaimPlan> {
+        self.planned_pinned_bytes = 0;
+        self.planned_pageable_bytes = 0;
+        self.planned_prefetch_bytes = 0;
         for registered in self.registry.values_mut() {
             registered.initial_tier = InitialTier::Pinned;
-            registered.ephemeral_disk = false;
+            registered.is_prefetch_disk = false;
         }
         if self.tier_groups.is_empty() {
             return None;
@@ -439,89 +524,62 @@ impl RamCache {
         let pageable_max = self.pageable.arena.max_bytes();
         let pinned_pages = (pinned_effective_max / SPAN_ALIGNMENT) as u128;
         let pageable_pages = (pageable_max / SPAN_ALIGNMENT) as u128;
-
-        let mut claimed: HashSet<EntryId> = HashSet::new();
-        let mut weighted_groups: Vec<(Vec<EntryId>, u128, bool)> = Vec::new();
-        let mut total_pages: u128 = 0;
-        let mut max_prefetch_bytes: usize = 0;
-        for plan in self.tier_groups.values() {
-            max_prefetch_bytes = max_prefetch_bytes.max(plan.prefetch_bytes);
-            for (group_index, group) in plan.groups.iter().enumerate() {
-                let is_prefetch_group =
-                    plan.prefetch_bytes > 0 && group_index < plan.num_prefetch_groups;
-                let mut weight = 0u128;
-                let mut live_ids = Vec::with_capacity(group.len());
-                for &id in group {
-                    let Some(registered) = self.registry.get(&id) else {
-                        continue;
-                    };
-                    if !claimed.insert(id) {
-                        continue;
-                    }
-                    live_ids.push(id);
-                    if let Some(aligned) = checked_align_span(registered.nbytes()) {
-                        weight += (aligned / SPAN_ALIGNMENT) as u128;
-                    }
-                }
-                if weight > 0 {
-                    total_pages += weight;
-                    weighted_groups.push((live_ids, weight, is_prefetch_group));
-                }
-            }
-        }
+        let weighted = self.collect_tier_group_weights(
+            pinned_effective_max.max(pageable_max),
+            pinned_pages + pageable_pages,
+        );
+        let (total_pages, planned_prefetch_pages) =
+            (weighted.total_pages, weighted.planned_prefetch_pages);
         if total_pages == 0 {
             return None;
         }
 
-        // When offloaded weights exceed total RAM and a loader requests rolling prefetch
-        // headroom, carve up to `max_prefetch_bytes` from persistent seats (pinned first so
-        // Disk-tier prefetches still transfer via async pinned DMA).
-        let total_ram_pages = pinned_pages + pageable_pages;
-        let headroom_pages = if max_prefetch_bytes > 0 && total_pages > total_ram_pages {
-            checked_align_span(max_prefetch_bytes)
-                .map_or(0, |aligned| (aligned / SPAN_ALIGNMENT) as u128)
-                .min(total_ram_pages)
-        } else {
-            0
-        };
-        let pinned_headroom_pages = headroom_pages.min(pinned_pages);
-        let pageable_headroom_pages = headroom_pages.saturating_sub(pinned_headroom_pages);
-        let persistent_pinned_pages = pinned_pages.saturating_sub(pinned_headroom_pages);
-        let persistent_pageable_pages = pageable_pages.saturating_sub(pageable_headroom_pages);
-
-        let spills_pinned = total_pages > persistent_pinned_pages;
-        let ram_target = total_pages.min(persistent_pinned_pages + persistent_pageable_pages);
+        // Carve rolling prefetch space from pinned RAM first so Disk-tier prefetches use async DMA.
+        let pinned_prefetch_pages = planned_prefetch_pages.min(pinned_pages);
+        let cached_pinned_pages = pinned_pages.saturating_sub(pinned_prefetch_pages);
+        let cached_pageable_pages =
+            pageable_pages.saturating_sub(planned_prefetch_pages - pinned_prefetch_pages);
+        let spills_pinned = total_pages > cached_pinned_pages;
+        let ram_target = total_pages.min(cached_pinned_pages + cached_pageable_pages);
         let spills_ram = ram_target < total_pages;
 
+        let (mut planned_ram_pages, mut planned_pinned_pages) = if spills_pinned {
+            (0u128, 0u128)
+        } else {
+            (total_pages, total_pages)
+        };
         if spills_pinned {
-            let (mut pinned_rem, mut pageable_rem) =
-                (persistent_pinned_pages, persistent_pageable_pages);
-            let (mut seen_pages, mut assigned_ram_pages) = (0u128, 0u128);
-            let (mut seen_ram_pages, mut assigned_pinned_pages) = (0u128, 0u128);
+            let (mut pinned_rem, mut pageable_rem) = (cached_pinned_pages, cached_pageable_pages);
+            let (mut seen_pages, mut seen_ram_pages) = (0u128, 0u128);
 
-            for (ids, weight, has_prefetch_headroom) in weighted_groups {
+            for WeightedTierGroup {
+                ids,
+                weight,
+                is_prefetch_group,
+            } in weighted.groups
+            {
                 seen_pages += weight;
                 let (fits_pinned, fits_pageable) = (pinned_rem >= weight, pageable_rem >= weight);
-                let assigned = if (fits_pinned || fits_pageable)
+                let tier = if (fits_pinned || fits_pageable)
                     && is_midpoint_selected(
                         seen_pages,
-                        assigned_ram_pages,
+                        planned_ram_pages,
                         weight,
                         ram_target,
                         total_pages,
                     ) {
                     seen_ram_pages += weight;
-                    assigned_ram_pages += weight;
+                    planned_ram_pages += weight;
                     let prefer_pinned = is_midpoint_selected(
                         seen_ram_pages,
-                        assigned_pinned_pages,
+                        planned_pinned_pages,
                         weight,
-                        persistent_pinned_pages,
+                        cached_pinned_pages,
                         ram_target,
                     );
                     if (prefer_pinned && fits_pinned) || !fits_pageable {
                         pinned_rem -= weight;
-                        assigned_pinned_pages += weight;
+                        planned_pinned_pages += weight;
                         InitialTier::Pinned
                     } else {
                         pageable_rem -= weight;
@@ -530,20 +588,42 @@ impl RamCache {
                 } else {
                     InitialTier::Disk
                 };
-                let mark_ephemeral_disk =
-                    has_prefetch_headroom && headroom_pages > 0 && assigned == InitialTier::Disk;
+                let is_prefetch_disk =
+                    is_prefetch_group && planned_prefetch_pages > 0 && tier == InitialTier::Disk;
                 for id in ids {
                     if let Some(registered) = self.registry.get_mut(&id) {
-                        registered.initial_tier = assigned;
-                        registered.ephemeral_disk = mark_ephemeral_disk;
+                        registered.initial_tier = tier;
+                        registered.is_prefetch_disk = is_prefetch_disk;
                     }
                 }
             }
         }
+        self.planned_pinned_bytes = (planned_pinned_pages as usize).saturating_mul(SPAN_ALIGNMENT);
+        self.planned_pageable_bytes =
+            ((planned_ram_pages - planned_pinned_pages) as usize).saturating_mul(SPAN_ALIGNMENT);
+        self.planned_prefetch_bytes =
+            (planned_prefetch_pages as usize).saturating_mul(SPAN_ALIGNMENT);
 
         if !build_reclaim_plan {
             return None;
         }
+        Some(self.build_tier_reclaim_plan(
+            weighted.claimed,
+            spills_pinned,
+            spills_ram,
+            pinned_effective_max,
+            pageable_max,
+        ))
+    }
+
+    fn build_tier_reclaim_plan(
+        &self,
+        claimed: HashSet<EntryId>,
+        spills_pinned: bool,
+        spills_ram: bool,
+        pinned_effective_max: usize,
+        pageable_max: usize,
+    ) -> TierReclaimPlan {
         let (mut oversubscribes_pinned, mut oversubscribes_pageable) = (spills_pinned, spills_ram);
         if !oversubscribes_pinned || !oversubscribes_pageable {
             let (mut uncached_pinned_bytes, mut uncached_pageable_bytes) = (0usize, 0usize);
@@ -551,7 +631,11 @@ impl RamCache {
                 let Some(registered) = self.registry.get(&id) else {
                     continue;
                 };
-                let aligned = checked_align_span(registered.nbytes()).unwrap_or(0);
+                let nbytes = registered.nbytes();
+                if nbytes == 0 {
+                    continue;
+                }
+                let aligned = checked_align_span(nbytes).unwrap_or(0);
                 let cached_tier = self.cached.get(&id).map(|entry| entry.tier);
                 match registered.initial_tier {
                     InitialTier::Pinned if cached_tier != Some(RamTier::Pinned) => {
@@ -578,10 +662,110 @@ impl RamCache {
                     .saturating_add(uncached_pageable_bytes)
                     > pageable_max;
         }
-        Some(TierReclaimPlan {
+        TierReclaimPlan {
             oversubscribes_pinned,
             oversubscribes_pageable,
             claimed,
-        })
+        }
+    }
+
+    pub(super) fn prefetch_capacity_bytes(&self) -> usize {
+        if self.planned_prefetch_bytes == 0 {
+            return 0;
+        }
+        let pinned_available = self
+            .pinned
+            .arena
+            .reserved_bytes()
+            .saturating_sub(self.planned_pinned_bytes);
+        let pageable_max = self.pageable.arena.max_bytes();
+        let pageable_available = pageable_max.saturating_sub(self.planned_pageable_bytes);
+        if self.pinned.arena.effective_max_bytes() >= self.planned_prefetch_bytes {
+            if pinned_available > 0 || pageable_max == 0 {
+                return pinned_available;
+            }
+            return self.planned_prefetch_bytes.min(pageable_available);
+        }
+        pinned_available.saturating_add(pageable_available)
+    }
+
+    /// Build the ordered background prefetch window from upcoming `entry_ids`:
+    /// - Normal cached entries (`!is_prefetch_disk`) bypass the prefetch budget (skipping entries
+    ///   already cached in their tier).
+    /// - Disk-tier prefetch entries (`is_prefetch_disk`) pack tensor-by-tensor up to
+    ///   `prefetch_capacity_bytes()` (retaining already-prefetched prefix entries in the window so
+    ///   eviction exclusion protects them while filling remaining capacity with subsequent cold
+    ///   entries).
+    ///
+    /// Returns `None` when every qualifying entry in the window is already in RAM; otherwise
+    /// returns `(window_ids, consumed_prefetch_leases)` so the caller can synchronize consumed
+    /// H2D leases outside `cache.lock()` before launching the GPU-API-free worker.
+    pub(in crate::host_store) fn plan_prefetch_window(
+        &mut self,
+        entry_ids: &[EntryId],
+        device_id: Option<i32>,
+    ) -> Option<(Vec<EntryId>, Vec<super::super::transfer_guard::TicketLease>)> {
+        let max_tier_bytes = self
+            .pinned
+            .arena
+            .effective_max_bytes()
+            .max(self.pageable.arena.max_bytes());
+        if entry_ids.is_empty() || max_tier_bytes == 0 {
+            return None;
+        }
+        let prefetch_capacity = self.prefetch_capacity_bytes();
+        let mut window_ids = Vec::new();
+        let mut seen = HashSet::with_capacity(entry_ids.len());
+        let mut prefetch_bytes = 0usize;
+        let mut has_missing = false;
+
+        for &id in entry_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(registered) = self.registry.get(&id) else {
+                continue;
+            };
+            let nbytes = registered.nbytes();
+            if nbytes == 0 {
+                continue;
+            }
+            let Some(aligned) = checked_align_span(nbytes) else {
+                continue;
+            };
+            if ChunkArena::compute_min_chunk_bytes(aligned)
+                .is_none_or(|min_chunk| min_chunk > max_tier_bytes)
+            {
+                continue;
+            }
+            let in_ram = self.cached.contains_key(&id);
+            if !registered.is_prefetch_disk {
+                if self.cached.get(&id).is_some_and(|entry| !entry.is_prefetch) {
+                    continue;
+                }
+                has_missing |= !in_ram;
+                window_ids.push(id);
+                continue;
+            }
+            if aligned > prefetch_capacity {
+                continue;
+            }
+            if prefetch_bytes.saturating_add(aligned) > prefetch_capacity {
+                break;
+            }
+            prefetch_bytes = prefetch_bytes.saturating_add(aligned);
+            has_missing |= !in_ram;
+            window_ids.push(id);
+            if prefetch_bytes >= prefetch_capacity {
+                break;
+            }
+        }
+        if !has_missing {
+            return None;
+        }
+        let mut sorted_window = window_ids.clone();
+        sorted_window.sort_unstable();
+        let leases = self.collect_prefetch_leases_outside(&sorted_window, device_id);
+        Some((window_ids, leases))
     }
 }

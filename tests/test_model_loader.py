@@ -74,7 +74,8 @@ def test_nonstrict_binding_sizing_hybrid_budget_and_chained_stream(tmp_path: Pat
     assert shell.double_blocks[0].fc1.weight.device.type == "cpu"
     assert shell.single_blocks[0].fc1.weight.device.type == "meta"
     torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
-    # Cross-list boundary prefetch (double_blocks[2] -> single_blocks[0]) + intra-list prefetches!
+    # Second pass runs from warmed pinned RAM -> cross-list + intra-list GPU prefetches hit!
+    torch.testing.assert_close(shell(x, loader=loader), expected, rtol=1e-5, atol=1e-5)
     assert loader.block_stats.prefetches >= 3
     assert loader.block_stats.hits >= 3
 
@@ -343,8 +344,9 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(
     orig_transfer = host._transfer_batch_to_gpu
 
     def blocking_transfer(*args, **kwargs):
-        started.set()
-        assert release.wait(timeout=5.0)
+        if kwargs.get("pinned_only"):
+            started.set()
+            assert release.wait(timeout=5.0)
         return orig_transfer(*args, **kwargs)
 
     monkeypatch.setattr(host, "_transfer_batch_to_gpu", blocking_transfer)
@@ -394,6 +396,11 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
         num_block_buffers=1,
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
+
+    # Warm double_blocks[1] into pinned RAM so the racing prefetch exercises the live claim path.
+    with use_block(ref.double_blocks[1], loader):
+        pass
+    loader._blocks.streamer.invalidate_idle_buffers()
 
     from piper_loader import _block_stream
 
@@ -543,12 +550,19 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
 
+    # Warm all offloaded blocks into pinned RAM, then clear GPU buffer residency via reload.
+    for blk in (*shell.a_blocks, *shell.b_blocks):
+        with use_block(blk, loader):
+            pass
+    loader._blocks.streamer.invalidate_idle_buffers()
+    st0 = loader.block_stats
+
     # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
     with use_block(shell.stem, loader, prefetch=[shell.a_blocks[0], shell.b_blocks[0]]):
         y_stem = shell.stem(x)
     torch.testing.assert_close(y_stem, ref.stem(x))
-    assert loader.block_stats.prefetches == 2
-    assert loader.block_stats.misses == 0
+    assert loader.block_stats.prefetches == st0.prefetches + 2
+    assert loader.block_stats.misses == st0.misses
 
     with use_block(shell.a_blocks[0], loader):
         y_a0 = shell.a_blocks[0](x)
@@ -556,8 +570,8 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
         y_b0 = shell.b_blocks[0](x)
     torch.testing.assert_close(y_a0, ref.a_blocks[0](x))
     torch.testing.assert_close(y_b0, ref.b_blocks[0](x))
-    assert loader.block_stats.hits == 2
-    assert loader.block_stats.misses == 0
+    assert loader.block_stats.hits == st0.hits + 2
+    assert loader.block_stats.misses == st0.misses
 
     # 2. Same-layout 2-slot pool: prefetch=[a1, a2] stages a1 and skips a2 (never evicts a1!).
     #    Duplicate & current-module entries are safely ignored.
@@ -609,6 +623,11 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
     assert loader3.min_vram_bytes > loader2.min_vram_bytes
     assert loader3.min_vram_bytes < loader3.full_vram_bytes
     with loader3.load(max_vram_bytes=loader3.min_vram_bytes):
+        # Warm blocks into pinned RAM, then clear GPU slots so prefetch stages 2 ahead from pinned.
+        for blk in shell3.a_blocks[:3]:
+            with use_block(blk, loader3):
+                pass
+        loader3._blocks.streamer.invalidate_idle_buffers()
         with use_block(shell3.a_blocks[0], loader3, prefetch=(shell3.a_blocks[1], shell3.a_blocks[2])):
             torch.testing.assert_close(shell3.a_blocks[0](x), ref.a_blocks[0](x))
         st = loader3.block_stats
@@ -1152,23 +1171,26 @@ def test_cold_stream_blocks_warms_pinned_ram_and_warm_reuses_pinned_dma(
 
     def observing_transfer(*args, **kwargs):
         nonlocal transfer_calls
-        transfer_calls += 1
-        return orig_transfer(*args, **kwargs)
+        res = orig_transfer(*args, **kwargs)
+        if res is not None:
+            transfer_calls += 1
+        return res
 
     monkeypatch.setattr(host, "_transfer_batch_to_gpu", observing_transfer)
     try:
         torch.testing.assert_close(shell(x, loader=loader), expected)
         assert transfer_calls == 5
-        st1 = loader.block_stats
-        assert st1.hits == 4 and st1.misses == 1 and st1.prefetches == 4
         reads_after_cold = host.stats.disk_reads
         assert reads_after_cold > 0 and host.stats.num_pinned_entries > 0
 
         transfer_calls = 0
         hits_before = host.stats.pinned_hits
+        st_before = loader.block_stats
         torch.testing.assert_close(shell(x, loader=loader), expected)
-        # 2 single_blocks stay resident in their 2 GPU slots; only the 3 double_blocks restage.
+        # 2 single_blocks stay in their 2 GPU buffers; only the 3 double_blocks restage (2 via pinned prefetch).
         assert transfer_calls == 3
+        assert loader.block_stats.prefetches >= st_before.prefetches + 2
+        assert loader.block_stats.hits >= st_before.hits + 4
         assert host.stats.disk_reads == reads_after_cold
         assert host.stats.pinned_hits > hits_before
 
@@ -1233,8 +1255,10 @@ def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
                 raise RuntimeError("abort_mid_stream")
         assert not loader._blocks.has_active_stream
 
-        # Normal exit keeps tail-prefetched block resident in its GPU slot for the next block.
-        host.clear_idle()
+        # Normal exit keeps warm tail-prefetched block in its GPU buffer for the next block.
+        with use_block(shell.single_blocks[0], loader):
+            pass
+        loader._blocks.streamer.invalidate_idle_buffers()
         h = shell.embed(x)
         for blk in stream_blocks(shell.double_blocks, loader, prefetch=shell.single_blocks[0]):
             h = blk(h)
@@ -1467,7 +1491,7 @@ def test_num_block_buffers_1_strided_blocks_and_host_prefetch_scan_ahead(tmp_pat
     """`num_block_buffers=1` strides offloaded blocks and scans past VRAM/RAM blocks to prefetch Disk."""
     torch.manual_seed(1460)
     # 6 blocks x 16 KiB (64x64 f32) = 96 KiB total; pinned RAM budget = 48 KiB (3 blocks):
-    # 2 strided persistent blocks + 1 rolling ephemeral headroom block.
+    # 2 strided cached blocks + 1 rolling prefetch block.
     block_bytes = 64 * 64 * 4
     ref = nn.Module()
     ref.blocks = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(6)])
@@ -1499,18 +1523,18 @@ def test_num_block_buffers_1_strided_blocks_and_host_prefetch_scan_ahead(tmp_pat
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     try:
-        # Must pre-reserve all 3 pinned chunks (2 strided persistent + 1 rolling Disk headroom).
+        # Must pre-reserve all 3 pinned chunks (2 strided cached + 1 rolling Disk prefetch).
         assert host.stats.pinned_reserved_bytes == 3 * block_bytes
 
-        # Pass 1: warm persistent seats and exercise rolling headroom prefetch.
+        # Pass 1: warm cached blocks and exercise rolling prefetch.
         out1 = x
         for blk in stream_blocks(shell.blocks, loader):
             out1 = blk(out1)
         torch.testing.assert_close(out1, expected)
         assert host.stats.pinned_reserved_bytes == 3 * block_bytes
 
-        # Passes 2 and 3: persistent strided blocks MUST stay in pinned RAM (no Belady thrash),
-        # and Disk blocks must still read cleanly without evicting persistent seats.
+        # Passes 2 and 3: cached strided blocks MUST stay in pinned RAM (no Belady thrash),
+        # and Disk blocks must still read cleanly without evicting cached blocks.
         for _ in range(2):
             reads_before = host.stats.disk_reads
             hits_before = host.stats.pinned_hits
@@ -1631,3 +1655,267 @@ def test_num_block_buffers_1_nonuniform_blocks_prefetch_bounded_ram(tmp_path: Pa
         assert host_h.stats.pinned_reserved_bytes <= 64 * 1024
     finally:
         loader_h.close()
+
+
+def test_eager_prefetch_skips_cold_and_cold_adapter_blocks_and_stages_pinned(tmp_path: Path) -> None:
+    """#149: Eager `_prefetch_blocks` skips cold/cold-adapter blocks and stages warm pinned blocks."""
+    torch.manual_seed(1490)
+    ref = _HybridDit(dim=32, n_double=2, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "issue149.safetensors")
+    x = torch.randn(2, 32)
+    expected = ref(x)
+
+    # Cross-layout (`num_block_buffers=1`): entering double_blocks[0] while single_blocks[0] is
+    # cold on disk must NOT read single_blocks[0] synchronously before yielding double_blocks[0].
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = _HybridDit(dim=32, n_double=2, n_single=2)
+    shell.rope_scale = ref.rope_scale.clone()
+    loader = ModelLoader(
+        shell, idx, store=host, device="cpu",
+        offload_blocks=(shell.double_blocks, shell.single_blocks), num_block_buffers=1,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    try:
+        with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
+            assert loader.block_stats.prefetches == 0 and loader.block_stats.misses == 1
+        # Warm single_blocks[0] into pinned RAM, then evict its GPU slot via single_blocks[1].
+        with use_block(shell.single_blocks[0], loader):
+            _ = shell.single_blocks[0](x)
+        with use_block(shell.single_blocks[1], loader):
+            _ = shell.single_blocks[1](x)
+        st_before = loader.block_stats
+        with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
+            assert loader.block_stats.prefetches == st_before.prefetches + 1
+        with use_block(shell.single_blocks[0], loader):
+            # Both double_blocks[0] (already in its GPU slot) and prefetched single_blocks[0] hit!
+            assert loader.block_stats.hits == st_before.hits + 2
+
+        # Cold file-backed LoRA adapter on warm pinned base weights must also skip eager GPU prefetch.
+        lora_path = tmp_path / "issue149_lora.safetensors"
+        save_file(
+            {
+                "single_blocks.0.fc1.lora_A.weight": torch.randn(4, 32) * 0.05,
+                "single_blocks.0.fc1.lora_B.weight": torch.randn(32, 4) * 0.05,
+            },
+            lora_path,
+        )
+        lora_idx = SafetensorsIndex.open(lora_path)
+        loader.set_adapters([Adapter({k: lora_idx[k] for k in lora_idx})], [1.0])
+        st_lora = loader.block_stats
+        with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
+            assert loader.block_stats.prefetches == st_lora.prefetches
+        loader.set_adapters([])
+        torch.testing.assert_close(shell(x, loader=loader), expected)
+    finally:
+        loader.close()
+
+
+def test_eager_prefetch_skips_pageable_ram_blocks(tmp_path: Path) -> None:
+    """#149: Eager `_prefetch_blocks` skips blocks cached only in pageable RAM (sync H2D path)."""
+    torch.manual_seed(1491)
+    ref = _HybridDit(dim=32, n_double=2, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "issue149_pg.safetensors")
+    x = torch.randn(2, 32)
+    expected = ref(x)
+
+    host_pg = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=0, max_pageable_bytes=64 * 1024 * 1024)
+    with torch.device("meta"):
+        shell_pg = _HybridDit(dim=32, n_double=2, n_single=2)
+    shell_pg.rope_scale = ref.rope_scale.clone()
+    loader_pg = ModelLoader(
+        shell_pg, idx, store=host_pg, device="cpu",
+        offload_blocks=(shell_pg.double_blocks, shell_pg.single_blocks), num_block_buffers=2,
+    )
+    loader_pg.load(max_vram_bytes=loader_pg.min_vram_bytes)
+    try:
+        torch.testing.assert_close(shell_pg(x, loader=loader_pg), expected)
+        assert host_pg.stats.num_pageable_entries > 0 and host_pg.stats.num_pinned_entries == 0
+        st_pg = loader_pg.block_stats
+        torch.testing.assert_close(shell_pg(x, loader=loader_pg), expected)
+        assert loader_pg.block_stats.prefetches == st_pg.prefetches
+    finally:
+        loader_pg.close()
+
+
+def test_eager_prefetch_toctou_rollback_preserves_buffer_and_num_buffers_2_skips_cold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#149: TOCTOU miss rolls back buffer without clobbering `current_key`; `num_block_buffers=2` skips cold."""
+    torch.manual_seed(1492)
+    ref = _HybridDit(dim=32, n_double=3, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "issue149_toctou.safetensors")
+    x = torch.randn(2, 32)
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = _HybridDit(dim=32, n_double=3, n_single=2)
+    shell.rope_scale = ref.rope_scale.clone()
+    loader = ModelLoader(
+        shell, idx, store=host, device="cpu",
+        offload_blocks=(shell.double_blocks, shell.single_blocks), num_block_buffers=2,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    try:
+        # 1. Cold `num_block_buffers=2`: yielding double_blocks[0] must NOT prefetch cold double_blocks[1].
+        for index, blk in enumerate(stream_blocks(shell.double_blocks, loader)):
+            if index == 0:
+                assert loader.block_stats.prefetches == 0 and loader.block_stats.misses == 1
+            _ = blk(x)
+            break
+
+        # 2. Simulate concurrent multi-GPU TOCTOU eviction between `is_all_pinned` (True) and
+        #    `_transfer_batch_to_gpu(..., pinned_only=True)` (returns None): `current_key` stays a hit!
+        with use_block(shell.double_blocks[0], loader):
+            pass
+        with use_block(shell.double_blocks[1], loader):
+            pass
+        st_before = loader.block_stats
+        orig_transfer = host._transfer_batch_to_gpu
+        monkeypatch.setattr(host, "_is_all_pinned", lambda _ids: True)
+        monkeypatch.setattr(
+            host,
+            "_transfer_batch_to_gpu",
+            lambda *a, **k: None if k.get("pinned_only") else orig_transfer(*a, **k),
+        )
+        with use_block(shell.double_blocks[0], loader, prefetch=shell.double_blocks[2]):
+            pass
+        monkeypatch.undo()
+        assert loader.block_stats.prefetches == st_before.prefetches
+        assert loader.block_stats.evictions == st_before.evictions
+        # double_blocks[1] was NOT evicted from its GPU buffer -> still a cache hit!
+        hits_after = loader.block_stats.hits
+        with use_block(shell.double_blocks[1], loader):
+            pass
+        assert loader.block_stats.hits == hits_after + 1
+    finally:
+        loader.close()
+
+
+def test_eager_prefetch_protects_buffered_hit_and_active_value_adapter(tmp_path: Path) -> None:
+    """#149: Protects buffered blocks evicted from host RAM and stages active `value` replacements."""
+    torch.manual_seed(1493)
+    ref = _HybridDit(dim=32, n_double=3, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "issue149_edge.safetensors")
+
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = _HybridDit(dim=32, n_double=3, n_single=2)
+        shell_warmer = _HybridDit(dim=32, n_double=3, n_single=2)
+    shell.rope_scale, shell_warmer.rope_scale = ref.rope_scale.clone(), ref.rope_scale.clone()
+    loader = ModelLoader(
+        shell, idx, store=host, device="cpu",
+        offload_blocks=(shell.double_blocks, shell.single_blocks), num_block_buffers=2,
+    )
+    warmer = ModelLoader(
+        shell_warmer, idx, store=host, device="cpu",
+        offload_blocks=(shell_warmer.double_blocks, shell_warmer.single_blocks), num_block_buffers=1,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    warmer.load(max_vram_bytes=warmer.min_vram_bytes)
+    try:
+        # 1. Self-eviction guard when `prefetch=[b1, b2]` has `b1` already in a GPU buffer (evicted
+        #    from host pinned RAM) and `b2` warm in pinned RAM: `b2` MUST NOT evict `b1`!
+        with use_block(shell.double_blocks[0], loader), use_block(shell.double_blocks[1], loader):
+            pass
+        host.clear_idle()
+        with use_block(shell_warmer.double_blocks[2], warmer):
+            pass
+        st_before = loader.block_stats
+        with use_block(
+            shell.double_blocks[0], loader, prefetch=[shell.double_blocks[1], shell.double_blocks[2]]
+        ):
+            pass
+        assert loader.block_stats.prefetches == st_before.prefetches
+        assert loader.block_stats.evictions == st_before.evictions
+        hits_before = loader.block_stats.hits
+        with use_block(shell.double_blocks[1], loader):
+            pass
+        assert loader.block_stats.hits == hits_before + 1
+
+        # 2. Complete-`value` adapter replacement: active replacement warm in pinned RAM while
+        #    replaced base weight is cold on disk must STILL eager-prefetch cleanly!
+        repl_path = tmp_path / "issue149_value_repl.safetensors"
+        repl_w = torch.randn_like(ref.single_blocks[0].fc1.weight)
+        save_file({"single_blocks.0.fc1.weight": repl_w}, repl_path)
+        repl_idx = SafetensorsIndex.open(repl_path)
+        loader.set_adapters(
+            [Adapter(values={"single_blocks.0.fc1.weight": repl_idx["single_blocks.0.fc1.weight"]})]
+        )
+        host.clear_idle()
+        with use_block(shell.single_blocks[0], loader):
+            torch.testing.assert_close(shell.single_blocks[0].fc1.weight.data, repl_w)
+        loader._blocks.streamer.invalidate_idle_buffers()
+        st_val = loader.block_stats
+        with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
+            assert loader.block_stats.prefetches == st_val.prefetches + 1
+        with use_block(shell.single_blocks[0], loader):
+            assert loader.block_stats.hits == st_val.hits + 1
+            torch.testing.assert_close(shell.single_blocks[0].fc1.weight.data, repl_w)
+    finally:
+        warmer.close()
+        loader.close()
+
+
+def test_eager_prefetch_post_copy_toctou_invalidates_buffer_and_counts_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#149: Post-copy `_PrefetchSkippedError` TOCTOU invalidates overwritten buffer and increments evictions."""
+    torch.manual_seed(1494)
+    ref = _HybridDit(dim=32, n_double=3, n_single=2)
+    idx = _save_model_weights(ref, tmp_path / "issue149_post_toctou_base.safetensors")
+    x = torch.randn(2, 32)
+    lora_path = tmp_path / "issue149_post_toctou.safetensors"
+    save_file(
+        {
+            "double_blocks.2.fc1.lora_A.weight": torch.randn(4, 32) * 0.05,
+            "double_blocks.2.fc1.lora_B.weight": torch.randn(32, 4) * 0.05,
+        },
+        lora_path,
+    )
+    lora_idx = SafetensorsIndex.open(lora_path)
+
+    host = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=64 * 1024 * 1024, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell = _HybridDit(dim=32, n_double=3, n_single=2)
+    shell.rope_scale = ref.rope_scale.clone()
+    loader = ModelLoader(
+        shell, idx, store=host, device="cpu",
+        offload_blocks=(shell.double_blocks, shell.single_blocks), num_block_buffers=2,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    try:
+        # Warm double_blocks[2] base weights before installing LoRA, then occupy both GPU buffers.
+        with use_block(shell.double_blocks[2], loader):
+            pass
+        loader.set_adapters([Adapter({k: lora_idx[k] for k in lora_idx})], [1.0])
+        with use_block(shell.double_blocks[0], loader), use_block(shell.double_blocks[1], loader):
+            pass
+
+        orig_transfer = host._transfer_batch_to_gpu
+        calls = 0
+
+        def fail_second_pinned(*args, **kwargs):
+            nonlocal calls
+            if not kwargs.get("pinned_only"):
+                return orig_transfer(*args, **kwargs)
+            calls += 1
+            return orig_transfer(*args, **kwargs) if calls == 1 else None
+
+        st_post = loader.block_stats
+        monkeypatch.setattr(host, "_is_all_pinned", lambda _ids: True)
+        monkeypatch.setattr(host, "_transfer_batch_to_gpu", fail_second_pinned)
+        with use_block(shell.double_blocks[0], loader, prefetch=shell.double_blocks[2]):
+            pass
+        monkeypatch.undo()
+        assert calls == 2
+        assert loader.block_stats.prefetches == st_post.prefetches
+        assert loader.block_stats.evictions == st_post.evictions + 1
+        assert not loader._blocks.has_active_stream
+        # Buffer holding double_blocks[1] was overwritten by base DMA -> invalidated (miss, not corrupt hit).
+        misses_before = loader.block_stats.misses
+        with use_block(shell.double_blocks[1], loader):
+            _ = shell.double_blocks[1](x)
+        assert loader.block_stats.misses == misses_before + 1
+    finally:
+        loader.close()
+

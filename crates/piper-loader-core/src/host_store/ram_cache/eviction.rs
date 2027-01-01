@@ -43,7 +43,7 @@ pub(super) fn contains_sorted(ids: &[EntryId], target: EntryId) -> bool {
 pub(super) struct EvictionPolicy<'a> {
     pub(super) incoming_frequency: u8,
     pub(super) allow_zero_tie: bool,
-    pub(super) ephemeral_only: bool,
+    pub(super) prefetch_only: bool,
     pub(super) allow_new_chunk: bool,
     pub(super) gpu_api_allowed: bool,
     /// Sorted ascending batch-excluded `EntryId`s.
@@ -150,7 +150,7 @@ impl RamCache {
             }
             debug_assert_eq!(
                 entry.cached_frequency,
-                if entry.ephemeral {
+                if entry.is_prefetch {
                     0
                 } else {
                     self.registry.get(&id).map_or(0, |r| r.frequency)
@@ -211,17 +211,17 @@ impl RamCache {
 
         for index in 0..lru_length {
             let (id, lru_generation) = self.get_tier(tier).lru[index];
-            let Some((span, cached_freq, is_ephemeral)) = self
+            let Some((span, cached_freq, is_prefetch)) = self
                 .cached
                 .get(&id)
                 .filter(|entry| entry.tier == tier && entry.lru_generation == lru_generation)
-                .map(|entry| (entry.span, entry.cached_frequency, entry.ephemeral))
+                .map(|entry| (entry.span, entry.cached_frequency, entry.is_prefetch))
             else {
                 continue;
             };
             debug_assert_eq!(
                 cached_freq,
-                if is_ephemeral {
+                if is_prefetch {
                     0
                 } else {
                     self.get_frequency(id)
@@ -232,7 +232,7 @@ impl RamCache {
             }
             remaining_eligible = remaining_eligible.saturating_sub(span.allocated_bytes());
 
-            let eligible_skip = (policy.ephemeral_only && !is_ephemeral)
+            let eligible_skip = (policy.prefetch_only && !is_prefetch)
                 || contains_sorted(policy.exclude, id)
                 || !self
                     .cached
@@ -307,7 +307,7 @@ impl RamCache {
         exclude: &[EntryId],
         deferred_demotes: Option<&mut Vec<(EntryId, Vec<u8>)>>,
     ) -> Result<()> {
-        let Some((entry_span, entry_bytes, victim_frequency, is_ephemeral)) = self
+        let Some((entry_span, entry_bytes, victim_frequency, is_prefetch)) = self
             .cached
             .get(&victim_id)
             .filter(|entry| entry.tier == RamTier::Pinned)
@@ -316,13 +316,13 @@ impl RamCache {
                     entry.span,
                     entry.nbytes,
                     entry.cached_frequency,
-                    entry.ephemeral,
+                    entry.is_prefetch,
                 )
             })
         else {
             return Ok(());
         };
-        if is_ephemeral {
+        if is_prefetch {
             self.evict_cached(victim_id);
             return Ok(());
         }
@@ -359,7 +359,7 @@ impl RamCache {
             let policy = EvictionPolicy {
                 incoming_frequency: victim_frequency,
                 allow_zero_tie: victim_frequency == 0,
-                ephemeral_only: false,
+                prefetch_only: false,
                 allow_new_chunk: true,
                 gpu_api_allowed,
                 exclude,

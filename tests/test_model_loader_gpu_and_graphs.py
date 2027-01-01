@@ -806,6 +806,20 @@ def test_live_gpu_coresident_offloaded_models_reserve_on_top_of_active_pinned(tm
     la.close()
 
 
+def _count_gpu_transfers(host: HostStore, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    counts = [0]
+    orig_transfer = host._transfer_batch_to_gpu
+
+    def observing_transfer(*args, **kwargs):
+        res = orig_transfer(*args, **kwargs)
+        if res is not None:
+            counts[0] += 1
+        return res
+
+    monkeypatch.setattr(host, "_transfer_batch_to_gpu", observing_transfer)
+    return counts
+
+
 @GPU
 @pytest.mark.parametrize("max_pinned_bytes", [0, 64 * 1024 * 1024])
 def test_gpu_eager_block_staging_and_immediate_graph_capture(
@@ -827,16 +841,7 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
         shell, idx, store=host, device=device, offload_blocks=(shell.double_blocks, shell.single_blocks)
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
-
-    transfer_calls = 0
-    orig_transfer = host._transfer_batch_to_gpu
-
-    def observing_transfer(*args, **kwargs):
-        nonlocal transfer_calls
-        transfer_calls += 1
-        return orig_transfer(*args, **kwargs)
-
-    monkeypatch.setattr(host, "_transfer_batch_to_gpu", observing_transfer)
+    transfer_calls = _count_gpu_transfers(host, monkeypatch)
     x_gpu = x_cpu.to(device)
     try:
         with torch.inference_mode():
@@ -846,24 +851,24 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
             out_cold = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_cold.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert transfer_calls == 5 and len(mailbox._tag_map) == 0
+            assert transfer_calls[0] == 5 and len(mailbox._tag_map) == 0
 
-            reads_after_cold, hits_before, transfer_calls = host.stats.disk_reads, host.stats.pinned_hits, 0
+            reads_after_cold, hits_before, transfer_calls[0] = host.stats.disk_reads, host.stats.pinned_hits, 0
             out_warm = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_warm.cpu(), expected, rtol=1e-4, atol=1e-4)
-            # 2 single_blocks stay resident in their 2 GPU slots; only the 3 double_blocks restage.
-            assert transfer_calls == 3 and len(mailbox._tag_map) == 0
+            # 2 single_blocks stay in their 2 GPU slots; only the 3 double_blocks restage.
+            assert transfer_calls[0] == 3 and len(mailbox._tag_map) == 0
             assert max_pinned_bytes == 0 or (
                 host.stats.disk_reads == reads_after_cold and host.stats.pinned_hits > hits_before
             )
 
-            # Immediate CUDA Graph capture after eager cold prefetch works cleanly.
+            # Cold eager prefetch skips blocking GPU DMA (0 calls); immediate CUDA Graph capture works cleanly.
             host.clear_idle()
-            transfer_calls = 0
+            transfer_calls[0] = 0
             with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
                 pass
-            assert transfer_calls == 1 and len(mailbox._tag_map) == 0
+            assert transfer_calls[0] == 0 and len(mailbox._tag_map) == 0
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
@@ -974,7 +979,7 @@ def test_live_gpu_strided_prefetch_and_immediate_capture(
     """Live GPU: num_block_buffers=1 and 2 overlap Disk->RAM prefetch, preserve strided RAM, and capture cleanly."""
     torch.manual_seed(1462)
     device = torch.device("cuda:0")
-    block_bytes = 512 * 512 * 4  # 1 MiB per block; 6 MiB total -> 3 MiB budget (2 strided + 1 headroom)
+    block_bytes = 512 * 512 * 4  # 1 MiB per block; 6 MiB total -> 3 MiB budget (2 strided + 1 prefetch)
 
     ref = nn.Module()
     ref.blocks = nn.ModuleList([nn.Linear(512, 512, bias=False) for _ in range(6)])
@@ -1017,7 +1022,7 @@ def test_live_gpu_strided_prefetch_and_immediate_capture(
                 torch.testing.assert_close(out.cpu(), expected, atol=1e-3, rtol=1e-3)
                 assert host.stats.pinned_reserved_bytes == 3 * block_bytes
                 if pass_index >= 1:
-                    # 2 persistent strided blocks never re-read from disk across passes 2 and 3.
+                    # 2 cached strided blocks never re-read from disk across passes 2 and 3.
                     assert host.stats.disk_reads - reads_before <= 4
             assert host.stats.pinned_hits >= 4
 
