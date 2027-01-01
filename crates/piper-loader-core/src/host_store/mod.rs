@@ -18,6 +18,7 @@ mod cpu_read;
 mod entry;
 mod gpu_transfer;
 mod mailbox_stager;
+mod prefetcher;
 mod ram_cache;
 mod state_map;
 mod transfer_guard;
@@ -43,6 +44,7 @@ use self::cpu_read::{CpuReadMode, read_backing_range_with, read_ranges_gpu_api_f
 use self::entry::{CpuReadRange, RegisteredEntry};
 #[cfg(test)]
 use self::gpu_transfer::MAX_PINNED_DMA_BATCH;
+use self::prefetcher::Prefetcher;
 use self::ram_cache::{CacheStep, RamCache, UnregisterStep};
 #[cfg(test)]
 use self::ram_cache::{EntryReadLease, ReadOrBacking};
@@ -59,6 +61,9 @@ use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 /// - **Pageable RAM:** OS-managed pageable overflow chunks for discardable weights.
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
+    // Declared before `cache`/`reader` so `Prefetcher::drop` stops and joins the background
+    // worker before `RamCache::drop` tears down chunk arenas.
+    prefetcher: Prefetcher,
     reader: Arc<DirectFileReader>,
     cache: Arc<Mutex<RamCache>>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
@@ -70,11 +75,14 @@ impl HostStore {
             .ok_or_else(|| {
                 LoaderError::InvalidArgument("chunk_bytes exceeds maximum aligned span size".into())
             })?;
-        let cache = RamCache::new(&config, aligned_chunk_bytes);
+        let reader = Arc::new(DirectFileReader::new(config.direct_io));
+        let cache = Arc::new(Mutex::new(RamCache::new(&config, aligned_chunk_bytes)));
+        let prefetcher = Prefetcher::new(Arc::clone(&cache), Arc::clone(&reader));
         Ok(Self {
             runtime,
-            reader: Arc::new(DirectFileReader::new(config.direct_io)),
-            cache: Arc::new(Mutex::new(cache)),
+            prefetcher,
+            reader,
+            cache,
             ticket_rings: Mutex::new(HashMap::new()),
         })
     }
@@ -166,6 +174,7 @@ impl HostStore {
     /// leases and readers complete.
     pub fn unregister_entry(&self, id: EntryId) -> Result<()> {
         self.cache.lock().start_unregister(id);
+        self.prefetcher.clear_and_wait_entry(id);
         loop {
             match self.cache.lock().poll_unregister(id)? {
                 UnregisterStep::Removed => return Ok(()),
@@ -204,20 +213,127 @@ impl HostStore {
         self.cache.lock().allocate_tier_group_id()
     }
 
-    /// Register an ordered sequence of atomic entry groups (e.g. offloaded MoE slices in forward
-    /// order) for Step-1 strided `Pinned / Pageable / Disk` placement across active loaders.
-    pub fn set_tier_groups(&self, owner_id: u64, groups: Vec<Vec<EntryId>>) {
+    /// Register an ordered sequence of atomic entry groups (e.g. offloaded blocks or MoE
+    /// slices in forward order) for Step-1 strided `Pinned / Pageable / Disk` placement across
+    /// active loaders. When `prefetch_bytes > 0`, the first `num_prefetch_groups` groups receive
+    /// rolling Disk-prefetch headroom (pinned first) without restricting adaptive promotion for
+    /// trailing non-prefetch groups (such as MoE slices).
+    pub fn set_tier_groups(
+        &self,
+        owner_id: u64,
+        groups: Vec<Vec<EntryId>>,
+        prefetch_bytes: usize,
+        num_prefetch_groups: usize,
+    ) {
         let retired = {
             let mut guard = self.cache.lock();
-            guard.set_tier_groups(owner_id, groups);
+            guard.set_tier_groups(owner_id, groups, prefetch_bytes, num_prefetch_groups);
             guard.take_retired_pageable()
         };
         drop(retired);
     }
 
-    /// Remove an owner's active Step-1 tier-group plan and recompute remaining owners' placement.
+    /// Remove an owner's active Step-1 tier-group plan, cancel its pending background prefetch,
+    /// and recompute remaining owners' placement.
     pub fn clear_tier_groups(&self, owner_id: u64) {
+        self.prefetcher.clear_owner(owner_id);
         self.cache.lock().clear_tier_groups(owner_id);
+    }
+
+    /// Submit a non-blocking background disk-to-RAM prefetch hint scoped to `owner_id`.
+    pub fn prefetch_entries(&self, owner_id: u64, entry_ids: Vec<EntryId>) {
+        self.prefetcher.prefetch_entries(owner_id, entry_ids);
+    }
+
+    /// Scan ordered upcoming entry groups, skipping persistently cached groups (`!ephemeral`),
+    /// synchronize any in-flight H2D leases on already-consumed ephemeral headroom entries for
+    /// `device_id` so the GPU-API-free worker can recycle their chunks immediately, and submit a
+    /// background prefetch for the upcoming non-persistent group(s) up to `max_bytes`.
+    pub fn prefetch_entry_groups(
+        &self,
+        owner_id: u64,
+        groups: &[Vec<EntryId>],
+        max_bytes: usize,
+        device_id: Option<i32>,
+    ) {
+        if groups.is_empty() {
+            self.prefetcher.clear_owner(owner_id);
+            return;
+        }
+        let (target_ids, ephemeral_leases) = {
+            let mut guard = self.cache.lock();
+            if guard.pinned_effective_max_bytes() == 0 && guard.pageable_max_bytes() == 0 {
+                (None, Vec::new())
+            } else {
+                let mut window_ids: Vec<EntryId> = Vec::new();
+                let mut window_bytes: usize = 0;
+                for group in groups {
+                    if group.is_empty() || guard.is_all_persistently_cached(group) {
+                        continue;
+                    }
+                    let group_bytes: usize = group
+                        .iter()
+                        .filter_map(|&id| guard.get_entry_bytes(id).ok())
+                        .filter(|&nbytes| nbytes > 0)
+                        .filter_map(checked_align_span)
+                        .fold(0usize, usize::saturating_add);
+                    if group_bytes == 0 {
+                        continue;
+                    }
+                    if !window_ids.is_empty()
+                        && window_bytes.saturating_add(group_bytes) > max_bytes
+                    {
+                        break;
+                    }
+                    window_ids.extend_from_slice(group);
+                    window_bytes = window_bytes.saturating_add(group_bytes);
+                    if window_bytes >= max_bytes {
+                        break;
+                    }
+                }
+                if window_ids.is_empty() || guard.is_all_cached(&window_ids) {
+                    (None, Vec::new())
+                } else {
+                    let mut sorted_window = window_ids.clone();
+                    sorted_window.sort_unstable();
+                    sorted_window.dedup();
+                    let leases = guard.collect_ephemeral_leases_outside(&sorted_window, device_id);
+                    (Some(window_ids), leases)
+                }
+            }
+        };
+        let Some(ids) = target_ids else {
+            self.prefetcher.clear_owner(owner_id);
+            return;
+        };
+        for lease in ephemeral_leases {
+            let _ = lease.synchronize_host();
+        }
+        self.prefetcher.prefetch_entries(owner_id, ids);
+    }
+
+    /// Cancel any queued or in-progress background prefetch belonging strictly to `owner_id`.
+    pub fn clear_prefetch(&self, owner_id: u64) {
+        self.prefetcher.clear_owner(owner_id);
+    }
+
+    /// Return `true` when every non-empty `id` in `ids` is currently cached in host RAM.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
+        self.cache.lock().is_all_cached(ids)
+    }
+
+    /// Return `true` when every non-empty `id` in `ids` is persistently cached (not ephemeral).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn is_all_persistently_cached(&self, ids: &[EntryId]) -> bool {
+        self.cache.lock().is_all_persistently_cached(ids)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_prefetch_idle(&self) {
+        self.prefetcher.wait_idle();
     }
 
     /// Cool `ids` in the frequency scoreboard (`frequency = 0`) without evicting cached bytes.
@@ -334,6 +450,7 @@ impl HostStore {
 
     /// Adjust pinned and pageable RAM ceilings, evicting idle entries down to the new budgets.
     pub fn set_budgets(&self, max_pinned_bytes: usize, max_pageable_bytes: usize) -> Result<()> {
+        let _drain_guard = self.prefetcher.start_drain();
         let (result, retired) = {
             let mut guard = self.cache.lock();
             let result = guard.set_budgets(max_pinned_bytes, max_pageable_bytes);
@@ -347,6 +464,7 @@ impl HostStore {
 
     /// Clear all idle cached entries and trim empty chunks.
     pub fn clear_idle(&self) -> Result<()> {
+        let _drain_guard = self.prefetcher.start_drain();
         let (result, retired) = {
             let mut guard = self.cache.lock();
             let result = guard.clear_idle();

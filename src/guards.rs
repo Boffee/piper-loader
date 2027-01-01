@@ -263,20 +263,50 @@ impl PyEntryGuard {
         }
     }
 
-    fn set_tier_groups(&self, py: Python<'_>, groups: Vec<Vec<u64>>) {
+    #[pyo3(signature = (groups, prefetch_bytes = 0, num_prefetch_groups = 0))]
+    fn set_tier_groups(
+        &self,
+        py: Python<'_>,
+        groups: Vec<Vec<u64>>,
+        prefetch_bytes: usize,
+        num_prefetch_groups: usize,
+    ) {
         let store = Arc::clone(&self.store);
         let owner_id = self.tier_group_id;
         let mapped: Vec<Vec<EntryId>> = groups
             .into_iter()
             .map(|group| group.into_iter().map(EntryId).collect())
             .collect();
-        py.detach(move || store.set_tier_groups(owner_id, mapped));
+        py.detach(move || {
+            store.set_tier_groups(owner_id, mapped, prefetch_bytes, num_prefetch_groups)
+        });
     }
 
     fn clear_tier_groups(&self, py: Python<'_>) {
         let store = Arc::clone(&self.store);
         let owner_id = self.tier_group_id;
         py.detach(move || store.clear_tier_groups(owner_id));
+    }
+
+    fn prefetch_entry_groups(&self, py: Python<'_>, groups: Vec<Vec<u64>>, max_bytes: usize) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        let device_id = self.device_id;
+        if groups.is_empty() {
+            py.detach(move || store.clear_prefetch(owner_id));
+            return;
+        }
+        let mapped: Vec<Vec<EntryId>> = groups
+            .into_iter()
+            .map(|group| group.into_iter().map(EntryId).collect())
+            .collect();
+        py.detach(move || store.prefetch_entry_groups(owner_id, &mapped, max_bytes, device_id));
+    }
+
+    fn clear_prefetch(&self, py: Python<'_>) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        py.detach(move || store.clear_prefetch(owner_id));
     }
 
     fn track_entries(&self, entry_ids: Vec<u64>) {

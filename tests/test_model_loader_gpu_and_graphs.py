@@ -963,3 +963,65 @@ def test_live_gpu_multi_segment_blocks_early_break_and_exception(
                     raise RuntimeError("post-graph boom")
     finally:
         loader.close()
+
+
+@GPU
+@pytest.mark.parametrize("num_block_buffers", [1, 2])
+def test_live_gpu_strided_prefetch_and_immediate_capture(
+    tmp_path: Path,
+    num_block_buffers: int,
+) -> None:
+    """Live GPU: num_block_buffers=1 and 2 overlap Disk->RAM prefetch, preserve strided RAM, and capture cleanly."""
+    torch.manual_seed(1462)
+    device = torch.device("cuda:0")
+    block_bytes = 512 * 512 * 4  # 1 MiB per block; 6 MiB total -> 3 MiB budget (2 strided + 1 headroom)
+
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([nn.Linear(512, 512, bias=False) for _ in range(6)])
+    ckpt = tmp_path / f"gpu_{num_block_buffers}buf_strided.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    x_cpu = torch.randn(16, 512, dtype=torch.float32)
+    expected = x_cpu
+    for blk in ref.blocks:
+        expected = blk(expected)
+
+    host = HostStore(
+        GpuRuntime.create_auto(),
+        max_pinned_bytes=3 * block_bytes,
+        max_pageable_bytes=0,
+        chunk_bytes=block_bytes,
+    )
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([nn.Linear(512, 512, bias=False) for _ in range(6)])
+    loader = ModelLoader(
+        shell, SafetensorsIndex.open(ckpt), store=host, device=device,
+        offload_blocks=(shell.blocks,), num_block_buffers=num_block_buffers,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    x_gpu = x_cpu.to(device)
+
+    def _run_forward() -> torch.Tensor:
+        h = x_gpu
+        for blk in stream_blocks(shell.blocks, loader):
+            h = blk(h)
+        return h
+
+    try:
+        assert host.stats.pinned_reserved_bytes == 3 * block_bytes
+        with torch.inference_mode():
+            for pass_index in range(3):
+                reads_before = host.stats.disk_reads
+                out = _run_forward()
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(out.cpu(), expected, atol=1e-3, rtol=1e-3)
+                assert host.stats.pinned_reserved_bytes == 3 * block_bytes
+                if pass_index >= 1:
+                    # 2 persistent strided blocks never re-read from disk across passes 2 and 3.
+                    assert host.stats.disk_reads - reads_before <= 4
+            assert host.stats.pinned_hits >= 4
+
+            # Immediate CUDA Graph capture after eager background prefetch must not invalidate capture.
+            _capture_and_assert_graph(device, _run_forward, expected.to(device))
+    finally:
+        loader.close()

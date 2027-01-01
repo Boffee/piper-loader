@@ -273,15 +273,15 @@ class ModelLoader[M: nn.Module = nn.Module]:
         """Update Step-1 strided host tier groups and pre-grow pinned chunks for offloaded weights."""
         if self.device.type == "meta":
             return
-        tier_groups = [
-            group
-            for loader in self._slice_loaders
-            for group in loader.collect_offloaded_entry_groups()
+        block_groups, prefetch_bytes = self._blocks.collect_offloaded_entry_groups(
+            self._adapter_plan
+        )
+        slice_groups = [
+            g for loader in self._slice_loaders for g in loader.collect_offloaded_entry_groups()
         ]
-        self._guard.set_tier_groups(tier_groups)
-        entry_ids = self._blocks.collect_offloaded_entry_ids(self._adapter_plan)
-        for group in tier_groups:
-            entry_ids.extend(group)
+        tier_groups = [*block_groups, *slice_groups]
+        self._guard.set_tier_groups(tier_groups, prefetch_bytes, len(block_groups))
+        entry_ids = [entry_id for group in tier_groups for entry_id in group]
         if entry_ids:
             self.store._reserve_pinned_for(entry_ids)
 
@@ -533,13 +533,13 @@ class ModelLoader[M: nn.Module = nn.Module]:
         module: nn.Module,
         *,
         prefetch_modules: tuple[nn.Module, ...] = (),
+        host_prefetch_modules: tuple[nn.Module, ...] = (),
         allow_capture_prefetch: bool = False,
     ) -> Generator[None]:
         self._require_loaded("use_block")
         with self._blocks.streamer.enter_module(
-            module,
-            plan=self._adapter_plan,
-            prefetch_modules=prefetch_modules,
+            module, plan=self._adapter_plan, prefetch_modules=prefetch_modules,
+            host_prefetch_modules=host_prefetch_modules,
             allow_capture_prefetch=allow_capture_prefetch,
         ):
             yield
@@ -589,25 +589,27 @@ def stream_blocks[T: nn.Module](
 
     module_list = list(blocks)
     last = len(module_list) - 1
+    tail_tuple = (tail_prefetch,) if tail_prefetch is not None else ()
     loader._blocks.streamer.enter_stream_scope()
-    exception_active = False
+    exception_active = completed = False
     try:
         for index, block in enumerate(module_list):
             has_internal_next = index < last
-            prefetch_module: nn.Module | None = (
-                module_list[index + 1] if has_internal_next else tail_prefetch
-            )
-            prefetch_modules = (prefetch_module,) if prefetch_module is not None else ()
+            next_mod = module_list[index + 1] if has_internal_next else tail_prefetch
             with loader._enter_module(
                 block,
-                prefetch_modules=prefetch_modules,
+                prefetch_modules=(next_mod,) if next_mod is not None else (),
+                host_prefetch_modules=(*module_list[index + 1 :], *tail_tuple),
                 allow_capture_prefetch=has_internal_next,
             ):
                 yield block
+        completed = True
     except BaseException:
         exception_active = True
         raise
     finally:
+        if not completed:
+            loader._guard.clear_prefetch()
         loader._blocks.streamer.exit_stream_scope(exception_active=exception_active)
 
 

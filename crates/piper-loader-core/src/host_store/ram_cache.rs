@@ -113,6 +113,7 @@ struct CachedEntry {
     active_readers: u32,
     lru_generation: u64,
     cached_frequency: u8,
+    ephemeral: bool,
 }
 
 impl CachedEntry {
@@ -122,6 +123,7 @@ impl CachedEntry {
         nbytes: usize,
         lru_generation: u64,
         cached_frequency: u8,
+        ephemeral: bool,
     ) -> Self {
         Self {
             tier,
@@ -130,7 +132,8 @@ impl CachedEntry {
             in_flight: Vec::new(),
             active_readers: 0,
             lru_generation,
-            cached_frequency,
+            cached_frequency: if ephemeral { 0 } else { cached_frequency },
+            ephemeral,
         }
     }
 
@@ -281,6 +284,22 @@ impl Drop for EntryReadLease<'_> {
     }
 }
 
+pub(in crate::host_store) struct PrefetchSpan {
+    id: EntryId,
+    tier: RamTier,
+    span: ChunkSpan,
+    pub(in crate::host_store) nbytes: usize,
+    ephemeral: bool,
+    pub(in crate::host_store) destination: *mut u8,
+    pub(in crate::host_store) registered: RegisteredEntry,
+}
+
+impl PrefetchSpan {
+    pub(in crate::host_store) const fn allocated_bytes(&self) -> usize {
+        self.span.allocated_bytes()
+    }
+}
+
 /// Pure discardable host RAM cache state machine: `pinned` + `pageable` `TierCache`s,
 /// read-only entry registry with exact 3-bit decaying frequency counters, and
 /// frequency-gated LRU admission/demotion.
@@ -289,11 +308,12 @@ pub(super) struct RamCache {
     next_tier_group_id: u64,
     lru_sequence: u64,
     bytes_since_decay: u64,
+    active_prefetch_writes: usize,
     registry: HashMap<EntryId, RegisteredEntry>,
     cached: HashMap<EntryId, CachedEntry>,
     pinned: TierCache,
     pageable: TierCache,
-    tier_groups: BTreeMap<u64, Vec<Vec<EntryId>>>,
+    tier_groups: BTreeMap<u64, planner::TierGroupPlan>,
     pinned_hits: u64,
     pageable_hits: u64,
     disk_reads: u64,
@@ -308,6 +328,7 @@ impl RamCache {
             next_tier_group_id: 1,
             lru_sequence: 1,
             bytes_since_decay: 0,
+            active_prefetch_writes: 0,
             registry: HashMap::new(),
             cached: HashMap::new(),
             pinned: TierCache::new(true, config.max_pinned_bytes, aligned_chunk_bytes),
@@ -323,6 +344,10 @@ impl RamCache {
 
     pub(super) fn pinned_effective_max_bytes(&self) -> usize {
         self.pinned.arena.effective_max_bytes()
+    }
+
+    pub(super) fn pageable_max_bytes(&self) -> usize {
+        self.pageable.arena.max_bytes()
     }
 
     pub(super) fn pinned_growth_state(&self) -> (u64, usize) {
@@ -522,13 +547,17 @@ impl RamCache {
 
     fn set_cached_frequency(&mut self, id: EntryId, new_freq: u8) {
         if let Some(entry) = self.cached.get_mut(&id) {
+            let target_freq = if entry.ephemeral { 0 } else { new_freq };
             let old_freq = entry.cached_frequency;
-            if old_freq != new_freq {
+            if old_freq != target_freq {
                 let tier = entry.tier;
                 let allocated_bytes = entry.span.allocated_bytes();
-                entry.cached_frequency = new_freq;
-                self.get_tier_mut(tier)
-                    .move_frequency_bytes(allocated_bytes, old_freq, new_freq);
+                entry.cached_frequency = target_freq;
+                self.get_tier_mut(tier).move_frequency_bytes(
+                    allocated_bytes,
+                    old_freq,
+                    target_freq,
+                );
             }
         }
     }
@@ -537,7 +566,11 @@ impl RamCache {
         self.pinned.frequency_bytes = [0; FREQUENCY_TABLE_LEN];
         self.pageable.frequency_bytes = [0; FREQUENCY_TABLE_LEN];
         for (&id, entry) in &mut self.cached {
-            let freq = self.registry.get(&id).map_or(0, |r| r.frequency);
+            let freq = if entry.ephemeral {
+                0
+            } else {
+                self.registry.get(&id).map_or(0, |r| r.frequency)
+            };
             entry.cached_frequency = freq;
             let bytes = entry.span.allocated_bytes();
             match entry.tier {
@@ -631,13 +664,20 @@ impl RamCache {
         }
     }
 
-    fn register_cached_span(&mut self, id: EntryId, tier: RamTier, span: ChunkSpan, nbytes: usize) {
+    fn register_cached_span(
+        &mut self,
+        id: EntryId,
+        tier: RamTier,
+        span: ChunkSpan,
+        nbytes: usize,
+        ephemeral: bool,
+    ) {
         let lru_generation = self.allocate_lru_generation();
-        let freq = self.get_frequency(id);
+        let freq = if ephemeral { 0 } else { self.get_frequency(id) };
         let allocated_bytes = span.allocated_bytes();
         let previous = self.cached.insert(
             id,
-            CachedEntry::new(tier, span, nbytes, lru_generation, freq),
+            CachedEntry::new(tier, span, nbytes, lru_generation, freq, ephemeral),
         );
         debug_assert!(
             previous.is_none(),
@@ -672,7 +712,7 @@ impl RamCache {
                 std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail);
             }
         }
-        self.register_cached_span(id, tier, span, nbytes);
+        self.register_cached_span(id, tier, span, nbytes, false);
         destination_pointer as *const u8
     }
 
@@ -721,7 +761,7 @@ impl RamCache {
 
 impl Drop for RamCache {
     fn drop(&mut self) {
-        let mut all_quiescent = true;
+        let mut all_quiescent = self.active_prefetch_writes == 0;
         for entry in self.cached.values_mut() {
             all_quiescent &= entry.active_readers == 0;
             for lease in entry.in_flight.drain(..) {

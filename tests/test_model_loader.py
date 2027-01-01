@@ -1461,3 +1461,173 @@ def test_dual_ring_slice_split_exception_order() -> None:
     with pytest.raises(RuntimeError, match="event boom"):
         OffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
     assert drained_wave == ["wave1"] and pipe.is_empty
+
+
+def test_num_block_buffers_1_strided_blocks_and_host_prefetch_scan_ahead(tmp_path: Path) -> None:
+    """`num_block_buffers=1` strides offloaded blocks and scans past VRAM/RAM blocks to prefetch Disk."""
+    torch.manual_seed(1460)
+    # 6 blocks x 16 KiB (64x64 f32) = 96 KiB total; pinned RAM budget = 48 KiB (3 blocks):
+    # 2 strided persistent blocks + 1 rolling ephemeral headroom block.
+    block_bytes = 64 * 64 * 4
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(6)])
+    ckpt = tmp_path / "strided_prefetch.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    x = torch.randn(2, 64)
+    expected = x
+    for blk in ref.blocks:
+        expected = blk(expected)
+
+    rt = GpuRuntime.create_fake()
+    host = HostStore(
+        rt,
+        max_pinned_bytes=3 * block_bytes,
+        max_pageable_bytes=0,
+        chunk_bytes=block_bytes,
+    )
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(6)])
+
+    loader = ModelLoader(
+        shell,
+        SafetensorsIndex.open(ckpt),
+        store=host,
+        device="cpu",
+        offload_blocks=(shell.blocks,),
+        num_block_buffers=1,
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    try:
+        # Must pre-reserve all 3 pinned chunks (2 strided persistent + 1 rolling Disk headroom).
+        assert host.stats.pinned_reserved_bytes == 3 * block_bytes
+
+        # Pass 1: warm persistent seats and exercise rolling headroom prefetch.
+        out1 = x
+        for blk in stream_blocks(shell.blocks, loader):
+            out1 = blk(out1)
+        torch.testing.assert_close(out1, expected)
+        assert host.stats.pinned_reserved_bytes == 3 * block_bytes
+
+        # Passes 2 and 3: persistent strided blocks MUST stay in pinned RAM (no Belady thrash),
+        # and Disk blocks must still read cleanly without evicting persistent seats.
+        for _ in range(2):
+            reads_before = host.stats.disk_reads
+            hits_before = host.stats.pinned_hits
+            out_next = x
+            for blk in stream_blocks(shell.blocks, loader):
+                out_next = blk(out_next)
+            torch.testing.assert_close(out_next, expected)
+            assert host.stats.disk_reads - reads_before <= 4
+            assert host.stats.pinned_hits > hits_before
+            assert host.stats.pinned_reserved_bytes == 3 * block_bytes
+        assert host.stats.pinned_hits >= 4
+    finally:
+        loader.close()
+
+
+def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scan-ahead skips VRAM-resident prefix blocks, handles non-uniform blocks, and cancels on break."""
+    torch.manual_seed(1461)
+    # 1. VRAM-resident prefix [0, 1] + offloaded [2, 3, 4, 5] with num_block_buffers=1:
+    #    entering resident block 0 must already scan ahead to offloaded blocks [2..5].
+    block_bytes = 64 * 64 * 4
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(6)])
+    ckpt = tmp_path / "vram_prefix.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    x = torch.randn(2, 64)
+    expected = x
+    for blk in ref.blocks:
+        expected = blk(expected)
+
+    host = HostStore(
+        GpuRuntime.create_fake(),
+        max_pinned_bytes=3 * block_bytes,
+        max_pageable_bytes=0,
+        chunk_bytes=block_bytes,
+    )
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(6)])
+    loader = ModelLoader(
+        shell, SafetensorsIndex.open(ckpt), store=host, device="cpu",
+        offload_blocks=(shell.blocks,), num_block_buffers=1,
+    )
+    # Budget fits 2 resident blocks + 1 streaming buffer = 3 * block_bytes.
+    loader.load(max_vram_bytes=3 * block_bytes)
+    assert loader.num_resident_blocks == 2 and loader.num_streamed_blocks == 4
+
+    seen_host_prefetches: list[tuple[int, ...]] = []
+    clear_calls = 0
+    streamer = loader._blocks.streamer
+    orig_prefetch_host = streamer._prefetch_host_blocks
+    orig_guard = loader._guard
+
+    class _SpyGuard:
+        def clear_prefetch(self) -> None:
+            nonlocal clear_calls
+            clear_calls += 1
+            orig_guard.clear_prefetch()
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(orig_guard, name)
+
+    def spy_prefetch(next_blocks, *, plan):
+        seen_host_prefetches.append(tuple(b.block_id for b in next_blocks))
+        orig_prefetch_host(next_blocks, plan=plan)
+
+    spy_guard = _SpyGuard()
+    monkeypatch.setattr(streamer, "_prefetch_host_blocks", spy_prefetch)
+    monkeypatch.setattr(loader, "_guard", spy_guard)
+    monkeypatch.setattr(streamer, "_guard", spy_guard)
+    try:
+        h = x
+        for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
+            if i == 0:
+                # While computing resident block 0, scan-ahead already saw offloaded blocks 2..5!
+                assert len(seen_host_prefetches) == 1 and len(seen_host_prefetches[0]) == 4
+            h = blk(h)
+        torch.testing.assert_close(h, expected)
+        assert clear_calls == 0
+
+        # Early break and exception must cancel abandoned background prefetch cleanly.
+        for _blk in stream_blocks(shell.blocks, loader):
+            break
+        assert clear_calls == 1
+
+        with pytest.raises(RuntimeError, match="abort-prefetch"):
+            for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
+                _ = blk(x)
+                if i == 2:
+                    raise RuntimeError("abort-prefetch")
+        assert clear_calls == 2
+    finally:
+        monkeypatch.undo()
+        loader.close()
+
+
+def test_num_block_buffers_1_nonuniform_blocks_prefetch_bounded_ram(tmp_path: Path) -> None:
+    """Non-uniform HybridDit blocks with `num_block_buffers=1` stream cleanly within RAM budget."""
+    torch.manual_seed(1462)
+    ref_h = _HybridDit(dim=32, n_double=3, n_single=2)
+    idx_h = _save_model_weights(ref_h, tmp_path / "nonuniform_1buf.safetensors")
+    xh = torch.randn(2, 32)
+    expected_h = ref_h(xh)
+    host_h = HostStore(GpuRuntime.create_fake(), max_pinned_bytes=64 * 1024, max_pageable_bytes=0)
+    with torch.device("meta"):
+        shell_h = _HybridDit(dim=32, n_double=3, n_single=2)
+    shell_h.rope_scale = ref_h.rope_scale.clone()
+    loader_h = ModelLoader(
+        shell_h, idx_h, store=host_h, device="cpu",
+        offload_blocks=(shell_h.double_blocks, shell_h.single_blocks), num_block_buffers=1,
+    )
+    loader_h.load(max_vram_bytes=loader_h.min_vram_bytes)
+    try:
+        for _ in range(3):
+            torch.testing.assert_close(shell_h(xh, loader=loader_h), expected_h)
+        assert host_h.stats.pinned_reserved_bytes <= 64 * 1024
+    finally:
+        loader_h.close()

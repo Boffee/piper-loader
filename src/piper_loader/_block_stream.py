@@ -16,6 +16,7 @@ from ._block_layout import (
     BoundWeight,
     allocate_stream_buffer,
     build_stage_batch,
+    collect_block_entry_ids,
     compute_block_slab_bytes,
     install_buffer,
     pick_idle_buffer,
@@ -68,10 +69,14 @@ class BlockStreamer:
         self._graph_captured = self._was_capturing = False
         self._buffer_lock = threading.Lock()
         self._stream_scope_depth = self._stream_sequence = 0
+        self._host_prefetch_max_bytes = 0
         self._stats: dict[str, int] = {"hits": 0, "misses": 0, "prefetches": 0, "evictions": 0}
 
     def set_known_model_modules(self, known_model_modules: frozenset[int]) -> None:
         self._known_model_modules = known_model_modules
+
+    def set_host_prefetch_max_bytes(self, max_bytes: int) -> None:
+        self._host_prefetch_max_bytes = max_bytes
 
     @property
     def is_offloaded(self) -> bool:
@@ -288,6 +293,7 @@ class BlockStreamer:
         )
         if not new_capture:
             return
+        self._guard.clear_prefetch()
         self.invalidate_idle_buffers(clear_readers=True)
         with self._buffer_lock:
             self._graph_captured = self._was_capturing = True
@@ -455,6 +461,24 @@ class BlockStreamer:
                         buffer, next_block, key, plan=plan, wait_compute=False, capturing=capturing
                     )
 
+    def _is_block_resident_in_gpu_buffer(self, block: BlockSpec, plan_version: int) -> bool:
+        key = (block.block_id, plan_version)
+        with self._buffer_lock:
+            return any(buf.resident == key for buf in self._buffers_by_layout.get(block.layout_key, ()))
+
+    def _prefetch_host_blocks(
+        self, next_blocks: Sequence[BlockSpec], *, plan: AdapterPlan
+    ) -> None:
+        if not next_blocks or self._host_prefetch_max_bytes <= 0:
+            return
+        groups = [
+            entry_ids
+            for next_block in next_blocks
+            if not self._is_block_resident_in_gpu_buffer(next_block, plan.version)
+            and (entry_ids := collect_block_entry_ids(next_block, plan))
+        ]
+        self._guard.prefetch_entry_groups(groups, self._host_prefetch_max_bytes)
+
     def _resolve_prefetch_blocks(
         self, prefetch_modules: tuple[nn.Module, ...], *, skip_block_id: int | None = None
     ) -> tuple[BlockSpec, ...]:
@@ -471,8 +495,9 @@ class BlockStreamer:
 
     def _prepare_enter(
         self, block: BlockSpec | None, prefetch_blocks: tuple[BlockSpec, ...],
+        host_prefetch_blocks: tuple[BlockSpec, ...],
         *, capturing: bool, allow_capture_prefetch: bool,
-    ) -> tuple[BlockSpec, ...]:
+    ) -> tuple[tuple[BlockSpec, ...], tuple[BlockSpec, ...]]:
         if self._mailbox is not None:
             self._mailbox.validate_status()
         if not capturing:
@@ -481,36 +506,57 @@ class BlockStreamer:
                 outside_scope = self._graph_captured and self._stream_scope_depth == 0
             if outside_scope:
                 self.invalidate_idle_buffers(clear_readers=True)
-                return ()
-            return prefetch_blocks
+                return (), ()
+            return prefetch_blocks, host_prefetch_blocks
         effective_prefetch = prefetch_blocks if allow_capture_prefetch else ()
         if block is None and not effective_prefetch:
-            return ()
+            return (), ()
         require_open_mailbox(self._mailbox, "offloaded ModelLoader capture")
         self._start_capture_if_needed()
-        return effective_prefetch
+        return effective_prefetch, ()
+
+    def _schedule_prefetch(
+        self,
+        prefetch_blocks: tuple[BlockSpec, ...],
+        host_prefetch_blocks: tuple[BlockSpec, ...],
+        *,
+        plan: AdapterPlan,
+        capturing: bool,
+    ) -> None:
+        self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
+        if not capturing:
+            self._prefetch_host_blocks(host_prefetch_blocks, plan=plan)
 
     @contextlib.contextmanager
     def enter_module(
         self, module: nn.Module, *, plan: AdapterPlan,
-        prefetch_modules: tuple[nn.Module, ...] = (), allow_capture_prefetch: bool = False,
+        prefetch_modules: tuple[nn.Module, ...] = (),
+        host_prefetch_modules: tuple[nn.Module, ...] = (),
+        allow_capture_prefetch: bool = False,
     ) -> Generator[None]:
         if not self._streamed_by_module_id:
             yield
             return
 
         block = self._resolve_streamed_block(module)
-        raw_prefetch = self._resolve_prefetch_blocks(
-            prefetch_modules, skip_block_id=None if block is None else block.block_id
+        skip_id = None if block is None else block.block_id
+        raw_prefetch = self._resolve_prefetch_blocks(prefetch_modules, skip_block_id=skip_id)
+        raw_host_prefetch = (
+            self._resolve_prefetch_blocks(host_prefetch_modules, skip_block_id=skip_id)
+            if host_prefetch_modules
+            else raw_prefetch
         )
         buffer: BlockBuffer | None = None
         with enter_device_context(self.device):
             capturing = self.store.runtime.is_stream_capturing(self._streams.get_compute_handle())
-            prefetch_blocks = self._prepare_enter(
-                block, raw_prefetch, capturing=capturing, allow_capture_prefetch=allow_capture_prefetch
+            prefetch_blocks, host_prefetch_blocks = self._prepare_enter(
+                block, raw_prefetch, raw_host_prefetch,
+                capturing=capturing, allow_capture_prefetch=allow_capture_prefetch,
             )
             if block is None:
-                self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
+                self._schedule_prefetch(
+                    prefetch_blocks, host_prefetch_blocks, plan=plan, capturing=capturing
+                )
             else:
                 key = (block.block_id, plan.version)
                 buffer, is_hit = self._claim_buffer_for_enter(block, key)
@@ -527,7 +573,9 @@ class BlockStreamer:
                     )
                 try:
                     install_buffer(block, buffer)
-                    self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
+                    self._schedule_prefetch(
+                        prefetch_blocks, host_prefetch_blocks, plan=plan, capturing=capturing
+                    )
                 except BaseException:
                     self._release_buffer(buffer, suppress_errors=True)
                     raise

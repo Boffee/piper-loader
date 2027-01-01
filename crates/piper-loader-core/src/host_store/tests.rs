@@ -4,6 +4,7 @@ mod cache_policy;
 mod cpu_read;
 mod dma_lifecycle;
 mod packed_and_io;
+mod prefetch;
 mod reserve_and_state;
 
 use super::*;

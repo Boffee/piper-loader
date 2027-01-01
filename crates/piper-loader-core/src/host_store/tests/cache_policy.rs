@@ -588,7 +588,7 @@ fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew
         })
         .collect();
     let owner = store.allocate_tier_group_id();
-    store.set_tier_groups(owner, entries.iter().map(|&id| vec![id]).collect());
+    store.set_tier_groups(owner, entries.iter().map(|&id| vec![id]).collect(), 0, 0);
     // Pre-reserve pinned chunks so `read_cpu_ranges` (MailboxStager path) admits into pinned too.
     store.reserve_pinned_for(&entries);
 
@@ -705,8 +705,8 @@ fn strided_tier_groups_handle_multi_owner_atomic_groups_and_mixed_sizes() {
 
     let owner0 = store.allocate_tier_group_id();
     let owner1 = store.allocate_tier_group_id();
-    store.set_tier_groups(owner0, owner0_groups.clone());
-    store.set_tier_groups(owner1, owner1_groups.clone());
+    store.set_tier_groups(owner0, owner0_groups.clone(), 0, 0);
+    store.set_tier_groups(owner1, owner1_groups.clone(), 0, 0);
 
     // Step 1: access every entry of both owners; verify multi-entry groups stay atomic (never split!).
     let s = StreamHandle(1);
@@ -760,7 +760,7 @@ fn strided_tier_groups_handle_multi_owner_atomic_groups_and_mixed_sizes() {
         vec![mk(0xA3, SZ)],
     ];
     let owner2 = store.allocate_tier_group_id();
-    store.set_tier_groups(owner2, mixed.clone());
+    store.set_tier_groups(owner2, mixed.clone(), 0, 0);
     let mut big_buf = vec![0u8; 2 * SZ];
     for group in &mixed {
         let id = group[0];
@@ -796,7 +796,7 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
     let (e0, e1, e2, e3) = (mk(1), mk(2), mk(3), mk(4));
     let owner = store.allocate_tier_group_id();
     // Group 0 claims [e0, e1] (2*SZ); Group 1 repeats e1 alongside e2; Group 2 has [e3].
-    store.set_tier_groups(owner, vec![vec![e0, e1], vec![e1, e2], vec![e3]]);
+    store.set_tier_groups(owner, vec![vec![e0, e1], vec![e1, e2], vec![e3]], 0, 0);
     let mut buf = vec![0u8; SZ];
     for id in [e0, e1, e2, e3] {
         transfer_into(&store, id, &mut buf, s, None).unwrap();
@@ -846,7 +846,7 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
     assert!(store.cache.lock().is_pinned_cached(cooled_pin));
 
     // 4*SZ total > 2*SZ pinned, <= 6*SZ total RAM (spills Pinned, does NOT spill Disk).
-    store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]]);
+    store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]], 0, 0);
     {
         let mut guard = store.cache.lock();
         assert!(
@@ -871,7 +871,7 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
     store.clear_tier_groups(owner);
     store.clear_idle().unwrap();
     store.set_budgets(4 * SZ, 2 * SZ).unwrap();
-    store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]]);
+    store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]], 0, 0);
     gpu.set_fail_host_register(true);
     store.reserve_pinned_for(&[e0, e1, e2, e3]);
     gpu.set_fail_host_register(false);
@@ -927,7 +927,12 @@ fn set_tier_groups_reclaims_cooled_resident_entries_when_pinned_oversubscribed()
     // exceeds `max_pinned`: `set_tier_groups` must reclaim cooled non-target pinned entries
     // immediately while keeping pre-allocated pinned chunks warm.
     let owner = store.allocate_tier_group_id();
-    store.set_tier_groups(owner, offloaded_ids.iter().map(|&id| vec![id]).collect());
+    store.set_tier_groups(
+        owner,
+        offloaded_ids.iter().map(|&id| vec![id]).collect(),
+        0,
+        0,
+    );
     assert_eq!(
         store.stats().num_pinned_entries,
         0,
@@ -960,7 +965,12 @@ fn set_tier_groups_reclaims_cooled_resident_entries_when_pinned_oversubscribed()
     // Reloading the same model cools offloaded entries, then re-applies the same tier groups:
     // cooled entries ALREADY in `claimed_pinned` must stay warm in Pinned (0 re-eviction!).
     store.cool_entries(&offloaded_ids);
-    store.set_tier_groups(owner, offloaded_ids.iter().map(|&id| vec![id]).collect());
+    store.set_tier_groups(
+        owner,
+        offloaded_ids.iter().map(|&id| vec![id]).collect(),
+        0,
+        0,
+    );
     assert_eq!(
         store.stats().num_pinned_entries,
         num_offloaded,

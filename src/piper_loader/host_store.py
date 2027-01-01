@@ -303,6 +303,9 @@ class HostStore:
         if entry_ids:
             self._raw.cool_entries(entry_ids)
 
+    def _get_entry_bytes(self, entry_id: int) -> int:
+        return self._raw.get_entry_bytes(entry_id)
+
     def _reserve_pinned_for(self, entry_ids: Sequence[int]) -> None:
         if entry_ids:
             self._raw.reserve_pinned_for(entry_ids)
