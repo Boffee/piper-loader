@@ -1,31 +1,30 @@
 //! Unified 3-tier Host Store (`HostStore`) for read-only weights and mutable runtime state:
 //!
-//! - **Layer 1 (`entry`, `ram_cache::chunk_arena`, `io_ring`, `DirectFileReader`):** Entry
+//! - **Layer 1 (`entry`, `ram_cache::chunk_arena`, `transfer_guard`, `DirectFileReader`):** Entry
 //!   descriptors & validators, page-aligned pinned/pageable chunk allocator (private to
-//!   `ram_cache`), sticky pre-pinned bounce ring, and direct scatter file reader.
+//!   `ram_cache`), H2D lease/sync guards, and direct scatter file reader.
 //! - **Layer 2 (`ram_cache`):** Pure pinned/pageable RAM cache state machine (3-bit decaying
 //!   frequency scoreboard on `RegisteredEntry` + O(1) LRU tiers + `EntryReadLease` refcounting
 //!   + non-discardable `EntryBacking::State`) with zero H2D DMA or file I/O under its mutex.
 //! - **Layer 3 (`cpu_read`, `gpu_transfer`, `mailbox_stager`, `state_map`):** Compile-time
-//!   GPU-API-free CPU ranged reader (`read_ranges_gpu_api_free`), single-owner pinned batch
-//!   H2D and bounce-or-pageable staging (`gpu_transfer`), bidirectional `HostMailbox`
-//!   background worker (`MailboxStager`), and mutable state-entry map (`HostStateMap`).
+//!   GPU-API-free CPU ranged reader (`read_ranges_gpu_api_free`), main-thread pinned batch
+//!   H2D and cold staging (`gpu_transfer`), bidirectional `HostMailbox` background worker
+//!   (`MailboxStager`), and mutable state-entry map (`HostStateMap`).
 //! - **Layer 4 (Public API below):** Entry/state lifecycle, budget/chunk control, ticket rings,
 //!   and CPU/GPU transfer orchestration composing Layers 1–3.
 
 mod cpu_read;
 mod entry;
 mod gpu_transfer;
-mod io_ring;
 mod mailbox_stager;
 mod ram_cache;
 mod state_map;
+mod transfer_guard;
 
 pub use self::entry::{
-    DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
-    HostStoreConfig, HostStoreStats, PackedField, PackedFieldSource,
+    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, HostStoreConfig, HostStoreStats, PackedField,
+    PackedFieldSource,
 };
-pub use self::gpu_transfer::HostPrefetch;
 pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec};
 pub use self::state_map::HostStateMap;
 
@@ -40,8 +39,7 @@ use parking_lot::Mutex;
 use self::cpu_read::{CpuReadMode, read_backing_range_with, read_ranges_gpu_api_free};
 use self::entry::{CpuReadRange, RegisteredEntry};
 #[cfg(test)]
-use self::gpu_transfer::{MAX_GPU_COALESCE_GAP, MAX_PINNED_DMA_BATCH};
-use self::io_ring::IoBufferRing;
+use self::gpu_transfer::MAX_PINNED_DMA_BATCH;
 use self::ram_cache::{CacheStep, RamCache, UnregisterStep};
 #[cfg(test)]
 use self::ram_cache::{EntryReadLease, ReadOrBacking};
@@ -57,13 +55,9 @@ use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 ///   on CUDA & ROCm/HIP) gated by decaying 3-bit frequency + LRU.
 /// - **Pageable RAM:** OS-managed pageable overflow chunks for both discardable weights
 ///   and non-discardable runtime state.
-/// - **Bounce Ring:** Sticky pre-pinned ring for streaming uncached or pageable sweeps.
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
     reader: Arc<DirectFileReader>,
-    num_io_buffers_config: usize,
-    io_buffer_bytes_config: usize,
-    bounce: Mutex<Option<Arc<IoBufferRing>>>,
     cache: Arc<Mutex<RamCache>>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
@@ -78,9 +72,6 @@ impl HostStore {
         Ok(Self {
             runtime,
             reader: Arc::new(DirectFileReader::new(config.direct_io)),
-            num_io_buffers_config: config.num_io_buffers,
-            io_buffer_bytes_config: config.io_buffer_bytes,
-            bounce: Mutex::new(None),
             cache: Arc::new(Mutex::new(cache)),
             ticket_rings: Mutex::new(HashMap::new()),
         })
@@ -224,7 +215,7 @@ impl HostStore {
             total_bytes,
         );
         if min_unit_bytes > 0 && unit_bytes > 0 && total_bytes > 0 {
-            self.reserve_pinned_chunks(&[]);
+            self.reserve_pinned_chunks(&[], true);
         }
     }
 
@@ -278,14 +269,19 @@ impl HostStore {
         self.cache.lock().cool_entries(ids);
     }
 
-    fn reserve_pinned_chunks(&self, ids: &[EntryId]) {
+    fn reserve_pinned_chunks(&self, ids: &[EntryId], reset_ceiling: bool) {
         let (capacities, retired, mut epoch, mut reserved) = {
             let mut guard = self.cache.lock();
-            guard.reset_pinned_growth_ceiling();
-            guard.recompute_initial_tiers();
+            if reset_ceiling {
+                guard.reset_pinned_growth_ceiling();
+                guard.recompute_initial_tiers();
+            }
+            if guard.pinned_effective_max_bytes() == 0 {
+                return;
+            }
             let capacities = guard.plan_reserve_pinned_capacities(ids);
             let retired = guard.take_retired_chunks();
-            let (_, epoch, reserved) = guard.pinned_growth_state();
+            let (epoch, reserved) = guard.pinned_growth_state();
             (capacities, retired, epoch, reserved)
         };
         drop(retired);
@@ -295,7 +291,7 @@ impl HostStore {
                     let (excess, next_epoch, next_reserved) = {
                         let mut guard = self.cache.lock();
                         let excess = guard.install_pinned_chunk(region);
-                        let (_, epoch, reserved) = guard.pinned_growth_state();
+                        let (epoch, reserved) = guard.pinned_growth_state();
                         (excess, epoch, reserved)
                     };
                     let stopped = excess.is_some();
@@ -320,9 +316,12 @@ impl HostStore {
     /// plus active `HostStateMap` reservations (clamped to `max_pinned_bytes` and growing on
     /// top of active entries held by other models) so `MailboxStager` workers can cache misses
     /// without invoking GPU pinning APIs.
-    pub fn reserve_pinned_for(&self, ids: &[EntryId]) {
+    ///
+    /// Pass `reset_limit = true` at step/load boundaries to retry after external memory pressure
+    /// clears, or `false` on repeated eager misses to preserve any latched OS/driver pin limit.
+    pub fn reserve_pinned_for(&self, ids: &[EntryId], reset_limit: bool) {
         if !ids.is_empty() {
-            self.reserve_pinned_chunks(ids);
+            self.reserve_pinned_chunks(ids, reset_limit);
         }
     }
 
@@ -356,7 +355,6 @@ impl HostStore {
             destination,
             &ranged,
             CpuReadMode::ReadOnly,
-            None,
         )?;
         Ok(())
     }
@@ -380,7 +378,6 @@ impl HostStore {
             destination,
             targets,
             CpuReadMode::WorkerCache,
-            None,
         )?;
         Ok(())
     }
@@ -398,16 +395,14 @@ impl HostStore {
         // Drop emptied chunks (pinned teardown) strictly outside `self.cache.lock()`.
         drop(retired);
         result?;
-        if max_pinned_bytes == 0 {
-            self.try_release_idle_bounce()?;
-        } else if self.cache.lock().has_state_reservations() {
-            self.reserve_pinned_chunks(&[]);
+        if max_pinned_bytes > 0 && self.cache.lock().has_state_reservations() {
+            self.reserve_pinned_chunks(&[], true);
         }
         Ok(())
     }
 
-    /// Clear all idle discardable cached entries, trim empty chunks, and release
-    /// the bounce ring if idle (live `State` entries remain intact).
+    /// Clear all idle discardable cached entries and trim empty chunks (live `State` entries
+    /// remain intact).
     pub fn clear_idle(&self) -> Result<()> {
         let (result, retired) = {
             let mut guard = self.cache.lock();
@@ -418,7 +413,6 @@ impl HostStore {
         // Drop emptied chunks (pinned teardown) strictly outside `self.cache.lock()`.
         drop(retired);
         result?;
-        self.try_release_idle_bounce()?;
         self.reader.clear_handles();
         Ok(())
     }
@@ -426,12 +420,7 @@ impl HostStore {
     /// Return current memory accounting and hit/miss counters.
     #[must_use]
     pub fn stats(&self) -> HostStoreStats {
-        let io_buffer_reserved_bytes = self
-            .bounce
-            .lock()
-            .as_ref()
-            .map_or(0, |ring| ring.total_bytes());
-        self.cache.lock().stats(io_buffer_reserved_bytes)
+        self.cache.lock().stats()
     }
 
     /// Execute a `RamCache` mutation loop that performs all pinned host allocations and drops
@@ -447,7 +436,7 @@ impl HostStore {
                 let mut guard = self.cache.lock();
                 let step = operation(&mut guard, allow_new_pinned);
                 let retired = guard.take_retired_chunks();
-                let (_, epoch, reserved) = guard.pinned_growth_state();
+                let (epoch, reserved) = guard.pinned_growth_state();
                 (step, retired, epoch, reserved)
             };
             drop(retired);
@@ -480,6 +469,6 @@ impl HostStore {
         source_offset: usize,
         destination: &mut [u8],
     ) -> Result<()> {
-        read_backing_range_with(&self.reader, registered, source_offset, destination, None)
+        read_backing_range_with(&self.reader, registered, source_offset, destination)
     }
 }

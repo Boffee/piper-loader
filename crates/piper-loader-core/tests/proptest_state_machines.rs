@@ -368,7 +368,7 @@ enum HostOp {
         stream: usize,
         sync_now: bool,
     },
-    TransferRegion {
+    TryTransferPinnedBatch {
         indices: Vec<usize>,
         device_id: Option<i32>,
         stream: usize,
@@ -444,7 +444,7 @@ fn arb_host_op() -> impl Strategy<Value = HostOp> {
             any::<bool>(),
         )
             .prop_map(|(indices, device_id, stream, sync_now)| {
-                HostOp::TransferRegion {
+                HostOp::TryTransferPinnedBatch {
                     indices,
                     device_id,
                     stream,
@@ -641,44 +641,46 @@ fn run_host_op(
                 prop_assert_eq!(dst.as_slice(), payloads[i].as_slice());
             }
         }
-        HostOp::TransferRegion {
+        HostOp::TryTransferPinnedBatch {
             indices,
             device_id,
             stream,
             sync_now,
         } => {
             let chosen: Vec<usize> = indices.iter().map(|&idx| idx % n).collect();
-            let mut targets: Vec<(EntryId, usize)> = Vec::with_capacity(chosen.len());
-            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chosen.len());
-            let mut off = 0usize;
-            for &i in &chosen {
-                let len = payloads[i].len();
-                targets.push((ids[i], off));
-                ranges.push((off, len));
-                off += len + 64; // 64B inter-item padding gap
-            }
-            let mut region = vec![0xCCu8; off];
-            let ptr = if region.is_empty() {
-                0
-            } else {
-                region.as_mut_ptr() as usize
-            };
-            // SAFETY: `region` is a live writable buffer sized to cover every disjoint target
-            // (`0` only when `region.is_empty()`, which short-circuits before dereferencing);
-            // `FakeGpuRuntime` completes every memcpy synchronously before returning.
-            let ticket = unsafe {
-                store.transfer_region_to_gpu(
-                    ptr,
-                    region.len(),
-                    &targets,
+            let batch_ids: Vec<EntryId> = chosen.iter().map(|&i| ids[i]).collect();
+            let mut dsts: Vec<Vec<u8>> = chosen
+                .iter()
+                .map(|&i| vec![0xCCu8; payloads[i].len()])
+                .collect();
+            let ptrs: Vec<usize> = dsts
+                .iter_mut()
+                .map(|b| {
+                    if b.is_empty() {
+                        0
+                    } else {
+                        b.as_mut_ptr() as usize
+                    }
+                })
+                .collect();
+            // SAFETY: Each `ptrs[k]` points to its own live writable `dsts[k]` sized to
+            // `batch_ids[k]` (`0` only for 0-byte entries); `FakeGpuRuntime` completes every
+            // memcpy synchronously before returning.
+            if let Some(ticket) = unsafe {
+                store.try_transfer_pinned_batch_to_gpu(
+                    &batch_ids,
+                    &ptrs,
                     StreamHandle(*stream),
                     *device_id,
+                    None,
                 )
             }
-            .expect("transfer_region_to_gpu");
-            record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
-            for (&(start, len), &i) in ranges.iter().zip(&chosen) {
-                prop_assert_eq!(&region[start..start + len], payloads[i].as_slice());
+            .expect("try_transfer_pinned_batch_to_gpu")
+            {
+                record_or_sync_ticket(store, pending_tickets, *device_id, ticket, *sync_now);
+                for (dst, &i) in dsts.iter().zip(&chosen) {
+                    prop_assert_eq!(dst.as_slice(), payloads[i].as_slice());
+                }
             }
         }
         HostOp::ReadCpu { idx } => {
@@ -692,7 +694,7 @@ fn run_host_op(
         }
         HostOp::ReservePinned { indices } => {
             let reserve_ids: Vec<EntryId> = indices.iter().map(|&idx| ids[idx % n]).collect();
-            store.reserve_pinned_for(&reserve_ids);
+            store.reserve_pinned_for(&reserve_ids, true);
         }
         HostOp::SetBudgets {
             max_pinned,
@@ -872,8 +874,6 @@ proptest! {
         max_pinned in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
         max_pageable in prop_oneof![Just(0usize), Just(4096), Just(8192), Just(16384)],
         chunk_bytes in prop_oneof![Just(4096usize), Just(8192)],
-        num_io_buffers in 1usize..=3,
-        io_buffer_bytes in prop_oneof![Just(4096usize), Just(8192)],
         auto_ready in any::<bool>(),
         sizes in prop::collection::vec(
             prop_oneof![Just(0usize), 1usize..=256, 257usize..=5000, Just(9000usize)],
@@ -891,8 +891,6 @@ proptest! {
                     max_pinned_bytes: max_pinned,
                     max_pageable_bytes: max_pageable,
                     chunk_bytes,
-                    num_io_buffers,
-                    io_buffer_bytes,
                     direct_io: false,
                 },
             )
@@ -942,7 +940,6 @@ proptest! {
         prop_assert_eq!(st.pageable_used_bytes, 0);
         prop_assert_eq!(st.pageable_reserved_bytes, 0);
         prop_assert_eq!(st.state_used_bytes, 0);
-        prop_assert_eq!(st.io_buffer_reserved_bytes, 0);
 
         for (id, expected) in ids.iter().zip(&payloads) {
             let got = read_weight_cpu(&store, *id, expected.len());

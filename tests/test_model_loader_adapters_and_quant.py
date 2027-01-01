@@ -86,11 +86,17 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     ldr_b.load(max_vram_bytes=ldr_b.min_vram_bytes)
     assert ldr_a.is_offloaded and ldr_b.is_offloaded
 
+    # Warm m_a[0] and m_b[0] into pinned RAM (pass 1 stages via MailboxStager), then reload
+    # each from pinned RAM so both loaders stamp distinct TicketRing tickets on the shared store.
     x = torch.randn(2, 8)
-    with use_block(m_a[0], ldr_a):
-        _ = m_a[0](x)
-    with use_block(m_b[0], ldr_b):
-        _ = m_b[0](x)
+
+    def _run_two(mod: nn.Sequential, ldr: ModelLoader[nn.Sequential]) -> None:
+        for blk in (mod[0], mod[1], mod[0]):
+            with use_block(blk, ldr):
+                _ = blk(x)
+
+    _run_two(m_a, ldr_a)
+    _run_two(m_b, ldr_b)
 
     synced: list[tuple[int, object]] = []
     orig_sync = HostStore._synchronize_ticket
@@ -362,8 +368,9 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
         offload_blocks=(m.blocks,),
         num_block_buffers=1,
     )
-    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B (2 blocks of each layout).
-    assert loader.min_vram_bytes == (16 + 256) + (32 + 256)
+    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B (padded to 64B in
+    # streaming slabs, unpadded when resident).
+    assert loader.min_vram_bytes == (64 + 256) + (64 + 256)
     assert loader.full_vram_bytes == 2 * ((16 + 256) + (32 + 256))
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded

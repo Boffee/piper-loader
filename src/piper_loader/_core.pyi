@@ -124,11 +124,6 @@ class GpuRuntime:
     def set_fake_fail_register_mapped_host(self, fail: bool) -> None: ...
     def get_fake_stats(self) -> dict[str, int]: ...
 
-class HostPrefetch:
-    @property
-    def is_closed(self) -> bool: ...
-    def close(self) -> None: ...
-
 class HostStore:
     def __init__(
         self,
@@ -136,8 +131,6 @@ class HostStore:
         max_pinned_bytes: int | None = None,
         max_pageable_bytes: int | None = None,
         chunk_bytes: int = 268435456,
-        num_io_buffers: int = 4,
-        io_buffer_bytes: int = 4194304,
         direct_io: bool = True,
     ) -> None: ...
     def register_file_tensor(self, file_tensor: FileTensor) -> int: ...
@@ -163,20 +156,16 @@ class HostStore:
         destination_gpu_pointers: Sequence[int],
         stream: int,
         device_id: int | None = None,
-        prefetch: HostPrefetch | None = None,
     ) -> int: ...
-    def start_host_prefetch(self, entry_ids: Sequence[int]) -> HostPrefetch | None: ...
-    def cool_entries(self, entry_ids: Sequence[int]) -> None: ...
-    def reserve_pinned_for(self, entry_ids: Sequence[int]) -> None: ...
-    def transfer_region_to_gpu(
+    def try_transfer_pinned_batch_to_gpu(
         self,
         entry_ids: Sequence[int],
-        destination_offsets: Sequence[int],
-        destination_gpu_pointer: int,
-        destination_bytes: int,
+        destination_gpu_pointers: Sequence[int],
         stream: int,
         device_id: int | None = None,
-    ) -> int: ...
+    ) -> int | None: ...
+    def cool_entries(self, entry_ids: Sequence[int]) -> None: ...
+    def reserve_pinned_for(self, entry_ids: Sequence[int], reset_limit: bool = True) -> None: ...
     def synchronize_ticket(self, ticket: int, device_id: int | None = None) -> None: ...
     def set_budgets(
         self,
@@ -244,7 +233,7 @@ class MailboxStager:
     def register_segmented_batch(
         self,
         segment_bytes: int,
-        segments: Sequence[tuple[int, int, int]],
+        segments: Sequence[Sequence[tuple[int, int, int, int]]],
         keep_alive: Sequence[object] | None = None,
     ) -> int: ...
     def register_row_table(

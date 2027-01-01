@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use piper_loader_core::{
-    DEFAULT_CHUNK_BYTES, DEFAULT_IO_BUFFER_BYTES, DEFAULT_NUM_IO_BUFFERS, EntryBacking, EntryId,
-    FileTensor, HostPrefetch, HostStateMap, HostStore, HostStoreConfig, LoaderError, PackedField,
-    PackedFieldSource, StreamHandle, resolve_default_ram_budgets,
+    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, FileTensor, HostStateMap, HostStore,
+    HostStoreConfig, LoaderError, PackedField, PackedFieldSource, StreamHandle,
+    resolve_default_ram_budgets,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -14,10 +14,7 @@ use pyo3::types::PyDict;
 
 use crate::gpu::PyGpuRuntime;
 use crate::safetensors::PyFileTensor;
-use crate::{
-    run_detached_if_attached, slice_host, slice_host_mut, to_python_error,
-    validate_host_pointer_range,
-};
+use crate::{slice_host, slice_host_mut, to_python_error, validate_host_pointer_range};
 
 #[pyclass(name = "HostStore")]
 #[derive(Clone)]
@@ -33,8 +30,6 @@ impl PyHostStore {
         max_pinned_bytes = None,
         max_pageable_bytes = None,
         chunk_bytes = DEFAULT_CHUNK_BYTES,
-        num_io_buffers = DEFAULT_NUM_IO_BUFFERS,
-        io_buffer_bytes = DEFAULT_IO_BUFFER_BYTES,
         direct_io = true
     ))]
     fn new(
@@ -42,8 +37,6 @@ impl PyHostStore {
         max_pinned_bytes: Option<usize>,
         max_pageable_bytes: Option<usize>,
         chunk_bytes: usize,
-        num_io_buffers: usize,
-        io_buffer_bytes: usize,
         direct_io: bool,
     ) -> PyResult<Self> {
         let (default_pinned, default_pageable) = resolve_default_ram_budgets();
@@ -51,8 +44,6 @@ impl PyHostStore {
             max_pinned_bytes: max_pinned_bytes.unwrap_or(default_pinned),
             max_pageable_bytes: max_pageable_bytes.unwrap_or(default_pageable),
             chunk_bytes,
-            num_io_buffers,
-            io_buffer_bytes,
             direct_io,
         };
         let inner = HostStore::new(runtime.inner.clone(), config).map_err(to_python_error)?;
@@ -146,7 +137,7 @@ impl PyHostStore {
             .map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None, prefetch = None))]
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
@@ -154,22 +145,19 @@ impl PyHostStore {
         destination_gpu_pointers: Vec<usize>,
         stream: usize,
         device_id: Option<i32>,
-        prefetch: Option<&PyHostPrefetch>,
     ) -> PyResult<u64> {
         let host = Arc::clone(&self.inner);
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        let prefetch_handle = prefetch.map(|handle| Arc::clone(&handle.inner));
         let (result, sync_failed) = py.detach(move || {
             let sync_failed = AtomicBool::new(false);
             // SAFETY: Python caller passes live destination GPU allocations of sufficient size
             // for each entry in `ids` and a valid stream handle belonging to `device_id`.
             let res = unsafe {
-                host.transfer_batch_to_gpu_with_prefetch(
+                host.transfer_batch_to_gpu_checked(
                     &ids,
                     &destination_gpu_pointers,
                     StreamHandle(stream),
                     device_id,
-                    prefetch_handle.as_deref(),
                     Some(&sync_failed),
                 )
             };
@@ -177,25 +165,42 @@ impl PyHostStore {
         });
         if sync_failed {
             // Tier-1 leak-over-UAF: fallback stream synchronization failed so the GPU may still
-            // reference `HostStore` pinned or bounce memory.
+            // reference `HostStore` pinned or staging memory.
             std::mem::forget(Arc::clone(&self.inner));
         }
         result.map_err(to_python_error)
     }
 
-    fn start_host_prefetch(
+    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None))]
+    fn try_transfer_pinned_batch_to_gpu(
         &self,
         py: Python<'_>,
         entry_ids: Vec<u64>,
-    ) -> PyResult<Option<PyHostPrefetch>> {
+        destination_gpu_pointers: Vec<usize>,
+        stream: usize,
+        device_id: Option<i32>,
+    ) -> PyResult<Option<u64>> {
         let host = Arc::clone(&self.inner);
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        let started = py
-            .detach(move || host.start_host_prefetch(&ids))
-            .map_err(to_python_error)?;
-        Ok(started.map(|inner| PyHostPrefetch {
-            inner: Arc::new(inner),
-        }))
+        let (result, sync_failed) = py.detach(move || {
+            let sync_failed = AtomicBool::new(false);
+            // SAFETY: Python caller passes live destination GPU allocations of sufficient size
+            // for each entry in `ids` and a valid stream handle belonging to `device_id`.
+            let res = unsafe {
+                host.try_transfer_pinned_batch_to_gpu(
+                    &ids,
+                    &destination_gpu_pointers,
+                    StreamHandle(stream),
+                    device_id,
+                    Some(&sync_failed),
+                )
+            };
+            (res, sync_failed.load(Ordering::Acquire))
+        });
+        if sync_failed {
+            std::mem::forget(Arc::clone(&self.inner));
+        }
+        result.map_err(to_python_error)
     }
 
     fn cool_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
@@ -204,10 +209,11 @@ impl PyHostStore {
         py.detach(move || host.cool_entries(&ids));
     }
 
-    fn reserve_pinned_for(&self, py: Python<'_>, entry_ids: Vec<u64>) {
+    #[pyo3(signature = (entry_ids, reset_limit=true))]
+    fn reserve_pinned_for(&self, py: Python<'_>, entry_ids: Vec<u64>, reset_limit: bool) {
         let host = self.inner.clone();
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        py.detach(move || host.reserve_pinned_for(&ids));
+        py.detach(move || host.reserve_pinned_for(&ids, reset_limit));
     }
 
     fn get_entry_bytes(&self, entry_id: u64) -> PyResult<usize> {
@@ -233,35 +239,6 @@ impl PyHostStore {
             // call, and `read_cpu_region` validates every target bound and disjointness.
             let destination = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
             host.read_cpu_region(destination, &targets)
-        })
-        .map_err(to_python_error)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (entry_ids, destination_offsets, destination_gpu_pointer, destination_bytes, stream, device_id = None))]
-    fn transfer_region_to_gpu(
-        &self,
-        py: Python<'_>,
-        entry_ids: Vec<u64>,
-        destination_offsets: Vec<usize>,
-        destination_gpu_pointer: usize,
-        destination_bytes: usize,
-        stream: usize,
-        device_id: Option<i32>,
-    ) -> PyResult<u64> {
-        let targets = build_entry_targets(entry_ids, destination_offsets)?;
-        let host = self.inner.clone();
-        // SAFETY: Python caller passes a live contiguous destination GPU region
-        // `[destination_gpu_pointer, destination_gpu_pointer + destination_bytes)` and a valid
-        // stream handle on `device_id`; `transfer_region_to_gpu` validates bounds and disjointness.
-        py.detach(move || unsafe {
-            host.transfer_region_to_gpu(
-                destination_gpu_pointer,
-                destination_bytes,
-                &targets,
-                StreamHandle(stream),
-                device_id,
-            )
         })
         .map_err(to_python_error)
     }
@@ -304,7 +281,6 @@ impl PyHostStore {
         dict.set_item("pageable_used_bytes", stats.pageable_used_bytes)?;
         dict.set_item("pageable_reserved_bytes", stats.pageable_reserved_bytes)?;
         dict.set_item("state_used_bytes", stats.state_used_bytes)?;
-        dict.set_item("io_buffer_reserved_bytes", stats.io_buffer_reserved_bytes)?;
         dict.set_item("max_pinned_bytes", stats.max_pinned_bytes)?;
         dict.set_item("max_pageable_bytes", stats.max_pageable_bytes)?;
         dict.set_item("num_pinned_entries", stats.num_pinned_entries)?;
@@ -316,34 +292,6 @@ impl PyHostStore {
         dict.set_item("promotions", stats.promotions)?;
         dict.set_item("demotions", stats.demotions)?;
         Ok(dict)
-    }
-}
-
-// --- HostPrefetch (RAII GPU-API-free host read-ahead handle) ----------------
-
-/// RAII handle for an in-flight GPU-API-free `HostStore.start_host_prefetch()` producer.
-#[pyclass(name = "HostPrefetch")]
-pub(crate) struct PyHostPrefetch {
-    inner: Arc<HostPrefetch>,
-}
-
-impl Drop for PyHostPrefetch {
-    fn drop(&mut self) {
-        let inner = Arc::clone(&self.inner);
-        run_detached_if_attached(move || inner.close());
-    }
-}
-
-#[pymethods]
-impl PyHostPrefetch {
-    #[getter]
-    fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    fn close(&self, py: Python<'_>) {
-        let inner = Arc::clone(&self.inner);
-        py.detach(move || inner.close());
     }
 }
 

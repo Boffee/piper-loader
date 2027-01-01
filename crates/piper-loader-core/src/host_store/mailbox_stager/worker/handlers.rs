@@ -222,7 +222,7 @@ pub(super) fn stage_indexed_entries<'a>(
 pub(super) fn stage_segmented_batch<'a>(
     context: &RequestContext<'a, '_>,
     segment_bytes: usize,
-    segments: &[(EntryId, usize, usize)],
+    segments: &[Vec<(EntryId, usize, usize, usize)>],
     active: &mut ActiveExchange<'a>,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_entries) = (
@@ -253,10 +253,13 @@ pub(super) fn stage_segmented_batch<'a>(
     let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_entries.len());
     for &raw_id in fetch_entries {
         if raw_id >= 0
-            && let Some(&(entry_id, _, _)) = segments.get(raw_id as usize)
-            && !batch_ids.contains(&entry_id)
+            && let Some(spans) = segments.get(raw_id as usize)
         {
-            batch_ids.push(entry_id);
+            for &(entry_id, _, _, _) in spans {
+                if !batch_ids.contains(&entry_id) {
+                    batch_ids.push(entry_id);
+                }
+            }
         }
     }
 
@@ -268,48 +271,67 @@ pub(super) fn stage_segmented_batch<'a>(
                 continue;
             }
             let segment_index = raw_id as usize;
-            let &(entry_id, source_offset, size_bytes) =
-                segments.get(segment_index).ok_or_else(|| {
-                    LoaderError::InvalidArgument(format!(
-                        "SegmentedBatch segment_id {segment_index} out of bounds ({})",
-                        segments.len()
-                    ))
-                })?;
-            if size_bytes > segment_bytes {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "SegmentedBatch segment bytes ({size_bytes}) exceeds segment_bytes ({segment_bytes})"
-                )));
-            }
-            // Fast path: full segment inside a mapped pinned entry at a 16B-aligned offset
-            // streams 100% zero-copy; record logical access only at `source_offset == 0` so a
-            // multi-segment entry counts once (matching `read_ranges_gpu_api_free`).
-            if size_bytes == segment_bytes && source_offset.is_multiple_of(16) {
-                let entry_bytes = guard.get_entry_bytes(entry_id)?;
-                if source_offset
-                    .checked_add(size_bytes)
-                    .is_some_and(|end| end <= entry_bytes)
-                    && let Some(MailboxReadHit::MappedPinned { device_pointer }) = guard
-                        .lookup_mailbox_read(
-                            entry_id,
-                            entry_bytes,
-                            &batch_ids,
-                            true,
-                            source_offset == 0,
-                        )?
+            let spans = segments.get(segment_index).ok_or_else(|| {
+                LoaderError::InvalidArgument(format!(
+                    "SegmentedBatch segment_id {segment_index} out of bounds ({})",
+                    segments.len()
+                ))
+            })?;
+            // Fast path: single full-segment span inside a mapped pinned entry at a 16B-aligned
+            // offset streams 100% zero-copy; record logical access only at `source_offset == 0`.
+            if spans.len() == 1 {
+                let (entry_id, source_offset, destination_offset, size_bytes) = spans[0];
+                if destination_offset == 0
+                    && size_bytes == segment_bytes
+                    && source_offset.is_multiple_of(16)
                 {
-                    active.acquire_entry_lease(store, &mut guard, entry_id);
-                    slot.write_source_pointer(0, position, device_pointer + source_offset as u64);
-                    continue;
+                    let entry_bytes = guard.get_entry_bytes(entry_id)?;
+                    if source_offset
+                        .checked_add(size_bytes)
+                        .is_some_and(|end| end <= entry_bytes)
+                        && let Some(MailboxReadHit::MappedPinned { device_pointer }) = guard
+                            .lookup_mailbox_read(
+                                entry_id,
+                                entry_bytes,
+                                &batch_ids,
+                                true,
+                                source_offset == 0,
+                            )?
+                    {
+                        active.acquire_entry_lease(store, &mut guard, entry_id);
+                        slot.write_source_pointer(
+                            0,
+                            position,
+                            device_pointer + source_offset as u64,
+                        );
+                        continue;
+                    }
                 }
             }
-            let device_pointer = batch.push_range(
-                &shared.bounce_fetch,
-                0,
-                entry_id,
-                source_offset,
-                size_bytes,
-                segment_bytes,
-            )?;
+            // Multi-span or unmapped/cold segment: stage all sorted disjoint spans into one
+            // bounce slot and zero-fill every uncovered gap/tail inside `[0..segment_bytes)`.
+            let (slot_base, device_pointer, _stride) =
+                batch.allocate_slot(&shared.bounce_fetch, 0)?;
+            let mut cursor = 0usize;
+            for &(entry_id, source_offset, destination_offset, size_bytes) in spans {
+                if destination_offset > cursor {
+                    batch
+                        .zero_tails
+                        .push((slot_base + cursor, destination_offset - cursor));
+                }
+                batch.ranges.push(CpuReadRange {
+                    id: entry_id,
+                    source_offset,
+                    destination_offset: slot_base + destination_offset,
+                    size_bytes,
+                });
+                cursor = destination_offset + size_bytes;
+            }
+            if cursor < segment_bytes {
+                batch
+                    .zero_tails
+                    .push((slot_base + cursor, segment_bytes - cursor));
+            }
             slot.write_source_pointer(0, position, device_pointer);
         }
         let retired = guard.take_retired_pageable();

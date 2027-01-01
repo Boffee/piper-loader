@@ -4,7 +4,7 @@ use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -194,7 +194,6 @@ impl PlatformAsyncReader {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_operations<F: Borrow<OpenedShardFile>>(
         &mut self,
         files: &[F],
@@ -202,7 +201,6 @@ impl PlatformAsyncReader {
         operations: &[ReadOperation],
         spans: &[ReadSpan],
         destination: &mut [u8],
-        cancel: Option<&AtomicBool>,
     ) -> Result<AsyncBatchOutcome> {
         if self.poisoned || self.buffer.is_none() || self.overlapped.is_none() {
             return Ok(AsyncBatchOutcome::FallbackAll);
@@ -242,9 +240,6 @@ impl PlatformAsyncReader {
 
         let mut entries = [OVERLAPPED_ENTRY::default(); 32];
         while next_submit < eligible.len() || *guard.in_flight > 0 {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return Err(LoaderError::State("transfer cancelled".into()));
-            }
             while next_submit < eligible.len() && *guard.in_flight < queue_depth {
                 let operation_index = eligible[next_submit];
                 let operation = operations[operation_index];

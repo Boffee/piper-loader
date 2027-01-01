@@ -245,13 +245,6 @@ impl ChunkArena {
         self.growth_epoch
     }
 
-    pub(super) fn can_allocate_bounce(&self) -> bool {
-        self.max_bytes > 0
-            && self
-                .growth_ceiling
-                .is_none_or(|ceiling| self.reserved_bytes < ceiling)
-    }
-
     /// Record a failed pinned chunk allocation of `failed_capacity` bytes started at
     /// `(epoch, reserved_at_attempt)`.
     ///

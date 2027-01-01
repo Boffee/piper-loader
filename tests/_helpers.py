@@ -71,8 +71,6 @@ def make_fake_host(
     max_pinned_bytes: int = 32 * 1024 * 1024,
     max_pageable_bytes: int = 32 * 1024 * 1024,
     chunk_bytes: int = 64 * 1024,
-    num_io_buffers: int = 2,
-    io_buffer_bytes: int = 64 * 1024,
 ) -> tuple[GpuRuntime, HostStore]:
     """Create a deterministic CPU `FakeGpuRuntime` + `HostStore` stack."""
     rt = GpuRuntime.create_fake()
@@ -81,8 +79,6 @@ def make_fake_host(
         max_pinned_bytes=max_pinned_bytes,
         max_pageable_bytes=max_pageable_bytes,
         chunk_bytes=chunk_bytes,
-        num_io_buffers=num_io_buffers,
-        io_buffer_bytes=io_buffer_bytes,
     )
     return rt, host
 

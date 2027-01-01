@@ -343,9 +343,7 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
     #    RAM holds ONLY 3 blocks (12 KiB < 20 KiB model!). Cooling resident blocks on load lets
     #    the 3 offloaded blocks evict them on Step 1 -> 0 disk reads on Steps 2..5!
     rt = GpuRuntime.create_fake()
-    store_tight = HostStore(
-        rt, max_pinned_bytes=3 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
-    )
+    store_tight = HostStore(rt, max_pinned_bytes=3 * 4096, max_pageable_bytes=0, chunk_bytes=4096)
     with torch.device("meta"):
         shell = nn.Module()
         shell.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
@@ -368,9 +366,7 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
     loader.close()
 
     # 2. Plentiful RAM: cooled resident weights stay warm -> unload + reload hits RAM with 0 disk reads.
-    store_big = HostStore(
-        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
-    )
+    store_big = HostStore(rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096)
     with torch.device("meta"):
         shell2 = nn.Module()
         shell2.blocks = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(5)])
@@ -386,9 +382,7 @@ def test_model_loader_exclusive_cooling_tight_and_plentiful_ram(tmp_path: Path) 
 def test_model_loader_auto_pinned_reserve_tables_and_all_vram_skip(tmp_path: Path) -> None:
     """Auto pinned pre-growth skips RowStore-only offload_tables and all-VRAM models."""
     rt = GpuRuntime.create_fake()
-    store_tbl = HostStore(
-        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
-    )
+    store_tbl = HostStore(rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096)
     save_file({"weight": torch.randn(16, 32)}, tmp_path / "emb.safetensors")
     emb_idx = SafetensorsIndex.open(tmp_path / "emb.safetensors")
     with torch.device("meta"):
@@ -399,9 +393,7 @@ def test_model_loader_auto_pinned_reserve_tables_and_all_vram_skip(tmp_path: Pat
     tbl_loader.close()
 
     # All-VRAM blocks (`max_vram_bytes=None`): only the transferred weights use chunks (no extra reserve).
-    store_all = HostStore(
-        rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096, io_buffer_bytes=4096
-    )
+    store_all = HostStore(rt, max_pinned_bytes=16 * 4096, max_pageable_bytes=0, chunk_bytes=4096)
     save_file({"blocks.0.weight": torch.randn(32, 32)}, tmp_path / "one.safetensors")
     one_idx = SafetensorsIndex.open(tmp_path / "one.safetensors")
     with torch.device("meta"):
@@ -433,7 +425,6 @@ def test_model_loader_model_switch_unload_cools_into_pageable_and_admits_model_b
         max_pinned_bytes=4 * 4096,
         max_pageable_bytes=4 * 4096,
         chunk_bytes=4096,
-        io_buffer_bytes=4096,
     )
     with torch.device("meta"):
         mod_a = nn.Module()

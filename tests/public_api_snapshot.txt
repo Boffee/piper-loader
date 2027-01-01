@@ -66,15 +66,14 @@ class GpuRuntime:
   def synchronize_device(self, device_id: int) -> None
   property backend -> str
 class HostStore:
-  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 268435456, num_io_buffers: int = 4, io_buffer_bytes: int = 4194304, direct_io: bool = True) -> None
+  def __init__(self, runtime: GpuRuntime | None = None, *, max_pinned_bytes: int | None = None, max_pageable_bytes: int | None = None, chunk_bytes: int = 268435456, direct_io: bool = True) -> None
   def clear_idle(self) -> None
   def set_budgets(self, max_pinned_bytes: int, max_pageable_bytes: int) -> None
   property stats -> HostStoreStats
 class HostStoreStats:
-  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, state_used_bytes: int, io_buffer_reserved_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, num_state_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
+  def __init__(self, pinned_used_bytes: int, pinned_reserved_bytes: int, pageable_used_bytes: int, pageable_reserved_bytes: int, state_used_bytes: int, max_pinned_bytes: int, max_pageable_bytes: int, num_pinned_entries: int, num_pageable_entries: int, num_state_entries: int, pinned_hits: int, pageable_hits: int, disk_reads: int, promotions: int, demotions: int) -> None
   field demotions: int
   field disk_reads: int
-  field io_buffer_reserved_bytes: int
   field max_pageable_bytes: int
   field max_pinned_bytes: int
   field num_pageable_entries: int

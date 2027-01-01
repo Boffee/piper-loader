@@ -1,6 +1,6 @@
 use std::borrow::Borrow;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use io_uring::{IoUring, opcode, squeue, types};
 
@@ -175,7 +175,6 @@ impl PlatformAsyncReader {
         Self::try_new_inner(None, slot_bytes, queue_depth, min_complete)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_operations<F: Borrow<OpenedShardFile>>(
         &mut self,
         files: &[F],
@@ -183,7 +182,6 @@ impl PlatformAsyncReader {
         operations: &[ReadOperation],
         spans: &[ReadSpan],
         destination: &mut [u8],
-        cancel: Option<&AtomicBool>,
     ) -> Result<AsyncBatchOutcome> {
         if self.poisoned || self.buffer.is_none() {
             return Ok(AsyncBatchOutcome::FallbackAll);
@@ -214,10 +212,6 @@ impl PlatformAsyncReader {
         };
 
         while completed < eligible.len() {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                // `RingDrainGuard::drop` drains all already-in-flight SQEs before returning.
-                return Err(LoaderError::State("transfer cancelled".into()));
-            }
             {
                 let mut submission_queue = guard.ring.submission();
                 while next_submit < eligible.len()

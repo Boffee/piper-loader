@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 
-from ._packing import ParameterTarget, set_targets
-from ._quantized import RegisteredQuantized, allocate_quantized_buffers
+from ._packing import FIELD_ALIGNMENT, ParameterTarget, align_up, set_targets
+from ._quantized import RegisteredQuantized, allocate_quantized_buffers, build_quantized_active
 from ._staging import EntryGuard
 
 
@@ -37,6 +38,7 @@ class BlockSpec:
     weights: tuple[BoundWeight, ...]
     flat_entry_ids: tuple[int, ...]
     vram_bytes: int
+    streaming_vram_bytes: int
 
 
 @dataclass
@@ -45,6 +47,8 @@ class BlockBuffer:
     raw_pointers: tuple[int, ...]
     base_active_tensors: list[torch.Tensor | None]
     active_tensors: list[torch.Tensor]
+    raw_slab: torch.Tensor | None = None
+    raw_spans: tuple[tuple[int, int], ...] = ()
     resident: tuple[int, int] | None = None
     in_use: bool = False
     last_use: int = 0
@@ -83,14 +87,86 @@ def allocate_base_weight(
     return (buffer,), buffer
 
 
+def compute_block_slab_bytes(weights: Sequence[BoundWeight]) -> int:
+    """Return the 64B-aligned contiguous raw staging slab byte size for `weights`."""
+    cursor = 0
+    for weight in weights:
+        if weight.quantized is not None:
+            for shape, dtype in zip(
+                weight.quantized.slot_shapes, weight.quantized.slot_dtypes, strict=True
+            ):
+                nbytes = math.prod(shape) * dtype.itemsize
+                if nbytes > 0:
+                    cursor = align_up(cursor + nbytes, FIELD_ALIGNMENT)
+        elif not weight.is_meta:
+            nbytes = math.prod(weight.shape) * weight.dtype.itemsize
+            if nbytes > 0:
+                cursor = align_up(cursor + nbytes, FIELD_ALIGNMENT)
+    return cursor
+
+
+def compute_block_streaming_vram_bytes(weights: Sequence[BoundWeight]) -> int:
+    """Return exact streaming buffer VRAM bytes: 64B-aligned `raw_slab` + separate transcode active targets."""
+    extra_active_bytes = 0
+    for weight in weights:
+        if weight.quantized is not None:
+            raw_bytes = sum(
+                math.prod(shape) * dtype.itemsize
+                for shape, dtype in zip(
+                    weight.quantized.slot_shapes, weight.quantized.slot_dtypes, strict=True
+                )
+            )
+            extra_active_bytes += max(0, weight.vram_bytes - raw_bytes)
+    return compute_block_slab_bytes(weights) + extra_active_bytes
+
+
 def allocate_stream_buffer(block: BlockSpec, device: torch.device) -> BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     raw_pointers: list[int] = []
+    raw_spans: list[tuple[int, int]] = []
     base_active_tensors: list[torch.Tensor | None] = []
     active_tensors: list[torch.Tensor] = []
+    total_slab_bytes = compute_block_slab_bytes(block.weights)
     with torch.inference_mode(False):
+        allocate = torch.zeros if device.type == "cpu" else torch.empty
+        raw_slab = (
+            allocate((total_slab_bytes,), dtype=torch.uint8, device=device)
+            if total_slab_bytes > 0
+            else None
+        )
+        cursor = 0
+
+        def _view_from_slab(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            nonlocal cursor
+            nbytes = math.prod(shape) * dtype.itemsize
+            if nbytes == 0:
+                raw_spans.append((cursor, 0))
+                return torch.empty(shape, dtype=dtype, device=device)
+            assert raw_slab is not None
+            offset = cursor
+            cursor = align_up(offset + nbytes, FIELD_ALIGNMENT)
+            raw_spans.append((offset, nbytes))
+            return raw_slab[offset : offset + nbytes].view(dtype).reshape(shape)
+
         for weight in block.weights:
-            raws, active = allocate_base_weight(weight, device)
+            if weight.quantized is not None:
+                raw_map = {
+                    name: _view_from_slab(shape, dtype)
+                    for name, shape, dtype in zip(
+                        weight.quantized.slot_names,
+                        weight.quantized.slot_shapes,
+                        weight.quantized.slot_dtypes,
+                        strict=True,
+                    )
+                }
+                raws = tuple(raw_map[name] for name in weight.quantized.slot_names)
+                active = build_quantized_active(weight.quantized, raw_map, device)
+            elif weight.is_meta:
+                raws = ()
+                active = torch.empty(weight.shape, dtype=weight.dtype, device="meta")
+            else:
+                view = _view_from_slab(weight.shape, weight.dtype)
+                raws, active = (view,), view
             raw_by_weight.append(raws)
             raw_pointers.extend(int(tensor.data_ptr()) for tensor in raws)
             base_active_tensors.append(active)
@@ -106,6 +182,8 @@ def allocate_stream_buffer(block: BlockSpec, device: torch.device) -> BlockBuffe
         raw_pointers=tuple(raw_pointers),
         base_active_tensors=base_active_tensors,
         active_tensors=active_tensors,
+        raw_slab=raw_slab,
+        raw_spans=tuple(raw_spans),
         ready_event=ready_event,
         reader_event=reader_event,
     )

@@ -15,6 +15,7 @@ from ._block_layout import (
     BoundWeight,
     allocate_base_weight,
     build_placeholder_meta,
+    compute_block_streaming_vram_bytes,
     install_buffer,
     record_ticket,
     restore_block_meta,
@@ -72,7 +73,8 @@ def _compute_streaming_bytes(blocks: Sequence[BlockSpec], buffers_per_layout: in
     for block in blocks:
         by_layout.setdefault(block.layout_key, []).append(block)
     return sum(
-        min(buffers_per_layout, len(group)) * group[0].vram_bytes for group in by_layout.values()
+        min(buffers_per_layout, len(group)) * group[0].streaming_vram_bytes
+        for group in by_layout.values()
     )
 
 
@@ -209,6 +211,7 @@ def _build_block(block_id: int, module: nn.Module, weights: Sequence[BoundWeight
         weights=tuple(weights),
         flat_entry_ids=tuple(entry_id for weight in weights for entry_id in weight.entry_ids),
         vram_bytes=sum(weight.vram_bytes for weight in weights),
+        streaming_vram_bytes=compute_block_streaming_vram_bytes(weights),
     )
 
 
@@ -300,7 +303,10 @@ class BlockLoader:
 
     @property
     def min_vram_bytes(self) -> int:
-        return self.compute_vram_bytes(0)
+        return min(
+            self.compute_vram_bytes(num_resident)
+            for num_resident in range(len(self._offload_blocks) + 1)
+        )
 
     @property
     def vram_bytes(self) -> int:
@@ -533,9 +539,7 @@ class BlockLoader:
     def drain(self) -> None:
         if self._closed or not self._has_gpu_state():
             return
-        run_best_effort(
-            (self.streamer.clear_host_prefetches, self.streamer.drain_mailbox, self._drain_streams)
-        )
+        run_best_effort((self.streamer.drain_mailbox, self._drain_streams))
 
     def collect_all_entry_ids(self) -> list[int]:
         entry_ids: list[int] = []

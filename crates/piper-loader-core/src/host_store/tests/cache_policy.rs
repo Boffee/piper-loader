@@ -25,8 +25,6 @@ fn pinned_demotes_to_pageable_and_promotes_back_without_disk_reread() {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 8192,
             chunk_bytes: 4096,
-            num_io_buffers: 2,
-            io_buffer_bytes: 4096,
             direct_io: true,
         },
     )
@@ -103,8 +101,6 @@ fn pageable_promotion_under_full_pageable_never_evicts_itself() {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 4096,
             chunk_bytes: 4096,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -147,8 +143,6 @@ fn alloc_with_eviction_trims_empty_slabs_for_oversized_weight() {
             max_pinned_bytes: 8192,
             max_pageable_bytes: 0,
             chunk_bytes: 4096,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -190,8 +184,6 @@ fn pageable_promotion_is_deferred_while_active_reader_holds_pin() {
             max_pinned_bytes: 4096,
             max_pageable_bytes: 4096,
             chunk_bytes: 4096,
-            num_io_buffers: 1,
-            io_buffer_bytes: 4096,
             direct_io: false,
         },
     )
@@ -244,8 +236,6 @@ fn cyclic_dense_loop_exceeding_pinned_has_zero_pinned_pageable_thrashing() {
             max_pinned_bytes: 3 * SZ,
             max_pageable_bytes: 3 * SZ,
             chunk_bytes: 3 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -308,8 +298,6 @@ fn cyclic_dense_loop_exceeding_total_ram_has_zero_disk_thrashing_across_decays()
                 max_pinned_bytes: 3 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: 3 * SZ,
-                num_io_buffers: 2,
-                io_buffer_bytes: SZ,
                 direct_io: false,
             },
         )
@@ -363,8 +351,6 @@ fn hot_moe_expert_climbs_and_promotes_and_periodic_decay_ages_out_stale_weights(
             max_pinned_bytes: 2 * SZ,
             max_pageable_bytes: 2 * SZ,
             chunk_bytes: 2 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -439,8 +425,6 @@ fn cool_entries_enables_step1_eviction_model_switch_and_pageable_lru_demotion() 
             max_pinned_bytes: 2 * SZ,
             max_pageable_bytes: 2 * SZ,
             chunk_bytes: 2 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -515,8 +499,6 @@ fn fragmented_slab_eviction_does_not_destroy_cold_entries_when_contiguous_fit_im
             max_pinned_bytes: 4 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: 4 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -593,8 +575,6 @@ fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew
             max_pinned_bytes: 4 * SZ,
             max_pageable_bytes: 4 * SZ,
             chunk_bytes: 4 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -610,7 +590,7 @@ fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew
     let owner = store.allocate_tier_group_id();
     store.set_tier_groups(owner, entries.iter().map(|&id| vec![id]).collect());
     // Pre-reserve pinned chunks so `read_cpu_ranges` (MailboxStager path) admits into pinned too.
-    store.reserve_pinned_for(&entries);
+    store.reserve_pinned_for(&entries, true);
 
     let mut dst = vec![0u8; SZ];
     // Step 1 via `read_cpu_ranges` (MailboxStager worker path) fills tiers in strided order.
@@ -705,8 +685,6 @@ fn strided_tier_groups_handle_multi_owner_atomic_groups_state_and_mixed_sizes() 
                 max_pinned_bytes: 6 * SZ,
                 max_pageable_bytes: 0,
                 chunk_bytes: 6 * SZ,
-                num_io_buffers: 2,
-                io_buffer_bytes: 2 * SZ,
                 direct_io: false,
             },
         )
@@ -809,8 +787,6 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
             max_pinned_bytes: 2 * SZ,
             max_pageable_bytes: 0,
             chunk_bytes: 2 * SZ,
-            num_io_buffers: 2,
-            io_buffer_bytes: SZ,
             direct_io: false,
         },
     )
@@ -900,7 +876,7 @@ fn strided_tier_groups_edge_cases_duplicates_zero_budgets_cooled_and_pinned_fail
     store.set_budgets(4 * SZ, 2 * SZ).unwrap();
     store.set_tier_groups(owner, vec![vec![e0], vec![e1], vec![e2], vec![e3]]);
     gpu.set_fail_host_register(true);
-    store.reserve_pinned_for(&[e0, e1, e2, e3]);
+    store.reserve_pinned_for(&[e0, e1, e2, e3], true);
     gpu.set_fail_host_register(false);
     // Effective pinned ceiling is now 0 -> 2 entries stride into Pageable, 2 stay on Disk.
     for id in [e0, e1, e2, e3] {

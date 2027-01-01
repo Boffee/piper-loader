@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 
 use self::chunk_arena::{ChunkArena, ChunkSpan};
 use super::entry::InitialTier;
-use super::io_ring::TicketLease;
+use super::transfer_guard::TicketLease;
 use super::{EntryId, HostStoreConfig, HostStoreStats, RegisteredEntry};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{PinnedHostRegion, StreamHandle};
@@ -88,14 +88,6 @@ pub(super) enum CacheStep<T> {
 pub(super) enum RamTier {
     Pinned,
     Pageable,
-}
-
-/// Raw host pointer returned by a `RamCache` lookup before pairing with an
-/// `EntryReadLease` inside the same lock acquisition.
-#[derive(Clone, Copy)]
-pub(super) enum CachedHitPointer {
-    Pinned(*const u8),
-    Pageable(*const u8),
 }
 
 /// Lookup result for GPU-API-free `MailboxStager` worker reads.
@@ -363,9 +355,12 @@ impl RamCache {
         }
     }
 
-    pub(super) fn pinned_growth_state(&self) -> (bool, u64, usize) {
+    pub(super) fn pinned_effective_max_bytes(&self) -> usize {
+        self.pinned.arena.effective_max_bytes()
+    }
+
+    pub(super) fn pinned_growth_state(&self) -> (u64, usize) {
         (
-            self.pinned.arena.can_allocate_bounce(),
             self.pinned.arena.growth_epoch(),
             self.pinned.arena.reserved_bytes(),
         )
@@ -548,14 +543,13 @@ impl RamCache {
         Ok(())
     }
 
-    pub(super) fn stats(&self, io_buffer_reserved_bytes: usize) -> HostStoreStats {
+    pub(super) fn stats(&self) -> HostStoreStats {
         HostStoreStats {
             pinned_used_bytes: self.pinned.arena.used_bytes(),
             pinned_reserved_bytes: self.pinned.arena.reserved_bytes(),
             pageable_used_bytes: self.pageable.arena.used_bytes(),
             pageable_reserved_bytes: self.pageable.arena.reserved_bytes(),
             state_used_bytes: self.state_used_bytes,
-            io_buffer_reserved_bytes,
             max_pinned_bytes: self.pinned.arena.max_bytes(),
             max_pageable_bytes: self.pageable.arena.max_bytes(),
             num_pinned_entries: self.pinned.num_live,

@@ -106,6 +106,22 @@ def register_quantized(store: HostStore, spec: QuantizedWeightSpec) -> Registere
     )
 
 
+def build_quantized_active(
+    registered: RegisteredQuantized,
+    raw_buffers: Mapping[str, torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor:
+    """Reconstruct the active quantized wrapper (or allocate its transcode target) from `raw_buffers`."""
+    with torch.inference_mode(False):
+        wrapper = registered.spec.weight_type.from_storage(
+            raw_buffers, dict(registered.spec.metadata)
+        )
+        target_type = registered.spec.resolved_active_type
+        if target_type is not type(wrapper):
+            return wrapper.empty_active(target_type, device=device)
+        return wrapper
+
+
 def allocate_quantized_buffers(
     registered: RegisteredQuantized,
     device: torch.device,
@@ -126,13 +142,7 @@ def allocate_quantized_buffers(
                 strict=True,
             )
         }
-        wrapper = registered.spec.weight_type.from_storage(
-            raw_buffers, dict(registered.spec.metadata)
-        )
-        target_type = registered.spec.resolved_active_type
-        if target_type is not type(wrapper):
-            return raw_buffers, wrapper.empty_active(target_type, device=device)
-        return raw_buffers, wrapper
+        return raw_buffers, build_quantized_active(registered, raw_buffers, device)
 
 
 def validate_cpu_slots_if_required(store: HostStore, registered: RegisteredQuantized) -> None:
