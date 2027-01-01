@@ -43,11 +43,11 @@ fn disabled_single_slot_budget_and_scan_resistance() {
     one.insert(8, &row_data(8, 16));
     assert!(!one.get_copy(7, &mut buf) && one.get_copy(8, &mut buf));
 
-    // 12 slots -> small=3 (25%), main=9 (75%).
-    let twelve_budget = estimated_total_bytes(12, 32).unwrap();
-    let mut cache = S3FifoRowCache::try_new(32, twelve_budget, usize::MAX).unwrap();
-    assert_eq!(cache.stats().max_cached_rows, 12);
-    assert_eq!((cache.small_capacity, cache.main_capacity), (3, 9));
+    // 20 slots -> small=2 (10%), main=18 (90%).
+    let twenty_budget = estimated_total_bytes(20, 32).unwrap();
+    let mut cache = S3FifoRowCache::try_new(32, twenty_budget, usize::MAX).unwrap();
+    assert_eq!(cache.stats().max_cached_rows, 20);
+    assert_eq!((cache.small_capacity, cache.main_capacity), (2, 18));
 
     let mut b32 = [0u8; 32];
     // Warmup under cold scan must keep small <= small_capacity (never bloat small to capacity).
@@ -57,12 +57,12 @@ fn disabled_single_slot_budget_and_scan_resistance() {
         assert!(st.small.len() <= cache.small_capacity);
         assert!(st.main.len() <= cache.main_capacity);
     }
-    assert_eq!(cache.storage.as_ref().unwrap().small.len(), 3);
+    assert_eq!(cache.storage.as_ref().unwrap().small.len(), 2);
     assert_eq!(cache.storage.as_ref().unwrap().main.len(), 0);
 
-    // Promote 8 hot keys into Main via 2nd hits inside Small, then verify all 8 survive
-    // an arbitrary 200-key one-hit cold scan.
-    for k in 200..208u64 {
+    // Promote 16 hot keys into Main via 2nd hits inside Small, then verify all 16 survive
+    // an arbitrary 200-key one-hit cold scan (using >80% of cache for scan-protected hot keys).
+    for k in 200..216u64 {
         cache.insert(k, &row_data(k, 32));
         assert!(cache.get_copy(k, &mut b32));
     }
@@ -73,26 +73,76 @@ fn disabled_single_slot_budget_and_scan_resistance() {
         assert!(st.small.len() <= cache.small_capacity);
         assert!(st.main.len() <= cache.main_capacity);
     }
-    for k in 200..208u64 {
+    for k in 200..216u64 {
         assert!(
             cache.get_copy(k, &mut b32),
             "hot key {k} evicted by cold scan"
         );
         assert_eq!(b32, row_data(k, 32).as_slice());
     }
-    assert_eq!(cache.stats().num_cached_rows, 11);
+    assert_eq!(cache.stats().num_cached_rows, 18);
+}
+
+#[test]
+fn exact_ram_budget_bounds_and_ghost_edge_cases() {
+    // Overflow-safe `usize::MAX` inputs and zero-ghost full-table / single-slot configurations.
+    assert!(
+        !S3FifoRowCache::try_new(usize::MAX, usize::MAX, usize::MAX)
+            .unwrap()
+            .is_enabled()
+    );
+    let clamped = S3FifoRowCache::try_new(128, 64 * 1024, 5).unwrap();
+    assert_eq!((clamped.small_capacity, clamped.main_capacity), (0, 5));
+    assert!(clamped.storage.as_ref().unwrap().ghost.is_empty());
+    let one =
+        S3FifoRowCache::try_new(16, estimated_total_bytes(1, 16).unwrap(), usize::MAX).unwrap();
+    assert_eq!((one.small_capacity, one.main_capacity), (0, 1));
+    assert!(one.storage.as_ref().unwrap().ghost.is_empty());
+
+    // Exact RAM budget bound across small capacities and tiny rows (including 2-step decrement
+    // boundaries such as row_bytes=1, max_bytes=75).
+    for row_bytes in [1usize, 16, 128] {
+        for expected_cap in 0usize..=64 {
+            let max_bytes = estimated_total_bytes(expected_cap + 1, row_bytes).unwrap() - 1;
+            let exact = S3FifoRowCache::try_new(row_bytes, max_bytes, usize::MAX).unwrap();
+            assert_eq!(
+                exact.stats().max_cached_rows,
+                expected_cap,
+                "row_bytes={row_bytes}, max_bytes={max_bytes}"
+            );
+            assert!(estimated_total_bytes(expected_cap, row_bytes).unwrap() <= max_bytes);
+        }
+    }
+
+    // Two-slot cache (`small=1, main=1, ghost=4`): Ghost promotes an evicted Small key into Main
+    // and consumes its fingerprint on revisit.
+    let mut buf = [0u8; 16];
+    let two_budget = estimated_total_bytes(2, 16).unwrap();
+    let mut two = S3FifoRowCache::try_new(16, two_budget, usize::MAX).unwrap();
+    assert_eq!((two.small_capacity, two.main_capacity), (1, 1));
+    assert_eq!(two.storage.as_ref().unwrap().ghost.len(), GHOST_WAYS);
+    two.insert(10, &row_data(10, 16));
+    two.insert(11, &row_data(11, 16)); // evicts key 10 from Small -> Ghost
+    assert!(!two.get_copy(10, &mut buf) && two.get_copy(11, &mut buf));
+    two.insert(10, &row_data(10, 16)); // Ghost hit -> promoted directly into Main
+    assert_eq!(two.stats().num_cached_rows, 2);
+    assert!(two.storage.as_ref().unwrap().ghost.iter().all(|&f| f == 0));
+    assert!(two.get_copy(10, &mut buf) && buf == row_data(10, 16).as_slice());
+    assert!(two.get_copy(11, &mut buf) && buf == row_data(11, 16).as_slice());
 }
 
 #[test]
 fn cyclic_working_set_above_small_populates_main_via_ghost() {
-    // 100 slots -> small=25, main=75. A cyclic working set larger than Small (60 rows, and
-    // 90 rows) must promote into Main via the Ghost queue rather than thrashing at 0% hits
-    // while 75% of RAM sits empty.
-    for &(working_set, passes, min_final_pass_hits) in &[(60u64, 4, 58u64), (90u64, 5, 85u64)] {
+    // 100 slots -> small=10 (10%), main=90 (90%). Cyclic working sets larger than Small (20, 60,
+    // and 90 rows) must promote into Main via the Ghost queue rather than thrashing at 0% hits
+    // while 90% of RAM sits empty.
+    for &(working_set, passes, min_final_pass_hits) in
+        &[(20u64, 4, 20u64), (60u64, 4, 58u64), (90u64, 7, 88u64)]
+    {
         let budget = estimated_total_bytes(100, 32).unwrap();
         let mut cache = S3FifoRowCache::try_new(32, budget, usize::MAX).unwrap();
         assert_eq!(cache.stats().max_cached_rows, 100);
-        assert_eq!((cache.small_capacity, cache.main_capacity), (25, 75));
+        assert_eq!((cache.small_capacity, cache.main_capacity), (10, 90));
 
         let mut buf = [0u8; 32];
         let mut final_pass_hits = 0u64;
@@ -121,6 +171,27 @@ fn cyclic_working_set_above_small_populates_main_via_ghost() {
             cache.stats().num_cached_rows
         );
     }
+
+    // Regression: an adversarial hash seed that clusters 5-10 keys into several 4-way ghost sets
+    // must still break out and converge to full hits instead of locking in a cyclic FIFO loop.
+    let budget = estimated_total_bytes(100, 32).unwrap();
+    let mut cache = S3FifoRowCache::try_new(32, budget, usize::MAX).unwrap();
+    cache.hash_seed = 0x36b9_7277_4606_6927;
+    let mut buf = [0u8; 32];
+    let mut last_pass_hits = 0u64;
+    for _ in 0..7 {
+        let hits_before = cache.stats().hits;
+        for k in 0..90u64 {
+            if cache.get_copy(k, &mut buf) {
+                assert_eq!(buf, row_data(k, 32).as_slice());
+            } else {
+                cache.insert(k, &row_data(k, 32));
+            }
+        }
+        last_pass_hits = cache.stats().hits - hits_before;
+    }
+    assert_eq!(last_pass_hits, 90);
+    assert_eq!(cache.stats().num_cached_rows, 90);
 }
 
 #[test]
@@ -135,7 +206,15 @@ fn flat_bucket_table_backward_shift_stress_parity() {
         let budget = estimated_total_bytes(target_cap, 16).unwrap();
         let mut cache = S3FifoRowCache::try_new(16, budget, usize::MAX).unwrap();
         assert_eq!(cache.stats().max_cached_rows, target_cap);
-        let init_buckets_cap = cache.storage.as_ref().unwrap().buckets.capacity();
+        let init_caps = {
+            let st = cache.storage.as_ref().unwrap();
+            (
+                st.buckets.capacity(),
+                st.ghost.capacity(),
+                st.small.capacity(),
+                st.main.capacity(),
+            )
+        };
         let mut ref_data: HashMap<u64, Vec<u8>> = HashMap::new();
         let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (target_cap as u64);
         let mut buf = [0u8; 16];
@@ -152,9 +231,26 @@ fn flat_bucket_table_backward_shift_stress_parity() {
                 ref_data.insert(key, row);
             }
         }
-        // Verify zero post-init bucket reallocation and exact live-entry consistency.
+        // Verify zero post-init reallocations and exact live-entry / queue / ghost invariants.
         let st = cache.storage.as_ref().unwrap();
-        assert_eq!(st.buckets.capacity(), init_buckets_cap);
+        assert_eq!(
+            (
+                st.buckets.capacity(),
+                st.ghost.capacity(),
+                st.small.capacity(),
+                st.main.capacity(),
+            ),
+            init_caps
+        );
+        assert!(st.small.len() <= cache.small_capacity);
+        assert!(st.main.len() <= cache.main_capacity);
+        let (ghost_sets, ghost_remainder) = st.ghost.as_chunks::<GHOST_WAYS>();
+        assert!(ghost_remainder.is_empty());
+        for set in ghost_sets {
+            // Non-zero fingerprints are always packed left before trailing zero sentinels.
+            let first_zero = set.iter().position(|&f| f == 0).unwrap_or(GHOST_WAYS);
+            assert!(set[first_zero..].iter().all(|&f| f == 0));
+        }
         let occupied = st.buckets.iter().filter(|&&s| s != EMPTY_SLOT).count();
         assert_eq!(occupied, cache.stats().num_cached_rows);
         assert_eq!(st.small.len() + st.main.len(), occupied);
@@ -224,6 +320,7 @@ fn large_row_cache_allocation_and_reload_stay_demand_zero_fast() {
     let mut cache = S3FifoRowCache::try_new(ROW_BYTES, BUDGET, usize::MAX).unwrap();
     let init_elapsed = t0.elapsed();
     assert!(cache.stats().max_cached_rows > 450_000);
+    assert!(cache.storage.as_ref().unwrap().ghost.len() > 400_000);
 
     let mut buf = [0u8; ROW_BYTES];
     for key in 0..8u64 {

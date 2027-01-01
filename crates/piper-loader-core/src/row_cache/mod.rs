@@ -15,9 +15,10 @@ const EMPTY_SLOT: u32 = 0;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 const GHOST_WAYS: usize = 4;
 const GHOST_HASH_SALT: u64 = 0x517c_c1b7_2722_0a95;
-/// Lower bound on fixed per-row metadata bytes:
-/// `keys(8) + frequencies(1) + queue(4) + buckets(>=6) + ghost(>=3)`.
-const MIN_METADATA_BYTES_PER_ROW: usize = 22;
+/// 10× lower bound on per-row metadata bytes (`22.6 B/row`): for `c >= 10`,
+/// `keys(8) + frequencies(1) + queue(4) + buckets(>=6) + ghost(>=3.6)`; for `1 <= c < 10`,
+/// the fixed `+16 B` queue headroom and `buckets >= 4` keep total metadata strictly `> 22.6c`.
+const MIN_METADATA_BYTES_X10: u128 = 226;
 
 /// Observable statistics for [`S3FifoRowCache`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -47,12 +48,13 @@ const fn probe_distance(home: usize, position: usize, length: usize) -> usize {
     }
 }
 
-/// 25% Small / 75% Main split for high RAM density on small rows.
+/// 10% Small / 90% Main S3-FIFO split (paired with Ghost FIFO so recurring working sets above
+/// Small promote into Main while one-hit cold scans stay bounded to 10% of cache).
 const fn split_capacities(capacity: usize) -> (usize, usize) {
     if capacity < 2 {
         (0, capacity)
     } else {
-        let small = if capacity / 4 > 0 { capacity / 4 } else { 1 };
+        let small = if capacity / 10 > 0 { capacity / 10 } else { 1 };
         (small, capacity - small)
     }
 }
@@ -73,11 +75,11 @@ fn compute_num_buckets(capacity: usize) -> Option<usize> {
 }
 
 /// 4-way set-associative Ghost FIFO capacity (in `u32` fingerprints, sized to `main_capacity`).
-const fn compute_num_ghost_slots(small_capacity: usize, main_capacity: usize) -> usize {
+const fn compute_num_ghost_slots(small_capacity: usize, main_capacity: usize) -> Option<usize> {
     if small_capacity == 0 || main_capacity == 0 {
-        0
+        Some(0)
     } else {
-        main_capacity.div_ceil(GHOST_WAYS) * GHOST_WAYS
+        main_capacity.div_ceil(GHOST_WAYS).checked_mul(GHOST_WAYS)
     }
 }
 
@@ -89,7 +91,7 @@ fn estimated_total_bytes(capacity: usize, row_bytes: usize) -> Option<usize> {
     }
     let buckets = compute_num_buckets(capacity)?;
     let (small_capacity, main_capacity) = split_capacities(capacity);
-    let ghost_slots = compute_num_ghost_slots(small_capacity, main_capacity);
+    let ghost_slots = compute_num_ghost_slots(small_capacity, main_capacity)?;
     let slab = capacity.checked_mul(row_bytes)?;
     let keys = capacity.checked_mul(std::mem::size_of::<u64>())?;
     let queues = capacity
@@ -167,7 +169,10 @@ impl RowCacheStorage {
         let slab_bytes = capacity
             .checked_mul(row_bytes)
             .ok_or_else(|| LoaderError::InvalidArgument("row cache slab size overflowed".into()))?;
-        let ghost_slots = compute_num_ghost_slots(small_capacity, main_capacity);
+        let ghost_slots =
+            compute_num_ghost_slots(small_capacity, main_capacity).ok_or_else(|| {
+                LoaderError::InvalidArgument("row cache ghost size overflowed".into())
+            })?;
         Ok(Self {
             slab: try_zeroed_vec(slab_bytes, "slab")?,
             keys: try_zeroed_vec(capacity, "keys")?,
@@ -197,7 +202,8 @@ impl RowCacheStorage {
     }
 
     #[inline]
-    fn insert_ghost(&mut self, key: u64, hash_seed: u64) {
+    fn insert_ghost(&mut self, key: u64, hash_seed: u64, evictions: u64) {
+        const { assert!(GHOST_WAYS >= 2) };
         let Some((base, fingerprint)) = self.ghost_location(key, hash_seed) else {
             return;
         };
@@ -208,7 +214,10 @@ impl RowCacheStorage {
         if let Some(empty) = set.iter_mut().find(|entry| **entry == 0) {
             *empty = fingerprint;
         } else {
-            set.copy_within(1..GHOST_WAYS, 0);
+            // Alternate full-set eviction between the oldest and second-oldest way via aperiodic
+            // popcount parity so overloaded 4-way sets cannot lock in a cyclic FIFO Belady loop.
+            let victim = ((fingerprint ^ evictions.count_ones()) & 1) as usize;
+            set.copy_within(victim + 1..GHOST_WAYS, victim);
             set[GHOST_WAYS - 1] = fingerprint;
         }
     }
@@ -329,7 +338,7 @@ impl RowCacheStorage {
         }
         let evicted_key = self.keys[s];
         self.remove_bucket(evicted_key, hash_seed);
-        self.insert_ghost(evicted_key, hash_seed);
+        self.insert_ghost(evicted_key, hash_seed, *evictions);
         *evictions += 1;
         slot
     }
@@ -353,14 +362,14 @@ impl RowCacheStorage {
 
 /// Strictly RAM-bounded, demand-zero `O(1)` S3-FIFO fixed-stride row cache.
 ///
-/// - **Small FIFO (25% of slots):** absorbs one-hit cold scans without touching Main while
-///   providing an in-RAM hit/promotion window for small quantized rows.
-/// - **Main FIFO (75% of slots):** retains multi-hit hot rows using 2-bit counters (`0..=3`).
+/// - **Small FIFO (10% of slots):** absorbs one-hit cold scans without touching Main while
+///   keeping scan pollution minimal.
+/// - **Main FIFO (90% of slots):** retains multi-hit hot rows using 2-bit counters (`0..=3`).
 /// - **Ghost FIFO (4-way set-associative `u32` fingerprints, sized to Main):** remembers keys
 ///   evicted from Small with `freq == 0` so recurring working sets larger than Small promote into
-///   Main on revisit instead of thrashing while Main sits empty (~3 B/row).
+///   Main on revisit instead of thrashing while Main sits empty (~3.6 B/row).
 /// - **Compact flat index (`Vec<u32>`):** open-addressing linear probing with backward-shift
-///   deletion (~6 B/row, zero tombstones, zero post-init allocations, ~22 B/row total overhead).
+///   deletion (~6 B/row, zero tombstones, zero post-init allocations, ~22.6 B/row total overhead).
 #[derive(Default)]
 pub struct S3FifoRowCache {
     row_bytes: usize,
@@ -387,10 +396,13 @@ impl S3FifoRowCache {
             });
         }
 
-        // `estimated_total_bytes(c, r) > c * (r + MIN_METADATA_BYTES_PER_ROW)` for all `c >= 1`,
-        // so this upper bound reaches the exact maximum capacity in <= 2 steps.
-        let per_row_lower_bound = row_bytes.saturating_add(MIN_METADATA_BYTES_PER_ROW);
-        let mut capacity = (max_bytes / per_row_lower_bound).min(capacity_limit);
+        // `10 * estimated_total_bytes(c, r) > c * (10 * r + MIN_METADATA_BYTES_X10)` for all
+        // `c >= 1`, so this upper bound reaches the exact maximum capacity in <= 2 steps.
+        let mut capacity = usize::try_from(
+            (max_bytes as u128 * 10) / (row_bytes as u128 * 10 + MIN_METADATA_BYTES_X10),
+        )
+        .unwrap_or(usize::MAX)
+        .min(capacity_limit);
         while capacity > 0
             && estimated_total_bytes(capacity, row_bytes).is_none_or(|b| b > max_bytes)
         {
