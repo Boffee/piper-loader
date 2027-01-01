@@ -4,6 +4,75 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### Added
+
+- **Background Disk-to-RAM Block Prefetching & Non-Blocking Eager Lookahead
+  (#148, #150):**
+  - Added a GPU-API-free background `Prefetcher` inside `HostStore` that reads
+    upcoming Disk-tier entries directly into pre-allocated 4 KiB-aligned
+    `RamCache` chunks in `<= 16 MiB` cancellable chunks, with per-owner
+    round-robin multi-GPU queues, foreground in-flight joining/queue stripping,
+    and RAII drain barriers across step-boundary mutations (Closes #146).
+  - Wired `offload_blocks` into `RamCache`'s strided `Pinned` / `Pageable` /
+    `Disk` tier planner with Rust-owned rolling prefetch capacity and per-entry
+    packing (`HostStore::prefetch_entries`), scanning ahead past VRAM-resident,
+    GPU-buffered, and RAM-cached blocks.
+  - Gated eager GPU `BlockBuffer` prefetch lookahead on atomic
+    `transfer_batch_to_gpu(..., pinned_only=True)` transfers with clean
+    pre-/post-copy TOCTOU rollback and buffered-hit self-eviction protection,
+    eliminating synchronous disk/NFS and pageable H2D stalls before yielding
+    the active block while preserving CUDA/HIP Graph capture paths (Closes #149).
+- **Compact Ghost FIFO in `S3FifoRowCache` (#144):**
+  - Added a zero-unsafe, O(1) 4-way set-associative Ghost FIFO (~3 B/row) and
+    shifted the Small/Main split to 10%/90% so recurring working sets larger
+    than Small promote straight into Main without thrashing, while omitting
+    Ghost metadata on full-table caches.
+
+### Changed
+
+- **Breaking (Decouple `StateCache` Host Slabs from `HostStore` — #140):**
+  - `StateCache.__init__` drops the `store: HostStore` parameter and accepts
+    optional `runtime`, `max_pinned_bytes`, and `max_pageable_bytes` directly,
+    exposing read-only `pinned_ram_bytes` and `pageable_ram_bytes` properties
+    backed by independent `HostStateMap` pinned and pageable slabs.
+  - Removed `state_used_bytes` and `num_state_entries` from `HostStoreStats`.
+- **Breaking (Remove Legacy `HostStore` IO Buffer Parameters — #139):**
+  - Removed `num_io_buffers` and `io_buffer_bytes` from `HostStore.__init__`
+    and `io_buffer_reserved_bytes` from `HostStoreStats`, deleting legacy
+    `HostPrefetch`, `IoBufferRing`, and `transfer_region_to_gpu`.
+- **Require `piper-kernels>=0.14.2,<0.15` & Lock-Free `HostMailbox` Fault
+  Trailer (#145):**
+  - Updated the `piper-kernels` dependency pin to `>=0.14.2,<0.15`, wired the
+    64-byte GPU→CPU `HostMailbox` fault trailer (`ring[off_fault]`) lock-free
+    across `MailboxStager` / `MailboxHandle`, and collapsed `MailboxStager`
+    locking to a single leaf mutex plus `OnceLock` cells.
+- **2-Ring NVMe/PCIe Pipelining & Unified Staging (#138, #139, #141, #143,
+  #147):**
+  - Collapsed `async_page_io` into a unified `direct_io` engine with a lazy
+    2-ring `io_uring` pool (`IORING_SETUP_COOP_TASKRUN`) and coalesce-first,
+    strictly disjoint 4 KiB read planning with smart gap bridging (Fixes #136,
+    #137).
+  - Unified `MailboxStager` weight targets into CSR `WeightSlabs`, packed
+    streaming `BlockBuffer` raw weights into a single 64B-aligned slab,
+    pipelined NVMe and PCIe across 2-ring `HostMailbox` offload paths, routed
+    eager `offload_blocks` through `HostStore.transfer_batch_to_gpu` (keeping a
+    single-ring `HostMailbox` strictly for captured graphs), and capped
+    `read_partial_admits` at 64 MiB per doorbell.
+
+### Fixed
+
+- **Eliminate `RamCache` Eviction & `S3FifoRowCache` Allocation Stalls (#145):**
+  - Fixed `RamCache` worker stalls under large pinned+pageable budgets (#142)
+    by reclaiming cooled non-target entries in `set_tier_groups`, adding O(1)
+    per-tier `frequency_bytes` gating and `Chunk::max_free_run` tracking, and
+    replacing per-victim chunk sorting with incremental `BTreeMap` interval
+    coalescing.
+  - Switched `S3FifoRowCache` backing arrays to fallible demand-zero
+    `alloc_zeroed` allocation to avoid multi-second single-threaded `memset`
+    stalls on large table caches and post-unload reloads.
+
 ## [0.2.6] - 2026-12-31
 
 ### Changed

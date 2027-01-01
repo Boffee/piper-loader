@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "piper-loader"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "piper-loader-core",
  "pyo3",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "piper-loader-core"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "io-uring",
  "libc",
