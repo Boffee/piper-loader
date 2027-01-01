@@ -100,6 +100,11 @@ pub(super) enum UnregisterStep {
     },
 }
 
+/// Maximum per-entry decaying 3-bit frequency counter (`0..=7`).
+pub(super) const MAX_FREQUENCY: u8 = 7;
+
+const FREQUENCY_TABLE_LEN: usize = (MAX_FREQUENCY as usize) + 1;
+
 struct CachedEntry {
     tier: RamTier,
     span: ChunkSpan,
@@ -107,10 +112,17 @@ struct CachedEntry {
     in_flight: Vec<TicketLease>,
     active_readers: u32,
     lru_generation: u64,
+    cached_frequency: u8,
 }
 
 impl CachedEntry {
-    fn new(tier: RamTier, span: ChunkSpan, nbytes: usize, lru_generation: u64) -> Self {
+    fn new(
+        tier: RamTier,
+        span: ChunkSpan,
+        nbytes: usize,
+        lru_generation: u64,
+        cached_frequency: u8,
+    ) -> Self {
         Self {
             tier,
             span,
@@ -118,6 +130,7 @@ impl CachedEntry {
             in_flight: Vec::new(),
             active_readers: 0,
             lru_generation,
+            cached_frequency,
         }
     }
 
@@ -177,6 +190,8 @@ struct TierCache {
     arena: ChunkArena,
     lru: VecDeque<(EntryId, u64)>,
     num_live: usize,
+    /// Exact allocated bytes of live cached entries per frequency `0..=MAX_FREQUENCY`.
+    frequency_bytes: [usize; FREQUENCY_TABLE_LEN],
     retired: Vec<ChunkRegion>,
 }
 
@@ -186,21 +201,38 @@ impl TierCache {
             arena: ChunkArena::new(pinned, max_bytes, aligned_chunk_bytes),
             lru: VecDeque::new(),
             num_live: 0,
+            frequency_bytes: [0; FREQUENCY_TABLE_LEN],
             retired: Vec::new(),
         }
     }
 
-    fn push_live(&mut self, id: EntryId, lru_generation: u64) {
+    fn push_live(&mut self, id: EntryId, lru_generation: u64, allocated_bytes: usize, freq: u8) {
         self.lru.push_back((id, lru_generation));
         self.num_live += 1;
+        self.frequency_bytes[freq as usize] += allocated_bytes;
     }
 
     fn touch(&mut self, id: EntryId, new_generation: u64) {
         self.lru.push_back((id, new_generation));
     }
 
-    fn remove_live(&mut self) {
+    fn remove_live(&mut self, allocated_bytes: usize, freq: u8) {
         self.num_live = self.num_live.saturating_sub(1);
+        self.frequency_bytes[freq as usize] =
+            self.frequency_bytes[freq as usize].saturating_sub(allocated_bytes);
+    }
+
+    fn move_frequency_bytes(&mut self, allocated_bytes: usize, old_freq: u8, new_freq: u8) {
+        if old_freq != new_freq {
+            self.frequency_bytes[old_freq as usize] =
+                self.frequency_bytes[old_freq as usize].saturating_sub(allocated_bytes);
+            self.frequency_bytes[new_freq as usize] += allocated_bytes;
+        }
+    }
+
+    #[inline]
+    fn sum_frequency_bytes_up_to(&self, max_freq: usize) -> usize {
+        self.frequency_bytes[..=max_freq].iter().sum()
     }
 
     fn needs_compact(&self) -> bool {
@@ -343,6 +375,7 @@ impl RamCache {
 
     pub(super) fn start_unregister(&mut self, id: EntryId) {
         self.registry.remove(&id);
+        self.set_cached_frequency(id, 0);
     }
 
     pub(super) fn poll_unregister(&mut self, id: EntryId) -> Result<UnregisterStep> {
@@ -487,6 +520,33 @@ impl RamCache {
         self.registry.get(&id).map_or(0, |r| r.frequency)
     }
 
+    fn set_cached_frequency(&mut self, id: EntryId, new_freq: u8) {
+        if let Some(entry) = self.cached.get_mut(&id) {
+            let old_freq = entry.cached_frequency;
+            if old_freq != new_freq {
+                let tier = entry.tier;
+                let allocated_bytes = entry.span.allocated_bytes();
+                entry.cached_frequency = new_freq;
+                self.get_tier_mut(tier)
+                    .move_frequency_bytes(allocated_bytes, old_freq, new_freq);
+            }
+        }
+    }
+
+    fn rebuild_frequency_bytes(&mut self) {
+        self.pinned.frequency_bytes = [0; FREQUENCY_TABLE_LEN];
+        self.pageable.frequency_bytes = [0; FREQUENCY_TABLE_LEN];
+        for (&id, entry) in &mut self.cached {
+            let freq = self.registry.get(&id).map_or(0, |r| r.frequency);
+            entry.cached_frequency = freq;
+            let bytes = entry.span.allocated_bytes();
+            match entry.tier {
+                RamTier::Pinned => self.pinned.frequency_bytes[freq as usize] += bytes,
+                RamTier::Pageable => self.pageable.frequency_bytes[freq as usize] += bytes,
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn get_initial_tier(&self, id: EntryId) -> InitialTier {
         self.registry
@@ -560,7 +620,8 @@ impl RamCache {
 
     fn remove_cached_entry(&mut self, id: EntryId) -> Option<CachedEntry> {
         let entry = self.cached.remove(&id)?;
-        self.get_tier_mut(entry.tier).remove_live();
+        self.get_tier_mut(entry.tier)
+            .remove_live(entry.span.allocated_bytes(), entry.cached_frequency);
         Some(entry)
     }
 
@@ -572,14 +633,51 @@ impl RamCache {
 
     fn register_cached_span(&mut self, id: EntryId, tier: RamTier, span: ChunkSpan, nbytes: usize) {
         let lru_generation = self.allocate_lru_generation();
-        self.cached
-            .insert(id, CachedEntry::new(tier, span, nbytes, lru_generation));
-        self.get_tier_mut(tier).push_live(id, lru_generation);
+        let freq = self.get_frequency(id);
+        let allocated_bytes = span.allocated_bytes();
+        let previous = self.cached.insert(
+            id,
+            CachedEntry::new(tier, span, nbytes, lru_generation, freq),
+        );
+        debug_assert!(
+            previous.is_none(),
+            "register_cached_span called for already-cached EntryId"
+        );
+        self.get_tier_mut(tier)
+            .push_live(id, lru_generation, allocated_bytes, freq);
         self.compact_lru_if_needed(tier);
     }
 
-    /// Copy `source` into freshly allocated `(tier, span)`, zero-fill any sub-page alignment tail
-    /// (preventing stale recycled span bytes from leaking on direct mapped reads), and register `id`.
+    /// Copy `nbytes` from `source_pointer` into freshly allocated `(tier, span)`, zero-fill any
+    /// sub-page alignment tail (preventing stale recycled bytes from leaking on direct mapped
+    /// reads), and register `id`.
+    ///
+    /// # Safety
+    /// `source_pointer` must be readable for `nbytes` bytes and disjoint from `(tier, span)`.
+    unsafe fn write_span_bytes(
+        &mut self,
+        id: EntryId,
+        tier: RamTier,
+        span: ChunkSpan,
+        source_pointer: *const u8,
+        nbytes: usize,
+    ) -> *const u8 {
+        let destination_pointer = self.get_tier_mut(tier).arena.get_mut_pointer(span);
+        // SAFETY: Caller guarantees `source_pointer` is readable for `nbytes` and disjoint from
+        // `destination_pointer`; `span` was allocated for `span.allocated_bytes() >= nbytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(source_pointer, destination_pointer, nbytes);
+            let tail = span.allocated_bytes().saturating_sub(nbytes);
+            if tail > 0 {
+                std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail);
+            }
+        }
+        self.register_cached_span(id, tier, span, nbytes);
+        destination_pointer as *const u8
+    }
+
+    /// Copy `source` into freshly allocated `(tier, span)`, zero-fill any sub-page alignment tail,
+    /// and register `id`.
     fn write_cached_slice(
         &mut self,
         id: EntryId,
@@ -587,18 +685,8 @@ impl RamCache {
         span: ChunkSpan,
         source: &[u8],
     ) -> *const u8 {
-        let destination_pointer = self.get_tier_mut(tier).arena.get_mut_pointer(span);
-        // SAFETY: `&mut self` and `source: &[u8]` are provably disjoint by Rust's borrow checker,
-        // and `span` was freshly allocated for `span.allocated_bytes() >= source.len()` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(source.as_ptr(), destination_pointer, source.len());
-            let tail = span.allocated_bytes().saturating_sub(source.len());
-            if tail > 0 {
-                std::ptr::write_bytes(destination_pointer.add(source.len()), 0, tail);
-            }
-        }
-        self.register_cached_span(id, tier, span, source.len());
-        destination_pointer as *const u8
+        // SAFETY: `&mut self` and `source: &[u8]` are provably disjoint by Rust's borrow checker.
+        unsafe { self.write_span_bytes(id, tier, span, source.as_ptr(), source.len()) }
     }
 
     /// Copy `nbytes` across disjoint tiers (`source_tier != destination_tier`), zero-fill any
@@ -617,22 +705,17 @@ impl RamCache {
             "cross-tier copy requires distinct tiers"
         );
         let source_pointer = self.get_tier(source_tier).arena.get_pointer(source_span);
-        let destination_pointer = self
-            .get_tier_mut(destination_tier)
-            .arena
-            .get_mut_pointer(destination_span);
         // SAFETY: `source_tier != destination_tier` guarantees `source_span` and
-        // `destination_span` live in disjoint arenas, valid for `nbytes` and
-        // `destination_span.allocated_bytes() >= nbytes` bytes.
+        // `destination_span` live in disjoint arenas, valid for `nbytes` bytes.
         unsafe {
-            std::ptr::copy_nonoverlapping(source_pointer, destination_pointer, nbytes);
-            let tail = destination_span.allocated_bytes().saturating_sub(nbytes);
-            if tail > 0 {
-                std::ptr::write_bytes(destination_pointer.add(nbytes), 0, tail);
-            }
+            self.write_span_bytes(
+                id,
+                destination_tier,
+                destination_span,
+                source_pointer,
+                nbytes,
+            )
         }
-        self.register_cached_span(id, destination_tier, destination_span, nbytes);
-        destination_pointer as *const u8
     }
 }
 

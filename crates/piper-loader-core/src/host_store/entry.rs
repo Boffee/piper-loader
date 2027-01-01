@@ -11,7 +11,7 @@ use crate::safetensors::{FileFingerprint, SliceLayout};
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Opaque ID for a read-only weight or packed record entry in `HostStore`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntryId(pub u64);
 
 /// One ranged read target for [`super::HostStore::read_cpu_ranges`].

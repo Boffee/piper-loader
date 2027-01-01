@@ -69,7 +69,7 @@ impl MailboxStager {
         tag: i32,
         slab_copy_bytes: &[usize],
     ) -> Result<bool> {
-        let Some(target) = self.shared.targets.lock().get(&tag).cloned() else {
+        let Some(target) = self.shared.get_target(tag) else {
             return Ok(false);
         };
         for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
@@ -227,31 +227,21 @@ impl MailboxStager {
         )?;
         let num_slabs = slab_copy_bytes.len();
 
-        let (sequence, _ring_keep, _fetch_keep, _evict_keep) = {
-            let mut inner = self.inner.lock();
-            if !inner.is_open() {
-                return Err(LoaderError::State("MailboxStager is closed".into()));
-            }
-            if self.shared.abort.load(Ordering::Acquire) {
-                return self
-                    .validate_status()
-                    .and(Err(LoaderError::State("MailboxStager is aborted".into())));
-            }
-            let ring_keep = inner
-                .ring_buffer
+        let buffers_keep = {
+            let guard = self.shared.active.lock();
+            guard
                 .as_ref()
-                .map(Arc::clone)
-                .ok_or_else(|| LoaderError::State("MailboxStager is closed".into()))?;
-            let fetch_keep = inner
-                .bounce_fetch_buffer
-                .as_ref()
-                .map(Arc::clone)
-                .ok_or_else(|| LoaderError::State("MailboxStager is closed".into()))?;
-            let evict_keep = inner.bounce_evict_buffer.as_ref().map(Arc::clone);
-            let sequence = inner.simulation_sequence;
-            inner.simulation_sequence += 1;
-            (sequence, ring_keep, fetch_keep, evict_keep)
+                .filter(|_| !self.is_closed())
+                .map(|active| Arc::clone(&active.buffers))
         };
+        let Some(_buffers_keep) = buffers_keep else {
+            return Err(LoaderError::State("MailboxStager is closed".into()));
+        };
+        if self.shared.abort.load(Ordering::Acquire) {
+            self.validate_status()?;
+            return Err(LoaderError::State("MailboxStager is aborted".into()));
+        }
+        let sequence = self.simulation_sequence.fetch_add(1, Ordering::Relaxed);
         let slot_index = ((sequence - 1) % (self.shared.num_slots as i64)) as usize;
         let slot_generation = (sequence - 1) / (self.shared.num_slots as i64);
         let slot = self.shared.get_slot_view(slot_index);
@@ -268,7 +258,7 @@ impl MailboxStager {
             }
         }
 
-        // SAFETY: `FakeGpuRuntime` host memory is kept alive by `_ring_keep` and exclusively
+        // SAFETY: `FakeGpuRuntime` host memory is kept alive by `_buffers_keep` and exclusively
         // owned by this GPU simulator until `request_sequence` is published with Release.
         unsafe {
             write_simulation_request(
@@ -341,7 +331,7 @@ impl MailboxStager {
                         };
                         if destination_device != 0 && sources[position] != 0 {
                             // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`,
-                            // `_evict_keep` / worker pin keeps `destination_device` live for
+                            // `_buffers_keep` / worker pin keeps `destination_device` live for
                             // `nbytes`, and caller guarantees `sources[position]` is readable for
                             // `nbytes` bytes.
                             unsafe {
@@ -367,7 +357,7 @@ impl MailboxStager {
                         };
                         if source_device != 0 && destinations[position] != 0 {
                             // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`,
-                            // `_fetch_keep` / worker pin keeps `source_device` live for `nbytes`,
+                            // `_buffers_keep` / worker pin keeps `source_device` live for `nbytes`,
                             // and caller guarantees `destinations[position]` is writable for
                             // `nbytes` bytes.
                             unsafe {

@@ -188,6 +188,7 @@ if = "Conditional suffix guarding an optional action (`synchronize_if_live_cuda`
 in = "Preposition denoting active membership or scope (`in_use`, `used_in_scope`)."
 inner = "Locked or core internal helper (`StagerInner`, `read_cpu_region_inner`)."
 into = "Preposition denoting destination buffer mutation (`read_state_into`, `read_backing_range_into`)."
+invalid = "Violating a contract, range, or protocol invariant (`InvalidArgument`, `MAILBOX_FAULT_INVALID_PENDING`)."
 known = "Previously observed parameters, modules, or completion state (`_known_parameters`, `is_known_complete`)."
 live = "Active, non-closed, or real hardware resource (`collect_live_ids`, `synchronize_if_live_cuda`)."
 max = "Canonical upper-bound prefix (`max_vram_bytes`, `max_pinned_bytes`, `max_entries`)."

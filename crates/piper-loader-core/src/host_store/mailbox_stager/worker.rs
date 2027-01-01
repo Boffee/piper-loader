@@ -4,11 +4,10 @@
 mod handlers;
 mod state_exchange;
 
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::thread;
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -22,8 +21,9 @@ use super::super::ram_cache::{EntryReadLease, RamCache};
 use super::super::state_map::HostStateMap;
 use super::super::{EntryId, HostStore};
 use super::WeightSpan;
-use super::wire::{BounceRegion, SlotView};
+use super::wire::{BounceRegion, SlotView, parse_mailbox_fault};
 use crate::error::{LoaderError, Result};
+use crate::gpu_ffi::MappedHostBuffer;
 use crate::row_store::RowStore;
 
 /// Active busy-wait window after the last mailbox request before sleeping, avoiding OS sleep
@@ -73,6 +73,46 @@ pub(super) enum TargetKind {
     },
 }
 
+/// Owns all mapped host buffers allocated for a live [`super::MailboxStager`].
+pub(super) struct MappedBuffers {
+    _ring: MappedHostBuffer,
+    _bounce_fetch: MappedHostBuffer,
+    _bounce_evict: Option<MappedHostBuffer>,
+}
+
+impl MappedBuffers {
+    pub(super) fn new(
+        ring: MappedHostBuffer,
+        bounce_fetch: MappedHostBuffer,
+        bounce_evict: Option<MappedHostBuffer>,
+    ) -> Self {
+        Self {
+            _ring: ring,
+            _bounce_fetch: bounce_fetch,
+            _bounce_evict: bounce_evict,
+        }
+    }
+}
+
+/// Open-state resources guarded by [`SharedState::active`] (the single leaf mutex).
+///
+/// The worker thread only reads `targets`; `worker` and `buffers` are managed solely by
+/// [`super::MailboxStager`], which joins the worker while still holding `Arc<SharedState>` so
+/// [`MappedBuffers`] never drops on the worker thread.
+pub(super) struct ActiveResources {
+    pub(super) worker: Option<JoinHandle<()>>,
+    pub(super) buffers: Arc<MappedBuffers>,
+    pub(super) targets: Vec<Arc<TargetKind>>,
+}
+
+impl ActiveResources {
+    #[inline]
+    pub(super) fn get_target(&self, tag: i32) -> Option<Arc<TargetKind>> {
+        let index = usize::try_from(tag.checked_sub(1)?).ok()?;
+        self.targets.get(index).cloned()
+    }
+}
+
 pub(super) struct SharedState {
     pub(super) store: Option<Arc<HostStore>>,
     pub(super) ring_host_pointer: usize,
@@ -84,17 +124,26 @@ pub(super) struct SharedState {
     pub(super) offset_source_pointers: usize,
     pub(super) offset_destination_pointers: usize,
     pub(super) slot_stride_bytes: usize,
+    pub(super) offset_fault: usize,
     pub(super) bounce_fetch: BounceRegion,
     pub(super) bounce_evict: Option<BounceRegion>,
-    pub(super) targets: Mutex<HashMap<i32, Arc<TargetKind>>>,
+    pub(super) active: Mutex<Option<ActiveResources>>,
     pub(super) abort: AtomicBool,
     pub(super) stop: AtomicBool,
     pub(super) synchronize_failed: AtomicBool,
     pub(super) completed_sequence: AtomicI64,
-    pub(super) latched_error: Mutex<Option<String>>,
+    pub(super) latched_error: OnceLock<String>,
 }
 
 impl SharedState {
+    #[inline]
+    pub(super) fn get_target(&self, tag: i32) -> Option<Arc<TargetKind>> {
+        self.active
+            .lock()
+            .as_ref()
+            .and_then(|active| active.get_target(tag))
+    }
+
     #[inline]
     pub(super) fn get_slot_view(&self, slot_index: usize) -> SlotView {
         SlotView::from_parts(
@@ -107,12 +156,44 @@ impl SharedState {
         )
     }
 
+    /// Return the dedicated 64B-aligned GPU->CPU fault trailer atomic at `ring[offset_fault]`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ring_buffer` (backing `self.ring_host_pointer`) remains live for the
+    /// duration of the returned reference.
+    #[inline]
+    pub(super) unsafe fn get_fault_atomic(&self) -> &AtomicI64 {
+        // SAFETY: `ring_host_pointer` is 128B-aligned (`MappedHostBuffer`), `offset_fault` is a
+        // 64B-aligned multiple of `MAILBOX_ALIGNMENT`, and `ring_bytes = offset_fault + 64` keeps
+        // this cacheline in bounds while `ring_buffer` is alive.
+        unsafe { AtomicI64::from_ptr((self.ring_host_pointer + self.offset_fault) as *mut i64) }
+    }
+
+    /// Decode and latch a GPU fault word if nonzero, returning `true` when faulted.
+    #[inline]
+    pub(super) fn record_gpu_fault_word(&self, word: i64) -> bool {
+        if let Some(message) = parse_mailbox_fault(word) {
+            self.latch_error(message);
+            return true;
+        }
+        false
+    }
+
+    /// Poll the GPU fault trailer lock-free; if nonzero, record the decoded fault (preserving any
+    /// earlier host root-cause error) and return `true`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ring_buffer` remains live during this call.
+    #[inline]
+    pub(super) unsafe fn record_gpu_fault_if_set(&self) -> bool {
+        // SAFETY: Forwarded from caller's `ring_buffer` liveness guarantee.
+        let word = unsafe { self.get_fault_atomic() }.load(Ordering::Acquire);
+        self.record_gpu_fault_word(word)
+    }
+
     #[inline]
     fn latch_error(&self, message: String) {
-        let mut guard = self.latched_error.lock();
-        if guard.is_none() {
-            *guard = Some(message);
-        }
+        let _ = self.latched_error.set(message);
         self.abort.store(true, Ordering::Release);
     }
 }
@@ -206,6 +287,11 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
+        // SAFETY: `close()` joins this worker thread before dropping `ring_buffer`.
+        if unsafe { shared.record_gpu_fault_if_set() } {
+            wait_until_stop(&shared);
+            break;
+        }
         let slot_index = ((expected_sequence - 1) % (shared.num_slots as i64)) as usize;
         let slot_generation = (expected_sequence - 1) / (shared.num_slots as i64);
         let slot = shared.get_slot_view(slot_index);
@@ -227,9 +313,17 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         }
         idle_spins = 0;
 
+        // Re-check fault trailer before staging so a request whose doorbell already timed out on
+        // GPU is never staged or ACKed.
+        // SAFETY: `close()` joins this worker thread before dropping `ring_buffer`.
+        if unsafe { shared.record_gpu_fault_if_set() } {
+            wait_until_stop(&shared);
+            break;
+        }
+
         // If aborted (prior fatal error or `close()` in progress), immediately NACK once
-        // without waiting for `done_sequence`, then wait quietly until `stop` (GPU latches
-        // `mailbox.status` and will not advance `sequence` or ring again).
+        // without waiting for `done_sequence`, then wait quietly until `stop` (GPU poisons
+        // `state[2]` and will not advance `sequence` or ring again).
         if shared.abort.load(Ordering::Acquire) {
             slot.write_ack(expected_sequence, -1);
             wait_until_stop(&shared);
@@ -255,7 +349,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             slot.read_fetch_entries(num_fetch, &mut fetch_entries);
             slot.read_evict_entries(num_evict, &mut evict_entries);
 
-            let target = shared.targets.lock().get(&tag).cloned().ok_or_else(|| {
+            let target = shared.get_target(tag).ok_or_else(|| {
                 LoaderError::InvalidArgument(format!("unknown HostMailbox tag {tag}"))
             })?;
 
@@ -321,6 +415,16 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
                 saw_done = true;
                 break;
             }
+            // SAFETY: `close()` joins this worker thread before dropping `ring_buffer`.
+            if unsafe { shared.record_gpu_fault_if_set() } {
+                // Release-acquire transitivity: if request `N` wrote `done_sequence = N` before
+                // request `N + 1` faulted on the same stream, one re-check is guaranteed to
+                // observe `done_sequence == expected_sequence` so `N` commits cleanly.
+                if slot.read_done_sequence() == expected_sequence {
+                    saw_done = true;
+                }
+                break;
+            }
             if shared.stop.load(Ordering::Acquire) {
                 break;
             }
@@ -333,6 +437,9 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         }
 
         if !saw_done {
+            // Wait for `close()` to synchronize the GPU before releasing active leases (prevents
+            // UAF even under cross-stream misuse; leaks on `synchronize_device()` failure).
+            wait_until_stop(&shared);
             if shared.synchronize_failed.load(Ordering::Acquire) {
                 // Leak-over-UAF: `synchronize_device()` failed in `close()`, so GPU may still
                 // hold zero-copy pointers into `HostStore` chunks or `HostStateMap` slabs. Keep

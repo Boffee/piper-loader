@@ -151,7 +151,7 @@ pub(super) fn stage_weight_slabs<'a>(
             }
         }
     }
-    batch_ids.sort_unstable_by_key(|id| id.0);
+    batch_ids.sort_unstable();
     batch_ids.dedup();
 
     let mut batch = BounceBatch::new();

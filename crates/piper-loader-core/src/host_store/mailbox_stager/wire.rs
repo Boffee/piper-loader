@@ -7,12 +7,42 @@ use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{GpuRuntime, MappedHostBuffer};
 
-const MAILBOX_ALIGNMENT: usize = 64;
+pub(super) const MAILBOX_ALIGNMENT: usize = 64;
 pub(super) const MAILBOX_MIN_SLOTS: usize = 2;
 pub(super) const MAILBOX_MAX_SLOTS: usize = 64;
 pub(super) const MAILBOX_MIN_ENTRIES: usize = 16;
 pub(super) const MAILBOX_MAX_ENTRIES: usize = 2048;
 pub(super) const MAILBOX_MAX_SLABS: usize = 16;
+
+/// Packed `int64` GPU->CPU fault word encoding at `ring[num_slots * slot_stride_bytes]`:
+/// `0` = healthy, nonzero = `(sequence << MAILBOX_FAULT_SEQ_SHIFT) | fault_code`.
+pub(super) const MAILBOX_FAULT_SEQ_SHIFT: u32 = 8;
+pub(super) const MAILBOX_FAULT_ACK_TIMEOUT: u8 = 1;
+pub(super) const MAILBOX_FAULT_FREE_GEN_TIMEOUT: u8 = 2;
+pub(super) const MAILBOX_FAULT_HOST_STATUS: u8 = 3;
+pub(super) const MAILBOX_FAULT_ACTIVE_IN_FLIGHT: u8 = 4;
+pub(super) const MAILBOX_FAULT_INVALID_PENDING: u8 = 5;
+
+/// Decode a nonzero GPU fault trailer word into a human-readable diagnostic message.
+#[must_use]
+pub(super) fn parse_mailbox_fault(word: i64) -> Option<String> {
+    if word == 0 {
+        return None;
+    }
+    let sequence = word >> MAILBOX_FAULT_SEQ_SHIFT;
+    let code = (word as u64 & 0xff) as u8;
+    let name = match code {
+        MAILBOX_FAULT_ACK_TIMEOUT => "ack_timeout",
+        MAILBOX_FAULT_FREE_GEN_TIMEOUT => "free_gen_timeout",
+        MAILBOX_FAULT_HOST_STATUS => "host_status",
+        MAILBOX_FAULT_ACTIVE_IN_FLIGHT => "active_in_flight",
+        MAILBOX_FAULT_INVALID_PENDING => "invalid_pending",
+        _ => "unknown",
+    };
+    Some(format!(
+        "GPU HostMailbox fault {name} (code={code}, sequence={sequence})"
+    ))
+}
 
 pub(super) const MAILBOX_OFFSET_REQUEST_SEQUENCE: usize = 0;
 pub(super) const MAILBOX_OFFSET_NUM_FETCH: usize = 8;
@@ -73,6 +103,22 @@ pub(super) fn compute_mailbox_slot_layout(
         offset_destination,
         stride,
     )
+}
+
+/// Compute `(offset_fault, ring_bytes)` for a ring of `num_slots` slots plus the trailing
+/// 64-byte GPU->CPU fault cacheline matching `piper_kernels.cache.host_mailbox_specs`.
+#[must_use]
+pub(super) const fn compute_mailbox_ring_bytes(
+    num_slots: usize,
+    slot_stride_bytes: usize,
+) -> Option<(usize, usize)> {
+    let Some(offset_fault) = slot_stride_bytes.checked_mul(num_slots) else {
+        return None;
+    };
+    let Some(ring_bytes) = offset_fault.checked_add(MAILBOX_ALIGNMENT) else {
+        return None;
+    };
+    Some((offset_fault, ring_bytes))
 }
 
 pub(super) struct BounceRegion {
