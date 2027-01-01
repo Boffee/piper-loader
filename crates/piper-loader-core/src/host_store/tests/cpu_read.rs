@@ -466,3 +466,64 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
     assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
     assert_eq!(after.event_queries, before.event_queries);
 }
+
+#[test]
+fn worker_pageable_promotion_with_deferred_demotes_returns_live_promoted_bytes() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: SZ,
+            max_pageable_bytes: SZ,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let w_pin = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xAAu8; SZ])))
+        .unwrap();
+    let w_page = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x55u8; SZ])))
+        .unwrap();
+
+    // Fill 100% of Pinned with `w_pin` and 100% of Pageable with `w_page`, then cool `w_pin`.
+    let mut dst = vec![0u8; SZ];
+    transfer_into(&store, w_pin, &mut dst, StreamHandle(1), None).unwrap();
+    transfer_into(&store, w_page, &mut dst, StreamHandle(1), None).unwrap();
+    store.cool_entries(&[w_pin]);
+    assert_eq!(store.stats().num_pinned_entries, 1);
+    assert_eq!(store.stats().num_pageable_entries, 1);
+
+    // Worker `read_cpu_ranges` promotes `w_page` Pinned <- Pageable while `flush_deferred_demotes`
+    // immediately overwrites `w_page`'s vacated Pageable slot with `w_pin`: returned bytes MUST
+    // come from `w_page`'s new live Pinned pointer (not the overwritten Pageable slot) with 0 GPU
+    // API calls.
+    let before = gpu.stats();
+    let mut out = vec![0u8; SZ];
+    store
+        .read_cpu_ranges(
+            &mut out,
+            &[CpuReadRange {
+                id: w_page,
+                source_offset: 0,
+                destination_offset: 0,
+                size_bytes: SZ,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out, vec![0x55u8; SZ]);
+    let st = store.stats();
+    assert_eq!(st.promotions, 1);
+    assert_eq!(st.demotions, 1);
+    assert_eq!(st.num_pinned_entries, 1);
+    assert_eq!(st.num_pageable_entries, 1);
+    let after = gpu.stats();
+    assert_eq!(after.host_register_calls, before.host_register_calls);
+    assert_eq!(after.host_unregister_calls, before.host_unregister_calls);
+    assert_eq!(after.event_queries, before.event_queries);
+
+    // Verify `w_pin` is intact in Pageable after deferred demote.
+    assert_eq!(store.read_cpu_bytes(w_pin).unwrap(), vec![0xAAu8; SZ]);
+}

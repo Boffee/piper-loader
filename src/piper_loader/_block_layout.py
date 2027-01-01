@@ -38,6 +38,7 @@ class BlockSpec:
     weights: tuple[BoundWeight, ...]
     flat_entry_ids: tuple[int, ...]
     vram_bytes: int
+    streaming_vram_bytes: int
 
 
 @dataclass
@@ -86,10 +87,10 @@ def allocate_base_weight(
     return (buffer,), buffer
 
 
-def compute_block_slab_bytes(block: BlockSpec) -> int:
-    """Return the 64B-aligned contiguous raw staging slab byte size for `block`."""
+def compute_block_slab_bytes(weights: Sequence[BoundWeight]) -> int:
+    """Return the 64B-aligned contiguous raw staging slab byte size for `weights`."""
     cursor = 0
-    for weight in block.weights:
+    for weight in weights:
         if weight.quantized is not None:
             for shape, dtype in zip(
                 weight.quantized.slot_shapes, weight.quantized.slot_dtypes, strict=True
@@ -104,13 +105,28 @@ def compute_block_slab_bytes(block: BlockSpec) -> int:
     return cursor
 
 
+def compute_block_streaming_vram_bytes(weights: Sequence[BoundWeight]) -> int:
+    """Return exact streaming buffer VRAM bytes: 64B-aligned `raw_slab` + separate transcode active targets."""
+    extra_active_bytes = 0
+    for weight in weights:
+        if weight.quantized is not None:
+            raw_bytes = sum(
+                math.prod(shape) * dtype.itemsize
+                for shape, dtype in zip(
+                    weight.quantized.slot_shapes, weight.quantized.slot_dtypes, strict=True
+                )
+            )
+            extra_active_bytes += max(0, weight.vram_bytes - raw_bytes)
+    return compute_block_slab_bytes(weights) + extra_active_bytes
+
+
 def allocate_stream_buffer(block: BlockSpec, device: torch.device) -> BlockBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     raw_pointers: list[int] = []
     raw_spans: list[tuple[int, int]] = []
     base_active_tensors: list[torch.Tensor | None] = []
     active_tensors: list[torch.Tensor] = []
-    total_slab_bytes = compute_block_slab_bytes(block)
+    total_slab_bytes = compute_block_slab_bytes(block.weights)
     with torch.inference_mode(False):
         allocate = torch.zeros if device.type == "cpu" else torch.empty
         raw_slab = (

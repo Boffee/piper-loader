@@ -368,8 +368,9 @@ def test_quantized_layout_sig_separates_storage_shapes_and_meta_swap_and_failed_
         offload_blocks=(m.blocks,),
         num_block_buffers=1,
     )
-    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B (2 blocks of each layout).
-    assert loader.min_vram_bytes == (16 + 256) + (32 + 256)
+    # Active target is (8, 8) float32 = 256B each; raw is 16B and 32B (padded to 64B in
+    # streaming slabs, unpadded when resident).
+    assert loader.min_vram_bytes == (64 + 256) + (64 + 256)
     assert loader.full_vram_bytes == 2 * ((16 + 256) + (32 + 256))
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded

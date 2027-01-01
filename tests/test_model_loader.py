@@ -1296,3 +1296,77 @@ def test_cold_mailbox_staging_surfaces_checkpoint_error_and_recovers_on_unload(
         loader.unload()
     finally:
         loader.close()
+
+
+def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
+    tmp_path: Path,
+) -> None:
+    """64B raw_slab padding is reflected in min_vram_bytes, vram_bytes, and plan_num_resident."""
+    torch.manual_seed(1392)
+
+    class _MixedScalarBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)  # 2048 B
+            self.s0 = nn.Parameter(torch.randn((), dtype=torch.bfloat16))  # 2 B -> 64 B in slab
+            self.s1 = nn.Parameter(torch.randn((), dtype=torch.bfloat16))  # 2 B -> 64 B in slab
+            self.s2 = nn.Parameter(torch.randn((), dtype=torch.bfloat16))  # 2 B -> 64 B in slab
+            self.s3 = nn.Parameter(torch.randn((), dtype=torch.bfloat16))  # 2 B -> 64 B in slab
+
+    class _MixedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([_MixedScalarBlock() for _ in range(4)])
+
+    ref = _MixedModel()
+    idx = _save_model_weights(ref, tmp_path / "mixed_scalar.safetensors")
+    _, host = _fake_host()
+    with torch.device("meta"):
+        shell = _MixedModel()
+    loader = ModelLoader(
+        shell, idx, store=host, device="cpu", offload_blocks=shell.blocks, num_block_buffers=2
+    )
+    try:
+        # Each block has 2048 + 8 = 2056B resident, and 2048 + 4*64 = 2304B streaming slab.
+        assert loader.full_vram_bytes == 4 * 2056
+        assert loader.min_vram_bytes == 2 * 2304
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 4
+        assert loader.vram_bytes == 2 * 2304
+        buffers = [
+            buf
+            for bufs in loader._blocks.streamer._buffers_by_layout.values()
+            for buf in bufs
+        ]
+        assert sum(int(b.raw_slab.nbytes) for b in buffers if b.raw_slab is not None) == loader.vram_bytes
+    finally:
+        loader.close()
+
+    # Tiny scalar-only blocks: resident (4 * 8B = 32B) < streaming slab (2 * 256B = 512B),
+    # so min_vram_bytes <= full_vram_bytes and loading at min_vram_bytes keeps all blocks resident.
+    class _ScalarOnlyBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for i in range(4):
+                setattr(self, f"s{i}", nn.Parameter(torch.randn((), dtype=torch.bfloat16)))
+
+    class _ScalarOnlyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([_ScalarOnlyBlock() for _ in range(4)])
+
+    ref_s = _ScalarOnlyModel()
+    idx_s = _save_model_weights(ref_s, tmp_path / "scalar_only.safetensors")
+    with torch.device("meta"):
+        shell_s = _ScalarOnlyModel()
+    loader_s = ModelLoader(
+        shell_s, idx_s, store=host, device="cpu", offload_blocks=shell_s.blocks, num_block_buffers=2
+    )
+    try:
+        assert loader_s.full_vram_bytes == 32
+        assert loader_s.min_vram_bytes == 32
+        loader_s.load(max_vram_bytes=loader_s.min_vram_bytes)
+        assert loader_s.num_resident_blocks == 4 and loader_s.num_streamed_blocks == 0
+        assert loader_s.vram_bytes == 32
+    finally:
+        loader_s.close()

@@ -282,25 +282,22 @@ pub(super) fn read_ranges_gpu_api_free(
             if count_stats && is_logical_head {
                 guard.record_access(target.id, entry_bytes);
             }
-            if let Some((tier, mut pointer)) = guard.lookup_any_cached(target.id, update_cache) {
+            let cached_hit = if update_cache {
+                guard.lookup_worker_cached(target.id, &batch_ids, is_logical_head)
+            } else {
+                guard.lookup_any_cached(target.id, false)
+            };
+            if let Some((tier, pointer)) = cached_hit {
                 if is_logical_head {
                     match tier {
                         RamTier::Pinned => add_pinned_hits += 1,
-                        RamTier::Pageable => {
-                            add_pageable_hits += 1;
-                            if update_cache
-                                && let Some(promoted_pointer) =
-                                    guard.promote_pageable_from_worker(target.id, &batch_ids)
-                            {
-                                pointer = promoted_pointer;
-                            }
-                        }
+                        RamTier::Pageable => add_pageable_hits += 1,
                     }
                 }
                 leases.push(EntryReadLease::acquire(cache, &mut guard, target.id));
                 // SAFETY: `target.source_offset + target.size_bytes <= entry_bytes` was checked
-                // above and `pointer` points to a live cached span of `entry_bytes` bytes leased by
-                // `EntryReadLease`.
+                // above and `pointer` was resolved after any promotion mutation and points to the
+                // live cached span of `entry_bytes` bytes leased by `EntryReadLease`.
                 let source = SendConstPointer(unsafe { pointer.add(target.source_offset) });
                 host_copies.push(HostCopySpan {
                     source,

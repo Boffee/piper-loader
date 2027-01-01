@@ -306,9 +306,7 @@ impl HostStore {
                 let ticket =
                     unsafe { self.transfer_oversized_entry(first, &mut staging, context)? };
                 if ticket != 0 {
-                    // `copy_h2d_pageable_batch_and_synchronize` already synchronized `context.stream`,
-                    // completing all prior async pinned transfers on this stream as well.
-                    synchronize_guard.disarm();
+                    synchronize_guard.arm();
                     last_ticket = last_ticket.max(ticket);
                 }
                 index += 1;
@@ -404,9 +402,7 @@ impl HostStore {
                     self.submit_pinned_h2d_batch(&pinned_copies, pinned_leases, context)?
                 };
                 if ticket != 0 {
-                    // `copy_h2d_pageable_batch_and_synchronize` already synchronized `context.stream`,
-                    // completing all prior async pinned transfers on this stream as well.
-                    synchronize_guard.disarm();
+                    synchronize_guard.arm();
                     last_ticket = last_ticket.max(ticket);
                 }
             }
@@ -424,9 +420,7 @@ impl HostStore {
                     )?
                 };
                 if ticket != 0 {
-                    // `copy_h2d_pageable_batch_and_synchronize` already synchronized `context.stream`,
-                    // completing all prior async pinned transfers on this stream as well.
-                    synchronize_guard.disarm();
+                    synchronize_guard.arm();
                     last_ticket = last_ticket.max(ticket);
                 }
             }

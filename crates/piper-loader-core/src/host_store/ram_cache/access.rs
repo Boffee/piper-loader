@@ -323,32 +323,51 @@ impl RamCache {
         }
     }
 
-    /// GPU-API-free promotion of an idle `pageable` hit into an existing `pinned` chunk for
+    /// Atomic GPU-API-free cached lookup + optional `pageable -> pinned` promotion for
     /// `MailboxStager` worker threads (`read_cpu_ranges`).
     ///
-    /// Returns the new pinned pointer on promotion, or `None` if the entry stays in `pageable`.
-    pub(in crate::host_store) fn promote_pageable_from_worker(
+    /// Always returns `(pre_lookup_tier, live_current_pointer)` resolved AFTER any promotion
+    /// mutation so callers never hold a raw pointer across a span move/free.
+    pub(in crate::host_store) fn lookup_worker_cached(
         &mut self,
         id: EntryId,
         exclude: &[EntryId],
-    ) -> Option<*const u8> {
-        let incoming_frequency = self.get_frequency(id);
-        let mut promote_exclude = Vec::with_capacity(exclude.len() + 1);
-        promote_exclude.extend_from_slice(exclude);
-        if !promote_exclude.contains(&id) {
-            promote_exclude.push(id);
+        try_promote: bool,
+    ) -> Option<(RamTier, *const u8)> {
+        if !self.registry.contains_key(&id) {
+            return None;
         }
-        match self.promote_pageable_to_pinned(
-            id,
-            None,
-            incoming_frequency,
-            false,
-            false,
-            &promote_exclude,
-        ) {
-            Ok(CacheStep::Done(pointer)) => pointer,
-            Ok(CacheStep::NeedPinnedChunk(_)) | Err(_) => None,
+        let (initial_tier, initial_span) =
+            self.cached.get(&id).map(|entry| (entry.tier, entry.span))?;
+        if initial_tier == RamTier::Pinned {
+            self.touch_lru(id);
+            return Some((RamTier::Pinned, self.pinned.arena.get_pointer(initial_span)));
         }
+        if try_promote {
+            let incoming_frequency = self.get_frequency(id);
+            let mut promote_exclude = Vec::with_capacity(exclude.len() + 1);
+            promote_exclude.extend_from_slice(exclude);
+            if !promote_exclude.contains(&id) {
+                promote_exclude.push(id);
+            }
+            let _ = self.promote_pageable_to_pinned(
+                id,
+                None,
+                incoming_frequency,
+                false,
+                false,
+                &promote_exclude,
+            );
+        }
+        // Re-resolve the live span after any promotion attempt so the returned pointer always
+        // matches the span protected by the caller's subsequent `EntryReadLease`.
+        let (live_tier, live_span) = self.cached.get(&id).map(|entry| (entry.tier, entry.span))?;
+        self.touch_lru(id);
+        let live_pointer = match live_tier {
+            RamTier::Pinned => self.pinned.arena.get_pointer(live_span),
+            RamTier::Pageable => self.pageable.arena.get_pointer(live_span),
+        };
+        Some((initial_tier, live_pointer))
     }
 
     /// Promote an idle `pageable` entry into `pinned` when Door 1 allows it.
@@ -406,16 +425,16 @@ impl RamCache {
             self.allocate_in_tier(RamTier::Pinned, nbytes, policy, Some(&mut deferred_demotes));
         let destination_span = match allocation_result {
             Ok(CacheStep::NeedPinnedChunk(capacity)) => {
-                let _ = self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
+                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
                 return Ok(CacheStep::NeedPinnedChunk(capacity));
             }
             Ok(CacheStep::Done(Some(span))) => span,
             Ok(CacheStep::Done(None)) => {
-                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude)?;
+                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
                 return Ok(CacheStep::Done(None));
             }
             Err(error) => {
-                let _ = self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
+                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
                 return Err(error);
             }
         };
@@ -433,10 +452,10 @@ impl RamCache {
         };
         self.pageable.arena.free(source_span);
         self.pageable.remove_live();
-        // Flush deferred pinned -> pageable demotions AFTER freeing `source_span` so victims
-        // take `id`'s vacated pageable space instead of evicting innocent pageable siblings
-        // or dropping to disk.
-        self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude)?;
+        // Flush deferred discardable pinned -> pageable demotions AFTER freeing `source_span` so
+        // victims take `id`'s vacated pageable space instead of evicting innocent pageable
+        // siblings or dropping to disk. Best-effort/infallible: `id`'s promotion is committed.
+        self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
         self.compact_lru_if_needed(RamTier::Pageable);
         self.promotions += 1;
         Ok(CacheStep::Done(Some(destination_pointer)))
@@ -447,7 +466,7 @@ impl RamCache {
         deferred: Vec<(EntryId, Vec<u8>)>,
         gpu_api_allowed: bool,
         exclude: &[EntryId],
-    ) -> Result<()> {
+    ) {
         for (victim_id, buffer) in deferred {
             if buffer.is_empty()
                 || !self.registry.contains_key(&victim_id)
@@ -465,14 +484,15 @@ impl RamCache {
                 discardable_only: true,
                 exclude,
             };
-            if let CacheStep::Done(Some(pageable_span)) =
-                self.allocate_in_tier(RamTier::Pageable, buffer.len(), policy, None)?
+            // `deferred_demotes` only holds discardable weights (live state demotes inline
+            // during eviction), so a pageable OS allocation OOM safely skips re-caching the victim.
+            if let Ok(CacheStep::Done(Some(pageable_span))) =
+                self.allocate_in_tier(RamTier::Pageable, buffer.len(), policy, None)
             {
                 self.write_cached_slice(victim_id, RamTier::Pageable, pageable_span, &buffer);
                 self.demotions += 1;
             }
         }
-        Ok(())
     }
 
     /// Insert freshly read bytes into `pinned` (Door 1), falling back to `pageable` (Door 2).

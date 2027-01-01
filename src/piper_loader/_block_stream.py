@@ -114,7 +114,7 @@ class BlockStreamer:
         if not overflow or not self.can_use_mailbox or self.has_open_mailbox:
             return
         max_slab_bytes = max(
-            (compute_block_slab_bytes(block) for block in overflow),
+            (compute_block_slab_bytes(block.weights) for block in overflow),
             default=_BLOCK_MAILBOX_SEGMENT_BYTES,
         )
         segment_bytes = align_up(min(_BLOCK_MAILBOX_SEGMENT_BYTES, max(64, max_slab_bytes)), 64)

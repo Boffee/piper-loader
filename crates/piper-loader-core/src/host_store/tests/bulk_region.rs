@@ -248,6 +248,117 @@ fn bulk_host_and_gpu_reject_invalid_and_sync_stream_on_partial_failure() {
     assert!(gpu.stats().stream_synchronizations > syncs_before);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "allocates >16 MiB staging buffers and uses OS file syscalls"
+)]
+#[test]
+fn multi_batch_cold_pinned_admission_syncs_stream_when_later_batch_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let p_ok = dir.path().join("ok_9m.bin");
+    let p_bad = dir.path().join("bad_9m.bin");
+    let p_big = dir.path().join("big_17m.bin");
+    const NINE_MIB: usize = 9 * 1024 * 1024;
+    const SEVENTEEN_MIB: usize = 17 * 1024 * 1024;
+    File::create(&p_ok)
+        .unwrap()
+        .write_all(&vec![0x11u8; NINE_MIB])
+        .unwrap();
+    File::create(&p_bad)
+        .unwrap()
+        .write_all(&vec![0x22u8; NINE_MIB])
+        .unwrap();
+    File::create(&p_big)
+        .unwrap()
+        .write_all(&vec![0x33u8; SEVENTEEN_MIB])
+        .unwrap();
+    let fp_ok = Arc::new(FileFingerprint::from_path(&p_ok).unwrap());
+    let fp_bad = Arc::new(FileFingerprint::from_path(&p_bad).unwrap());
+    let fp_big = Arc::new(FileFingerprint::from_path(&p_big).unwrap());
+
+    // Truncate `p_bad` after registration so batch 1 (9 MiB) or oversized (17 MiB) admits into
+    // pinned RAM and enqueues async DMA, then batch 2 fails disk read.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    gpu.set_auto_ready(false);
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 32 * 1024 * 1024,
+            max_pageable_bytes: 0,
+            chunk_bytes: 32 * 1024 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let w_ok = store
+        .register_entry(EntryBacking::File {
+            fingerprint: fp_ok,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: NINE_MIB,
+        })
+        .unwrap();
+    let w_bad = store
+        .register_entry(EntryBacking::File {
+            fingerprint: fp_bad,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: NINE_MIB,
+        })
+        .unwrap();
+    let w_big = store
+        .register_entry(EntryBacking::File {
+            fingerprint: fp_big,
+            layout: SliceLayout::Contiguous { offset: 0 },
+            nbytes: SEVENTEEN_MIB,
+        })
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p_bad)
+        .unwrap()
+        .set_len(128)
+        .unwrap();
+
+    // Case 1: 9 MiB batch 1 admits to pinned RAM (async DMA) -> 9 MiB batch 2 fails disk read.
+    let mut dst_ok = vec![0u8; NINE_MIB];
+    let mut dst_bad = vec![0u8; NINE_MIB];
+    let syncs_before = gpu.stats().stream_synchronizations;
+    // SAFETY: `dst_ok` and `dst_bad` are live writable CPU buffers passed to `FakeGpuRuntime`.
+    let err = unsafe {
+        store.transfer_batch_to_gpu(
+            &[w_ok, w_bad],
+            &[dst_ok.as_mut_ptr() as usize, dst_bad.as_mut_ptr() as usize],
+            StreamHandle(1),
+            None,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(err, LoaderError::Checkpoint(_)));
+    assert!(
+        gpu.stats().stream_synchronizations > syncs_before,
+        "must synchronize earlier async pinned batch before returning error"
+    );
+
+    // Case 2: 17 MiB oversized entry admits to pinned RAM (async DMA) -> next entry fails read.
+    store.clear_idle().unwrap();
+    let mut dst_big = vec![0u8; SEVENTEEN_MIB];
+    let syncs_before = gpu.stats().stream_synchronizations;
+    // SAFETY: `dst_big` and `dst_bad` are live writable CPU buffers passed to `FakeGpuRuntime`.
+    let err = unsafe {
+        store.transfer_batch_to_gpu(
+            &[w_big, w_bad],
+            &[dst_big.as_mut_ptr() as usize, dst_bad.as_mut_ptr() as usize],
+            StreamHandle(1),
+            None,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(err, LoaderError::Checkpoint(_)));
+    assert!(
+        gpu.stats().stream_synchronizations > syncs_before,
+        "must synchronize earlier async oversized pinned transfer before returning error"
+    );
+}
+
 #[test]
 fn bulk_gpu_batch_caches_in_ram_batches_pinned_stamps_and_promotes_pageable() {
     let gpu = Arc::new(FakeGpuRuntime::new());
