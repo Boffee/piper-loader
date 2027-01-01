@@ -161,6 +161,10 @@ impl TicketLease {
         Arc::ptr_eq(&self.ring, ring) && self.stream == stream
     }
 
+    pub(super) fn device_id(&self) -> i32 {
+        self.ring.device_id()
+    }
+
     pub(super) fn extend_ticket(&mut self, ticket: u64) {
         self.ticket = self.ticket.max(ticket);
     }

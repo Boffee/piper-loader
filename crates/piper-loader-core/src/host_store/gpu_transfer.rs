@@ -136,6 +136,7 @@ impl HostStore {
         if entry_ids.is_empty() {
             return Ok(0);
         }
+        self.prefetcher.wait_for_in_flight(entry_ids);
         let resolved = self.resolve_batch_targets(entry_ids, destination_gpu_pointers)?;
         if matches!(resolved, ResolvedBatch::Empty) {
             return Ok(0);

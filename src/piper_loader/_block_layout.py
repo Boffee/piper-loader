@@ -239,6 +239,16 @@ def build_stage_batch(
     return entry_ids, pointers, prestaged
 
 
+def collect_block_entry_ids(block: BlockSpec, plan: AdapterPlan) -> list[int]:
+    """Return deduplicated base + adapter `HostStore` entry IDs for `block` under `plan`."""
+    entry_ids = list(block.flat_entry_ids)
+    if plan.per_parameter:
+        adapter_ids = plan.collect_entry_ids([weight.full_name for weight in block.weights])
+        if adapter_ids:
+            entry_ids.extend(adapter_ids)
+    return list(dict.fromkeys(entry_ids))
+
+
 def record_ticket(
     guard: EntryGuard,
     stream: int,

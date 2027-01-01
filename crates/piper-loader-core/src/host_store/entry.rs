@@ -91,6 +91,7 @@ pub(super) struct RegisteredEntry {
     pub(super) backing: EntryBacking,
     pub(super) packed_full_tight_cover: bool,
     pub(super) initial_tier: InitialTier,
+    pub(super) ephemeral_disk: bool,
     pub(super) frequency: u8,
 }
 
@@ -113,8 +114,20 @@ impl RegisteredEntry {
             backing,
             packed_full_tight_cover,
             initial_tier: InitialTier::Pinned,
+            ephemeral_disk: false,
             frequency: 0,
         })
+    }
+
+    #[must_use]
+    pub(super) fn has_file_backing(&self) -> bool {
+        match &self.backing {
+            EntryBacking::File { .. } => true,
+            EntryBacking::Memory(_) => false,
+            EntryBacking::PackedRecord { fields, .. } => fields
+                .iter()
+                .any(|field| matches!(field.source, PackedFieldSource::File { .. })),
+        }
     }
 
     #[must_use]

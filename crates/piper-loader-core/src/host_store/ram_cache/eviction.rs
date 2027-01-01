@@ -43,6 +43,7 @@ pub(super) fn contains_sorted(ids: &[EntryId], target: EntryId) -> bool {
 pub(super) struct EvictionPolicy<'a> {
     pub(super) incoming_frequency: u8,
     pub(super) allow_zero_tie: bool,
+    pub(super) ephemeral_only: bool,
     pub(super) allow_new_chunk: bool,
     pub(super) gpu_api_allowed: bool,
     /// Sorted ascending batch-excluded `EntryId`s.
@@ -149,7 +150,11 @@ impl RamCache {
             }
             debug_assert_eq!(
                 entry.cached_frequency,
-                self.registry.get(&id).map_or(0, |r| r.frequency)
+                if entry.ephemeral {
+                    0
+                } else {
+                    self.registry.get(&id).map_or(0, |r| r.frequency)
+                }
             );
             candidates.push((entry.cached_frequency, entry.lru_generation, id));
         }
@@ -206,21 +211,29 @@ impl RamCache {
 
         for index in 0..lru_length {
             let (id, lru_generation) = self.get_tier(tier).lru[index];
-            let Some((span, cached_freq)) = self
+            let Some((span, cached_freq, is_ephemeral)) = self
                 .cached
                 .get(&id)
                 .filter(|entry| entry.tier == tier && entry.lru_generation == lru_generation)
-                .map(|entry| (entry.span, entry.cached_frequency))
+                .map(|entry| (entry.span, entry.cached_frequency, entry.ephemeral))
             else {
                 continue;
             };
-            debug_assert_eq!(cached_freq, self.get_frequency(id));
+            debug_assert_eq!(
+                cached_freq,
+                if is_ephemeral {
+                    0
+                } else {
+                    self.get_frequency(id)
+                }
+            );
             if cached_freq > max_freq {
                 continue;
             }
             remaining_eligible = remaining_eligible.saturating_sub(span.allocated_bytes());
 
-            let eligible_skip = contains_sorted(policy.exclude, id)
+            let eligible_skip = (policy.ephemeral_only && !is_ephemeral)
+                || contains_sorted(policy.exclude, id)
                 || !self
                     .cached
                     .get_mut(&id)
@@ -294,14 +307,25 @@ impl RamCache {
         exclude: &[EntryId],
         deferred_demotes: Option<&mut Vec<(EntryId, Vec<u8>)>>,
     ) -> Result<()> {
-        let Some((entry_span, entry_bytes, victim_frequency)) = self
+        let Some((entry_span, entry_bytes, victim_frequency, is_ephemeral)) = self
             .cached
             .get(&victim_id)
             .filter(|entry| entry.tier == RamTier::Pinned)
-            .map(|entry| (entry.span, entry.nbytes, entry.cached_frequency))
+            .map(|entry| {
+                (
+                    entry.span,
+                    entry.nbytes,
+                    entry.cached_frequency,
+                    entry.ephemeral,
+                )
+            })
         else {
             return Ok(());
         };
+        if is_ephemeral {
+            self.evict_cached(victim_id);
+            return Ok(());
+        }
         let pageable_fits = self.pageable.arena.max_bytes() >= entry_span.allocated_bytes();
 
         // When promoting a `pageable` entry into `pinned`, try free `pageable` space first
@@ -335,6 +359,7 @@ impl RamCache {
             let policy = EvictionPolicy {
                 incoming_frequency: victim_frequency,
                 allow_zero_tie: victim_frequency == 0,
+                ephemeral_only: false,
                 allow_new_chunk: true,
                 gpu_api_allowed,
                 exclude,

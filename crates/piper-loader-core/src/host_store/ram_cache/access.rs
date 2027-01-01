@@ -4,7 +4,7 @@
 #[cfg(test)]
 use super::ReadOrBacking;
 use super::eviction::{EvictionPolicy, contains_sorted};
-use super::{CacheStep, MAX_FREQUENCY, RamCache, RamTier};
+use super::{CacheStep, MAX_FREQUENCY, PrefetchSpan, RamCache, RamTier};
 #[cfg(test)]
 use crate::error::LoaderError;
 use crate::error::Result;
@@ -13,6 +13,43 @@ use crate::host_store::EntryId;
 use crate::host_store::entry::InitialTier;
 
 impl RamCache {
+    pub(in crate::host_store) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
+        ids.iter().all(|id| {
+            self.cached.contains_key(id) || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
+        })
+    }
+
+    pub(in crate::host_store) fn is_all_persistently_cached(&self, ids: &[EntryId]) -> bool {
+        ids.iter().all(|id| {
+            self.cached.get(id).is_some_and(|entry| !entry.ephemeral)
+                || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
+        })
+    }
+
+    pub(in crate::host_store) fn collect_ephemeral_leases_outside(
+        &mut self,
+        window_ids: &[EntryId],
+        device_id: Option<i32>,
+    ) -> Vec<super::super::transfer_guard::TicketLease> {
+        debug_assert!(
+            window_ids.is_sorted(),
+            "collect_ephemeral_leases_outside requires sorted window_ids"
+        );
+        let mut leases = Vec::new();
+        for (&id, entry) in &mut self.cached {
+            if !entry.ephemeral || contains_sorted(window_ids, id) {
+                continue;
+            }
+            entry.in_flight.retain(|lease| !lease.is_known_complete());
+            for lease in &entry.in_flight {
+                if device_id.is_none_or(|dev| lease.device_id() == dev) {
+                    leases.push(lease.clone());
+                }
+            }
+        }
+        leases
+    }
+
     /// Cool `ids` in the frequency scoreboard (`frequency = 0`) without evicting or moving
     /// cached bytes, and opportunistically reap any leases already known complete
     /// (zero GPU API calls).
@@ -205,6 +242,9 @@ impl RamCache {
 
     #[inline]
     fn get_admission_tier(&self, id: EntryId, incoming_frequency: u8) -> InitialTier {
+        if self.registry.get(&id).is_some_and(|r| r.ephemeral_disk) {
+            return InitialTier::Disk;
+        }
         if incoming_frequency <= 1 {
             self.get_initial_tier(id)
         } else {
@@ -251,6 +291,7 @@ impl RamCache {
             let policy = EvictionPolicy {
                 incoming_frequency,
                 allow_zero_tie: false,
+                ephemeral_only: false,
                 allow_new_chunk,
                 gpu_api_allowed,
                 exclude: &[],
@@ -407,6 +448,7 @@ impl RamCache {
         let policy = EvictionPolicy {
             incoming_frequency,
             allow_zero_tie: false,
+            ephemeral_only: false,
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
             exclude,
@@ -470,6 +512,7 @@ impl RamCache {
             let policy = EvictionPolicy {
                 incoming_frequency: victim_frequency,
                 allow_zero_tie: victim_frequency == 0,
+                ephemeral_only: false,
                 allow_new_chunk: true,
                 gpu_api_allowed,
                 exclude,
@@ -507,6 +550,7 @@ impl RamCache {
         let pin_policy = EvictionPolicy {
             incoming_frequency,
             allow_zero_tie: false,
+            ephemeral_only: false,
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
             exclude,
@@ -586,6 +630,155 @@ impl RamCache {
         )? {
             CacheStep::NeedPinnedChunk(capacity) => Ok(CacheStep::NeedPinnedChunk(capacity)),
             CacheStep::Done(_) => Ok(CacheStep::Done(())),
+        }
+    }
+
+    fn allocate_worker_span(
+        &mut self,
+        nbytes: usize,
+        try_pinned: bool,
+        base_policy: EvictionPolicy<'_>,
+    ) -> Result<Option<(RamTier, super::chunk_arena::ChunkSpan)>> {
+        if try_pinned
+            && let CacheStep::Done(Some(span)) =
+                self.allocate_in_tier(RamTier::Pinned, nbytes, base_policy, None)?
+        {
+            return Ok(Some((RamTier::Pinned, span)));
+        }
+        let pageable_policy = EvictionPolicy {
+            allow_new_chunk: true,
+            ..base_policy
+        };
+        if let CacheStep::Done(Some(span)) =
+            self.allocate_in_tier(RamTier::Pageable, nbytes, pageable_policy, None)?
+        {
+            return Ok(Some((RamTier::Pageable, span)));
+        }
+        Ok(None)
+    }
+
+    /// Reserve an unpublished, 4 KiB-aligned span in existing pinned chunks or pageable RAM
+    /// for a GPU-API-free background prefetch worker (`Prefetcher`).
+    ///
+    /// First attempts persistent admission (honoring `InitialTier` and active frequency gating);
+    /// when `id` is `Disk`-tier or persistent tiers are full, falls back to an `ephemeral`
+    /// (`cached_frequency == 0`) span that can only recycle idle `ephemeral` entries outside
+    /// `exclude`, never evicting active or unconsumed persistent RAM blocks.
+    pub(in crate::host_store) fn reserve_prefetch_span(
+        &mut self,
+        id: EntryId,
+        exclude: &[EntryId],
+    ) -> Result<Option<PrefetchSpan>> {
+        debug_assert!(
+            exclude.is_sorted(),
+            "reserve_prefetch_span requires sorted exclude"
+        );
+        if self.cached.contains_key(&id)
+            || (self.pinned.arena.max_bytes() == 0 && self.pageable.arena.max_bytes() == 0)
+        {
+            return Ok(None);
+        }
+        let Some(registered) = self.registry.get(&id).cloned() else {
+            return Ok(None);
+        };
+        let nbytes = registered.nbytes();
+        if nbytes == 0 {
+            return Ok(None);
+        }
+
+        let incoming_frequency = self.get_frequency(id).max(1);
+        let step1_tier = self.get_admission_tier(id, incoming_frequency);
+        let persistent = if step1_tier == InitialTier::Disk {
+            None
+        } else {
+            let policy = EvictionPolicy {
+                incoming_frequency,
+                allow_zero_tie: false,
+                ephemeral_only: false,
+                allow_new_chunk: false,
+                gpu_api_allowed: false,
+                exclude,
+            };
+            self.allocate_worker_span(nbytes, step1_tier != InitialTier::Pageable, policy)?
+                .map(|(tier, span)| (tier, span, false))
+        };
+        let allocated = match persistent {
+            Some(found) => Some(found),
+            None => {
+                let policy = EvictionPolicy {
+                    incoming_frequency: 0,
+                    allow_zero_tie: true,
+                    ephemeral_only: true,
+                    allow_new_chunk: false,
+                    gpu_api_allowed: false,
+                    exclude,
+                };
+                self.allocate_worker_span(nbytes, true, policy)?
+                    .map(|(tier, span)| (tier, span, true))
+            }
+        };
+
+        let Some((tier, span, ephemeral)) = allocated else {
+            return Ok(None);
+        };
+        let destination = self.get_tier_mut(tier).arena.get_mut_pointer(span);
+        self.active_prefetch_writes += 1;
+        Ok(Some(PrefetchSpan {
+            id,
+            tier,
+            span,
+            nbytes,
+            ephemeral,
+            destination,
+            registered,
+        }))
+    }
+
+    /// Commit a completed [`PrefetchSpan`] into `self.cached` (or free it if unregistered or
+    /// already cached concurrently). Caller must drop `take_retired_pageable()` outside lock.
+    pub(in crate::host_store) fn commit_prefetch_span(
+        &mut self,
+        reservation: PrefetchSpan,
+        count_disk_read: bool,
+    ) {
+        self.active_prefetch_writes = self.active_prefetch_writes.saturating_sub(1);
+        let within_budget = {
+            let arena = &self.get_tier(reservation.tier).arena;
+            arena.used_bytes() <= arena.max_bytes()
+        };
+        if !within_budget
+            || !self.registry.contains_key(&reservation.id)
+            || self.cached.contains_key(&reservation.id)
+        {
+            self.get_tier_mut(reservation.tier)
+                .arena
+                .free(reservation.span);
+            if reservation.tier == RamTier::Pageable {
+                self.pageable.trim_empty();
+            }
+            return;
+        }
+        self.register_cached_span(
+            reservation.id,
+            reservation.tier,
+            reservation.span,
+            reservation.nbytes,
+            reservation.ephemeral,
+        );
+        if count_disk_read {
+            self.disk_reads += 1;
+        }
+    }
+
+    /// Release an aborted or failed [`PrefetchSpan`] without publishing it. Caller must drop
+    /// `take_retired_pageable()` outside lock.
+    pub(in crate::host_store) fn abort_prefetch_span(&mut self, reservation: PrefetchSpan) {
+        self.active_prefetch_writes = self.active_prefetch_writes.saturating_sub(1);
+        self.get_tier_mut(reservation.tier)
+            .arena
+            .free(reservation.span);
+        if reservation.tier == RamTier::Pageable {
+            self.pageable.trim_empty();
         }
     }
 }
