@@ -272,7 +272,7 @@ owns = "Pure OS page-aligned host memory allocations, alignment helpers, and OS/
 deps = ["rust_error"]
 
 [components.rust_row_cache]
-path = "crates/piper-loader-core/src/row_cache.rs"
+path = "crates/piper-loader-core/src/row_cache"
 layer = "rust_primitives"
 tier = 1
 owns = "Scan-resistant S3-FIFO row cache with flat open-addressed lookup table"
