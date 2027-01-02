@@ -1,7 +1,6 @@
 //! Per-target request staging handlers (`WeightSlabs`, `RowTable`) and [`BounceBatch`]
 //! staging helper for the mailbox worker thread (zero GPU API calls).
 
-use super::super::WeightSpan;
 use super::super::wire::{BounceLayout, MAILBOX_MAX_SLABS};
 use super::{ActiveExchange, RequestContext, WeightSlab};
 use crate::error::{LoaderError, Result};
@@ -82,7 +81,7 @@ impl BounceBatch {
 /// exactly or ends at `entry_bytes` with `[entry_bytes..allocated_bytes)` zero-padded inside the
 /// same `ChunkArena` span (`checked_align_span`).
 #[inline]
-fn can_zero_copy_span(span: WeightSpan, entry_bytes: usize, slot_bytes: usize) -> bool {
+fn can_zero_copy_span(span: EntrySpan, entry_bytes: usize, slot_bytes: usize) -> bool {
     let Some(span_end) = span.source_offset.checked_add(span.size_bytes) else {
         return false;
     };

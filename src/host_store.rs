@@ -187,8 +187,12 @@ impl PyHostStore {
         keep_alive: Option<Vec<Py<PyAny>>>,
         synchronize: bool,
     ) -> PyResult<Option<u64>> {
+        let resolved_device = self
+            .inner
+            .resolve_device_id(device_id)
+            .map_err(to_python_error)?;
         if let Some(entry_guard) = guard {
-            entry_guard.validate_owner(&self.inner, device_id)?;
+            entry_guard.validate_owner(&self.inner, resolved_device)?;
         } else if !synchronize
             && keep_alive
                 .as_ref()
@@ -203,13 +207,13 @@ impl PyHostStore {
         let (result, sync_failed, post_sync) = py.detach(move || {
             let sync_failed = AtomicBool::new(false);
             // SAFETY: Python caller passes live destination GPU allocations of sufficient size
-            // for each entry in `ids` and a valid stream handle belonging to `device_id`.
+            // for each entry in `ids` and a valid stream handle belonging to `resolved_device`.
             let res = unsafe {
                 host.transfer_batch_to_gpu_checked(
                     &ids,
                     &destination_gpu_pointers,
                     StreamHandle(stream),
-                    device_id,
+                    Some(resolved_device),
                     Some(&sync_failed),
                     pinned_only,
                 )
@@ -218,7 +222,7 @@ impl PyHostStore {
                 && let Ok(Some(ticket)) = res
                 && ticket > 0
             {
-                Some(host.synchronize_ticket(ticket, device_id))
+                Some(host.synchronize_ticket(ticket, Some(resolved_device)))
             } else {
                 None
             };
@@ -236,7 +240,7 @@ impl PyHostStore {
         match (result, post_sync) {
             (Ok(Some(ticket)), Some(Ok(()))) => {
                 if let Some(entry_guard) = guard {
-                    entry_guard.clear_completed_stream(stream as u64, ticket);
+                    entry_guard.clear_completed_stream(resolved_device, stream as u64, ticket);
                 }
                 Ok(Some(0))
             }
@@ -244,7 +248,12 @@ impl PyHostStore {
                 // Tier-1 leak-over-UAF: H2D DMA was submitted with `ticket`, so either anchor it
                 // atomically on `guard` or leak backing + destinations before returning the error.
                 if let Some(entry_guard) = guard {
-                    entry_guard.record_ticket_inner(stream as u64, ticket, keep_alive);
+                    entry_guard.record_ticket_inner(
+                        resolved_device,
+                        stream as u64,
+                        ticket,
+                        keep_alive,
+                    );
                 } else {
                     std::mem::forget(Arc::clone(&self.inner));
                     if let Some(objects) = keep_alive {
@@ -257,7 +266,12 @@ impl PyHostStore {
                 if ticket > 0
                     && let Some(entry_guard) = guard
                 {
-                    entry_guard.record_ticket_inner(stream as u64, ticket, keep_alive);
+                    entry_guard.record_ticket_inner(
+                        resolved_device,
+                        stream as u64,
+                        ticket,
+                        keep_alive,
+                    );
                 }
                 Ok(Some(ticket))
             }
@@ -393,7 +407,7 @@ impl StreamPending {
 
 struct EntryGuardState {
     owned_ids: HashSet<u64>,
-    streams: HashMap<u64, StreamPending>,
+    streams: HashMap<(i32, u64), StreamPending>,
 }
 
 /// RAII teardown guard for `ModelLoader` that owns pending DMA ticket tracking
@@ -408,31 +422,35 @@ pub(crate) struct PyEntryGuard {
 }
 
 impl PyEntryGuard {
-    fn validate_owner(&self, store: &Arc<HostStore>, device_id: Option<i32>) -> PyResult<()> {
+    fn validate_owner(&self, store: &Arc<HostStore>, resolved_device: i32) -> PyResult<()> {
         if !Arc::ptr_eq(&self.store, store) {
             return Err(PyValueError::new_err(
                 "guard does not belong to this HostStore",
             ));
         }
-        if let (Some(expected), Some(actual)) = (self.device_id, device_id)
-            && expected != actual
+        if let Some(expected) = self.device_id
+            && expected != resolved_device
         {
             return Err(PyValueError::new_err(format!(
-                "guard device_id ({expected}) != transfer device_id ({actual})"
+                "guard device_id ({expected}) != transfer device_id ({resolved_device})"
             )));
         }
         Ok(())
     }
 
     fn prune_watermark_locked(
-        streams: &mut HashMap<u64, StreamPending>,
+        streams: &mut HashMap<(i32, u64), StreamPending>,
+        device_id: i32,
         watermark: u64,
         dropped: &mut Vec<Py<PyAny>>,
     ) {
         if watermark == 0 {
             return;
         }
-        streams.retain(|_, pending| {
+        streams.retain(|&(entry_device, _), pending| {
+            if entry_device != device_id {
+                return true;
+            }
             if pending.max_ticket <= watermark {
                 pending.drain_all(dropped);
                 false
@@ -443,16 +461,22 @@ impl PyEntryGuard {
         });
     }
 
-    fn record_ticket_inner(&self, stream: u64, ticket: u64, keep_alive: Option<Vec<Py<PyAny>>>) {
+    fn record_ticket_inner(
+        &self,
+        device_id: i32,
+        stream: u64,
+        ticket: u64,
+        keep_alive: Option<Vec<Py<PyAny>>>,
+    ) {
         if ticket == 0 {
             return;
         }
-        let watermark = self.store.get_completed_watermark(self.device_id);
+        let watermark = self.store.get_completed_watermark(Some(device_id));
         let mut dropped: Vec<Py<PyAny>> = Vec::new();
         {
             let mut state = self.state.lock();
-            Self::prune_watermark_locked(&mut state.streams, watermark, &mut dropped);
-            let entry = state.streams.entry(stream).or_default();
+            Self::prune_watermark_locked(&mut state.streams, device_id, watermark, &mut dropped);
+            let entry = state.streams.entry((device_id, stream)).or_default();
             if ticket > entry.max_ticket {
                 entry.max_ticket = ticket;
             }
@@ -471,42 +495,47 @@ impl PyEntryGuard {
         drop(dropped);
     }
 
-    fn clear_completed_stream(&self, stream: u64, ticket: u64) {
+    fn clear_completed_stream(&self, device_id: i32, stream: u64, ticket: u64) {
         if ticket == 0 {
             return;
         }
-        let watermark = self.store.get_completed_watermark(self.device_id);
+        let watermark = self.store.get_completed_watermark(Some(device_id));
         let mut dropped: Vec<Py<PyAny>> = Vec::new();
         {
             let mut state = self.state.lock();
-            Self::clear_stream_up_to(&mut state.streams, stream, ticket, &mut dropped);
-            Self::prune_watermark_locked(&mut state.streams, watermark, &mut dropped);
+            Self::clear_stream_up_to(
+                &mut state.streams,
+                (device_id, stream),
+                ticket,
+                &mut dropped,
+            );
+            Self::prune_watermark_locked(&mut state.streams, device_id, watermark, &mut dropped);
         }
         drop(dropped);
     }
 
     fn clear_stream_up_to(
-        streams: &mut HashMap<u64, StreamPending>,
-        stream: u64,
+        streams: &mut HashMap<(i32, u64), StreamPending>,
+        key: (i32, u64),
         ticket: u64,
         dropped: &mut Vec<Py<PyAny>>,
     ) {
         let remove_stream = streams
-            .get(&stream)
+            .get(&key)
             .is_some_and(|pending| pending.max_ticket <= ticket);
         if remove_stream {
-            if let Some(mut pending) = streams.remove(&stream) {
+            if let Some(mut pending) = streams.remove(&key) {
                 pending.drain_all(dropped);
             }
-        } else if let Some(pending) = streams.get_mut(&stream) {
+        } else if let Some(pending) = streams.get_mut(&key) {
             pending.prune_up_to(ticket, dropped);
         }
     }
 
-    fn synchronize_all_tickets(store: &HostStore, device_id: Option<i32>, tickets: &[u64]) -> bool {
+    fn synchronize_all_tickets(store: &HostStore, tickets: &[(i32, u64)]) -> bool {
         let mut all_ok = true;
-        for &ticket in tickets {
-            if store.synchronize_ticket(ticket, device_id).is_err() {
+        for &(device_id, ticket) in tickets {
+            if store.synchronize_ticket(ticket, Some(device_id)).is_err() {
                 all_ok = false;
             }
         }
@@ -571,8 +600,8 @@ impl Drop for PyEntryGuard {
             let mut state = self.state.lock();
             let mut tickets = Vec::with_capacity(state.streams.len());
             let mut retained = Vec::new();
-            for (_, mut pending) in state.streams.drain() {
-                tickets.push(pending.max_ticket);
+            for ((device_id, _), mut pending) in state.streams.drain() {
+                tickets.push((device_id, pending.max_ticket));
                 pending.drain_all(&mut retained);
             }
             let ids: Vec<u64> = state.owned_ids.drain().collect();
@@ -587,9 +616,8 @@ impl Drop for PyEntryGuard {
             true
         } else {
             let store = Arc::clone(&self.store);
-            let device_id = self.device_id;
             run_detached_if_attached(move || {
-                Self::synchronize_all_tickets(store.as_ref(), device_id, &tickets)
+                Self::synchronize_all_tickets(store.as_ref(), &tickets)
             })
         };
 
@@ -620,10 +648,17 @@ impl Drop for PyEntryGuard {
 impl PyEntryGuard {
     #[new]
     #[pyo3(signature = (store, device_id = None))]
-    fn new(py: Python<'_>, store: &PyHostStore, device_id: Option<i32>) -> Self {
+    fn new(py: Python<'_>, store: &PyHostStore, device_id: Option<i32>) -> PyResult<Self> {
+        if let Some(device) = device_id
+            && device < 0
+        {
+            return Err(PyValueError::new_err(format!(
+                "device_id must be >= 0, got {device}"
+            )));
+        }
         let inner = Arc::clone(&store.inner);
         let tier_group_id = py.detach(move || inner.allocate_tier_group_id());
-        Self {
+        Ok(Self {
             store: Arc::clone(&store.inner),
             device_id,
             tier_group_id,
@@ -631,7 +666,7 @@ impl PyEntryGuard {
                 owned_ids: HashSet::new(),
                 streams: HashMap::new(),
             }),
-        }
+        })
     }
 
     #[pyo3(signature = (groups, num_prefetch_groups = 0))]
@@ -711,7 +746,7 @@ impl PyEntryGuard {
     }
 
     fn drain_tickets(&self, py: Python<'_>) -> PyResult<()> {
-        let pending: Vec<(u64, u64)> = {
+        let pending: Vec<((i32, u64), u64)> = {
             let state = self.state.lock();
             if state.streams.is_empty() {
                 return Ok(());
@@ -719,17 +754,16 @@ impl PyEntryGuard {
             state
                 .streams
                 .iter()
-                .map(|(&stream, stream_pending)| (stream, stream_pending.max_ticket))
+                .map(|(&key, stream_pending)| (key, stream_pending.max_ticket))
                 .collect()
         };
         let store = Arc::clone(&self.store);
-        let device_id = self.device_id;
         let (succeeded, first_error) = py.detach(move || {
             let mut succeeded = Vec::with_capacity(pending.len());
             let mut first_error: Option<LoaderError> = None;
-            for (stream, ticket) in pending {
-                match store.synchronize_ticket(ticket, device_id) {
-                    Ok(()) => succeeded.push((stream, ticket)),
+            for ((device_id, stream), ticket) in pending {
+                match store.synchronize_ticket(ticket, Some(device_id)) {
+                    Ok(()) => succeeded.push(((device_id, stream), ticket)),
                     Err(error) if first_error.is_none() => first_error = Some(error),
                     Err(_) => {}
                 }
@@ -740,8 +774,8 @@ impl PyEntryGuard {
             let mut dropped = Vec::new();
             {
                 let mut state = self.state.lock();
-                for (stream, ticket) in succeeded {
-                    Self::clear_stream_up_to(&mut state.streams, stream, ticket, &mut dropped);
+                for (key, ticket) in succeeded {
+                    Self::clear_stream_up_to(&mut state.streams, key, ticket, &mut dropped);
                 }
             }
             drop(dropped);

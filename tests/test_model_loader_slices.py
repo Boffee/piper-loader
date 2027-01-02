@@ -184,7 +184,7 @@ def test_offload_slices_validation_adapters_and_none_loader(tmp_path: Path) -> N
 
     loader.load()
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
-    assert not any(sl.is_offloaded for sl in loader._slice_loaders)
+    assert not any(sl.is_offloaded for sl in loader._bound.slice_loaders)
     assert "layers.0.experts.gate_up" in loader.parameter_names
     stem_passes = list(stream_slices(s.stem, loader, ids))
     assert len(stem_passes) == 1 and stem_passes[0][0]["weight"] is s.stem.weight
@@ -346,7 +346,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
         max_active_slices=4, resident_slices=(9,), num_block_buffers=1,
     ).load() as cpu_ldr:
         assert cpu_ldr.is_offloaded and cpu_ldr.num_streamed_blocks == 0
-        assert not any(sl.is_offloaded for sl in cpu_ldr._slice_loaders)
+        assert not any(sl.is_offloaded for sl in cpu_ldr._bound.slice_loaders)
         for i in range(3):
             torch.testing.assert_close(cpu_shell.layers[i].experts.gate_up, ref.layers[i].experts.gate_up)
             torch.testing.assert_close(cpu_shell.layers[i].experts.down, ref.layers[i].experts.down)
@@ -387,7 +387,7 @@ def test_offload_slices_meta_budgeting_multi_pool_and_zero_wid_leak(
     assert loader.vram_bytes <= mid_slice
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
-    assert not any(sl.is_offloaded for sl in loader._slice_loaders)
+    assert not any(sl.is_offloaded for sl in loader._bound.slice_loaders)
     assert loader.vram_bytes <= loader.full_vram_bytes
 
     loader.close()
@@ -533,15 +533,15 @@ def test_offload_slices_incremental_heterogeneous_pool_resize(
     assert (het_meta["small"].gate_up is small_before) or (het_meta["large"].gate_up is large_before)
 
     # If unloading one sub-loader fails during unload(), remaining slice pools still tear down and restore meta.
-    orig_unload = het_ldr._blocks.unload
+    orig_unload = het_ldr._bound.blocks.unload
     monkeypatch.setattr(
-        het_ldr._blocks,
+        het_ldr._bound.blocks,
         "unload",
         lambda: (_ for _ in ()).throw(RuntimeError("injected sync failure")),
     )
     with pytest.raises(RuntimeError, match="injected sync failure"):
         het_ldr.unload()
-    monkeypatch.setattr(het_ldr._blocks, "unload", orig_unload)
+    monkeypatch.setattr(het_ldr._bound.blocks, "unload", orig_unload)
     assert not het_ldr.is_loaded
     assert het_meta["small"].gate_up.device.type == "meta"
     assert het_meta["large"].gate_up.device.type == "meta"
@@ -668,7 +668,7 @@ def test_mixed_bitrate_initial_split_and_rebalance_planner() -> None:
         max_active_slices=2,
         resident_slices=(num_routed,),
     ) as ldr:
-        sl = ldr._slice_loaders[0]
+        sl = ldr._bound.slice_loaders[0]
         cfg = sl._budget
         assert len(cfg.tiers) == 3  # tier 0 (2-bit, 8 items), tier 1 (4-bit, 8 items), tier 2 (pinned, 1 item)
         assert cfg.rebalanceable_tier_indices == (0, 1)
@@ -768,7 +768,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
     with torch.device("meta"):
         m2 = _MoeExperts(8, 256, 256, dtype=torch.bfloat16)
     with ModelLoader(m2, w2, store=host, device="meta", offload_slices=(m2,), max_active_slices=4) as l2:
-        sl2 = l2._slice_loaders[0]
+        sl2 = l2._bound.slice_loaders[0]
         cfg2 = sl2._budget
         c02, c03, c04 = (offload_vram_bytes(cfg2, r) for r in ((0, 2), (0, 3), (0, 4)))
         assert c02 < c04 < c03
@@ -785,7 +785,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
     with ModelLoader(
         m3, w3, store=host, device="meta", offload_slices=(m3,), max_active_slices=8, resident_slices=(12,)
     ) as l3:
-        sl3 = l3._slice_loaders[0]
+        sl3 = l3._bound.slice_loaders[0]
         cfg3 = sl3._budget
         assert len(cfg3.tiers) == 4 and cfg3.rebalanceable_tier_indices == (0, 1, 2)
         mid3 = offload_vram_bytes(cfg3, (2, 2, 2, 1))
@@ -812,7 +812,7 @@ def test_rebalance_planner_scratch_cliff_three_tiers_and_autopinned() -> None:
     with torch.device("meta"):
         m_ap = _MoeExperts(16, 256, 256, dtype=torch.bfloat16)
     with ModelLoader(m_ap, w_ap, store=host, device="meta", offload_slices=(m_ap,), max_active_slices=8) as l_ap:
-        sl_ap = l_ap._slice_loaders[0]
+        sl_ap = l_ap._bound.slice_loaders[0]
         cfg_ap = sl_ap._budget
         assert len(cfg_ap.tiers) == 2 and cfg_ap.base_tier_num_resident == (0, 2)
         assert cfg_ap.rebalanceable_tier_indices == (0,)
@@ -973,7 +973,7 @@ def test_gpu_hybrid_cross_layer_moe_decode_waves_and_resize(tmp_path: Path) -> N
         )
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
-    assert not any(sl.is_offloaded for sl in loader._slice_loaders)
+    assert not any(sl.is_offloaded for sl in loader._bound.slice_loaders)
     with torch.inference_mode():
         torch.testing.assert_close(
             _run_hybrid_model(shell, loader, x_dec, ids_dec, w_dec), ref_dec, rtol=2e-2, atol=2e-2
@@ -1354,7 +1354,7 @@ def _assert_rebalance_oom_cleanup(
     mid_budget: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sl = loader._slice_loaders[0]
+    sl = loader._bound.slice_loaders[0]
     _warm_slice_pairs(x1, mod, loader, w_dec, ((1, 3), (5, 7), (9, 11)), repeats=40)
     orig_alloc = sl._allocate_slabs
     monkeypatch.setattr(
@@ -1387,7 +1387,7 @@ def _assert_rebalance_4b_continuity_and_graph(
     w_dec, w_pre = weights_pair
     ids_4b, ids_2b, ids_pre = ids_triple
     ref_dec_4b, ref_dec_2b, ref_pre, ref_pre_abs = refs_quad
-    sl = loader._slice_loaders[0]
+    sl = loader._bound.slice_loaders[0]
     assert sl._state is not None
     assert sl._state.offload is not None
     dir_4b = sl._state.offload.directory
@@ -1449,14 +1449,14 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
         ref_dec_4b = _run_slice_moe(x[:1], mod, loader, ids_4b, w_dec)
         ref_dec_2b = _run_slice_moe(x[:1], mod, loader, ids_2b, w_dec)
 
-    sl = loader._slice_loaders[0]
-    assert loader._table_loader is not None
-    mid_budget = offload_vram_bytes(sl._budget, (3, 3, 1)) + loader._table_loader.min_vram_bytes
+    sl = loader._bound.slice_loaders[0]
+    assert loader._bound.table_loader is not None
+    mid_budget = offload_vram_bytes(sl._budget, (3, 3, 1)) + loader._bound.table_loader.min_vram_bytes
     loader.load(max_vram_bytes=mid_budget)
-    assert sl.current_tier_num_resident == (3, 3, 1) and loader._table_loader.is_offloaded
+    assert sl.current_tier_num_resident == (3, 3, 1) and loader._bound.table_loader.is_offloaded
     assert loader.vram_bytes <= mid_budget
-    assert loader._table_loader._state is not None
-    tbl_mailbox_before = loader._table_loader._state.mailbox
+    assert loader._bound.table_loader._state is not None
+    tbl_mailbox_before = loader._bound.table_loader._state.mailbox
     ple_ids = torch.tensor([0, 7, 15], dtype=torch.int64, device=device)
     ple_ref_gpu = ple_ref.to(device)
 
@@ -1465,8 +1465,8 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
 
         _warm_slice_pairs(x[:1], mod, loader, w_dec, ((1, 3), (5, 7), (9, 1)), repeats=12)
         assert loader.rebalance() is True
-        assert loader._table_loader._state is not None
-        assert loader._table_loader._state.mailbox is tbl_mailbox_before
+        assert loader._bound.table_loader._state is not None
+        assert loader._bound.table_loader._state.mailbox is tbl_mailbox_before
         after_4b = sl.current_tier_num_resident
         assert after_4b is not None and after_4b[1] > 3 and after_4b[0] < 3 and after_4b[2] == 1
         assert loader.vram_bytes <= mid_budget
@@ -1485,8 +1485,8 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
         # Bidirectional shift: heat up 2-bit experts -> shifts slots back to tier 0.
         _warm_slice_pairs(x[:1], mod, loader, w_dec, ((0, 2), (4, 6), (8, 10)), repeats=40)
         assert loader.rebalance() is True
-        assert loader._table_loader._state is not None
-        assert loader._table_loader._state.mailbox is tbl_mailbox_before
+        assert loader._bound.table_loader._state is not None
+        assert loader._bound.table_loader._state.mailbox is tbl_mailbox_before
         after_2b = sl.current_tier_num_resident
         assert after_2b is not None and after_2b[0] > after_4b[0] and after_2b[1] < after_4b[1] and after_2b[2] == 1
         assert loader.vram_bytes <= mid_budget
@@ -1547,8 +1547,8 @@ def test_gpu_rebalance_full_tier_scratch_shrink_reexpand_and_multi_pool() -> Non
         max_active_slices=4,
         resident_slices=(num_routed,),
     ) as loader:
-        assert len(loader._slice_loaders) == 2
-        sl_a, sl_b = loader._slice_loaders
+        assert len(loader._bound.slice_loaders) == 2
+        sl_a, sl_b = loader._bound.slice_loaders
         x = torch.randn((3, hidden), dtype=torch.bfloat16, device=device) * 1e-3
         w_dec, w_pre = (
             torch.full((1, 2), 0.5, dtype=torch.bfloat16, device=device),
@@ -1706,7 +1706,7 @@ def test_prefetch_slices_offloaded_meta_decode_wave_and_cleanup(
         ms, idx, store=host, device="meta", offload_slices=[layer.experts for layer in ms.layers], max_active_slices=2
     ) as m_ldr:
         m_ldr.load(max_vram_bytes=m_ldr.min_vram_bytes)
-        sl = m_ldr._slice_loaders[0]
+        sl = m_ldr._bound.slice_loaders[0]
         with monkeypatch.context() as mp:
             mp.setattr(sl, "get_views", lambda _span: (_ for _ in ()).throw(RuntimeError("view_boom")))
             with pytest.raises(RuntimeError, match="view_boom"), prefetch_slices(ms.layers[0].experts, m_ldr, meta_ids):
@@ -1786,7 +1786,7 @@ def test_gpu_prefetch_slices_cuda_graph_both_backends_and_waves(
             h = _run_prefetched_moe(x_dec, model.layers[0].experts, active_loader, ids_a, w_dec, intervening_w=w_attn)
             return _run_prefetched_moe(h, model.layers[1].experts, active_loader, ids_b, w_dec, intervening_w=w_attn)
 
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         loader.load(max_vram_bytes=sl.min_vram_bytes + 4 * sl.layout.record_stride_bytes)
         out_buf, out_pre = torch.empty_like(x_dec), torch.empty_like(x_pre)
 
@@ -1843,7 +1843,7 @@ def test_gpu_prefetch_slices_error_recovery_streams_and_oversized(
         x = torch.randn((1, 64), dtype=torch.bfloat16, device=device) * 0.1
         w = torch.full((1, 4), 0.25, dtype=torch.bfloat16, device=device)
         ids = torch.tensor([[2, 3, 5, 7]], dtype=torch.int32, device=device)
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         loader.load(max_vram_bytes=sl.min_vram_bytes + 2 * sl.layout.record_stride_bytes)
         other_stream = torch.cuda.Stream(device=device)
 
@@ -1923,7 +1923,7 @@ def test_strided_initial_vram_slots_meta(tmp_path: Path) -> None:
         shell, idx, store=host, device="meta",
         offload_slices=[layer.experts for layer in shell.layers], max_active_slices=4,
     ) as loader:
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         for expected_total, expected_per_layer in (
             (8, [2, 2, 2, 2]),
             (2, [0, 1, 0, 1]),
@@ -1992,7 +1992,7 @@ def test_prefetch_slices_wave0_meta_lifecycle(tmp_path: Path, monkeypatch: pytes
         offload_slices=[layer.experts for layer in shell.layers], max_active_slices=4,
     ) as loader:
         loader.load(max_vram_bytes=loader.min_vram_bytes)
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         assert sl._state is not None and sl._state.offload is not None
         runtime = sl._state.offload
         events: list[str] = []
@@ -2057,7 +2057,7 @@ def test_prefetch_slices_wave_max_misses_zero_meta(
         max_active_slices=4, resident_slices=(0, 1, 2, 3),
     ) as loader_res:
         loader_res.load(max_vram_bytes=loader_res.min_vram_bytes)
-        sl_res = loader_res._slice_loaders[0]
+        sl_res = loader_res._bound.slice_loaders[0]
         assert sl_res._state is not None and sl_res._state.offload is not None
         staged: list[object] = []
         wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
@@ -2125,7 +2125,7 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
     ) as loader:
         with FakeTensorMode():
             loader.load(max_vram_bytes=loader.min_vram_bytes)
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         assert sl._state is not None and sl._state.offload is not None
         assert stream_creates == [], f"ROCm/HIP allocated WaveStreams: {stream_creates}"
         assert sl._state.offload.streams is None
@@ -2203,7 +2203,7 @@ def _verify_gpu_wave_pipeline_interrupts(
     all_ids: torch.Tensor,
 ) -> None:
     """Verify mid-wave early break, mid-wave exception, and partial-miss 0-op Wave-1 drain."""
-    sl = loader._slice_loaders[0]
+    sl = loader._bound.slice_loaders[0]
     assert sl._state is not None and sl._state.offload is not None
     mb = sl._state.offload.mailbox
     for pass_index, (views, _, slot_map, is_wave) in enumerate(
@@ -2285,7 +2285,7 @@ def _verify_gpu_wave_graph_and_edge_cases(
         ref_res, rtol=2e-2, atol=2e-2,
     )
     if mode == "single_stream":
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         assert sl._state is not None and sl._state.offload is not None
         with monkeypatch.context() as mp:
             mp.setattr(sl._state.offload.mailbox, "max_entries", 1)
@@ -2328,7 +2328,7 @@ def test_gpu_strided_all_expert_waves_and_wave0_prefetch_both_backends(
         probe_shell, idx, store=host, device=device,
         offload_slices=[layer.experts for layer in probe_shell.layers], max_active_slices=4,
     ) as loader:
-        sl = loader._slice_loaders[0]
+        sl = loader._bound.slice_loaders[0]
         assert sl.layout.record_stride_bytes == slice_bytes
         loader.load(max_vram_bytes=loader.min_vram_bytes + sl.compute_vram_bytes((8,)) - sl.min_vram_bytes)
 

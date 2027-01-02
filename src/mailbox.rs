@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use piper_loader_core::{
-    EntryId, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec,
-    WeightSpan,
+    EntryId, EntrySpan, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec,
+    WeightSlabSpec,
 };
 use pyo3::prelude::*;
 
@@ -214,7 +214,7 @@ impl PyMailboxStager {
                                 .into_iter()
                                 .map(
                                     |(entry_id, source_offset, destination_offset, size_bytes)| {
-                                        WeightSpan {
+                                        EntrySpan {
                                             entry_id: EntryId(entry_id),
                                             source_offset,
                                             destination_offset,

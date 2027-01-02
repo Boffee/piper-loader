@@ -794,6 +794,90 @@ def test_entry_guard_multistream_completion_and_watermark_pruning() -> None:
     assert torch.equal(dst_a, src_a) and torch.equal(dst_b, src_b) and torch.equal(dst_c, src_c)
 
 
+def test_entry_guard_rejects_invalid_and_mismatched_device_id() -> None:
+    from piper_loader import _core
+
+    _, host = _fake_stack()
+    src = torch.arange(16, dtype=torch.float32)
+    wid = host._register(src)
+
+    with pytest.raises(ValueError, match="device_id"):
+        _core.EntryGuard(host._raw, -1)
+
+    # A guard bound to device 1 must reject transfers whose device_id=None resolves to device 0.
+    guard_dev1 = _core.EntryGuard(host._raw, 1)
+    dst = torch.empty_like(src)
+    with pytest.raises(ValueError, match="device_id"):
+        host._raw.transfer_batch_to_gpu([wid], [int(dst.data_ptr())], 10, None, False, guard_dev1, [dst], False)
+    assert not guard_dev1.has_pending_tickets()
+
+
+def test_entry_guard_multidevice_drain_drop_and_watermark_isolation() -> None:
+    import gc
+    import weakref
+
+    from piper_loader import _core
+
+    class _Holder:
+        pass
+
+    rt, host = _fake_stack()
+    src_a, src_b = torch.arange(16, dtype=torch.float32), torch.arange(16, dtype=torch.float32) + 10.0
+    wid_a, wid_b = host._register(src_a), host._register(src_b)
+
+    # Unbound guard (device_id=None) tracks tickets per resolved device: syncing device 0 must
+    # not prune device 1's pending ticket, and drain_tickets() must sync device 1's TicketRing.
+    guard_any = _core.EntryGuard(host._raw, None)
+    holder_dev0, holder_dev1 = _Holder(), _Holder()
+    ref_dev0, ref_dev1 = weakref.ref(holder_dev0), weakref.ref(holder_dev1)
+    dst_dev0, dst_dev1, dst_dev0_next = torch.empty_like(src_a), torch.empty_like(src_b), torch.empty_like(src_a)
+
+    tk_dev1 = host._raw.transfer_batch_to_gpu(
+        [wid_b], [int(dst_dev1.data_ptr())], 10, 1, False, guard_any, [holder_dev1, dst_dev1], False
+    )
+    tk_dev0 = host._raw.transfer_batch_to_gpu(
+        [wid_a], [int(dst_dev0.data_ptr())], 10, 0, False, guard_any, [holder_dev0, dst_dev0], False
+    )
+    assert tk_dev1 and tk_dev0
+    del holder_dev0, holder_dev1
+    gc.collect()
+    assert ref_dev0() is not None and ref_dev1() is not None
+
+    host._raw.synchronize_ticket(tk_dev0, 0)
+    tk_dev0_next = host._raw.transfer_batch_to_gpu(
+        [wid_a], [int(dst_dev0_next.data_ptr())], 20, 0, False, guard_any, [dst_dev0_next], False
+    )
+    assert tk_dev0_next and tk_dev0_next > tk_dev0
+    gc.collect()
+    assert ref_dev0() is None and ref_dev1() is not None
+
+    host._raw.synchronize_ticket(tk_dev0_next, 0)
+    queries_before = rt._raw.get_fake_stats()["event_queries"]
+    guard_any.drain_tickets()
+    gc.collect()
+    assert rt._raw.get_fake_stats()["event_queries"] == queries_before + 1
+    assert ref_dev1() is None and not guard_any.has_pending_tickets()
+    assert torch.equal(dst_dev0, src_a) and torch.equal(dst_dev1, src_b)
+
+    # Dropping an unbound guard with pending device-1 DMA must also synchronize device 1's ring.
+    guard_drop = _core.EntryGuard(host._raw, None)
+    holder_drop = _Holder()
+    ref_drop = weakref.ref(holder_drop)
+    dst_drop = torch.empty_like(src_b)
+    tk_drop = host._raw.transfer_batch_to_gpu(
+        [wid_b], [int(dst_drop.data_ptr())], 30, 1, False, guard_drop, [holder_drop, dst_drop], False
+    )
+    assert tk_drop and tk_drop > tk_dev1
+    del holder_drop
+    gc.collect()
+    assert ref_drop() is not None
+    drop_queries_before = rt._raw.get_fake_stats()["event_queries"]
+    del guard_drop
+    gc.collect()
+    assert rt._raw.get_fake_stats()["event_queries"] == drop_queries_before + 1
+    assert ref_drop() is None and torch.equal(dst_drop, src_b)
+
+
 def test_row_store_gather_packed_i64_rejects_overlap_and_misaligned_indices(tmp_path: Path) -> None:
     from piper_loader import _core
 
@@ -868,21 +952,21 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
         num_block_buffers=1,
     )
     # Before load(), blocks allocate no copy stream and offload_tables never allocates one.
-    assert loader._blocks._streams.copy is None
-    assert not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.blocks._streams.copy is None
+    assert not hasattr(loader._bound.table_loader, "_streams")
 
     # With max_vram_bytes=None, blocks stay resident (no copy stream) while offload_tables
     # stays offloaded on the caller's single compute stream (still zero side streams).
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
-    assert loader._blocks._streams.copy is None
-    assert not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.blocks._streams.copy is None
+    assert not hasattr(loader._bound.table_loader, "_streams")
 
     # Shrinking to min_vram_bytes lazily creates the blocks copy stream, and reloading back stays clean.
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded and loader.num_streamed_blocks == 3
-    assert loader._blocks._streams.copy is not None
-    assert not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.blocks._streams.copy is not None
+    assert not hasattr(loader._bound.table_loader, "_streams")
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
     loader.close()

@@ -117,7 +117,7 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     # Failed drain during unload() still tears down GPU state and retains ldr_b's pending tickets
     # so subsequent close() retries and drains them cleanly.
     monkeypatch.setattr(
-        ldr_b._blocks,
+        ldr_b._bound.blocks,
         "_drain_streams",
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("injected drain_tickets failure")),
     )
@@ -242,7 +242,7 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
     assert ldr.is_offloaded
 
     new_head = torch.full((8, 8), 5.0)
-    pool = ldr._blocks.stream_pool
+    pool = ldr._bound.blocks.stream_pool
     assert pool is not None
     orig_setup = pool.open_mailbox
     fail_once = True
@@ -605,7 +605,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
 
     monkeypatch.setattr(host, "_register", _track_reg)
 
-    orig_apply = ldr._blocks.apply_adapter_change
+    orig_apply = ldr._bound.blocks.apply_adapter_change
     failed_once = False
 
     def _boom_apply(*args: object, **kwargs: object) -> None:
@@ -615,7 +615,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
             raise RuntimeError("boom during adapter apply")
         orig_apply(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks, "apply_adapter_change", _boom_apply)
+    monkeypatch.setattr(ldr._bound.blocks, "apply_adapter_change", _boom_apply)
     with pytest.raises(RuntimeError, match="boom during adapter apply"):
         ldr.set_adapters([q_adapter], [1.0])
     assert len(registered) > 0
@@ -677,7 +677,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
         ldr.load(max_vram_bytes=0)
     assert not ldr.is_loaded and ldr.adapter_version == 2
 
-    orig_blocks_load = ldr._blocks.load
+    orig_blocks_load = ldr._bound.blocks.load
     failed_load = False
 
     def _boom_load(*args: object, **kwargs: object) -> None:
@@ -687,7 +687,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
             raise RuntimeError("boom during blocks load")
         orig_blocks_load(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks, "load", _boom_load)
+    monkeypatch.setattr(ldr._bound.blocks, "load", _boom_load)
     with pytest.raises(RuntimeError, match="boom during blocks load"):
         ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert not ldr.is_loaded and ldr.adapter_version == 2 and shell.blocks[0].weight.device.type == "meta"

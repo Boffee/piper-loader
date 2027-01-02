@@ -171,16 +171,18 @@ def test_mailbox_handle_segmented_slab_validation_and_inference_mode() -> None:
     try:
         dst_small = torch.zeros((10,), dtype=torch.uint8)
         with pytest.raises(ValueError, match="out of bounds"):
-            handle.fetch_segmented_slab(dst_small, ((wid_small, 4, 8),), 64)
+            handle.register_segmented_stage(((wid_small, 4, 8),), 10, 64)
         with pytest.raises(ValueError, match="segment_bytes"):
-            handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 0)
+            handle.register_segmented_stage(((wid_small, 0, 10),), 10, 0)
         with pytest.raises(ValueError, match="segment_bytes"):
-            handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 6)
+            handle.register_segmented_stage(((wid_small, 0, 10),), 10, 6)
         with torch.inference_mode():
-            handle.fetch_segmented_slab(dst_small, ((wid_small, 0, 10),), 64)
+            stage = handle.register_segmented_stage(((wid_small, 0, 10),), 10, 64)
+            assert stage is not None
+            handle.fetch_segmented_stage(stage, dst_small, keep_alive=(dst_small,))
         assert torch.equal(dst_small, raw_small)
         dst_small2 = torch.zeros((10,), dtype=torch.uint8)
-        handle.fetch_segmented_slab(dst_small2, ((wid_small, 0, 10),), 64)
+        handle.fetch_segmented_stage(stage, dst_small2, keep_alive=(dst_small2,))
         assert torch.equal(dst_small2, raw_small)
     finally:
         handle.close()
@@ -224,7 +226,9 @@ def test_mailbox_handle_segmented_stage_reuses_tag_and_controls(
         dst = torch.zeros((192,), dtype=torch.uint8)
         for _ in range(5):
             dst.zero_()
-            handle.fetch_segmented_slab(dst, ((wid, 0, 192),), 64)
+            stage = handle.register_segmented_stage(((wid, 0, 192),), 192, 64)
+            assert stage is not None
+            handle.fetch_segmented_stage(stage, dst, keep_alive=(dst,))
             assert torch.equal(dst, raw)
         assert reg_calls == 1
     finally:
@@ -245,7 +249,7 @@ def _run_captured_blocks_and_assert_zero_growth(
 ) -> None:
     from piper_loader import stream_blocks
 
-    pool = loader._blocks.stream_pool  # type: ignore[attr-defined]
+    pool = loader._bound.blocks.stream_pool  # type: ignore[attr-defined]
     assert pool is not None and pool._mailbox is not None
     mb = pool._mailbox
     counts = {"reg": 0, "alloc": 0, "adapter_keep_alive": 0}

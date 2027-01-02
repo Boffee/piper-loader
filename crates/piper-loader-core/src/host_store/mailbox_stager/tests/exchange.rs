@@ -1,6 +1,6 @@
 use super::*;
 use crate::gpu_ffi::StreamHandle;
-use crate::host_store::{EntryBacking, WeightSlabSpec, WeightSpan};
+use crate::host_store::{EntryBacking, EntrySpan, WeightSlabSpec};
 
 #[test]
 fn mailbox_indexed_weights_zero_copy_and_bounce_fallback() {
@@ -308,7 +308,7 @@ fn mailbox_exclusive_state_direct_mapped_d2h_and_chunked_batch() {
         .register_entry(EntryBacking::Memory(Arc::new(tail_extra.clone())))
         .unwrap();
     // Overlapping, out-of-bounds, oversized, or overflowing spans fail fast at registration.
-    let span = |entry_id, source_offset, destination_offset, size_bytes| WeightSpan {
+    let span = |entry_id, source_offset, destination_offset, size_bytes| EntrySpan {
         entry_id,
         source_offset,
         destination_offset,
@@ -501,7 +501,7 @@ fn mailbox_chunked_batch_mapped_counts_single_access_and_recycled_tail_is_zero()
                 slot_bytes: 4096,
                 entry_spans: (0..4)
                     .map(|c| {
-                        vec![WeightSpan {
+                        vec![EntrySpan {
                             entry_id: big_id,
                             source_offset: c * 4096,
                             destination_offset: 0,
@@ -1339,13 +1339,13 @@ fn mailbox_weight_slabs_shares_zero_slot_and_zero_copies_padded_tail_segment() {
             slabs: vec![WeightSlabSpec::Spans {
                 slot_bytes: 4096,
                 entry_spans: vec![
-                    vec![WeightSpan {
+                    vec![EntrySpan {
                         entry_id: tail_id,
                         source_offset: 0,
                         destination_offset: 0,
                         size_bytes: 4096,
                     }],
-                    vec![WeightSpan {
+                    vec![EntrySpan {
                         entry_id: tail_id,
                         source_offset: 4096,
                         destination_offset: 0,
@@ -1441,7 +1441,7 @@ fn mailbox_weight_slabs_validates_zero_length_spans_and_uva_boundaries() {
         },
     )
     .unwrap();
-    let span = |entry_id, source_offset, destination_offset, size_bytes| WeightSpan {
+    let span = |entry_id, source_offset, destination_offset, size_bytes| EntrySpan {
         entry_id,
         source_offset,
         destination_offset,
@@ -1504,7 +1504,7 @@ fn mailbox_weight_slabs_validates_zero_length_spans_and_uva_boundaries() {
 #[test]
 fn mailbox_weight_slabs_unregister_after_register_releases_sibling_leases() {
     let (rt, store) = make_store(16 * 1024, 0);
-    let span = |entry_id, source_offset, destination_offset, size_bytes| WeightSpan {
+    let span = |entry_id, source_offset, destination_offset, size_bytes| EntrySpan {
         entry_id,
         source_offset,
         destination_offset,

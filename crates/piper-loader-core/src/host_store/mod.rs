@@ -26,7 +26,7 @@ mod transfer_guard;
 
 pub use self::entry::{
     DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, EntrySpan, HostStoreConfig, HostStoreStats,
-    PackedField, PackedFieldSource, WeightSpan,
+    PackedField, PackedFieldSource,
 };
 pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec};
 pub use self::state_map::HostStateMap;
@@ -103,7 +103,7 @@ impl HostStore {
         &self.cache
     }
 
-    fn resolve_device_id(&self, device_id: Option<i32>) -> Result<i32> {
+    pub fn resolve_device_id(&self, device_id: Option<i32>) -> Result<i32> {
         match device_id {
             Some(device) if device < 0 => Err(LoaderError::InvalidArgument(format!(
                 "device_id must be >= 0, got {device}"

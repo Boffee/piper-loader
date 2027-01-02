@@ -200,11 +200,11 @@ def test_table_pool_always_offloaded_and_block_live_resize(tmp_path: Path) -> No
     assert loader.vram_bytes == loader.full_vram_bytes
     assert all(layer.ple.weight.device.type == "meta" for layer in shell.layers)
     assert (
-        loader._table_loader is not None
-        and loader._table_loader._state is not None
-        and loader._table_loader._state.mailbox is not None
+        loader._bound.table_loader is not None
+        and loader._bound.table_loader._state is not None
+        and loader._bound.table_loader._state.mailbox is not None
     )
-    tbl_mb_before = loader._table_loader._state.mailbox
+    tbl_mb_before = loader._bound.table_loader._state.mailbox
 
     ids = torch.tensor([0, 7, 15, 31], dtype=torch.int64)
     outs = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
@@ -214,20 +214,20 @@ def test_table_pool_always_offloaded_and_block_live_resize(tmp_path: Path) -> No
     # Shrink blocks to min and grow partially -> table mailbox stays intact across block resizes.
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
-    assert loader._table_loader._state is not None
-    assert loader._table_loader._state.mailbox is tbl_mb_before
+    assert loader._bound.table_loader._state is not None
+    assert loader._bound.table_loader._state.mailbox is tbl_mb_before
     outs_min = [t.clone() for t in stream_rows([layer.ple for layer in shell.layers], loader, ids)]
     for i, t in enumerate(outs_min):
         assert torch.equal(t, ref.layers[i].ple.weight[ids])
 
     loader.load(max_vram_bytes=loader.min_vram_bytes + proj_bytes)
     assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
-    assert loader._table_loader._state is not None
-    assert loader._table_loader._state.mailbox is tbl_mb_before
+    assert loader._bound.table_loader._state is not None
+    assert loader._bound.table_loader._state.mailbox is tbl_mb_before
 
     loader.load(max_vram_bytes=None)
     assert loader.num_resident_blocks == 3 and loader.num_streamed_blocks == 0
-    assert loader.is_offloaded and loader._table_loader._state.mailbox is tbl_mb_before
+    assert loader.is_offloaded and loader._bound.table_loader._state.mailbox is tbl_mb_before
     loader.close()
 
     # Omitting offload_tables keeps tables resident in VRAM and works identically with stream_rows/lookup_rows.
@@ -360,8 +360,8 @@ def test_offload_tables_quantized_shared_vram_budget_and_reload(tmp_path: Path) 
         assert q_loader.vram_bytes == expected_vram
         q_loader.unload()
         assert q_loader.vram_bytes == 0 and not q_loader.is_offloaded
-        assert q_loader._table_loader is not None
-        assert q_loader._table_loader._state is None
+        assert q_loader._bound.table_loader is not None
+        assert q_loader._bound.table_loader._state is None
         q_loader.load()
         assert q_loader.is_offloaded and q_loader.vram_bytes == expected_vram
         for i, t in enumerate(stream_rows([layer.ple for layer in q_shell.layers], q_loader, q_ids)):
@@ -525,10 +525,10 @@ def test_table_pool_partial_load_failure_restores_meta_and_clears_shared(
         device="cpu",
         offload_tables=[layer.ple for layer in shell.layers],
     )
-    assert loader._table_loader is not None
-    orig_open_mailbox = loader._table_loader._open_mailbox
+    assert loader._bound.table_loader is not None
+    orig_open_mailbox = loader._bound.table_loader._open_mailbox
     monkeypatch.setattr(
-        loader._table_loader,
+        loader._bound.table_loader,
         "_open_mailbox",
         lambda: (_ for _ in ()).throw(RuntimeError("injected mailbox setup failure")),
     )
@@ -537,10 +537,10 @@ def test_table_pool_partial_load_failure_restores_meta_and_clears_shared(
     assert not loader.is_loaded and not loader.is_offloaded and loader.vram_bytes == 0
     assert shell.layers[0].ple.weight.device.type == "meta"
     assert shell.layers[1].ple.weight.device.type == "meta"
-    assert loader._table_loader._state is None
+    assert loader._bound.table_loader._state is None
 
     # Recovery after rollback loads cleanly and returns exact dequantized rows.
-    monkeypatch.setattr(loader._table_loader, "_open_mailbox", orig_open_mailbox)
+    monkeypatch.setattr(loader._bound.table_loader, "_open_mailbox", orig_open_mailbox)
     loader.load()
     assert loader.is_loaded and loader.is_offloaded and loader.vram_bytes == loader.min_vram_bytes
     ids = torch.tensor([0, 7, 15], dtype=torch.int64)
@@ -706,9 +706,9 @@ def test_gpu_stream_rows_monolithic_cuda_graph_and_multi_shape(
         g_a = _capture_sum_graph(ples, loader, ids_a, out_a)
         g_b = _capture_sum_graph(ples, loader, ids_b, out_b)
         assert (
-            loader._table_loader is not None
-            and loader._table_loader._state is not None
-            and not ({2, 6} & loader._table_loader._state.num_operations_cache.keys())
+            loader._bound.table_loader is not None
+            and loader._bound.table_loader._state is not None
+            and not ({2, 6} & loader._bound.table_loader._state.num_operations_cache.keys())
         )
 
         for step_a, step_b in [([0, 15, 32, 63], [11, 44]), ([63, 62, 61, 60], [0, 63]), ([9, 9, 9, 9], [17, 17])]:
@@ -1111,13 +1111,13 @@ def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert (
-        loader._table_loader is not None
-        and loader._table_loader._state is not None
-        and loader._table_loader._state.mailbox is not None
+        loader._bound.table_loader is not None
+        and loader._bound.table_loader._state is not None
+        and loader._bound.table_loader._state.mailbox is not None
     )
-    assert loader._table_loader._state.mailbox.max_entries == 2048
+    assert loader._bound.table_loader._state.mailbox.max_entries == 2048
 
-    entries = loader._table_loader._specs
+    entries = loader._bound.table_loader._specs
     # Decode (n=1): 3x geometric ramp (1, 3, 9, 27, ...) keeps layer-0 TTFT minimal while hiding
     # subsequent batches behind prior layers' compute.
     dec_batches = plan_table_batches(entries, 1, max_mailbox_entries=2048)
@@ -1222,7 +1222,7 @@ def test_offload_tables_single_buffer_capture_reuse_and_group_tag_cap(
         max_table_cache_bytes=0,
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
-    table_loader = loader._table_loader
+    table_loader = loader._bound.table_loader
     assert table_loader is not None
     ids_1 = torch.tensor([3], dtype=torch.int64)
     ids_2 = torch.tensor([3, 7], dtype=torch.int64)
@@ -1415,11 +1415,11 @@ def test_prefetch_rows_quantized_meta_odd_byte_oversized_and_mailbox_guards(tmp_
     ) as ow_loader:
         ow_loader.load()
         assert (
-            ow_loader._table_loader is not None
-            and ow_loader._table_loader._state is not None
-            and ow_loader._table_loader._state.mailbox is not None
+            ow_loader._bound.table_loader is not None
+            and ow_loader._bound.table_loader._state is not None
+            and ow_loader._bound.table_loader._state.mailbox is not None
         )
-        mb = ow_loader._table_loader._state.mailbox
+        mb = ow_loader._bound.table_loader._state.mailbox
         max_ent = mb.max_entries
         assert max_ent == 128
         odd_ids = torch.tensor([0, 7, 23, 7], dtype=torch.int64)
@@ -1430,7 +1430,7 @@ def test_prefetch_rows_quantized_meta_odd_byte_oversized_and_mailbox_guards(tmp_
             assert torch.equal(take_over(), odd_w[over_ids])
 
         _assert_dual_ring_table_mailbox_guards(
-            mb, ow_loader._table_loader._state.batch_tags[(0,)], max_ent
+            mb, ow_loader._bound.table_loader._state.batch_tags[(0,)], max_ent
         )
 
 
@@ -1471,7 +1471,7 @@ def test_gpu_prefetch_rows_single_stream_graph_and_chaining(
         shell, ckpt, store=host, device=device, offload_tables=ples, max_table_cache_bytes=0  # type: ignore[arg-type]
     )
     loader.load()
-    assert loader._table_loader is not None and not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.table_loader is not None and not hasattr(loader._bound.table_loader, "_streams")
 
     x_buf = torch.randn((4, dim), dtype=torch.bfloat16, device=device) * 0.1
     ids_a = torch.tensor([0, 7, 31, 63], dtype=torch.int64, device=device)
@@ -1660,11 +1660,11 @@ def test_gpu_batched_ple_decode_and_256_prefill_graph_accuracy(
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert (
-        loader._table_loader is not None
-        and loader._table_loader._state is not None
-        and loader._table_loader._state.mailbox is not None
+        loader._bound.table_loader is not None
+        and loader._bound.table_loader._state is not None
+        and loader._bound.table_loader._state.mailbox is not None
     )
-    assert loader._table_loader._state.mailbox.max_entries == 2048
+    assert loader._bound.table_loader._state.mailbox.max_entries == 2048
 
     with torch.inference_mode():
         # Eager 256-token prefill with 16 unique tokens -> single-doorbell dedup per layer!

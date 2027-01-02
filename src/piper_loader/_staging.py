@@ -781,19 +781,6 @@ class MailboxHandle:
                 ),
             )
 
-    def fetch_segmented_slab(
-        self,
-        slab_bytes: torch.Tensor,
-        spans: Sequence[tuple[int, int, int]],
-        segment_bytes: int,
-        *,
-        keep_alive: Sequence[object] = (),
-    ) -> None:
-        """Stage one or more `(entry_id, destination_offset, size_bytes)` spans into `slab_bytes`."""
-        stage = self.register_segmented_stage(spans, int(slab_bytes.numel()), segment_bytes, keep_alive=keep_alive)
-        if stage is not None:
-            self.fetch_segmented_stage(stage, slab_bytes, keep_alive=(slab_bytes, *keep_alive))
-
     def close(self) -> None:
         rings = self._rings
         self._rings = ()

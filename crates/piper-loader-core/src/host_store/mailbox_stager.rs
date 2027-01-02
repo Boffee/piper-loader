@@ -64,7 +64,7 @@ pub struct MailboxConfig {
     pub enable_evict: bool,
 }
 
-pub use super::entry::WeightSpan;
+use super::entry::EntrySpan;
 
 /// Per-slab item specification for [`MailboxTargetSpec::WeightSlabs`].
 pub enum WeightSlabSpec {
@@ -77,7 +77,7 @@ pub enum WeightSlabSpec {
     /// per item (`offload_blocks` / adapters); uncovered bytes inside `[0..slot_bytes)` are zero-filled.
     Spans {
         slot_bytes: usize,
-        entry_spans: Vec<Vec<WeightSpan>>,
+        entry_spans: Vec<Vec<EntrySpan>>,
     },
 }
 
@@ -134,7 +134,7 @@ fn build_weight_slab(
                     )));
                 }
                 if entry_bytes > 0 {
-                    spans.push(WeightSpan {
+                    spans.push(EntrySpan {
                         entry_id,
                         source_offset: 0,
                         destination_offset: 0,

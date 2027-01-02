@@ -22,9 +22,6 @@ pub struct EntrySpan {
     pub size_bytes: usize,
 }
 
-/// Public alias kept for Wave-1 FFI compatibility (`src/mailbox.rs` and `lib.rs`).
-pub type WeightSpan = EntrySpan;
-
 /// One source field inside a contiguous 1-DMA packed record.
 #[derive(Debug, Clone)]
 pub enum PackedFieldSource {

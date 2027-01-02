@@ -149,20 +149,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
             *((self._bound.table_loader,) if self._bound.table_loader is not None else ()),
         )
 
-    # --- Internal engine accessors ------------------------------------------
-
-    @property
-    def _blocks(self) -> BlockLoader:
-        return self._bound.blocks
-
-    @property
-    def _slice_loaders(self) -> tuple[SliceLoader, ...]:
-        return self._bound.slice_loaders
-
-    @property
-    def _table_loader(self) -> TableLoader | None:
-        return self._bound.table_loader
-
     # --- Pre-load sizing and status properties ------------------------------
 
     @property

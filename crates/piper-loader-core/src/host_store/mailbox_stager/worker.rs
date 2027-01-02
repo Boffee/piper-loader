@@ -16,8 +16,7 @@ use super::super::ram_cache::{EntryReadLease, RamCache};
 use super::super::state_map::{
     HostStateMap, PendingStateExchange, StateBounceBuffer, StateExchangeScratch,
 };
-use super::super::{EntryId, HostStore};
-use super::WeightSpan;
+use super::super::{EntryId, EntrySpan, HostStore};
 use super::wire::{BounceLayout, SlotView, parse_mailbox_fault};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::MappedHostBuffer;
@@ -45,7 +44,7 @@ pub(super) enum WorkerPhase {
 #[derive(PartialEq, Eq)]
 pub(super) struct WeightSlab {
     pub(super) entry_bytes: usize,
-    pub(super) spans: Vec<WeightSpan>,
+    pub(super) spans: Vec<EntrySpan>,
     pub(super) entry_offsets: Vec<usize>,
 }
 
@@ -56,7 +55,7 @@ impl WeightSlab {
     }
 
     #[inline]
-    pub(super) fn entry_spans(&self, entry_index: usize) -> Option<&[WeightSpan]> {
+    pub(super) fn entry_spans(&self, entry_index: usize) -> Option<&[EntrySpan]> {
         let start = *self.entry_offsets.get(entry_index)?;
         let end = *self.entry_offsets.get(entry_index + 1)?;
         Some(&self.spans[start..end])

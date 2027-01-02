@@ -399,7 +399,7 @@ def test_prefetch_reserves_buffer_before_gil_release_and_clears_on_error(
         num_block_buffers=1,
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
-    pool = loader._blocks.stream_pool
+    pool = loader._bound.blocks.stream_pool
     assert pool is not None
 
     with use_block(ref.double_blocks[0], loader):
@@ -423,7 +423,7 @@ def test_prefetch_reserves_buffer_before_gil_release_and_clears_on_error(
             pass
     monkeypatch.undo()
     assert observed_during_dma == [(True, None)]
-    assert not loader._blocks.has_active_stream
+    assert not loader._bound.blocks.has_active_stream
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
     with use_block(ref.double_blocks[0], loader):
         torch.testing.assert_close(ref.double_blocks[0].fc1.weight.data, expected_w0)
@@ -540,8 +540,8 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     for blk in (*shell.a_blocks, *shell.b_blocks):
         with use_block(blk, loader):
             pass
-    assert loader._blocks.stream_pool is not None
-    loader._blocks.stream_pool.invalidate_idle_buffers()
+    assert loader._bound.blocks.stream_pool is not None
+    loader._bound.blocks.stream_pool.invalidate_idle_buffers()
     st0 = loader.block_stats
 
     # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
@@ -614,8 +614,8 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
         for blk in shell3.a_blocks[:3]:
             with use_block(blk, loader3):
                 pass
-        assert loader3._blocks.stream_pool is not None
-        loader3._blocks.stream_pool.invalidate_idle_buffers()
+        assert loader3._bound.blocks.stream_pool is not None
+        loader3._bound.blocks.stream_pool.invalidate_idle_buffers()
         with use_block(shell3.a_blocks[0], loader3, prefetch=(shell3.a_blocks[1], shell3.a_blocks[2])):
             torch.testing.assert_close(shell3.a_blocks[0](x), ref.a_blocks[0](x))
         st = loader3.block_stats
@@ -944,7 +944,7 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
         )
 
     ldr = _make_loader()
-    assert ldr._blocks.vram_bytes == 0  # unloaded _SubLoader reports 0 VRAM
+    assert ldr._bound.blocks.vram_bytes == 0  # unloaded _SubLoader reports 0 VRAM
     ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert ldr.is_offloaded and host.stats.num_pinned_entries > 0
     pinned_before = host.stats.num_pinned_entries
@@ -1029,7 +1029,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
 
     # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
     ldr.set_adapters([])
-    pool = ldr._blocks.stream_pool
+    pool = ldr._bound.blocks.stream_pool
     assert pool is not None
     orig_setup, failed_once = pool.open_mailbox, False
 
@@ -1044,12 +1044,12 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": torch.full((8, 8), 5.0)})])
 
-    assert ldr._blocks.needs_adapter_refresh
+    assert ldr._bound.blocks.needs_adapter_refresh
     ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert (
-        not ldr._blocks.needs_adapter_refresh
-        and ldr._blocks.stream_pool is not None
-        and ldr._blocks.stream_pool.has_open_mailbox
+        not ldr._bound.blocks.needs_adapter_refresh
+        and ldr._bound.blocks.stream_pool is not None
+        and ldr._bound.blocks.stream_pool.has_open_mailbox
     )
     torch.testing.assert_close(shell.head.weight.data, base_head)
     ldr.close()
@@ -1063,7 +1063,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
             cpu_shell, sd, store=gpu_host, device="cpu", offload_blocks=(cpu_shell.blocks,), num_block_buffers=1
         )
         cpu_ldr.load(max_vram_bytes=cpu_ldr.min_vram_bytes)
-        assert cpu_ldr.is_offloaded and not cpu_ldr._blocks.needs_adapter_refresh
+        assert cpu_ldr.is_offloaded and not cpu_ldr._bound.blocks.needs_adapter_refresh
         cpu_head = cpu_shell.head.weight
         cpu_ldr.load(max_vram_bytes=None)
         assert cpu_shell.head.weight is cpu_head and not cpu_ldr.is_offloaded
@@ -1220,8 +1220,8 @@ def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
         x = torch.randn(2, 16)
         expected = ref(x)
         try:
-            assert loader._blocks.stream_pool is not None
-            mailbox = loader._blocks.stream_pool._mailbox
+            assert loader._bound.blocks.stream_pool is not None
+            mailbox = loader._bound.blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
             preregistered_tags = len(mailbox._tag_map)
             assert preregistered_tags > 0
@@ -1264,13 +1264,13 @@ def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
         with pytest.raises(RuntimeError, match="abort_mid_stream"):
             for _ in stream_blocks(shell.double_blocks, loader):
                 raise RuntimeError("abort_mid_stream")
-        assert not loader._blocks.has_active_stream
+        assert not loader._bound.blocks.has_active_stream
 
         # Normal exit keeps warm tail-prefetched block in its GPU buffer for the next block.
         with use_block(shell.single_blocks[0], loader):
             pass
-        assert loader._blocks.stream_pool is not None
-        loader._blocks.stream_pool.invalidate_idle_buffers()
+        assert loader._bound.blocks.stream_pool is not None
+        loader._bound.blocks.stream_pool.invalidate_idle_buffers()
         h = shell.embed(x)
         for blk in stream_blocks(shell.double_blocks, loader, prefetch=shell.single_blocks[0]):
             h = blk(h)
@@ -1336,7 +1336,7 @@ def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
         with pytest.raises(CheckpointError, match="checkpoint"):
             with use_block(shell.double_blocks[0], loader):
                 pass
-        assert not loader._blocks.has_active_stream
+        assert not loader._bound.blocks.has_active_stream
 
         rt._raw.set_fake_capturing(True)
         try:
@@ -1345,7 +1345,7 @@ def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
                     pass
         finally:
             rt._raw.set_fake_capturing(False)
-        assert not loader._blocks.has_active_stream
+        assert not loader._bound.blocks.has_active_stream
         loader.unload()
     finally:
         loader.close()
@@ -1386,10 +1386,10 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         loader.load(max_vram_bytes=loader.min_vram_bytes)
         assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 4
         assert loader.vram_bytes == 2 * 2304
-        assert loader._blocks.stream_pool is not None
+        assert loader._bound.blocks.stream_pool is not None
         buffers = [
             buf
-            for bufs in loader._blocks.stream_pool._buffers_by_layout.values()
+            for bufs in loader._bound.blocks.stream_pool._buffers_by_layout.values()
             for buf in bufs
         ]
         assert sum(int(b.raw_buffer.nbytes) for b in buffers if b.raw_buffer is not None) == loader.vram_bytes
@@ -1595,7 +1595,7 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
 
     seen_host_prefetches: list[tuple[int, ...]] = []
     clear_calls = 0
-    streamer = loader._blocks.stream_pool
+    streamer = loader._bound.blocks.stream_pool
     assert streamer is not None
     orig_prefetch_host = streamer._prefetch_host_blocks
     orig_guard = loader._guard
@@ -1853,8 +1853,8 @@ def test_eager_prefetch_protects_buffered_hit_and_active_value_adapter(tmp_path:
         host.clear_idle()
         with use_block(shell.single_blocks[0], loader):
             torch.testing.assert_close(shell.single_blocks[0].fc1.weight.data, repl_w)
-        assert loader._blocks.stream_pool is not None
-        loader._blocks.stream_pool.invalidate_idle_buffers()
+        assert loader._bound.blocks.stream_pool is not None
+        loader._bound.blocks.stream_pool.invalidate_idle_buffers()
         st_val = loader.block_stats
         with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
             assert loader.block_stats.prefetches == st_val.prefetches + 1
@@ -1928,7 +1928,7 @@ def test_eager_block_with_lora_batches_into_single_transfer_and_atomic_toctou(
         with use_block(shell.double_blocks[0], loader, prefetch=shell.double_blocks[2]):
             pass
         monkeypatch.undo()
-        assert pinned_calls == 1 and not loader._blocks.has_active_stream
+        assert pinned_calls == 1 and not loader._bound.blocks.has_active_stream
         assert (loader.block_stats.prefetches, loader.block_stats.evictions) == (
             st_before.prefetches, st_before.evictions
         )
