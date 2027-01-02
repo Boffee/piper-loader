@@ -35,6 +35,7 @@ from ._staging import (
     EntryGuard,
     StreamPair,
     enter_device_context,
+    is_current_stream_capturing,
     register_source,
     transfer_tensors,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "BoundWeight",
     "EntryGuard",
     "bind_weight",
+    "is_current_stream_capturing",
     "unwrap_module",
 ]
 
@@ -440,7 +442,7 @@ class BlockLoader:
                 state.resident_blocks[block.block_id] = block
         self._apply_resident_slots(new_slots, plan=plan, overflow_blocks=overflow_blocks)
 
-    def _open_stream_pool(self, overflow: Sequence[BlockSpec]) -> BlockStreamPool | None:
+    def _open_stream_pool(self, overflow: Sequence[BlockSpec], *, plan: AdapterPlan) -> BlockStreamPool | None:
         if not overflow:
             return None
         return BlockStreamPool(
@@ -449,6 +451,7 @@ class BlockLoader:
             self._streams,
             self._guard,
             overflow,
+            plan=plan,
             known_model_modules=self._known_model_modules,
             num_block_buffers=self._num_block_buffers,
             stats=self._stats,
@@ -474,7 +477,7 @@ class BlockLoader:
             self._load_resident_blocks(state, to_load, plan=plan, overflow_blocks=overflow)
         elif overflow:
             self._synchronize_compute_stream()
-        state.stream_pool = self._open_stream_pool(overflow)
+        state.stream_pool = self._open_stream_pool(overflow, plan=plan)
 
     def resize(self, new_num_resident: int, *, plan: AdapterPlan) -> None:
         state = self._state
@@ -497,7 +500,7 @@ class BlockLoader:
                 state, self._offload_blocks[old_num_resident:new_num_resident], plan=plan, overflow_blocks=overflow
             )
         state.num_resident = new_num_resident
-        state.stream_pool = self._open_stream_pool(overflow)
+        state.stream_pool = self._open_stream_pool(overflow, plan=plan)
 
     def _drain_streams(self, *, invalidate_buffers: bool = False) -> None:
         self._streams.synchronize_all()
@@ -602,7 +605,9 @@ class BlockLoader:
                 state.dirty_parameters.clear()
             return
         pool = state.stream_pool
+        previous_plan = None if pool is None else pool.active_plan
         closed_ok = False
+        refreshed_ok = False
         try:
             if pool is not None:
                 if pool.has_open_mailbox:
@@ -613,7 +618,10 @@ class BlockLoader:
             closed_ok = True
             if state.resident_slots:
                 self._refresh_resident_adapters(state, new_plan, affected_parameters)
+            refreshed_ok = True
         finally:
             if closed_ok and pool is not None:
-                pool.open_mailbox()
+                reopen_plan = new_plan if refreshed_ok else previous_plan
+                if reopen_plan is not None:
+                    pool.open_mailbox(reopen_plan)
         state.dirty_parameters.clear()

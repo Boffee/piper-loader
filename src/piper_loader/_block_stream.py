@@ -22,9 +22,11 @@ from ._quantized import (
 from ._staging import (
     EntryGuard,
     MailboxHandle,
+    SegmentedStage,
     StreamPair,
     can_use_mailbox,
     enter_device_context,
+    is_current_stream_capturing,
     require_open_mailbox,
     transfer_tensors,
 )
@@ -286,6 +288,7 @@ class BlockStreamPool:
         guard: EntryGuard,
         overflow: Sequence[BlockSpec],
         *,
+        plan: AdapterPlan,
         known_model_modules: frozenset[int],
         num_block_buffers: int,
         stats: dict[str, int],
@@ -300,6 +303,9 @@ class BlockStreamPool:
         )
         self._mailbox: MailboxHandle | None = None
         self._mailbox_segment_bytes = _BLOCK_MAILBOX_SEGMENT_BYTES
+        self._active_plan = plan
+        self._block_stages: dict[int, SegmentedStage] = {}
+        self._adapter_stages: dict[int, SegmentedStage] = {}
         self._capture_state = _CaptureState.IDLE
         self._stream_scope_depth = 0
         self._stream_sequence = 0
@@ -320,7 +326,7 @@ class BlockStreamPool:
                     for key, group in by_layout.items()
                 }
             )
-        self.open_mailbox()
+        self.open_mailbox(plan)
 
     @property
     def num_streamed_blocks(self) -> int:
@@ -329,6 +335,10 @@ class BlockStreamPool:
     @property
     def overflow_blocks(self) -> tuple[BlockSpec, ...]:
         return self._overflow
+
+    @property
+    def active_plan(self) -> AdapterPlan:
+        return self._active_plan
 
     @property
     def can_use_mailbox(self) -> bool:
@@ -341,7 +351,61 @@ class BlockStreamPool:
     def has_active_stream(self) -> bool:
         return any(buf.in_use for bufs in self._buffers_by_layout.values() for buf in bufs)
 
-    def open_mailbox(self) -> None:
+    def _collect_overflow_adapter_entry_ids(self, plan: AdapterPlan) -> list[int]:
+        if not plan.per_parameter:
+            return []
+        adapter_ids: list[int] = []
+        for block in self._overflow:
+            for weight in block.weights:
+                parameter_plan = plan.per_parameter.get(weight.full_name)
+                if parameter_plan is None:
+                    continue
+                entry_ids = plan.collect_entry_ids((weight.full_name,))
+                if parameter_plan.value is not None and not weight.is_meta:
+                    entry_ids = entry_ids[1:]
+                adapter_ids.extend(entry_ids)
+        return list(dict.fromkeys(adapter_ids))
+
+    def _register_mailbox_stages(
+        self, mailbox: MailboxHandle, plan: AdapterPlan, segment_bytes: int
+    ) -> tuple[dict[int, SegmentedStage], dict[int, SegmentedStage]]:
+        keep_alive: list[object] = [
+            self._guard,
+            *(
+                buf.raw_slab
+                for bufs in self._buffers_by_layout.values()
+                for buf in bufs
+                if buf.raw_slab is not None
+            ),
+        ]
+        mailbox.register_keep_alive(keep_alive)
+
+        block_stages: dict[int, SegmentedStage] = {}
+        for block in self._overflow:
+            sample_buf = self._buffers_by_layout[block.layout_key][0]
+            if sample_buf.raw_slab is None:
+                continue
+            base_ids, _, _ = _build_stage_batch(block, sample_buf, plan)
+            spans = tuple(
+                (eid, off, sz)
+                for eid, (off, sz) in zip(base_ids, sample_buf.raw_spans, strict=True)
+            )
+            stage = mailbox.register_segmented_stage(spans, int(sample_buf.raw_slab.numel()), segment_bytes)
+            if stage is not None:
+                block_stages[block.block_id] = stage
+
+        adapter_stages: dict[int, SegmentedStage] = {}
+        for eid in self._collect_overflow_adapter_entry_ids(plan):
+            entry_bytes = self.store._raw.get_entry_bytes(eid)
+            if entry_bytes > 0:
+                stage = mailbox.register_segmented_stage(((eid, 0, entry_bytes),), entry_bytes, segment_bytes)
+                if stage is not None:
+                    adapter_stages[eid] = stage
+        return block_stages, adapter_stages
+
+    def open_mailbox(self, plan: AdapterPlan | None = None) -> None:
+        if plan is not None:
+            self._active_plan = plan
         if not self.can_use_mailbox or self.has_open_mailbox:
             return
         max_slab = max(
@@ -350,7 +414,7 @@ class BlockStreamPool:
         )
         seg_bytes = align_up(min(_BLOCK_MAILBOX_SEGMENT_BYTES, max(64, max_slab)), 64)
         self._mailbox_segment_bytes = seg_bytes
-        self._mailbox = MailboxHandle(
+        mailbox = MailboxHandle(
             self.store.runtime,
             self.device,
             store=self.store,
@@ -361,6 +425,18 @@ class BlockStreamPool:
             enable_evict=False,
             guard=self._guard,
         )
+        try:
+            block_stages, adapter_stages = self._register_mailbox_stages(mailbox, self._active_plan, seg_bytes)
+            if self.device.type == "cuda" and mailbox.stager is not None:
+                with enter_device_context(self.device):
+                    torch.cuda.current_stream(self.device).synchronize()
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                mailbox.close()
+            raise
+        self._mailbox = mailbox
+        self._block_stages = block_stages
+        self._adapter_stages = adapter_stages
 
     def drain_mailbox(self) -> None:
         if self._mailbox is not None and self._mailbox.is_open:
@@ -378,6 +454,8 @@ class BlockStreamPool:
             if mailbox is not None:
                 mailbox.close()
         finally:
+            self._block_stages.clear()
+            self._adapter_stages.clear()
             self.invalidate_idle_buffers(clear_readers=True)
             self._capture_state = _CaptureState.IDLE
 
@@ -408,20 +486,21 @@ class BlockStreamPool:
 
     def _stage_mailbox(
         self,
+        block: BlockSpec,
         buffer: _StreamBuffer,
-        base_entry_ids: Sequence[int],
         adapter_entry_ids: Sequence[int],
         adapter_buffers: Sequence[torch.Tensor],
         stream: int,
     ) -> None:
         mailbox = require_open_mailbox(self._mailbox, "offloaded ModelLoader capture")
-        seg_bytes = self._mailbox_segment_bytes
         with self._enter_copy_context(stream):
-            if base_entry_ids and buffer.raw_slab is not None:
-                spans = [(eid, off, sz) for eid, (off, sz) in zip(base_entry_ids, buffer.raw_spans, strict=True)]
-                mailbox.fetch_segmented_slab(buffer.raw_slab, spans, seg_bytes, keep_alive=(self._guard,))
+            if buffer.raw_slab is not None and (block_stage := self._block_stages.get(block.block_id)) is not None:
+                mailbox.fetch_segmented_stage(block_stage, buffer.raw_slab)
             for eid, buf in zip(adapter_entry_ids, adapter_buffers, strict=True):
-                mailbox.fetch_segmented_tensor(eid, buf, seg_bytes, keep_alive=(self._guard,))
+                if int(buf.nbytes) > 0:
+                    mailbox.fetch_segmented_stage(
+                        self._adapter_stages[eid], buf.reshape(-1).view(torch.uint8), keep_alive=(buf,)
+                    )
 
     def _resolve_streamed_block(self, module: nn.Module) -> BlockSpec | None:
         raw = unwrap_module(module)
@@ -449,8 +528,7 @@ class BlockStreamPool:
         self._stream_scope_depth += 1
         if not outermost:
             return
-        with enter_device_context(self.device):
-            capturing = self.store.runtime.is_stream_capturing(self._streams.get_compute_handle())
+        capturing = is_current_stream_capturing(self.store.runtime, self.device)
         if capturing and self._streams.copy is None:
             if self._capture_state is _CaptureState.CAPTURING:
                 self._capture_state = _CaptureState.CAPTURED
@@ -563,7 +641,7 @@ class BlockStreamPool:
                 block, plan, prestaged, copy_stream_handle
             )
             if capturing:
-                self._stage_mailbox(buffer, base_ids, adapter_ids, adapter_bufs, copy_stream_handle)
+                self._stage_mailbox(block, buffer, adapter_ids, adapter_bufs, copy_stream_handle)
             else:
                 all_ids: Sequence[int] = (*base_ids, *adapter_ids) if adapter_ids else base_ids
                 all_bufs: Sequence[torch.Tensor] = (
@@ -747,7 +825,7 @@ class BlockStreamPool:
         )
         buffer: _StreamBuffer | None = None
         with enter_device_context(self.device):
-            capturing = self.store.runtime.is_stream_capturing(self._streams.get_compute_handle())
+            capturing = is_current_stream_capturing(self.store.runtime, self.device)
             prefetch_blocks, host_prefetch_blocks = self._prepare_enter(
                 block,
                 raw_prefetch,

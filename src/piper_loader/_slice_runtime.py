@@ -19,9 +19,9 @@ from ._packing import enter_prefetch_scope, with_error_suppressed
 from ._slice_layout import SliceModuleSpan
 from ._slice_rebalance import SliceBudgetConfig
 from ._staging import (
+    EagerStreamTracker,
     EntryGuard,
     MailboxHandle,
-    MailboxPipeline,
     SlabLayout,
     compute_mailbox_max_entries,
     enter_device_context,
@@ -57,39 +57,6 @@ class WaveStreams:
             )
 
 
-class _EagerStreamState:
-    """Serialize alternating eager CUDA/HIP streams onto one `HostMailbox` (zero events in capture)."""
-
-    def __init__(self, device: torch.device) -> None:
-        self._device = device
-        self._eager_stream: int | None = None
-        self._done_event: torch.cuda.Event | None = None
-
-    def enter(self, *, capturing: bool) -> torch.cuda.Stream | None:
-        if self._device.type != "cuda":
-            return None
-        stream = torch.cuda.current_stream(self._device)
-        if (
-            not capturing
-            and self._eager_stream is not None
-            and self._eager_stream != int(stream.cuda_stream)
-            and self._done_event is not None
-        ):
-            with enter_device_context(self._device):
-                stream.wait_event(self._done_event)
-        return stream
-
-    def finish(
-        self, stream: torch.cuda.Stream | None, *, capturing: bool, exception_active: bool
-    ) -> None:
-        if not capturing and stream is not None:
-            with enter_device_context(self._device), with_error_suppressed(exception_active):
-                if self._done_event is None:
-                    self._done_event = torch.cuda.Event(enable_timing=False)
-                self._done_event.record(stream)
-                self._eager_stream = int(stream.cuda_stream)
-
-
 @dataclass(frozen=True)
 class SliceStorageIds:
     fixed_entry_ids: Sequence[int]
@@ -108,7 +75,6 @@ class _WavePlan:
     compute_stream: torch.cuda.Stream | None
     started: bool = False
     on_copy_stream: bool = False
-    pipeline: MailboxPipeline | None = None
 
     @property
     def max_waves(self) -> int:
@@ -135,7 +101,7 @@ class SliceOffloadRuntime:
     tag: int
     streams: WaveStreams | None
     control_d2h: torch.cuda.Event | None
-    eager_state: _EagerStreamState
+    stream_tracker: EagerStreamTracker
 
     def drain(self) -> None:
         self.mailbox.drain()
@@ -151,13 +117,13 @@ class SliceOffloadRuntime:
         destination_slot_base: int,
         *,
         is_async: bool = False,
-    ) -> Callable[[], None] | None:
+    ) -> None:
         count = range_end - range_start
         if count <= 0:
-            return None
+            return
         self.mailbox.validate_status()
         if self.mailbox.mailbox is None:
-            return None
+            return
         if (
             not is_async
             and self.mailbox.num_free_rings >= 2
@@ -166,22 +132,19 @@ class SliceOffloadRuntime:
         ):
             # Split large waves across both rings so half-0 PCIe overlaps half-1 NVMe.
             mid = range_start + (count // 2)
-            pipeline = self.mailbox.open_pipeline()
             exception_active = False
             try:
                 for start, end in ((range_start, mid), (mid, range_end)):
-                    pipeline.push(
-                        self.stage_slices(
-                            plan, start, end, destination_slot_base + (start - range_start), is_async=True
-                        )
+                    self.stage_slices(
+                        plan, start, end, destination_slot_base + (start - range_start), is_async=True
                     )
             except BaseException:
                 exception_active = True
                 raise
             finally:
-                pipeline.drain(exception_active=exception_active)
-            return None
-        return self.mailbox.stage_slabs(
+                self.mailbox.drain_pending(exception_active=exception_active)
+            return
+        self.mailbox.stage_slabs(
             self.device_slabs,
             plan,
             layout=self.slab_layout,
@@ -286,10 +249,10 @@ class SliceOffloadRuntime:
 
     def _stage_wave_slices(
         self, wave: _WavePlan, index: int, buffer_index: int, *, is_async: bool = False
-    ) -> Callable[[], None] | None:
+    ) -> None:
         start = index * wave.wave_slots
         dst_base = self.directory.num_resident + (buffer_index * wave.wave_slots if wave.use_double_buffer else 0)
-        return self.stage_slices(
+        self.stage_slices(
             wave.plan, start, min(start + wave.wave_slots, wave.max_misses), dst_base, is_async=is_async
         )
 
@@ -300,14 +263,11 @@ class SliceOffloadRuntime:
         self._stage_wave_slices(wave, index, buffer_index)
 
     def _push_wave(self, wave: _WavePlan, index: int) -> None:
-        if wave.pipeline is None:
-            wave.pipeline = self.mailbox.open_pipeline()
         buf_idx = index & 1 if wave.use_double_buffer else 0
-        wave.pipeline.push(self._stage_wave_slices(wave, index, buf_idx, is_async=True))
+        self._stage_wave_slices(wave, index, buf_idx, is_async=True)
 
     def _finish_wave_into(self, wave: _WavePlan, index: int, buffer_index: int) -> None:
-        assert wave.pipeline is not None
-        wave.pipeline.finish_next()
+        self.mailbox.finish_next()
         cache_build_wave_map_(
             wave.plan, self.directory, index, out=self.wave_maps[buffer_index], double_buffer=wave.use_double_buffer
         )
@@ -358,7 +318,7 @@ class SliceOffloadRuntime:
                 wave.on_copy_stream = True
             with torch.cuda.stream(streams.copy_stream):
                 if wave.can_pipeline_copy:
-                    if wave.pipeline is None:
+                    if not self.mailbox.has_pending:
                         self._push_wave(wave, index + 1)
                     if index + 2 < num_waves:
                         self._push_wave(wave, index + 2)
@@ -387,7 +347,7 @@ class SliceOffloadRuntime:
             return buffer_index
 
         with enter_device_context(self.device):
-            if wave.pipeline is not None and not wave.pipeline.is_empty:
+            if self.mailbox.has_pending:
                 self._finish_wave_into(wave, index, buffer_index)
             else:
                 self._stage_wave(wave, index, buffer_index)
@@ -396,36 +356,33 @@ class SliceOffloadRuntime:
         return buffer_index
 
     def _finish_wave(self, wave: _WavePlan, *, exception_active: bool) -> None:
-        pipeline, wave.pipeline = wave.pipeline, None
         on_copy_stream, wave.on_copy_stream = wave.on_copy_stream, False
-        has_pipeline = pipeline is not None and not pipeline.is_empty
-        if not has_pipeline and not on_copy_stream:
+        has_pending = self.mailbox.has_pending
+        if not has_pending and not on_copy_stream:
             return
         with self._stream_cleanup(wave.compute_stream, exception_active=exception_active):
             if on_copy_stream and self.streams is not None and wave.compute_stream is not None:
                 streams, compute_stream = self.streams, wave.compute_stream
                 drain_failed = False
                 try:
-                    if has_pipeline:
+                    if has_pending:
                         # Order copy_stream after in-flight compute kernels before draining pending wave.
                         streams.plan_ready.record(compute_stream)
                         streams.copy_stream.wait_event(streams.plan_ready)
                         with torch.cuda.stream(streams.copy_stream):
-                            assert pipeline is not None
-                            pipeline.drain(exception_active=exception_active)
+                            self.mailbox.drain_pending(exception_active=exception_active)
                 except BaseException:
                     drain_failed = True
-                    if pipeline is not None and not pipeline.is_empty:
+                    if self.mailbox.has_pending:
                         with contextlib.suppress(BaseException), torch.cuda.stream(streams.copy_stream):
-                            pipeline.drain(exception_active=True)
+                            self.mailbox.drain_pending(exception_active=True)
                     raise
                 finally:
                     with with_error_suppressed(exception_active or drain_failed):
                         streams.copy_join.record(streams.copy_stream)
                         compute_stream.wait_event(streams.copy_join)
-            elif has_pipeline:
-                assert pipeline is not None
-                pipeline.drain(exception_active=exception_active)
+            elif has_pending:
+                self.mailbox.drain_pending(exception_active=exception_active)
 
     def _stream_waves(
         self,
@@ -490,10 +447,9 @@ class SliceOffloadRuntime:
             self._run_on_copy_stream(compute_stream, lambda: self.stage_slices(plan, 0, max_misses, 0))
             return lambda _exc: compute_stream.wait_event(ready)
         if max_misses <= self.mailbox.max_entries:
-            pipeline = self.mailbox.open_pipeline()
             with enter_device_context(self.device):
-                pipeline.push(self.stage_slices(plan, 0, max_misses, 0, is_async=True))
-            return lambda exc: pipeline.drain(exception_active=exc)
+                self.stage_slices(plan, 0, max_misses, 0, is_async=True)
+            return lambda exc: self.mailbox.drain_pending(exception_active=exc)
         return lambda _exc: self.stage_slices(plan, 0, max_misses, 0)
 
     @contextlib.contextmanager
@@ -695,5 +651,5 @@ def open_offload_runtime(
         tag=tag,
         streams=streams,
         control_d2h=control_d2h,
-        eager_state=_EagerStreamState(device),
+        stream_tracker=EagerStreamTracker(device),
     )

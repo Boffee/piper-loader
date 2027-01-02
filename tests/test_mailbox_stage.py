@@ -187,6 +187,138 @@ def test_mailbox_handle_segmented_slab_validation_and_inference_mode() -> None:
         host._unregister(wid_small)
 
 
+def test_compute_mailbox_max_entries_clamps_both_up_and_down() -> None:
+    """`compute_mailbox_max_entries` scales small entries up to 2048 and clamps >80 KiB entries below 256."""
+    from piper_loader._staging import compute_mailbox_max_entries
+
+    assert compute_mailbox_max_entries(2048, entry_bytes=None) == 256
+    assert compute_mailbox_max_entries(2048, entry_bytes=81_920) == 256
+    assert compute_mailbox_max_entries(2048, entry_bytes=81_984) == 128
+    assert compute_mailbox_max_entries(2048, entry_bytes=131_072) == 128
+    assert compute_mailbox_max_entries(2048, entry_bytes=262_144) == 64
+    assert compute_mailbox_max_entries(2048, entry_bytes=2 << 20) == 16
+    assert compute_mailbox_max_entries(100, entry_bytes=262_144) == 64
+    assert compute_mailbox_max_entries(2048, entry_bytes=262_144, bounce_budget_bytes=16 << 20) == 64
+
+
+def test_mailbox_handle_segmented_stage_reuses_tag_and_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated segmented fetches on `MailboxHandle` reuse one registered tag and control set."""
+    _, host = make_fake_host(max_pinned_bytes=256 * 1024, max_pageable_bytes=0, chunk_bytes=32 * 1024)
+    raw = torch.arange(192, dtype=torch.uint8)
+    wid = host._register(raw)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_slab_bytes=(64,), max_entries=16
+    )
+    reg_calls = 0
+    orig_reg = handle.register_weight_slabs
+
+    def _spy_reg(*args: object, **kwargs: object) -> int:
+        nonlocal reg_calls
+        reg_calls += 1
+        return orig_reg(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(handle, "register_weight_slabs", _spy_reg)
+    try:
+        dst = torch.zeros((192,), dtype=torch.uint8)
+        for _ in range(5):
+            dst.zero_()
+            handle.fetch_segmented_slab(dst, ((wid, 0, 192),), 64)
+            assert torch.equal(dst, raw)
+        assert reg_calls == 1
+    finally:
+        handle.close()
+        host._unregister(wid)
+
+
+def _run_captured_blocks_and_assert_zero_growth(
+    monkeypatch: pytest.MonkeyPatch,
+    rt: GpuRuntime,
+    shell: object,
+    loader: object,
+    x: torch.Tensor,
+    expected: torch.Tensor,
+    steps: int,
+    *,
+    expect_adapter_keep_alive: bool,
+) -> None:
+    from piper_loader import stream_blocks
+
+    pool = loader._blocks.stream_pool  # type: ignore[attr-defined]
+    assert pool is not None and pool._mailbox is not None
+    mb = pool._mailbox
+    counts = {"reg": 0, "alloc": 0, "adapter_keep_alive": 0}
+    orig_reg, orig_fetch = mb.register_weight_slabs, mb.fetch_segmented_stage
+    orig_arange, orig_full = torch.arange, torch.full
+
+    def _spy(key: str, fn: object, *args: object, **kwargs: object) -> object:
+        counts[key] += 1
+        return fn(*args, **kwargs)  # type: ignore[operator]
+
+    def _spy_fetch(stage: object, slab: torch.Tensor, *, keep_alive: tuple[object, ...] = ()) -> None:
+        counts["adapter_keep_alive"] += len(keep_alive)
+        orig_fetch(stage, slab, keep_alive=keep_alive)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mb, "register_weight_slabs", lambda *a, **kw: _spy("reg", orig_reg, *a, **kw))
+        mp.setattr(mb, "fetch_segmented_stage", _spy_fetch)
+        mp.setattr(torch, "arange", lambda *a, **kw: _spy("alloc", orig_arange, *a, **kw))
+        mp.setattr(torch, "full", lambda *a, **kw: _spy("alloc", orig_full, *a, **kw))
+        rt._raw.set_fake_capturing(True)
+        try:
+            for _ in range(steps):
+                h = x
+                for blk in stream_blocks(shell.blocks, loader):  # type: ignore[attr-defined,arg-type]
+                    h = blk(h)
+                torch.testing.assert_close(h, expected, atol=1e-5, rtol=1e-5)
+        finally:
+            rt._raw.set_fake_capturing(False)
+    assert counts["reg"] == 0 and counts["alloc"] == 0
+    assert (counts["adapter_keep_alive"] > 0) is expect_adapter_keep_alive
+
+
+def test_model_loader_captured_blocks_and_adapters_zero_tag_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offloaded blocks + LoRA pre-register segmented stages at load()/set_adapters() with 0 capture growth."""
+    from torch import nn
+
+    from piper_loader import Adapter, ModelLoader
+
+    torch.manual_seed(909)
+    dim = 32
+    rt, host = make_fake_host(max_pinned_bytes=256 * 1024, max_pageable_bytes=0, chunk_bytes=32 * 1024)
+    ref = nn.Module()
+    ref.blocks = nn.ModuleList([nn.Linear(dim, dim, bias=False) for _ in range(3)])
+    base_sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    lora_a, lora_b = torch.randn(4, dim) * 0.1, torch.randn(dim, 4) * 0.1
+    ad = Adapter({"blocks.1.lora_A.weight": lora_a, "blocks.1.lora_B.weight": lora_b})
+
+    with torch.device("meta"):
+        shell = nn.Module()
+        shell.blocks = nn.ModuleList([nn.Linear(dim, dim, bias=False) for _ in range(3)])
+    loader = ModelLoader(
+        shell, base_sd, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=2
+    )
+    x = torch.randn(4, dim)
+    w1_lora = ref.blocks[1].weight + 0.5 * (lora_b @ lora_a)
+    expected_lora = ref.blocks[2](torch.nn.functional.linear(ref.blocks[0](x), w1_lora))
+    expected_base = ref.blocks[2](ref.blocks[1](ref.blocks[0](x)))
+    try:
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        loader.set_adapters([ad], [0.5])
+        _run_captured_blocks_and_assert_zero_growth(
+            monkeypatch, rt, shell, loader, x, expected_lora, steps=5, expect_adapter_keep_alive=True
+        )
+        loader.set_adapters([], [])
+        _run_captured_blocks_and_assert_zero_growth(
+            monkeypatch, rt, shell, loader, x, expected_base, steps=3, expect_adapter_keep_alive=False
+        )
+    finally:
+        loader.close()
+
+
 def test_register_weight_slabs_python_input_edge_cases() -> None:
     rt, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
     wid = host._register(torch.full((16,), 0x5A, dtype=torch.uint8))
@@ -539,7 +671,7 @@ def test_mailbox_handle_dual_ring_async_ping_pong_and_close_leak_guard() -> None
         num_rings=2,
     )
     try:
-        assert handle.num_rings == 2 and handle.num_free_rings == 2 and handle.has_free_ring
+        assert handle.num_rings == 2 and handle.num_free_rings == 2 and handle.can_pipeline and not handle.has_pending
         tag = handle.register_weight_slabs([[wid0, wid1]], [64], (guard,))
         dst0 = torch.zeros((1, 64), dtype=torch.uint8)
         dst1 = torch.zeros((1, 64), dtype=torch.uint8)
@@ -547,37 +679,35 @@ def test_mailbox_handle_dual_ring_async_ping_pong_and_close_leak_guard() -> None
         ids1 = torch.tensor([1], dtype=torch.int32)
 
         # Ring-opaque submit: MailboxHandle auto-assigns both rings, rejects a 3rd concurrent submit,
-        # and MailboxPipeline drains in FIFO order while freeing rings cleanly.
-        pipe = handle.open_pipeline()
-        assert pipe.can_pipeline and pipe.is_empty
-        assert pipe.push(handle.fetch_slabs((dst0,), ids0, 1, tag, is_async=True))
-        assert handle.num_free_rings == 1
-        assert pipe.push(handle.fetch_slabs((dst1,), ids1, 1, tag, is_async=True))
-        assert handle.num_free_rings == 0 and not handle.has_free_ring
+        # and drains its internal FIFO queue while freeing rings cleanly.
+        handle.fetch_slabs((dst0,), ids0, 1, tag, is_async=True)
+        assert handle.has_pending and handle.num_free_rings == 1
+        handle.fetch_slabs((dst1,), ids1, 1, tag, is_async=True)
+        assert handle.has_pending and handle.num_free_rings == 0
         with pytest.raises(RuntimeError, match="already has a pending"):
             handle.fetch_slabs((dst0,), ids0, 1, tag, is_async=True)
         assert torch.equal(dst0[0], torch.zeros_like(raw0))
-        assert pipe.finish_next() and handle.num_free_rings == 1
-        pipe.drain()
-        assert pipe.is_empty and handle.num_free_rings == 2
+        assert handle.finish_next() and handle.num_free_rings == 1
+        handle.drain_pending()
+        assert not handle.has_pending and handle.num_free_rings == 2 and not handle.finish_next()
         assert torch.equal(dst0[0], raw0) and torch.equal(dst1[0], raw1)
 
-        # MailboxPipeline.drain() executes every remaining completion and preserves first_error.
+        # MailboxHandle.drain_pending() executes every remaining completion and preserves first_error.
         drain_events: list[str] = []
 
         def _fail(name: str) -> None:
             drain_events.append(name)
             raise RuntimeError(f"{name} boom")
 
-        pipe.push(lambda: _fail("first"))
-        pipe.push(lambda: _fail("second"))
+        handle._in_flight.append((handle._rings[0], lambda: _fail("first")))
+        handle._in_flight.append((handle._rings[1], lambda: _fail("second")))
         with pytest.raises(RuntimeError, match="first boom"):
-            pipe.drain()
-        assert drain_events == ["first", "second"] and pipe.is_empty
+            handle.drain_pending()
+        assert drain_events == ["first", "second"] and not handle.has_pending and handle.num_free_rings == 2
         drain_events.clear()
-        pipe.push(lambda: _fail("suppressed"))
-        pipe.drain(exception_active=True)
-        assert drain_events == ["suppressed"] and pipe.is_empty
+        handle._in_flight.append((handle._rings[0], lambda: _fail("suppressed")))
+        handle.drain_pending(exception_active=True)
+        assert drain_events == ["suppressed"] and not handle.has_pending and handle.num_free_rings == 2
 
         # Tier-1 leak-over-UAF: device sync failure during close() poisons EntryGuard across rings
         # so guard.unregister_all() becomes a no-op instead of deadlocking/failing on leased wid.

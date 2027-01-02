@@ -50,6 +50,7 @@ from ._staging import (
     compute_mailbox_vram_bytes,
     enter_device_context,
     get_current_stream_handle,
+    is_current_stream_capturing,
 )
 from .host_store import HostStore
 
@@ -510,12 +511,6 @@ class SliceLoader:
             return base
         return MappingProxyType({**base, **{alias: base[canonical] for alias, canonical in span.aliases}})
 
-    def _detect_capturing(self) -> bool:
-        if self.device.type != "cuda":
-            return False
-        with enter_device_context(self.device):
-            return self.store.runtime.is_stream_capturing(get_current_stream_handle(self.device))
-
     @contextlib.contextmanager
     def _open_stream_scope(
         self, label: str, span: SliceModuleSpan
@@ -534,8 +529,8 @@ class SliceLoader:
         try:
             views = self.get_views(span)
             if runtime is not None:
-                capturing = self._detect_capturing()
-                entering_stream = runtime.eager_state.enter(capturing=capturing)
+                capturing = is_current_stream_capturing(self.store.runtime, self.device)
+                entering_stream = runtime.stream_tracker.enter(capturing=capturing)
             yield views, runtime, capturing, entering_stream
         except BaseException:
             exception_active = True
@@ -543,7 +538,7 @@ class SliceLoader:
         finally:
             try:
                 if runtime is not None:
-                    runtime.eager_state.finish(
+                    runtime.stream_tracker.finish(
                         entering_stream, capturing=capturing, exception_active=exception_active
                     )
             finally:

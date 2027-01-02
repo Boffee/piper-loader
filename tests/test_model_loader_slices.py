@@ -1999,18 +1999,19 @@ def test_prefetch_slices_wave0_meta_lifecycle(tmp_path: Path, monkeypatch: pytes
         runtime_cls = type(runtime)
         orig_stage = runtime_cls.stage_slices
 
-        def _spy_stage(self_rt: object, *args: object, **kwargs: object) -> object:
+        def _spy_stage(self_rt: object, *args: object, **kwargs: object) -> None:
             is_async = bool(kwargs.get("is_async", False))
             events.append(f"stage:async={is_async}")
-            pending = orig_stage(self_rt, *args, **kwargs)  # type: ignore[arg-type]
-            if pending is None:
-                return None
+            before = len(runtime.mailbox._in_flight)
+            orig_stage(self_rt, *args, **kwargs)  # type: ignore[arg-type]
+            if len(runtime.mailbox._in_flight) > before:
+                ring, pending = runtime.mailbox._in_flight.pop()
 
-            def _complete() -> None:
-                events.append("complete")
-                pending()
+                def _complete() -> None:
+                    events.append("complete")
+                    pending()
 
-            return _complete
+                runtime.mailbox._in_flight.append((ring, _complete))
 
         wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
         with monkeypatch.context() as mp:
@@ -2135,9 +2136,13 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
 
         def _fake_stage(
             _self: object, _plan: object, start: int, end: int, dst: int, *, is_async: bool = False
-        ):
+        ) -> None:
             events.append(f"stage:{start}..{end}@dst={dst}:async={is_async}")
-            return (lambda: events.append(f"complete:{start}..{end}")) if is_async else None
+            if is_async:
+                ring_idx = len(runtime.mailbox._in_flight)
+                runtime.mailbox._in_flight.append(
+                    (runtime.mailbox._rings[ring_idx], lambda _s=start, _e=end: events.append(f"complete:{_s}..{_e}"))
+                )
 
         with monkeypatch.context() as mp:
             mp.setattr(type(runtime), "stage_slices", _fake_stage)
@@ -2148,8 +2153,8 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
                 lambda *a, **k: SimpleNamespace(num_ops=runtime.num_operations_gpu),
             )
             mp.setattr(_slice_runtime, "cache_build_wave_map_", lambda *a, **k: None)
-            ring = SimpleNamespace(in_flight=False, stager=None)
-            mp.setattr(runtime.mailbox, "_rings", (ring, SimpleNamespace(in_flight=False, stager=None)))
+            ring = SimpleNamespace(stager=None)
+            mp.setattr(runtime.mailbox, "_rings", (ring, SimpleNamespace(stager=None)))
             compute_stream = torch.cuda.current_stream()
 
             def _assert_compute_stream(stream_obj: object) -> contextlib.AbstractContextManager[None]:

@@ -197,8 +197,6 @@ def test_state_cache_close_failure_retains_vram_and_stays_retryable_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """All-VRAM sync failure retains buffers & stays open for retry; mailbox failure detaches & clears host."""
-    from dataclasses import replace
-
     import piper_loader.state_cache as sc_mod
 
     fields = {"k": ((2, 8), torch.float32)}
@@ -227,15 +225,31 @@ def test_state_cache_close_failure_retains_vram_and_stays_retryable_cpu(
     cache2.put(torch.tensor([0], dtype=torch.int32), {"k": expected})
     cache2.unload(preserve=True)
     assert cache2.ram_bytes == cache2.entry_bytes
-    cache2._state = cache2._load_all_vram()
-    cache2._save_slots_to_host(cache2._state.device_buffer, [(0, 0)], pageable=False)
+    all_vram_state = cache2._load_all_vram()
+    cache2._save_slots_to_host(all_vram_state.device_buffer, [(0, 0)], pageable=False)
     assert cache2.ram_bytes == cache2.entry_bytes
 
     class _FailingMailbox:
         def close(self) -> None:
             raise RuntimeError("injected mailbox close failure")
 
-    cache2._state = replace(cache2._state, mailbox=_FailingMailbox())  # type: ignore[arg-type]
+    meta_dir = sc_mod.SlotDirectory.empty(
+        num_items=4, num_resident=2, num_scratch=2, policy="s3_fifo", device=torch.device("meta")
+    )
+    cache2._state = sc_mod._OffloadedState(
+        device_buffer=all_vram_state.device_buffer,
+        directory=meta_dir,
+        mailbox=_FailingMailbox(),  # type: ignore[arg-type]
+        plan_buffers=(
+            torch.empty((2,), dtype=torch.int32),
+            torch.empty((2,), dtype=torch.int32),
+            torch.empty((2,), dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.int32),
+        ),
+        tag=0,
+        views=all_vram_state.views,
+        vram_bytes=all_vram_state.vram_bytes,
+    )
     with pytest.raises(RuntimeError, match="injected mailbox close failure"):
         cache2.close()
     assert not cache2.is_closed and not cache2.is_loaded and cache2.vram_bytes == 0 and cache2.ram_bytes == 0
@@ -307,6 +321,83 @@ def test_state_cache_oom_unload_and_host_budget_exhaustion_recovery_cpu(
     torch.testing.assert_close(cache3.views["k"][3], k0[0])
     torch.testing.assert_close(cache3.views["v"][3], v0[0])
     cache3.close()
+
+
+def test_state_cache_save_slots_prechecks_multibatch_host_capacity_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-batch host capacity pre-check fails BEFORE any partial batch mutates HostStateMap."""
+    import piper_loader.state_cache as sc_mod
+
+    fields = {"k": ((2, 16, 32), torch.bfloat16), "v": ((2, 16, 32), torch.bfloat16)}
+    entry_bytes = StateCache.compute_entry_bytes(fields)
+    monkeypatch.setattr(sc_mod, "_SAVE_BATCH_BYTES", entry_bytes)
+    cache = StateCache(
+        fields,
+        max_entries=8,
+        max_active=4,
+        device="cpu",
+        max_pinned_bytes=0,
+        max_pageable_bytes=2 * entry_bytes,
+    ).load()
+    try:
+        ones = torch.ones((3, 2, 16, 32), dtype=torch.bfloat16)
+        cache.put(torch.tensor([0, 1, 2], dtype=torch.int32), {"k": ones, "v": ones})
+        with pytest.raises(RuntimeError, match="capacity exhausted"):
+            cache.unload(preserve=True)
+        assert cache.is_loaded and cache.ram_bytes == 0
+    finally:
+        cache.close()
+
+    # Non-page-multiple entry_bytes (3072B): each 1-entry batch allocates a 4096B OS-page chunk,
+    # so 4 entries pass the coarse upper-bound check (12288 // 3072 == 4) yet batch 3 hits Capacity.
+    # Rollback must delete batches 0..2 while preserving any pre-existing host entry.
+    unaligned_fields = {"x": ((3072,), torch.uint8)}
+    assert StateCache.compute_entry_bytes(unaligned_fields) == 3072
+    monkeypatch.setattr(sc_mod, "_SAVE_BATCH_BYTES", 3072)
+    cache_unaligned = StateCache(
+        unaligned_fields,
+        max_entries=8,
+        max_active=4,
+        device="cpu",
+        max_pinned_bytes=0,
+        max_pageable_bytes=3 * 4096,
+    ).load()
+    try:
+        payload = torch.arange(4 * 3072, dtype=torch.int64).remainder(251).to(torch.uint8).reshape(4, 3072)
+        cache_unaligned.put(torch.tensor([0, 1, 2, 3], dtype=torch.int32), {"x": payload})
+        with pytest.raises(RuntimeError, match="capacity exhausted"):
+            cache_unaligned.unload(preserve=True)
+        assert cache_unaligned.is_loaded and cache_unaligned.ram_bytes == 0
+
+        # Pre-existing host entry (entry 7) must survive rollback of newly inserted entries.
+        pre = torch.full((1, 3072), 77, dtype=torch.uint8)
+        cache_unaligned._save_slots_to_host(pre, [(0, 7)], pageable=True)
+        assert cache_unaligned._state_map.collect_live_ids() == [7]
+        with pytest.raises(RuntimeError, match="capacity exhausted"):
+            cache_unaligned.unload(preserve=True)
+        assert cache_unaligned.is_loaded and cache_unaligned._state_map.collect_live_ids() == [7]
+    finally:
+        cache_unaligned.close()
+
+    # Split pinned + pageable budgets where each tier fits 1 page-aligned entry (2 total, not 3).
+    cache_split = StateCache(
+        fields,
+        max_entries=8,
+        max_active=4,
+        device="cpu",
+        runtime=GpuRuntime.create_fake(),
+        max_pinned_bytes=entry_bytes + 2048,
+        max_pageable_bytes=entry_bytes + 2048,
+    ).load()
+    try:
+        ones = torch.ones((3, 2, 16, 32), dtype=torch.bfloat16)
+        cache_split.put(torch.tensor([0, 1, 2], dtype=torch.int32), {"k": ones, "v": ones})
+        with pytest.raises(RuntimeError, match="capacity exhausted"):
+            cache_split.unload(preserve=True)
+        assert cache_split.is_loaded and cache_split.ram_bytes == 0
+    finally:
+        cache_split.close()
 
 
 def test_state_cache_validation_cpu() -> None:
@@ -501,6 +592,7 @@ def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Byte-capped mailbox sizing scales small entries to 2048 and reuses plan buffers across fetch/put."""
+    import piper_loader._staging as staging_mod
     import piper_loader.state_cache as sc_mod
     from piper_loader._staging import MailboxHandle, compute_mailbox_max_entries
 
@@ -510,7 +602,7 @@ def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
         2048,
         1024,
         512,
-        256,
+        64,
     ]
 
     # Multi-slab MailboxHandle aligns each slab up to 64B before byte-capping (10177B + 1B -> 10304B/entry -> 1024).
@@ -524,7 +616,7 @@ def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
     real_plan_fetch, real_plan_put, real_exchange = (
         sc_mod.cache_plan_fetch_,
         sc_mod.cache_plan_put_,
-        sc_mod.cache_exchange_slabs_,
+        staging_mod.cache_exchange_slabs_,
     )
 
     def _spy_plan_fetch(*args: object, **kwargs: object) -> object:
@@ -545,10 +637,10 @@ def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
 
     monkeypatch.setattr(sc_mod, "cache_plan_fetch_", _spy_plan_fetch)
     monkeypatch.setattr(sc_mod, "cache_plan_put_", _spy_plan_put)
-    monkeypatch.setattr(sc_mod, "cache_exchange_slabs_", _spy_exchange)
+    monkeypatch.setattr(staging_mod, "cache_exchange_slabs_", _spy_exchange)
     cache = StateCache({"x": ((2176,), torch.uint8)}, max_entries=128, max_active=8, device="meta")
     cache.load(max_vram_bytes=cache.min_vram_bytes + 16 * cache.entry_bytes)
-    assert cache.is_offloaded and cache._state is not None and cache._state.plan_buffers is not None
+    assert cache.is_offloaded and isinstance(cache._state, sc_mod._OffloadedState)
     plan_id, num_id = id(cache._state.plan_buffers[0]), id(cache._state.plan_buffers[3])
     dup_ids = torch.empty((4, 16), dtype=torch.int32, device="meta")
     small_ids = torch.empty((3,), dtype=torch.int32, device="meta")
@@ -573,13 +665,13 @@ def test_state_cache_mailbox_max_entries_byte_cap_and_max_ops_reusable_plan(
 
 def test_state_cache_fetch_symint_slice_len_no_specialization(monkeypatch: pytest.MonkeyPatch) -> None:
     """SymInt ids.numel() keeps concrete slice_len = min(count, max_active) without specializing."""
-    import piper_loader.state_cache as sc_mod
+    import piper_loader._staging as staging_mod
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     sym_slices: list[int | None] = []
-    real_exchange = sc_mod.cache_exchange_slabs_
+    real_exchange = staging_mod.cache_exchange_slabs_
     monkeypatch.setattr(
-        sc_mod,
+        staging_mod,
         "cache_exchange_slabs_",
         lambda *args, **kwargs: sym_slices.append(kwargs.get("slice_len")) or real_exchange(*args, **kwargs),  # type: ignore[misc]
     )

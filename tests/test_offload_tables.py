@@ -1080,11 +1080,16 @@ def test_offload_tables_dynamic_mailbox_sizing_batched_decode_and_large_prefill_
     tmp_path: Path,
 ) -> None:
     """Table mailbox scales up to 2048 entries, preserves prompt-wide dedup, and batches PLE tail layers."""
-    from piper_loader._table_ops import compute_table_mailbox_entries, plan_table_batches
+    from piper_loader._packing import align_up
+    from piper_loader._staging import MAILBOX_MAX_ENTRIES, compute_mailbox_max_entries
+    from piper_loader._table_ops import plan_table_batches
 
-    # Dynamic bounce-budget sizing: small PLE rows reach 2048; wide rows clamp at HostMailbox min 16.
+    # Dynamic bounce-budget sizing: small PLE rows reach 2048; wide rows clamp down to HostMailbox min 16.
     assert [
-        compute_table_mailbox_entries(slabs)
+        compute_mailbox_max_entries(
+            MAILBOX_MAX_ENTRIES,
+            entry_bytes=sum(align_up(max(slab_bytes, 64), 64) for slab_bytes in slabs),
+        )
         for slabs in ([512], [256, 64], [4096], [8192], [16384], [262144], [2 << 20])
     ] == [2048, 2048, 2048, 2048, 1024, 64, 16]
 
@@ -1344,16 +1349,14 @@ def test_prefetch_rows_fake_capture_and_oob_latch(tmp_path: Path) -> None:
 def _assert_dual_ring_table_mailbox_guards(mb: object, tag: int, max_ent: int) -> None:
     slab = torch.zeros((4, 16), dtype=torch.uint8)
     ids4 = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
-    done_fn0 = mb.fetch_slabs((slab,), ids4, 4, tag, is_async=True)  # type: ignore[attr-defined]
-    done_fn1 = mb.fetch_slabs((slab,), ids4, 4, tag, is_async=True)  # type: ignore[attr-defined]
-    assert done_fn0 is not None and done_fn1 is not None and not mb.has_free_ring  # type: ignore[attr-defined]
+    mb.fetch_slabs((slab,), ids4, 4, tag, is_async=True)  # type: ignore[attr-defined]
+    mb.fetch_slabs((slab,), ids4, 4, tag, is_async=True)  # type: ignore[attr-defined]
+    assert mb.has_pending and mb.num_free_rings == 0  # type: ignore[attr-defined]
     with pytest.raises(RuntimeError, match="already has a pending"):
         mb.fetch_slabs((slab,), ids4, 4, tag)  # type: ignore[attr-defined]
-    done_fn0()
-    done_fn1()
-    assert mb.num_free_rings == mb.num_rings  # type: ignore[attr-defined]
-    with pytest.raises(RuntimeError, match="already completed"):
-        done_fn0()
+    assert mb.finish_next() and mb.finish_next()  # type: ignore[attr-defined]
+    assert not mb.has_pending and mb.num_free_rings == mb.num_rings  # type: ignore[attr-defined]
+    assert not mb.finish_next()  # type: ignore[attr-defined]
     with pytest.raises(ValueError, match="max_entries"):
         mb.fetch_slabs(  # type: ignore[attr-defined]
             (slab,), torch.zeros((max_ent + 1,), dtype=torch.int32), max_ent + 1, tag, is_async=True

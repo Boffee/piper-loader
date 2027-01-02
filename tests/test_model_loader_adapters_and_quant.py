@@ -254,12 +254,12 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
     orig_setup = pool.open_mailbox
     fail_once = True
 
-    def _boom_once() -> None:
+    def _boom_once(*args: object, **kwargs: object) -> None:
         nonlocal fail_once
         if fail_once:
             fail_once = False
             raise RuntimeError("injected mailbox restore failure")
-        orig_setup()
+        orig_setup(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pool, "open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):

@@ -21,8 +21,8 @@ from piper_kernels.collectives import (
 from piper_kernels.ops import Norm
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-import piper_loader.collectives as collectives_mod
 from piper_loader import CollectiveGroup, GpuRuntime
+from piper_loader._staging import pack_u64_to_i64
 
 
 def _supported_gpu_indices() -> list[int]:
@@ -189,7 +189,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
 
     # Unsigned 64-bit pointer packing preserves bit-63 addresses cleanly in torch.int64.
     high_ptr = (1 << 63) + 0x180
-    packed = collectives_mod._pack_u64_to_i64(high_ptr)
+    packed = pack_u64_to_i64(high_ptr)
     assert packed < 0
     assert (packed & ((1 << 64) - 1)) == high_ptr
     t_ptr = torch.tensor([packed], dtype=torch.int64)
@@ -235,6 +235,23 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
                 allow_unvalidated=True,
                 runtime=rt,
             )
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
+
+        # Mid-allocation failure inside _allocate_mapped_host_buffers cleans up partial buffers.
+        alloc_calls = 0
+        orig_alloc = rt.allocate_mapped_host
+
+        def _fail_third_alloc(size_bytes: int):
+            nonlocal alloc_calls
+            alloc_calls += 1
+            if alloc_calls == 3:
+                raise RuntimeError("injected mapped host OOM")
+            return orig_alloc(size_bytes)
+
+        monkeypatch.setattr(rt, "allocate_mapped_host", _fail_third_alloc)
+        with pytest.raises(RuntimeError, match="injected mapped host OOM"):
+            CollectiveGroup([0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt)
+        monkeypatch.undo()
         assert rt._get_fake_stats()["live_mapped_allocations"] == 0
 
 

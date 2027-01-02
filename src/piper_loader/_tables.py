@@ -19,15 +19,16 @@ from ._packing import (
     require_nonnegative_int,
     run_best_effort,
     set_targets,
-    with_error_suppressed,
 )
 from ._staging import (
+    MAILBOX_MAX_ENTRIES,
+    EagerStreamTracker,
     EntryGuard,
     MailboxHandle,
-    MailboxPipeline,
     can_use_mailbox,
     enter_device_context,
     get_current_stream_handle,
+    is_current_stream_capturing,
     require_open_mailbox,
 )
 from ._table_ops import (
@@ -37,7 +38,6 @@ from ._table_ops import (
     TableStats,
     allocate_table_buffer,
     build_table_spec,
-    compute_table_mailbox_entries,
     evaluate_standalone_table_module,
     iter_batch_views,
     materialize_staged_batch,
@@ -62,39 +62,6 @@ __all__ = [
 ]
 
 
-class _EagerStreamState:
-    """Serialize alternating eager CUDA/HIP streams onto one `HostMailbox` (zero events in capture)."""
-
-    def __init__(self, device: torch.device) -> None:
-        self._device = device
-        self._eager_stream: int | None = None
-        self._done_event: torch.cuda.Event | None = None
-
-    def enter(self, *, capturing: bool) -> torch.cuda.Stream | None:
-        if self._device.type != "cuda":
-            return None
-        stream = torch.cuda.current_stream(self._device)
-        if (
-            not capturing
-            and self._eager_stream is not None
-            and self._eager_stream != int(stream.cuda_stream)
-            and self._done_event is not None
-        ):
-            with enter_device_context(self._device):
-                stream.wait_event(self._done_event)
-        return stream
-
-    def finish(
-        self, stream: torch.cuda.Stream | None, *, capturing: bool, exception_active: bool
-    ) -> None:
-        if not capturing and stream is not None:
-            with enter_device_context(self._device), with_error_suppressed(exception_active):
-                if self._done_event is None:
-                    self._done_event = torch.cuda.Event(enable_timing=False)
-                self._done_event.record(stream)
-                self._eager_stream = int(stream.cuda_stream)
-
-
 @dataclass
 class _LoadedTables:
     """Cohesive loaded GPU/mailbox state for `TableLoader` (`None` when unloaded)."""
@@ -103,7 +70,7 @@ class _LoadedTables:
     mailbox: MailboxHandle | None
     batch_tags: dict[tuple[int, ...], int]
     num_operations_cache: dict[int, torch.Tensor]
-    eager_state: _EagerStreamState
+    stream_tracker: EagerStreamTracker
     eager_buffers: dict[tuple[object, ...], dict[int, TableBuffer]] = field(default_factory=dict)
     captured_buffers: dict[tuple[tuple[object, ...], int], TableBuffer] = field(default_factory=dict)
     graph_private_buffers: list[TableBuffer] = field(default_factory=list)
@@ -117,7 +84,6 @@ class _TableSession:
     device: torch.device
     state: _LoadedTables
     mailbox: MailboxHandle
-    pipeline: MailboxPipeline
     compute_stream: torch.cuda.Stream | None
     buffers_by_key: dict[tuple[tuple[object, ...], int], TableBuffer]
     temporary_vram_bytes: int
@@ -132,8 +98,8 @@ class _TableSession:
 
     def stage_batch(
         self, batch: TableBatch, ids_int32: torch.Tensor, tag: int, *, is_async: bool = False
-    ) -> Callable[[], None] | None:
-        return stage_table_batch(
+    ) -> None:
+        stage_table_batch(
             self.mailbox,
             batch,
             self.buffers_by_key[(batch.layout_key, batch.batch_rows)],
@@ -147,9 +113,9 @@ class _TableSession:
     def finish_batch(
         self, batch: TableBatch, ids_int32: torch.Tensor, tag: int, *, copy_dense_output: bool
     ) -> torch.Tensor:
-        if not self.pipeline.is_empty:
+        if self.mailbox.has_pending:
             with torch.inference_mode(False), enter_device_context(self.device):
-                self.pipeline.finish_next()
+                self.mailbox.finish_next()
         else:
             self.stage_batch(batch, ids_int32, tag)
         buffer = self.buffers_by_key[(batch.layout_key, batch.batch_rows)]
@@ -160,20 +126,20 @@ class _TableSession:
     def close(self, *, exception_active: bool) -> None:
         drain_failed = False
         try:
-            if not self.pipeline.is_empty:
+            if self.mailbox.has_pending:
                 stream_ctx = (
                     torch.cuda.stream(self.compute_stream)
                     if self.compute_stream is not None
                     else contextlib.nullcontext()
                 )
                 with torch.inference_mode(False), enter_device_context(self.device), stream_ctx:
-                    self.pipeline.drain(exception_active=exception_active)
+                    self.mailbox.drain_pending(exception_active=exception_active)
         except BaseException:
             drain_failed = True
             raise
         finally:
             try:
-                self.state.eager_state.finish(
+                self.state.stream_tracker.finish(
                     self.compute_stream, capturing=self.capturing, exception_active=exception_active or drain_failed
                 )
             finally:
@@ -328,7 +294,7 @@ class TableLoader:
         mailbox = MailboxHandle(
             self.store.runtime,
             self.device,
-            max_entries=compute_table_mailbox_entries(max_slab_bytes),
+            max_entries=MAILBOX_MAX_ENTRIES,
             max_slabs=max_slabs,
             max_slab_bytes=max_slab_bytes,
             enable_evict=False,
@@ -368,7 +334,7 @@ class TableLoader:
             mailbox=None,
             batch_tags={},
             num_operations_cache={},
-            eager_state=_EagerStreamState(self.device),
+            stream_tracker=EagerStreamTracker(self.device),
         )
         self._state = state
         state.mailbox, state.batch_tags = self._open_mailbox()
@@ -506,11 +472,7 @@ class TableLoader:
         ):
             raise ValueError(f"ids device {ids.device} is incompatible with ModelLoader device {self.device}.")
         use_mailbox = can_use_mailbox(self.store, self.device)
-        capturing = False
-        if use_mailbox:
-            with enter_device_context(self.device):
-                handle = get_current_stream_handle(self.device) if self.device.type == "cuda" else 1
-                capturing = self.store.runtime.is_stream_capturing(handle)
+        capturing = is_current_stream_capturing(self.store.runtime, self.device) if use_mailbox else False
         ids_shape = tuple(int(dim) for dim in ids.shape)
         num_rows = int(ids.numel())
         if capturing and num_rows > 0 and self.device.type != "meta" and ids.device != self.device:
@@ -524,7 +486,7 @@ class TableLoader:
         self, state: _LoadedTables, batches: Sequence[TableBatch], *, capturing: bool
     ) -> _TableSession:
         mailbox = require_open_mailbox(state.mailbox, "offload_tables")
-        compute_stream = state.eager_state.enter(capturing=capturing)
+        compute_stream = state.stream_tracker.enter(capturing=capturing)
         current_handle = 0 if compute_stream is None else int(compute_stream.cuda_stream)
         buffers_by_key, temporary_vram_bytes = self._acquire_batch_buffers(state, batches, capturing=capturing)
         if not capturing and compute_stream is not None:
@@ -537,7 +499,6 @@ class TableLoader:
             self.device,
             state,
             mailbox,
-            mailbox.open_pipeline(),
             compute_stream,
             buffers_by_key,
             temporary_vram_bytes,
@@ -586,7 +547,7 @@ class TableLoader:
 
             def _enqueue(i: int) -> None:
                 b = batches[i]
-                session.pipeline.push(session.stage_batch(b, _get_ids(b), batch_tags[i], is_async=True))
+                session.stage_batch(b, _get_ids(b), batch_tags[i], is_async=True)
 
             if batches[0].start_position > 0:
                 _enqueue(0)
@@ -596,15 +557,15 @@ class TableLoader:
                     session.require_stream("stream_rows()")
                     batch = batches[batch_index]
                     has_next = batch_index + 1 < len(batches)
-                    if has_next and session.pipeline.can_pipeline:
-                        if session.pipeline.is_empty:
+                    if has_next and session.mailbox.can_pipeline:
+                        if not session.mailbox.has_pending:
                             _enqueue(batch_index)
-                        if not session.pipeline.is_empty:
+                        if session.mailbox.has_pending:
                             _enqueue(batch_index + 1)
                     materialized = session.finish_batch(
                         batch, _get_ids(batch), batch_tags[batch_index], copy_dense_output=copy_dense_output
                     )
-                    if session.pipeline.is_empty and has_next:
+                    if not session.mailbox.has_pending and has_next:
                         _enqueue(batch_index + 1)
                     yield from iter_batch_views(
                         materialized, len(batch.specs), batch.num_rows, (*ids_shape, *batch.specs[0].row_shape)
@@ -697,7 +658,7 @@ class TableLoader:
             tag = state.batch_tags.get((spec.table_id,), 0)
             session = self._create_table_session(state, (batch,), capturing=capturing)
             ids_int32 = prepare_ids_for_mailbox(self.device, ids, spec.total_rows, capturing=capturing)
-            session.pipeline.push(session.stage_batch(batch, ids_int32, tag, is_async=True))
+            session.stage_batch(batch, ids_int32, tag, is_async=True)
         except BaseException:
             _finalize(True)
             self._active_stream = None

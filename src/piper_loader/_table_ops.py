@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -468,19 +468,6 @@ def allocate_table_buffer(
 
 
 _MAX_TABLE_BATCH_BYTES = 8 * 1024 * 1024
-_TABLE_MAILBOX_BOUNCE_BYTES = 16 * 1024 * 1024
-_TABLE_MAILBOX_MIN_ENTRIES = 16
-_TABLE_MAILBOX_MAX_ENTRIES = 2048
-
-
-def compute_table_mailbox_entries(max_slab_bytes: Sequence[int]) -> int:
-    """Compute power-of-two `HostMailbox` capacity in `[16, 2048]` bounded by 16 MiB bounce RAM."""
-    bounce_row_bytes = sum(align_up(max(slab_bytes, 64), 64) for slab_bytes in max_slab_bytes)
-    budget_entries = max(1, _TABLE_MAILBOX_BOUNCE_BYTES // bounce_row_bytes)
-    return max(
-        _TABLE_MAILBOX_MIN_ENTRIES,
-        min(_TABLE_MAILBOX_MAX_ENTRIES, 1 << (budget_entries.bit_length() - 1)),
-    )
 
 
 def stream_rows_cpu_fallback(
@@ -607,11 +594,11 @@ def stage_table_batch(
     *,
     capturing: bool,
     is_async: bool = False,
-) -> Callable[[], None] | None:
+) -> None:
     """Stage `batch` on the caller's single compute stream (blocking or async submit)."""
     num_tables, batch_rows = len(batch.specs), batch.batch_rows
     if is_async and batch_rows > mailbox.max_entries:
-        return None
+        return
     device = mailbox.device
     keep_alive = (*buffer.owned_gpu_tensors, buffer.wrapped, ids_int32) if capturing else ()
 
@@ -624,7 +611,7 @@ def stage_table_batch(
                 num_operations = torch.full((1,), batch_rows, dtype=torch.int32, device=device)
                 if not capturing and len(num_operations_by_rows) < 16:
                     num_operations_by_rows[batch_rows] = num_operations
-        return mailbox.fetch_slabs(
+        mailbox.fetch_slabs(
             buffer.slab_tensors,
             batch_ids,
             batch_rows,

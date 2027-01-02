@@ -1028,12 +1028,12 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
     assert pool is not None
     orig_setup, failed_once = pool.open_mailbox, False
 
-    def _boom_once() -> None:
+    def _boom_once(*args: object, **kwargs: object) -> None:
         nonlocal failed_once
         if not failed_once:
             failed_once = True
             raise RuntimeError("injected mailbox restore failure")
-        orig_setup()
+        orig_setup(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pool, "open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
@@ -1205,7 +1205,7 @@ def test_cold_stream_blocks_warms_pinned_ram_and_warm_reuses_pinned_dma(
 
 
 def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Eager blocks (cold, warm, and uncached) route via HostStore DMA; mailbox stays 1-ring for capture."""
     for pinned in (64 * 1024 * 1024, 0):
@@ -1218,18 +1218,31 @@ def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
             assert loader._blocks.stream_pool is not None
             mailbox = loader._blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
+            preregistered_tags = len(mailbox._tag_map)
+            assert preregistered_tags > 0
+
+            mailbox_fetches = 0
+            orig_fetch = mailbox.fetch_segmented_stage
+
+            def _spy_fetch(*args: object, _orig: object = orig_fetch, **kwargs: object) -> None:
+                nonlocal mailbox_fetches
+                mailbox_fetches += 1
+                _orig(*args, **kwargs)  # type: ignore[operator]
+
+            monkeypatch.setattr(mailbox, "fetch_segmented_stage", _spy_fetch)
             for _ in range(2):
                 torch.testing.assert_close(shell(x, loader=loader), expected)
-            # Eager passes must never touch HostMailbox (zero tags registered).
-            assert len(mailbox._tag_map) == 0
+            # Eager passes must never invoke HostMailbox staging (route via HostStore DMA).
+            assert mailbox_fetches == 0
 
-            # Capture mode still stages cleanly through the 1-ring HostMailbox.
+            # Capture mode stages through the 1-ring HostMailbox with zero additional tag growth.
             rt._raw.set_fake_capturing(True)
             try:
                 torch.testing.assert_close(shell(x, loader=loader), expected)
             finally:
                 rt._raw.set_fake_capturing(False)
-            assert len(mailbox._tag_map) > 0
+            assert mailbox_fetches > 0
+            assert len(mailbox._tag_map) == preregistered_tags
         finally:
             loader.close()
 
@@ -1410,43 +1423,43 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
 
 def test_dual_ring_slice_split_exception_order() -> None:
     """CPU CI: split-wave ring-0 fault drains ring 1 without masking, even inside an active `except`."""
+    import contextlib
+    from collections import deque
     from types import SimpleNamespace
 
-    from piper_loader._slice_runtime import SliceOffloadRuntime
-    from piper_loader._staging import MailboxPipeline
+    from piper_loader._slice_runtime import SliceOffloadRuntime, _WavePlan
+    from piper_loader._staging import MailboxHandle
 
     calls: list[str] = []
+    submits = 0
+    fake_mailbox = object.__new__(MailboxHandle)
+    fake_mailbox._rings = (SimpleNamespace(mailbox=object()), SimpleNamespace(mailbox=object()))  # type: ignore[assignment]
+    fake_mailbox._in_flight = deque()
+    fake_mailbox.max_entries = 16
+    object.__setattr__(fake_mailbox, "validate_status", lambda: None)
 
-    def _make_failing_complete(name: str):
-        def _complete() -> None:
-            calls.append(name)
-            raise RuntimeError(f"{name} boom")
-
-        return _complete
-
-    fake_mailbox = SimpleNamespace(
-        validate_status=lambda: None, mailbox=object(), num_rings=2, num_free_rings=2, max_entries=16
-    )
-    fake_mailbox.open_pipeline = lambda: MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
     fake_runtime = object.__new__(SliceOffloadRuntime)
     object.__setattr__(fake_runtime, "mailbox", fake_mailbox)
     object.__setattr__(fake_runtime, "slab_transfer_bytes", (4 * 1024 * 1024,))
-
     orig_stage = SliceOffloadRuntime.stage_slices
-    submits = 0
 
-    def _fake_stage(plan: object, s: int, e: int, d: int, *, is_async: bool = False):
+    def _fail_ring(name: str) -> None:
+        calls.append(name)
+        raise RuntimeError(f"{name} boom")
+
+    def _fake_stage(plan: object, s: int, e: int, d: int, *, is_async: bool = False) -> None:
         nonlocal submits
         if is_async:
-            name = f"ring{submits}"
+            name, ring = f"ring{submits}", fake_mailbox._rings[submits]
             submits += 1
-            return _make_failing_complete(name)
-        return orig_stage(fake_runtime, plan, s, e, d, is_async=False)  # type: ignore[arg-type]
+            fake_mailbox._in_flight.append((ring, lambda _n=name: _fail_ring(_n)))
+            return
+        orig_stage(fake_runtime, plan, s, e, d, is_async=False)  # type: ignore[arg-type]
 
     object.__setattr__(fake_runtime, "stage_slices", _fake_stage)
     with pytest.raises(RuntimeError, match="ring0 boom"):
         orig_stage(fake_runtime, SimpleNamespace(dst_slots=None), 0, 4, 0)  # type: ignore[arg-type]
-    assert calls == ["ring0", "ring1"]
+    assert calls == ["ring0", "ring1"] and not fake_mailbox.has_pending
 
     calls.clear()
     submits = 0
@@ -1455,39 +1468,27 @@ def test_dual_ring_slice_split_exception_order() -> None:
     except ValueError:
         with pytest.raises(RuntimeError, match="ring0 boom"):
             orig_stage(fake_runtime, SimpleNamespace(dst_slots=None), 0, 4, 0)  # type: ignore[arg-type]
-    assert calls == ["ring0", "ring1"]
+    assert calls == ["ring0", "ring1"] and not fake_mailbox.has_pending
 
-    # _finish_wave must still drain pending pipeline rings even if plan_ready.record raises.
-    import contextlib
-
-    from piper_loader._slice_runtime import _WavePlan
-
+    # _finish_wave must still drain pending mailbox rings even if plan_ready.record raises.
     drained_wave: list[str] = []
-    pipe = MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
-    pipe.push(lambda: drained_wave.append("wave1"))
-    fake_event_fail = SimpleNamespace(record=lambda _s: (_ for _ in ()).throw(RuntimeError("event boom")))
-    fake_event_ok = SimpleNamespace(record=lambda _s: None)
+    fake_mailbox._in_flight.append((fake_mailbox._rings[0], lambda: drained_wave.append("wave1")))
     fake_stream = SimpleNamespace(wait_event=lambda _e: None)
     fake_streams = SimpleNamespace(
-        plan_ready=fake_event_fail, copy_stream=fake_stream, copy_join=fake_event_ok
+        plan_ready=SimpleNamespace(record=lambda _s: (_ for _ in ()).throw(RuntimeError("event boom"))),
+        copy_stream=fake_stream,
+        copy_join=SimpleNamespace(record=lambda _s: None),
     )
     wave_obj = _WavePlan(
-        plan=SimpleNamespace(),  # type: ignore[arg-type]
-        max_misses=4,
-        wave_slots=2,
-        use_double_buffer=True,
-        can_async_wave=True,
-        can_pipeline_copy=True,
-        compute_stream=fake_stream,  # type: ignore[arg-type]
-        on_copy_stream=True,
-        pipeline=pipe,
+        plan=SimpleNamespace(), max_misses=4, wave_slots=2, use_double_buffer=True,  # type: ignore[arg-type]
+        can_async_wave=True, can_pipeline_copy=True, compute_stream=fake_stream, on_copy_stream=True,  # type: ignore[arg-type]
     )
     object.__setattr__(fake_runtime, "device", torch.device("cpu"))
     object.__setattr__(fake_runtime, "streams", fake_streams)
     object.__setattr__(fake_runtime, "_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext())
     with pytest.raises(RuntimeError, match="event boom"):
         SliceOffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
-    assert drained_wave == ["wave1"] and pipe.is_empty
+    assert drained_wave == ["wave1"] and not fake_mailbox.has_pending
 
 
 def test_num_block_buffers_1_strided_blocks_and_host_prefetch_scan_ahead(tmp_path: Path) -> None:

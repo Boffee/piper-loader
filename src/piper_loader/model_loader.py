@@ -11,7 +11,7 @@ from typing import Self
 import torch
 from torch import nn
 
-from ._blocks import BlockLoader, unwrap_module
+from ._blocks import BlockLoader, is_current_stream_capturing, unwrap_module
 from ._model_binding import (
     OffloadConfig,
     WeightMapping,
@@ -246,11 +246,8 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 )
 
     def _require_not_capturing(self, operation: str) -> None:
-        if self.device.type != "cuda":
-            return
-        with torch.cuda.device(self.device):
-            if self.store.runtime.is_stream_capturing(int(torch.cuda.current_stream(self.device).cuda_stream)):
-                raise RuntimeError(f"Cannot call ModelLoader.{operation}() during CUDA/HIP Graph capture.")
+        if is_current_stream_capturing(self.store.runtime, self.device):
+            raise RuntimeError(f"Cannot call ModelLoader.{operation}() during CUDA/HIP Graph capture.")
 
     def _reserve_pinned_for_offloaded(self) -> None:
         if self.device.type == "meta":
