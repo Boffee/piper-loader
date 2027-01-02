@@ -161,6 +161,7 @@ impl PyGpuRuntime {
         dict.set_item("mapped_frees", stats.mapped_frees)?;
         dict.set_item("live_mapped_allocations", stats.live_mapped_allocations)?;
         dict.set_item("enabled_peer_pairs", stats.enabled_peer_pairs)?;
+        dict.set_item("capture_epochs", stats.capture_epochs)?;
         Ok(dict)
     }
 }

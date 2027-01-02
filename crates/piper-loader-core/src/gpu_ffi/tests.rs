@@ -393,3 +393,32 @@ fn mapped_host_buffer_close_and_drop_restore_allocating_device_context() {
     assert_eq!(fake.last_free_mapped_device(), 1);
     assert_eq!(fake.stats().live_mapped_allocations, 0);
 }
+
+#[test]
+fn fake_gpu_capture_epochs_increments_on_false_to_true_transitions_only() {
+    let fake = FakeGpuRuntime::new();
+    assert_eq!(fake.stats().capture_epochs, 0);
+    assert!(!fake.is_stream_capturing(StreamHandle(0)).unwrap());
+
+    // false -> false does not increment.
+    fake.set_capturing(false);
+    assert_eq!(fake.stats().capture_epochs, 0);
+
+    // false -> true increments to 1.
+    fake.set_capturing(true);
+    assert!(fake.is_stream_capturing(StreamHandle(0)).unwrap());
+    assert_eq!(fake.stats().capture_epochs, 1);
+
+    // true -> true is idempotent.
+    fake.set_capturing(true);
+    assert_eq!(fake.stats().capture_epochs, 1);
+
+    // true -> false does not increment.
+    fake.set_capturing(false);
+    assert!(!fake.is_stream_capturing(StreamHandle(0)).unwrap());
+    assert_eq!(fake.stats().capture_epochs, 1);
+
+    // Second capture (false -> true) increments to 2.
+    fake.set_capturing(true);
+    assert_eq!(fake.stats().capture_epochs, 2);
+}

@@ -208,6 +208,12 @@ impl DynamicGpuRuntime {
         if code == 0 {
             Ok(true)
         } else if code == ERROR_NOT_READY {
+            // ROCm 6 (`libamdhip64.so.6`) leaves `hipErrorNotReady` sticky in thread-local
+            // `hipGetLastError()` on non-ready EventQuery/StreamQuery polls; clear it so later
+            // PyTorch kernel launch checks on the same host thread are never poisoned.
+            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only thread-local
+            // error state.
+            let _ = unsafe { (self.symbols.get_last_error)() };
             Ok(false)
         } else {
             self.validate_code(code, operation)?;

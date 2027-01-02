@@ -621,3 +621,169 @@ fn bulk_gpu_batch_caches_file_entries_and_wddm_pageable() {
         assert_eq!(&region[8192..8192 + 12_288], &data[16_384..16_384 + 12_288]);
     }
 }
+
+#[test]
+fn read_cpu_region_raw_preserves_unwritten_bytes_and_accepts_uninit_memory() {
+    use std::mem::MaybeUninit;
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: 16 * 1024,
+            max_pageable_bytes: 0,
+            chunk_bytes: 16 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let payload_cached = vec![0x3Au8; 64];
+    let payload_miss = vec![0x7Bu8; 48];
+    let payload_packed_field = vec![0xC4u8; 20];
+    let w_cached = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload_cached.clone())))
+        .unwrap();
+    let w_miss = store
+        .register_entry(EntryBacking::Memory(Arc::new(payload_miss.clone())))
+        .unwrap();
+    let w_packed = store
+        .register_entry(EntryBacking::PackedRecord {
+            record_stride_bytes: 32,
+            fields: vec![PackedField {
+                record_offset: 8,
+                nbytes: 20,
+                source: PackedFieldSource::Memory(Arc::new(payload_packed_field.clone())),
+            }],
+        })
+        .unwrap();
+    let w_empty = store
+        .register_entry(EntryBacking::Memory(Arc::new(Vec::new())))
+        .unwrap();
+
+    // Warm `w_cached` into Pinned RAM so we exercise both cached hits and uncached misses.
+    let mut warm = vec![0u8; 64];
+    transfer_into(&store, w_cached, &mut warm, StreamHandle(1), None).unwrap();
+
+    // 1. Live slab with sentinel 0xEE outside target sub-ranges: bytes outside written offsets
+    //    MUST NOT be zeroed or modified (critical for `_slices.py` live slab updates).
+    let mut live_slab = vec![0xEEu8; 256];
+    // SAFETY: `live_slab` is a live writable 256-byte buffer.
+    unsafe {
+        store
+            .read_cpu_region_raw(
+                live_slab.as_mut_ptr(),
+                live_slab.len(),
+                &[
+                    (w_cached, 16),
+                    (w_miss, 96),
+                    (w_packed, 160),
+                    (w_empty, 256),
+                ],
+            )
+            .unwrap();
+    }
+    assert!(live_slab[0..16].iter().all(|&b| b == 0xEE));
+    assert_eq!(&live_slab[16..80], payload_cached.as_slice());
+    assert!(live_slab[80..96].iter().all(|&b| b == 0xEE));
+    assert_eq!(&live_slab[96..144], payload_miss.as_slice());
+    assert!(live_slab[144..160].iter().all(|&b| b == 0xEE));
+    assert_eq!(&live_slab[160..168], &[0u8; 8]);
+    assert_eq!(&live_slab[168..188], payload_packed_field.as_slice());
+    assert_eq!(&live_slab[188..192], &[0u8; 4]);
+    assert!(live_slab[192..256].iter().all(|&b| b == 0xEE));
+
+    // 2. Truly uninitialized `MaybeUninit<u8>` buffer (Miri verifies zero uninit `&mut [u8]` UB
+    //    both for written sub-ranges and untouched uninitialized gaps).
+    let mut uninit_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+    // SAFETY: `uninit_buf` is exclusively writable for 256 bytes; `read_cpu_region_raw` initializes
+    // only `[16..80)`, `[96..144)`, and `[160..192)` without touching surrounding uninit bytes.
+    unsafe {
+        store
+            .read_cpu_region_raw(
+                uninit_buf.as_mut_ptr().cast::<u8>(),
+                uninit_buf.len(),
+                &[(w_cached, 16), (w_miss, 96), (w_packed, 160)],
+            )
+            .unwrap();
+        let read_slice = |start: usize, end: usize| -> Vec<u8> {
+            uninit_buf[start..end]
+                .iter()
+                .map(|byte| byte.assume_init())
+                .collect()
+        };
+        assert_eq!(read_slice(16, 80), payload_cached);
+        assert_eq!(read_slice(96, 144), payload_miss);
+        assert_eq!(read_slice(160, 168), vec![0u8; 8]);
+        assert_eq!(read_slice(168, 188), payload_packed_field);
+        assert_eq!(read_slice(188, 192), vec![0u8; 4]);
+    }
+
+    // 3. Invalid targets (unknown ID, OOB, overlapping) fail BEFORE touching a single byte.
+    let mut guarded = vec![0xA5u8; 128];
+    for bad_targets in [
+        vec![(w_cached, 0), (EntryId(999_999), 64)],
+        vec![(w_cached, 0), (w_miss, 96)],
+        vec![(w_cached, 0), (w_miss, 32)],
+    ] {
+        // SAFETY: `guarded` is a live writable 128-byte buffer.
+        let err =
+            unsafe { store.read_cpu_region_raw(guarded.as_mut_ptr(), guarded.len(), &bad_targets) };
+        assert!(matches!(err, Err(LoaderError::InvalidArgument(_))));
+        assert!(
+            guarded.iter().all(|&b| b == 0xA5),
+            "validation failure mutated destination memory"
+        );
+    }
+}
+
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+#[test]
+fn read_cpu_region_raw_file_backing_preserves_surrounding_slab_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("region_raw.bin");
+    let data: Vec<u8> = (0..1024usize)
+        .map(|i| ((i * 29 + 7) & 0xFF) as u8)
+        .collect();
+    File::create(&p).unwrap().write_all(&data).unwrap();
+    let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: 0,
+            max_pageable_bytes: 0,
+            chunk_bytes: 4096,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let w0 = store
+        .register_entry(EntryBacking::File {
+            fingerprint: Arc::clone(&fp),
+            layout: SliceLayout::Contiguous { offset: 64 },
+            nbytes: 128,
+        })
+        .unwrap();
+    let w1 = store
+        .register_entry(EntryBacking::File {
+            fingerprint: fp,
+            layout: SliceLayout::Contiguous { offset: 512 },
+            nbytes: 96,
+        })
+        .unwrap();
+
+    let mut slab = vec![0xDDu8; 512];
+    // SAFETY: `slab` is a live writable 512-byte buffer.
+    unsafe {
+        store
+            .read_cpu_region_raw(slab.as_mut_ptr(), slab.len(), &[(w0, 32), (w1, 256)])
+            .unwrap();
+    }
+    assert!(slab[0..32].iter().all(|&b| b == 0xDD));
+    assert_eq!(&slab[32..160], &data[64..192]);
+    assert!(slab[160..256].iter().all(|&b| b == 0xDD));
+    assert_eq!(&slab[256..352], &data[512..608]);
+    assert!(slab[352..512].iter().all(|&b| b == 0xDD));
+}

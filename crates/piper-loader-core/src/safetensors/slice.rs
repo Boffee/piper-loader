@@ -555,12 +555,9 @@ impl FileTensor {
         if new_nbytes == 0 {
             return self.with_empty(shape);
         }
-        if let [only] = self.segments.as_ref() {
-            let SliceLayout::Contiguous { offset } = only.layout else {
-                return Err(LoaderError::InvalidArgument(
-                    "slice_gather_elements requires a contiguous base slice".into(),
-                ));
-            };
+        if let [only] = self.segments.as_ref()
+            && let SliceLayout::Contiguous { offset } = only.layout
+        {
             let mut raw_spans = Vec::with_capacity(validated.len());
             for (offset_bytes, size_bytes) in validated {
                 raw_spans.push((add_u64(offset, offset_bytes)?, to_usize(size_bytes)?));

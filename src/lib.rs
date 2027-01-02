@@ -91,20 +91,6 @@ pub(crate) unsafe fn slice_host<'a>(pointer: usize, size_bytes: usize) -> &'a [u
     }
 }
 
-/// Construct a mutable byte slice from a validated non-null, non-wrapping raw host pointer.
-///
-/// # Safety
-/// If `size_bytes > 0`, `pointer` must point to a valid, initialized, exclusively writable
-/// contiguous host buffer of `size_bytes <= isize::MAX` bytes for lifetime `'a`.
-pub(crate) unsafe fn slice_host_mut<'a>(pointer: usize, size_bytes: usize) -> &'a mut [u8] {
-    if size_bytes == 0 {
-        &mut []
-    } else {
-        // SAFETY: Preconditions guaranteed by caller.
-        unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, size_bytes) }
-    }
-}
-
 #[pyfunction]
 fn resolve_default_ram_budgets() -> (usize, usize) {
     core_resolve_default_ram_budgets()

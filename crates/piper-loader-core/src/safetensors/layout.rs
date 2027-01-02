@@ -205,18 +205,26 @@ pub(super) fn slice_single_layout_contiguous(
             ..
         } => {
             let run_bytes_u64 = *run_bytes as u64;
-            if run_bytes_u64 == 0
-                || !start_bytes.is_multiple_of(run_bytes_u64)
-                || !size_bytes.is_multiple_of(run_bytes_u64)
-            {
+            if run_bytes_u64 == 0 {
                 return Err(LoaderError::InvalidArgument(
                     "cannot slice across non-contiguous strided run boundaries".into(),
                 ));
             }
-            let new_offset = add_u64(
-                *offset,
-                multiply_u64(start_bytes / run_bytes_u64, *stride_bytes)?,
-            )?;
+            let row = start_bytes / run_bytes_u64;
+            let inner_offset = start_bytes % run_bytes_u64;
+            if add_u64(inner_offset, size_bytes)? <= run_bytes_u64 {
+                let new_offset = add_u64(
+                    add_u64(*offset, multiply_u64(row, *stride_bytes)?)?,
+                    inner_offset,
+                )?;
+                return Ok(SliceLayout::Contiguous { offset: new_offset });
+            }
+            if inner_offset != 0 || !size_bytes.is_multiple_of(run_bytes_u64) {
+                return Err(LoaderError::InvalidArgument(
+                    "cannot slice across non-contiguous strided run boundaries".into(),
+                ));
+            }
+            let new_offset = add_u64(*offset, multiply_u64(row, *stride_bytes)?)?;
             Ok(SliceLayout::build_strided_2d(
                 new_offset,
                 *run_bytes,
@@ -269,7 +277,7 @@ pub(super) fn slice_single_layout_strided(
         } => {
             let base_run_u64 = *base_run as u64;
             if base_run_u64 > 0
-                && stride_bytes == base_run_u64
+                && stride_bytes.is_multiple_of(base_run_u64)
                 && add_u64(segment_offset % base_run_u64, run_bytes_u64)? <= base_run_u64
             {
                 let base_row = segment_offset / base_run_u64;
@@ -278,11 +286,9 @@ pub(super) fn slice_single_layout_strided(
                     add_u64(*base_offset, multiply_u64(base_row, *base_stride)?)?,
                     inner_offset,
                 )?;
+                let new_stride = multiply_u64(stride_bytes / base_run_u64, *base_stride)?;
                 Ok(SliceLayout::build_strided_2d(
-                    new_offset,
-                    run_bytes,
-                    *base_stride,
-                    num_runs,
+                    new_offset, run_bytes, new_stride, num_runs,
                 ))
             } else {
                 Err(LoaderError::InvalidArgument(format!(

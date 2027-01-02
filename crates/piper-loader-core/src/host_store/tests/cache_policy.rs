@@ -1133,3 +1133,174 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
         "active-tier rejection took {active_reject_elapsed:?} (expected < {max_ms}ms)"
     );
 }
+
+#[test]
+fn trim_pageable_to_budget_enforces_cap_on_oversized_promotion_and_high_freq_victims() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 2 * SZ,
+            max_pageable_bytes: 2 * SZ,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    // Populate Pinned with two cooled 4096B entries (two 4096B chunks) and Pageable with one
+    // 8192B entry `big` (`freq >= 1`).
+    let s1 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; SZ])))
+        .unwrap();
+    let s2 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; SZ])))
+        .unwrap();
+    let big = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x99u8; 2 * SZ])))
+        .unwrap();
+    let s = StreamHandle(1);
+    let mut dst4 = vec![0u8; SZ];
+    let mut dst8 = vec![0u8; 2 * SZ];
+
+    transfer_into(&store, s1, &mut dst4, s, None).unwrap();
+    transfer_into(&store, s2, &mut dst4, s, None).unwrap();
+    transfer_into(&store, big, &mut dst8, s, None).unwrap();
+    store.cool_entries(&[s1, s2]);
+    assert_eq!(store.stats().pinned_used_bytes, 2 * SZ);
+    assert_eq!(store.stats().pageable_used_bytes, 2 * SZ);
+
+    // Inject pinned allocation failure so Pass 1 demotes `s1` + `s2` into Pageable (temporarily
+    // 16 KiB via `extra_pageable_headroom = 8 KiB`), trims empty 4 KiB pinned chunks, returns
+    // `NeedPinnedChunk(8192)`, and calls `trim_pageable_to_budget(&[big])`: pageable RAM MUST
+    // trim immediately back down to `<= max_pageable_bytes` (8 KiB), never staying at 16 KiB!
+    gpu.set_fail_host_register(true);
+    dst8.fill(0);
+    transfer_into(&store, big, &mut dst8, s, None).unwrap();
+    assert_eq!(dst8, vec![0x99u8; 2 * SZ]);
+    let st = store.stats();
+    assert!(
+        st.pageable_used_bytes <= st.max_pageable_bytes,
+        "pageable_used_bytes ({}) exceeded max_pageable_bytes ({})",
+        st.pageable_used_bytes,
+        st.max_pageable_bytes
+    );
+    assert_eq!(st.num_pageable_entries, 1);
+
+    // Also verify high-frequency (`freq = 7`) non-excluded pageable entries are evicted when
+    // trimming excess (not skipped by `max_beatable_frequency(7) == 5`).
+    gpu.set_fail_host_register(false);
+    store.clear_idle().unwrap();
+    let h1 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x33u8; SZ])))
+        .unwrap();
+    let h2 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x44u8; SZ])))
+        .unwrap();
+    transfer_into(&store, h1, &mut dst4, s, None).unwrap();
+    transfer_into(&store, h2, &mut dst4, s, None).unwrap();
+    // Saturate `h1` and `h2` to `MAX_FREQUENCY = 7` in Pinned, place `big` in Pageable, then
+    // cool only `h1`+`h2`? Better: put hot `h_page` (`freq = 7`) in Pageable and promote `big`
+    // while `h1` (cooled) demotes into Pageable.
+    let mut dst_small = vec![0u8; SZ];
+    let p_hot = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x55u8; SZ])))
+        .unwrap();
+    let p_prom = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x66u8; SZ])))
+        .unwrap();
+    store.clear_idle().unwrap();
+    // Fill Pinned with [h1(4K), h2(4K)] and Pageable with [p_hot(4K), p_prom(4K)].
+    transfer_into(&store, h1, &mut dst_small, s, None).unwrap();
+    transfer_into(&store, h2, &mut dst_small, s, None).unwrap();
+    transfer_into(&store, p_hot, &mut dst_small, s, None).unwrap();
+    transfer_into(&store, p_prom, &mut dst_small, s, None).unwrap();
+    // Saturate `h1`, `h2` so `p_hot` stays in Pageable while climbing to `freq = 7`.
+    for _ in 0..8 {
+        transfer_into(&store, h1, &mut dst_small, s, None).unwrap();
+        transfer_into(&store, h2, &mut dst_small, s, None).unwrap();
+    }
+    for _ in 0..8 {
+        transfer_into(&store, p_hot, &mut dst_small, s, None).unwrap();
+    }
+    assert_eq!(store.stats().num_pinned_entries, 2);
+    assert_eq!(store.stats().num_pageable_entries, 2);
+    // Cool `h1` + `h2`, set `max_pageable_bytes = SZ` while directly exercising
+    // `trim_pageable_to_budget` via oversized `big` promotion failure, or directly invoke
+    // `trim_pageable_to_budget` under `cache.lock()` with `freq = 7` pageable victims and
+    // `excess > max_pageable_bytes`.
+    {
+        let mut guard = store.cache.lock();
+        guard.set_pageable_max_bytes_for_test(0);
+        guard.trim_pageable_to_budget(&[p_prom]);
+    }
+    let st_high = store.stats();
+    assert_eq!(st_high.num_pageable_entries, 1);
+    assert_eq!(st_high.pageable_used_bytes, SZ);
+}
+
+#[test]
+fn duplicate_cold_disk_adaptive_entry_in_same_wave_reads_disk_once() {
+    const SZ: usize = 4096;
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu,
+        HostStoreConfig {
+            max_pinned_bytes: SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let w_pinned = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; SZ])))
+        .unwrap();
+    let w_disk = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x77u8; SZ])))
+        .unwrap();
+    let owner = store.allocate_tier_group_id();
+    // Strided planner assigns one group `Pinned` and the other `DiskAdaptive` (admits at freq >= 2).
+    store.set_tier_groups(owner, vec![vec![w_pinned], vec![w_disk]], 0);
+    let target_disk = {
+        let guard = store.cache.lock();
+        if guard.get_placement(w_disk).is_disk() {
+            w_disk
+        } else {
+            w_pinned
+        }
+    };
+    let expected_byte = if target_disk == w_disk {
+        0x77u8
+    } else {
+        0x11u8
+    };
+    assert!(store.cache.lock().get_placement(target_disk).is_disk());
+
+    // Send `[target_disk, target_disk]` in a single wave:
+    // - Occurrence 0 sees `freq = 1` (`DiskAdaptive` -> unadmitted).
+    // - Occurrence 1 sees `freq = 2` (`DiskAdaptive` -> reserved & admitted to Pinned!).
+    // Re-checking `RamCache` before staging unadmitted entries must satisfy occurrence 0 from
+    // RAM so `disk_reads` increments by 1 (not 2!).
+    let mut dst0 = vec![0u8; SZ];
+    let mut dst1 = vec![0u8; SZ];
+    let reads_before = store.stats().disk_reads;
+    // SAFETY: `dst0` and `dst1` are live disjoint writable CPU buffers on `FakeGpuRuntime`.
+    unsafe {
+        let tk = store
+            .transfer_batch_to_gpu(
+                &[target_disk, target_disk],
+                &[dst0.as_mut_ptr() as usize, dst1.as_mut_ptr() as usize],
+                StreamHandle(1),
+                None,
+            )
+            .unwrap();
+        store.synchronize_ticket(tk, None).unwrap();
+    }
+    assert_eq!(dst0, vec![expected_byte; SZ]);
+    assert_eq!(dst1, vec![expected_byte; SZ]);
+    assert_eq!(store.stats().disk_reads, reads_before + 1);
+    store.clear_tier_groups(owner);
+}

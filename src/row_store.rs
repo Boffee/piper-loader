@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::safetensors::PyFileTensor;
-use crate::{slice_host_mut, to_python_error, validate_host_pointer_range};
+use crate::{to_python_error, validate_host_pointer_range};
 
 #[pyclass(name = "RowStore", frozen)]
 pub(crate) struct PyRowStore {
@@ -74,10 +74,20 @@ impl PyRowStore {
                 // CPU `int64` tensor alive on the Python stack across this synchronous call.
                 unsafe { std::slice::from_raw_parts(indices_pointer as *const i64, num_indices) }
             };
-            // SAFETY: `validate_host_pointer_range` checked non-null, non-wrapping, `<= isize::MAX`,
-            // and non-overlap with `indices`; caller keeps the initialized contiguous CPU buffer alive.
-            let destination = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
-            store.gather_packed_i64(table_id, indices, destination, &field_destination_offsets)
+            // SAFETY: `validate_host_pointer_range` and `validate_i64_indices_disjoint` checked
+            // non-null (when `destination_bytes > 0`), non-wrapping, `<= isize::MAX`, and strict
+            // non-overlap with `indices`; caller keeps the exclusively writable contiguous CPU
+            // buffer alive across this synchronous call, and `gather_packed_i64_raw` validates
+            // table/index/offset/disjointness invariants before touching destination memory.
+            unsafe {
+                store.gather_packed_i64_raw(
+                    table_id,
+                    indices,
+                    destination_pointer as *mut u8,
+                    destination_bytes,
+                    &field_destination_offsets,
+                )
+            }
         })
         .map_err(to_python_error)
     }

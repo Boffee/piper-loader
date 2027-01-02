@@ -16,8 +16,8 @@ use pyo3::types::PyTuple;
 use crate::gpu::PyGpuRuntime;
 use crate::safetensors::PyFileTensor;
 use crate::{
-    drop_python_objects_if_attached, run_detached_if_attached, slice_host, slice_host_mut,
-    to_python_error, validate_host_pointer_range,
+    drop_python_objects_if_attached, run_detached_if_attached, slice_host, to_python_error,
+    validate_host_pointer_range,
 };
 
 #[pyclass(name = "HostStore", frozen)]
@@ -113,6 +113,11 @@ impl PyHostStore {
             let limit_offset = record_offset
                 .checked_add(nbytes)
                 .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride_bytes"))?;
+            if limit_offset > record_stride_bytes {
+                return Err(PyValueError::new_err(format!(
+                    "packed field range [{record_offset}..{limit_offset}) exceeds record_stride_bytes {record_stride_bytes}"
+                )));
+            }
             let mut cursor = record_offset;
             for segment in file_tensor.inner.segments.iter() {
                 let segment_bytes = usize::try_from(segment.nbytes).map_err(|_| {
@@ -315,11 +320,17 @@ impl PyHostStore {
         validate_host_pointer_range(destination_pointer, destination_bytes)?;
         let host = self.inner.clone();
         py.detach(move || {
-            // SAFETY: Caller passes a valid, initialized, exclusively writable contiguous
-            // CPU buffer of `destination_bytes <= isize::MAX` kept alive across this synchronous
-            // call, and `read_cpu_region` validates every target bound and disjointness.
-            let destination = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
-            host.read_cpu_region(destination, &targets)
+            // SAFETY: `validate_host_pointer_range` checked non-null (when `destination_bytes > 0`),
+            // non-wrapping, and `<= isize::MAX`; caller keeps the exclusively writable contiguous
+            // CPU buffer alive across this synchronous call, and `read_cpu_region_raw` validates
+            // every target bound and disjointness before writing only each target sub-range.
+            unsafe {
+                host.read_cpu_region_raw(
+                    destination_pointer as *mut u8,
+                    destination_bytes,
+                    &targets,
+                )
+            }
         })
         .map_err(to_python_error)
     }
@@ -386,6 +397,38 @@ struct StreamPending {
 }
 
 impl StreamPending {
+    fn push_retained(&mut self, ticket: u64, objects: Vec<Py<PyAny>>) {
+        if objects.is_empty() {
+            return;
+        }
+        match self.retained.back_mut() {
+            Some((last_ticket, last_objects)) if *last_ticket == ticket => {
+                last_objects.extend(objects);
+            }
+            Some((last_ticket, _)) if *last_ticket < ticket => {
+                self.retained.push_back((ticket, objects));
+            }
+            None => {
+                self.retained.push_back((ticket, objects));
+            }
+            _ => {
+                // Out-of-order `py.detach` return on the same `(device_id, stream)`: keep
+                // `retained` sorted ascending by ticket so `prune_up_to` pops every completed
+                // prefix accurately.
+                let index = self
+                    .retained
+                    .partition_point(|(batch_ticket, _)| *batch_ticket < ticket);
+                if let Some((existing_ticket, existing_objects)) = self.retained.get_mut(index)
+                    && *existing_ticket == ticket
+                {
+                    existing_objects.extend(objects);
+                } else {
+                    self.retained.insert(index, (ticket, objects));
+                }
+            }
+        }
+    }
+
     fn prune_up_to(&mut self, ticket: u64, dropped: &mut Vec<Py<PyAny>>) {
         while self
             .retained
@@ -461,6 +504,46 @@ impl PyEntryGuard {
         });
     }
 
+    fn prune_all_completed_watermarks(&self) {
+        let devices: Vec<i32> = {
+            let state = self.state.lock();
+            if state.streams.is_empty() {
+                return;
+            }
+            let mut devices: Vec<i32> = state
+                .streams
+                .keys()
+                .map(|&(device_id, _)| device_id)
+                .collect();
+            devices.sort_unstable();
+            devices.dedup();
+            devices
+        };
+        let watermarks: Vec<(i32, u64)> = devices
+            .into_iter()
+            .filter_map(|device_id| {
+                let watermark = self.store.get_completed_watermark(Some(device_id));
+                (watermark > 0).then_some((device_id, watermark))
+            })
+            .collect();
+        if watermarks.is_empty() {
+            return;
+        }
+        let mut dropped: Vec<Py<PyAny>> = Vec::new();
+        {
+            let mut state = self.state.lock();
+            for (device_id, watermark) in watermarks {
+                Self::prune_watermark_locked(
+                    &mut state.streams,
+                    device_id,
+                    watermark,
+                    &mut dropped,
+                );
+            }
+        }
+        drop(dropped);
+    }
+
     fn record_ticket_inner(
         &self,
         device_id: i32,
@@ -476,22 +559,18 @@ impl PyEntryGuard {
         {
             let mut state = self.state.lock();
             Self::prune_watermark_locked(&mut state.streams, device_id, watermark, &mut dropped);
-            let entry = state.streams.entry((device_id, stream)).or_default();
-            if ticket > entry.max_ticket {
-                entry.max_ticket = ticket;
-            }
-            if let Some(objects) = keep_alive
-                && !objects.is_empty()
-            {
-                if let Some((last_ticket, last_objects)) = entry.retained.back_mut()
-                    && *last_ticket == ticket
-                {
-                    last_objects.extend(objects);
-                } else {
-                    entry.retained.push_back((ticket, objects));
+            if ticket > watermark {
+                let entry = state.streams.entry((device_id, stream)).or_default();
+                if ticket > entry.max_ticket {
+                    entry.max_ticket = ticket;
+                }
+                if let Some(objects) = keep_alive {
+                    entry.push_retained(ticket, objects);
                 }
             }
         }
+        // Both `dropped` and any un-moved `keep_alive` (when `ticket <= watermark`) drop strictly
+        // outside `self.state.lock()`.
         drop(dropped);
     }
 
@@ -560,6 +639,7 @@ impl PyEntryGuard {
         if filter.as_ref().is_some_and(Vec::is_empty) {
             return Ok(());
         }
+        self.prune_all_completed_watermarks();
         let ids: Vec<u64> = {
             let mut state = self.state.lock();
             if !state.streams.is_empty() {
@@ -742,10 +822,12 @@ impl PyEntryGuard {
     }
 
     fn has_pending_tickets(&self) -> bool {
+        self.prune_all_completed_watermarks();
         !self.state.lock().streams.is_empty()
     }
 
     fn drain_tickets(&self, py: Python<'_>) -> PyResult<()> {
+        self.prune_all_completed_watermarks();
         let pending: Vec<((i32, u64), u64)> = {
             let state = self.state.lock();
             if state.streams.is_empty() {
@@ -912,9 +994,13 @@ impl PyHostStateMap {
         )?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<bool>, LoaderError> {
-            // SAFETY: `validate_state_batch` verified bounds; caller keeps initialized CPU buffer alive.
-            let buffer = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
-            map.read_batch_into(&ids, buffer)
+            // SAFETY: `validate_state_batch` verified non-null (when `destination_bytes > 0`),
+            // non-wrapping, `<= isize::MAX`, and exact byte length; caller keeps the exclusively
+            // writable contiguous CPU buffer alive across this synchronous call, and
+            // `read_batch_into_raw` writes via raw `*mut u8` without materializing `&mut [u8]`.
+            unsafe {
+                map.read_batch_into_raw(&ids, destination_pointer as *mut u8, destination_bytes)
+            }
         })
         .map_err(to_python_error)
     }

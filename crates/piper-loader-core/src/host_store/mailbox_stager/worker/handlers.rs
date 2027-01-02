@@ -103,6 +103,7 @@ pub(super) fn stage_weight_slabs<'a>(
     context: &RequestContext<'a, '_>,
     slabs: &[WeightSlab],
     active: &mut ActiveExchange<'a>,
+    batch_ids: &mut Vec<EntryId>,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_entries) = (
         context.shared,
@@ -128,7 +129,7 @@ pub(super) fn stage_weight_slabs<'a>(
 
     // Validate entry indices and collect active EntryIds to protect siblings from self-eviction
     // during pageable -> pinned promotion.
-    let mut batch_ids: Vec<EntryId> = Vec::with_capacity(fetch_entries.len() * num_slabs);
+    batch_ids.clear();
     for (slab_index, slab) in slabs.iter().enumerate() {
         debug_assert!(
             slab_index < shared.bounce_fetch.slab_strides.len()
@@ -183,7 +184,7 @@ pub(super) fn stage_weight_slabs<'a>(
                         && let Some(device_pointer) = guard.lookup_mapped_mailbox_read(
                             span.entry_id,
                             entry_bytes,
-                            &batch_ids,
+                            batch_ids,
                             span.source_offset == 0,
                         )?
                     {

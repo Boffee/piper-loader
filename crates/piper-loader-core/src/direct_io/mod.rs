@@ -409,6 +409,43 @@ impl FileTensor {
         Ok(())
     }
 
+    /// Validate `max_bytes` and exact byte length before touching `destination`, then
+    /// zero-initialize and read this tensor's exact bytes into a raw writable CPU pointer
+    /// (safe even when `destination` points to uninitialized memory such as `torch.empty`).
+    ///
+    /// # Safety
+    /// If `destination_bytes > 0`, `destination` must be non-null and exclusively writable for
+    /// `destination_bytes <= isize::MAX` bytes for the duration of this call.
+    pub unsafe fn read_into_raw(
+        &self,
+        destination: *mut u8,
+        destination_bytes: usize,
+        max_bytes: Option<u64>,
+    ) -> Result<()> {
+        if destination_bytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "destination_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        let (nbytes, reads) = self.build_file_reads(max_bytes)?;
+        if destination_bytes != nbytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "destination byte length ({destination_bytes}) != file tensor byte size ({nbytes})"
+            )));
+        }
+        if reads.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `destination_bytes == nbytes > 0` (`!reads.is_empty()`) and `<= isize::MAX`;
+        // caller guarantees `destination` is non-null and exclusively writable for
+        // `destination_bytes` bytes. Zero-initializing first satisfies `&mut [u8]` validity.
+        let buffer = unsafe {
+            std::ptr::write_bytes(destination, 0, destination_bytes);
+            std::slice::from_raw_parts_mut(destination, destination_bytes)
+        };
+        DirectFileReader::new(false).read_scatter_ranges(buffer, &reads)
+    }
+
     /// Read this tensor's exact bytes, rejecting tensors exceeding `max_bytes`
     /// before touching disk or allocating the destination buffer.
     pub fn read_bytes_limited(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {

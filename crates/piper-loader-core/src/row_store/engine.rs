@@ -362,15 +362,14 @@ impl TableGatherEngine {
         })
     }
 
-    pub(super) fn gather_resolved_tables_packed(
-        &self,
-        tables: &[&TableSpec],
-        indices: &[u64],
-        destination: &mut [u8],
+    pub(super) fn validate_gather_destination_layout(
+        first: &TableSpec,
+        num_tables: usize,
+        num_indices: usize,
+        destination_bytes: usize,
         field_destination_offsets: &[usize],
         field_row_strides: &[usize],
     ) -> Result<()> {
-        let first = tables[0];
         if field_destination_offsets.len() != first.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "field_destination_offsets length {} != expected {}",
@@ -386,9 +385,8 @@ impl TableGatherEngine {
             )));
         }
 
-        let total_rows_out = tables
-            .len()
-            .checked_mul(indices.len())
+        let total_rows_out = num_tables
+            .checked_mul(num_indices)
             .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
         let mut spans = [(0usize, 0usize); MAX_FIELDS];
         let mut num_spans = 0usize;
@@ -407,10 +405,9 @@ impl TableGatherEngine {
             let end = start.checked_add(need).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather destination offset overflowed".into())
             })?;
-            if end > destination.len() {
+            if end > destination_bytes {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "field {field_index} destination range [{start}..{end}) exceeds buffer length {}",
-                    destination.len()
+                    "field {field_index} destination range [{start}..{end}) exceeds buffer length {destination_bytes}"
                 )));
             }
             if need > 0 {
@@ -418,7 +415,26 @@ impl TableGatherEngine {
                 num_spans += 1;
             }
         }
-        validate_disjoint_ranges(&mut spans[..num_spans], "row_store_gather")?;
+        validate_disjoint_ranges(&mut spans[..num_spans], "row_store_gather")
+    }
+
+    pub(super) fn gather_resolved_tables_packed(
+        &self,
+        tables: &[&TableSpec],
+        indices: &[u64],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
+    ) -> Result<()> {
+        let first = tables[0];
+        Self::validate_gather_destination_layout(
+            first,
+            tables.len(),
+            indices.len(),
+            destination.len(),
+            field_destination_offsets,
+            field_row_strides,
+        )?;
         if indices.is_empty() {
             return Ok(());
         }

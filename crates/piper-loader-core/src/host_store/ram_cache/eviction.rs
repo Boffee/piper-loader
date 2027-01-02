@@ -390,28 +390,47 @@ impl RamCache {
         Ok(())
     }
 
-    pub(super) fn trim_pageable_to_budget(&mut self, exclude: &[EntryId]) {
+    pub(in crate::host_store) fn trim_pageable_to_budget(&mut self, exclude: &[EntryId]) {
+        debug_assert!(exclude.is_sorted());
         if self.pageable.used_bytes <= self.pageable.max_bytes {
             return;
         }
-        let policy = EvictionPolicy {
-            incoming_frequency: super::MAX_FREQUENCY,
-            allow_zero_tie: true,
-            prefetch_only: false,
-            allow_new_chunk: false,
-            gpu_api_allowed: false,
-            exclude,
-        };
-        let excess = self.pageable.used_bytes - self.pageable.max_bytes;
-        if let Ok(Some(victims)) = self.plan_pageable_evictions(excess, policy, 0) {
-            for victim in victims {
+        // Bucket non-excluded idle pageable entries by frequency (`0..=MAX_FREQUENCY`) while
+        // scanning `pageable.accounting.lru` in FIFO/LRU order, so we evict lowest-frequency,
+        // oldest-LRU victims first across all frequencies regardless of `excess` magnitude.
+        let mut buckets: [Vec<EntryId>; super::FREQUENCY_TABLE_LEN] =
+            std::array::from_fn(|_| Vec::new());
+        for index in 0..self.pageable.accounting.lru.len() {
+            let (id, lru_gen) = self.pageable.accounting.lru[index];
+            if contains_sorted(exclude, id) {
+                continue;
+            }
+            let Some(state) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            let freq = state.eviction_frequency() as usize;
+            let Some(span) = state.residency_mut() else {
+                continue;
+            };
+            if span.tier() == RamTier::Pageable
+                && span.lru_generation == lru_gen
+                && span.is_idle_no_gpu_api()
+            {
+                buckets[freq].push(id);
+            }
+        }
+        for bucket in buckets {
+            for victim in bucket {
                 if self.pageable.used_bytes <= self.pageable.max_bytes {
                     break;
                 }
                 self.evict_cached(victim);
             }
-            self.compact_lru_if_needed(RamTier::Pageable);
+            if self.pageable.used_bytes <= self.pageable.max_bytes {
+                break;
+            }
         }
+        self.compact_lru_if_needed(RamTier::Pageable);
     }
 
     pub(super) fn allocate_pageable(

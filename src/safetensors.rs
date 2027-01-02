@@ -9,7 +9,7 @@ use piper_loader_core::{FileSegment, FileTensor, SafetensorsIndex};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::{slice_host_mut, to_python_error, validate_host_pointer_range};
+use crate::{to_python_error, validate_host_pointer_range};
 
 /// Zero-copy OS-identity key for `FileTensor` deduplication and tied-weight equivalence.
 ///
@@ -115,9 +115,9 @@ impl PyFileTensor {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (parts, dim = 0))]
-    fn cat(parts: Vec<PyRef<'_, PyFileTensor>>, dim: isize) -> PyResult<Self> {
-        let refs: Vec<&FileTensor> = parts.iter().map(|tensor| &tensor.inner).collect();
+    #[pyo3(signature = (tensors, dim = 0))]
+    fn cat(tensors: Vec<PyRef<'_, PyFileTensor>>, dim: isize) -> PyResult<Self> {
+        let refs: Vec<&FileTensor> = tensors.iter().map(|tensor| &tensor.inner).collect();
         FileTensor::cat(&refs, dim)
             .map(|inner| Self { inner })
             .map_err(to_python_error)
@@ -156,11 +156,11 @@ impl PyFileTensor {
         validate_host_pointer_range(pointer, size_bytes)?;
         let tensor = self.inner.clone();
         py.detach(move || {
-            // SAFETY: `validate_host_pointer_range` checked non-null, non-wrapping, `<= isize::MAX`;
-            // caller passes an initialized, exclusively writable contiguous CPU buffer kept alive
-            // across this synchronous call.
-            let destination = unsafe { slice_host_mut(pointer, size_bytes) };
-            tensor.read_into(destination, max_bytes)
+            // SAFETY: `validate_host_pointer_range` checked non-null (when `size_bytes > 0`),
+            // non-wrapping, and `<= isize::MAX`; caller keeps the exclusively writable contiguous
+            // CPU buffer alive across this synchronous call, and `read_into_raw` validates
+            // `max_bytes` and exact length before zero-initializing and writing to memory.
+            unsafe { tensor.read_into_raw(pointer as *mut u8, size_bytes, max_bytes) }
         })
         .map_err(to_python_error)
     }

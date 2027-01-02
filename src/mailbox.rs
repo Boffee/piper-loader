@@ -44,6 +44,7 @@ impl PyMailboxStager {
         if objects.is_empty() {
             return;
         }
+        let mut duplicates = Vec::new();
         let mut guard = self.keep_alive.lock();
         match &mut *guard {
             KeepAliveState::Open {
@@ -53,8 +54,12 @@ impl PyMailboxStager {
                 for object in objects {
                     if seen.insert(object.as_ptr() as usize) {
                         retained.push(object);
+                    } else {
+                        duplicates.push(object);
                     }
                 }
+                drop(guard);
+                drop(duplicates);
             }
             KeepAliveState::Closed => {
                 drop(guard);

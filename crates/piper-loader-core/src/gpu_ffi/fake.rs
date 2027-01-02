@@ -31,6 +31,7 @@ pub struct FakeGpuStats {
     pub mapped_frees: u64,
     pub live_mapped_allocations: usize,
     pub enabled_peer_pairs: usize,
+    pub capture_epochs: u64,
 }
 
 struct FakeEventState {
@@ -163,7 +164,11 @@ impl FakeGpuRuntime {
     }
 
     pub fn set_capturing(&self, capturing: bool) {
-        self.state.lock().faults.capturing = capturing;
+        let mut state = self.state.lock();
+        if capturing && !state.faults.capturing {
+            state.stats.capture_epochs += 1;
+        }
+        state.faults.capturing = capturing;
     }
 
     pub fn set_fail_host_register(&self, fail: bool) {

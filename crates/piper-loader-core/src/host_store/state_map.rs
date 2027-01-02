@@ -136,7 +136,7 @@ impl HostStateMap {
     }
 
     #[cfg(test)]
-    pub(in crate::host_store) fn num_live_slabs(&self) -> usize {
+    pub(in crate::host_store) fn num_live_chunks(&self) -> usize {
         self.inner.lock().chunks.iter().flatten().count()
     }
 
@@ -152,7 +152,7 @@ impl HostStateMap {
     }
 
     #[cfg(test)]
-    pub(in crate::host_store) fn acquire_first_slab_lease_for_test(&self) -> Option<u32> {
+    pub(in crate::host_store) fn acquire_first_chunk_lease_for_test(&self) -> Option<u32> {
         let mut inner = self.inner.lock();
         inner.chunks.iter_mut().enumerate().find_map(|(idx, slot)| {
             slot.as_mut().map(|chunk| {
@@ -163,7 +163,7 @@ impl HostStateMap {
     }
 
     #[cfg(test)]
-    pub(in crate::host_store) fn release_slab_lease_for_test(&self, chunk_index: usize) {
+    pub(in crate::host_store) fn release_chunk_lease_for_test(&self, chunk_index: usize) {
         let mut inner = self.inner.lock();
         if let Some(chunk) = inner.chunks.get_mut(chunk_index).and_then(Option::as_mut) {
             chunk.release_lease();
@@ -171,7 +171,7 @@ impl HostStateMap {
     }
 
     #[cfg(test)]
-    pub(in crate::host_store) fn get_slab_free_count_for_test(
+    pub(in crate::host_store) fn get_chunk_free_count_for_test(
         &self,
         chunk_index: usize,
     ) -> Option<usize> {
@@ -228,7 +228,7 @@ impl HostStateMap {
         (allocated, total_slots)
     }
 
-    fn install_chunks_locked(
+    pub(self) fn install_chunks_locked(
         &self,
         inner: &mut StateMapInner,
         chunks: Vec<StateChunk>,
@@ -527,7 +527,29 @@ impl HostStateMap {
 
     /// Non-destructively read a batch of logical IDs into `destination` (step-boundary operation).
     pub fn read_batch_into(&self, ids: &[usize], destination: &mut [u8]) -> Result<Vec<bool>> {
-        self.validate_batch(ids, destination.len(), "state destination length")?;
+        // SAFETY: `destination` is an exclusively borrowed valid writable byte slice.
+        unsafe { self.read_batch_into_raw(ids, destination.as_mut_ptr(), destination.len()) }
+    }
+
+    /// Non-destructively read a batch of logical IDs into a raw writable CPU pointer without
+    /// materializing `&mut [u8]` over caller memory (safe even when `destination` is uninitialized
+    /// such as `torch.empty`; absent entries leave destination bytes untouched).
+    ///
+    /// # Safety
+    /// If `destination_bytes > 0`, `destination` must be non-null and exclusively writable for
+    /// `destination_bytes <= isize::MAX` bytes and disjoint from `HostStateMap` chunks.
+    pub unsafe fn read_batch_into_raw(
+        &self,
+        ids: &[usize],
+        destination: *mut u8,
+        destination_bytes: usize,
+    ) -> Result<Vec<bool>> {
+        if destination_bytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "destination_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        self.validate_batch(ids, destination_bytes, "state destination length")?;
         let mut present = Vec::with_capacity(ids.len());
         if ids.is_empty() {
             return Ok(present);
@@ -544,10 +566,15 @@ impl HostStateMap {
                 .expect("live chunk")
                 .get_pointer();
             let offset = (loc.slot_index as usize) * self.entry_bytes;
-            let dst = &mut destination[index * self.entry_bytes..(index + 1) * self.entry_bytes];
-            // SAFETY: `inner` lock keeps `base` live for `entry_bytes` at `offset`; `dst` is disjoint.
+            // SAFETY: `validate_batch` verified `ids.len() * entry_bytes == destination_bytes`,
+            // `inner` lock keeps `base` live for `entry_bytes` at `offset`, and caller guarantees
+            // `destination` is exclusively writable and disjoint from `HostStateMap` chunks.
             unsafe {
-                std::ptr::copy_nonoverlapping(base.add(offset), dst.as_mut_ptr(), self.entry_bytes);
+                std::ptr::copy_nonoverlapping(
+                    base.add(offset),
+                    destination.add(index * self.entry_bytes),
+                    self.entry_bytes,
+                );
             }
             present.push(true);
         }

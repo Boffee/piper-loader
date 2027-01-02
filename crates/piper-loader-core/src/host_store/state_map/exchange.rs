@@ -361,7 +361,7 @@ impl HostStateMap {
         let Some(state_map) = pending.state_map.take() else {
             return Ok(());
         };
-        let (result, retired) = {
+        let (phase1, retired) = {
             let mut inner = state_map.inner.lock();
             for (idx, cid) in pending.leased_chunks.drain(..) {
                 if let Some(chunk) = inner.get_chunk_mut_matching(idx, cid) {
@@ -374,27 +374,71 @@ impl HostStateMap {
             for (entry_index, loc, cid) in pending.direct_evicts.drain(..) {
                 inner.commit_slot_if_live(entry_index, loc, cid);
             }
-            let res = if pending.bounce_evicts.is_empty() {
-                Ok(())
+            let step = if pending.bounce_evicts.is_empty() {
+                Ok(None)
             } else if let Some(buffer) = bounce_evict {
-                state_map.commit_bounce_evicts_locked(&mut inner, buffer, &pending.bounce_evicts)
+                state_map.try_commit_bounce_evicts_locked(
+                    &mut inner,
+                    buffer,
+                    &pending.bounce_evicts,
+                )
             } else {
                 Err(LoaderError::State("missing bounce_evict buffer".into()))
             };
-            pending.bounce_evicts.clear();
-            (res, inner.take_empty_chunks(false))
+            let retired = if matches!(step, Ok(Some(_))) {
+                Vec::new()
+            } else {
+                inner.take_empty_chunks(false)
+            };
+            (step, retired)
         };
         drop(retired);
+
+        let result = match phase1 {
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+            Ok(Some((need, budget))) => {
+                let buffer = bounce_evict.expect("validated bounce_evict");
+                // Allocate new pageable chunks strictly outside `state_map.inner.lock()`.
+                let (fresh, _) = state_map.allocate_chunks_outside_lock(false, need, budget);
+                let (res, retired_after) = {
+                    let mut inner = state_map.inner.lock();
+                    let mut retired_after = state_map.install_chunks_locked(&mut inner, fresh);
+                    let res = match state_map.try_commit_bounce_evicts_locked(
+                        &mut inner,
+                        buffer,
+                        &pending.bounce_evicts,
+                    ) {
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                        Ok(Some((shortfall, _))) => Err(LoaderError::Capacity(format!(
+                            "StateCache host RAM capacity exhausted during eviction \
+                             (shortfall={shortfall} entries, pinned={}B/{}B, pageable={}B/{}B)",
+                            inner.pinned_allocated_bytes,
+                            state_map.max_pinned_bytes,
+                            inner.pageable_allocated_bytes,
+                            state_map.max_pageable_bytes
+                        ))),
+                    };
+                    retired_after.extend(inner.take_empty_chunks(false));
+                    (res, retired_after)
+                };
+                drop(retired_after);
+                res
+            }
+        };
         pending.clear();
         result
     }
 
-    fn commit_bounce_evicts_locked(
+    /// Commit `evicts` if existing idle capacity suffices; otherwise return `Ok(Some((need,
+    /// remaining_pageable_budget)))` so the caller can allocate pageable chunks outside lock.
+    fn try_commit_bounce_evicts_locked(
         &self,
         inner: &mut StateMapInner,
         buffer: StateBounceBuffer,
         evicts: &[(usize, usize)],
-    ) -> Result<()> {
+    ) -> Result<Option<(usize, usize)>> {
         let mut sources = Vec::with_capacity(evicts.len());
         let (mut seen_new, mut unique_new) = (HashSet::new(), 0usize);
         for &(entry_index, bounce_idx) in evicts {
@@ -419,21 +463,7 @@ impl HostStateMap {
             let budget = self
                 .max_pageable_bytes
                 .saturating_sub(inner.pageable_allocated_bytes);
-            let (fresh, got) = self.allocate_chunks_outside_lock(false, need, budget);
-            if got < need {
-                drop(fresh);
-                return Err(LoaderError::Capacity(format!(
-                    "StateCache host RAM capacity exhausted during eviction for {unique_new} new entries \
-                     (pinned={}B/{}B, pageable={}B/{}B)",
-                    inner.pinned_allocated_bytes,
-                    self.max_pinned_bytes,
-                    inner.pageable_allocated_bytes,
-                    self.max_pageable_bytes
-                )));
-            }
-            for chunk in fresh {
-                inner.insert_chunk(chunk);
-            }
+            return Ok(Some((need, budget)));
         }
 
         for (entry_index, src) in sources {
@@ -449,6 +479,6 @@ impl HostStateMap {
                 unsafe { inner.write_new_slot(dst, entry_index, src, self.entry_bytes) };
             }
         }
-        Ok(())
+        Ok(None)
     }
 }

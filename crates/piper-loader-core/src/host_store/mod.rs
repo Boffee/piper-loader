@@ -39,7 +39,9 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 
-use self::cpu_read::{CpuReadMode, read_backing_range_with, read_ranges_gpu_api_free};
+use self::cpu_read::{
+    read_backing_range_with, read_ranges_gpu_api_free, read_region_raw_gpu_api_free,
+};
 use self::entry::{FileTensorKey, RegisteredEntry};
 #[cfg(test)]
 use self::gpu_transfer::MAX_PINNED_DMA_BATCH;
@@ -361,37 +363,42 @@ impl HostStore {
     }
 
     /// Read multiple `(entry_id, destination_offset)` targets into `destination` in parallel
-    /// via `DirectFileReader::read_scatter_ranges` without admitting copies into RAM.
+    /// via `DirectFileReader::read_scatter_buffers` without admitting copies into RAM.
     pub fn read_cpu_region(
         &self,
         destination: &mut [u8],
         targets: &[(EntryId, usize)],
     ) -> Result<()> {
-        if targets.is_empty() {
-            return Ok(());
+        // SAFETY: `destination` is an exclusively borrowed valid writable byte slice of length
+        // `<= isize::MAX`.
+        unsafe { self.read_cpu_region_raw(destination.as_mut_ptr(), destination.len(), targets) }
+    }
+
+    /// Read multiple `(entry_id, destination_offset)` targets into sub-ranges of a raw writable
+    /// CPU buffer `[destination .. destination + destination_bytes)` without reading, zeroing, or
+    /// forming references to bytes outside each written `[destination_offset .. +entry_bytes)`
+    /// sub-range (safe even when `destination` points to uninitialized memory such as
+    /// `torch.empty` or a live partially populated slab).
+    ///
+    /// # Safety
+    /// If `destination_bytes > 0`, `destination` must be non-null and exclusively writable for
+    /// `destination_bytes <= isize::MAX` bytes for the duration of this call.
+    pub unsafe fn read_cpu_region_raw(
+        &self,
+        destination: *mut u8,
+        destination_bytes: usize,
+        targets: &[(EntryId, usize)],
+    ) -> Result<()> {
+        // SAFETY: Preconditions forwarded directly from caller.
+        unsafe {
+            read_region_raw_gpu_api_free(
+                &self.cache,
+                &self.reader,
+                destination,
+                destination_bytes,
+                targets,
+            )
         }
-        let ranged = {
-            let guard = self.cache.lock();
-            let mut out = Vec::with_capacity(targets.len());
-            for &(entry_id, destination_offset) in targets {
-                let size_bytes = guard.get_entry_bytes(entry_id)?;
-                out.push(EntrySpan {
-                    entry_id,
-                    source_offset: 0,
-                    destination_offset,
-                    size_bytes,
-                });
-            }
-            out
-        };
-        read_ranges_gpu_api_free(
-            &self.cache,
-            &self.reader,
-            destination,
-            &ranged,
-            CpuReadMode::ReadOnly,
-        )?;
-        Ok(())
     }
 
     /// Read ranged entry slices into `destination` from Pinned RAM, Pageable RAM, or Direct
@@ -403,13 +410,7 @@ impl HostStore {
         destination: &mut [u8],
         targets: &[EntrySpan],
     ) -> Result<()> {
-        read_ranges_gpu_api_free(
-            &self.cache,
-            &self.reader,
-            destination,
-            targets,
-            CpuReadMode::WorkerCache,
-        )?;
+        read_ranges_gpu_api_free(&self.cache, &self.reader, destination, targets)?;
         Ok(())
     }
 

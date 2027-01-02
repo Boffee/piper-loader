@@ -418,7 +418,11 @@ impl RamCache {
             )
         };
         self.pageable.release(source_region);
-        self.compact_lru_if_needed(RamTier::Pageable);
+        if self.pageable.used_bytes > self.pageable.max_bytes {
+            self.trim_pageable_to_budget(exclude);
+        } else {
+            self.compact_lru_if_needed(RamTier::Pageable);
+        }
         self.promotions += 1;
         Ok(CacheStep::Done(Some(ptr)))
     }

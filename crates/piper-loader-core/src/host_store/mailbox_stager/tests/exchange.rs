@@ -666,9 +666,9 @@ fn mailbox_exclusive_state_small_entries_pack_into_coarse_slabs_without_4k_waste
     assert_eq!(state_map.num_entries(), NUM_ENTRIES);
     assert_eq!(state_map.ram_bytes(), NUM_ENTRIES * ENTRY_BYTES);
     assert_eq!(
-        state_map.num_live_slabs(),
+        state_map.num_live_chunks(),
         1,
-        "24 small entries must pack into 1 coarse state slab"
+        "24 small entries must pack into 1 coarse state chunk"
     );
     assert!(state_map.pinned_ram_bytes() <= 56 * 1024);
 
@@ -1589,4 +1589,296 @@ fn mailbox_weight_slabs_unregister_after_register_releases_sibling_leases() {
         store.unregister_entry(keep_id).unwrap();
         s.close().unwrap();
     }
+}
+
+#[cfg(not(miri))]
+struct RowTableFixture {
+    _dir: tempfile::TempDir,
+    row_store: Arc<crate::row_store::RowStore>,
+    t0_f0: Vec<u8>,
+    t0_f1: Vec<u8>,
+    t1_f0: Vec<u8>,
+    t1_f1: Vec<u8>,
+}
+
+#[cfg(not(miri))]
+fn make_row_table_fixture() -> RowTableFixture {
+    use crate::row_store::{RowStore, RowStoreConfig};
+    use crate::safetensors::SafetensorsIndex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = dir.path().join("row_tables.safetensors");
+    // Two tables, each with 2 fields: field 0 = 20B (32B aligned stride), field 1 = 8B (16B
+    // aligned stride), 8 rows each.
+    let (f0_rb, f1_rb, num_rows) = (20usize, 8usize, 8usize);
+    let t0_f0: Vec<u8> = (0..num_rows * f0_rb)
+        .map(|i| ((i * 3 + 1) & 0xFF) as u8)
+        .collect();
+    let t0_f1: Vec<u8> = (0..num_rows * f1_rb)
+        .map(|i| ((i * 7 + 2) & 0xFF) as u8)
+        .collect();
+    let t1_f0: Vec<u8> = (0..num_rows * f0_rb)
+        .map(|i| ((i * 5 + 9) & 0xFF) as u8)
+        .collect();
+    let t1_f1: Vec<u8> = (0..num_rows * f1_rb)
+        .map(|i| ((i * 11 + 4) & 0xFF) as u8)
+        .collect();
+
+    let tensors: [(&str, &[usize], &[u8]); 4] = [
+        ("t0_f0", &[num_rows, f0_rb], &t0_f0),
+        ("t0_f1", &[num_rows, f1_rb], &t0_f1),
+        ("t1_f0", &[num_rows, f0_rb], &t1_f0),
+        ("t1_f1", &[num_rows, f1_rb], &t1_f1),
+    ];
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    for (name, shape, data) in tensors {
+        let end = offset + data.len();
+        entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"U8\",\"shape\":[{},{}],\"data_offsets\":[{offset},{end}]}}",
+            shape[0], shape[1]
+        ));
+        offset = end;
+    }
+    let header = format!("{{{}}}", entries.join(","));
+    let mut blob = Vec::with_capacity(8 + header.len() + offset);
+    blob.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    blob.extend_from_slice(header.as_bytes());
+    for (_, _, data) in tensors {
+        blob.extend_from_slice(data);
+    }
+    std::fs::write(&ckpt, blob).unwrap();
+
+    let idx = SafetensorsIndex::open(&ckpt, false).unwrap();
+    let row_store = Arc::new(
+        RowStore::new(
+            vec![
+                vec![
+                    idx.get("t0_f0").unwrap().clone(),
+                    idx.get("t0_f1").unwrap().clone(),
+                ],
+                vec![
+                    idx.get("t1_f0").unwrap().clone(),
+                    idx.get("t1_f1").unwrap().clone(),
+                ],
+            ],
+            RowStoreConfig {
+                direct_io: false,
+                max_cache_bytes: 64 * 1024,
+            },
+        )
+        .unwrap(),
+    );
+    RowTableFixture {
+        _dir: dir,
+        row_store,
+        t0_f0,
+        t0_f1,
+        t1_f0,
+        t1_f1,
+    }
+}
+
+#[cfg(not(miri))]
+fn make_row_table_stager(rt: &Arc<FakeGpuRuntime>, max_bounce_entries: usize) -> MailboxStager {
+    MailboxStager::new(
+        rt.clone(),
+        None,
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 2,
+            max_slab_bytes: vec![32, 16],
+            max_bounce_entries,
+            enable_evict: false,
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(not(miri))]
+#[test]
+fn mailbox_row_table_single_and_multi_table_gather_and_dedup() {
+    let RowTableFixture {
+        _dir,
+        row_store,
+        t0_f0,
+        t0_f1,
+        t1_f0,
+        t1_f1,
+    } = make_row_table_fixture();
+    let (f0_rb, f1_rb) = (20usize, 8usize);
+    let rt = Arc::new(FakeGpuRuntime::new());
+    let stager = make_row_table_stager(&rt, 6);
+
+    // 1. Tag deduplication across identical `(row_store, table_ids, field_row_bytes)`.
+    let tag_single = stager
+        .register_target(MailboxTargetSpec::RowTable {
+            row_store: Arc::clone(&row_store),
+            table_ids: vec![0],
+            field_row_bytes: vec![f0_rb, f1_rb],
+        })
+        .unwrap();
+    let tag_single_dup = stager
+        .register_target(MailboxTargetSpec::RowTable {
+            row_store: Arc::clone(&row_store),
+            table_ids: vec![0],
+            field_row_bytes: vec![f0_rb, f1_rb],
+        })
+        .unwrap();
+    assert_eq!(tag_single, tag_single_dup);
+    let tag_multi = stager
+        .register_target(MailboxTargetSpec::RowTable {
+            row_store: Arc::clone(&row_store),
+            table_ids: vec![0, 1],
+            field_row_bytes: vec![f0_rb, f1_rb],
+        })
+        .unwrap();
+    assert_ne!(tag_single, tag_multi);
+
+    // 2. Single-table gather with negative skip entries and 16B alignment tail zeroing.
+    let mut s0_a = vec![0xAAu8; 32];
+    let mut s0_b = vec![0xAAu8; 32];
+    let mut s1_a = vec![0xBBu8; 16];
+    let mut s1_b = vec![0xBBu8; 16];
+    // SAFETY: All destination pointers reference disjoint live writable buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag_single,
+                &[2, -1, 5],
+                &[],
+                &[],
+                &[32, 16],
+                &[
+                    vec![s0_a.as_mut_ptr() as usize, 0, s0_b.as_mut_ptr() as usize],
+                    vec![s1_a.as_mut_ptr() as usize, 0, s1_b.as_mut_ptr() as usize],
+                ],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!(&s0_a[..f0_rb], &t0_f0[2 * f0_rb..3 * f0_rb]);
+    assert_eq!(&s0_a[f0_rb..], &[0u8; 12]);
+    assert_eq!(&s0_b[..f0_rb], &t0_f0[5 * f0_rb..6 * f0_rb]);
+    assert_eq!(&s0_b[f0_rb..], &[0u8; 12]);
+    assert_eq!(&s1_a[..f1_rb], &t0_f1[2 * f1_rb..3 * f1_rb]);
+    assert_eq!(&s1_a[f1_rb..], &[0u8; 8]);
+    assert_eq!(&s1_b[..f1_rb], &t0_f1[5 * f1_rb..6 * f1_rb]);
+    assert_eq!(&s1_b[f1_rb..], &[0u8; 8]);
+
+    // 3. Multi-table fused batch `[1, 4, 1, 4]` and all-negative skip batch `[-1, -1, -1, -1]`.
+    let mut m0: Vec<Vec<u8>> = (0..4).map(|_| vec![0xEEu8; 32]).collect();
+    let mut m1: Vec<Vec<u8>> = (0..4).map(|_| vec![0xEEu8; 16]).collect();
+    let m0_ptrs: Vec<usize> = m0.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+    let m1_ptrs: Vec<usize> = m1.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+    // SAFETY: `m0_ptrs` and `m1_ptrs` point to disjoint live writable buffers.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag_multi,
+                &[1, 4, 1, 4],
+                &[],
+                &[],
+                &[32, 16],
+                &[m0_ptrs, m1_ptrs],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!(&m0[0][..f0_rb], &t0_f0[f0_rb..2 * f0_rb]);
+    assert_eq!(&m0[1][..f0_rb], &t0_f0[4 * f0_rb..5 * f0_rb]);
+    assert_eq!(&m0[2][..f0_rb], &t1_f0[f0_rb..2 * f0_rb]);
+    assert_eq!(&m0[3][..f0_rb], &t1_f0[4 * f0_rb..5 * f0_rb]);
+    assert_eq!(&m1[0][..f1_rb], &t0_f1[f1_rb..2 * f1_rb]);
+    assert_eq!(&m1[1][..f1_rb], &t0_f1[4 * f1_rb..5 * f1_rb]);
+    assert_eq!(&m1[2][..f1_rb], &t1_f1[f1_rb..2 * f1_rb]);
+    assert_eq!(&m1[3][..f1_rb], &t1_f1[4 * f1_rb..5 * f1_rb]);
+
+    // SAFETY: All entries are negative skips so zero pointers are dereferenced.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag_multi,
+                &[-1, -1, -1, -1],
+                &[],
+                &[],
+                &[32, 16],
+                &[vec![0; 4], vec![0; 4]],
+                &[],
+            )
+            .unwrap();
+    }
+    stager.close().unwrap();
+    row_store.close();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn mailbox_row_table_rejects_invalid_requests() {
+    let RowTableFixture {
+        _dir, row_store, ..
+    } = make_row_table_fixture();
+    let (f0_rb, f1_rb) = (20usize, 8usize);
+    let rt = Arc::new(FakeGpuRuntime::new());
+
+    // Multi-table batch error cases: each latches NACK error cleanly on its own stager.
+    let bad_multi_cases: &[(&str, &[i32], usize)] = &[
+        ("non-multiple length", &[0, 1, 2], 6),
+        ("mixed negative skip", &[0, -1, 0, -1], 6),
+        ("non-identical repeated IDs", &[0, 1, 0, 2], 6),
+        ("num_active > max_bounce_entries", &[0, 1, 2, 0, 1, 2], 4),
+    ];
+    for &(label, fetch_ids, max_bounce) in bad_multi_cases {
+        let bad_stager = make_row_table_stager(&rt, max_bounce);
+        let tag = bad_stager
+            .register_target(MailboxTargetSpec::RowTable {
+                row_store: Arc::clone(&row_store),
+                table_ids: vec![0, 1],
+                field_row_bytes: vec![f0_rb, f1_rb],
+            })
+            .unwrap();
+        let mut d0: Vec<Vec<u8>> = (0..fetch_ids.len()).map(|_| vec![0u8; 32]).collect();
+        let mut d1: Vec<Vec<u8>> = (0..fetch_ids.len()).map(|_| vec![0u8; 16]).collect();
+        let p0: Vec<usize> = d0.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+        let p1: Vec<usize> = d1.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+        // SAFETY: All pointers reference disjoint live writable buffers.
+        let err = unsafe {
+            bad_stager.simulate_gpu_exchange(tag, fetch_ids, &[], &[], &[32, 16], &[p0, p1], &[])
+        };
+        assert!(err.is_err(), "expected RowTable rejection for {label}");
+        assert!(bad_stager.validate_status().is_err());
+        bad_stager.close().unwrap();
+    }
+
+    // Reject non-empty `evict_entries` on `RowTable`.
+    let evict_stager = make_row_table_stager(&rt, 4);
+    let tag = evict_stager
+        .register_target(MailboxTargetSpec::RowTable {
+            row_store: Arc::clone(&row_store),
+            table_ids: vec![0],
+            field_row_bytes: vec![f0_rb, f1_rb],
+        })
+        .unwrap();
+    let evict_buf = [0u8; 32];
+    let evict_buf1 = [0u8; 16];
+    // SAFETY: `evict_buf` and `evict_buf1` are live readable CPU buffers.
+    let err = unsafe {
+        evict_stager.simulate_gpu_exchange(
+            tag,
+            &[],
+            &[0],
+            &[],
+            &[32, 16],
+            &[],
+            &[
+                vec![evict_buf.as_ptr() as usize],
+                vec![evict_buf1.as_ptr() as usize],
+            ],
+        )
+    };
+    assert!(err.is_err(), "RowTable must reject evict_entries");
+    evict_stager.close().unwrap();
+    row_store.close();
 }

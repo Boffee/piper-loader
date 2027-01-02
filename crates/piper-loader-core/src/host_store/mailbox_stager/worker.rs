@@ -353,6 +353,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
     let mut expected_sequence: i64 = 1;
     let mut fetch_entries = Vec::with_capacity(shared.max_entries);
     let mut evict_entries = Vec::with_capacity(shared.max_entries);
+    let mut weight_batch_ids: Vec<EntryId> = Vec::new();
     let mut row_scratch = RowTableScratch::default();
     let mut state_scratch = StateExchangeScratch::new();
     let mut cached_targets: Arc<[Arc<TargetKind>]> = Arc::from([]);
@@ -438,7 +439,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             };
             match target.as_ref() {
                 TargetKind::WeightSlabs { slabs } => {
-                    stage_weight_slabs(&context, slabs, &mut active)
+                    stage_weight_slabs(&context, slabs, &mut active, &mut weight_batch_ids)
                 }
                 TargetKind::RowTable {
                     row_store,

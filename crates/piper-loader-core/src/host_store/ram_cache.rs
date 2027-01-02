@@ -444,6 +444,11 @@ impl RamCache {
             .map_or(PlacementHint::Pinned, |e| e.placement)
     }
 
+    #[cfg(test)]
+    pub(in crate::host_store) fn set_pageable_max_bytes_for_test(&mut self, max_bytes: usize) {
+        self.pageable.max_bytes = max_bytes;
+    }
+
     #[inline]
     fn get_admission_hint(&self, id: EntryId, incoming_frequency: u8) -> PlacementHint {
         self.get_live(id).map_or(PlacementHint::Pinned, |e| {

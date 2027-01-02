@@ -693,7 +693,7 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
     // Empty slab 0 completely and leave 1 entry each in slabs 1 and 2, then delete in one call.
     map_compact.delete(&[0, 1, 2, 4]);
     assert_eq!(map_compact.num_entries(), 2);
-    assert_eq!(map_compact.num_live_slabs(), 1);
+    assert_eq!(map_compact.num_live_chunks(), 1);
     assert_eq!(map_compact.pageable_ram_bytes(), 4096);
     let mut out = vec![0u8; 4096];
     assert_eq!(
@@ -718,7 +718,7 @@ fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete(
             .unwrap();
     }
     assert_eq!(map.num_entries(), 64);
-    assert_eq!(map.num_live_slabs(), 1);
+    assert_eq!(map.num_live_chunks(), 1);
     assert_eq!(map.pinned_ram_bytes(), 4096);
     let mut check = vec![0u8; 64];
     for i in 0..64usize {
@@ -732,17 +732,17 @@ fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete(
     //    on that slab drop to zero (preventing overlapping D2H reuse during an active read lease).
     let map_leased = HostStateMap::new(None, 4, 4096, Some(0), Some(8192)).unwrap();
     map_leased.put_bytes(0, &[0x11u8; 4096], true).unwrap();
-    let slab_idx = map_leased.acquire_first_slab_lease_for_test().unwrap() as usize;
+    let chunk_idx = map_leased.acquire_first_chunk_lease_for_test().unwrap() as usize;
     map_leased.delete(&[0]);
     assert_eq!(map_leased.num_entries(), 0);
     assert_eq!(
-        map_leased.get_slab_free_count_for_test(slab_idx),
+        map_leased.get_chunk_free_count_for_test(chunk_idx),
         Some(0),
-        "deleted slot must stay unavailable while slab has active_leases > 0"
+        "deleted slot must stay unavailable while chunk has active_leases > 0"
     );
-    map_leased.release_slab_lease_for_test(slab_idx);
+    map_leased.release_chunk_lease_for_test(chunk_idx);
     assert_eq!(
-        map_leased.get_slab_free_count_for_test(slab_idx),
+        map_leased.get_chunk_free_count_for_test(chunk_idx),
         Some(1),
         "deferred free slot must recycle once active_leases drops to 0"
     );
@@ -798,4 +798,45 @@ fn host_state_map_chunk_migration_is_o_capacity_on_large_max_entries() {
         elapsed.as_millis() < 500,
         "O(capacity) migration took {elapsed:?} for max_entries={max_entries}"
     );
+}
+
+#[test]
+fn host_state_map_read_batch_into_raw_accepts_uninit_and_validates_first() {
+    use std::mem::MaybeUninit;
+
+    use crate::host_store::HostStateMap;
+
+    let map = HostStateMap::new(None, 8, 64, Some(0), Some(4096)).unwrap();
+    let v1 = vec![0x31u8; 64];
+    let v4 = vec![0x44u8; 64];
+    map.put_bytes(1, &v1, true).unwrap();
+    map.put_bytes(4, &v4, true).unwrap();
+
+    // 1. Uninitialized destination (`MaybeUninit<u8>`): present slots are populated without
+    //    materializing `&mut [u8]` over caller memory; absent slots stay untouched.
+    let mut uninit: [MaybeUninit<u8>; 192] = [MaybeUninit::uninit(); 192];
+    // SAFETY: `uninit` is exclusively writable for 192 bytes (`3 * 64`).
+    let present = unsafe {
+        map.read_batch_into_raw(&[1, 2, 4], uninit.as_mut_ptr().cast::<u8>(), uninit.len())
+            .unwrap()
+    };
+    assert_eq!(present, vec![true, false, true]);
+    // SAFETY: Slots 0 (`[0..64)`) and 2 (`[128..192)`) were written by `read_batch_into_raw`.
+    unsafe {
+        let s0: Vec<u8> = uninit[0..64].iter().map(|b| b.assume_init()).collect();
+        let s2: Vec<u8> = uninit[128..192].iter().map(|b| b.assume_init()).collect();
+        assert_eq!(s0, v1);
+        assert_eq!(s2, v4);
+    }
+
+    // 2. Out-of-range entry_id and wrong destination byte length fail before touching memory.
+    let mut sentinel = vec![0xC3u8; 128];
+    // SAFETY: `sentinel` is a live writable 128-byte buffer.
+    let err_oob =
+        unsafe { map.read_batch_into_raw(&[1, 99], sentinel.as_mut_ptr(), sentinel.len()) };
+    assert!(matches!(err_oob, Err(LoaderError::InvalidArgument(_))));
+    // SAFETY: `sentinel` is a live writable 128-byte buffer.
+    let err_len = unsafe { map.read_batch_into_raw(&[1], sentinel.as_mut_ptr(), sentinel.len()) };
+    assert!(matches!(err_len, Err(LoaderError::InvalidArgument(_))));
+    assert!(sentinel.iter().all(|&b| b == 0xC3));
 }

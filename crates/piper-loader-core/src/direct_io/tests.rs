@@ -951,4 +951,25 @@ fn file_tensor_read_into_writes_caller_buffer_and_enforces_bounds() {
     assert_eq!(&dst[..512], &data[128..640]);
     assert_eq!(&dst[512..], &data[2048..2304]);
     assert_eq!(dst, tensor.read_bytes().unwrap());
+
+    // `read_into_raw` validates bounds/max_bytes before touching destination memory and safely
+    // populates an uninitialized `MaybeUninit<u8>` buffer.
+    let mut sentinel = vec![0x5Au8; 768];
+    // SAFETY: `sentinel` is a live writable 768-byte buffer.
+    let err_len = unsafe { tensor.read_into_raw(sentinel.as_mut_ptr(), 767, None) };
+    assert!(matches!(err_len, Err(LoaderError::InvalidArgument(_))));
+    // SAFETY: `sentinel` is a live writable 768-byte buffer.
+    let err_max = unsafe { tensor.read_into_raw(sentinel.as_mut_ptr(), 768, Some(767)) };
+    assert!(matches!(err_max, Err(LoaderError::InvalidArgument(_))));
+    assert!(sentinel.iter().all(|&b| b == 0x5A));
+
+    let mut uninit = [std::mem::MaybeUninit::<u8>::uninit(); 768];
+    // SAFETY: `uninit` is exclusively writable for 768 bytes.
+    unsafe {
+        tensor
+            .read_into_raw(uninit.as_mut_ptr().cast::<u8>(), uninit.len(), Some(768))
+            .unwrap();
+        let got: Vec<u8> = uninit.iter().map(|b| b.assume_init()).collect();
+        assert_eq!(got, dst);
+    }
 }

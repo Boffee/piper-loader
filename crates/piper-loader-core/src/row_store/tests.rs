@@ -363,3 +363,71 @@ fn stack_and_heap_dedup_and_table_batch_boundaries() {
     }
     pool.close();
 }
+
+#[cfg_attr(
+    miri,
+    ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+)]
+#[test]
+fn row_store_gather_packed_i64_raw_accepts_uninit_and_validates_before_touching_memory() {
+    use std::mem::MaybeUninit;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("raw_gather.safetensors");
+    let rb0 = 16usize;
+    let rb1 = 8usize;
+    let f0: Vec<u8> = (0..8 * rb0).map(|i| ((i * 5 + 1) & 0xFF) as u8).collect();
+    let f1: Vec<u8> = (0..8 * rb1).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+    write_multi_field_st(&p, &[("f0", &[8, rb0], &f0), ("f1", &[8, rb1], &f1)]);
+    let idx = SafetensorsIndex::open(&p, false).unwrap();
+    let store = RowStore::new(
+        vec![vec![
+            idx.get("f0").unwrap().clone(),
+            idx.get("f1").unwrap().clone(),
+        ]],
+        RowStoreConfig {
+            direct_io: false,
+            max_cache_bytes: 0,
+        },
+    )
+    .unwrap();
+
+    // Invalid table_id, OOB index, overlapping field offsets, and undersized buffer all fail
+    // BEFORE zeroing or modifying any byte of destination.
+    let mut sentinel = vec![0xD2u8; 2 * (rb0 + rb1)];
+    for (tid, ids, dst_len, offs) in [
+        (9usize, &[0i64, 1][..], sentinel.len(), &[0usize, 32][..]),
+        (0, &[0, 99], sentinel.len(), &[0, 32]),
+        (0, &[0, 1], sentinel.len(), &[0, 16]),
+        (0, &[0, 1], sentinel.len() - 1, &[0, 32]),
+    ] {
+        // SAFETY: `sentinel` is a live writable buffer of `dst_len` bytes disjoint from `ids`.
+        let err =
+            unsafe { store.gather_packed_i64_raw(tid, ids, sentinel.as_mut_ptr(), dst_len, offs) };
+        assert!(matches!(err, Err(LoaderError::InvalidArgument(_))));
+        assert!(sentinel.iter().all(|&b| b == 0xD2));
+    }
+
+    // Valid gather into truly uninitialized `MaybeUninit<u8>` succeeds with exact row bytes.
+    let mut uninit = [MaybeUninit::<u8>::uninit(); 48];
+    // SAFETY: `uninit` is exclusively writable for 48 bytes (`2 * 16 + 2 * 8`).
+    unsafe {
+        store
+            .gather_packed_i64_raw(0, &[2, 5], uninit.as_mut_ptr().cast::<u8>(), 48, &[0, 32])
+            .unwrap();
+        let got: Vec<u8> = uninit.iter().map(|b| b.assume_init()).collect();
+        assert_eq!(&got[0..16], &f0[2 * rb0..3 * rb0]);
+        assert_eq!(&got[16..32], &f0[5 * rb0..6 * rb0]);
+        assert_eq!(&got[32..40], &f1[2 * rb1..3 * rb1]);
+        assert_eq!(&got[40..48], &f1[5 * rb1..6 * rb1]);
+    }
+
+    // Closed store rejects before touching destination memory.
+    store.close();
+    // SAFETY: `sentinel` is a live writable buffer.
+    let closed_err = unsafe {
+        store.gather_packed_i64_raw(0, &[0, 1], sentinel.as_mut_ptr(), sentinel.len(), &[0, 32])
+    };
+    assert!(matches!(closed_err, Err(LoaderError::State(_))));
+    assert!(sentinel.iter().all(|&b| b == 0xD2));
+}

@@ -137,10 +137,10 @@ fn reshape_and_dim1_slicing_and_chaining() {
     let sub_col = cols[1].narrow(1, 1, 2).unwrap();
     assert_eq!(read_u16s(&sub_col), vec![3, 4, 13, 14, 23, 24, 33, 34]);
 
-    // Narrowing dim=1 on a reshaped non-contiguous slice whose shape breaks chunk alignment
-    // must fail loudly instead of computing wrong offsets.
+    // Narrowing dim=1 across a run boundary on a reshaped non-contiguous slice must fail loudly
+    // instead of computing wrong offsets.
     let reshaped_strided = cols[1].reshape(&[2, 8]).unwrap();
-    assert!(reshaped_strided.narrow(1, 1, 2).is_err());
+    assert!(reshaped_strided.narrow(1, 3, 2).is_err());
     assert_eq!(
         read_u16s(&reshaped_strided.narrow(0, 1, 1).unwrap()),
         vec![22, 23, 24, 25, 32, 33, 34, 35]
@@ -925,4 +925,95 @@ fn file_tensor_stack_and_gather_collapse() {
             num_runs: 3,
         }
     );
+}
+
+#[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
+#[test]
+fn strided2d_single_run_subslice_multi_row_stride_and_gather_symmetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let p0 = dir.path().join("s0.safetensors");
+    let p1 = dir.path().join("s1.safetensors");
+    // [4, 6] U16 tensor (element = r * 10 + c) and [2, 6] U16 tensor (element = 100 + r * 10 + c).
+    let mut payload0 = Vec::with_capacity(48);
+    for r in 0u16..4 {
+        for c in 0u16..6 {
+            payload0.extend_from_slice(&(r * 10 + c).to_le_bytes());
+        }
+    }
+    let mut payload1 = Vec::with_capacity(24);
+    for r in 0u16..2 {
+        for c in 0u16..6 {
+            payload1.extend_from_slice(&(100 + r * 10 + c).to_le_bytes());
+        }
+    }
+    write_test_safetensors(&p0, &[("w0", "U16", &[4, 6], &payload0)]);
+    write_test_safetensors(&p1, &[("w1", "U16", &[2, 6], &payload1)]);
+    let idx0 = SafetensorsIndex::open(&p0, false).unwrap();
+    let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
+    let w0 = idx0.get("w0").unwrap();
+    let w1 = idx1.get("w1").unwrap();
+    let read_u16s = |sl: &FileTensor| -> Vec<u16> {
+        sl.read_bytes()
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect()
+    };
+
+    let n0 = w0.narrow(1, 2, 4).unwrap(); // [4, 4] Strided2D
+    let n1 = w1.narrow(1, 2, 4).unwrap(); // [2, 4] Strided2D
+
+    // 1. Single-run interior sub-slices on Strided2D (`num_runs == 1` and contiguous sub-run).
+    let single_run = n0.slice_strided_elements(1, 2, 4, 1, vec![1, 2]).unwrap();
+    assert!(single_run.is_contiguous());
+    assert_eq!(read_u16s(&single_run), vec![3, 4]);
+    let interior_row2 = n0.slice_contiguous_elements(9, vec![2]).unwrap();
+    assert!(interior_row2.is_contiguous());
+    assert_eq!(read_u16s(&interior_row2), vec![23, 24]);
+    // Crossing a run boundary without aligning to full runs is still rejected.
+    assert!(n0.slice_contiguous_elements(2, vec![4]).is_err());
+
+    // 2. `cat` of two Strided2D tensors where `full_count == 1` lands in a Strided2D segment
+    //    (e.g. 4 full runs in `n0` + 1 full run in `n1`).
+    let cat = FileTensor::cat(&[&n0, &n1], 0).unwrap(); // [6, 4]
+    let cat_five = cat.narrow(0, 0, 5).unwrap().narrow(1, 1, 2).unwrap();
+    assert_eq!(cat_five.shape, vec![5, 2]);
+    assert_eq!(
+        read_u16s(&cat_five),
+        vec![3, 4, 13, 14, 23, 24, 33, 34, 103, 104]
+    );
+    let cat_straddle = cat.narrow(0, 3, 2).unwrap().narrow(1, 1, 2).unwrap();
+    assert_eq!(read_u16s(&cat_straddle), vec![33, 34, 103, 104]);
+
+    // 3. Multi-row-stride narrows on reshaped Strided2D (`stride_bytes.is_multiple_of(base_run)`).
+    let multi_row_3d = n0.reshape(&[2, 2, 4]).unwrap().narrow(1, 0, 1).unwrap();
+    assert_eq!(multi_row_3d.shape, vec![2, 1, 4]);
+    assert_eq!(read_u16s(&multi_row_3d), vec![2, 3, 4, 5, 22, 23, 24, 25]);
+    let multi_row_inner = n0.reshape(&[2, 8]).unwrap().narrow(1, 1, 2).unwrap();
+    assert_eq!(multi_row_inner.shape, vec![2, 2]);
+    assert_eq!(read_u16s(&multi_row_inner), vec![3, 4, 23, 24]);
+    // Genuine cross-run cuts and sub-run strides are still rejected.
+    assert!(n0.reshape(&[2, 8]).unwrap().narrow(1, 3, 2).is_err());
+    assert!(n0.reshape(&[8, 2]).unwrap().narrow(1, 0, 1).is_err());
+
+    // 4. `slice_gather_elements` symmetry: 1-segment Strided2D and 1-segment Gather work
+    //    identically to >= 2-segment tensors.
+    let gather_from_strided = n0
+        .slice_gather_elements(&[0, 5, 12], &[4, 2, 4], vec![10])
+        .unwrap();
+    assert_eq!(
+        read_u16s(&gather_from_strided),
+        vec![2, 3, 4, 5, 13, 14, 32, 33, 34, 35]
+    );
+    assert!(n0.slice_gather_elements(&[2], &[4], vec![4]).is_err());
+
+    let base_gather = w0
+        .slice_gather_elements(&[1, 8, 19], &[2, 3, 2], vec![7])
+        .unwrap();
+    let gather_from_gather = base_gather
+        .slice_gather_elements(&[1, 4], &[3, 2], vec![5])
+        .unwrap();
+    assert_eq!(read_u16s(&gather_from_gather), vec![2, 12, 13, 14, 31]);
 }

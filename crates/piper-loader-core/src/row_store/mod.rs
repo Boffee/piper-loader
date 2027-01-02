@@ -271,6 +271,61 @@ impl RowStore {
         })
     }
 
+    /// Validate `table_id`, `indices`, offsets, bounds, and field disjointness before touching
+    /// `destination`, then zero-initialize and gather rows into a raw writable CPU pointer (safe
+    /// even when `destination` points to uninitialized memory such as `torch.empty`).
+    ///
+    /// # Safety
+    /// If `destination_bytes > 0`, `destination` must be non-null and exclusively writable for
+    /// `destination_bytes <= isize::MAX` bytes and must not overlap `indices`.
+    pub unsafe fn gather_packed_i64_raw(
+        &self,
+        table_id: usize,
+        indices: &[i64],
+        destination: *mut u8,
+        destination_bytes: usize,
+        field_destination_offsets: &[usize],
+    ) -> Result<()> {
+        if destination_bytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "destination_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
+        engine.with_resolved_tables(&[table_id], |tables, min_total_rows| {
+            let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
+            TableGatherEngine::validate_gather_destination_layout(
+                tables[0],
+                tables.len(),
+                validated.len(),
+                destination_bytes,
+                field_destination_offsets,
+                &tables[0].field_row_bytes,
+            )?;
+            if validated.is_empty() || destination_bytes == 0 {
+                return Ok(());
+            }
+            // SAFETY: All table, index, offset, bound, and disjointness validations passed above;
+            // caller guarantees `destination` is non-null, exclusively writable for
+            // `destination_bytes <= isize::MAX` bytes, and disjoint from `indices`.
+            // Zero-initializing before `from_raw_parts_mut` satisfies `&mut [u8]` validity.
+            let buffer = unsafe {
+                std::ptr::write_bytes(destination, 0, destination_bytes);
+                std::slice::from_raw_parts_mut(destination, destination_bytes)
+            };
+            engine.gather_resolved_tables_packed(
+                tables,
+                &validated,
+                buffer,
+                field_destination_offsets,
+                &tables[0].field_row_bytes,
+            )
+        })
+    }
+
     /// Validate unsigned `u64` `indices` and gather identical row IDs across `table_ids` in a
     /// single deduplicated `AsyncPageReader` batch, writing `table_ids.len() * indices.len()` rows
     /// per field in table-major order at `field_destination_offsets` using `field_row_strides`.

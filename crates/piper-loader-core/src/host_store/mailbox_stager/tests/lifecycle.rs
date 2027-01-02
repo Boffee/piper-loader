@@ -172,12 +172,12 @@ fn state_reload_compaction_and_leaked_clear_safety() {
     map4.put_batch(&[0, 1, 2, 3], &batch_a, false).unwrap();
     map4.put_batch(&[4, 5, 6, 7], &batch_b, false).unwrap();
     assert_eq!(map4.num_entries(), 8);
-    assert_eq!(map4.num_live_slabs(), 2);
+    assert_eq!(map4.num_live_chunks(), 2);
 
     // Delete 2 entries from each 4-slot slab -> sparse compaction packs the 4 survivors into 1 slab!
     map4.delete(&[0, 2, 4, 6]);
     assert_eq!(map4.num_entries(), 4);
-    assert_eq!(map4.num_live_slabs(), 1);
+    assert_eq!(map4.num_live_chunks(), 1);
     assert_eq!(map4.pinned_ram_bytes(), 16 * 1024);
     let mut check = vec![0u8; 4096];
     for (id, expected_byte) in [(1, 2u8), (3, 4u8), (5, 6u8), (7, 8u8)] {
@@ -197,13 +197,13 @@ fn state_map_clear_with_active_lease_leaks_rather_than_uaf() {
     let rt = Arc::new(FakeGpuRuntime::new());
     let map = Arc::new(HostStateMap::new(Some(rt.clone()), 2, 4096, Some(8192), Some(0)).unwrap());
     map.put_bytes(0, &[0x55u8; 4096], false).unwrap();
-    assert!(map.acquire_first_slab_lease_for_test().is_some());
+    assert!(map.acquire_first_chunk_lease_for_test().is_some());
     assert_eq!(rt.stats().registered_regions, 1);
 
-    // `clear()` must never spin-hang AND must leak the leased pinned slab rather than unpinning it.
+    // `clear()` must never spin-hang AND must leak the leased pinned chunk rather than unpinning it.
     map.clear();
     assert_eq!(map.num_entries(), 0);
-    assert_eq!(map.num_live_slabs(), 0);
+    assert_eq!(map.num_live_chunks(), 0);
     assert_eq!(rt.stats().registered_regions, 1);
 }
 
@@ -505,7 +505,7 @@ fn mailbox_stage_exchange_error_rolls_back_in_flight_writes_and_new_slabs() {
     assert_eq!(state_map.total_in_flight_writes(), 0);
     assert_eq!(state_map.num_entries(), 0);
     state_map.reserve_pinned(0);
-    assert_eq!(state_map.num_live_slabs(), 0);
+    assert_eq!(state_map.num_live_chunks(), 0);
     assert_eq!(state_map.pinned_ram_bytes(), 0);
 }
 
@@ -567,7 +567,7 @@ fn mailbox_exclusive_state_runtime_check_same_slab_swap_and_worker_subpage_packi
         }
     }
     assert_eq!(cpu_map.num_entries(), 8);
-    assert_eq!(cpu_map.num_live_slabs(), 1);
+    assert_eq!(cpu_map.num_live_chunks(), 1);
     assert_eq!(cpu_map.pageable_ram_bytes(), 4096);
 
     // 3. Simultaneous direct-mapped H2D fetch + direct-mapped D2H evict on ONE mapped pinned slab,
@@ -577,7 +577,7 @@ fn mailbox_exclusive_state_runtime_check_same_slab_swap_and_worker_subpage_packi
     mapped_map.reserve_pinned(8);
     mapped_map.put_bytes(0, &[0xA1u8; 64], false).unwrap();
     mapped_map.put_bytes(1, &[0xB2u8; 64], false).unwrap();
-    assert_eq!(mapped_map.num_live_slabs(), 1);
+    assert_eq!(mapped_map.num_live_chunks(), 1);
     let mapped_tag = stager
         .register_target(MailboxTargetSpec::ExclusiveState {
             state_map: Arc::clone(&mapped_map),

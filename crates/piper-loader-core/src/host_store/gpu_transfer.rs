@@ -414,16 +414,35 @@ impl HostStore {
         Ok(())
     }
 
-    fn stage_unadmitted_wave(
-        &self,
+    fn stage_unadmitted_wave<'a>(
+        &'a self,
         unadmitted_cold: Vec<(GpuTarget, RegisteredEntry)>,
         staging: &mut Vec<u8>,
         host_copies: &mut Vec<HostCopy>,
+        host_leases: &mut Vec<EntryReadLease<'a>>,
         host_memory_arcs: &mut Vec<Arc<[u8]>>,
     ) -> Result<(usize, Vec<(GpuTarget, RegisteredEntry)>)> {
+        if unadmitted_cold.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        // Re-check `RamCache` first: if a duplicate cold `EntryId` crossed the `DiskAdaptive`
+        // threshold later in the same wave (and committed in Step 3), read directly from RAM
+        // instead of issuing a second disk read.
+        let mut remaining_cold = Vec::with_capacity(unadmitted_cold.len());
+        {
+            let mut guard = self.cache.lock();
+            for (target, reg) in unadmitted_cold {
+                if let Some((_, ptr)) = guard.lookup_any_cached(target.id, false) {
+                    host_leases.push(EntryReadLease::acquire(&self.cache, &mut guard, target.id));
+                    host_copies.push(target.host_copy(HostCopySource::Direct(ptr)));
+                } else {
+                    remaining_cold.push((target, reg));
+                }
+            }
+        }
         let (mut staged_small, mut streaming_cold) = (Vec::new(), Vec::new());
         let (mut staged_bytes, mut reads) = (0usize, 0u64);
-        for (target, reg) in unadmitted_cold {
+        for (target, reg) in remaining_cold {
             if let Some(bytes) = reg.get_single_memory() {
                 host_copies.push(target.host_copy(HostCopySource::Direct(bytes.as_ptr())));
                 host_memory_arcs.push(Arc::clone(bytes));
@@ -543,6 +562,7 @@ impl HostStore {
             prepared.unadmitted_cold,
             staging,
             &mut host_copies,
+            &mut host_leases,
             &mut host_memory_arcs,
         )?;
         if !host_copies.is_empty() {

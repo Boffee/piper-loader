@@ -476,6 +476,7 @@ fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> 
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
     prop_assert!(st.pageable_used_bytes <= st.pageable_reserved_bytes);
+    prop_assert!(st.pageable_used_bytes <= st.max_pageable_bytes);
     if st.num_pinned_entries == 0 {
         prop_assert_eq!(st.pinned_used_bytes, 0);
     }
