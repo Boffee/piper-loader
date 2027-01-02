@@ -820,6 +820,18 @@ def _count_gpu_transfers(host: HostStore, monkeypatch: pytest.MonkeyPatch) -> li
     return counts
 
 
+def _count_mailbox_fetches(mailbox: object, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    counts = [0]
+    orig_fetch = mailbox.fetch_segmented_stage  # type: ignore[attr-defined]
+
+    def _observing_fetch(*args: object, **kwargs: object) -> object:
+        counts[0] += 1
+        return orig_fetch(*args, **kwargs)
+
+    monkeypatch.setattr(mailbox, "fetch_segmented_stage", _observing_fetch)
+    return counts
+
+
 @GPU
 @pytest.mark.parametrize("max_pinned_bytes", [0, 64 * 1024 * 1024])
 def test_gpu_eager_block_staging_and_immediate_graph_capture(
@@ -848,18 +860,21 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
             assert loader._bound.blocks.stream_pool is not None
             mailbox = loader._bound.blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
+            preregistered_tags = len(mailbox._tag_map)
+            assert preregistered_tags == 5
+            mailbox_fetches = _count_mailbox_fetches(mailbox, monkeypatch)
 
             out_cold = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_cold.cpu(), expected, rtol=1e-4, atol=1e-4)
-            assert transfer_calls[0] == 5 and len(mailbox._tag_map) == 0
+            assert transfer_calls[0] == 5 and mailbox_fetches[0] == 0
 
             reads_after_cold, hits_before, transfer_calls[0] = host.stats.disk_reads, host.stats.pinned_hits, 0
             out_warm = shell(x_gpu, loader=loader)
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out_warm.cpu(), expected, rtol=1e-4, atol=1e-4)
             # 2 single_blocks stay in their 2 GPU slots; only the 3 double_blocks restage.
-            assert transfer_calls[0] == 3 and len(mailbox._tag_map) == 0
+            assert transfer_calls[0] == 3 and mailbox_fetches[0] == 0
             assert max_pinned_bytes == 0 or (
                 host.stats.disk_reads == reads_after_cold and host.stats.pinned_hits > hits_before
             )
@@ -869,12 +884,12 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
             transfer_calls[0] = 0
             with use_block(shell.embed, loader, prefetch=shell.double_blocks[0]):
                 pass
-            assert transfer_calls[0] == 0 and len(mailbox._tag_map) == 0
+            assert transfer_calls[0] == 0 and mailbox_fetches[0] == 0
             torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
                 out_graph = shell(x_gpu, loader=loader)
-            assert len(mailbox._tag_map) > 0
+            assert mailbox_fetches[0] == 5 and len(mailbox._tag_map) == preregistered_tags
             _replay_stream_graph(graph, out_graph, expected.to(device))
             del graph
     finally:

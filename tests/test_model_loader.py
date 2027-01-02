@@ -1426,7 +1426,7 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         loader_s.close()
 
 
-def test_dual_ring_slice_split_exception_order() -> None:
+def test_dual_ring_slice_split_exception_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """CPU CI: split-wave ring-0 fault drains ring 1 without masking, even inside an active `except`."""
     import contextlib
     from collections import deque
@@ -1444,8 +1444,8 @@ def test_dual_ring_slice_split_exception_order() -> None:
     object.__setattr__(fake_mailbox, "validate_status", lambda: None)
 
     fake_runtime = object.__new__(SliceOffloadRuntime)
-    object.__setattr__(fake_runtime, "mailbox", fake_mailbox)
-    object.__setattr__(fake_runtime, "slab_transfer_bytes", (4 * 1024 * 1024,))
+    for attr, val in (("mailbox", fake_mailbox), ("slab_transfer_bytes", (4 * 1024 * 1024,))):
+        object.__setattr__(fake_runtime, attr, val)
     orig_stage = SliceOffloadRuntime.stage_slices
 
     def _fail_ring(name: str) -> None:
@@ -1488,9 +1488,13 @@ def test_dual_ring_slice_split_exception_order() -> None:
         plan=SimpleNamespace(), max_misses=4, wave_slots=2, use_double_buffer=True,  # type: ignore[arg-type]
         can_async_wave=True, can_pipeline_copy=True, compute_stream=fake_stream, on_copy_stream=True,  # type: ignore[arg-type]
     )
-    object.__setattr__(fake_runtime, "device", torch.device("cpu"))
-    object.__setattr__(fake_runtime, "streams", fake_streams)
-    object.__setattr__(fake_runtime, "_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext())
+    for attr, val in (
+        ("device", torch.device("cpu")),
+        ("streams", fake_streams),
+        ("_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext()),
+    ):
+        object.__setattr__(fake_runtime, attr, val)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     with pytest.raises(RuntimeError, match="event boom"):
         SliceOffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
     assert drained_wave == ["wave1"] and not fake_mailbox.has_pending

@@ -1872,9 +1872,15 @@ def test_gpu_prefetch_slices_error_recovery_streams_and_oversized(
                         torch.cuda.stream(other_stream),
                     ):
                         take_wrong()
-            # Early setup failure (e.g. _detect_capturing) must release _in_stream cleanly.
+            # Early setup failure (e.g. capture probe) must release active stream scope cleanly.
+            import piper_loader._slices as slices_mod
+
             with monkeypatch.context() as mp:
-                mp.setattr(sl, "_detect_capturing", lambda: (_ for _ in ()).throw(RuntimeError("probe_boom")))
+                mp.setattr(
+                    slices_mod,
+                    "is_current_stream_capturing",
+                    lambda _rt, _dev: (_ for _ in ()).throw(RuntimeError("probe_boom")),
+                )
                 with pytest.raises(RuntimeError, match="probe_boom"), prefetch_slices(
                     shell.layers[0].experts, loader, ids
                 ):
