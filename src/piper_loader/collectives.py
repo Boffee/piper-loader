@@ -26,11 +26,11 @@ from piper_kernels.collectives import (
 )
 
 from . import _core
+from ._packing import require_int, run_best_effort
 from ._staging import (
     enter_device_context,
     get_current_stream_handle,
     pack_u64_to_i64,
-    run_best_effort,
 )
 from .host_store import GpuRuntime
 
@@ -278,6 +278,8 @@ class CollectiveGroup:
             raise TypeError(
                 f"allow_unvalidated must be bool, got {type(allow_unvalidated).__name__}."
             )
+        if runtime is not None and not isinstance(runtime, GpuRuntime):
+            raise TypeError(f"runtime must be a GpuRuntime or None; got {type(runtime).__name__}.")
 
         self._devices, self._device_ids = _normalize_devices(devices)
         self._capabilities = _probe_capabilities(self._devices, allow_unvalidated=allow_unvalidated)
@@ -466,13 +468,14 @@ class CollectiveGroup:
     def flush_stream(self, rank: int, stream: int | None = None) -> None:
         """Submit queued GPU commands on Windows WDDM (no-op on Linux or during graph capture)."""
         device = self.get_mailbox(rank).device
+        resolved_stream = None if stream is None else require_int(stream, "stream")
         if not self._requires_host_stream_flush:
             return
         # Switch active device so stream 0 (default stream) always queries `rank`'s GPU.
         with enter_device_context(
             device, enabled=self._runtime.backend != "fake" and torch.cuda.is_available()
         ):
-            handle = get_current_stream_handle(device) if stream is None else int(stream)
+            handle = get_current_stream_handle(device) if resolved_stream is None else resolved_stream
             if not self._runtime.is_stream_capturing(handle):
                 self._runtime.is_stream_complete(handle)
 

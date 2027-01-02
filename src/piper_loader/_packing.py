@@ -134,7 +134,7 @@ def run_best_effort(steps: Iterable[Callable[[], object]]) -> None:
     for step in steps:
         try:
             step()
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - collect first error across cleanup steps
             if first_error is None:
                 first_error = error
     if first_error is not None:

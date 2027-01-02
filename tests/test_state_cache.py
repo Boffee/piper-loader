@@ -1799,3 +1799,95 @@ def test_gpu_state_cache_duplicate_heavy_and_overflow_max_ops() -> None:
     finally:
         small.close()
     assert small.pinned_ram_bytes == 0 and small.pageable_ram_bytes == 0
+
+
+def test_state_cache_cpu_ignores_max_pinned_bytes_when_runtime_is_none() -> None:
+    """#60 [P1].4: `device='cpu'` (`runtime=None`) ignores `max_pinned_bytes` in `_max_host_entries`."""
+    import mmap
+
+    entry_bytes = 64
+    page = mmap.PAGESIZE
+    cache = StateCache(
+        {"k": ((16,), torch.float32)},
+        max_entries=256,
+        max_active=16,
+        device="cpu",
+        max_pinned_bytes=64 * page,
+        max_pageable_bytes=page,
+    )
+    try:
+        expected_pageable = page // entry_bytes
+        assert cache.runtime is None
+        assert cache._max_host_entries == expected_pageable
+        cache.load()
+        ids = torch.arange(expected_pageable + 1, dtype=torch.int32)
+        cache.put(ids, {"k": torch.ones((expected_pageable + 1, 16), dtype=torch.float32)})
+        with pytest.raises(RuntimeError, match="host RAM capacity exhausted"):
+            cache.unload(preserve=True)
+        # Capacity check rejected upfront before inserting any partial batch into HostStateMap.
+        assert cache.ram_bytes == 0
+    finally:
+        cache.close()
+
+
+def test_state_cache_validates_mailbox_before_planning_without_duplicate_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offloaded `put()`/`fetch()` validate mailbox status once before mutating `SlotDirectory`."""
+    import piper_loader.state_cache as sc_mod
+
+    fields = {"k": ((2, 16, 32), torch.bfloat16)}
+    cache = StateCache(fields, max_entries=32, max_active=4, device="meta")
+    cache.load(max_vram_bytes=cache.min_vram_bytes)
+    try:
+        assert cache.is_offloaded and cache._state is not None and hasattr(cache._state, "mailbox")
+        events: list[str] = []
+        fail_validate = False
+
+        def _validate() -> None:
+            events.append("validate")
+            if fail_validate:
+                raise RuntimeError("latched mailbox fault")
+
+        real_plan_put = sc_mod.cache_plan_put_
+        real_plan_fetch = sc_mod.cache_plan_fetch_
+
+        def _wrap_put(*args: object, **kwargs: object) -> object:
+            events.append("plan_put")
+            return real_plan_put(*args, **kwargs)  # type: ignore[arg-type]
+
+        def _wrap_fetch(*args: object, **kwargs: object) -> object:
+            events.append("plan_fetch")
+            return real_plan_fetch(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(cache._state.mailbox, "validate_status", _validate)
+        monkeypatch.setattr(sc_mod, "cache_plan_put_", _wrap_put)
+        monkeypatch.setattr(sc_mod, "cache_plan_fetch_", _wrap_fetch)
+
+        # Normal put/fetch: validate_status runs exactly once (no duplicate inside stage_slabs) before planning.
+        ids = torch.empty((2,), dtype=torch.int32, device="meta")
+        src = {"k": torch.empty((2, 2, 16, 32), dtype=torch.bfloat16, device="meta")}
+        cache.put(ids, src)
+        assert events == ["validate", "plan_put"]
+
+        events.clear()
+        _ = cache.fetch(ids)
+        assert events == ["validate", "plan_fetch"]
+
+        # Latched fault: put/fetch (including empty ids) fail BEFORE mutating SlotDirectory.
+        fail_validate = True
+        for op in (
+            lambda: cache.put(ids, src),
+            lambda: cache.put(
+                torch.empty((0,), dtype=torch.int32, device="meta"),
+                {"k": torch.empty((0, 2, 16, 32), dtype=torch.bfloat16, device="meta")},
+            ),
+            lambda: cache.fetch(ids),
+            lambda: cache.fetch(torch.empty((0,), dtype=torch.int32, device="meta")),
+        ):
+            events.clear()
+            with pytest.raises(RuntimeError, match="latched mailbox fault"):
+                op()
+            assert events == ["validate"]
+    finally:
+        cache.close()

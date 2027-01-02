@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
 
@@ -18,9 +18,15 @@ from piper_kernels.cache import (
 )
 
 from . import _core
-from ._packing import align_up, compute_allocated_device_bytes, run_best_effort, with_error_suppressed
+from ._packing import (
+    align_up,
+    compute_allocated_device_bytes,
+    require_nonnegative_int,
+    run_best_effort,
+    with_error_suppressed,
+)
 from .checkpoint import FileTensor, WeightSource
-from .host_store import GpuRuntime, HostStore
+from .host_store import GpuRuntime, HostStore, resolve_device
 
 EntryGuard = _core.EntryGuard
 
@@ -148,15 +154,21 @@ def compute_mailbox_max_entries(
     *,
     entry_bytes: int | None = None,
     bounce_budget_bytes: int = _MAILBOX_BOUNCE_BUDGET_BYTES,
+    num_rings: int = 1,
+    enable_evict: bool = False,
 ) -> int:
     """Round `requested` up to a valid `HostMailbox` power-of-two capacity in `[16, 2048]`.
 
-    Clamps both up (up to 2048 for small entries) and down (down to 16 for entries > 80 KiB)
-    by `bounce_budget_bytes // align_up(entry_bytes, 64)` to bound coherent bounce RAM.
+    Clamps both up (up to 2048 for small entries) and down (down to 16 for large entries)
+    by `bounce_budget_bytes // (align_up(max(entry_bytes, 64), 64) * num_rings * (2 if enable_evict else 1))`
+    to bound coherent mapped bounce RAM.
     """
     limit = _MAILBOX_BASE_MAX_ENTRIES
-    if entry_bytes is not None and entry_bytes > 0:
-        budget_slots = max(1, bounce_budget_bytes // align_up(entry_bytes, 64))
+    if entry_bytes is not None:
+        per_entry_bytes = (
+            align_up(max(int(entry_bytes), 64), 64) * max(1, int(num_rings)) * (2 if enable_evict else 1)
+        )
+        budget_slots = max(1, bounce_budget_bytes // per_entry_bytes)
         limit = max(_MAILBOX_MIN_ENTRIES, min(MAILBOX_MAX_ENTRIES, 1 << (budget_slots.bit_length() - 1)))
     clamped = max(_MAILBOX_MIN_ENTRIES, min(limit, int(requested)))
     return 1 << (clamped - 1).bit_length()
@@ -186,6 +198,28 @@ def unregister_entries(store: HostStore, entry_ids: Iterable[int]) -> None:
     run_best_effort(partial(store._unregister, entry_id) for entry_id in entry_ids)
 
 
+def _validate_raw_destination_tensor(
+    tensor: torch.Tensor,
+    *,
+    expected_device: torch.device,
+    label: str,
+    require_uint8: bool = False,
+) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{label} must be a torch.Tensor; got {type(tensor).__name__}.")
+    if tensor.device != expected_device:
+        raise ValueError(f"{label} must live on {expected_device}; got {tensor.device}.")
+    if require_uint8 and tensor.dtype is not torch.uint8:
+        raise ValueError(f"{label} must have dtype torch.uint8; got {tensor.dtype}.")
+    if tensor.requires_grad:
+        raise ValueError(f"{label} must not require gradients.")
+    if not tensor.is_contiguous():
+        raise ValueError(f"{label} must be contiguous.")
+    nbytes = int(tensor.nbytes)
+    if nbytes > 0 and tensor.storage_offset() * tensor.element_size() + nbytes > tensor.untyped_storage().nbytes():
+        raise ValueError(f"{label} exceeds backing storage size.")
+
+
 def transfer_tensors(
     store: HostStore,
     entry_ids: Sequence[int],
@@ -200,28 +234,41 @@ def transfer_tensors(
     pinned_only: bool = False,
 ) -> int | None:
     """Transfer `entry_ids` into `buffers` via CPU host read or fused batched GPU DMA."""
+    if len(entry_ids) != len(buffers):
+        raise ValueError(f"entry_ids length ({len(entry_ids)}) != buffers length ({len(buffers)}).")
     if not entry_ids:
         return 0
-    if device.type == "cpu" and store.runtime.backend != "fake":
-        if pinned_only:
-            return None
+    expected_device = resolve_device(device)
+    if pointers is not None and len(pointers) != len(buffers):
+        raise ValueError(f"pointers length ({len(pointers)}) != buffers length ({len(buffers)}).")
+    is_plain_cpu = expected_device.type == "cpu" and store.runtime.backend != "fake"
+    if is_plain_cpu and pinned_only:
+        return None
+    resolved_pointers: list[int] = []
+    for index, (entry_id, buffer) in enumerate(zip(entry_ids, buffers, strict=True)):
+        _validate_raw_destination_tensor(buffer, expected_device=expected_device, label="transfer_tensors destination")
+        actual = store._raw.get_entry_bytes(entry_id)
+        if actual != int(buffer.nbytes):
+            raise ValueError(
+                f"Registered entry size ({actual}B) does not match destination buffer size ({int(buffer.nbytes)}B)."
+            )
+        if not is_plain_cpu:
+            buffer_pointer = int(buffer.data_ptr())
+            if pointers is not None and int(pointers[index]) != buffer_pointer:
+                raise ValueError("transfer_tensors pointer does not match destination buffer address.")
+            resolved_pointers.append(buffer_pointer)
+    if is_plain_cpu:
         for entry_id, buffer in zip(entry_ids, buffers, strict=True):
-            actual = store._raw.get_entry_bytes(entry_id)
-            if actual != int(buffer.nbytes):
-                raise ValueError(
-                    f"Registered entry size ({actual}B) does not match destination buffer size ({int(buffer.nbytes)}B)."
-                )
-            if actual > 0:
+            if int(buffer.nbytes) > 0:
                 buffer.zero_()
                 store._read_cpu_region((entry_id,), buffer, (0,))
         return 0
-    resolved_pointers = pointers if pointers is not None else [int(buffer.data_ptr()) for buffer in buffers]
     resolved_keep_alive = buffers if (guard is not None and keep_alive is None) else keep_alive
     return store._transfer_batch_to_gpu(
         entry_ids,
         resolved_pointers,
         stream=stream,
-        device=device,
+        device=expected_device,
         pinned_only=pinned_only,
         guard=guard,
         keep_alive=resolved_keep_alive,
@@ -310,8 +357,14 @@ class MailboxHandle:
         self.runtime = runtime
         self.device = device
         self._guard = guard
+        requested_rings = max(1, int(num_rings))
         bounce_entry_bytes = sum(align_up(max(int(slab_bytes), 64), 64) for slab_bytes in max_slab_bytes)
-        self.max_entries = compute_mailbox_max_entries(max_entries, entry_bytes=bounce_entry_bytes)
+        self.max_entries = compute_mailbox_max_entries(
+            max_entries,
+            entry_bytes=bounce_entry_bytes,
+            num_rings=requested_rings,
+            enable_evict=enable_evict,
+        )
         self.max_slabs = int(max_slabs)
         self.specs = host_mailbox_specs(
             num_slots=num_slots,
@@ -322,7 +375,6 @@ class MailboxHandle:
             self.max_entries if max_bounce_entries is None else max(1, min(self.max_entries, int(max_bounce_entries)))
         )
         raw_store = None if store is None else store._raw
-        requested_rings = max(1, int(num_rings))
         slab_bytes_list = list(max_slab_bytes)
 
         self._rings: tuple[_MailboxRing, ...] = ()
@@ -498,20 +550,82 @@ class MailboxHandle:
 
     def drain_pending(self, *, exception_active: bool = False) -> None:
         """Complete every pending non-blocking exchange in FIFO order, preserving the first error."""
-        first_error: BaseException | None = None
-        while self._in_flight:
-            _, finish = self._in_flight.popleft()
-            try:
-                finish()
-            except BaseException as error:
-                if not exception_active and first_error is None:
-                    first_error = error
-        if first_error is not None:
-            raise first_error
+
+        def _iter_pending() -> Iterator[Callable[[], object]]:
+            while self._in_flight:
+                yield self._in_flight.popleft()[1]
+
+        with with_error_suppressed(exception_active):
+            run_best_effort(_iter_pending())
 
     def drain(self) -> None:
-        """Synchronize GPU + worker post-`done_sequence` cleanup and verify no mailbox fault."""
-        run_best_effort(ring.stager.drain for ring in self._rings if ring.stager is not None)
+        """Complete pending async exchanges, synchronize GPU + worker cleanup, and check faults."""
+        failed_rings: set[int] = set()
+        steps: list[Callable[[], object]] = []
+        while self._in_flight:
+            ring, finish = self._in_flight.popleft()
+
+            def _complete(
+                _ring: _MailboxRing = ring,
+                _finish: Callable[[], object] = finish,
+            ) -> None:
+                try:
+                    with torch.inference_mode(False), enter_device_context(self.device):
+                        _finish()
+                except BaseException:
+                    failed_rings.add(id(_ring))
+                    raise
+
+            steps.append(_complete)
+        for ring in self._rings:
+            if ring.stager is not None:
+                stager = ring.stager
+
+                def _drain_ring(
+                    _ring: _MailboxRing = ring,
+                    _stager: _core.MailboxStager = stager,
+                ) -> None:
+                    if id(_ring) in failed_rings:
+                        _stager.validate_status()
+                    else:
+                        _stager.drain()
+
+                steps.append(_drain_ring)
+        run_best_effort(steps)
+
+    def _validate_fetch_slabs(
+        self,
+        slabs: Sequence[torch.Tensor],
+        ids_int32: torch.Tensor,
+        num_entries: int,
+        *,
+        expected_device: torch.device,
+    ) -> int:
+        count = require_nonnegative_int(num_entries, "num_entries")
+        if not isinstance(ids_int32, torch.Tensor):
+            raise TypeError(f"ids_int32 must be a torch.Tensor; got {type(ids_int32).__name__}.")
+        if ids_int32.device != expected_device:
+            raise ValueError(f"ids_int32 must live on {expected_device}; got {ids_int32.device}.")
+        if ids_int32.dtype is not torch.int32:
+            raise ValueError(f"ids_int32 must have dtype torch.int32; got {ids_int32.dtype}.")
+        if int(ids_int32.numel()) < count:
+            raise ValueError(f"ids_int32 length ({int(ids_int32.numel())}) < num_entries ({count}).")
+        if not slabs or len(slabs) > self.max_slabs:
+            raise ValueError(f"Expected 1..{self.max_slabs} destination slabs; got {len(slabs)}.")
+        for slab in slabs:
+            _validate_raw_destination_tensor(
+                slab,
+                expected_device=expected_device,
+                label="fetch_slabs destination slab",
+                require_uint8=True,
+            )
+            if slab.ndim != 2:
+                raise ValueError(f"fetch_slabs destination slab must be 2-D; got shape {tuple(slab.shape)}.")
+            if count > int(slab.shape[0]):
+                raise ValueError(
+                    f"fetch_slabs num_entries ({count}) exceeds destination slab rows ({int(slab.shape[0])})."
+                )
+        return count
 
     def _simulate_fetch_slabs(
         self,
@@ -521,11 +635,14 @@ class MailboxHandle:
         num_entries: int,
         tag: int,
     ) -> None:
-        ids_list = [int(value) for value in ids_int32.tolist()]
+        count = self._validate_fetch_slabs(slabs, ids_int32, num_entries, expected_device=torch.device("cpu"))
+        if count == 0:
+            return
+        ids_list = [int(value) for value in ids_int32.reshape(-1)[:count].tolist()]
         slab_bytes = [int(slab.shape[1]) for slab in slabs]
         slab_bases = [int(slab.data_ptr()) for slab in slabs]
-        for offset in range(0, num_entries, self.max_entries):
-            batch_size = min(self.max_entries, num_entries - offset)
+        for offset in range(0, count, self.max_entries):
+            batch_size = min(self.max_entries, count - offset)
             destination_pointers = [
                 [base + (offset + step) * width for step in range(batch_size)]
                 for base, width in zip(slab_bases, slab_bytes, strict=True)
@@ -570,6 +687,8 @@ class MailboxHandle:
     ) -> None:
         if not self._rings:
             return
+        if not is_async and self._in_flight:
+            raise RuntimeError("HostMailbox already has a pending non-blocking exchange in flight.")
         ring_index, ring = self._acquire_free_ring()
         resolved_tag = self._resolve_ring_tag(tag, ring_index)
         if ring.mailbox is not None:
@@ -613,9 +732,10 @@ class MailboxHandle:
         slice_range: tuple[int, int | None] = (0, None),
         tag: int = 0,
         is_async: bool = False,
+        validate_status: bool = True,
     ) -> None:
         """Execute a live `HostMailbox` slab exchange on the next free ring."""
-        if not torch.compiler.is_compiling():
+        if validate_status and not torch.compiler.is_compiling():
             self.validate_status()
         self._dispatch_stage(
             slabs,
@@ -640,14 +760,16 @@ class MailboxHandle:
         is_async: bool = False,
     ) -> None:
         """Fetch `num_entries` rows into `slabs` via live `HostMailbox` or `FakeGpuRuntime` CPU."""
-        if is_async and num_entries > self.max_entries:
+        requested_count = require_nonnegative_int(num_entries, "num_entries")
+        if is_async and requested_count > self.max_entries:
             raise ValueError(
-                f"is_async fetch_slabs requires num_entries ({num_entries}) <= max_entries ({self.max_entries})."
+                f"is_async fetch_slabs requires num_entries ({requested_count}) <= max_entries ({self.max_entries})."
             )
+        count = self._validate_fetch_slabs(slabs, ids_int32, requested_count, expected_device=self.device)
         resolved_num_ops = num_operations
         if resolved_num_ops is None and self.mailbox is not None:
             with torch.inference_mode(False):
-                resolved_num_ops = torch.full((1,), num_entries, dtype=torch.int32, device=self.device)
+                resolved_num_ops = torch.full((1,), count, dtype=torch.int32, device=self.device)
         anchored = (
             (*keep_alive, ids_int32, resolved_num_ops)
             if keep_alive and resolved_num_ops is not None
@@ -665,7 +787,7 @@ class MailboxHandle:
             keep_alive=anchored,
             is_async=is_async,
             on_fake=lambda stager, ring_tag: self._simulate_fetch_slabs(
-                stager, slabs, ids_int32, num_entries, ring_tag
+                stager, slabs, ids_int32, count, ring_tag
             ),
         )
 
@@ -730,6 +852,24 @@ class MailboxHandle:
         self._segmented_stages[cache_key] = stage
         return stage
 
+    def _validate_segmented_destination(
+        self,
+        slab_bytes: torch.Tensor,
+        control: _SegmentControl,
+        *,
+        expected_device: torch.device,
+    ) -> None:
+        _validate_raw_destination_tensor(
+            slab_bytes,
+            expected_device=expected_device,
+            label="Destination slab",
+            require_uint8=True,
+        )
+        if int(slab_bytes.nbytes) != control.total_bytes:
+            raise ValueError(
+                f"Destination slab size ({int(slab_bytes.nbytes)}B) != registered stage size ({control.total_bytes}B)."
+            )
+
     def _simulate_segment_batch(
         self,
         stager: _core.MailboxStager,
@@ -739,6 +879,14 @@ class MailboxHandle:
         num_segments: int,
         tag: int,
     ) -> None:
+        self._validate_segmented_destination(slab_bytes, control, expected_device=torch.device("cpu"))
+        total_segments = int(control.ids.numel())
+        if start < 0 or num_segments < 0 or start + num_segments > total_segments:
+            raise ValueError(
+                f"Segment range [{start}..{start + num_segments}) out of bounds for {total_segments} segments."
+            )
+        if num_segments == 0:
+            return
         base, end = int(slab_bytes.data_ptr()), start + num_segments
         last_len = min(control.segment_bytes, control.total_bytes - (end - 1) * control.segment_bytes)
         full_end = end - 1 if last_len < control.slot_bytes else end
@@ -760,10 +908,7 @@ class MailboxHandle:
         if not self._rings:
             return
         control = stage.control
-        if int(slab_bytes.numel()) != control.total_bytes:
-            raise ValueError(
-                f"Destination slab size ({int(slab_bytes.numel())}B) != registered stage size ({control.total_bytes}B)."
-            )
+        self._validate_segmented_destination(slab_bytes, control, expected_device=self.device)
         num_segments = int(control.ids.numel())
         for start in range(0, num_segments, self.max_entries):
             batch_segments = min(self.max_entries, num_segments - start)
@@ -791,7 +936,7 @@ class MailboxHandle:
                     continue
                 try:
                     ring.stager.close()
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - leak-over-UAF close across all rings
                     # Tier-1 leak-over-UAF: MailboxStager::close() leaked EntryReadLeases on GPU
                     # sync failure, so poison EntryGuard immediately to prevent unregister hangs.
                     if self._guard is not None:

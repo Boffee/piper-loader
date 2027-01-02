@@ -114,23 +114,36 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     ldr_a.unload()
     assert rt._get_fake_stats()["event_queries"] == q2
 
-    # Failed drain during unload() still tears down GPU state and retains ldr_b's pending tickets
-    # so subsequent close() retries and drains them cleanly.
+    # Failed drain during unload() must NOT drop unretained GPU buffers or restore meta before
+    # GPU quiescence, keeps vram_bytes honest, rejects load() while sync fails, and recovers once sync succeeds.
+    retained_state = ldr_b._bound.blocks._state
+    assert retained_state is not None
     monkeypatch.setattr(
         ldr_b._bound.blocks,
         "_drain_streams",
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("injected drain_tickets failure")),
     )
-    with pytest.raises(RuntimeError, match="injected drain_tickets failure"):
-        ldr_b.unload()
-    assert not ldr_b.is_loaded and m_b[0].weight.device.type == "meta" and ldr_b._guard.has_pending_tickets()
+    for op in (ldr_b.unload, lambda b=ldr_b: b.load(max_vram_bytes=b.min_vram_bytes)):
+        with pytest.raises(RuntimeError, match="injected drain_tickets failure"):
+            op()
+        assert (
+            not ldr_b.is_loaded
+            and ldr_b._bound.blocks._state is retained_state
+            and ldr_b.vram_bytes > 0
+            and ldr_b._guard.has_pending_tickets()
+        )
 
     monkeypatch.undo()
+    ldr_b.load(max_vram_bytes=ldr_b.min_vram_bytes)
+    new_state = ldr_b._bound.blocks._state
+    assert ldr_b.is_loaded and new_state is not None and new_state is not retained_state
+    _run_two(m_b, ldr_b)
     ldr_b.close()
-    assert not ldr_b._guard.has_pending_tickets() and rt._get_fake_stats()["event_queries"] > q2
+    assert m_b[0].weight.device.type == "meta" and ldr_b.vram_bytes == 0 and not ldr_b._guard.has_pending_tickets()
+    assert rt._get_fake_stats()["event_queries"] > q2
 
     ldr_a.close()
-    del ldr_a, ldr_b, host
+    del retained_state, new_state, op, ldr_a, ldr_b, host
     gc.collect()
     st = rt._get_fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]

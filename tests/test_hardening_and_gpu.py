@@ -511,7 +511,7 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     with pytest.raises(ValueError, match="gradients"):
         host._read_cpu_region([wid], grad_dst, [0])
 
-    undersized_dst = torch.empty((2, 4), dtype=torch.float32)
+    undersized_dst = torch.zeros((2, 4), dtype=torch.float32)
     with pytest.raises(ValueError, match="exceeds buffer length"):
         host._read_cpu_region([wid], undersized_dst, [0])
 
@@ -970,3 +970,101 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
     loader.close()
+
+
+def test_quantized_weight_spec_immutability_and_mixed_merge_dim_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`QuantizedWeightSpec` freezes `storage`/`metadata` and mixed checkpoint merges validate `dim` before disk I/O."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    from piper_loader import QuantizedWeightSpec, cat_checkpoint_values, stack_checkpoint_values
+
+    qw = ConvRotInt8Tensor.from_hp(torch.randn(16, 16, dtype=torch.bfloat16), group_size=16)
+    raw_storage, raw_meta = qw.as_storage()
+    caller_storage = dict(raw_storage)
+    caller_meta = dict(raw_meta)
+    spec = QuantizedWeightSpec(ConvRotInt8Tensor, caller_storage, caller_meta)
+    orig_shape, orig_dtype = spec.shape, spec.dtype
+
+    # Mutating caller dicts post-init must not affect the frozen spec; direct item assignment fails.
+    caller_storage.clear()
+    caller_meta["mutated"] = True
+    assert set(spec.storage.keys()) == set(raw_storage.keys())
+    assert "mutated" not in spec.metadata
+    assert (spec.shape, spec.dtype) == (orig_shape, orig_dtype)
+    with pytest.raises(TypeError):
+        spec.storage["extra"] = torch.zeros(1)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        spec.metadata["extra"] = 1  # type: ignore[index]
+
+    # Mixed [FileTensor, Tensor] with invalid dim must fail BEFORE calling FileTensor.read_cpu().
+    ckpt = tmp_path / "merge_dim.safetensors"
+    save_file({"a": torch.randn(4, 4)}, ckpt)
+    ft = SafetensorsIndex.open(ckpt)["a"]
+    reads = 0
+    orig_read_cpu = ft.read_cpu
+
+    def _spy_read_cpu(*args: object, **kwargs: object) -> torch.Tensor:
+        nonlocal reads
+        reads += 1
+        return orig_read_cpu(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ft, "read_cpu", _spy_read_cpu)
+    with pytest.raises(IndexError):
+        cat_checkpoint_values([ft, torch.zeros(4, 4)], dim=5)
+    with pytest.raises(IndexError):
+        stack_checkpoint_values([ft, torch.zeros(4, 4)], dim=5)
+    assert reads == 0
+
+
+def test_host_store_create_guard_normalizes_unindexed_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`HostStore._create_guard` resolves unindexed `torch.device('cuda')` to a concrete device index."""
+    import piper_loader.host_store as hs_mod
+
+    _, host = _fake_stack()
+    seen_device_ids: list[int | None] = []
+    orig_guard = hs_mod._core.EntryGuard
+
+    def _capture_guard(raw_store: object, device_id: int | None = None) -> object:
+        seen_device_ids.append(device_id)
+        return orig_guard(raw_store, device_id)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hs_mod._core, "EntryGuard", _capture_guard)
+    _ = host._create_guard(torch.device("cuda"))
+    _ = host._create_guard(torch.device("cpu"))
+    assert seen_device_ids[0] is not None and isinstance(seen_device_ids[0], int)
+    assert seen_device_ids[1] is None
+
+
+def test_entry_guard_watermark_pruning_after_unpinned_and_synced_transfers() -> None:
+    """#59 [P2].7: Host-synced unpinned transfer and explicit synchronize_ticket prune EntryGuard immediately."""
+    rt, host = _fake_stack(max_pinned_bytes=0, max_pageable_bytes=64 * 1024)
+    if "capture_epochs" not in rt._get_fake_stats():
+        pytest.skip("Requires review/fix-rust Rust EntryGuard watermark pruning")
+    src = torch.arange(32, dtype=torch.float32)
+    wid = host._register(src)
+    guard = host._create_guard(torch.device("cpu"))
+    guard.track_entries([wid])
+    dst = torch.zeros_like(src)
+
+    # 1. Host-synchronized unpinned transfer (max_pinned_bytes=0) with synchronize=False:
+    #    ticket already completed on host -> EntryGuard must not retain pending state or block unregister.
+    host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, device="cpu", guard=guard, synchronize=False)
+    assert torch.equal(dst, src)
+    assert not guard.has_pending_tickets()
+    guard.unregister_entries([wid])
+
+    # 2. Pinned async transfer followed by explicit store._synchronize_ticket():
+    #    EntryGuard must prune completed watermarks before rejecting unregister_entries().
+    host.set_budgets(64 * 1024, 0)
+    wid2 = host._register(src)
+    guard.track_entries([wid2])
+    # Warm into pinned tier first, then issue async pinned transfer.
+    host._transfer_batch_to_gpu([wid2], [int(dst.data_ptr())], stream=1, device="cpu", synchronize=True)
+    tk = host._transfer_batch_to_gpu(
+        [wid2], [int(dst.data_ptr())], stream=1, device="cpu", guard=guard, synchronize=False
+    )
+    host._synchronize_ticket(tk, device="cpu")
+    assert not guard.has_pending_tickets()
+    guard.unregister_entries([wid2])

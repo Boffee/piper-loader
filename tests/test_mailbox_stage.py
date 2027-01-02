@@ -194,13 +194,34 @@ def test_compute_mailbox_max_entries_clamps_both_up_and_down() -> None:
     from piper_loader._staging import compute_mailbox_max_entries
 
     assert compute_mailbox_max_entries(2048, entry_bytes=None) == 256
+    assert compute_mailbox_max_entries(2048, entry_bytes=0) == 2048
     assert compute_mailbox_max_entries(2048, entry_bytes=81_920) == 256
+    assert compute_mailbox_max_entries(2048, entry_bytes=81_920, num_rings=2) == 128
+    assert compute_mailbox_max_entries(2048, entry_bytes=81_920, enable_evict=True) == 128
+    assert compute_mailbox_max_entries(2048, entry_bytes=81_920, num_rings=2, enable_evict=True) == 64
     assert compute_mailbox_max_entries(2048, entry_bytes=81_984) == 128
     assert compute_mailbox_max_entries(2048, entry_bytes=131_072) == 128
     assert compute_mailbox_max_entries(2048, entry_bytes=262_144) == 64
     assert compute_mailbox_max_entries(2048, entry_bytes=2 << 20) == 16
     assert compute_mailbox_max_entries(100, entry_bytes=262_144) == 64
     assert compute_mailbox_max_entries(2048, entry_bytes=262_144, bounce_budget_bytes=16 << 20) == 64
+
+    mb_evict = MailboxHandle(
+        None, torch.device("meta"), max_entries=2048, max_slabs=1, max_slab_bytes=(81_920,), enable_evict=True
+    )
+    mb_dual = MailboxHandle(
+        None, torch.device("meta"), max_entries=2048, max_slabs=1, max_slab_bytes=(81_920,), num_rings=2
+    )
+    mb_both = MailboxHandle(
+        None, torch.device("meta"), max_entries=2048, max_slabs=1, max_slab_bytes=(81_920,),
+        num_rings=2, enable_evict=True,
+    )
+    try:
+        assert (mb_evict.max_entries, mb_dual.max_entries, mb_both.max_entries) == (128, 128, 64)
+    finally:
+        mb_evict.close()
+        mb_dual.close()
+        mb_both.close()
 
 
 def test_mailbox_handle_segmented_stage_reuses_tag_and_controls(
@@ -808,3 +829,172 @@ def test_live_gpu_mailbox_fault_trailer_surfaces_ack_timeout_and_protocol_fault(
             stager_proto.validate_status()
     finally:
         stager_proto.close()
+
+
+def test_staging_raw_pointer_destination_validation_negative_cases() -> None:
+    """Tier-1 raw-pointer staging boundaries reject expanded, strided, grad, wrong-device/dtype, and undersized dsts."""
+    from piper_loader._staging import transfer_tensors
+
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    raw = torch.arange(192, dtype=torch.uint8)
+    wid = host._register(raw)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_entries=16, max_slabs=1, max_slab_bytes=(64,), num_rings=2
+    )
+    try:
+        # 1. transfer_tensors on FakeGpuRuntime.
+        expanded = torch.zeros((1,), dtype=torch.uint8).expand(192)
+        strided = torch.zeros((16, 12), dtype=torch.uint8).t()
+        grad_buf = torch.zeros((48,), dtype=torch.float32, requires_grad=True)
+        wrong_dev = torch.empty((192,), dtype=torch.uint8, device="meta")
+        undersized = torch.zeros((64,), dtype=torch.uint8)
+        for bad_buf, match in (
+            (expanded, "contiguous"),
+            (strided, "contiguous"),
+            (grad_buf, "gradients"),
+            (wrong_dev, "must live on"),
+            (undersized, "does not match destination buffer size"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                transfer_tensors(host, (wid,), (bad_buf,), device=torch.device("cpu"), stream=0)
+        good_buf = torch.zeros((192,), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="pointer does not match"):
+            transfer_tensors(
+                host,
+                (wid,),
+                (good_buf,),
+                device=torch.device("cpu"),
+                stream=0,
+                pointers=(int(good_buf.data_ptr()) + 4,),
+            )
+        transfer_tensors(host, (wid,), (good_buf,), device=torch.device("cpu"), stream=0)
+        assert torch.equal(good_buf, raw)
+
+        # 2. fetch_slabs / _simulate_fetch_slabs validation.
+        raw64 = torch.arange(64, dtype=torch.uint8)
+        wid64 = host._register(raw64)
+        tag = handle.register_weight_slabs([[wid64]], [64])
+        ids1 = torch.tensor([0], dtype=torch.int32)
+        ids2 = torch.tensor([0, 0], dtype=torch.int32)
+        for bad_slab, num_ent, ids_t, match in (
+            (torch.zeros((1, 1), dtype=torch.uint8).expand(1, 64), 1, ids1, "contiguous"),
+            (torch.zeros((64, 2), dtype=torch.uint8).t(), 2, ids2, "contiguous"),
+            (torch.zeros((1, 16), dtype=torch.float32), 1, ids1, "torch.uint8"),
+            (torch.zeros((64,), dtype=torch.uint8), 1, ids1, "2-D"),
+            (torch.zeros((1, 64), dtype=torch.uint8), 2, ids2, "exceeds destination slab rows"),
+            (torch.zeros((2, 64), dtype=torch.uint8), 2, ids1, "ids_int32 length"),
+            (torch.zeros((1, 64), dtype=torch.uint8), 1, torch.tensor([0], dtype=torch.int64), "torch.int32"),
+            (torch.empty((1, 64), dtype=torch.uint8, device="meta"), 1, ids1, "must live on"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                handle.fetch_slabs((bad_slab,), ids_t, num_ent, tag)
+            assert handle.stager is not None
+            with pytest.raises(ValueError, match=match):
+                handle._simulate_fetch_slabs(handle.stager, (bad_slab,), ids_t, num_ent, tag)
+
+        # 3. fetch_segmented_stage / _simulate_segment_batch validation.
+        stage = handle.register_segmented_stage(((wid, 0, 192),), 192, 64)
+        assert stage is not None
+        for bad_seg, match in (
+            (torch.zeros((1,), dtype=torch.uint8).expand(192), "contiguous"),
+            (torch.zeros((12, 16), dtype=torch.uint8).t(), "contiguous"),
+            (torch.zeros((96,), dtype=torch.int16), "torch.uint8"),
+            (torch.empty((192,), dtype=torch.uint8, device="meta"), "must live on"),
+            (torch.zeros((128,), dtype=torch.uint8), "registered stage size"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                handle.fetch_segmented_stage(stage, bad_seg)
+            assert handle.stager is not None
+            with pytest.raises(ValueError, match=match):
+                handle._simulate_segment_batch(handle.stager, bad_seg, stage.control, 0, 3, stage.tag)
+        host._unregister(wid64)
+    finally:
+        handle.close()
+        host._unregister(wid)
+
+
+def test_mailbox_handle_drain_completes_pending_async_and_enforces_sync_fifo() -> None:
+    """`drain()` completes pending `is_async=True` exchanges first; sync cannot leapfrog pending async."""
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    raw0 = torch.arange(64, dtype=torch.uint8)
+    raw1 = (torch.arange(64, dtype=torch.uint8) + 33) % 251
+    wid0, wid1 = host._register(raw0), host._register(raw1)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_entries=16, max_slabs=1, max_slab_bytes=(64,), num_rings=2
+    )
+    try:
+        tag = handle.register_weight_slabs([[wid0, wid1]], [64])
+        dst0 = torch.zeros((1, 64), dtype=torch.uint8)
+        dst1 = torch.zeros((1, 64), dtype=torch.uint8)
+        ids0 = torch.tensor([0], dtype=torch.int32)
+        ids1 = torch.tensor([1], dtype=torch.int32)
+
+        # 1 pending async exchange on a 2-ring handle: sync call must NOT leapfrog on ring 1!
+        handle.fetch_slabs((dst0,), ids0, 1, tag, is_async=True)
+        assert handle.has_pending and handle.num_free_rings == 1
+        with pytest.raises(RuntimeError, match="already has a pending"):
+            handle.fetch_slabs((dst1,), ids1, 1, tag, is_async=False)
+
+        # Queue 2nd async exchange, then call drain() directly without drain_pending():
+        # both pending exchanges complete in FIFO order and rings drain cleanly.
+        handle.fetch_slabs((dst1,), ids1, 1, tag, is_async=True)
+        assert torch.equal(dst0[0], torch.zeros_like(raw0))
+        handle.drain()
+        assert not handle.has_pending and handle.num_free_rings == 2
+        assert torch.equal(dst0[0], raw0) and torch.equal(dst1[0], raw1)
+
+        # If ring 0's pending completion fails during drain(), ring 0 calls validate_status()
+        # (avoiding live-GPU drain deadlock) while ring 1 still completes and drains.
+        events: list[str] = []
+        orig_stagers = [ring.stager for ring in handle._rings]
+
+        class _Probe:
+            def __init__(self, idx: int) -> None:
+                self._idx = idx
+
+            def drain(self) -> None:
+                events.append(f"drain:{self._idx}")
+
+            def validate_status(self) -> None:
+                events.append(f"validate:{self._idx}")
+
+        try:
+            for idx, ring in enumerate(handle._rings):
+                ring.stager = _Probe(idx)  # type: ignore[assignment]
+            handle._in_flight.append((handle._rings[0], lambda: (_ for _ in ()).throw(RuntimeError("ring0 fail"))))
+            handle._in_flight.append((handle._rings[1], lambda: events.append("finish:1")))
+            with pytest.raises(RuntimeError, match="ring0 fail"):
+                handle.drain()
+            assert events == ["finish:1", "validate:0", "drain:1"]
+            assert not handle.has_pending
+        finally:
+            for ring, orig in zip(handle._rings, orig_stagers, strict=True):
+                ring.stager = orig
+    finally:
+        handle.close()
+        host._unregister(wid0)
+        host._unregister(wid1)
+
+
+def test_mailbox_handle_multi_batch_segmented_stage_full_and_partial_trailing() -> None:
+    """Multi-batch `fetch_segmented_stage` (`num_segments > max_entries`) handles full and partial tails."""
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_entries=16, max_slabs=1, max_slab_bytes=(64,), num_rings=1
+    )
+    assert handle.max_entries == 16
+    wids: list[int] = []
+    try:
+        for total_bytes in (20 * 64, 20 * 64 + 17):
+            raw = torch.arange(total_bytes, dtype=torch.int64).remainder(251).to(torch.uint8)
+            wid = host._register(raw)
+            wids.append(wid)
+            stage = handle.register_segmented_stage(((wid, 0, total_bytes),), total_bytes, 64)
+            assert stage is not None and int(stage.control.ids.numel()) > handle.max_entries
+            dst = torch.zeros((total_bytes,), dtype=torch.uint8)
+            handle.fetch_segmented_stage(stage, dst, keep_alive=(dst,))
+            assert torch.equal(dst, raw)
+    finally:
+        handle.close()
+        for wid in wids:
+            host._unregister(wid)

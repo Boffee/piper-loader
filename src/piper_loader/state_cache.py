@@ -82,7 +82,7 @@ def _compute_slot_directory_bytes(num_entries: int, num_resident: int, num_scrat
         num_items=num_entries, num_resident=num_resident, num_scratch=num_scratch, policy="s3_fifo"
     )
     directory_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
-    mailbox_entries = compute_mailbox_max_entries(num_scratch, entry_bytes=entry_bytes)
+    mailbox_entries = compute_mailbox_max_entries(num_scratch, entry_bytes=entry_bytes, enable_evict=True)
     plan_bytes = (3 * num_scratch + 1) * 4
     return directory_bytes + compute_mailbox_vram_bytes(mailbox_entries, 1) + plan_bytes
 
@@ -166,10 +166,10 @@ def _resolve_max_host_entries(
     pageable_slots = _max_tier_entries(max_pageable_bytes, entry_bytes)
     if pageable_slots is None:
         return max_entries
-    if max_pinned_bytes is not None:
+    if runtime is None:
+        pinned_slots: int | None = 0
+    elif max_pinned_bytes is not None:
         pinned_slots = _max_tier_entries(max_pinned_bytes, entry_bytes)
-    elif runtime is None:
-        pinned_slots = 0
     else:
         default_pinned = resolve_default_ram_budgets()[0]
         pinned_slots = None if default_pinned == 0 else _max_tier_entries(default_pinned, entry_bytes)
@@ -217,18 +217,18 @@ type _LoadedState = _AllVramState | _OffloadedState
 class StateCache:
     """Exclusive read/write fixed-size VRAM + owned host RAM cache for runtime inference state.
 
-    Every live logical entry resides in **either** VRAM **or** this cache's owned host slabs
+    Every live logical entry resides in **either** VRAM **or** this cache's owned host chunks
     (never both), decoupled from :class:`HostStore` weight streaming:
 
     - All-VRAM mode (`max_vram_bytes=None` or `>= full_vram_bytes`) holds all entries in VRAM
       with 0 bytes of host RAM.
     - Offloaded mode uses `SlotDirectory(policy="s3_fifo")` + `HostMailbox` +
-      `cache_exchange_slabs_` so evictions spill into pre-allocated mapped pinned slabs (with
+      `cache_exchange_slabs_` so evictions spill into pre-allocated mapped pinned chunks (with
       pageable overflow up to `max_pageable_bytes`) and promoted entries free host slots on
       `done_sequence`.
-    - `unload(preserve=True)` streams occupied VRAM entries into pageable slabs (~1x peak RAM)
-      and releases pinned slabs; `load()` restores directly to VRAM or promotes back to pinned.
-    - `close()` (and `with` exit) frees VRAM, `HostMailbox`, and owned host slabs (idempotent).
+    - `unload(preserve=True)` streams occupied VRAM entries into pageable chunks (~1x peak RAM)
+      and releases pinned chunks; `load()` restores directly to VRAM or promotes back to pinned.
+    - `close()` (and `with` exit) frees VRAM, `HostMailbox`, and owned host chunks (idempotent).
     """
 
     def __init__(
@@ -306,7 +306,7 @@ class StateCache:
     def _save_slots_to_host(
         self, device_buffer: torch.Tensor, slot_entry_pairs: Sequence[tuple[int, int]], *, pageable: bool
     ) -> None:
-        """Stream `(physical_slot, logical_entry_id)` entries from `device_buffer` into host slabs."""
+        """Stream `(physical_slot, logical_entry_id)` entries from `device_buffer` into host chunks."""
         if not slot_entry_pairs or not _is_live_tensor(device_buffer):
             return
         self._validate_host_save_capacity([entry_id for _, entry_id in slot_entry_pairs])
@@ -483,7 +483,7 @@ class StateCache:
             return self
 
         # Live resize: drain GPU + worker post-done cleanup, save only occupied VRAM slots into
-        # host slabs, close old mailbox & release old VRAM before allocating new VRAM (~1x RAM/VRAM).
+        # host chunks, close old mailbox & release old VRAM before allocating new VRAM (~1x RAM/VRAM).
         self._drain_state(state)
         occupied = self._collect_occupied_pairs(state)
         self._save_slots_to_host(state.device_buffer, occupied, pageable=num_resident is None)
@@ -491,7 +491,7 @@ class StateCache:
         del state
 
         # On VRAM OOM during new allocation, live entries stay safely preserved in host RAM and
-        # unused pinned slabs are released cleanly!
+        # unused pinned chunks are released cleanly!
         try:
             self._state = self._load_all_vram() if num_resident is None else self._load_offloaded(num_resident)
         except BaseException:
@@ -548,17 +548,17 @@ class StateCache:
 
     @property
     def ram_bytes(self) -> int:
-        """Exact logical host bytes currently held in owned host slabs for this `StateCache`."""
+        """Exact logical host bytes currently held in owned host chunks for this `StateCache`."""
         return self._state_map.ram_bytes
 
     @property
     def pinned_ram_bytes(self) -> int:
-        """Allocated GPU-pinned host slab bytes currently held by this `StateCache`."""
+        """Allocated GPU-pinned host chunk bytes currently held by this `StateCache`."""
         return self._state_map.pinned_ram_bytes
 
     @property
     def pageable_ram_bytes(self) -> int:
-        """Allocated OS pageable host slab bytes currently held by this `StateCache`."""
+        """Allocated OS pageable host chunk bytes currently held by this `StateCache`."""
         return self._state_map.pageable_ram_bytes
 
     @property
@@ -664,11 +664,11 @@ class StateCache:
         validate_id_tensor(ids, self.device, "ids")
         num_put = int(ids.numel())
         source_buffer = self._resolve_source_buffer(sources, num_put)
-        if num_put == 0:
-            return
         if isinstance(state, _OffloadedState):
             if not torch.compiler.is_compiling():
                 state.mailbox.validate_status()
+            if num_put == 0:
+                return
             put_cap = min(num_put, count)
             reuse_plan = put_cap <= self._max_active
             out_src, out_slots, out_evict, out_num = state.plan_buffers
@@ -690,7 +690,10 @@ class StateCache:
                     put_sources=(source_buffer,),
                     slice_range=(0, put_cap),
                     tag=state.tag,
+                    validate_status=False,
                 )
+            return
+        if num_put == 0:
             return
         safe = _resolve_global_ids(ids.reshape(-1), offset, count, self._max_entries).to(torch.int64)
         state.device_backing.index_copy_(0, safe, source_buffer)
@@ -733,12 +736,13 @@ class StateCache:
                     plan,
                     slice_range=(0, fetch_cap),
                     tag=state.tag,
+                    validate_status=False,
                 )
             return plan.slot_ids
         return _resolve_global_ids(ids, offset, count, -1).to(torch.int32)
 
     def delete(self, ids: Sequence[int] | torch.Tensor) -> None:
-        """Reclaim specific logical entry IDs from VRAM and host slabs (step-boundary operation).
+        """Reclaim specific logical entry IDs from VRAM and host chunks (step-boundary operation).
 
         Accepts a Python `Sequence[int]` (`[0, max_entries)`) or an `int32`/`int64` tensor on
         `self.device` (out-of-range/negative sentinels ignored). Safe when loaded or unloaded
@@ -818,7 +822,7 @@ class StateCache:
         self._detach_state(state, clear_host=not preserve, release_pinned=preserve)
 
     def close(self) -> None:
-        """Free all VRAM, `HostMailbox`, and owned host slabs and mark closed (idempotent)."""
+        """Free all VRAM, `HostMailbox`, and owned host chunks and mark closed (idempotent)."""
         if self._closed:
             return
         self.unload(preserve=False)

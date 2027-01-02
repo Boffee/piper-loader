@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import difflib
 import inspect
+import io
 import os
 import re
 import textwrap
+import tokenize
 import types
 import typing
 from pathlib import Path, PureWindowsPath
@@ -848,26 +850,36 @@ def _check_core_ffi_member(
         issues.append(f"{cname}.{mname}: runtime={rt_p} != stub={st_p}")
 
 
+def _group_stub_defs(stmts: list[ast.stmt], *, skip_private: bool = False) -> dict[str, list[ast.FunctionDef]]:
+    grouped: dict[str, list[ast.FunctionDef]] = {}
+    for item in stmts:
+        if isinstance(item, ast.FunctionDef) and not (skip_private and item.name.startswith("_")):
+            grouped.setdefault(item.name, []).append(item)
+    return grouped
+
+
 def _check_core_ffi_class(cname: str, rt_cls: type[object], st_cls: ast.ClassDef, issues: list[str]) -> None:
-    st_defs = {item.name: item for item in st_cls.body if isinstance(item, ast.FunctionDef)}
-    st_init = st_defs.get("__init__")
+    st_defs = _group_stub_defs(st_cls.body)
+    st_inits = st_defs.get("__init__", [])
     rt_init = _runtime_params(rt_cls)
     has_rt_ctor = "__new__" in rt_cls.__dict__ or "__init__" in rt_cls.__dict__
-    if st_init is not None:
-        if not has_rt_ctor and not issubclass(rt_cls, BaseException):
-            issues.append(f"{cname}.__init__: stub declares constructor, but runtime class is not constructible")
-        elif rt_init != (st_p := _stub_params(st_init, strip_first="self")):
-            issues.append(f"{cname}.__init__: runtime={rt_init} != stub={st_p}")
+    if st_inits and not has_rt_ctor and not issubclass(rt_cls, BaseException):
+        issues.append(f"{cname}.__init__: stub declares constructor, but runtime class is not constructible")
+    elif st_inits:
+        for st_init in st_inits:
+            if rt_init != (st_p := _stub_params(st_init, strip_first="self")):
+                issues.append(f"{cname}.__init__: runtime={rt_init} != stub={st_p}")
     elif has_rt_ctor and not issubclass(rt_cls, BaseException):
         issues.append(f"{cname}.__init__: runtime constructor params {rt_init} missing from stub")
 
     for dunder in sorted(k for k in st_defs if k.startswith("__") and k != "__init__"):
         if not hasattr(rt_cls, dunder):
             issues.append(f"{cname}.{dunder}: declared in stub but missing at runtime")
-        elif (rt_p := _runtime_params(getattr(rt_cls, dunder), strip_first="self")) != (
-            st_p := _stub_params(st_defs[dunder], strip_first="self")
-        ):
-            issues.append(f"{cname}.{dunder}: runtime={rt_p} != stub={st_p}")
+            continue
+        rt_p = _runtime_params(getattr(rt_cls, dunder), strip_first="self")
+        for st_fn in st_defs[dunder]:
+            if rt_p != (st_p := _stub_params(st_fn, strip_first="self")):
+                issues.append(f"{cname}.{dunder}: runtime={rt_p} != stub={st_p}")
 
     st_members = {k: v for k, v in st_defs.items() if not k.startswith("_")}
     rt_members = {k: v for k, v in rt_cls.__dict__.items() if not k.startswith("_")}
@@ -876,9 +888,9 @@ def _check_core_ffi_class(cname: str, rt_cls: type[object], st_cls: ast.ClassDef
             f"{cname} members mismatch: missing_in_stub={sorted(set(rt_members) - set(st_members))}, "
             f"extra_in_stub={sorted(set(st_members) - set(rt_members))}"
         )
-
     for mname in sorted(set(rt_members) & set(st_members)):
-        _check_core_ffi_member(cname, mname, rt_cls, rt_members[mname], st_members[mname], issues)
+        for st_fn in st_members[mname]:
+            _check_core_ffi_member(cname, mname, rt_cls, rt_members[mname], st_fn, issues)
 
 
 def _stub_top_level_consts(tree: ast.Module) -> set[str]:
@@ -895,7 +907,7 @@ def _check_core_ffi_stub(core_mod: object, stub_source: str) -> list[str]:
     """Compare runtime PyO3 extension module attributes/signatures against `_core.pyi` AST."""
     tree = ast.parse(stub_source, filename="_core.pyi")
     stub_classes = {s.name: s for s in tree.body if isinstance(s, ast.ClassDef) and not s.name.startswith("_")}
-    stub_funcs = {s.name: s for s in tree.body if isinstance(s, ast.FunctionDef) and not s.name.startswith("_")}
+    stub_funcs = _group_stub_defs(tree.body, skip_private=True)
     stub_consts = _stub_top_level_consts(tree)
 
     rt_classes: dict[str, type[object]] = {}
@@ -913,27 +925,22 @@ def _check_core_ffi_stub(core_mod: object, stub_source: str) -> list[str]:
             rt_consts.add(name)
 
     issues: list[str] = []
-    if set(rt_classes) != set(stub_classes):
-        issues.append(
-            f"top-level classes mismatch: missing_in_stub={sorted(set(rt_classes) - set(stub_classes))}, "
-            f"extra_in_stub={sorted(set(stub_classes) - set(rt_classes))}"
-        )
-    if set(rt_funcs) != set(stub_funcs):
-        issues.append(
-            f"top-level functions mismatch: missing_in_stub={sorted(set(rt_funcs) - set(stub_funcs))}, "
-            f"extra_in_stub={sorted(set(stub_funcs) - set(rt_funcs))}"
-        )
-    if rt_consts != stub_consts:
-        issues.append(
-            f"top-level constants mismatch: missing_in_stub={sorted(rt_consts - stub_consts)}, "
-            f"extra_in_stub={sorted(stub_consts - rt_consts)}"
-        )
+    for kind, rt_set, st_set in (
+        ("classes", set(rt_classes), set(stub_classes)),
+        ("functions", set(rt_funcs), set(stub_funcs)),
+        ("constants", rt_consts, stub_consts),
+    ):
+        if rt_set != st_set:
+            issues.append(
+                f"top-level {kind} mismatch: missing_in_stub={sorted(rt_set - st_set)}, "
+                f"extra_in_stub={sorted(st_set - rt_set)}"
+            )
 
     for fname in sorted(set(rt_funcs) & set(stub_funcs)):
         rt_p = _runtime_params(rt_funcs[fname])
-        st_p = _stub_params(stub_funcs[fname])
-        if rt_p != st_p:
-            issues.append(f"function {fname}: runtime={rt_p} != stub={st_p}")
+        for st_fn in stub_funcs[fname]:
+            if rt_p != (st_p := _stub_params(st_fn)):
+                issues.append(f"function {fname}: runtime={rt_p} != stub={st_p}")
 
     for cname in sorted(set(rt_classes) & set(stub_classes)):
         _check_core_ffi_class(cname, rt_classes[cname], stub_classes[cname], issues)
@@ -993,6 +1000,23 @@ def test_core_ffi_matches_pyi_stub() -> None:
     assert any("Widget.run" in e for e in drift), drift
     assert any("extra_in_stub=['ghost']" in e for e in drift), drift
     assert any("Opaque.__init__: stub declares constructor" in e for e in drift), drift
+
+    # Earlier @overload stubs must be checked too (not overwritten by the final @overload).
+    overload_mod = types.SimpleNamespace(
+        Service=type("Service", (), {"call": lambda self, x, flag=False: None}),
+    )
+    bad_first_overload = textwrap.dedent(
+        """
+        from typing import Literal, overload
+        class Service:
+            @overload
+            def call(self, wrong_name: int, flag: Literal[False] = False) -> int: ...
+            @overload
+            def call(self, x: int, flag: bool = ...) -> int | None: ...
+        """
+    )
+    ov_drift = _check_core_ffi_stub(overload_mod, bad_first_overload)
+    assert any("Service.call" in e and "wrong_name" in e for e in ov_drift), ov_drift
     assert any("ZeroCtor.__init__: runtime constructor params" in e for e in drift), drift
 
     stub_path = PKG_DIR / "_core.pyi"
@@ -1436,11 +1460,22 @@ _FORBIDDEN_DUNDERS = frozenset({"__del__", "__setattr__", "__delattr__", "__geta
 _FORBIDDEN_DYNAMIC_ATTR_CALLS = frozenset({"setattr", "delattr"})
 _ALLOWED_MODULE_CALLS = frozenset({"frozenset", "tuple", "MappingProxyType"})
 _MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
+_FORBIDDEN_NOQA_CODES = frozenset({"TID251", "ANN401", "B009", "PLW0602", "PLW0603"})
+
+_TYPE_IGNORE_RE = re.compile(r"\b(?:type|pyright)\s*:\s*ignore\b", re.IGNORECASE)
+_FILE_NOQA_RE = re.compile(r"\b(?:ruff|flake8)\s*:\s*noqa\b", re.IGNORECASE)
+_NOQA_PRESENT_RE = re.compile(r"\bnoqa\b", re.IGNORECASE)
+_STRICT_NOQA_RE = re.compile(
+    r"^noqa\s*:\s*([A-Za-z]+[0-9]*(?:\s*,\s*[A-Za-z]+[0-9]*)*)(?:\s+-\s+.*)?$",
+    re.IGNORECASE,
+)
 
 _RAII_HINT = "use Rust RAII guards in src/guards.rs for unclosed teardown"
 _ATTR_HOOK_HINT = "use explicit fields/methods; dynamic attribute hooks are banned"
 _CTYPES_HINT = "raw-pointer operations belong in Rust FFI (src/*.rs); ctypes is banned in src/piper_loader/"
 _MODULE_STATE_HINT = "keep mutable state instance-owned; wrap constants in MappingProxyType/frozenset/tuple"
+_TYPE_IGNORE_HINT = "fix the type error directly; type: ignore and pyright: ignore are banned in src/piper_loader/"
+_NOQA_HINT = "do not silence architectural lint rules via noqa in src/piper_loader/"
 
 
 def _fmt_guardrail(rel: str, lineno: int, msg: str, hint: str) -> str:
@@ -1484,11 +1519,62 @@ def _check_module_level_state(rel: str, tree: ast.Module, violations: list[str])
             )
 
 
+def _check_comment_guardrails(rel: str, source: str, violations: list[str]) -> None:
+    lines = source.splitlines()
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type != tokenize.COMMENT:
+            continue
+        lineno = token.start[0]
+        comment = token.string[1:]
+        if _TYPE_IGNORE_RE.search(comment):
+            violations.append(
+                _fmt_guardrail(
+                    rel, lineno, f"forbidden type-ignore comment {token.string.strip()!r}", _TYPE_IGNORE_HINT
+                )
+            )
+        if _FILE_NOQA_RE.search(comment):
+            violations.append(
+                _fmt_guardrail(rel, lineno, f"forbidden file-level noqa {token.string.strip()!r}", _NOQA_HINT)
+            )
+            continue
+        if (present := _NOQA_PRESENT_RE.search(comment)) is None:
+            continue
+        tail = comment[present.start() :].strip()
+        strict = _STRICT_NOQA_RE.match(tail)
+        if strict is None or _NOQA_PRESENT_RE.search(tail[4:]):
+            violations.append(
+                _fmt_guardrail(
+                    rel,
+                    lineno,
+                    f"forbidden blanket or malformed # noqa comment {token.string.strip()!r}",
+                    _NOQA_HINT,
+                )
+            )
+            continue
+        codes = [code.strip().upper() for code in strict.group(1).split(",") if code.strip()]
+        code_prefix = lines[lineno - 1][: token.start[1]] if 1 <= lineno <= len(lines) else ""
+        for code in codes:
+            if any(fc == code or fc.startswith(code) for fc in _FORBIDDEN_NOQA_CODES):
+                violations.append(
+                    _fmt_guardrail(rel, lineno, f"forbidden architectural # noqa suppression {code!r}", _NOQA_HINT)
+                )
+            elif code in ("BLE", "BLE001") and "except BaseException" not in code_prefix:
+                violations.append(
+                    _fmt_guardrail(
+                        rel,
+                        lineno,
+                        "BLE001 noqa is only permitted on `except BaseException` cleanup handlers",
+                        _NOQA_HINT,
+                    )
+                )
+
+
 def _check_piper_structural_guardrails(rel: str, source: str) -> list[str]:
-    """Check Piper-specific structural invariants not covered by Ruff (RAII, zero-ctypes, module state)."""
+    """Check Piper-specific structural invariants not covered by Ruff (RAII, zero-ctypes, module state, comments)."""
     violations: list[str] = []
     tree = ast.parse(source, filename=rel)
     _check_module_level_state(rel, tree, violations)
+    _check_comment_guardrails(rel, source, violations)
     for node in ast.walk(tree):
         if (
             (isinstance(node, ast.Import) and any(a.name.split(".", 1)[0] == "ctypes" for a in node.names))
@@ -1524,6 +1610,12 @@ def test_src_piper_structural_guardrails() -> None:
         "    @cached_property\n"
         "    def doubled(self) -> int:\n"
         "        return self.x * 2\n"
+        "def cleanup(fn: object) -> None:  # noqa: PLR0913 - allowed non-architectural code\n"
+        "    _doc = '# type: ignore[assignment] # noqa: TID251'\n"
+        "    try:\n"
+        "        assert _doc\n"
+        "    except BaseException:  # noqa: BLE001 - intentional cleanup\n"
+        "        pass\n"
     )
     assert _check_piper_structural_guardrails("<clean>", clean_sample) == []
 
@@ -1540,6 +1632,26 @@ def test_src_piper_structural_guardrails() -> None:
         ("_BAD_LIST = []\n", "MappingProxyType"),
         ("_BAD_DICT = {}\n", "MappingProxyType"),
         ("import itertools\n_BAD_CNT = itertools.count(1)\n", "MappingProxyType"),
+        ("x = 1  # type: ignore\n", "type: ignore"),
+        ("x = 1  # type: ignore[assignment]\n", "type: ignore"),
+        ("x = 1  # pyright: ignore[reportAssignmentType]\n", "type: ignore"),
+        ("x = 1  # noqa\n", "architectural lint rules"),
+        ("# ruff: noqa\nx = 1\n", "architectural lint rules"),
+        ("# ruff: noqa: TID251\nx = 1\n", "architectural lint rules"),
+        ("from typing import Any  # noqa: TID251\n", "architectural lint rules"),
+        ("from typing import Any  # noqa: F401 TID251\n", "architectural lint rules"),
+        ("from typing import Any  # noqa: F401; TID251\n", "architectural lint rules"),
+        ("from typing import Any  # noqa: F401 - note # noqa: TID251\n", "architectural lint rules"),
+        ("from typing import Any  # noqa: TID\n", "architectural lint rules"),
+        ("def f(x: object) -> None:  # noqa: ANN401\n    pass\n", "architectural lint rules"),
+        ("x = getattr(object, 'a')  # noqa: B009\n", "architectural lint rules"),
+        ("def f() -> None:\n    global G  # noqa: PLW0602\n", "architectural lint rules"),
+        ("def f() -> None:\n    global G  # noqa: PLW0603\n", "architectural lint rules"),
+        ("try:\n    pass\nexcept Exception:  # noqa: BLE001\n    pass\n", "architectural lint rules"),
+        (
+            "try:\n    pass\nexcept Exception:  # except BaseException  # noqa: BLE001\n    pass\n",
+            "architectural lint rules",
+        ),
     ]
     for sample, expected_hint in bad_samples:
         found = _check_piper_structural_guardrails("<bad>", sample)

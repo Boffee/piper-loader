@@ -543,3 +543,23 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
             assert rec_r is not None
             torch.testing.assert_close(rec_r.cpu(), expected_rec, atol=1e-2, rtol=1e-2)
         assert group.read_poisoned_ranks() == ()
+
+
+def test_collective_group_validates_runtime_and_flush_stream_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#60 [P2].2: Reject non-GpuRuntime in __init__ and bool/non-int stream in flush_stream."""
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
+    with pytest.raises(TypeError, match="GpuRuntime"):
+        CollectiveGroup(["cuda:0", "cuda:1"], runtime="not_a_runtime")  # type: ignore[arg-type]
+
+    rt = GpuRuntime.create_fake()
+    with FakeTensorMode():
+        group = CollectiveGroup(["cuda:0", "cuda:1"], transport="host_mapped", runtime=rt)
+        try:
+            with pytest.raises(TypeError, match="stream must be an int"):
+                group.flush_stream(0, stream=True)  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="stream must be an int"):
+                group.flush_stream(0, stream="0")  # type: ignore[arg-type]
+        finally:
+            group.close()

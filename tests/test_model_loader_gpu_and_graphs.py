@@ -1032,3 +1032,124 @@ def test_live_gpu_strided_prefetch_and_immediate_capture(
             _capture_and_assert_graph(device, _run_forward, expected.to(device))
     finally:
         loader.close()
+
+
+@GPU
+def test_live_gpu_hybrid_capture_prefix_guards_and_error_join(tmp_path: Path) -> None:
+    """#61 [P0].1, [P0].3, [P1].2: Live CUDA/HIP Graph prefix scope, capture guards, and error join."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(9201)
+
+    class _HybridNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prefix = nn.ModuleList([nn.Linear(64, 64, bias=False)])
+            self.tail = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(2)])
+            self.requires_grad_(False)
+
+    ref = _HybridNet().to(dtype=torch.bfloat16)
+    ckpt = tmp_path / "hybrid_gpu.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    with torch.device("meta"):
+        shell = _HybridNet().to(dtype=torch.bfloat16)
+    loader = ModelLoader(
+        shell, idx, store=host, device=device,
+        offload_blocks=(*shell.prefix, *shell.tail), num_block_buffers=1,
+    )
+    loader.load(max_vram_bytes=2 * 64 * 64 * 2)
+    assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
+    x = torch.randn((4, 64), dtype=torch.bfloat16, device=device)
+    ref_gpu = ref.to(device)
+    expected = ref_gpu.tail[1](ref_gpu.tail[0](ref_gpu.prefix[0](x)))
+    try:
+        def _forward_all() -> torch.Tensor:
+            h = x
+            for blk in stream_blocks(shell.prefix, loader):
+                h = blk(h)
+            for blk in stream_blocks(shell.tail, loader):
+                h = blk(h)
+            return h
+
+        _capture_and_assert_graph(device, _forward_all, expected)
+        with use_block(shell.tail[0], loader):
+            _ = shell.tail[0](x)
+        torch.cuda.synchronize(device)
+        _capture_and_assert_graph(device, _forward_all, expected)
+
+        g_err = torch.cuda.CUDAGraph()
+        with torch.cuda.device(device), torch.cuda.graph(g_err, stream=torch.cuda.Stream(device=device)):
+            for op in (
+                lambda: loader.load(max_vram_bytes=None),
+                lambda: loader.set_adapters([]),
+                loader.unload,
+                loader.close,
+            ):
+                with pytest.raises(RuntimeError, match="during CUDA/HIP Graph capture"):
+                    op()
+        torch.cuda.synchronize(device)
+        assert loader.is_loaded and not loader.is_closed
+        torch.testing.assert_close(_forward_all(), expected, atol=1e-2, rtol=1e-2)
+
+        bad_delta = Adapter({"tail.0.weight": torch.randn(1, 64, 64, dtype=torch.bfloat16)})
+        loader.set_adapters([bad_delta], [1.0])
+        g_bad = torch.cuda.CUDAGraph()
+        with pytest.raises(ValueError, match="would expand target shape"):
+            with torch.cuda.device(device), torch.cuda.graph(g_bad, stream=torch.cuda.Stream(device=device)):
+                with use_block(shell.tail[0], loader):
+                    _ = shell.tail[0](x)
+        torch.cuda.synchronize(device)
+    finally:
+        loader.close()
+
+
+@GPU
+def test_live_gpu_meta_adapter_synthesized_keep_alive_shared_graph_pool() -> None:
+    """#61 [P0].2: Live CUDAGraph retains synthesized `{key: None}` LoRA weights across eager + shared pool."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(9202)
+    host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+    x = torch.randn((4, 64), dtype=torch.bfloat16, device=device)
+    with torch.device("meta"):
+        meta_shell = nn.Module()
+        meta_shell.blocks = nn.ModuleList([nn.Linear(64, 64, bias=False) for _ in range(3)]).to(dtype=torch.bfloat16)
+    lora_a = torch.randn(4, 64, dtype=torch.bfloat16) * 0.2
+    lora_b = torch.randn(64, 4, dtype=torch.bfloat16) * 0.2
+    ad_meta = Adapter({"blocks.2.lora_A.weight": lora_a, "blocks.2.lora_B.weight": lora_b})
+    w0, w1 = torch.randn(64, 64, dtype=torch.bfloat16), torch.randn(64, 64, dtype=torch.bfloat16)
+    meta_loader = ModelLoader(
+        meta_shell,
+        {"blocks.0.weight": w0, "blocks.1.weight": w1, "blocks.2.weight": None},
+        store=host,
+        device=device,
+        offload_blocks=(meta_shell.blocks,),
+        num_block_buffers=1,
+    )
+    meta_loader.load(max_vram_bytes=meta_loader.min_vram_bytes)
+    assert meta_loader.num_resident_blocks == 0 and meta_loader.num_streamed_blocks == 3
+    meta_loader.set_adapters([ad_meta], [1.0])
+    try:
+        h_ref = torch.nn.functional.linear(torch.nn.functional.linear(x, w0.to(device)), w1.to(device))
+        expected_meta = torch.nn.functional.linear(h_ref, (lora_b @ lora_a).to(device))
+        g1 = torch.cuda.CUDAGraph()
+        with torch.cuda.device(device), torch.cuda.graph(g1, stream=torch.cuda.Stream(device=device)):
+            h = x
+            for blk in stream_blocks(meta_shell.blocks, meta_loader):
+                h = blk(h)
+            out1 = h
+        torch.cuda.synchronize(device)
+        for blk in stream_blocks(meta_shell.blocks, meta_loader):
+            _ = blk(x)
+        torch.cuda.synchronize(device)
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.device(device), torch.cuda.graph(g2, pool=g1.pool(), stream=torch.cuda.Stream(device=device)):
+            _ = torch.ones((64, 64), dtype=torch.bfloat16, device=device) * 7.0
+        torch.cuda.synchronize(device)
+        g2.replay()
+        g1.replay()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out1, expected_meta, atol=1e-2, rtol=1e-2)
+    finally:
+        meta_loader.close()

@@ -85,10 +85,10 @@ flowchart TD
 
 | Layer | Tier | Component | Path | Owns | Allowed deps |
 |---|---|---|---|---|---|
-| `python_api` | 2 | `py_collectives` | `src/piper_loader/collectives.py` | Single-process multi-GPU CollectiveGroup P2P/host_mapped mailbox manager | `ffi_core`, `py_host_store`, `py_staging` |
+| `python_api` | 2 | `py_collectives` | `src/piper_loader/collectives.py` | Single-process multi-GPU CollectiveGroup P2P/host_mapped mailbox manager | `ffi_core`, `py_host_store`, `py_packing`, `py_staging` |
 | `python_api` | 2 | `py_init` | `src/piper_loader/__init__.py` | Public package surface re-exporting all top-level classes, functions, and type aliases | `ffi_core`, `py_adapters`, `py_checkpoint`, `py_collectives`, `py_host_store`, `py_model_loader`, `py_state_cache` |
 | `python_api` | 2 | `py_model_loader` | `src/piper_loader/model_loader.py`, `src/piper_loader/_model_binding.py` | Unified ModelLoader orchestrating resident weights, blocks, slices, tables, and adapters | `py_adapters`, `py_blocks`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_slices`, `py_staging`, `py_tables` |
-| `python_api` | 2 | `py_state_cache` | `src/piper_loader/state_cache.py` | Exclusive read/write StateCache over GPU VRAM and owned pinned/pageable host slabs | `ffi_core`, `py_host_store`, `py_packing`, `py_staging` |
+| `python_api` | 2 | `py_state_cache` | `src/piper_loader/state_cache.py` | Exclusive read/write StateCache over GPU VRAM and owned pinned/pageable host chunks | `ffi_core`, `py_host_store`, `py_packing`, `py_staging` |
 | `python_engines` | 2 | `py_adapters` | `src/piper_loader/adapters.py` | Declarative Adapter record, path strength resolution, planning, and GPU merge engine | `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_engines` | 2 | `py_blocks` | `src/piper_loader/_block_stream.py`, `src/piper_loader/_blocks.py` | Resident and whole-block GPU streaming engine with prefetch and graph capture | `py_adapters`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_engines` | 2 | `py_quantized` | `src/piper_loader/_quantized.py` | Format-agnostic piper-kernels QuantizedWeight storage registration and transcode bridge | `py_checkpoint`, `py_host_store`, `py_staging` |

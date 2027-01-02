@@ -419,6 +419,12 @@ class QuantizedWeightSpec:
         return (tuple(int(dim) for dim in shell.shape), shell.dtype)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.storage, Mapping):
+            raise TypeError(f"storage must be a Mapping; got {type(self.storage).__name__}.")
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError(f"metadata must be a Mapping; got {type(self.metadata).__name__}.")
+        self.__dict__["storage"] = MappingProxyType(dict(self.storage))
+        self.__dict__["metadata"] = MappingProxyType(dict(self.metadata))
         # Single-boundary zero-I/O structural validation & logical metadata caching on `meta`.
         _ = self._logical_meta
 
@@ -781,12 +787,20 @@ def _merge_checkpoint_values(
         )
 
     with torch.inference_mode(False):
+        dense_values = [value for value in values if isinstance(value, (FileTensor, torch.Tensor))]
+        has_file = any(isinstance(value, FileTensor) for value in dense_values)
+        if has_file:
+            meta_shells = [torch.empty(tuple(value.shape), dtype=value.dtype, device="meta") for value in dense_values]
+            _ = (
+                torch.stack(meta_shells, dim=normalized_dim)
+                if stack
+                else torch.cat(meta_shells, dim=normalized_dim)
+            )
         tensors = [
             value.read_cpu() if isinstance(value, FileTensor) else value
-            for value in values
-            if isinstance(value, (FileTensor, torch.Tensor))
+            for value in dense_values
         ]
-        if any(isinstance(value, FileTensor) for value in values):
+        if has_file:
             tensors = [tensor.detach().to("cpu").contiguous() for tensor in tensors]
         return torch.stack(tensors, dim=normalized_dim) if stack else torch.cat(tensors, dim=normalized_dim)
 

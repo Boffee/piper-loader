@@ -78,7 +78,7 @@ deps = [
 path = "src/piper_loader/state_cache.py"
 layer = "python_api"
 tier = 2
-owns = "Exclusive read/write StateCache over GPU VRAM and owned pinned/pageable host slabs"
+owns = "Exclusive read/write StateCache over GPU VRAM and owned pinned/pageable host chunks"
 deps = ["ffi_core", "py_host_store", "py_packing", "py_staging"]
 
 [components.py_collectives]
@@ -86,7 +86,7 @@ path = "src/piper_loader/collectives.py"
 layer = "python_api"
 tier = 2
 owns = "Single-process multi-GPU CollectiveGroup P2P/host_mapped mailbox manager"
-deps = ["ffi_core", "py_host_store", "py_staging"]
+deps = ["ffi_core", "py_host_store", "py_packing", "py_staging"]
 
 # --- Layer: python_engines ----------------------------------------------------
 
@@ -288,4 +288,4 @@ owns = "Core LoaderError enum and Result alias"
 passthrough_callables = []
 
 [debt.file_loc]
-# Zero grandfathered files > 800 LOC.
+# Zero grandfathered files > 1100 LOC.

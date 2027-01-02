@@ -228,6 +228,20 @@ class ParameterPlan:
     value: _PlannedValue | None = None
     updates: tuple[_PlannedLoRA | _PlannedDelta, ...] = ()
 
+    def collect_entry_ids(self, *, include_value: bool = True) -> list[int]:
+        ids: list[int] = []
+        if include_value and self.value is not None:
+            if self.value.entry_id is not None:
+                ids.append(self.value.entry_id)
+            if self.value.quantized is not None:
+                ids.extend(self.value.quantized.field_entry_ids)
+        for update in self.updates:
+            if isinstance(update, _PlannedLoRA):
+                ids.extend((update.a_entry_id, update.b_entry_id))
+            else:
+                ids.append(update.entry_id)
+        return ids
+
 
 @dataclass(frozen=True)
 class StagedParameterPlan:
@@ -253,21 +267,12 @@ class AdapterPlan:
 
     def collect_entry_ids(self, parameter_names: Iterable[str] | None = None) -> list[int]:
         names = self.per_parameter.keys() if parameter_names is None else parameter_names
-        ids: list[int] = []
-        for name in names:
-            if (plan := self.per_parameter.get(name)) is None:
-                continue
-            if plan.value is not None:
-                if plan.value.entry_id is not None:
-                    ids.append(plan.value.entry_id)
-                if plan.value.quantized is not None:
-                    ids.extend(plan.value.quantized.field_entry_ids)
-            for update in plan.updates:
-                if isinstance(update, _PlannedLoRA):
-                    ids.extend((update.a_entry_id, update.b_entry_id))
-                else:
-                    ids.append(update.entry_id)
-        return ids
+        return [
+            entry_id
+            for name in names
+            if (plan := self.per_parameter.get(name)) is not None
+            for entry_id in plan.collect_entry_ids()
+        ]
 
 
 def _register_parameter_plan(

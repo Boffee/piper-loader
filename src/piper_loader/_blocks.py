@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -14,15 +15,14 @@ from ._block_stream import (
     BlockSpec,
     BlockStreamPool,
     BoundWeight,
-    allocate_base_weight,
     build_placeholder_meta,
-    collect_block_entry_ids,
-    compute_block_streaming_vram_bytes,
+    compute_block_buffer_bytes,
     restore_block_meta,
     unwrap_module,
 )
 from ._packing import ParameterTarget, run_best_effort, set_targets
 from ._quantized import (
+    allocate_quantized_buffers,
     build_meta_active_for_spec,
     build_quantized_metadata_key,
     compute_tensor_storage_bytes,
@@ -162,6 +162,30 @@ def bind_weight(
     )
 
 
+def _allocate_base_weight(
+    weight: BoundWeight, device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    if weight.quantized is not None:
+        raw_map, active = allocate_quantized_buffers(weight.quantized, device)
+        return tuple(raw_map[name] for name in weight.quantized.field_names), active
+    if weight.is_meta:
+        return (), torch.empty(weight.shape, dtype=weight.dtype, device="meta")
+    buffer = torch.empty(weight.shape, dtype=weight.dtype, device=device)
+    return (buffer,), buffer
+
+
+def _compute_block_streaming_vram_bytes(weights: Sequence[BoundWeight]) -> int:
+    extra_active_bytes = 0
+    for weight in weights:
+        if weight.quantized is not None:
+            raw_bytes = sum(
+                math.prod(shape) * dtype.itemsize
+                for shape, dtype in zip(weight.quantized.field_shapes, weight.quantized.field_dtypes, strict=True)
+            )
+            extra_active_bytes += max(0, weight.vram_bytes - raw_bytes)
+    return compute_block_buffer_bytes(weights) + extra_active_bytes
+
+
 def _build_block(block_id: int, module: nn.Module, weights: Sequence[BoundWeight]) -> BlockSpec:
     return BlockSpec(
         block_id=block_id,
@@ -170,7 +194,7 @@ def _build_block(block_id: int, module: nn.Module, weights: Sequence[BoundWeight
         weights=tuple(weights),
         flat_entry_ids=tuple(eid for w in weights for eid in w.entry_ids),
         vram_bytes=sum(w.vram_bytes for w in weights),
-        streaming_vram_bytes=compute_block_streaming_vram_bytes(weights),
+        streaming_vram_bytes=_compute_block_streaming_vram_bytes(weights),
     )
 
 
@@ -405,7 +429,7 @@ class BlockLoader:
                 else torch.empty((), dtype=weight.dtype, device="meta")
             )
             return _ResidentSlot(weight, (), None, active)
-        raws, active = allocate_base_weight(weight, self.device)
+        raws, active = _allocate_base_weight(weight, self.device)
         return _ResidentSlot(weight, raws, active, active)
 
     def _load_resident_blocks(
@@ -453,6 +477,8 @@ class BlockLoader:
                     validate_cpu_fields_if_required(self.store, weight.quantized)
 
     def load(self, num_resident: int, *, plan: AdapterPlan) -> None:
+        if self._state is not None or self._guard.has_pending_tickets():
+            self.unload()
         overflow = self._offload_blocks[num_resident:]
         to_load = ([self._resident_block] if self._resident_block is not None else []) + list(
             self._offload_blocks[:num_resident]
@@ -511,12 +537,10 @@ class BlockLoader:
             entry_ids.extend(block.flat_entry_ids)
         return entry_ids
 
-    def collect_offloaded_entry_groups(self, plan: AdapterPlan) -> list[list[int]]:
+    def collect_offloaded_entry_groups(self) -> list[list[int]]:
         """Return per-block active entry ID groups for streamed overflow blocks."""
         pool = self.stream_pool
-        if pool is None:
-            return []
-        return [ids for b in pool.overflow_blocks if (ids := collect_block_entry_ids(b, plan))]
+        return [] if pool is None else pool.collect_offloaded_entry_groups()
 
     def unload(self) -> None:
         state = self._state
@@ -525,7 +549,28 @@ class BlockLoader:
                 self._drain_streams()
             return
 
+        quiesced = True
+
+        def _close_mailbox() -> None:
+            nonlocal quiesced
+            assert state.stream_pool is not None
+            try:
+                state.stream_pool.close_mailbox()
+            except BaseException:
+                quiesced = False
+                raise
+
+        def _drain() -> None:
+            nonlocal quiesced
+            try:
+                self._drain_streams()
+            except BaseException:
+                quiesced = False
+                raise
+
         def _clear_state() -> None:
+            if not quiesced:
+                return
             self._state = None
             if self._resident_block is not None:
                 restore_block_meta(self._resident_block)
@@ -534,9 +579,9 @@ class BlockLoader:
             if self.device.type != "meta":
                 self.store._cool_entries(self.collect_all_entry_ids())
 
-        steps: list[Callable[[], object]] = [self._drain_streams, _clear_state]
+        steps: list[Callable[[], object]] = [_drain, _clear_state]
         if state.stream_pool is not None:
-            steps.insert(0, state.stream_pool.close_mailbox)
+            steps.insert(0, _close_mailbox)
         run_best_effort(steps)
 
     def close(self) -> None:
@@ -573,7 +618,7 @@ class BlockLoader:
                     placeholder = build_placeholder_meta(weight)
                     slot.active = placeholder
                     set_targets(weight.targets, placeholder)
-                    slot.raw_buffers, slot.base_active = allocate_base_weight(weight, self.device)
+                    slot.raw_buffers, slot.base_active = _allocate_base_weight(weight, self.device)
                     slot.active = slot.base_active
                 elif is_meta:
                     slot.active = slot.base_active
@@ -589,6 +634,8 @@ class BlockLoader:
         if not loaded or state is None:
             if state is not None:
                 state.dirty_parameters.clear()
+            if self._guard.has_pending_tickets():
+                self._guard.drain_tickets()
             return
         pool = state.stream_pool
         previous_plan = None if pool is None else pool.active_plan

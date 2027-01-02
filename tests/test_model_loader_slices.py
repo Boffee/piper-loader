@@ -2413,3 +2413,69 @@ def test_gpu_prefetch_slices_odd_scratch_wave0_copy_stream(tmp_path: Path) -> No
                 _run_prefetched_moe(x, shell.layers[0].experts, loader, ids, weights, intervening_w=w_attn),
                 expected, rtol=2e-2, atol=2e-2,
             )
+
+
+def test_slice_loader_view_cache_small_slice_mailbox_scaling_and_unload_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#61 [P1].5, #60 [P1].3, #61 [P0].3: O(1) view cache, >256 mailbox scaling, and safe unload retention."""
+    import piper_loader._slices as slices_mod
+
+    _, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
+
+    # 1. [P1].5: All-VRAM multi-layer SliceLoader caches views_by_span at load() time (0 build_weight_views calls).
+    ref = _HybridMoeModel(n_layers=2, num_experts=4, hidden=16, inter=16, vocab=8, dtype=torch.float32)
+    sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    with torch.device("meta"):
+        shell = _HybridMoeModel(n_layers=2, num_experts=4, hidden=16, inter=16, vocab=8, dtype=torch.float32)
+    with ModelLoader(
+        shell, sd, store=host, device="cpu", offload_slices=[layer.experts for layer in shell.layers]
+    ) as loader:
+        loader.load()
+        sl = loader._bound.slice_loaders[0]
+        span0 = loader._bound.slices_by_module_id[id(shell.layers[0].experts)].span
+        span1 = loader._bound.slices_by_module_id[id(shell.layers[1].experts)].span
+        calls = 0
+        orig_build = slices_mod.build_weight_views
+
+        def _spy_build(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            return orig_build(*args, **kwargs)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(slices_mod, "build_weight_views", _spy_build)
+            v0a = sl.get_views(span0)
+            v0b = sl.get_views(span0)
+            v1a = sl.get_views(span1)
+        assert calls == 0 and v0a is v0b and v0a is not v1a
+
+        # 2. [P0].3: SliceLoader.unload() keeps self._state if stream sync fails.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                sl,
+                "_synchronize_cuda_streams",
+                lambda _st: (_ for _ in ()).throw(RuntimeError("injected slice sync fail")),
+            )
+            with pytest.raises(RuntimeError, match="injected slice sync fail"):
+                sl.unload()
+            assert sl._state is not None
+        sl.unload()
+        assert sl._state is None
+
+    # 3. #60 [P1].3: Small-slice models with max_active > 256 scale MailboxHandle.max_entries above 256!
+    with torch.device("meta"):
+        big_moe = nn.Module()
+        big_moe.register_parameter("w", nn.Parameter(torch.empty((2048, 32, 16), dtype=torch.float32)))
+    with ModelLoader(
+        big_moe,
+        {"w": torch.zeros((2048, 32, 16), dtype=torch.float32)},
+        store=host,
+        device="meta",
+        offload_slices=(big_moe,),
+        max_active_slices=512,
+    ) as big_loader:
+        big_loader.load(max_vram_bytes=big_loader.min_vram_bytes)
+        sl_big = big_loader._bound.slice_loaders[0]
+        assert sl_big._state is not None and sl_big._state.offload is not None
+        assert sl_big._state.offload.mailbox.max_entries == 512

@@ -13,6 +13,7 @@ from piper_kernels.cache import SlotDirectory
 from torch import nn
 
 from ._packing import (
+    align_up,
     compute_allocated_device_bytes,
     enter_prefetch_scope,
     require_positive_int,
@@ -78,6 +79,7 @@ class _LoadedSlices:
     device_slabs: tuple[torch.Tensor, ...]  # (device_fixed, *device_payloads)
     device_offsets: tuple[torch.Tensor, ...]
     views: Mapping[str, torch.Tensor]
+    views_by_span: Mapping[SliceModuleSpan, Mapping[str, torch.Tensor]]
     offload: SliceOffloadRuntime | None
     vram_bytes: int
     initial_resident_slices: frozenset[int] = frozenset()
@@ -129,8 +131,13 @@ class SliceLoader:
                     payload_ids = [store._register(src) for src in validated_slice.payload_sources]
                     self._payload_entry_ids.append(payload_ids)
                     self._guard.track_entries(payload_ids)
+            min_entry_bytes = align_up(max(layout.record_stride_bytes, 64), 64) + sum(
+                align_up(max(min(s[t] for s in self._slice_payload_stride_bytes), 64), 64)
+                for t in range(layout.num_offset_tables)
+            )
             mailbox_control_bytes = 2 * compute_mailbox_vram_bytes(
-                compute_mailbox_max_entries(effective_max_active), 1 + layout.num_offset_tables
+                compute_mailbox_max_entries(effective_max_active, entry_bytes=min_entry_bytes, num_rings=2),
+                1 + layout.num_offset_tables,
             )
             self._budget = build_budget_config(
                 self.num_slices,
@@ -290,6 +297,40 @@ class SliceLoader:
             )
         return (device_fixed, *device_payloads), device_offsets, device_offsets_host, views
 
+    def _build_views_by_span(
+        self,
+        device_slabs: tuple[torch.Tensor, ...],
+        device_offsets: tuple[torch.Tensor, ...],
+        views: Mapping[str, torch.Tensor],
+        *,
+        is_offloaded: bool,
+    ) -> Mapping[SliceModuleSpan, Mapping[str, torch.Tensor]]:
+        result: dict[SliceModuleSpan, Mapping[str, torch.Tensor]] = {}
+        with torch.inference_mode(False):
+            for span, _ in self._module_targets:
+                if span in result:
+                    continue
+                if is_offloaded:
+                    base = views
+                else:
+                    start, end = span.slice_offset, span.slice_offset + span.num_slices
+                    base = (
+                        views
+                        if start == 0 and end == self.num_slices
+                        else build_weight_views(
+                            device_slabs[0][start:end],
+                            self.layout,
+                            payload_slabs=device_slabs[1:],
+                            slot_offsets=tuple(offset[start:end] for offset in device_offsets),
+                        )
+                    )
+                result[span] = (
+                    MappingProxyType({**base, **{alias: base[canonical] for alias, canonical in span.aliases}})
+                    if span.aliases
+                    else base
+                )
+        return MappingProxyType(result)
+
     def _load_all_vram(self) -> _LoadedSlices:
         payload_plans = [
             (tuple(offs[:-1]), offs[-1])
@@ -301,8 +342,14 @@ class SliceLoader:
         )
         all_ids = range(self.num_slices)
         self._populate_slots(device_slabs, device_offsets_host, all_ids, all_ids)
+        views_by_span = self._build_views_by_span(device_slabs, device_offsets, views, is_offloaded=False)
         return _LoadedSlices(
-            device_slabs, device_offsets, views, None, compute_allocated_device_bytes((*device_slabs, *device_offsets))
+            device_slabs,
+            device_offsets,
+            views,
+            views_by_span,
+            None,
+            compute_allocated_device_bytes((*device_slabs, *device_offsets)),
         )
 
     def _load_offloaded(
@@ -394,7 +441,10 @@ class SliceLoader:
             with contextlib.suppress(BaseException):
                 runtime.close()
             raise
-        return _LoadedSlices(device_slabs, device_offsets, views, runtime, vram, frozenset(resident_list))
+        views_by_span = self._build_views_by_span(device_slabs, device_offsets, views, is_offloaded=True)
+        return _LoadedSlices(
+            device_slabs, device_offsets, views, views_by_span, runtime, vram, frozenset(resident_list)
+        )
 
     def _install_views(self) -> None:
         with torch.inference_mode(False):
@@ -470,15 +520,36 @@ class SliceLoader:
         if state is None:
             return
 
+        quiesced = True
+
+        def _close_offload() -> None:
+            nonlocal quiesced
+            assert state.offload is not None
+            try:
+                state.offload.close()
+            except BaseException:
+                quiesced = False
+                raise
+
+        def _sync_streams() -> None:
+            nonlocal quiesced
+            try:
+                self._synchronize_cuda_streams(state)
+            except BaseException:
+                quiesced = False
+                raise
+
         def _reset_state() -> None:
+            if not quiesced:
+                return
             self._state = None
             self._restore_meta()
             if cool and not self._closed and self.device.type != "meta":
                 self.store._cool_entries(self.collect_all_entry_ids())
 
-        steps: list[Callable[[], object]] = [lambda: self._synchronize_cuda_streams(state), _reset_state]
+        steps: list[Callable[[], object]] = [_sync_streams, _reset_state]
         if state.offload is not None:
-            steps.insert(0, state.offload.close)
+            steps.insert(0, _close_offload)
         run_best_effort(steps)
 
     def close(self) -> None:
@@ -495,23 +566,7 @@ class SliceLoader:
         """Return zero-copy views for a module (`[span.num_slices, ...]` all-VRAM; `[total_slots, ...]` offloaded)."""
         state = self._state
         assert state is not None
-        if state.offload is not None:
-            base = state.views
-        else:
-            start, end = span.slice_offset, span.slice_offset + span.num_slices
-            base = (
-                state.views
-                if start == 0 and end == self.num_slices
-                else build_weight_views(
-                    state.device_slabs[0][start:end],
-                    self.layout,
-                    payload_slabs=state.device_slabs[1:],
-                    slot_offsets=tuple(offset[start:end] for offset in state.device_offsets),
-                )
-            )
-        if not span.aliases:
-            return base
-        return MappingProxyType({**base, **{alias: base[canonical] for alias, canonical in span.aliases}})
+        return state.views_by_span[span]
 
     @contextlib.contextmanager
     def _open_stream_scope(

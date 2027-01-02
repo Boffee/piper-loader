@@ -116,11 +116,6 @@ ignore = [
     "SIM117",
     "TID251",
 ]
-# Multi-step cleanup loops intentionally capture first_error across BaseException before re-raising.
-"src/piper_loader/_blocks.py" = ["BLE001"]
-"src/piper_loader/_packing.py" = ["BLE001"]
-"src/piper_loader/_staging.py" = ["BLE001"]
-"src/piper_loader/collectives.py" = ["BLE001"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "parents"

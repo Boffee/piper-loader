@@ -177,7 +177,7 @@ def test_file_tensor_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> 
     assert torch.equal(r_strided.read_cpu(), bf16[:, :10].reshape(8, 20))
     assert torch.equal(r_strided.narrow(0, 2, 3).read_cpu(), bf16[:, :10].reshape(8, 20)[2:5])
     with pytest.raises(ValueError, match="does not align"):
-        r_strided.narrow(1, 2, 6)
+        r_strided.narrow(1, 8, 6)
 
     # 3-D slicing on dim=1 and dim=2.
     s3_d1 = w3.narrow(1, 2, 3)
@@ -877,3 +877,31 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
                 "m.alpha": torch.tensor(float("nan"), dtype=torch.float32),
             }
         )
+
+
+def test_strided2d_single_run_subslice_and_cat_full_count_1(tmp_path: Path) -> None:
+    """#59 [P2].7: 1-run StridedSlotSpan on Strided2D and multi-segment cat where full_count == 1."""
+    if "capture_epochs" not in GpuRuntime.create_fake()._get_fake_stats():
+        pytest.skip("Requires review/fix-rust Rust Strided2D algebra fixes")
+    ckpt = tmp_path / "strided_single_run.safetensors"
+    w1 = torch.arange(8 * 16, dtype=torch.int16).reshape(8, 16)
+    w2 = (torch.arange(4 * 16, dtype=torch.int16) + 1000).reshape(4, 16)
+    save_file({"w1": w1, "w2": w2}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    # 1. 1-run interior sub-slice on Strided2D (num_runs == 1 column-slicing a Strided2D FileTensor).
+    n1 = idx["w1"].narrow(1, 2, 10)  # [8, 10] Strided2D
+    n2 = idx["w2"].narrow(1, 2, 10)  # [4, 10] Strided2D
+    one_run = FileTensor._from_raw(n1._raw.slice_strided_elements(1 * 10 + 3, 4, 10, 1, [1, 4]))
+    assert torch.equal(one_run.read_cpu(), w1[1:2, 5:9])
+
+    # 2. Multi-row-stride narrow on reshaped Strided2D (`stride_bytes.is_multiple_of(base_run_u64)`).
+    reshaped = n1.reshape(4, 20)
+    assert torch.equal(reshaped.narrow(1, 2, 6).read_cpu(), w1[:, 2:12].reshape(4, 20)[:, 2:8])
+
+    # 3. Multi-segment FileTensor.cat of two Strided2D tensors where full_count == 1 lands in segment 2
+    #    (e.g., rows [4..9): 4 runs in n1 [8, 10] and 1 run in n2 [4, 10]).
+    catted = FileTensor.cat([n1, n2], dim=0)  # [12, 10]
+    sliced = FileTensor._from_raw(catted._raw.slice_strided_elements(4 * 10 + 2, 5, 10, 5, [5, 5]))
+    expected = torch.cat([w1[:, 2:12], w2[:, 2:12]], dim=0)[4:9, 2:7]
+    assert torch.equal(sliced.read_cpu(), expected)

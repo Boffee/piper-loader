@@ -216,8 +216,10 @@ class TableLoader:
     @property
     def vram_bytes(self) -> int:
         state = self._state
-        if state is None or self.device.type == "meta":
+        if state is None:
             return 0
+        if self.device.type == "meta":
+            return self.min_vram_bytes
         shared_bytes = sum(int(v.nbytes) for shared in state.shared_device_by_table for v in shared.values())
         return (
             shared_bytes
@@ -302,19 +304,24 @@ class TableLoader:
             raise
         return mailbox, tags
 
+    def _sync_device(self) -> None:
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+        elif self.device.type == "cpu" and self.store.runtime.backend == "fake":
+            self.store.runtime.synchronize_device(0)
+
     def drain(self) -> None:
         state = self._state
         if self._closed or state is None:
             return
-        steps: list[Callable[[], object]] = []
+        steps: list[Callable[[], object]] = [self._sync_device]
         if state.mailbox is not None and state.mailbox.is_open:
-            steps.append(state.mailbox.drain)
-        if self.device.type == "cuda" and torch.cuda.is_available():
-            steps.append(lambda: torch.cuda.synchronize(self.device))
-        if steps:
-            run_best_effort(steps)
+            steps.insert(0, state.mailbox.drain)
+        run_best_effort(steps)
 
     def load(self) -> None:
+        if self._state is not None:
+            self.unload()
         for spec in self._specs:
             self._restore_spec_meta(spec)
         state = _LoadedTables(
@@ -334,16 +341,29 @@ class TableLoader:
                 self._raw.clear_idle()
             return
 
+        quiesced = True
+
         def _close_mailbox() -> None:
+            nonlocal quiesced
             mailbox, state.mailbox = state.mailbox, None
             if mailbox is not None:
-                mailbox.close()
+                try:
+                    mailbox.close()
+                except BaseException:
+                    quiesced = False
+                    raise
 
         def _sync_cuda() -> None:
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
+            nonlocal quiesced
+            try:
+                self._sync_device()
+            except BaseException:
+                quiesced = False
+                raise
 
         def _reset() -> None:
+            if not quiesced:
+                return
             self._state = None
             for spec in self._specs:
                 self._restore_spec_meta(spec)

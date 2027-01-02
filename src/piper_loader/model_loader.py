@@ -165,7 +165,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
 
     @property
     def vram_bytes(self) -> int:
-        return 0 if self._load_state is None else sum(engine.vram_bytes for engine in self._engines)
+        return sum(engine.vram_bytes for engine in self._engines)
 
     @property
     def is_loaded(self) -> bool:
@@ -239,7 +239,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
     def _reserve_pinned_for_offloaded(self) -> None:
         if self.device.type == "meta":
             return
-        block_groups = self._bound.blocks.collect_offloaded_entry_groups(self._adapter_plan)
+        block_groups = self._bound.blocks.collect_offloaded_entry_groups()
         slice_groups = [g for loader in self._bound.slice_loaders for g in loader.collect_offloaded_entry_groups()]
         tier_groups = [*block_groups, *slice_groups]
         self._guard.set_tier_groups(tier_groups, len(block_groups))
@@ -305,6 +305,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._require_open("load")
         budget = None if max_vram_bytes is None else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         self._require_idle("load")
+        self._require_not_capturing("load")
 
         num_resident_blocks, slice_plans = plan_vram_budget(
             self._bound.blocks,
@@ -388,6 +389,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         """Configure or hot-swap active adapters across resident and streamed weights."""
         self._require_open("set_adapters")
         self._require_idle("set_adapters")
+        self._require_not_capturing("set_adapters")
         old_plan = self._adapter_plan
         unsupported: dict[str, str] = {
             **dict.fromkeys(self._bound.table_parameter_names, "offload_tables"),
@@ -432,6 +434,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if self._closed:
             return
         self._require_idle("unload")
+        self._require_not_capturing("unload")
         self._release_gpu_state()
 
     def close(self) -> None:
@@ -439,6 +442,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if self._closed:
             return
         self._require_idle("close")
+        self._require_not_capturing("close")
 
         def _reset_adapters() -> None:
             self._adapter_plan = AdapterPlan(version=0, per_parameter={})
@@ -476,7 +480,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         module: nn.Module,
         *,
         prefetch_modules: tuple[nn.Module, ...] = (),
-        host_prefetch_modules: tuple[nn.Module, ...] = (),
         allow_capture_prefetch: bool = False,
     ) -> Generator[None]:
         self._require_loaded("use_block")
@@ -488,7 +491,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
             module,
             plan=self._adapter_plan,
             prefetch_modules=prefetch_modules,
-            host_prefetch_modules=host_prefetch_modules,
             allow_capture_prefetch=allow_capture_prefetch,
         ):
             yield
@@ -539,20 +541,34 @@ def stream_blocks[T: nn.Module](
 
     module_list = list(blocks)
     last = len(module_list) - 1
-    tail_tuple = (tail_prefetch,) if tail_prefetch is not None else ()
     pool.enter_stream_scope()
     exception_active = completed = False
     try:
-        for index, block in enumerate(module_list):
-            has_internal_next = index < last
-            next_mod = module_list[index + 1] if has_internal_next else tail_prefetch
-            with loader._enter_module(
-                block,
-                prefetch_modules=(next_mod,) if next_mod is not None else (),
-                host_prefetch_modules=(*module_list[index + 1 :], *tail_tuple),
-                allow_capture_prefetch=has_internal_next,
-            ):
-                yield block
+        if module_list:
+            resolved = pool.resolve_blocks(module_list)
+            tail_block = None if tail_prefetch is None else pool.resolve_block(tail_prefetch)
+            future_streamed = tuple(b for b in (*resolved, tail_block) if b is not None)
+            future_cursor = 0
+            for index, (module, block) in enumerate(zip(module_list, resolved, strict=True)):
+                loader._require_loaded("stream_blocks")
+                if block is not None:
+                    future_cursor += 1
+                has_internal_next = index < last
+                next_block = resolved[index + 1] if has_internal_next else tail_block
+                prefetch_blocks = (
+                    (next_block,)
+                    if next_block is not None and (block is None or next_block.block_id != block.block_id)
+                    else ()
+                )
+                with pool.enter_block(
+                    block,
+                    plan=loader._adapter_plan,
+                    prefetch_blocks=prefetch_blocks,
+                    host_prefetch_blocks=future_streamed,
+                    host_prefetch_start=future_cursor,
+                    allow_capture_prefetch=has_internal_next,
+                ):
+                    yield module
         completed = True
     except BaseException:
         exception_active = True

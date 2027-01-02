@@ -240,6 +240,7 @@ class HostStore:
         destination: torch.Tensor,
         destination_offsets: Sequence[int],
     ) -> None:
+        """Read registered entries into a contiguous, initialized CPU `destination` tensor."""
         _validate_destination_tensor(destination, "cpu", "read_cpu_region")
         self._raw.read_cpu_region(
             entry_ids,
@@ -348,7 +349,8 @@ class HostStore:
         self._raw.synchronize_ticket(ticket, device_id)
 
     def _create_guard(self, device: torch.device) -> _core.EntryGuard:
-        device_id = device.index if device.type == "cuda" else None
+        resolved = resolve_device(device)
+        device_id = resolved.index if resolved.type == "cuda" else None
         return _core.EntryGuard(self._raw, device_id)
 
     def set_budgets(

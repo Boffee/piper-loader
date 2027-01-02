@@ -780,7 +780,7 @@ def test_model_loader_partial_init_rollback_unregisters_private_memory() -> None
         )
     wid_after = host._register(probe)
     assert wid_after > wid_before + 1
-    scratch = torch.empty(16, dtype=torch.uint8)
+    scratch = torch.zeros(16, dtype=torch.uint8)
     for leaked_wid in range(wid_before + 1, wid_after):
         with pytest.raises((KeyError, ValueError, RuntimeError)):
             host._read_cpu_region([leaked_wid], scratch, [0])
@@ -1609,9 +1609,11 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
         def __getattr__(self, name: str) -> object:
             return getattr(orig_guard, name)
 
-    def spy_prefetch(next_blocks, *, plan):
-        seen_host_prefetches.append(tuple(b.block_id for b in next_blocks))
-        orig_prefetch_host(next_blocks, plan=plan)
+    def spy_prefetch(next_blocks, *, start=0, skip_block_id=None, plan):
+        seen_host_prefetches.append(
+            tuple(b.block_id for b in next_blocks[start:] if b.block_id != skip_block_id)
+        )
+        orig_prefetch_host(next_blocks, start=start, skip_block_id=skip_block_id, plan=plan)
 
     spy_guard = _SpyGuard()
     monkeypatch.setattr(streamer, "_prefetch_host_blocks", spy_prefetch)
@@ -1936,6 +1938,343 @@ def test_eager_block_with_lora_batches_into_single_transfer_and_atomic_toctou(
         with use_block(shell.double_blocks[1], loader):
             _ = shell.double_blocks[1](x)
         assert loader.block_stats.hits == hits_before + 1
+    finally:
+        loader.close()
+
+
+def _make_hybrid_capture_loader() -> tuple[GpuRuntime, HostStore, nn.Module, nn.Module, ModelLoader[nn.Module]]:
+    rt, host = _fake_host()
+
+    class _Hybrid(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prefix = nn.ModuleList([nn.Linear(16, 16, bias=False)])
+            self.tail = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(2)])
+            self.requires_grad_(False)
+
+    ref = _Hybrid()
+    sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    with torch.device("meta"):
+        shell = _Hybrid()
+    loader = ModelLoader(
+        shell, sd, store=host, device="cpu",
+        offload_blocks=(*shell.prefix, *shell.tail), num_block_buffers=1,
+    )
+    loader.load(max_vram_bytes=2 * 16 * 16 * 4)
+    assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
+    return rt, host, ref, shell, loader
+
+
+def test_block_stream_capture_scope_isolation_does_not_wait_uncaptured_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#61 [P0].1: Hybrid capture prefix scope invalidates idle buffers and skips uncaptured ready_event wait."""
+    import piper_loader._block_stream as bs_mod
+    from piper_loader._block_stream import _CaptureState
+
+    _, host, _, shell, loader = _make_hybrid_capture_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    x = torch.randn(2, 16)
+    try:
+        pool._capture_state = _CaptureState.CAPTURED
+        with use_block(shell.tail[0], loader):  # type: ignore[index]
+            _ = shell.tail[0](x)  # type: ignore[index]
+        buf0 = next(iter(pool._buffers_by_layout.values()))[0]
+        assert buf0.current_key is not None
+
+        waited_events: list[object] = []
+
+        class _FakeStream:
+            def __init__(self, handle: int) -> None:
+                self.cuda_stream = handle
+
+            def wait_event(self, ev: object) -> None:
+                waited_events.append(ev)
+
+        class _FakeEvent:
+            def record(self, _stream: object) -> None:
+                pass
+
+        fake_compute, fake_copy = _FakeStream(101), _FakeStream(202)
+        with monkeypatch.context() as mp:
+            mp.setattr(pool._streams, "_cuda", (fake_copy, _FakeEvent()))
+            mp.setattr(buf0, "ready_event", _FakeEvent())
+            mp.setattr(bs_mod, "is_current_stream_capturing", lambda _rt, _dev: True)
+            mp.setattr(host.runtime, "is_stream_capturing", lambda handle: handle == 101)
+            mp.setattr(torch.cuda, "current_stream", lambda _dev=None: fake_compute)
+            pool.enter_stream_scope()
+            assert buf0.current_key is None
+            buf0.current_key = (999, 0)
+            pool.exit_stream_scope(exception_active=False)
+            assert waited_events == [] and buf0.current_key is None
+    finally:
+        loader.close()
+
+
+def test_block_stream_fake_capture_epochs_and_single_capture_hit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#61 [P0].4: Back-to-back standalone use_block() captures miss in Capture 2; same capture stays a hit."""
+    from piper_loader._block_stream import _CaptureState
+
+    rt, host, ref, shell, loader = _make_hybrid_capture_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None and pool._mailbox is not None
+    x = torch.randn(2, 16)
+    epoch_box = [0]
+    orig_get_fake_stats = host.runtime._get_fake_stats
+    modes = (False, True) if "capture_epochs" in orig_get_fake_stats() else (False,)
+
+    try:
+        for use_native in modes:
+            pool.invalidate_idle_buffers(clear_readers=True)
+            pool._capture_state, pool._capture_epoch = _CaptureState.IDLE, None
+            mb = pool._mailbox
+            assert mb is not None
+            fetch_calls, orig_fetch = [0], mb.fetch_segmented_stage
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    mb,
+                    "fetch_segmented_stage",
+                    lambda *a, _f=orig_fetch, _c=fetch_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _f(*a, **kw))[1],
+                )
+                if not use_native:
+                    mp.setattr(
+                        host.runtime,
+                        "_get_fake_stats",
+                        lambda: {**orig_get_fake_stats(), "capture_epochs": epoch_box[0]},
+                    )
+                epoch_box[0] += 1
+                rt._raw.set_fake_capturing(True)
+                try:
+                    for idx in (0, 1):
+                        with use_block(shell.tail[idx], loader):  # type: ignore[index]
+                            torch.testing.assert_close(shell.tail[idx](x), ref.tail[idx](x))  # type: ignore[index]
+                finally:
+                    rt._raw.set_fake_capturing(False)
+                assert fetch_calls[0] == 2
+
+                epoch_box[0] += 1
+                rt._raw.set_fake_capturing(True)
+                try:
+                    with use_block(shell.tail[1], loader):  # type: ignore[index]
+                        torch.testing.assert_close(shell.tail[1](x), ref.tail[1](x))  # type: ignore[index]
+                    assert fetch_calls[0] == 3
+                    hits_before = loader.block_stats.hits
+                    for blk in stream_blocks((shell.tail[1], shell.tail[0]), loader):  # type: ignore[index]
+                        _ = blk(x)
+                    assert loader.block_stats.hits == hits_before + 1
+                finally:
+                    rt._raw.set_fake_capturing(False)
+    finally:
+        loader.close()
+
+
+def _make_meta_and_concrete_loader() -> tuple[GpuRuntime, HostStore, nn.Module, ModelLoader[nn.Module]]:
+    rt, host = _fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)
+
+    class _MetaAndConcrete(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Linear(16, 16, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(3)])
+            self.requires_grad_(False)
+
+    weights = {
+        "head.weight": torch.eye(16, dtype=torch.bfloat16),
+        "blocks.0.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+        "blocks.1.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+        "blocks.2.weight": None,
+    }
+    with torch.device("meta"):
+        shell = _MetaAndConcrete().to(dtype=torch.bfloat16)
+    loader = ModelLoader(
+        shell, weights, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
+    return rt, host, shell, loader
+
+
+def test_block_stream_capture_guards_and_fast_copy_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#61 [P0].3 & [P1].4: Capture guards reject step-boundary mutations; unadapted blocks skip copy context."""
+    rt, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        rt._raw.set_fake_capturing(True)
+        try:
+            for fn in (
+                lambda: loader.load(max_vram_bytes=None),
+                lambda: loader.set_adapters([]),
+                loader.unload,
+                loader.close,
+            ):
+                with pytest.raises(RuntimeError, match="during CUDA/HIP Graph capture"):
+                    fn()
+            assert loader.is_loaded and not loader.is_closed
+        finally:
+            rt._raw.set_fake_capturing(False)
+
+        ad_lora = Adapter(
+            {
+                "blocks.2.lora_A.weight": torch.randn(2, 16, dtype=torch.bfloat16),
+                "blocks.2.lora_B.weight": torch.randn(16, 2, dtype=torch.bfloat16),
+            }
+        )
+        loader.set_adapters([ad_lora], [1.0])
+        copy_ctx_calls = [0]
+        orig_enter = pool._enter_copy_context
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                pool,
+                "_enter_copy_context",
+                lambda stream: (copy_ctx_calls.__setitem__(0, copy_ctx_calls[0] + 1), orig_enter(stream))[1],
+            )
+            with use_block(shell.blocks[0], loader):  # type: ignore[index]
+                _ = shell.blocks[0](torch.randn(2, 16, dtype=torch.bfloat16))  # type: ignore[index]
+        assert copy_ctx_calls[0] == 0
+    finally:
+        loader.close()
+
+
+def test_block_stream_synthesized_meta_adapter_keep_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#61 [P0].2: Capture retains synthesized LoRA and quantized `values=` tensors for `is_meta` weights."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    rt, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        ad_lora = Adapter(
+            {
+                "blocks.2.lora_A.weight": torch.randn(2, 16, dtype=torch.bfloat16),
+                "blocks.2.lora_B.weight": torch.randn(16, 2, dtype=torch.bfloat16),
+            }
+        )
+        q_w = ConvRotInt8Tensor.from_hp(torch.randn(16, 16, dtype=torch.bfloat16), group_size=16)
+        ad_quant = Adapter(values={"blocks.2.weight": q_w})
+        for adapter, expect_quant in ((ad_lora, False), (ad_quant, True)):
+            loader.set_adapters([adapter], [1.0])
+            assert pool._mailbox is not None
+            kept: list[object] = []
+            orig_keep = pool._mailbox.register_keep_alive
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    pool._mailbox,
+                    "register_keep_alive",
+                    lambda objs, _k=kept, _o=orig_keep: (_k.extend(objs), _o(objs))[1],
+                )
+                rt._raw.set_fake_capturing(True)
+                try:
+                    with use_block(shell.blocks[2], loader):  # type: ignore[index]
+                        if expect_quant:
+                            assert any(isinstance(obj, ConvRotInt8Tensor) for obj in kept)
+                        else:
+                            w_ptr = shell.blocks[2].weight.data_ptr()  # type: ignore[index]
+                            assert any(isinstance(o, torch.Tensor) and o.data_ptr() == w_ptr for o in kept)
+                finally:
+                    rt._raw.set_fake_capturing(False)
+    finally:
+        loader.close()
+
+
+def test_block_stream_open_mailbox_rollback_and_unloaded_ticket_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#61 [P1].1 & [P1].3: Failed open_mailbox preserves active_plan; unloaded set_adapters drains tickets."""
+    _, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        old_plan = pool.active_plan
+        ad_next = Adapter({"head.weight": torch.ones(16, 16, dtype=torch.bfloat16)})
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                pool,
+                "_register_mailbox_stages",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected stage boom")),
+            )
+            with pytest.raises(RuntimeError, match="injected stage boom"):
+                loader.set_adapters([ad_next], [1.0])
+        assert pool.active_plan is old_plan
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                loader._bound.blocks,
+                "_refresh_resident_adapters",
+                lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("root cause refresh fail")),
+            )
+            with pytest.raises(ValueError, match="root cause refresh fail"):
+                loader.set_adapters([ad_next], [1.0])
+        assert pool.has_open_mailbox and pool.active_plan is old_plan
+
+        good_lora = Adapter(
+            {
+                "blocks.1.lora_A.weight": torch.randn(2, 16, dtype=torch.bfloat16),
+                "blocks.1.lora_B.weight": torch.randn(16, 2, dtype=torch.bfloat16),
+            }
+        )
+        loader.set_adapters([good_lora], [1.0])
+        for blk in (shell.blocks[1], shell.blocks[0], shell.blocks[1]):  # type: ignore[index]
+            with use_block(blk, loader):
+                pass
+        assert loader._guard.has_pending_tickets()
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                loader._bound.blocks,
+                "_drain_streams",
+                lambda **_kw: (_ for _ in ()).throw(RuntimeError("transient sync fail")),
+            )
+            with pytest.raises(RuntimeError, match="transient sync fail"):
+                loader.unload()
+        assert not loader.is_loaded and loader._guard.has_pending_tickets()
+        loader.set_adapters([])
+        assert not loader._guard.has_pending_tickets()
+    finally:
+        loader.close()
+
+
+def test_block_stream_capture_stage_error_joins_copy_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#61 [P1].2: Mid-capture `_stage_buffer` exception joins forked `copy_stream` onto `compute_stream`."""
+    import contextlib
+
+    rt, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    recorded: list[object] = []
+    waited: list[object] = []
+
+    class _MockStream:
+        def __init__(self, handle: int) -> None:
+            self.cuda_stream = handle
+
+        def wait_event(self, ev: object) -> None:
+            waited.append(ev)
+
+    class _MockEvent:
+        def record(self, stream: object) -> None:
+            recorded.append(stream)
+
+    try:
+        bad_delta = Adapter({"blocks.1.weight": torch.randn(1, 16, 16, dtype=torch.bfloat16)})
+        loader.set_adapters([bad_delta], [1.0])
+        buf = next(iter(pool._buffers_by_layout.values()))[0]
+        mock_copy, mock_compute, mock_ready = _MockStream(55), _MockStream(66), _MockEvent()
+        with monkeypatch.context() as mp:
+            mp.setattr(pool._streams, "_cuda", (mock_copy, _MockEvent()))
+            mp.setattr(buf, "ready_event", mock_ready)
+            mp.setattr(torch.cuda, "current_stream", lambda _dev=None: mock_compute)
+            mp.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+            rt._raw.set_fake_capturing(True)
+            try:
+                with pytest.raises(ValueError, match="would expand target shape"), use_block(
+                    shell.blocks[1], loader  # type: ignore[index]
+                ):
+                    pass
+            finally:
+                rt._raw.set_fake_capturing(False)
+        assert recorded == [mock_copy] and waited == [mock_ready]
     finally:
         loader.close()
 

@@ -23,7 +23,6 @@ from ._staging import (
     EntryGuard,
     MailboxHandle,
     SlabLayout,
-    compute_mailbox_max_entries,
     enter_device_context,
     get_current_stream_handle,
 )
@@ -121,7 +120,6 @@ class SliceOffloadRuntime:
         count = range_end - range_start
         if count <= 0:
             return
-        self.mailbox.validate_status()
         if self.mailbox.mailbox is None:
             return
         if (
@@ -587,15 +585,14 @@ def open_offload_runtime(
             pin_memory=device.type == "cuda",
         )
 
-    max_entries = compute_mailbox_max_entries(config.max_active)
     mailbox = MailboxHandle(
         store.runtime,
         device,
         store=store,
-        max_entries=max_entries,
+        max_entries=config.max_active,
         max_slabs=len(slab_transfer_bytes),
         max_slab_bytes=slab_transfer_bytes,
-        max_bounce_entries=min(config.max_active, max_entries),
+        max_bounce_entries=config.max_active,
         enable_evict=False,
         guard=guard,
         num_rings=2,

@@ -1421,7 +1421,7 @@ def test_prefetch_rows_quantized_meta_odd_byte_oversized_and_mailbox_guards(tmp_
         )
         mb = ow_loader._bound.table_loader._state.mailbox
         max_ent = mb.max_entries
-        assert max_ent == 128
+        assert max_ent == 64
         odd_ids = torch.tensor([0, 7, 23, 7], dtype=torch.int64)
         with prefetch_rows(ow_shell.odd, ow_loader, odd_ids) as take_odd:
             assert torch.equal(take_odd(), odd_w[odd_ids])
@@ -1773,3 +1773,60 @@ def test_table_helpers_reject_meta_weight_with_concrete_ids(tmp_path: Path) -> N
             stream_rows([meta_shell.layers[0].ple, meta_shell.layers[1].ple], meta_loader, meta_ids)
         )
         assert all(out.device.type == "meta" and out.shape == (2, 3, 64) for out in outs)
+
+
+def test_table_loader_meta_vram_bytes_and_unload_sync_failure_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#61 [P2].3 & [P0].3: Quantized TableLoader meta VRAM reporting and unload sync-failure retention."""
+    torch.manual_seed(699)
+    ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    ckpt_q, _ = _save_ple_model(
+        tmp_path, ref, quantize="int8", with_shared_scale=True, name="meta_q_vram.safetensors"
+    )
+    rt, host = make_fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+
+    # 1. [P2].3: On device="meta", quantized tables with shared_vram_bytes > 0 report exact vram_bytes when loaded.
+    with torch.device("meta"):
+        meta_shell = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
+    with ModelLoader(
+        meta_shell,
+        ckpt_q,  # type: ignore[arg-type]
+        store=host,
+        device="meta",
+        offload_tables=[layer.ple for layer in meta_shell.layers],
+    ) as meta_loader:
+        meta_tl = meta_loader._bound.table_loader
+        assert meta_tl is not None and meta_tl.min_vram_bytes > 0 and meta_tl.vram_bytes == 0
+        meta_loader.load(max_vram_bytes=meta_loader.min_vram_bytes)
+        assert meta_tl.vram_bytes == meta_tl.min_vram_bytes
+        assert meta_loader.vram_bytes == meta_loader.min_vram_bytes
+        meta_loader.unload()
+        assert meta_tl.vram_bytes == 0 and meta_loader.vram_bytes == 0
+
+    # 2. [P0].3: TableLoader.unload() does not drop self._state if mailbox close/device sync fails,
+    # ModelLoader.vram_bytes stays honest, subsequent load() rejects without dropping state, and recovery works.
+    with torch.device("meta"):
+        cpu_shell = _PleModel(n_layers=1, dim=64, vocab=32, dtype=torch.bfloat16)
+    loader = ModelLoader(
+        cpu_shell, ckpt_q, store=host, device="cpu", offload_tables=[cpu_shell.layers[0].ple]  # type: ignore[arg-type]
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    tl = loader._bound.table_loader
+    assert tl is not None and tl._state is not None and tl.vram_bytes > 0
+    retained_table_state = tl._state
+    rt._raw.set_fake_fail_device_synchronize(True)
+    try:
+        with pytest.raises(RuntimeError, match="synchronize_device"):
+            loader.unload()
+        assert not loader.is_loaded and tl._state is retained_table_state and loader.vram_bytes == tl.vram_bytes > 0
+        with pytest.raises(RuntimeError, match="synchronize_device"):
+            loader.load(max_vram_bytes=loader.min_vram_bytes)
+        assert not loader.is_loaded and tl._state is retained_table_state and loader.vram_bytes == tl.vram_bytes > 0
+    finally:
+        rt._raw.set_fake_fail_device_synchronize(False)
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    assert loader.is_loaded and tl._state is not None and tl._state is not retained_table_state
+    loader.unload()
+    assert tl._state is None and loader.vram_bytes == 0
+    loader.close()
