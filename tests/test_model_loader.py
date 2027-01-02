@@ -1497,7 +1497,6 @@ def test_dual_ring_slice_split_exception_order(monkeypatch: pytest.MonkeyPatch) 
     for attr, val in (
         ("device", torch.device("cpu")),
         ("streams", fake_streams),
-        ("_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext()),
     ):
         object.__setattr__(fake_runtime, attr, val)
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())

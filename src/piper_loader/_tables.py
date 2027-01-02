@@ -18,7 +18,9 @@ from ._packing import (
     enter_prefetch_scope,
     require_nonnegative_int,
     run_best_effort,
+    run_unload,
     set_targets,
+    with_finish_scope,
 )
 from ._staging import (
     MAILBOX_MAX_ENTRIES,
@@ -27,8 +29,9 @@ from ._staging import (
     MailboxHandle,
     can_use_mailbox,
     enter_device_context,
-    get_current_stream_handle,
+    enter_stream_context,
     is_current_stream_capturing,
+    require_current_stream,
     require_open_mailbox,
 )
 from ._table_ops import (
@@ -89,13 +92,6 @@ class _TableSession:
     temporary_vram_bytes: int
     capturing: bool
 
-    def require_stream(self, operation: str) -> None:
-        if (
-            self.compute_stream is not None
-            and get_current_stream_handle(self.device) != int(self.compute_stream.cuda_stream)
-        ):
-            raise RuntimeError(f"{operation} must stay on the same CUDA/HIP stream that entered it.")
-
     def stage_batch(
         self, batch: TableBatch, ids_int32: torch.Tensor, tag: int, *, is_async: bool = False
     ) -> None:
@@ -127,12 +123,7 @@ class _TableSession:
         drain_failed = False
         try:
             if self.mailbox.has_pending:
-                stream_ctx = (
-                    torch.cuda.stream(self.compute_stream)
-                    if self.compute_stream is not None
-                    else contextlib.nullcontext()
-                )
-                with torch.inference_mode(False), enter_device_context(self.device), stream_ctx:
+                with enter_stream_context(self.device, self.compute_stream, suppress_errors=exception_active):
                     self.mailbox.drain_pending(exception_active=exception_active)
         except BaseException:
             drain_failed = True
@@ -341,37 +332,21 @@ class TableLoader:
                 self._raw.clear_idle()
             return
 
-        quiesced = True
-
         def _close_mailbox() -> None:
-            nonlocal quiesced
             mailbox, state.mailbox = state.mailbox, None
             if mailbox is not None:
-                try:
-                    mailbox.close()
-                except BaseException:
-                    quiesced = False
-                    raise
-
-        def _sync_cuda() -> None:
-            nonlocal quiesced
-            try:
-                self._sync_device()
-            except BaseException:
-                quiesced = False
-                raise
+                mailbox.close()
 
         def _reset() -> None:
-            if not quiesced:
-                return
             self._state = None
             for spec in self._specs:
                 self._restore_spec_meta(spec)
 
-        steps: list[Callable[[], object]] = [_close_mailbox, _sync_cuda, _reset]
-        if not self._closed:
-            steps.append(self._raw.clear_idle)
-        run_best_effort(steps)
+        run_unload(
+            (_close_mailbox, self._sync_device),
+            _reset,
+            after=() if self._closed else (self._raw.clear_idle,),
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -513,20 +488,6 @@ class TableLoader:
             capturing,
         )
 
-    @contextlib.contextmanager
-    def _open_table_session(
-        self, state: _LoadedTables, batches: Sequence[TableBatch], *, capturing: bool
-    ) -> Generator[_TableSession]:
-        session = self._create_table_session(state, batches, capturing=capturing)
-        exception_active = False
-        try:
-            yield session
-        except BaseException as exc:
-            exception_active = not isinstance(exc, GeneratorExit)
-            raise
-        finally:
-            session.close(exception_active=exception_active)
-
     def _stream_staged_rows(
         self,
         state: _LoadedTables,
@@ -543,7 +504,8 @@ class TableLoader:
             state, mailbox, plan_table_batches(targets, num_rows, max_mailbox_entries=mailbox.max_entries)
         )
         assert batches
-        with self._open_table_session(state, batches, capturing=capturing) as session:
+        session = self._create_table_session(state, batches, capturing=capturing)
+        with with_finish_scope(lambda exc: session.close(exception_active=exc)):
             ids_by_total: dict[int, torch.Tensor] = {}
 
             def _get_ids(batch: TableBatch) -> torch.Tensor:
@@ -562,7 +524,7 @@ class TableLoader:
             batch_index = position = 0
             while position < len(targets):
                 if batch_index < len(batches) and batches[batch_index].start_position == position:
-                    session.require_stream("stream_rows()")
+                    require_current_stream(self.device, session.compute_stream, "stream_rows()")
                     batch = batches[batch_index]
                     has_next = batch_index + 1 < len(batches)
                     if has_next and session.mailbox.can_pipeline:
@@ -674,15 +636,9 @@ class TableLoader:
 
         def _resolve() -> torch.Tensor:
             assert session is not None
-            exception_active = False
-            try:
-                session.require_stream("prefetch_rows() take_rows()")
+            with with_finish_scope(_finalize):
+                require_current_stream(self.device, session.compute_stream, "prefetch_rows() take_rows()")
                 return session.finish_batch(batch, ids_int32, tag, copy_dense_output=True).reshape(output_shape)
-            except BaseException:
-                exception_active = True
-                raise
-            finally:
-                _finalize(exception_active)
 
         with enter_prefetch_scope(
             _resolve, label="prefetch_rows()", take_label="take_rows()", on_finish=_finalize

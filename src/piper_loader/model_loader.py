@@ -28,10 +28,11 @@ from ._packing import (
     require_positive_int,
     run_best_effort,
     validate_id_tensor,
+    with_finish_scope,
 )
 from ._slice_layout import validate_resident_slices
 from ._slices import SliceBinding, SliceLoader
-from ._staging import is_current_stream_capturing
+from ._staging import require_not_capturing
 from ._tables import (
     TableLoader,
     TableSpec,
@@ -231,10 +232,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
                 raise RuntimeError(
                     f"Cannot call ModelLoader.{operation}() while {engine.active_stream_label} is active."
                 )
-
-    def _require_not_capturing(self, operation: str) -> None:
-        if is_current_stream_capturing(self.store.runtime, self.device):
-            raise RuntimeError(f"Cannot call ModelLoader.{operation}() during CUDA/HIP Graph capture.")
+        require_not_capturing(self.store.runtime, self.device, f"call ModelLoader.{operation}()")
 
     def _reserve_pinned_for_offloaded(self) -> None:
         if self.device.type == "meta":
@@ -305,7 +303,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         self._require_open("load")
         budget = None if max_vram_bytes is None else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         self._require_idle("load")
-        self._require_not_capturing("load")
 
         num_resident_blocks, slice_plans = plan_vram_budget(
             self._bound.blocks,
@@ -346,7 +343,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         """
         self._require_open("rebalance")
         self._require_idle("rebalance")
-        self._require_not_capturing("rebalance")
         if self._load_state is None or self._load_state.max_vram_bytes is None:
             return False
         if not any(loader.can_rebalance for loader in self._bound.slice_loaders):
@@ -389,7 +385,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         """Configure or hot-swap active adapters across resident and streamed weights."""
         self._require_open("set_adapters")
         self._require_idle("set_adapters")
-        self._require_not_capturing("set_adapters")
         old_plan = self._adapter_plan
         unsupported: dict[str, str] = {
             **dict.fromkeys(self._bound.table_parameter_names, "offload_tables"),
@@ -434,7 +429,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if self._closed:
             return
         self._require_idle("unload")
-        self._require_not_capturing("unload")
         self._release_gpu_state()
 
     def close(self) -> None:
@@ -442,7 +436,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         if self._closed:
             return
         self._require_idle("close")
-        self._require_not_capturing("close")
 
         def _reset_adapters() -> None:
             self._adapter_plan = AdapterPlan(version=0, per_parameter={})
@@ -474,27 +467,6 @@ class ModelLoader[M: nn.Module = nn.Module]:
         del exception_type, exception, traceback
         self.close()
 
-    @contextlib.contextmanager
-    def _enter_module(
-        self,
-        module: nn.Module,
-        *,
-        prefetch_modules: tuple[nn.Module, ...] = (),
-        allow_capture_prefetch: bool = False,
-    ) -> Generator[None]:
-        self._require_loaded("use_block")
-        pool = self._bound.blocks.stream_pool
-        if pool is None:
-            yield
-            return
-        with pool.enter_module(
-            module,
-            plan=self._adapter_plan,
-            prefetch_modules=prefetch_modules,
-            allow_capture_prefetch=allow_capture_prefetch,
-        ):
-            yield
-
 
 @contextlib.contextmanager
 def use_block(
@@ -515,7 +487,12 @@ def use_block(
     if loader is None:
         yield
         return
-    with loader._enter_module(module, prefetch_modules=prefetch_modules):
+    loader._require_loaded("use_block")
+    pool = loader._bound.blocks.stream_pool
+    if pool is None:
+        yield
+        return
+    with pool.enter_module(module, plan=loader._adapter_plan, prefetch_modules=prefetch_modules):
         yield
 
 
@@ -541,11 +518,17 @@ def stream_blocks[T: nn.Module](
 
     module_list = list(blocks)
     last = len(module_list) - 1
+    completed = False
+
+    def _finish_scope(exception_active: bool) -> None:
+        if not completed:
+            loader._guard.clear_prefetch()
+        pool.exit_stream_scope(exception_active=exception_active)
+
     pool.enter_stream_scope()
-    exception_active = completed = False
-    try:
+    with with_finish_scope(_finish_scope):
         if module_list:
-            resolved = pool.resolve_blocks(module_list)
+            resolved = tuple(pool.resolve_block(module) for module in module_list)
             tail_block = None if tail_prefetch is None else pool.resolve_block(tail_prefetch)
             future_streamed = tuple(b for b in (*resolved, tail_block) if b is not None)
             future_cursor = 0
@@ -570,13 +553,6 @@ def stream_blocks[T: nn.Module](
                 ):
                     yield module
         completed = True
-    except BaseException as exc:
-        exception_active = not isinstance(exc, GeneratorExit)
-        raise
-    finally:
-        if not completed:
-            loader._guard.clear_prefetch()
-        pool.exit_stream_scope(exception_active=exception_active)
 
 
 def _resolve_slice_target(

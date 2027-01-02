@@ -63,6 +63,56 @@ unsafe fn write_simulation_request(
     }
 }
 
+#[derive(Clone, Copy)]
+enum SimulatedCopyDirection {
+    EvictToRing,
+    FetchFromRing,
+}
+
+/// Copy one simulated slab direction (`EvictToRing`: CPU source -> ring dest; `FetchFromRing`: ring src -> CPU dest).
+///
+/// # Safety
+/// `ring_row` must be 8-byte aligned and point to `entries.len()` initialized `u64`
+/// `FakeGpuRuntime` host pointers (published before `ack_sequence` Release), each nonzero
+/// pointer valid for `nbytes` bytes and kept live by `_buffers_keep`/worker pin.
+/// `caller_pointers.len()` must equal `entries.len()`, and every nonzero entry in
+/// `caller_pointers` must be valid for `nbytes` bytes in the respective direction and
+/// non-overlapping with its paired ring buffer.
+unsafe fn copy_simulated_slab_pointers(
+    ring_row: *const u64,
+    nbytes: usize,
+    entries: &[i32],
+    caller_pointers: &[usize],
+    direction: SimulatedCopyDirection,
+) {
+    debug_assert_eq!(entries.len(), caller_pointers.len());
+    if nbytes == 0 {
+        return;
+    }
+    for (position, (&raw_id, &caller_pointer)) in entries.iter().zip(caller_pointers).enumerate() {
+        if raw_id < 0 || caller_pointer == 0 {
+            continue;
+        }
+        // SAFETY: `ring_row.add(position)` was published before `ack_sequence` Release.
+        let ring_pointer = unsafe { *ring_row.add(position) };
+        if ring_pointer == 0 {
+            continue;
+        }
+        let (source, destination) = match direction {
+            SimulatedCopyDirection::EvictToRing => {
+                (caller_pointer as *const u8, ring_pointer as *mut u8)
+            }
+            SimulatedCopyDirection::FetchFromRing => {
+                (ring_pointer as *const u8, caller_pointer as *mut u8)
+            }
+        };
+        // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`; `_buffers_keep`/worker
+        // pin keeps `ring_pointer` live and caller guarantees `caller_pointer` is valid and
+        // non-overlapping for `nbytes` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(source, destination, nbytes) };
+    }
+}
+
 impl MailboxStager {
     fn validate_simulation_target_slab_bytes(
         &self,
@@ -317,57 +367,34 @@ impl MailboxStager {
         if copy_validation.is_ok() {
             // Simulate GPU D2H first, then H2D (exact same order as `exchange.py`!).
             for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
+                let row_offset = slab_index * self.shared.max_entries;
                 if !evict_entries.is_empty() {
-                    let sources = &evict_source_pointers[slab_index];
-                    for (position, &raw_id) in evict_entries.iter().enumerate() {
-                        if raw_id < 0 {
-                            continue;
-                        }
-                        // SAFETY: `destination_pointers[s, i]` was written before `ack_sequence`
-                        // Release.
-                        let destination_device = unsafe {
-                            *((slot.base + slot.offset_destination_pointers) as *const u64)
-                                .add(slab_index * self.shared.max_entries + position)
-                        };
-                        if destination_device != 0 && sources[position] != 0 {
-                            // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`,
-                            // `_buffers_keep` / worker pin keeps `destination_device` live for
-                            // `nbytes`, and caller guarantees `sources[position]` is readable for
-                            // `nbytes` bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    sources[position] as *const u8,
-                                    destination_device as *mut u8,
-                                    nbytes,
-                                );
-                            }
-                        }
+                    // SAFETY: Pointers validated above and published before `ack_sequence` Release.
+                    unsafe {
+                        let ring_row = ((slot.base + slot.offset_destination_pointers)
+                            as *const u64)
+                            .add(row_offset);
+                        copy_simulated_slab_pointers(
+                            ring_row,
+                            nbytes,
+                            evict_entries,
+                            &evict_source_pointers[slab_index],
+                            SimulatedCopyDirection::EvictToRing,
+                        );
                     }
                 }
                 if !fetch_entries.is_empty() {
-                    let destinations = &fetch_destination_pointers[slab_index];
-                    for (position, &raw_id) in fetch_entries.iter().enumerate() {
-                        if raw_id < 0 {
-                            continue;
-                        }
-                        // SAFETY: `source_pointers[s, i]` was written before `ack_sequence` Release.
-                        let source_device = unsafe {
-                            *((slot.base + slot.offset_source_pointers) as *const u64)
-                                .add(slab_index * self.shared.max_entries + position)
-                        };
-                        if source_device != 0 && destinations[position] != 0 {
-                            // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`,
-                            // `_buffers_keep` / worker pin keeps `source_device` live for `nbytes`,
-                            // and caller guarantees `destinations[position]` is writable for
-                            // `nbytes` bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    source_device as *const u8,
-                                    destinations[position] as *mut u8,
-                                    nbytes,
-                                );
-                            }
-                        }
+                    // SAFETY: Pointers validated above and published before `ack_sequence` Release.
+                    unsafe {
+                        let ring_row = ((slot.base + slot.offset_source_pointers) as *const u64)
+                            .add(row_offset);
+                        copy_simulated_slab_pointers(
+                            ring_row,
+                            nbytes,
+                            fetch_entries,
+                            &fetch_destination_pointers[slab_index],
+                            SimulatedCopyDirection::FetchFromRing,
+                        );
                     }
                 }
             }

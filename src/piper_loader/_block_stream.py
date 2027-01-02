@@ -13,7 +13,14 @@ import torch
 from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
-from ._packing import FIELD_ALIGNMENT, ParameterTarget, align_up, set_targets, with_error_suppressed
+from ._packing import (
+    FIELD_ALIGNMENT,
+    ParameterTarget,
+    align_up,
+    set_targets,
+    with_error_suppressed,
+    with_finish_scope,
+)
 from ._quantized import RegisteredQuantized, build_quantized_active, transcode_staged_on_stream
 from ._staging import (
     EntryGuard,
@@ -22,6 +29,7 @@ from ._staging import (
     StreamPair,
     can_use_mailbox,
     enter_device_context,
+    enter_stream_context,
     is_current_stream_capturing,
     require_open_mailbox,
     transfer_tensors,
@@ -412,9 +420,8 @@ class BlockStreamPool:
     @contextlib.contextmanager
     def _enter_copy_context(self, stream: int) -> Generator[None]:
         copy = self._streams.copy
-        use_copy = copy is not None and stream == int(copy.cuda_stream)
-        stream_ctx = torch.cuda.stream(copy) if use_copy else contextlib.nullcontext()
-        with torch.inference_mode(False), enter_device_context(self.device), stream_ctx:
+        active_copy = copy if (copy is not None and stream == int(copy.cuda_stream)) else None
+        with enter_stream_context(self.device, active_copy):
             yield
 
     def _stage_mailbox(
@@ -438,9 +445,6 @@ class BlockStreamPool:
         if id(raw) not in self._known_model_modules:
             raise ValueError(f"Module {type(raw).__name__} does not belong to this ModelLoader's model.")
         return None
-
-    def resolve_blocks(self, modules: Sequence[nn.Module]) -> tuple[BlockSpec | None, ...]:
-        return tuple(self.resolve_block(module) for module in modules)
 
     def _get_fake_capture_epoch(self) -> int | None:
         if self.store.runtime.backend != "fake":
@@ -773,19 +777,12 @@ class BlockStreamPool:
         if buffer is None:
             yield
             return
-        exception_active = False
-        try:
+        with with_finish_scope(lambda exc: self._release_buffer(buffer, suppress_errors=exc)):
             yield
-        except BaseException as exc:
-            exception_active = not isinstance(exc, GeneratorExit)
-            raise
-        finally:
-            self._release_buffer(buffer, suppress_errors=exception_active)
 
     @contextlib.contextmanager
     def enter_module(
-        self, module: nn.Module, *, plan: AdapterPlan,
-        prefetch_modules: tuple[nn.Module, ...] = (), allow_capture_prefetch: bool = False,
+        self, module: nn.Module, *, plan: AdapterPlan, prefetch_modules: tuple[nn.Module, ...] = ()
     ) -> Generator[None]:
         block = self.resolve_block(module)
         seen = set() if block is None else {block.block_id}
@@ -796,7 +793,6 @@ class BlockStreamPool:
                 prefetch_blocks.append(resolved)
         resolved_prefetch = tuple(prefetch_blocks)
         with self.enter_block(
-            block, plan=plan, prefetch_blocks=resolved_prefetch,
-            host_prefetch_blocks=resolved_prefetch, allow_capture_prefetch=allow_capture_prefetch,
+            block, plan=plan, prefetch_blocks=resolved_prefetch, host_prefetch_blocks=resolved_prefetch
         ):
             yield

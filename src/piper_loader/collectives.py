@@ -30,8 +30,8 @@ from ._packing import require_int, run_best_effort
 from ._staging import (
     enter_device_context,
     get_current_stream_handle,
-    is_current_stream_capturing,
     pack_u64_to_i64,
+    require_not_capturing,
 )
 from .host_store import GpuRuntime
 
@@ -288,8 +288,7 @@ class CollectiveGroup:
             capability.requires_host_stream_flush for capability in self._capabilities
         )
         self._runtime = GpuRuntime.create_auto() if runtime is None else runtime
-        if any(is_current_stream_capturing(self._runtime, device) for device in self._devices):
-            raise RuntimeError("Cannot construct CollectiveGroup during CUDA/HIP Graph capture.")
+        require_not_capturing(self._runtime, self._devices, "construct CollectiveGroup")
 
         resolved_transport = _resolve_transport(
             transport, self._capabilities, self._runtime, self._device_ids

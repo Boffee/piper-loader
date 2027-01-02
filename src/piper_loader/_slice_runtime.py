@@ -15,7 +15,7 @@ from piper_kernels.cache import (
     cache_plan_waves_,
 )
 
-from ._packing import enter_prefetch_scope, with_error_suppressed
+from ._packing import enter_prefetch_scope, with_error_suppressed, with_finish_scope
 from ._slice_layout import SliceModuleSpan
 from ._slice_rebalance import SliceBudgetConfig
 from ._staging import (
@@ -24,7 +24,8 @@ from ._staging import (
     MailboxHandle,
     SlabLayout,
     enter_device_context,
-    get_current_stream_handle,
+    enter_stream_context,
+    require_current_stream,
 )
 from .host_store import HostStore
 
@@ -130,17 +131,11 @@ class SliceOffloadRuntime:
         ):
             # Split large waves across both rings so half-0 PCIe overlaps half-1 NVMe.
             mid = range_start + (count // 2)
-            exception_active = False
-            try:
+            with with_finish_scope(lambda exc: self.mailbox.drain_pending(exception_active=exc)):
                 for start, end in ((range_start, mid), (mid, range_end)):
                     self.stage_slices(
                         plan, start, end, destination_slot_base + (start - range_start), is_async=True
                     )
-            except BaseException:
-                exception_active = True
-                raise
-            finally:
-                self.mailbox.drain_pending(exception_active=exception_active)
             return
         self.mailbox.stage_slabs(
             self.device_slabs,
@@ -211,17 +206,6 @@ class SliceOffloadRuntime:
         return _WavePlan(
             plan, max_misses, wave_slots, use_double_buffer, can_async_wave, can_pipeline_copy, compute_stream
         )
-
-    @contextlib.contextmanager
-    def _stream_cleanup(self, stream: torch.cuda.Stream | None, *, exception_active: bool) -> Generator[None]:
-        stream_ctx = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
-        with (
-            torch.inference_mode(False),
-            enter_device_context(self.device),
-            with_error_suppressed(exception_active),
-            stream_ctx,
-        ):
-            yield
 
     def _record_control_d2h(self, plan: ExchangePlan, stream: torch.cuda.Stream) -> None:
         if self.control_d2h is not None:
@@ -346,7 +330,7 @@ class SliceOffloadRuntime:
         has_pending = self.mailbox.has_pending
         if not has_pending and not on_copy_stream:
             return
-        with self._stream_cleanup(wave.compute_stream, exception_active=exception_active):
+        with enter_stream_context(self.device, wave.compute_stream, suppress_errors=exception_active):
             if on_copy_stream and self.streams is not None and wave.compute_stream is not None:
                 streams, compute_stream = self.streams, wave.compute_stream
                 drain_failed = False
@@ -384,29 +368,17 @@ class SliceOffloadRuntime:
             yield views, ids, self.directory.item_to_slot[start:end], False
             return
 
-        exception_active = False
-        try:
+        with with_finish_scope(lambda exc: self._finish_wave(wave, exception_active=exc)):
             self._start_wave0(wave, capturing=capturing)
             yield views, ids, self.directory.item_to_slot[start:end], False
 
             num_waves = self._resolve_num_waves(wave, capturing=capturing)
             for index in range(num_waves):
-                if (
-                    wave.compute_stream is not None
-                    and get_current_stream_handle(self.device) != int(wave.compute_stream.cuda_stream)
-                ):
-                    raise RuntimeError(
-                        "stream_slices() must stay on the same CUDA/HIP stream that entered it."
-                    )
+                require_current_stream(self.device, wave.compute_stream, "stream_slices()")
                 buffer_index = self._prepare_wave_step(wave, index, num_waves)
                 yield views, ids, self.wave_maps[buffer_index][start:end], True
                 if wave.use_double_buffer and self.streams is not None and wave.compute_stream is not None:
                     self.streams.wave_done[buffer_index].record(wave.compute_stream)
-        except BaseException as exc:
-            exception_active = not isinstance(exc, GeneratorExit)
-            raise
-        finally:
-            self._finish_wave(wave, exception_active=exception_active)
 
     def stream_passes(
         self,
@@ -489,13 +461,7 @@ class SliceOffloadRuntime:
 
         def _resolve() -> Iterator[SlicePass]:
             nonlocal active_wave_generator, finish_decode
-            if (
-                compute_stream is not None
-                and get_current_stream_handle(self.device) != int(compute_stream.cuda_stream)
-            ):
-                raise RuntimeError(
-                    "prefetch_slices() take_slices() must stay on the same CUDA/HIP stream that entered it."
-                )
+            require_current_stream(self.device, compute_stream, "prefetch_slices() take_slices()")
             if decode_slot_ids is not None:
                 complete, finish_decode = finish_decode, None
                 if complete is not None:
@@ -512,12 +478,12 @@ class SliceOffloadRuntime:
             nonlocal finish_decode
             complete, finish_decode = finish_decode, None
             if complete is not None:
-                with self._stream_cleanup(compute_stream, exception_active=exception_active):
+                with enter_stream_context(self.device, compute_stream, suppress_errors=exception_active):
                     complete(exception_active)
                 return
             try:
                 if active_wave_generator is not None:
-                    with self._stream_cleanup(compute_stream, exception_active=exception_active):
+                    with enter_stream_context(self.device, compute_stream, suppress_errors=exception_active):
                         active_wave_generator.close()
             finally:
                 if prefetched_wave is not None:
