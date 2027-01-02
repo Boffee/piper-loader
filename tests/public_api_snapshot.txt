@@ -114,8 +114,6 @@ class ModelLoader[M: Module = Module]:
   property parameter_names -> frozenset[str]
   property table_stats -> TableStats | None
   property vram_bytes -> int
-const PIPER_QUANT_FORMAT_VERSION = 3
-const PIPER_QUANT_METADATA_KEY = 'piper_quantization'
 class QuantizedWeightSpec:
   classmethod cat(cls, specs: Sequence[QuantizedWeightSpec], dim: int = 0) -> QuantizedWeightSpec
   classmethod from_weight(cls, weight: QuantizedWeight, *, active_type: type[torch.Tensor] | None = None) -> QuantizedWeightSpec
@@ -134,8 +132,6 @@ class QuantizedWeightSpec:
   field weight_type: type[QuantizedWeight]
   property dtype -> torch.dtype
   property ndim -> int
-  property needs_transcode -> bool
-  property resolved_active_type -> type[torch.Tensor]
   property shape -> tuple[int, ...]
 class SafetensorsIndex:
   classmethod open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex
@@ -197,9 +193,6 @@ class TableStats:
 type WeightMapping = Mapping[str, torch.Tensor | FileTensor | QuantizedWeightSpec | None] | SafetensorsIndex
 type WeightSource = torch.Tensor | FileTensor
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue
-def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]
-def encode_checkpoint_quantization(weights: Mapping[str, QuantizedWeight | WeightMetadataSpec]) -> str
-def fold_quantized_checkpoint(state: Mapping[str, CheckpointValue], quantized: Mapping[str, WeightMetadataSpec]) -> dict[str, CheckpointValue]
 def lookup_rows(table: nn.Module, loader: ModelLoader | None, ids: torch.Tensor) -> torch.Tensor
 def open_checkpoint(source: str | Path | SafetensorsIndex, *, allow_external_symlinks: bool = True) -> dict[str, CheckpointValue]
 def prefetch_rows(table: nn.Module, loader: ModelLoader | None, ids: torch.Tensor) -> Generator[Callable[[], torch.Tensor]]

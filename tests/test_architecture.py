@@ -306,7 +306,6 @@ def test_public_api_signatures_are_self_contained() -> None:
         "Tensor",
         "TracebackType",
         "True",
-        "WeightMetadataSpec",
     }
     private_type_leaks: list[str] = []
     unexported_type_refs: list[str] = []

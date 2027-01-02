@@ -27,6 +27,15 @@ class RegisteredQuantized:
     vram_bytes: int
     owned_memory_entry_ids: tuple[int, ...] = ()
 
+    @property
+    def needs_transcode(self) -> bool:
+        return self.resolved_active_type is not self.spec.weight_type
+
+
+def resolve_active_type(spec: QuantizedWeightSpec) -> type[torch.Tensor]:
+    """Return the target active tensor type for `spec` (`weight_type` when `active_type` is `None`)."""
+    return spec.weight_type if spec.active_type is None else spec.active_type
+
 
 def build_quantized_metadata_key(
     metadata: Mapping[str, object],
@@ -44,10 +53,10 @@ def compute_tensor_storage_bytes(tensor: torch.Tensor) -> int:
 
 
 def build_meta_active_for_spec(spec: QuantizedWeightSpec) -> torch.Tensor:
-    """Construct the zero-VRAM `meta` tensor matching `spec.resolved_active_type`."""
+    """Construct the zero-VRAM `meta` tensor matching `resolve_active_type(spec)`."""
     with torch.inference_mode(False):
         shell = spec.to_meta()
-        target_type = spec.resolved_active_type
+        target_type = resolve_active_type(spec)
         return (
             shell
             if target_type is type(shell)
@@ -59,7 +68,7 @@ def _probe_active_target(
     spec: QuantizedWeightSpec, raw_bytes: int
 ) -> tuple[type[torch.Tensor], int]:
     """Resolve active target type and GPU storage bytes using a zero-VRAM `meta` shell when transcoding."""
-    target_type = spec.resolved_active_type
+    target_type = resolve_active_type(spec)
     if target_type is spec.weight_type:
         return target_type, raw_bytes
     return target_type, raw_bytes + compute_tensor_storage_bytes(build_meta_active_for_spec(spec))
@@ -118,9 +127,8 @@ def build_quantized_active(
         wrapper = registered.spec.weight_type.from_storage(
             raw_buffers, dict(registered.spec.metadata)
         )
-        target_type = registered.spec.resolved_active_type
-        if target_type is not type(wrapper):
-            return wrapper.empty_active(target_type, device=device)
+        if registered.resolved_active_type is not type(wrapper):
+            return wrapper.empty_active(registered.resolved_active_type, device=device)
         return wrapper
 
 
@@ -178,7 +186,7 @@ def transcode_staged_on_stream(
     active_target: torch.Tensor,
 ) -> None:
     """Run `piper-kernels` GPU transcode if `registered` requires a distinct active type."""
-    if not registered.spec.needs_transcode:
+    if not registered.needs_transcode:
         return
     staged_wrapper = registered.spec.weight_type.from_storage(
         raw_buffers, dict(registered.spec.metadata)

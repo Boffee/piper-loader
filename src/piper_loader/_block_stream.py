@@ -147,7 +147,7 @@ def _build_block_plan(block: BlockSpec, plan: AdapterPlan) -> _BlockPlan:
                 changed_base = True
             else:
                 base_ids.extend(weight.entry_ids)
-                if weight.quantized is not None and weight.quantized.spec.needs_transcode:
+                if weight.quantized is not None and weight.quantized.needs_transcode:
                     quantized_transcodes.append((index, weight.quantized))
         if parameter_plan is not None:
             parameter_plans.append((index, parameter_plan))

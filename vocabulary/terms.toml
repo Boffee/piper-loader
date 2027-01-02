@@ -159,7 +159,7 @@ tensor = "PyTorch `torch.Tensor` or lazy file-backed tensor (`FileTensor`, `curr
 traceback = "Python `__exit__` exception traceback parameter (`traceback`)."
 type = "Python or weight class identifier (`weight_type`, `resolved_active_type`, `expected_type`)."
 value = "Direct checkpoint value or scalar (`CheckpointValue`, `raw_value`, `_PlannedValue`)."
-version = "Monotonic format or adapter change counter (`adapter_version`, `PIPER_QUANT_FORMAT_VERSION`)."
+version = "Monotonic format or adapter change counter (`adapter_version`, `_PIPER_QUANT_FORMAT_VERSION`)."
 weight = "Model parameter tensor or spec (`BoundWeight`, `WeightSource`, `WeightMapping`)."
 
 [qualifiers_and_grammar]

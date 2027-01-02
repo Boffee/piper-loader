@@ -14,7 +14,7 @@ from torch import nn
 
 from . import _core
 from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
-from ._quantized import build_quantized_metadata_key
+from ._quantized import build_quantized_metadata_key, resolve_active_type
 from ._staging import MailboxHandle, enter_device_context, get_current_stream_handle
 from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_field
 from .host_store import copy_tensor_bytes
@@ -158,9 +158,10 @@ def _inspect_quantized_table(
     dict[str, torch.Tensor],
     dict[str, object],
 ]:
-    if spec.needs_transcode:
+    active_type = resolve_active_type(spec)
+    if active_type is not spec.weight_type:
         raise ValueError(
-            f"QuantizedWeightSpec specifies active_type={spec.resolved_active_type.__name__} != "
+            f"QuantizedWeightSpec specifies active_type={active_type.__name__} != "
             f"weight_type={spec.weight_type.__name__}; offload_tables wraps weights zero-copy."
         )
     if spec.ndim < 1 or spec.shape[0] <= 0:

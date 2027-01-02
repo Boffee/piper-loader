@@ -590,15 +590,17 @@ def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
 
     q = torch.zeros((4, 4), dtype=torch.uint8)
     spec = QuantizedWeightSpec(weight_type=_PropWrapper, storage={"q": q}, metadata={}, active_type=_Active)
-    assert spec.resolved_active_type is _Active
-    assert spec.needs_transcode is True
+    assert not hasattr(spec, "resolved_active_type")
+    assert not hasattr(spec, "needs_transcode")
 
-    from piper_loader._quantized import register_quantized
+    from piper_loader._quantized import register_quantized, resolve_active_type
 
+    assert resolve_active_type(spec) is _Active
     _, host = _fake_stack()
     with torch.inference_mode():
         reg = register_quantized(host, spec)
     assert reg.resolved_active_type is _Active
+    assert reg.needs_transcode is True
     assert reg.vram_bytes == 32
 
 

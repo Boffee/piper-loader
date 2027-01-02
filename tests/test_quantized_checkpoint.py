@@ -19,8 +19,6 @@ from piper_kernels.weights import (
 from torch import nn
 
 from piper_loader import (
-    PIPER_QUANT_FORMAT_VERSION,
-    PIPER_QUANT_METADATA_KEY,
     CheckpointValue,
     FileTensor,
     GpuRuntime,
@@ -28,17 +26,21 @@ from piper_loader import (
     ModelLoader,
     QuantizedWeightSpec,
     SafetensorsIndex,
-    decode_checkpoint_quantization,
-    encode_checkpoint_quantization,
-    fold_quantized_checkpoint,
     lookup_rows,
     open_checkpoint,
-    unfold_quantized_checkpoint,
     stack_checkpoint_values,
     stream_blocks,
     stream_slices,
+    unfold_quantized_checkpoint,
 )
-from piper_loader.checkpoint import _MAX_QUANTIZATION_METADATA_BYTES as MAX_QUANT_METADATA_BYTES
+from piper_loader.checkpoint import (
+    _MAX_QUANTIZATION_METADATA_BYTES as MAX_QUANT_METADATA_BYTES,
+    _PIPER_QUANT_FORMAT_VERSION,
+    _PIPER_QUANT_METADATA_KEY,
+    _decode_checkpoint_quantization,
+    _encode_checkpoint_quantization,
+    _fold_quantized_checkpoint,
+)
 from tests._helpers import (
     GPU,
     make_int8_experts as _make_int8_experts,
@@ -87,13 +89,13 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
         metadata={"group_size": 16, "dtype": torch.float16},
     )
 
-    encoded = encode_checkpoint_quantization(
+    encoded = _encode_checkpoint_quantization(
         {"z.weight": q_trellis, "a.weight": q_int8, "m.weight": spec_i8}
     )
     # Deterministic sorted compact JSON envelope.
     doc = json.loads(encoded)
     assert doc == {
-        "format_version": PIPER_QUANT_FORMAT_VERSION,
+        "format_version": _PIPER_QUANT_FORMAT_VERSION,
         "weights": {
             "a.weight": {"dtype": "bfloat16", "format": "convrot_int8", "group_size": 64},
             "m.weight": {"dtype": "float16", "format": "convrot_int8", "group_size": 16},
@@ -105,7 +107,7 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
             },
         },
     }
-    decoded = decode_checkpoint_quantization(encoded)
+    decoded = _decode_checkpoint_quantization(encoded)
     assert decoded["a.weight"] == WeightMetadataSpec(
         format="convrot_int8",
         weight_type=ConvRotInt8Tensor,
@@ -120,22 +122,22 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
 
     # Strict validation & untrusted JSON hardening.
     with pytest.raises(ValueError, match="at least one"):
-        encode_checkpoint_quantization({})
+        _encode_checkpoint_quantization({})
     with pytest.raises(ValueError, match="non-empty strings"):
-        encode_checkpoint_quantization({"": q_int8})
+        _encode_checkpoint_quantization({"": q_int8})
     with pytest.raises(TypeError, match="must be a str"):
-        decode_checkpoint_quantization(123)  # type: ignore[arg-type]
+        _decode_checkpoint_quantization(123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="byte limit"):
-        decode_checkpoint_quantization(" " * (MAX_QUANT_METADATA_BYTES + 1))
+        _decode_checkpoint_quantization(" " * (MAX_QUANT_METADATA_BYTES + 1))
     # Encoder enforces the same byte ceiling so exported checkpoints are always reopenable.
     huge_key = "k" * MAX_QUANT_METADATA_BYTES
     with pytest.raises(ValueError, match="byte limit"):
-        encode_checkpoint_quantization({huge_key: spec_i8})
+        _encode_checkpoint_quantization({huge_key: spec_i8})
     with pytest.raises(ValueError, match="byte limit"):
         unfold_quantized_checkpoint({huge_key: q_int8})
     # Deeply nested untrusted JSON always fails closed with ValueError (never raw RecursionError).
     with pytest.raises(ValueError, match=r"Invalid|must contain only"):
-        decode_checkpoint_quantization('{"a":' * 50_000 + "1" + "}" * 50_000)
+        _decode_checkpoint_quantization('{"a":' * 50_000 + "1" + "}" * 50_000)
 
     bad_docs: list[tuple[str, str]] = [
         ("not json", "Invalid"),
@@ -175,7 +177,7 @@ def test_checkpoint_quantization_codec_roundtrip_and_strict_validation() -> None
     ]
     for payload, match in bad_docs:
         with pytest.raises(ValueError, match=match):
-            decode_checkpoint_quantization(payload)
+            _decode_checkpoint_quantization(payload)
 
 
 def test_unfold_and_open_checkpoint_single_file_all_formats(tmp_path: Path) -> None:
@@ -202,7 +204,7 @@ def test_unfold_and_open_checkpoint_single_file_all_formats(tmp_path: Path) -> N
         "moe_tr.gate_up": q_tr_3d,
     }
     flat, meta = unfold_quantized_checkpoint(state_in)
-    assert PIPER_QUANT_METADATA_KEY in meta
+    assert _PIPER_QUANT_METADATA_KEY in meta
     assert "norm.weight" in flat and "attn.q_proj.weight.act_per_tensor_scale" in flat
     assert "moe_tr.gate_up.slot_offsets" in flat
 
@@ -315,7 +317,7 @@ def test_open_checkpoint_sharded_per_shard_replicated_cross_shard_and_conflicts(
     dir_conflict = tmp_path / "conflict"
     dir_conflict.mkdir()
     bad_meta1 = {
-        PIPER_QUANT_METADATA_KEY: encode_checkpoint_quantization(
+        _PIPER_QUANT_METADATA_KEY: _encode_checkpoint_quantization(
             {
                 "a.weight": WeightMetadataSpec(
                     format="convrot_int8",
@@ -342,7 +344,7 @@ def test_open_checkpoint_sharded_per_shard_replicated_cross_shard_and_conflicts(
         dir_corrupt,
         [
             ("s0.safetensors", {"norm.weight": dense_w}, None),
-            ("s1.safetensors", {"other.weight": dense_w}, {PIPER_QUANT_METADATA_KEY: "{bad"}),
+            ("s1.safetensors", {"other.weight": dense_w}, {_PIPER_QUANT_METADATA_KEY: "{bad"}),
         ],
     )
     with pytest.raises(ValueError, match="Invalid"):
@@ -354,24 +356,24 @@ def test_fold_quantized_checkpoint_negative_guards_and_zero_payload_io(tmp_path:
     q_i8 = ConvRotInt8Tensor.from_hp(torch.randn((64, 64), dtype=torch.bfloat16), group_size=64)
     q_tr = _make_2d_trellis(out_features=64, in_features=256, seed=24)
     flat, meta = unfold_quantized_checkpoint({"a.w": q_i8, "b.w": q_tr})
-    specs = decode_checkpoint_quantization(meta[PIPER_QUANT_METADATA_KEY])
+    specs = _decode_checkpoint_quantization(meta[_PIPER_QUANT_METADATA_KEY])
 
     # Missing required slot fails closed.
     missing_scale = {k: v for k, v in flat.items() if k != "a.w.scale"}
     with pytest.raises(ValueError, match="missing required storage slot"):
-        fold_quantized_checkpoint(missing_scale, specs)
+        _fold_quantized_checkpoint(missing_scale, specs)
 
     # Key collision with existing dense key fails closed.
     with pytest.raises(ValueError, match="collides"):
-        fold_quantized_checkpoint({**flat, "a.w": torch.zeros((64, 64))}, specs)
+        _fold_quantized_checkpoint({**flat, "a.w": torch.zeros((64, 64))}, specs)
 
     # Structural shape/dtype corruption fails closed on meta without touching payloads.
     bad_dtype_state = {**flat, "a.w.qdata": torch.zeros((64, 64), dtype=torch.float32)}
     with pytest.raises(ValueError, match="int8"):
-        fold_quantized_checkpoint(bad_dtype_state, specs)
+        _fold_quantized_checkpoint(bad_dtype_state, specs)
     bad_align_state = {**flat, "b.w.bitstreams": torch.zeros((5,), dtype=torch.uint8)}
     with pytest.raises(ValueError, match="multiple of 4"):
-        fold_quantized_checkpoint(bad_align_state, specs)
+        _fold_quantized_checkpoint(bad_align_state, specs)
 
     # Zero payload disk I/O proof: unlinking the file after SafetensorsIndex.open() still folds cleanly.
     ckpt = tmp_path / "zero_io.safetensors"
@@ -530,7 +532,7 @@ def test_uniform_trellis_export_open_slice_and_model_loader_cpu(tmp_path: Path) 
         "moe.gate_up.scale",
     }
     assert flat["lin.weight.bitstreams"].shape == (32, 2 * 112) and flat["moe.gate_up.bitstreams"].shape == (3, 512, 80)
-    assert json.loads(meta[PIPER_QUANT_METADATA_KEY])["weights"]["lin.weight"] == {
+    assert json.loads(meta[_PIPER_QUANT_METADATA_KEY])["weights"]["lin.weight"] == {
         "block_size": 256,
         "dtype": "bfloat16",
         "format": "convrot_trellis",
@@ -586,9 +588,9 @@ def test_uniform_trellis_fold_rejects_1d_bitstreams_without_row_offsets() -> Non
     """Folding uniform Trellis fails closed if 1-D ragged bitstreams omit `row_offsets`."""
     q_2d = _make_uniform_trellis(rows=32, cols=512, block_size=256, group_size=64, bytes_per_block=112, seed=53)
     flat, meta = unfold_quantized_checkpoint({"lin.weight": q_2d})
-    decoded_specs = decode_checkpoint_quantization(meta[PIPER_QUANT_METADATA_KEY])
+    decoded_specs = _decode_checkpoint_quantization(meta[_PIPER_QUANT_METADATA_KEY])
     with pytest.raises(ValueError, match="2-D uint8 tensor"):
-        fold_quantized_checkpoint(
+        _fold_quantized_checkpoint(
             {**flat, "lin.weight.bitstreams": torch.zeros((32 * 224,), dtype=torch.uint8)},
             decoded_specs,
         )
@@ -846,7 +848,7 @@ def test_zero_io_mxfp_and_fp8_quantized_weight_spec_plans(tmp_path: Path) -> Non
     # 1. MXFP4 narrow/cat/stack + MXFP8 unbind/col-narrow stay 100% FileTensor-backed (zero I/O).
     sp_mx4_a = _spec_from_saved(idx, "mx4a", mx4_a, active_type=torch.Tensor)
     sp_mx4_b = _spec_from_saved(idx, "mx4b", mx4_b, active_type=torch.Tensor)
-    assert sp_mx4_a.needs_transcode is True
+    assert sp_mx4_a.active_type is torch.Tensor
     mx4_cat = QuantizedWeightSpec.cat([sp_mx4_a, sp_mx4_b], dim=0)
     mx4_stk = QuantizedWeightSpec.stack([sp_mx4_a, sp_mx4_b], dim=0)
     assert all(isinstance(v, FileTensor) for v in (*mx4_cat.storage.values(), *mx4_stk.storage.values()))
