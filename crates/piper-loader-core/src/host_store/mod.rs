@@ -42,7 +42,7 @@ use parking_lot::{Condvar, Mutex};
 use self::cpu_read::{
     read_backing_range_with, read_ranges_gpu_api_free, read_region_raw_gpu_api_free,
 };
-use self::entry::{FileTensorKey, RegisteredEntry};
+use self::entry::RegisteredEntry;
 #[cfg(test)]
 use self::gpu_transfer::MAX_PINNED_DMA_BATCH;
 use self::prefetcher::Prefetcher;
@@ -147,15 +147,18 @@ impl HostStore {
         Ok(())
     }
 
-    /// Lock-free completed ticket watermark for `device_id` (pure atomic read with zero GPU
-    /// API calls when `device_id` is `Some(_)`; `None` queries `runtime.get_device()`).
+    /// Lock-free ticket completion check for `(device_id, ticket)` (pure atomic read with zero
+    /// GPU API calls when `device_id` is `Some(_)`; `None` queries `runtime.get_device()`).
     #[must_use]
-    pub fn get_completed_watermark(&self, device_id: Option<i32>) -> u64 {
+    pub fn is_ticket_known_complete(&self, device_id: Option<i32>, ticket: u64) -> bool {
+        if ticket == 0 {
+            return true;
+        }
         let Ok(device) = self.resolve_device_id(device_id) else {
-            return 0;
+            return false;
         };
         let ring = self.ticket_rings.lock().get(&device).cloned();
-        ring.map_or(0, |ring| ring.completed_watermark())
+        ring.is_some_and(|ring| ring.is_known_complete(ticket))
     }
 
     /// Non-blocking check whether `ticket` on `device_id` has finished on the GPU.
@@ -184,7 +187,7 @@ impl HostStore {
     /// registrations atomically return the existing live `EntryId` under `cache.lock()`.
     pub fn register_file_tensor(&self, tensor: &FileTensor, deduplicate: bool) -> Result<EntryId> {
         let registered = RegisteredEntry::from_file_tensor(tensor)?;
-        let dedup_key = deduplicate.then(|| FileTensorKey::from_tensor(tensor));
+        let dedup_key = deduplicate.then(|| tensor.identity());
         Ok(self
             .cache
             .lock()

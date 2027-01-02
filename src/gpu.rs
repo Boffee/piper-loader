@@ -149,7 +149,6 @@ impl PyGpuRuntime {
         dict.set_item("events_destroyed", stats.events_destroyed)?;
         dict.set_item("events_recorded", stats.events_recorded)?;
         dict.set_item("event_queries", stats.event_queries)?;
-        dict.set_item("stream_waits", stats.stream_waits)?;
         dict.set_item("event_synchronizations", stats.event_synchronizations)?;
         dict.set_item("stream_synchronizations", stats.stream_synchronizations)?;
         dict.set_item("stream_queries", stats.stream_queries)?;

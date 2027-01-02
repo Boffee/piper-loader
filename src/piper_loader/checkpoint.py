@@ -170,22 +170,22 @@ class FileTensor:
         return self._raw.numel()
 
     @classmethod
+    def _combine(cls, tensors: Sequence[FileTensor], dim: int, *, stack: bool) -> FileTensor:
+        op = "FileTensor.stack" if stack else "FileTensor.cat"
+        _validate_nonempty_sequence(tensors, FileTensor, operation=op, type_label="FileTensor")
+        normalized_dim = _require_int(dim, "dim")
+        raw_fn = _core.FileTensor.stack if stack else _core.FileTensor.cat
+        return cls._from_raw(raw_fn([tensor._raw for tensor in tensors], normalized_dim))
+
+    @classmethod
     def cat(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
         """Zero-read concatenation of :class:`FileTensor`s along ``dim=0`` (across shards/files)."""
-        _validate_nonempty_sequence(
-            tensors, FileTensor, operation="FileTensor.cat", type_label="FileTensor"
-        )
-        normalized_dim = _require_int(dim, "dim")
-        return cls._from_raw(_core.FileTensor.cat([tensor._raw for tensor in tensors], normalized_dim))
+        return cls._combine(tensors, dim, stack=False)
 
     @classmethod
     def stack(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
         """Zero-read stacking of matching :class:`FileTensor`s along a new leading ``dim=0``."""
-        _validate_nonempty_sequence(
-            tensors, FileTensor, operation="FileTensor.stack", type_label="FileTensor"
-        )
-        normalized_dim = _require_int(dim, "dim")
-        return cls._from_raw(_core.FileTensor.stack([tensor._raw for tensor in tensors], normalized_dim))
+        return cls._combine(tensors, dim, stack=True)
 
     def reshape(self, *shape: int | Sequence[int]) -> FileTensor:
         """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
@@ -395,12 +395,19 @@ def _cat_weight_sources(
     ).reshape(shape)
 
 
-def _build_source_cache_key(source: WeightSource) -> object:
+def _build_source_key(source: WeightSource, *, tensor_by_identity: bool = False) -> object:
     if isinstance(source, FileTensor):
         return ("file", source._get_identity_key(), source.shape, source.dtype)
-    if source.device.type != "meta" and source.numel() > 0:
-        return ("tensor", source.device, int(source.data_ptr()), tuple(source.shape), source.dtype)
-    return ("tensor", id(source))
+    if not tensor_by_identity and source.device.type != "meta":
+        return (
+            "tensor",
+            source.device,
+            0 if source.numel() == 0 else int(source.data_ptr()),
+            tuple(source.shape),
+            tuple(source.stride()),
+            source.dtype,
+        )
+    return ("tensor_id", id(source))
 
 
 @dataclass(frozen=True)
@@ -478,19 +485,13 @@ class QuantizedWeightSpec:
         with torch.inference_mode(False):
             meta_fields: dict[str, torch.Tensor] = {}
             for name, source in self.storage.items():
-                if shared is None:
-                    meta_fields[name] = torch.empty(
-                        tuple(source.shape), dtype=source.dtype, device="meta"
-                    )
-                else:
-                    key = _build_source_cache_key(source)
-                    buffer = shared.get(key)
-                    if buffer is None:
-                        buffer = torch.empty(
-                            tuple(source.shape), dtype=source.dtype, device="meta"
-                        )
+                key = None if shared is None else _build_source_key(source)
+                buffer = None if (shared is None or key is None) else shared.get(key)
+                if buffer is None:
+                    buffer = torch.empty(tuple(source.shape), dtype=source.dtype, device="meta")
+                    if shared is not None and key is not None:
                         shared[key] = buffer
-                    meta_fields[name] = buffer
+                meta_fields[name] = buffer
             return self.weight_type.from_storage(meta_fields, dict(self.metadata))
 
     def to_meta(self) -> QuantizedWeight:
@@ -756,54 +757,39 @@ def _merge_checkpoint_values(
         entry_label="Tensor, FileTensor, or QuantizedWeightSpec",
     )
     normalized_dim = _require_int(dim, "dim")
-    has_quantized = any(isinstance(value, (QuantizedWeightSpec, QuantizedWeight)) for value in values)
-    if has_quantized:
+    torch_merge = torch.stack if stack else torch.cat
+    if any(isinstance(value, (QuantizedWeightSpec, QuantizedWeight)) for value in values):
         if not all(isinstance(value, (QuantizedWeightSpec, QuantizedWeight)) for value in values):
             raise TypeError(f"{operation}() cannot mix quantized and dense checkpoint values.")
         if all(isinstance(value, QuantizedWeight) for value in values):
-            quantized_weights = tuple(value for value in values if isinstance(value, QuantizedWeight))
             with torch.inference_mode(False):
-                return (
-                    torch.stack(quantized_weights, dim=normalized_dim)
-                    if stack
-                    else torch.cat(quantized_weights, dim=normalized_dim)
+                return torch_merge(
+                    tuple(v for v in values if isinstance(v, QuantizedWeight)), dim=normalized_dim
                 )
-        quantized_specs = [
-            value if isinstance(value, QuantizedWeightSpec) else QuantizedWeightSpec.from_weight(value)
-            for value in values
-            if isinstance(value, (QuantizedWeightSpec, QuantizedWeight))
+        specs = [
+            v if isinstance(v, QuantizedWeightSpec) else QuantizedWeightSpec.from_weight(v)
+            for v in values
+            if isinstance(v, (QuantizedWeightSpec, QuantizedWeight))
         ]
-        return (
-            QuantizedWeightSpec.stack(quantized_specs, dim=normalized_dim)
-            if stack
-            else QuantizedWeightSpec.cat(quantized_specs, dim=normalized_dim)
-        )
+        return QuantizedWeightSpec._merge_specs(specs, normalized_dim, stack=stack)
 
     if all(isinstance(value, FileTensor) for value in values):
-        file_tensors = [value for value in values if isinstance(value, FileTensor)]
-        return (
-            FileTensor.stack(file_tensors, dim=normalized_dim)
-            if stack
-            else FileTensor.cat(file_tensors, dim=normalized_dim)
+        return FileTensor._combine(
+            [v for v in values if isinstance(v, FileTensor)], normalized_dim, stack=stack
         )
 
     with torch.inference_mode(False):
-        dense_values = [value for value in values if isinstance(value, (FileTensor, torch.Tensor))]
-        has_file = any(isinstance(value, FileTensor) for value in dense_values)
+        dense = [v for v in values if isinstance(v, (FileTensor, torch.Tensor))]
+        has_file = any(isinstance(v, FileTensor) for v in dense)
         if has_file:
-            meta_shells = [torch.empty(tuple(value.shape), dtype=value.dtype, device="meta") for value in dense_values]
-            _ = (
-                torch.stack(meta_shells, dim=normalized_dim)
-                if stack
-                else torch.cat(meta_shells, dim=normalized_dim)
+            torch_merge(
+                [torch.empty(tuple(v.shape), dtype=v.dtype, device="meta") for v in dense],
+                dim=normalized_dim,
             )
-        tensors = [
-            value.read_cpu() if isinstance(value, FileTensor) else value
-            for value in dense_values
-        ]
+        tensors = [v.read_cpu() if isinstance(v, FileTensor) else v for v in dense]
         if has_file:
-            tensors = [tensor.detach().to("cpu").contiguous() for tensor in tensors]
-        return torch.stack(tensors, dim=normalized_dim) if stack else torch.cat(tensors, dim=normalized_dim)
+            tensors = [t.detach().to("cpu").contiguous() for t in tensors]
+        return torch_merge(tensors, dim=normalized_dim)
 
 
 def cat_checkpoint_values(values: Sequence[CheckpointValue], dim: int = 0) -> CheckpointValue:

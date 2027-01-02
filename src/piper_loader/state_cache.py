@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import mmap
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -37,7 +36,7 @@ from ._staging import (
     compute_mailbox_vram_bytes,
     require_not_capturing,
 )
-from .host_store import GpuRuntime, resolve_default_ram_budgets, resolve_device
+from .host_store import GpuRuntime, resolve_device
 
 _INT32_MAX = (1 << 31) - 1
 _SAVE_BATCH_BYTES = 16 * 1024 * 1024
@@ -155,34 +154,6 @@ def _plan_resident_slots(*, max_entries: int, num_scratch: int, entry_bytes: int
     return best_resident
 
 
-def _max_tier_entries(budget_bytes: int | None, entry_bytes: int) -> int | None:
-    if budget_bytes is None:
-        return None
-    return (budget_bytes - (budget_bytes % mmap.PAGESIZE)) // entry_bytes
-
-
-def _resolve_max_host_entries(
-    runtime: GpuRuntime | None,
-    max_entries: int,
-    entry_bytes: int,
-    max_pinned_bytes: int | None,
-    max_pageable_bytes: int | None,
-) -> int:
-    pageable_slots = _max_tier_entries(max_pageable_bytes, entry_bytes)
-    if pageable_slots is None:
-        return max_entries
-    if runtime is None:
-        pinned_slots: int | None = 0
-    elif max_pinned_bytes is not None:
-        pinned_slots = _max_tier_entries(max_pinned_bytes, entry_bytes)
-    else:
-        default_pinned = resolve_default_ram_budgets()[0]
-        pinned_slots = None if default_pinned == 0 else _max_tier_entries(default_pinned, entry_bytes)
-    if pinned_slots is None:
-        return max_entries
-    return min(max_entries, pinned_slots + pageable_slots)
-
-
 @dataclass(frozen=True)
 class StateBuffer:
     """Zero-copy packed GPU staging buffer and per-field views for `StateCache.put()`."""
@@ -272,9 +243,6 @@ class StateCache:
         self._layout = layout
         self._max_entries = max_entries
         self._max_active = num_scratch
-        self._max_host_entries = _resolve_max_host_entries(
-            resolved_runtime, max_entries, layout.entry_bytes, resolved_pinned, resolved_pageable
-        )
         self._min_vram_bytes, self._full_vram_bytes = _compute_budget_limits(
             max_entries, num_scratch, layout.entry_bytes
         )
@@ -299,22 +267,12 @@ class StateCache:
         else:
             synchronize_if_live_cuda(self.device, state.device_buffer)
 
-    def _validate_host_save_capacity(self, entry_ids: Sequence[int]) -> None:
-        existing = frozenset(self._state_map.live_ids()) if self._state_map.num_entries else frozenset()
-        new_count = len({entry_id for entry_id in entry_ids if entry_id not in existing})
-        if self._state_map.num_entries + new_count > self._max_host_entries:
-            raise RuntimeError(
-                f"StateCache host RAM capacity exhausted for {new_count} new entries of "
-                f"{self._layout.entry_bytes}B (max_host_entries={self._max_host_entries})."
-            )
-
     def _save_slots_to_host(
         self, device_buffer: torch.Tensor, slot_entry_pairs: Sequence[tuple[int, int]], *, pageable: bool
     ) -> None:
         """Stream `(physical_slot, logical_entry_id)` entries from `device_buffer` into host chunks."""
         if not slot_entry_pairs or not _is_live_tensor(device_buffer):
             return
-        self._validate_host_save_capacity([entry_id for _, entry_id in slot_entry_pairs])
         stride_bytes = self._layout.entry_bytes
         batch_size = min(len(slot_entry_pairs), self._compute_batch_entries())
         newly_inserted: list[int] = []

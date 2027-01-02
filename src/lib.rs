@@ -10,6 +10,7 @@ mod safetensors;
 
 use piper_loader_core::{
     LoaderError, resolve_default_ram_budgets as core_resolve_default_ram_budgets,
+    validate_host_range,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -66,15 +67,7 @@ pub(crate) fn drop_python_objects_if_attached(objects: Vec<Py<PyAny>>) {
 }
 
 pub(crate) fn validate_host_pointer_range(pointer: usize, size_bytes: usize) -> PyResult<()> {
-    if size_bytes > isize::MAX as usize {
-        return Err(PyValueError::new_err("size_bytes exceeds isize::MAX"));
-    }
-    if size_bytes > 0 && (pointer == 0 || pointer.checked_add(size_bytes).is_none()) {
-        return Err(PyValueError::new_err(
-            "pointer must be non-null and non-wrapping",
-        ));
-    }
-    Ok(())
+    validate_host_range(pointer, size_bytes).map_err(to_python_error)
 }
 
 /// Construct a shared byte slice from a validated non-null, non-wrapping raw host pointer.

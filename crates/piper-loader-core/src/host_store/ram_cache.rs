@@ -16,14 +16,15 @@ use parking_lot::{Condvar, Mutex};
 pub(super) use self::state::ReadOrBacking;
 pub(super) use self::state::{CacheStep, MAX_FREQUENCY, RamTier, UnpublishedSpan};
 use self::state::{
-    CachedSpan, EntryState, FREQUENCY_TABLE_LEN, LiveEntry, PageableTier, PinnedTier,
-    ResidencyKind, TierAccounting, TierStorage,
+    CachedSpan, EntryState, LiveEntry, PRIORITY_TABLE_LEN, PageableTier, PinnedTier,
+    TierAccounting, TierStorage,
 };
-use super::entry::{FileTensorKey, PlacementHint};
+use super::entry::PlacementHint;
 use super::transfer_guard::TicketLease;
 use super::{EntryId, HostStoreConfig, HostStoreStats, RegisteredEntry};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{PinnedHostRegion, StreamHandle};
+use crate::safetensors::FileTensorIdentity;
 use crate::ticket_ring::TicketRing;
 
 /// RAII read lease keeping a cached span alive across reads / H2D submission outside lock.
@@ -145,7 +146,8 @@ pub(super) struct RamCache {
     bytes_since_decay: u64,
     active_unpublished_writes: usize,
     entries: HashMap<EntryId, EntryState>,
-    dedup_file_tensors: HashMap<FileTensorKey, EntryId>,
+    dedup_file_tensors: HashMap<FileTensorIdentity, EntryId>,
+    rolling_prefetch_ids: Vec<EntryId>,
     pinned: PinnedTier,
     pageable: PageableTier,
     tier_groups: BTreeMap<u64, planner::TierGroupPlan>,
@@ -176,6 +178,7 @@ impl RamCache {
             active_unpublished_writes: 0,
             entries: HashMap::new(),
             dedup_file_tensors: HashMap::new(),
+            rolling_prefetch_ids: Vec::new(),
             pinned: PinnedTier::new(config.max_pinned_bytes, aligned_chunk_bytes),
             pageable: PageableTier::new(config.max_pageable_bytes),
             tier_groups: BTreeMap::new(),
@@ -238,7 +241,7 @@ impl RamCache {
     pub(super) fn register_file_tensor(
         &mut self,
         backing: RegisteredEntry,
-        dedup_key: Option<FileTensorKey>,
+        dedup_key: Option<FileTensorIdentity>,
     ) -> EntryId {
         if let Some(ref key) = dedup_key
             && let Some(&existing) = self.dedup_file_tensors.get(key)
@@ -276,12 +279,12 @@ impl RamCache {
                     self.dedup_file_tensors.remove(&key);
                 }
                 if let Some(span) = entry.residency {
-                    if span.kind == ResidencyKind::Cached && entry.frequency != 0 {
+                    if !span.is_rolling_prefetch && entry.frequency != 0 {
                         let bytes = span.allocated_bytes();
-                        self.get_accounting_mut(span.tier()).move_frequency_bytes(
+                        self.get_accounting_mut(span.tier()).move_priority_bytes(
                             bytes,
-                            entry.frequency,
-                            0,
+                            1 + entry.frequency,
+                            1,
                         );
                     }
                     self.entries.insert(id, EntryState::Unregistering(span));
@@ -372,7 +375,7 @@ impl RamCache {
         self.pageable.max_bytes = max_pageable_bytes;
 
         if self.pageable.used_bytes > max_pageable_bytes {
-            for victim in self.collect_shrink_victims(RamTier::Pageable)? {
+            for victim in self.collect_idle_victims_sorted(RamTier::Pageable, true, &[])? {
                 if self.pageable.used_bytes <= max_pageable_bytes {
                     break;
                 }
@@ -380,7 +383,7 @@ impl RamCache {
             }
         }
         if self.pinned.arena.used_bytes() > max_pinned_bytes {
-            for victim in self.collect_shrink_victims(RamTier::Pinned)? {
+            for victim in self.collect_idle_victims_sorted(RamTier::Pinned, true, &[])? {
                 if self.pinned.arena.used_bytes() <= max_pinned_bytes {
                     break;
                 }
@@ -475,21 +478,18 @@ impl RamCache {
         })
     }
 
-    fn rebuild_frequency_bytes(&mut self) {
-        self.pinned.accounting.frequency_bytes = [0; FREQUENCY_TABLE_LEN];
-        self.pageable.accounting.frequency_bytes = [0; FREQUENCY_TABLE_LEN];
+    fn rebuild_priority_bytes(&mut self) {
+        self.pinned.accounting.priority_bytes = [0; PRIORITY_TABLE_LEN];
+        self.pageable.accounting.priority_bytes = [0; PRIORITY_TABLE_LEN];
         for state in self.entries.values() {
-            let Some(span) = state
-                .residency()
-                .filter(|s| s.kind == ResidencyKind::Cached)
-            else {
+            let Some(span) = state.residency() else {
                 continue;
             };
-            let freq = state.eviction_frequency() as usize;
+            let priority = state.eviction_priority() as usize;
             let bytes = span.allocated_bytes();
             match span.tier() {
-                RamTier::Pinned => self.pinned.accounting.frequency_bytes[freq] += bytes,
-                RamTier::Pageable => self.pageable.accounting.frequency_bytes[freq] += bytes,
+                RamTier::Pinned => self.pinned.accounting.priority_bytes[priority] += bytes,
+                RamTier::Pageable => self.pageable.accounting.priority_bytes[priority] += bytes,
             }
         }
     }
@@ -515,6 +515,14 @@ impl RamCache {
             if span.active_readers == 0 && matches!(state, EntryState::Unregistering(_)) {
                 self.unregister_condvar.notify_all();
             }
+        }
+    }
+
+    #[inline]
+    fn get_accounting(&self, tier: RamTier) -> &TierAccounting {
+        match tier {
+            RamTier::Pinned => &self.pinned.accounting,
+            RamTier::Pageable => &self.pageable.accounting,
         }
     }
 
@@ -585,7 +593,7 @@ impl RamCache {
     }
 
     fn take_cached_span(&mut self, id: EntryId) -> Option<CachedSpan> {
-        let freq = self.entries.get(&id)?.eviction_frequency();
+        let priority = self.entries.get(&id)?.eviction_priority();
         let span = match self.entries.get_mut(&id)? {
             EntryState::Live(entry) => entry.residency.take()?,
             EntryState::Unregistering(_) => match self.entries.remove(&id) {
@@ -593,8 +601,13 @@ impl RamCache {
                 _ => unreachable!(),
             },
         };
+        if span.is_rolling_prefetch
+            && let Some(pos) = self.rolling_prefetch_ids.iter().position(|&x| x == id)
+        {
+            self.rolling_prefetch_ids.swap_remove(pos);
+        }
         self.get_accounting_mut(span.tier())
-            .remove_live(span.allocated_bytes(), span.kind, freq);
+            .remove_live(span.allocated_bytes(), priority);
         Some(span)
     }
 
@@ -609,7 +622,7 @@ impl RamCache {
         id: EntryId,
         storage: TierStorage,
         nbytes: usize,
-        kind: ResidencyKind,
+        is_rolling_prefetch: bool,
     ) {
         self.lru_sequence += 1;
         let lru_gen = self.lru_sequence;
@@ -618,10 +631,20 @@ impl RamCache {
             .get_live_mut(id)
             .expect("register_cached_span called for non-Live EntryId");
         debug_assert!(entry.residency.is_none());
-        entry.residency = Some(CachedSpan::new(storage, nbytes, lru_gen, kind));
-        let freq = entry.frequency;
+        entry.residency = Some(CachedSpan::new(
+            storage,
+            nbytes,
+            lru_gen,
+            is_rolling_prefetch,
+        ));
+        let priority = if is_rolling_prefetch {
+            self.rolling_prefetch_ids.push(id);
+            0
+        } else {
+            1 + entry.frequency
+        };
         self.get_accounting_mut(tier)
-            .push_live(id, lru_gen, allocated_bytes, kind, freq);
+            .push_live(id, lru_gen, allocated_bytes, priority);
         self.compact_lru_if_needed(tier);
     }
 
@@ -645,7 +668,7 @@ impl RamCache {
                 std::ptr::write_bytes(dst.add(nbytes), 0, allocated - nbytes);
             }
         }
-        self.register_cached_span(id, storage, nbytes, ResidencyKind::Cached);
+        self.register_cached_span(id, storage, nbytes, false);
         dst as *const u8
     }
 }

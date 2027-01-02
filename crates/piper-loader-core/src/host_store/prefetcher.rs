@@ -12,7 +12,7 @@ use parking_lot::{Condvar, Mutex};
 
 use super::cpu_read::read_backing_range_with;
 use super::entry::EntryId;
-use super::ram_cache::{RamCache, UnpublishedSpanGuard};
+use super::ram_cache::{CacheStep, RamCache, UnpublishedSpanGuard};
 use crate::direct_io::DirectFileReader;
 
 const PREFETCH_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -306,12 +306,11 @@ fn run_worker_loop(shared: Arc<PrefetchShared>) {
         if cancelled.load(Ordering::Acquire) {
             continue;
         }
-        let Some(reservation) = shared
-            .cache
-            .lock()
-            .reserve_prefetch_span(entry_id, &window_ids)
-            .ok()
-            .flatten()
+        let Ok(CacheStep::Done(Some(reservation))) =
+            shared
+                .cache
+                .lock()
+                .reserve_unpublished_span(entry_id, false, false, true, &window_ids)
         else {
             continue;
         };

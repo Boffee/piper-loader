@@ -57,13 +57,6 @@ class WaveStreams:
             )
 
 
-@dataclass(frozen=True)
-class SliceStorageIds:
-    fixed_entry_ids: Sequence[int]
-    payload_entry_ids: Sequence[Sequence[int]]
-    slice_payload_bytes: Sequence[tuple[int, ...]]
-
-
 @dataclass
 class _WavePlan:
     plan: ExchangePlan
@@ -246,24 +239,44 @@ class SliceOffloadRuntime:
             streams.copy_stream.wait_event(streams.plan_ready)
             wave.on_copy_stream = True
 
+    def _launch_copy_wave(
+        self,
+        streams: WaveStreams,
+        compute_stream: torch.cuda.Stream,
+        wave: _WavePlan,
+        wave_index: int,
+        num_waves: int,
+        *,
+        record_d2h: bool = False,
+    ) -> None:
+        buf_idx = wave_index & 1 if wave.use_double_buffer else 0
+        with enter_device_context(self.device):
+            self._fork_copy_stream(streams, compute_stream, wave)
+            with torch.cuda.stream(streams.copy_stream):
+                if record_d2h:
+                    self._record_control_d2h(wave.plan, streams.copy_stream)
+                if wave.can_pipeline_copy:
+                    if not self.mailbox.has_pending:
+                        self._push_wave(wave, wave_index)
+                    if wave_index + 1 < num_waves:
+                        self._push_wave(wave, wave_index + 1)
+                    if wave_index >= 2:
+                        streams.copy_stream.wait_event(streams.wave_done[buf_idx])
+                    self._finish_wave_into(wave, wave_index, buf_idx)
+                else:
+                    if wave_index >= 2:
+                        streams.copy_stream.wait_event(streams.wave_done[buf_idx])
+                    self._stage_wave(wave, wave_index, buf_idx)
+                streams.wave_ready[buf_idx].record(streams.copy_stream)
+
     def _start_wave0(self, wave: _WavePlan, *, capturing: bool) -> None:
         if wave.started or wave.max_misses <= 0:
             return
         wave.started = True
         if self.streams is not None and wave.compute_stream is not None:
-            streams = self.streams
-            with enter_device_context(self.device):
-                self._fork_copy_stream(streams, wave.compute_stream, wave)
-                with torch.cuda.stream(streams.copy_stream):
-                    if not capturing:
-                        self._record_control_d2h(wave.plan, streams.copy_stream)
-                    if wave.can_pipeline_copy:
-                        self._push_wave(wave, 0)
-                        self._push_wave(wave, 1)
-                        self._finish_wave_into(wave, 0, 0)
-                    else:
-                        self._stage_wave(wave, 0, 0)
-                    streams.wave_ready[0].record(streams.copy_stream)
+            self._launch_copy_wave(
+                self.streams, wave.compute_stream, wave, 0, wave.max_waves, record_d2h=not capturing
+            )
             return
 
         with enter_device_context(self.device):
@@ -280,27 +293,6 @@ class SliceOffloadRuntime:
         actual = int(self.num_operations_host[0].item())
         return 0 if actual <= 0 else min(wave.max_waves, (actual + wave.wave_slots - 1) // wave.wave_slots)
 
-    def _stage_next_copy_wave(
-        self, streams: WaveStreams, compute_stream: torch.cuda.Stream, wave: _WavePlan, index: int, num_waves: int
-    ) -> None:
-        next_index = (index + 1) & 1
-        with enter_device_context(self.device):
-            self._fork_copy_stream(streams, compute_stream, wave)
-            with torch.cuda.stream(streams.copy_stream):
-                if wave.can_pipeline_copy:
-                    if not self.mailbox.has_pending:
-                        self._push_wave(wave, index + 1)
-                    if index + 2 < num_waves:
-                        self._push_wave(wave, index + 2)
-                    if index >= 1:
-                        streams.copy_stream.wait_event(streams.wave_done[next_index])
-                    self._finish_wave_into(wave, index + 1, next_index)
-                else:
-                    if index >= 1:
-                        streams.copy_stream.wait_event(streams.wave_done[next_index])
-                    self._stage_wave(wave, index + 1, next_index)
-                streams.wave_ready[next_index].record(streams.copy_stream)
-
     def _prepare_wave_step(self, wave: _WavePlan, index: int, num_waves: int) -> int:
         buffer_index = index & 1 if wave.use_double_buffer else 0
         if self.streams is not None and wave.compute_stream is not None:
@@ -313,7 +305,7 @@ class SliceOffloadRuntime:
                 with enter_device_context(self.device):
                     self._stage_wave(wave, index, 0)
             if wave.use_double_buffer and index + 1 < num_waves:
-                self._stage_next_copy_wave(streams, compute_stream, wave, index, num_waves)
+                self._launch_copy_wave(streams, compute_stream, wave, index + 1, num_waves)
             return buffer_index
 
         with enter_device_context(self.device):
@@ -500,13 +492,15 @@ def open_offload_runtime(
     device: torch.device,
     guard: EntryGuard,
     config: SliceBudgetConfig,
-    storage_ids: SliceStorageIds,
+    storage_ids: tuple[Sequence[int], Sequence[Sequence[int]], Sequence[tuple[int, ...]]],
+    *,
     tier_num_resident: tuple[int, ...],
     scratch_strides: tuple[int, ...],
     directory: SlotDirectory,
     device_slabs: tuple[torch.Tensor, ...],
     device_offsets: Sequence[torch.Tensor],
 ) -> SliceOffloadRuntime:
+    fixed_entry_ids, payload_entry_ids, slice_payload_bytes = storage_ids
     num_tables = config.layout.num_offset_tables
     offloaded_tiers = [
         tier
@@ -534,7 +528,7 @@ def open_offload_runtime(
             *(
                 torch.tensor(
                     [
-                        storage_ids.slice_payload_bytes[s][t] if s in offloaded_slices else 0
+                        slice_payload_bytes[s][t] if s in offloaded_slices else 0
                         for s in range(config.num_slices)
                     ],
                     dtype=torch.int32,
@@ -573,10 +567,10 @@ def open_offload_runtime(
         tag = 0
         first_offloaded = next(tier.slice_ids[0] for tier in offloaded_tiers if tier.slice_ids)
         all_entry_ids = [
-            list(storage_ids.fixed_entry_ids),
+            list(fixed_entry_ids),
             *(
                 [
-                    storage_ids.payload_entry_ids[s if s in offloaded_slices else first_offloaded][t]
+                    payload_entry_ids[s if s in offloaded_slices else first_offloaded][t]
                     for s in range(config.num_slices)
                 ]
                 for t in range(num_tables)

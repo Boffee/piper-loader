@@ -349,8 +349,7 @@ def test_state_cache_save_slots_prechecks_multibatch_host_capacity_cpu(
     finally:
         cache.close()
 
-    # Non-page-multiple entry_bytes (3072B): each 1-entry batch allocates a 4096B OS-page chunk,
-    # so 4 entries pass the coarse upper-bound check (12288 // 3072 == 4) yet batch 3 hits Capacity.
+    # Multi-batch save rollback: 3-entry pageable budget fits batches 0..2, then batch 3 hits Capacity.
     # Rollback must delete batches 0..2 while preserving any pre-existing host entry.
     unaligned_fields = {"x": ((3072,), torch.uint8)}
     assert StateCache.compute_entry_bytes(unaligned_fields) == 3072
@@ -361,7 +360,7 @@ def test_state_cache_save_slots_prechecks_multibatch_host_capacity_cpu(
         max_active=4,
         device="cpu",
         max_pinned_bytes=0,
-        max_pageable_bytes=3 * 4096,
+        max_pageable_bytes=3 * 3072,
     ).load()
     try:
         payload = torch.arange(4 * 3072, dtype=torch.int64).remainder(251).to(torch.uint8).reshape(4, 3072)
@@ -1818,13 +1817,12 @@ def test_state_cache_cpu_ignores_max_pinned_bytes_when_runtime_is_none() -> None
     try:
         expected_pageable = page // entry_bytes
         assert cache.runtime is None
-        assert cache._max_host_entries == expected_pageable
         cache.load()
         ids = torch.arange(expected_pageable + 1, dtype=torch.int32)
         cache.put(ids, {"k": torch.ones((expected_pageable + 1, 16), dtype=torch.float32)})
         with pytest.raises(RuntimeError, match="host RAM capacity exhausted"):
             cache.unload(preserve=True)
-        # Capacity check rejected upfront before inserting any partial batch into HostStateMap.
+        # Capacity check rejected without leaving partial state in HostStateMap.
         assert cache.ram_bytes == 0
     finally:
         cache.close()

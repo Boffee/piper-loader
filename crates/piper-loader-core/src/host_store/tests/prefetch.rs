@@ -1007,8 +1007,13 @@ fn prefetch_only_eviction_skips_cooled_lru_in_o1_when_zero_prefetch_bytes() {
 
     let mut guard = store.cache().lock();
     guard.prefetch_eviction_lru_scans = 0;
-    let span = guard.reserve_prefetch_span(disk_id, &[disk_id]).unwrap();
-    assert!(span.is_none(), "no rolling prefetch span exists to evict");
+    let span = guard
+        .reserve_unpublished_span(disk_id, false, false, true, &[disk_id])
+        .unwrap();
+    assert!(
+        matches!(span, crate::host_store::ram_cache::CacheStep::Done(None)),
+        "no rolling prefetch span exists to evict"
+    );
     assert_eq!(
         guard.prefetch_eviction_lru_scans, 0,
         "prefetch_only eviction must exit in O(1) when prefetch_bytes == 0 instead of scanning cooled LRU entries"

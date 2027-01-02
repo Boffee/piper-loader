@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::HostStore;
-use super::cpu_read::{copy_host_spans, lower_backing_into_buffer};
+use super::cpu_read::read_backings_into_buffers;
 use super::entry::{EntryId, RegisteredEntry};
 use super::ram_cache::{
     CacheStep, CommittedTransfer, EntryReadLease, RamCache, RamTier, UnpublishedSpanGuard,
@@ -23,7 +23,6 @@ use super::transfer_guard::{
     HostCopy, HostCopySource, StreamSynchronizeGuard, TransferContext,
     copy_h2d_host_copies_and_synchronize,
 };
-use crate::direct_io::FileRead;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, StreamHandle, validate_gpu_range};
 
@@ -39,16 +38,6 @@ struct GpuTarget {
 
 impl GpuTarget {
     #[inline]
-    fn pinned_copy(self, source_host: *const u8) -> PinnedCopy {
-        PinnedCopy {
-            id: self.id,
-            destination_gpu_pointer: self.destination_gpu_pointer,
-            source_host,
-            size_bytes: self.size_bytes,
-        }
-    }
-
-    #[inline]
     fn host_copy(self, source: HostCopySource) -> HostCopy {
         HostCopy {
             source,
@@ -58,17 +47,9 @@ impl GpuTarget {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PinnedCopy {
-    id: EntryId,
-    destination_gpu_pointer: usize,
-    source_host: *const u8,
-    size_bytes: usize,
-}
-
 #[derive(Default)]
 struct PinnedBatch<'a> {
-    copies: Vec<PinnedCopy>,
+    copies: Vec<(GpuTarget, *const u8)>,
     leases: Vec<EntryReadLease<'a>>,
 }
 
@@ -82,7 +63,7 @@ impl<'a> PinnedBatch<'a> {
     ) {
         self.leases
             .push(EntryReadLease::acquire(cache, guard, target.id));
-        self.copies.push(target.pinned_copy(source_host));
+        self.copies.push((target, source_host));
     }
 }
 
@@ -347,18 +328,33 @@ impl HostStore {
                             }
                         }
                     }
-                    None => match guard.reserve_transfer_span(
+                    None => match guard.reserve_unpublished_span(
                         target.id,
                         allow_new_pinned,
+                        true,
+                        false,
                         &batch_ids,
                     )? {
                         CacheStep::NeedPinnedChunk(cap) => {
                             return Ok(CacheStep::NeedPinnedChunk(cap));
                         }
                         CacheStep::Done(Some(span)) => {
+                            // If an earlier occurrence of `target.id` in this same wave stayed
+                            // unadmitted (e.g. `DiskAdaptive` at freq 1) before crossing the
+                            // threshold on this occurrence, fold it onto this single RAM span.
+                            let mut targets = Vec::new();
+                            let mut i = 0;
+                            while i < prepared.unadmitted_cold.len() {
+                                if prepared.unadmitted_cold[i].0.id == target.id {
+                                    targets.push(prepared.unadmitted_cold.remove(i).0);
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            targets.push(target);
                             prepared
                                 .reserved_cold
-                                .push((UnpublishedSpanGuard::new(&self.cache, span), vec![target]));
+                                .push((UnpublishedSpanGuard::new(&self.cache, span), targets));
                         }
                         CacheStep::Done(None) => {
                             prepared
@@ -385,68 +381,32 @@ impl HostStore {
             .iter()
             .map(|(g, _)| g.span().registered.clone())
             .collect();
+        let entries: Vec<(&RegisteredEntry, usize)> = registered.iter().map(|r| (r, 0)).collect();
         let mut buffers: Vec<&mut [u8]> = reserved_cold
             .iter_mut()
             // SAFETY: Each `UnpublishedSpanGuard` owns a distinct disjoint RAM span.
             .map(|(g, _)| unsafe { g.get_mut_slice() })
             .collect();
-        let mut file_reads: Vec<FileRead<'_>> = Vec::new();
-        for (buf_idx, (reg, buf)) in registered.iter().zip(buffers.iter_mut()).enumerate() {
-            let mut mem_copies = Vec::new();
-            lower_backing_into_buffer(
-                reg,
-                0,
-                buf_idx,
-                buf,
-                0,
-                buf.len(),
-                &mut mem_copies,
-                &mut file_reads,
-            )?;
-            if !mem_copies.is_empty() {
-                // SAFETY: `registered` outlives copy; normalized fields are disjoint.
-                unsafe { copy_host_spans(buf, &mem_copies) };
-            }
-        }
-        if !file_reads.is_empty() {
-            self.reader
-                .read_scatter_buffers(&mut buffers, &file_reads)?;
-        }
+        read_backings_into_buffers(&self.reader, &entries, &mut buffers)?;
         for (g, _) in reserved_cold.iter() {
             g.span().zero_alignment_tail();
         }
         Ok(())
     }
 
-    fn stage_unadmitted_wave<'a>(
-        &'a self,
+    fn stage_unadmitted_wave(
+        &self,
         unadmitted_cold: Vec<(GpuTarget, RegisteredEntry)>,
         staging: &mut Vec<u8>,
         host_copies: &mut Vec<HostCopy>,
-        host_leases: &mut Vec<EntryReadLease<'a>>,
         host_memory_arcs: &mut Vec<Arc<[u8]>>,
     ) -> Result<(usize, Vec<(GpuTarget, RegisteredEntry)>)> {
         if unadmitted_cold.is_empty() {
             return Ok((0, Vec::new()));
         }
-        // Re-check `RamCache` first: if a duplicate cold `EntryId` crossed the `DiskAdaptive`
-        // threshold later in the same wave (and committed in Step 3), read directly from RAM
-        // instead of issuing a second disk read.
-        let mut remaining_cold = Vec::with_capacity(unadmitted_cold.len());
-        {
-            let mut guard = self.cache.lock();
-            for (target, reg) in unadmitted_cold {
-                if let Some((_, ptr)) = guard.lookup_any_cached(target.id, false) {
-                    host_leases.push(EntryReadLease::acquire(&self.cache, &mut guard, target.id));
-                    host_copies.push(target.host_copy(HostCopySource::Direct(ptr)));
-                } else {
-                    remaining_cold.push((target, reg));
-                }
-            }
-        }
         let (mut staged_small, mut streaming_cold) = (Vec::new(), Vec::new());
         let (mut staged_bytes, mut reads) = (0usize, 0u64);
-        for (target, reg) in remaining_cold {
+        for (target, reg) in unadmitted_cold {
             if let Some(bytes) = reg.get_single_memory() {
                 host_copies.push(target.host_copy(HostCopySource::Direct(bytes.as_ptr())));
                 host_memory_arcs.push(Arc::clone(bytes));
@@ -463,28 +423,18 @@ impl HostStore {
             if staging.len() < staged_bytes {
                 staging.resize(staged_bytes, 0);
             }
-            let slice = &mut staging[..staged_bytes];
-            let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
+            let mut rest = &mut staging[..staged_bytes];
+            let mut buffers: Vec<&mut [u8]> = Vec::with_capacity(staged_small.len());
+            let mut entries: Vec<(&RegisteredEntry, usize)> =
+                Vec::with_capacity(staged_small.len());
             for (target, reg, offset) in &staged_small {
-                lower_backing_into_buffer(
-                    reg,
-                    0,
-                    0,
-                    slice,
-                    *offset,
-                    target.size_bytes,
-                    &mut mem_copies,
-                    &mut file_reads,
-                )?;
+                let (head, tail) = rest.split_at_mut(target.size_bytes);
+                rest = tail;
+                buffers.push(head);
+                entries.push((reg, 0));
                 host_copies.push(target.host_copy(HostCopySource::Staging(*offset)));
             }
-            if !mem_copies.is_empty() {
-                // SAFETY: `staged_small` owns `RegisteredEntry`s and destination offsets are disjoint.
-                unsafe { copy_host_spans(slice, &mem_copies) };
-            }
-            if !file_reads.is_empty() {
-                self.reader.read_scatter_ranges(slice, &file_reads)?;
-            }
+            read_backings_into_buffers(&self.reader, &entries, &mut buffers)?;
         }
         if reads > 0 {
             self.cache.lock().record_stats(0, 0, reads);
@@ -536,9 +486,7 @@ impl HostStore {
                                 .push(first.take().unwrap_or_else(|| {
                                     EntryReadLease::acquire(&self.cache, &mut guard, target.id)
                                 }));
-                            committed_pinned
-                                .copies
-                                .push(target.pinned_copy(source_host));
+                            committed_pinned.copies.push((target, source_host));
                         }
                     }
                     CommittedTransfer::Pageable { source_host, lease } => {
@@ -569,7 +517,6 @@ impl HostStore {
             prepared.unadmitted_cold,
             staging,
             &mut host_copies,
-            &mut host_leases,
             &mut host_memory_arcs,
         )?;
         if !host_copies.is_empty() {
@@ -623,24 +570,6 @@ impl HostStore {
         context: TransferContext<'_>,
     ) -> Result<u64> {
         self.cache.lock().record_stats(0, 0, 1);
-        if let Some(bytes) = registered.get_single_memory() {
-            let copy = [HostCopy {
-                source: HostCopySource::Staging(0),
-                destination_gpu_pointer,
-                size_bytes: bytes.len(),
-            }];
-            // SAFETY: `destination_gpu_pointer` is valid for `bytes.len()` bytes; `Arc` leaked on
-            // fallback sync failure rather than UAF'd.
-            return unsafe {
-                copy_h2d_host_copies_and_synchronize(
-                    Arc::clone(bytes),
-                    |buf| buf.as_ref(),
-                    std::mem::forget,
-                    &copy,
-                    context,
-                )
-            };
-        }
         let total_bytes = registered.nbytes();
         let chunk_bytes = total_bytes.min(max_chunk_bytes.max(1));
         if staging.len() < chunk_bytes {
@@ -696,14 +625,14 @@ impl HostStore {
         };
         let mut max_ticket = 0u64;
         for chunk in batch.copies.chunks(MAX_PINNED_DMA_BATCH) {
-            for copy in chunk {
+            for &(target, source_host) in chunk {
                 // SAFETY: `destination_gpu_pointer` is valid per caller contract; `source_host`
                 // is protected by `batch_guard.leases` until synced or leaked.
                 unsafe {
                     self.runtime.copy_h2d_async(
-                        copy.destination_gpu_pointer,
-                        copy.source_host,
-                        copy.size_bytes,
+                        target.destination_gpu_pointer,
+                        source_host,
+                        target.size_bytes,
                         context.stream,
                     )?;
                 }
@@ -711,8 +640,8 @@ impl HostStore {
             }
             let ticket = context.ticket_ring.stamp(context.stream)?;
             let mut guard = self.cache.lock();
-            for copy in chunk {
-                guard.record_lease(copy.id, context.ticket_ring, context.stream, ticket);
+            for &(target, _) in chunk {
+                guard.record_lease(target.id, context.ticket_ring, context.stream, ticket);
             }
             for lease in batch_guard.leases.drain(..chunk.len()) {
                 lease.release_locked(&mut guard);

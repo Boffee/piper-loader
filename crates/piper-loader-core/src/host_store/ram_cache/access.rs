@@ -6,15 +6,13 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use super::ReadOrBacking;
 use super::chunk_arena::ChunkSpan;
-use super::eviction::{EvictionPolicy, contains_sorted};
+use super::eviction::{EvictionPolicy, contains_sorted, max_beatable_priority};
 use super::{
     CacheStep, CommittedTransfer, EntryReadLease, EntryState, MAX_FREQUENCY, RamCache, RamTier,
-    ResidencyKind, TierStorage, UnpublishedSpan, UnpublishedSpanGuard,
+    TierStorage, UnpublishedSpan, UnpublishedSpanGuard,
 };
-#[cfg(test)]
-use crate::error::LoaderError;
-use crate::error::Result;
-use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
+use crate::error::{LoaderError, Result};
+use crate::host_memory::SPAN_ALIGNMENT;
 use crate::host_store::entry::{EntryId, PlacementHint, RegisteredEntry};
 
 impl RamCache {
@@ -30,9 +28,7 @@ impl RamCache {
     pub(in crate::host_store) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
         ids.iter().all(|&id| {
             self.get_live(id).is_some_and(|e| {
-                e.residency
-                    .as_ref()
-                    .is_some_and(|s| s.kind == ResidencyKind::Cached)
+                e.residency.as_ref().is_some_and(|s| !s.is_rolling_prefetch)
                     || e.backing.nbytes() == 0
             })
         })
@@ -56,13 +52,14 @@ impl RamCache {
     ) -> Vec<super::super::transfer_guard::TicketLease> {
         debug_assert!(window_ids.is_sorted());
         let mut leases = Vec::new();
-        for (&id, state) in &mut self.entries {
+        for &id in &self.rolling_prefetch_ids {
             if contains_sorted(window_ids, id) {
                 continue;
             }
-            let Some(span) = state
-                .residency_mut()
-                .filter(|s| s.kind == ResidencyKind::RollingPrefetch)
+            let Some(span) = self
+                .entries
+                .get_mut(&id)
+                .and_then(EntryState::residency_mut)
             else {
                 continue;
             };
@@ -84,12 +81,12 @@ impl RamCache {
                 let old_freq = std::mem::replace(&mut entry.frequency, 0);
                 let span = entry.residency.as_mut()?;
                 let _ = span.is_idle_no_gpu_api();
-                (span.kind == ResidencyKind::Cached && old_freq != 0)
+                (!span.is_rolling_prefetch && old_freq != 0)
                     .then(|| (span.tier(), span.allocated_bytes(), old_freq))
             });
             if let Some((tier, bytes, old_freq)) = change {
                 self.get_accounting_mut(tier)
-                    .move_frequency_bytes(bytes, old_freq, 0);
+                    .move_priority_bytes(bytes, 1 + old_freq, 1);
             }
         }
     }
@@ -125,13 +122,13 @@ impl RamCache {
         let cached_info = entry
             .residency
             .as_ref()
-            .filter(|s| s.kind == ResidencyKind::Cached)
+            .filter(|s| !s.is_rolling_prefetch)
             .map(|s| (s.tier(), s.allocated_bytes()));
         if decayed {
-            self.rebuild_frequency_bytes();
+            self.rebuild_priority_bytes();
         } else if let Some((tier, bytes)) = cached_info {
             self.get_accounting_mut(tier)
-                .move_frequency_bytes(bytes, old_freq, new_freq);
+                .move_priority_bytes(bytes, 1 + old_freq, 1 + new_freq);
         }
         new_freq
     }
@@ -247,94 +244,6 @@ impl RamCache {
         Some(ptr)
     }
 
-    pub(in crate::host_store) fn should_admit_miss(
-        &mut self,
-        id: EntryId,
-        nbytes: usize,
-        allow_new_pinned: bool,
-        gpu_api_allowed: bool,
-    ) -> Result<bool> {
-        let Some(aligned) = checked_align_span(nbytes) else {
-            return Ok(false);
-        };
-        let incoming_frequency = self.get_frequency(id);
-        let hint = self.get_admission_hint(id, incoming_frequency);
-        if hint.is_disk() {
-            return Ok(false);
-        }
-        let base_policy = EvictionPolicy {
-            incoming_frequency,
-            allow_zero_tie: false,
-            prefetch_only: false,
-            allow_new_chunk: allow_new_pinned && gpu_api_allowed,
-            gpu_api_allowed,
-            exclude: &[],
-        };
-        if hint != PlacementHint::Pageable
-            && aligned <= self.pinned.arena.max_bytes()
-            && (self.pinned.arena.can_allocate_existing(aligned)
-                || (base_policy.allow_new_chunk
-                    && self
-                        .pinned
-                        .arena
-                        .can_grow_after_reclaim(aligned, self.pinned.arena.empty_chunks_bytes()))
-                || self.plan_pinned_evictions(aligned, base_policy)?.is_some())
-        {
-            return Ok(true);
-        }
-        if let Some(page_aligned) = self.pageable.aligned_bytes_for(nbytes)
-            && (self.pageable.used_bytes.saturating_add(page_aligned) <= self.pageable.max_bytes
-                || self
-                    .plan_pageable_evictions(
-                        page_aligned,
-                        EvictionPolicy {
-                            allow_new_chunk: true,
-                            ..base_policy
-                        },
-                        0,
-                    )?
-                    .is_some())
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    pub(in crate::host_store) fn admit_from_worker(&mut self, entries: &[(EntryId, &[u8])]) {
-        if entries.is_empty()
-            || (self.pinned.arena.max_bytes() == 0 && self.pageable.max_bytes == 0)
-        {
-            return;
-        }
-        let mut batch_ids: Vec<EntryId> = entries.iter().map(|&(id, _)| id).collect();
-        batch_ids.sort_unstable();
-        batch_ids.dedup();
-        for &(id, source) in entries {
-            if source.is_empty() || self.get_live(id).is_none_or(|e| e.residency.is_some()) {
-                continue;
-            }
-            let freq = self.get_frequency(id);
-            let hint = self.get_admission_hint(id, freq);
-            if hint.is_disk() {
-                continue;
-            }
-            let policy = EvictionPolicy {
-                incoming_frequency: freq,
-                allow_zero_tie: false,
-                prefetch_only: false,
-                allow_new_chunk: false,
-                gpu_api_allowed: false,
-                exclude: &batch_ids,
-            };
-            if let Ok(Some(storage)) =
-                self.allocate_worker_storage(source.len(), hint != PlacementHint::Pageable, policy)
-            {
-                // SAFETY: `&mut self` and `source` are disjoint.
-                unsafe { self.write_storage_bytes(id, storage, source.as_ptr(), source.len()) };
-            }
-        }
-    }
-
     pub(in crate::host_store) fn lookup_worker_cached(
         &mut self,
         id: EntryId,
@@ -383,9 +292,7 @@ impl RamCache {
         };
 
         let policy = EvictionPolicy {
-            incoming_frequency,
-            allow_zero_tie: false,
-            prefetch_only: false,
+            max_victim_priority: max_beatable_priority(incoming_frequency, false),
             allow_new_chunk: allow_new_pinned && gpu_api_allowed,
             gpu_api_allowed,
             exclude,
@@ -427,24 +334,31 @@ impl RamCache {
         Ok(CacheStep::Done(Some(ptr)))
     }
 
-    fn allocate_worker_storage(
+    fn allocate_tier_storage(
         &mut self,
         nbytes: usize,
         try_pinned: bool,
         policy: EvictionPolicy<'_>,
-    ) -> Result<Option<TierStorage>> {
-        if try_pinned
-            && let CacheStep::Done(Some(span)) = self.allocate_pinned(nbytes, policy, 0)?
-        {
-            return Ok(Some(TierStorage::Pinned(span)));
+    ) -> Result<CacheStep<Option<TierStorage>>> {
+        if try_pinned {
+            match self.allocate_pinned(nbytes, policy, 0)? {
+                CacheStep::NeedPinnedChunk(cap) => return Ok(CacheStep::NeedPinnedChunk(cap)),
+                CacheStep::Done(Some(span)) => {
+                    return Ok(CacheStep::Done(Some(TierStorage::Pinned(span))));
+                }
+                CacheStep::Done(None) => {}
+            }
         }
         let page_policy = EvictionPolicy {
             allow_new_chunk: true,
             ..policy
         };
-        Ok(self
-            .allocate_pageable(nbytes, page_policy, 0)?
-            .map(TierStorage::Pageable))
+        let pageable = match self.allocate_pageable(nbytes, page_policy, 0) {
+            Ok(region) => region.map(TierStorage::Pageable),
+            Err(LoaderError::Capacity(_)) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(CacheStep::Done(pageable))
     }
 
     fn get_uncached_backing(&self, id: EntryId) -> Option<RegisteredEntry> {
@@ -460,7 +374,7 @@ impl RamCache {
         &mut self,
         id: EntryId,
         mut storage: TierStorage,
-        kind: ResidencyKind,
+        is_rolling_prefetch: bool,
         registered: RegisteredEntry,
     ) -> UnpublishedSpan {
         let nbytes = registered.nbytes();
@@ -470,101 +384,66 @@ impl RamCache {
             id,
             storage,
             nbytes,
-            kind,
+            is_rolling_prefetch,
             destination,
             registered,
         }
     }
 
-    /// Reserve an unpublished target span of any size in `Pinned` or `Pageable` for `gpu_transfer`.
-    pub(in crate::host_store) fn reserve_transfer_span(
+    /// Reserve an unpublished target span in `Pinned` or `Pageable` RAM across GPU transfers,
+    /// mailbox worker misses, and background rolling prefetch.
+    pub(in crate::host_store) fn reserve_unpublished_span(
         &mut self,
         id: EntryId,
         allow_new_pinned: bool,
+        gpu_api_allowed: bool,
+        allow_rolling_prefetch: bool,
         exclude: &[EntryId],
     ) -> Result<CacheStep<Option<UnpublishedSpan>>> {
         debug_assert!(exclude.is_sorted());
         let Some(registered) = self.get_uncached_backing(id) else {
             return Ok(CacheStep::Done(None));
         };
-        let (nbytes, freq) = (registered.nbytes(), self.get_frequency(id));
-        let hint = self.get_admission_hint(id, freq);
-        if hint.is_disk() {
-            return Ok(CacheStep::Done(None));
-        }
-        let pin_policy = EvictionPolicy {
-            incoming_frequency: freq,
-            allow_zero_tie: false,
-            prefetch_only: false,
-            allow_new_chunk: allow_new_pinned,
-            gpu_api_allowed: true,
-            exclude,
-        };
-        let storage = if hint == PlacementHint::Pageable {
-            None
+        let nbytes = registered.nbytes();
+        let freq = if allow_rolling_prefetch {
+            self.get_frequency(id).max(1)
         } else {
-            match self.allocate_pinned(nbytes, pin_policy, 0)? {
-                CacheStep::NeedPinnedChunk(cap) => return Ok(CacheStep::NeedPinnedChunk(cap)),
-                CacheStep::Done(span) => span.map(TierStorage::Pinned),
-            }
+            self.get_frequency(id)
         };
-        let storage = storage.or_else(|| {
-            let page_policy = EvictionPolicy {
-                allow_new_chunk: true,
-                ..pin_policy
-            };
-            self.allocate_pageable(nbytes, page_policy, 0)
-                .ok()
-                .flatten()
-                .map(TierStorage::Pageable)
-        });
-        Ok(CacheStep::Done(storage.map(|s| {
-            self.build_unpublished_span(id, s, ResidencyKind::Cached, registered)
-        })))
-    }
-
-    /// Reserve an unpublished span in existing pinned chunks or pageable RAM for `Prefetcher`.
-    pub(in crate::host_store) fn reserve_prefetch_span(
-        &mut self,
-        id: EntryId,
-        exclude: &[EntryId],
-    ) -> Result<Option<UnpublishedSpan>> {
-        debug_assert!(exclude.is_sorted());
-        let Some(registered) = self.get_uncached_backing(id) else {
-            return Ok(None);
-        };
-        let (nbytes, freq) = (registered.nbytes(), self.get_frequency(id).max(1));
         let hint = self.get_admission_hint(id, freq);
-        let cached = if hint.is_disk() {
-            None
-        } else {
+        if !hint.is_disk() {
             let policy = EvictionPolicy {
-                incoming_frequency: freq,
-                allow_zero_tie: false,
-                prefetch_only: false,
+                max_victim_priority: max_beatable_priority(freq, false),
+                allow_new_chunk: allow_new_pinned && gpu_api_allowed,
+                gpu_api_allowed,
+                exclude,
+            };
+            match self.allocate_tier_storage(nbytes, hint != PlacementHint::Pageable, policy)? {
+                CacheStep::NeedPinnedChunk(cap) => return Ok(CacheStep::NeedPinnedChunk(cap)),
+                CacheStep::Done(Some(storage)) => {
+                    return Ok(CacheStep::Done(Some(
+                        self.build_unpublished_span(id, storage, false, registered),
+                    )));
+                }
+                CacheStep::Done(None) => {}
+            }
+        }
+        if allow_rolling_prefetch {
+            let policy = EvictionPolicy {
+                max_victim_priority: Some(0),
                 allow_new_chunk: false,
                 gpu_api_allowed: false,
                 exclude,
             };
-            self.allocate_worker_storage(nbytes, hint != PlacementHint::Pageable, policy)?
-                .map(|s| (s, ResidencyKind::Cached))
-        };
-        let allocated = match cached {
-            Some(found) => Some(found),
-            None => {
-                let policy = EvictionPolicy {
-                    incoming_frequency: 0,
-                    allow_zero_tie: true,
-                    prefetch_only: true,
-                    allow_new_chunk: false,
-                    gpu_api_allowed: false,
-                    exclude,
-                };
-                self.allocate_worker_storage(nbytes, true, policy)?
-                    .map(|s| (s, ResidencyKind::RollingPrefetch))
+            if let CacheStep::Done(Some(storage)) =
+                self.allocate_tier_storage(nbytes, true, policy)?
+            {
+                return Ok(CacheStep::Done(Some(
+                    self.build_unpublished_span(id, storage, true, registered),
+                )));
             }
-        };
-        Ok(allocated.map(|(s, kind)| self.build_unpublished_span(id, s, kind, registered)))
+        }
+        Ok(CacheStep::Done(None))
     }
 
     #[inline]
@@ -589,7 +468,7 @@ impl RamCache {
             self.free_storage(res.storage);
             return;
         }
-        self.register_cached_span(res.id, res.storage, res.nbytes, res.kind);
+        self.register_cached_span(res.id, res.storage, res.nbytes, res.is_rolling_prefetch);
         if count_disk_read {
             self.disk_reads += 1;
         }
@@ -611,7 +490,7 @@ impl RamCache {
             }
             Some(_) if self.is_storage_within_budget(&res.storage) => {
                 let out = (res.storage.tier(), self.storage_pointer(&res.storage));
-                self.register_cached_span(res.id, res.storage, res.nbytes, res.kind);
+                self.register_cached_span(res.id, res.storage, res.nbytes, res.is_rolling_prefetch);
                 out
             }
             _ => {

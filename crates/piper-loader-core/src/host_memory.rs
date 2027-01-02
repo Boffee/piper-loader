@@ -64,6 +64,22 @@ pub(crate) fn resolve_os_page_limit() -> (usize, usize) {
     (page, max_size_bytes)
 }
 
+/// Validate that raw host address `[pointer .. pointer + size_bytes)` is non-null (when
+/// `size_bytes > 0`), non-wrapping, and `<= isize::MAX`.
+pub fn validate_host_range(pointer: usize, size_bytes: usize) -> Result<()> {
+    if size_bytes > isize::MAX as usize {
+        return Err(LoaderError::InvalidArgument(
+            "destination_bytes exceeds isize::MAX".into(),
+        ));
+    }
+    if size_bytes > 0 && (pointer == 0 || pointer.checked_add(size_bytes).is_none()) {
+        return Err(LoaderError::InvalidArgument(
+            "destination pointer must be non-null and non-wrapping".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
 /// overflow or exceed `isize::MAX`.
 #[must_use]

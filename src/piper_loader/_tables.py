@@ -80,63 +80,6 @@ class _LoadedTables:
     in_flight_vram_bytes: int = 0
 
 
-@dataclass(frozen=True)
-class _TableSession:
-    """Active single-stream staging session shared across `stream_rows`, `lookup_rows`, `prefetch_rows`."""
-
-    device: torch.device
-    state: _LoadedTables
-    mailbox: MailboxHandle
-    compute_stream: torch.cuda.Stream | None
-    buffers_by_key: dict[tuple[tuple[object, ...], int], TableBuffer]
-    temporary_vram_bytes: int
-    capturing: bool
-
-    def stage_batch(
-        self, batch: TableBatch, ids_int32: torch.Tensor, tag: int, *, is_async: bool = False
-    ) -> None:
-        stage_table_batch(
-            self.mailbox,
-            batch,
-            self.buffers_by_key[(batch.layout_key, batch.batch_rows)],
-            ids_int32,
-            tag,
-            self.state.num_operations_cache,
-            capturing=self.capturing,
-            is_async=is_async,
-        )
-
-    def finish_batch(
-        self, batch: TableBatch, ids_int32: torch.Tensor, tag: int, *, copy_dense_output: bool
-    ) -> torch.Tensor:
-        if self.mailbox.has_pending:
-            with torch.inference_mode(False), enter_device_context(self.device):
-                self.mailbox.finish_next()
-        else:
-            self.stage_batch(batch, ids_int32, tag)
-        buffer = self.buffers_by_key[(batch.layout_key, batch.batch_rows)]
-        return materialize_staged_batch(
-            self.device, batch.specs[0], buffer, copy_dense_output=copy_dense_output
-        )
-
-    def close(self, *, exception_active: bool) -> None:
-        drain_failed = False
-        try:
-            if self.mailbox.has_pending:
-                with enter_stream_context(self.device, self.compute_stream, suppress_errors=exception_active):
-                    self.mailbox.drain_pending(exception_active=exception_active)
-        except BaseException:
-            drain_failed = True
-            raise
-        finally:
-            try:
-                self.state.stream_tracker.finish(
-                    self.compute_stream, capturing=self.capturing, exception_active=exception_active or drain_failed
-                )
-            finally:
-                self.state.in_flight_vram_bytes -= self.temporary_vram_bytes
-
-
 class TableLoader:
     """Unified multi-table loader over pure Rust `RowStore` + single-stream `HostMailbox`."""
 
@@ -465,9 +408,14 @@ class TableLoader:
             )
         return use_mailbox, capturing, ids_shape, num_rows
 
-    def _create_table_session(
+    def _enter_table_session(
         self, state: _LoadedTables, batches: Sequence[TableBatch], *, capturing: bool
-    ) -> _TableSession:
+    ) -> tuple[
+        MailboxHandle,
+        torch.cuda.Stream | None,
+        dict[tuple[tuple[object, ...], int], TableBuffer],
+        Callable[[bool], None],
+    ]:
         mailbox = require_open_mailbox(state.mailbox, "offload_tables")
         compute_stream = state.stream_tracker.enter(capturing=capturing)
         current_handle = 0 if compute_stream is None else int(compute_stream.cuda_stream)
@@ -478,15 +426,51 @@ class TableLoader:
                     for tensor in buf.owned_gpu_tensors:
                         tensor.record_stream(compute_stream)
         state.in_flight_vram_bytes += temporary_vram_bytes
-        return _TableSession(
-            self.device,
-            state,
-            mailbox,
-            compute_stream,
-            buffers_by_key,
-            temporary_vram_bytes,
-            capturing,
-        )
+        closed = False
+
+        def _close(exception_active: bool) -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            drain_failed = False
+            try:
+                if mailbox.has_pending:
+                    with enter_stream_context(self.device, compute_stream, suppress_errors=exception_active):
+                        mailbox.drain_pending(exception_active=exception_active)
+            except BaseException:
+                drain_failed = True
+                raise
+            finally:
+                try:
+                    state.stream_tracker.finish(
+                        compute_stream, capturing=capturing, exception_active=exception_active or drain_failed
+                    )
+                finally:
+                    state.in_flight_vram_bytes -= temporary_vram_bytes
+
+        return mailbox, compute_stream, buffers_by_key, _close
+
+    def _finish_batch(
+        self,
+        state: _LoadedTables,
+        mailbox: MailboxHandle,
+        buffer: TableBuffer,
+        batch: TableBatch,
+        ids_int32: torch.Tensor,
+        tag: int,
+        *,
+        capturing: bool,
+        copy_dense_output: bool,
+    ) -> torch.Tensor:
+        if mailbox.has_pending:
+            with torch.inference_mode(False), enter_device_context(self.device):
+                mailbox.finish_next()
+        else:
+            stage_table_batch(
+                mailbox, batch, buffer, ids_int32, tag, state.num_operations_cache, capturing=capturing
+            )
+        return materialize_staged_batch(self.device, batch.specs[0], buffer, copy_dense_output=copy_dense_output)
 
     def _stream_staged_rows(
         self,
@@ -504,8 +488,10 @@ class TableLoader:
             state, mailbox, plan_table_batches(targets, num_rows, max_mailbox_entries=mailbox.max_entries)
         )
         assert batches
-        session = self._create_table_session(state, batches, capturing=capturing)
-        with with_finish_scope(lambda exc: session.close(exception_active=exc)):
+        mailbox, compute_stream, buffers_by_key, close_session = self._enter_table_session(
+            state, batches, capturing=capturing
+        )
+        with with_finish_scope(close_session):
             ids_by_total: dict[int, torch.Tensor] = {}
 
             def _get_ids(batch: TableBatch) -> torch.Tensor:
@@ -517,25 +503,41 @@ class TableLoader:
 
             def _enqueue(i: int) -> None:
                 b = batches[i]
-                session.stage_batch(b, _get_ids(b), batch_tags[i], is_async=True)
+                stage_table_batch(
+                    mailbox,
+                    b,
+                    buffers_by_key[(b.layout_key, b.batch_rows)],
+                    _get_ids(b),
+                    batch_tags[i],
+                    state.num_operations_cache,
+                    capturing=capturing,
+                    is_async=True,
+                )
 
             if batches[0].start_position > 0:
                 _enqueue(0)
             batch_index = position = 0
             while position < len(targets):
                 if batch_index < len(batches) and batches[batch_index].start_position == position:
-                    require_current_stream(self.device, session.compute_stream, "stream_rows()")
+                    require_current_stream(self.device, compute_stream, "stream_rows()")
                     batch = batches[batch_index]
                     has_next = batch_index + 1 < len(batches)
-                    if has_next and session.mailbox.can_pipeline:
-                        if not session.mailbox.has_pending:
+                    if has_next and mailbox.can_pipeline:
+                        if not mailbox.has_pending:
                             _enqueue(batch_index)
-                        if session.mailbox.has_pending:
+                        if mailbox.has_pending:
                             _enqueue(batch_index + 1)
-                    materialized = session.finish_batch(
-                        batch, _get_ids(batch), batch_tags[batch_index], copy_dense_output=copy_dense_output
+                    materialized = self._finish_batch(
+                        state,
+                        mailbox,
+                        buffers_by_key[(batch.layout_key, batch.batch_rows)],
+                        batch,
+                        _get_ids(batch),
+                        batch_tags[batch_index],
+                        capturing=capturing,
+                        copy_dense_output=copy_dense_output,
                     )
-                    if not session.mailbox.has_pending and has_next:
+                    if not mailbox.has_pending and has_next:
                         _enqueue(batch_index + 1)
                     yield from iter_batch_views(
                         materialized, len(batch.specs), batch.num_rows, (*ids_shape, *batch.specs[0].row_shape)
@@ -592,53 +594,46 @@ class TableLoader:
         state = self._state
         assert state is not None
         use_mailbox, capturing, ids_shape, num_rows = self._validate_row_call(ids, "prefetch_rows()")
-        self._acquire_scope("prefetch_rows()")
-        output_shape = (*ids_shape, *spec.row_shape)
         if num_rows == 0 or self.device.type == "meta" or not use_mailbox:
-            try:
-                ready = (
-                    torch.empty(output_shape, dtype=spec.dtype, device=self.device)
-                    if (num_rows == 0 or self.device.type == "meta")
-                    else next(
-                        stream_rows_cpu_fallback(
-                            self._raw, self.device, (spec,), ids, ids_shape, state.shared_device_by_table
-                        )
-                    )
-                )
-            finally:
-                self._active_stream = None
+            ready = self.lookup_rows(spec, ids)
             with enter_prefetch_scope(lambda: ready, label="prefetch_rows()", take_label="take_rows()") as take:
                 yield take
             return
 
-        session: _TableSession | None = None
+        self._acquire_scope("prefetch_rows()")
+        output_shape = (*ids_shape, *spec.row_shape)
+        close_session: Callable[[bool], None] | None = None
 
         def _finalize(exception_active: bool) -> None:
-            nonlocal session
-            active, session = session, None
-            if active is None:
-                return
+            nonlocal close_session
+            close, close_session = close_session, None
             try:
-                active.close(exception_active=exception_active)
+                if close is not None:
+                    close(exception_active)
             finally:
                 self._active_stream = None
 
         try:
             batch = TableBatch(0, (spec,), num_rows, (spec.table_id,))
             tag = state.batch_tags.get((spec.table_id,), 0)
-            session = self._create_table_session(state, (batch,), capturing=capturing)
+            mailbox, compute_stream, buffers_by_key, close_session = self._enter_table_session(
+                state, (batch,), capturing=capturing
+            )
+            buffer = buffers_by_key[(batch.layout_key, batch.batch_rows)]
             ids_int32 = prepare_ids_for_mailbox(self.device, ids, spec.total_rows, capturing=capturing)
-            session.stage_batch(batch, ids_int32, tag, is_async=True)
+            stage_table_batch(
+                mailbox, batch, buffer, ids_int32, tag, state.num_operations_cache, capturing=capturing, is_async=True
+            )
         except BaseException:
             _finalize(True)
-            self._active_stream = None
             raise
 
         def _resolve() -> torch.Tensor:
-            assert session is not None
             with with_finish_scope(_finalize):
-                require_current_stream(self.device, session.compute_stream, "prefetch_rows() take_rows()")
-                return session.finish_batch(batch, ids_int32, tag, copy_dense_output=True).reshape(output_shape)
+                require_current_stream(self.device, compute_stream, "prefetch_rows() take_rows()")
+                return self._finish_batch(
+                    state, mailbox, buffer, batch, ids_int32, tag, capturing=capturing, copy_dense_output=True
+                ).reshape(output_shape)
 
         with enter_prefetch_scope(
             _resolve, label="prefetch_rows()", take_label="take_rows()", on_finish=_finalize

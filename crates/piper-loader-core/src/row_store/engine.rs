@@ -281,43 +281,21 @@ impl TableGatherEngine {
         debug_assert!(tables.iter().all(|table| table.cache_group == cache_group));
         let mut table_offsets = [0usize; MAX_FIELDS];
         let mut spans = Vec::new();
+        let mut cached_rows = Vec::new();
+        let mut num_missed_rows = 0usize;
+        let mut cache = cache_group.map(|group_index| self.caches[group_index].lock());
 
-        let Some(group_index) = cache_group else {
-            let num_missed_rows = tables
+        if cache.is_none() {
+            let total_misses = tables
                 .len()
                 .checked_mul(unique_rows.len())
-                .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
-            let total_misses = num_missed_rows
-                .checked_mul(num_fields)
+                .and_then(|rows| rows.checked_mul(num_fields))
                 .ok_or_else(|| LoaderError::InvalidArgument("miss count overflowed".into()))?;
             spans
                 .try_reserve(total_misses)
                 .map_err(|_| LoaderError::InvalidArgument("miss list allocation failed".into()))?;
-            for (table_position, &table) in tables.iter().enumerate() {
-                for field_index in 0..num_fields {
-                    table_offsets[field_index] = field_destination_offsets[field_index]
-                        + table_position * num_indices * field_row_strides[field_index];
-                }
-                let offsets = &table_offsets[..num_fields];
-                for &(row_id, destination_position) in unique_rows {
-                    table.push_row_misses(
-                        row_id,
-                        destination_position,
-                        offsets,
-                        field_row_strides,
-                        &mut spans,
-                    )?;
-                }
-            }
-            return Ok(ProbeMisses {
-                num_missed_rows,
-                cached_rows: Vec::new(),
-                spans,
-            });
-        };
+        }
 
-        let mut cached_rows = Vec::new();
-        let mut cache = self.caches[group_index].lock();
         for (table_position, &table) in tables.iter().enumerate() {
             for field_index in 0..num_fields {
                 table_offsets[field_index] = field_destination_offsets[field_index]
@@ -325,18 +303,20 @@ impl TableGatherEngine {
             }
             let offsets = &table_offsets[..num_fields];
             for &(row_id, destination_position) in unique_rows {
-                let key = table.cache_base_row + row_id;
-                if let Some(cached) = cache.get_slice(key) {
-                    for (field_index, field) in table.fields.iter().enumerate() {
-                        let destination_offset = offsets[field_index]
-                            + destination_position * field_row_strides[field_index];
-                        let source_offset = field.cache_offset;
-                        destination[destination_offset..destination_offset + field.row_bytes]
-                            .copy_from_slice(
-                                &cached[source_offset..source_offset + field.row_bytes],
-                            );
+                if let Some(cache_guard) = cache.as_mut() {
+                    let key = table.cache_base_row + row_id;
+                    if let Some(cached) = cache_guard.get_slice(key) {
+                        for (field_index, field) in table.fields.iter().enumerate() {
+                            let destination_offset = offsets[field_index]
+                                + destination_position * field_row_strides[field_index];
+                            let source_offset = field.cache_offset;
+                            destination[destination_offset..destination_offset + field.row_bytes]
+                                .copy_from_slice(
+                                    &cached[source_offset..source_offset + field.row_bytes],
+                                );
+                        }
+                        continue;
                     }
-                } else {
                     cached_rows.try_reserve(1).map_err(|_| {
                         LoaderError::InvalidArgument("miss list allocation failed".into())
                     })?;
@@ -345,18 +325,19 @@ impl TableGatherEngine {
                         row_id,
                         destination_position,
                     });
-                    table.push_row_misses(
-                        row_id,
-                        destination_position,
-                        offsets,
-                        field_row_strides,
-                        &mut spans,
-                    )?;
                 }
+                num_missed_rows += 1;
+                table.push_row_misses(
+                    row_id,
+                    destination_position,
+                    offsets,
+                    field_row_strides,
+                    &mut spans,
+                )?;
             }
         }
         Ok(ProbeMisses {
-            num_missed_rows: cached_rows.len(),
+            num_missed_rows,
             cached_rows,
             spans,
         })
@@ -418,7 +399,7 @@ impl TableGatherEngine {
         validate_disjoint_ranges(&mut spans[..num_spans], "row_store_gather")
     }
 
-    pub(super) fn gather_resolved_tables_packed(
+    pub(super) fn gather_resolved_tables_validated(
         &self,
         tables: &[&TableSpec],
         indices: &[u64],
@@ -427,14 +408,6 @@ impl TableGatherEngine {
         field_row_strides: &[usize],
     ) -> Result<()> {
         let first = tables[0];
-        Self::validate_gather_destination_layout(
-            first,
-            tables.len(),
-            indices.len(),
-            destination.len(),
-            field_destination_offsets,
-            field_row_strides,
-        )?;
         if indices.is_empty() {
             return Ok(());
         }

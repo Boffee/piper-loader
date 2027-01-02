@@ -3,6 +3,7 @@ mod engine;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -13,6 +14,7 @@ use parking_lot::{Mutex, RwLock};
 use self::engine::{FieldSpec, MAX_FIELDS, TableGatherEngine, TableSpec, parse_field_tensor};
 use crate::direct_io::{AsyncPageReader, OpenedShardFile};
 use crate::error::{LoaderError, Result};
+use crate::host_memory::validate_host_range;
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{FileFingerprint, FileTensor};
 
@@ -234,13 +236,50 @@ impl RowStore {
         })
     }
 
-    pub(crate) fn get_table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
+    fn with_engine<R>(&self, operation: impl FnOnce(&TableGatherEngine) -> Result<R>) -> Result<R> {
         let guard = self.engine.read();
         let engine = guard
             .as_ref()
             .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        let table = engine.get_table(table_id)?;
-        Ok((table.total_rows, table.field_row_bytes.clone()))
+        operation(engine)
+    }
+
+    fn gather_tables_with<'a>(
+        &self,
+        table_ids: &[usize],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+        field_row_strides: Option<&[usize]>,
+        validate_indices: impl FnOnce(u64) -> Result<Cow<'a, [u64]>>,
+    ) -> Result<()> {
+        self.with_engine(|engine| {
+            engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
+                let indices = validate_indices(min_total_rows)?;
+                let strides = field_row_strides.unwrap_or(&tables[0].field_row_bytes);
+                TableGatherEngine::validate_gather_destination_layout(
+                    tables[0],
+                    tables.len(),
+                    indices.len(),
+                    destination.len(),
+                    field_destination_offsets,
+                    strides,
+                )?;
+                engine.gather_resolved_tables_validated(
+                    tables,
+                    &indices,
+                    destination,
+                    field_destination_offsets,
+                    strides,
+                )
+            })
+        })
+    }
+
+    pub(crate) fn get_table_layout(&self, table_id: usize) -> Result<(u64, Vec<usize>)> {
+        self.with_engine(|engine| {
+            let table = engine.get_table(table_id)?;
+            Ok((table.total_rows, table.field_row_bytes.clone()))
+        })
     }
 
     /// Validate signed `i64` `indices` and gather into tightly packed `destination` under a single
@@ -255,20 +294,13 @@ impl RowStore {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.with_resolved_tables(&[table_id], |tables, min_total_rows| {
-            let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
-            engine.gather_resolved_tables_packed(
-                tables,
-                &validated,
-                destination,
-                field_destination_offsets,
-                &tables[0].field_row_bytes,
-            )
-        })
+        self.gather_tables_with(
+            &[table_id],
+            destination,
+            field_destination_offsets,
+            None,
+            |rows| TableSpec::validate_i64_indices(rows, indices).map(Cow::Owned),
+        )
     }
 
     /// Validate `table_id`, `indices`, offsets, bounds, and field disjointness before touching
@@ -286,53 +318,38 @@ impl RowStore {
         destination_bytes: usize,
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        if destination_bytes > isize::MAX as usize {
-            return Err(LoaderError::InvalidArgument(
-                "destination_bytes exceeds isize::MAX".into(),
-            ));
-        }
-        if destination_bytes > 0
-            && (destination.is_null()
-                || (destination as usize)
-                    .checked_add(destination_bytes)
-                    .is_none())
-        {
-            return Err(LoaderError::InvalidArgument(
-                "destination pointer must be non-null and non-wrapping".into(),
-            ));
-        }
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.with_resolved_tables(&[table_id], |tables, min_total_rows| {
-            let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
-            TableGatherEngine::validate_gather_destination_layout(
-                tables[0],
-                tables.len(),
-                validated.len(),
-                destination_bytes,
-                field_destination_offsets,
-                &tables[0].field_row_bytes,
-            )?;
-            if validated.is_empty() || destination_bytes == 0 {
-                return Ok(());
-            }
-            // SAFETY: All table, index, offset, bound, and disjointness validations passed above;
-            // caller guarantees `destination` is non-null, exclusively writable for
-            // `destination_bytes <= isize::MAX` bytes, and disjoint from `indices`.
-            // Zero-initializing before `from_raw_parts_mut` satisfies `&mut [u8]` validity.
-            let buffer = unsafe {
-                std::ptr::write_bytes(destination, 0, destination_bytes);
-                std::slice::from_raw_parts_mut(destination, destination_bytes)
-            };
-            engine.gather_resolved_tables_packed(
-                tables,
-                &validated,
-                buffer,
-                field_destination_offsets,
-                &tables[0].field_row_bytes,
-            )
+        validate_host_range(destination as usize, destination_bytes)?;
+        self.with_engine(|engine| {
+            engine.with_resolved_tables(&[table_id], |tables, min_total_rows| {
+                let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
+                let strides = &tables[0].field_row_bytes;
+                TableGatherEngine::validate_gather_destination_layout(
+                    tables[0],
+                    tables.len(),
+                    validated.len(),
+                    destination_bytes,
+                    field_destination_offsets,
+                    strides,
+                )?;
+                if validated.is_empty() || destination_bytes == 0 {
+                    return Ok(());
+                }
+                // SAFETY: All table, index, offset, bound, and disjointness validations passed above;
+                // caller guarantees `destination` is non-null, exclusively writable for
+                // `destination_bytes <= isize::MAX` bytes, and disjoint from `indices`.
+                // Zero-initializing before `from_raw_parts_mut` satisfies `&mut [u8]` validity.
+                let buffer = unsafe {
+                    std::ptr::write_bytes(destination, 0, destination_bytes);
+                    std::slice::from_raw_parts_mut(destination, destination_bytes)
+                };
+                engine.gather_resolved_tables_validated(
+                    tables,
+                    &validated,
+                    buffer,
+                    field_destination_offsets,
+                    strides,
+                )
+            })
         })
     }
 
@@ -347,20 +364,16 @@ impl RowStore {
         field_destination_offsets: &[usize],
         field_row_strides: &[usize],
     ) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
-            TableSpec::validate_u64_indices(min_total_rows, indices)?;
-            engine.gather_resolved_tables_packed(
-                tables,
-                indices,
-                destination,
-                field_destination_offsets,
-                field_row_strides,
-            )
-        })
+        self.gather_tables_with(
+            table_ids,
+            destination,
+            field_destination_offsets,
+            Some(field_row_strides),
+            |rows| {
+                TableSpec::validate_u64_indices(rows, indices)?;
+                Ok(Cow::Borrowed(indices))
+            },
+        )
     }
 
     #[cfg(test)]
@@ -382,20 +395,16 @@ impl RowStore {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
-            TableSpec::validate_u64_indices(min_total_rows, indices)?;
-            engine.gather_resolved_tables_packed(
-                tables,
-                indices,
-                destination,
-                field_destination_offsets,
-                &tables[0].field_row_bytes,
-            )
-        })
+        self.gather_tables_with(
+            table_ids,
+            destination,
+            field_destination_offsets,
+            None,
+            |rows| {
+                TableSpec::validate_u64_indices(rows, indices)?;
+                Ok(Cow::Borrowed(indices))
+            },
+        )
     }
 
     #[cfg(test)]
@@ -406,30 +415,21 @@ impl RowStore {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
-            let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
-            engine.gather_resolved_tables_packed(
-                tables,
-                &validated,
-                destination,
-                field_destination_offsets,
-                &tables[0].field_row_bytes,
-            )
-        })
+        self.gather_tables_with(
+            table_ids,
+            destination,
+            field_destination_offsets,
+            None,
+            |rows| TableSpec::validate_i64_indices(rows, indices).map(Cow::Owned),
+        )
     }
 
     /// Clear all cached rows while keeping open shard file descriptors ready for subsequent gathers.
     pub fn clear_idle(&self) -> Result<()> {
-        let guard = self.engine.read();
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
-        engine.clear_caches();
-        Ok(())
+        self.with_engine(|engine| {
+            engine.clear_caches();
+            Ok(())
+        })
     }
 
     /// Close all open shard file descriptors and free row-cache storage (idempotent).

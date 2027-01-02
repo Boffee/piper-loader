@@ -1223,8 +1223,8 @@ def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
             assert loader._bound.blocks.stream_pool is not None
             mailbox = loader._bound.blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
-            preregistered_tags = len(mailbox._tag_map)
-            assert preregistered_tags > 0
+            preregistered_stages = len(mailbox._segmented_stages)
+            assert preregistered_stages > 0
 
             mailbox_fetches = 0
             orig_fetch = mailbox.fetch_segmented_stage
@@ -1247,7 +1247,7 @@ def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
             finally:
                 rt._raw.set_fake_capturing(False)
             assert mailbox_fetches > 0
-            assert len(mailbox._tag_map) == preregistered_tags
+            assert len(mailbox._segmented_stages) == preregistered_stages
         finally:
             loader.close()
 
@@ -1618,11 +1618,11 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
         def __getattr__(self, name: str) -> object:
             return getattr(orig_guard, name)
 
-    def spy_prefetch(next_blocks, *, start=0, skip_block_id=None, plan):
+    def spy_prefetch(next_blocks, *, start=0, skip_block_id=None):
         seen_host_prefetches.append(
             tuple(b.block_id for b in next_blocks[start:] if b.block_id != skip_block_id)
         )
-        orig_prefetch_host(next_blocks, start=start, skip_block_id=skip_block_id, plan=plan)
+        orig_prefetch_host(next_blocks, start=start, skip_block_id=skip_block_id)
 
     spy_guard = _SpyGuard()
     monkeypatch.setattr(streamer, "_prefetch_host_blocks", spy_prefetch)
@@ -1979,14 +1979,13 @@ def test_block_stream_capture_scope_isolation_does_not_wait_uncaptured_event(
 ) -> None:
     """Hybrid capture prefix scope invalidates idle buffers and skips uncaptured ready_event wait."""
     import piper_loader._block_stream as bs_mod
-    from piper_loader._block_stream import _CaptureState
 
     _, host, _, shell, loader = _make_hybrid_capture_loader()
     pool = loader._bound.blocks.stream_pool
     assert pool is not None
     x = torch.randn(2, 16)
     try:
-        pool._capture_state = _CaptureState.CAPTURED
+        pool._has_captured = True
         with use_block(shell.tail[0], loader):  # type: ignore[index]
             _ = shell.tail[0](x)  # type: ignore[index]
         buf0 = next(iter(pool._buffers_by_layout.values()))[0]
@@ -2025,8 +2024,6 @@ def test_block_stream_fake_capture_epochs_and_single_capture_hit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Back-to-back standalone use_block() captures miss in Capture 2; same capture stays a hit."""
-    from piper_loader._block_stream import _CaptureState
-
     rt, host, ref, shell, loader = _make_hybrid_capture_loader()
     pool = loader._bound.blocks.stream_pool
     assert pool is not None and pool._mailbox is not None
@@ -2038,7 +2035,7 @@ def test_block_stream_fake_capture_epochs_and_single_capture_hit(
     try:
         for use_native in modes:
             pool.invalidate_idle_buffers(clear_readers=True)
-            pool._capture_state, pool._capture_epoch = _CaptureState.IDLE, None
+            pool._has_captured, pool._capture_epoch = False, None
             mb = pool._mailbox
             assert mb is not None
             fetch_calls, orig_fetch = [0], mb.fetch_segmented_stage

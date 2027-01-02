@@ -14,7 +14,7 @@ pub use gpu_ffi::{
     DynamicGpuRuntime, EventHandle, FakeGpuRuntime, FakeGpuStats, GpuBackendKind, GpuRuntime,
     MappedHostBuffer, PinnedHostRegion, StreamHandle,
 };
-pub use host_memory::resolve_default_ram_budgets;
+pub use host_memory::{resolve_default_ram_budgets, validate_host_range};
 pub use host_store::{
     DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, EntrySpan, HostStateMap, HostStore,
     HostStoreConfig, HostStoreStats, MailboxConfig, MailboxStager, MailboxTargetSpec, PackedField,
@@ -23,7 +23,8 @@ pub use host_store::{
 pub use row_cache::RowCacheStats;
 pub use row_store::{RowStore, RowStoreConfig, RowStoreStats};
 pub use safetensors::{
-    DType, FileFingerprint, FileSegment, FileTensor, SafetensorsIndex, SliceLayout,
+    DType, FileFingerprint, FileSegment, FileTensor, FileTensorIdentity, SafetensorsIndex,
+    SliceLayout,
 };
 
 #[cfg(test)]

@@ -287,13 +287,6 @@ impl GpuRuntime for GatedSyncRuntime {
     fn synchronize_event(&self, event: crate::gpu_ffi::EventHandle) -> Result<()> {
         self.inner.synchronize_event(event)
     }
-    fn wait_stream_event(
-        &self,
-        stream: StreamHandle,
-        event: crate::gpu_ffi::EventHandle,
-    ) -> Result<()> {
-        self.inner.wait_stream_event(stream, event)
-    }
     fn synchronize_stream(&self, stream: StreamHandle) -> Result<()> {
         self.inner.synchronize_stream(stream)
     }
@@ -541,8 +534,8 @@ fn mailbox_exclusive_state_runtime_check_same_slab_swap_and_worker_subpage_packi
         "expected InvalidArgument for foreign GpuRuntime HostStateMap, got {foreign_err:?}"
     );
 
-    // 2. CPU-only HostStateMap (runtime = None) registers cleanly and packs single-evict
-    //    sub-page entries into one 4 KiB pageable slab (not 1 OS page per entry!).
+    // 2. CPU-only HostStateMap (runtime = None) registers cleanly and stores single-evict
+    //    sub-page entries in exact-sized pageable RAM (zero pinned chunks, no 1-page-per-entry bloat).
     let cpu_map = Arc::new(HostStateMap::new(None, 8, 64, Some(0), Some(4096)).unwrap());
     let cpu_tag = stager
         .register_target(MailboxTargetSpec::ExclusiveState {
@@ -567,8 +560,8 @@ fn mailbox_exclusive_state_runtime_check_same_slab_swap_and_worker_subpage_packi
         }
     }
     assert_eq!(cpu_map.num_entries(), 8);
-    assert_eq!(cpu_map.num_live_chunks(), 1);
-    assert_eq!(cpu_map.pageable_ram_bytes(), 4096);
+    assert_eq!(cpu_map.num_live_chunks(), 0);
+    assert_eq!(cpu_map.pageable_ram_bytes(), 8 * 64);
 
     // 3. Simultaneous direct-mapped H2D fetch + direct-mapped D2H evict on ONE mapped pinned slab,
     //    plus multiple empty fetches sharing a single zero-filled bounce slot (exceeding max_bounce=2).
@@ -670,7 +663,7 @@ fn mailbox_exclusive_state_clear_and_slab_reuse_during_inflight_exchange_avoids_
         *((slot.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = 1;
         *((slot.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
         *((slot.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
-        *((slot.base + slot.offset_evict_entries) as *mut i32) = 0;
+        *((slot.base + slot.layout.offset_evict_entries) as *mut i32) = 0;
     }
     slot.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
         .store(1, Ordering::Release);
@@ -722,9 +715,9 @@ fn mailbox_fault_trailer_layout_and_idle_fault() {
     };
 
     // 1. Exact 64B fault trailer offsets matching `piper_kernels.cache.host_mailbox_specs`.
-    let (_, _, _, _, stride_16) = compute_mailbox_slot_layout(16, 1);
+    let stride_16 = compute_mailbox_slot_layout(16, 1).slot_stride_bytes;
     assert_eq!(compute_mailbox_ring_bytes(2, stride_16), Some((1408, 1472)));
-    let (_, _, _, _, stride_2048) = compute_mailbox_slot_layout(2048, 1);
+    let stride_2048 = compute_mailbox_slot_layout(2048, 1).slot_stride_bytes;
     assert_eq!(
         compute_mailbox_ring_bytes(2, stride_2048),
         Some((102_912, 102_976))
@@ -834,8 +827,8 @@ fn mailbox_fault_trailer_post_done_commit_and_ack_timeout_abort() {
         *((slot0.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
         *((slot0.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag_commit;
         *((slot0.base + super::super::wire::MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32) = 1;
-        *((slot0.base + slot0.offset_promoted_flags) as *mut u8) = 1;
-        *((slot0.base + slot0.offset_evict_entries) as *mut i32) = 0;
+        *((slot0.base + slot0.layout.offset_promoted_flags) as *mut u8) = 1;
+        *((slot0.base + slot0.layout.offset_evict_entries) as *mut i32) = 0;
     }
     slot0
         .get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
@@ -856,7 +849,8 @@ fn mailbox_fault_trailer_post_done_commit_and_ack_timeout_abort() {
     // Write D2H payload for entry 0, publish `done_sequence = 1`, then immediately fault seq 2.
     // SAFETY: `destination_pointers[0]` is a live direct-mapped pinned slot on `FakeGpuRuntime`.
     unsafe {
-        let dst_ptr = *((slot0.base + slot0.offset_destination_pointers) as *const u64) as *mut u8;
+        let dst_ptr =
+            *((slot0.base + slot0.layout.offset_destination_pointers) as *const u64) as *mut u8;
         std::ptr::write_bytes(dst_ptr, 0xC2, ENTRY_BYTES);
     }
     slot0
@@ -919,7 +913,7 @@ fn mailbox_fault_trailer_post_done_commit_and_ack_timeout_abort() {
         *((slot_t.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = 1;
         *((slot_t.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
         *((slot_t.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag_timeout;
-        *((slot_t.base + slot_t.offset_evict_entries) as *mut i32) = 0;
+        *((slot_t.base + slot_t.layout.offset_evict_entries) as *mut i32) = 0;
     }
     slot_t
         .get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
@@ -1384,7 +1378,7 @@ fn mailbox_bounce_evict_clear_during_inflight_exchange_does_not_resurrect_stale_
         *((slot.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = 1;
         *((slot.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
         *((slot.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
-        *((slot.base + slot.offset_evict_entries) as *mut i32) = 0;
+        *((slot.base + slot.layout.offset_evict_entries) as *mut i32) = 0;
     }
     slot.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
         .store(1, Ordering::Release);

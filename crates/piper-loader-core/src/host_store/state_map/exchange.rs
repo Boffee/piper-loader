@@ -1,15 +1,14 @@
-//! Encapsulated zero-GPU-API `ExclusiveState` exchange staging, abort, and atomic post-done
+//! Encapsulated zero-GPU-API `ExclusiveState` exchange staging, abort, and single-lock post-done
 //! commit methods on [`HostStateMap`].
 //!
 //! Uses pure pointer/stride descriptors ([`StateBounceBuffer`]) and writer callbacks so
 //! `state_map` has zero dependency on `mailbox_stager` (strict 1-way DAG) while keeping
 //! `StateMapInner`, `StateChunk`, and `SlotLocation` private to `state_map`.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::HostStateMap;
 use super::chunk::{SlotLocation, StateChunk, StateMapInner};
-use super::{HostStateMap, WriteStep};
 use crate::error::{LoaderError, Result};
 
 /// Pure 1-slab coherent bounce buffer view passed by `MailboxStager` (avoids sibling cycles).
@@ -91,7 +90,8 @@ impl PendingStateExchange {
 pub(in crate::host_store) struct StateExchangeScratch {
     leased: Vec<bool>,
     pub(in crate::host_store) promoted_flags: Vec<u8>,
-    host_copies: Vec<(*const u8, *mut u8)>,
+    pinned_copies: Vec<(*const u8, *mut u8)>,
+    pageable_copies: Vec<(Arc<[u8]>, *mut u8)>,
     zero_fill: Option<*mut u8>,
 }
 
@@ -103,7 +103,8 @@ impl StateExchangeScratch {
     fn reset(&mut self, num_chunks: usize) {
         self.leased.clear();
         self.leased.resize(num_chunks, false);
-        self.host_copies.clear();
+        self.pinned_copies.clear();
+        self.pageable_copies.clear();
         self.zero_fill = None;
     }
 
@@ -157,6 +158,18 @@ fn stage_fetches_locked(
             write_source(position, dev_ptr);
             continue;
         }
+        if loc.is_pageable() {
+            if scratch.promoted_flags[position] != 0 {
+                pending.promoted_entries.push((entry_index, loc, 0));
+            }
+            let (_, dst_ptr, dev_ptr) =
+                bounce_fetch.next_slot(&mut bounce_cursor, entry_bytes, "bounce stride")?;
+            scratch
+                .pageable_copies
+                .push((Arc::clone(&inner.pageable[&entry_index]), dst_ptr));
+            write_source(position, dev_ptr);
+            continue;
+        }
         let chunk_idx = loc.chunk_index as usize;
         let chunk_id = scratch.acquire_chunk_lease(inner, &mut pending.leased_chunks, chunk_idx);
         if scratch.promoted_flags[position] != 0 {
@@ -171,7 +184,7 @@ fn stage_fetches_locked(
                 bounce_fetch.next_slot(&mut bounce_cursor, entry_bytes, "bounce stride")?;
             // SAFETY: `chunk` is leased until `done_sequence` and `offset + entry_bytes` fits.
             scratch
-                .host_copies
+                .pinned_copies
                 .push((unsafe { chunk.get_pointer().add(offset) }, dst_ptr));
             write_source(position, dev_ptr);
         }
@@ -332,15 +345,20 @@ impl HostStateMap {
         };
         if let Err(error) = stage_result {
             Self::abort_exchange(pending);
+            scratch.pageable_copies.clear();
             return Err(error);
         }
         if let Some(dst_ptr) = scratch.zero_fill {
             // SAFETY: Exclusive CPU ownership of `bounce_fetch` slot until `ack_sequence`.
             unsafe { std::ptr::write_bytes(dst_ptr, 0, entry_bytes) };
         }
-        for &(src_ptr, dst_ptr) in &scratch.host_copies {
+        for &(src_ptr, dst_ptr) in &scratch.pinned_copies {
             // SAFETY: `src_ptr` is leased in `pending.leased_chunks`; `dst_ptr` is disjoint bounce.
             unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, entry_bytes) };
+        }
+        for (bytes, dst_ptr) in scratch.pageable_copies.drain(..) {
+            // SAFETY: `bytes` owns `entry_bytes` readable bytes; `dst_ptr` is disjoint bounce.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, entry_bytes) };
         }
         Ok(())
     }
@@ -349,7 +367,7 @@ impl HostStateMap {
         let Some(state_map) = pending.state_map.take() else {
             return;
         };
-        let retired = {
+        {
             let mut inner = state_map.inner.lock();
             for (idx, cid) in pending.leased_chunks.drain(..) {
                 if let Some(chunk) = inner.get_chunk_mut_matching(idx, cid) {
@@ -361,12 +379,11 @@ impl HostStateMap {
                     chunk.abort_in_flight_write(loc.slot_index);
                 }
             }
-            inner.take_empty_chunks(false)
-        };
-        drop(retired);
+        }
         pending.clear();
     }
 
+    /// Commit one completed exchange under a single lock with zero GPU API calls.
     pub(in crate::host_store) fn commit_exchange(
         pending: &mut PendingStateExchange,
         bounce_evict: Option<StateBounceBuffer>,
@@ -375,87 +392,64 @@ impl HostStateMap {
             return Ok(());
         };
         let staged_epoch = pending.clear_epoch;
-        let mut applied_direct = false;
-        let result = state_map.run_with_chunk_allocation(false, false, false, |inner, _| {
-            if !applied_direct {
-                applied_direct = true;
-                for (idx, cid) in pending.leased_chunks.drain(..) {
-                    if let Some(chunk) = inner.get_chunk_mut_matching(idx, cid) {
-                        chunk.release_lease();
-                    }
+        let result = {
+            let mut inner = state_map.inner.lock();
+            for (idx, cid) in pending.leased_chunks.drain(..) {
+                if let Some(chunk) = inner.get_chunk_mut_matching(idx, cid) {
+                    chunk.release_lease();
                 }
-                for (entry_index, loc, cid) in pending.promoted_entries.drain(..) {
-                    inner.remove_entry_if_matching(entry_index, loc, cid);
-                }
-                for (entry_index, loc, cid) in pending.direct_evicts.drain(..) {
-                    inner.commit_slot_if_live(entry_index, loc, cid);
-                }
+            }
+            for (entry_index, loc, cid) in pending.promoted_entries.drain(..) {
+                inner.remove_entry_if_matching(entry_index, loc, cid, staged_epoch);
+            }
+            for (entry_index, loc, cid) in pending.direct_evicts.drain(..) {
+                inner.commit_slot_if_live(entry_index, loc, cid);
             }
             if pending.bounce_evicts.is_empty() || inner.clear_epoch != staged_epoch {
-                return Ok(WriteStep::Done(()));
+                Ok(())
+            } else if let Some(buffer) = bounce_evict {
+                state_map.commit_bounce_evicts_locked(&mut inner, buffer, &pending.bounce_evicts)
+            } else {
+                Err(LoaderError::State("missing bounce_evict buffer".into()))
             }
-            let Some(buffer) = bounce_evict else {
-                return Err(LoaderError::State("missing bounce_evict buffer".into()));
-            };
-            state_map.try_commit_bounce_evicts_locked(inner, buffer, &pending.bounce_evicts)
-        });
+        };
         pending.clear();
         result
     }
 
-    /// Commit `evicts` if existing idle capacity suffices; otherwise request pageable chunks
-    /// outside lock via [`WriteStep::NeedSlots`].
-    fn try_commit_bounce_evicts_locked(
+    fn commit_bounce_evicts_locked(
         &self,
         inner: &mut StateMapInner,
         buffer: StateBounceBuffer,
         evicts: &[(usize, usize)],
-    ) -> Result<WriteStep<()>> {
-        let mut sources = Vec::with_capacity(evicts.len());
-        let (mut seen_new, mut unique_new) = (HashSet::new(), 0usize);
-        for &(entry_index, bounce_idx) in evicts {
-            let (ptr, _, _) = buffer.get_pointers(bounce_idx)?;
-            let existing = inner.locations[entry_index];
-            if existing.is_empty() {
-                unique_new += usize::from(seen_new.insert(entry_index));
-            } else if !inner.chunks[existing.chunk_index as usize]
-                .as_ref()
-                .is_some_and(StateChunk::is_idle)
-            {
-                return Err(LoaderError::State(format!(
-                    "state entry {entry_index} chunk is busy during bounce evict"
-                )));
-            }
-            sources.push((entry_index, ptr as *const u8));
+    ) -> Result<()> {
+        let sources: Vec<(usize, *const u8)> = evicts
+            .iter()
+            .map(|&(entry_index, bounce_idx)| {
+                let (ptr, _, _) = buffer.get_pointers(bounce_idx)?;
+                Ok((entry_index, ptr as *const u8))
+            })
+            .collect::<Result<_>>()?;
+        let unique_new = inner.count_new_and_check_idle(sources.iter().map(|&(id, _)| id))?;
+        let mut rem_pageable_free = self.pageable_free_slots(inner);
+        let available = inner
+            .count_idle_pinned_free()
+            .saturating_add(rem_pageable_free);
+        if unique_new > available {
+            return Err(self.capacity_error(inner, unique_new - available));
         }
-
-        let need =
-            unique_new.saturating_sub(inner.count_idle_free(true) + inner.count_idle_free(false));
-        if need > 0 {
-            let budget = self
-                .max_pageable_bytes
-                .saturating_sub(inner.pageable_allocated_bytes);
-            return Ok(WriteStep::NeedSlots {
-                primary_need: need,
-                primary_budget: budget,
-                secondary_free: 0,
-                secondary_budget: 0,
-            });
-        }
-
         for (entry_index, src) in sources {
-            let existing = inner.locations[entry_index];
-            if !existing.is_empty() {
-                // SAFETY: GPU signaled `done_sequence`, so `src` is CPU-owned and disjoint.
-                unsafe { inner.overwrite_slot(existing, src, self.entry_bytes) };
-            } else {
-                let dst = inner
-                    .find_idle_free_chunk(true)
-                    .expect("verified idle free capacity");
-                // SAFETY: Same as above.
-                unsafe { inner.write_new_slot(dst, entry_index, src, self.entry_bytes) };
+            // SAFETY: GPU signaled `done_sequence`, so `src` is CPU-owned and disjoint.
+            unsafe {
+                inner.upsert_entry(
+                    entry_index,
+                    src,
+                    self.entry_bytes,
+                    false,
+                    &mut rem_pageable_free,
+                )?;
             }
         }
-        Ok(WriteStep::Done(()))
+        Ok(())
     }
 }

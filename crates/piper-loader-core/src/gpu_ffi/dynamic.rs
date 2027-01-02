@@ -18,54 +18,74 @@ const ERROR_NOT_READY: c_int = 600;
 const ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
 const STREAM_CAPTURE_STATUS_NONE: c_int = 0;
 
-type HostRegisterSymbol = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int;
-type HostUnregisterSymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type HostAllocateSymbol = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int;
-type HostFreeSymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type HostGetDevicePointerSymbol =
-    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int;
-type CopyAsyncSymbol =
-    unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int;
-type EventCreateWithFlagsSymbol = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
-type EventDestroySymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type EventRecordSymbol = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
-type EventQuerySymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type EventSynchronizeSymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamWaitEventSymbol = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int;
-type StreamSynchronizeSymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamQuerySymbol = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamIsCapturingSymbol = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
-type GetDeviceSymbol = unsafe extern "C" fn(*mut c_int) -> c_int;
-type SetDeviceSymbol = unsafe extern "C" fn(c_int) -> c_int;
-type DeviceSynchronizeSymbol = unsafe extern "C" fn() -> c_int;
-type DeviceCanAccessPeerSymbol = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
-type DeviceEnablePeerAccessSymbol = unsafe extern "C" fn(c_int, c_uint) -> c_int;
-type GetLastErrorSymbol = unsafe extern "C" fn() -> c_int;
-type GetErrorStringSymbol = unsafe extern "C" fn(c_int) -> *const c_char;
+macro_rules! define_gpu_symbols {
+    (
+        required { $($field:ident : $suffix:literal => $ty:ty),* $(,)? }
+        host_alloc { $($alloc_field:ident : ($cuda:literal, $hip:literal) => $alloc_ty:ty),* $(,)? }
+        optional { $($opt_field:ident : $opt_suffix:literal => $opt_ty:ty),* $(,)? }
+    ) => {
+        struct GpuSymbols {
+            $($field: $ty,)*
+            $($alloc_field: $alloc_ty,)*
+            $($opt_field: Option<$opt_ty>,)*
+        }
 
-struct GpuSymbols {
-    host_register: HostRegisterSymbol,
-    host_unregister: HostUnregisterSymbol,
-    host_allocate: HostAllocateSymbol,
-    host_free: HostFreeSymbol,
-    host_get_device_pointer: HostGetDevicePointerSymbol,
-    copy_async: CopyAsyncSymbol,
-    event_create_with_flags: EventCreateWithFlagsSymbol,
-    event_destroy: EventDestroySymbol,
-    event_record: EventRecordSymbol,
-    event_query: EventQuerySymbol,
-    event_synchronize: EventSynchronizeSymbol,
-    stream_wait_event: StreamWaitEventSymbol,
-    stream_synchronize: StreamSynchronizeSymbol,
-    stream_query: StreamQuerySymbol,
-    stream_is_capturing: Option<StreamIsCapturingSymbol>,
-    get_device: GetDeviceSymbol,
-    set_device: SetDeviceSymbol,
-    device_synchronize: DeviceSynchronizeSymbol,
-    device_can_access_peer: DeviceCanAccessPeerSymbol,
-    device_enable_peer_access: DeviceEnablePeerAccessSymbol,
-    get_last_error: GetLastErrorSymbol,
-    get_error_string: GetErrorStringSymbol,
+        unsafe fn resolve_symbols(
+            library: &Library,
+            kind: GpuBackendKind,
+            prefix: &str,
+        ) -> Result<GpuSymbols> {
+            let is_cuda = match kind {
+                GpuBackendKind::Cuda => true,
+                GpuBackendKind::Hip => false,
+                GpuBackendKind::Fake => {
+                    return Err(LoaderError::InvalidArgument(
+                        "cannot resolve symbols for Fake backend".into(),
+                    ));
+                }
+            };
+            // SAFETY: Each `load_symbol` binds an `extern "C"` function pointer matching the
+            // official CUDA Runtime API (`cuda*`) / ROCm HIP Runtime API (`hip*`) C ABI;
+            // `library` stays loaded inside `DynamicGpuRuntime._library` for the lifetime of `GpuSymbols`.
+            unsafe {
+                Ok(GpuSymbols {
+                    $($field: load_symbol(library, prefix, $suffix)?,)*
+                    $($alloc_field: load_symbol(library, prefix, if is_cuda { $cuda } else { $hip })?,)*
+                    $($opt_field: load_symbol(library, prefix, $opt_suffix).ok(),)*
+                })
+            }
+        }
+    };
+}
+
+define_gpu_symbols! {
+    required {
+        host_register: "HostRegister" => unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int,
+        host_unregister: "HostUnregister" => unsafe extern "C" fn(*mut c_void) -> c_int,
+        host_get_device_pointer: "HostGetDevicePointer" => unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int,
+        copy_async: "MemcpyAsync" => unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int,
+        event_create_with_flags: "EventCreateWithFlags" => unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int,
+        event_destroy: "EventDestroy" => unsafe extern "C" fn(*mut c_void) -> c_int,
+        event_record: "EventRecord" => unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+        event_query: "EventQuery" => unsafe extern "C" fn(*mut c_void) -> c_int,
+        event_synchronize: "EventSynchronize" => unsafe extern "C" fn(*mut c_void) -> c_int,
+        stream_synchronize: "StreamSynchronize" => unsafe extern "C" fn(*mut c_void) -> c_int,
+        stream_query: "StreamQuery" => unsafe extern "C" fn(*mut c_void) -> c_int,
+        get_device: "GetDevice" => unsafe extern "C" fn(*mut c_int) -> c_int,
+        set_device: "SetDevice" => unsafe extern "C" fn(c_int) -> c_int,
+        device_synchronize: "DeviceSynchronize" => unsafe extern "C" fn() -> c_int,
+        device_can_access_peer: "DeviceCanAccessPeer" => unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
+        device_enable_peer_access: "DeviceEnablePeerAccess" => unsafe extern "C" fn(c_int, c_uint) -> c_int,
+        get_last_error: "GetLastError" => unsafe extern "C" fn() -> c_int,
+        get_error_string: "GetErrorString" => unsafe extern "C" fn(c_int) -> *const c_char,
+    }
+    host_alloc {
+        host_allocate: ("HostAlloc", "HostMalloc") => unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int,
+        host_free: ("FreeHost", "HostFree") => unsafe extern "C" fn(*mut c_void) -> c_int,
+    }
+    optional {
+        stream_is_capturing: "StreamIsCapturing" => unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int,
+    }
 }
 
 /// Runtime-loaded NVIDIA CUDA (`cudart`) or AMD ROCm (`amdhip64`) backend.
@@ -254,51 +274,6 @@ unsafe fn load_symbol<T: Copy>(library: &Library, prefix: &str, suffix: &str) ->
     Ok(*symbol)
 }
 
-unsafe fn resolve_symbols(
-    library: &Library,
-    kind: GpuBackendKind,
-    prefix: &str,
-) -> Result<GpuSymbols> {
-    let (allocate_suffix, free_suffix) = match kind {
-        GpuBackendKind::Cuda => ("HostAlloc", "FreeHost"),
-        GpuBackendKind::Hip => ("HostMalloc", "HostFree"),
-        GpuBackendKind::Fake => {
-            return Err(LoaderError::InvalidArgument(
-                "cannot resolve symbols for Fake backend".into(),
-            ));
-        }
-    };
-    // SAFETY: Each `load_symbol` binds an `extern "C"` function pointer matching the official
-    // CUDA Runtime API (`cuda*`) / ROCm HIP Runtime API (`hip*`) C ABI; `library` stays loaded
-    // inside `DynamicGpuRuntime._library` for the full lifetime of `GpuSymbols`.
-    unsafe {
-        Ok(GpuSymbols {
-            host_register: load_symbol(library, prefix, "HostRegister")?,
-            host_unregister: load_symbol(library, prefix, "HostUnregister")?,
-            host_allocate: load_symbol(library, prefix, allocate_suffix)?,
-            host_free: load_symbol(library, prefix, free_suffix)?,
-            host_get_device_pointer: load_symbol(library, prefix, "HostGetDevicePointer")?,
-            copy_async: load_symbol(library, prefix, "MemcpyAsync")?,
-            event_create_with_flags: load_symbol(library, prefix, "EventCreateWithFlags")?,
-            event_destroy: load_symbol(library, prefix, "EventDestroy")?,
-            event_record: load_symbol(library, prefix, "EventRecord")?,
-            event_query: load_symbol(library, prefix, "EventQuery")?,
-            event_synchronize: load_symbol(library, prefix, "EventSynchronize")?,
-            stream_wait_event: load_symbol(library, prefix, "StreamWaitEvent")?,
-            stream_synchronize: load_symbol(library, prefix, "StreamSynchronize")?,
-            stream_query: load_symbol(library, prefix, "StreamQuery")?,
-            stream_is_capturing: load_symbol(library, prefix, "StreamIsCapturing").ok(),
-            get_device: load_symbol(library, prefix, "GetDevice")?,
-            set_device: load_symbol(library, prefix, "SetDevice")?,
-            device_synchronize: load_symbol(library, prefix, "DeviceSynchronize")?,
-            device_can_access_peer: load_symbol(library, prefix, "DeviceCanAccessPeer")?,
-            device_enable_peer_access: load_symbol(library, prefix, "DeviceEnablePeerAccess")?,
-            get_last_error: load_symbol(library, prefix, "GetLastError")?,
-            get_error_string: load_symbol(library, prefix, "GetErrorString")?,
-        })
-    }
-}
-
 impl GpuRuntime for DynamicGpuRuntime {
     fn backend(&self) -> GpuBackendKind {
         self.kind
@@ -402,14 +377,6 @@ impl GpuRuntime for DynamicGpuRuntime {
         // SAFETY: `event` is a live opaque CUDA/HIP event handle.
         let code = unsafe { (self.symbols.event_synchronize)(event.0 as *mut c_void) };
         self.validate_code(code, "EventSynchronize")
-    }
-
-    fn wait_stream_event(&self, stream: StreamHandle, event: EventHandle) -> Result<()> {
-        // SAFETY: `stream` and `event` are live opaque CUDA/HIP handles (or default stream 0).
-        let code = unsafe {
-            (self.symbols.stream_wait_event)(stream.0 as *mut c_void, event.0 as *mut c_void, 0)
-        };
-        self.validate_code(code, "StreamWaitEvent")
     }
 
     fn synchronize_stream(&self, stream: StreamHandle) -> Result<()> {

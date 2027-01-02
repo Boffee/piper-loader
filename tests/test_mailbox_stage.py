@@ -859,15 +859,6 @@ def test_staging_raw_pointer_destination_validation_negative_cases() -> None:
             with pytest.raises(ValueError, match=match):
                 transfer_tensors(host, (wid,), (bad_buf,), device=torch.device("cpu"), stream=0)
         good_buf = torch.zeros((192,), dtype=torch.uint8)
-        with pytest.raises(ValueError, match="pointer does not match"):
-            transfer_tensors(
-                host,
-                (wid,),
-                (good_buf,),
-                device=torch.device("cpu"),
-                stream=0,
-                pointers=(int(good_buf.data_ptr()) + 4,),
-            )
         transfer_tensors(host, (wid,), (good_buf,), device=torch.device("cpu"), stream=0)
         assert torch.equal(good_buf, raw)
 

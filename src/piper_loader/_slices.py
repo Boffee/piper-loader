@@ -45,7 +45,7 @@ from ._slice_rebalance import (
     plan_tier_num_resident,
     plan_tier_rebalance,
 )
-from ._slice_runtime import SliceOffloadRuntime, SlicePass, SliceStorageIds, open_offload_runtime
+from ._slice_runtime import SliceOffloadRuntime, SlicePass, open_offload_runtime
 from ._staging import (
     EntryGuard,
     compute_mailbox_max_entries,
@@ -413,12 +413,12 @@ class SliceLoader:
             self.device,
             self._guard,
             config,
-            SliceStorageIds(self._fixed_entry_ids, self._payload_entry_ids, self._slice_payload_bytes),
-            tier_num_resident,
-            scratch_strides,
-            directory,
-            device_slabs,
-            device_offsets,
+            (self._fixed_entry_ids, self._payload_entry_ids, self._slice_payload_bytes),
+            tier_num_resident=tier_num_resident,
+            scratch_strides=scratch_strides,
+            directory=directory,
+            device_slabs=device_slabs,
+            device_offsets=device_offsets,
         )
         try:
             synchronize_if_live_cuda(self.device, device_slabs[0])

@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,6 +10,46 @@ use super::layout::{
 };
 use crate::error::{LoaderError, Result};
 
+/// Zero-copy OS-identity key for [`FileTensor`] deduplication and tied-weight equivalence.
+///
+/// Compares OS file identity `(identity_high, identity_low, size_bytes, modified_nanoseconds)`
+/// plus `(layout, nbytes)` per segment while ignoring filesystem path spellings/symlinks.
+#[derive(Debug, Clone)]
+pub struct FileTensorIdentity(Arc<[FileSegment]>);
+
+impl PartialEq for FileTensorIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(other.0.iter()).all(|(lhs, rhs)| {
+                lhs.fingerprint.identity_high == rhs.fingerprint.identity_high
+                    && lhs.fingerprint.identity_low == rhs.fingerprint.identity_low
+                    && lhs.fingerprint.size_bytes == rhs.fingerprint.size_bytes
+                    && lhs.fingerprint.modified_nanoseconds == rhs.fingerprint.modified_nanoseconds
+                    && lhs.nbytes == rhs.nbytes
+                    && lhs.layout == rhs.layout
+            })
+    }
+}
+
+impl Eq for FileTensorIdentity {}
+
+impl Hash for FileTensorIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for segment in self.0.iter() {
+            segment.fingerprint.identity_high.hash(state);
+            segment.fingerprint.identity_low.hash(state);
+            segment.fingerprint.size_bytes.hash(state);
+            segment.fingerprint.modified_nanoseconds.hash(state);
+            segment.layout.hash(state);
+            segment.nbytes.hash(state);
+        }
+    }
+}
+
 /// Handle-free byte-layout descriptor pointing into one or more indexed checkpoint files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileTensor {
@@ -19,6 +60,55 @@ pub struct FileTensor {
 }
 
 impl FileTensor {
+    /// Return a zero-copy OS-identity key over this tensor's segments.
+    #[must_use]
+    pub fn identity(&self) -> FileTensorIdentity {
+        FileTensorIdentity(Arc::clone(&self.segments))
+    }
+
+    /// Validate segment invariants (`<= isize::MAX`, non-empty segments, exact byte sum) and
+    /// invoke `on_segment(byte_offset, segment_bytes, segment)` for every non-empty segment.
+    pub fn validate_segments<'a>(
+        &'a self,
+        mut on_segment: impl FnMut(usize, usize, &'a FileSegment),
+    ) -> Result<usize> {
+        let total_bytes = usize::try_from(self.nbytes)
+            .ok()
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| {
+                LoaderError::InvalidArgument("slice nbytes exceeds isize::MAX".into())
+            })?;
+        if self.segments.is_empty() {
+            return Err(LoaderError::InvalidArgument(
+                "empty FileTensor segments".into(),
+            ));
+        }
+        let mut cursor = 0usize;
+        for segment in self.segments.as_ref() {
+            let segment_bytes = usize::try_from(segment.nbytes).map_err(|_| {
+                LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+            })?;
+            let next = cursor.checked_add(segment_bytes).ok_or_else(|| {
+                LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
+            })?;
+            if next > total_bytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "segment byte sum ({next}) exceeds slice nbytes ({total_bytes})"
+                )));
+            }
+            if segment_bytes > 0 {
+                on_segment(cursor, segment_bytes, segment);
+            }
+            cursor = next;
+        }
+        if cursor != total_bytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "segment byte sum ({cursor}) != slice nbytes ({total_bytes})"
+            )));
+        }
+        Ok(total_bytes)
+    }
+
     fn first_segment(&self) -> Result<&FileSegment> {
         self.segments
             .first()
@@ -82,34 +172,48 @@ impl FileTensor {
         ))
     }
 
-    /// Zero-read concatenation of tensors along `dim=0` across one or more checkpoint files.
-    pub fn cat(parts: &[&FileTensor], dim: isize) -> Result<Self> {
-        let Some(&first) = parts.first() else {
-            return Err(LoaderError::InvalidArgument(
-                "FileTensor::cat requires a non-empty sequence of tensors".into(),
-            ));
+    fn cat_parts(parts: &[&FileTensor], dim: isize, stack: bool) -> Result<Self> {
+        let op = if stack {
+            "FileTensor::stack"
+        } else {
+            "FileTensor::cat"
         };
-        let axis = normalize_dim(dim, first.shape.len())?;
+        let Some(&first) = parts.first() else {
+            return Err(LoaderError::InvalidArgument(format!(
+                "{op} requires a non-empty sequence of tensors"
+            )));
+        };
+        let axis = normalize_dim(dim, first.shape.len() + usize::from(stack))?;
         if axis != 0 {
             return Err(LoaderError::InvalidArgument(format!(
-                "FileTensor::cat only supports dim=0; got dim={dim}"
+                "{op} only supports dim=0; got dim={dim}"
             )));
         }
         let first_segment = first.first_segment()?;
-        let tail = &first.shape[1..];
-        let mut total_dim0 = 0usize;
+        let mut total_dim0 = if stack { parts.len() } else { 0 };
+        if stack && total_dim0 as u64 > i64::MAX as u64 {
+            return Err(LoaderError::InvalidArgument(
+                "stacked dim0 size exceeds i64::MAX".into(),
+            ));
+        }
         let mut total_nbytes = 0u64;
         let mut raw_segments: Vec<FileSegment> = Vec::with_capacity(parts.len());
         for (index, &part) in parts.iter().enumerate() {
             if part.dtype != first.dtype {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "FileTensor::cat entry {index} dtype {:?} != entry 0 dtype {:?}",
+                    "{op} entry {index} dtype {:?} != entry 0 dtype {:?}",
                     part.dtype, first.dtype
                 )));
             }
-            if part.shape.len() != first.shape.len() || part.shape[1..] != *tail {
+            let shape_ok = if stack {
+                part.shape == first.shape
+            } else {
+                part.shape.len() == first.shape.len() && part.shape[1..] == first.shape[1..]
+            };
+            if !shape_ok {
+                let verb = if stack { "!=" } else { "incompatible with" };
                 return Err(LoaderError::InvalidArgument(format!(
-                    "FileTensor::cat entry {index} shape {:?} incompatible with entry 0 shape {:?}",
+                    "{op} entry {index} shape {:?} {verb} entry 0 shape {:?}",
                     part.shape, first.shape
                 )));
             }
@@ -118,18 +222,25 @@ impl FileTensor {
                     "empty FileTensor segments".into(),
                 ));
             }
-            total_dim0 = total_dim0.checked_add(part.shape[0]).ok_or_else(|| {
-                LoaderError::InvalidArgument("concatenated dim0 size overflowed".into())
-            })?;
-            if total_dim0 as u64 > i64::MAX as u64 {
-                return Err(LoaderError::InvalidArgument(
-                    "concatenated dim0 size exceeds i64::MAX".into(),
-                ));
+            if !stack {
+                total_dim0 = total_dim0.checked_add(part.shape[0]).ok_or_else(|| {
+                    LoaderError::InvalidArgument("concatenated dim0 size overflowed".into())
+                })?;
+                if total_dim0 as u64 > i64::MAX as u64 {
+                    return Err(LoaderError::InvalidArgument(
+                        "concatenated dim0 size exceeds i64::MAX".into(),
+                    ));
+                }
             }
             total_nbytes = add_u64(total_nbytes, part.nbytes)?;
             raw_segments.extend(part.segments.iter().cloned());
         }
-        let mut out_shape = Vec::with_capacity(first.shape.len());
+        let tail = if stack {
+            &first.shape[..]
+        } else {
+            &first.shape[1..]
+        };
+        let mut out_shape = Vec::with_capacity(1 + tail.len());
         out_shape.push(total_dim0);
         out_shape.extend_from_slice(tail);
         let segments = coalesce_segments(raw_segments, Arc::clone(&first_segment.fingerprint));
@@ -141,58 +252,14 @@ impl FileTensor {
         })
     }
 
+    /// Zero-read concatenation of tensors along `dim=0` across one or more checkpoint files.
+    pub fn cat(parts: &[&FileTensor], dim: isize) -> Result<Self> {
+        Self::cat_parts(parts, dim, false)
+    }
+
     /// Zero-read stacking of matching tensors along a new leading `dim=0`.
     pub fn stack(parts: &[&FileTensor], dim: isize) -> Result<Self> {
-        let Some(&first) = parts.first() else {
-            return Err(LoaderError::InvalidArgument(
-                "FileTensor::stack requires a non-empty sequence of tensors".into(),
-            ));
-        };
-        let axis = normalize_dim(dim, first.shape.len() + 1)?;
-        if axis != 0 {
-            return Err(LoaderError::InvalidArgument(format!(
-                "FileTensor::stack only supports dim=0; got dim={dim}"
-            )));
-        }
-        let first_segment = first.first_segment()?;
-        if parts.len() as u64 > i64::MAX as u64 {
-            return Err(LoaderError::InvalidArgument(
-                "stacked dim0 size exceeds i64::MAX".into(),
-            ));
-        }
-        let mut total_nbytes = 0u64;
-        let mut raw_segments: Vec<FileSegment> = Vec::with_capacity(parts.len());
-        for (index, &part) in parts.iter().enumerate() {
-            if part.dtype != first.dtype {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "FileTensor::stack entry {index} dtype {:?} != entry 0 dtype {:?}",
-                    part.dtype, first.dtype
-                )));
-            }
-            if part.shape != first.shape {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "FileTensor::stack entry {index} shape {:?} != entry 0 shape {:?}",
-                    part.shape, first.shape
-                )));
-            }
-            if part.segments.is_empty() {
-                return Err(LoaderError::InvalidArgument(
-                    "empty FileTensor segments".into(),
-                ));
-            }
-            total_nbytes = add_u64(total_nbytes, part.nbytes)?;
-            raw_segments.extend(part.segments.iter().cloned());
-        }
-        let mut out_shape = Vec::with_capacity(first.shape.len() + 1);
-        out_shape.push(parts.len());
-        out_shape.extend_from_slice(&first.shape);
-        let segments = coalesce_segments(raw_segments, Arc::clone(&first_segment.fingerprint));
-        Ok(Self {
-            segments,
-            nbytes: total_nbytes,
-            dtype: first.dtype,
-            shape: out_shape,
-        })
+        Self::cat_parts(parts, dim, true)
     }
 
     /// Metadata-only reshape preserving exact physical bytes (supports one `-1` dim).

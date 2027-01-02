@@ -26,6 +26,7 @@ use self::plan::{
     expand_layout_range, validate_disjoint_buffer_ranges,
 };
 use crate::error::{LoaderError, Result};
+use crate::host_memory::validate_host_range;
 use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout};
 
 const MAX_CACHED_HANDLES: usize = 32;
@@ -336,54 +337,18 @@ impl FileTensor {
                 self.nbytes
             )));
         }
-        let nbytes = usize::try_from(self.nbytes).map_err(|_| {
-            LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
+        let mut reads = Vec::with_capacity(self.segments.len());
+        let nbytes = self.validate_segments(|destination_offset, segment_bytes, segment| {
+            reads.push(FileRead {
+                fingerprint: segment.fingerprint.as_ref(),
+                layout: &segment.layout,
+                start_byte: 0,
+                destination_index: 0,
+                destination_offset,
+                size_bytes: segment_bytes,
+                require_full: true,
+            });
         })?;
-        if nbytes > isize::MAX as usize {
-            return Err(LoaderError::InvalidArgument(
-                "slice nbytes exceeds isize::MAX".into(),
-            ));
-        }
-        let segments = self.segments.as_ref();
-        if segments.is_empty() {
-            return Err(LoaderError::InvalidArgument(
-                "empty FileTensor segments".into(),
-            ));
-        }
-        let mut reads = Vec::with_capacity(segments.len());
-        let mut destination_offset = 0usize;
-        for segment in segments {
-            let segment_bytes = usize::try_from(segment.nbytes).map_err(|_| {
-                LoaderError::InvalidArgument("slice nbytes exceeds addressable memory".into())
-            })?;
-            let next_offset = destination_offset
-                .checked_add(segment_bytes)
-                .ok_or_else(|| {
-                    LoaderError::InvalidArgument("concatenated slice offset overflowed".into())
-                })?;
-            if next_offset > nbytes {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "segment byte sum ({next_offset}) exceeds slice nbytes ({nbytes})"
-                )));
-            }
-            if segment_bytes > 0 {
-                reads.push(FileRead {
-                    fingerprint: segment.fingerprint.as_ref(),
-                    layout: &segment.layout,
-                    start_byte: 0,
-                    destination_index: 0,
-                    destination_offset,
-                    size_bytes: segment_bytes,
-                    require_full: true,
-                });
-            }
-            destination_offset = next_offset;
-        }
-        if destination_offset != nbytes {
-            return Err(LoaderError::InvalidArgument(format!(
-                "segment byte sum ({destination_offset}) != slice nbytes ({nbytes})"
-            )));
-        }
         Ok((nbytes, reads))
     }
 
@@ -422,21 +387,7 @@ impl FileTensor {
         destination_bytes: usize,
         max_bytes: Option<u64>,
     ) -> Result<()> {
-        if destination_bytes > isize::MAX as usize {
-            return Err(LoaderError::InvalidArgument(
-                "destination_bytes exceeds isize::MAX".into(),
-            ));
-        }
-        if destination_bytes > 0
-            && (destination.is_null()
-                || (destination as usize)
-                    .checked_add(destination_bytes)
-                    .is_none())
-        {
-            return Err(LoaderError::InvalidArgument(
-                "destination pointer must be non-null and non-wrapping".into(),
-            ));
-        }
+        validate_host_range(destination as usize, destination_bytes)?;
         let (nbytes, reads) = self.build_file_reads(max_bytes)?;
         if destination_bytes != nbytes {
             return Err(LoaderError::InvalidArgument(format!(

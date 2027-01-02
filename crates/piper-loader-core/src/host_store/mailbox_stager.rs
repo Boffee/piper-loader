@@ -119,67 +119,57 @@ fn build_weight_slab(
         )));
     }
     let mut spans = Vec::new();
-    let mut entry_offsets = Vec::new();
+    let mut entry_offsets = vec![0];
     match spec {
         WeightSlabSpec::Entries { entry_ids, .. } => {
             spans.reserve(entry_ids.len());
-            entry_offsets.reserve(entry_ids.len() + 1);
-            entry_offsets.push(0);
-            for entry_id in entry_ids {
-                let entry_bytes = cache.get_entry_bytes(entry_id)?;
-                if entry_bytes > slot_bytes {
+            entry_offsets.reserve(entry_ids.len());
+            for (entry_index, entry_id) in entry_ids.into_iter().enumerate() {
+                let size_bytes = cache.get_entry_bytes(entry_id)?;
+                if size_bytes > slot_bytes {
                     return Err(LoaderError::InvalidArgument(format!(
-                        "WeightSlabs slab {slab_index} EntryId {} bytes ({entry_bytes}) > slot_bytes ({slot_bytes})",
+                        "WeightSlabs slab {slab_index} entry {entry_index} EntryId {} bytes ({size_bytes}) > slot_bytes ({slot_bytes})",
                         entry_id.0
                     )));
                 }
-                if entry_bytes > 0 {
+                if size_bytes > 0 {
                     spans.push(EntrySpan {
                         entry_id,
                         source_offset: 0,
                         destination_offset: 0,
-                        size_bytes: entry_bytes,
+                        size_bytes,
                     });
                 }
                 entry_offsets.push(spans.len());
             }
         }
         WeightSlabSpec::Spans { entry_spans, .. } => {
-            entry_offsets.reserve(entry_spans.len() + 1);
-            entry_offsets.push(0);
+            entry_offsets.reserve(entry_spans.len());
             for (entry_index, mut item_spans) in entry_spans.into_iter().enumerate() {
                 item_spans.sort_unstable_by_key(|span| span.destination_offset);
-                let mut previous_end = 0usize;
+                let mut previous_end = 0;
                 for span in item_spans {
                     let entry_bytes = cache.get_entry_bytes(span.entry_id)?;
-                    let source_end =
-                        span.source_offset
-                            .checked_add(span.size_bytes)
-                            .ok_or_else(|| {
-                                LoaderError::InvalidArgument(format!(
-                                    "WeightSlabs slab {slab_index} entry {entry_index} source span overflow"
-                                ))
-                            })?;
-                    if source_end > entry_bytes {
+                    if span
+                        .source_offset
+                        .checked_add(span.size_bytes)
+                        .is_none_or(|end| end > entry_bytes)
+                    {
                         return Err(LoaderError::InvalidArgument(format!(
-                            "WeightSlabs slab {slab_index} entry {entry_index} source span [{}..{source_end}) exceeds EntryId {} bytes ({entry_bytes})",
-                            span.source_offset, span.entry_id.0
+                            "WeightSlabs slab {slab_index} entry {entry_index} source span [{}..+{}) exceeds EntryId {} bytes ({entry_bytes})",
+                            span.source_offset, span.size_bytes, span.entry_id.0
                         )));
                     }
                     let destination_end = span
                         .destination_offset
                         .checked_add(span.size_bytes)
+                        .filter(|&end| end <= slot_bytes)
                         .ok_or_else(|| {
                             LoaderError::InvalidArgument(format!(
-                                "WeightSlabs slab {slab_index} entry {entry_index} destination span overflow"
+                                "WeightSlabs slab {slab_index} entry {entry_index} span [{}..+{}) exceeds slot_bytes ({slot_bytes})",
+                                span.destination_offset, span.size_bytes
                             ))
                         })?;
-                    if destination_end > slot_bytes {
-                        return Err(LoaderError::InvalidArgument(format!(
-                            "WeightSlabs slab {slab_index} entry {entry_index} span [{}..{destination_end}) exceeds slot_bytes ({slot_bytes})",
-                            span.destination_offset
-                        )));
-                    }
                     if span.size_bytes == 0 {
                         continue;
                     }
@@ -275,15 +265,9 @@ impl MailboxStager {
         };
         let _device_guard = DeviceGuard::enter(runtime.as_ref(), device)?;
 
-        let (
-            offset_evict_entries,
-            offset_promoted_flags,
-            offset_source_pointers,
-            offset_destination_pointers,
-            slot_stride_bytes,
-        ) = compute_mailbox_slot_layout(config.max_entries, config.max_slabs);
+        let layout = compute_mailbox_slot_layout(config.max_entries, config.max_slabs);
         let (offset_fault, ring_bytes) =
-            compute_mailbox_ring_bytes(config.num_slots, slot_stride_bytes)
+            compute_mailbox_ring_bytes(config.num_slots, layout.slot_stride_bytes)
                 .ok_or_else(|| LoaderError::InvalidArgument("ring size overflow".into()))?;
         let ring_buffer = MappedHostBuffer::allocate(Arc::clone(&runtime), ring_bytes)?;
         let ring_device_pointer = ring_buffer.get_device_pointer(device)? as u64;
@@ -316,13 +300,8 @@ impl MailboxStager {
             store,
             ring_host_pointer,
             num_slots: config.num_slots,
-            max_entries: config.max_entries,
             max_slabs: config.max_slabs,
-            offset_evict_entries,
-            offset_promoted_flags,
-            offset_source_pointers,
-            offset_destination_pointers,
-            slot_stride_bytes,
+            layout,
             offset_fault,
             bounce_fetch,
             bounce_evict,

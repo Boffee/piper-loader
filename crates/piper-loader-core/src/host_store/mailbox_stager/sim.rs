@@ -5,85 +5,22 @@ use std::sync::atomic::Ordering;
 use std::thread;
 
 use super::MailboxStager;
-use super::wire::{
-    MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FETCH_ENTRIES,
-    MAILBOX_OFFSET_FLAGS, MAILBOX_OFFSET_FREE_GENERATION, MAILBOX_OFFSET_NUM_EVICT,
-    MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS, MAILBOX_OFFSET_REQUEST_SEQUENCE,
-    MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG, SlotView,
-};
 use super::worker::TargetKind;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::GpuBackendKind;
 
-/// Write Cacheline 0 metadata plus `fetch_entries`, `promoted_flags`, and `evict_entries`.
+/// Copy one simulated slab direction (`evict_to_ring`: CPU source -> ring dest; else ring src -> CPU dest).
 ///
 /// # Safety
-/// Caller guarantees exclusive ownership of `slot` until `request_sequence` Release,
-/// `fetch_entries.len() <= slot.max_entries`, `evict_entries.len() <= slot.max_entries`,
-/// and `promoted_flags.is_empty() || promoted_flags.len() == fetch_entries.len()`.
-unsafe fn write_simulation_request(
-    slot: SlotView,
-    tag: i32,
-    num_slabs: usize,
-    fetch_entries: &[i32],
-    evict_entries: &[i32],
-    promoted_flags: &[u8],
-) {
-    // SAFETY: Caller guarantees exclusive ownership of `slot` until `request_sequence` Release.
-    unsafe {
-        *((slot.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = fetch_entries.len() as i32;
-        *((slot.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = evict_entries.len() as i32;
-        *((slot.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = num_slabs as i32;
-        *((slot.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
-        *((slot.base + MAILBOX_OFFSET_FLAGS) as *mut i32) = 0;
-        if !fetch_entries.is_empty() {
-            std::ptr::copy_nonoverlapping(
-                fetch_entries.as_ptr(),
-                (slot.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32,
-                fetch_entries.len(),
-            );
-            let flags_destination = (slot.base + slot.offset_promoted_flags) as *mut u8;
-            if promoted_flags.is_empty() {
-                std::ptr::write_bytes(flags_destination, 0, fetch_entries.len());
-            } else {
-                std::ptr::copy_nonoverlapping(
-                    promoted_flags.as_ptr(),
-                    flags_destination,
-                    promoted_flags.len(),
-                );
-            }
-        }
-        if !evict_entries.is_empty() {
-            std::ptr::copy_nonoverlapping(
-                evict_entries.as_ptr(),
-                (slot.base + slot.offset_evict_entries) as *mut i32,
-                evict_entries.len(),
-            );
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SimulatedCopyDirection {
-    EvictToRing,
-    FetchFromRing,
-}
-
-/// Copy one simulated slab direction (`EvictToRing`: CPU source -> ring dest; `FetchFromRing`: ring src -> CPU dest).
-///
-/// # Safety
-/// `ring_row` must be 8-byte aligned and point to `entries.len()` initialized `u64`
-/// `FakeGpuRuntime` host pointers (published before `ack_sequence` Release), each nonzero
-/// pointer valid for `nbytes` bytes and kept live by `_buffers_keep`/worker pin.
-/// `caller_pointers.len()` must equal `entries.len()`, and every nonzero entry in
-/// `caller_pointers` must be valid for `nbytes` bytes in the respective direction and
-/// non-overlapping with its paired ring buffer.
-unsafe fn copy_simulated_slab_pointers(
+/// `ring_row` must be 8B-aligned with `entries.len()` initialized `FakeGpuRuntime` host pointers
+/// (published before `ack_sequence` Release), each valid for `nbytes` bytes; `caller_pointers`
+/// must match `entries.len()` with valid non-overlapping `nbytes` buffers for each nonzero pointer.
+unsafe fn copy_simulated_slab(
     ring_row: *const u64,
     nbytes: usize,
     entries: &[i32],
     caller_pointers: &[usize],
-    direction: SimulatedCopyDirection,
+    evict_to_ring: bool,
 ) {
     debug_assert_eq!(entries.len(), caller_pointers.len());
     if nbytes == 0 {
@@ -98,34 +35,38 @@ unsafe fn copy_simulated_slab_pointers(
         if ring_pointer == 0 {
             continue;
         }
-        let (source, destination) = match direction {
-            SimulatedCopyDirection::EvictToRing => {
-                (caller_pointer as *const u8, ring_pointer as *mut u8)
-            }
-            SimulatedCopyDirection::FetchFromRing => {
-                (ring_pointer as *const u8, caller_pointer as *mut u8)
-            }
+        let (src, dst) = if evict_to_ring {
+            (caller_pointer as *const u8, ring_pointer as *mut u8)
+        } else {
+            (ring_pointer as *const u8, caller_pointer as *mut u8)
         };
-        // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`; `_buffers_keep`/worker
-        // pin keeps `ring_pointer` live and caller guarantees `caller_pointer` is valid and
-        // non-overlapping for `nbytes` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(source, destination, nbytes) };
+        // SAFETY: On `FakeGpuRuntime`, `device_pointer == host_pointer`; caller and worker keep
+        // both buffers live and non-overlapping for `nbytes` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, nbytes) };
     }
 }
 
 impl MailboxStager {
-    fn validate_simulation_target_slab_bytes(
-        &self,
-        tag: i32,
-        slab_copy_bytes: &[usize],
-    ) -> Result<bool> {
+    fn wait_slot(&self, ready: impl Fn() -> bool) -> Result<()> {
+        while !ready() {
+            if self.shared.is_stopped() {
+                return Err(LoaderError::State(
+                    "MailboxStager closed during exchange".into(),
+                ));
+            }
+            thread::yield_now();
+        }
+        Ok(())
+    }
+
+    fn validate_target_slab_bytes(&self, tag: i32, slab_copy_bytes: &[usize]) -> Result<bool> {
         let Some(target) = self.shared.get_target(tag) else {
             return Ok(false);
         };
         for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
-            let target_max = match target.as_ref() {
+            let limit = match target.as_ref() {
                 TargetKind::WeightSlabs { slabs } => {
-                    slabs.get(slab_index).map_or(0, |slab| slab.entry_bytes)
+                    slabs.get(slab_index).map_or(0, |s| s.entry_bytes)
                 }
                 TargetKind::RowTable {
                     field_aligned_strides,
@@ -139,9 +80,9 @@ impl MailboxStager {
                     }
                 }
             };
-            if nbytes > target_max {
+            if nbytes > limit {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "slab_copy_bytes[{slab_index}] ({nbytes}) exceeds registered target slab size ({target_max})"
+                    "slab_copy_bytes[{slab_index}] ({nbytes}) exceeds registered target slab size ({limit})"
                 )));
             }
         }
@@ -173,28 +114,29 @@ impl MailboxStager {
             )));
         }
         let num_slabs = slab_copy_bytes.len();
+        let max_entries = self.shared.layout.max_entries;
         if num_slabs == 0 || num_slabs > self.shared.max_slabs {
             return Err(LoaderError::InvalidArgument(format!(
                 "invalid num_slabs {num_slabs}"
             )));
         }
-        if fetch_entries.len() > self.shared.max_entries
-            || evict_entries.len() > self.shared.max_entries
-        {
+        if fetch_entries.len() > max_entries || evict_entries.len() > max_entries {
             return Err(LoaderError::InvalidArgument(
                 "simulate_gpu_exchange entries exceed max_entries".into(),
             ));
         }
-        for (label, entries, pointers) in [
+        for (label, entries, pointers, bounce) in [
             (
                 "fetch_destination_pointers",
                 fetch_entries,
                 fetch_destination_pointers,
+                Some(&self.shared.bounce_fetch),
             ),
             (
                 "evict_source_pointers",
                 evict_entries,
                 evict_source_pointers,
+                self.shared.bounce_evict.as_ref(),
             ),
         ] {
             if !entries.is_empty() {
@@ -214,36 +156,20 @@ impl MailboxStager {
                     }
                 }
             }
-        }
-        for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
-            let fetch_max = self
-                .shared
-                .bounce_fetch
-                .slab_strides
-                .get(slab_index)
-                .copied()
-                .unwrap_or(0);
-            if nbytes > fetch_max {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "slab_copy_bytes[{slab_index}] ({nbytes}) exceeds bounce fetch stride ({fetch_max})"
-                )));
-            }
-            if !evict_entries.is_empty()
-                && let Some(bounce_evict) = &self.shared.bounce_evict
+            if let Some(layout) = bounce
+                && (!entries.is_empty() || std::ptr::eq(layout, &self.shared.bounce_fetch))
             {
-                let evict_max = bounce_evict
-                    .slab_strides
-                    .get(slab_index)
-                    .copied()
-                    .unwrap_or(0);
-                if nbytes > evict_max {
-                    return Err(LoaderError::InvalidArgument(format!(
-                        "slab_copy_bytes[{slab_index}] ({nbytes}) exceeds bounce evict stride ({evict_max})"
-                    )));
+                for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
+                    let limit = layout.slab_strides.get(slab_index).copied().unwrap_or(0);
+                    if nbytes > limit {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "slab_copy_bytes[{slab_index}] ({nbytes}) exceeds bounce stride ({limit})"
+                        )));
+                    }
                 }
             }
         }
-        self.validate_simulation_target_slab_bytes(tag, slab_copy_bytes)
+        self.validate_target_slab_bytes(tag, slab_copy_bytes)
     }
 
     /// Execute one GPU-side doorbell round-trip on CPU for deterministic `FakeGpuRuntime`
@@ -275,15 +201,13 @@ impl MailboxStager {
             fetch_destination_pointers,
             evict_source_pointers,
         )?;
-        let num_slabs = slab_copy_bytes.len();
-
-        let buffers_keep = {
-            let guard = self.shared.active.lock();
-            guard
-                .as_ref()
-                .filter(|_| !self.is_closed())
-                .map(|active| Arc::clone(&active.buffers))
-        };
+        let buffers_keep = self
+            .shared
+            .active
+            .lock()
+            .as_ref()
+            .filter(|_| !self.is_closed())
+            .map(|active| Arc::clone(&active.buffers));
         let Some(_buffers_keep) = buffers_keep else {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         };
@@ -291,54 +215,29 @@ impl MailboxStager {
             self.validate_status()?;
             return Err(LoaderError::State("MailboxStager is aborted".into()));
         }
+
         let sequence = self.simulation_sequence.fetch_add(1, Ordering::Relaxed);
         let slot_index = ((sequence - 1) % (self.shared.num_slots as i64)) as usize;
         let slot_generation = (sequence - 1) / (self.shared.num_slots as i64);
         let slot = self.shared.get_slot_view(slot_index);
 
         if slot_generation > 0 {
-            let free_pointer = slot.get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION);
-            while free_pointer.load(Ordering::Acquire) < slot_generation {
-                if self.shared.is_stopped() {
-                    return Err(LoaderError::State(
-                        "MailboxStager closed during exchange".into(),
-                    ));
-                }
-                thread::yield_now();
-            }
+            self.wait_slot(|| slot.read_free_generation() >= slot_generation)?;
         }
-
-        // SAFETY: `FakeGpuRuntime` host memory is kept alive by `_buffers_keep` and exclusively
-        // owned by this GPU simulator until `request_sequence` is published with Release.
+        // SAFETY: `_buffers_keep` keeps the ring live; exclusive slot ownership until Release.
         unsafe {
-            write_simulation_request(
-                slot,
+            slot.write_request(
                 tag,
-                num_slabs,
+                slab_copy_bytes.len(),
                 fetch_entries,
                 evict_entries,
                 promoted_flags,
             );
         }
+        slot.write_request_sequence(sequence);
+        self.wait_slot(|| slot.read_ack_sequence() == sequence)?;
 
-        slot.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
-            .store(sequence, Ordering::Release);
-
-        while slot
-            .get_atomic_i64(MAILBOX_OFFSET_ACK_SEQUENCE)
-            .load(Ordering::Acquire)
-            != sequence
-        {
-            if self.shared.is_stopped() {
-                return Err(LoaderError::State(
-                    "MailboxStager closed during exchange".into(),
-                ));
-            }
-            thread::yield_now();
-        }
-        let status = slot
-            .get_atomic_i32(MAILBOX_OFFSET_STATUS)
-            .load(Ordering::Relaxed);
+        let status = slot.read_status();
         if status != 0 {
             self.validate_status()?;
             return Err(LoaderError::State(format!(
@@ -347,73 +246,58 @@ impl MailboxStager {
         }
 
         // Guard against TOCTOU where a concurrently registered `tag` appeared between
-        // `validate_simulation_exchange` and worker resolution with smaller slab sizes than
-        // `slab_copy_bytes`: complete `done_sequence` cleanly without issuing OOB copies.
+        // pre-validation and worker resolution with smaller slab sizes: complete `done_sequence`
+        // cleanly without issuing OOB copies.
         let copy_validation = if tag_validated {
             Ok(())
         } else {
-            self.validate_simulation_target_slab_bytes(tag, slab_copy_bytes)
-                .and_then(|found| {
-                    if found {
-                        Ok(())
-                    } else {
-                        Err(LoaderError::State(format!(
-                            "HostMailbox request {sequence} resolved unregistered target tag {tag}"
-                        )))
-                    }
-                })
+            match self.validate_target_slab_bytes(tag, slab_copy_bytes) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(LoaderError::State(format!(
+                    "HostMailbox request {sequence} resolved unregistered target tag {tag}"
+                ))),
+                Err(error) => Err(error),
+            }
         };
 
         if copy_validation.is_ok() {
-            // Simulate GPU D2H first, then H2D (exact same order as `exchange.py`!).
-            for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
-                let row_offset = slab_index * self.shared.max_entries;
-                if !evict_entries.is_empty() {
-                    // SAFETY: Pointers validated above and published before `ack_sequence` Release.
-                    unsafe {
-                        let ring_row = ((slot.base + slot.offset_destination_pointers)
-                            as *const u64)
-                            .add(row_offset);
-                        copy_simulated_slab_pointers(
-                            ring_row,
-                            nbytes,
-                            evict_entries,
-                            &evict_source_pointers[slab_index],
-                            SimulatedCopyDirection::EvictToRing,
-                        );
-                    }
+            // Simulate GPU D2H first, then H2D (exact same order as `exchange.py`).
+            for (entries, pointers, ring_offset, evict_to_ring) in [
+                (
+                    evict_entries,
+                    evict_source_pointers,
+                    slot.layout.offset_destination_pointers,
+                    true,
+                ),
+                (
+                    fetch_entries,
+                    fetch_destination_pointers,
+                    slot.layout.offset_source_pointers,
+                    false,
+                ),
+            ] {
+                if entries.is_empty() {
+                    continue;
                 }
-                if !fetch_entries.is_empty() {
+                for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
                     // SAFETY: Pointers validated above and published before `ack_sequence` Release.
                     unsafe {
-                        let ring_row = ((slot.base + slot.offset_source_pointers) as *const u64)
-                            .add(row_offset);
-                        copy_simulated_slab_pointers(
+                        let ring_row = ((slot.base + ring_offset) as *const u64)
+                            .add(slab_index * slot.layout.max_entries);
+                        copy_simulated_slab(
                             ring_row,
                             nbytes,
-                            fetch_entries,
-                            &fetch_destination_pointers[slab_index],
-                            SimulatedCopyDirection::FetchFromRing,
+                            entries,
+                            &pointers[slab_index],
+                            evict_to_ring,
                         );
                     }
                 }
             }
         }
 
-        slot.get_atomic_i64(MAILBOX_OFFSET_DONE_SEQUENCE)
-            .store(sequence, Ordering::Release);
-        while slot
-            .get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION)
-            .load(Ordering::Acquire)
-            < slot_generation + 1
-        {
-            if self.shared.is_stopped() {
-                return Err(LoaderError::State(
-                    "MailboxStager closed during exchange".into(),
-                ));
-            }
-            thread::yield_now();
-        }
+        slot.write_done_sequence(sequence);
+        self.wait_slot(|| slot.read_free_generation() > slot_generation)?;
         copy_validation?;
         self.validate_status()
     }

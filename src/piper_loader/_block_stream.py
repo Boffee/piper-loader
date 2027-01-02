@@ -6,7 +6,6 @@ import contextlib
 import math
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from types import MappingProxyType
 
 import torch
@@ -39,12 +38,6 @@ from .host_store import HostStore
 
 _BLOCK_MAILBOX_SEGMENT_BYTES = 1024 * 1024
 _BLOCK_MAILBOX_MAX_ENTRIES = 16
-
-
-class _CaptureState(Enum):
-    IDLE = "idle"
-    CAPTURING = "capturing"
-    CAPTURED = "captured"
 
 
 @dataclass(frozen=True)
@@ -270,7 +263,7 @@ class BlockStreamPool:
         self._block_plans: Mapping[int, _BlockPlan] = self._build_block_plans(plan)
         self._block_stages: dict[int, SegmentedStage] = {}
         self._adapter_stages: dict[int, SegmentedStage] = {}
-        self._capture_state = _CaptureState.IDLE
+        self._has_captured = False
         self._capture_epoch: int | None = None
         self._stream_scope_depth = 0
         self._stream_sequence = 0
@@ -320,9 +313,6 @@ class BlockStreamPool:
 
     def _build_block_plans(self, plan: AdapterPlan) -> Mapping[int, _BlockPlan]:
         return MappingProxyType({block.block_id: _build_block_plan(block, plan) for block in self._overflow})
-
-    def _get_block_plan(self, block: BlockSpec, plan: AdapterPlan) -> _BlockPlan:
-        return self._block_plans[block.block_id] if plan is self._active_plan else _build_block_plan(block, plan)
 
     def collect_offloaded_entry_groups(self) -> list[list[int]]:
         """Return per-block active entry ID groups for streamed overflow blocks."""
@@ -414,7 +404,7 @@ class BlockStreamPool:
             self._block_stages.clear()
             self._adapter_stages.clear()
             self.invalidate_idle_buffers(clear_readers=True)
-            self._capture_state = _CaptureState.IDLE
+            self._has_captured = False
             self._capture_epoch = None
 
     @contextlib.contextmanager
@@ -458,17 +448,15 @@ class BlockStreamPool:
         else:
             epoch = self._get_fake_capture_epoch()
             new_capture = (
-                epoch != self._capture_epoch
-                if epoch is not None
-                else self._capture_state is not _CaptureState.CAPTURING
+                epoch != self._capture_epoch if epoch is not None else self._capture_epoch is None
             )
         if not new_capture:
             return
         self._guard.clear_prefetch()
         self.invalidate_idle_buffers(clear_readers=True)
-        self._capture_state = _CaptureState.CAPTURING
+        self._has_captured = True
         if self._streams.copy is None:
-            self._capture_epoch = epoch
+            self._capture_epoch = 0 if epoch is None else epoch
         self._streams.fork_copy_from_compute()
 
     def enter_stream_scope(self) -> None:
@@ -483,8 +471,7 @@ class BlockStreamPool:
                         self.invalidate_idle_buffers(clear_readers=True)
             elif (epoch := self._get_fake_capture_epoch()) is not None and epoch != self._capture_epoch:
                 self.invalidate_idle_buffers(clear_readers=True)
-        elif self._capture_state is not _CaptureState.IDLE:
-            self._capture_state = _CaptureState.CAPTURED
+        elif self._has_captured:
             self._capture_epoch = None
             self.invalidate_idle_buffers(clear_readers=True)
 
@@ -497,21 +484,17 @@ class BlockStreamPool:
             with enter_device_context(self.device):
                 copy_capturing = self.store.runtime.is_stream_capturing(self._streams.get_copy_handle())
                 compute_capturing = is_current_stream_capturing(self.store.runtime, self.device)
-                if copy_capturing or (not compute_capturing and self._capture_state is not _CaptureState.IDLE):
+                if copy_capturing or (not compute_capturing and self._has_captured):
                     compute_stream = torch.cuda.current_stream(self.device)
                     for bufs in self._buffers_by_layout.values():
                         for buf in bufs:
                             if buf.ready_event is not None and not buf.in_use and buf.current_key is not None:
                                 with with_error_suppressed(exception_active):
                                     compute_stream.wait_event(buf.ready_event)
-        if self._capture_state is not _CaptureState.IDLE:
+        if self._has_captured:
             self.invalidate_idle_buffers(clear_readers=not copy_capturing)
-            if (
-                self._streams.copy is None
-                and self._capture_state is _CaptureState.CAPTURING
-                and self._get_fake_capture_epoch() is None
-            ):
-                self._capture_state = _CaptureState.CAPTURED
+            if self._streams.copy is None and self._get_fake_capture_epoch() is None:
+                self._capture_epoch = None
 
     def _claim_buffer_for_enter(self, block: BlockSpec, key: tuple[int, int]) -> tuple[_StreamBuffer, bool]:
         buffers = self._buffers_by_layout[block.layout_key]
@@ -596,17 +579,17 @@ class BlockStreamPool:
 
     def _stage_buffer(
         self, buffer: _StreamBuffer, block: BlockSpec, key: tuple[int, int], *,
-        plan: AdapterPlan, wait_compute: bool, capturing: bool,
+        wait_compute: bool, capturing: bool,
         pinned_only: bool = False, restore_key: tuple[int, int] | None = None,
     ) -> bool:
         # `buffer` is exclusively reserved (`in_use=True`, `current_key=None`) before any DMA.
         copy_handle = self._streams.get_copy_handle()
-        block_plan = self._get_block_plan(block, plan)
+        block_plan = self._block_plans[block.block_id]
         try:
             if self._streams.copy is not None:
                 if buffer.has_reader and buffer.reader_event is not None:
                     self._streams.copy.wait_event(buffer.reader_event)
-                if not capturing and self._capture_state is not _CaptureState.IDLE:
+                if not capturing and self._has_captured:
                     self._streams.fork_copy_from_compute()
             staged_plans, adapter_ids, adapter_bufs = self._allocate_block_adapters(block_plan, copy_handle)
             if capturing:
@@ -651,13 +634,14 @@ class BlockStreamPool:
                 buffer.has_reader = True
             buffer.in_use = False
 
-    def _prefetch_blocks(self, next_blocks: Sequence[BlockSpec], *, plan: AdapterPlan, capturing: bool = False) -> None:
+    def _prefetch_blocks(self, next_blocks: Sequence[BlockSpec], *, capturing: bool = False) -> None:
         if not next_blocks or (not capturing and self.device.type == "cpu" and self.store.runtime.backend != "fake"):
             return
+        plan_version = self._active_plan.version
         protected: set[int] = set()
         with enter_device_context(self.device):
             for next_block in next_blocks:
-                key = (next_block.block_id, plan.version)
+                key = (next_block.block_id, plan_version)
                 buffers = self._buffers_by_layout[next_block.layout_key]
                 if (existing := next((b for b in buffers if b.current_key == key), None)) is not None:
                     protected.add(id(existing))
@@ -665,14 +649,14 @@ class BlockStreamPool:
                 if (chosen := _pick_idle_buffer(buffers, exclude=protected)) is None:
                     continue
                 if not capturing:
-                    active_ids = self._get_block_plan(next_block, plan).active_entry_ids
+                    active_ids = self._block_plans[next_block.block_id].active_entry_ids
                     if active_ids and not self.store._is_all_pinned(active_ids):
                         continue
                 restore_key = chosen.current_key
                 chosen.in_use = True
                 chosen.current_key = None
                 if self._stage_buffer(
-                    chosen, next_block, key, plan=plan, wait_compute=False, capturing=capturing,
+                    chosen, next_block, key, wait_compute=False, capturing=capturing,
                     pinned_only=not capturing, restore_key=restore_key,
                 ):
                     if restore_key is not None:
@@ -681,15 +665,16 @@ class BlockStreamPool:
                     protected.add(id(chosen))
 
     def _prefetch_host_blocks(
-        self, next_blocks: Sequence[BlockSpec], *, start: int, skip_block_id: int | None, plan: AdapterPlan
+        self, next_blocks: Sequence[BlockSpec], *, start: int, skip_block_id: int | None
     ) -> None:
         if start >= len(next_blocks):
             return
+        plan_version = self._active_plan.version
         skip_ids: set[int] = {
             buf.current_key[0]
             for bufs in self._buffers_by_layout.values()
             for buf in bufs
-            if buf.current_key is not None and buf.current_key[1] == plan.version
+            if buf.current_key is not None and buf.current_key[1] == plan_version
         }
         if skip_block_id is not None:
             skip_ids.add(skip_block_id)
@@ -699,7 +684,7 @@ class BlockStreamPool:
             if block.block_id in skip_ids:
                 continue
             skip_ids.add(block.block_id)
-            entry_ids.extend(self._get_block_plan(block, plan).active_entry_ids)
+            entry_ids.extend(self._block_plans[block.block_id].active_entry_ids)
         if entry_ids:
             self._guard.prefetch_entries(entry_ids)
 
@@ -710,11 +695,8 @@ class BlockStreamPool:
         if self._mailbox is not None:
             self._mailbox.validate_status()
         if not capturing:
-            was_captured = self._capture_state is not _CaptureState.IDLE
-            if self._capture_state is _CaptureState.CAPTURING:
-                self._capture_state = _CaptureState.CAPTURED
             self._capture_epoch = None
-            if was_captured and self._stream_scope_depth == 0:
+            if self._has_captured and self._stream_scope_depth == 0:
                 self.invalidate_idle_buffers(clear_readers=True)
                 return (), False
             return prefetch_blocks, True
@@ -727,15 +709,15 @@ class BlockStreamPool:
 
     def _schedule_prefetch(
         self, prefetch_blocks: tuple[BlockSpec, ...], host_blocks: Sequence[BlockSpec], *,
-        host_start: int, skip_id: int | None, plan: AdapterPlan, capturing: bool, run_host: bool,
+        host_start: int, skip_id: int | None, capturing: bool, run_host: bool,
     ) -> None:
-        self._prefetch_blocks(prefetch_blocks, plan=plan, capturing=capturing)
+        self._prefetch_blocks(prefetch_blocks, capturing=capturing)
         if run_host:
-            self._prefetch_host_blocks(host_blocks, start=host_start, skip_block_id=skip_id, plan=plan)
+            self._prefetch_host_blocks(host_blocks, start=host_start, skip_block_id=skip_id)
 
     @contextlib.contextmanager
     def enter_block(
-        self, block: BlockSpec | None, *, plan: AdapterPlan,
+        self, block: BlockSpec | None, *,
         prefetch_blocks: tuple[BlockSpec, ...] = (), host_prefetch_blocks: Sequence[BlockSpec] = (),
         host_prefetch_start: int = 0, allow_capture_prefetch: bool = False,
     ) -> Generator[None]:
@@ -749,10 +731,10 @@ class BlockStreamPool:
             if block is None:
                 self._schedule_prefetch(
                     effective_prefetch, host_prefetch_blocks, host_start=host_prefetch_start,
-                    skip_id=skip_id, plan=plan, capturing=capturing, run_host=run_host,
+                    skip_id=skip_id, capturing=capturing, run_host=run_host,
                 )
             else:
-                key = (block.block_id, plan.version)
+                key = (block.block_id, self._active_plan.version)
                 buffer, is_hit = self._claim_buffer_for_enter(block, key)
                 if is_hit:
                     try:
@@ -762,13 +744,13 @@ class BlockStreamPool:
                         buffer.in_use = False
                         raise
                 else:
-                    self._stage_buffer(buffer, block, key, plan=plan, wait_compute=True, capturing=capturing)
+                    self._stage_buffer(buffer, block, key, wait_compute=True, capturing=capturing)
                 try:
                     for weight, tensor in zip(block.weights, buffer.active_tensors, strict=True):
                         set_targets(weight.targets, tensor)
                     self._schedule_prefetch(
                         effective_prefetch, host_prefetch_blocks, host_start=host_prefetch_start,
-                        skip_id=skip_id, plan=plan, capturing=capturing, run_host=run_host,
+                        skip_id=skip_id, capturing=capturing, run_host=run_host,
                     )
                 except BaseException:
                     self._release_buffer(buffer, suppress_errors=True)
@@ -782,7 +764,7 @@ class BlockStreamPool:
 
     @contextlib.contextmanager
     def enter_module(
-        self, module: nn.Module, *, plan: AdapterPlan, prefetch_modules: tuple[nn.Module, ...] = ()
+        self, module: nn.Module, *, prefetch_modules: tuple[nn.Module, ...] = ()
     ) -> Generator[None]:
         block = self.resolve_block(module)
         seen = set() if block is None else {block.block_id}
@@ -793,6 +775,6 @@ class BlockStreamPool:
                 prefetch_blocks.append(resolved)
         resolved_prefetch = tuple(prefetch_blocks)
         with self.enter_block(
-            block, plan=plan, prefetch_blocks=resolved_prefetch, host_prefetch_blocks=resolved_prefetch
+            block, prefetch_blocks=resolved_prefetch, host_prefetch_blocks=resolved_prefetch
         ):
             yield

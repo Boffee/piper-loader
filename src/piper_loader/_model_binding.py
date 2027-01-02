@@ -17,7 +17,7 @@ from ._slice_layout import BoundSliceWeight
 from ._slice_rebalance import plan_loader_budgets
 from ._slices import SliceBinding, SliceLoader, build_slice_loaders
 from ._tables import TableLoader
-from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, SafetensorsIndex
+from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, SafetensorsIndex, _build_source_key
 from .host_store import HostStore
 
 WeightMapping = Mapping[str, CheckpointValue | None] | SafetensorsIndex
@@ -94,37 +94,26 @@ def _expand_module_groups(
 def _is_equivalent_source(first: CheckpointValue | None, second: CheckpointValue | None) -> bool:
     if first is second:
         return True
-    if isinstance(first, FileTensor) and isinstance(second, FileTensor):
-        return (
-            first._get_identity_key() == second._get_identity_key()
-            and first.shape == second.shape
-            and first.dtype == second.dtype
-        )
-    if isinstance(first, QuantizedWeightSpec) and isinstance(second, QuantizedWeightSpec):
-        return (
-            first.weight_type is second.weight_type
-            and first.active_type is second.active_type
-            and dict(first.metadata) == dict(second.metadata)
-            and set(first.storage) == set(second.storage)
-            and all(_is_equivalent_source(first.storage[k], second.storage[k]) for k in first.storage)
-        )
-    if isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor) and type(first) is type(second):
-        if isinstance(first, QuantizedWeight) and isinstance(second, QuantizedWeight):
+    if first is None or second is None:
+        return False
+    if isinstance(first, (QuantizedWeightSpec, QuantizedWeight)) and type(first) is type(second):
+        if isinstance(first, QuantizedWeightSpec):
+            assert isinstance(second, QuantizedWeightSpec)
+            first_storage, first_meta = first.storage, first.metadata
+            second_storage, second_meta = second.storage, second.metadata
+            if first.weight_type is not second.weight_type or first.active_type is not second.active_type:
+                return False
+        else:
+            assert isinstance(second, QuantizedWeight)
             first_storage, first_meta = first.as_storage()
             second_storage, second_meta = second.as_storage()
-            return (
-                dict(first_meta) == dict(second_meta)
-                and set(first_storage) == set(second_storage)
-                and all(_is_equivalent_source(first_storage[k], second_storage[k]) for k in first_storage)
-            )
         return (
-            first.device == second.device
-            and first.device.type != "meta"
-            and first.dtype == second.dtype
-            and tuple(first.shape) == tuple(second.shape)
-            and tuple(first.stride()) == tuple(second.stride())
-            and (first.numel() == 0 or int(first.data_ptr()) == int(second.data_ptr()))
+            dict(first_meta) == dict(second_meta)
+            and set(first_storage) == set(second_storage)
+            and all(_is_equivalent_source(first_storage[k], second_storage[k]) for k in first_storage)
         )
+    if isinstance(first, (FileTensor, torch.Tensor)) and isinstance(second, (FileTensor, torch.Tensor)):
+        return type(first) is type(second) and _build_source_key(first) == _build_source_key(second)
     return False
 
 

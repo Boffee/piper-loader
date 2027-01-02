@@ -30,6 +30,7 @@ pub enum PackedFieldSource {
         layout: SliceLayout,
         nbytes: usize,
     },
+    FileTensor(FileTensor),
     Memory(Arc<Vec<u8>>),
 }
 
@@ -67,36 +68,6 @@ impl EntryBacking {
                 ..
             } => *record_stride_bytes,
         }
-    }
-}
-
-type FileIdentityTuple = (u64, u64, u64, i128);
-
-/// Canonical OS-identity key for atomic [`FileTensor`] deduplication in `RamCache`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct FileTensorKey(Box<[(FileIdentityTuple, SliceLayout, u64)]>);
-
-impl FileTensorKey {
-    pub(super) fn from_tensor(tensor: &FileTensor) -> Self {
-        Self(
-            tensor
-                .segments
-                .iter()
-                .map(|seg| {
-                    let fp = &seg.fingerprint;
-                    (
-                        (
-                            fp.identity_high,
-                            fp.identity_low,
-                            fp.size_bytes,
-                            fp.modified_nanoseconds,
-                        ),
-                        seg.layout.clone(),
-                        seg.nbytes,
-                    )
-                })
-                .collect(),
-        )
     }
 }
 
@@ -231,48 +202,17 @@ impl RegisteredEntry {
     }
 
     pub(super) fn from_file_tensor(tensor: &FileTensor) -> Result<Self> {
-        let total_bytes = usize::try_from(tensor.nbytes)
-            .ok()
-            .filter(|&bytes| bytes <= isize::MAX as usize)
-            .ok_or_else(|| {
-                LoaderError::InvalidArgument("file tensor nbytes exceeds isize::MAX".into())
-            })?;
-        if tensor.segments.is_empty() {
-            return Err(LoaderError::InvalidArgument(
-                "empty FileTensor segments".into(),
-            ));
-        }
         let mut fields = Vec::with_capacity(tensor.segments.len());
-        let mut cursor = 0usize;
-        for seg in tensor.segments.as_ref() {
-            let nbytes = usize::try_from(seg.nbytes).map_err(|_| {
-                LoaderError::InvalidArgument("file tensor nbytes exceeds addressable memory".into())
-            })?;
-            let next = cursor.checked_add(nbytes).ok_or_else(|| {
-                LoaderError::InvalidArgument("file tensor segment offset overflowed".into())
-            })?;
-            if next > total_bytes {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "segment byte sum ({next}) exceeds tensor nbytes ({total_bytes})"
-                )));
-            }
-            if nbytes > 0 {
-                fields.push(EntryField {
-                    offset: cursor,
-                    source: FieldSource::File {
-                        fingerprint: Arc::clone(&seg.fingerprint),
-                        layout: seg.layout.clone(),
-                        nbytes,
-                    },
-                });
-            }
-            cursor = next;
-        }
-        if cursor != total_bytes {
-            return Err(LoaderError::InvalidArgument(format!(
-                "segment byte sum ({cursor}) != tensor nbytes ({total_bytes})"
-            )));
-        }
+        let total_bytes = tensor.validate_segments(|offset, nbytes, seg| {
+            fields.push(EntryField {
+                offset,
+                source: FieldSource::File {
+                    fingerprint: Arc::clone(&seg.fingerprint),
+                    layout: seg.layout.clone(),
+                    nbytes,
+                },
+            });
+        })?;
         Ok(Self {
             total_bytes,
             tight_cover: true,
@@ -298,33 +238,66 @@ impl RegisteredEntry {
                     field.record_offset
                 )));
             }
-            let source = match field.source {
+            match field.source {
                 PackedFieldSource::File {
                     fingerprint,
                     layout,
                     nbytes,
                 } => {
                     has_file = true;
-                    FieldSource::File {
-                        fingerprint,
-                        layout,
-                        nbytes,
+                    if nbytes > field.nbytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "packed field {nbytes}B exceeds field {}B",
+                            field.nbytes
+                        )));
+                    }
+                    if nbytes > 0 {
+                        normalized.push(EntryField {
+                            offset: field.record_offset,
+                            source: FieldSource::File {
+                                fingerprint,
+                                layout,
+                                nbytes,
+                            },
+                        });
                     }
                 }
-                PackedFieldSource::Memory(bytes) => FieldSource::Memory(arc_vec_to_slice(bytes)),
-            };
-            let actual = source.nbytes();
-            if actual > field.nbytes {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "packed field {actual}B exceeds field {}B",
-                    field.nbytes
-                )));
-            }
-            if actual > 0 {
-                normalized.push(EntryField {
-                    offset: field.record_offset,
-                    source,
-                });
+                PackedFieldSource::FileTensor(tensor) => {
+                    has_file = true;
+                    if tensor.nbytes > field.nbytes as u64 {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "packed field {}B exceeds field {}B",
+                            tensor.nbytes, field.nbytes
+                        )));
+                    }
+                    let actual = tensor.validate_segments(|offset, nbytes, seg| {
+                        normalized.push(EntryField {
+                            offset: field.record_offset + offset,
+                            source: FieldSource::File {
+                                fingerprint: Arc::clone(&seg.fingerprint),
+                                layout: seg.layout.clone(),
+                                nbytes,
+                            },
+                        });
+                    })?;
+                    debug_assert!(actual <= field.nbytes);
+                }
+                PackedFieldSource::Memory(bytes) => {
+                    let source = FieldSource::Memory(arc_vec_to_slice(bytes));
+                    let actual = source.nbytes();
+                    if actual > field.nbytes {
+                        return Err(LoaderError::InvalidArgument(format!(
+                            "packed field {actual}B exceeds field {}B",
+                            field.nbytes
+                        )));
+                    }
+                    if actual > 0 {
+                        normalized.push(EntryField {
+                            offset: field.record_offset,
+                            source,
+                        });
+                    }
+                }
             }
         }
         normalized.sort_unstable_by_key(|field| field.offset);

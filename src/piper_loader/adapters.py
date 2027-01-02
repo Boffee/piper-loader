@@ -20,7 +20,7 @@ from ._quantized import (
     validate_cpu_fields_if_required,
 )
 from ._staging import register_source, unregister_entries
-from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, WeightSource
+from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, WeightSource, _build_source_key
 from .host_store import HostStore
 
 AdapterStrength = float | Mapping[str, float]
@@ -328,22 +328,16 @@ def _resolve_canonical_parameter(
     return canonical
 
 
-def _build_weight_source_key(source: WeightSource) -> object:
-    if isinstance(source, FileTensor):
-        return ("file", source._get_identity_key(), source.shape, source.dtype)
-    return ("tensor", id(source))
-
-
 def _build_checkpoint_value_key(value: CheckpointValue) -> object:
     if isinstance(value, QuantizedWeightSpec):
         return (
             "quantized",
             value.weight_type,
             value.active_type,
-            tuple(sorted((k, _build_weight_source_key(s)) for k, s in value.storage.items())),
+            tuple(sorted((k, _build_source_key(s, tensor_by_identity=True)) for k, s in value.storage.items())),
             build_quantized_metadata_key(value.metadata),
         )
-    return _build_weight_source_key(value)
+    return _build_source_key(value, tensor_by_identity=True)
 
 
 def plan_adapters(
@@ -399,10 +393,10 @@ def plan_adapters(
                     if contrib.lora is None
                     else (
                         contrib.lora.scale,
-                        _build_weight_source_key(contrib.lora.lora_a),
-                        _build_weight_source_key(contrib.lora.lora_b),
+                        _build_source_key(contrib.lora.lora_a, tensor_by_identity=True),
+                        _build_source_key(contrib.lora.lora_b, tensor_by_identity=True),
                     ),
-                    None if contrib.delta is None else _build_weight_source_key(contrib.delta),
+                    None if contrib.delta is None else _build_source_key(contrib.delta, tensor_by_identity=True),
                 )
             )
 
