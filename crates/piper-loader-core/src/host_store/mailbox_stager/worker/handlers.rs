@@ -2,20 +2,20 @@
 //! staging helper for the mailbox worker thread (zero GPU API calls).
 
 use super::super::WeightSpan;
-use super::super::wire::{BounceRegion, MAILBOX_MAX_SLABS};
+use super::super::wire::{BounceLayout, MAILBOX_MAX_SLABS};
 use super::{ActiveExchange, RequestContext, WeightSlab};
 use crate::error::{LoaderError, Result};
 use crate::host_memory::checked_align_span;
-use crate::host_store::{CpuReadRange, EntryId, HostStore};
+use crate::host_store::{EntryId, EntrySpan, HostStore};
 use crate::row_store::RowStore;
 
 /// Accumulates host-to-bounce read ranges and zero-filled padding tails across one or more
-/// slabs of `BounceRegion`, then populates `bounce_fetch` in a single coalesced batch outside
+/// slabs of `BounceLayout`, then populates `bounce_fetch` in a single coalesced batch outside
 /// `RamCache::lock()`.
 struct BounceBatch {
     cursors: [usize; MAILBOX_MAX_SLABS],
     zero_slots: [Option<u64>; MAILBOX_MAX_SLABS],
-    ranges: Vec<CpuReadRange>,
+    ranges: Vec<EntrySpan>,
     zero_tails: Vec<(usize, usize)>,
 }
 
@@ -29,21 +29,21 @@ impl BounceBatch {
         }
     }
 
-    fn allocate_slot(&mut self, bounce: &BounceRegion, slab: usize) -> Result<(usize, u64)> {
+    fn allocate_slot(&mut self, bounce: &BounceLayout, slab: usize) -> Result<(usize, u64)> {
         if slab >= MAILBOX_MAX_SLABS {
             return Err(LoaderError::InvalidArgument(format!(
                 "bounce slab {slab} exceeds MAILBOX_MAX_SLABS ({MAILBOX_MAX_SLABS})"
             )));
         }
         let cursor = self.cursors[slab];
-        let (_, device_pointer, stride) = bounce.get_slot_pointers(slab, cursor)?;
+        let (_, device_pointer, stride) = bounce.get_bounce_pointers(slab, cursor)?;
         let destination_offset = bounce.slab_offsets[slab] + cursor * stride;
         self.cursors[slab] = cursor + 1;
         Ok((destination_offset, device_pointer))
     }
 
     /// Share one read-only zero-filled bounce slot per slab across all empty fetches in a doorbell.
-    fn push_zero(&mut self, bounce: &BounceRegion, slab: usize, size_bytes: usize) -> Result<u64> {
+    fn push_zero(&mut self, bounce: &BounceLayout, slab: usize, size_bytes: usize) -> Result<u64> {
         if slab < MAILBOX_MAX_SLABS
             && let Some(device_pointer) = self.zero_slots[slab]
         {
@@ -58,7 +58,7 @@ impl BounceBatch {
         Ok(device_pointer)
     }
 
-    fn flush(self, store: &HostStore, bounce: &BounceRegion) -> Result<()> {
+    fn flush(self, store: &HostStore, bounce: &BounceLayout) -> Result<()> {
         if self.ranges.is_empty() && self.zero_tails.is_empty() {
             return Ok(());
         }
@@ -133,7 +133,7 @@ pub(super) fn stage_weight_slabs<'a>(
     for (slab_index, slab) in slabs.iter().enumerate() {
         debug_assert!(
             slab_index < shared.bounce_fetch.slab_strides.len()
-                && slab.slot_bytes <= shared.bounce_fetch.slab_strides[slab_index]
+                && slab.entry_bytes <= shared.bounce_fetch.slab_strides[slab_index]
         );
         for &raw_id in fetch_entries {
             if raw_id < 0 {
@@ -158,7 +158,7 @@ pub(super) fn stage_weight_slabs<'a>(
     {
         let mut guard = store.cache().lock();
         for (slab_index, slab) in slabs.iter().enumerate() {
-            let slot_bytes = slab.slot_bytes;
+            let slot_bytes = slab.entry_bytes;
             for (position, &raw_id) in fetch_entries.iter().enumerate() {
                 if raw_id < 0 {
                     slot.write_source_pointer(slab_index, position, 0);
@@ -208,8 +208,8 @@ pub(super) fn stage_weight_slabs<'a>(
                             .zero_tails
                             .push((slot_base + cursor, span.destination_offset - cursor));
                     }
-                    batch.ranges.push(CpuReadRange {
-                        id: span.entry_id,
+                    batch.ranges.push(EntrySpan {
+                        entry_id: span.entry_id,
                         source_offset: span.source_offset,
                         destination_offset: slot_base + span.destination_offset,
                         size_bytes: span.size_bytes,
@@ -224,9 +224,7 @@ pub(super) fn stage_weight_slabs<'a>(
                 slot.write_source_pointer(slab_index, position, device_pointer);
             }
         }
-        let retired = guard.take_retired_pageable();
         drop(guard);
-        drop(retired);
     }
 
     batch.flush(store, &shared.bounce_fetch)
@@ -237,8 +235,6 @@ pub(super) fn stage_weight_slabs<'a>(
 pub(super) struct RowTableScratch {
     row_ids: Vec<u64>,
     active_positions: Vec<usize>,
-    field_offsets: Vec<usize>,
-    bytes: Vec<u8>,
 }
 
 pub(super) fn stage_row_table(
@@ -246,7 +242,6 @@ pub(super) fn stage_row_table(
     row_store: &RowStore,
     table_ids: &[usize],
     field_row_bytes: &[usize],
-    field_aligned_strides: &[usize],
     scratch: &mut RowTableScratch,
 ) -> Result<()> {
     let (shared, slot, num_slabs, fetch_entries) = (
@@ -331,80 +326,29 @@ pub(super) fn stage_row_table(
         )));
     }
 
-    // Fast path: when every field's row_bytes equals its bounce stride (multiple of 64B),
-    // gather directly into `bounce_fetch` with zero extra host copy.
-    let direct_ok = (0..num_slabs).all(|slab_index| {
-        field_row_bytes[slab_index] == shared.bounce_fetch.slab_strides[slab_index]
-    });
-    if direct_ok {
-        let field_offsets = &shared.bounce_fetch.slab_offsets[..num_slabs];
-        // SAFETY: `bounce_fetch` is exclusively owned by CPU until `ack_sequence`.
-        let full_buffer = unsafe {
-            std::slice::from_raw_parts_mut(
-                shared.bounce_fetch.host_pointer as *mut u8,
-                shared.bounce_fetch.size_bytes,
-            )
-        };
-        row_store.gather_tables_packed(table_ids, &scratch.row_ids, full_buffer, field_offsets)?;
-        for slab_index in 0..num_slabs {
-            for (position, &entry_position) in scratch.active_positions.iter().enumerate() {
-                let (_, device_pointer, _) = shared
-                    .bounce_fetch
-                    .get_slot_pointers(slab_index, position)?;
-                slot.write_source_pointer(slab_index, entry_position, device_pointer);
-            }
-        }
-        return Ok(());
-    }
-
-    // General path: gather tightly packed rows into reusable `scratch.bytes`, then scatter into
-    // 64B-aligned bounce slots (guaranteeing 16B `vec16` alignment for every row).
-    let total_packed = crate::row_store::compute_packed_field_offsets_into(
-        field_row_bytes,
-        num_active,
-        &mut scratch.field_offsets,
-    )?;
-    if scratch.bytes.len() < total_packed {
-        scratch
-            .bytes
-            .try_reserve(total_packed - scratch.bytes.len())
-            .map_err(|_| {
-                LoaderError::InvalidArgument("RowTable scratch allocation failed".into())
-            })?;
-        scratch.bytes.resize(total_packed, 0);
-    }
-    row_store.gather_tables_packed(
+    // Gather directly into 64B-strided `bounce_fetch` (zero intermediate scratch copy for both
+    // 64B-aligned and non-64B field row widths, with 16B alignment tails zeroed in-place).
+    let field_offsets = &shared.bounce_fetch.slab_offsets[..num_slabs];
+    let field_strides = &shared.bounce_fetch.slab_strides[..num_slabs];
+    // SAFETY: `bounce_fetch` is exclusively owned by CPU until `ack_sequence`.
+    let full_buffer = unsafe {
+        std::slice::from_raw_parts_mut(
+            shared.bounce_fetch.host_pointer as *mut u8,
+            shared.bounce_fetch.size_bytes,
+        )
+    };
+    row_store.gather_tables_strided(
         table_ids,
         &scratch.row_ids,
-        &mut scratch.bytes[..total_packed],
-        &scratch.field_offsets,
+        full_buffer,
+        field_offsets,
+        field_strides,
     )?;
     for slab_index in 0..num_slabs {
-        let row_bytes = field_row_bytes[slab_index];
-        let aligned = field_aligned_strides[slab_index];
-        let field_base = scratch.field_offsets[slab_index];
         for (position, &entry_position) in scratch.active_positions.iter().enumerate() {
-            let (destination_pointer, device_pointer, stride) = shared
+            let (_, device_pointer, _) = shared
                 .bounce_fetch
-                .get_slot_pointers(slab_index, position)?;
-            debug_assert!(aligned <= stride);
-            let source_slice = &scratch.bytes
-                [field_base + position * row_bytes..field_base + (position + 1) * row_bytes];
-            // SAFETY: `destination_pointer` points to a disjoint `stride`-byte bounce slot.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source_slice.as_ptr(),
-                    destination_pointer,
-                    row_bytes,
-                );
-                if aligned > row_bytes {
-                    std::ptr::write_bytes(
-                        destination_pointer.add(row_bytes),
-                        0,
-                        aligned - row_bytes,
-                    );
-                }
-            }
+                .get_bounce_pointers(slab_index, position)?;
             slot.write_source_pointer(slab_index, entry_position, device_pointer);
         }
     }

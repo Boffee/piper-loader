@@ -1,10 +1,11 @@
-//! Layer 1: Page-aligned chunked allocator backing `HostStore`'s pinned
-//! and pageable host RAM arenas.
+//! Layer 1: Page-aligned chunked allocator backing `HostStore`'s GPU-pinned host RAM tier.
+//!
+//! Pre-pinned 256 MiB slabs are allocated once on the main thread and sub-allocated on worker
+//! threads with zero GPU API calls. Pageable RAM uses independent per-entry `AlignedRegion`s.
 
-use super::ChunkRegion;
-use crate::error::Result;
+use crate::gpu_ffi::PinnedHostRegion;
 use crate::host_memory::{
-    AlignedRegion, SPAN_ALIGNMENT, align_down, align_up, checked_align_span, get_os_page_bytes,
+    SPAN_ALIGNMENT, align_down, align_up, checked_align_span, get_os_page_bytes,
 };
 
 /// Effective OS allocation granularity (`>= SPAN_ALIGNMENT`) and max page-aligned allocation size.
@@ -44,14 +45,14 @@ impl ChunkSpan {
 }
 
 struct Chunk {
-    region: ChunkRegion,
+    region: PinnedHostRegion,
     free_list: Vec<(usize, usize)>, // sorted (offset, size_bytes)
     max_free_run: usize,
     used_bytes: usize,
 }
 
 impl Chunk {
-    fn new(region: ChunkRegion) -> Self {
+    fn new(region: PinnedHostRegion) -> Self {
         let capacity = region.size_bytes();
         Self {
             region,
@@ -189,7 +190,6 @@ impl Chunk {
 }
 
 pub(super) struct ChunkArena {
-    pinned: bool,
     max_bytes: usize,
     /// Latched driver pinned-memory ceiling after an `allocate_pinned_host` failure (e.g., Linux
     /// AMD ROCm 50% TTM/GTT limit), cleared on `set_max_bytes` / `reset_growth_ceiling`.
@@ -205,13 +205,12 @@ pub(super) struct ChunkArena {
 }
 
 impl ChunkArena {
-    pub(super) fn new(pinned: bool, max_bytes: usize, aligned_chunk_bytes: usize) -> Self {
+    pub(super) fn new(max_bytes: usize, aligned_chunk_bytes: usize) -> Self {
         debug_assert!(
             aligned_chunk_bytes >= SPAN_ALIGNMENT
                 && aligned_chunk_bytes.is_multiple_of(SPAN_ALIGNMENT)
         );
         Self {
-            pinned,
             max_bytes,
             growth_ceiling: None,
             growth_epoch: 0,
@@ -241,12 +240,6 @@ impl ChunkArena {
 
     /// Record a failed pinned chunk allocation of `failed_capacity` bytes started at
     /// `(epoch, reserved_at_attempt)`.
-    ///
-    /// Ignores stale failures whose `epoch` no longer matches (e.g., a concurrent `clear_idle()`
-    /// or `set_budgets()` ran while `allocate_pinned_host` was failing). For normal `<= chunk_bytes`
-    /// chunks, latches at `reserved_at_attempt` to stop doomed retries immediately; for oversized
-    /// `> chunk_bytes` chunks, latches strictly below `reserved_at_attempt + failed_capacity` so
-    /// smaller chunks continue to work.
     pub(super) fn record_allocation_failed(
         &mut self,
         epoch: u64,
@@ -366,17 +359,27 @@ impl ChunkArena {
 
     /// Total reserved bytes currently held by already-empty (trimmable) chunks.
     pub(super) fn empty_chunks_bytes(&self) -> usize {
-        self.compute_empty_chunks_bytes_below(usize::MAX)
-    }
-
-    /// Total reserved bytes held by already-empty chunks strictly smaller than `max_capacity`.
-    pub(super) fn compute_empty_chunks_bytes_below(&self, max_capacity: usize) -> usize {
         self.chunks
             .iter()
             .flatten()
-            .filter(|chunk| chunk.used_bytes == 0 && chunk.region.size_bytes() < max_capacity)
+            .filter(|chunk| chunk.used_bytes == 0)
             .map(|chunk| chunk.region.size_bytes())
             .sum()
+    }
+
+    /// Return `(size_bytes, chunk_index)` for every currently empty chunk, sorted smallest-first.
+    pub(super) fn collect_empty_chunks(&self) -> Vec<(usize, usize)> {
+        let mut empties: Vec<(usize, usize)> = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, maybe_chunk)| {
+                let chunk = maybe_chunk.as_ref()?;
+                (chunk.used_bytes == 0).then_some((chunk.region.size_bytes(), index))
+            })
+            .collect();
+        empties.sort_unstable();
+        empties
     }
 
     /// Bytes reclaimed if freeing `freed_in_chunk` bytes empties `chunk_index` (otherwise 0).
@@ -483,13 +486,13 @@ impl ChunkArena {
             let first = remaining[first_index].0;
             remaining[first_index].1 -= 1;
             let first_aligned = align_up(first, page);
-            let slab_limit = self.chunk_bytes.max(first_aligned).min(available_aligned);
+            let chunk_limit = self.chunk_bytes.max(first_aligned).min(available_aligned);
             let mut used = first;
             for (size, num_entries) in &mut remaining {
                 if *num_entries == 0 {
                     continue;
                 }
-                let space = slab_limit.saturating_sub(used);
+                let space = chunk_limit.saturating_sub(used);
                 if space >= *size {
                     let take = (space / *size).min(*num_entries);
                     used += take * *size;
@@ -523,12 +526,11 @@ impl ChunkArena {
         ))
     }
 
-    /// Install an externally allocated (and possibly pinned) chunk into this arena.
+    /// Install an externally pinned chunk into this arena.
     ///
     /// Returns `Some(region)` if `max_bytes` shrank concurrently so the caller drops
     /// `region` strictly outside `HostStore.cache`.
-    pub(super) fn install_chunk(&mut self, region: ChunkRegion) -> Option<ChunkRegion> {
-        debug_assert_eq!(self.pinned, matches!(region, ChunkRegion::Pinned(_)));
+    pub(super) fn install_chunk(&mut self, region: PinnedHostRegion) -> Option<PinnedHostRegion> {
         let actual_capacity = region.size_bytes();
         if self
             .reserved_bytes
@@ -548,21 +550,6 @@ impl ChunkArena {
         None
     }
 
-    /// Allocate a span in a pageable arena, creating a fresh OS-allocated chunk if needed.
-    /// Never calls any GPU runtime API (`!self.pinned`).
-    pub(super) fn try_allocate_pageable(&mut self, nbytes: usize) -> Result<Option<ChunkSpan>> {
-        debug_assert!(!self.pinned);
-        if let Some(span) = self.try_allocate_existing(nbytes) {
-            return Ok(Some(span));
-        }
-        let Some(new_capacity) = self.plan_new_chunk_capacity(nbytes) else {
-            return Ok(None);
-        };
-        let region = AlignedRegion::allocate(new_capacity)?;
-        let _ = self.install_chunk(ChunkRegion::Pageable(region));
-        Ok(self.try_allocate_existing(nbytes))
-    }
-
     pub(super) fn free(&mut self, span: ChunkSpan) {
         if let Some(Some(chunk)) = self.chunks.get_mut(span.chunk_index) {
             chunk.free(span.offset, span.allocated_bytes);
@@ -570,49 +557,27 @@ impl ChunkArena {
         }
     }
 
-    /// Detach empty chunks strictly smaller than `min_chunk` (smallest-first) into `retired`
-    /// until `current_headroom() >= target_headroom` or none remain.
-    ///
-    /// Restricting to chunks `< min_chunk` guarantees we never discard a larger empty chunk
-    /// already reserved for a bigger weight in the same request.
-    pub(super) fn trim_empty_chunks_below_to_headroom(
+    /// Remove a single empty chunk at `chunk_index` into `retired` for teardown outside lock.
+    pub(super) fn remove_empty_chunk(
         &mut self,
-        min_chunk: usize,
-        target_headroom: usize,
-        retired: &mut Vec<ChunkRegion>,
+        chunk_index: usize,
+        retired: &mut Vec<PinnedHostRegion>,
     ) {
-        let mut empties: Vec<(usize, usize)> = self
-            .chunks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, maybe_chunk)| {
-                let chunk = maybe_chunk.as_ref()?;
-                (chunk.used_bytes == 0 && chunk.region.size_bytes() < min_chunk)
-                    .then_some((chunk.region.size_bytes(), index))
-            })
-            .collect();
-        empties.sort_unstable();
-        let mut trimmed_any = false;
-        for (_, index) in empties {
-            if self.current_headroom() >= target_headroom {
-                break;
-            }
-            if let Some(removed) = self.chunks[index].take() {
-                self.reserved_bytes = self
-                    .reserved_bytes
-                    .saturating_sub(removed.region.size_bytes());
-                retired.push(removed.region);
-                trimmed_any = true;
-            }
-        }
-        if trimmed_any {
+        if let Some(entry) = self.chunks.get_mut(chunk_index)
+            && entry.as_ref().is_some_and(|chunk| chunk.used_bytes == 0)
+            && let Some(removed) = entry.take()
+        {
+            self.reserved_bytes = self
+                .reserved_bytes
+                .saturating_sub(removed.region.size_bytes());
+            retired.push(removed.region);
             self.growth_epoch = self.growth_epoch.wrapping_add(1);
         }
     }
 
     /// Detach all empty chunks into `retired` so callers drop them strictly outside
     /// `HostStore.cache`.
-    pub(super) fn trim_empty_chunks(&mut self, retired: &mut Vec<ChunkRegion>) {
+    pub(super) fn trim_empty_chunks(&mut self, retired: &mut Vec<PinnedHostRegion>) {
         let mut trimmed_any = false;
         for entry in &mut self.chunks {
             if let Some(chunk) = entry

@@ -539,8 +539,8 @@ fn fragmented_slab_eviction_does_not_destroy_cold_entries_when_contiguous_fit_im
     store
         .read_cpu_ranges(
             &mut big_dst,
-            &[CpuReadRange {
-                id: w_big,
+            &[EntrySpan {
+                entry_id: w_big,
                 source_offset: 0,
                 destination_offset: 0,
                 size_bytes: 2 * SZ,
@@ -598,8 +598,8 @@ fn strided_tier_groups_spread_pinned_pageable_disk_lock_cyclic_and_adapt_on_skew
         store
             .read_cpu_ranges(
                 &mut dst,
-                &[CpuReadRange {
-                    id,
+                &[EntrySpan {
+                    entry_id: id,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SZ,
@@ -944,8 +944,8 @@ fn set_tier_groups_reclaims_cooled_resident_entries_when_pinned_oversubscribed()
         store
             .read_cpu_ranges(
                 &mut dst,
-                &[CpuReadRange {
-                    id,
+                &[EntrySpan {
+                    entry_id: id,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SZ,
@@ -1005,8 +1005,8 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
         store
             .read_cpu_ranges(
                 &mut scratch_4k,
-                &[CpuReadRange {
-                    id,
+                &[EntrySpan {
+                    entry_id: id,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: PAGE,
@@ -1030,8 +1030,8 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
     let mut batch_buf = vec![0u8; 32 * 32 * PAGE + 224 * PAGE];
     let mut offset = 0usize;
     for &id in &big_ids {
-        ranges.push(CpuReadRange {
-            id,
+        ranges.push(EntrySpan {
+            entry_id: id,
             source_offset: 0,
             destination_offset: offset,
             size_bytes: 32 * PAGE,
@@ -1041,8 +1041,8 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
     // Keep 224 non-adjacent small entries in the batch exclude set so eviction must skip them!
     for idx in 0..224 {
         let id = small_ids[idx * 6];
-        ranges.push(CpuReadRange {
-            id,
+        ranges.push(EntrySpan {
+            entry_id: id,
             source_offset: 0,
             destination_offset: offset,
             size_bytes: PAGE,
@@ -1086,8 +1086,8 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
         store2
             .read_cpu_ranges(
                 &mut scratch_4k,
-                &[CpuReadRange {
-                    id,
+                &[EntrySpan {
+                    entry_id: id,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: PAGE,
@@ -1105,11 +1105,11 @@ fn fragmented_variable_size_eviction_and_active_tier_rejection_stay_sub_second()
     let mut cold_buf = vec![0u8; 128 * PAGE];
     let t1 = Instant::now();
     for chunk in cold_ids.chunks(128) {
-        let cold_ranges: Vec<CpuReadRange> = chunk
+        let cold_ranges: Vec<EntrySpan> = chunk
             .iter()
             .enumerate()
-            .map(|(i, &id)| CpuReadRange {
-                id,
+            .map(|(i, &id)| EntrySpan {
+                entry_id: id,
                 source_offset: 0,
                 destination_offset: i * PAGE,
                 size_bytes: PAGE,

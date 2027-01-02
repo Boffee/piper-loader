@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::host_store::entry::InitialTier;
+use crate::host_store::entry::PlacementHint;
 
 fn register_file_entry(
     store: &HostStore,
@@ -62,10 +62,10 @@ fn prefetch_strided_capacity_preserves_cached_ram_across_many_passes() {
         let mut cached = Vec::new();
         let mut disk = Vec::new();
         for &id in &entries {
-            match guard.get_initial_tier(id) {
-                InitialTier::Pinned => cached.push(id),
-                InitialTier::Disk => disk.push(id),
-                InitialTier::Pageable => panic!("unexpected pageable tier"),
+            match guard.get_placement(id) {
+                PlacementHint::Pinned => cached.push(id),
+                PlacementHint::DiskAdaptive | PlacementHint::DiskRolling => disk.push(id),
+                PlacementHint::Pageable => panic!("unexpected pageable tier"),
             }
         }
         (cached, disk)
@@ -462,16 +462,16 @@ fn prefetch_entries_packs_heterogeneous_blocks_and_protects_prefetched_prefix() 
         let guard = store.cache().lock();
         let disk_attn = blocks
             .iter()
-            .find(|g| g.len() == 1 && guard.get_initial_tier(g[0]) == InitialTier::Disk)
+            .find(|g| g.len() == 1 && guard.get_placement(g[0]).is_disk())
             .cloned();
         let disk_moe = blocks
             .iter()
-            .find(|g| g.len() == 3 && guard.get_initial_tier(g[0]) == InitialTier::Disk)
+            .find(|g| g.len() == 3 && guard.get_placement(g[0]).is_disk())
             .cloned()
             .expect("at least one Disk-tier MoE block");
         let cached_block = blocks
             .iter()
-            .find(|g| guard.get_initial_tier(g[0]) == InitialTier::Pinned)
+            .find(|g| guard.get_placement(g[0]) == PlacementHint::Pinned)
             .cloned()
             .expect("at least one Cached-tier block");
         (disk_attn, disk_moe, cached_block)
@@ -609,7 +609,7 @@ fn prefetch_never_evicts_unconsumed_or_reload_warmed_cached_entries() {
         let guard = store.cache().lock();
         entries
             .into_iter()
-            .partition(|&id| guard.get_initial_tier(id) == InitialTier::Pinned)
+            .partition(|&id| guard.get_placement(id) == PlacementHint::Pinned)
     };
     assert_eq!(cached_ids.len(), 1);
     assert_eq!(disk.len(), 2);
@@ -704,8 +704,8 @@ fn reserve_pinned_skips_oversized_unpinnable_disk_group() {
     // At least `medium` (2*SZ) is reserved; if a `small` block is cached, all 3*SZ is reserved.
     let cached_small = {
         let guard = store.cache().lock();
-        usize::from(guard.get_initial_tier(small0) == InitialTier::Pinned)
-            + usize::from(guard.get_initial_tier(small1) == InitialTier::Pinned)
+        usize::from(guard.get_placement(small0) == PlacementHint::Pinned)
+            + usize::from(guard.get_placement(small1) == PlacementHint::Pinned)
     };
     assert_eq!(store.stats().pinned_reserved_bytes, (2 + cached_small) * SZ);
 }
@@ -749,14 +749,14 @@ fn hybrid_block_and_slice_tier_groups_keep_adaptive_slice_promotion() {
         let guard = store.cache().lock();
         slices
             .into_iter()
-            .find(|&id| guard.get_initial_tier(id) == InitialTier::Disk)
+            .find(|&id| guard.get_placement(id).is_disk())
             .expect("at least one slice planned Disk under 2*SZ budget")
     };
     let disk_block = {
         let guard = store.cache().lock();
         blocks
             .into_iter()
-            .find(|&id| guard.get_initial_tier(id) == InitialTier::Disk)
+            .find(|&id| guard.get_placement(id).is_disk())
             .expect("at least one block planned Disk under 2*SZ budget")
     };
 
@@ -877,7 +877,7 @@ fn prefetch_capacity_avoids_pageable_spill_skips_oversized_and_handles_zero_byte
         smalls
             .iter()
             .copied()
-            .filter(|&id| guard.get_initial_tier(id) == InitialTier::Disk)
+            .filter(|&id| guard.get_placement(id).is_disk())
             .collect()
     };
     assert!(disk_smalls.len() >= 3);
@@ -931,8 +931,8 @@ fn prefetch_capacity_avoids_pageable_spill_skips_oversized_and_handles_zero_byte
     // Queueing `[unfit, oversized_t, tiny_t]` must skip `unfit` and `oversized_t` and prefetch `tiny_t`!
     {
         let guard = store2.cache().lock();
-        assert_eq!(guard.get_initial_tier(oversized_t), InitialTier::Disk);
-        assert_eq!(guard.get_initial_tier(tiny_t), InitialTier::Disk);
+        assert!(guard.get_placement(oversized_t).is_disk());
+        assert!(guard.get_placement(tiny_t).is_disk());
     }
     store2.prefetch_entries(owner2, &[unfit, oversized_t, tiny_t], Some(0));
     store2.wait_prefetch_idle();
@@ -940,4 +940,77 @@ fn prefetch_capacity_avoids_pageable_spill_skips_oversized_and_handles_zero_byte
     assert!(!store2.is_all_in_ram(&[oversized_t]));
     assert!(store2.is_all_pinned(&[tiny_t]));
     assert_eq!(store2.stats().pageable_reserved_bytes, 0);
+}
+
+#[test]
+fn prefetch_only_eviction_skips_cooled_lru_in_o1_when_zero_prefetch_bytes() {
+    const SZ: usize = 4096;
+    const NUM_COOLED: usize = 32;
+    let store = HostStore::new(
+        Arc::new(FakeGpuRuntime::new()),
+        HostStoreConfig {
+            max_pinned_bytes: NUM_COOLED * SZ,
+            max_pageable_bytes: 0,
+            chunk_bytes: NUM_COOLED * SZ,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let cooled: Vec<EntryId> = (0..NUM_COOLED)
+        .map(|i| {
+            store
+                .register_entry(EntryBacking::Memory(Arc::new(vec![(i as u8) + 1; SZ])))
+                .unwrap()
+        })
+        .collect();
+    let disk_candidate = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xFEu8; SZ])))
+        .unwrap();
+
+    let owner = store.allocate_tier_group_id();
+    let mut groups: Vec<Vec<EntryId>> = cooled.iter().map(|&id| vec![id]).collect();
+    groups.push(vec![disk_candidate]);
+    store.set_tier_groups(owner, groups, NUM_COOLED + 1);
+    let mut dst = vec![0u8; SZ];
+    let stream = StreamHandle(1);
+    // Warm `NUM_COOLED` non-disk entries to fill 100% of pinned RAM, leaving `disk_id` uncached.
+    // Because `set_tier_groups` reserves 1 block for rolling prefetch when total > budget,
+    // clear tier groups while warming all `NUM_COOLED` slots, then re-apply tier groups while all
+    // `NUM_COOLED` entries have `freq == 1` (so `set_tier_groups` doesn't evict them), then cool!
+    let disk_id = {
+        let guard = store.cache().lock();
+        cooled
+            .iter()
+            .copied()
+            .chain(std::iter::once(disk_candidate))
+            .find(|&id| guard.get_placement(id).is_disk())
+            .expect("at least one DiskRolling entry when total > budget")
+    };
+    let all_non_disk: Vec<EntryId> = cooled
+        .iter()
+        .copied()
+        .chain(std::iter::once(disk_candidate))
+        .filter(|&id| id != disk_id)
+        .collect();
+    store.clear_tier_groups(owner);
+    for &id in &all_non_disk {
+        let t = transfer_into(&store, id, &mut dst, stream, Some(0)).unwrap();
+        store.synchronize_ticket(t, Some(0)).unwrap();
+    }
+    assert_eq!(store.stats().num_pinned_entries, NUM_COOLED);
+    let mut groups2: Vec<Vec<EntryId>> = cooled.iter().map(|&id| vec![id]).collect();
+    groups2.push(vec![disk_candidate]);
+    store.set_tier_groups(owner, groups2, NUM_COOLED + 1);
+    store.cool_entries(&all_non_disk);
+    assert_eq!(store.stats().num_pinned_entries, NUM_COOLED);
+    assert!(!store.is_all_in_ram(&[disk_id]));
+
+    let mut guard = store.cache().lock();
+    guard.prefetch_eviction_lru_scans = 0;
+    let span = guard.reserve_prefetch_span(disk_id, &[disk_id]).unwrap();
+    assert!(span.is_none(), "no rolling prefetch span exists to evict");
+    assert_eq!(
+        guard.prefetch_eviction_lru_scans, 0,
+        "prefetch_only eviction must exit in O(1) when prefetch_bytes == 0 instead of scanning cooled LRU entries"
+    );
 }

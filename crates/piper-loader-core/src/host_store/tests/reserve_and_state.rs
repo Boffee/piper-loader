@@ -107,14 +107,14 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
             .read_cpu_ranges(
                 &mut buf,
                 &[
-                    CpuReadRange {
-                        id: b0,
+                    EntrySpan {
+                        entry_id: b0,
                         source_offset: 0,
                         destination_offset: 0,
                         size_bytes: SZ,
                     },
-                    CpuReadRange {
-                        id: b1,
+                    EntrySpan {
+                        entry_id: b1,
                         source_offset: 0,
                         destination_offset: SZ,
                         size_bytes: SZ,
@@ -151,14 +151,14 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
             .read_cpu_ranges(
                 &mut buf,
                 &[
-                    CpuReadRange {
-                        id: w0,
+                    EntrySpan {
+                        entry_id: w0,
                         source_offset: 0,
                         destination_offset: 0,
                         size_bytes: 2 * SZ,
                     },
-                    CpuReadRange {
-                        id: w1,
+                    EntrySpan {
+                        entry_id: w1,
                         source_offset: 0,
                         destination_offset: 2 * SZ,
                         size_bytes: 2 * SZ,
@@ -201,8 +201,8 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: w_big,
+                &[EntrySpan {
+                    entry_id: w_big,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 3 * SZ,
@@ -253,8 +253,8 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: w8,
+                &[EntrySpan {
+                    entry_id: w8,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 2 * SZ,
@@ -333,8 +333,8 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: big,
+                &[EntrySpan {
+                    entry_id: big,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 3 * SZ,
@@ -421,8 +421,8 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: model_b,
+                &[EntrySpan {
+                    entry_id: model_b,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 3 * SZ,
@@ -735,24 +735,67 @@ fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete(
     let slab_idx = map_leased.acquire_first_slab_lease_for_test().unwrap() as usize;
     map_leased.delete(&[0]);
     assert_eq!(map_leased.num_entries(), 0);
-    {
-        let inner = map_leased.lock_inner();
-        let slab = inner.slabs[slab_idx].as_ref().expect("leased slab kept");
-        assert_eq!(
-            slab.free_count(),
-            0,
-            "deleted slot must stay unavailable while slab has active_leases > 0"
-        );
-    }
-    {
-        let mut inner = map_leased.lock_inner();
-        let slab = inner.slabs[slab_idx].as_mut().expect("leased slab kept");
-        slab.release_lease();
-        assert_eq!(
-            slab.free_count(),
-            1,
-            "deferred free slot must recycle once active_leases drops to 0"
-        );
-    }
+    assert_eq!(
+        map_leased.get_slab_free_count_for_test(slab_idx),
+        Some(0),
+        "deleted slot must stay unavailable while slab has active_leases > 0"
+    );
+    map_leased.release_slab_lease_for_test(slab_idx);
+    assert_eq!(
+        map_leased.get_slab_free_count_for_test(slab_idx),
+        Some(1),
+        "deferred free slot must recycle once active_leases drops to 0"
+    );
     map_leased.clear();
+}
+
+#[test]
+fn host_state_map_chunk_migration_is_o_capacity_on_large_max_entries() {
+    use crate::host_store::HostStateMap;
+
+    let max_entries = if cfg!(miri) { 256 } else { 1_000_000 };
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu;
+    let map = HostStateMap::new(
+        Some(rt),
+        max_entries,
+        4096,
+        Some(16 * 4096),
+        Some(16 * 4096),
+    )
+    .unwrap();
+
+    let high_ids = [0usize, max_entries / 2, max_entries - 2, max_entries - 1];
+    let mut payload = Vec::with_capacity(4 * 4096);
+    for (idx, _) in high_ids.iter().enumerate() {
+        payload.extend(std::iter::repeat_n((idx as u8) + 0x41, 4096));
+    }
+    map.put_batch(&high_ids, &payload, false).unwrap();
+
+    #[cfg(not(miri))]
+    let start = std::time::Instant::now();
+    let rounds = if cfg!(miri) { 2 } else { 20 };
+    for _ in 0..rounds {
+        map.release_pinned();
+        assert_eq!(map.pinned_ram_bytes(), 0);
+        assert_eq!(map.num_entries(), 4);
+        map.reserve_pinned(8);
+        assert_eq!(map.pageable_ram_bytes(), 0);
+        assert_eq!(map.num_entries(), 4);
+    }
+    #[cfg(not(miri))]
+    let elapsed = start.elapsed();
+
+    let mut out = vec![0u8; 4 * 4096];
+    assert_eq!(
+        map.read_batch_into(&high_ids, &mut out).unwrap(),
+        vec![true; 4]
+    );
+    assert_eq!(out, payload);
+
+    #[cfg(not(miri))]
+    assert!(
+        elapsed.as_millis() < 500,
+        "O(capacity) migration took {elapsed:?} for max_entries={max_entries}"
+    );
 }

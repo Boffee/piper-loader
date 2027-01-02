@@ -1,5 +1,5 @@
-//! Compile-time GPU-API-free CPU ranged reader, backing lowering, and parallel
-//! host-to-host memcpy over [`RamCache`] and [`DirectFileReader`].
+//! Compile-time GPU-API-free CPU ranged reader and normalized backing lowering
+//! over [`RamCache`] and [`DirectFileReader`].
 //!
 //! No function in this module takes `&dyn GpuRuntime`, structurally guaranteeing
 //! zero CUDA/HIP runtime calls when invoked inside `MailboxStager` worker threads.
@@ -8,100 +8,41 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::entry::{
-    CpuReadRange, EntryBacking, EntryId, PackedFieldSource, RegisteredEntry, get_packed_field_bytes,
-};
+use super::entry::{EntryId, EntrySpan, FieldSource, RegisteredEntry};
 use super::ram_cache::{EntryReadLease, RamCache, RamTier};
-use crate::direct_io::{DirectFileReader, validate_disjoint_ranges};
+use crate::direct_io::{DirectFileReader, FileRead, validate_disjoint_ranges};
 use crate::error::{LoaderError, Result};
-use crate::io_pool::{IoPool, SendMutPointer};
-use crate::safetensors::{FileFingerprint, SliceLayout};
 
-/// Minimum total host-to-host byte count before splitting host copy work across `IoPool`.
-const PARALLEL_COPY_THRESHOLD: usize = 512 * 1024;
-/// Per-task span size when parallelizing large RAM copies across `IoPool` workers.
-const PARALLEL_COPY_SPAN_BYTES: usize = 256 * 1024;
 /// Maximum total full-entry bytes admitted via `read_partial_admits` in a single `MailboxStager`
 /// doorbell so oversized tensors (>64 MiB) or multi-entry doorbells stream chunk-by-chunk instead
 /// of stalling past the GPU 5 s `ack_timeout` on slow storage or allocating multi-GB scratch Vecs.
 const MAX_PARTIAL_ADMIT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-struct SendConstPointer(*const u8);
-
-// SAFETY: `SendConstPointer` is only used inside `copy_spans_parallel`, where every source
-// pointer is kept live and immutable for the entire duration of `IoPool::run_parallel`
-// by live `EntryReadLease`s or cloned `Arc<Vec<u8>>` backings on the caller stack.
-unsafe impl Send for SendConstPointer {}
-// SAFETY: Same lifetime and immutability invariant as `Send` above.
-unsafe impl Sync for SendConstPointer {}
-
-#[derive(Clone, Copy)]
-struct HostCopySpan {
-    source: SendConstPointer,
-    destination_offset: usize,
-    size_bytes: usize,
+pub(super) struct HostCopySpan {
+    pub(super) source: *const u8,
+    pub(super) destination_offset: usize,
+    pub(super) size_bytes: usize,
 }
 
-/// Copy strictly disjoint source spans into `destination`, parallelizing across `IoPool` when
-/// total copy bytes exceed `PARALLEL_COPY_THRESHOLD`.
+/// Copy strictly disjoint source spans directly into `destination` on the caller thread.
 ///
 /// # Safety
 /// - Every `HostCopySpan` must have `source` readable for `size_bytes` bytes and live/immutable
 ///   for the full duration of this call.
 /// - Every `[destination_offset .. destination_offset + size_bytes)` must lie within `destination`
 ///   and be pairwise disjoint.
-unsafe fn copy_spans_parallel(destination: &mut [u8], spans: &[HostCopySpan]) -> Result<()> {
-    if spans.is_empty() {
-        return Ok(());
-    }
-    let total_bytes: usize = spans.iter().map(|span| span.size_bytes).sum();
-    if total_bytes < PARALLEL_COPY_THRESHOLD || IoPool::get_global().num_workers() <= 1 {
-        for span in spans {
-            // SAFETY: Caller guarantees valid readable `span.source`, in-bounds non-overlapping
-            // `destination`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    span.source.0,
-                    destination.as_mut_ptr().add(span.destination_offset),
-                    span.size_bytes,
-                );
-            }
-        }
-        return Ok(());
-    }
-
-    let mut split_spans: Vec<HostCopySpan> =
-        Vec::with_capacity(spans.len() + total_bytes.div_ceil(PARALLEL_COPY_SPAN_BYTES));
+pub(super) unsafe fn copy_host_spans(destination: &mut [u8], spans: &[HostCopySpan]) {
     for span in spans {
-        let mut offset = 0usize;
-        while offset < span.size_bytes {
-            let take = (span.size_bytes - offset).min(PARALLEL_COPY_SPAN_BYTES);
-            split_spans.push(HostCopySpan {
-                // SAFETY: `offset + take <= span.size_bytes`, staying within the valid source span.
-                source: SendConstPointer(unsafe { span.source.0.add(offset) }),
-                destination_offset: span.destination_offset + offset,
-                size_bytes: take,
-            });
-            offset += take;
-        }
-    }
-    let destination_base = SendMutPointer(destination.as_mut_ptr());
-    IoPool::get_global().run_parallel(split_spans.len(), 1, |index, _scratch| {
-        let base = destination_base;
-        let part = split_spans[index];
-        // SAFETY: `part.source` is valid and immutable until `run_parallel` joins all workers;
-        // every part's `[part.destination_offset .. part.destination_offset + part.size_bytes)`
-        // is strictly disjoint and in bounds.
+        // SAFETY: Caller guarantees valid readable `span.source` and in-bounds disjoint destination.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                part.source.0,
-                base.0.add(part.destination_offset),
-                part.size_bytes,
+                span.source,
+                destination.as_mut_ptr().add(span.destination_offset),
+                span.size_bytes,
             );
         }
-        Ok(())
-    })
+    }
 }
 
 /// Cache interaction mode for [`read_ranges_gpu_api_free`].
@@ -110,9 +51,6 @@ pub(super) enum CpuReadMode {
     /// Pure CPU read (`HostStore::read_cpu_region`): reads cached hits without modifying
     /// stats, frequency, LRU, or admitting misses.
     ReadOnly,
-    /// GPU target staging (`run_gpu_targets`): counts stats on hits/misses;
-    /// caller runs `admit_or_promote_batch` right after with pinned chunk allocation allowed.
-    CountStatsOnly,
     /// `MailboxStager` worker thread (`read_cpu_ranges`): counts stats, updates frequency
     /// and LRU on hits/misses, and admits qualifying misses (full or segmented head reads)
     /// using existing pinned chunks or pageable RAM with zero GPU API calls.
@@ -126,18 +64,18 @@ pub(super) fn read_backing_range_with(
     destination: &mut [u8],
 ) -> Result<()> {
     let (mut host_copies, mut file_reads) = (Vec::new(), Vec::new());
-    lower_backing_range(
+    lower_backing_into_buffer(
         registered,
         source_offset,
+        0,
         destination,
         0,
         destination.len(),
         &mut host_copies,
         &mut file_reads,
     )?;
-    // SAFETY: `registered` outlives `copy_spans_parallel`; spans were validated disjoint at
-    // registration.
-    unsafe { copy_spans_parallel(destination, &host_copies)? };
+    // SAFETY: `registered` outlives `copy_host_spans`; spans were validated disjoint at registration.
+    unsafe { copy_host_spans(destination, &host_copies) };
     if !file_reads.is_empty() {
         reader.read_scatter_ranges(destination, &file_reads)?;
     }
@@ -151,12 +89,12 @@ struct PartialAdmit {
 }
 
 enum PartialAdmitPayload {
-    Memory(Arc<Vec<u8>>),
+    Memory(Arc<[u8]>),
     Owned(Vec<u8>),
 }
 
 impl PartialAdmitPayload {
-    fn as_slice(&self) -> &[u8] {
+    fn get_slice(&self) -> &[u8] {
         match self {
             Self::Memory(bytes) => bytes,
             Self::Owned(bytes) => bytes,
@@ -172,7 +110,7 @@ fn read_partial_admits(
     let mut admitted_partials: Vec<(EntryId, PartialAdmitPayload)> =
         Vec::with_capacity(partial_admits.len());
     for partial in partial_admits {
-        if let EntryBacking::Memory(bytes) = &partial.registered.backing {
+        if let Some(bytes) = partial.registered.get_single_memory() {
             for &(source_offset, destination_offset, size_bytes) in &partial.slices {
                 destination[destination_offset..destination_offset + size_bytes]
                     .copy_from_slice(&bytes[source_offset..source_offset + size_bytes]);
@@ -204,8 +142,8 @@ fn read_partial_admits(
     Ok(admitted_partials)
 }
 
-fn validate_cpu_range(
-    target: CpuReadRange,
+fn validate_entry_span(
+    target: EntrySpan,
     entry_bytes: usize,
     destination_len: usize,
 ) -> Result<usize> {
@@ -242,16 +180,14 @@ pub(super) fn read_ranges_gpu_api_free(
     cache: &Mutex<RamCache>,
     reader: &DirectFileReader,
     destination: &mut [u8],
-    targets: &[CpuReadRange],
+    targets: &[EntrySpan],
     mode: CpuReadMode,
 ) -> Result<()> {
     if targets.is_empty() {
         return Ok(());
     }
 
-    let count_stats = mode != CpuReadMode::ReadOnly;
     let update_cache = mode == CpuReadMode::WorkerCache;
-
     let mut leases: Vec<EntryReadLease<'_>> = Vec::with_capacity(targets.len());
     let mut host_copies: Vec<HostCopySpan> = Vec::with_capacity(targets.len());
     let mut misses: Vec<(EntryId, RegisteredEntry, usize, usize, usize, bool)> = Vec::new();
@@ -260,34 +196,33 @@ pub(super) fn read_ranges_gpu_api_free(
     let mut destination_ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
     let (mut add_pinned_hits, mut add_pageable_hits) = (0u64, 0u64);
     let batch_ids: Vec<EntryId> = if update_cache {
-        let mut ids: Vec<EntryId> = targets.iter().map(|target| target.id).collect();
+        let mut ids: Vec<EntryId> = targets.iter().map(|target| target.entry_id).collect();
         ids.sort_unstable();
         ids.dedup();
         ids
     } else {
         Vec::new()
     };
-    let mut retired_pageable = Vec::new();
 
     {
         let mut guard = cache.lock();
         for &target in targets {
-            let entry_bytes = guard.get_entry_bytes(target.id)?;
-            let destination_end = validate_cpu_range(target, entry_bytes, destination.len())?;
+            let entry_bytes = guard.get_entry_bytes(target.entry_id)?;
+            let destination_end = validate_entry_span(target, entry_bytes, destination.len())?;
             if target.size_bytes == 0 {
                 continue;
             }
             destination_ranges.push((target.destination_offset, destination_end));
             // Count frequency and cache hits once per logical entry (`source_offset == 0`),
-            // matching `RamCache::lookup_mailbox_read` on CUDA zero-copy paths.
+            // matching `RamCache::lookup_mapped_mailbox_read` on zero-copy paths.
             let is_logical_head = target.source_offset == 0;
-            if count_stats && is_logical_head {
-                guard.record_access(target.id, entry_bytes);
+            if update_cache && is_logical_head {
+                guard.record_access(target.entry_id, entry_bytes);
             }
             let cached_hit = if update_cache {
-                guard.lookup_worker_cached(target.id, &batch_ids, is_logical_head)
+                guard.lookup_worker_cached(target.entry_id, &batch_ids, is_logical_head)
             } else {
-                guard.lookup_any_cached(target.id, false)
+                guard.lookup_any_cached(target.entry_id, false)
             };
             if let Some((tier, pointer)) = cached_hit {
                 if is_logical_head {
@@ -296,11 +231,11 @@ pub(super) fn read_ranges_gpu_api_free(
                         RamTier::Pageable => add_pageable_hits += 1,
                     }
                 }
-                leases.push(EntryReadLease::acquire(cache, &mut guard, target.id));
+                leases.push(EntryReadLease::acquire(cache, &mut guard, target.entry_id));
                 // SAFETY: `target.source_offset + target.size_bytes <= entry_bytes` was checked
                 // above and `pointer` was resolved after any promotion mutation and points to the
                 // live cached span of `entry_bytes` bytes leased by `EntryReadLease`.
-                let source = SendConstPointer(unsafe { pointer.add(target.source_offset) });
+                let source = unsafe { pointer.add(target.source_offset) };
                 host_copies.push(HostCopySpan {
                     source,
                     destination_offset: target.destination_offset,
@@ -308,7 +243,7 @@ pub(super) fn read_ranges_gpu_api_free(
                 });
             } else if let Some(partial) = partial_admits
                 .iter_mut()
-                .find(|candidate| candidate.id == target.id)
+                .find(|candidate| candidate.id == target.entry_id)
             {
                 partial.slices.push((
                     target.source_offset,
@@ -317,22 +252,22 @@ pub(super) fn read_ranges_gpu_api_free(
                 ));
             } else {
                 let is_full = target.source_offset == 0 && target.size_bytes == entry_bytes;
-                let registered = guard.get_backing(target.id)?;
+                let registered = guard.get_backing(target.entry_id)?;
                 if update_cache
                     && !is_full
                     && target.source_offset == 0
                     && partial_admit_bytes.saturating_add(entry_bytes) <= MAX_PARTIAL_ADMIT_BYTES
-                    && guard.should_admit_miss(target.id, entry_bytes, false, false)?
+                    && guard.should_admit_miss(target.entry_id, entry_bytes, false, false)?
                 {
                     partial_admit_bytes += entry_bytes;
                     partial_admits.push(PartialAdmit {
-                        id: target.id,
+                        id: target.entry_id,
                         registered,
                         slices: vec![(0, target.destination_offset, target.size_bytes)],
                     });
                 } else {
                     misses.push((
-                        target.id,
+                        target.entry_id,
                         registered,
                         target.source_offset,
                         target.destination_offset,
@@ -342,19 +277,16 @@ pub(super) fn read_ranges_gpu_api_free(
                 }
             }
         }
-        if update_cache {
-            retired_pageable = guard.take_retired_pageable();
-        }
     }
-    drop(retired_pageable);
 
     validate_disjoint_ranges(&mut destination_ranges, "read_cpu_ranges")?;
 
-    let mut file_reads: Vec<FileReadRange<'_>> = Vec::new();
+    let mut file_reads: Vec<FileRead<'_>> = Vec::new();
     for (_, registered, source_offset, destination_offset, size_bytes, _) in &misses {
-        lower_backing_range(
+        lower_backing_into_buffer(
             registered,
             *source_offset,
+            0,
             destination,
             *destination_offset,
             *size_bytes,
@@ -365,10 +297,9 @@ pub(super) fn read_ranges_gpu_api_free(
 
     if !host_copies.is_empty() {
         // SAFETY: Every `HostCopySpan` is backed either by a live `EntryReadLease` in `leases` or
-        // an owned `Arc<Vec<u8>>` in `misses`, and `validate_disjoint_ranges` +
-        // `validate_packed_fields` guarantee all destination ranges are in-bounds and pairwise
-        // disjoint.
-        unsafe { copy_spans_parallel(destination, &host_copies)? };
+        // an owned `Arc<[u8]>` in `misses`, and `validate_disjoint_ranges` + registration checks
+        // guarantee all destination ranges are in-bounds and pairwise disjoint.
+        unsafe { copy_host_spans(destination, &host_copies) };
     }
     let no_misses = misses.is_empty() && partial_admits.is_empty();
     if !leases.is_empty() {
@@ -376,7 +307,7 @@ pub(super) fn read_ranges_gpu_api_free(
         for lease in leases {
             lease.release_locked(&mut guard);
         }
-        if count_stats && no_misses && (add_pinned_hits > 0 || add_pageable_hits > 0) {
+        if update_cache && no_misses && (add_pinned_hits > 0 || add_pageable_hits > 0) {
             guard.record_stats(add_pinned_hits, add_pageable_hits, 0);
         }
     }
@@ -393,55 +324,41 @@ pub(super) fn read_ranges_gpu_api_free(
         reader.read_scatter_ranges(destination, &file_reads)?;
     }
     let admitted_partials = read_partial_admits(reader, destination, partial_admits)?;
-    let retired = {
+    if update_cache {
         let mut guard = cache.lock();
-        if count_stats {
-            guard.record_stats(add_pinned_hits, add_pageable_hits, num_misses);
+        guard.record_stats(add_pinned_hits, add_pageable_hits, num_misses);
+        let mut admit_entries: Vec<(EntryId, &[u8])> = misses
+            .iter()
+            .filter(|(_, _, _, _, _, is_full)| *is_full)
+            .map(|&(id, _, _, destination_offset, size_bytes, _)| {
+                (
+                    id,
+                    &destination[destination_offset..destination_offset + size_bytes],
+                )
+            })
+            .collect();
+        for (id, payload) in &admitted_partials {
+            admit_entries.push((*id, payload.get_slice()));
         }
-        if update_cache {
-            let mut admit_entries: Vec<(EntryId, &[u8])> = misses
-                .iter()
-                .filter(|(_, _, _, _, _, is_full)| *is_full)
-                .map(|&(id, _, _, destination_offset, size_bytes, _)| {
-                    (
-                        id,
-                        &destination[destination_offset..destination_offset + size_bytes],
-                    )
-                })
-                .collect();
-            for (id, payload) in &admitted_partials {
-                admit_entries.push((*id, payload.as_slice()));
-            }
-            guard.admit_from_worker(&admit_entries);
-            guard.take_retired_pageable()
-        } else {
-            Vec::new()
-        }
-    };
-    drop(retired);
+        guard.admit_from_worker(&admit_entries);
+    }
     Ok(())
 }
 
-type FileReadRange<'a> = (
-    &'a FileFingerprint,
-    &'a SliceLayout,
-    usize,
-    usize,
-    usize,
-    bool,
-);
-
-/// Lower logical byte range `[source_offset..source_offset + size_bytes)` of `registered` into
-/// `host_copies` and `file_reads` targeting `destination[destination_offset..destination_offset + size_bytes]`,
-/// zeroing uncovered `PackedRecord` padding.
-fn lower_backing_range<'a>(
+/// Lower logical byte range `[source_offset..source_offset + size_bytes)` of normalized
+/// `registered` into `host_copies` and `file_reads` targeting
+/// `destination[destination_offset..destination_offset + size_bytes]` (tagged with
+/// `destination_index` for multi-buffer scatter reads), zeroing uncovered gaps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_backing_into_buffer<'a>(
     registered: &'a RegisteredEntry,
     source_offset: usize,
+    destination_index: usize,
     destination: &mut [u8],
     destination_offset: usize,
     size_bytes: usize,
     host_copies: &mut Vec<HostCopySpan>,
-    file_reads: &mut Vec<FileReadRange<'a>>,
+    file_reads: &mut Vec<FileRead<'a>>,
 ) -> Result<()> {
     let source_end = source_offset
         .checked_add(size_bytes)
@@ -464,77 +381,49 @@ fn lower_backing_range<'a>(
     if size_bytes == 0 {
         return Ok(());
     }
-    match &registered.backing {
-        EntryBacking::File {
-            fingerprint,
-            layout,
-            nbytes,
-        } => {
-            file_reads.push((
-                fingerprint.as_ref(),
-                layout,
-                source_offset,
-                destination_offset,
-                size_bytes,
-                source_offset == 0 && size_bytes == *nbytes,
-            ));
+    if !registered.tight_cover() {
+        destination[destination_offset..destination_end].fill(0);
+    }
+    let single_full =
+        registered.is_single_full_file() && source_offset == 0 && size_bytes == registered.nbytes();
+    for field in registered.fields() {
+        let field_start = field.offset;
+        if field_start >= source_end {
+            break;
         }
-        EntryBacking::Memory(source) => {
-            // SAFETY: `source_offset + size_bytes <= source.len()` checked by caller; `registered`
-            // outlives copy.
-            let pointer = SendConstPointer(unsafe { source.as_ptr().add(source_offset) });
-            host_copies.push(HostCopySpan {
-                source: pointer,
-                destination_offset,
-                size_bytes,
-            });
+        let field_end = field_start + field.source.nbytes();
+        if field_end <= source_offset {
+            continue;
         }
-        EntryBacking::PackedRecord { fields, .. } => {
-            if !registered.packed_full_tight_cover {
-                destination[destination_offset..destination_offset + size_bytes].fill(0);
+        let overlap_start = source_offset.max(field_start);
+        let overlap_end = source_end.min(field_end);
+        let take = overlap_end - overlap_start;
+        let in_field = overlap_start - field_start;
+        let in_destination = destination_offset + (overlap_start - source_offset);
+        match &field.source {
+            FieldSource::Memory(source) => {
+                // SAFETY: `in_field + take <= source.len()` and `registered` outlives copy.
+                let source = unsafe { source.as_ptr().add(in_field) };
+                host_copies.push(HostCopySpan {
+                    source,
+                    destination_offset: in_destination,
+                    size_bytes: take,
+                });
             }
-            for field in fields {
-                let actual = get_packed_field_bytes(field);
-                if actual == 0 {
-                    continue;
-                }
-                let (field_start, field_end) = (field.record_offset, field.record_offset + actual);
-                if field_end > source_offset && field_start < source_end {
-                    let overlap_start = source_offset.max(field_start);
-                    let overlap_end = source_end.min(field_end);
-                    let (take, in_field, in_destination) = (
-                        overlap_end - overlap_start,
-                        overlap_start - field_start,
-                        destination_offset + (overlap_start - source_offset),
-                    );
-                    match &field.source {
-                        PackedFieldSource::Memory(source) => {
-                            // SAFETY: `in_field + take <= actual == source.len()`; `registered`
-                            // outlives copy.
-                            let pointer =
-                                SendConstPointer(unsafe { source.as_ptr().add(in_field) });
-                            host_copies.push(HostCopySpan {
-                                source: pointer,
-                                destination_offset: in_destination,
-                                size_bytes: take,
-                            });
-                        }
-                        PackedFieldSource::File {
-                            fingerprint,
-                            layout,
-                            ..
-                        } => {
-                            file_reads.push((
-                                fingerprint.as_ref(),
-                                layout,
-                                in_field,
-                                in_destination,
-                                take,
-                                false,
-                            ));
-                        }
-                    }
-                }
+            FieldSource::File {
+                fingerprint,
+                layout,
+                ..
+            } => {
+                file_reads.push(FileRead {
+                    fingerprint: fingerprint.as_ref(),
+                    layout,
+                    start_byte: in_field,
+                    destination_index,
+                    destination_offset: in_destination,
+                    size_bytes: take,
+                    require_full: single_full,
+                });
             }
         }
     }

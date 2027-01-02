@@ -1,13 +1,11 @@
 #[cfg(any(target_os = "linux", windows))]
 use std::borrow::Borrow;
-#[cfg(any(target_os = "linux", windows))]
-use std::sync::atomic::Ordering;
 
 #[cfg(any(target_os = "linux", windows))]
 use super::os::OpenedShardFile;
 use super::os::{DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64};
 use crate::error::{LoaderError, Result};
-use crate::host_memory::get_os_page_bytes;
+use crate::host_memory::resolve_aligned_size;
 use crate::io_pool::SendMutPointer;
 use crate::safetensors::{FileFingerprint, SliceLayout};
 
@@ -35,6 +33,7 @@ const ALIGN_CUT_BYTES: u64 = 128 * 1024;
 pub(crate) struct ReadSpan {
     pub(crate) file_index: u32,
     pub(crate) offset: u64,
+    pub(crate) destination_index: u32,
     pub(crate) destination_offset: usize,
     pub(crate) size_bytes: usize,
 }
@@ -71,6 +70,25 @@ impl PlanConfig {
             coalesce_gaps: true,
         }
     }
+}
+
+/// Reject overlapping `(buffer_index, start, end)` destination ranges before parallel or GPU writes.
+pub(super) fn validate_disjoint_buffer_ranges(
+    ranges: &mut [(u32, usize, usize)],
+    label: &str,
+) -> Result<()> {
+    if ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|&(buffer, start, _)| (buffer, start));
+        for pair in ranges.windows(2) {
+            if pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1 {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "overlapping destination ranges in {label}: buf {} [{}..{}) and [{}..{})",
+                    pair[0].0, pair[0].1, pair[0].2, pair[1].1, pair[1].2
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reject overlapping `[start..end)` destination ranges before parallel or GPU writes.
@@ -136,7 +154,7 @@ pub(crate) fn plan_read_operations(
     if spans.len() > 1 {
         spans.sort_unstable_by_key(|span| (span.file_index, span.offset));
     }
-    let page = get_os_page_bytes().max(DIRECT_ALIGNMENT);
+    let (_, page) = resolve_aligned_size(DIRECT_ALIGNMENT)?;
     let max_bytes = (isize::MAX as usize) - (page - 1);
 
     let max_op = (config.max_operation_bytes.max(DIRECT_ALIGNMENT) & !(DIRECT_ALIGNMENT - 1))
@@ -264,6 +282,7 @@ pub(crate) fn plan_read_operations(
                 planned_spans.push(ReadSpan {
                     file_index,
                     offset: overlap_start,
+                    destination_index: span.destination_index,
                     destination_offset: span.destination_offset
                         + (overlap_start - span.offset) as usize,
                     size_bytes: (overlap_end - overlap_start) as usize,
@@ -298,6 +317,7 @@ pub(super) fn expand_layout_range(
     fingerprint: &FileFingerprint,
     layout: &SliceLayout,
     start_byte: usize,
+    destination_index: u32,
     destination_offset: usize,
     size_bytes: usize,
     require_full: bool,
@@ -327,6 +347,7 @@ pub(super) fn expand_layout_range(
             spans.push(ReadSpan {
                 file_index,
                 offset: file_offset,
+                destination_index,
                 destination_offset,
                 size_bytes,
             });
@@ -378,6 +399,7 @@ pub(super) fn expand_layout_range(
                 spans.push(ReadSpan {
                     file_index,
                     offset: file_offset,
+                    destination_index,
                     destination_offset: current_destination,
                     size_bytes: take,
                 });
@@ -424,6 +446,7 @@ pub(super) fn expand_layout_range(
                     spans.push(ReadSpan {
                         file_index,
                         offset: file_offset + (overlap_start - position) as u64,
+                        destination_index,
                         destination_offset: current_destination,
                         size_bytes: take,
                     });
@@ -444,12 +467,13 @@ pub(super) unsafe fn scatter_copy_pointer(
     source: &[u8],
     base_offset: u64,
     operation_spans: &[ReadSpan],
-    base_pointer: SendMutPointer,
+    base_pointers: &[SendMutPointer],
 ) {
     for span in operation_spans {
         let relative = (span.offset - base_offset) as usize;
+        let base_pointer = base_pointers[span.destination_index as usize];
         // SAFETY: Caller verified every span's destination range is strictly disjoint and in
-        // bounds of `destination`, which remains live until all workers drain.
+        // bounds of `destinations[destination_index]`, which remains live until all workers drain.
         let destination_slice = unsafe {
             std::slice::from_raw_parts_mut(
                 base_pointer.0.add(span.destination_offset),
@@ -519,7 +543,7 @@ impl AsyncSlots {
         self.num_free += 1;
     }
 
-    /// Scatter a completed async slot into `destination` if `bytes_read` covers all spans in
+    /// Scatter a completed async slot into `destinations` if `bytes_read` covers all spans in
     /// the operation, otherwise push the operation index onto `fallback`.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn finish<F: Borrow<OpenedShardFile>>(
@@ -531,7 +555,7 @@ impl AsyncSlots {
         file_index_base: usize,
         operations: &[ReadOperation],
         spans: &[ReadSpan],
-        destination: &mut [u8],
+        destinations: &mut [&mut [u8]],
         fallback: &mut Vec<usize>,
     ) {
         let operation_index = self.slot_to_operation[slot];
@@ -540,7 +564,7 @@ impl AsyncSlots {
         let needed_end = operation.needed_end;
         let file = files[operation.file_index as usize - file_index_base].borrow();
         let valid_limit = usize::try_from(
-            file.fingerprint
+            file.fingerprint()
                 .size_bytes
                 .saturating_sub(operation.aligned_start),
         )
@@ -555,7 +579,8 @@ impl AsyncSlots {
             };
             for span in operation_spans {
                 let relative = (span.offset - operation.aligned_start) as usize;
-                destination[span.destination_offset..span.destination_offset + span.size_bytes]
+                destinations[span.destination_index as usize]
+                    [span.destination_offset..span.destination_offset + span.size_bytes]
                     .copy_from_slice(&source[relative..relative + span.size_bytes]);
             }
         } else {
@@ -577,9 +602,7 @@ pub(super) fn partition_operations<F: Borrow<OpenedShardFile>>(
     let mut fallback = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         let file = files[operation.file_index as usize - file_index_base].borrow();
-        if operation.aligned_bytes <= slot_bytes
-            && file.primary_is_direct.load(Ordering::Acquire)
-            && is_eligible(operation, file)
+        if operation.aligned_bytes <= slot_bytes && file.is_direct() && is_eligible(operation, file)
         {
             eligible.push(index);
         } else {

@@ -559,3 +559,118 @@ fn driver_pinned_alloc_failure_latches_ceiling_until_budget_or_clear_reset() {
     transfer_into(&store, w0, &mut dst, s, None).unwrap();
     assert_eq!(store.stats().num_pinned_entries, 1);
 }
+
+#[cfg_attr(miri, ignore = "requires OS file metadata and O_DIRECT syscalls")]
+#[test]
+fn register_file_tensor_deduplicates_atomically_and_reads_multi_segment_tensors() {
+    use crate::safetensors::{DType, FileSegment, FileTensor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p0 = dir.path().join("seg0.bin");
+    let p1 = dir.path().join("seg1.bin");
+    let b0: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
+    let b1: Vec<u8> = (0..2048).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+    std::fs::write(&p0, &b0).unwrap();
+    std::fs::write(&p1, &b1).unwrap();
+    let fp0 = Arc::new(FileFingerprint::from_path(&p0).unwrap());
+    let fp1 = Arc::new(FileFingerprint::from_path(&p1).unwrap());
+
+    let tensor = FileTensor {
+        shape: vec![4096],
+        dtype: DType::U8,
+        nbytes: 4096,
+        segments: Arc::from([
+            FileSegment {
+                fingerprint: fp0,
+                layout: SliceLayout::Contiguous { offset: 0 },
+                nbytes: 2048,
+            },
+            FileSegment {
+                fingerprint: fp1,
+                layout: SliceLayout::Contiguous { offset: 0 },
+                nbytes: 2048,
+            },
+        ]),
+    };
+
+    let store = HostStore::new(
+        Arc::new(FakeGpuRuntime::new()),
+        HostStoreConfig {
+            max_pinned_bytes: 16 * 1024,
+            max_pageable_bytes: 0,
+            chunk_bytes: 16 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    let id1 = store.register_file_tensor(&tensor, true).unwrap();
+    let id2 = store.register_file_tensor(&tensor, true).unwrap();
+    assert_eq!(id1, id2, "deduplicate=true must return existing EntryId");
+
+    let id_non_dedup = store.register_file_tensor(&tensor, false).unwrap();
+    assert_ne!(
+        id1, id_non_dedup,
+        "deduplicate=false must allocate a fresh EntryId"
+    );
+
+    // Direct GPU transfer reads both segments seamlessly into pinned RAM.
+    let mut dst = vec![0u8; 4096];
+    let tk = transfer_into(&store, id1, &mut dst, StreamHandle(1), None).unwrap();
+    store.synchronize_ticket(tk, None).unwrap();
+    let mut expected = b0;
+    expected.extend_from_slice(&b1);
+    assert_eq!(dst, expected);
+
+    // Unregister clears the dedup key so a subsequent dedup registration allocates a new ID.
+    store.unregister_entry(id1).unwrap();
+    let id3 = store.register_file_tensor(&tensor, true).unwrap();
+    assert_ne!(id3, id1);
+    assert_eq!(store.read_cpu_bytes(id3).unwrap(), expected);
+}
+
+#[test]
+fn unregister_entry_wakes_via_condvar_when_active_reader_drops() {
+    let store = Arc::new(
+        HostStore::new(
+            Arc::new(FakeGpuRuntime::new()),
+            HostStoreConfig {
+                max_pinned_bytes: 8192,
+                max_pageable_bytes: 0,
+                chunk_bytes: 8192,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
+    let id = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0xABu8; 4096])))
+        .unwrap();
+    let mut dst = vec![0u8; 4096];
+    transfer_into(&store, id, &mut dst, StreamHandle(1), None).unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 1);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let store_bg = Arc::clone(&store);
+    let reader = std::thread::spawn(move || {
+        let lease = {
+            let mut guard = store_bg.cache.lock();
+            EntryReadLease::acquire(&store_bg.cache, &mut guard, id)
+        };
+        tx.send(()).unwrap();
+        // Wait until `unregister_entry` has transitioned `id` into `Unregistering`.
+        loop {
+            let transitioning = store_bg.get_entry_bytes(id).is_err();
+            if transitioning {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(lease);
+    });
+
+    rx.recv().unwrap();
+    store.unregister_entry(id).unwrap();
+    reader.join().unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 0);
+}

@@ -1,36 +1,51 @@
-//! Frequency scoreboard, cache lookups, frequency-gated admission, and
-//! `pageable -> pinned` tier promotion for [`RamCache`].
+//! Frequency scoreboard, cache lookups, frequency-gated direct span reservation,
+//! and single-copy `pageable -> pinned` tier promotion for [`RamCache`].
+
+use parking_lot::Mutex;
 
 #[cfg(test)]
 use super::ReadOrBacking;
+use super::chunk_arena::ChunkSpan;
 use super::eviction::{EvictionPolicy, contains_sorted};
-use super::{CacheStep, MAX_FREQUENCY, PrefetchSpan, RamCache, RamTier};
+use super::{
+    CacheStep, CommittedTransfer, EntryReadLease, EntryState, MAX_FREQUENCY, RamCache, RamTier,
+    ResidencyKind, TierStorage, UnpublishedSpan, UnpublishedSpanGuard,
+};
 #[cfg(test)]
 use crate::error::LoaderError;
 use crate::error::Result;
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
-use crate::host_store::EntryId;
-use crate::host_store::entry::InitialTier;
+use crate::host_store::entry::{EntryId, PlacementHint, RegisteredEntry};
 
 impl RamCache {
     #[cfg(test)]
     pub(in crate::host_store) fn is_all_in_ram(&self, ids: &[EntryId]) -> bool {
-        ids.iter().all(|id| {
-            self.cached.contains_key(id) || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
+        ids.iter().all(|&id| {
+            self.get_live(id)
+                .is_some_and(|e| e.residency.is_some() || e.backing.nbytes() == 0)
         })
     }
 
     #[cfg(test)]
     pub(in crate::host_store) fn is_all_cached(&self, ids: &[EntryId]) -> bool {
-        ids.iter().all(|id| {
-            self.cached.get(id).is_some_and(|entry| !entry.is_prefetch)
-                || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
+        ids.iter().all(|&id| {
+            self.get_live(id).is_some_and(|e| {
+                e.residency
+                    .as_ref()
+                    .is_some_and(|s| s.kind == ResidencyKind::Cached)
+                    || e.backing.nbytes() == 0
+            })
         })
     }
 
     pub(in crate::host_store) fn is_all_pinned(&self, ids: &[EntryId]) -> bool {
-        ids.iter().all(|id| {
-            self.is_pinned_cached(*id) || self.registry.get(id).is_some_and(|r| r.nbytes() == 0)
+        ids.iter().all(|&id| {
+            self.get_live(id).is_some_and(|e| {
+                e.residency
+                    .as_ref()
+                    .is_some_and(|s| s.tier() == RamTier::Pinned)
+                    || e.backing.nbytes() == 0
+            })
         })
     }
 
@@ -39,129 +54,125 @@ impl RamCache {
         window_ids: &[EntryId],
         device_id: Option<i32>,
     ) -> Vec<super::super::transfer_guard::TicketLease> {
-        debug_assert!(
-            window_ids.is_sorted(),
-            "collect_prefetch_leases_outside requires sorted window_ids"
-        );
+        debug_assert!(window_ids.is_sorted());
         let mut leases = Vec::new();
-        for (&id, entry) in &mut self.cached {
-            if !entry.is_prefetch || contains_sorted(window_ids, id) {
+        for (&id, state) in &mut self.entries {
+            if contains_sorted(window_ids, id) {
                 continue;
             }
-            entry.in_flight.retain(|lease| !lease.is_known_complete());
-            for lease in &entry.in_flight {
-                if device_id.is_none_or(|dev| lease.device_id() == dev) {
-                    leases.push(lease.clone());
-                }
-            }
+            let Some(span) = state
+                .residency_mut()
+                .filter(|s| s.kind == ResidencyKind::RollingPrefetch)
+            else {
+                continue;
+            };
+            span.in_flight.retain(|l| !l.is_known_complete());
+            leases.extend(
+                span.in_flight
+                    .iter()
+                    .filter(|l| device_id.is_none_or(|dev| l.device_id() == dev))
+                    .cloned(),
+            );
         }
         leases
     }
 
-    /// Cool `ids` in the frequency scoreboard (`frequency = 0`) without evicting or moving
-    /// cached bytes, and opportunistically reap any leases already known complete
-    /// (zero GPU API calls).
+    /// Cool `ids` (`frequency = 0`) without evicting bytes, reaping known-complete leases.
     pub(in crate::host_store) fn cool_entries(&mut self, ids: &[EntryId]) {
         for &id in ids {
-            if let Some(registered) = self.registry.get_mut(&id) {
-                registered.frequency = 0;
-            }
-            if let Some(entry) = self.cached.get_mut(&id) {
-                let _ = entry.is_idle_no_gpu_api();
-                let old_freq = entry.cached_frequency;
-                if old_freq != 0 {
-                    let (tier, allocated_bytes) = (entry.tier, entry.span.allocated_bytes());
-                    entry.cached_frequency = 0;
-                    self.get_tier_mut(tier)
-                        .move_frequency_bytes(allocated_bytes, old_freq, 0);
-                }
+            let change = self.get_live_mut(id).and_then(|entry| {
+                let old_freq = std::mem::replace(&mut entry.frequency, 0);
+                let span = entry.residency.as_mut()?;
+                let _ = span.is_idle_no_gpu_api();
+                (span.kind == ResidencyKind::Cached && old_freq != 0)
+                    .then(|| (span.tier(), span.allocated_bytes(), old_freq))
+            });
+            if let Some((tier, bytes, old_freq)) = change {
+                self.get_accounting_mut(tier)
+                    .move_frequency_bytes(bytes, old_freq, 0);
             }
         }
     }
 
-    /// Record one logical access of `id` (`nbytes`), halving active (`> 1`) frequency counters
-    /// every `~8x` total RAM budget bytes read, and return the updated `frequency`
-    /// (`0..=MAX_FREQUENCY`).
-    ///
-    /// Naturally aged active entries floor at `1` so `0` strictly denotes explicitly cooled or
-    /// untouched entries, preserving scan resistance on cyclic sweeps larger than `8x` RAM.
+    /// Record one logical access of `id` (`nbytes`), halving active (`> 1`) frequencies every
+    /// `~8x` total RAM budget bytes read, returning the updated frequency (`0..=7`).
     pub(in crate::host_store) fn record_access(&mut self, id: EntryId, nbytes: usize) -> u8 {
         let total_budget = self
             .pinned
             .arena
             .max_bytes()
-            .saturating_add(self.pageable.arena.max_bytes()) as u64;
-        if total_budget == 0 || !self.registry.contains_key(&id) {
+            .saturating_add(self.pageable.max_bytes) as u64;
+        if total_budget == 0 || self.get_live(id).is_none() {
             return 0;
         }
         let threshold = total_budget.saturating_mul(8).max(SPAN_ALIGNMENT as u64);
-        let step = nbytes.max(SPAN_ALIGNMENT) as u64;
-        self.bytes_since_decay = self.bytes_since_decay.saturating_add(step);
+        self.bytes_since_decay = self
+            .bytes_since_decay
+            .saturating_add(nbytes.max(SPAN_ALIGNMENT) as u64);
         let decayed = self.bytes_since_decay >= threshold;
         if decayed {
             self.bytes_since_decay %= threshold;
-            for registered in self.registry.values_mut() {
-                if registered.frequency > 1 {
-                    registered.frequency >>= 1;
+            for entry in self.entries.values_mut().filter_map(EntryState::live_mut) {
+                if entry.frequency > 1 {
+                    entry.frequency >>= 1;
                 }
             }
         }
-        let new_freq = {
-            let registered = self.registry.get_mut(&id).expect("checked registered");
-            registered.frequency = registered.frequency.saturating_add(1).min(MAX_FREQUENCY);
-            registered.frequency
-        };
+        let entry = self.get_live_mut(id).expect("checked Live");
+        let old_freq = entry.frequency;
+        entry.frequency = old_freq.saturating_add(1).min(MAX_FREQUENCY);
+        let new_freq = entry.frequency;
+        let cached_info = entry
+            .residency
+            .as_ref()
+            .filter(|s| s.kind == ResidencyKind::Cached)
+            .map(|s| (s.tier(), s.allocated_bytes()));
         if decayed {
             self.rebuild_frequency_bytes();
-        } else {
-            self.set_cached_frequency(id, new_freq);
+        } else if let Some((tier, bytes)) = cached_info {
+            self.get_accounting_mut(tier)
+                .move_frequency_bytes(bytes, old_freq, new_freq);
         }
         new_freq
     }
 
-    /// Single-lock lookup for `read_cpu_bytes`: rejects unregistered IDs, returns
-    /// a copy of cached bytes on hit, or returns the backing descriptor on miss.
     #[cfg(test)]
     pub(in crate::host_store) fn read_or_get_backing(&self, id: EntryId) -> Result<ReadOrBacking> {
-        let registered = self
-            .registry
-            .get(&id)
+        let entry = self
+            .get_live(id)
             .ok_or_else(|| LoaderError::InvalidArgument(format!("unknown EntryId {}", id.0)))?;
-        if let Some(entry) = self.cached.get(&id) {
-            let pointer = self.get_tier(entry.tier).arena.get_pointer(entry.span);
-            // SAFETY: `&self` guarantees exclusive mutex access, keeping `entry`'s
-            // chunk live and immutable for `entry.nbytes` bytes.
+        if let Some(span) = &entry.residency {
+            let ptr = self.storage_pointer(&span.storage);
+            // SAFETY: `&self` holds exclusive mutex access, keeping `span` live for `span.nbytes`.
             return Ok(ReadOrBacking::Cached(
-                unsafe { std::slice::from_raw_parts(pointer, entry.nbytes) }.to_vec(),
+                unsafe { std::slice::from_raw_parts(ptr, span.nbytes) }.to_vec(),
             ));
         }
-        Ok(ReadOrBacking::Backing(registered.clone()))
+        Ok(ReadOrBacking::Backing(entry.backing.clone()))
     }
 
-    /// Return `(tier, host_pointer)` for any cached entry; caller must acquire an
-    /// `EntryReadLease` before dropping the cache lock.
     pub(in crate::host_store) fn lookup_any_cached(
         &mut self,
         id: EntryId,
         touch_lru: bool,
     ) -> Option<(RamTier, *const u8)> {
-        let (tier, span) = self.cached.get(&id).map(|entry| (entry.tier, entry.span))?;
-        let pointer = self.get_tier(tier).arena.get_pointer(span);
+        let span = self.get_live(id)?.residency.as_ref()?;
+        let out = (span.tier(), self.storage_pointer(&span.storage));
         if touch_lru {
             self.touch_lru(id);
         }
-        Some((tier, pointer))
+        Some(out)
     }
 
-    /// GPU-API-free mapped pinned lookup for `MailboxStager` worker reads, with optional
-    /// pageable -> existing-pinned promotion on hot reads.
-    ///
-    /// Returns the verified UVA GPU `device_pointer` when the entry resides in (or promotes
-    /// into) a mapped pinned chunk. Records the access in the frequency scoreboard and
-    /// increments hit stats when `record_stats` is `true` (pass `source_offset == 0` for
-    /// multi-segment reads so one entry counts as one logical access rather than `N_segments`).
-    /// Caller must acquire an `EntryReadLease` on `Some(_)` before unlocking; `exclude` must be
-    /// sorted ascending.
+    #[inline]
+    fn get_pinned_span(&self, id: EntryId) -> Option<ChunkSpan> {
+        match &self.get_live(id)?.residency.as_ref()?.storage {
+            TierStorage::Pinned(span) => Some(*span),
+            TierStorage::Pageable(_) => None,
+        }
+    }
+
+    /// GPU-API-free mapped pinned lookup for `MailboxStager` workers, promoting hot pageable hits.
     pub(in crate::host_store) fn lookup_mapped_mailbox_read(
         &mut self,
         id: EntryId,
@@ -169,54 +180,45 @@ impl RamCache {
         exclude: &[EntryId],
         record_stats: bool,
     ) -> Result<Option<u64>> {
-        if !self.registry.contains_key(&id) {
-            return Ok(None);
-        }
-        let Some((tier, span)) = self
-            .cached
-            .get(&id)
-            .filter(|entry| entry.nbytes == expected_nbytes)
-            .map(|entry| (entry.tier, entry.span))
-        else {
-            return Ok(None);
+        let initial_tier = match self
+            .get_live(id)
+            .and_then(|e| e.residency.as_ref())
+            .filter(|s| s.nbytes == expected_nbytes)
+        {
+            Some(span) => span.tier(),
+            None => return Ok(None),
         };
-        let device_pointer = if tier == RamTier::Pinned {
-            let Some(device_pointer) = self.pinned.arena.get_mapped_device_pointer(span) else {
+        let device_pointer = if initial_tier == RamTier::Pinned {
+            let span = self.get_pinned_span(id).expect("checked Pinned");
+            let Some(ptr) = self.pinned.arena.get_mapped_device_pointer(span) else {
                 return Ok(None);
             };
             self.touch_lru(id);
-            device_pointer
+            ptr
         } else {
             if !self.pinned.arena.has_mapped_chunk() {
                 return Ok(None);
             }
-            let next_frequency = self
+            let freq = self
                 .get_frequency(id)
                 .saturating_add(u8::from(record_stats))
                 .min(MAX_FREQUENCY);
-            match self.promote_pageable_to_pinned(
-                id,
-                None,
-                next_frequency,
-                false,
-                false,
-                exclude,
-            )? {
+            match self.promote_pageable_to_pinned(id, freq, false, false, exclude)? {
                 CacheStep::Done(Some(_)) => {
-                    let new_span = self.cached.get(&id).expect("just promoted").span;
-                    let Some(device_pointer) =
-                        self.pinned.arena.get_mapped_device_pointer(new_span)
+                    let Some(ptr) = self
+                        .get_pinned_span(id)
+                        .and_then(|s| self.pinned.arena.get_mapped_device_pointer(s))
                     else {
                         return Ok(None);
                     };
-                    device_pointer
+                    ptr
                 }
                 CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => return Ok(None),
             }
         };
         if record_stats {
             self.record_access(id, expected_nbytes);
-            match tier {
+            match initial_tier {
                 RamTier::Pinned => self.pinned_hits += 1,
                 RamTier::Pageable => self.pageable_hits += 1,
             }
@@ -224,44 +226,27 @@ impl RamCache {
         Ok(Some(device_pointer))
     }
 
-    /// Look up an existing pinned-tier hit for zero-copy H2D DMA outside the lock.
-    ///
-    /// Records the access in the frequency scoreboard, touches LRU, and increments
-    /// `pinned_hits`. Caller must immediately acquire an `EntryReadLease` before unlocking.
+    /// Look up a pinned-tier hit, recording access, touching LRU, and incrementing `pinned_hits`.
     pub(in crate::host_store) fn lookup_pinned_hit(
         &mut self,
         id: EntryId,
         expected_nbytes: usize,
     ) -> Option<*const u8> {
-        if !self.registry.contains_key(&id) {
-            return None;
-        }
         let span = self
-            .cached
-            .get(&id)
-            .filter(|entry| entry.tier == RamTier::Pinned && entry.nbytes == expected_nbytes)
-            .map(|entry| entry.span)?;
-        let source_host = self.pinned.arena.get_pointer(span);
+            .get_live(id)?
+            .residency
+            .as_ref()
+            .filter(|s| s.nbytes == expected_nbytes)?;
+        let TierStorage::Pinned(chunk_span) = span.storage else {
+            return None;
+        };
+        let ptr = self.pinned.arena.get_pointer(chunk_span);
         self.record_access(id, expected_nbytes);
         self.touch_lru(id);
         self.pinned_hits += 1;
-        Some(source_host)
+        Some(ptr)
     }
 
-    #[inline]
-    fn get_admission_tier(&self, id: EntryId, incoming_frequency: u8) -> InitialTier {
-        if self.registry.get(&id).is_some_and(|r| r.is_prefetch_disk) {
-            return InitialTier::Disk;
-        }
-        if incoming_frequency <= 1 {
-            self.get_initial_tier(id)
-        } else {
-            InitialTier::Pinned
-        }
-    }
-
-    /// Check whether a recorded miss `id` can currently pass Door 1 (`pinned`) or Door 2
-    /// (`pageable`) without mutating cache state.
     pub(in crate::host_store) fn should_admit_miss(
         &mut self,
         id: EntryId,
@@ -273,77 +258,51 @@ impl RamCache {
             return Ok(false);
         };
         let incoming_frequency = self.get_frequency(id);
-        let step1_tier = self.get_admission_tier(id, incoming_frequency);
-        if step1_tier == InitialTier::Disk {
+        let hint = self.get_admission_hint(id, incoming_frequency);
+        if hint.is_disk() {
             return Ok(false);
         }
-        for tier in [RamTier::Pinned, RamTier::Pageable] {
-            if tier == RamTier::Pinned && step1_tier == InitialTier::Pageable {
-                continue;
-            }
-            let allow_new_chunk = match tier {
-                RamTier::Pinned => allow_new_pinned && gpu_api_allowed,
-                RamTier::Pageable => true,
-            };
-            let arena = &self.get_tier(tier).arena;
-            if aligned > arena.max_bytes() {
-                continue;
-            }
-            if arena.can_allocate_existing(aligned) {
-                return Ok(true);
-            }
-            if allow_new_chunk && arena.can_grow_after_reclaim(aligned, arena.empty_chunks_bytes())
-            {
-                return Ok(true);
-            }
-            let policy = EvictionPolicy {
-                incoming_frequency,
-                allow_zero_tie: false,
-                prefetch_only: false,
-                allow_new_chunk,
-                gpu_api_allowed,
-                exclude: &[],
-            };
-            if self.plan_evictions(tier, aligned, policy)?.is_some() {
-                return Ok(true);
-            }
+        let base_policy = EvictionPolicy {
+            incoming_frequency,
+            allow_zero_tie: false,
+            prefetch_only: false,
+            allow_new_chunk: allow_new_pinned && gpu_api_allowed,
+            gpu_api_allowed,
+            exclude: &[],
+        };
+        if hint != PlacementHint::Pageable
+            && aligned <= self.pinned.arena.max_bytes()
+            && (self.pinned.arena.can_allocate_existing(aligned)
+                || (base_policy.allow_new_chunk
+                    && self
+                        .pinned
+                        .arena
+                        .can_grow_after_reclaim(aligned, self.pinned.arena.empty_chunks_bytes()))
+                || self.plan_pinned_evictions(aligned, base_policy)?.is_some())
+        {
+            return Ok(true);
+        }
+        if let Some(page_aligned) = self.pageable.aligned_bytes_for(nbytes)
+            && (self.pageable.used_bytes.saturating_add(page_aligned) <= self.pageable.max_bytes
+                || self
+                    .plan_pageable_evictions(
+                        page_aligned,
+                        EvictionPolicy {
+                            allow_new_chunk: true,
+                            ..base_policy
+                        },
+                        0,
+                    )?
+                    .is_some())
+        {
+            return Ok(true);
         }
         Ok(false)
     }
 
-    /// Admit freshly staged misses (`Some(bytes)`) or promote idle `pageable` hits (`Some` or
-    /// `None` in-place) to `pinned` while protecting batch siblings from self-eviction.
-    ///
-    /// Caller must already have called `record_access` once per entry.
-    pub(in crate::host_store) fn admit_or_promote_batch(
-        &mut self,
-        entries: &[(EntryId, Option<&[u8]>)],
-        cursor: &mut usize,
-        allow_new_pinned: bool,
-    ) -> Result<CacheStep<()>> {
-        let mut batch_ids: Vec<EntryId> = entries.iter().map(|&(id, _)| id).collect();
-        batch_ids.sort_unstable();
-        batch_ids.dedup();
-        while *cursor < entries.len() {
-            let (id, source) = entries[*cursor];
-            match self.admit_or_promote_one(id, source, allow_new_pinned, &batch_ids)? {
-                CacheStep::NeedPinnedChunk(capacity) => {
-                    return Ok(CacheStep::NeedPinnedChunk(capacity));
-                }
-                CacheStep::Done(()) => *cursor += 1,
-            }
-        }
-        Ok(CacheStep::Done(()))
-    }
-
-    /// GPU-API-free admission for `MailboxStager` worker threads (`read_cpu_ranges`).
-    ///
-    /// Reuses existing pinned chunks (`allow_new_pinned = false`, never calls `register_host`,
-    /// `unregister_host`, or `is_event_complete`) and falls back to `pageable` RAM.
-    /// `record_access` must already have been called for every miss before reading from disk.
     pub(in crate::host_store) fn admit_from_worker(&mut self, entries: &[(EntryId, &[u8])]) {
         if entries.is_empty()
-            || (self.pinned.arena.max_bytes() == 0 && self.pageable.arena.max_bytes() == 0)
+            || (self.pinned.arena.max_bytes() == 0 && self.pageable.max_bytes == 0)
         {
             return;
         }
@@ -351,108 +310,78 @@ impl RamCache {
         batch_ids.sort_unstable();
         batch_ids.dedup();
         for &(id, source) in entries {
-            if source.is_empty()
-                || !self.registry.contains_key(&id)
-                || self.cached.contains_key(&id)
-            {
+            if source.is_empty() || self.get_live(id).is_none_or(|e| e.residency.is_some()) {
                 continue;
             }
-            let incoming_frequency = self.get_frequency(id);
-            // Best-effort inside mailbox worker: OS OOM on pageable fallback skips caching
-            // rather than aborting the step. `allow_new_pinned = false` guarantees
-            // `NeedPinnedChunk` is never returned and zero GPU APIs are ever invoked.
-            let _ = self.insert_cached(id, source, incoming_frequency, false, false, &batch_ids);
+            let freq = self.get_frequency(id);
+            let hint = self.get_admission_hint(id, freq);
+            if hint.is_disk() {
+                continue;
+            }
+            let policy = EvictionPolicy {
+                incoming_frequency: freq,
+                allow_zero_tie: false,
+                prefetch_only: false,
+                allow_new_chunk: false,
+                gpu_api_allowed: false,
+                exclude: &batch_ids,
+            };
+            if let Ok(Some(storage)) =
+                self.allocate_worker_storage(source.len(), hint != PlacementHint::Pageable, policy)
+            {
+                // SAFETY: `&mut self` and `source` are disjoint.
+                unsafe { self.write_storage_bytes(id, storage, source.as_ptr(), source.len()) };
+            }
         }
     }
 
-    /// Atomic GPU-API-free cached lookup + optional `pageable -> pinned` promotion for
-    /// `MailboxStager` worker threads (`read_cpu_ranges`).
-    ///
-    /// Always returns `(pre_lookup_tier, live_current_pointer)` resolved AFTER any promotion
-    /// mutation so callers never hold a raw pointer across a span move/free. `exclude` must be
-    /// sorted ascending and include `id` when `try_promote` is true.
     pub(in crate::host_store) fn lookup_worker_cached(
         &mut self,
         id: EntryId,
         exclude: &[EntryId],
         try_promote: bool,
     ) -> Option<(RamTier, *const u8)> {
-        if !self.registry.contains_key(&id) {
-            return None;
+        let initial_tier = self.get_live(id)?.residency.as_ref()?.tier();
+        if initial_tier == RamTier::Pageable && try_promote {
+            let freq = self.get_frequency(id);
+            let _ = self.promote_pageable_to_pinned(id, freq, false, false, exclude);
         }
-        let (initial_tier, initial_span) =
-            self.cached.get(&id).map(|entry| (entry.tier, entry.span))?;
-        if initial_tier == RamTier::Pinned {
-            self.touch_lru(id);
-            return Some((RamTier::Pinned, self.pinned.arena.get_pointer(initial_span)));
-        }
-        if try_promote {
-            let incoming_frequency = self.get_frequency(id);
-            let _ = self.promote_pageable_to_pinned(
-                id,
-                None,
-                incoming_frequency,
-                false,
-                false,
-                exclude,
-            );
-        }
-        // Re-resolve the live span after any promotion attempt so the returned pointer always
-        // matches the span protected by the caller's subsequent `EntryReadLease`.
-        let (live_tier, live_span) = self.cached.get(&id).map(|entry| (entry.tier, entry.span))?;
-        self.touch_lru(id);
-        let live_pointer = match live_tier {
-            RamTier::Pinned => self.pinned.arena.get_pointer(live_span),
-            RamTier::Pageable => self.pageable.arena.get_pointer(live_span),
-        };
-        Some((initial_tier, live_pointer))
+        let (_, live_ptr) = self.lookup_any_cached(id, true)?;
+        Some((initial_tier, live_ptr))
     }
 
-    /// Promote an idle `pageable` entry into `pinned` when Door 1 allows it.
-    ///
-    /// Copies from `source_override` when bytes are already staged in a hot buffer, or from
-    /// the existing pageable span otherwise. Caller must pass sorted `exclude` containing `id`.
-    fn promote_pageable_to_pinned(
+    /// Single-copy `Pageable -> Pinned` promotion crediting `id`'s vacated pageable bytes to
+    /// demoting pinned victims (zero `deferred_demotes`).
+    pub(in crate::host_store) fn promote_pageable_to_pinned(
         &mut self,
         id: EntryId,
-        source_override: Option<&[u8]>,
         incoming_frequency: u8,
         allow_new_pinned: bool,
         gpu_api_allowed: bool,
         exclude: &[EntryId],
     ) -> Result<CacheStep<Option<*const u8>>> {
-        debug_assert!(
-            exclude.is_sorted(),
-            "promote_pageable_to_pinned requires sorted exclude"
-        );
-        assert!(
-            contains_sorted(exclude, id),
-            "promote_pageable_to_pinned requires target EntryId in exclude"
-        );
-        if self.get_admission_tier(id, incoming_frequency) != InitialTier::Pinned {
+        debug_assert!(exclude.is_sorted());
+        assert!(contains_sorted(exclude, id));
+        if self.get_admission_hint(id, incoming_frequency) != PlacementHint::Pinned {
             return Ok(CacheStep::Done(None));
         }
-        let Some(nbytes) = self
-            .cached
-            .get_mut(&id)
-            .filter(|entry| entry.tier == RamTier::Pageable)
-            .and_then(|entry| {
-                entry
-                    .is_idle_mode(gpu_api_allowed)
-                    .ok()
-                    .filter(|&idle| idle)
-                    .map(|_| entry.nbytes)
+        let Some((nbytes, source_allocated)) = self
+            .get_live_mut(id)
+            .and_then(|e| e.residency.as_mut())
+            .filter(|s| s.tier() == RamTier::Pageable)
+            .map(|s| {
+                Result::Ok((
+                    s.is_idle_mode(gpu_api_allowed)?,
+                    s.nbytes,
+                    s.allocated_bytes(),
+                ))
             })
+            .transpose()?
+            .and_then(|(idle, n, alloc)| idle.then_some((n, alloc)))
         else {
             return Ok(CacheStep::Done(None));
         };
-        if let Some(buffer) = source_override {
-            assert_eq!(
-                buffer.len(),
-                nbytes,
-                "promote_pageable_to_pinned source_override length mismatch"
-            );
-        }
+
         let policy = EvictionPolicy {
             incoming_frequency,
             allow_zero_tie: false,
@@ -461,256 +390,162 @@ impl RamCache {
             gpu_api_allowed,
             exclude,
         };
-        let mut deferred_demotes: Vec<(EntryId, Vec<u8>)> = Vec::new();
-        let destination_span = match self.allocate_in_tier(
-            RamTier::Pinned,
-            nbytes,
-            policy,
-            Some(&mut deferred_demotes),
-        ) {
+        let dst_span = match self.allocate_pinned(nbytes, policy, source_allocated) {
             Ok(CacheStep::Done(Some(span))) => span,
             other => {
-                self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
+                self.trim_pageable_to_budget(exclude);
                 return other.map(|step| match step {
-                    CacheStep::NeedPinnedChunk(capacity) => CacheStep::NeedPinnedChunk(capacity),
+                    CacheStep::NeedPinnedChunk(cap) => CacheStep::NeedPinnedChunk(cap),
                     CacheStep::Done(_) => CacheStep::Done(None),
                 });
             }
         };
-        let Some(source_entry) = self.remove_cached_entry(id) else {
-            self.pinned.arena.free(destination_span);
-            self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
+        let Some(source_span) = self.take_cached_span(id) else {
+            self.pinned.arena.free(dst_span);
+            self.trim_pageable_to_budget(exclude);
             return Ok(CacheStep::Done(None));
         };
-        let destination_pointer = match source_override {
-            Some(buffer) => self.write_cached_slice(id, RamTier::Pinned, destination_span, buffer),
-            None => self.copy_cached_between_tiers(
-                id,
-                RamTier::Pageable,
-                source_entry.span,
-                RamTier::Pinned,
-                destination_span,
-                source_entry.nbytes,
-            ),
+        let TierStorage::Pageable(source_region) = source_span.storage else {
+            unreachable!("checked Pageable");
         };
-        self.pageable.arena.free(source_entry.span);
-        // Flush deferred discardable pinned -> pageable demotions AFTER freeing `source_entry.span`
-        // so victims take `id`'s vacated pageable space instead of evicting innocent pageable
-        // siblings or dropping to disk. Best-effort/infallible: `id`'s promotion is committed.
-        self.flush_deferred_demotes(deferred_demotes, gpu_api_allowed, exclude);
+        // SAFETY: `source_region` is owned and disjoint from `dst_span` in `Pinned`.
+        let ptr = unsafe {
+            self.write_storage_bytes(
+                id,
+                TierStorage::Pinned(dst_span),
+                source_region.as_pointer(),
+                source_span.nbytes,
+            )
+        };
+        self.pageable.release(source_region);
         self.compact_lru_if_needed(RamTier::Pageable);
         self.promotions += 1;
-        Ok(CacheStep::Done(Some(destination_pointer)))
+        Ok(CacheStep::Done(Some(ptr)))
     }
 
-    fn flush_deferred_demotes(
-        &mut self,
-        deferred: Vec<(EntryId, Vec<u8>)>,
-        gpu_api_allowed: bool,
-        exclude: &[EntryId],
-    ) {
-        for (victim_id, buffer) in deferred {
-            if buffer.is_empty()
-                || !self.registry.contains_key(&victim_id)
-                || self.cached.contains_key(&victim_id)
-            {
-                continue;
-            }
-            let victim_frequency = self.get_frequency(victim_id);
-            let policy = EvictionPolicy {
-                incoming_frequency: victim_frequency,
-                allow_zero_tie: victim_frequency == 0,
-                prefetch_only: false,
-                allow_new_chunk: true,
-                gpu_api_allowed,
-                exclude,
-            };
-            // Best-effort: an OS pageable allocation OOM safely skips re-caching the victim.
-            if let Ok(CacheStep::Done(Some(pageable_span))) =
-                self.allocate_in_tier(RamTier::Pageable, buffer.len(), policy, None)
-            {
-                self.write_cached_slice(victim_id, RamTier::Pageable, pageable_span, &buffer);
-                self.demotions += 1;
-            }
-        }
-    }
-
-    /// Insert freshly read bytes into `pinned` (Door 1), falling back to `pageable` (Door 2).
-    /// Caller must ensure `id` is not already in `self.cached`.
-    fn insert_cached(
-        &mut self,
-        id: EntryId,
-        source: &[u8],
-        incoming_frequency: u8,
-        allow_new_pinned: bool,
-        gpu_api_allowed: bool,
-        exclude: &[EntryId],
-    ) -> Result<CacheStep<Option<(RamTier, *const u8)>>> {
-        assert!(
-            !self.cached.contains_key(&id),
-            "insert_cached called for already-cached EntryId"
-        );
-        let step1_tier = self.get_admission_tier(id, incoming_frequency);
-        if step1_tier == InitialTier::Disk {
-            return Ok(CacheStep::Done(None));
-        }
-        let nbytes = source.len();
-        let pin_policy = EvictionPolicy {
-            incoming_frequency,
-            allow_zero_tie: false,
-            prefetch_only: false,
-            allow_new_chunk: allow_new_pinned && gpu_api_allowed,
-            gpu_api_allowed,
-            exclude,
-        };
-        let pinned_step = if step1_tier == InitialTier::Pageable {
-            CacheStep::Done(None)
-        } else {
-            self.allocate_in_tier(RamTier::Pinned, nbytes, pin_policy, None)?
-        };
-        let allocated = match pinned_step {
-            CacheStep::NeedPinnedChunk(capacity) => {
-                return Ok(CacheStep::NeedPinnedChunk(capacity));
-            }
-            CacheStep::Done(Some(span)) => Some((RamTier::Pinned, span)),
-            CacheStep::Done(None) => {
-                let page_policy = EvictionPolicy {
-                    allow_new_chunk: true,
-                    ..pin_policy
-                };
-                match self.allocate_in_tier(RamTier::Pageable, nbytes, page_policy, None)? {
-                    CacheStep::Done(Some(span)) => Some((RamTier::Pageable, span)),
-                    CacheStep::Done(None) | CacheStep::NeedPinnedChunk(_) => None,
-                }
-            }
-        };
-        let Some((tier, span)) = allocated else {
-            return Ok(CacheStep::Done(None));
-        };
-        let destination_pointer = self.write_cached_slice(id, tier, span, source);
-        Ok(CacheStep::Done(Some((tier, destination_pointer))))
-    }
-
-    fn admit_or_promote_one(
-        &mut self,
-        id: EntryId,
-        source: Option<&[u8]>,
-        allow_new_pinned: bool,
-        exclude: &[EntryId],
-    ) -> Result<CacheStep<()>> {
-        if !self.registry.contains_key(&id) {
-            return Ok(CacheStep::Done(()));
-        }
-        let incoming_frequency = self.get_frequency(id);
-        if let Some(tier) = self.cached.get(&id).map(|entry| entry.tier) {
-            if tier == RamTier::Pageable {
-                match self.promote_pageable_to_pinned(
-                    id,
-                    source,
-                    incoming_frequency,
-                    allow_new_pinned,
-                    true,
-                    exclude,
-                )? {
-                    CacheStep::NeedPinnedChunk(capacity) => {
-                        return Ok(CacheStep::NeedPinnedChunk(capacity));
-                    }
-                    CacheStep::Done(Some(_)) => return Ok(CacheStep::Done(())),
-                    CacheStep::Done(None) => {}
-                }
-            }
-            self.touch_lru(id);
-            return Ok(CacheStep::Done(()));
-        }
-        let Some(bytes) = source.filter(|slice| !slice.is_empty()) else {
-            return Ok(CacheStep::Done(()));
-        };
-        if self.pinned.arena.max_bytes() == 0 && self.pageable.arena.max_bytes() == 0 {
-            return Ok(CacheStep::Done(()));
-        }
-        match self.insert_cached(
-            id,
-            bytes,
-            incoming_frequency,
-            allow_new_pinned,
-            true,
-            exclude,
-        )? {
-            CacheStep::NeedPinnedChunk(capacity) => Ok(CacheStep::NeedPinnedChunk(capacity)),
-            CacheStep::Done(_) => Ok(CacheStep::Done(())),
-        }
-    }
-
-    fn allocate_worker_span(
+    fn allocate_worker_storage(
         &mut self,
         nbytes: usize,
         try_pinned: bool,
-        base_policy: EvictionPolicy<'_>,
-    ) -> Result<Option<(RamTier, super::chunk_arena::ChunkSpan)>> {
+        policy: EvictionPolicy<'_>,
+    ) -> Result<Option<TierStorage>> {
         if try_pinned
-            && let CacheStep::Done(Some(span)) =
-                self.allocate_in_tier(RamTier::Pinned, nbytes, base_policy, None)?
+            && let CacheStep::Done(Some(span)) = self.allocate_pinned(nbytes, policy, 0)?
         {
-            return Ok(Some((RamTier::Pinned, span)));
+            return Ok(Some(TierStorage::Pinned(span)));
         }
-        let pageable_policy = EvictionPolicy {
+        let page_policy = EvictionPolicy {
             allow_new_chunk: true,
-            ..base_policy
+            ..policy
         };
-        if let CacheStep::Done(Some(span)) =
-            self.allocate_in_tier(RamTier::Pageable, nbytes, pageable_policy, None)?
-        {
-            return Ok(Some((RamTier::Pageable, span)));
-        }
-        Ok(None)
+        Ok(self
+            .allocate_pageable(nbytes, page_policy, 0)?
+            .map(TierStorage::Pageable))
     }
 
-    /// Reserve an unpublished, 4 KiB-aligned span in existing pinned chunks or pageable RAM
-    /// for a GPU-API-free background prefetch worker (`Prefetcher`).
-    ///
-    /// First attempts normal cache admission (honoring `InitialTier` and active frequency gating);
-    /// when `id` is `Disk`-tier or cache tiers are full, falls back to a disposable prefetch
-    /// (`is_prefetch = true`, `cached_frequency == 0`) span that can only recycle idle prefetch
-    /// entries outside `exclude`, never evicting cached RAM entries.
+    fn get_uncached_backing(&self, id: EntryId) -> Option<RegisteredEntry> {
+        if self.pinned.arena.max_bytes() == 0 && self.pageable.max_bytes == 0 {
+            return None;
+        }
+        self.get_live(id)
+            .filter(|e| e.residency.is_none() && e.backing.nbytes() > 0)
+            .map(|e| e.backing.clone())
+    }
+
+    fn build_unpublished_span(
+        &mut self,
+        id: EntryId,
+        mut storage: TierStorage,
+        kind: ResidencyKind,
+        registered: RegisteredEntry,
+    ) -> UnpublishedSpan {
+        let nbytes = registered.nbytes();
+        let destination = self.storage_mut_pointer(&mut storage);
+        self.active_unpublished_writes += 1;
+        UnpublishedSpan {
+            id,
+            storage,
+            nbytes,
+            kind,
+            destination,
+            registered,
+        }
+    }
+
+    /// Reserve an unpublished target span of any size in `Pinned` or `Pageable` for `gpu_transfer`.
+    pub(in crate::host_store) fn reserve_transfer_span(
+        &mut self,
+        id: EntryId,
+        allow_new_pinned: bool,
+        exclude: &[EntryId],
+    ) -> Result<CacheStep<Option<UnpublishedSpan>>> {
+        debug_assert!(exclude.is_sorted());
+        let Some(registered) = self.get_uncached_backing(id) else {
+            return Ok(CacheStep::Done(None));
+        };
+        let (nbytes, freq) = (registered.nbytes(), self.get_frequency(id));
+        let hint = self.get_admission_hint(id, freq);
+        if hint.is_disk() {
+            return Ok(CacheStep::Done(None));
+        }
+        let pin_policy = EvictionPolicy {
+            incoming_frequency: freq,
+            allow_zero_tie: false,
+            prefetch_only: false,
+            allow_new_chunk: allow_new_pinned,
+            gpu_api_allowed: true,
+            exclude,
+        };
+        let storage = if hint == PlacementHint::Pageable {
+            None
+        } else {
+            match self.allocate_pinned(nbytes, pin_policy, 0)? {
+                CacheStep::NeedPinnedChunk(cap) => return Ok(CacheStep::NeedPinnedChunk(cap)),
+                CacheStep::Done(span) => span.map(TierStorage::Pinned),
+            }
+        };
+        let storage = storage.or_else(|| {
+            let page_policy = EvictionPolicy {
+                allow_new_chunk: true,
+                ..pin_policy
+            };
+            self.allocate_pageable(nbytes, page_policy, 0)
+                .ok()
+                .flatten()
+                .map(TierStorage::Pageable)
+        });
+        Ok(CacheStep::Done(storage.map(|s| {
+            self.build_unpublished_span(id, s, ResidencyKind::Cached, registered)
+        })))
+    }
+
+    /// Reserve an unpublished span in existing pinned chunks or pageable RAM for `Prefetcher`.
     pub(in crate::host_store) fn reserve_prefetch_span(
         &mut self,
         id: EntryId,
         exclude: &[EntryId],
-    ) -> Result<Option<PrefetchSpan>> {
-        debug_assert!(
-            exclude.is_sorted(),
-            "reserve_prefetch_span requires sorted exclude"
-        );
-        if self.cached.contains_key(&id)
-            || (self.pinned.arena.max_bytes() == 0 && self.pageable.arena.max_bytes() == 0)
-        {
-            return Ok(None);
-        }
-        let Some(registered) = self.registry.get(&id).cloned() else {
+    ) -> Result<Option<UnpublishedSpan>> {
+        debug_assert!(exclude.is_sorted());
+        let Some(registered) = self.get_uncached_backing(id) else {
             return Ok(None);
         };
-        let nbytes = registered.nbytes();
-        if nbytes == 0 {
-            return Ok(None);
-        }
-
-        let incoming_frequency = self.get_frequency(id).max(1);
-        let step1_tier = self.get_admission_tier(id, incoming_frequency);
-        let cached_alloc = if step1_tier == InitialTier::Disk {
+        let (nbytes, freq) = (registered.nbytes(), self.get_frequency(id).max(1));
+        let hint = self.get_admission_hint(id, freq);
+        let cached = if hint.is_disk() {
             None
         } else {
             let policy = EvictionPolicy {
-                incoming_frequency,
+                incoming_frequency: freq,
                 allow_zero_tie: false,
                 prefetch_only: false,
                 allow_new_chunk: false,
                 gpu_api_allowed: false,
                 exclude,
             };
-            self.allocate_worker_span(nbytes, step1_tier != InitialTier::Pageable, policy)?
-                .map(|(tier, span)| (tier, span, false))
+            self.allocate_worker_storage(nbytes, hint != PlacementHint::Pageable, policy)?
+                .map(|s| (s, ResidencyKind::Cached))
         };
-        let allocated = match cached_alloc {
+        let allocated = match cached {
             Some(found) => Some(found),
             None => {
                 let policy = EvictionPolicy {
@@ -721,72 +556,74 @@ impl RamCache {
                     gpu_api_allowed: false,
                     exclude,
                 };
-                self.allocate_worker_span(nbytes, true, policy)?
-                    .map(|(tier, span)| (tier, span, true))
+                self.allocate_worker_storage(nbytes, true, policy)?
+                    .map(|s| (s, ResidencyKind::RollingPrefetch))
             }
         };
-
-        let Some((tier, span, is_prefetch)) = allocated else {
-            return Ok(None);
-        };
-        let destination = self.get_tier_mut(tier).arena.get_mut_pointer(span);
-        self.active_prefetch_writes += 1;
-        Ok(Some(PrefetchSpan {
-            id,
-            tier,
-            span,
-            nbytes,
-            is_prefetch,
-            destination,
-            registered,
-        }))
+        Ok(allocated.map(|(s, kind)| self.build_unpublished_span(id, s, kind, registered)))
     }
 
-    /// Commit a completed [`PrefetchSpan`] into `self.cached` (or free it if unregistered or
-    /// already cached concurrently). Caller must drop `take_retired_pageable()` outside lock.
-    pub(in crate::host_store) fn commit_prefetch_span(
+    #[inline]
+    fn is_storage_within_budget(&self, storage: &TierStorage) -> bool {
+        match storage {
+            TierStorage::Pinned(_) => {
+                self.pinned.arena.used_bytes() <= self.pinned.arena.max_bytes()
+            }
+            TierStorage::Pageable(_) => self.pageable.used_bytes <= self.pageable.max_bytes,
+        }
+    }
+
+    pub(in crate::host_store) fn commit_unpublished_span(
         &mut self,
-        reservation: PrefetchSpan,
+        res: UnpublishedSpan,
         count_disk_read: bool,
     ) {
-        self.active_prefetch_writes = self.active_prefetch_writes.saturating_sub(1);
-        let within_budget = {
-            let arena = &self.get_tier(reservation.tier).arena;
-            arena.used_bytes() <= arena.max_bytes()
-        };
-        if !within_budget
-            || !self.registry.contains_key(&reservation.id)
-            || self.cached.contains_key(&reservation.id)
+        self.active_unpublished_writes = self.active_unpublished_writes.saturating_sub(1);
+        if !self.is_storage_within_budget(&res.storage)
+            || self.get_live(res.id).is_none_or(|e| e.residency.is_some())
         {
-            self.get_tier_mut(reservation.tier)
-                .arena
-                .free(reservation.span);
-            if reservation.tier == RamTier::Pageable {
-                self.pageable.trim_empty();
-            }
+            self.free_storage(res.storage);
             return;
         }
-        self.register_cached_span(
-            reservation.id,
-            reservation.tier,
-            reservation.span,
-            reservation.nbytes,
-            reservation.is_prefetch,
-        );
+        self.register_cached_span(res.id, res.storage, res.nbytes, res.kind);
         if count_disk_read {
             self.disk_reads += 1;
         }
     }
 
-    /// Release an aborted or failed [`PrefetchSpan`] without publishing it. Caller must drop
-    /// `take_retired_pageable()` outside lock.
-    pub(in crate::host_store) fn abort_prefetch_span(&mut self, reservation: PrefetchSpan) {
-        self.active_prefetch_writes = self.active_prefetch_writes.saturating_sub(1);
-        self.get_tier_mut(reservation.tier)
-            .arena
-            .free(reservation.span);
-        if reservation.tier == RamTier::Pageable {
-            self.pageable.trim_empty();
+    pub(in crate::host_store) fn commit_unpublished_for_transfer<'a>(
+        &mut self,
+        cache: &'a Mutex<RamCache>,
+        res: UnpublishedSpan,
+    ) -> CommittedTransfer<'a> {
+        self.active_unpublished_writes = self.active_unpublished_writes.saturating_sub(1);
+        self.disk_reads += 1;
+
+        let (tier, source_host) = match self.get_live(res.id) {
+            Some(entry) if entry.residency.is_some() => {
+                self.free_storage(res.storage);
+                self.lookup_any_cached(res.id, true)
+                    .expect("checked cached")
+            }
+            Some(_) if self.is_storage_within_budget(&res.storage) => {
+                let out = (res.storage.tier(), self.storage_pointer(&res.storage));
+                self.register_cached_span(res.id, res.storage, res.nbytes, res.kind);
+                out
+            }
+            _ => {
+                self.active_unpublished_writes += 1;
+                return CommittedTransfer::Unpublished(UnpublishedSpanGuard::new(cache, res));
+            }
+        };
+        let lease = EntryReadLease::acquire(cache, self, res.id);
+        match tier {
+            RamTier::Pinned => CommittedTransfer::Pinned { source_host, lease },
+            RamTier::Pageable => CommittedTransfer::Pageable { source_host, lease },
         }
+    }
+
+    pub(in crate::host_store) fn abort_unpublished_span(&mut self, res: UnpublishedSpan) {
+        self.active_unpublished_writes = self.active_unpublished_writes.saturating_sub(1);
+        self.free_storage(res.storage);
     }
 }

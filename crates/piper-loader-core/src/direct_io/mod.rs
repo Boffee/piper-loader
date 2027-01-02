@@ -9,8 +9,7 @@ mod windows_iocp;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -24,110 +23,96 @@ use self::async_exec::{
 };
 use self::plan::{
     DIRECT_ASYNC_OPERATION_BYTES, POOL_BUFFERED_OPERATION_BYTES, POOL_SCATTER_OPERATION_BYTES,
-    expand_layout_range,
+    expand_layout_range, validate_disjoint_buffer_ranges,
 };
 use crate::error::{LoaderError, Result};
 use crate::safetensors::{FileFingerprint, FileTensor, SliceLayout};
 
 const MAX_CACHED_HANDLES: usize = 32;
 
-/// One file-backed read target inside [`DirectFileReader::read_scatter_into`].
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub(crate) struct ScatterRead {
-    pub(crate) fingerprint: Arc<FileFingerprint>,
-    pub(crate) layout: SliceLayout,
-    /// Byte offset within the caller's destination slice (`destination`).
+/// One file-backed read target inside [`DirectFileReader::read_scatter_ranges`] /
+/// [`DirectFileReader::read_scatter_buffers`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileRead<'a> {
+    pub(crate) fingerprint: &'a FileFingerprint,
+    pub(crate) layout: &'a SliceLayout,
+    pub(crate) start_byte: usize,
+    pub(crate) destination_index: usize,
     pub(crate) destination_offset: usize,
     pub(crate) size_bytes: usize,
+    pub(crate) require_full: bool,
 }
 
+/// 32-entry MRU open-file pool (`entries[0]` is most-recently used; zero `PathBuf` clones on hit).
 struct HandlePool {
-    by_path: HashMap<PathBuf, Arc<OpenedShardFile>>,
-    lru: VecDeque<PathBuf>,
+    entries: Vec<Arc<OpenedShardFile>>,
 }
 
 impl HandlePool {
-    fn insert(&mut self, path: PathBuf, handle: Arc<OpenedShardFile>) {
-        if let Some(position) = self.lru.iter().position(|candidate| candidate == &path) {
-            self.lru.remove(position);
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
         }
-        self.by_path.insert(path.clone(), handle);
-        self.lru.push_back(path);
-        while self.lru.len() > MAX_CACHED_HANDLES {
-            if let Some(old) = self.lru.pop_front() {
-                self.by_path.remove(&old);
-            }
+    }
+
+    fn get(&mut self, fingerprint: &FileFingerprint) -> Option<Arc<OpenedShardFile>> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.fingerprint() == fingerprint)?;
+        if position > 0 {
+            self.entries[..=position].rotate_right(1);
         }
+        Some(Arc::clone(&self.entries[0]))
+    }
+
+    fn insert(&mut self, handle: Arc<OpenedShardFile>) {
+        if let Some(position) = self
+            .entries
+            .iter()
+            .position(|entry| entry.fingerprint().path == handle.fingerprint().path)
+        {
+            self.entries.remove(position);
+        } else if self.entries.len() >= MAX_CACHED_HANDLES {
+            self.entries.pop();
+        }
+        self.entries.insert(0, handle);
+    }
+
+    fn remove_matching(&mut self, handle: &Arc<OpenedShardFile>) {
+        self.entries.retain(|current| !Arc::ptr_eq(current, handle));
     }
 }
 
 /// High-throughput positional file reader supporting Linux `O_DIRECT` + `io_uring` and
 /// Windows `FILE_FLAG_NO_BUFFERING` with automatic `IoPool` / buffered fallback.
 ///
-/// Retains at most 32 open handles in an LRU pool and verifies file identity
+/// Retains at most 32 open handles in an MRU pool and verifies file identity
 /// on open so mutated/truncated checkpoints never feed corrupt bytes to DMA.
 pub(crate) struct DirectFileReader {
-    enable_direct: bool,
+    direct_io: bool,
     handles: Mutex<HandlePool>,
 }
 
 impl DirectFileReader {
     #[must_use]
-    pub(crate) fn new(enable_direct: bool) -> Self {
+    pub(crate) fn new(direct_io: bool) -> Self {
         Self {
-            enable_direct,
-            handles: Mutex::new(HandlePool {
-                by_path: HashMap::new(),
-                lru: VecDeque::new(),
-            }),
+            direct_io,
+            handles: Mutex::new(HandlePool::new()),
         }
     }
 
     /// Clear all cached OS file descriptors.
     pub(crate) fn clear_handles(&self) {
-        let mut pool = self.handles.lock();
-        pool.by_path.clear();
-        pool.lru.clear();
+        self.handles.lock().entries.clear();
     }
 
     fn get_or_open(&self, fingerprint: &FileFingerprint) -> Result<Arc<OpenedShardFile>> {
-        let cached = {
-            let mut pool = self.handles.lock();
-            if let Some(existing) = pool.by_path.get(&fingerprint.path)
-                && &existing.fingerprint == fingerprint
-            {
-                let handle = existing.clone();
-                if let Some(position) = pool
-                    .lru
-                    .iter()
-                    .position(|candidate| candidate == &fingerprint.path)
-                {
-                    pool.lru.remove(position);
-                }
-                pool.lru.push_back(fingerprint.path.clone());
-                Some(handle)
-            } else {
-                None
-            }
-        };
+        let cached = self.handles.lock().get(fingerprint);
         if let Some(handle) = cached {
-            if let Err(error) = fingerprint.validate_open_file(&handle.primary) {
-                let mut pool = self.handles.lock();
-                if pool
-                    .by_path
-                    .get(&fingerprint.path)
-                    .is_some_and(|current| Arc::ptr_eq(current, &handle))
-                {
-                    pool.by_path.remove(&fingerprint.path);
-                    if let Some(position) = pool
-                        .lru
-                        .iter()
-                        .position(|candidate| candidate == &fingerprint.path)
-                    {
-                        pool.lru.remove(position);
-                    }
-                }
+            if let Err(error) = handle.validate(fingerprint) {
+                self.handles.lock().remove_matching(&handle);
                 return Err(error);
             }
             return Ok(handle);
@@ -135,11 +120,10 @@ impl DirectFileReader {
 
         let handle = Arc::new(OpenedShardFile::open(
             fingerprint.clone(),
-            self.enable_direct,
+            self.direct_io,
             false,
         )?);
-        let mut pool = self.handles.lock();
-        pool.insert(fingerprint.path.clone(), handle.clone());
+        self.handles.lock().insert(Arc::clone(&handle));
         Ok(handle)
     }
 
@@ -151,18 +135,17 @@ impl DirectFileReader {
         offset: u64,
         destination: &mut [u8],
     ) -> Result<()> {
-        let size_bytes = destination.len();
-        self.read_scatter_inner(
-            destination,
-            [(
-                fingerprint,
-                &SliceLayout::Contiguous { offset },
-                0,
-                0,
-                size_bytes,
-                false,
-            )],
-        )
+        let layout = SliceLayout::Contiguous { offset };
+        let read = FileRead {
+            fingerprint,
+            layout: &layout,
+            start_byte: 0,
+            destination_index: 0,
+            destination_offset: 0,
+            size_bytes: destination.len(),
+            require_full: false,
+        };
+        self.read_scatter_buffers(&mut [destination], &[read])
     }
 
     /// Read a contiguous, 2-D strided, or gathered byte layout into `destination`.
@@ -173,128 +156,122 @@ impl DirectFileReader {
         layout: &SliceLayout,
         destination: &mut [u8],
     ) -> Result<()> {
-        let size_bytes = destination.len();
-        self.read_scatter_inner(destination, [(fingerprint, layout, 0, 0, size_bytes, true)])
-    }
-
-    /// Execute a batch of file-backed reads into disjoint ranges of `destination`, coalescing
-    /// nearby spans per shard into strictly disjoint 4 KiB-aligned disk reads while opening
-    /// and verifying each unique shard at most once per batch.
-    #[cfg(test)]
-    pub(crate) fn read_scatter_into(
-        &self,
-        destination: &mut [u8],
-        reads: &[ScatterRead],
-    ) -> Result<()> {
-        self.read_scatter_inner(
-            destination,
-            reads.iter().map(|read| {
-                (
-                    read.fingerprint.as_ref(),
-                    &read.layout,
-                    0,
-                    read.destination_offset,
-                    read.size_bytes,
-                    true,
-                )
-            }),
-        )
+        let read = FileRead {
+            fingerprint,
+            layout,
+            start_byte: 0,
+            destination_index: 0,
+            destination_offset: 0,
+            size_bytes: destination.len(),
+            require_full: true,
+        };
+        self.read_scatter_buffers(&mut [destination], &[read])
     }
 
     /// Execute a batch of ranged file-backed reads into disjoint ranges of `destination`.
-    pub(crate) fn read_scatter_ranges<'a>(
+    pub(crate) fn read_scatter_ranges(
         &self,
         destination: &mut [u8],
-        reads: &[(
-            &'a FileFingerprint,
-            &'a SliceLayout,
-            usize,
-            usize,
-            usize,
-            bool,
-        )],
+        reads: &[FileRead<'_>],
     ) -> Result<()> {
-        self.read_scatter_inner(destination, reads.iter().copied())
+        self.read_scatter_buffers(&mut [destination], reads)
     }
 
-    fn read_scatter_inner<'a, I>(&self, destination: &mut [u8], reads: I) -> Result<()>
-    where
-        I: IntoIterator<
-            Item = (
-                &'a FileFingerprint,
-                &'a SliceLayout,
-                usize,
-                usize,
-                usize,
-                bool,
-            ),
-        >,
-    {
-        let mut unique_files: Vec<&'a FileFingerprint> = Vec::new();
-        let mut file_map: HashMap<&'a FileFingerprint, u32> = HashMap::new();
+    /// Execute a batch of ranged file-backed reads into disjoint ranges across `destinations`,
+    /// coalescing nearby spans per shard into strictly disjoint 4 KiB-aligned disk reads while
+    /// opening and verifying each unique shard at most once per batch.
+    pub(crate) fn read_scatter_buffers(
+        &self,
+        destinations: &mut [&mut [u8]],
+        reads: &[FileRead<'_>],
+    ) -> Result<()> {
+        let mut unique_files: Vec<&FileFingerprint> = Vec::new();
+        let mut file_map: HashMap<&FileFingerprint, u32> = HashMap::new();
         let mut last_fingerprint: Option<(*const FileFingerprint, u32)> = None;
-        let mut destination_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut destination_ranges: Vec<(u32, usize, usize)> = Vec::new();
         let mut spans: Vec<ReadSpan> = Vec::new();
 
-        for (fingerprint, layout, start_byte, destination_offset, size_bytes, require_full) in reads
-        {
-            let destination_end = destination_offset.checked_add(size_bytes).ok_or_else(|| {
-                LoaderError::InvalidArgument("scatter destination offset + size overflowed".into())
+        for read in reads {
+            let destination_len = destinations
+                .get(read.destination_index)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument(format!(
+                        "scatter destination_index {} out of bounds ({})",
+                        read.destination_index,
+                        destinations.len()
+                    ))
+                })?
+                .len();
+            let destination_index = u32::try_from(read.destination_index).map_err(|_| {
+                LoaderError::InvalidArgument("too many destination buffers in scatter batch".into())
             })?;
-            if destination_end > destination.len() {
+            let destination_end = read
+                .destination_offset
+                .checked_add(read.size_bytes)
+                .ok_or_else(|| {
+                    LoaderError::InvalidArgument(
+                        "scatter destination offset + size overflowed".into(),
+                    )
+                })?;
+            if destination_end > destination_len {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "scatter destination range [{destination_offset}..{destination_end}) exceeds buffer length {}",
-                    destination.len()
+                    "scatter destination range [{}..{destination_end}) exceeds buffer length {destination_len}",
+                    read.destination_offset
                 )));
             }
             let file_index = match last_fingerprint {
-                Some((pointer, index)) if std::ptr::eq(pointer, fingerprint) => index,
+                Some((pointer, index)) if std::ptr::eq(pointer, read.fingerprint) => index,
                 _ => {
-                    let index = if let Some(&existing) = file_map.get(fingerprint) {
+                    let index = if let Some(&existing) = file_map.get(read.fingerprint) {
                         existing
                     } else {
                         let next = u32::try_from(unique_files.len()).map_err(|_| {
                             LoaderError::InvalidArgument("too many unique files in batch".into())
                         })?;
-                        unique_files.push(fingerprint);
-                        file_map.insert(fingerprint, next);
+                        unique_files.push(read.fingerprint);
+                        file_map.insert(read.fingerprint, next);
                         next
                     };
-                    last_fingerprint = Some((fingerprint, index));
+                    last_fingerprint = Some((read.fingerprint, index));
                     index
                 }
             };
 
-            if size_bytes > 0 {
-                destination_ranges.push((destination_offset, destination_end));
+            if read.size_bytes > 0 {
+                destination_ranges.push((
+                    destination_index,
+                    read.destination_offset,
+                    destination_end,
+                ));
             }
             expand_layout_range(
-                fingerprint,
-                layout,
-                start_byte,
-                destination_offset,
-                size_bytes,
-                require_full,
+                read.fingerprint,
+                read.layout,
+                read.start_byte,
+                destination_index,
+                read.destination_offset,
+                read.size_bytes,
+                read.require_full,
                 file_index,
                 &mut spans,
             )?;
         }
 
         // Verify strict disjointness of all destination ranges before issuing parallel/async I/O.
-        validate_disjoint_ranges(&mut destination_ranges, "read_scatter_into")?;
+        validate_disjoint_buffer_ranges(&mut destination_ranges, "read_scatter_buffers")?;
 
         if spans.is_empty() {
             return Ok(());
         }
 
-        // Only probe the lazy global `io_uring` pool when `enable_direct` is active and the
+        // Only probe the lazy global `io_uring` pool when `direct_io` is active and the
         // batch is large enough to produce multiple windows (skipping tiny single-span reads).
-        let use_direct_ring = self.enable_direct
+        let use_direct_ring = self.direct_io
             && (spans.len() > 1 || spans[0].size_bytes > DIRECT_ASYNC_OPERATION_BYTES)
             && has_shared_direct_ring();
         let max_operation_bytes = if use_direct_ring {
             DIRECT_ASYNC_OPERATION_BYTES
-        } else if self.enable_direct {
+        } else if self.direct_io {
             POOL_SCATTER_OPERATION_BYTES
         } else {
             POOL_BUFFERED_OPERATION_BYTES
@@ -307,7 +284,7 @@ impl DirectFileReader {
 
         let mut operation_start = 0usize;
         // Open/verify shards in bounded <= MAX_CACHED_HANDLES waves so 40+ shard
-        // checkpoints neither thrash the handle LRU nor exceed OS FD limits.
+        // checkpoints neither thrash the handle MRU nor exceed OS FD limits.
         for batch_start in (0..unique_files.len()).step_by(MAX_CACHED_HANDLES) {
             let batch_end = (batch_start + MAX_CACHED_HANDLES).min(unique_files.len());
             let mut operation_end = operation_start;
@@ -340,8 +317,7 @@ impl DirectFileReader {
                     batch_start,
                     chunk_operations,
                     &spans,
-                    destination,
-                    true,
+                    destinations,
                 )?;
             }
             operation_start = operation_end;
@@ -351,15 +327,7 @@ impl DirectFileReader {
 }
 
 impl FileTensor {
-    /// Read this tensor's exact bytes into a new CPU buffer after verifying file identity.
-    #[cfg(test)]
-    pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
-        self.read_bytes_limited(None)
-    }
-
-    /// Read this tensor's exact bytes, rejecting tensors exceeding `max_bytes`
-    /// before touching disk or allocating the destination buffer.
-    pub fn read_bytes_limited(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
+    fn build_file_reads(&self, max_bytes: Option<u64>) -> Result<(usize, Vec<FileRead<'_>>)> {
         if let Some(limit) = max_bytes
             && self.nbytes > limit
         {
@@ -399,14 +367,15 @@ impl FileTensor {
                 )));
             }
             if segment_bytes > 0 {
-                reads.push((
-                    segment.fingerprint.as_ref(),
-                    &segment.layout,
-                    0,
+                reads.push(FileRead {
+                    fingerprint: segment.fingerprint.as_ref(),
+                    layout: &segment.layout,
+                    start_byte: 0,
+                    destination_index: 0,
                     destination_offset,
-                    segment_bytes,
-                    true,
-                ));
+                    size_bytes: segment_bytes,
+                    require_full: true,
+                });
             }
             destination_offset = next_offset;
         }
@@ -415,6 +384,35 @@ impl FileTensor {
                 "segment byte sum ({destination_offset}) != slice nbytes ({nbytes})"
             )));
         }
+        Ok((nbytes, reads))
+    }
+
+    /// Read this tensor's exact bytes into a new CPU buffer after verifying file identity.
+    #[cfg(test)]
+    pub(crate) fn read_bytes(&self) -> Result<Vec<u8>> {
+        self.read_bytes_limited(None)
+    }
+
+    /// Read this tensor's exact bytes into a caller-provided `destination` slice, rejecting
+    /// tensors exceeding `max_bytes` or mismatched destination lengths before touching disk.
+    pub fn read_into(&self, destination: &mut [u8], max_bytes: Option<u64>) -> Result<()> {
+        let (nbytes, reads) = self.build_file_reads(max_bytes)?;
+        if destination.len() != nbytes {
+            return Err(LoaderError::InvalidArgument(format!(
+                "destination byte length ({}) != file tensor byte size ({nbytes})",
+                destination.len()
+            )));
+        }
+        if !reads.is_empty() {
+            DirectFileReader::new(false).read_scatter_ranges(destination, &reads)?;
+        }
+        Ok(())
+    }
+
+    /// Read this tensor's exact bytes, rejecting tensors exceeding `max_bytes`
+    /// before touching disk or allocating the destination buffer.
+    pub fn read_bytes_limited(&self, max_bytes: Option<u64>) -> Result<Vec<u8>> {
+        let (nbytes, reads) = self.build_file_reads(max_bytes)?;
         let mut buffer = vec![0u8; nbytes];
         if !reads.is_empty() {
             DirectFileReader::new(false).read_scatter_ranges(&mut buffer, &reads)?;

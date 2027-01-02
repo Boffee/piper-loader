@@ -205,7 +205,6 @@ deps = [
     "rust_error",
     "rust_gpu_ffi",
     "rust_host_memory",
-    "rust_io_pool",
     "rust_row_store",
     "rust_safetensors",
     "rust_ticket_ring",

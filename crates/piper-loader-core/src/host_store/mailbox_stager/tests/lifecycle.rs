@@ -991,7 +991,9 @@ fn mailbox_drain_after_close_and_aborted_sim_never_deadlock() {
     let tag = stager_aborted
         .register_target(MailboxTargetSpec::ExclusiveState { state_map })
         .unwrap();
-    stager_aborted.shared.abort.store(true, Ordering::Release);
+    stager_aborted
+        .shared
+        .set_phase(super::super::worker::WorkerPhase::Aborting);
     let mut dst = [0u8; 64];
     // SAFETY: `dst` is a live 64-byte writable buffer on `FakeGpuRuntime`.
     let sim_err = unsafe {
@@ -1151,8 +1153,8 @@ fn mailbox_close_sync_panic_joins_worker_leaks_buffers_and_latches_error() {
         "{r2:?}"
     );
     assert!(matches!(stager.close(), Err(LoaderError::Gpu(_))));
-    assert!(stager.shared.stop.load(Ordering::Acquire));
-    assert!(stager.shared.synchronize_failed.load(Ordering::Acquire));
+    assert!(stager.shared.is_stopped());
+    assert!(stager.shared.is_leaked());
     // Worker thread was joined (dropped its `Arc<SharedState>`), leaving only `stager.shared`
     // plus the single leaked `Arc::clone(&self.shared)` from leak-over-UAF.
     assert_eq!(Arc::strong_count(&stager.shared), 2);
@@ -1161,4 +1163,182 @@ fn mailbox_close_sync_panic_joins_worker_leaks_buffers_and_latches_error() {
         "mapped buffers must remain leaked when synchronize_device panics"
     );
     stager.drain().unwrap();
+}
+
+#[test]
+fn mailbox_target_dedup_and_lock_free_snapshot_refresh() {
+    use crate::host_store::EntryBacking;
+
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu;
+    let store = Arc::new(
+        HostStore::new(
+            Arc::clone(&rt),
+            HostStoreConfig {
+                max_pinned_bytes: 64 * 1024,
+                max_pageable_bytes: 0,
+                chunk_bytes: 64 * 1024,
+                direct_io: false,
+            },
+        )
+        .unwrap(),
+    );
+    let w0 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 64])))
+        .unwrap();
+    let w1 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; 64])))
+        .unwrap();
+    let state_map =
+        Arc::new(HostStateMap::new(Some(Arc::clone(&rt)), 4, 64, Some(4096), Some(0)).unwrap());
+    let stager = MailboxStager::new(
+        Arc::clone(&rt),
+        Some(Arc::clone(&store)),
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![64],
+            max_bounce_entries: 4,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+
+    // Registering identical targets reuses existing tags instead of growing unboundedly.
+    let tag_w0_a = stager
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 64,
+                entry_ids: vec![w0],
+            }],
+        })
+        .unwrap();
+    let tag_w0_b = stager
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 64,
+                entry_ids: vec![w0],
+            }],
+        })
+        .unwrap();
+    assert_eq!(tag_w0_a, tag_w0_b);
+
+    let tag_state_a = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+    let tag_state_b = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+    assert_eq!(tag_state_a, tag_state_b);
+    assert_ne!(tag_w0_a, tag_state_a);
+    assert_eq!(stager.shared.get_targets_snapshot().len(), 2);
+
+    // Serve a doorbell on tag 1 so the worker caches the 2-target snapshot.
+    let mut dst = [0u8; 64];
+    // SAFETY: `dst` is a live writable 64B buffer.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag_w0_a,
+                &[0],
+                &[],
+                &[],
+                &[64],
+                &[vec![dst.as_mut_ptr() as usize]],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!(dst, [0x11u8; 64]);
+
+    // Register a brand-new distinct tag 3 while worker is running -> worker refreshes snapshot.
+    let tag_w1 = stager
+        .register_target(MailboxTargetSpec::WeightSlabs {
+            slabs: vec![WeightSlabSpec::Entries {
+                slot_bytes: 64,
+                entry_ids: vec![w1],
+            }],
+        })
+        .unwrap();
+    assert_eq!(tag_w1, 3);
+    dst.fill(0);
+    // SAFETY: `dst` is a live writable 64B buffer.
+    unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag_w1,
+                &[0],
+                &[],
+                &[],
+                &[64],
+                &[vec![dst.as_mut_ptr() as usize]],
+                &[],
+            )
+            .unwrap();
+    }
+    assert_eq!(dst, [0x22u8; 64]);
+    stager.close().unwrap();
+}
+
+#[test]
+fn mailbox_bounce_evict_prechecks_capacity_atomically_before_mutating() {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu;
+    // Budget fits at most 1 entry of 4096B in pageable RAM and 0 in pinned RAM.
+    let state_map =
+        Arc::new(HostStateMap::new(Some(Arc::clone(&rt)), 4, 4096, Some(0), Some(4096)).unwrap());
+    let stager = MailboxStager::new(
+        rt,
+        None,
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![4096],
+            max_bounce_entries: 4,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    // Evicting 2 new entries when budget only fits 1 must fail atomically with 0 entries written.
+    let src0 = [0xAAu8; 4096];
+    let src1 = [0xBBu8; 4096];
+    // SAFETY: `src0` and `src1` are live readable 4096B buffers.
+    let err = unsafe {
+        stager
+            .simulate_gpu_exchange(
+                tag,
+                &[],
+                &[0, 1],
+                &[],
+                &[4096],
+                &[],
+                &[vec![src0.as_ptr() as usize, src1.as_ptr() as usize]],
+            )
+            .unwrap_err()
+    };
+    assert!(
+        err.to_string().contains("capacity exhausted"),
+        "expected capacity error, got {err}"
+    );
+    assert_eq!(
+        state_map.num_entries(),
+        0,
+        "bounce-evict capacity pre-check must prevent partial mutations"
+    );
+    assert_eq!(state_map.total_in_flight_writes(), 0);
+    stager.close().unwrap();
 }

@@ -1183,8 +1183,8 @@ fn mailbox_indexed_entries_multi_slab_file_backed_single_batch() {
     store
         .read_cpu_ranges(
             &mut warm_buf,
-            &[crate::host_store::CpuReadRange {
-                id: warm_scale,
+            &[crate::host_store::EntrySpan {
+                entry_id: warm_scale,
                 source_offset: 0,
                 destination_offset: 0,
                 size_bytes: slab_sizes[2],

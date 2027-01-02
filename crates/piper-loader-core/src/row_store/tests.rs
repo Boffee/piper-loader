@@ -144,12 +144,15 @@ fn multi_field_packed_and_sharded_cat_gather() {
 
     let pool = RowStore::new(
         vec![vec![cat, idx1.get("s").unwrap().clone()]],
-        RowStoreConfig::default(),
+        RowStoreConfig {
+            direct_io: true,
+            max_cache_bytes: 16 * 1024,
+        },
     )
     .unwrap();
-    let mut offs = Vec::new();
-    let total = compute_packed_field_offsets_into(&[80, 4], 3, &mut offs).unwrap();
-    let mut packed = vec![0u8; total];
+    // Tight packed gather: 3 * 80 = 240B rounded to 64B -> offset 256 for field 1.
+    let offs = [0usize, 256usize];
+    let mut packed = vec![0u8; 256 + 3 * 4];
     pool.gather_packed_i64(0, &[0, 5, 9], &mut packed, &offs)
         .unwrap();
     assert_eq!(&packed[offs[0]..offs[0] + 80], &a_bytes[0..80]);
@@ -162,6 +165,35 @@ fn multi_field_packed_and_sharded_cat_gather() {
         &b_bytes[3 * 80..4 * 80]
     );
     assert_eq!(&packed[offs[1] + 8..offs[1] + 12], &s_bytes[9 * 4..10 * 4]);
+
+    // Strided gather (non-64B fields 80B + 4B into 128B + 64B bounce strides with duplicate ID):
+    // verifies direct strided write, 16B alignment tail zero-fill, cache hit, and deduplication.
+    let strides = [128usize, 64usize];
+    let strided_offs = [0usize, 4 * strides[0]];
+    let mut strided = vec![0xEEu8; strided_offs[1] + 4 * strides[1]];
+    pool.gather_tables_strided(&[0], &[0, 5, 9, 5], &mut strided, &strided_offs, &strides)
+        .unwrap();
+    for (pos, (exp_w, exp_s)) in [
+        (&a_bytes[0..80], &s_bytes[0..4]),
+        (&a_bytes[5 * 80..6 * 80], &s_bytes[5 * 4..6 * 4]),
+        (&b_bytes[3 * 80..4 * 80], &s_bytes[9 * 4..10 * 4]),
+        (&a_bytes[5 * 80..6 * 80], &s_bytes[5 * 4..6 * 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w_off = strided_offs[0] + pos * strides[0];
+        let s_off = strided_offs[1] + pos * strides[1];
+        assert_eq!(&strided[w_off..w_off + 80], exp_w);
+        assert_eq!(&strided[s_off..s_off + 4], exp_s);
+        // 4B field padded to 16B alignment (`vec16` tail zeroed cleanly).
+        assert_eq!(&strided[s_off + 4..s_off + 16], &[0u8; 12]);
+    }
+    // Reject stride < row_bytes.
+    assert!(
+        pool.gather_tables_strided(&[0], &[0], &mut strided, &strided_offs, &[64, 64])
+            .is_err()
+    );
     pool.close();
 }
 

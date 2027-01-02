@@ -7,7 +7,7 @@ use std::thread;
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{LoaderError, Result};
-use crate::host_memory::{AlignedRegion, get_os_page_bytes};
+use crate::host_memory::{AlignedRegion, resolve_aligned_size};
 
 const DEFAULT_MAX_WORKERS: usize = if cfg!(miri) { 3 } else { 16 };
 const MAX_RETAINED_BOUNCE_BYTES: usize = 1024 * 1024;
@@ -34,13 +34,7 @@ impl WorkerScratch {
     /// Ensure the worker's aligned bounce buffer is at least `aligned_bytes` bytes
     /// and return a mutable slice of exactly `aligned_bytes` bytes.
     pub fn prepare_bounce_mut(&mut self, aligned_bytes: usize) -> Result<&mut [u8]> {
-        let page = get_os_page_bytes().max(4096);
-        let max_bytes = (isize::MAX as usize) - (page - 1);
-        if aligned_bytes == 0 || aligned_bytes > max_bytes {
-            return Err(LoaderError::InvalidArgument(format!(
-                "bounce buffer size {aligned_bytes} must be in 1..={max_bytes}"
-            )));
-        }
+        let _ = resolve_aligned_size(aligned_bytes)?;
         if self
             .bounce
             .as_ref()
@@ -246,11 +240,6 @@ impl IoPool {
             work_condvar,
             num_workers: 1 + spawned,
         }
-    }
-
-    #[must_use]
-    pub const fn num_workers(&self) -> usize {
-        self.num_workers
     }
 
     /// Execute `callback(index, &mut scratch)` for every `index` in `0..num_tasks` in parallel,

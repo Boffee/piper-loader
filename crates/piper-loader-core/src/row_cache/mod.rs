@@ -83,7 +83,7 @@ const fn compute_num_ghost_slots(small_capacity: usize, main_capacity: usize) ->
     }
 }
 
-/// Strict total host RAM footprint (payload slab + keys + frequencies + queues + flat bucket table
+/// Strict total host RAM footprint (row bytes + keys + frequencies + queues + flat bucket table
 /// + optional 4-way ghost FIFO) for a cache holding `capacity` rows of `row_bytes` bytes each.
 fn estimated_total_bytes(capacity: usize, row_bytes: usize, max_rows: usize) -> Option<usize> {
     if capacity == 0 {
@@ -92,14 +92,14 @@ fn estimated_total_bytes(capacity: usize, row_bytes: usize, max_rows: usize) -> 
     let buckets = compute_num_buckets(capacity)?;
     let (small_capacity, main_capacity) = split_capacities(capacity, max_rows);
     let ghost_slots = compute_num_ghost_slots(small_capacity, main_capacity)?;
-    let slab = capacity.checked_mul(row_bytes)?;
+    let data = capacity.checked_mul(row_bytes)?;
     let keys = capacity.checked_mul(std::mem::size_of::<u64>())?;
     let queues = capacity
         .checked_add(4)?
         .checked_mul(std::mem::size_of::<u32>())?;
     let index = buckets.checked_mul(std::mem::size_of::<u32>())?;
     let ghost = ghost_slots.checked_mul(std::mem::size_of::<u32>())?;
-    slab.checked_add(keys)?
+    data.checked_add(keys)?
         .checked_add(capacity)?
         .checked_add(queues)?
         .checked_add(index)?
@@ -147,7 +147,7 @@ fn try_deque(capacity: usize, label: &str) -> Result<VecDeque<u32>> {
 }
 
 struct RowCacheStorage {
-    slab: Vec<u8>,
+    bytes: Vec<u8>,
     keys: Vec<u64>,
     frequencies: Vec<u8>,
     buckets: Vec<u32>,
@@ -166,15 +166,15 @@ impl RowCacheStorage {
         let num_buckets = compute_num_buckets(capacity).ok_or_else(|| {
             LoaderError::InvalidArgument("row cache bucket size overflowed".into())
         })?;
-        let slab_bytes = capacity
+        let data_bytes = capacity
             .checked_mul(row_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("row cache slab size overflowed".into()))?;
+            .ok_or_else(|| LoaderError::InvalidArgument("row cache data size overflowed".into()))?;
         let ghost_slots =
             compute_num_ghost_slots(small_capacity, main_capacity).ok_or_else(|| {
                 LoaderError::InvalidArgument("row cache ghost size overflowed".into())
             })?;
         Ok(Self {
-            slab: try_zeroed_vec(slab_bytes, "slab")?,
+            bytes: try_zeroed_vec(data_bytes, "bytes")?,
             keys: try_zeroed_vec(capacity, "keys")?,
             frequencies: try_zeroed_vec(capacity, "frequencies")?,
             buckets: try_zeroed_vec(num_buckets, "index")?,
@@ -470,7 +470,7 @@ impl S3FifoRowCache {
             storage.frequencies[s] = (storage.frequencies[s] + 1).min(3);
             let offset = s * self.row_bytes;
             self.hits += 1;
-            Some(&storage.slab[offset..offset + self.row_bytes])
+            Some(&storage.bytes[offset..offset + self.row_bytes])
         } else {
             self.misses += 1;
             None
@@ -554,7 +554,7 @@ impl S3FifoRowCache {
         let offset = s * guard.0.row_bytes;
         let row_bytes = guard.0.row_bytes;
         let storage = guard.0.storage.as_mut().expect("storage initialized");
-        fill(&mut storage.slab[offset..offset + row_bytes]);
+        fill(&mut storage.bytes[offset..offset + row_bytes]);
         storage.keys[s] = key;
         storage.frequencies[s] = 0;
         storage.insert_bucket(key, slot, guard.0.hash_seed);

@@ -5,57 +5,16 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use parking_lot::{Mutex, RwLock};
 
-use self::engine::{FieldSpec, MAX_FIELDS, TableGatherEngine, TableSpec, parse_field_slice};
+use self::engine::{FieldSpec, MAX_FIELDS, TableGatherEngine, TableSpec, parse_field_tensor};
 use crate::direct_io::{AsyncPageReader, OpenedShardFile};
 use crate::error::{LoaderError, Result};
 use crate::row_cache::{RowCacheStats, S3FifoRowCache};
 use crate::safetensors::{FileFingerprint, FileTensor};
-
-pub(crate) const FIELD_ALIGNMENT: usize = 64;
-
-#[inline]
-fn align_up_64(value: usize) -> Option<usize> {
-    value
-        .checked_add(FIELD_ALIGNMENT - 1)
-        .map(|rounded| rounded & !(FIELD_ALIGNMENT - 1))
-}
-
-pub(crate) fn compute_packed_field_offsets_into(
-    field_row_bytes: &[usize],
-    num_rows: usize,
-    offsets: &mut Vec<usize>,
-) -> Result<usize> {
-    offsets.clear();
-    offsets
-        .try_reserve(field_row_bytes.len())
-        .map_err(|_| LoaderError::InvalidArgument("gather offset allocation failed".into()))?;
-    let mut cursor = 0usize;
-    for (index, &row_bytes) in field_row_bytes.iter().enumerate() {
-        let field_bytes = num_rows
-            .checked_mul(row_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
-        let end = cursor
-            .checked_add(field_bytes)
-            .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?;
-        offsets.push(cursor);
-        cursor = if index + 1 < field_row_bytes.len() {
-            align_up_64(end)
-                .ok_or_else(|| LoaderError::InvalidArgument("gather byte size overflowed".into()))?
-        } else {
-            end
-        };
-    }
-    if cursor > isize::MAX as usize {
-        return Err(LoaderError::InvalidArgument(
-            "gather byte size exceeds isize::MAX".into(),
-        ));
-    }
-    Ok(cursor)
-}
 
 fn distribute_proportional(weights: &[u128], total: usize) -> Vec<usize> {
     let num_weights = weights.len();
@@ -131,7 +90,7 @@ pub struct RowStoreStats {
 /// transfers through a single engine.
 pub struct RowStore {
     num_tables: usize,
-    engine: RwLock<Option<Arc<TableGatherEngine>>>,
+    engine: RwLock<Option<TableGatherEngine>>,
 }
 
 impl RowStore {
@@ -152,26 +111,26 @@ impl RowStore {
         let mut opened_files: Vec<OpenedShardFile> = Vec::new();
         let mut tables: Vec<TableSpec> = Vec::with_capacity(tables_spec.len());
 
-        for (table_index, field_slices) in tables_spec.iter().enumerate() {
-            if field_slices.is_empty() {
+        for (table_index, field_tensors) in tables_spec.iter().enumerate() {
+            if field_tensors.is_empty() {
                 return Err(LoaderError::InvalidArgument(format!(
                     "table {table_index} requires non-empty fields"
                 )));
             }
-            if field_slices.len() > MAX_FIELDS {
+            if field_tensors.len() > MAX_FIELDS {
                 return Err(LoaderError::InvalidArgument(format!(
                     "table {table_index} supports at most {MAX_FIELDS} fields; got {}",
-                    field_slices.len()
+                    field_tensors.len()
                 )));
             }
-            let mut fields: Vec<FieldSpec> = Vec::with_capacity(field_slices.len());
-            let mut field_row_bytes: Vec<usize> = Vec::with_capacity(field_slices.len());
+            let mut fields: Vec<FieldSpec> = Vec::with_capacity(field_tensors.len());
+            let mut field_row_bytes: Vec<usize> = Vec::with_capacity(field_tensors.len());
             let mut expected_total_rows: Option<u64> = None;
             let mut record_bytes = 0usize;
 
-            for (field_index, slice) in field_slices.iter().enumerate() {
+            for (field_index, tensor) in field_tensors.iter().enumerate() {
                 let parsed =
-                    parse_field_slice(slice, config.direct_io, &mut file_map, &mut opened_files)?;
+                    parse_field_tensor(tensor, config.direct_io, &mut file_map, &mut opened_files)?;
                 match expected_total_rows {
                     None => expected_total_rows = Some(parsed.total_rows),
                     Some(expected) if expected != parsed.total_rows => {
@@ -259,7 +218,7 @@ impl RowStore {
         let num_tables = tables.len();
         let files: Arc<[OpenedShardFile]> = Arc::from(opened_files);
         let async_reader = AsyncPageReader::new(&files);
-        let engine = Arc::new(TableGatherEngine {
+        let engine = TableGatherEngine {
             tables,
             async_reader,
             files,
@@ -267,7 +226,7 @@ impl RowStore {
             disk_reads: AtomicU64::new(0),
             io_operations: AtomicU64::new(0),
             deduplicated_rows: AtomicU64::new(0),
-        });
+        };
 
         Ok(Self {
             num_tables,
@@ -284,23 +243,8 @@ impl RowStore {
         Ok((table.total_rows, table.field_row_bytes.clone()))
     }
 
-    /// Gather pre-validated `u64` `indices` into packed `destination` at
-    /// `field_destination_offsets`.
-    ///
-    /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager`
-    /// workers.
-    pub fn gather_packed(
-        &self,
-        table_id: usize,
-        indices: &[u64],
-        destination: &mut [u8],
-        field_destination_offsets: &[usize],
-    ) -> Result<()> {
-        self.gather_tables_packed(&[table_id], indices, destination, field_destination_offsets)
-    }
-
-    /// Validate signed `i64` `indices` and gather into packed `destination` under a single read
-    /// lock.
+    /// Validate signed `i64` `indices` and gather into tightly packed `destination` under a single
+    /// read lock.
     ///
     /// Pure CPU / S3-FIFO / `AsyncPageReader` path with zero GPU calls; safe in `MailboxStager`
     /// workers.
@@ -311,12 +255,61 @@ impl RowStore {
         destination: &mut [u8],
         field_destination_offsets: &[usize],
     ) -> Result<()> {
-        self.gather_tables_packed_i64(&[table_id], indices, destination, field_destination_offsets)
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
+        engine.with_resolved_tables(&[table_id], |tables, min_total_rows| {
+            let validated = TableSpec::validate_i64_indices(min_total_rows, indices)?;
+            engine.gather_resolved_tables_packed(
+                tables,
+                &validated,
+                destination,
+                field_destination_offsets,
+                &tables[0].field_row_bytes,
+            )
+        })
     }
 
     /// Validate unsigned `u64` `indices` and gather identical row IDs across `table_ids` in a
-    /// single deduplicated `AsyncPageReader` batch, packing `table_ids.len() * indices.len()`
-    /// rows per field in table-major order at `field_destination_offsets`.
+    /// single deduplicated `AsyncPageReader` batch, writing `table_ids.len() * indices.len()` rows
+    /// per field in table-major order at `field_destination_offsets` using `field_row_strides`.
+    pub(crate) fn gather_tables_strided(
+        &self,
+        table_ids: &[usize],
+        indices: &[u64],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
+    ) -> Result<()> {
+        let guard = self.engine.read();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LoaderError::State("RowStore is closed".into()))?;
+        engine.with_resolved_tables(table_ids, |tables, min_total_rows| {
+            TableSpec::validate_u64_indices(min_total_rows, indices)?;
+            engine.gather_resolved_tables_packed(
+                tables,
+                indices,
+                destination,
+                field_destination_offsets,
+                field_row_strides,
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gather_packed(
+        &self,
+        table_id: usize,
+        indices: &[u64],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+    ) -> Result<()> {
+        self.gather_tables_packed(&[table_id], indices, destination, field_destination_offsets)
+    }
+
+    #[cfg(test)]
     pub(crate) fn gather_tables_packed(
         &self,
         table_ids: &[usize],
@@ -335,14 +328,13 @@ impl RowStore {
                 indices,
                 destination,
                 field_destination_offsets,
+                &tables[0].field_row_bytes,
             )
         })
     }
 
-    /// Validate signed `i64` `indices` and gather identical row IDs across `table_ids` in a single
-    /// deduplicated `AsyncPageReader` batch, packing `table_ids.len() * indices.len()` rows per
-    /// field in table-major order at `field_destination_offsets`.
-    pub fn gather_tables_packed_i64(
+    #[cfg(test)]
+    pub(crate) fn gather_tables_packed_i64(
         &self,
         table_ids: &[usize],
         indices: &[i64],
@@ -360,6 +352,7 @@ impl RowStore {
                 &validated,
                 destination,
                 field_destination_offsets,
+                &tables[0].field_row_bytes,
             )
         })
     }

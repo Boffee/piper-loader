@@ -13,10 +13,10 @@ pub(crate) const DIRECT_ALIGNMENT_U64: u64 = DIRECT_ALIGNMENT as u64;
 /// One opened shard file with lazy buffered fallback if `O_DIRECT` /
 /// `FILE_FLAG_NO_BUFFERING` fails at runtime.
 pub(crate) struct OpenedShardFile {
-    pub(crate) fingerprint: FileFingerprint,
-    pub(crate) primary: File,
-    pub(crate) primary_is_direct: AtomicBool,
-    pub(crate) fallback: OnceLock<File>,
+    fingerprint: FileFingerprint,
+    primary: File,
+    primary_is_direct: AtomicBool,
+    fallback: OnceLock<File>,
     fallback_lock: Mutex<()>,
     random_access: bool,
 }
@@ -40,6 +40,38 @@ impl OpenedShardFile {
             fallback_lock: Mutex::new(()),
             random_access,
         })
+    }
+
+    #[inline]
+    pub(crate) fn fingerprint(&self) -> &FileFingerprint {
+        &self.fingerprint
+    }
+
+    #[inline]
+    pub(crate) fn is_direct(&self) -> bool {
+        self.primary_is_direct.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn direct_file(&self) -> Option<&File> {
+        self.is_direct().then_some(&self.primary)
+    }
+
+    #[inline]
+    pub(crate) fn buffered_file(&self) -> &File {
+        self.fallback.get().unwrap_or(&self.primary)
+    }
+
+    #[inline]
+    pub(crate) fn validate(&self, expected: &FileFingerprint) -> Result<()> {
+        expected.validate_open_file(&self.primary)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn primary_raw_fd(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        self.primary.as_raw_fd()
     }
 
     pub(crate) fn get_or_open_buffered_fallback(&self) -> Result<&File> {

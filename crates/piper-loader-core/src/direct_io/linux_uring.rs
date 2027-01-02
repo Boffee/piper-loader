@@ -1,6 +1,4 @@
 use std::borrow::Borrow;
-use std::os::unix::io::AsRawFd;
-use std::sync::atomic::Ordering;
 
 use io_uring::{IoUring, opcode, squeue, types};
 
@@ -31,7 +29,7 @@ fn build_read_sqe(
                 .offset(operation.aligned_start)
                 .build()
         } else {
-            let fd = types::Fd(file.primary.as_raw_fd());
+            let fd = types::Fd(file.primary_raw_fd());
             opcode::ReadFixed::new(fd, slot_pointer, size_bytes, 0)
                 .offset(operation.aligned_start)
                 .build()
@@ -41,7 +39,7 @@ fn build_read_sqe(
             .offset(operation.aligned_start)
             .build()
     } else {
-        let fd = types::Fd(file.primary.as_raw_fd());
+        let fd = types::Fd(file.primary_raw_fd());
         opcode::Read::new(fd, slot_pointer, size_bytes)
             .offset(operation.aligned_start)
             .build()
@@ -161,13 +159,10 @@ impl PlatformAsyncReader {
         queue_depth: usize,
         min_complete: usize,
     ) -> Option<Self> {
-        if !files
-            .iter()
-            .any(|file| file.primary_is_direct.load(Ordering::Relaxed))
-        {
+        if !files.iter().any(OpenedShardFile::is_direct) {
             return None;
         }
-        let fds: Vec<i32> = files.iter().map(|file| file.primary.as_raw_fd()).collect();
+        let fds: Vec<i32> = files.iter().map(OpenedShardFile::primary_raw_fd).collect();
         Self::try_new_inner(Some(&fds), slot_bytes, queue_depth, min_complete)
     }
 
@@ -185,7 +180,7 @@ impl PlatformAsyncReader {
         file_index_base: usize,
         operations: &[ReadOperation],
         spans: &[ReadSpan],
-        destination: &mut [u8],
+        destinations: &mut [&mut [u8]],
     ) -> Result<AsyncBatchOutcome> {
         if self.poisoned || self.buffer.is_none() {
             return Ok(AsyncBatchOutcome::FallbackAll);
@@ -282,7 +277,7 @@ impl PlatformAsyncReader {
                         file_index_base,
                         operations,
                         spans,
-                        destination,
+                        destinations,
                         &mut fallback,
                     );
                 }
